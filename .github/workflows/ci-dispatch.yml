@@ -30,13 +30,14 @@ jobs:
       (github.event.comment.author_association == 'OWNER' ||
        github.event.comment.author_association == 'MEMBER' ||
        github.event.comment.author_association == 'COLLABORATOR')
-    # Deliberately no cross-run concurrency group: Actions permits only one
-    # pending job per group and can silently cancel a newer gate. Generation
-    # checks plus post-write reconciliation provide lossless ordering instead.
+    # Deliberately no Actions concurrency group: its single pending slot can
+    # silently cancel a newer gate. A per-SHA Git ref lock serializes only the
+    # short status-read/write critical section without dropping waiters.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
+      # Trusted hosted gate only: create/delete per-SHA Git lock refs and commits.
+      contents: write
       pull-requests: write
       statuses: write
     outputs:
@@ -97,13 +98,14 @@ jobs:
     name: Report Commit Statuses
     needs: [gate, ci]
     if: always() && needs.gate.outputs.approved == 'true'
-    # No cross-run group here either: every reporter reaches finalization, and
-    # the generation reconciler repairs any older last write.
+    # The reporter shares the gate's per-SHA Git ref lock. Every waiter reaches
+    # finalization or fails explicitly; no post-write green-window repair exists.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
-      contents: read
+      # Trusted hosted reporter only: acquire/release the same Git lock ref.
+      contents: write
       statuses: write
 
     steps:

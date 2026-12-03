@@ -17,7 +17,6 @@ import {
   SELF_HOSTED_LABELS,
   classifySensitiveFiles,
   computeFinalStatusPayloadsFromJobs,
-  computeGenerationRepairPayloads,
   computePendingStatusPayloads,
   createDispatchGeneration,
   evaluateDispatchGates,
@@ -33,6 +32,7 @@ import {
   resolveMaintainerAllowlist,
   runDispatchGate,
   runReportStatuses,
+  withCommitStatusLock,
 } from '../scripts/ci-review-dispatch-policy.mjs';
 import { synthesizePrTestMerge } from '../scripts/ci-checkout-pr-merge.mjs';
 import { resolvePullRequestChangedFiles } from '../scripts/ci-binary-trigger.mjs';
@@ -50,6 +50,7 @@ const BASE_SHA = '1111111111111111111111111111111111111111';
 const HEAD_SHA = 'abcdef0123456789abcdef0123456789abcdef01';
 const OTHER_SHA = '9999999999999999999999999999999999999999';
 const REPO = 'deepcoldy/botmux';
+const immediateLock = async ({ run }: { run: () => Promise<unknown> }) => run();
 
 const GIT_ENV: NodeJS.ProcessEnv = {
   ...process.env,
@@ -589,21 +590,6 @@ describe('Dispatch generation ordering and freshness', () => {
     expect(isDispatchSuperseded({ dispatchGeneration: 'invalid', statuses: [] })).toBe(true);
   });
 
-  it('selects the newest record of the highest generation for last-write repair', () => {
-    const repairs = computeGenerationRepairPayloads([
-      { context: 'build', state: 'success', target_url: 'https://example.invalid/legacy', description: 'legacy' },
-      { context: 'build', state: 'pending', target_url: 'https://example.invalid/new-pending?botmux_ci_generation=200.1', description: 'new final' },
-      { context: 'build', state: 'failure', target_url: 'https://example.invalid/new?botmux_ci_generation=200.1', description: 'new failure' },
-      { context: 'build', state: 'failure', target_url: 'https://example.invalid/old?botmux_ci_generation=100.1', description: 'old' },
-      { context: 'test', state: 'success', target_url: 'https://example.invalid/current?botmux_ci_generation=200.1', description: 'already newest' },
-    ]);
-    expect(repairs).toEqual([{
-      context: 'build',
-      state: 'pending',
-      target_url: 'https://example.invalid/new-pending?botmux_ci_generation=200.1',
-      description: 'new final',
-    }]);
-  });
 });
 
 describe('End-to-end GitHub API gate & Commit Status writeback', () => {
@@ -621,6 +607,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         issue: { number: 4242, pull_request: { url: 'https://api.github.com/repos/deepcoldy/botmux/pulls/4242' } },
         comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'untrusted-commenter' } },
       },
+      withLockImpl: immediateLock,
       fetchImpl: async () => {
         calls += 1;
         throw new Error('must not call GitHub API for non-maintainer');
@@ -670,6 +657,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         issue: { number: 4242, pull_request: {} },
         comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
       },
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       writeOutput: (entries) => Object.assign(outputs, entries),
@@ -746,6 +734,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         issue: { number: 4242, pull_request: {} },
         comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
       },
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       writeOutput: (entries) => Object.assign(outputs, entries),
@@ -800,6 +789,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         issue: { number: 4242, pull_request: {} },
         comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
       },
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       writeOutput: (entries) => Object.assign(outputs, entries),
@@ -841,6 +831,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         issue: { number: 4242, pull_request: {} },
         comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
       },
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       writeOutput: (entries) => Object.assign(outputs, entries),
@@ -893,6 +884,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         issue: { number: 4242, pull_request: {} },
         comment: { body: `/ci ${HEAD_SHA} --runner=self-hosted`, user: { login: 'deepcoldy' } },
       },
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       writeOutput: (entries) => Object.assign(outputs, entries),
@@ -951,6 +943,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         TEST_RESULT: '',
         BUN_TEST_RESULT: '',
       },
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       log: () => {},
@@ -1046,7 +1039,8 @@ describe('Commit Status finalization freshness and partial failures', () => {
       };
       return runReportStatuses({
         env: reportEnv(runId),
-        fetchImpl: fetchImpl as unknown as typeof fetch,
+        withLockImpl: immediateLock,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
         sleepImpl: async () => {},
         log: () => {},
       });
@@ -1068,7 +1062,55 @@ describe('Commit Status finalization freshness and partial failures', () => {
     });
   });
 
-  it('repairs an older last write after a newer reporter already finalized', async () => {
+  function createRefLockBackend() {
+    const commits = new Map<string, string>();
+    let lock: { commitSha: string } | null = null;
+    let nextCommit = 0;
+    const reply = (status: number, data: unknown) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => typeof data === 'string' ? data : JSON.stringify(data),
+    });
+    const wrap = (fallback: (url: string, init?: { method?: string; body?: string }) => Promise<unknown>) =>
+      async (url: string, init?: { method?: string; body?: string }) => {
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.includes(`/git/ref/ci-dispatch-locks/${HEAD_SHA}`)) {
+          return lock
+            ? reply(200, { object: { sha: lock.commitSha } })
+            : reply(404, { message: 'Not Found' });
+        }
+        if (method === 'DELETE' && url.includes(`/git/refs/ci-dispatch-locks/${HEAD_SHA}`)) {
+          if (!lock) return reply(404, { message: 'Not Found' });
+          lock = null;
+          return reply(204, '');
+        }
+        if (method === 'POST' && url.endsWith('/git/refs')) {
+          const body = JSON.parse(init!.body!) as { sha: string };
+          if (lock) return reply(422, { message: 'Reference already exists' });
+          lock = { commitSha: body.sha };
+          return reply(201, { object: { sha: body.sha } });
+        }
+        if (method === 'POST' && url.endsWith('/git/commits')) {
+          const body = JSON.parse(init!.body!) as { message: string };
+          const sha = (++nextCommit).toString(16).padStart(40, '0');
+          commits.set(sha, body.message);
+          return reply(201, { sha });
+        }
+        if (method === 'GET' && url.includes('/git/commits/')) {
+          const sha = url.slice(url.lastIndexOf('/') + 1);
+          if (sha === HEAD_SHA) return reply(200, { tree: { sha: BASE_SHA } });
+          const message = commits.get(sha);
+          return message ? reply(200, { message }) : reply(404, { message: 'Not Found' });
+        }
+        return fallback(url, init);
+      };
+    return {
+      wrap,
+      ownerGeneration: () => lock ? JSON.parse(commits.get(lock.commitSha)!).dispatchGeneration : null,
+    };
+  }
+
+  it('blocks a newer writer until the paused older reporter releases the ref lock', async () => {
     type Status = { context: string; state: string; target_url: string; description?: string };
     const history: Status[] = CORE_STATUS_CONTEXTS.map((context) => ({
       context,
@@ -1076,12 +1118,17 @@ describe('Commit Status finalization freshness and partial failures', () => {
       target_url: `https://example.invalid/run/100?botmux_ci_generation=100.1`,
     }));
     const writes: string[] = [];
+    const backend = createRefLockBackend();
     let releaseOld!: () => void;
     let oldReachedWrite!: () => void;
     const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
     const oldWriting = new Promise<void>((resolve) => { oldReachedWrite = resolve; });
+    let notifyWaiting!: () => void;
+    let resumeWaiting!: () => void;
+    const waiting = new Promise<void>((resolve) => { notifyWaiting = resolve; });
+    const resume = new Promise<void>((resolve) => { resumeWaiting = resolve; });
 
-    const makeFetch = (runId: string, conclusion: string, holdOldWrite: boolean) => async (url: string, init?: { method?: string; body?: string }) => {
+    const makeFetch = (runId: string, conclusion: string, holdOldWrite: boolean) => backend.wrap(async (url: string, init?: { method?: string; body?: string }) => {
       const method = init?.method ?? 'GET';
       if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
         return { ok: true, status: 200, text: async () => JSON.stringify(history) };
@@ -1097,23 +1144,40 @@ describe('Commit Status finalization freshness and partial failures', () => {
       history.unshift(body);
       writes.push(`${runId}:${body.context}=${body.state}`);
       return { ok: true, status: 201, text: async () => '{}' };
-    };
+    });
 
     const oldReport = runReportStatuses({
       env: reportEnv('100'),
       fetchImpl: makeFetch('100', 'success', true) as unknown as typeof fetch,
       sleepImpl: async () => {},
+      nowImpl: () => 0,
+      retryDelayMs: 0,
+      maxAttempts: 10,
       log: () => {},
     });
     await oldWriting;
-    await runReportStatuses({
+    const newReport = runReportStatuses({
       env: reportEnv('200'),
       fetchImpl: makeFetch('200', 'failure', false) as unknown as typeof fetch,
-      sleepImpl: async () => {},
+      sleepImpl: async (ms: number) => {
+        if (ms === 0) {
+          notifyWaiting();
+          await resume;
+        }
+      },
+      nowImpl: () => 0,
+      retryDelayMs: 0,
+      maxAttempts: 10,
       log: () => {},
     });
+    await waiting;
+    expect(backend.ownerGeneration()).toBe('100.1');
+    expect(writes).toEqual([]);
+
     releaseOld();
     await oldReport;
+    resumeWaiting();
+    await newReport;
 
     const latest = new Map<string, Status>();
     for (const status of history) if (!latest.has(status.context)) latest.set(status.context, status);
@@ -1121,9 +1185,57 @@ describe('Commit Status finalization freshness and partial failures', () => {
       expect(latest.get(context)).toMatchObject({ state: 'failure' });
       expect(latest.get(context)!.target_url).toContain('botmux_ci_generation=200.1');
     }
-    expect(writes).toContain('100:build=failure');
-    expect(writes).toContain('100:test=failure');
-    expect(writes).toContain('100:bun-test=failure');
+    expect(writes).toEqual([
+      '100:build=success', '100:test=success', '100:bun-test=success',
+      '200:build=failure', '200:test=failure', '200:bun-test=failure',
+    ]);
+    expect(backend.ownerGeneration()).toBeNull();
+  });
+
+  it('times out on an active lock and recovers an expired lock without deleting its successor', async () => {
+    const backend = createRefLockBackend();
+    const fetchImpl = backend.wrap(async () => { throw new Error('unexpected non-lock API call'); });
+    let now = 0;
+    await withCommitStatusLock({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 'test-token',
+      repository: REPO,
+      headSha: HEAD_SHA,
+      dispatchGeneration: '100.1',
+      nowImpl: () => now,
+      retryDelayMs: 0,
+      maxAttempts: 1,
+      run: async () => {
+        now = 1000;
+        await expect(withCommitStatusLock({
+          fetchImpl: fetchImpl as unknown as typeof fetch,
+          sleepImpl: async () => {},
+          token: 'test-token',
+          repository: REPO,
+          headSha: HEAD_SHA,
+          dispatchGeneration: '150.1',
+          nowImpl: () => now,
+          retryDelayMs: 0,
+          maxAttempts: 1,
+          run: async () => { throw new Error('must not enter an active lock'); },
+        })).rejects.toThrow(/Timed out waiting/);
+        now = 16 * 60 * 1000;
+        await withCommitStatusLock({
+          fetchImpl: fetchImpl as unknown as typeof fetch,
+          sleepImpl: async () => {},
+          token: 'test-token',
+          repository: REPO,
+          headSha: HEAD_SHA,
+          dispatchGeneration: '200.1',
+          nowImpl: () => now,
+          retryDelayMs: 0,
+          maxAttempts: 1,
+          run: async () => {},
+        });
+      },
+    });
+    expect(backend.ownerGeneration()).toBeNull();
   });
 
   it('attempts every final context and aggregates an isolated Status API failure', async () => {
@@ -1150,6 +1262,7 @@ describe('Commit Status finalization freshness and partial failures', () => {
       // Re-running only the failed reporter increments run_attempt but keeps
       // the successful gate's original generation output.
       env: { ...reportEnv('555'), GITHUB_RUN_ATTEMPT: '2' },
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       log: () => {},
@@ -1184,12 +1297,13 @@ describe('Commit Status finalization freshness and partial failures', () => {
 
     const payloads = await runReportStatuses({
       env: reportEnv('555'),
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       log: () => {},
     });
     expect(payloads).toEqual([]);
-    expect(pages).toEqual([1, 2, 1, 2]);
+    expect(pages).toEqual([1, 2]);
     expect(posts).toHaveLength(0);
   });
 
@@ -1212,6 +1326,7 @@ describe('Commit Status finalization freshness and partial failures', () => {
 
     await expect(runReportStatuses({
       env: reportEnv('555'),
+      withLockImpl: immediateLock,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleepImpl: async () => {},
       log: () => {},
@@ -1224,6 +1339,7 @@ describe('Commit Status finalization freshness and partial failures', () => {
     let calls = 0;
     await expect(runReportStatuses({
       env: { ...reportEnv('555'), DISPATCH_GENERATION: 'not-a-generation' },
+      withLockImpl: immediateLock,
       fetchImpl: async () => {
         calls += 1;
         throw new Error('must not call the API');
@@ -1410,6 +1526,10 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     expect(dispatch.jobs['report-status']?.['runs-on']).toBe('ubuntu-latest');
     expect(dispatch.jobs.ci?.uses).toBe('./.github/workflows/ci.yml');
     expect(dispatch.jobs.ci?.permissions).toEqual({ contents: 'read' });
+    // Lock refs are writable only in trusted hosted gate/report jobs. The
+    // reusable CI that executes PR code remains read-only.
+    expect(dispatch.jobs.gate?.permissions?.contents).toBe('write');
+    expect(dispatch.jobs['report-status']?.permissions?.contents).toBe('write');
     expect(ci.permissions).toEqual({ contents: 'read' });
 
     // Gate and report-status only check out trusted master policy.

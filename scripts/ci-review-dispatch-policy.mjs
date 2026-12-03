@@ -168,38 +168,6 @@ export function isDispatchSuperseded({ dispatchGeneration, statuses }) {
 }
 
 /**
- * Select repair posts that move the newest record of the highest generation to
- * the front of each status context. This is the last-writer-wins remedy for
- * concurrent runs: even if an older writer finishes last, it reposts the newer
- * generation instead of leaving its own stale result visible.
- */
-export function computeGenerationRepairPayloads(statuses) {
-  if (!Array.isArray(statuses)) return [];
-  const repairs = [];
-  for (const context of [...CORE_STATUS_CONTEXTS, ...OPTIONAL_BINARY_STATUS_CONTEXTS]) {
-    const history = statuses.filter((status) => status?.context === context);
-    if (history.length === 0) continue;
-    let highestGeneration = null;
-    for (const status of history) {
-      const generation = generationFromStatus(status);
-      if (generation && (!highestGeneration || compareDispatchGenerations(generation, highestGeneration) > 0)) {
-        highestGeneration = generation;
-      }
-    }
-    if (!highestGeneration || generationFromStatus(history[0]) === highestGeneration) continue;
-    const winner = history.find((status) => generationFromStatus(status) === highestGeneration);
-    if (!winner) continue;
-    repairs.push({
-      context,
-      state: winner.state,
-      target_url: winner.target_url,
-      description: winner.description ?? '',
-    });
-  }
-  return repairs;
-}
-
-/**
  * Parse a comma/whitespace-separated list of GitHub logins into deduplicated,
  * sorted, lowercase logins. Rejects wildcards or malformed tokens.
  *
@@ -1077,35 +1045,213 @@ async function fetchCommitStatuses({ fetchImpl, sleepImpl, apiBase, token, repos
   return { ok: false, statuses: null, error: 'Commit Statuses history exceeds 1000 entries; freshness is inconclusive' };
 }
 
-async function reconcileCommitStatusGenerations({ fetchImpl, sleepImpl, apiBase, token, repository, headSha }) {
-  let repaired = 0;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    const current = await fetchCommitStatuses({ fetchImpl, sleepImpl, apiBase, token, repository, headSha });
-    if (!current.ok) return { ok: false, repaired, error: current.error };
-    const repairs = computeGenerationRepairPayloads(current.statuses);
-    if (repairs.length === 0) return { ok: true, repaired, error: null };
-    const errors = [];
-    for (const payload of repairs) {
-      const res = await githubRequest({
+const STATUS_LOCK_REF_PREFIX = 'ci-dispatch-locks/';
+const STATUS_LOCK_LEASE_MS = 15 * 60 * 1000;
+
+function statusLockRef(headSha) {
+  if (!isValidLowerSha40(headSha)) throw new Error(`Invalid status-lock head SHA: ${headSha}`);
+  return `${STATUS_LOCK_REF_PREFIX}${headSha}`;
+}
+
+async function readStatusLock({ fetchImpl, sleepImpl, apiBase, token, repository, headSha }) {
+  const ref = statusLockRef(headSha);
+  const refRes = await githubRequest({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    path: `/repos/${repository}/git/ref/${ref}`,
+  });
+  if (refRes.status === 404) return { ok: true, lock: null, error: null };
+  if (!refRes.ok || !isValidSha40(refRes.data?.object?.sha)) {
+    return { ok: false, lock: null, error: refRes.error ?? 'Status-lock ref returned an invalid object' };
+  }
+  const commitSha = refRes.data.object.sha.toLowerCase();
+  const commitRes = await githubRequest({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    path: `/repos/${repository}/git/commits/${commitSha}`,
+  });
+  if (!commitRes.ok) return { ok: false, lock: null, error: commitRes.error };
+  let metadata;
+  try {
+    metadata = JSON.parse(commitRes.data?.message ?? '');
+  } catch {
+    return { ok: false, lock: null, error: 'Status-lock commit has invalid metadata' };
+  }
+  const createdAtMs = Date.parse(metadata?.createdAt ?? '');
+  if (!Number.isFinite(createdAtMs) || !parseDispatchGeneration(metadata?.dispatchGeneration)) {
+    return { ok: false, lock: null, error: 'Status-lock commit is missing generation/timestamp metadata' };
+  }
+  return {
+    ok: true,
+    lock: { commitSha, createdAtMs, dispatchGeneration: metadata.dispatchGeneration },
+    error: null,
+  };
+}
+
+async function acquireCommitStatusLock({
+  fetchImpl,
+  sleepImpl,
+  apiBase,
+  token,
+  repository,
+  headSha,
+  dispatchGeneration,
+  nowImpl = () => Date.now(),
+  retryDelayMs = 5000,
+  maxAttempts = 40,
+}) {
+  const ref = statusLockRef(headSha);
+  if (!parseDispatchGeneration(dispatchGeneration)) {
+    throw new Error(`Invalid status-lock generation: ${dispatchGeneration}`);
+  }
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const existing = await readStatusLock({ fetchImpl, sleepImpl, apiBase, token, repository, headSha });
+    if (!existing.ok) throw new Error(`Failed to read status lock: ${existing.error}`);
+    if (existing.lock) {
+      const ageMs = nowImpl() - existing.lock.createdAtMs;
+      if (ageMs < STATUS_LOCK_LEASE_MS) {
+        if (attempt < maxAttempts) await sleepImpl(retryDelayMs);
+        continue;
+      }
+      // The lease exceeds the job's hard timeout, so an active owner can never
+      // be stolen. Only a crashed/killed owner can reach this branch.
+      const stolen = await githubRequest({
         fetchImpl,
         sleepImpl,
         apiBase,
         token,
-        method: 'POST',
-        path: `/repos/${repository}/statuses/${headSha}`,
-        body: {
-          state: payload.state,
-          context: payload.context,
-          target_url: payload.target_url,
-          description: payload.description,
-        },
+        method: 'DELETE',
+        path: `/repos/${repository}/git/refs/${ref}`,
       });
-      if (!res.ok) errors.push(`${payload.context}: ${res.error}`);
+      if (!stolen.ok && stolen.status !== 404) {
+        throw new Error(`Failed to steal expired status lock: ${stolen.error}`);
+      }
     }
-    repaired += repairs.length;
-    if (errors.length > 0) return { ok: false, repaired, error: errors.join('; ') };
+
+    const headCommit = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      path: `/repos/${repository}/git/commits/${headSha}`,
+    });
+    const treeSha = headCommit.data?.tree?.sha;
+    if (!headCommit.ok || !isValidSha40(treeSha)) {
+      throw new Error(`Failed to resolve status-lock tree for ${headSha}: ${headCommit.error ?? 'invalid tree'}`);
+    }
+    const createdAt = new Date(nowImpl()).toISOString();
+    const lockCommit = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      method: 'POST',
+      path: `/repos/${repository}/git/commits`,
+      body: {
+        message: JSON.stringify({ dispatchGeneration, createdAt }),
+        tree: treeSha,
+        parents: [headSha],
+        committer: { name: 'botmux-ci', email: 'botmux-ci@users.noreply.github.com', date: createdAt },
+      },
+    });
+    if (!lockCommit.ok || !isValidSha40(lockCommit.data?.sha)) {
+      throw new Error(`Failed to create status-lock commit: ${lockCommit.error ?? 'invalid commit'}`);
+    }
+    const commitSha = lockCommit.data.sha.toLowerCase();
+    const createRef = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      method: 'POST',
+      path: `/repos/${repository}/git/refs`,
+      body: { ref: `refs/${ref}`, sha: commitSha },
+    });
+    if (createRef.ok) return { commitSha, headSha, ref };
+    // Ref creation is the atomic compare-and-create. Losing this race is normal;
+    // re-read the winner instead of treating it as an API outage.
+    if (createRef.status !== 409 && createRef.status !== 422) {
+      throw new Error(`Failed to create status-lock ref: ${createRef.error}`);
+    }
+    if (attempt < maxAttempts) await sleepImpl(retryDelayMs);
   }
-  return { ok: false, repaired, error: 'Commit Status generations did not converge after 3 reconciliation passes' };
+  throw new Error(`Timed out waiting for status lock on ${headSha}`);
+}
+
+async function releaseCommitStatusLock({ fetchImpl, sleepImpl, apiBase, token, repository, lock }) {
+  const existing = await readStatusLock({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    headSha: lock.headSha,
+  });
+  if (!existing.ok) return { ok: false, error: existing.error };
+  if (!existing.lock || existing.lock.commitSha !== lock.commitSha) return { ok: true, error: null };
+  const deleted = await githubRequest({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    method: 'DELETE',
+    path: `/repos/${repository}/git/refs/${lock.ref}`,
+  });
+  if (!deleted.ok && deleted.status !== 404) return { ok: false, error: deleted.error };
+  return { ok: true, error: null };
+}
+
+export async function withCommitStatusLock({
+  fetchImpl = globalThis.fetch,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  apiBase = 'https://api.github.com',
+  token,
+  repository,
+  headSha,
+  dispatchGeneration,
+  nowImpl,
+  retryDelayMs,
+  maxAttempts,
+  log = () => {},
+  run,
+}) {
+  const lock = await acquireCommitStatusLock({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    headSha,
+    dispatchGeneration,
+    ...(nowImpl ? { nowImpl } : {}),
+    ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
+    ...(maxAttempts === undefined ? {} : { maxAttempts }),
+  });
+  let result;
+  let bodyError = null;
+  try {
+    result = await run();
+  } catch (error) {
+    bodyError = error;
+  }
+  const released = await releaseCommitStatusLock({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    lock,
+  });
+  if (bodyError) {
+    if (!released.ok) log(`[ci-dispatch] Warning: failed to release status lock after error: ${released.error}`);
+    throw bodyError;
+  }
+  if (!released.ok) throw new Error(`Failed to release status lock: ${released.error}`);
+  return result;
 }
 
 function defaultWriteOutput(outputPath, entries) {
@@ -1114,7 +1260,47 @@ function defaultWriteOutput(outputPath, entries) {
   appendFileSync(outputPath, `${lines.join('\n')}\n`, 'utf8');
 }
 
-export async function runDispatchGate({
+export async function runDispatchGate(options = {}) {
+  const {
+    env = process.env,
+    eventPayload,
+    fetchImpl = globalThis.fetch,
+    sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+    withLockImpl = withCommitStatusLock,
+    nowImpl,
+    retryDelayMs,
+    maxAttempts,
+    log = () => {},
+  } = options;
+  const repository = String(env.GITHUB_REPOSITORY ?? '').trim();
+  const pre = evaluatePreApiGate({
+    isPullRequest: Boolean(eventPayload?.issue?.pull_request),
+    commentBody: typeof eventPayload?.comment?.body === 'string' ? eventPayload.comment.body : '',
+    commentAuthor: typeof eventPayload?.comment?.user?.login === 'string' ? eventPayload.comment.user.login : '',
+    repository,
+    maintainersRaw: env.CI_DISPATCH_MAINTAINERS ?? '',
+  });
+  // Rejections and non-maintainers perform no status writes and need no lock.
+  if (!pre.proceed) return runDispatchGateUnlocked(options);
+  const runId = String(env.GITHUB_RUN_ID ?? '').trim();
+  const dispatchGeneration = createDispatchGeneration(runId, env.GITHUB_RUN_ATTEMPT ?? '1');
+  return withLockImpl({
+    fetchImpl,
+    sleepImpl,
+    apiBase: String(env.GITHUB_API_URL ?? 'https://api.github.com').replace(/\/$/, ''),
+    token: String(env.GITHUB_TOKEN ?? ''),
+    repository,
+    headSha: pre.command.requestedSha,
+    dispatchGeneration,
+    ...(nowImpl ? { nowImpl } : {}),
+    ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
+    ...(maxAttempts === undefined ? {} : { maxAttempts }),
+    log,
+    run: () => runDispatchGateUnlocked(options),
+  });
+}
+
+async function runDispatchGateUnlocked({
   env = process.env,
   eventPayload,
   fetchImpl = globalThis.fetch,
@@ -1268,18 +1454,9 @@ export async function runDispatchGate({
       detail: currentStatuses.error,
     };
   } else if (isDispatchSuperseded({ dispatchGeneration, statuses: currentStatuses.statuses })) {
-    const reconciliation = await reconcileCommitStatusGenerations({
-      fetchImpl,
-      sleepImpl,
-      apiBase,
-      token,
-      repository,
-      headSha: decision.headSha,
-    });
     freshnessRejection = {
       reason: 'superseded-dispatch',
-      detail: `a newer dispatch already owns statuses for ${decision.headSha}`
-        + (reconciliation.ok ? '' : `; reconciliation failed: ${reconciliation.error}`),
+      detail: `a newer dispatch already owns statuses for ${decision.headSha}`,
     };
   }
   if (freshnessRejection) {
@@ -1360,19 +1537,6 @@ export async function runDispatchGate({
     }
   }
 
-  const pendingReconciliation = await reconcileCommitStatusGenerations({
-    fetchImpl,
-    sleepImpl,
-    apiBase,
-    token,
-    repository,
-    headSha: decision.headSha,
-  });
-  if (!pendingReconciliation.ok) {
-    pendingStatusErrors.push(`reconciliation: ${pendingReconciliation.error}`);
-    log(`[ci-dispatch] Warning: pending status reconciliation failed: ${pendingReconciliation.error}`);
-  }
-
   // Post concise receipt comment on the PR.
   const receiptBody = formatDispatchReceiptComment({
     headSha: decision.headSha,
@@ -1422,7 +1586,43 @@ async function fetchAllRunJobs({ fetchImpl, sleepImpl, apiBase, token, repositor
   return { ok: true, jobs };
 }
 
-export async function runReportStatuses({
+export async function runReportStatuses(options = {}) {
+  const {
+    env = process.env,
+    fetchImpl = globalThis.fetch,
+    sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+    withLockImpl = withCommitStatusLock,
+    nowImpl,
+    retryDelayMs,
+    maxAttempts,
+    log = () => {},
+  } = options;
+  const repository = String(env.GITHUB_REPOSITORY ?? '').trim();
+  const headSha = String(env.DISPATCH_HEAD_SHA ?? '').trim().toLowerCase();
+  const dispatchGeneration = String(env.DISPATCH_GENERATION ?? '').trim();
+  if (!isValidLowerSha40(headSha)) {
+    throw new Error(`Invalid DISPATCH_HEAD_SHA for status writeback: ${headSha}`);
+  }
+  if (!parseDispatchGeneration(dispatchGeneration)) {
+    throw new Error(`Invalid DISPATCH_GENERATION for status writeback: ${dispatchGeneration || '<empty>'}`);
+  }
+  return withLockImpl({
+    fetchImpl,
+    sleepImpl,
+    apiBase: String(env.GITHUB_API_URL ?? 'https://api.github.com').replace(/\/$/, ''),
+    token: String(env.GITHUB_TOKEN ?? ''),
+    repository,
+    headSha,
+    dispatchGeneration,
+    ...(nowImpl ? { nowImpl } : {}),
+    ...(retryDelayMs === undefined ? {} : { retryDelayMs }),
+    ...(maxAttempts === undefined ? {} : { maxAttempts }),
+    log,
+    run: () => runReportStatusesUnlocked(options),
+  });
+}
+
+async function runReportStatusesUnlocked({
   env = process.env,
   fetchImpl = globalThis.fetch,
   sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -1484,9 +1684,8 @@ export async function runReportStatuses({
     dispatchGeneration,
   });
 
-  // Check immediately before the first write. If another generation raced past
-  // us, reconciliation also repairs any legacy/unmarked latest entry before the
-  // stale reporter exits. The post-write pass below handles the inverse race.
+  // Check immediately before the first write while holding the per-SHA ref
+  // lock. Another generation cannot enter its write sequence until we release.
   const currentStatuses = await fetchCommitStatuses({
     fetchImpl,
     sleepImpl,
@@ -1499,17 +1698,6 @@ export async function runReportStatuses({
     throw new Error(`Failed to verify dispatch freshness before final status write: ${currentStatuses.error}`);
   }
   if (isDispatchSuperseded({ dispatchGeneration, statuses: currentStatuses.statuses })) {
-    const reconciliation = await reconcileCommitStatusGenerations({
-      fetchImpl,
-      sleepImpl,
-      apiBase,
-      token,
-      repository,
-      headSha,
-    });
-    if (!reconciliation.ok) {
-      throw new Error(`Failed to reconcile newer generation before stale reporter exit: ${reconciliation.error}`);
-    }
     log(`[ci-dispatch] Skipping stale final status write for generation ${dispatchGeneration} on ${headSha}`);
     return [];
   }
@@ -1539,15 +1727,6 @@ export async function runReportStatuses({
     log(`[ci-dispatch] Reported status ${payload.context}=${payload.state} on ${headSha}`);
   }
 
-  const reconciliation = await reconcileCommitStatusGenerations({
-    fetchImpl,
-    sleepImpl,
-    apiBase,
-    token,
-    repository,
-    headSha,
-  });
-  if (!reconciliation.ok) writeErrors.push(`reconciliation: ${reconciliation.error}`);
   if (writeErrors.length > 0) {
     throw new Error(`Failed to write final commit statuses: ${writeErrors.join('; ')}`);
   }
