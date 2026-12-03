@@ -4324,7 +4324,7 @@ async function promoteMaterializedTaskPositionSession(
       // Guards passed — commit the durable/session state first, then move the
       // live registration. reconcileDeferredTopicBinding already set
       // rootMessageId + aliases on the session.
-      scheduler.updateRuntimeTaskState(run.taskId, { rootMessageId }, larkAppId);
+      scheduler.bindRuntimeTaskRootMessageId(run.taskId, rootMessageId, larkAppId, 'task-materialize');
       ds.session.deferredScheduleRun = undefined;
       ds.session.scope = 'thread';
       ds.scope = 'thread';
@@ -37238,10 +37238,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   migrateSharedSchedulesAtStartup(botConfigs.map(b => b.larkAppId), botConfigs[0]?.larkAppId ?? cfg.larkAppId);
   try {
     scheduleAuthorityStore ??= ScheduleAuthorityStore.open(config.session.dataDir);
+    const authorityAlreadyInitialized = scheduleAuthorityStore.isInitialized(cfg.larkAppId);
     scheduleAuthorityStore.initializeApp(cfg.larkAppId, scheduleStore.listTasks());
-    const authoritativeTasks = scheduleAuthorityStore.listTasks(cfg.larkAppId);
-    scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
     scheduler.setScheduleAuthorityStore(scheduleAuthorityStore);
+    const authoritativeTasks = scheduleAuthorityStore.listTasks(cfg.larkAppId);
+    if (authorityAlreadyInitialized) {
+      scheduler.repairAuthoritativePreconditionBindings(cfg.larkAppId, authoritativeTasks);
+    }
+    scheduleStore.replaceAuthoritativeProjection(authoritativeTasks, cfg.larkAppId);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     logger.error(
