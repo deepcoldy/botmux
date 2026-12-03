@@ -562,6 +562,10 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
+| `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
+| `claudeEffortApplyNow` | 仅 Claude Code：实时卡上改思考强度后，空闲会话原地重载（`--resume`，对话保留），新强度马上生效。默认关闭，此时只保存到本会话，下次启动时生效 |
+| `claudeAdvisorButton` | 仅 Claude Code：实时卡上加「🧠 Advisor」按钮，点一下在会话里输入 `/advisor <claudeAdvisorButtonModel>`；Claude Code 回报设置成功后卡片显示「Advisor 已开启」。默认关闭。见[实时流式卡片](/cards#advisor-按钮) |
+| `claudeAdvisorButtonModel` | Advisor 按钮传给 `/advisor` 的模型，比如 `fable`、`opus`、`sonnet` 或完整模型 id，默认 `opus` |
 | `pinStreamingCard` | `true` 时自动置顶当前的实时状态卡，默认关闭。置顶失败不影响其它功能。单个群可以用 `/card pin off` 关掉 |
 | `cotEnabled` | 默认开启：用飞书原生「思考过程」消息实时展示模型的思考和工具调用。单个群可用 `/cot off` 关掉 |
 | `usageDisplay` | Context / Token 用量显示在哪：`streaming`（默认，实时卡正文）、`footer`（答复卡页脚）、`off`（不显示）。只影响显示，不影响用量统计。旧字段 `showUsageInCardFooter: false` 等同 `off` |

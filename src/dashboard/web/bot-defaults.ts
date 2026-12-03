@@ -252,7 +252,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.streamingButton.writeLink', 'botDefaults.streamingButton.compact',
       'botDefaults.streamingButton.stop', 'botDefaults.streamingButton.close',
       'botDefaults.streamingButton.substitute',
-      'botDefaults.streamingCardFoldedLayout',
+      'botDefaults.streamingCardFoldedLayout', 'botDefaults.claudeEffortApplyNow', 'botDefaults.claudeAdvisorButton',
       'quietPreset.title', 'quietPreset.switch',
     ],
   },
@@ -663,6 +663,8 @@ export type BotDefaultsRow = {
   replyCardMode?: 'legacy' | 'unified';
   hiddenStreamingCardButtons?: StreamingCardButtonId[];
   streamingCardFoldedLayout?: boolean;
+  claudeEffortApplyNow?: boolean;
+  claudeAdvisorButton?: boolean;
   pinStreamingCard?: boolean;
   silentTurnReactions?: boolean;
   codexAppCleanInput?: boolean;
@@ -900,7 +902,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.pinStreamingCard || bot.silentTurnReactions || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.pinStreamingCard || bot.silentTurnReactions || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
       || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.cotEnabled === false

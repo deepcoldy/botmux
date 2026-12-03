@@ -1425,6 +1425,16 @@ export function buildStreamingCard(
       ...(codexAppStopTarget ? { codex_app_stop_target: codexAppStopTarget } : {}),
     }));
   }
+  // Bot-configured command buttons (bots.json streamingCardCommandButtons). The
+  // value names the button by position + fingerprint only; the handler reads the
+  // command itself from live config, so a card can never carry what gets typed.
+  if (!adoptMode && !isRemoteCliId(cliId)) {
+    usage?.commandButtons?.forEach((button, index) => {
+      primaryActions.push(callbackButton(button.label, 'default', {
+        action: 'run_card_command', command_index: String(index), command_digest: button.digest, ...actionBase,
+      }));
+    });
+  }
   if (adoptMode) {
     if (showTakeover) {
       primaryActions.push(callbackButton(t('card.btn.takeover', undefined, locale), 'default', { action: 'takeover', ...actionBase }));
@@ -1440,6 +1450,14 @@ export function buildStreamingCard(
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
   // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
   if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
+  // The Advisor note sits right under the row holding the Advisor button. Plain
+  // text: in the non-bare case it carries the CLI's own words.
+  const advisorNote = !adoptMode && !isRemoteCliId(cliId) && usage?.advisorNote
+    ? { tag: 'note', elements: [{ tag: 'plain_text', content: usage.advisorNote.kind === 'on'
+      ? t('card.advisor.on', { name: usage.advisorNote.name }, locale)
+      : t('card.advisor.result', { text: usage.advisorNote.text }, locale) }] }
+    : undefined;
+  if (foldedLayout && advisorNote) elements.push(advisorNote);
 
   // ── Secondary row + collapsible panels ──────────────────────────────────
   // The terminal-key grid is a daemon-controlled toggle (state must survive
@@ -1540,7 +1558,7 @@ export function buildStreamingCard(
     // visibility, nonce and durable desired-state guards remain identical.
     const order = [
       'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
-      'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session',
+      'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
       'stop_turn', 'takeover', 'disconnect', 'close',
     ];
@@ -1550,6 +1568,7 @@ export function buildStreamingCard(
     };
     const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
+    if (advisorNote) elements.push(advisorNote);
   } else if (morePanelButtons.length > 0 || hasEffortControl) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
@@ -1605,7 +1624,8 @@ export function buildStreamingCard(
     };
     const effortScope = claude
       ? t(claude.disabledBy ? `card.effort.claude_${claude.disabledBy}_override`
-        : effortControl.pending ? 'card.effort.claude_pending' : 'card.effort.claude_scope', undefined, locale)
+        : effortControl.pending ? 'card.effort.claude_pending'
+          : claude.applyNow ? 'card.effort.claude_scope_apply_now' : 'card.effort.claude_scope', undefined, locale)
       : effortControl.pending && effortControl.nextTurn
         ? t('card.effort.next_turn', { effort: effortControl.selected ?? '' }, locale)
         : t(effortControl.pending ? 'card.effort.pending' : 'card.effort.scope', undefined, locale)

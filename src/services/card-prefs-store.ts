@@ -83,6 +83,11 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   hiddenStreamingCardButtons: StreamingCardButtonId[];
   /** Default true; only false is persisted to restore the classic live-card layout. */
   streamingCardFoldedLayout: boolean;
+  /** Claude Code: a live-card effort pick reloads the idle session in place.
+   *  Default false; only true persists. */
+  claudeEffortApplyNow: boolean;
+  /** Claude Code: live-card Advisor button. Default false; only true persists. */
+  claudeAdvisorButton: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
   /** Experimental Codex App presentation mode. Default false preserves the
@@ -185,6 +190,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
       streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(c),
+      claudeEffortApplyNow: c.claudeEffortApplyNow === true,
+      claudeAdvisorButton: c.claudeAdvisorButton === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
       codexAppCleanInput: c.codexAppCleanInput === true,
@@ -234,6 +241,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardMode: 'legacy',
       hiddenStreamingCardButtons: [],
       streamingCardFoldedLayout: true,
+      claudeEffortApplyNow: false,
+      claudeAdvisorButton: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
       codexAppCleanInput: false,
@@ -371,6 +380,8 @@ async function updateBotCardPrefsInternal(
     }
     applyHiddenButtons(entry, patch.hiddenStreamingCardButtons);
     applyDefaultTrue(entry, 'streamingCardFoldedLayout', patch.streamingCardFoldedLayout);
+    apply(entry, 'claudeEffortApplyNow', patch.claudeEffortApplyNow);
+    apply(entry, 'claudeAdvisorButton', patch.claudeAdvisorButton);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
     apply(entry, 'codexAppCleanInput', patch.codexAppCleanInput);
@@ -433,6 +444,8 @@ async function updateBotCardPrefsInternal(
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
         streamingCardFoldedLayout: entry.streamingCardFoldedLayout !== false,
+        claudeEffortApplyNow: entry.claudeEffortApplyNow === true,
+        claudeAdvisorButton: entry.claudeAdvisorButton === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
         codexAppCleanInput: entry.codexAppCleanInput === true,
@@ -509,6 +522,12 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.streamingCardFoldedLayout !== undefined) {
     bot.config.streamingCardFoldedLayout = patch.streamingCardFoldedLayout ? undefined : false;
+  }
+  if (patch.claudeEffortApplyNow !== undefined) {
+    bot.config.claudeEffortApplyNow = patch.claudeEffortApplyNow || undefined;
+  }
+  if (patch.claudeAdvisorButton !== undefined) {
+    bot.config.claudeAdvisorButton = patch.claudeAdvisorButton || undefined;
   }
   if (patch.pinStreamingCard !== undefined) {
     bot.config.pinStreamingCard = patch.pinStreamingCard || undefined;

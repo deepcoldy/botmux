@@ -433,8 +433,9 @@ export interface CardUsageSnapshot {
     choices: readonly import('../../services/codex-reasoning-effort.js').CodexReasoningEffort[];
     selected?: string;
     pending: boolean;
-    /** Claude's session-only setting is applied by the next CLI launch. */
-    claude?: { model: string; disabledBy?: 'env' | 'startup' };
+    /** Claude's session-only setting is applied by the next CLI launch;
+     *  `applyNow` reloads the idle session in place right after a pick. */
+    claude?: { model: string; disabledBy?: 'env' | 'startup'; applyNow?: true };
   };
   /** Frozen TraeX backend variant selected for this session. */
   modelBackendVariant?: string;
@@ -455,6 +456,14 @@ export interface CardUsageSnapshot {
   /** Per-session 缓存过期自动压缩 toggle (core/kimi-cache-expiry.ts), Kimi
    *  Code only. Absent ⇒ unsupported here, toggle not rendered. */
   kimiCacheExpiryAutoCompact?: { enabled: boolean };
+  /** bots.json `streamingCardCommandButtons` this session can run (a Claude
+   *  Code session botmux launched). Rides the snapshot like the toggles above
+   *  so every live-card call site gets it. Index = position in the bot config. */
+  commandButtons?: { label: string; digest: string }[];
+  /** Latest `/advisor` result in this conversation (bots.json `claudeAdvisorButton`
+   *  on): advisor on with its display name, or the CLI's own words when it
+   *  set but will not use it. Absent ⇒ no note line. */
+  advisorNote?: { kind: 'on'; name: string } | { kind: 'text'; text: string };
   /** bots.json `cardFooterExtension` 命令给出的自定义段（已收成短单行纯文本），
    *  渲染时转义并接在用量段末尾。缺省 ⇒ 与未配置时逐字节相同。 */
   extensionSegments?: string[];
