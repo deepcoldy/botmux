@@ -10,6 +10,7 @@ import {
   type HistoryCardData,
   type HistoryMention,
 } from './types.js';
+import { copyMarkdownFence } from './markdown-copy.js';
 
 const KNOWN_HEADER_TEMPLATES = new Set([
   'blue', 'wathet', 'turquoise', 'green', 'yellow', 'orange',
@@ -68,6 +69,7 @@ function MarkdownBlock(props: {
     sessionId: props.ctx.sessionId,
     messageId: props.ctx.messageId,
     mentions: props.ctx.mentions,
+    copyFences: true,
   });
   if (!html) return null;
   const sizeClass = props.textSize === 'notation' || props.textSize === 'xx-small' || props.textSize === 'x-small'
@@ -81,6 +83,7 @@ function MarkdownBlock(props: {
       dangerouslySetInnerHTML={rawHtml(html)}
       onClick={event => {
         const target = event.target as HTMLElement | null;
+        void copyMarkdownFence(target);
         const src = target?.getAttribute?.('data-fh-lightbox-src');
         if (src) {
           props.ctx.onOpenLightbox?.({ src, alt: target?.getAttribute('data-fh-lightbox-alt') ?? undefined });
@@ -601,8 +604,7 @@ export function FeishuCardRenderer(props: {
         ) : localized ? (
           localized.blocks.map((block, index) => block.kind === 'plain'
             ? <div key={index} className="fh-card-plain">{block.text}</div>
-            : <div key={index} className="fh-card-md fh-markdown"
-                dangerouslySetInnerHTML={rawHtml(renderFeishuMarkdownHtml(block.text, { mentions: props.mentions }))} />)
+            : <MarkdownBlock key={index} content={block.text} ctx={ctx} />)
         ) : card.fallbackText ? (
           <MarkdownBlock content={card.fallbackText} ctx={ctx} />
         ) : null}
