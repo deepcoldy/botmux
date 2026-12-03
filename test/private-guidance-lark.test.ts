@@ -17,6 +17,7 @@ const live = vi.hoisted(() => new Map());
 const guide = vi.hoisted(() => vi.fn(async () => 'delivered'));
 const dispatch = vi.hoisted(() => vi.fn());
 const publish = vi.hoisted(() => vi.fn(async () => 'om_receipt'));
+const serialChat = 'oc_serial';
 vi.mock('../src/core/worker-pool.js', () => ({
   getActiveSessionsRegistry: () => live,
   findActiveBySessionId: (id: string) => live.get(id), publishDutyReply: publish, guideCodexAppQueue: guide,
@@ -24,7 +25,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 vi.mock('../src/core/trigger-session.js', () => ({ triggerSessionTurn: dispatch }));
 vi.mock('../src/bot-registry.js', async original => ({
   ...await original<typeof import('../src/bot-registry.js')>(),
-  getDashboardAdminOpenIds: () => ['ou_staff'], getBot: () => ({ config: {} }),
+  getDashboardAdminOpenIds: () => ['ou_staff'], getBot: () => ({ config: { groupSerialInput: { [serialChat]: true } } }),
 }));
 
 it('keeps internal turns off the group transport and publishes only the selected draft', async () => {
@@ -67,8 +68,10 @@ it('returns history replies to the operator and publishes exactly the earlier an
   }
   const [request, , internal] = dispatch.mock.lastCall!;
   expect(request).toMatchObject({ actor: 'owner', target: { sessionId: session.sessionId },
+    instruction: 'a private clue',
     presentation: { topicMessage: null, thinking: 'hidden' }, options: { steer: false, waitForFinalOutput: true } });
   expect(internal.stableTurnId).toMatch(/^trg_duty_/);
+  expect(internal.operatorCorrection).toBeUndefined();
   expect(publish).not.toHaveBeenCalled();
   const history = await open();
   const selected = history.turns[0].id;
@@ -89,8 +92,11 @@ it('rejects public publication when the original group routes replies to a DM', 
   expect(sessionReply).not.toHaveBeenCalled();
 });
 
-it('uses the runner queue snapshot for the arrow without creating another assistant input', async () => {
-  const session = { sessionId: randomUUID(), larkAppId: 'app', chatId: 'oc_group', cliId: 'codex-app' } as Session;
+it.each([
+  { cliId: 'codex-app' },
+  { cliId: 'codex', cliLaunchSnapshot: { state: 'resolved', cliId: 'codex-app' } },
+])('uses native queue guidance for the launched Codex App session (%o)', async (agent) => {
+  const session = { sessionId: randomUUID(), larkAppId: 'app', chatId: 'oc_group', ...agent } as Session;
   const ds = { session, codexAppInterruptTarget: { generation: 'gen', turnEpoch: 7, replyTurnId: 'om_A',
     guide: { count: 3, tailId: 'om_C' } } };
   live.set(session.sessionId, ds);
@@ -104,8 +110,11 @@ it('uses the runner queue snapshot for the arrow without creating another assist
 });
 
 
-it.each(['claude-code', 'codex', 'pi', 'traex', 'grok'] as const)('queues the private @steer correction for %s on its original session', async cliId => {
-  const session = { sessionId: randomUUID(), larkAppId: 'app', cliId, chatType: 'group',
+it.each([
+  { cliId: 'claude-code' }, { cliId: 'codex' }, { cliId: 'pi' }, { cliId: 'traex' }, { cliId: 'grok' },
+  { cliId: 'codex-app', cliLaunchSnapshot: { state: 'resolved', cliId: 'traex' } },
+])('queues the explicit private @steer on the original session (%o)', async agent => {
+  const session = { sessionId: randomUUID(), larkAppId: 'app', chatType: 'group', ...agent,
     chatId: 'oc_group', scope: 'chat', cliSessionId: randomUUID() } as Session;
   live.set(session.sessionId, {
     session, larkAppId: 'app', chatId: 'oc_group', scope: 'chat', lastScreenStatus: 'working',
@@ -133,6 +142,25 @@ it.each(['claude-code', 'codex', 'pi', 'traex', 'grok'] as const)('queues the pr
   });
   expect(internal.operatorCorrection).toBe(true);
   expect(hasDutyPublishPermission(internal.stableTurnId)).toBe(true);
+});
+
+it.each(['append', 'ask'] as const)('uses explicit @steer for %s when a Codex App chat requires serial input', async op => {
+  const session = { sessionId: randomUUID(), larkAppId: 'app', chatId: serialChat,
+    cliId: 'codex-app', cliSessionId: randomUUID() } as Session;
+  live.set(session.sessionId, { session, larkAppId: 'app', codexAppInterruptTarget: {
+    generation: 'gen', turnEpoch: 7, replyTurnId: 'om_A', guide: { count: 2, tailId: 'om_B' },
+  } });
+  const opened = await handlePrivateGuidance(session, { op: 'open' });
+  if (!('active' in opened)) throw new Error('missing live session');
+  expect(opened.active?.target).toBeUndefined();
+  dispatch.mockResolvedValueOnce({ ok: true, output: { content: 'private answer' } });
+  await handlePrivateGuidance(session, { op, revision: opened.revision, text: 'serial room clue' });
+  await vi.waitFor(() => expect(dispatch.mock.lastCall?.[0]).toMatchObject({
+    target: { sessionId: session.sessionId }, instruction: expect.stringMatching(/^@steer\n/),
+    options: { steer: false },
+  }));
+  expect(dispatch.mock.lastCall?.[0].actor).toBe(op === 'append' ? 'owner' : undefined);
+  expect(dispatch.mock.lastCall?.[2]).toMatchObject({ operatorCorrection: true });
 });
 
 

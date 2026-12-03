@@ -28,8 +28,12 @@ export function supportsSessionPrivateGuidance(session: Session, bot: { sandbox?
     readIsolation: session.sandbox === undefined ? bot.readIsolation : undefined,
     envValue: process.env.BOTMUX_SANDBOX,
   });
-  const { cliId, chatType, chatId, backendType } = session;
-  return supportsPrivateGuidance({ cliId, chatType, chatId, backendType, sandbox });
+  const { chatType, chatId, backendType } = session;
+  return supportsPrivateGuidance({ cliId: privateGuidanceCliId(session), chatType, chatId, backendType, sandbox });
+}
+
+export function privateGuidanceCliId(session: Session): Session['cliId'] {
+  return session.cliLaunchSnapshot?.cliId ?? session.cliId;
 }
 
 export const dutyHistoryTurnPrefix = 'trg_duty_history_';

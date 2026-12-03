@@ -1283,12 +1283,14 @@ async function dispatchSessionTurn(
   }
 
   const dryRun = !!req.options?.dryRun;
-  const privateHistory = ownerActor && isDutyTurn(triggerId);
+  const dutyTurn = isDutyTurn(triggerId);
+  const privateHistory = ownerActor && dutyTurn;
   // Only the authenticated dashboard marks a private turn as a queued
   // correction. The directive is for Botmux and never part of the prompt.
-  const operatorCorrection = privateHistory && req.instruction && internal?.operatorCorrection === true
+  const operatorCorrection = dutyTurn && req.instruction && internal?.operatorCorrection === true
     ? parseBotSteerDirective(req.instruction) : undefined;
   const operatorInstruction = operatorCorrection?.requested ? operatorCorrection.content : req.instruction;
+  const eventRequest = operatorCorrection?.requested ? { ...req, instruction: operatorInstruction } : req;
   const correctionContext = operatorCorrection?.requested
     ? '\nUse the operator’s correction below to continue the same task. Apply it to the work already done.' : '';
   const privateHistoryContext = privateHistory
@@ -1296,11 +1298,11 @@ async function dispatchSessionTurn(
     : '';
   const promptForSession = (target?: DaemonSession) => {
     if (privateHistoryContext) return privateHistoryContext + '\n\n' + operatorInstruction;
-    if (hostInstructionOnly) return req.instruction!;
+    if (hostInstructionOnly) return operatorInstruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
-      return buildZeroInjectionTriggerPrompt(req);
+      return buildZeroInjectionTriggerPrompt(eventRequest);
     }
-    return buildUntrustedEventPrompt(req, triggerId);
+    return buildUntrustedEventPrompt(eventRequest, triggerId);
   };
   const prompt = promptForSession();
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
@@ -1310,7 +1312,7 @@ async function dispatchSessionTurn(
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
+  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(eventRequest, triggerId);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──
@@ -2022,7 +2024,7 @@ async function dispatchSessionTurn(
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
                 ...(owner ? { trustedCaller: content.trustedCaller } : {}),
-                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId) && !steerRequested
+                ...(runAs !== undefined || operatorCorrection?.requested || (privateHistory && !steerRequested
                   && (!isHistoryInput(triggerId) || (target.session.cliLaunchSnapshot?.cliId ?? target.session.cliId) !== 'codex-app'))
                   ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),

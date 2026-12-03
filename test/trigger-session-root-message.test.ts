@@ -431,7 +431,9 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(ds.session.replyTargets).toBeUndefined();
   });
 
-  it.each(['pi', 'traex', 'grok'] as const)('queues a dashboard correction in %s and keeps the directive outside the prompt', async (cliId) => {
+  it.each([
+    ['pi', 'history'], ['traex', 'history'], ['grok', 'history'], ['codex-app', 'history'], ['codex-app', 'draft'],
+  ] as const)('queues a dashboard correction in %s (%s) and keeps the directive outside the prompt', async (cliId, mode) => {
     const owner = 'ou_fixture_owner';
     registerBot(parseBotConfigsFromText(JSON.stringify([{
       larkAppId: APP, larkAppSecret: 'fixture', cliId, workingDir: '/tmp',
@@ -444,13 +446,20 @@ describe('triggerSessionTurn rootMessageId target', () => {
     ds.session.cliId = cliId;
     const request = ownerRequest();
     request.source = { type: 'ui', connectorId: 'duty-sessions' };
-    request.instruction = '@steer\nUse the new reproduction steps.';
+    const clue = 'Use the new reproduction steps.';
+    const draftInstruction = mode === 'draft' ? 'Return a JSON object with answer and draft.' : undefined;
+    if (draftInstruction) {
+      delete request.actor;
+      request.envelope.rawText = clue;
+    }
+    request.instruction = '@steer\n' + (draftInstruction ?? clue);
     request.presentation = { topicMessage: null, thinking: 'hidden' };
     request.options = { waitForFinalOutput: true, timeoutMs: 1500 };
-    const turnId = 'trg_duty_history_fixture';
+    const turnId = draftInstruction ? 'trg_duty_fixture' : 'trg_duty_history_fixture';
     const result = triggerSessionTurn(request, {
       larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
-    }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false });
+    }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false,
+      operatorMessage: draftInstruction ? clue : undefined });
 
     await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { timeout: 1000 });
     ds.pendingWaitPromises!.get(turnId)!.resolve('private answer');
@@ -458,9 +467,14 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const payload = send.mock.calls[0]![0] as PendingCliInput;
     expect(payload).toMatchObject({ turnId, queueAfterActiveTurn: true });
     expect(payload.codexAppSteerable).toBeUndefined();
-    expect(payload.content).toContain('Use the operator’s correction below to continue the same task.');
-    expect(payload.content).toContain('Use the new reproduction steps.');
     expect(payload.content).not.toContain('@steer');
+    if (draftInstruction) {
+      expect(payload.codexAppInput?.text).toBe(clue);
+      expect(payload.content).toContain(draftInstruction);
+    } else {
+      expect(payload.content).toContain('Use the operator’s correction below to continue the same task.');
+      expect(payload.content).toContain(clue);
+    }
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 

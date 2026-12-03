@@ -23,7 +23,7 @@ import { computeCodexAppSteerable } from '../utils/codex-app-steerable.js';
 import { readPrivateGuidanceMessages } from './codex-app-threads.js';
 import { drainTranscript, extractAssistantText, extractTurnStartText, isMeaningfulUserEvent, pickAssistantTextEvents } from './claude-transcript.js';
 import { codexSessionsRootFromRolloutPath, drainCodexRollout } from './codex-transcript.js';
-import { dutyHistoryTurnPrefix, dutyPublishTurnPrefix, dutyTurnTimeoutMs, supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
+import { dutyHistoryTurnPrefix, dutyPublishTurnPrefix, dutyTurnTimeoutMs, privateGuidanceCliId, supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { drainGrokUpdates } from './grok-transcript.js';
 import { drainPiTranscript, resetPiPendingTurnState } from './pi-transcript.js';
 import { resolveTraexChildHome } from './traex-paths.js';
@@ -51,10 +51,11 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
   if (request?.allowPublish === true && !canAgentPublish) {
     throw new Error('此会话配置为私聊回复，无法发布到原群或话题。');
   }
-  const native = session.cliId === 'codex-app';
   const ds = findActiveBySessionId(session.sessionId);
+  const native = privateGuidanceCliId(ds?.session ?? session) === 'codex-app';
+  const canGuideNatively = native && !bot.groupSerialInput?.[session.chatId];
   if (request?.op === 'guide') {
-    if (!native || !ds || typeof request.target !== 'string' || bot.groupSerialInput?.[session.chatId]
+    if (!canGuideNatively || !ds || typeof request.target !== 'string'
       || await guideCodexAppQueue(ds, request.target) !== 'delivered') {
       throw new Error('轮次或队列已更新，请刷新后再引导。');
     }
@@ -79,7 +80,7 @@ export async function handlePrivateGuidance(session: Session, body: unknown, ope
   if (target) {
     const ledger = ds?.session.codexAppDispatchLedger ?? [];
     const root = ledger.find(entry => entry.turnId === target.replyTurnId);
-    const guide = bot.groupSerialInput?.[session.chatId] ? undefined : guidanceQueueSnapshot(target, ledger);
+    const guide = canGuideNatively ? guidanceQueueSnapshot(target, ledger) : undefined;
     view.active = { question: root?.codexAppInput?.text || session.title || '当前会话',
       ...guide };
   } else if (!native && ds?.lastScreenStatus && ['starting', 'working', 'analyzing', 'stalled'].includes(ds.lastScreenStatus)) {
@@ -112,7 +113,8 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
   const history = mode === 'history';
   const prefix = history ? (allowPublish ? dutyPublishTurnPrefix : dutyHistoryTurnPrefix) : 'trg_duty_';
   const id = prefix + (allowPublish ? `${Date.now() + dutyTurnTimeoutMs}_` : '') + randomUUID();
-  const native = session.cliId === 'codex-app';
+  const hasNativeSteering = privateGuidanceCliId(ds.session) === 'codex-app';
+  const native = hasNativeSteering && !getBot(ds.larkAppId).config.groupSerialInput?.[ds.session.chatId];
   const steer = native && computeCodexAppSteerable({
     humanSender: true, adopted: !!ds.adoptedFrom, isForeignBot: false, isBotSenderType: false,
     explicitBotSteer: false, substituteTrigger: false, controlRewrite: false,
@@ -121,14 +123,14 @@ async function dispatchOperatorInput(session: Session, text: string, mode: 'draf
   });
   const instruction = history ? text : ['值班人员在后台纠正当前任务。请直接按补充继续排查，保留纠正后的上下文。',
     '此次交流只在后台展示。返回 JSON 对象，answer 是给值班人员的答复，draft 是供其确认的用户答复。公开草稿只写可以告诉提问人的内容。',
-    ...(native ? [] : [text]),
+    ...(hasNativeSteering ? [] : [text]),
   ].join('\n');
   let replyTarget: FrozenSessionReplyTarget | undefined;
   const result = await triggerSessionTurn({
     source: { type: 'ui', connectorId: 'duty-sessions', requestId: id },
     target: { kind: 'turn', botId: ds.larkAppId, sessionId: session.sessionId },
     envelope: { format: 'text', sourceName: '值班人员', trusted: false, ...(history ? {} : { rawText: text }) },
-    ...(history || !native ? { actor: 'owner' as const } : {}),
+    ...(history || !hasNativeSteering ? { actor: 'owner' as const } : {}),
     instruction: native ? instruction : withBotSteerDirective(instruction),
     presentation: { topicMessage: null, thinking: 'hidden' },
     options: { steer: !history && steer, waitForFinalOutput: true, timeoutMs: dutyTurnTimeoutMs },
@@ -161,15 +163,16 @@ export async function correctOriginalSession(session: Session, text: string) {
 }
 
 async function readGuidanceConversation(session: Session): Promise<GuidanceMessage[]> {
-  if (session.cliId === 'codex-app') return readPrivateGuidanceMessages(guidanceThread(session));
+  const cliId = privateGuidanceCliId(session);
+  if (cliId === 'codex-app') return readPrivateGuidanceMessages(guidanceThread(session));
 
-  const init = session.cliId === 'traex' ? findActiveBySessionId(session.sessionId)?.initConfig : undefined;
+  const init = cliId === 'traex' ? findActiveBySessionId(session.sessionId)?.initConfig : undefined;
   const traeHome = init && resolveTraexChildHome({
     baseEnv: process.env, envPolicy: init.envPolicy, envUnset: init.envUnset,
     perBotEnv: botInjectedEnv(init.env, init.envPolicy, init.protectedMcpPolicy),
   });
   const transcript = resolveSessionTranscriptPath({
-    cliId: session.cliId, sessionId: session.sessionId, cliSessionId: session.cliSessionId,
+    cliId, sessionId: session.sessionId, cliSessionId: session.cliSessionId,
     cwd: session.workingDir, larkAppId: session.larkAppId, fresh: true, traeHome,
   });
   if (!transcript) return [];
