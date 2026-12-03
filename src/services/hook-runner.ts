@@ -112,6 +112,8 @@ export type HookRunResult = {
    *  grace and the safety cap, so the timed-out command may still be writing.
    *  Callers that rely on strict serialization must not automatically retry. */
   processGroupStillAlive?: boolean;
+  /** `settleAfterExit` cap branch only: pgid of the group that survived. */
+  processGroupId?: number;
 };
 
 type RunHookCommandOptions = {
@@ -145,6 +147,20 @@ function processGroupGone(pgid: number): boolean {
   } catch (err: any) {
     return err?.code === 'ESRCH';
   }
+}
+
+/** Poll until the process group `pgid` is observed gone; resolves false on timeout. */
+export async function waitForProcessGroupGone(
+  pgid: number,
+  timeoutMs = 20_000,
+  intervalMs = 25,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (processGroupGone(pgid)) return true;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  return processGroupGone(pgid);
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -495,6 +511,7 @@ async function runHookCommand(
             stdout,
             error: 'hook timed out; process group still alive after SIGKILL',
             processGroupStillAlive: true,
+            processGroupId: pgid,
           });
         }
       }, GROUP_GONE_POLL_MS);
