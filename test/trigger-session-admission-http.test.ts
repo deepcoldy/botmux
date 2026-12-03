@@ -279,7 +279,11 @@ it('retries persistence on poll and same-key retry when marginal re-entry launch
 });
 
 it('converges only the failed deferred turn without harming a sibling live turn on the same virtual session', async () => {
-  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  // Use the real 2s marginal delay (not the compressed 0.15x ~300ms) so the
+  // sibling dispatch + maintenance-file arming reliably wins the race against
+  // A's recheck routing even on a heavily loaded Bun shard; the waitFor
+  // budgets below stay generous for the stretched CI event loop.
+  vi.stubEnv('BOTMUX_TIME_SCALE', '1');
   const { post, poll } = await startFixture();
   const childB = fakeWorker();
   const spawn = vi.fn(() => childB);
@@ -295,7 +299,7 @@ it('converges only the failed deferred turn without harming a sibling live turn 
   const sibling = await post('sibling-isolation-b', sessionId);
   const triggerB = sibling.body.triggerId;
   expect(sibling).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId } } });
-  await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 3500 });
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 15_000 });
   // Activate maintenance before A's recheck runs so A's live-worker sendWorkerInput
   // returns false while B's worker keeps running untouched.
   writeFileSync(join(root!, 'feedback-maintenance.json'), JSON.stringify({
@@ -305,7 +309,7 @@ it('converges only the failed deferred turn without harming a sibling live turn 
     const readA = await poll(sessionId, triggerA);
     expect(readA).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId: triggerA, errorCode: 'no_output' } });
     expect(readA.body.terminalErrorCode).toBeUndefined();
-  }, { timeout: 3500 });
+  }, { timeout: 15_000 });
   expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result).toMatchObject({
     status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
   });
