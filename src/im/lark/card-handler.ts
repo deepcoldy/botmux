@@ -6066,7 +6066,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'warning', content: t('daemon.cmd_needs_active_cli', { cmd: '/model' }, loc) } };
       }
       if (cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
-        || !deps.deliverPassthroughCommand) {
+        || (sessionCliId(ds) !== 'codex' && !deps.deliverPassthroughCommand)) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
       if (!sessionAcceptsDirectCommand(ds)) {
@@ -6124,9 +6124,25 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };
       const selectedEffort = ds.session.modelPin?.effort;
+      if (cliId === 'codex') {
+        // A model pin is applied by the managed restart. Sending /model as well
+        // races its text/Enter write against teardown, and a deferred replay can
+        // become an ordinary prompt in an RPC viewer. Use one control path only.
+        const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
+          if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后重新选择模型。', 'text', ds.larkAppId);
+        } }, { applyModelPinNow: true });
+        if (!restart || restart.startFailure) {
+          return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后重新选择模型。' } };
+        }
+        logger.info(`[${tag(ds)}] reply-card menu: model pin ${slug} applying via managed restart`);
+        return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
+      }
+      if (!deps.deliverPassthroughCommand) {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+      }
       let delivered = false;
       try {
-        const accepted = deps.deliverPassthroughCommand(ds, `/model ${slug}${selectedEffort && cliId === 'codex' ? ` --reasoning=${selectedEffort}` : ''}`, {
+        const accepted = deps.deliverPassthroughCommand(ds, `/model ${slug}`, {
           anchor: sessionAnchorId(ds),
           senderOpenId: operatorOpenId,
           senderIsBot: false,
