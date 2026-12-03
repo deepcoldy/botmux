@@ -178,7 +178,7 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
         updated = true;
       } catch (error) {
         if (!deps.isMessageGone(error)) throw error;
-        deps.log(`[task-tree:${orch.sessionId.slice(0, 8)}] card ${messageId} is gone; posting a new one`);
+        deps.log(`[task-tree:${orch.sessionId.slice(0, 8)}] card ${messageId} is gone; replacement is attempted unless the repost cooldown is active`);
         messageId = undefined;
         cardGone = true;
       }

@@ -62,6 +62,15 @@ const TITLE_MAX = 40;
  *  display projection; the stored title remains untouched. */
 const TITLE_MAX_BYTES = 1024;
 export const TASK_TREE_CARD_MAX_BYTES = 30_000;
+/**
+ * The 30 KB Feishu limit is enforced on the serialized REQUEST body. The card
+ * object is sent as the `content` string, so its quotes/backslashes are escaped
+ * a second time when the request body is serialized; the POST envelopes also
+ * carry msg_type / receive-id / thread / uuid fields (~130 bytes measured).
+ * This allowance keeps the pure renderer's estimate on the safe side of that
+ * outer envelope; tests pin the real `turnReplyCardRequestBytes` ruler.
+ */
+const TASK_TREE_CARD_WIRE_ENVELOPE_BYTES = 256;
 export const TASK_TREE_CARD_MAX_EXPANDED_NODES = 15;
 /** Active nodes are never truncated under ordinary loads; this is only the
  *  emergency cap for a pathological tree with a very large active group. */
@@ -367,11 +376,18 @@ export function renderDispatchTaskTreeCard(tree: TaskTree, opts: {
     };
   };
 
-  const fits = (card: Record<string, unknown>) => Buffer.byteLength(JSON.stringify(card), 'utf8') <= TASK_TREE_CARD_MAX_BYTES;
+  // Size the real delivery wire, not the inner card object: the PATCH body is
+  // `{ content: JSON.stringify(card) }` (double escaping), and POST replies add
+  // the message envelope. Measuring only JSON.stringify(card) let quote- and
+  // combining-dense cards pass the cap while their request body exceeded 30 KB.
+  const wireBytes = (card: Record<string, unknown>): number =>
+    Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) }), 'utf8')
+    + TASK_TREE_CARD_WIRE_ENVELOPE_BYTES;
+  const fits = (card: Record<string, unknown>) => wireBytes(card) <= TASK_TREE_CARD_MAX_BYTES;
   let card = assemble(visible, true);
   // Drop terminal entries first (they are at the end), then newest active
-  // entries, until the actual serialized card is safe. This is a second guard
-  // behind the node cap for unusually wide Unicode, links, or imported data.
+  // entries, until the actual serialized request is safe. This is a second
+  // guard behind the node cap for unusually wide Unicode, links, or imported data.
   while (!fits(card) && visible.length > 0) {
     visible.pop();
     card = assemble(visible, true);

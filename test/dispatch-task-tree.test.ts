@@ -3,6 +3,7 @@ import {
   buildDispatchTaskTree, safeRequirementUrl, taskTreeDisplayTitle, recordDispatchLastReport, renderDispatchTaskTreeCard, renderDispatchTaskTreeText,
   TASK_TREE_CARD_MAX_ACTIVE_NODES, TASK_TREE_CARD_STALE_MS,
 } from '../src/core/dispatch-task-tree.js';
+import { turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import type { DispatchRegistry } from '../src/core/dispatch-registry.js';
 
 const ORCH = 'orch-session';
@@ -358,5 +359,36 @@ describe('renderDispatchTaskTreeCard', () => {
     const fallback = renderDispatchTaskTreeCard(hugeRequirement, { now });
     expect(Buffer.byteLength(JSON.stringify(fallback), 'utf8')).toBeLessThanOrEqual(30_000);
     expect(JSON.stringify(fallback)).toContain('`botmux dispatch tree`');
+  });
+
+  it('sizes the 30KB guard against the real Feishu request body for quote/combining-dense cards', () => {
+    // The guard must measure the delivery wire, not the inner card object: the
+    // card is embedded as the `content` string, so quotes/backslashes are
+    // escaped a second time. A quote+combining cluster eats the 1024-byte
+    // title cap while keeping many quotes; 25 such nodes with 80-quote lines
+    // render an inner card near 29.7KB (an inner-only guard passes) but a wire
+    // body around 34KB that Feishu rejects.
+    const denseCluster = `"${'́'.repeat(24)}`; // one grapheme cluster, ~49 bytes
+    const denseTitle = denseCluster.repeat(40);
+    const nowMs = Date.parse('2026-11-03T02:00:00.000Z');
+    const registry = Object.fromEntries(Array.from({ length: 25 }, (_, i) => {
+      const at = new Date(Date.parse('2026-11-03T01:59:00.000Z') + i * 1000).toISOString();
+      return [`om_${i}`, entry({
+        title: denseTitle, threadId: `omt_${i}`, createdAt: at,
+        lastReport: { status: 'in_progress', line: '"'.repeat(80), at },
+      })];
+    }));
+    const dense = tree(registry, [], nowMs);
+    const card = renderDispatchTaskTreeCard(dense, { now: new Date(nowMs) });
+    const cardJson = JSON.stringify(card);
+    // PATCH wire shape: { content: cardJson } with the double escaping.
+    expect(Buffer.byteLength(JSON.stringify({ content: cardJson }), 'utf8')).toBeLessThanOrEqual(30_000);
+    // Canonical repo ruler for the POST reply envelope (msg_type/content/uuid/receive).
+    expect(turnReplyCardRequestBytes(cardJson, `oc_${'a'.repeat(40)}`)).toBeLessThanOrEqual(30_000);
+    // The pathological tree is folded and the wire guard popped visible nodes.
+    const nodeElements = (card.body as { elements: Array<Record<string, unknown>> }).elements
+      .filter(e => typeof e.element_id === 'string');
+    expect(nodeElements.length).toBeLessThan(20);
+    expect(JSON.stringify(card)).toContain('已折叠');
   });
 });
