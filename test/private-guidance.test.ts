@@ -122,3 +122,25 @@ it('retains an image-only input after a failed answer and restricts the original
   expect(readGuidanceImage(dir, session, turn.id, '0')?.bytes).toEqual(Buffer.from(image.dataBase64, 'base64'));
   expect(readGuidanceImage(dir, { ...session, sessionId: 'other' }, turn.id, '0')).toBeUndefined();
 });
+
+it('keeps mixed files and screenshots in order and restores the original download bytes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'guidance-files-'));
+  const session = { larkAppId: 'cli_fixture', sessionId: 'mixed', cliId: 'codex-app', chatId: 'oc_test' } as Session;
+  const log = Buffer.from('diagnostic entry');
+  const name = 'x'.repeat(56) + '.log';
+  const files = [
+    { name: '../' + 'x'.repeat(100) + '.log', mimeType: '', dataBase64: log.toString('base64') },
+    { name: 'screen.gif', mimeType: 'image/gif', dataBase64: Buffer.from('GIF89a').toString('base64') },
+  ];
+  const io: GuidanceIo = { context: async () => ({ question: 'original' }), conversation: async () => [],
+    generate: vi.fn(async () => ({ answer: 'done', draft: '' })), publish: vi.fn() };
+  const open = () => privateGuidance(dir, session, { op: 'open' }, io);
+  await privateGuidance(dir, session, { op: 'append', text: '', attachments: files, revision: (await open()).revision }, io);
+  const [turn] = (await open()).turns;
+  expect(turn.attachments).toEqual([{ name, mimeType: 'application/octet-stream' }, { name: 'screen.gif', mimeType: 'image/gif' }]);
+  expect(readGuidanceImage(dir, session, turn.id, '0')?.bytes).toEqual(log);
+  expect(readGuidanceImage(dir, session, turn.id, '1')?.bytes).toEqual(Buffer.from('GIF89a'));
+  expect(io.generate).toHaveBeenCalledWith(expect.any(String), [
+    { ...files[0], name, mimeType: 'application/octet-stream' }, files[1],
+  ]);
+});

@@ -8772,7 +8772,9 @@ ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', async 
     const { readGuidanceImage } = await import('../services/private-guidance.js');
     const image = session && readGuidanceImage(config.session.dataDir, session, params.messageId.slice('duty-image-'.length), params.resourceKey);
     if (!image) return jsonRes(res, 404, { error: 'image_not_found' });
-    res.writeHead(200, { 'content-type': image.mimeType, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
+    res.writeHead(200, { 'content-type': image.mimeType,
+      ...(image.mimeType === 'application/octet-stream' ? { 'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(image.name) } : {}),
+      'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
     res.end(image.bytes);
     return;
   }

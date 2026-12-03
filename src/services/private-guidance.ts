@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseDashboardImageUploads, type DashboardImageUpload } from '../core/dashboard-images.js';
+import { parseDashboardUploads, type DashboardUpload } from '../core/dashboard-images.js';
 import { logger } from '../utils/logger.js';
 import type { FrozenSessionReplyTarget, Session } from '../types.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -9,7 +9,8 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 export interface GuidanceTurn {
   id: string;
   input: string;
-  images?: Array<{ name: string; mimeType: string }>;
+  images?: Array<{ name: string; mimeType: string }>; // Older image-only records.
+  attachments?: Array<{ name: string; mimeType: string }>;
   answer: string;
   draft: string;
   state?: 'pending' | 'failed' | 'guided';
@@ -50,7 +51,7 @@ export interface GuidanceView extends RecordData {
 
 export interface GuidanceIo {
   context(): Promise<TopicContext>;
-  generate(prompt: string, images?: DashboardImageUpload[]): Promise<{ answer: string; draft: string; guided?: boolean; target?: FrozenSessionReplyTarget }>;
+  generate(prompt: string, attachments?: DashboardUpload[]): Promise<{ answer: string; draft: string; guided?: boolean; target?: FrozenSessionReplyTarget }>;
   publish(draft: string, id: string, target: FrozenSessionReplyTarget | undefined, beforeWrite: () => void): Promise<string>;
   conversation(): Promise<GuidanceMessage[]>;
 }
@@ -66,12 +67,13 @@ export function readGuidanceImage(dir: string, session: Session, turnId: string,
   const base = guidanceRecordPath(dir, session);
   if (!/^[0-9a-f-]{36}$/.test(turnId) || !/^\d$/.test(index) || !existsSync(base + '.json')) return;
   const record: RecordData = JSON.parse(readFileSync(base + '.json', 'utf8'));
-  const image = record.turns.find(t => t.id === turnId)?.images?.[Number(index)];
-  if (image) return { mimeType: image.mimeType, bytes: readFileSync(join(base, turnId, index)) };
+  const turn = record.turns.find(t => t.id === turnId);
+  const image = (turn?.attachments ?? turn?.images)?.[Number(index)];
+  if (image) return { name: image.name, mimeType: image.mimeType, bytes: readFileSync(join(base, turnId, index)) };
 }
 
 export async function privateGuidance(dir: string, session: Session, input: unknown, io: GuidanceIo): Promise<GuidanceView> {
-  const body = input as Partial<Record<'op'|'text'|'revision'|'turnId'|'images', unknown>> | null;
+  const body = input as Partial<Record<'op'|'text'|'revision'|'turnId'|'images'|'attachments', unknown>> | null;
   if (!body || !['open', 'inspect', 'ask', 'publish', 'append', 'publish-answer'].includes(String(body.op))) throw new Error('操作无效');
   if (!session.larkAppId || session.chatType === 'p2p' || !session.chatId.startsWith('oc_') || session.cliId !== 'codex-app') {
     throw new Error('请选择飞书群里的 Codex App 会话');
@@ -139,32 +141,34 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
     } finally { publishing.delete(file); }
     return view();
   }
-  const parsed = parseDashboardImageUploads(body.op === 'append' ? body.images : undefined);
-  if (!parsed.ok) throw new Error('图片格式或大小不符合要求');
-  const images = parsed.images;
-  if (typeof body.text !== 'string' || (!body.text.trim() && !images.length) || body.text.length > 8000) throw new Error('请输入线索或添加图片，文字最多 8000 字');
+  const parsed = parseDashboardUploads(body.op === 'append' ? body.attachments ?? body.images : undefined, body.attachments !== undefined);
+  if (!parsed.ok) throw new Error('附件格式或大小不符合要求');
+  const uploads = parsed.images;
+  if (typeof body.text !== 'string' || (!body.text.trim() && !uploads.length) || body.text.length > 8000) throw new Error('请输入线索或添加文件，文字最多 8000 字');
   const text = body.text.trim();
   record.revision = randomUUID();
   const turn: GuidanceTurn = { id: randomUUID(), input: text, answer: '', draft: '', askedAt: Date.now(),
     history: body.op === 'append', state: 'pending' };
-  const imageDir = join(base, turn.id);
+  const attachmentDir = join(base, turn.id);
   try {
-    if (images.length) {
-      mkdirSync(imageDir, { recursive: true, mode: 0o700 });
-      images.forEach((img, i) => writeFileSync(join(imageDir, String(i)), Buffer.from(img.dataBase64, 'base64'), { mode: 0o600 }));
-      turn.images = images.map(({ name, mimeType }) => ({ name, mimeType }));
+    if (uploads.length) {
+      mkdirSync(attachmentDir, { recursive: true, mode: 0o700 });
+      uploads.forEach((img, i) => writeFileSync(join(attachmentDir, String(i)), Buffer.from(img.dataBase64, 'base64'), { mode: 0o600 }));
+      const metadata = uploads.map(({ name, mimeType }) => ({ name, mimeType }));
+      if (body.attachments === undefined) turn.images = metadata;
+      else turn.attachments = metadata;
     }
     record.turns.push(turn);
     delete record.error;
     save(record);
   } catch (error) {
-    if (images.length) rmSync(imageDir, { recursive: true, force: true });
+    if (uploads.length) rmSync(attachmentDir, { recursive: true, force: true });
     throw error;
   }
   generating.add(turn.id);
   void (async () => {
     let result: Awaited<ReturnType<GuidanceIo['generate']>> | undefined;
-    try { result = images.length ? await io.generate(text || '请查看附图。', images) : await io.generate(text); }
+    try { result = uploads.length ? await io.generate(text || '请查看附件。', uploads) : await io.generate(text); }
     catch { /* The operator's input remains in the timeline. */ }
     try {
       const latest = read();

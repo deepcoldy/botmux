@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { isDutyOwnerTurn } from '../../../utils/duty-turn.js';
 import { controlCsrfHeaders } from '../control-csrf.js';
 import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from '../image-upload.js';
-import type { DashboardImageUpload } from '../../../core/dashboard-images.js';
+import type { DashboardUpload } from '../../../core/dashboard-images.js';
 import type { GuidanceView } from '../../../services/private-guidance.js';
 import type { HistoryMessageItem } from './types.js';
 
@@ -65,11 +65,11 @@ export function usePrivateHistory(sessionId: string | undefined) {
   const [error, setError] = useState('');
   const generation = useRef(0);
   const request = useCallback(async (op: 'open' | 'append' | 'guide' | 'publish-answer', data?: {
-    text?: string; images?: DashboardImageUpload[]; turnId?: string; target?: string; revision?: string;
+    text?: string; attachments?: DashboardUpload[]; turnId?: string; target?: string; revision?: string;
   }) => {
     if (!sessionId) return false;
     const seq = ++generation.current;
-    setSending(true);
+    if (op !== 'open') setSending(true);
     try {
       const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/private-guidance`, {
         method: 'POST', headers: { 'content-type': 'application/json', ...controlCsrfHeaders() },
@@ -98,15 +98,18 @@ export function usePrivateHistory(sessionId: string | undefined) {
     return () => clearTimeout(timer);
   }, [view, sending, error, request]);
   const notes: HistoryMessageItem[] = [];
-  function add(id: string, text: string, at: number, assistant = false, images?: Array<{ name: string }>) {
+  function add(id: string, text: string, at: number, assistant = false, attachments?: Array<{ name: string; mimeType: string }>) {
     notes.push({ messageId: id, createTime: at, senderType: assistant ? 'app' : 'user',
       senderName: assistant ? '助手 · 仅后台可见' : '值班人员 · 仅后台可见',
       msgType: 'text', parts: [...(text ? [{ type: 'text' as const, text }] : []),
-        ...(images ?? []).map((image, index) => ({ type: 'image' as const, imageKey: String(index), alt: image.name }))] });
+        ...(attachments ?? []).map((file, index) => file.mimeType === 'application/octet-stream'
+          ? { type: 'file' as const, fileKey: String(index), fileName: file.name }
+          : { type: 'image' as const, imageKey: String(index), alt: file.name })] });
   }
   for (const t of view?.turns ?? []) {
     if (!t.history || !t.askedAt) continue;
-    add(t.images?.length ? 'duty-image-' + t.id : t.id + '-input', t.input, t.askedAt, false, t.images);
+    const attachments = t.attachments ?? t.images;
+    add(attachments?.length ? 'duty-image-' + t.id : t.id + '-input', t.input, t.askedAt, false, attachments);
     if (t.state === 'failed') add(t.id + '-status', '本次未收到助手回复', t.askedAt, true);
     else if (t.state === 'guided') add(t.id + '-status', '已合并处理', t.answeredAt ?? t.askedAt, true);
     else if (t.answer && t.answeredAt) add(t.id, t.answer, t.answeredAt, true);
@@ -114,37 +117,55 @@ export function usePrivateHistory(sessionId: string | undefined) {
   return { view, notes, sending, error, request };
 }
 
+function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: boolean; remove: () => void }) {
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    if (!CREATE_IMAGE_TYPES.has(file.type)) return;
+    const url = URL.createObjectURL(file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+  return <button type="button" aria-label={'移除 ' + file.name} disabled={disabled} onClick={remove}>
+    {CREATE_IMAGE_TYPES.has(file.type) ? <img src={src} alt={file.name} /> : <strong>{file.name}</strong>}
+    <span aria-hidden="true">×</span>
+  </button>;
+}
+
 export function AssistantComposer({ history }: { history: ReturnType<typeof usePrivateHistory> }) {
   const [text, setText] = useState('');
-  const [images, setImages] = useState<Array<{ file: File; url: string }>>([]);
+  const [attachments, setAttachments] = useState<File[]>([]);
   const [attachmentError, setAttachmentError] = useState('');
   const [reading, setReading] = useState(false);
+  const composer = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const { view, error, sending, request } = history;
   const disabled = !view || sending || reading;
-  const canSend = !disabled && (!!text.trim() || images.length > 0);
-  async function addImages(files: File[]) {
-    if (!files.length || reading) return;
+  const canSend = !disabled && (!!text.trim() || attachments.length > 0);
+  function addFiles(files: File[]) {
+    if (!files.length || sending || reading) return;
     setAttachmentError('');
-    if (files.some(file => !CREATE_IMAGE_TYPES.has(file.type))) return setAttachmentError('支持 PNG、JPEG、GIF 和 WebP 图片');
-    if (files.length + images.length > CREATE_IMAGE_MAX_COUNT) return setAttachmentError('一次最多发送 8 张图片');
+    if (files.length + attachments.length > CREATE_IMAGE_MAX_COUNT) return setAttachmentError('一次最多发送 8 个附件');
     if (files.some(file => file.size > CREATE_IMAGE_MAX_BYTES)
-      || [...images.map(i => i.file), ...files].reduce((sum, file) => sum + file.size, 0) > CREATE_IMAGE_MAX_TOTAL_BYTES) {
-      return setAttachmentError('每张图片最大 10 MB，合计最大 25 MB');
+      || [...attachments, ...files].reduce((sum, file) => sum + file.size, 0) > CREATE_IMAGE_MAX_TOTAL_BYTES) {
+      return setAttachmentError('单个文件最大 10 MB，合计最大 25 MB');
     }
-    setReading(true);
-    try {
-      const added = await Promise.all(files.map(async file => ({ file, url: await imageFileDataUrl(file) })));
-      setImages(prev => [...prev, ...added]);
-    } catch { setAttachmentError('读取图片失败，请重新选择'); }
-    finally { setReading(false); }
+    setAttachments(prev => [...prev, ...files]);
+    composer.current?.focus();
   }
   async function send() {
     if (!view || !canSend) return;
-    const uploads = images.map(({ file, url }) => ({ name: file.name, mimeType: file.type, dataBase64: url.slice(url.indexOf(',') + 1) }));
-    if (await request('append', { text: text.trim(), ...(uploads.length ? { images: uploads } : {}), revision: view.revision })) {
-      setText(''); setImages([]); setAttachmentError('');
-    }
+    setReading(true);
+    try {
+      const uploads = await Promise.all(attachments.map(async file => {
+        const url = await imageFileDataUrl(file);
+        return { name: file.name, mimeType: file.type, dataBase64: url.slice(url.indexOf(',') + 1) };
+      }));
+      if (await request('append', { text: text.trim(), ...(uploads.length ? { attachments: uploads } : {}), revision: view.revision })) {
+        setText(''); setAttachments([]); setAttachmentError('');
+        composer.current?.focus();
+      }
+    } catch { setAttachmentError('读取附件失败，请重新选择'); }
+    finally { setReading(false); }
   }
   return <div className="user-bridge-composer">
     <label className="user-bridge-header" htmlFor="history-assistant-input">{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
@@ -153,26 +174,27 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
       <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
         onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
     </div>}
-    {images.length > 0 && <div className="guidance-image-previews">{images.map(({ file, url }, i) =>
-      <button type="button" key={i} aria-label={'移除图片 ' + file.name} disabled={sending}
-        onClick={() => setImages(prev => prev.filter((_, index) => index !== i))}>
-        <img src={url} alt={file.name} /><span aria-hidden="true">×</span>
-      </button>)}</div>}
-    <div className="user-bridge-input-row">
-      <input ref={picker} type="file" accept={[...CREATE_IMAGE_TYPES].join(',')} multiple hidden onChange={e => {
-        const files = Array.from(e.target.files ?? []); e.target.value = ''; void addImages(files);
-      }} />
-      <button type="button" disabled={disabled} onClick={() => picker.current?.click()}>添加图片</button>
-      <textarea id="history-assistant-input" className="user-bridge-textarea" rows={2} maxLength={8000}
+    {attachments.length > 0 && <div className="guidance-image-previews">{attachments.map((file, i) =>
+      <AttachmentPreview key={i} file={file} disabled={sending || reading}
+        remove={() => setAttachments(prev => prev.filter((_, index) => index !== i))} />)}</div>}
+      <textarea ref={composer} id="history-assistant-input" className="user-bridge-textarea" rows={2} maxLength={8000}
         onPaste={e => {
-          const files = Array.from(e.clipboardData.files);
-          if (files.length) { e.preventDefault(); void addImages(files); }
-        }} placeholder="给当前 AI 会话补充，可粘贴截图…" value={text} disabled={sending && !view?.busy} onChange={e => setText(e.target.value)} onKeyDown={e => {
+          if (sending || reading) return;
+          const items = Array.from(e.clipboardData.items ?? []);
+          const files = e.clipboardData.files.length ? Array.from(e.clipboardData.files)
+            : items.flatMap(item => { const file = item.kind === 'file' ? item.getAsFile() : null; return file ? [file] : []; });
+          if (files.length) { e.preventDefault(); addFiles(files); }
+        }} placeholder="给当前 AI 会话补充，可粘贴截图…" value={text} readOnly={sending || reading} onChange={e => setText(e.target.value)} onKeyDown={e => {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
             e.preventDefault();
             void send();
           }
         }} />
+    <div className="guidance-composer-actions">
+      <input ref={picker} type="file" multiple hidden onChange={e => {
+        const files = Array.from(e.target.files ?? []); e.target.value = ''; addFiles(files);
+      }} />
+      <button type="button" className="guidance-add-file" disabled={disabled} onClick={() => picker.current?.click()}>添加文件</button>
       <button type="button" className="user-bridge-send-btn" disabled={!canSend}
         onClick={() => void send()}>{view?.active ? '加入队列' : '私下发送'}</button>
     </div>

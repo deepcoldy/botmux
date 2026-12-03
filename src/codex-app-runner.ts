@@ -2341,6 +2341,8 @@ function resumeBufferedGroupCompletion(turn: ActiveTurn): boolean {
 let approvedFallback: QueuedInput[] | undefined;
 function guidanceLegacyInput(input: QueuedInput): string {
   const text = input.codexAppInput?.text ?? input.content;
+  const attachmentBlock = input.codexAppInput?.additionalContext?.botmux_attachments;
+  if (attachmentBlock) return [text, attachmentBlock.value].join('\n');
   const paths = input.codexAppInput?.localImages?.map(image => image.path) ?? [];
   return [text, ...paths].join('\n');
 }
