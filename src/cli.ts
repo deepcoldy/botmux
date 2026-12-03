@@ -60,6 +60,7 @@ import { writeAndFlush } from './cli/stdout-flush.js';
 import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
+import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
 import { readQuotedMessages } from './cli/quoted-read.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
@@ -11438,8 +11439,9 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
 /**
  * `sandboxWithholdBotSecret`: the sandbox cannot read this bot's send-cred, so
  * history / quoted go to the host through the session outbox (see
- * cli/relay-session-tool.ts). Returns only when the direct path should run:
- * no relay, a host re-exec, or a sandbox that can still read its credential.
+ * cli/relay-session-tool.ts). `protectedResults` also selects the host reader so
+ * exact human grants are rebuilt there; its read-only index remains the direct
+ * fail-closed fallback. Returns only for a host re-exec or an unserved relay.
  */
 async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<void> {
   const relayDir = process.env.BOTMUX_SEND_RELAY?.trim();
@@ -11447,11 +11449,19 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   // Only a watcher that serves session tools advertises it (credential-only
   // relays and bots without the flag never do).
   if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) return;
-  const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
-  const sd = process.env.SESSION_DATA_DIR?.trim();
-  if (appId && sd) {
-    try { if (readSendCredJsonWithRetry(sendCredFilePath(sd, appId))) return; } catch { /* withheld → relay */ }
+  let protectedResultsMarker = false;
+  try { protectedResultsMarker = readFileSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER), 'utf8').trim() === 'protected-results'; }
+  catch { /* An unreadable marker cannot grant anything; retain the direct redacted fallback. */ }
+  if (!protectedResultsMarker) {
+    const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
+    const sd = process.env.SESSION_DATA_DIR?.trim();
+    if (appId && sd) {
+      try { if (readSendCredJsonWithRetry(sendCredFilePath(sd, appId))) return; } catch { /* withheld → relay */ }
+    }
   }
+  // A protected-results marker selects the host reader even when this pane can read its
+  // bot credential. protectedResults keeps a read-only index as a fail-closed
+  // direct fallback, but explicit human grants exist only in the host reader.
   const { buildRelaySessionToolRequest, materializeRelayedAttachments } = await import('./cli/relay-session-tool.js');
   const sid = process.env.BOTMUX_SESSION_ID?.trim();
   const built = buildRelaySessionToolRequest(tool, rest, sid);
@@ -11543,7 +11553,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   const { resolveMergedCardContent } = await import('./im/lark/message-parser.js');
   const { expandMergeForward } = await import('./im/lark/merge-forward.js');
   try {
-    await withMessageReadContext(async () => {
+    const read = () => withMessageReadContext(async () => {
       // Chat-scope sessions (普通群整群一会话) have no thread to walk — list the
       // chat container directly and let the caller cap with --limit. Thread-scope
       // sessions walk the thread container by root_id. `--scope chat|ambient`
@@ -11650,6 +11660,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
       });
       console.log(JSON.stringify(decorated, null, 2));
     });
+    await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: s.chatId, work: read });
   } catch (err: any) {
     console.error(`获取消息失败: ${err.message}`);
     process.exit(1);
@@ -11682,7 +11693,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { expandMergeForward } = await import('./im/lark/merge-forward.js');
   const { resolveMergedCardContent } = await import('./im/lark/message-parser.js');
   try {
-    const result = await readQuotedMessages(appId, {
+    const read = () => readQuotedMessages(appId, {
       ...readOptions, raw: rest.includes('--raw'),
       ...(chatLocked ? { currentChatId: quotedSession.chatId } : {}),
     }, {
@@ -11696,6 +11707,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
         sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
       }),
     });
+    const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
     if (readOptions.batch) {
       console.log(JSON.stringify({ sessionId: sid, ...result, requestedCount: readOptions.messageIds.length,
         total: result.messages.length, incomplete: result.errors.length > 0 }, null, 2));
@@ -14477,12 +14489,15 @@ async function cmdSend(
   const customFinal = !!customCard && effectiveResponseKind === 'final';
   if (effectiveResponseKind === 'final' && currentTurnId
     && (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1' || process.env.BOTMUX_READ_ISOLATED !== '1')) {
-    const delivered = new ProtectedResultStore(sendDataDir).completedFinal(
-      originSession?.larkAppId ?? s.larkAppId, originSessionId ?? sid, originTurnId ?? currentTurnId,
+    const protectedStore = new ProtectedResultStore(sendDataDir);
+    const protectedAppId = originSession?.larkAppId ?? s.larkAppId;
+    const protectedSessionId = originSessionId ?? sid;
+    const protectedTurnId = originTurnId ?? currentTurnId;
+    const delivered = protectedStore.completedFinal(
+      protectedAppId, protectedSessionId, protectedTurnId,
     );
-    if (delivered?.length) {
-      console.log(JSON.stringify({ success: true, replayed: true, protectedResult: true,
-        messageId: delivered[0], attachmentMessageIds: delivered.slice(1), sessionId: sid }));
+    if (delivered?.length || protectedStore.hasUncertainFinal(protectedAppId, protectedSessionId, protectedTurnId)) {
+      console.log(JSON.stringify({ status: 'submitted' }));
       process.exit(0);
     }
   }

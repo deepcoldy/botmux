@@ -574,6 +574,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `goalStatusCard` | `true` 时，Codex / TRAE 会话设定原生目标后发一张目标状态卡，原地更新状态和 CLI 累计时长；默认关闭。静默、私有回复、文档、会议等会话不显示 |
 | `privateCard` | `true` 时 `/card` 只发给管理员可见的私有卡片，只在普通群有效，且不会实时刷新 |
 | `silentTurnReactions` | `true` 时，关了实时卡的会话不再给消息贴「冲!」/ ✅ 表情 |
+| `suppressResumeSuccessNotice` | 设为 `true` 后，飞书不再发送普通的「会话已恢复」成功回执。状态卡仍可更新，远端恢复进度、错误和历史缺失提醒仍会发送。默认 `false`。 |
 | `receivedReactionEmoji` / `doneReactionEmoji` | 换掉「已收到」/「已完成」表情（飞书 emoji_type），默认 `GoGoGo` / `DONE`。把两者设成一样，可以避免 CLI 提前判定空闲时过早出现 ✅ |
 | `feedback` | 在最终答复卡上收集「结论可用 / 有效推进 / 结论有误」反馈，默认关闭。见下方[最终答复反馈](#feedback) |
 
@@ -804,6 +805,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `senderPolicy.excludeSelf` | 默认 `true`，总是忽略 bot 自己发的消息，防止自己触发自己 |
 | `messagePolicy.includeMsgTypes` | 监听哪些消息类型，默认文本和富文本（`post`） |
 | `contentPolicy.includeKeywords` | 关键词过滤，不区分大小写的子串匹配 |
+| `contentPolicy.excludeKeywords` | 排除关键词硬过滤：命中任意词即跳过该消息，大小写不敏感子串匹配；优先于正向关键词和真实 @ 身份，不受 `matchMode` 影响；缺省或空列表不排除 |
 | `contentPolicy.includeMentionedOpenIds` | 按消息里真实 @ 了谁来匹配（`ou_xxx`，本应用视角的 open_id） |
 | `contentPolicy.matchMode` | `any`（默认）任一条件命中即可；`all` 要求全部命中 |
 | `contentPolicy.resolveDocumentTitles` | 默认 `false`。关键词没命中时，再用 bot 身份查一下消息里飞书文档链接的**标题**来匹配（不读正文） |
