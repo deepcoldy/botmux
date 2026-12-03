@@ -79,4 +79,15 @@ describe('ci.yml concurrency per trigger', () => {
       cancelInProgress('push').group,
     );
   });
+
+  it('isolates independent dispatch generations so an obsolete retry cannot cancel newer CI', () => {
+    const older = cancelInProgress('workflow_call', { dispatch_generation: '100.1' });
+    const newer = cancelInProgress('workflow_call', { dispatch_generation: '101.1' });
+    const sameGenerationRetry = cancelInProgress('workflow_call', { dispatch_generation: '100.1' });
+
+    expect(older.group).not.toBe(newer.group);
+    expect(sameGenerationRetry.group).toBe(older.group);
+    expect(older.cancel).toBe(true);
+    expect(newer.cancel).toBe(true);
+  });
 });

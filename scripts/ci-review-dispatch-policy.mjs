@@ -151,16 +151,16 @@ function generationFromStatus(status) {
 }
 
 /**
- * Commit statuses are shared by every run for a SHA. The API returns newest
- * statuses first; a newer generation on any core context makes this whole
- * reporter stale. Legacy statuses without our marker never block recovery.
+ * Commit statuses are shared by every run for a SHA. Check every fetched core
+ * marker, not only the newest entry per context: a legacy unmarked status or a
+ * stale overwrite must never hide a newer generation elsewhere in the history.
  */
 export function isDispatchSuperseded({ dispatchGeneration, statuses }) {
   if (!parseDispatchGeneration(dispatchGeneration) || !Array.isArray(statuses)) return true;
-  for (const context of CORE_STATUS_CONTEXTS) {
-    const latest = statuses.find((status) => status?.context === context);
-    const latestGeneration = generationFromStatus(latest);
-    if (latestGeneration && compareDispatchGenerations(latestGeneration, dispatchGeneration) > 0) {
+  for (const status of statuses) {
+    if (!CORE_STATUS_CONTEXTS.includes(status?.context)) continue;
+    const otherGeneration = generationFromStatus(status);
+    if (otherGeneration && compareDispatchGenerations(otherGeneration, dispatchGeneration) > 0) {
       return true;
     }
   }
@@ -254,6 +254,9 @@ export function parseCiCommand(commentBody) {
       activeHtmlComment = false;
       line = line.slice(close + 3);
     }
+
+    // CommonMark also accepts these two complete empty-comment forms.
+    line = line.replace(/<!---?>/g, '');
 
     // Strip HTML comments before looking for commands or Markdown containers.
     // A comment may open and close more than once on the same physical line.
@@ -1023,23 +1026,57 @@ async function githubRequest({
 }
 
 async function fetchCommitStatuses({ fetchImpl, sleepImpl, apiBase, token, repository, headSha }) {
-  const res = await githubRequest({
-    fetchImpl,
-    sleepImpl,
-    apiBase,
-    token,
-    path: `/repos/${repository}/commits/${encodeURIComponent(headSha)}/statuses?per_page=100`,
-  });
-  if (!res.ok || !Array.isArray(res.data)) {
-    return { ok: false, statuses: null, error: res.error ?? 'Commit Statuses API returned a non-array response' };
+  const statuses = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const res = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      path: `/repos/${repository}/commits/${encodeURIComponent(headSha)}/statuses?per_page=100&page=${page}`,
+    });
+    if (!res.ok || !Array.isArray(res.data)) {
+      return { ok: false, statuses: null, error: res.error ?? 'Commit Statuses API returned a non-array response' };
+    }
+    statuses.push(...res.data);
+    if (res.data.length < 100) return { ok: true, statuses, error: null };
   }
-  return { ok: true, statuses: res.data, error: null };
+  // Never mistake a capped history for proof that no newer generation exists.
+  return { ok: false, statuses: null, error: 'Commit Statuses history exceeds 1000 entries; freshness is inconclusive' };
 }
 
 function defaultWriteOutput(outputPath, entries) {
   if (!outputPath) return;
   const lines = Object.entries(entries).map(([k, v]) => `${k}=${String(v ?? '').replace(/[\r\n]/g, '')}`);
   appendFileSync(outputPath, `${lines.join('\n')}\n`, 'utf8');
+}
+
+/**
+ * Side-effect-free preflight used only to derive the lifecycle concurrency key.
+ * The full gate repeats authorization and performs the exact PR-head binding.
+ */
+export function runDispatchPrepare({
+  env = process.env,
+  eventPayload,
+  writeOutput = (entries) => defaultWriteOutput(env.GITHUB_OUTPUT, entries),
+} = {}) {
+  const repository = String(env.GITHUB_REPOSITORY ?? '').trim();
+  const runId = String(env.GITHUB_RUN_ID ?? '').trim();
+  const pre = evaluatePreApiGate({
+    isPullRequest: Boolean(eventPayload?.issue?.pull_request),
+    commentBody: typeof eventPayload?.comment?.body === 'string' ? eventPayload.comment.body : '',
+    commentAuthor: typeof eventPayload?.comment?.user?.login === 'string' ? eventPayload.comment.user.login : '',
+    repository,
+    maintainersRaw: env.CI_DISPATCH_MAINTAINERS ?? '',
+  });
+  // Maintainer syntax errors still enter the full gate to receive a rejection
+  // comment. Invalid commands have no SHA, so their lock key is run-unique.
+  const proceed = pre.proceed || pre.shouldComment;
+  const concurrencyKey = pre.command.kind === 'valid'
+    ? pre.command.requestedSha
+    : `invalid-${runId || 'unknown'}`;
+  writeOutput({ proceed: proceed ? 'true' : 'false', concurrency_key: concurrencyKey });
+  return { proceed, concurrencyKey, reason: pre.reason };
 }
 
 export async function runDispatchGate({
@@ -1391,8 +1428,8 @@ export async function runReportStatuses({
   });
 
   // This runs after the Jobs query, immediately before the first write, while
-  // the per-head reporter concurrency lock is held. A newer pending/final
-  // generation makes this reporter a no-op instead of a stale last writer.
+  // the per-SHA lifecycle lock shared with every gate is held. A newer marker
+  // anywhere in the fetched history makes this reporter a no-op.
   const currentStatuses = await fetchCommitStatuses({
     fetchImpl,
     sleepImpl,
@@ -1441,6 +1478,15 @@ export async function runReportStatuses({
 
 async function main() {
   const mode = process.argv[2] ?? '';
+  if (mode === 'prepare') {
+    const eventPath = process.env.GITHUB_EVENT_PATH;
+    if (!eventPath) {
+      throw new Error('GITHUB_EVENT_PATH is required in prepare mode');
+    }
+    const eventPayload = JSON.parse(readFileSync(eventPath, 'utf8'));
+    runDispatchPrepare({ env: process.env, eventPayload });
+    return;
+  }
   if (mode === 'gate') {
     const eventPath = process.env.GITHUB_EVENT_PATH;
     if (!eventPath) {
@@ -1454,7 +1500,7 @@ async function main() {
     await runReportStatuses({ env: process.env });
     return;
   }
-  throw new Error(`Unknown mode "${mode}" (expected "gate" or "report-status")`);
+  throw new Error(`Unknown mode "${mode}" (expected "prepare", "gate", or "report-status")`);
 }
 
 const invokedDirectly = process.argv[1]

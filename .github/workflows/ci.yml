@@ -32,6 +32,11 @@ on:
         required: false
         type: boolean
         default: false
+      dispatch_generation:
+        description: "Dispatch generation used to isolate reusable-CI concurrency across independent dispatches"
+        required: false
+        type: string
+        default: ""
     outputs:
       build_result:
         description: "Outcome of build job ('success' when green, empty otherwise)"
@@ -53,11 +58,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.pr_number != '' && format('ci-dispatch-pr-{0}', inputs.pr_number) || format('ci-{0}-{1}', github.workflow, github.ref) }}
-  # A new push to a PR (or a new /ci dispatch for the same PR) replaces the
-  # run for the old head. On master every merge used to cancel the run before
-  # it, so no master run finished; there the running one now completes and only
-  # the newest pending one waits.
+  group: ${{ inputs.pr_number != '' && format('ci-dispatch-pr-{0}-{1}', inputs.pr_number, inputs.dispatch_generation) || format('ci-{0}-{1}', github.workflow, github.ref) }}
+  # A new push to a PR replaces the run for its old head. Re-running one dispatch
+  # replaces only that same generation; an obsolete attempt cannot cancel a newer
+  # dispatch for the PR. On master every merge used to cancel the run before it,
+  # so no master run finished; there the running one now completes and only the
+  # newest pending one waits.
   cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
 
 env:

@@ -31,6 +31,7 @@ import {
   parseTrustedForkAuthors,
   resolveMaintainerAllowlist,
   runDispatchGate,
+  runDispatchPrepare,
   runReportStatuses,
 } from '../scripts/ci-review-dispatch-policy.mjs';
 import { synthesizePrTestMerge } from '../scripts/ci-checkout-pr-merge.mjs';
@@ -168,6 +169,9 @@ describe('Gate 1 — /ci command parsing and maintainer allowlist', () => {
     // A command after a real blank-line boundary remains live.
     expect(parseCiCommand(`> Example:\n\n/ci ${HEAD_SHA}`)).toMatchObject({ kind: 'valid', requestedSha: HEAD_SHA });
     expect(parseCiCommand(`<!-- note -->\n\n/ci ${HEAD_SHA}`)).toMatchObject({ kind: 'valid', requestedSha: HEAD_SHA });
+    for (const emptyComment of ['<!-->', '<!--->']) {
+      expect(parseCiCommand(`${emptyComment}\n/ci ${HEAD_SHA}`)).toMatchObject({ kind: 'valid', requestedSha: HEAD_SHA });
+    }
   });
 
   it('rejects malformed /ci directives (short SHA, uppercase SHA, extra args, invalid flag, multiple commands)', () => {
@@ -565,20 +569,57 @@ describe('Dispatch generation ordering and freshness', () => {
     })).toBe(false);
   });
 
-  it('uses only the newest status per core context and ignores legacy URLs', () => {
+  it('finds newer generations throughout fetched history even when legacy statuses are newest', () => {
     expect(isDispatchSuperseded({
       dispatchGeneration: '100.2',
       statuses: [
-        statusAtGeneration('build', '100.2'),
+        { context: 'build', target_url: 'https://example.invalid/legacy' },
         statusAtGeneration('build', '101.1'),
-        { context: 'test', target_url: 'https://example.invalid/legacy' },
+        statusAtGeneration('build', '100.2'),
       ],
-    })).toBe(false);
+    })).toBe(true);
     expect(isDispatchSuperseded({
       dispatchGeneration: '100.2',
-      statuses: [statusAtGeneration('bun-test', '101.1')],
-    })).toBe(true);
+      statuses: [
+        { context: 'build', target_url: 'https://example.invalid/legacy' },
+        statusAtGeneration('build', '99.1'),
+        statusAtGeneration('unrelated', '101.1'),
+      ],
+    })).toBe(false);
     expect(isDispatchSuperseded({ dispatchGeneration: 'invalid', statuses: [] })).toBe(true);
+  });
+});
+
+describe('Side-effect-free dispatch preparation', () => {
+  const prepare = (body: string, login = 'deepcoldy', prNumber = 4242) => {
+    const outputs: Record<string, string> = {};
+    const result = runDispatchPrepare({
+      env: { GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: '100' },
+      eventPayload: {
+        issue: { number: prNumber, pull_request: {} },
+        comment: { body, user: { login } },
+      },
+      writeOutput: (entries) => Object.assign(outputs, entries),
+    });
+    return { outputs, result };
+  };
+
+  it('derives the requested-SHA lifecycle key without performing API work', () => {
+    const { outputs, result } = prepare(`/ci ${HEAD_SHA}`);
+    expect(result).toEqual({ proceed: true, concurrencyKey: HEAD_SHA, reason: 'gate1-passed' });
+    expect(outputs).toEqual({ proceed: 'true', concurrency_key: HEAD_SHA });
+    expect(prepare(`/ci ${HEAD_SHA}`, 'deepcoldy', 9999).result.concurrencyKey).toBe(HEAD_SHA);
+  });
+
+  it('lets maintainer syntax errors reach the full gate with a run-unique key', () => {
+    const { outputs, result } = prepare('/ci invalid');
+    expect(result).toMatchObject({ proceed: true, concurrencyKey: 'invalid-100', reason: 'invalid-command:invalid-sha' });
+    expect(outputs).toMatchObject({ proceed: 'true', concurrency_key: 'invalid-100' });
+  });
+
+  it('stops non-maintainers and non-commands before the full gate', () => {
+    expect(prepare(`/ci ${HEAD_SHA}`, 'outsider').result).toMatchObject({ proceed: false, reason: 'not-maintainer' });
+    expect(prepare('LGTM').result).toMatchObject({ proceed: false, reason: 'no-command' });
   });
 });
 
@@ -1077,6 +1118,67 @@ describe('Commit Status finalization freshness and partial failures', () => {
     expect(succeeded).toEqual(['build', 'bun-test']);
   });
 
+  it('paginates status history so a newer marker cannot hide behind legacy entries', async () => {
+    const pages: number[] = [];
+    const posts: unknown[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        const page = Number(new URL(url).searchParams.get('page'));
+        pages.push(page);
+        const data = page === 1
+          ? Array.from({ length: 100 }, (_, index) => ({ context: `unrelated-${index}`, target_url: 'https://example.invalid/legacy' }))
+          : [
+              { context: 'build', target_url: 'https://example.invalid/legacy' },
+              { context: 'test', target_url: 'https://example.invalid/new?botmux_ci_generation=556.1' },
+            ];
+        return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/555/jobs')) {
+        return { ok: true, status: 200, text: async () => jobsPayload('success') };
+      }
+      posts.push(init?.body);
+      return { ok: true, status: 201, text: async () => '{}' };
+    };
+
+    const payloads = await runReportStatuses({
+      env: reportEnv('555'),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      log: () => {},
+    });
+    expect(payloads).toEqual([]);
+    expect(pages).toEqual([1, 2]);
+    expect(posts).toHaveLength(0);
+  });
+
+  it('fails closed when status-history pagination cannot prove freshness', async () => {
+    let statusPages = 0;
+    const posts: unknown[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        statusPages += 1;
+        const data = Array.from({ length: 100 }, (_, index) => ({ context: `unrelated-${index}` }));
+        return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/555/jobs')) {
+        return { ok: true, status: 200, text: async () => jobsPayload('success') };
+      }
+      posts.push(init?.body);
+      return { ok: true, status: 201, text: async () => '{}' };
+    };
+
+    await expect(runReportStatuses({
+      env: reportEnv('555'),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      log: () => {},
+    })).rejects.toThrow(/exceeds 1000 entries/);
+    expect(statusPages).toBe(10);
+    expect(posts).toHaveLength(0);
+  });
+
   it('rejects malformed gate generations before making any API request', async () => {
     let calls = 0;
     await expect(runReportStatuses({
@@ -1263,14 +1365,16 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
   });
 
   it('enforces Zero-Write-Token Self-Hosted Invariant and isolates untrusted PR code to contents: read', () => {
+    expect(dispatch.jobs.prepare?.['runs-on']).toBe('ubuntu-latest');
     expect(dispatch.jobs.gate?.['runs-on']).toBe('ubuntu-latest');
     expect(dispatch.jobs['report-status']?.['runs-on']).toBe('ubuntu-latest');
     expect(dispatch.jobs.ci?.uses).toBe('./.github/workflows/ci.yml');
     expect(dispatch.jobs.ci?.permissions).toEqual({ contents: 'read' });
+    expect(dispatch.jobs.prepare?.permissions).toEqual({ contents: 'read' });
     expect(ci.permissions).toEqual({ contents: 'read' });
 
-    // Neither gate nor report-status checks out any PR ref (only master sparse-checkout).
-    for (const jobId of ['gate', 'report-status'] as const) {
+    // Prepare, gate, and report-status only check out trusted master policy.
+    for (const jobId of ['prepare', 'gate', 'report-status'] as const) {
       const checkoutStep = dispatch.jobs[jobId]?.steps?.find((s) => s.uses?.startsWith('actions/checkout@'));
       expect(checkoutStep?.with?.ref).toBeUndefined();
       expect(String(checkoutStep?.with?.['sparse-checkout'] ?? '')).toContain('scripts/ci-review-dispatch-policy.mjs');
@@ -1285,7 +1389,7 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
   });
 
   it('pre-filters arbitrary public commenters before runner allocation while allowing trusted associations', () => {
-    const gateIf = dispatch.jobs.gate?.if ?? '';
+    const gateIf = dispatch.jobs.prepare?.if ?? '';
     const contains = (haystack: unknown, needle: unknown) => String(haystack ?? '').includes(String(needle ?? ''));
     const evalGateIf = (isPr: boolean, body: string, authorAssociation = 'OWNER') => isTruthy(evaluateExpression(gateIf, {
       github: {
@@ -1307,15 +1411,28 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     expect(evalGateIf(false, `/ci ${HEAD_SHA}`)).toBe(false);
   });
 
-  it('serializes gate/report generations and keeps approved CI running after gate side-effect failures', () => {
-    expect(dispatch.jobs.gate?.concurrency).toEqual({ group: 'ci-dispatch-gate', 'cancel-in-progress': false });
-    expect(dispatch.jobs['report-status']?.concurrency).toEqual({
-      group: 'ci-dispatch-report-${{ needs.gate.outputs.head_sha }}',
+  it('shares one per-SHA lifecycle lock across gate/report and keeps approved CI running after gate side-effect failures', () => {
+    const gateConcurrency = dispatch.jobs.gate?.concurrency;
+    const reportConcurrency = dispatch.jobs['report-status']?.concurrency;
+    expect(gateConcurrency).toEqual({
+      group: 'ci-dispatch-lifecycle-${{ needs.prepare.outputs.concurrency_key }}',
       'cancel-in-progress': false,
     });
+    expect(reportConcurrency).toEqual({
+      group: 'ci-dispatch-lifecycle-${{ needs.gate.outputs.head_sha }}',
+      'cancel-in-progress': false,
+    });
+    // The full gate binds requestedSha == pr.head.sha, so these two expressions
+    // resolve to the same lock for every approved dispatch, including other PRs.
+    expect(gateConcurrency!.group!.replace(/\$\{\{[^}]+\}\}/, HEAD_SHA)).toBe(
+      reportConcurrency!.group!.replace(/\$\{\{[^}]+\}\}/, HEAD_SHA),
+    );
+    expect(dispatch.jobs.prepare?.outputs?.concurrency_key).toBe('${{ steps.prepare.outputs.concurrency_key }}');
+    expect(dispatch.jobs.gate?.if).toBe("always() && needs.prepare.outputs.proceed == 'true'");
     expect(dispatch.jobs.ci?.if).toBe("always() && needs.gate.outputs.approved == 'true'");
     expect(dispatch.jobs['report-status']?.if).toBe("always() && needs.gate.outputs.approved == 'true'");
     expect(dispatch.jobs.gate?.outputs?.dispatch_generation).toBe('${{ steps.evaluate.outputs.dispatch_generation }}');
+    expect(dispatch.jobs.ci?.with?.dispatch_generation).toBe('${{ needs.gate.outputs.dispatch_generation }}');
 
     const gateStep = dispatch.jobs.gate?.steps?.find((step) => step.run?.includes(' gate'));
     const reportStep = dispatch.jobs['report-status']?.steps?.find((step) => step.run?.includes('report-status'));
@@ -1331,6 +1448,7 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     expect(ci.on.workflow_call?.inputs).toHaveProperty('head_sha');
     expect(ci.on.workflow_call?.inputs).toHaveProperty('pr_number');
     expect(ci.on.workflow_call?.inputs).toHaveProperty('use_self_hosted');
+    expect(ci.on.workflow_call?.inputs).toHaveProperty('dispatch_generation');
 
     for (const jobId of ['build', 'test', 'bun-test-shards', 'bun-test', 'bun-binary', 'bun-binary-musl', 'bun-binary-darwin']) {
       const steps = ci.jobs[jobId]?.steps ?? [];
