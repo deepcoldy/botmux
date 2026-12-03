@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { isProtectedResultReadAuthorized, isValidProtectedResultObject, type ProtectedResultObject } from './protected-result-read-authorization.js';
 
 export interface ProtectedResultContext {
   appId: string;
@@ -21,6 +22,8 @@ export interface ProtectedResultRecord {
   status: 'pending' | 'delivered' | 'unknown' | 'aborted';
   messages: Array<{ messageId: string; kind: 'primary' | 'attachment' }>;
   resources: string[];
+  objects?: ProtectedResultObject[];
+  botCreatedObjects?: string[];
   resourceRegistrationPending?: boolean;
   acknowledgedTurns: string[];
   updatedAt: number;
@@ -87,7 +90,7 @@ export class ProtectedResultStore {
       throw error;
     }
     const value = JSON.parse(raw) as ChatIndex;
-    if (value.version !== 1 || !CHAT_ID.test(value.chatId)
+    if (value.version !== 1 || !CHAT_ID.test(value.chatId) || path !== this.path(value.chatId)
       || !value.deliveries || typeof value.deliveries !== 'object' || Array.isArray(value.deliveries)
       || Object.keys(value.deliveries).length > MAX_DELIVERIES) throw new Error('protected_result_invalid_index');
     for (const [key, record] of Object.entries(value.deliveries)) {
@@ -100,6 +103,14 @@ export class ProtectedResultStore {
           || !['primary', 'attachment'].includes(message.kind))
         || (record.resourceRegistrationPending !== undefined && typeof record.resourceRegistrationPending !== 'boolean')
         || !Array.isArray(record.resources) || record.resources.length > 128
+        || record.objects !== undefined && (!Array.isArray(record.objects) || record.objects.length > 128
+          || record.objects.some(object => !isValidProtectedResultObject(object)
+            || object.chatId !== undefined && object.chatId !== record.context.chatId))
+        || record.botCreatedObjects !== undefined && (!Array.isArray(record.botCreatedObjects)
+          || record.botCreatedObjects.length > 128 || new Set(record.botCreatedObjects).size !== record.botCreatedObjects.length
+          || record.botCreatedObjects.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,300}$/.test(id)
+            || !record.objects?.some(object => object.kind === 'document' && object.id === id))
+          || record.status === 'aborted')
         || !Array.isArray(record.acknowledgedTurns) || record.acknowledgedTurns.length > 256
         || record.acknowledgedTurns.some(turn => !MESSAGE_ID.test(turn))
         || record.resources.some(resource => typeof resource !== 'string' || !/^[A-Za-z0-9_-]{1,300}$/.test(resource))) {
@@ -134,13 +145,16 @@ export class ProtectedResultStore {
           || (previous.context.responseKind ?? 'final') !== (context.responseKind ?? 'final')) {
           throw new Error('protected_result_delivery_conflict');
         }
-        if (previous.status === 'delivered' && !previous.acknowledgedTurns.includes(context.turnId)) {
+        if (previous.status !== 'aborted' && !previous.acknowledgedTurns.includes(context.turnId)) {
           if (previous.acknowledgedTurns.length >= 256) throw new Error('protected_result_delivery_full');
+          // A fixed submitted receipt is returned for every matching protected
+          // execution, including an uncertain retry. Bind that turn to the
+          // durable fence before returning, not only after a successful send.
           previous.acknowledgedTurns.push(context.turnId);
         }
         // Only a pre-provider failure can enter aborted. Rearm it under the
         // same lock; pending/unknown attempts are never automatically retried.
-        if (previous.status === 'aborted' && !previous.messages.length && !previous.resourceRegistrationPending) {
+        if (previous.status === 'aborted' && !previous.messages.length && !previous.objects?.length && !previous.resourceRegistrationPending) {
           previous.status = 'pending';
           previous.context = { ...context };
           previous.acknowledgedTurns = [context.turnId];
@@ -185,7 +199,7 @@ export class ProtectedResultStore {
         record.resourceRegistrationPending = change.resourceRegistrationPending;
       }
       if (change.status === 'delivered' && record.resourceRegistrationPending) throw new Error('protected_result_resources_pending');
-      if (change.status === 'aborted' && (record.messages.length || record.resourceRegistrationPending)) throw new Error('protected_result_abort_after_effect');
+      if (change.status === 'aborted' && (record.messages.length || record.objects?.length || record.resourceRegistrationPending)) throw new Error('protected_result_abort_after_effect');
       if (record.messages.length > 9 || record.resources.length > 128) throw new Error('protected_result_delivery_full');
       // A late failure cannot downgrade a confirmed completion.
       if (change.status && record.status !== 'delivered') record.status = change.status;
@@ -205,7 +219,130 @@ export class ProtectedResultStore {
     }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
     return names.filter(name => /^[a-f0-9]{64}\.json$/.test(name))
-      .flatMap(name => { const value = this.readPath(join(this.root, name)); return value ? [value] : []; });
+      .map(name => {
+        const value = this.readPath(join(this.root, name));
+        if (!value) throw new Error('protected_result_missing_index');
+        return value;
+      });
+  }
+  registerObject(context: ProtectedResultContext, deliveryId: string, object: ProtectedResultObject): void {
+    if (!isValidProtectedResultObject(object) || object.chatId !== undefined && object.chatId !== context.chatId) {
+      throw new Error('protected_result_invalid_object');
+    }
+    const key = deliveryKey(context, deliveryId);
+    this.mutate(context.chatId, index => {
+      const record = index.deliveries[key];
+      if (!record) throw new Error('protected_result_delivery_missing');
+      const objects = record.objects ??= [];
+      if (objects.some(previous => previous.kind === object.kind && previous.id === object.id)) return;
+      if (record.status === 'delivered' || record.status === 'aborted') throw new Error('protected_result_already_complete');
+      if (objects.length >= 128) throw new Error('protected_result_delivery_full');
+      objects.push({ kind: object.kind, id: object.id, ...(object.chatId ? { chatId: object.chatId } : {}) });
+    });
+  }
+  abortObjects(context: ProtectedResultContext, deliveryId: string, payloadDigest: string): void {
+    const key = deliveryKey(context, deliveryId);
+    if (!/^[a-f0-9]{64}$/.test(payloadDigest)) throw new Error('protected_result_invalid_digest');
+    this.mutate(context.chatId, index => {
+      const record = index.deliveries[key];
+      if (!record) throw new Error('protected_result_delivery_missing');
+      if (record.payloadDigest !== payloadDigest
+        || (record.context.responseKind ?? 'final') !== (context.responseKind ?? 'final')) {
+        throw new Error('protected_result_delivery_conflict');
+      }
+      if (record.status === 'aborted' && !record.messages.length && !record.resources.length
+        && !record.resourceRegistrationPending && !record.botCreatedObjects?.length) return;
+      // The trusted objects helper may use this only before dispatching the
+      // provider request. Once the outcome is uncertain or complete, object
+      // registration is provenance that must never be erased to reopen a write.
+      if (record.status !== 'pending' || record.messages.length || record.resources.length
+        || record.resourceRegistrationPending || record.botCreatedObjects?.length) {
+        throw new Error('protected_result_abort_after_effect');
+      }
+      record.status = 'aborted';
+      delete record.objects;
+      delete record.botCreatedObjects;
+      record.updatedAt = this.options.now?.() ?? Date.now();
+    });
+  }
+  completeObjects(context: ProtectedResultContext, deliveryId: string): void {
+    const key = deliveryKey(context, deliveryId);
+    this.mutate(context.chatId, index => {
+      const record = index.deliveries[key];
+      if (!record) throw new Error('protected_result_delivery_missing');
+      if (record.resourceRegistrationPending) throw new Error('protected_result_resources_pending');
+      if (!record.objects?.length || record.objects.some(object => !isValidProtectedResultObject(object))) {
+        throw new Error('protected_result_objects_missing');
+      }
+      if (record.messages.length || record.resources.length) throw new Error('protected_result_not_object_only');
+      if (record.status === 'aborted') throw new Error('protected_result_already_complete');
+      if (record.status === 'delivered') return;
+      record.status = 'delivered';
+      record.updatedAt = this.options.now?.() ?? Date.now();
+    });
+  }
+  registerBotCreatedObject(context: ProtectedResultContext, deliveryId: string, id: string): void {
+    const key = deliveryKey(context, deliveryId);
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,300}$/.test(id)) throw new Error('protected_result_invalid_object');
+    this.mutate(context.chatId, index => {
+      const record = index.deliveries[key];
+      if (!record) throw new Error('protected_result_delivery_missing');
+      if (!record.objects?.some(object => object.kind === 'document' && object.id === id)) {
+        throw new Error('protected_result_bot_creation_unregistered');
+      }
+      if (record.status === 'delivered' && record.botCreatedObjects?.includes(id)) return;
+      if (record.status !== 'pending') throw new Error('protected_result_bot_creation_not_pending');
+      const ids = record.botCreatedObjects ??= [];
+      if (ids.includes(id)) return;
+      if (ids.length >= 128) throw new Error('protected_result_delivery_full');
+      ids.push(id);
+      record.updatedAt = this.options.now?.() ?? Date.now();
+    });
+  }
+  isBotCreatedObject(context: ProtectedResultContext, object: ProtectedResultObject): boolean {
+    validateContext(context);
+    if (!isValidProtectedResultObject(object)) throw new Error('protected_result_invalid_object');
+    const indices = this.indices();
+    if (object.kind !== 'document') return false;
+    return indices.some(index => Object.values(index.deliveries).some(record => record.status === 'delivered'
+      && record.context.appId === context.appId && record.context.sessionId === context.sessionId
+      && record.context.ownerUnionId === context.ownerUnionId && record.botCreatedObjects?.includes(object.id)
+      && record.objects?.some(target => target.kind === 'document' && target.id === object.id)));
+  }
+  isObjectProtected(object: ProtectedResultObject): boolean {
+    if (!isValidProtectedResultObject(object)) throw new Error('protected_result_invalid_object');
+    return this.indices().some(index => Object.values(index.deliveries).some(record =>
+      this.objectMatches(record, object) || this.pendingObjectFence(record, object)));
+  }
+  checkObjectReadable(object: ProtectedResultObject): void {
+    if (!isValidProtectedResultObject(object)) throw new Error('protected_result_invalid_object');
+    for (const index of this.indices()) {
+      for (const record of Object.values(index.deliveries)) {
+        if (this.pendingObjectFence(record, object)) throw new Error('protected_result_object_read_denied');
+        if (this.objectMatches(record, object) && (record.context.pluginId === 'data-mcp' && object.kind === 'resource'
+          || record.status !== 'delivered' || !isProtectedResultReadAuthorized({ ...object,
+          chatId: object.kind === 'document' ? undefined : record.context.chatId }))) {
+          throw new Error('protected_result_object_read_denied');
+        }
+      }
+    }
+  }
+  private pendingFence(record: ProtectedResultRecord, chatId?: string): boolean {
+    return ['pending', 'unknown'].includes(record.status) && (!chatId || record.context.chatId === chatId);
+  }
+  private pendingObjectFence(record: ProtectedResultRecord, object: ProtectedResultObject): boolean {
+    if (object.kind === 'document' && object.chatId === undefined
+      && record.objects?.length && !record.resourceRegistrationPending) return false;
+    return this.pendingFence(record, object.chatId);
+  }
+  private objectMatches(record: ProtectedResultRecord, object: ProtectedResultObject): boolean {
+    if (record.status === 'aborted') return false;
+    if (object.kind === 'message' && record.messages.some(message => message.messageId === object.id)) return true;
+    const scoped = !object.chatId || record.context.chatId === object.chatId;
+    return object.kind === 'resource' && record.resources.includes(object.id)
+      && (scoped || record.status !== 'delivered')
+      || !!record.objects?.some(target => target.kind === object.kind && target.id === object.id
+        && (object.kind !== 'resource' || scoped || record.status !== 'delivered'));
   }
   hasProtection(): boolean { return this.indices().some(index => Object.keys(index.deliveries).length > 0); }
   sessionHasProtection(appId: string, sessionId: string): boolean {
@@ -226,15 +363,19 @@ export class ProtectedResultStore {
     return record ? [...record.messages].sort((a, b) => Number(b.kind === 'primary') - Number(a.kind === 'primary'))
       .map(message => message.messageId) : undefined;
   }
+  hasUncertainFinal(appId: string, sessionId: string, turnId: string): boolean {
+    return this.indices().some(index => Object.values(index.deliveries).some(record =>
+      record.context.appId === appId && record.context.sessionId === sessionId && record.acknowledgedTurns.includes(turnId)
+      && record.context.responseKind !== 'auxiliary' && ['pending', 'unknown'].includes(record.status)));
+  }
   isProtected(messageId: string, chatId?: string): boolean {
-    const indices = this.indices();
-    return indices.some(index => Object.values(index.deliveries).some(record =>
-      record.messages.some(message => message.messageId === messageId)
-      || ['pending', 'unknown'].includes(record.status) && (!chatId || index.chatId === chatId)));
+    return this.isObjectProtected({ kind: 'message', id: messageId, chatId });
   }
   assertResourceReadable(messageId: string, resource: string, chatId?: string): void {
-    if (this.isProtected(messageId, chatId) || this.indices().some(index =>
-      Object.values(index.deliveries).some(record => record.resourceRegistrationPending || record.resources.includes(resource)))) {
+    try {
+      this.checkObjectReadable({ kind: 'message', id: messageId, chatId });
+      this.checkObjectReadable({ kind: 'resource', id: resource, chatId });
+    } catch {
       throw new Error('protected_result_resource_read_denied');
     }
   }
@@ -242,13 +383,31 @@ export class ProtectedResultStore {
   redactMessage(raw: any, fallbackChatId?: string): any {
     const messageId = raw?.message_id;
     const chatId = raw?.chat_id ?? fallbackChatId;
-    const opaqueForward = raw?.msg_type === 'merge_forward' && this.hasProtection();
     const body = typeof raw?.body?.content === 'string' ? raw.body.content : '';
-    const protectedResource = this.indices().some(index => Object.values(index.deliveries)
-      .some(record => record.resources.some(resource => body.includes(resource))
-        || record.resourceRegistrationPending && (['file', 'image', 'interactive', 'post'].includes(raw?.msg_type)
-          || /(?:img|file)_v\d+_/.test(body))));
-    if (!opaqueForward && !protectedResource && !this.isProtected(messageId, chatId)) return raw;
+    const records = this.indices().flatMap(index => Object.values(index.deliveries));
+    const fenced = records.some(record => this.pendingFence(record, chatId)
+      || ['pending', 'unknown'].includes(record.status) && (record.resources.some(resource => body.includes(resource))
+        || this.objectMatches(record, { kind: 'message', id: messageId, chatId })));
+    const originals = records.filter(record => this.objectMatches(record, { kind: 'message', id: messageId, chatId }));
+    const originalDenied = originals.some(record => !isProtectedResultReadAuthorized({ kind: 'message', id: messageId,
+      chatId: record.context.chatId }));
+    const resourceDenied = !originals.length && records.some(record => record.status !== 'aborted'
+      && (!chatId || record.context.chatId === chatId)
+      && [...record.resources, ...(record.objects ?? []).filter(object => object.kind === 'resource').map(object => object.id)]
+        .some(id => body.includes(id) && !isProtectedResultReadAuthorized({ kind: 'resource', id, chatId: record.context.chatId })));
+    // A Data MCP result remains opaque even after an explicit analysis request.
+    // Only the real card header is public to the outer model; never infer a title
+    // from body text, tables, image labels or attachment names.
+    const titleOnly = !fenced && originals.length > 0
+      && originals.every(record => record.context.pluginId === 'data-mcp' && record.status === 'delivered');
+    let title: string | undefined;
+    if (titleOnly && raw.msg_type === 'interactive') {
+      try {
+        const header = JSON.parse(body)?.header?.title;
+        if (header?.tag === 'plain_text' && typeof header.content === 'string') title = header.content.slice(0, 4096);
+      } catch { /* Missing/unreadable header: ask for the analysis scope. */ }
+    }
+    if (!titleOnly && !fenced && !originalDenied && !resourceDenied) return raw;
     return {
       message_id: messageId, ...(chatId ? { chat_id: chatId } : {}),
       ...(raw.root_id ? { root_id: raw.root_id } : {}),
@@ -256,7 +415,8 @@ export class ProtectedResultStore {
       ...(raw.thread_id ? { thread_id: raw.thread_id } : {}),
       ...(typeof raw.deleted === 'boolean' ? { deleted: raw.deleted } : {}),
       create_time: raw.create_time, sender: raw.sender, msg_type: 'text',
-      body: { content: JSON.stringify({ text: PROTECTED_RESULT_PLACEHOLDER }) },
+      body: { content: JSON.stringify({ text: titleOnly
+        ? `[查数结果卡标题] ${title || '无可用标题，请确认分析对象与时间范围'}` : PROTECTED_RESULT_PLACEHOLDER }) },
     };
   }
   status(context: ProtectedResultContext, deliveryId: string) {

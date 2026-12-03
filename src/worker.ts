@@ -425,6 +425,8 @@ import type {
   GatewayTrustedTurnIdentity,
   GatewayTrustedResultDeliveryHandler,
 } from './core/plugins/mcp/gateway.js';
+import { protectedResultEgressPolicy, resultAuthorityScope } from './core/plugins/mcp/result-egress-policy.js';
+import { ProtectedMcpTurnLifetime, type ProtectedMcpCallLifetime } from './core/plugins/mcp/protected-turn-lifetime.js';
 import {
   awaitTrustedResultDeliveryAck,
   consumeTrustedResultDeliverySources,
@@ -458,6 +460,10 @@ import {
   resolveReplyFooterPreferences,
   type BotConfig,
 } from './bot-registry.js';
+import { resolveBoundLarkUserCredential } from './core/lark-tool-platform-credential.js';
+import { resolveUserToken } from './utils/user-token.js';
+import { normalizeBrand } from './im/lark/lark-hosts.js';
+import { protectedSessionToolRelayOptions } from './services/protected-session-tool-read.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, hideLocalAddressesEnvValue } from './im/lark/local-address-switch.js';
 import { REPLY_DELIVERY_ENV } from './services/send-completion-hint.js';
 import { paneReplyDeliveryFromProcessTree } from './services/pane-reply-delivery.js';
@@ -1098,10 +1104,13 @@ import {
   managedOriginAttestationDirectory,
   managedOriginCapabilityDirectory,
   managedOriginCapabilityPath,
+  managedOriginScopedCapabilityPath,
   managedOriginRootLocatorPath,
   readManagedOriginAuthorityFile,
   RELAY_ORIGIN_CAPABILITY_BASENAME,
   replaceManagedOriginCapabilityFile,
+  revokeManagedOriginCapabilityFile,
+  revokeManagedOriginScopedCapabilityFile,
   sweepManagedOriginAttestationProofs,
 } from './core/managed-origin-capability.js';
 import { isLinuxIsolationLauncher } from './core/linux-isolation.js';
@@ -3061,6 +3070,7 @@ let sessionMcpGatewayHost: SessionMcpGatewayHost | null = null;
 let sessionProtectedHttpEgressHost: SessionProtectedHttpEgressHost | null = null;
 let localProtectedMcpContainmentActiveCapabilityIds: string[] = [];
 const pendingPluginResultDeliveries = new Map<string, {
+  assertCurrent?: () => void;
   resolve: (value: { messageIds: string[] }) => void;
   reject: (error: Error) => void;
 }>();
@@ -3254,6 +3264,7 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
     rejectResponse = reject;
   });
   pendingPluginResultDeliveries.set(requestId, {
+    assertCurrent: input.assertCurrent,
     resolve: resolveResponse,
     reject: rejectResponse,
   });
@@ -3486,6 +3497,7 @@ function stopSessionProtectedHttpEgressHost(): void {
 }
 
 function stopSessionMcpGatewayHost(): void {
+  if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
   stopSessionProtectedHttpEgressHost();
   const host = sessionMcpGatewayHost;
   sessionMcpGatewayHost = null;
@@ -3699,6 +3711,22 @@ async function prepareCliPluginGenerationAndGateway(
   return manifest;
 }
 
+/** Freeze runtime authority only for an already admitted protected call. */
+function beginProtectedMcpCallLifetime(call: ProtectedMcpCallLifetime) {
+  if (!isClaudeFamilyCli() || lastInitConfig?.adoptMode === true || lastInitConfig?.protectedResults !== true) return undefined;
+  const cfg = lastInitConfig, generation = cliSpawnGeneration, scope = workerSessionEventScope;
+  const origin = structuredClone(call.identity.sessionOrigin);
+  return protectedMcpTurnLifetime.begin({ ...call, authorityCurrent: () => {
+    if (lastInitConfig !== cfg || cliSpawnGeneration !== generation || closeRequested
+      || cliRestartInProgress || workerSessionEventScope !== scope) return false;
+    const current = scope?.currentBinding();
+    if (!origin || !current) return resultAuthorityScope(currentGatewayTrustedTurnIdentity()) === resultAuthorityScope(call.identity);
+    return origin.runtime && current.runtime
+      ? origin.runtime.runtimeId === current.runtime.runtimeId && origin.runtime.epoch === current.runtime.epoch
+      : origin.bindingId === current.bindingId;
+  } });
+}
+
 /** Bind the trusted MCP Gateway host at the session's DETERMINISTIC socket path
  *  and persist its launch record. Deliberately does NOT refresh the plugin/Skill
  *  generation: prepareCliPluginGenerationAndGateway does that for fresh/resumed
@@ -3746,10 +3774,11 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
       },
     } } : {}),
     trustedResultDelivery: deliverPluginResultThroughHost,
+    protectedCallLifetime: beginProtectedMcpCallLifetime,
     ...(lastInitConfig?.protectedResults === true ? {
+      resultEgressPolicy: protectedResultEgressPolicy(true, lastInitConfig.protectedResultTools),
       protectedResultDeliveryAvailable: () => protectedResultProfileAvailable({
         enabled: lastInitConfig?.protectedResults === true,
-        withholdCredentials: lastInitConfig?.sandboxWithholdBotSecret === true,
         sandboxMode: lastResolvedSandboxMode,
         managedBinding: !!lastInitConfig && usesLarkToolBinding(lastInitConfig, config.session.dataDir, isWorkflowWorker()),
         platform: process.platform,
@@ -10631,6 +10660,9 @@ function releaseActiveTurnAuthority(
     && typeof activeTurnAuthority?.snapshot === 'function'
     ? activeTurnAuthority.snapshot()
     : undefined;
+  if (currentActive && typeof protectedMcpTurnLifetime !== 'undefined'
+    && typeof isDeferrableAuthorityReleaseReason === 'function' && isDeferrableAuthorityReleaseReason(reason)
+    && protectedMcpTurnLifetime.holds(currentActive.turnId, currentActive.dispatchAttempt)) return false;
   if (currentActive
     && typeof isDeferrableAuthorityReleaseReason === 'function'
     && isDeferrableAuthorityReleaseReason(reason)
@@ -10643,6 +10675,9 @@ function releaseActiveTurnAuthority(
     ? activeTurnAuthority.releaseExact(exact)
     : activeTurnAuthority.clear();
   if (!released) return false;
+  if (released.turnId && typeof protectedMcpTurnLifetime !== 'undefined') {
+    protectedMcpTurnLifetime.revoke(released.turnId, released.dispatchAttempt);
+  }
   if (typeof backgroundAuthorityHold !== 'undefined') {
     backgroundAuthorityHold.clearIfOwner(released.turnId, released.dispatchAttempt);
   }
@@ -10675,6 +10710,11 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
     ...(currentBotmuxLinkRefMode ? { linkRefMode: currentBotmuxLinkRefMode } : {}),
   };
 }
+
+const protectedMcpTurnLifetime = new ProtectedMcpTurnLifetime({
+  currentIdentity: currentGatewayTrustedTurnIdentity,
+  onStop: event => log(`[mcp-delivery] call settled turn=${event.turnId.slice(0, 16)} attempt=${event.dispatchAttempt ?? '-'} reason=${event.reason}`),
+});
 
 function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGranted?: true } = {}): boolean {
   const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
@@ -10741,6 +10781,15 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
         }]
       : []),
   ];
+  if (readIsolationOriginChannelId) {
+    const hostAuthority = files.at(-1)!;
+    files.push({
+      path: managedOriginScopedCapabilityPath(
+        process.env.SESSION_DATA_DIR ?? config.session.dataDir, sessionId!, readIsolationOriginChannelId, capability.token,
+      ),
+      body: hostAuthority.body,
+    });
+  }
   let publishError: unknown;
   for (const file of files) {
     try {
@@ -10815,12 +10864,11 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
   return true;
 }
 
-function unlinkManagedOriginCapabilityFiles(): void {
-  // The Linux outbox belongs to this worker generation and can be removed.
-  // The macOS capability belongs to the persistent pane channel. A warm
-  // Node-worker reattach reuses that path, so stale worker teardown must never
-  // unlink the successor worker's freshly published token. Leaving old bytes
-  // is fail-closed against the daemon's exact live origin tuple.
+function unlinkManagedOriginCapabilityFiles(revoked: typeof sandboxRelayCapability): void {
+  // The outbox belongs to this worker generation and can be removed directly.
+  // The host-private file is shared with a persistent pane and a successor may
+  // already have rotated it. Publish and revoke therefore share a file lock;
+  // only the exact retired token/turn may be deleted, never successor bytes.
   const files = [
     sandboxRelayOutbox
       ? join(sandboxRelayOutbox, RELAY_ORIGIN_CAPABILITY_BASENAME)
@@ -10828,6 +10876,20 @@ function unlinkManagedOriginCapabilityFiles(): void {
   ];
   for (const file of new Set(files.filter((p): p is string => !!p))) {
     try { unlinkSync(file); } catch { /* absent or teardown racing */ }
+  }
+  if (revoked && sessionId && readIsolationOriginChannelId) {
+    const dataDir = process.env.SESSION_DATA_DIR ?? config.session.dataDir;
+    // Protected reads use a per-token file. Revoke it BEFORE touching the
+    // legacy shared file: even a shared-lock timeout cannot leave an in-flight
+    // host read authorized, and a successor's different token is untouched.
+    revokeManagedOriginScopedCapabilityFile(managedOriginScopedCapabilityPath(
+      dataDir, sessionId, readIsolationOriginChannelId, revoked.token,
+    ));
+    revokeManagedOriginCapabilityFile(managedOriginCapabilityPath(
+      dataDir, sessionId, readIsolationOriginChannelId,
+    ), { sessionId, channelId: readIsolationOriginChannelId, capability: revoked.token,
+      ...(revoked.turnId ? { turnId: revoked.turnId } : {}),
+      ...(revoked.dispatchAttempt !== undefined ? { dispatchAttempt: revoked.dispatchAttempt } : {}) });
   }
 }
 
@@ -10874,7 +10936,7 @@ function completeManagedTurnOriginRevocation(
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     }, explicitOrigin);
   }
-  unlinkManagedOriginCapabilityFiles();
+  unlinkManagedOriginCapabilityFiles(revoked);
 }
 
 /**
@@ -10888,6 +10950,7 @@ function completeManagedTurnOriginRevocation(
  * synchronously; a later real turn publishes a fresh token in flushPending().
  */
 function revokeManagedTurnOriginForRestart(): void {
+  if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
   const revoked = sandboxRelayCapability;
   const activeIdentity = activeTurnAuthority.identity();
   const wasBackgroundHeld = typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld();
@@ -10901,6 +10964,37 @@ function revokeManagedTurnOriginForRestart(): void {
     activeIdentity.dispatchAttempt ?? currentBotmuxDispatchAttempt,
     { revokePolicy: false },
   );
+}
+
+async function authorizeProtectedSessionToolRead(origin: {
+  capability: string; turnId: string; dispatchAttempt?: number;
+}): Promise<import('./services/protected-session-tool-read.js').ProtectedSessionToolReadAuthority | undefined> {
+  const cfg = lastInitConfig, channelId = readIsolationOriginChannelId;
+  if (cfg?.protectedResults !== true || !sessionId || !channelId) return undefined;
+  const identity = activeTurnAuthority.identity(), actor = identity.caller;
+  const current = () => lastInitConfig === cfg && sessionId === cfg.sessionId
+    && sandboxRelayCapability?.token === origin.capability
+    && activeTurnAuthority.identity().turnId === origin.turnId
+    && activeTurnAuthority.identity().dispatchAttempt === origin.dispatchAttempt
+    && activeTurnAuthority.identity().caller?.requestUserOpenId === actor?.requestUserOpenId
+    && activeTurnAuthority.identity().caller?.requestUserUnionId === actor?.requestUserUnionId;
+  if (identity.turnId !== origin.turnId || identity.dispatchAttempt !== origin.dispatchAttempt
+    || identity.identityTurnId && identity.identityTurnId !== origin.turnId
+    || actor?.senderType !== 'user' || actor.source !== undefined
+    || actor.requestLarkAppId !== cfg.larkAppId
+    || !/^ou_[A-Za-z0-9_-]{1,200}$/.test(actor.requestUserOpenId ?? '')
+    || !/^on_[A-Za-z0-9_-]{1,200}$/.test(actor.requestUserUnionId ?? '')
+    || sandboxRelayCapability?.token !== origin.capability) return undefined;
+  try {
+    const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
+    if (!bot || !current()) return undefined;
+    const credential = await resolveBoundLarkUserCredential({ bot, openId: actor.requestUserOpenId!,
+      unionId: actor.requestUserUnionId!, sessionId, turnId: origin.turnId, delegated: false,
+      botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+    if (!credential.ok || !current()) return undefined;
+    return { callerOpenId: actor.requestUserOpenId!, userUnionId: actor.requestUserUnionId!,
+      credential: credential.credential, channelId, capability: origin.capability };
+  } catch { return undefined; }
 }
 
 function authorizeManagedSend(
@@ -28404,6 +28498,7 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
   // `esc` is not treated as stop — it commonly just dismisses a TUI menu (e.g.
   // /model), and retiring there would swallow the still-running turn.
   if (criticalInterrupt && requestedKey === 'ctrlc') {
+    if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
     if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
     if (typeof supersedeBackgroundAuthorityHold === 'function') supersedeBackgroundAuthorityHold('superseded_by_interrupt');
     retireDoubaoBridgeTurnOnInterrupt(currentBotmuxTurnId, currentBotmuxDispatchAttempt);
@@ -28626,6 +28721,7 @@ async function handleExactTurnInterrupt(
   if (duplicateRemoval) delivered = false;
   if (traexQuotaPending?.failedTurn) settleStoppedTraexRecovery(turnId);
   if (delivered) {
+    if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
     if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
     if (typeof supersedeBackgroundAuthorityHold === 'function') supersedeBackgroundAuthorityHold('superseded_by_interrupt');
     // Ctrl+C can exit the CLI and enter its ordinary crash-replay path. Retire
@@ -44422,6 +44518,11 @@ async function spawnCliBody(
     ]))];
     const mandatoryDenyRegexes: string[] = [];
     const mandatoryReadOnlyPaths: string[] = [];
+    if (cfg.protectedResults === true) {
+      // Materialize before the policy existence filter. buildFsPolicy adds the
+      // read-only directory grant for this exact frozen session decision.
+      mkdirSync(join(canonical(dataDir), 'protected-results-v1'), { recursive: true, mode: 0o700 });
+    }
     // Linux: the per-session sandbox tree (`sandboxes/<sid>`) holds the deny-mask
     // cleanup manifest + the mode-000 empty ro-bind SOURCES. If SESSION_DATA_DIR
     // is configured INSIDE the working dir (a custom data dir under a RW-bound
@@ -44660,6 +44761,7 @@ async function spawnCliBody(
       workingDir: canonical(cfg.workingDir),
       currentAppId: cfg.larkAppId,
       sessionId: cfg.sessionId,
+      protectedResults: cfg.protectedResults === true,
       // 个人助理模式：owner 的 USER_HOME 当 botHome 授 rw；真 BOT_HOME 留在 botmux 根 deny 里。
       botHome: canonical(assistantUserHomeDir ?? ownBotHome!),
       ...(assistantUserHomeDir !== undefined
@@ -44892,7 +44994,7 @@ async function spawnCliBody(
           outbox,
           childEnv,
           cfg.sessionId,
-          { authorize: authorizeManagedSend, allowRouting: true, ...(cfg.sandboxWithholdBotSecret === true ? { sessionToolChatId: cfg.chatId } : {}) },
+          { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
         );
         publishSandboxRelayCapability({ failClosed: true });
         log(`[file-sandbox] host send relay via outbox=${outbox}`);
@@ -44919,7 +45021,7 @@ async function spawnCliBody(
         att.outbox,
         childEnv,
         cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...(cfg.sandboxWithholdBotSecret === true ? { sessionToolChatId: cfg.chatId } : {}) },
+        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox REATTACH (${cfg.cliId}): live pane CLI kept, re-wired outbox=${att.outbox}`);
@@ -45019,7 +45121,7 @@ async function spawnCliBody(
         sbx.outbox,
         childEnv,
         cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...(cfg.sandboxWithholdBotSecret === true ? { sessionToolChatId: cfg.chatId } : {}) },
+        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox ON (${cfg.cliId}, fs-policy ${policy.rules.length} rules): outbox=${sbx.outbox}`);
@@ -52943,6 +53045,15 @@ function emitTurnTerminal(
 ): void {
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
+  if (typeof protectedMcpTurnLifetime !== 'undefined') {
+    const resume = () => emitTurnTerminal(
+      turnId, status, errorCode, dispatchAttempt, outputDisposition, retryable, completedAtMs,
+      errorDetail, continuationFailure, providerTiming, composerRefusal, mergedTurnMeta, remoteMeta,
+    );
+    if (status === 'completed' && protectedMcpTurnLifetime.deferTerminal(turnId, dispatchAttempt,
+      workerSessionEventScope ? workerSessionEventScope.bind(resume) : resume)) return;
+    if (status !== 'completed') protectedMcpTurnLifetime.revoke(turnId, dispatchAttempt);
+  }
   if (traexQuotaPending?.turnId === turnId) traexQuotaPending = undefined;
   if (traexModelAccessSwitchNotice?.action.turnId === turnId) traexModelAccessSwitchNotice = undefined;
   if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.drop(turnId, dispatchAttempt);
@@ -54612,6 +54723,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       pendingLinkRefModeRestores.delete(msg.requestId);
       if (msg.error) pending.reject(new Error(msg.error));
       else pending.resolve(msg.mode === 'enabled' ? 'enabled' : undefined);
+      break;
+    }
+    case 'plugin_result_delivery_check': {
+      const pending = pendingPluginResultDeliveries.get(msg.deliveryRequestId);
+      let current = false;
+      try {
+        if (pending?.assertCurrent) { pending.assertCurrent(); current = true; }
+      } catch { /* Cancelled, expired or replaced runtime: fail closed. */ }
+      send({ type: 'plugin_result_delivery_check_result', requestId: msg.requestId, current });
       break;
     }
     case 'plugin_result_delivery_result': {
@@ -57925,7 +58045,7 @@ function teardownSandboxBestEffort(): void {
     try { sandboxCleanup?.(); } catch { /* */ }
   }
   sandboxCleanup = null;
-  unlinkManagedOriginCapabilityFiles();
+  unlinkManagedOriginCapabilityFiles(sandboxRelayCapability);
   sandboxRelayCapability = null;
   sandboxPolicyCapability = null;
   if (seatbeltProfilePath) { try { unlinkSync(seatbeltProfilePath); } catch { /* */ } seatbeltProfilePath = null; }
