@@ -274,8 +274,16 @@ export function readSessionStrictModels(ds: DaemonSession): readonly string[] | 
     if (config.customModelsOnly === true && pickerUsesBotModels(config, ctx.matchesBot)) {
       return null;
     }
+    // R26：读写配置根必须与卡片读侧同源（resolvedPickerCatalogue 用
+    // `launch.matchesBot ? before : undefined` 构造 probe）。会话冻结形态
+    // 与 Bot 不匹配但仍可探测时（典型：agentFrozen 的原生 /cli 会话未继承
+    // Bot 的 cliConfigDir，ctx={matchesBot:false, canProbe:true,
+    // configDir:undefined}），选择器读宿主默认根；这里若仍传 Bot config，
+    // 会读到 Bot profile 的另一份 replace 名单——卡片列出的会话根模型被误拒、
+    // Bot profile 的模型反被放行（Kimi R25 review 6163394352 阻断 1）。
+    const probeBotConfig = ctx.matchesBot ? config : undefined;
     // 共享 helper 内部再走 probe 上下文与显式网关/快照边界。
-    return freshClaudeStrictModels(config, ctx.key, process.env);
+    return freshClaudeStrictModels(probeBotConfig, ctx.key, process.env);
   } catch {
     return null;
   }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as registry from '../src/bot-registry.js';
@@ -608,5 +608,40 @@ describe('R24 authorizeSessionPinModel 会话形态边界', () => {
     const ds = sessionFixture();
     expect(authorizeSessionPinModel(ds, 'team-model')).toBeNull();
     expect(authorizeSessionPinModel(ds, 'opus')).toEqual({ reason: 'model_not_in_custom_picker' });
+  });
+});
+
+describe('R26 冻结原生 Claude 会话读写配置根同源', () => {
+  it('agentFrozen 且无会话配置根（matchesBot=false/canProbe=true）时写前复核读会话自身宿主根，不读 Bot profile', () => {
+    // Kimi R25 review 6163394352 阻断 1：原生 /cli 冻结会话不继承 Bot 的
+    // cliConfigDir，卡片读侧以 undefined botConfig 探测宿主根（host-only）；
+    // 写侧若仍传 Bot config 会读到 Bot profile 的 bot-only，造成名单倒置。
+    const botRoot = mkdtempSync(join(tmpdir(), 'pr4370-r26-bot-root-'));
+    const hostHome = mkdtempSync(join(tmpdir(), 'pr4370-r26-host-home-'));
+    writeFileSync(join(botRoot, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'bot-only' }] },
+    }));
+    mkdirSync(join(hostHome, '.claude'), { recursive: true });
+    writeFileSync(join(hostHome, '.claude', 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'host-only' }] },
+    }));
+    bot.cliConfigDir = botRoot;
+    // sessionFixture 默认 agentFrozen:true 且不带 session.cliConfigDir：
+    // ctx = { key:'claude-code', matchesBot:false, canProbe:true, configDir:undefined }。
+    const session = sessionFixture();
+    const savedHome = process.env.HOME;
+    process.env.HOME = hostHome;
+    try {
+      expect(readSessionStrictModels(session)).toEqual(['host-only']);
+      // 卡片列出的会话根声明模型必须可写。
+      expect(authorizeSessionPinModel(session, 'host-only')).toBeNull();
+      // Bot profile 里的模型不属于该冻结会话的配置根，必须拒绝（倒置修复）。
+      expect(authorizeSessionPinModel(session, 'bot-only')).toEqual({ reason: 'config_selection_changed' });
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      rmSync(botRoot, { recursive: true, force: true });
+      rmSync(hostHome, { recursive: true, force: true });
+    }
   });
 });

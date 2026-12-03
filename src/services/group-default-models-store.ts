@@ -13,28 +13,32 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
   const models = parseGroupDefaultModels(raw);
   return configWrites.run(async () => {
     const bot = getBot(appId);
-    // 推理强度的纯函数预检保留在锁外（不依赖 fresh entry）；模型名单校验
-    // 必须在 RMW 回调内对 fresh entry 做（R22），避免等锁期间 settings/
-    // customOnly 翻转后用旧判定落盘。
-    for (const [cli, value] of Object.entries(models)) {
-      const setting = groupModelSettings(value);
-      const effectiveModel = setting.model ?? (cli === bot.config.cliId ? bot.config.model : undefined);
-      if (setting.reasoningEffort && !cliModelSupportsReasoningEffort(cli, effectiveModel, setting.reasoningEffort)) {
-        return { ok: false as const, reason: 'unsupported_reasoning_effort' };
-      }
-    }
-    const result = await rmwBotEntry<ReturnType<typeof normalizeGroupDefaultModels> | 'model_not_in_custom_picker' | 'config_selection_changed'>(appId, entry => {
-      // R24：锁内最终模型策略校验（fresh entry + 统一授权器，覆盖
-      // customOnly 名单与 settings replace 双轴、原生 Claude 形态门控）。
-      // 只校验本次请求相对已持久化群配置实际变更的条目：Dashboard 会提交
-      // 整个 per-chat map，未修改的既有条目（可能是旧策略下持久化的）不得
-      // 阻断无关 CLI 的更新。
+    const result = await rmwBotEntry<
+      ReturnType<typeof normalizeGroupDefaultModels>
+      | 'model_not_in_custom_picker'
+      | 'config_selection_changed'
+      | 'unsupported_reasoning_effort'
+    >(appId, entry => {
+      // R24/R26：锁内对 fresh entry 做最终校验（模型策略 + 推理强度）。
+      // Dashboard 提交整个 per-chat map，先与已持久化条目逐字段 diff：
+      // 未修改的既有条目（可能是旧策略下持久化的，或本身携带当前 effort
+      // 矩阵不支持的组合，如 haiku+high）一律跳过，不得阻断无关 CLI 的
+      // 更新（Kimi R25 review 6163394352 阻断 2）。所有判定都在 RMW 回调
+      // 内对 fresh entry 进行，避免等锁期间配置翻转后用旧判定落盘。
       const existingChat = normalizeGroupDefaultModels(entry.groupDefaultModels)[chatId] ?? {};
       for (const [cli, value] of Object.entries(models)) {
         const setting = groupModelSettings(value);
         const prev = groupModelSettings((existingChat as Record<string, unknown>)[cli] as Parameters<typeof groupModelSettings>[0]);
         const unchanged = prev.model === setting.model && prev.reasoningEffort === setting.reasoningEffort;
         if (unchanged) continue;
+        // 推理强度预检只针对实际变更条目；回退模型用锁内 fresh entry 的
+        // cliId/model（不再用锁外 bot.config 快照）。
+        const effectiveModel = setting.model ?? (cli === entry.cliId ? entry.model : undefined);
+        if (setting.reasoningEffort && !cliModelSupportsReasoningEffort(cli, effectiveModel, setting.reasoningEffort)) {
+          return { write: false, result: 'unsupported_reasoning_effort' };
+        }
+        // 模型名单校验：统一授权器覆盖 customOnly 名单与 settings replace
+        // 双轴、原生 Claude 形态门控。
         const decision = authorizeClaudeModelWrite(entry as BotConfig, cli, setting.model);
         if (!decision.allowed) {
           return { write: false, result: decision.reason };
@@ -49,8 +53,12 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
       return { write: true, result: groups };
     });
     if (!result.ok) return result;
-    // write:false 的策略拒绝经 rmwBotEntry 包成 { ok:true, result:<哨兵> }。
-    if (result.result === 'model_not_in_custom_picker' || result.result === 'config_selection_changed') {
+    // write:false 的策略/强度拒绝经 rmwBotEntry 包成 { ok:true, result:<哨兵> }。
+    if (
+      result.result === 'model_not_in_custom_picker'
+      || result.result === 'config_selection_changed'
+      || result.result === 'unsupported_reasoning_effort'
+    ) {
       return { ok: false as const, reason: result.result };
     }
     bot.config.groupDefaultModels = result.result;

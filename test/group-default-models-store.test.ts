@@ -199,3 +199,43 @@ it('R24: 仅修改 Codex 条目时，未变更的既有 Claude 条目不阻断�
     rmSync(profileDir, { recursive: true, force: true });
   }
 });
+
+it('R26: 未变更条目的推理强度预检不阻断无关 CLI 更新（effort 校验移到变更 diff 之后）', async () => {
+  // Kimi R25 review 6163394352 阻断 2：持久化的 Claude haiku+high 本身是
+  // 不支持的 effort 组合（haiku 不提供任何 reasoning effort），Dashboard
+  // 提交全量 map 且该条目未修改时，锁外全量 effort 预检仍返回
+  // unsupported_reasoning_effort，导致仅改 Codex 的更新不落盘。
+  const customConfig = join(dir, 'bots-r26.json');
+  writeFileSync(customConfig, JSON.stringify([
+    {
+      larkAppId: 'app-b', larkAppSecret: 'test-secret', cliId: 'claude-code',
+      groupDefaultModels: {
+        oc_g: {
+          'claude-code': { model: 'haiku', reasoningEffort: 'high' },
+          codex: { model: 'old-codex' },
+        },
+      },
+    },
+  ]));
+  vi.stubEnv('BOTS_CONFIG', customConfig);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+  const r = await setGroupDefaultModels('app-b', 'oc_g', {
+    codex: { model: 'gpt-team' },
+    'claude-code': { model: 'haiku', reasoningEffort: 'high' },
+  });
+  expect(r).toMatchObject({ ok: true });
+  const disk = JSON.parse(readFileSync(customConfig, 'utf8'))[0];
+  expect(disk.groupDefaultModels.oc_g.codex.model).toBe('gpt-team');
+  // 未变更的 Claude 条目原样保留（包括旧策略下持久化的 effort）。
+  expect(disk.groupDefaultModels.oc_g['claude-code']).toEqual({ model: 'haiku', reasoningEffort: 'high' });
+
+  // 负对照：实际变更的条目携带不支持的 effort 时守卫仍必须拒绝且不落盘
+  // （把已持久化的 haiku+high 改成 haiku+max：haiku 不支持任何 effort）。
+  const diskBeforeReject = readFileSync(customConfig, 'utf8');
+  const r2 = await setGroupDefaultModels('app-b', 'oc_g', {
+    'claude-code': { model: 'haiku', reasoningEffort: 'max' },
+  });
+  expect(r2).toEqual({ ok: false, reason: 'unsupported_reasoning_effort' });
+  expect(readFileSync(customConfig, 'utf8')).toBe(diskBeforeReject);
+});

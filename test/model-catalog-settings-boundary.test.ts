@@ -8,12 +8,13 @@
  */
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
 import { CLAUDE_STATIC_FALLBACK_MARKER, detectClaudeModels, readClaudeReplaceCatalogue, readClaudeSettingsSnapshot } from '../src/adapters/cli/claude-model-catalog.js';
-import { authorizeClaudeModelWrite } from '../src/services/claude-replace-policy.js';
+import { authorizeClaudeModelWrite, freshClaudeStrictModels } from '../src/services/claude-replace-policy.js';
+import { modelCatalogProbeContext } from '../src/dashboard/model-catalog-request.js';
 
 const fsState = vi.hoisted(() => ({
   realReadFileSync: ((..._args: unknown[]) => undefined) as (...args: any[]) => any,
@@ -320,6 +321,42 @@ describe('R24 authorizeClaudeModelWrite 原生 Claude 形态门控', () => {
         .toEqual({ allowed: true });
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('R26 会话冻结形态与 Bot 不匹配时写侧探测根对齐宿主默认根', () => {
+  it('undefined botConfig 的真实 probe 上下文解析宿主根，freshClaudeStrictModels 读同一份 settings', () => {
+    const hostHome = mkdtempSync(join(tmpdir(), 'pr4370-r26-policy-home-'));
+    mkdirSync(join(hostHome, '.claude'), { recursive: true });
+    writeFileSync(join(hostHome, '.claude', 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'host-only' }] },
+    }));
+    const savedHome = process.env.HOME;
+    const savedBase = process.env.ANTHROPIC_BASE_URL;
+    const savedToken = process.env.ANTHROPIC_AUTH_TOKEN;
+    const savedSandbox = process.env.BOTMUX_SANDBOX;
+    process.env.HOME = hostHome;
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      const cleanEnv = { PATH: process.env.PATH, HOME: hostHome, TMPDIR: process.env.TMPDIR };
+      // 卡片读侧在 matchesBot=false 时正是以 undefined botConfig 调 probe。
+      const probe = modelCatalogProbeContext('claude-code', undefined, cleanEnv);
+      expect(probe.canProbe).toBe(true);
+      expect(probe.configDir).toBeUndefined();
+      expect(freshClaudeStrictModels(undefined, 'claude-code', cleanEnv)).toEqual(['host-only']);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedBase !== undefined) process.env.ANTHROPIC_BASE_URL = savedBase;
+      else delete process.env.ANTHROPIC_BASE_URL;
+      if (savedToken !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = savedToken;
+      else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (savedSandbox !== undefined) process.env.BOTMUX_SANDBOX = savedSandbox;
+      else delete process.env.BOTMUX_SANDBOX;
+      rmSync(hostHome, { recursive: true, force: true });
     }
   });
 });
