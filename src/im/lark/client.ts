@@ -2137,18 +2137,20 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; maxBytes?: number }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
   // raw user-token fetch — bypassing the boundary. A core-only bot has no
   // Feishu resource to download; refuse up front.
   assertLarkTransport(larkAppId, 'downloadMessageResource');
+  options?.signal?.throwIfAborted();
   const protection = new ProtectedResultStore(config.session.dataDir);
   if (protection.hasProtection()) {
-    const chatId = await lookupMessageChatId(larkAppId, messageId);
+    const chatId = await lookupMessageChatId(larkAppId, messageId, { signal: options?.signal });
     protection.assertResourceReadable(messageId, fileKey, chatId ?? undefined);
   }
+  options?.signal?.throwIfAborted();
   // Feishu downloads video bodies through the file endpoint.
   const apiType = type === 'video' ? 'file' : type;
   const dir = dirname(savePath);
@@ -2181,16 +2183,18 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   for (const [index, candidateId] of messageIds.entries()) {
     resourceMessageId = candidateId;
     try {
-      await downloadWithAppToken(larkAppId, resourceMessageId, fileKey, apiType, savePath, guard, options?.maxBytes);
-      logger.info(`Downloaded ${type} ${fileKey} → ${savePath}`);
+      await downloadWithAppToken(larkAppId, resourceMessageId, fileKey, apiType, savePath, guard, options?.maxBytes, options?.signal);
+      if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath}`);
       return;
     } catch (appErr: any) {
       // A caller-imposed local limit is not a provider permission failure. Never
       // retry it with another message id or borrow a historical user's token.
+      options?.signal?.throwIfAborted();
       if (appErr instanceof ResourceTooLargeError) throw appErr;
       // SDK errors can contain a one-shot JSON stream. Decode it once for both
       // ownership and size classification.
       const errorCode = await getResourceErrorCode(appErr);
+      options?.signal?.throwIfAborted();
       if (errorCode === 234003) {
         if (index + 1 < messageIds.length) continue;
         // "File not in msg." is not evidence that a personal token is missing.
@@ -2208,8 +2212,9 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
           headers: { Range: `bytes=${start}-${end}` },
           responseType: 'stream',
           timeout: 30_000,
+          signal: options?.signal,
         }), savePath, guard, { maxBytes: options?.maxBytes });
-        logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
+        if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }
       // Passive history is only entitled to the observing app's visibility.
@@ -2306,7 +2311,7 @@ export function assertDownloadDirUnchanged(dir: string, guard: DownloadDirGuard 
   if (guard.root) assertWithinRoot(realpathSync(dir), guard.root, dir);
 }
 
-async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
+async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
   const c = getBotClient(larkAppId);
   // Route through client.request() (empty-GET-body guard) instead of the
   // generated messageResource.get, which sends `{}` as a GET body and trips
@@ -2317,8 +2322,9 @@ async function downloadWithAppToken(larkAppId: string, messageId: string, fileKe
     url: `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}`,
     params: { type },
     responseType: 'stream',
+    signal,
   });
-  await writeResourceToDisk(res, savePath, guard, maxBytes);
+  await writeResourceToDisk(res, savePath, guard, maxBytes, signal);
 }
 
 function resourceDownloadHttpError(message: string, status: number, body: string): Error {
@@ -2427,9 +2433,10 @@ async function writeViaRename(savePath: string, write: (fd: number) => Promise<v
   }
 }
 
-async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
+async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
   await writeViaRename(savePath, async (fd) => {
     if (res instanceof Buffer) {
+      signal?.throwIfAborted();
       if (maxBytes !== undefined && res.length > maxBytes) {
         throw new ResourceTooLargeError(maxBytes, res.length);
       }
@@ -2456,9 +2463,15 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
     // Do not hand `fd` to a WriteStream: pipeline() destroys it on error and
     // closes the descriptor despite autoClose:false, which would double-close
     // (and potentially close a recycled fd belonging to another operation).
+    const cancel = () => {
+      try { stream.destroy?.(); } catch { /* The caller's signal already records cancellation. */ }
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
     let position = 0;
     try {
+      signal?.throwIfAborted();
       for await (const chunk of iterable) {
+        signal?.throwIfAborted();
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
         if (maxBytes !== undefined && position + buffer.length > maxBytes) {
           throw new ResourceTooLargeError(maxBytes, position + buffer.length);
@@ -2466,6 +2479,7 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
         await fdWriteAll(fd, buffer, position);
         position += buffer.length;
       }
+      signal?.throwIfAborted();
     } catch (error) {
       // Abrupt for-await tears down the wrap ADAPTER, but Readable.wrap() never
       // propagates that back to a pipe-only SOURCE (verified on Node/Bun): the
@@ -2489,6 +2503,8 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
         logger.debug('resource download: source destroy after failure was ignored');
       }
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
     }
   }, guard);
 }
