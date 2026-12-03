@@ -1,3 +1,4 @@
+import { recoverEmptyImReply } from '../src/services/im-delivery-recovery.js';
 /**
  * Lifecycle coverage for the independent bottom-of-thread terminal strip.
  * These tests drive the real worker IPC handler so the receipt cannot regress
@@ -369,6 +370,27 @@ describe('independent turn terminal receipt', () => {
       const terminal = terminalMsg(turnId, { sessionId: ds.session.sessionId, outputDisposition: 'empty_answer' });
       return { ds, key, terminal, ledger: new TurnSendLedger(dataDir) };
     }
+
+    it('claims synthesis once across sequential replay and reopening the durable journal', async () => {
+      const { ds, key } = incident('claim_reopen');
+      selectSummary.mockResolvedValue({ kind: 'blocked', reason: 'no_evidence' });
+      let journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+      const publishFinal = vi.fn(async () => {});
+      const run = () => recoverEmptyImReply({ dataDir, key, journal, botOpenId: 'ou_bot',
+        assertCurrent() {}, publishFinal,
+        sink: { kind: 'im', chatId: ds.chatId, chatType: ds.chatType, answerRequired: true, recoverEmptyReply: true,
+          context: { target: original, requesterOpenId: participant, requesterIsBot: false, sourceMessageId: key.turnId } } });
+      expect(await run()).toEqual({ kind: 'unavailable' });
+      expect(readEvidence).toHaveBeenCalledTimes(1);
+      expect(selectSummary).toHaveBeenCalledTimes(1);
+      expect(await run()).toEqual({ kind: 'unavailable' });
+      journal.close();
+      journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+      expect(await run()).toEqual({ kind: 'unavailable' });
+      expect(readEvidence).toHaveBeenCalledTimes(1);
+      expect(selectSummary).toHaveBeenCalledTimes(1);
+      expect(publishFinal).not.toHaveBeenCalled();
+    });
 
     it('keeps native completion but records failed delivery for a partial recovery, once on the frozen topic', async () => {
       const { ds, key, terminal, ledger } = incident('partial');

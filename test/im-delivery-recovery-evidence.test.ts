@@ -196,6 +196,51 @@ describe('recovery evidence from original IM and native receipts', () => {
       [record('turn_context', { turn_id: nativeId, thread_id: 'wrong', model: 'other-model' })],
     ]) expect((await run(rows))?.model).toBeUndefined();
   });
+  it.each(['bot', 'app'] as const)('rejects a committed %s sender before native evidence is read', async type => {
+    stage({ sender: { type, openId: 'ou_author' } }); commit();
+    appendFileSync(rollout, asJsonl(transcriptTurn(nativeId, original)));
+    expect(readImDeliveryRecoveryOrigin(query)).toBeUndefined();
+    expect(await readImDeliveryRecoveryEvidence(query)).toBeUndefined();
+  });
+
+  it('selects the last phase-less assistant only at its completed matching root boundary', async () => {
+    stage(); commit();
+    const message = (id: string, text: string, owner = nativeId, changes: Record<string, unknown> = {}) =>
+      record('response_item', { id, type: 'message', role: 'assistant', status: 'completed',
+        internal_chat_message_metadata_passthrough: { turn_id: owner },
+        content: [{ type: 'output_text', text, annotations: [] }], ...changes });
+    const final = '配置差异已确认，两个版本采用不同的默认值。';
+    const before = message('preamble', '先检查配置差异。');
+    const answer = message('answer', final);
+    const tool = record('response_item', { type: 'function_call', name: 'exec_command', call_id: 'call-1', arguments: '{}' });
+    const cases: Array<{ rows: unknown[]; terminal?: unknown; expected?: string }> = [
+      { rows: [before, tool, answer], expected: final },
+      { rows: [before, answer, answer], expected: final },
+      { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'answer',
+        content: [{ type: 'Text', text: final }] } })], expected: final },
+      { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'answer' } })], expected: final },
+      { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'another' } })] },
+      { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'answer', content: 'different' } })] },
+      { rows: [answer, event('item_completed', nativeId, { item: { type: 'AgentMessage', id: 'answer', delivery: 'async' } })] },
+      { rows: [before, tool] },
+      { rows: [before, message('comment', '仍在检查。', nativeId, { phase: 'commentary' })] },
+      { rows: [before, message('unsafe', 'Authorization: Bearer private')] },
+      { rows: [message('foreign', final, 'another-turn')] },
+      { rows: [answer], terminal: event('turn_aborted', nativeId) },
+      { rows: [answer], terminal: event('task_complete', 'another-turn') },
+      { rows: [answer], terminal: event('task_complete', nativeId, { last_agent_message: 'native publisher owns this' }) },
+    ];
+    for (const scenario of cases) {
+      writeFileSync(rollout, asJsonl([record('session_meta', { id: cliSessionId }),
+        ...transcriptTurn(nativeId, original).slice(0, -1), ...scenario.rows,
+        scenario.terminal ?? event('task_complete', nativeId, { last_agent_message: null })]));
+      const facts = (await readImDeliveryRecoveryEvidence(query))?.summaryInput.approvedFacts ?? [];
+      const complete = facts.filter(f => f.kind === 'verified_result' && f.receipt.scope === 'requested_result');
+      expect(complete).toEqual(scenario.expected ? [{ sourceTurnId: query.turnId, kind: 'verified_result',
+        receipt: { scope: 'requested_result', finding: scenario.expected } }] : []);
+    }
+  });
+
   it('returns only the exact original assistant final when the completed root lost its text', async () => {
     stage(); commit(); reply('om_progress', '已展开排查', 'own');
     const final = (id: string, text: string, phase = 'final_answer', owner = nativeId) => record('response_item', {

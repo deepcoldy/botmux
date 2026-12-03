@@ -191,7 +191,7 @@ async function nativeTurnEvidence(anchors: Anchor[], codexHome?: string): Promis
   if (!path) return;
   const sessionId = latest.cliSessionId;
   let headerSeen = false;
-  let current: { id: string; matched: boolean; commands: Map<string, boolean>; facts: Set<QueryFact>; models: Set<string | undefined>; final?: { id: string; text: string }; invalidFinal?: boolean } | undefined;
+  let current: { id: string; matched: boolean; commands: Map<string, boolean>; facts: Set<QueryFact>; models: Set<string | undefined>; final?: { id: string; text: string }; phaseLessFinal?: { id: string; text: string }; invalidFinal?: boolean } | undefined;
   let result: NativeTurnEvidence | undefined;
   let matches = 0;
   // Only the trusted session header, original input hash, root turn boundaries
@@ -204,9 +204,25 @@ async function nativeTurnEvidence(anchors: Anchor[], codexHome?: string): Promis
         headerSeen = true;
         return;
       }
-      if (!['"final_answer"', '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"', '"CommandExecution"', '"user"'].some(key => line.includes(key))) return;
+      if (!['"response_item"', '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"', '"CommandExecution"', '"item_started"', '"item_completed"', '"user"'].some(key => line.includes(key))) return;
       const entry = JSON.parse(line);
       const p = entry.payload;
+      // A phase-less assistant is a candidate, not a terminal. Any subsequent
+      // work or non-final assistant invalidates a preamble; only task_complete
+      // for this exact root can make the final candidate eligible for recovery.
+      const candidate = current?.phaseLessFinal;
+      const item = p.item;
+      const sameMessageCompletion = p.type === 'item_completed' && candidate
+        && item?.type === 'AgentMessage' && item.id === candidate.id
+        && item.delivery !== 'async' && !item.questions
+        && (item.phase == null || item.phase === 'final_answer')
+        && (item.content === undefined || item.content === candidate.text
+          || (Array.isArray(item.content) && item.content.length === 1
+            && item.content[0]?.type === 'Text' && item.content[0].text === candidate.text));
+      if (current && ((entry.type === 'response_item'
+        && !(p.type === 'message' && p.role === 'assistant' && p.phase == null))
+        || (entry.type === 'event_msg' && p.turn_id === current.id
+          && (p.type === 'item_started' || p.type === 'item_completed') && !sameMessageCompletion))) current.phaseLessFinal = undefined;
       if (entry.type === 'event_msg' && p.type === 'task_started') {
         if (current?.matched) throw Error('missing terminal');
         const root = p.root_turn_id ?? p.turn_attribution?.root_turn_id;
@@ -225,10 +241,14 @@ async function nativeTurnEvidence(anchors: Anchor[], codexHome?: string): Promis
           matches++;
         }
       } else if (current?.matched && entry.type === 'response_item'
-        && p.type === 'message' && p.role === 'assistant' && p.phase === 'final_answer') {
+        && p.type === 'message' && p.role === 'assistant' && (p.phase === 'final_answer' || p.phase == null)) {
         const owner = p.internal_chat_message_metadata_passthrough?.turn_id;
         const answer = owner === current.id ? nativeAnswer(p) : undefined;
-        if (!answer || (current.final && (current.final.id !== answer.id || current.final.text !== answer.text))) {
+        if (p.phase == null) {
+          // Select the last candidate inside the completed root, never an
+          // earlier safe message when the last message is unsafe or unowned.
+          current.phaseLessFinal = answer;
+        } else if (!answer || (current.final && (current.final.id !== answer.id || current.final.text !== answer.text))) {
           current.invalidFinal = true;
         } else {
           current.final = answer;
@@ -241,7 +261,7 @@ async function nativeTurnEvidence(anchors: Anchor[], codexHome?: string): Promis
             const model = current.models.size === 1 ? [...current.models][0] : undefined;
             const last = p.last_agent_message;
             const finalText = !current.invalidFinal && (last == null || (typeof last === 'string' && !last.trim()))
-              ? current.final?.text : undefined;
+              ? (current.final ?? current.phaseLessFinal)?.text : undefined;
             result = { succeeded: statuses.filter(Boolean).length, failed: statuses.filter(ok => !ok).length,
               facts: current.facts, ...(model ? { model } : {}), ...(finalText ? { finalText } : {}) };
           }
