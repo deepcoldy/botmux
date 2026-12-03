@@ -110,6 +110,8 @@ export interface WriteInputContext {
    * Returning false vetoes the paste when the worker's generation became stale. */
   beforeSubmit?: () => boolean | void;
   onInputPrepared?: (content: string) => void;
+  /** Transport acknowledged both paste and submit key; not a native receipt. */
+  onPasteAcknowledged?: () => void;
   /** Durable replay identity. Runner adapters may forward this with turnId so
    * late output from an older attempt cannot settle its successor. */
   dispatchAttempt?: number;
@@ -1444,6 +1446,8 @@ export interface StructuredBridgeDrainContext {
   adoptMode: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
+  /** The worker may have tagged managed raw-PTY Cursor inputs. */
+  cursorInputMarkers?: boolean;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */

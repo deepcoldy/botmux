@@ -516,6 +516,36 @@ describe('Agent Workbench components', () => {
     act(() => renderer.unmount());
   });
 
+  it('dedupes repeated locate activations while the same session request is in flight', async () => {
+    // e2e 钉住真实浏览器里 pending 时按钮 disabled；这里直接调 onClick，覆盖绕过
+    // DOM 禁用态的重复激活（键盘/程序化），钉住列表级在途集合的重入守卫。
+    let resolveLocate: (() => void) | undefined;
+    const locateSession = vi.fn(() => new Promise<void>(resolve => { resolveLocate = resolve; }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(
+        kindSession({ chatType: 'thread', scope: 'thread' }),
+        { api: { ...api, locateSession } },
+      )));
+    });
+    const locateButton = () => locateButtons(renderer)[0];
+    await act(async () => { locateButton().props.onClick({ stopPropagation() {} }); });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(textOf(locateButton())).toBe('发送中');
+    // 首次请求未结算时重复激活同一个 handler：在途集合必须挡住后续调用。
+    await act(async () => {
+      locateButton().props.onClick({ stopPropagation() {} });
+      locateButton().props.onClick({ stopPropagation() {} });
+    });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(locateButton().props.disabled).toBe(true);
+    // 结算后只进入确认冷却，不补发请求。
+    await act(async () => { resolveLocate?.(); });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(textOf(locateButton())).toBe('已发送');
+    act(() => renderer.unmount());
+  });
+
   it('binds a preview descriptor to the selected session and shows the weak-overlay boundary', async () => {
     const selected = sessions(1)[0];
     let renderer!: TestRenderer.ReactTestRenderer;

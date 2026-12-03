@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, openSync, unlinkSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, openSync, unlinkSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
@@ -235,6 +235,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     promptId = id;
     promptText = params.prompt[0].text;
     if (promptText === 'hang') continue;
+    if (promptText.startsWith('wait-file:')) {
+      const target = promptText.slice('wait-file:'.length);
+      const timer = setInterval(() => {
+        if (existsSync(target)) {
+          clearInterval(timer);
+          complete('wait-file-released');
+        }
+      }, 20);
+      continue;
+    }
     if (promptText === 'hang-with-cot') {
       // Emit an unclosed tool call plus a boundary-less thought stuck in the
       // buffer, then hang until the runner cancels: a cancelled turn must not

@@ -106,10 +106,12 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
     if (typeof raw[key] === 'string' && raw[key].trim()) identity[key] = raw[key].trim();
   }
   const extensionSegments = normalizeExtensionSegments(raw.extensionSegments);
+  const credits = nonNegativeFinite(raw.credits) && raw.credits > 0 ? raw.credits : undefined;
   return {
     context,
     tokens,
     ...(quota ? { quota } : {}),
+    ...(credits !== undefined ? { credits } : {}),
     ...(extensionSegments ? { extensionSegments } : {}),
     ...identity,
   };
