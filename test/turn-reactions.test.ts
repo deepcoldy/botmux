@@ -50,8 +50,11 @@ vi.mock('../src/core/turn-cli-identity.js', async () => {
 });
 
 import { getBot, registerBot } from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { noteTurnReceived, __testOnly_claimNewDaemonSession as claimNewDaemonSession } from '../src/daemon.js';
 import { OncallGroupStore } from '../src/services/oncall-group-store.js';
+import { getSubstituteRoute, recordSubstituteRoute, recordSubstituteRouteReply } from '../src/services/substitute-route-audit.js';
 import * as sessionStore from '../src/services/session-store.js';
 import {
   initWorkerPool,
@@ -126,6 +129,29 @@ describe('two-phase turn reactions', () => {
     await noteTurnReceived(ds, 'om_newquestion');
     expect(store.registerTurn(APP, ds.session.sessionId, 'om_newquestion')).toBe(1);
     expect(store.registerTurn(APP, ds.session.sessionId, 'om_secondquestion')).toBe(2);
+  });
+
+  it('binds substitute audit to the accepted session after a registration collision', async () => {
+    const appId = 'cli_audit_claim';
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'claude-code', allowedUsers: ['ou_fixture'] });
+    const canonical = makeDs({ larkAppId: appId, chatType: 'group' });
+    const scratch = makeDs({ larkAppId: appId, chatType: 'group' });
+    const dataDir = config.session.dataDir;
+    const messageId = 'om_question';
+    const registry = new Map<string, DaemonSession>();
+    expect((await claimNewDaemonSession(registry, canonical)).accepted).toBe(true);
+    recordSubstituteRoute(dataDir, appId, {
+      messageId, chatId: canonical.chatId, reason: 'classifier_handle', ignored: false,
+    });
+    beginReplyTargetTurn(scratch, messageId, messageId, undefined, { substitute: true, sourceMessageId: messageId });
+    expect(await claimNewDaemonSession(registry, scratch)).toMatchObject({ accepted: false, owner: canonical });
+    expect(getSubstituteRoute(dataDir, appId, messageId)).toMatchObject({ status: 'passed', sessionId: null });
+    beginReplyTargetTurn(canonical, messageId, messageId, undefined, { substitute: true, sourceMessageId: messageId });
+    await noteTurnReceived(canonical, messageId);
+    recordSubstituteRouteReply(dataDir, appId, canonical.chatId, canonical.session.sessionId, messageId, 'om_final');
+    expect(getSubstituteRoute(dataDir, appId, messageId)).toMatchObject({
+      status: 'answered', sessionId: canonical.session.sessionId, replyMessageId: 'om_final',
+    });
   });
 
   it('用户身份刷新期间展示收到表情，身份就绪后完成接收登记', async () => {
