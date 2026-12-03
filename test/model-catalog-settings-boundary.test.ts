@@ -304,3 +304,22 @@ describe('R23 authorizeClaudeModelWrite 统一写入授权', () => {
     expect(authorizeClaudeModelWrite(bot, 'codex', 'gpt-5')).toEqual({ allowed: true });
   });
 });
+
+describe('R24 authorizeClaudeModelWrite 原生 Claude 形态门控', () => {
+  it('Codex 选择键即使存在 Claude replace settings 也放行（不被无关名单拒绝）', () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr4370-r24-codex-gate-'));
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+    }));
+    try {
+      // bot 配置带 Claude profile 目录，但写入键是 codex：形态门控先于快照读取。
+      const bot = { cliId: 'codex' as const, cliConfigDir: root };
+      expect(authorizeClaudeModelWrite(bot, 'codex', 'gpt-5')).toEqual({ allowed: true });
+      // wrapper 形态的 claude 键同样不套用原生 replace。
+      expect(authorizeClaudeModelWrite({ cliId: 'claude-code' as const, wrapperCli: 'ttadk-x' }, 'ttadk-x-claude', 'opus'))
+        .toEqual({ allowed: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

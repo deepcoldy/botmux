@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as registry from '../src/bot-registry.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, readSessionStrictModels, resolveConsistentDefaultPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, authorizeSessionPinModel, readSessionStrictModels, resolveConsistentDefaultPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
 
 const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
@@ -590,5 +590,23 @@ describe('R20 readSessionStrictModels CLI/账户边界', () => {
       rmSync(profileA, { recursive: true, force: true });
       rmSync(profileB, { recursive: true, force: true });
     }
+  });
+});
+
+describe('R24 authorizeSessionPinModel 会话形态边界', () => {
+  it('adopt 会话即使 Bot customModelsOnly 也不套用 Bot 名单（放行给 pin 写入器）', () => {
+    bot.customModelsOnly = true;
+    bot.customModels = ['team-model'];
+    const ds = sessionFixture();
+    (ds as any).adoptedFrom = { cliId: 'claude-code' };
+    expect(authorizeSessionPinModel(ds, 'external-model')).toBeNull();
+  });
+
+  it('匹配的原生 Claude 会话在 customOnly 下按 Bot custom 名单拒绝', () => {
+    bot.customModelsOnly = true;
+    bot.customModels = ['team-model'];
+    const ds = sessionFixture();
+    expect(authorizeSessionPinModel(ds, 'team-model')).toBeNull();
+    expect(authorizeSessionPinModel(ds, 'opus')).toEqual({ reason: 'model_not_in_custom_picker' });
   });
 });

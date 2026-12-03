@@ -3,13 +3,10 @@ import { groupModelSettings } from '../core/group-default-models.js';
 import { AsyncSerialQueue } from '../utils/async-serial-queue.js';
 import { getBot, type BotConfig } from '../bot-registry.js';
 import { normalizeGroupDefaultModels, parseGroupDefaultModels } from '../core/group-default-models.js';
-import { normalizeCustomModels } from '../core/model-value-pattern.js';
 import { rmwBotEntry } from './config-store.js';
-import { freshClaudeStrictModels } from './claude-replace-policy.js';
+import { authorizeClaudeModelWrite } from './claude-replace-policy.js';
 
 const configWrites = new AsyncSerialQueue();
-
-type GroupModelPolicyRejection = 'model_not_in_custom_picker' | 'config_selection_changed';
 
 export async function setGroupDefaultModels(appId: string, chatId: string, raw: unknown) {
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(chatId)) throw new Error('invalid_chat_id');
@@ -26,22 +23,21 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
         return { ok: false as const, reason: 'unsupported_reasoning_effort' };
       }
     }
-    const result = await rmwBotEntry<ReturnType<typeof normalizeGroupDefaultModels> | GroupModelPolicyRejection>(appId, entry => {
-      // R22：锁内最终模型策略校验（fresh entry）。
+    const result = await rmwBotEntry<ReturnType<typeof normalizeGroupDefaultModels> | 'model_not_in_custom_picker' | 'config_selection_changed'>(appId, entry => {
+      // R24：锁内最终模型策略校验（fresh entry + 统一授权器，覆盖
+      // customOnly 名单与 settings replace 双轴、原生 Claude 形态门控）。
+      // 只校验本次请求相对已持久化群配置实际变更的条目：Dashboard 会提交
+      // 整个 per-chat map，未修改的既有条目（可能是旧策略下持久化的）不得
+      // 阻断无关 CLI 的更新。
+      const existingChat = normalizeGroupDefaultModels(entry.groupDefaultModels)[chatId] ?? {};
       for (const [cli, value] of Object.entries(models)) {
         const setting = groupModelSettings(value);
-        if (cli !== 'claude-code' || !setting.model) continue;
-        if (entry.customModelsOnly === true) {
-          // Bot 级 custom-only 独占轴：群默认模型也必须在 Bot customModels 内。
-          if (!normalizeCustomModels(entry.customModels)?.includes(setting.model)) {
-            return { write: false, result: 'model_not_in_custom_picker' as const };
-          }
-        } else {
-          // settings replace 权威名单（probe/canProbe/显式网关边界同源）。
-          const strict = freshClaudeStrictModels(entry as BotConfig, cli, process.env);
-          if (strict && !strict.includes(setting.model)) {
-            return { write: false, result: 'config_selection_changed' as const };
-          }
+        const prev = groupModelSettings((existingChat as Record<string, unknown>)[cli] as Parameters<typeof groupModelSettings>[0]);
+        const unchanged = prev.model === setting.model && prev.reasoningEffort === setting.reasoningEffort;
+        if (unchanged) continue;
+        const decision = authorizeClaudeModelWrite(entry as BotConfig, cli, setting.model);
+        if (!decision.allowed) {
+          return { write: false, result: decision.reason };
         }
       }
       const groups = normalizeGroupDefaultModels(entry.groupDefaultModels);

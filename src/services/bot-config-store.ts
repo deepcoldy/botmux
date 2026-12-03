@@ -761,11 +761,14 @@ async function applyConfigFieldInternal(
     // CLI 形态复核，堵住 Codex→Claude 时旧 opus 在 replace 名单外被保留。
     const modelPolicyWrite = spec.configKey === 'model' || spec.kind === 'cli';
     const targetCliId = spec.kind === 'cli' ? nextCliId : currentCliId;
-    const targetWrapper = spec.kind === 'cli' && cliSelection
-      ? (cliSelection.wrapperCli ?? (typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined))
+    // R24：cli 写入且解析到选择项时，目标形态以选择项自身字段为准——
+    // wrapped→原生切换时选择项 wrapperCli 为 undefined，不得用 entry 旧
+    // wrapper 回退（否则校验被跳过，随后写入又删除 wrapper，名单外 model 残留）。
+    const targetWrapper = spec.kind === 'cli'
+      ? (cliSelection ? cliSelection.wrapperCli : (typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined))
       : (typeof entry.wrapperCli === 'string' ? entry.wrapperCli : undefined);
-    const targetLaunchMode = spec.kind === 'cli' && cliSelection
-      ? (cliSelection.cliLaunchMode ?? entry.cliLaunchMode)
+    const targetLaunchMode = spec.kind === 'cli'
+      ? (cliSelection ? cliSelection.cliLaunchMode : entry.cliLaunchMode)
       : entry.cliLaunchMode;
     if (modelPolicyWrite && nextModel
       && targetCliId === 'claude-code'

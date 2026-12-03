@@ -9,7 +9,7 @@ import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { staticModelChoices, mergeModelChoices, detectModelCatalog } from '../../services/model-catalog.js';
 import { modelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
-import { freshClaudeStrictModels } from '../../services/claude-replace-policy.js';
+import { freshClaudeStrictModels, authorizeClaudeModelWrite } from '../../services/claude-replace-policy.js';
 import { isTtadkWrapper, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { cliHasNoRawPassthroughSurface } from '../../core/passthrough-commands.js';
@@ -276,6 +276,33 @@ export function readSessionStrictModels(ds: DaemonSession): readonly string[] | 
     }
     // 共享 helper 内部再走 probe 上下文与显式网关/快照边界。
     return freshClaudeStrictModels(config, ctx.key, process.env);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 会话 modelPin 写入的统一授权（R24）：供 /modelpin 直接命令与卡片路径复用。
+ * 严格遵循会话自身的 adopt/绑定/冻结 profile 形态——非原生 Claude、
+ * ctx.canProbe=false（adopt/隔离/目录不匹配）一律放行给 pin 写入器既有的
+ * 校验；customModelsOnly 仅在会话形态与 Bot 匹配时套用 Bot custom 名单，
+ * 避免对 adopt 会话误约束。返回 null 表示放行，否则返回拒绝原因。
+ */
+export function authorizeSessionPinModel(
+  ds: DaemonSession,
+  model: string,
+): { reason: 'model_not_in_custom_picker' | 'config_selection_changed' } | null {
+  try {
+    const config = getBot(ds.larkAppId).config;
+    const ctx = sessionModelCatalogueContext(ds, config);
+    if (ctx.key !== 'claude-code' || !ctx.canProbe) return null;
+    if (config.customModelsOnly === true && pickerUsesBotModels(config, ctx.matchesBot)) {
+      const decision = authorizeClaudeModelWrite(config, ctx.key, model);
+      return decision.allowed ? null : { reason: decision.reason };
+    }
+    const strict = readSessionStrictModels(ds);
+    if (strict && !strict.includes(model)) return { reason: 'config_selection_changed' };
+    return null;
   } catch {
     return null;
   }

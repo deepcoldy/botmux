@@ -3274,6 +3274,46 @@ describe('bot-config store', () => {
       rmSync(profileDir, { recursive: true, force: true });
     }
   });
+
+  it('R24: wrapped Claude 切回原生时不得用旧 wrapper 跳过 replace 校验', async () => {
+    const profileDir = mkdtempSync(join(tmpdir(), 'botmux-r24-wrap-switch-'));
+    writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'custom-model' }] },
+    }));
+    const saved = {
+      base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX,
+    };
+    delete process.env.ANTHROPIC_BASE_URL;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    delete process.env.BOTMUX_SANDBOX;
+    try {
+      // 起始为 wrapped Claude（旧 wrapper），保留名单外 gateway-only model。
+      const { store } = await loaded({
+        cliId: 'claude-code', wrapperCli: 'some-gateway-wrapper', model: 'gateway-only', cliConfigDir: profileDir,
+      });
+      // 切到原生 claude-code 选择项：旧 wrapper 不得回退，名单外保留 model 应被拒。
+      const rejected = await store.applyConfigField('app_default', store.findConfigField('cli')!, 'claude-code');
+      expect(rejected).toMatchObject({ ok: false, reason: 'config_selection_changed' });
+      const disk = readConfig();
+      expect(disk.wrapperCli).toBe('some-gateway-wrapper');
+      expect(disk.model).toBe('gateway-only');
+
+      // 保留 model 在名单内时切换成功且 wrapper 被清除。
+      const { store: store2 } = await loaded({
+        cliId: 'claude-code', wrapperCli: 'some-gateway-wrapper', model: 'custom-model', cliConfigDir: profileDir,
+      });
+      const ok = await store2.applyConfigField('app_default', store2.findConfigField('cli')!, 'claude-code');
+      expect(ok).toMatchObject({ ok: true });
+      expect(readConfig().cliId).toBe('claude-code');
+      expect(readConfig().wrapperCli).toBeUndefined();
+      expect(readConfig().model).toBe('custom-model');
+    } finally {
+      if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base; else delete process.env.ANTHROPIC_BASE_URL;
+      if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+      if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox; else delete process.env.BOTMUX_SANDBOX;
+      rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('codexProfile cross-field gate across generic write surfaces (#2037)', () => {

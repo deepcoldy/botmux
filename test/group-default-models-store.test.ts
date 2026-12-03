@@ -163,3 +163,39 @@ it('R22: 群默认写入在 customModelsOnly 下按 Bot custom 名单校验，�
     rmSync(profileDir, { recursive: true, force: true });
   }
 });
+
+it('R24: 仅修改 Codex 条目时，未变更的既有 Claude 条目不阻断群默认写入', async () => {
+  const profileDir = mkdtempSync(join(tmpdir(), 'botmux-group-r24-'));
+  writeFileSync(join(profileDir, 'settings.json'), JSON.stringify({
+    modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'settings-model' }] },
+  }));
+  const customConfig = join(dir, 'bots-r24.json');
+  writeFileSync(customConfig, JSON.stringify([
+    {
+      larkAppId: 'app-b', larkAppSecret: 'test-secret', cliId: 'claude-code',
+      cliConfigDir: profileDir, customModelsOnly: true, customModels: ['team-model'],
+      groupDefaultModels: { oc_g: { 'claude-code': { model: 'opus' }, codex: { model: 'old-codex' } } },
+    },
+  ]));
+  vi.stubEnv('BOTS_CONFIG', customConfig);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+  const saved = { base: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN, sandbox: process.env.BOTMUX_SANDBOX };
+  delete process.env.ANTHROPIC_BASE_URL; delete process.env.ANTHROPIC_AUTH_TOKEN; delete process.env.BOTMUX_SANDBOX;
+  try {
+    // Claude 条目与持久化一致（未修改）→ 跳过策略；仅 Codex 变更。
+    const r = await setGroupDefaultModels('app-b', 'oc_g', {
+      codex: { model: 'gpt-team' },
+      'claude-code': { model: 'opus' },
+    });
+    expect(r).toMatchObject({ ok: true });
+    const disk = JSON.parse(readFileSync(customConfig, 'utf8'))[0];
+    expect(disk.groupDefaultModels.oc_g.codex.model).toBe('gpt-team');
+    expect(disk.groupDefaultModels.oc_g['claude-code'].model).toBe('opus');
+  } finally {
+    if (saved.base !== undefined) process.env.ANTHROPIC_BASE_URL = saved.base; else delete process.env.ANTHROPIC_BASE_URL;
+    if (saved.token !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = saved.token; else delete process.env.ANTHROPIC_AUTH_TOKEN;
+    if (saved.sandbox !== undefined) process.env.BOTMUX_SANDBOX = saved.sandbox; else delete process.env.BOTMUX_SANDBOX;
+    rmSync(profileDir, { recursive: true, force: true });
+  }
+});
