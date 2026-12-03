@@ -485,7 +485,7 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
 
 function submitJobFor(
   session: Session, state: SessionTagState, cfg: SessionTagConfig, env: SessionTagSubmitEnv,
-  priority: SubmitJob['priority'],
+  priority: SubmitJob['priority'], workingDirOverride?: string,
 ): SubmitJob {
   return {
     priority,
@@ -493,10 +493,11 @@ function submitJobFor(
     nonce: state.nonce,
     seq: state.seq,
     command: cfg.submitCommand,
-    payload: buildSessionTagPayload('submit', session, state.workingDir ?? session.workingDir ?? '', {
-      selection: state.selection,
-      seq: state.seq,
-    }),
+    payload: buildSessionTagPayload('submit', session,
+      workingDirOverride ?? state.workingDir ?? session.workingDir ?? '', {
+        selection: state.selection,
+        seq: state.seq,
+      }),
     timeoutMs: cfg.timeoutMs ?? SESSION_TAG_DEFAULT_TIMEOUT_MS,
     env,
   };
@@ -513,11 +514,14 @@ export function resubmitPendingSessionTag(
     /** 提交结束时找活会话（activeSessions / ds.session 现取）；找不到再查库。别钉住传进来的
      *  这个对象：ds.session 可能已被换成新对象（principal-lane hydrate 等），钉住会整行回写旧行。 */
     findLive?: (sessionId: string) => Session | undefined;
+    /** Resolve the effective working dir (same layering as the options payload)
+     *  for old states without a workingDir snapshot and an unset raw workingDir. */
+    resolveWorkingDir?: (session: Session) => string;
   } = {},
 ): boolean {
   const state = session.sessionTag;
   if (!state || state.seq <= (state.submittedSeq ?? 0)) return false;
-  const { getConfig, findLive, ...envOverrides } = overrides;
+  const { getConfig, findLive, resolveWorkingDir, ...envOverrides } = overrides;
   const cfg = (getConfig ?? configFor)(session.larkAppId ?? '');
   if (!cfg) return false;
   const env: SessionTagSubmitEnv = {
@@ -525,8 +529,11 @@ export function resubmitPendingSessionTag(
     resolve: id => findLive?.(id) ?? sessionStore.getSession(id),
     ...envOverrides,
   };
+  // Snapshot (new cards) > pinned raw workingDir > daemon/bot default ladder
+  // resolver (restore of pre-snapshot states) > empty.
+  const workingDir = state.workingDir || session.workingDir || resolveWorkingDir?.(session) || '';
   logger.info(`[session-tag:${session.sessionId.slice(0, 8)}] resubmitting #${state.seq} (last delivered #${state.submittedSeq ?? 0})`);
-  enqueueSubmit(submitJobFor(session, state, cfg, env, 'backlog'));
+  enqueueSubmit(submitJobFor(session, state, cfg, env, 'backlog', workingDir));
   return true;
 }
 

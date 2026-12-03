@@ -1870,4 +1870,21 @@ describe('P2 acceptance matrix: clear durability and workingDir sources', () => 
     await tick();
     expect((run.mock.calls[0]![1] as Record<string, unknown>).working_dir).toBe('/snapshot/cwd');
   });
+
+  it('restore/backlog uses the injected resolver when snapshot and raw workingDir are empty', async () => {
+    // P2 boundary (PR #4482 review 6173881101): pre-snapshot states with
+    // session.workingDir='' must not send working_dir:'' on restore; the daemon
+    // injects the same getSessionWorkingDir layering used by the options payload.
+    const session = baseSession({
+      workingDir: '',
+      sessionTag: stateFor({ seq: 1, selection: { path: ['a'], toggles: {} } }),
+    });
+    const run = vi.fn(async () => ({ ok: true }));
+    resubmitPendingSessionTag(session, {
+      getConfig: () => cfg, run, sleep: async () => {}, patchCard: vi.fn(async () => {}), persist: vi.fn(),
+      resolveWorkingDir: () => '/bot/default/ladder',
+    });
+    await tick();
+    expect((run.mock.calls[0]![1] as Record<string, unknown>).working_dir).toBe('/bot/default/ladder');
+  });
 });

@@ -1668,7 +1668,17 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
       if (ds.larkAppId !== opts.larkAppId || !ds.session.crossPrincipalInterruptions?.length) continue;
       void driveCrossPrincipalInterruptions(ds);
     }
-    resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId);
+    resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId, {
+      // Old tag states may lack the workingDir snapshot and have an unset raw
+      // workingDir; resolve the same effective directory layering as the options
+      // payload so restore/backlog submit and options share one working_dir.
+      resolveWorkingDir: (session) => {
+        for (const ds of activeSessions.values()) {
+          if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
+        }
+        return getSessionWorkingDir({ larkAppId: opts.larkAppId } as DaemonSession);
+      },
+    });
   });
   return quarantineNotices;
 }
