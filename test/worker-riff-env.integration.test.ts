@@ -294,6 +294,10 @@ describe('Riff worker session environment', () => {
             // the bot turned hideLocalAddresses on, the raw riff env tries to
             // turn it off in the remote pane. The host re-freeze must win.
             BOTMUX_HIDE_LOCAL_ADDRESSES: '0',
+            // Same stale/forged attempt against the host-owned session tag path:
+            // the init carries the authoritative JSON path; the raw riff env
+            // merges last and must not override the host re-freeze.
+            BOTMUX_SESSION_TAG_PATH: '["stale-forged"]',
             ...(rootMessageId.startsWith('ml:') ? { BOTMUX_ROOT_MESSAGE_ID: 'om_wrong', BOTMUX_CHAT_ID: 'oc_wrong', BOTMUX_SESSION_SCOPE: 'chat' } : {}),
           },
         },
@@ -323,6 +327,15 @@ describe('Riff worker session environment', () => {
           theme: 'minimal',
           layoutTags: { blocked: '请处理' },
         },
+        sessionTag: {
+          nonce: 'n-riff-env',
+          messageId: 'om_riff_card',
+          options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+          selection: { path: ['proj-a', 'core'], toggles: {} },
+          seq: 1,
+          submittedSeq: 1,
+          sentAt: '2026-12-03T00:00:00.000Z',
+        },
       };
       child.send(init);
 
@@ -343,6 +356,10 @@ describe('Riff worker session environment', () => {
       expect(request.config?.userPrompt).not.toContain('<botmux_host_tools>');
       expect(request.config?.env?.BOTMUX_OWNER_OPEN_ID).toBe('ou_authenticated_owner');
       expect(request.config?.env?.__OWNER_OPEN_ID).toBe('ou_authenticated_owner');
+      // The session attribution path is host-owned and re-frozen after the raw
+      // riff env merge; the stale backendConfig.env '["stale-forged"]' must not
+      // reach the remote sandbox.
+      expect(request.config?.env?.BOTMUX_SESSION_TAG_PATH).toBe('["proj-a","core"]');
       // The workflow kill-switch is host-resolved and re-frozen after the merge:
       // the host is explicitly forced ON (BOTMUX_WORKFLOW_ENABLED=true in the
       // worker env), so the stale backendConfig.env `false` must NOT survive

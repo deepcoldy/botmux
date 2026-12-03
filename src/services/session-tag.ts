@@ -571,8 +571,16 @@ export async function offerSessionTagOnSpawn(
       sentAt: new Date().toISOString(),
     };
     // 先落草稿（带 nonce、messageId 为空）再发卡：卡片一出现就可能被点，回调要能认出它。
+    const previousTagBeforeDraft = session.sessionTag;
     session.sessionTag = draft;
-    deps.persist(session);
+    try {
+      deps.persist(session);
+    } catch (err) {
+      // 草稿未落盘：回滚内存到写入前状态（首次发卡时为 undefined），不发孤儿卡。
+      session.sessionTag = previousTagBeforeDraft;
+      logger.warn(`${tag} draft persist failed before card send: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
 
     // 发卡期间 ds.session 可能被换成从库里重新读出的新对象（principal-lane hydrate 会
     // JSON.parse 一份新行）：写回时找「当前持有这份草稿」的那个对象，而不是开头拿到的。
@@ -683,8 +691,16 @@ export function clearSessionTag(
 ): SessionTagClearResult {
   if (submitLanes.has(session.sessionId) || inFlight.has(session.sessionId)) return 'busy';
   if (!session.sessionTag) return 'missing';
+  const previousTag = session.sessionTag;
   delete session.sessionTag;
-  persist(session);
+  try {
+    persist(session);
+  } catch (err) {
+    // 原子删除未落盘：恢复内存标签，使活会话与 durable row 一致，避免重启后旧标签复活；
+    // 错误继续上抛，由命令层向用户提示失败。
+    session.sessionTag = previousTag;
+    throw err;
+  }
   return 'cleared';
 }
 
@@ -707,6 +723,7 @@ export async function resendSessionTagCard(
     if (sessionGone(ds, session) || opts.sessionGone?.() === true) return { ok: false, reason: 'gone' };
     // Keep the provider snapshot and delivery counters, but rotate both the card
     // identity and callback nonce so every control on the old card is stale.
+    const previousTag = session.sessionTag;
     const draft: SessionTagState = {
       ...structuredClone(existing),
       nonce: randomBytes(8).toString('hex'),
@@ -715,7 +732,14 @@ export async function resendSessionTagCard(
       sentAt: new Date().toISOString(),
     };
     session.sessionTag = draft;
-    deps.persist(session);
+    try {
+      deps.persist(session);
+    } catch (err) {
+      // 轮换草稿未落盘：durable row 仍是旧代际，回滚内存，避免旧卡点击被拒且新卡未发。
+      session.sessionTag = previousTag;
+      logger.warn(`[session-tag:${sessionId.slice(0, 8)}] replacement draft persist failed: ${err instanceof Error ? err.message : String(err)}`);
+      return { ok: false, reason: 'publish_failed' };
+    }
 
     let messageId: string;
     try {
