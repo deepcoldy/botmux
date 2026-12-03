@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
-import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
+import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync, realpathSync, renameSync, symlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { appendCursorInputMarker, createCursorInputMarker, cursorBridgeSpec } from '../src/adapters/cli/cursor.js';
 import {
   baselineCursorTranscript,
+  confirmCursorFreshTranscript,
   drainCursorTranscript,
   cursorChatIdFromStoreDbPath,
   findCursorChatIdByPid,
@@ -98,6 +99,76 @@ describe('findCursorTranscriptByChatId', () => {
 
   it('returns undefined when the projects root is missing', () => {
     expect(findCursorTranscriptByChatId('x', join(dir, 'nope'))).toBeUndefined();
+  });
+});
+
+describe('confirmCursorFreshTranscript', () => {
+  const chatId = 'c8c78608-0eef-4930-8007-c41ba71ba05d';
+  const prompt = 'This opening shares a prefix with another turn.\n结果 café';
+
+  function transcript(slug = 'owned-project', id = chatId): string {
+    const folder = join(realpathSync(dir), slug, 'agent-transcripts', id);
+    mkdirSync(folder, { recursive: true });
+    return join(folder, `${id}.jsonl`);
+  }
+
+  it('binds the exact first user and forwards one final from byte zero without replay', () => {
+    const pinned = transcript();
+    const footer = line({ type: 'turn_ended', status: 'success' });
+    writeFileSync(pinned, line(userMsg(prompt)) + line(assistantFinal('Done.')) + footer);
+    writeFileSync(transcript('unrelated', '331a727b-acab-4f8d-8f92-c5b925241747'), line(userMsg(prompt)));
+
+    const identity = confirmCursorFreshTranscript(chatId, prompt, dir);
+    expect(identity?.path).toBe(pinned);
+    const queue = new CodexBridgeQueue();
+    queue.mark('keyed-trigger', prompt);
+    const live = drainCursorTranscript(pinned, 0, { identity });
+    queue.ingest(live.events);
+    expect(queue.peek()[0]?.exactUserInputMatch).toBe(true);
+    expect(queue.drainEmittable()).toEqual([expect.objectContaining({ turnId: 'keyed-trigger', finalText: 'Done.' })]);
+    queue.ingest(drainCursorTranscript(pinned, live.newOffset, { identity }).events);
+    expect(queue.drainEmittable()).toEqual([]);
+    const resumed = baselineCursorTranscript(pinned);
+    expect(drainCursorTranscript(pinned, resumed.newOffset).events).toEqual([]);
+  });
+
+  it('rejects later bytes from a different inode at the pinned path', () => {
+    const pinned = transcript();
+    writeFileSync(pinned, line(userMsg(prompt)));
+    const identity = confirmCursorFreshTranscript(chatId, prompt, dir);
+    expect(identity?.path).toBe(pinned);
+    const opening = drainCursorTranscript(pinned, 0, { identity });
+    expect(opening.events.map(event => event.kind)).toEqual(['user']);
+
+    renameSync(pinned, pinned + '.old');
+    writeFileSync(pinned, line(userMsg(prompt)) + line(assistantFinal('Different inode.')));
+    expect(drainCursorTranscript(pinned, opening.newOffset, { identity }).events).toEqual([]);
+
+    renameSync(pinned + '.old', pinned);
+    appendFileSync(pinned, line(assistantFinal('Original inode.')));
+    expect(drainCursorTranscript(pinned, opening.newOffset, { identity }).events)
+      .toEqual([expect.objectContaining({ kind: 'assistant_final', text: 'Original inode.' })]);
+  });
+
+  it('rejects partial, late, mismatched, duplicate and redirected receipts', () => {
+    const pinned = transcript();
+    writeFileSync(pinned, line(userMsg(prompt)).trimEnd());
+    expect(confirmCursorFreshTranscript(chatId, prompt, dir)).toBeUndefined();
+    writeFileSync(pinned, line(userMsg(prompt + ' different')) + line(userMsg(prompt)));
+    expect(confirmCursorFreshTranscript(chatId, prompt, dir)).toBeUndefined();
+    writeFileSync(pinned, line(userMsg(prompt.normalize('NFD'))));
+    expect(confirmCursorFreshTranscript(chatId, prompt, dir)).toBeUndefined();
+    writeFileSync(pinned, line(userMsg(prompt)));
+    const duplicate = transcript('another-project');
+    writeFileSync(duplicate, line(userMsg(prompt)));
+    expect(confirmCursorFreshTranscript(chatId, prompt, dir)).toBeUndefined();
+    unlinkSync(pinned);
+    unlinkSync(duplicate);
+    const target = join(dir, 'unexpected.jsonl');
+    writeFileSync(target, line(userMsg(prompt)));
+    symlinkSync(target, pinned);
+    expect(confirmCursorFreshTranscript(chatId, prompt, dir)).toBeUndefined();
+    expect(confirmCursorFreshTranscript('../unexpected', prompt, dir)).toBeUndefined();
   });
 });
 

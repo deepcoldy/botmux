@@ -76,7 +76,9 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
     // Adopt mode changes the sentinel contract: the adopted CLI is
     // botmux-unaware and a leading BOTMUX_NOTHING_TO_SEND is content, so the
     // reader must not apply the sentinel-prefix leak strip (rule 1).
-    const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true });
+    const result = drainCursorTranscript(path, offset, {
+      adoptMode: ctx.adoptMode === true, identity: ctx.cursorTranscriptIdentity,
+    });
     if (ctx.backendType !== 'pty' || ctx.adoptMode) return result;
     const prior = ctx.state as Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> | undefined;
     let { softNewlineInput, cursorInputMarker } = prior ?? {};
@@ -204,7 +206,7 @@ export function createCursorAdapter(pathOverride?: string): CliAdapter {
     authPaths: ['~/.cursor'],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ resume, resumeSessionId, initialPrompt, model, disableCliBypass, skillPluginDir, promptInjection }) {
+    buildArgs({ resume, resumeSessionId, reattach, cursorFreshSessionId, initialPrompt, model, disableCliBypass, skillPluginDir, promptInjection }) {
       // --trust pre-answers the "Workspace Trust Required" startup dialog.
       // Without it, the first spawn in a never-trusted directory (= every
       // fresh-worktree topic) blocks on that dialog; the dialog sits silent,
@@ -230,6 +232,7 @@ export function createCursorAdapter(pathOverride?: string): CliAdapter {
         if (skillPluginDir) base.push('--plugin-dir', skillPluginDir);
       }
       if (!resume) {
+        if (cursorFreshSessionId && !reattach) base.push('--new-session-id', cursorFreshSessionId);
         if (initialPrompt) base.push(initialPrompt);
         return base;
       }

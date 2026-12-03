@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { findLaunchedCliPid } from '../src/core/session-discovery.js';
 import { cursorChatIdObserveDelayMs, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from '../src/services/cursor-resume-policy.js';
+import type { CursorTranscriptIdentity } from '../src/services/cursor-transcript.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 // Runs the REAL observeCursorCliSessionId and currentCursorObservedPid from
@@ -40,6 +41,8 @@ function harness(opts: {
     lastSpawnEffectiveCliSessionId: undefined,
     codexAdoptPendingPid: undefined,
     cliSpawnGeneration: 1,
+    cursorFreshSpawn: undefined,
+    cursorFreshBoundGeneration: undefined,
     cursorChatSpawn: undefined,
     cursorObservedChat: undefined,
     backend: opts.backend,
@@ -263,11 +266,14 @@ function lateAttachHarness(opts: {
     lastSpawnEffectiveResume: opts.resume?.effectiveResume ?? false,
     lastSpawnEffectiveCliSessionId: opts.resume?.effectiveCliSessionId,
     cliSpawnGeneration: 1,
+    cursorFreshSpawn: undefined,
+    cursorFreshBoundGeneration: undefined,
     backend,
     // What observeCursorCliSessionId records when this spawn armed it.
     cursorChatSpawn: { generation: 1, backend },
     cursorObservedChat: undefined,
     codexBridgeRolloutPath: undefined,
+    closeRequested: false,
     codexBridgePendingSessionId: opts.pendingChatId,
     codexAdoptPendingPid: opts.adoptMode ? CURSOR : undefined,
     currentCursorObservedPid: () => CURSOR,
@@ -290,6 +296,106 @@ function lateAttachHarness(opts: {
 const TRANSCRIPT = `/home/u/.cursor/projects/slug/agent-transcripts/${CHAT}/${CHAT}.jsonl`;
 
 describe('cursorBridgeLateAttach (bridge ticker)', () => {
+  it('attaches a confirmed fresh reservation once and persists its original turn and attempt', () => {
+    const h = lateAttachHarness({});
+    const first = 'A precise opening prompt\nwith another line';
+    const identity = { path: TRANSCRIPT, device: 1, inode: 2 };
+    const confirm = vi.fn<() => CursorTranscriptIdentity | undefined>()
+      .mockReturnValueOnce(undefined).mockReturnValue(identity);
+    h.scope.confirmCursorFreshTranscript = confirm;
+    h.scope.cursorFreshSpawn = {
+      generation: 1, backend: h.scope.backend, chatId: CHAT, openingInput: first,
+      turnId: 'first-trigger', dispatchAttempt: 7, started: true,
+    };
+    h.codexBridgeAttach.mockImplementation(path => { h.scope.codexBridgeRolloutPath = path; });
+
+    h.tick();
+    expect(h.persistCliSessionId).not.toHaveBeenCalled();
+    h.tick();
+    h.tick();
+
+    expect(confirm).toHaveBeenLastCalledWith(CHAT, first);
+    expect(h.codexBridgeAttach).toHaveBeenCalledExactlyOnceWith(TRANSCRIPT, 'fresh-empty', identity);
+    expect(h.persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT, {
+      turnId: 'first-trigger', dispatchAttempt: 7,
+    });
+    expect(h.ensureCursorCotReader).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(h.scope.codexBridgePendingSessionId).toBeUndefined();
+  });
+
+  it('waits for an authoritative successor after the owned fresh transcript has attached', () => {
+    const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT } });
+    const identity = { path: TRANSCRIPT, device: 1, inode: 2 };
+    const successorId = 'fa15e88a-67ac-48f3-a083-3754164bc468';
+    const successorPath = TRANSCRIPT.replaceAll(CHAT, successorId);
+    let successorOnDisk = false;
+    const findExact = (chatId: string) => successorOnDisk && chatId === successorId ? successorPath : undefined;
+    const confirm = vi.fn(() => identity);
+    const findByPid = vi.fn(() => ({ path: TRANSCRIPT, chatId: CHAT }));
+    const scheduleObserver = vi.fn();
+    Object.assign(h.scope, {
+      cursorFreshSpawn: {
+        generation: 1, backend: h.scope.backend, chatId: CHAT, openingInput: 'opening', started: true,
+      },
+      confirmCursorFreshTranscript: confirm,
+      findCursorTranscriptByChatId: findExact,
+      findCursorTranscriptByPid: findByPid,
+      structuredBridgeIs: (id: string) => id === 'cursor',
+      codexBridgeFallbackActive: () => true,
+      resolveFileBridgePath: (_cli: string, input: { sessionId: string }) => findExact(input.sessionId),
+      codexBridgeIngest: vi.fn(),
+      emitReadyCodexTurns: vi.fn(),
+      codexBridgeDetachFile: () => { h.scope.codexBridgeRolloutPath = undefined; },
+      codexBridgeStartTimer: vi.fn(),
+      shouldObserveCursorChatId,
+      setTimeout: scheduleObserver,
+    });
+    h.codexBridgeAttach.mockImplementation(path => { h.scope.codexBridgeRolloutPath = path; });
+    const notify = loadWorkerFunction<(chatId: string) => void>('codexBridgeNotifyCliSessionId', h.scope);
+    const observe = loadWorkerFunction<(pid: number, label?: string) => void>('observeCursorCliSessionId', h.scope);
+
+    h.tick();
+    observe(CURSOR, 'async');
+    notify(successorId);
+    observe(CURSOR, 'async');
+    h.tick();
+    expect(h.scope.codexBridgePendingSessionId).toBe(successorId);
+    expect(h.codexBridgeAttach).toHaveBeenCalledTimes(1);
+
+    successorOnDisk = true;
+    h.tick();
+    h.tick();
+    expect(h.scope.codexBridgePendingSessionId).toBeUndefined();
+    expect(h.codexBridgeAttach).toHaveBeenCalledTimes(2);
+    expect(h.codexBridgeAttach).toHaveBeenLastCalledWith(successorPath, 'fresh-empty');
+    expect(h.scope.cursorFreshSpawn).toBeUndefined();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(h.persistCliSessionId).toHaveBeenCalledTimes(1);
+    expect(findByPid).not.toHaveBeenCalled();
+    expect(scheduleObserver).not.toHaveBeenCalled();
+  });
+
+  it.each(['not started', 'replaced backend', 'retired generation', 'closing'] as const)(
+    'cannot bind a reserved UUID while %s',
+    state => {
+      const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT } });
+      const confirm = vi.fn(() => TRANSCRIPT);
+      h.scope.confirmCursorFreshTranscript = confirm;
+      h.scope.cursorFreshSpawn = {
+        generation: state === 'retired generation' ? 0 : 1,
+        backend: state === 'replaced backend' ? {} : h.scope.backend,
+        chatId: CHAT, openingInput: 'opening', started: state !== 'not started',
+      };
+      h.scope.closeRequested = state === 'closing';
+
+      h.tick();
+
+      expect(confirm).not.toHaveBeenCalled();
+      expect(h.persistCliSessionId).not.toHaveBeenCalled();
+      expect(h.codexBridgeAttach).not.toHaveBeenCalled();
+    },
+  );
+
   it('persists the chat id its pid probe found, then binds the transcript and the CoT reader', () => {
     const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT } });
 

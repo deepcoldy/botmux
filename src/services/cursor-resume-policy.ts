@@ -1,4 +1,22 @@
+import { execFile } from 'node:child_process';
 import type { CliId } from '../adapters/cli/types.js';
+
+// --new-session-id is hidden from --help. This published build was verified
+// with a real TUI on Linux and Darwin; leave unverified builds on PID discovery.
+const CURSOR_PINNED_ID_BUILDS = new Set(['2026.11.22-e9042b2']);
+
+/** Query the exact executable we will launch, rather than a cached fleet
+ * version or help text. The version request never opens a conversation. */
+export function probeCursorFreshSessionId(executable: string): Promise<boolean> {
+  return new Promise(resolve => {
+    const child = execFile(executable, ['--version'], {
+      encoding: 'utf8', timeout: 2_000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024,
+    }, (error, stdout) => {
+      resolve(!error && CURSOR_PINNED_ID_BUILDS.has(stdout.trim()));
+    });
+    child.stdin?.end();
+  });
+}
 
 export function shouldObserveCursorChatId(opts: {
   cliId?: CliId | string;

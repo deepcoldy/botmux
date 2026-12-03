@@ -619,7 +619,7 @@ import {
   isStructuredBridgeLifecycleBlockingCli,
 } from './services/structured-bridge-clis.js';
 import { hasAppRunnerOscControlChannel, hasStructuredBridgeTurnTerminal } from './services/turn-terminal-capability.js';
-import { baselineCursorTranscript, drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid } from './services/cursor-transcript.js';
+import { baselineCursorTranscript, confirmCursorFreshTranscript, drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, type CursorTranscriptIdentity } from './services/cursor-transcript.js';
 import { startCursorCot, stopAllCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
 import { KimiActivityObserver } from './services/kimi-cot.js';
@@ -662,7 +662,7 @@ import {
   decideAntigravityTickerAction,
   shouldAcceptAntigravityDiscoveredSessionId,
 } from './services/antigravity-bridge-decision.js';
-import { cursorChatIdObserveDelayMs, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
+import { cursorChatIdObserveDelayMs, probeCursorFreshSessionId, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
 import { extractKiroSessionIdFromOutput } from './services/kiro-session.js';
 import { baselineJsonlCursor, scanJsonlFromOffset, type JsonlCursor } from './services/jsonl-cursor.js';
 import { fileURLToPath } from 'node:url';
@@ -15950,6 +15950,7 @@ function resetThinkingChannel(): void {
 // independent. Marker file (`<DATA_DIR>/turn-sends/<sid>.jsonl`) and the
 // gate function are CLI-agnostic and shared.
 let codexBridgeRolloutPath: string | undefined;
+let cursorPinnedBridge: { identity: CursorTranscriptIdentity; generation: number; backend: SessionBackend | null } | undefined;
 /** Same-process marker evidence; never populated by a cold --resume spawn. */
 let doubaoRestoredExecution: { turnId: string; dispatchAttempt?: number } | undefined;
 let doubaoRestoredRuntimeIdentity: { pid: number; procStart: string; nativeSessionId: string } | undefined;
@@ -21480,6 +21481,11 @@ function structuredBridgeIngestPath(
 ): StructuredBridgeDrainResult {
   const spec = bridgeSpecFor(lastInitConfig?.cliId);
   if (spec) {
+    const cursorSource = lastInitConfig?.cliId === 'cursor' && cursorPinnedBridge?.identity.path === path
+      ? cursorPinnedBridge : undefined;
+    if (cursorSource && (cursorSource.generation !== cliSpawnGeneration || cursorSource.backend !== backend)) {
+      return { events: [], newOffset: offset, pendingTail: '' };
+    }
     if (structuredBridgeIs('doubao') && doubaoExportOwnsTerminals(config.session.dataDir, path)) {
       structuredBridgeDriverState = { ...(structuredBridgeDriverState as object ?? {}), exportOnly: true };
     }
@@ -21489,6 +21495,7 @@ function structuredBridgeIngestPath(
       adoptMode: lastInitConfig?.adoptMode === true,
       backendType: lastInitConfig?.cliId === 'cursor' ? effectiveBackendType : undefined,
       cursorInputMarkers: lastInitConfig?.cliId === 'cursor' && lastInitConfig.promptInjection !== 'none',
+      cursorTranscriptIdentity: cursorSource?.identity,
       state: structuredBridgeDriverState,
       // Doubao's two-file drainer (assignment.md at submit / trajectory.jsonl
       // at completion) needs the count of turns the QUEUE holds open: the
@@ -21564,11 +21571,29 @@ function structuredBridgeIngestPath(
  *  baselineCursorTranscript for cursor in every baseline mode.) */
 function cursorBridgeLateAttach(): void {
   if (codexBridgeRolloutPath) return;
+  const fresh = cursorFreshSpawn;
+  if (fresh) {
+    if (fresh.generation !== cliSpawnGeneration || !fresh.started || !fresh.openingInput
+      || fresh.backend !== backend || closeRequested) return;
+    const identity = confirmCursorFreshTranscript(fresh.chatId, fresh.openingInput);
+    if (!identity) return;
+    codexBridgeAttach(identity.path, 'fresh-empty', identity);
+    if (codexBridgeRolloutPath !== identity.path) return;
+    persistCliSessionId(fresh.chatId, { turnId: fresh.turnId, dispatchAttempt: fresh.dispatchAttempt });
+    cursorFreshBoundGeneration = fresh.generation;
+    cursorFreshSpawn = undefined;
+    ensureCursorCotReader(fresh.chatId);
+    log(`Observed Cursor chatId via fresh launch receipt: ${fresh.chatId}`);
+    return;
+  }
   let path: string | undefined = codexBridgePendingSessionId
     ? findCursorTranscriptByChatId(codexBridgePendingSessionId)
     : undefined;
   let liveChatId: string | undefined;
   if (!path) {
+    // This generation already proved its opening transcript. After rotation,
+    // wait for the newly reported ID instead of reattaching the old chat by PID.
+    if (cursorFreshBoundGeneration === cliSpawnGeneration) return;
     const pid = lastInitConfig?.adoptMode
       ? codexAdoptPendingPid
       : currentCursorObservedPid();
@@ -22004,7 +22029,11 @@ function mtrBridgeIngest(): void {
   }
 }
 
-function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live'): void {
+function codexBridgeAttach(
+  rolloutPath: string,
+  mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live',
+  cursorIdentity?: CursorTranscriptIdentity,
+): void {
   if (nativeSessionForkPending()) return;
   structuredBridgeDriverState = undefined;
   ompQuietCandidateKey = undefined;
@@ -22016,6 +22045,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     rolloutPath = antigravityRecoveryAttachPath(rolloutPath);
   }
   codexBridgeRolloutPath = rolloutPath;
+  cursorPinnedBridge = cursorIdentity && { identity: cursorIdentity, generation: cliSpawnGeneration, backend };
   codexBridgeUnprovenSession = undefined;
   codexSubagentLimitTracker.clear();
   if (typeof clearCodexCapacityMonitor === 'function') clearCodexCapacityMonitor();
@@ -22705,6 +22735,7 @@ function codexBridgeDetachFile(): void {
     codexBridgeWatcher = null;
   }
   codexBridgeRolloutPath = undefined;
+  cursorPinnedBridge = undefined;
   codexBridgeOffset = 0;
   codexSubagentLimitTracker.clear();
   if (typeof clearCodexCapacityMonitor === 'function') clearCodexCapacityMonitor();
@@ -25570,6 +25601,7 @@ function stopCodexBridge(): void {
   publishedAutoModelVariant = undefined;
   publishedActiveRuntime = {};
   codexBridgeRolloutPath = undefined;
+  cursorPinnedBridge = undefined;
   codexBridgeOffset = 0;
   codexSubagentLimitTracker.clear();
   if (typeof clearCodexCapacityMonitor === 'function') clearCodexCapacityMonitor();
@@ -33920,7 +33952,10 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   }
 }
 
-function persistCliSessionId(cliSessionId: string): void {
+function persistCliSessionId(
+  cliSessionId: string,
+  inputOwner = { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt },
+): void {
   // During an interactive fork the CLI temporarily resumes the parent. Its
   // early PID/transcript observations must never acknowledge the pending fork.
   if (nativeSessionForkPending()) return;
@@ -33948,8 +33983,8 @@ function persistCliSessionId(cliSessionId: string): void {
       } } : {}),
     sessionId,
     initConfig: lastInitConfig,
-    turnId: currentBotmuxTurnId,
-    dispatchAttempt: currentBotmuxDispatchAttempt,
+    turnId: inputOwner.turnId,
+    dispatchAttempt: inputOwner.dispatchAttempt,
     send,
   });
   if (published) log(`Published CLI session id for daemon persistence: ${cliSessionId}`);
@@ -33987,6 +34022,21 @@ function observeZcodeCliSessionId(): void {
  *  spawn arms its chat id observer. */
 let cursorChatSpawn: { generation: number; backend: SessionBackend } | undefined;
 
+/** A reserved ID names only this physical launch until its opening user row
+ * confirms it. Never pass it to the resume or generic bridge pending state. */
+let cursorFreshSpawn: {
+  generation: number;
+  backend: SessionBackend;
+  chatId: string;
+  openingInput: string;
+  turnId?: string;
+  dispatchAttempt?: number;
+  started: boolean;
+} | undefined;
+
+/** Retire the opening receipt without re-enabling PID discovery for its launch. */
+let cursorFreshBoundGeneration: number | undefined;
+
 /** The chat this spawn generation's Cursor process was seen holding, by the
  *  spawn observer or by the bridge ticker's late attach, whichever came first. */
 let cursorObservedChat: { generation: number; chatId: string } | undefined;
@@ -34018,6 +34068,7 @@ function recordObservedCursorChatId(chatId: string, source: string): boolean {
 
 function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
+  if (cursorFreshSpawn || cursorFreshBoundGeneration === cliSpawnGeneration) return;
   if (!shouldObserveCursorChatId({
     cliId: lastInitConfig?.cliId,
     effectiveResume: lastSpawnEffectiveResume,
@@ -34040,6 +34091,7 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
       effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
     })) return;
     if (backend !== backendAtSpawn || cliSpawnGeneration !== generationAtSpawn) return;
+    if (cursorFreshBoundGeneration === generationAtSpawn) return;
     // The bridge ticker's late attach already resolved this spawn's chat.
     if (cursorObservedChat?.generation === generationAtSpawn) return;
 
@@ -40261,6 +40313,7 @@ async function spawnCliBody(
   });
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
   const spawnGeneration = ++cliSpawnGeneration;
+  cursorFreshSpawn = undefined;
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
   const spawnStartedAtMs = Date.now();
@@ -43485,12 +43538,44 @@ async function spawnCliBody(
   if (cfg.cliId === 'traex' && !cfg.adoptMode && effectiveResume && effectiveCliSessionId) {
     noteTraexResumeTargetLeftInDefaultHome(effectiveCliSessionId);
   }
+  // Only direct Linux launches whose positional opening prompt can prove the
+  // allocated ID. A resumed/adopted/reattached or isolated process has its own
+  // ownership rules, as do opaque wrappers and CLI_EXTRA_ARGS.
+  const cursorBin = effectiveCliId === 'cursor' ? cliAdapter.resolvedBin : undefined;
+  let cursorFreshSessionId: string | undefined;
+  if (process.platform === 'linux' && cursorBin && preparedInitialPrompt
+    && !cfg.resume && !effectiveResume && !cfg.adoptMode && !willReattachPersistent
+    && !cfg.wrapperCli && !sandboxRequested && !credentialOnlyBwrap && !willRedirectCliData
+    && !cliExtraArgs.length && ['pty', 'tmux'].includes(effectiveBackendType)
+    && ['cursor-agent', 'agent'].includes(basename(cursorBin))) {
+    const env = {
+      ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+      ...perBotInjectEnv,
+    };
+    const cursorDataDir = env.CURSOR_DATA_DIR || join(env.HOME || homedir(), '.cursor');
+    const usesBridgeHome = resolve(buildArgsWorkingDir ?? cfg.workingDir, cursorDataDir) === join(homedir(), '.cursor');
+    const supportsFreshSessionId = usesBridgeHome && await probeCursorFreshSessionId(cursorBin);
+    if (spawnGeneration !== cliSpawnGeneration || closeRequested) throw new CliSpawnSupersededError();
+    if (supportsFreshSessionId) {
+      cursorFreshSessionId = randomUUID();
+      cursorFreshSpawn = {
+        generation: spawnGeneration,
+        backend,
+        chatId: cursorFreshSessionId,
+        openingInput: preparedInitialPrompt,
+        turnId: cfg.turnId,
+        dispatchAttempt: cfg.dispatchAttempt,
+        started: false,
+      };
+    }
+  }
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
     reattach: willReattachPersistent,
     workingDir: buildArgsWorkingDir,
     resumeSessionId: effectiveCliSessionId,
+    cursorFreshSessionId,
     quietResume: codexAutoUpgrade?.stage === 'restoring',
     env: perBotInjectEnv,
     envUnset: cfg.envUnset,
@@ -46416,6 +46501,10 @@ async function spawnCliBody(
   cliOutlivesWorker = cliSurvivesWorkerExit({ backendType: effectiveBackendType, persistentSessionName });
   const actuallyReattachedPersistent = 'isReattach' in backend
     && backend.isReattach === true;
+  if (cursorFreshSpawn?.generation === spawnGeneration && cursorFreshSpawn.backend === backend) {
+    if (actuallyReattachedPersistent) cursorFreshSpawn = undefined;
+    else cursorFreshSpawn.started = true;
+  }
   // --session-dir takes precedence over Pi's profile, even before the first
   // JSONL exists. A fresh sandboxed worker must wait for its own file.
   piBridgeSessionDir = cfg.cliId === 'pi' ? sandboxSessionDir ?? piProfileDir : undefined;
@@ -47380,6 +47469,9 @@ async function spawnCliBody(
   const spawnBridge = bridgeSpecFor(cfg.cliId)?.spawn;
   if (cfg.cliId === 'hermes') {
     hermesBridgeAttach(effectiveResume ? 'baseline-existing' : 'fresh-empty');
+  } else if (cursorFreshSpawn?.generation === spawnGeneration && cursorFreshSpawn.started
+    && codexBridgeFallbackActive()) {
+    codexBridgeStartTimer();
   } else if (spawnBridge && codexBridgeFallbackActive()) {
     // File-backed CLIs that declare a spawn policy: codex / traex / cursor /
     // antigravity / pi / oh-my-pi / ebsd / grok. The bridge attaches only

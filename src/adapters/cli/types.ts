@@ -274,6 +274,8 @@ export interface CliAdapter {
     workingDir?: string;
     /** CLI-native session id used for resume when it differs from botmux's session id. */
     resumeSessionId?: string;
+    /** Caller-selected Cursor UUID for a fresh physical launch after a positive capability probe. */
+    cursorFreshSessionId?: string;
     /** Maintenance resume with no new input: suppress automatic recap/inference
      *  and require the original thread where the adapter supports strict resume. */
     quietResume?: boolean;
@@ -1456,6 +1458,8 @@ export interface StructuredBridgeDrainContext {
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */
   cursorInputMarkers?: boolean;
+  /** The verified file of an owned fresh Cursor launch, checked on every read. */
+  cursorTranscriptIdentity?: import('../../services/cursor-transcript.js').CursorTranscriptIdentity;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */
