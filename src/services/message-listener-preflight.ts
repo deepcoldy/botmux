@@ -8,12 +8,13 @@ import { groupModelSettings } from '../core/group-default-models.js';
 import type { BotState } from '../bot-registry.js';
 import { downloadMessageResource } from '../im/lark/client.js';
 import { extractResources } from '../im/lark/message-parser.js';
+import { ResourceTooLargeError } from '../im/lark/resource-range-download.js';
 import { logger } from '../utils/logger.js';
 import { oncallPrivateIntakeEnabled } from './oncall-group-policy.js';
 import { ProtectedResultStore } from './protected-result-store.js';
 import { extractListenerMessageText } from './message-listener.js';
 import { codexProfileEnvironment } from './codex-profiles.js';
-import { CodexAppServerProbe, isolatedCodexTitleEnv, TITLE_DISABLED_FEATURES } from './codex-app-threads.js';
+import { CodexAppServerProbe, CodexAppServerRequestError, isolatedCodexTitleEnv, TITLE_DISABLED_FEATURES } from './codex-app-threads.js';
 import { listenerPreflightProblem, supportsListenerPreflight, type ListenerPreflightConfig, type ListenerPreflightVerdict } from './message-listener-preflight-config.js';
 
 const TIMEOUT_MS = 150_000;
@@ -78,6 +79,18 @@ function waitForDecision(job: Promise<Decision>, signal?: AbortSignal): Promise<
   });
 }
 
+function warnPreflightFailure(error: unknown): void {
+  if (error instanceof ResourceTooLargeError) {
+    logger.warn('[message-listener-preflight] reason=image_too_large');
+  } else if (error instanceof CodexAppServerRequestError) {
+    const code = typeof error.code === 'number' && Number.isSafeInteger(error.code) ? ` rpcCode=${error.code}` : '';
+    logger.warn(`[message-listener-preflight] reason=codex_rpc_failed${code}`);
+  } else {
+    // Provider errors can embed the request, local paths or credentials.
+    logger.warn('[message-listener-preflight] reason=request_failed');
+  }
+}
+
 class ListenerPreflightPool {
   private host?: { client: CodexAppServerProbe; directory: string; ready: Promise<void> };
   private running = 0;
@@ -96,6 +109,8 @@ class ListenerPreflightPool {
     private readonly onIdle: () => void,
   ) {}
 
+  get isIdle(): boolean { return this.running === 0 && this.queue.length === 0; }
+
   async classify(input: Input, live: boolean, policyCurrent: () => boolean, parent?: AbortSignal): Promise<Decision> {
     if (parent?.aborted || !policyCurrent()) return 'unavailable';
     const key = createHash('sha256').update(JSON.stringify([
@@ -105,12 +120,23 @@ class ListenerPreflightPool {
     if (saved && saved.expires > Date.now()) return saved.decision;
     const active = live ? this.jobs.get(key) : undefined;
     if (active && !active.signal.aborted) return waitForDecision(active.promise, parent);
-    if (this.stopped.signal.aborted || this.queue.length >= MAX_PENDING) return 'unavailable';
+    if (this.stopped.signal.aborted) return 'unavailable';
+    if (this.queue.length >= MAX_PENDING) {
+      logger.warn(`[message-listener-preflight] reason=queue_full pending=${this.queue.length}`);
+      return 'unavailable';
+    }
     if (this.idle) clearTimeout(this.idle);
     const deadline = AbortSignal.timeout(TIMEOUT_MS);
     const signal = AbortSignal.any([deadline, this.stopped.signal, ...(!live && parent ? [parent] : [])]);
     const promise = this.schedule(signal, () => this.judge(input, signal, policyCurrent))
-      .catch((): Decision => deadline.aborted ? 'timeout' : 'unavailable')
+      .catch((error): Decision => {
+        if (deadline.aborted) {
+          logger.warn('[message-listener-preflight] reason=timeout');
+          return 'timeout';
+        }
+        if (!signal.aborted) warnPreflightFailure(error);
+        return 'unavailable';
+      })
       .then(decision => {
         if (live && this.jobs.get(key)?.promise === promise) {
           this.jobs.delete(key);
@@ -276,6 +302,17 @@ class ListenerPreflightPool {
 
 const pools = new Map<string, { signature: string; pool: ListenerPreflightPool }>();
 
+// Iteration order is least-recently used first. Running and queued jobs stay
+// with their hosts, even when a new group arrives at the process limit.
+function evictIdlePool(): void {
+  for (const [key, { pool }] of pools) {
+    if (!pool.isIdle) continue;
+    pools.delete(key);
+    pool.close();
+    return;
+  }
+}
+
 export async function classifyListenerMessage(bot: BotState, chatId: string, input: Input, options: { preview?: boolean; signal?: AbortSignal; policyCurrent?: () => boolean } = {}): Promise<ListenerPreflightVerdict> {
   const start = Date.now();
   let decision: Decision = 'unavailable';
@@ -296,17 +333,23 @@ export async function classifyListenerMessage(bot: BotState, chatId: string, inp
         pools.delete(key);
         entry = undefined;
       }
+      if (!entry && pools.size >= MAX_POOLS) evictIdlePool();
       if (!entry && pools.size < MAX_POOLS) {
         const pool = new ListenerPreflightPool(codexProfileEnvironment(cfg), cfg.larkAppId, chatId, model, effort, () => {
           if (pools.get(key)?.pool === pool) pools.delete(key);
           pool.close();
         });
         entry = { signature, pool };
-        pools.set(key, entry);
       }
-      if (entry) decision = await entry.pool.classify(input, !options.preview, policyCurrent, options.signal);
-    } catch {
-      // Never put message text, paths, provider errors, or credentials in logs.
+      if (entry) {
+        pools.delete(key);
+        pools.set(key, entry);
+        decision = await entry.pool.classify(input, !options.preview, policyCurrent, options.signal);
+      } else {
+        logger.warn(`[message-listener-preflight] reason=pool_capacity pools=${pools.size}`);
+      }
+    } catch (error) {
+      warnPreflightFailure(error);
     }
   }
   const elapsedMs = Date.now() - start;

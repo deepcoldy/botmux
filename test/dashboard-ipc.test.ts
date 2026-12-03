@@ -4536,6 +4536,25 @@ describe('PUT /api/group-message-listeners/:chatId — the answer is what the gr
     method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
 
+  it('rejects preflight configuration for non-Codex bots and global listener rules', async () => {
+    const listener = {
+      enabled: true, prompt: 'Handle the report',
+      senderPolicy: { mode: 'all_except_excluded' },
+      preflight: { enabled: true, prompt: 'Accept actionable reports' },
+    };
+    await withDaemon({}, async base => {
+      const group = await put(base, { mode: 'custom', listener });
+      expect(group.status).toBe(400);
+      expect(await group.json()).toMatchObject({ error: 'preflight_codex_required' });
+      const global = await fetch(`${base}/api/global-message-listener`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(listener),
+      });
+      expect(global.status).toBe(400);
+      expect(await global.json()).toMatchObject({ error: 'preflight_group_only' });
+      expect(findMessageListenerForChat(getBot(appId), chatId)).toBeUndefined();
+    });
+  });
+
   it('keeps a custom rule saved switched off with no prompt, so the group stays off the global rule', async () => {
     await withDaemon({
       globalMessageListener: { enabled: true, prompt: '全局规则' },

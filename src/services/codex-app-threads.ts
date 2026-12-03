@@ -10,7 +10,7 @@ import { logger } from '../utils/logger.js';
 
 type JsonObject = Record<string, any>;
 
-class CodexAppServerRequestError extends Error {
+export class CodexAppServerRequestError extends Error {
   constructor(
     readonly method: string,
     readonly code: unknown,

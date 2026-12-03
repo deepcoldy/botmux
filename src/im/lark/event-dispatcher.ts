@@ -93,7 +93,10 @@ import {
 } from '../../services/grant-store.js';
 import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
-import { claimMessageOnce, hasClaimedMessage, _resetCacheForTest as _resetSeenMessagesForTest } from '../../services/seen-message-store.js';
+import {
+  claimMessageOnce, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight,
+  markListenerPreflightPending, markListenerPreflightRejected, _resetCacheForTest as _resetSeenMessagesForTest,
+} from '../../services/seen-message-store.js';
 import {
   acquireReverifySlot,
   contentHasMentionPlaceholder,
@@ -4630,6 +4633,12 @@ function isMessageTriggerClaimed(larkAppId: string, messageId: string): boolean 
     || pendingMessageTriggers.has(messageTriggerKey(larkAppId, messageId));
 }
 
+function canRecoverListenerPreflightFromHistory(larkAppId: string, messageId: string): boolean {
+  return !isMessageTriggerClaimed(larkAppId, messageId)
+    && !hasListenerPreflightRejection(larkAppId, messageId)
+    && (!hasClaimedMessage(larkAppId, messageId) || hasPendingListenerPreflight(larkAppId, messageId));
+}
+
 async function dispatchHumanMessageViaHandlers(
   larkAppId: string,
   handlers: EventHandlers,
@@ -4653,6 +4662,7 @@ async function dispatchHumanMessageViaHandlers(
   const key = messageId && !primaryIntake ? messageTriggerKey(appId, messageId) : undefined;
   const { chatId, messageListener } = payload.ctx;
   const preflight = messageListener?.preflight;
+  if (preflight && hasListenerPreflightRejection(appId, messageId)) return;
   let claimed = false;
   const claim = () => {
     if (key) pendingMessageTriggers.add(key);
@@ -4681,6 +4691,12 @@ async function dispatchHumanMessageViaHandlers(
         return current === listener && listenerPreflightRevision(current) === preflight.revision
           && !oncallPrivateIntakeEnabled(latest?.config.oncallGroup, chatId);
       };
+      // A receive event is already durably seen. Record that it reached
+      // screening so history can distinguish an interrupted evaluation from a
+      // WS delivery that was filtered out earlier in routing.
+      if (!listenerBackfill && hasClaimedMessage(appId, messageId)) {
+        markListenerPreflightPending(appId, messageId);
+      }
       const verdict = await classifyListenerMessage(bot, chatId, {
         messageId,
         messageType: messageListener.msgType,
@@ -4690,34 +4706,46 @@ async function dispatchHumanMessageViaHandlers(
       }, { signal, policyCurrent });
       stillCurrent = () => !signal?.aborted && policyCurrent()
         && !redactProtectedLarkEvent(payload.data, config.session.dataDir).__protectedResultRedacted;
-      if (!stillCurrent()) return;
+      if (!stillCurrent() || (listenerBackfill && !canRecoverListenerPreflightFromHistory(appId, messageId))) return;
       if (verdict.decision !== 'allow') {
-        if (listenerBackfill) claimMessageOnce(appId, messageId);
+        if (verdict.decision === 'deny') markListenerPreflightRejected(appId, messageId);
         return;
       }
-      if (listenerBackfill && hasClaimedMessage(appId, messageId)) return;
-      // A direct @ added during screening can take the normal admission path
-      // first. Only one path can claim the message for formal dispatch.
-      if (key && isMessageTriggerClaimed(appId, messageId)) return;
-      claim();
     }
+
+    // Only reserve a screened message when its canonical dispatch is ready
+    // to run. While an allowed candidate waits for the anchor, a direct @
+    // can still take precedence or the admin can invalidate the old rule.
+    const claimScreenedDispatch = () => {
+      if (!stillCurrent) return true;
+      if (!stillCurrent()) return false;
+      const alreadyHandled = listenerBackfill
+        ? !canRecoverListenerPreflightFromHistory(appId, messageId)
+        : isMessageTriggerClaimed(appId, messageId) || hasListenerPreflightRejection(appId, messageId);
+      if (alreadyHandled) return false;
+      claim();
+      return true;
+    };
     if (payload.ctx.crossChatThreadFollowUp) {
       const targetAnchor = payload.ctx.runtimeRoutingAnchor ?? payload.ctx.anchor;
-      await serializeByAnchor(targetAnchor, () => handlers.handleThreadReply(payload.data, payload.ctx), capMs);
-      completed = true;
+      await serializeByAnchor(targetAnchor, async () => {
+        if (!claimScreenedDispatch()) return;
+        await handlers.handleThreadReply(payload.data, payload.ctx);
+        completed = true;
+      }, capMs);
       return;
     }
     const primaryOwner = payload.ensurePrimaryOwner ? await payload.ensurePrimaryOwner() : undefined;
     if (primaryOwner === 'retry' || (stillCurrent && !stillCurrent())) return;
-    const ownsSession = primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
-    if (!payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
-        && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession)) {
+    const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
+    if (!preflight && !payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
+        && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession())) {
       completed = true;
       return;
     }
     let stale = false;
     await serializeByAnchor(payload.ctx.anchor, async () => {
-      if (stillCurrent && !stillCurrent()) { stale = true; return; }
+      if (!claimScreenedDispatch()) { stale = true; return; }
       if (payload.ctx.oncallPrivateIntake) {
         payload.ctx.durablePrimaryDispatch?.signal.throwIfAborted();
         payload.beforeDispatch?.();
@@ -4725,8 +4753,7 @@ async function dispatchHumanMessageViaHandlers(
         if (!getBot(appId).config.oncallGroup?.chatIds.includes(intake.groupChatId)) return;
         new OncallPrivateIntakeStore(config.session.dataDir).recordReply(intake, payload.ctx.messageId);
       }
-      const ownsSession = primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
-      return ownsSession
+      return ownsSession()
         ? handlers.handleThreadReply(payload.data, payload.ctx)
         : handlers.handleNewTopic(payload.data, payload.ctx);
     }, capMs);
@@ -4762,9 +4789,11 @@ async function dispatchPolledMessageListenerMatch(input: {
   messageId: string;
   signal?: AbortSignal;
 }): Promise<void> {
-  // 只读预检避免合法重复消息每拍重新查成员。真正的 claim 在准入后：明确非法的丢弃是终态，
-  // 但 lookup_failed 只是本轮 fail closed，绝不能消费消息、挡住 Lark 恢复后的重试。
-  if (hasClaimedMessage(input.larkAppId, input.messageId)) {
+  const alreadyHandled = input.match.preflight
+    ? !canRecoverListenerPreflightFromHistory(input.larkAppId, input.messageId)
+    : hasClaimedMessage(input.larkAppId, input.messageId)
+      || hasListenerPreflightRejection(input.larkAppId, input.messageId);
+  if (alreadyHandled) {
     logger.debug(`[message-listener:${input.larkAppId}] polled duplicate ignored msg=${input.messageId.substring(0, 12)}`);
     return;
   }
@@ -4779,7 +4808,8 @@ async function dispatchPolledMessageListenerMatch(input: {
         logger.info(`[assistant-mode:${input.larkAppId}] owner ${admission.ownerOpenId.slice(0, 12)}… absent before polled routing in ${input.chatId.substring(0, 12)}; treating as left`);
         await input.handlers.handleChatMemberUserDeleted?.(input.chatId, [admission.ownerOpenId], input.larkAppId);
       }
-      claimMessageOnce(input.larkAppId, input.messageId);
+      if (input.match.preflight) markListenerPreflightRejected(input.larkAppId, input.messageId);
+      else claimMessageOnce(input.larkAppId, input.messageId);
       logger.debug(`[message-listener:${input.larkAppId}] polled message ignored permanently: ${admission.reason}`);
       return;
     }

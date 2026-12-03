@@ -351,7 +351,7 @@ import { claimPendingGrant, getPendingGrantLimits, _resetForTest as _resetGrantP
 import { localeForBot, t } from '../src/i18n/index.js';
 import { hasTriggeredMessage } from '../src/services/triggered-message-store.js';
 import { _resetCacheForTest as _resetTriggeredMessagesForTest } from '../src/services/triggered-message-store.js';
-import { _resetCacheForTest as _resetSeenMessagesForTest } from '../src/services/seen-message-store.js';
+import { claimMessageOnce, hasClaimedMessage, hasListenerPreflightRejection, markListenerPreflightPending, _resetCacheForTest as _resetSeenMessagesForTest } from '../src/services/seen-message-store.js';
 import { _resetReverifyForTest, reverifyPendingCount } from '../src/im/lark/mention-reverify.js';
 import { logger } from '../src/utils/logger.js';
 import { config } from '../src/config.js';
@@ -5178,7 +5178,7 @@ describe('message listener polling backfill', () => {
     classifyPreflight.mockReset();
   }
 
-  it.each(['allow', 'deny', 'timeout', 'unavailable'])('applies preflight %s before any handler or repeated delivery', async decision => {
+  it.each(['allow', 'deny'])('settles preflight %s before the next history poll', async decision => {
     preflightHistory(`msg-preflight-${decision}`);
     classifyPreflight.mockResolvedValue({ decision, elapsedMs: 15 });
     await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
@@ -5197,6 +5197,60 @@ describe('message listener polling backfill', () => {
       expect(handlers.handleNewTopic).not.toHaveBeenCalled();
       expect(handlers.handleThreadReply).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(['timeout', 'unavailable'])('retries a history candidate after preflight returns %s', async decision => {
+    const messageId = `msg-preflight-${decision}`;
+    preflightHistory(messageId);
+    classifyPreflight
+      .mockResolvedValueOnce({ decision, elapsedMs: 15 })
+      .mockResolvedValueOnce({ decision: 'allow', elapsedMs: 15 });
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(hasClaimedMessage(MY_APP_ID, messageId)).toBe(false);
+
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    expect(classifyPreflight).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+  });
+
+  it.each(['allow', 'deny'])('recovers a persisted WS delivery claim and keeps the eventual %s settled across restarts', async decision => {
+    const dir = mkdtempSync(join(tmpdir(), SUBST_TEST_TMP_PREFIX + 'listener-restart-'));
+    const previousDir = config.session.dataDir;
+    config.session.dataDir = dir;
+    try {
+      const messageId = `om_preflight_restart_${decision}`;
+      preflightHistory(messageId);
+      // The receiver has acknowledged delivery, but exited before formal admission.
+      expect(claimMessageOnce(MY_APP_ID, messageId)).toBe(true);
+      markListenerPreflightPending(MY_APP_ID, messageId);
+      __resetEventClaimsForTest();
+      expect(hasClaimedMessage(MY_APP_ID, messageId)).toBe(true);
+      classifyPreflight.mockResolvedValue({ decision, elapsedMs: 15 });
+
+      await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+      __resetEventClaimsForTest();
+      await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+      expect(classifyPreflight).toHaveBeenCalledOnce();
+      expect(handlers.handleNewTopic).toHaveBeenCalledTimes(decision === 'allow' ? 1 : 0);
+      expect(hasTriggeredMessage(MY_APP_ID, messageId)).toBe(decision === 'allow');
+      expect(hasListenerPreflightRejection(MY_APP_ID, messageId)).toBe(decision === 'deny');
+    } finally {
+      __resetEventClaimsForTest();
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not recover a previously seen message that never reached preflight', async () => {
+    const messageId = 'om_seen_outside_preflight';
+    preflightHistory(messageId);
+    claimMessageOnce(MY_APP_ID, messageId);
+    classifyPreflight.mockResolvedValue({ decision: 'allow', elapsedMs: 15 });
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    expect(classifyPreflight).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
   it('does not admit an old allow after an operator disables screening while it runs', async () => {
@@ -5264,6 +5318,50 @@ describe('message listener polling backfill', () => {
       await poll;
     }
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+  });
+
+  it('preserves an edit adding a direct mention while a screened allow waits for the chat anchor', async () => {
+    const chatId = 'chat_listener';
+    const messageId = 'om_preflight_edit_while_waiting';
+    preflightHistory(messageId);
+    const bot = mockGetBot();
+    const listener = bot.config.messageListeners[chatId];
+    listener.replyPolicy.mode = 'chat';
+    listener.senderPolicy = { includeSenderTypes: ['user'], includeSenderOpenIds: [USER_OPEN_ID] };
+    bot.config.regularGroupReplyMode = 'chat';
+    mockListChatMessagesUntil.mockResolvedValue([makeHistoryMessage({
+      senderOpenId: USER_OPEN_ID, chatId, messageId, messageType: 'post',
+      content: JSON.stringify({ title: '', content: [[{ tag: 'img', image_key: 'img_screen' }]] }),
+    })]);
+    mockGetChatMode.mockResolvedValue('group');
+    mockGetCachedChatMode.mockReturnValue('group');
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+    markForwardFollowupsSessionsReady(MY_APP_ID);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const anchor = serializeByAnchor(chatId, () => hold, 0);
+    classifyPreflight.mockResolvedValue({ decision: 'allow', elapsedMs: 15 });
+    const poll = __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    try {
+      await vi.waitFor(() => expect(classifyPreflight).toHaveBeenCalledOnce());
+      await flushEventWork();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+      mockGetMessageDetail.mockResolvedValue({ items: [{
+        ...makeHistoryMessage({ senderOpenId: USER_OPEN_ID, chatId, messageId, content: JSON.stringify({ text: '@_bot_a help' }) }),
+        mentions: [{ key: '@_bot_a', name: 'BotA', id: MY_OPEN_ID, id_type: 'open_id' }],
+      }] });
+      await capturedHandlers['im.message.updated_v1']({ message: { message_id: messageId, chat_id: chatId } });
+      await flushEventWork();
+      listener.preflight.enabled = false;
+    } finally {
+      release();
+      await anchor;
+      await poll;
+    }
+    await vi.waitFor(() => expect(handlers.handleNewTopic).toHaveBeenCalledOnce());
+    expect(handlers.handleNewTopic.mock.calls[0]?.[1]).toMatchObject({ messageId, anchor: chatId });
+    expect(handlers.handleNewTopic.mock.calls[0]?.[1]?.messageListener).toBeUndefined();
   });
 
   it('assistant mode: a card polled while the group had two people stays consumed after it drops to one', async () => {
