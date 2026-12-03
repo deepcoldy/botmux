@@ -1,3 +1,5 @@
+import { useDingtalkConnections } from './dingtalk-connections-section.js';
+import { dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
 import { deploymentSupports, useProviderRoster } from './provider-roster.js';
 import { providerBotKey } from './providers/registry.js';
 import type React from 'react';
@@ -218,15 +220,18 @@ function StatChip(props: {
   );
 }
 
-function MateCard({ card }: { card: BotCard }) {
+export function MateCard({ card }: { card: BotCard }) {
   const tr = useT();
   const consoleUrl = larkConsoleUrl(card.larkAppId, card.brand);
-  const offline = !card.online && card.active.length === 0;
+  const uncertain = card.dingtalk && card.dingtalk.connection !== 'connected' && card.dingtalk.connection !== 'disconnected';
+  const offline = !uncertain && !card.online && card.active.length === 0;
   const needsYou = card.attention.length > 0;
   const busy = card.busy.length > 0;
-  const dotClass = needsYou ? 'warn' : busy ? 'busy' : offline ? 'off' : 'ok';
+  const dotClass = uncertain ? undefined : needsYou ? 'warn' : busy ? 'busy' : offline ? 'off' : 'ok';
   let task: React.JSX.Element | string;
-  if (needsYou) {
+  if (card.dingtalk) {
+    task = tr(dingtalkStatusKey(card.dingtalk));
+  } else if (needsYou) {
     const a = [...card.attention].sort((x, y) => attentionWaitSince(x) - attentionWaitSince(y))[0];
     task = <><b>{(stripMentionPrefix(a.title) || a.sessionId).slice(0, 60)}</b>{' · '}{attentionReason(a) ?? ''}</>;
   } else if (busy) {
@@ -237,7 +242,9 @@ function MateCard({ card }: { card: BotCard }) {
   } else {
     task = tr('overview.botIdle');
   }
-  const tag = needsYou
+  const tag = card.dingtalk
+    ? <span className={`tag${card.online ? ' tag-ok' : offline ? ' tag-off' : ''}`} data-dingtalk-status={card.dingtalk.connection}>{tr(dingtalkStatusKey(card.dingtalk))}</span>
+    : needsYou
     ? <span className="tag tag-warn">{tr('overview.botNeedsYou')}</span>
     : busy
       ? <span className="tag tag-run">{tr('overview.botBusy', { count: card.busy.length })}</span>
@@ -266,13 +273,13 @@ function MateCard({ card }: { card: BotCard }) {
         <Html html={botAvatarHtml({ name: card.botName, larkAppId: card.larkAppId, avatarUrl: card.botAvatarUrl, dot: dotClass })} />
         <div className="mate-id">
           <b>{card.botName}</b>
-          <span className="mate-role">{card.cliId}</span>
+          <span className="mate-role">{card.dingtalk ? tr('provider.dingtalk') : card.cliId}</span>
         </div>
       </div>
       <div className="mate-task">{task}</div>
       <div className="mate-foot">
         {tag}
-        <span>{card.lastActiveAt ? tr('overview.lastActive', { time: relTime(card.lastActiveAt) }) : tr('common.never')}</span>
+        <span>{card.dingtalk ? <a href={`#/bot-defaults?provider=dingtalk&bot=${encodeURIComponent(card.providerBotId!)}`}>{tr('nav.botDefaults')}</a> : card.lastActiveAt ? tr('overview.lastActive', { time: relTime(card.lastActiveAt) }) : tr('common.never')}</span>
       </div>
     </article>
   );
@@ -375,6 +382,7 @@ const WECOM_CONNECTIONS_REFRESH_MS = 5_000;
 export function OverviewPage() {
   const roster = useProviderRoster();
   const { hasWecomBots } = roster;
+  const dingtalk = useDingtalkConnections();
   const tr = useT();
   const teamRef = useRef<HTMLDivElement | null>(null);
   const [teamExpanded, setTeamExpanded] = useState(readTeamExpanded);
@@ -470,7 +478,7 @@ export function OverviewPage() {
   }, [hasWecomBots]);
 
   const active = useMemo(() => sessions.filter(s => s.status !== 'closed'), [sessions]);
-  const cards = useMemo(() => buildBotCards(sessions), [sessions, namesVersion]);
+  const cards = useMemo(() => buildBotCards(sessions), [sessions, namesVersion, dingtalk.connections]);
   const visibleCards = teamExpanded ? cards : cards.slice(0, collapsedN);
 
   // 「需要你处理」：全量计数进统计条/副标题，列表按等待时长排序、限量展示。
@@ -518,6 +526,7 @@ export function OverviewPage() {
 
   return (
     <section className="page hero-page">
+      {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
       <div className="page-heading">
         <div className="overview-head">
           <p className="eyebrow">{tr('app.subtitle')}</p>
@@ -531,7 +540,7 @@ export function OverviewPage() {
           </p>
         </div>
         <div className="page-heading-actions">
-          {hasWecomBots ? <a className="btn-link" href="#/bot-defaults">{tr('nav.botDefaults')}</a> : null}
+          {hasWecomBots || dingtalk.enabled ? <a className="btn-link" href="#/bot-defaults">{tr('nav.botDefaults')}</a> : null}
           <a className="btn-link" href="#/monitoring">{tr('nav.monitoring')}</a>
           {deploymentSupports('createSession', roster) ? (
             <CreateActionButton className="page-primary-action" onClick={() => requestOpenCreateSession()}>
