@@ -502,8 +502,10 @@ function checkpointCotTerminal(ds: DaemonSession, state: CotState): boolean {
       if (!checkpointCotTerminal(ds, state)) return;
       state.pausedForRestore = false;
       if (state.disabled) {
-        state.settled = true;
-        void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+        // The retry can fire a second after the checkpoint failure; the
+        // publisher may have retired in that window, so the shared disabled
+        // closer re-runs the ownership guard instead of trusting finishStatus.
+        closeDisabledCot(ds, state);
       } else void pump(ds, state);
     }, 1000);
     state.terminalCheckpointRetry.unref?.();
@@ -1082,6 +1084,25 @@ function stopUnownedCot(ds: DaemonSession, state: CotState): Promise<true> | und
   return Promise.resolve(true);
 }
 
+/**
+ * Settle a turn whose pump already exited after a mid-turn write failure
+ * (`state.disabled`). Both `finalizeCotMessage` and the terminal-checkpoint
+ * retry reach this branch without the pump's catch-time ownership recheck, so
+ * the retirement guard must run here too: a publisher that lost authority while
+ * the checkpoint retry was pending must close its stale bubble as interrupted
+ * rather than inherit the turn's recorded success outcome.
+ */
+function closeDisabledCot(ds: DaemonSession, state: CotState): void {
+  if (!state.cotId || state.settled) return;
+  const abandoned = stopUnownedCot(ds, state);
+  if (abandoned) {
+    void abandoned;
+    return;
+  }
+  state.settled = true;
+  void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+}
+
 /** Single publisher for creation, ordered process events and terminal cleanup. */
 async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   if (state.pumping) return;
@@ -1476,22 +1497,9 @@ export function finalizeCotMessage(
   if (state.disabled) {
     // A mid-turn push failure left the bubble unfinished (disabled before
     // finishStatus was set). Close it here rather than letting it spin until
-    // the next daemon restart's orphan sweep.
-    if (state.cotId && !state.settled) {
-      // The pump has already exited, so its catch-time ownership recheck no
-      // longer runs. A publisher that lost authority after the failure must
-      // follow the same retirement rule as the in-flight paths: stopUnownedCot
-      // forces the interrupted outcome and closes the entity as error (and its
-      // completeAndClear re-checkpoints the marker to that outcome), instead of
-      // inheriting this finalize call's turn result (e.g. completed -> done).
-      const abandoned = stopUnownedCot(ds, state);
-      if (abandoned) {
-        void abandoned;
-      } else {
-        state.settled = true;
-        void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
-      }
-    }
+    // the next daemon restart's orphan sweep. The shared helper also runs the
+    // publisher-retirement guard that the pump's catch path would have run.
+    closeDisabledCot(ds, state);
     return false;
   }
   if (!state.settled) void pump(ds, state);
