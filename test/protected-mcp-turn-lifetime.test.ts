@@ -78,4 +78,51 @@ describe('host-observed protected MCP turn work', () => {
     expect(terminal).not.toHaveBeenCalled();
     expect(work.holds('om_test')).toBe(false);
   });
+
+  // R8 P2-1: the resume microtask must re-check the window. A new call for the
+  // same turn beginning before the microtask runs re-hangs the terminal instead
+  // of letting the completed turn retire while the new delivery is held.
+  it('re-hangs the deferred terminal when a new call begins before the resume microtask', async () => {
+    vi.useFakeTimers();
+    const current = identity();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const finishFirst = work.begin({ identity: current, deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
+    const terminal = vi.fn();
+    expect(work.deferTerminal('om_test', undefined, terminal)).toBe(true);
+    finishFirst(); // last call settled: terminal popped, resume microtask queued
+    const finishSecond = work.begin({ identity: current, deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
+    await vi.advanceTimersByTimeAsync(0); // resume microtask sees the new call -> re-hang
+    expect(terminal).not.toHaveBeenCalled();
+    expect(work.holds('om_test')).toBe(true);
+    // A duplicate deferral while held coalesces onto the re-hung terminal.
+    expect(work.deferTerminal('om_test', undefined, vi.fn())).toBe(true);
+    finishSecond();
+    await vi.advanceTimersByTimeAsync(0); // new call settled -> resume once
+    expect(terminal).toHaveBeenCalledTimes(1);
+    expect(work.holds('om_test')).toBe(false);
+  });
+
+  // R8 P2-2: abort/timeout must not resume a deferred completed terminal while
+  // the turn identity is still temporarily matching (the real window the
+  // earlier cases masked by clearing currentIdentity first).
+  it.each(['cancelled', 'timeout'] as const)('discards the deferred terminal on %s with identity still matching', async (reason) => {
+    vi.useFakeTimers();
+    const current = identity();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const abort = new AbortController();
+    const finish = work.begin({ identity: current, deadlineMs: Date.now() + 1_000, signal: abort.signal });
+    const terminal = vi.fn();
+    expect(work.deferTerminal('om_test', undefined, terminal)).toBe(true);
+    if (reason === 'cancelled') abort.abort();
+    else await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(terminal).not.toHaveBeenCalled();
+    expect(work.holds('om_test')).toBe(false);
+    // The parked callback was discarded: with no hold, deferral refuses and a
+    // later terminal can be registered fresh.
+    expect(work.deferTerminal('om_test', undefined, terminal)).toBe(false);
+    finish(); // gateway finally settle is a no-op after the early stop
+    await vi.advanceTimersByTimeAsync(0);
+    expect(terminal).not.toHaveBeenCalled();
+  });
 });

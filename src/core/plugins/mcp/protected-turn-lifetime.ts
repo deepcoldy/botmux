@@ -42,12 +42,30 @@ export class ProtectedMcpTurnLifetime {
       this.options.onStop?.({ turnId, dispatchAttempt: identity.dispatchAttempt, reason });
       if ([...this.calls].some(other => other.key === key)) return;
       const terminal = this.terminals.get(key);
-      this.terminals.delete(key);
-      if (reason !== 'revoked' && terminal && terminal.scope === resultAuthorityScope(this.options.currentIdentity())) {
-        queueMicrotask(() => {
-          if (terminal.scope === resultAuthorityScope(this.options.currentIdentity())) terminal.resume();
-        });
+      if (!terminal) return;
+      // Only a clean settle of the last call may release the deferred completed
+      // terminal. Cancel/timeout mean the handoff ended abnormally and revoke
+      // means the turn is being torn down: discard the parked callback so a
+      // stale completion cannot retire the turn while delivery is uncertain.
+      if (reason !== 'settled') {
+        this.terminals.delete(key);
+        return;
       }
+      // Pop the terminal; resume runs in a microtask and must re-validate the
+      // window, because a new call for the same turn may have begun before the
+      // microtask runs.
+      this.terminals.delete(key);
+      queueMicrotask(() => {
+        if (this.holds(turnId, identity.dispatchAttempt)) {
+          // A newer delivery took the window: re-hang the same terminal and let
+          // the new call's settle drive the next resume attempt.
+          this.terminals.set(key, terminal);
+          return;
+        }
+        if (terminal.scope === resultAuthorityScope(this.options.currentIdentity())) {
+          terminal.resume();
+        }
+      });
     } };
     this.calls.add(entry);
     timer = setTimeout(() => entry.stop('timeout'), deadlineMs - now());
