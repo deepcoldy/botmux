@@ -4173,7 +4173,7 @@ export function BotAgentSection(props: {
               ? tr('botDefaults.launcherCapabilitiesUnconfirmed')
               : typeof res.body?.message === 'string' && res.body.message
               ? res.body.message
-              : responseErrorText(res);
+              : configErrorText(res, tr);
         const text = `✗ ${detail}`;
         setAgentStatus({ text });
         if (cliKey === 'codex' && runtimeDraft.mode === 'custom') setRuntimeStatus({ text });
@@ -6864,10 +6864,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       setStatus,
       setBusy,
       saved: tr('botDefaults.sandboxSaved'),
-      // On this route only scratch can trip the zero-injection invariant.
-      errorText: res => res.body?.error === 'zero_prompt_unsupported'
-        ? tr('botDefaults.promptInjectionUnsupportedScratch')
-        : configErrorText(res, tr),
+      errorText: res => configErrorText(res, tr),
       onSaved: body => patchBot(providerBotKey(bot), {
         sandbox: body.sandbox === true,
         sandboxMode: (body.mode ?? next) as 'off' | 'oncall' | 'scratch',

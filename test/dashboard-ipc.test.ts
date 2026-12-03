@@ -10764,10 +10764,13 @@ esac
     }
   });
 
-  it('rejects switching a zero-injection scratch bot to a CLI that loses zero injection under scratch', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-zero-prompt-scratch-cli-'));
+  it.each([
+    ['zero injection', { promptInjection: 'none' }, 'zero_prompt_unsupported'],
+    ['reply forwarding', { replyDelivery: 'transcript' }, 'reply_delivery_unsupported'],
+  ])('rejects a scratch CLI switch that would break %s without writing to disk', async (_name, preference, error) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-scratch-cli-'));
     const configPath = join(dir, 'bots.json');
-    const appId = 'test-zero-prompt-scratch-cli-app';
+    const appId = 'test-scratch-cli-switch-app';
     const prevBotsConfig = process.env.BOTS_CONFIG;
     try {
       process.env.BOTS_CONFIG = configPath;
@@ -10775,9 +10778,10 @@ esac
         larkAppId: appId,
         larkAppSecret: 'secret',
         cliId: 'codex',
-        promptInjection: 'none',
+        ...preference,
         sandbox: 'scratch',
       }], null, 2));
+      const before = readFileSync(configPath, 'utf8');
       loadBotConfigs().forEach((config: any) => registerBot(config));
       setLarkAppId(appId);
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
@@ -10789,12 +10793,8 @@ esac
       });
 
       expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({ error: 'zero_prompt_unsupported' });
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({
-        cliId: 'codex',
-        promptInjection: 'none',
-        sandbox: 'scratch',
-      });
+      expect(await response.json()).toMatchObject({ ok: false, error });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
     } finally {
       if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = prevBotsConfig;
