@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,9 +6,11 @@ import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
 import { parseBytedcliExecResponse } from '../src/cli/bytedcli-exec-protocol.js';
+import { logger } from '../src/utils/logger.js';
+import { bytedcliSafeFingerprint } from '../src/core/bytedcli-broker-credentials.js';
 
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const read = () => parseBytedcliOperation(['codebase', 'repo', 'get', 'org/repo']);
 const write = () => parseBytedcliOperation(['codebase', 'mr', 'close', '1', '--repo', 'org/repo']);
 const gitPush = () => parseBytedcliOperation(['botmux-git', 'push', '--repo', 'ecom/mix', '--branch', 'topic/test', '--commit', 'a'.repeat(40)]);
@@ -36,6 +38,41 @@ const machinePolicy = () => Object.freeze({ globalRevision: 'explicit', botPolic
 }) });
 const machineAuthority = (authority: any) => ({ ...authority, actor: undefined, executionIdentity: 'machine', operationPolicy: machinePolicy() });
 describe('bounded host business execution', () => {
+  it.each(['credentials', 'execution', 'output_validation'] as const)('reports safe timing when %s exhausts the request deadline', async stage => {
+    vi.useFakeTimers(); const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    let release!: () => void; const gate = new Promise<void>(resolve => release = resolve);
+    let reached!: () => void; const entered = new Promise<void>(resolve => reached = resolve);
+    const pause = async () => { reached(); await gate; };
+    const fakeLease = { jwt: 'diagnostic-secret', kind: 'machine', source: 'machine', region: 'cn',
+      expiresAt: Date.now() + 60_000, accountFingerprint: 'sha256:machine',
+      stillCurrent: async () => { if (stage === 'output_validation' && dispatched) await pause(); } };
+    let dispatched = false;
+    const s = setup({ dependencies: { sync: () => undefined, leases: {
+      machine: async () => { if (stage === 'credentials') await pause(); return fakeLease; },
+      actor: async () => { throw new Error('unexpected actor'); },
+    } }, run: async () => { dispatched = true; if (stage === 'execution') await pause();
+      return { stdout: Buffer.from('private-business-body'), stderr: Buffer.alloc(0), exitCode: 0 }; } });
+    const pending = s.executor.execute(s.request({ ...read(), timeoutMs: 1000 }, 'timed-stage'));
+    await entered;
+    await vi.advanceTimersByTimeAsync(1000);
+    const response = await pending; release(); await s.executor.close();
+    expect(response).toMatchObject({ errorCode: 'timeout', stdoutBase64: '' });
+    expect(warning).toHaveBeenCalledWith('[bytedcli-executor] request failed', expect.objectContaining({
+      requestFingerprint: bytedcliSafeFingerprint('timed-stage'), operationId: 'codebase.repo.get', code: 'timeout', stage,
+      durationMs: 1000, stageDurationMs: 1000, dispatched: stage !== 'credentials',
+    }));
+    expect(JSON.stringify(warning.mock.calls)).not.toMatch(/diagnostic-secret|private-business-body|person@example/);
+  });
+  it('hashes caller-supplied request IDs in failure logs instead of exposing credential-shaped strings', async () => {
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const s = setup({ lease: { stillCurrent: async () => 'binding_changed' } });
+    const response = await s.executor.execute(s.request(read(), 'e30.e30.signature')); await s.executor.close();
+    expect(response.errorCode).toBe('binding_changed');
+    expect(warning).toHaveBeenCalledWith('[bytedcli-executor] request failed', expect.objectContaining({
+      requestFingerprint: bytedcliSafeFingerprint('e30.e30.signature'), code: 'binding_changed', stage: 'pre_dispatch_validation',
+    }));
+    expect(JSON.stringify(warning.mock.calls)).not.toContain('e30.e30.signature');
+  });
   it('requires the Git adapter and never passes an internal Git operation to native bytedcli', async () => {
     const s = setup();
     expect((await s.executor.execute(s.request(gitPush()))).errorCode).toBe('executor_unavailable');

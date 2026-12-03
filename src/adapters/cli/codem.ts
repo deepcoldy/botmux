@@ -58,6 +58,10 @@ export function createCodemAdapter(pathOverride?: string): CliAdapter {
     // Hold the first send until CodeM has mounted its input widget.
     readyPattern: /Type a task or use \/ @ ! for commands/,
     altScreen: true,
+    // CodeM renders in the alternate screen with SGR mouse tracking enabled,
+    // so xterm/tmux have no scrollback. Let read-only Web Terminal viewers use
+    // the worker's validated, rate-limited SGR wheel-only scroll channel.
+    readOnlyRemoteScroll: true,
     // Inherit CodeM's authenticated model configuration; no Kimi model defaults.
   };
 }

@@ -516,18 +516,78 @@ describe('reply_model_pick action', () => {
     },
   );
 
-  it('keeps the legacy passthrough and restart path for Codex CLI', async () => {
+  it.each(['session_model_pick', 'reply_model_pick'] as const)(
+    '%s applies repeated Codex model pins by restart without competing raw input', async origin => {
+      enableMenu('codex');
+      const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+      const deliver = vi.fn();
+      const deps = depsWith(ds, deliver);
+      for (const model of ['sonnet', 'opus', 'sonnet']) {
+        const result = await handleCardAction(pickData(model, undefined, origin), deps, LARK_APP_ID);
+        expect(result.toast.type).toBe('success');
+        expect(ds.session.modelPin).toMatchObject({ model, source: 'card', setBy: OWNER });
+      }
+      expect(requestSessionRestartMock).toHaveBeenCalledTimes(3);
+      expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true });
+      expect(deliver).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not require raw passthrough transport for a managed Codex model restart', async () => {
     enableMenu('codex');
     const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a rejected restart without falling back to ambiguous raw input', async () => {
+    enableMenu('codex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+    requestSessionRestartMock.mockReturnValueOnce(undefined as any);
     const deliver = vi.fn();
     const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(deliver.mock.calls[0][1]).toBe('/model sonnet');
-    expect(deliver.mock.calls[0][2].anchor).toBeTruthy();
-    expect(result.toast.type).toBe('success');
-    expect(ds.session.modelPin).toMatchObject({ model: 'sonnet', source: 'card', setBy: OWNER });
-    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }));
+    expect(result.toast.type).toBe('warning');
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(deliver).not.toHaveBeenCalled();
   });
+
+  it('reports a timed-out restart after saving the model pin', async () => {
+    enableMenu('codex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+    const deps = depsWith(ds, vi.fn());
+    const result = await handleCardAction(pickData('sonnet'), deps, LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    const observer = requestSessionRestartMock.mock.calls[0][1];
+    await observer.notify('timed_out');
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(deps.deliverPassthroughCommand).not.toHaveBeenCalled();
+  });
+
+  it.each(['permission', 'busy', 'replacement', 'dead', 'transfer', 'generation'])(
+    'does not save or restart a Codex model after %s changes during discovery', async reason => {
+      enableMenu('codex');
+      let resolve!: (models: string[] | null) => void;
+      detectModelsMock.mockImplementation(() => new Promise(r => { resolve = r; }));
+      const ds = makeDs({ sessionOverrides: { cliId: 'codex' } });
+      const deps = depsWith(ds, vi.fn());
+      const pending = handleCardAction(pickData('sonnet'), deps, LARK_APP_ID);
+      if (reason === 'permission') vi.mocked(canOperate).mockReturnValue(false);
+      if (reason === 'busy') sessionAcceptsDirectCommandMock.mockReturnValue(false);
+      if (reason === 'replacement') deps.activeSessions.set(sessionKey(ROOT, LARK_APP_ID), makeDs({ sessionOverrides: { sessionId: 'replacement', cliId: 'codex' } }));
+      if (reason === 'dead') ds.worker = { killed: true } as any;
+      if (reason === 'transfer') isSessionTransferringMock.mockReturnValue(true);
+      if (reason === 'generation') ds.workerGeneration = 2;
+      resolve(null);
+      const result = await pending;
+      expect(result.toast.type).toBe('warning');
+      expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+      expect(requestSessionRestartMock).not.toHaveBeenCalled();
+      expect(deps.deliverPassthroughCommand).not.toHaveBeenCalled();
+    },
+  );
 
   it('rejects a Claude picker callback after a session switches runtimes', async () => {
     const ds = makeDs();
@@ -909,8 +969,9 @@ describe('/models shortcut', () => {
     expect(writeSessionModelPinMock).toHaveBeenCalledTimes(1);
   });
 
-  it('gives later selections from the same card distinct turn identifiers', async () => {
-    const ds = codexDirectModelSession();
+  it('gives legacy non-Codex selections from the same card distinct turn identifiers', async () => {
+    enableMenu('traex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
     const deliver = vi.fn(() => true);
     const deps = depsWith(ds, deliver);
     await handleCardAction(shortcutPick('sonnet'), deps, LARK_APP_ID);
@@ -920,9 +981,12 @@ describe('/models shortcut', () => {
     expect(deliver.mock.calls.map((c: any) => c[2].messageId)).toEqual(['om_picker_card', 'om_picker_card']);
   });
 
-  it('reports a rejected worker enqueue as a warning', async () => {
-    const result = await handleCardAction(shortcutPick('sonnet'), depsWith(codexDirectModelSession(), vi.fn(() => false)), LARK_APP_ID);
-    expect(result.toast.type).toBe('warning');
+  it('does not enqueue raw commands when applying a Codex model', async () => {
+    const deliver = vi.fn(() => false);
+    const result = await handleCardAction(shortcutPick('sonnet'), depsWith(codexDirectModelSession(), deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
   });
 
   it('does not invite a retry when bookkeeping throws after the worker accepted the command', async () => {
@@ -938,8 +1002,8 @@ describe('/models shortcut', () => {
     const data = shortcutPick('sonnet');
     data.action.value.root_id = 'oc_chat';
     await handleCardAction(data, depsWith(ds, deliver), LARK_APP_ID);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(deliver.mock.calls[0][2].replyRootId).toBeUndefined();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
   });
 
   it.each(['busy', 'permission', 'invalid', 'unsupported', 'dead', 'transfer'])('retains the existing model switch guard: %s', async reason => {
@@ -1640,11 +1704,12 @@ describe('model catalogue selection key', () => {
     // A native-codex slug must NOT pass for a gateway session.
     await handleCardAction(pickData('gpt-5.6-sol'), depsWith(ds, deliver), LARK_APP_ID);
     expect(deliver).not.toHaveBeenCalled();
-    // The gateway slug passes and is injected.
+    // The gateway slug passes and is applied through its managed restart.
     const deliver2 = vi.fn();
     const ok = await handleCardAction(pickData('glm-5.1'), depsWith(ds, deliver2), LARK_APP_ID);
-    expect(deliver2).toHaveBeenCalledTimes(1);
-    expect(deliver2.mock.calls[0][1]).toBe('/model glm-5.1');
+    expect(deliver2).not.toHaveBeenCalled();
+    expect(ds.session.modelPin?.model).toBe('glm-5.1');
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
     expect(ok.toast.type).toBe('success');
     expect(seenKeys.every(k => k === 'ttadk-x-codex')).toBe(true);
   });
@@ -1807,8 +1872,8 @@ describe('model pin explicit entry semantics', () => {
     expect(ds.session.modelPin?.model).toBe('gpt-6.2-sol');
     expect(ds.spawnModelOverride).toBeUndefined();
     expect(ds.codexCapacityOverride).toBeUndefined();
-    expect(deliver).toHaveBeenCalledWith(ds, '/model gpt-6.2-sol', expect.anything());
-    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }));
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true });
     expect(pool.latestModelForRespawn(ds)).toBe('gpt-6.2-sol');
   });
   it.each(['command', 'card'])('%s retains omitted effort only for the same pinned model', async kind => {
@@ -1822,16 +1887,16 @@ describe('model pin explicit entry semantics', () => {
     else { const res = await handleCardAction(pickData('opus', ds), deps, LARK_APP_ID); expect(res.toast.type, res.toast.content).toBe('success'); }
     expect(ds.session.modelPin.model).toBe('opus'); expect(ds.session.modelPin.effort).toBeUndefined();
   });
-  it('sends the supported Codex reasoning flag with the retained pin effort before requesting restart', async () => {
+  it('retains supported Codex pin effort for the explicit managed restart', async () => {
     await useRealWriter(); enableMenu('codex'); detectModelsMock.mockResolvedValue(['gpt-6.1-terra']);
     const ds = makeDs({ activeModel: 'gpt-6.1-terra', activeReasoningEffort: 'high',
       sessionOverrides: { cliId: 'codex', backendType: 'pty' } });
     ds.session.modelPin = { model: 'gpt-6.1-terra', effort: 'low', source: 'topic-header', setBy: OWNER, setAt: 'old' };
     const deliver = vi.fn(() => true);
     await handleCardAction(pickData('gpt-6.1-terra'), depsWith(ds, deliver), LARK_APP_ID);
-    expect(deliver).toHaveBeenCalledWith(ds, '/model gpt-6.1-terra --reasoning=low', expect.anything());
+    expect(deliver).not.toHaveBeenCalled();
     expect(ds.session.modelPin.effort).toBe('low');
-    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }));
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true });
   });
 
 });

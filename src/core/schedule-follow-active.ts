@@ -143,7 +143,12 @@ export function resolveFollowActiveRoot(
   return { rootMessageId: undefined, source: 'fresh' };
 }
 
-export type PersistFollowActiveLanding = (id: string, rootMessageId: string, appId?: string) => void;
+export type PersistFollowActiveLanding = (
+  id: string,
+  rootMessageId: string,
+  appId?: string,
+  options?: { awaitSession?: boolean },
+) => void;
 
 const persistViaStore: PersistFollowActiveLanding = (id, rootMessageId, appId) => {
   scheduleStore.updateTask(id, { rootMessageId }, appId);
@@ -171,7 +176,7 @@ function isFollowActiveTopicTask(task: ScheduledTask): boolean {
  */
 export function applyFollowActive(
   task: ScheduledTask,
-  deps: { listCandidates?: ListFollowActiveCandidates; persist?: PersistFollowActiveLanding } = {},
+  deps: { listCandidates?: ListFollowActiveCandidates; persist?: PersistFollowActiveLanding; persistRequired?: boolean } = {},
 ): ScheduledTask {
   if (!isFollowActiveTopicTask(task)) return task;
   const resolved = resolveFollowActiveRoot(task, deps.listCandidates);
@@ -184,6 +189,7 @@ export function applyFollowActive(
   try {
     persist(task.id, resolved.rootMessageId, task.larkAppId);
   } catch (err) {
+    if (deps.persistRequired) throw err;
     logger.warn(`[scheduler] follow-active: could not persist landing point for task ${task.id}: ${err instanceof Error ? err.message : String(err)}`);
   }
   logger.info(`[scheduler] Task "${task.name}" (${task.id}) follow-active → ${resolved.rootMessageId} (was ${task.rootMessageId ?? 'none'})`);
@@ -198,19 +204,22 @@ export function followActiveOpenedFreshTopic(before: ScheduledTask, after: Sched
 /**
  * Step 4 completion: the fire path has posted the seed of the fresh topic and
  * knows its root. Persist it as the task's landing point so the next fire
- * stays there under step 3 (or step 1 once the person replies in it). Never
- * throws — a failed persist only means the next fire re-resolves (and may
- * open one more topic).
+ * stays there under step 3 (or step 1 once the person replies in it). By
+ * default a failed persist only means the next fire re-resolves (and may open
+ * one more topic). The daemon's protected runtime path sets `persistRequired`,
+ * making the same failure stop the fire instead.
  */
 export function recordFollowActiveFreshTopic(
   task: ScheduledTask,
   rootMessageId: string,
   persist: PersistFollowActiveLanding = persistViaStore,
+  options: { persistRequired?: boolean } = {},
 ): void {
   try {
-    persist(task.id, rootMessageId, task.larkAppId);
+    persist(task.id, rootMessageId, task.larkAppId, { awaitSession: true });
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) follow-active: fresh topic ${rootMessageId} is now the landing point`);
   } catch (err) {
+    if (options.persistRequired) throw err;
     logger.warn(`[scheduler] follow-active: could not persist fresh topic ${rootMessageId} for task ${task.id}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
