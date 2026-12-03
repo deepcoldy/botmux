@@ -305,7 +305,8 @@ describe('v3 pending admission through native DAG/journal and two receiver SQLit
       patch: [{ op: 'reassign', nodeId: 'A', bot: 'B' }], caller: { openId: 'ou_v3_owner', origin: 'human' },
       resolveNewBotSnapshot: () => { throw new Error('both receivers already have authorized frozen snapshots'); } });
     expect(revision, 'ordinary authenticated run editor must apply the revision, not a fabricated event').toMatchObject({ kind: 'applied', revision: 2 });
-    await sleep(500);
+    await ready(() => runNode.mock.calls.some(([r]) => r.node.id === 'A' && r.botSnapshot.larkAppId === B),
+      'reassigned node dispatch on the free B receiver');
     const requests = runNode.mock.calls.map(([r]) => ({ nodeId: r.node.id, receiverBot: r.botSnapshot.larkAppId, attemptId: r.attemptId }));
     capture('V3-DAG-REASSIGN-WAIT', { revision, requests, boundedObservationMs: 500 });
     expect(requests, 'the obsolete A admission cannot hold the current node on free B').toEqual([
