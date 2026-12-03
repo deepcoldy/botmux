@@ -33750,11 +33750,6 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   if (!durableTurnInFlight) inflightInputs.onTurnComplete();
   stuckDetector?.disarm();
   maybeEmitWorkflowTranscriptOutput();
-  const claudeColdStartReady = lastInitConfig?.claudeColdStartDiagnostics === true && lastInitConfig.cliId === 'claude-code'
-    && wasAwaitingFirstPrompt && cliSpawnGeneration === 1 && effectiveBackendType === 'tmux' && lastResolvedSandboxMode === 'off'
-    && !lastSpawnPersistentReattach
-    ? { cliSpawnGeneration, evidence: source ?? 'unspecified' as const }
-    : undefined;
   if (awaitingFirstPrompt) {
     awaitingFirstPrompt = false;
     if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
@@ -33785,6 +33780,16 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   // between the preceding business turn and this queued command must drain
   // the command without making the button accept another click.
   if (!minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
+    const claudeColdStartReady = lastInitConfig?.claudeColdStartDiagnostics === true && lastInitConfig.cliId === 'claude-code'
+      && wasAwaitingFirstPrompt && cliSpawnGeneration === 1 && effectiveBackendType === 'tmux'
+      && lastResolvedSandboxMode === 'off' && !lastSpawnPersistentReattach
+      ? {
+          cliSpawnGeneration, evidence: source ?? 'unspecified' as const,
+          ...(localAttestedCliProcess?.cliSpawnGeneration === cliSpawnGeneration
+            ? { processBirth: { pid: localAttestedCliProcess.cliPid, start: localAttestedCliProcess.cliProcStart } }
+            : {}),
+        }
+      : undefined;
     send({
       type: 'prompt_ready',
       ...(claudeColdStartReady ? { claudeColdStart: claudeColdStartReady } : {}),

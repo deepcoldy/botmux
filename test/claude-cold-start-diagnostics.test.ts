@@ -7,7 +7,11 @@ const worker = { pid: 1001 };
 const workerGeneration = 4;
 const turnId = 'om_fixture_inbound';
 const processAttestation = { cliSpawnGeneration: 1, cliPid: 1002, cliProcStart: '98765', backendType: 'tmux' };
-const ready = { cliSpawnGeneration: 1, evidence: 'program-status' } as const;
+const ready = {
+  cliSpawnGeneration: 1,
+  evidence: 'program-status',
+  processBirth: { pid: processAttestation.cliPid, start: processAttestation.cliProcStart },
+} as const;
 const pressure = evaluateWorkerAdmission({
   totalMemoryBytes: 16 * 2 ** 30,
   availableMemoryBytes: 10 * 2 ** 30,
@@ -29,13 +33,15 @@ function setup(birth = processAttestation.cliProcStart) {
 }
 
 describe('local Claude cold-start timing', () => {
-  it.each([false, true])('joins the original process birth and prompt in either arrival order (%s)', readyFirst => {
+  it.each([false, true])('joins a prompt carrying the exact cached birth in either arrival order (%s)', readyFirst => {
     const { log, proc, trace, at } = setup();
     expect(log).toHaveBeenCalledOnce();
     expect(proc).not.toHaveBeenCalled();
     if (readyFirst) {
       at(48);
       trace.prompt(worker, workerGeneration, ready);
+      expect(log).toHaveBeenCalledOnce();
+      expect(proc).not.toHaveBeenCalled();
       at(70);
       trace.process(worker, workerGeneration, processAttestation);
     } else {
@@ -55,6 +61,33 @@ describe('local Claude cold-start timing', () => {
       readinessEvidence: 'program-status', turnHash: createHash('sha256').update(turnId).digest('hex'),
     }));
     expect(JSON.stringify(log.mock.calls)).not.toContain(turnId);
+  });
+
+  it.each([false, true])('censors a prompt without a cached birth even if a separate attestation exists (%s)', readyFirst => {
+    const { log, proc, trace } = setup();
+    const { processBirth: _missing, ...promptWithoutBirth } = ready;
+    if (!readyFirst) trace.process(worker, workerGeneration, processAttestation);
+    trace.prompt(worker, workerGeneration, promptWithoutBirth);
+    trace.process(worker, workerGeneration, processAttestation);
+    trace.prompt(worker, workerGeneration, ready);
+    trace.exit(worker, workerGeneration);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'unresolved', reason: 'prompt-birth-unverified' }));
+    expect(proc).not.toHaveBeenCalled();
+    expect(trace.pending()).toBe(false);
+  });
+
+  it.each([false, true])('cannot borrow a different pid or birth from the same native generation (%s)', readyFirst => {
+    const { log, proc, trace } = setup();
+    const wrongBirth = readyFirst ? { ...ready.processBirth, start: '12345' } : { ...ready.processBirth, pid: 3456 };
+    if (!readyFirst) trace.process(worker, workerGeneration, processAttestation);
+    trace.prompt(worker, workerGeneration, { ...ready, processBirth: wrongBirth });
+    trace.process(worker, workerGeneration, processAttestation);
+    trace.prompt(worker, workerGeneration, ready);
+    trace.exit(worker, workerGeneration);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'unresolved', reason: 'prompt-birth-unverified' }));
+    expect(proc).not.toHaveBeenCalled();
   });
 
   it('ignores stale Worker evidence and records one unresolved in-worker replacement', () => {

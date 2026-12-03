@@ -184,7 +184,8 @@ describe('Claude cold-start diagnostics at the worker IPC seam', () => {
     await flush();
     if (replaced) ds.workerGeneration = ds.session.workerGeneration = 3;
     worker.emit('message', {
-      type: 'prompt_ready', claudeColdStart: { cliSpawnGeneration: 1, evidence: 'screen' },
+      type: 'prompt_ready',
+      claudeColdStart: { cliSpawnGeneration: 1, evidence: 'screen', processBirth: { pid: 123, start: '12345' } },
     });
     await flush();
 

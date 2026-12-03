@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto';
 import type { WorkerAdmissionDecision } from './worker-budget.js';
 
+type NativeBirth = { pid: number; start: string };
+
 export type ColdStartPromptReady = {
   cliSpawnGeneration: number;
   evidence: 'screen' | 'external' | 'program-status' | 'unspecified';
+  /** Worker-local birth already attested for this generation when the prompt became ready. */
+  processBirth?: NativeBirth;
 };
 
 type ProcessAttestation = {
@@ -26,7 +30,7 @@ type ColdStartFork = {
   afterMarginalRetry: boolean;
 };
 
-type UnresolvedReason = 'native-replaced' | 'native-not-direct' | 'native-birth-unverified';
+type UnresolvedReason = 'native-replaced' | 'native-not-direct' | 'native-birth-unverified' | 'prompt-birth-unverified';
 
 type ColdStartObservation = {
   sessionId: string;
@@ -59,6 +63,15 @@ type ColdStartObservation = {
 
 const elapsed = (start: number, end: number): number => Math.round((end - start) * 100) / 100;
 
+function parseNativeBirth(pid: unknown, start: unknown): NativeBirth | undefined {
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 1 && typeof start === 'string'
+    && /^\d{1,20}$/.test(start) ? { pid, start } : undefined;
+}
+
+function sameNativeBirth(a: NativeBirth, b: NativeBirth): boolean {
+  return a.pid === b.pid && a.start === b.start;
+}
+
 export function observeClaudeColdStart(
   fork: ColdStartFork,
   log: (observation: ColdStartObservation) => void,
@@ -86,8 +99,8 @@ export function observeClaudeColdStart(
     memoryProbeWarnings: decision.pressure.warnings.length,
     afterMarginalRetry: fork.afterMarginalRetry,
   };
-  let attestation: { pid: number; start: string } | undefined;
-  let ready: { value: ColdStartPromptReady; at: number } | undefined;
+  let attestation: NativeBirth | undefined;
+  let ready: { birth: NativeBirth; evidence: ColdStartPromptReady['evidence']; at: number } | undefined;
   let finished = false;
   const emit = (observation: ColdStartObservation): void => {
     try { log(observation); } catch { /* Diagnostic delivery has no admission authority. */ }
@@ -100,6 +113,10 @@ export function observeClaudeColdStart(
   };
   const publishReady = (): void => {
     if (!ready || !attestation) return;
+    if (!sameNativeBirth(ready.birth, attestation)) {
+      unresolved('prompt-birth-unverified');
+      return;
+    }
     const { pid, start } = attestation;
     finished = true;
     let currentBirth: string | undefined;
@@ -111,8 +128,7 @@ export function observeClaudeColdStart(
       return;
     }
     emit({ ...record, stage: 'prompt-ready', forkToPromptReadyMs: elapsed(forkedAt, ready.at),
-      cliSpawnGeneration: ready.value.cliSpawnGeneration, attestedPid: pid, attestedStart: start,
-      readinessEvidence: ready.value.evidence });
+      cliSpawnGeneration: 1, attestedPid: pid, attestedStart: start, readinessEvidence: ready.evidence });
   };
   emit({ ...record, stage: 'forked' });
   return {
@@ -127,19 +143,24 @@ export function observeClaudeColdStart(
         unresolved('native-replaced');
         return;
       }
-      if (value.cliSpawnGeneration !== 1 || value.cliPid === undefined || !Number.isSafeInteger(value.cliPid)
-        || value.cliPid <= 1 || !value.cliProcStart || !/^\d{1,20}$/.test(value.cliProcStart)) return;
-      if (attestation && (attestation.pid !== value.cliPid || attestation.start !== value.cliProcStart)) {
+      const birth = value.cliSpawnGeneration === 1 ? parseNativeBirth(value.cliPid, value.cliProcStart) : undefined;
+      if (!birth) return;
+      if (attestation && !sameNativeBirth(attestation, birth)) {
         unresolved('native-replaced');
         return;
       }
-      attestation = { pid: value.cliPid, start: value.cliProcStart };
+      attestation = birth;
       publishReady();
     },
     prompt(candidate: ColdStartFork['worker'], generation: number, value: ColdStartPromptReady): void {
       if (!owns(candidate, generation) || ready || value.cliSpawnGeneration !== 1
         || !['screen', 'external', 'program-status', 'unspecified'].includes(value.evidence)) return;
-      ready = { value, at: now() };
+      const birth = parseNativeBirth(value.processBirth?.pid, value.processBirth?.start);
+      if (!birth) {
+        unresolved('prompt-birth-unverified');
+        return;
+      }
+      ready = { birth, evidence: value.evidence, at: now() };
       publishReady();
     },
     exit(candidate: ColdStartFork['worker'], generation: number): void {
