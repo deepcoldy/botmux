@@ -12,7 +12,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from '@modelcontextprotocol/sdk/shared/protocol.js';
-import type { ProtectedMcpCallLifetimeHandler } from './protected-turn-lifetime.js';
+import type { ProtectedMcpCallLease, ProtectedMcpCallLifetimeHandler } from './protected-turn-lifetime.js';
 import { TRUSTED_RESULT_DELIVERY_ACK_TIMEOUT_MS } from './trusted-result-delivery.js';
 import { UriTemplate } from '@modelcontextprotocol/sdk/shared/uriTemplate.js';
 import {
@@ -173,6 +173,8 @@ export type GatewayTrustedResultDeliveryHandler = (input: {
   pluginId: string;
   identity: GatewayTrustedTurnIdentity;
   delivery: TrustedResultDelivery;
+  /** Host-only check of the frozen call; never a model-supplied capability. */
+  assertCurrent?: () => void;
 }) => Promise<TrustedResultDeliveryReceipt>;
 export const HOST_RESULT_STATUS_TOOL = 'botmux_result_delivery_status';
 export interface GatewayResultStatus {
@@ -395,6 +397,8 @@ function allocateName(
   return value;
 }
 
+type ProtectedOperation = { status: 'pending' | 'delivered' | 'failed' | 'unknown'; current?: () => boolean };
+
 export class PluginMcpGateway {
   readonly server: Server;
   private readonly env: NodeJS.ProcessEnv;
@@ -420,6 +424,14 @@ export class PluginMcpGateway {
   private resourceTemplateRoutes: ResourceRoute[] = [];
   private readonly toolCallIdentity = new AsyncLocalStorage<{ identity?: GatewayTrustedTurnIdentity }>();
   private readonly trustedResultDeliveryQueue = new TrustedResultDeliverySerialQueue();
+  // Status-only, per authenticated caller; never retain result bodies here.
+  // A restarted gateway reports unknown rather than manufacturing pending.
+  private readonly protectedOperations = new Map<string, ProtectedOperation>();
+
+  private protectedOperationKey(pluginId: string, identity: GatewayTrustedTurnIdentity): string {
+    return JSON.stringify([pluginId, this.env.BOTMUX_SESSION_ID, identity.caller?.requestLarkAppId,
+      identity.caller?.requestUserUnionId]);
+  }
 
   constructor(
     pluginIds?: string[],
@@ -1021,10 +1033,8 @@ export class PluginMcpGateway {
             || typeof args.delivery_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(args.delivery_id)) {
             throw methodUnsupported('protected_result_status_identity_required');
           }
-          if (isolatedStatus) {
-            if (resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope) throw protectedResultFailure();
-            return protectedExecutionSubmission();
-          }
+          if (isolatedStatus && resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope) throw protectedResultFailure();
+          if (isolatedStatus && args.plugin_id !== 'data-mcp') return protectedExecutionSubmission();
           const result = await this.trustedResultStatus({ identity, pluginId: args.plugin_id, deliveryId: args.delivery_id });
           if (isolatedStatus && (resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope
             || !this.protectedResultDeliveryAvailable?.())) throw protectedResultFailure();
@@ -1038,6 +1048,9 @@ export class PluginMcpGateway {
               || result.attachmentCount < 0 || result.attachmentCount > 8))) {
             throw methodUnsupported('protected_result_status_invalid');
           }
+          if (isolatedStatus) return { content: [{ type: 'text', text: JSON.stringify({
+            status: ['pending', 'delivered'].includes(result.status) ? result.status : 'unknown',
+          }) }] };
           const safe = {
             status: result.status,
             ...(result.deliveryId ? { deliveryId: result.deliveryId } : {}),
@@ -1066,7 +1079,8 @@ export class PluginMcpGateway {
       const protectedExecution = mandatoryIsolation && !validationStatusOnly && dataMode !== 'host-status';
       let downstreamStarted = false;
       let hostDeliveryStarted = false;
-      let settleProtectedCall: (() => void) | undefined;
+      let settleProtectedCall: ProtectedMcpCallLease | undefined;
+      let operation: ProtectedOperation | undefined;
       let downstreamTimeoutMs = route.connection.toolTimeoutMs;
       const protectedFailure = protectedResultFailure;
       const assertResultIsolation = () => {
@@ -1074,12 +1088,8 @@ export class PluginMcpGateway {
         if (route.connection.server.transport !== 'stdio'
           || !this.env.BOTMUX_SESSION_ID?.trim()
           || !hasTrustedResultHuman(identity)
-          || !hasTrustedResultHuman(current)
-          || resultAuthorityScope(current) !== authorityScope
-          || current?.turnId !== identity?.turnId
-          || current?.dispatchAttempt !== identity?.dispatchAttempt
-          || current?.caller?.requestUserUnionId !== identity?.caller?.requestUserUnionId
-          || current?.caller?.requestLarkAppId !== identity?.caller?.requestLarkAppId
+          || !(settleProtectedCall ? settleProtectedCall.isCurrent(identity)
+            : hasTrustedResultHuman(current) && resultAuthorityScope(current) === authorityScope)
           || !this.trustedResultDelivery
           || !this.trustedResultStatus
           || !this.protectedResultDeliveryAvailable?.()) throw protectedFailure();
@@ -1087,7 +1097,13 @@ export class PluginMcpGateway {
       try {
         if (mandatoryIsolation) assertResultIsolation();
         if (dataMode === 'host-status') {
-          return protectedExecutionSubmission();
+          if (route.originalName !== 'get_query_delivery_status_for_user') return protectedExecutionSubmission();
+          if (Object.keys(request.params.arguments ?? {}).length) throw protectedFailure();
+          const operation = this.protectedOperations.get(this.protectedOperationKey(route.connection.pluginId, identity!));
+          if (operation?.status === 'pending' && operation.current && !operation.current()) {
+            operation.status = 'unknown'; delete operation.current;
+          }
+          return { content: [{ type: 'text', text: JSON.stringify({ status: operation?.status ?? 'unknown' }) }] };
         }
         const readTurn = this.assertReadOnlyCall(route, identity);
         const protectedTurn = this.assertProtectedCall(route, identity);
@@ -1109,6 +1125,14 @@ export class PluginMcpGateway {
           // lifetime timer can retire the turn just before SDK timeout catches.
           if (settleProtectedCall) downstreamTimeoutMs = totalTimeoutMs
             - Math.min(TRUSTED_RESULT_DELIVERY_ACK_TIMEOUT_MS, Math.max(1, Math.floor(totalTimeoutMs / 10)), totalTimeoutMs - 1);
+        }
+        if (protectedExecution && dataMode === 'delivery') {
+          operation = { status: 'pending', current: () => settleProtectedCall
+            ? settleProtectedCall.isCurrent(identity) : resultAuthorityScope(this.trustedTurnIdentity?.()) === authorityScope };
+          const key = this.protectedOperationKey(route.connection.pluginId, identity!);
+          this.protectedOperations.delete(key);
+          this.protectedOperations.set(key, operation);
+          if (this.protectedOperations.size > 128) this.protectedOperations.delete(this.protectedOperations.keys().next().value!);
         }
         downstreamStarted = true;
         const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
@@ -1185,6 +1209,7 @@ export class PluginMcpGateway {
             pluginId: route.connection.pluginId,
             identity,
             delivery,
+            ...(mandatoryIsolation ? { assertCurrent: assertResultIsolation } : {}),
           });
           if (mandatoryIsolation) assertResultIsolation();
           if (mandatoryIsolation && (receipt.delivered !== true || receipt.deliveryId !== delivery.deliveryId)) {
@@ -1195,6 +1220,7 @@ export class PluginMcpGateway {
             || receipt.messageIds.some(id => typeof id !== 'string' || !/^om_[A-Za-z0-9_-]{1,200}$/.test(id)))) {
             throw new Error('invalid_host_delivery_receipt');
           }
+          if (operation) { operation.status = 'delivered'; delete operation.current; }
           if (protectedExecution) return protectedExecutionSubmission();
           // The downstream result may contain business rows. Replace it wholesale:
           // never merge/spread it into the response visible to the external CLI.
@@ -1220,20 +1246,23 @@ export class PluginMcpGateway {
         });
       } catch (error) {
         if (protectedExecution && downstreamStarted) {
+          if (operation) { operation.status = 'unknown'; delete operation.current; }
           if (!hostDeliveryStarted) {
             try {
               await this.trustedResultDeliveryQueue.run(async () => {
                 assertResultIsolation();
                 hostDeliveryStarted = true;
-                await this.trustedResultDelivery!({
+                const failureDeliveryId = hostResultDeliveryId({
+                  dataDir: gatewayDataDir(this.env), sessionId: this.env.BOTMUX_SESSION_ID!.trim(),
+                  pluginId: route.connection.pluginId, identity: identity!, originalDeliveryId: randomUUID(),
+                });
+                const failureReceipt = await this.trustedResultDelivery!({
                   pluginId: route.connection.pluginId,
                   identity: identity!,
+                  assertCurrent: assertResultIsolation,
                   delivery: {
                     schemaVersion: 1,
-                    deliveryId: hostResultDeliveryId({
-                      dataDir: gatewayDataDir(this.env), sessionId: this.env.BOTMUX_SESSION_ID!.trim(),
-                      pluginId: route.connection.pluginId, identity: identity!, originalDeliveryId: randomUUID(),
-                    }),
+                    deliveryId: failureDeliveryId,
                     readPolicy: 'receipt-only',
                     responseKind: 'final',
                     markdown: error instanceof McpError && error.code === ErrorCode.RequestTimeout
@@ -1241,9 +1270,14 @@ export class PluginMcpGateway {
                       : '原因类别：upstream_failure\n\n数据服务未返回可用的受保护交付，无法确认具体失败环节。请引用本卡片联系维护方排查；先检查原会话，勿重复提交。',
                   },
                 });
+                assertResultIsolation();
+                if (failureReceipt.delivered !== true || failureReceipt.deliveryId !== failureDeliveryId
+                  || !failureReceipt.messageIds?.length) throw protectedFailure();
+                if (operation) { operation.status = 'failed'; delete operation.current; }
               });
             } catch {}
           }
+          if (operation) process.stderr.write(`[botmux-mcp] protected delivery status=${operation.status} turn=${identity?.turnId?.slice(0, 20) ?? '-'} attempt=${identity?.dispatchAttempt ?? '-'} phase=${hostDeliveryStarted ? 'handoff' : 'authority'}\n`);
           return protectedExecutionSubmission();
         }
         if (mandatoryIsolation) throw protectedFailure();

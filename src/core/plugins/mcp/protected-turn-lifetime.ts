@@ -5,8 +5,13 @@ export interface ProtectedMcpCallLifetime {
   identity: GatewayTrustedTurnIdentity;
   deadlineMs: number;
   signal: AbortSignal;
+  /** Host-owned runtime/config fence for this already admitted call only. */
+  authorityCurrent?: () => boolean;
 }
-export type ProtectedMcpCallLifetimeHandler = (call: ProtectedMcpCallLifetime) => (() => void) | undefined;
+export type ProtectedMcpCallLease = (() => void) & {
+  isCurrent: (identity: GatewayTrustedTurnIdentity | undefined) => boolean;
+};
+export type ProtectedMcpCallLifetimeHandler = (call: ProtectedMcpCallLifetime) => ProtectedMcpCallLease | undefined;
 
 const turnKey = (turnId: string, attempt?: number) => JSON.stringify([turnId, attempt]);
 
@@ -15,9 +20,9 @@ const turnKey = (turnId: string, attempt?: number) => JSON.stringify([turnId, at
  * Explicit revocation always wins; this registry cannot create an identity. */
 export class ProtectedMcpTurnLifetime {
   private readonly calls = new Set<{
-    key: string; scope: string; deadlineMs: number; stop: (reason: 'settled' | 'timeout' | 'cancelled' | 'revoked') => void;
+    key: string; scope: string; deadlineMs: number; current: () => boolean; stop: (reason: 'settled' | 'timeout' | 'cancelled' | 'revoked') => void;
   }>();
-  private readonly terminals = new Map<string, { scope: string; resume: () => void }>();
+  private readonly terminals = new Map<string, { scope: string; current: () => boolean; resume: () => void }>();
 
   constructor(private readonly options: {
     currentIdentity: () => GatewayTrustedTurnIdentity | undefined;
@@ -25,17 +30,18 @@ export class ProtectedMcpTurnLifetime {
     onStop?: (event: { turnId: string; dispatchAttempt?: number; reason: 'settled' | 'timeout' | 'cancelled' | 'revoked' }) => void;
   }) {}
 
-  begin(call: ProtectedMcpCallLifetime): () => void {
+  begin(call: ProtectedMcpCallLifetime): ProtectedMcpCallLease {
     const now = this.options.now ?? Date.now;
     const { identity, signal, deadlineMs } = call;
     const scope = resultAuthorityScope(identity);
     if (!identity.turnId || signal.aborted || !Number.isFinite(deadlineMs) || deadlineMs <= now()
       || scope !== resultAuthorityScope(this.options.currentIdentity())) throw new Error('protected_mcp_call_stale');
+    const authorityCurrent = call.authorityCurrent ?? (() => scope === resultAuthorityScope(this.options.currentIdentity()));
     const turnId = identity.turnId;
     const key = turnKey(turnId, identity.dispatchAttempt);
     let timer: ReturnType<typeof setTimeout>;
     const abort = () => entry.stop('cancelled');
-    const entry = { key, scope, deadlineMs, stop: (reason: 'settled' | 'timeout' | 'cancelled' | 'revoked') => {
+    const entry = { key, scope, deadlineMs, current: () => authorityCurrent() && !signal.aborted && deadlineMs > now(), stop: (reason: 'settled' | 'timeout' | 'cancelled' | 'revoked') => {
       if (!this.calls.delete(entry)) return;
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
@@ -51,41 +57,38 @@ export class ProtectedMcpTurnLifetime {
         this.terminals.delete(key);
         return;
       }
-      // Pop the terminal; resume runs in a microtask and must re-validate the
-      // window, because a new call for the same turn may have begun before the
-      // microtask runs.
-      this.terminals.delete(key);
+      // Keep the parked callback addressable until the microtask runs, so a
+      // close/revoke in this window can still discard it. A newer same-turn
+      // call leaves it parked until that call settles.
+      terminal.current = entry.current;
       queueMicrotask(() => {
-        if (this.holds(turnId, identity.dispatchAttempt)) {
-          // A newer delivery took the window: re-hang the same terminal and let
-          // the new call's settle drive the next resume attempt.
-          this.terminals.set(key, terminal);
-          return;
-        }
-        if (terminal.scope === resultAuthorityScope(this.options.currentIdentity())) {
-          terminal.resume();
-        }
+        if (this.terminals.get(key) !== terminal || this.holds(turnId, identity.dispatchAttempt)) return;
+        this.terminals.delete(key);
+        if (terminal.current()) terminal.resume();
       });
     } };
     this.calls.add(entry);
     timer = setTimeout(() => entry.stop('timeout'), deadlineMs - now());
     timer.unref?.();
     signal.addEventListener('abort', abort, { once: true });
-    return () => entry.stop('settled');
+    return Object.assign(() => entry.stop('settled'), {
+      isCurrent: (requested: GatewayTrustedTurnIdentity | undefined) => this.calls.has(entry)
+        && scope === resultAuthorityScope(requested) && entry.current(),
+    });
   }
 
   holds(turnId: string | undefined, dispatchAttempt?: number): boolean {
     if (!turnId) return false;
     const key = turnKey(turnId, dispatchAttempt);
-    const scope = resultAuthorityScope(this.options.currentIdentity());
-    const now = (this.options.now ?? Date.now)();
-    return [...this.calls].some(call => call.key === key && call.scope === scope && call.deadlineMs > now);
+    return [...this.calls].some(call => call.key === key && call.current());
   }
 
   deferTerminal(turnId: string, dispatchAttempt: number | undefined, resume: () => void): boolean {
     if (!this.holds(turnId, dispatchAttempt)) return false;
     const key = turnKey(turnId, dispatchAttempt);
-    if (!this.terminals.has(key)) this.terminals.set(key, { scope: resultAuthorityScope(this.options.currentIdentity()), resume });
+    const call = [...this.calls].find(call => call.key === key && call.current())!;
+    if (!this.terminals.has(key)) this.terminals.set(key, { scope: call.scope,
+      current: call.current, resume });
     return true;
   }
 

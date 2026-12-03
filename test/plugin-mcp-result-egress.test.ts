@@ -15,6 +15,7 @@ import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { hostResultDeliveryId, protectedResultEgressPolicy } from '../src/core/plugins/mcp/result-egress-policy.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { createHash } from 'node:crypto';
+import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { ProtectedMcpTurnLifetime } from '../src/core/plugins/mcp/protected-turn-lifetime.js';
 
 const CANARY = 'PRIVATE_RESULT_CANARY_82719';
@@ -208,6 +209,140 @@ describe('host-required MCP result isolation', () => {
     }
   });
 
+  it('keeps the original admitted delivery through a later progress turn without lending its authority', async () => {
+    const authority = new ActiveTurnAuthority();
+    const original = identity();
+    authority.reserve(original); authority.markStarted(original);
+    let runtimeCurrent = true;
+    const current = () => ({ ...authority.identity(), sessionOrigin: {
+      bindingId: 'binding_original', runtime: { runtimeId: 'runtime_original', epoch: 1 },
+    } });
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: current });
+    const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedTurnIdentity: current,
+      protectedCallLifetime: call => work.begin({ ...call, authorityCurrent: () => runtimeCurrent }),
+    }, ['data-mcp'], 600_000);
+    const status = async (expected: string) => expect(await client.callTool({ name: 'get_query_delivery_status_for_user' }))
+      .toEqual({ content: [{ type: 'text', text: JSON.stringify({ status: expected }) }] });
+    const directory = pluginHome('data-mcp');
+    let watcher!: ReturnType<typeof watch>;
+    const entered = new Promise<void>(resolve => { watcher = watch(directory, (_event, filename) => {
+      if (filename?.toString() === 'executed') resolve();
+    }); });
+    vi.useFakeTimers();
+    const pending = client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'wait' } }, undefined,
+      { timeout: 600_000, maxTotalTimeout: 600_000 });
+    try {
+      await entered; await vi.advanceTimersByTimeAsync(120_000);
+      const terminal = vi.fn(() => authority.releaseExact(original));
+      expect(work.deferTerminal(original.turnId!, undefined, terminal)).toBe(true);
+      const progress = { ...original, turnId: 'om_progress', identityTurnId: 'om_progress' };
+      authority.reserve(progress); authority.markStarted(progress);
+      await status('pending');
+      expect(work.holds(original.turnId)).toBe(true);
+      authority.releaseExact(progress); work.revoke(progress.turnId);
+      expect(authority.identity().turnId).toBeUndefined(); // no generic foreground authority remains
+      writeFileSync(join(directory, 'release'), 'release');
+      expect(await pending).toEqual(SUBMITTED);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(delivered).toHaveBeenCalledTimes(1);
+      expect(delivered.mock.calls[0][0].identity.turnId).toBe(original.turnId);
+      expect(terminal).toHaveBeenCalledTimes(1);
+      expect(authority.identity().turnId).toBeUndefined();
+      const next = { ...original, turnId: 'om_next', identityTurnId: 'om_next' };
+      authority.reserve(next); authority.markStarted(next);
+      await status('delivered'); await status('delivered');
+      expect(delivered).toHaveBeenCalledTimes(1);
+      authority.clear();
+      authority.reserve({ ...next, caller: { ...original.caller!, requestUserUnionId: 'on_other' } });
+      authority.markStarted({ ...next, caller: { ...original.caller!, requestUserUnionId: 'on_other' } });
+      await status('unknown');
+      authority.clear();
+      authority.reserve({ ...next, caller: { ...original.caller!, requestLarkAppId: 'cli_other' } });
+      authority.markStarted({ ...next, caller: { ...original.caller!, requestLarkAppId: 'cli_other' } });
+      await status('unknown');
+    } finally {
+      watcher.close(); writeFileSync(join(directory, 'release'), 'release');
+      await pending.catch(() => undefined); runtimeCurrent = false; work.clear();
+    }
+  });
+
+  it.each([true, false])('reports failed only after the user failure card is acknowledged: ack=%s', async acknowledged => {
+    let posted = 0;
+    const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedResultDelivery: async ({ delivery }) => {
+        expect(delivery.markdown).toContain('原因类别');
+        expect(delivery.markdown).not.toContain(CANARY);
+        if (!acknowledged) throw new Error('plugin_result_delivery_timeout');
+        posted++;
+        return { delivered: true, deliveryId: delivery.deliveryId, fileCount: 0, messageIds: ['om_failure_card'] };
+      },
+    }, ['data-mcp']);
+    expect(await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'missing' } })).toEqual(SUBMITTED);
+    expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({ content: [{ type: 'text',
+      text: JSON.stringify({ status: acknowledged ? 'failed' : 'unknown' }) }] });
+    expect(posted).toBe(acknowledged ? 1 : 0);
+  });
+
+  it.each(['cancel', 'deadline'] as const)('keeps a failure ACK arriving after %s unknown', async reason => {
+    const current = identity();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    let entered!: () => void, acknowledge!: () => void;
+    const atHost = new Promise<void>(resolve => { entered = resolve; });
+    const barrier = new Promise<void>(resolve => { acknowledge = resolve; });
+    const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedTurnIdentity: () => current,
+      protectedCallLifetime: call => work.begin({ ...call, authorityCurrent: () => true }),
+      trustedResultDelivery: async ({ delivery }) => {
+        entered(); await barrier;
+        return { delivered: true, deliveryId: delivery.deliveryId, fileCount: 0, messageIds: ['om_failure'] };
+      },
+    }, ['data-mcp'], 1000);
+    vi.useFakeTimers();
+    const pending = client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'missing' } }, undefined, { timeout: 10_000 });
+    await atHost;
+    if (reason === 'cancel') work.clear(); else await vi.advanceTimersByTimeAsync(1000);
+    acknowledge();
+    expect(await pending).toEqual(SUBMITTED);
+    expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({
+      content: [{ type: 'text', text: '{"status":"unknown"}' }],
+    });
+  });
+
+  it('withholds a cancelled admitted call even if its original caller becomes current again', async () => {
+    let current: GatewayTrustedTurnIdentity = identity();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedTurnIdentity: () => current,
+      protectedCallLifetime: call => work.begin({ ...call, authorityCurrent: () => true }),
+    }, ['data-mcp']);
+    const directory = pluginHome('data-mcp'); let watcher!: ReturnType<typeof watch>;
+    const entered = new Promise<void>(resolve => { watcher = watch(directory, (_event, filename) => {
+      if (filename?.toString() === 'executed') resolve();
+    }); });
+    const pending = client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'wait' } });
+    try {
+      await entered; work.clear();
+      expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({ content: [{ type: 'text', text: '{"status":"unknown"}' }] });
+      current = { ...identity(), turnId: 'om_progress', identityTurnId: 'om_progress' };
+      current = identity();
+      writeFileSync(join(directory, 'release'), 'release');
+      expect(await pending).toEqual(SUBMITTED);
+      expect(delivered).not.toHaveBeenCalled();
+      expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({ content: [{ type: 'text', text: '{"status":"unknown"}' }] });
+    } finally { watcher.close(); writeFileSync(join(directory, 'release'), 'release'); await pending.catch(() => undefined); work.clear(); }
+  });
+
+  it('projects only transport state from the caller-bound Data MCP host status provider', async () => {
+    const provider = vi.fn(async ({ deliveryId }: { deliveryId: string }) => ({ status: 'delivered' as const,
+      deliveryId, attachmentCount: 2, messageIds: ['om_safe'], private: CANARY }));
+    const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true), trustedResultStatus: provider }, ['data-mcp']);
+    expect(await client.callTool({ name: 'botmux_result_delivery_status', arguments: {
+      plugin_id: 'data-mcp', delivery_id: 'host_delivery_123',
+    } })).toEqual({ content: [{ type: 'text', text: '{"status":"delivered"}' }] });
+    expect(provider).toHaveBeenCalledTimes(1);
+  });
+
   it('does not retain turns for validation, metadata or another plugin', async () => {
     const begin = vi.fn();
     const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true),
@@ -251,7 +386,8 @@ describe('host-required MCP result isolation', () => {
   it.each(['get_query_delivery_status_for_user', 'inspect_registered_resources_for_user'])(
     'replaces %s with fixed host-status guidance without executing the plugin', async name => {
       const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
-      expect(await client.callTool({ name })).toEqual(SUBMITTED);
+      expect(await client.callTool({ name })).toEqual(name === 'get_query_delivery_status_for_user'
+        ? { content: [{ type: 'text', text: '{"status":"unknown"}' }] } : SUBMITTED);
       expect(existsSync(join(pluginHome('data-mcp'), 'executed'))).toBe(false);
       expect(delivered).not.toHaveBeenCalled();
       expect(notifications).toEqual([]);

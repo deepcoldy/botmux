@@ -424,8 +424,8 @@ import type {
   GatewayTrustedTurnIdentity,
   GatewayTrustedResultDeliveryHandler,
 } from './core/plugins/mcp/gateway.js';
-import { protectedResultEgressPolicy } from './core/plugins/mcp/result-egress-policy.js';
-import { ProtectedMcpTurnLifetime } from './core/plugins/mcp/protected-turn-lifetime.js';
+import { protectedResultEgressPolicy, resultAuthorityScope } from './core/plugins/mcp/result-egress-policy.js';
+import { ProtectedMcpTurnLifetime, type ProtectedMcpCallLifetime } from './core/plugins/mcp/protected-turn-lifetime.js';
 import {
   awaitTrustedResultDeliveryAck,
   consumeTrustedResultDeliverySources,
@@ -3069,6 +3069,7 @@ let sessionMcpGatewayHost: SessionMcpGatewayHost | null = null;
 let sessionProtectedHttpEgressHost: SessionProtectedHttpEgressHost | null = null;
 let localProtectedMcpContainmentActiveCapabilityIds: string[] = [];
 const pendingPluginResultDeliveries = new Map<string, {
+  assertCurrent?: () => void;
   resolve: (value: { messageIds: string[] }) => void;
   reject: (error: Error) => void;
 }>();
@@ -3262,6 +3263,7 @@ const deliverPluginResultThroughHost: GatewayTrustedResultDeliveryHandler = asyn
     rejectResponse = reject;
   });
   pendingPluginResultDeliveries.set(requestId, {
+    assertCurrent: input.assertCurrent,
     resolve: resolveResponse,
     reject: rejectResponse,
   });
@@ -3708,6 +3710,22 @@ async function prepareCliPluginGenerationAndGateway(
   return manifest;
 }
 
+/** Freeze runtime authority only for an already admitted protected call. */
+function beginProtectedMcpCallLifetime(call: ProtectedMcpCallLifetime) {
+  if (!isClaudeFamilyCli() || lastInitConfig?.adoptMode === true || lastInitConfig?.protectedResults !== true) return undefined;
+  const cfg = lastInitConfig, generation = cliSpawnGeneration, scope = workerSessionEventScope;
+  const origin = structuredClone(call.identity.sessionOrigin);
+  return protectedMcpTurnLifetime.begin({ ...call, authorityCurrent: () => {
+    if (lastInitConfig !== cfg || cliSpawnGeneration !== generation || closeRequested
+      || cliRestartInProgress || workerSessionEventScope !== scope) return false;
+    const current = scope?.currentBinding();
+    if (!origin || !current) return resultAuthorityScope(currentGatewayTrustedTurnIdentity()) === resultAuthorityScope(call.identity);
+    return origin.runtime && current.runtime
+      ? origin.runtime.runtimeId === current.runtime.runtimeId && origin.runtime.epoch === current.runtime.epoch
+      : origin.bindingId === current.bindingId;
+  } });
+}
+
 /** Bind the trusted MCP Gateway host at the session's DETERMINISTIC socket path
  *  and persist its launch record. Deliberately does NOT refresh the plugin/Skill
  *  generation: prepareCliPluginGenerationAndGateway does that for fresh/resumed
@@ -3755,10 +3773,7 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
       },
     } } : {}),
     trustedResultDelivery: deliverPluginResultThroughHost,
-    protectedCallLifetime: call => {
-      if (!isClaudeFamilyCli() || lastInitConfig?.adoptMode === true || lastInitConfig?.protectedResults !== true) return undefined;
-      return protectedMcpTurnLifetime.begin(call);
-    },
+    protectedCallLifetime: beginProtectedMcpCallLifetime,
     ...(lastInitConfig?.protectedResults === true ? {
       resultEgressPolicy: protectedResultEgressPolicy(true, lastInitConfig.protectedResultTools),
       protectedResultDeliveryAvailable: () => protectedResultProfileAvailable({
@@ -10934,6 +10949,7 @@ function completeManagedTurnOriginRevocation(
  * synchronously; a later real turn publishes a fresh token in flushPending().
  */
 function revokeManagedTurnOriginForRestart(): void {
+  if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
   const revoked = sandboxRelayCapability;
   const activeIdentity = activeTurnAuthority.identity();
   const wasBackgroundHeld = typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld();
@@ -28365,6 +28381,7 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
   // `esc` is not treated as stop — it commonly just dismisses a TUI menu (e.g.
   // /model), and retiring there would swallow the still-running turn.
   if (criticalInterrupt && requestedKey === 'ctrlc') {
+    if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
     if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
     if (typeof supersedeBackgroundAuthorityHold === 'function') supersedeBackgroundAuthorityHold('superseded_by_interrupt');
     retireDoubaoBridgeTurnOnInterrupt(currentBotmuxTurnId, currentBotmuxDispatchAttempt);
@@ -28532,6 +28549,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   }
   if (traexQuotaPending?.failedTurn) settleStoppedTraexRecovery(turnId);
   if (delivered) {
+    if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
     if (typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
     if (typeof supersedeBackgroundAuthorityHold === 'function') supersedeBackgroundAuthorityHold('superseded_by_interrupt');
     // Ctrl+C can exit the CLI and enter its ordinary crash-replay path. Retire
@@ -54509,6 +54527,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       pendingLinkRefModeRestores.delete(msg.requestId);
       if (msg.error) pending.reject(new Error(msg.error));
       else pending.resolve(msg.mode === 'enabled' ? 'enabled' : undefined);
+      break;
+    }
+    case 'plugin_result_delivery_check': {
+      const pending = pendingPluginResultDeliveries.get(msg.deliveryRequestId);
+      let current = false;
+      try {
+        if (pending?.assertCurrent) { pending.assertCurrent(); current = true; }
+      } catch { /* Cancelled, expired or replaced runtime: fail closed. */ }
+      send({ type: 'plugin_result_delivery_check_result', requestId: msg.requestId, current });
       break;
     }
     case 'plugin_result_delivery_result': {

@@ -310,10 +310,12 @@ describe('protected plugin result delivery', () => {
   it('does not publish after authority changes while an image upload is pending', async () => {
     const f = fixture(); let allowed = true;
     f.input.assertAuthority.mockImplementation(() => { if (!allowed) throw new Error('cancelled'); });
-    let completeUpload!: (key: string) => void;
-    const uploadImage = vi.fn(() => new Promise<string>(resolve => { completeUpload = resolve; }));
+    let completeUpload!: (key: string) => void, noteUpload!: () => void;
+    const uploaded = new Promise<void>(resolve => { noteUpload = resolve; });
+    const uploadImage = vi.fn(() => new Promise<string>(resolve => { completeUpload = resolve; noteUpload(); }));
     const input = { ...f.input, files: [{ name: 'plot.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }], uploadImage };
     const pending = deliverProtectedResult(input);
+    await uploaded;
     allowed = false;
     completeUpload('img_v3_private_plot');
     await expect(pending).rejects.toThrow(/uncertain/);
@@ -351,8 +353,9 @@ describe('protected plugin result delivery', () => {
 
   it('does not repeat an in-flight image delivery when another call overlaps it', async () => {
     const f = fixture();
-    let completeUpload!: (key: string) => void;
-    const uploadImage = vi.fn(() => new Promise<string>(resolve => { completeUpload = resolve; }));
+    let completeUpload!: (key: string) => void, noteUpload!: () => void;
+    const uploaded = new Promise<void>(resolve => { noteUpload = resolve; });
+    const uploadImage = vi.fn(() => new Promise<string>(resolve => { completeUpload = resolve; noteUpload(); }));
     const input = { ...f.input, files: [{ name: 'plot.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }], uploadImage,
       render: (markdown: string, imageKeys: string[]) => buildCanonicalFinalReplyCard({ markdown, imageKeys }),
     };

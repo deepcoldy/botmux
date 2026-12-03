@@ -2578,6 +2578,7 @@ type DaemonToWorkerBase =
   | { type: 'observe_terminal_tail'; requestId: string; sessionId: string; lines: number }
   | { type: 'protected_mcp_secret_channel_result'; requestId: string; ok: boolean; error?: string }
   | { type: 'traex_model_pool_prune_result'; requestId: string; result: import('./services/traex-model-pool-prune.js').TraexModelPoolPruneResult }
+  | { type: 'plugin_result_delivery_check'; requestId: string; deliveryRequestId: string }
   | { type: 'plugin_result_delivery_result'; requestId: string; ok: boolean; messageIds?: string[]; error?: string }
   | { type: 'link_ref_register_result'; requestId: string; ok: boolean; companion?: string; stats?: Partial<import('./services/link-ref-types.js').LinkRefExtractionStats>; error?: string }
   | { type: 'link_ref_resolve_result'; requestId: string; ok: boolean; payload?: import('./services/link-ref-resolver.js').ResolvedOutboundLinkRefs; error?: string }
@@ -2973,6 +2974,7 @@ export type WorkerToDaemonBase =
   | { type: 'link_ref_restore_mode'; requestId: string; sessionId: string; turnId: string; dispatchAttempt?: number }
   /** An interruption adopted an executing turn; retain its output visibility. */
   | { type: 'active_turn_envelope_changed'; previousTurnId: string; turnId: string }
+  | { type: 'plugin_result_delivery_check_result'; requestId: string; current: boolean }
   | {
       type: 'plugin_result_delivery';
       requestId: string;

@@ -49,13 +49,13 @@ export async function deliverProtectedResult(input: {
   deliveryId: string;
   markdown: string;
   files: Array<{ name: string; data: Buffer }>;
-  assertAuthority: () => void;
+  assertAuthority: () => void | Promise<void>;
   upload: (name: string, data: Buffer) => Promise<string>;
   uploadImage?: (data: Buffer) => Promise<string>;
   send: (content: string, type: 'interactive' | 'file', uuid: string) => Promise<string>;
   render: (markdown: string, imageKeys: string[]) => string;
 }): Promise<ProtectedResultDeliveryReceipt> {
-  input.assertAuthority();
+  await input.assertAuthority();
   // A versioned manifest frames every value and file boundary unambiguously.
   const payloadDigest = createHash('sha256').update(JSON.stringify({
     version: 2, markdown: input.markdown,
@@ -89,14 +89,14 @@ export async function deliverProtectedResult(input: {
     const keys: string[] = [];
     const imageKeys: string[] = [];
     for (const file of files) {
-      input.assertAuthority();
+      await input.assertAuthority();
       // Persist intent before upload: an accepted upload with a lost key/ACK
       // must fence resource copies even outside the original chat after restart.
       input.store.update(input.context, input.deliveryId, { resourceRegistrationPending: true });
       writeAttempted = true;
       const resource = file.inline ? await input.uploadImage!(file.data) : await input.upload(file.name, file.data);
       input.store.update(input.context, input.deliveryId, { resource, resourceRegistrationPending: false });
-      input.assertAuthority();
+      await input.assertAuthority();
       if (file.inline) {
         if (!FEISHU_IMG_KEY.test(resource)) throw new Error('protected_result_invalid_image_key');
         imageKeys.push(resource);
@@ -111,7 +111,7 @@ export async function deliverProtectedResult(input: {
       input.store.update(input.context, input.deliveryId, { resourceRegistrationPending: false });
     }
     for (const resource of keys) {
-      input.assertAuthority();
+      await input.assertAuthority();
       writeAttempted = true;
       const messageId = await input.send(JSON.stringify({ file_key: resource }), 'file', uuid(`file:${messages.length}`));
       messages.push({ messageId, kind: 'attachment' });
@@ -119,7 +119,7 @@ export async function deliverProtectedResult(input: {
     }
     // The card is the completion marker. A failed file never leaves a card
     // claiming all requested artifacts have arrived.
-    input.assertAuthority();
+    await input.assertAuthority();
     writeAttempted = true;
     const messageId = await input.send(card, 'interactive', uuid('primary'));
     messages.unshift({ messageId, kind: 'primary' });

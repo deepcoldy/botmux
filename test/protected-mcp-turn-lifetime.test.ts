@@ -33,6 +33,25 @@ describe('host-observed protected MCP turn work', () => {
     expect(work.holds('om_test')).toBe(false);
   });
 
+  it.each(['settled', 'cancelled'] as const)('uses the surviving call fence after an earlier call is %s', async reason => {
+    vi.useFakeTimers();
+    const current = identity(), terminal = vi.fn();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const abort = new AbortController();
+    const first = work.begin({ identity: current, deadlineMs: Date.now() + 1000,
+      signal: abort.signal, authorityCurrent: () => true });
+    await vi.advanceTimersByTimeAsync(500);
+    const second = work.begin({ identity: current, deadlineMs: Date.now() + 1000,
+      signal: new AbortController().signal, authorityCurrent: () => true });
+    expect(work.deferTerminal(current.turnId!, undefined, terminal)).toBe(true);
+    if (reason === 'settled') first(); else abort.abort();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(work.holds(current.turnId)).toBe(true);
+    second(); await vi.advanceTimersByTimeAsync(0);
+    expect(terminal).toHaveBeenCalledTimes(1);
+    expect(work.holds(current.turnId)).toBe(false);
+  });
+
   it.each(['turn', 'attempt', 'principal', 'runtime'] as const)('cannot retire or borrow a superseding %s scope', async field => {
     vi.useFakeTimers();
     let current: GatewayTrustedTurnIdentity = identity();
@@ -125,4 +144,64 @@ describe('host-observed protected MCP turn work', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(terminal).not.toHaveBeenCalled();
   });
+  it('authorizes only the frozen admitted call across a newer foreground turn', async () => {
+    vi.useFakeTimers();
+    let current = identity(), runtimeCurrent = true;
+    const original = structuredClone(current);
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const finish = work.begin({ identity: original, authorityCurrent: () => runtimeCurrent,
+      deadlineMs: Date.now() + 120_000, signal: new AbortController().signal });
+    const terminal = vi.fn();
+    work.deferTerminal(original.turnId!, undefined, terminal);
+    current = { ...current, turnId: 'om_progress', identityTurnId: 'om_progress' };
+    expect(work.holds(original.turnId)).toBe(true);
+    expect(finish.isCurrent(original)).toBe(true);
+    for (const changed of [current,
+      { ...original, caller: { ...original.caller!, requestUserUnionId: 'on_other' } },
+      { ...original, caller: { ...original.caller!, requestLarkAppId: 'cli_other' } },
+      { ...original, dispatchAttempt: 2 },
+      { ...original, sessionOrigin: { ...original.sessionOrigin!, runtime: { runtimeId: 'other', epoch: 1 } } },
+    ]) expect(finish.isCurrent(changed)).toBe(false);
+    expect(() => work.begin({ identity: original, deadlineMs: Date.now() + 1000,
+      signal: new AbortController().signal, authorityCurrent: () => true })).toThrow(/stale/);
+    work.revoke('om_progress'); // retiring progress does not retire the old admitted call
+    expect(finish.isCurrent(original)).toBe(true);
+    finish(); await vi.advanceTimersByTimeAsync(0);
+    expect(terminal).toHaveBeenCalledTimes(1);
+    expect(finish.isCurrent(original)).toBe(false);
+    expect(current.turnId).toBe('om_progress');
+    runtimeCurrent = false;
+  });
+
+  it.each(['revoke', 'clear'] as const)('discards an already scheduled completion on %s', async action => {
+    const current = identity(), terminal = vi.fn();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const finish = work.begin({ identity: current, deadlineMs: Date.now() + 60_000,
+      signal: new AbortController().signal, authorityCurrent: () => true });
+    work.deferTerminal(current.turnId!, undefined, terminal);
+    finish();
+    if (action === 'clear') work.clear(); else work.revoke(current.turnId!);
+    await Promise.resolve();
+    expect(terminal).not.toHaveBeenCalled();
+    expect(finish.isCurrent(current)).toBe(false);
+  });
+
+  it.each(['abort', 'close', 'runtime', 'deadline'] as const)('revokes admitted authority on %s without borrowing a newer turn', async reason => {
+    vi.useFakeTimers();
+    let current = identity(), runtimeCurrent = true;
+    const original = structuredClone(current), abort = new AbortController();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
+    const finish = work.begin({ identity: original, authorityCurrent: () => runtimeCurrent,
+      deadlineMs: Date.now() + 1000, signal: abort.signal });
+    const terminal = vi.fn(); work.deferTerminal(original.turnId!, undefined, terminal);
+    current = { ...current, turnId: 'om_progress', identityTurnId: 'om_progress' };
+    if (reason === 'abort') abort.abort();
+    if (reason === 'close') work.clear();
+    if (reason === 'runtime') runtimeCurrent = false;
+    if (reason === 'deadline') await vi.advanceTimersByTimeAsync(1000);
+    expect(finish.isCurrent(original)).toBe(false);
+    finish(); await vi.advanceTimersByTimeAsync(0);
+    expect(terminal).not.toHaveBeenCalled();
+  });
+
 });
