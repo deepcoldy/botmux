@@ -74,7 +74,7 @@ describe('224a guard adequacy: finite parent outcome over real native runtime',(
     const closed=new Promise<{code:number|null;signal:NodeJS.Signals|null}>(resolve=>child.once('close',(code,signal)=>resolve({code,signal})));
     active.push({child,closed,evidence,dataDir});
     writeFileSync(join(evidence,'kickoff.json'),JSON.stringify({pid:child.pid,pgid:child.pid,spawnargs:child.spawnargs,dataDir,evidence,decision,parentPid:process.pid,parentRuntime:process.version},null,2));
-    async function prerequisite(kind:string,ms=15000) {
+    async function prerequisite(kind:string,ms=30000) {
       const until=Date.now()+ms;
       while (!events.some(e=>e.kind===kind)&&Date.now()<until) {
         const failed=events.find(e=>e.kind==='carrier-error'||e.kind==='runtime-error');

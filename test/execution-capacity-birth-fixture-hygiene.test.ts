@@ -63,7 +63,10 @@ export default { ...original, test: { ...original.test, projects } };\n`);
       'test/execution-capacity-birth-correlation.test.ts', '-t', 'CONTROL genuine receiver-native human births',
       '--reporter=json', `--outputFile=${output}`];
     const started = Date.now();
-    const observed = spawnSync('bun', args, { cwd, env, timeout: 45000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Nested Vitest starts a real receiver and joins every child. Under a full
+    // CI shard the normal cases crossed the old 45s line by <1s while the fault
+    // control completed at 44.5s; keep a real but comfortable process bound.
+    const observed = spawnSync('bun', args, { cwd, env, timeout: 90000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
     const proof = process.env.ORDINARY_CAPACITY_EVIDENCE;
     if (proof) {
       const directory = join(proof, 'hygiene-nested', options.failFinish ? 'failure' : options.archive ? 'archive' : 'default');
@@ -100,7 +103,7 @@ export default { ...original, test: { ...original.test, projects } };\n`);
 }
 
 describe('birth correlation fixture ownership and cleanup', () => {
-  it('default real receiver lifecycle leaves no cwd or owned temporary data', () => exercise({}), 60000);
-  it('explicit evidence archives the actual receiver data without retaining its working directory', () => exercise({ archive: true }), 60000);
-  it('a real finish failure still joins the receiver and cleans only its owned temporary data', () => exercise({ failFinish: true }), 60000);
+  it('default real receiver lifecycle leaves no cwd or owned temporary data', () => exercise({}), 120000);
+  it('explicit evidence archives the actual receiver data without retaining its working directory', () => exercise({ archive: true }), 120000);
+  it('a real finish failure still joins the receiver and cleans only its owned temporary data', () => exercise({ failFinish: true }), 120000);
 });
