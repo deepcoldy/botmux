@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
+import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { codexNativeComposerState } from '../src/services/codex-terminal-session.js';
+import { armPreStartDiagnostic, preStartDiagnosticDetail } from '../src/services/pre-start-diagnostic.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const hasTmux = (() => { try { execFileSync('tmux', ['-V'], { stdio: 'ignore' }); return true; } catch { return false; } })();
@@ -67,3 +70,52 @@ process.stdin.on('data', data => appendFileSync(process.argv[2], data));
   expect(backend.submitBracketedPaste('after disconnect')).toBe(false);
   expect(backend.submitBracketedPaste('')).toBe(false);
 });
+
+it.skipIf(!hasTmux)('observes a real Codex-shaped error frame after an acknowledged paste with no history receipt', async () => {
+  root = mkdtempSync(join(tmpdir(), 'codex-no-receipt-'));
+  socket = `codex-no-receipt-${process.pid}-${Date.now()}`;
+  const script = join(root, 'fixture.mjs');
+  const variable = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = root;
+  try {
+    writeFileSync(script, String.raw`
+process.stdin.setRawMode(true);
+function paint(error) {
+  process.stdout.write('\x1b[2J\x1b[H' + (error ? '■ unexpected status 401: synthetic-private-provider-body\r\n' : '')
+    + '\x1b[4;1H› Ask Codex to do anything\r\nContext 100% left\x1b[4;3H');
+}
+paint(false);
+let input = '';
+process.stdin.on('data', data => { input += data; if (input.includes('\x1b[201~\r')) paint(true); });
+`);
+    const { command, prefixArgs } = tsRunnerPrefix();
+    const pane = tmux('-f', '/dev/null', 'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'fixture', command, ...prefixArgs, script).trim();
+    const backend = new TmuxPipeBackend(pane, { socketName: socket, ownsSession: true });
+    const frame = () => backend.capturePreStartDiagnosticFrame();
+    const deadline = Date.now() + 3000;
+    while (codexNativeComposerState(frame()) !== 'empty' && Date.now() < deadline) await delay(20);
+    expect(codexNativeComposerState(frame())).toBe('empty');
+    expect(await backend.captureRecentText(2)).not.toContain('synthetic-private-provider-body');
+
+    let classify: ReturnType<typeof armPreStartDiagnostic> | undefined;
+    const before = frame()!;
+    const result = await createCodexAdapter().writeInput(backend, 'exact fixture prompt', {
+      onPasteAcknowledged: () => { classify = armPreStartDiagnostic(before, 'exact fixture prompt'); },
+    });
+    expect(result?.submitted).toBe(false);
+    expect(await result?.recheck?.()).toBe(false);
+    const after = frame()!;
+    expect(codexNativeComposerState(after)).toBe('empty');
+    expect(after.viewport).toContain('■ unexpected status 401: synthetic-private-provider-body');
+    expect(classify).toBeDefined();
+    expect(preStartDiagnosticDetail(classify?.(after))).toBe('Provider API authentication failed (HTTP 401)');
+    expect(await backend.captureRecentText(24)).toContain('■ unexpected status 401: synthetic-private-provider-body');
+    expect(armPreStartDiagnostic(after, 'normal prompt')(after)).toBeUndefined();
+    expect(armPreStartDiagnostic(before, 'echo might wrap: unexpected status 401: input text')(after)).toBeUndefined();
+    tmux('resize-window', '-t', 'fixture', '-x', '90');
+    expect(armPreStartDiagnostic(before, 'normal prompt')(frame()!)).toBeUndefined();
+  } finally {
+    if (variable === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = variable;
+  }
+}, 12_000);
