@@ -604,8 +604,7 @@ export function FeishuCardRenderer(props: {
         ) : localized ? (
           localized.blocks.map((block, index) => block.kind === 'plain'
             ? <div key={index} className="fh-card-plain">{block.text}</div>
-            : <div key={index} className="fh-card-md fh-markdown"
-                dangerouslySetInnerHTML={rawHtml(renderFeishuMarkdownHtml(block.text, { mentions: props.mentions }))} />)
+            : <MarkdownBlock key={index} content={block.text} ctx={ctx} />)
         ) : card.fallbackText ? (
           <MarkdownBlock content={card.fallbackText} ctx={ctx} />
         ) : null}
