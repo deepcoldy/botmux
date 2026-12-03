@@ -98,6 +98,7 @@
   "test/dashboard-ipc.test.ts",
   "test/dashboard-link-resolve.test.ts",
   "test/dashboard-provider-session-polling.test.ts",
+  "test/dashboard-roles-page.test.ts",
   "test/dashboard-route-lifecycle.test.ts",
   "test/dashboard-session-group-tag-repair.test.ts",
   "test/dashboard-sessions-page-wiring.test.ts",

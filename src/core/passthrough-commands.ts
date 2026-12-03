@@ -69,6 +69,9 @@ export const LOCAL_CLI_COMMANDS: ReadonlySet<string> = new Set([
   '/plugin', '/plugins', '/diff', '/clear', '/new', '/config', '/help', '/memory',
   '/permissions', '/approvals', '/doctor', '/agents', '/hooks', '/resume',
   '/export', '/theme', '/vim', '/statusline', '/output-style',
+  // Claude Code: `/advisor <model|off>` only switches the advisor model locally
+  // ("Advisor set to …", composer back to empty; checked on 2.1.334).
+  '/advisor',
 ]);
 
 export function isLocalCliCommand(cmd: string): boolean {

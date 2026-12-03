@@ -20,6 +20,7 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
   writeFileSync(join(home, 'config.toml'), [
     'model = "gpt-4o"', 'model_provider = "fixture"',
     'approval_policy = "never"', 'sandbox_mode = "read-only"',
+    '[features]', 'plugins = false',
     '[model_providers.fixture]', 'name = "fixture"',
     `base_url = ${JSON.stringify(baseUrl)}`, 'wire_api = "responses"',
   ].join('\n'));
@@ -85,6 +86,43 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     const read = await client.request('thread/read', { threadId, includeTurns: true });
     expect(read.thread.id).toBe(threadId);
     expect(JSON.stringify(read.thread.turns)).toContain('ACK-e2e-shared-worker');
+    const boundary = read.thread.turns.at(-1).id;
+    await client.request('turn/start', { threadId,
+      input: [{ type: 'text', text: 'Reply with ACK-after-fork-boundary' }] });
+    const sourceDeadline = Date.now() + 30000;
+    let sourceAfterBoundary: any;
+    do {
+      sourceAfterBoundary = await client.request('thread/read', { threadId, includeTurns: true });
+      if (sourceAfterBoundary.thread.turns?.some((turn: any) =>
+        turn.status === 'completed' && JSON.stringify(turn).includes('ACK-after-fork-boundary'))) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < sourceDeadline);
+    expect(JSON.stringify(sourceAfterBoundary.thread.turns)).toContain('ACK-after-fork-boundary');
+    let fork = { status: 'active', cliId: 'codex', sharedThreadOpening: {
+      endpoint: `unix://${socket}`, cwd: home, title: 'Fork with history', sourceThreadId: threadId,
+      sourceLastTurnId: boundary,
+    } } as Session;
+    const forkId = await openSharedThread(change => {
+      const result = change(fork);
+      return result;
+    }, client);
+    expect(forkId).not.toBe(threadId);
+    const forkRead = await client.request('thread/read', { threadId: forkId, includeTurns: true });
+    expect(JSON.stringify(forkRead.thread.turns)).toContain('ACK-e2e-shared-worker');
+    expect(JSON.stringify(forkRead.thread.turns)).not.toContain('ACK-after-fork-boundary');
+    await client.request('turn/start', { threadId: forkId,
+      input: [{ type: 'text', text: 'Reply with ACK-e2e-fork-child' }] });
+    const forkDeadline = Date.now() + 30000;
+    let childCompleted: any;
+    do {
+      const childRead = await client.request('thread/read', { threadId: forkId, includeTurns: true });
+      childCompleted = childRead.thread.turns?.find((turn: any) =>
+        turn.status === 'completed' && JSON.stringify(turn).includes('ACK-e2e-fork-child'));
+      if (!childCompleted) await new Promise(resolve => setTimeout(resolve, 100));
+    } while (!childCompleted && Date.now() < forkDeadline);
+    expect(childCompleted).toBeDefined();
+    const sourceRead = await client.request('thread/read', { threadId, includeTurns: true });
+    expect(sourceRead.thread.turns).toEqual(sourceAfterBoundary.thread.turns);
   } finally {
     if (worker?.connected) worker.send({ type: 'close' } satisfies DaemonToWorker);
     if (worker && worker.exitCode === null) {
@@ -105,7 +143,7 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
 it.skipIf(!codexBin)('creates a persisted thread on a real server and a second client resumes the same ID', async () => {
   const home = mkdtempSync(join(tmpdir(), 'botmux-shared-real-'));
   const socket = join(home, 'server.sock');
-  const child = spawn(codexBin!, ['app-server', '--listen', `unix://${socket}`], {
+  const child = spawn(codexBin!, ['app-server', '-c', 'features.plugins=false', '--listen', `unix://${socket}`], {
     cwd: home, env: { HOME: home, CODEX_HOME: home, PATH: process.env.PATH },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -136,6 +174,27 @@ it.skipIf(!codexBin)('creates a persisted thread on a real server and a second c
     expect(resumed.thread.id).toBe(id);
     expect(resumed.thread.name).toBe('Shared new topic');
     expect(existsSync(resumed.thread.path)).toBe(true);
+    const original = await client.request('thread/read', { threadId: id, includeTurns: true });
+    let fork = { status: 'active', cliId: 'codex', sharedThreadOpening: {
+      endpoint: `unix://${socket}`, cwd: home, title: 'Shared fork', sourceThreadId: id,
+    } } as Session;
+    const forkId = await openSharedThread(change => {
+      const copy = structuredClone(fork);
+      const result = change(copy);
+      fork = copy;
+      return result;
+    }, client);
+    expect(forkId).not.toBe(id);
+    client.close();
+    client = new SharedThreadClient(`unix://${socket}`);
+    await client.initialize();
+    const forkResumed = await client.request('thread/resume', { threadId: forkId });
+    expect(forkResumed.thread.id).toBe(forkId);
+    expect(forkResumed.thread.name).toBe('Shared fork');
+    expect(existsSync(forkResumed.thread.path)).toBe(true);
+    const after = await client.request('thread/read', { threadId: id, includeTurns: true });
+    expect(after.thread.turns).toEqual(original.thread.turns);
+    expect(after.thread.name).toBe(original.thread.name);
   } finally {
     client?.close();
     const exited = once(child, 'close');

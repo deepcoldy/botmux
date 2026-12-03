@@ -288,8 +288,11 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 
 | 命令 | 说明 |
 |------|------|
-| `/role` | 查看当前生效的 Role（本群覆盖 > 默认角色 > 无） |
-| `/role set <Markdown>` | 设置**本群** Role（覆盖默认角色） |
+| `/role` | 查看当前生效的 Role |
+| `/role raw` | 查看本群 Role 原文 |
+| `/role set <Markdown>` | 更新本群 Role 正文，保留模式 |
+| `/role set-mode append [Markdown]` | 追加到默认角色。附上 Markdown 可同时更新正文 |
+| `/role set-mode replace [Markdown]` | 覆盖默认角色。附上 Markdown 可同时更新正文 |
 | `/role delete` | 删除本群 Role |
 | `/role team set <Markdown>` | 设置**默认角色**（跨群默认人设；命令名沿用 `team`，= dashboard「Bot 配置 → 默认角色」） |
 | `/role team delete` | 删除默认角色 |
