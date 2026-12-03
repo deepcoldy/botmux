@@ -116,14 +116,11 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
       expect(code, `${cmd} honest exit`).toBe(2);
       expect(out, `${cmd} msg`).toMatch(/unavailable|no Feishu|HTTP control-API/);
     }
-    // This loop spawns 14 built-CLI processes sequentially; the unit project's
-    // 30s per-test budget is the wrong cumulative bound under a loaded shard
-    // (it timed out at 30s in runs 46863088367 and 46890010989 while every
-    // spawn stayed under its own 15s exec cap). #4375 independently raised
-    // this to 60s for the self-hosted runner pool; the union keeps the larger
-    // stress-verified 120s ceiling (pinned 4 cores + 4 burners: the whole file
-    // passes 6/6 in 66-70s). Assertions are unchanged and still require every
-    // command to be refused with exit 2.
+    // The loop spawns 14 built-CLI subprocesses sequentially (each with a
+    // 15s per-command cap). Under shard 2/3 runner overload the file itself
+    // took 34-60s in CI and this it twice hit the default 30s timeout
+    // (issue #4381, runs 46878826966 attempts 1 and 3). Relax the whole-loop
+    // budget rather than weakening any assertion; the gate checks stay exact.
   }, 120_000);
 
   it('managed virtual turn with a non-empty stdin body is still refused by the transport gate', () => {

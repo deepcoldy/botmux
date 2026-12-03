@@ -1320,7 +1320,7 @@ import {
   markPassthroughActivity,
   stampHumanActivity,
 } from './core/session-activity.js';
-import { noteTurnStarted } from './core/turn-outcome.js';
+import { nextTurnInputOrder, noteTurnInputActivity, noteTurnStarted } from './core/turn-outcome.js';
 import { emitSessionLifecycleHook } from './services/session-lifecycle-hooks.js';
 import { botAutoWorktreeEnabled } from './services/default-worktree.js';
 import { createRepoWorktree, isGitWorkTree } from './services/git-worktree.js';
@@ -32236,6 +32236,7 @@ async function handleThreadReplyAdmitted(
   effortSessionIsCurrent?: () => boolean,
 ): Promise<void> {
   if (!crossChatFollowUpIsCurrent(ctx)) return;
+  const turnInputOrder = nextTurnInputOrder();
   if (feedbackMaintenanceActive(config.session.dataDir)) throw new Error('feedback_storage_maintenance');
   if (handlePendingForkTopicInput(data, ctx)) return;
   noteInboundSenderUnionId(ctx.larkAppId, data); // see handleNewTopicAdmitted
@@ -32982,6 +32983,7 @@ async function handleThreadReplyAdmitted(
     if (disposition === 'committed') {
       queueTurnSteerAcceptedNotice(dsPre, ctx, parsed.messageId, threadTrustedCaller);
       const callerOpenId = parsed.senderId || data?.sender?.sender_id?.open_id;
+      noteTurnInputActivity(dsPre, parsed.messageId, turnInputOrder);
       markSessionActivity(dsPre, Date.now(), {
         human: parsed.senderType === 'user' && !isForeignBot && !ctx.crossChatThreadFollowUp,
       });
@@ -33316,6 +33318,9 @@ async function handleThreadReplyAdmitted(
   // where the caller is often not the session owner).
   const callerOpenId = inboundSenderOpenId;
   if (ds) {
+    // Resource preparation can still abort. Publish the exact newer input only
+    // once it reaches the same admission boundary as the activity clock.
+    noteTurnInputActivity(ds, parsed.messageId, turnInputOrder);
     markSessionActivity(ds, Date.now(), { human: parsed.senderType === 'user' && !isForeignBot && !ctx.crossChatThreadFollowUp });
     // quoteTargetId changes every inbound message (always a new message_id), so
     // — unlike lastCallerOpenId — persist unconditionally. Powers `botmux send`'s

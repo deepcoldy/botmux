@@ -555,7 +555,9 @@ import {
   hasProtectedSessionMutationOwnership,
   protectedSessionMutationReasons,
 } from './session-mutation-guard.js';
-import { listPendingAsks, submitAskFromDesktop } from './ask-broker.js';
+import { getAskSnapshot, listPendingAsks, submitAskFromDesktop } from './ask-broker.js';
+import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY, permissionAnswerAllowsAlways } from './ask-hook/types.js';
+import { setBotAutoApprovePermissionRequests } from '../services/permission-auto-approve-store.js';
 import { getGlobalMessageListenerConfig, getGroupMessageListenerMode, getMessageListenerConfig, messageListenerConfigFromUpdate, sanitizeMessageListenerUpdate, saveCustomGroupMessageListener, updateGlobalMessageListenerConfig, updateGroupMessageListenerMode, updateMessageListenerConfig, validateMessageListenerUpdate } from '../services/message-listener-store.js';
 import { getCommandTriggerConfig, setCommandTriggerChatEnabled, updateCommandTriggerConfig } from '../services/command-trigger-store.js';
 import { reservedCommandKind } from '../services/command-trigger.js';
@@ -832,6 +834,9 @@ import { planChatManagerMutation } from './lead-only.js';
 import { changeChatManager, getChatManagerStatus, setChatManagerLeadOnly } from '../services/chat-manager.js';
 import type { DaemonToWorker, ScheduledTask, ParsedSchedule, ScheduleExecutionPosition, Session } from '../types.js';
 import { sessionAnchorId, isHttpVirtualSession, isHeadlessSessionChatId, larkTransportEnabled, type DaemonSession } from './types.js';
+import { OBSERVE_TERMINAL_TAIL_ROUTE } from '../services/observe-terminal-tail-ipc.js';
+import { parseObserveTailLines } from '../services/observe-terminal-tail.js';
+import { readWorkerObserveTerminalTail } from './worker-pool.js';
 import { isRemoteBackendSession, persistentBackendTargetForSession, probePersistentBackendTarget } from './persistent-backend.js';
 import { recoverFailedTurn, parseFailedTurnRecoveryRequest } from './failed-turn-recovery.js';
 import { projectCoreOnlyHostFacts } from './core-only-host-facts.js';
@@ -2635,12 +2640,39 @@ ipcRoute('POST', '/api/asks/answer', async (req, res) => {
   if (!body.askId || !Array.isArray(body.selections)) {
     return jsonRes(res, 400, { ok: false, error: 'askId_and_selections_required' });
   }
+  const snap = getAskSnapshot(body.askId);
+  const desktopAllowAlways = !!snap
+    && !snap.settled
+    && isHookPermissionAsk(snap)
+    && body.selections.length === 1
+    && Array.isArray(body.selections[0])
+    && body.selections[0].length === 1
+    && body.selections[0][0] === PERMISSION_ALLOW_ALWAYS_KEY;
+  let revertAutoApprove: (() => Promise<void>) | undefined;
+  if (desktopAllowAlways) {
+    const saved = await setBotAutoApprovePermissionRequests(snap.larkAppId, true);
+    if (!saved.ok) {
+      return jsonRes(res, 500, { ok: false, error: saved.reason });
+    }
+    if (saved.changed) {
+      const expectedEpoch = saved.epoch;
+      revertAutoApprove = async () => {
+        const current = getAskSnapshot(snap.askId);
+        if (current?.result?.kind === 'answered' && permissionAnswerAllowsAlways(current.result)) return;
+        const rollback = await setBotAutoApprovePermissionRequests(snap.larkAppId, false, { expectedEpoch });
+        if (!rollback.ok) {
+          logger.warn(`[ask:${snap.askId}] failed to rollback autoApprovePermissionRequests for ${snap.larkAppId}: ${rollback.reason}`);
+        }
+      };
+    }
+  }
   const outcome = submitAskFromDesktop({
     askId: body.askId,
     selections: body.selections,
     by: typeof body.by === 'string' ? body.by : 'desktop',
   });
   if (outcome !== 'accepted') {
+    await revertAutoApprove?.();
     return jsonRes(res, 409, { ok: false, error: outcome });
   }
   return jsonRes(res, 200, { ok: true, outcome });
@@ -2764,6 +2796,19 @@ ipcRoute('GET', '/api/sessions/:sessionId/workspace', async (req, res, params) =
   const force = new URL(req.url!, 'http://localhost').searchParams.get('force') === '1';
   const workspace = await resolveWorkspace(workingDir ?? '', backend, force);
   jsonRes(res, 200, { workingDir, workspace });
+});
+
+// Separate from the dashboard/session-row routes: neither dashboard nor the
+// session relay forwards this host-only path. No terminal data enters a row.
+ipcRoute('GET', OBSERVE_TERMINAL_TAIL_ROUTE, async (req, res, params) => {
+  res.setHeader('cache-control', 'no-store');
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+  const lines = parseObserveTailLines(params.lines);
+  if (lines === undefined) return jsonRes(res, 400, { error: 'invalid_tail_lines' });
+  const ds = findActiveBySessionId(params.sessionId);
+  const tail = ds ? await readWorkerObserveTerminalTail(ds, lines) : undefined;
+  if (tail === undefined) return jsonRes(res, 503, { error: 'terminal_tail_unavailable' });
+  jsonRes(res, 200, { lines: tail });
 });
 
 ipcRoute('GET', '/api/sessions/:sessionId', (_req, res, params) => {
@@ -13007,6 +13052,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     grantDelegateBots: grantPrefs.grantDelegateBots,
     scheduleCreateByTalkers: grantPrefs.scheduleCreateByTalkers,
     workflowAutoApproveHumanGates: grantPrefs.workflowAutoApproveHumanGates,
+    autoApprovePermissionRequests: grantPrefs.autoApprovePermissionRequests,
     messageQuotaDefaultLimit: grantPrefs.messageQuotaDefaultLimit,
     grantDefaultDurationMs: grantPrefs.grantDefaultDurationMs,
     p2pMode,
@@ -13441,6 +13487,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     grantDelegateBots?: unknown;
     scheduleCreateByTalkers?: unknown;
     workflowAutoApproveHumanGates?: unknown;
+    autoApprovePermissionRequests?: unknown;
   };
 
   const patch: {
@@ -13454,6 +13501,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     grantDelegateBots?: string[];
     scheduleCreateByTalkers?: boolean;
     workflowAutoApproveHumanGates?: boolean;
+    autoApprovePermissionRequests?: boolean;
   } = {};
   if (typeof body.restrictGrantCommands === 'boolean') patch.restrictGrantCommands = body.restrictGrantCommands;
   if (typeof body.autoGrantRequestCards === 'boolean') patch.autoGrantRequestCards = body.autoGrantRequestCards;
@@ -13462,6 +13510,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.trustSameOwnerBots === 'boolean') patch.trustSameOwnerBots = body.trustSameOwnerBots;
   if (typeof body.scheduleCreateByTalkers === 'boolean') patch.scheduleCreateByTalkers = body.scheduleCreateByTalkers;
   if (typeof body.workflowAutoApproveHumanGates === 'boolean') patch.workflowAutoApproveHumanGates = body.workflowAutoApproveHumanGates;
+  if (typeof body.autoApprovePermissionRequests === 'boolean') patch.autoApprovePermissionRequests = body.autoApprovePermissionRequests;
   // null = 清空名单；字符串数组 = 设定名单（store 内 trim/去空白/去重，空名单不写盘）。
   if (body.grantDelegateBots === null) patch.grantDelegateBots = [];
   else if (Array.isArray(body.grantDelegateBots) && body.grantDelegateBots.every((x): x is string => typeof x === 'string')) {
