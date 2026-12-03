@@ -258,3 +258,130 @@ it('refuses to enable an individually unencodable Skill before persisting the co
   })).rejects.toThrow('analyzer_input_too_large');
   expect(bot.config.oncallSelfImprovement).toBeUndefined();
 });
+
+function roleProposal(id: string, createdAt: number, state: ImprovementProposal['state'], nextRole: string): ImprovementProposal {
+  return {
+    id,
+    version: `ver-${id}`,
+    nonce: `nonce-${id}`,
+    epoch: 0,
+    owner,
+    createdAt,
+    state,
+    coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
+    evidence: [],
+    notification: { state: 'pending' },
+    edits: [{
+      targetId: 'team-role',
+      content: nextRole,
+      rationale: 'Context',
+      diff: '',
+      evidenceIds: [],
+      target: { kind: 'role', oldRole: 'Original role', oldMode: 'every', newMode: 'every' },
+    }],
+  };
+}
+
+for (const peerCount of [59, 60] as const) {
+  it(`retains the rollback snapshot when the oldest approved proposal completes apply alongside ${peerCount} newer terminal peers`, () => {
+    const fixedNow = 1_760_000_000_000;
+    const localStore = new ImprovementStore(dataDir, appId, () => fixedNow);
+    const oldest = roleProposal(`old-approved-${peerCount}`, fixedNow, 'approved', 'Revised role');
+    localStore.transaction(state => {
+      localStore.addProposal(state, oldest);
+      for (let i = 0; i < peerCount; i++) {
+        localStore.addProposal(state, roleProposal(`peer-rejected-${peerCount}-${i}`, fixedNow + i + 1, 'rejected', `Peer ${i}`));
+      }
+      return { value: undefined };
+    });
+
+    const opts = { appId, dataDir, store: localStore, current: () => true, allowedSkills: () => new Set(skills) };
+    applyImprovement(opts, oldest.id);
+    expect(readTeamRoleStrict(appId, dataDir).role).toBe('Revised role');
+
+    const applied = localStore.readProposal(oldest.id);
+    expect(applied?.state).toBe('applied');
+    expect(applied?.snapshots?.length).toBeGreaterThan(0);
+    if (peerCount === 60) {
+      expect(localStore.readProposal('peer-rejected-60-0')).toBeUndefined();
+      expect(localStore.readProposal('peer-rejected-60-1')?.state).toBe('rejected');
+    } else {
+      expect(localStore.readProposal('peer-rejected-59-0')?.state).toBe('rejected');
+    }
+
+    expect(rollbackImprovement(opts, oldest.id, owner, oldest.version)).toBe(true);
+    expect(readTeamRoleStrict(appId, dataDir).role).toBe('Original role');
+    expect(localStore.readProposal(oldest.id)?.state).toBe('rolled_back');
+  });
+}
+
+it('orders terminal pruning by terminal transition sequence across auto-supersede, crash recovery, and manual rollback', () => {
+  const fixedNow = 1_760_000_000_000;
+  const localStore = new ImprovementStore(dataDir, appId, () => fixedNow);
+
+  // 1. Auto-supersede via authority change on an oldest pending proposal alongside 60 newer rejected peers.
+  const oldPending = roleProposal('old-pending-supersede', fixedNow, 'pending', 'Pending role');
+  localStore.transaction(state => {
+    localStore.addProposal(state, oldPending);
+    for (let i = 0; i < 60; i++) {
+      localStore.addProposal(state, roleProposal(`peer-sup-${i}`, fixedNow + i + 1, 'rejected', `Rejected ${i}`));
+    }
+    return { value: undefined };
+  });
+  localStore.syncAuthority('new-authority', '18:00 UTC', fixedNow + 1000);
+  expect(localStore.readProposal(oldPending.id)?.state).toBe('superseded');
+  expect(localStore.readProposal('peer-sup-0')).toBeUndefined();
+
+  // 2. Crash recovery completion on an oldest applying proposal alongside 60 newer rejected peers.
+  const recoverAppId = `${appId}-recover`;
+  const storeRecover = new ImprovementStore(dataDir, recoverAppId, () => fixedNow);
+  updateTeamRole(recoverAppId, { role: 'Original role', injectMode: 'every' }, undefined, dataDir);
+  const oldApplying = roleProposal('old-applying-recover', fixedNow, 'approved', 'Half-written role');
+  storeRecover.transaction(state => {
+    storeRecover.addProposal(state, oldApplying);
+    for (let i = 0; i < 60; i++) {
+      storeRecover.addProposal(state, roleProposal(`peer-rec-${i}`, fixedNow + i + 1, 'rejected', `RecPeer ${i}`));
+    }
+    return { value: undefined };
+  });
+  applyImprovement({
+    appId: recoverAppId,
+    dataDir,
+    store: storeRecover,
+    current: () => true,
+    allowedSkills: () => new Set(skills),
+    afterWrite: () => { throw new Error('simulated crash'); },
+  }, oldApplying.id);
+  expect(readTeamRoleStrict(recoverAppId, dataDir).role).toBe('Original role');
+  expect(storeRecover.readProposal(oldApplying.id)?.state).toBe('rolled_back');
+  expect(storeRecover.readProposal('peer-rec-0')).toBeUndefined();
+
+  // 3. Manual rollback completion on an older applied proposal alongside 59 newer peers + 1 extra terminal peer.
+  const rollbackAppId = `${appId}-rollback`;
+  const storeRollback = new ImprovementStore(dataDir, rollbackAppId, () => fixedNow);
+  updateTeamRole(rollbackAppId, { role: 'Original role', injectMode: 'every' }, undefined, dataDir);
+  const oldApplied = roleProposal('old-applied-manual-rollback', fixedNow, 'approved', 'Applied role');
+  storeRollback.transaction(state => {
+    storeRollback.addProposal(state, oldApplied);
+    return { value: undefined };
+  });
+  const rbOpts = { appId: rollbackAppId, dataDir, store: storeRollback, current: () => true, allowedSkills: () => new Set(skills) };
+  applyImprovement(rbOpts, oldApplied.id);
+  expect(readTeamRoleStrict(rollbackAppId, dataDir).role).toBe('Applied role');
+  storeRollback.transaction(state => {
+    for (let i = 0; i < 59; i++) {
+      storeRollback.addProposal(state, roleProposal(`peer-rb-${i}`, fixedNow + i + 1, 'rejected', `RbPeer ${i}`));
+    }
+    return { value: undefined };
+  });
+  expect(rollbackImprovement(rbOpts, oldApplied.id, owner, oldApplied.version)).toBe(true);
+  expect(readTeamRoleStrict(rollbackAppId, dataDir).role).toBe('Original role');
+  expect(storeRollback.readProposal(oldApplied.id)?.state).toBe('rolled_back');
+  // Adding one more terminal peer must evict peer-rb-0 (oldest remaining terminal), NOT oldApplied (just rolled back).
+  storeRollback.transaction(state => {
+    storeRollback.addProposal(state, roleProposal('peer-rb-extra', fixedNow + 500, 'rejected', 'Extra peer'));
+    return { value: undefined };
+  });
+  expect(storeRollback.readProposal(oldApplied.id)?.state).toBe('rolled_back');
+  expect(storeRollback.readProposal('peer-rb-0')).toBeUndefined();
+});

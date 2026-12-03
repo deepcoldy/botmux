@@ -74,12 +74,13 @@ export interface ImprovementRun {
 }
 
 type ProposalDetails = Pick<ImprovementProposal, 'edits' | 'evidence' | 'coverage' | 'snapshots'>;
-type ProposalIndex = Omit<ImprovementProposal, keyof ProposalDetails> & { targetIds: string[]; hasSnapshot: boolean };
+type ProposalIndex = Omit<ImprovementProposal, keyof ProposalDetails> & { targetIds: string[]; hasSnapshot: boolean; terminalSeq?: number };
 type ManualClaim = { key: string; id: string; at: number };
 
 export interface ImprovementState {
   version: 2;
   configEpoch: number;
+  terminalSeq?: number;
   authority?: string;
   schedule?: string;
   scheduleSince?: number;
@@ -100,7 +101,7 @@ const terminalLimit = 60;
 const pendingLimit = 24;
 
 function emptyState(): ImprovementState {
-  return { version: 2, configEpoch: 0, daily: {}, manual: [], proposals: [] };
+  return { version: 2, configEpoch: 0, terminalSeq: 0, daily: {}, manual: [], proposals: [] };
 }
 
 function isTerminal(proposal: Pick<ImprovementProposal, 'state'>): boolean {
@@ -136,7 +137,7 @@ export class ImprovementStore {
   loadProposal(index: ProposalIndex): ImprovementProposal | undefined {
     try {
       const details = JSON.parse(readFileSync(join(this.detailsDir, this.detailName(index.id)), 'utf8')) as ProposalDetails;
-      const { hasSnapshot, targetIds: _targetIds, ...metadata } = index;
+      const { hasSnapshot, targetIds: _targetIds, terminalSeq: _terminalSeq, ...metadata } = index;
       return { ...details, ...metadata, snapshots: hasSnapshot ? details.snapshots : undefined };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -178,6 +179,37 @@ export class ImprovementStore {
     index.hasSnapshot = !!snapshots.length;
   }
 
+  private nextTerminalSeq(state: ImprovementState): number {
+    let max = typeof state.terminalSeq === 'number' && Number.isFinite(state.terminalSeq) ? state.terminalSeq : 0;
+    for (const item of state.proposals) {
+      if (typeof item.terminalSeq === 'number' && Number.isFinite(item.terminalSeq) && item.terminalSeq > max) {
+        max = item.terminalSeq;
+      }
+    }
+    state.terminalSeq = max + 1;
+    return state.terminalSeq;
+  }
+
+  private stampTerminalTransitions(state: ImprovementState, priorStates: Map<string, ImprovementProposal['state']>): void {
+    // Backfill pre-existing terminal records lacking terminalSeq first so newly transitioned items strictly outrank them.
+    for (const item of state.proposals) {
+      const prev = priorStates.get(item.id);
+      if (prev !== undefined && isTerminal({ state: prev }) && prev === item.state && typeof item.terminalSeq !== 'number') {
+        item.terminalSeq = this.nextTerminalSeq(state);
+      }
+    }
+    for (const item of state.proposals) {
+      if (!isTerminal(item)) {
+        delete item.terminalSeq;
+        continue;
+      }
+      const prev = priorStates.get(item.id);
+      if (prev === undefined || prev !== item.state || typeof item.terminalSeq !== 'number') {
+        item.terminalSeq = this.nextTerminalSeq(state);
+      }
+    }
+  }
+
   private prune(state: ImprovementState): void {
     const now = this.now();
     const cutoffDate = new Date(now - 90 * dayMs).toISOString().slice(0, 10);
@@ -185,9 +217,15 @@ export class ImprovementStore {
       .sort(([a], [b]) => b.localeCompare(a)).slice(0, 62));
     state.manual = state.manual.filter(claim => this.manualRetained(state, claim, now)).slice(-256);
     const pending = state.proposals.filter(p => p.state === 'pending');
-    for (const item of pending.slice(0, Math.max(0, pending.length - pendingLimit))) item.state = 'superseded';
-    const terminal = state.proposals.filter(isTerminal);
-    const expired = new Set(terminal.slice(0, Math.max(0, terminal.length - terminalLimit)).map(p => p.id));
+    for (const item of pending.slice(0, Math.max(0, pending.length - pendingLimit))) {
+      item.state = 'superseded';
+      item.terminalSeq = this.nextTerminalSeq(state);
+    }
+    const terminal = state.proposals
+      .map((proposal, index) => ({ proposal, index }))
+      .filter(({ proposal }) => isTerminal(proposal))
+      .sort((a, b) => ((a.proposal.terminalSeq ?? 0) - (b.proposal.terminalSeq ?? 0)) || (a.index - b.index));
+    const expired = new Set(terminal.slice(0, Math.max(0, terminal.length - terminalLimit)).map(({ proposal }) => proposal.id));
     state.proposals = state.proposals.filter(p => !expired.has(p.id));
   }
 
@@ -209,12 +247,13 @@ export class ImprovementStore {
     if (disk.version === 2) return disk;
     if (disk.version !== undefined) throw new Error('unsupported_improvement_store');
     const { proposals, manual, ...rest } = disk;
-    const state: ImprovementState = { ...rest, version: 2, proposals: [],
+    const state: ImprovementState = { ...rest, version: 2, terminalSeq: 0, proposals: [],
       manual: manual.slice(-256).map(claim => ({ ...claim, at: this.now() })) };
     const retained = new Set(proposals.filter(isTerminal).slice(-terminalLimit).map(p => p.id));
     for (const proposal of proposals) {
       if (!isTerminal(proposal) || retained.has(proposal.id)) this.addProposal(state, proposal);
     }
+    this.stampTerminalTransitions(state, new Map());
     this.prune(state);
     this.write(this.path, state);
     this.sweep(state);
@@ -225,8 +264,10 @@ export class ImprovementStore {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     return withFileLockSync(this.path, () => {
       const state = this.loadLocked();
+      const priorStates = new Map(state.proposals.map(p => [p.id, p.state] as const));
       const { value, changed = true } = fn(state);
       if (changed) {
+        this.stampTerminalTransitions(state, priorStates);
         this.prune(state);
         this.write(this.path, state);
         this.sweep(state);

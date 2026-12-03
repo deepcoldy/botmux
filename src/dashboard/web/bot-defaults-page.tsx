@@ -1645,7 +1645,7 @@ export function BotDefaultsCard(props: {
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
               <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent} />
             </section>:null}
-            {!bot.apiOnly && bot.brand !== 'lark' ? <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall-self-improve')}>
+            {!bot.apiOnly && bot.brand !== 'lark' && (bot.defaultOncall?.enabled === true || bot.oncallSelfImprovement != null) ? <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall-self-improve')}>
               <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'common'} />
             </section> : null}
             {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
