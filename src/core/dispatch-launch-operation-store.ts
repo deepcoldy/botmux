@@ -116,17 +116,20 @@ export function createDispatchLaunchOperationStore(input: {
   const legacyDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, false);
   const pathsFor = (dispatchId: string) => ({
     legacy: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, false),
+    defaults: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'target-defaults', `${dispatchId}.json`),
     topicStart: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, true),
   });
   const readStored = (dispatchId: string): StoredOperation | undefined => {
     const paths = pathsFor(dispatchId);
     const legacy = readOperation(paths.legacy);
     const topicStart = readOperation(paths.topicStart);
-    if (legacy && topicStart) {
+    const defaults = readOperation(paths.defaults);
+    if ((legacy && topicStart) || (defaults && (legacy || topicStart))) {
       throw new DispatchLaunchOperationConflictError(
-        'dispatch id exists in both ordinary and topic-start operation stores', legacy,
+        'dispatch id exists in both ordinary and topic-start operation stores', legacy ?? topicStart!,
       );
     }
+    if (defaults) return { path: paths.defaults, operation: defaults };
     if (legacy) return { path: paths.legacy, operation: legacy };
     if (topicStart) return { path: paths.topicStart, operation: topicStart };
     return undefined;
@@ -149,8 +152,8 @@ export function createDispatchLaunchOperationStore(input: {
     const operations: DispatchLaunchOperationV1[] = [];
     const seen = new Set<string>();
     const conflictIds = new Set<string>();
-    for (const topicStart of [false, true]) {
-      const directory = ownerDirectory(input.dataDir, input.ownerLarkAppId, topicStart);
+    const topicDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, true);
+    for (const directory of [legacyDirectory, topicDirectory, join(topicDirectory, 'target-defaults')]) {
       if (!existsSync(directory)) continue;
       for (const name of readdirSync(directory).sort()) {
         if (!name.endsWith('.json')) continue;
@@ -208,7 +211,7 @@ export function createDispatchLaunchOperationStore(input: {
           return { created: false, operation: existing.operation };
         }
         const extended = operation.kickoff.payload.topicStart || operation.sourceProofVerified === true;
-        const path = extended ? paths.topicStart : paths.legacy;
+        const path = operation.requestedOverride === null ? paths.defaults : extended ? paths.topicStart : paths.legacy;
         writeOperation(path, operation);
         return { created: true, operation };
       });

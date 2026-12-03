@@ -2041,8 +2041,9 @@ export function validateRelayRequest(
   // chat and refuses it unless it equals the validated target chat
   // (dispatch_chat_mismatch), then applies that chat's dispatch policy. At most
   // one root, so the request cannot mean different things on either side.
-  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery']);
+  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery', '--start-in']);
   let dispatchIntoSeen = false;
+  let dispatchDirectorySeen = false;
   const sendRoutingSeen = new Set<string>();
   for (let i = 0; i < rawFlags.length; i++) {
     const f = rawFlags[i];
@@ -2053,6 +2054,12 @@ export function validateRelayRequest(
       const v = rawFlags[i + 1];
       if (typeof v !== 'string' || !v || v.startsWith('--') || v.length > 512) {
         return { ok: false, error: `dispatch flag ${f} needs a bounded string value` };
+      }
+      if (f === '--start-in') {
+        if (dispatchDirectorySeen || !isAbsolute(v) || /[\x00-\x1f]/.test(v)) {
+          return { ok: false, error: 'dispatch topic directory must be a single absolute path' };
+        }
+        dispatchDirectorySeen = true;
       }
       if (f === '--bot-app' && !/^cli_[A-Za-z0-9_-]{1,128}(?::[^\0]{1,200})?$/.test(v)) {
         return { ok: false, error: 'dispatch --bot-app must be a stable app id' };
@@ -2131,6 +2138,9 @@ export function validateRelayRequest(
       flags.push(f, v); i++; continue;
     }
     return { ok: false, error: `flag not allowed: ${f}` };
+  }
+  if (dispatchDirectorySeen && (!dispatchIntoSeen || !flags.includes('--bot-app'))) {
+    return { ok: false, error: 'dispatch topic directory requires --into and --bot-app' };
   }
   if (flags.includes('--plugin-card-action') && cardName === undefined) {
     return { ok: false, error: 'flag --plugin-card-action requires a card file' };

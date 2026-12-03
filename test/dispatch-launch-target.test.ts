@@ -41,7 +41,7 @@ function request(expiresAt = '2026-09-03T11:00:00.000Z'): DispatchLaunchPrepareR
   };
 }
 
-function setup(resolveTopicStart?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveTopicStart']) {
+function setup(resolveTopicStart?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveTopicStart'], defaults = false) {
   const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-target-'));
   const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
   const admissionStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
@@ -55,8 +55,8 @@ function setup(resolveTopicStart?: import('../src/core/dispatch-launch-target.js
   const now = vi.fn(() => new Date('2026-09-03T10:00:00.000Z'));
   const isLaunchSessionActive = vi.fn(() => true);
   const coordinator = createDispatchLaunchTargetCoordinator({
-    target: { larkAppId: 'cli_target', cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high', policy },
-    resolveTopicStart, operationStore, admissionStore, now, resolveIdentity: () => identity,
+    target: defaults ? { larkAppId: 'cli_target', cliId: 'claude-code' } : { larkAppId: 'cli_target', cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high', policy },
+    resolveTopicStart, operationStore, admissionStore, now, resolveIdentity: () => defaults ? { ...identity, cliId: 'claude-code' } : identity,
     resolveWorkingDir: () => '/repo', resolveChatType: async () => 'group', capacityAvailable: () => true,
     resolveSourceOpenId: async () => 'ou_source',
     authorizeTalk: effects.authorizeTalk,
@@ -115,6 +115,22 @@ describe('dispatch launch target coordinator', () => {
     expect(effects.root).not.toHaveBeenCalled();
     expect(effects.session).not.toHaveBeenCalled();
     expect(effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('starts Claude with target defaults and no launch policy, retaining repo checks and replay protection', async () => {
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, effects } = setup(check, true);
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({
+      ok: true, operation: { effectiveOverride: null, launchIdentity: { cliId: 'claude-code' } },
+    });
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest({ ...identity, cliId: 'claude-code' });
+    const result = await coordinator.start(start);
+    expect(result).toMatchObject({ ok: true, operation: { state: 'awaiting_proof' } });
+    expect(await coordinator.start(start)).toEqual(result);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(effects.worker).toHaveBeenCalledTimes(1);
   });
 
   it('pins an existing topic and the verified directory through duplicate deliveries', async () => {

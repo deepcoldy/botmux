@@ -6861,6 +6861,7 @@ interface DaemonDescriptor {
   dispatchLaunchIpcProtocol?: 'v1';
   /** Existing-topic first-turn launch with target-verified working directory. */
   dispatchLaunchTopicStartProtocol?: 'v1';
+  dispatchTopicDefaultsProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to node sessions (§15.4). */
   workflowNodeWorkingDir: 'v1';
   /** Reads a run's `nodeProjectDir` (the launching draft's project, §15.4). */
@@ -9585,6 +9586,9 @@ async function dispatchLaunchIpcRoute(
     return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
   }
   try {
+    // Keep the existing managed-launch surface closed when its policy is off.
+    // Only authenticated repo selection can use the independent default path.
+    const managedEnabled = getBot(selfV3LarkAppId).config.dispatchLaunchPolicy?.enabled === true;
     const sourceAccepted = (claimedSourceLarkAppId: string, topicStart: boolean) =>
       dispatchLaunchIpcSourceAccepted({
         authenticatedSourceLarkAppId: verified.sourceLarkAppId,
@@ -9595,6 +9599,7 @@ async function dispatchLaunchIpcRoute(
     });
     if (!action) {
       const operation = dispatchLaunchTargetCoordinator.query(params.dispatchId);
+      if (operation && operation.requestedOverride !== null && !managedEnabled) return reply(403, { ok: false, errorCode: 'POLICY_DENIED' });
       if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) return sourceRefusal();
       return operation ? reply(200, { ok: true, operation }) : reply(404, { ok: false, errorCode: 'OPERATION_NOT_FOUND' });
     }
@@ -9604,9 +9609,11 @@ async function dispatchLaunchIpcRoute(
     }
     if (action === 'prepare') {
       const body = parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1;
+      if (body.requestedOverride !== null && !managedEnabled) return reply(403, { ok: false, errorCode: 'POLICY_DENIED' });
       if (!sourceAccepted(body.source.larkAppId, !!body.kickoff.payload.topicStart)) return sourceRefusal();
     } else {
       const operation = dispatchLaunchTargetCoordinator.query(params.dispatchId);
+      if (operation && operation.requestedOverride !== null && !managedEnabled) return reply(403, { ok: false, errorCode: 'POLICY_DENIED' });
       if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) return sourceRefusal();
     }
     const result = action === 'prepare'
@@ -37360,6 +37367,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       dispatchLaunchIpcProtocol: 'v1' as const,
       dispatchLaunchTopicStartProtocol: 'v1' as const,
     } : {}),
+    ...(!cfg.apiOnly ? { dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
     workflowNodeWorkingDir: 'v1',
     workflowNodeProjectDir: 'v1',
     workflowMainPlacement: 'v1',
@@ -38277,7 +38285,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     );
   });
 
-  if (cfg.dispatchLaunchPolicy?.enabled === true) {
+  if (!cfg.apiOnly) {
     const operationStore = createDispatchLaunchOperationStore({
       dataDir: config.session.dataDir, ownerLarkAppId: cfg.larkAppId,
     });
@@ -38290,7 +38298,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         reasoningEffort: cfg.reasoningEffort, policy: cfg.dispatchLaunchPolicy,
       },
       operationStore, admissionStore, now: () => new Date(),
-      resolveIdentity: () => resolveDispatchLaunchIdentity(getBot(cfg.larkAppId).config),
+      resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(getBot(cfg.larkAppId).config, targetDefaults),
       resolveWorkingDir: (chatId) => {
         const candidate = findOncallChat(cfg.larkAppId, chatId)?.workingDir
           ?? effectiveDefaultWorkingDir(cfg) ?? cfg.workingDir;
@@ -38376,7 +38384,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           : rootOwners.length > 0) throw new Error('dispatch launch root is already owned');
         const admission = admissionStore.get(operation.dispatchId);
         if (!admission) throw new Error('dispatch launch admission is missing');
-        if (!('effectiveOverride' in operation) || !operation.effectiveOverride) {
+        if (!('effectiveOverride' in operation) || operation.effectiveOverride === undefined) {
           throw new Error('dispatch launch operation has no prepared override');
         }
         const session = sessionStore.createDispatchLaunchSession({
@@ -39789,7 +39797,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // are intentionally terminal for this v1 transport and runtime observation is
   // projected through the Session row. Recovery also releases any authorized
   // admission receipt whose operation expired or can no longer continue.
-  if (dispatchLaunchTargetCoordinator && cfg.dispatchLaunchPolicy?.enabled === true) {
+  if (dispatchLaunchTargetCoordinator) {
     try {
       await withBotTurnMutation(cfg.larkAppId, () => dispatchLaunchTargetCoordinator!.recover());
     } catch (error) {

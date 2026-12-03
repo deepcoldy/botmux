@@ -2,7 +2,7 @@ import { type SpawnSyncReturns } from 'node:child_process';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
+import { parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
 describe('parseDispatchArgs', () => {
@@ -110,6 +110,18 @@ describe('parseDispatchArgs', () => {
   it.each(['--model', '--reasoning-effort'])('rejects duplicate launch option %s', option => {
     expect(parseDispatchArgs([option, 'one', option, 'two']))
       .toMatchObject({ ok: false, errorCode: 'DUPLICATE_OPTION', option });
+  });
+
+  it.each([
+    [['--into', 'om_root', '--bot-app', 'cli_b', '--bot-app', 'cli_c', '--repo', '/work'], '/work'],
+    [['--into', 'om_root', '--bot-app', 'cli_b', '--start-in', '/work'], '/work'],
+    [['--into', 'om_root', '--bot', 'ou_b', '--repo', '/work'], undefined],
+    [['--title', 'New', '--bot-app', 'cli_b', '--repo', '/work'], undefined],
+    [['--into', 'om_root', '--bot', 'ou_b', '--repo', '/work', '--standby'], undefined],
+  ] as const)('routes %j to the expected directory launch', (argv, expected) => {
+    const parsed = parseDispatchArgs(argv);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(topicDispatchDirectory(parsed.value)).toBe(expected);
   });
 
   it('parses --start-in as one directory option in both spellings', () => {

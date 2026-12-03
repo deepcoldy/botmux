@@ -15,7 +15,7 @@ import type { OnlineDaemonInfo } from '../utils/daemon-discovery.js';
 export interface DispatchLaunchSourceDependencies {
   sourceLarkAppId: string;
   store: DispatchLaunchOperationStore;
-  targetDaemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchLaunchTopicStartProtocol'>;
+  targetDaemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchLaunchTopicStartProtocol' | 'dispatchTopicDefaultsProtocol'>;
   now(): Date;
   sourceCredential?: DispatchLaunchIpcSourceCredential;
   request?(input: Parameters<typeof requestDispatchLaunchIpc>[0]): Promise<DispatchLaunchIpcResponse>;
@@ -48,9 +48,15 @@ export interface DispatchLaunchSourceCoordinator {
 
 export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSourceDependencies): DispatchLaunchSourceCoordinator {
   const invoke = deps.request ?? requestDispatchLaunchIpc;
-  const validateTargetAuthority = (targetLarkAppId: string, topicStart: boolean): void => {
+  const validateTargetAuthority = (targetLarkAppId: string, topicStart: boolean, targetDefaults: boolean): void => {
     if (targetLarkAppId !== deps.targetDaemon.larkAppId) {
       throw new Error('dispatch launch target descriptor mismatch');
+    }
+    if (targetDefaults) {
+      if (!topicStart || !deps.targetDaemon.bootInstanceId || deps.targetDaemon.dispatchTopicDefaultsProtocol !== 'v1') {
+        throw new Error('target daemon needs an upgrade for topic dispatch with its own defaults');
+      }
+      return;
     }
     if (deps.targetDaemon.dispatchLaunchIpcProtocol !== 'v1' || !deps.targetDaemon.bootInstanceId) {
       throw new Error('dispatch launch target does not advertise IPC v1');
@@ -69,14 +75,14 @@ export function createDispatchLaunchSourceCoordinator(deps: DispatchLaunchSource
   };
   const validateStoredAuthority = (operation: DispatchLaunchOperationV1): void => {
     const topicStart = !!operation.kickoff.payload.topicStart;
-    validateTargetAuthority(operation.targetLarkAppId, topicStart);
+    validateTargetAuthority(operation.targetLarkAppId, topicStart, operation.requestedOverride === null);
     validateSourceCredential(operation.sourceLarkAppId, topicStart);
   };
   const validateRequestAuthority = (request: DispatchLaunchPrepareRequestV1): void => {
     if (request.source.larkAppId !== deps.sourceLarkAppId) {
       throw new Error('dispatch launch source app id mismatch');
     }
-    validateTargetAuthority(request.targetLarkAppId, !!request.kickoff.payload.topicStart);
+    validateTargetAuthority(request.targetLarkAppId, !!request.kickoff.payload.topicStart, request.requestedOverride === null);
     validateSourceCredential(request.source.larkAppId, !!request.kickoff.payload.topicStart);
   };
   const toSource = (target: DispatchLaunchOperationV1, current: DispatchLaunchOperationV1): DispatchLaunchOperationV1 => {

@@ -28,6 +28,15 @@ export interface DispatchArgs {
   botApps: string[];
 }
 
+/** A stable app target and existing root distinguish an atomic repo launch
+ * from the legacy --bot text command and the standby/new-topic paths. */
+export function topicDispatchDirectory(args: DispatchArgs): string | undefined {
+  if (args.startIn !== undefined && args.repo !== undefined) {
+    throw new Error('--repo 和 --start-in 只能指定一个目录。');
+  }
+  return args.startIn ?? (args.into && args.botApps.length > 0 && !args.standby ? args.repo : undefined);
+}
+
 export type DispatchArgsErrorCode =
   | 'UNKNOWN_OPTION'
   | 'UNEXPECTED_ARGUMENT'
@@ -132,7 +141,7 @@ export function parseDispatchArgs(args: readonly string[]): DispatchArgsResult {
       }
       if (equals < 0) index += 1;
       if (singletonKey) {
-        if ((singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
+        if ((singletonKey === 'repo' || singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
             && value[singletonKey] !== undefined) {
           return fail('DUPLICATE_OPTION', `${flag} may only be specified once`, flag);
         }

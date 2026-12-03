@@ -18,12 +18,13 @@ function digest(value: unknown): string {
 }
 
 /** Freeze exactly the target-controlled launch inputs supported by dispatch launch v1. */
-export function resolveDispatchLaunchIdentity(bot: BotConfig): DispatchLaunchIdentityV1 {
+export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = false): DispatchLaunchIdentityV1 {
   const policy = bot.dispatchLaunchPolicy;
-  if (!policy) throw new Error('dispatch launch policy is unavailable');
-  if (bot.cliId !== 'codex' || resolveCodexRpcInput(bot.cliId, bot.codexRpcInput, config.codexRpcInputDefault)
+  if (!targetDefaults && !policy?.enabled) throw new Error('dispatch launch policy is unavailable');
+  if ((bot.cliId !== 'codex' && !(targetDefaults && bot.cliId === 'claude-code')) || resolveCodexRpcInput(bot.cliId, bot.codexRpcInput, config.codexRpcInputDefault)
     || bot.existingAppServer !== undefined) {
-    throw new Error('dispatch launch v1 supports only the official Codex TUI');
+    throw new Error(targetDefaults ? 'topic repo dispatch supports local Codex TUI and Claude Code'
+      : 'dispatch launch v1 supports only the official Codex TUI');
   }
   const runtime = resolveCliRuntime({
     cliId: bot.cliId, cliRuntime: bot.cliRuntime, cliPathOverride: bot.cliPathOverride,
@@ -36,9 +37,9 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig): DispatchLaunchIde
     throw new Error('dispatch launch v1 requires a supported local session backend');
   }
   return {
-    cliId: 'codex',
+    cliId: bot.cliId,
     cliRuntimeDigest: digest(snapshotCliRuntime(runtime)),
-    executable: runtime?.executable ?? bot.cliPathOverride ?? 'codex',
+    executable: runtime?.executable ?? bot.cliPathOverride ?? (bot.cliId === 'codex' ? 'codex' : 'claude'),
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
     backendType: backendType as DispatchLaunchBackendType,
     codexRpcInput: false,
@@ -48,6 +49,6 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig): DispatchLaunchIde
       backendType, model: bot.model ?? null, reasoningEffort: bot.reasoningEffort ?? null,
       workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
     }),
-    policyDigest: dispatchLaunchPolicyDigest(policy),
+    policyDigest: policy ? dispatchLaunchPolicyDigest(policy) : digest('target-default-topic-start'),
   };
 }

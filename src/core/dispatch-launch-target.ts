@@ -30,7 +30,7 @@ export interface DispatchLaunchTargetDependencies {
   operationStore: DispatchLaunchOperationStore;
   admissionStore: DispatchLaunchAdmissionStore;
   now(): Date;
-  resolveIdentity(): DispatchLaunchIdentityV1;
+  resolveIdentity(targetDefaults?: boolean): DispatchLaunchIdentityV1;
   resolveWorkingDir(chatId: string): Promise<string | undefined> | string | undefined;
   resolveTopicStart?(operation: DispatchLaunchOperationV1, sourceOpenId: string):
     Promise<{ ok: true; workingDir: string } | DispatchLaunchFailure>;
@@ -179,18 +179,32 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       return fail('UNAUTHORIZED_SOURCE', 'topic start requires verified source app proof');
     }
 
-    const resolved = resolveDispatchLaunchOverride({
+    const targetDefaults = request.requestedOverride === null;
+    if (targetDefaults && (!created.kickoff.payload.topicStart || request.source.callerUnionId)) {
+      failOperation(created, 'BAD_REQUEST');
+      return fail('BAD_REQUEST', 'target defaults require an authenticated topic start without caller delegation');
+    }
+    if (targetDefaults && deps.target.policy &&
+        (!deps.target.policy.enabled || !deps.target.policy.allowedSourceAppIds.includes(request.source.larkAppId))) {
+      failOperation(created, 'POLICY_DENIED');
+      return fail('POLICY_DENIED', 'target launch policy does not allow this source');
+    }
+    const resolved = request.requestedOverride === null ? { ok: true as const, effective: null } : resolveDispatchLaunchOverride({
       cliId: deps.target.cliId, requested: request.requestedOverride,
       targetModel: deps.target.model, targetReasoningEffort: deps.target.reasoningEffort,
     });
     if (!resolved.ok) { failOperation(created, resolved.errorCode); return resolved; }
-    const policy = evaluateDispatchLaunchPolicy({
-      policy: deps.target.policy, sourceLarkAppId: request.source.larkAppId, effective: resolved.effective,
-    });
-    if (!policy.ok) { failOperation(created, policy.errorCode); return policy; }
     let identity: DispatchLaunchIdentityV1;
-    try { identity = deps.resolveIdentity(); }
+    try { identity = deps.resolveIdentity(targetDefaults); }
     catch (error) { failOperation(created, 'UNSUPPORTED_HARNESS'); return fail('UNSUPPORTED_HARNESS', error instanceof Error ? error.message : String(error)); }
+    // Directory selection is authorized by the target's existing /repo check.
+    // An explicit model override additionally requires the managed launch policy.
+    const policy = resolved.effective === null
+      ? { ok: true as const, policyDigest: identity.policyDigest }
+      : evaluateDispatchLaunchPolicy({
+        policy: deps.target.policy, sourceLarkAppId: request.source.larkAppId, effective: resolved.effective,
+      });
+    if (!policy.ok) { failOperation(created, policy.errorCode); return policy; }
     if (identity.policyDigest !== policy.policyDigest) {
       failOperation(created, 'POLICY_CHANGED');
       return fail('POLICY_CHANGED', 'resolved launch identity does not match target policy');
@@ -309,7 +323,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       return { ok: true, operation };
     }
     let currentIdentity: DispatchLaunchIdentityV1;
-    try { currentIdentity = deps.resolveIdentity(); } catch { return fail('LAUNCH_IDENTITY_CHANGED', 'target launch identity is unavailable'); }
+    try { currentIdentity = deps.resolveIdentity(operation.requestedOverride === null); } catch { return fail('LAUNCH_IDENTITY_CHANGED', 'target launch identity is unavailable'); }
     if (dispatchLaunchIdentityDigest(currentIdentity) !== request.launchIdentityDigest) {
       operation = failOperation(operation, currentIdentity.policyDigest === request.policyDigest ? 'LAUNCH_IDENTITY_CHANGED' : 'POLICY_CHANGED');
       return { ok: true, operation };
