@@ -1,3 +1,5 @@
+import { preflightRequesterAuth } from './requester-auth-preflight.js';
+import { rememberCredentialRevision } from './credential-recovery.js';
 import { resolveExecutionConcurrencyPolicy } from './execution-capacity-policy.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
 import {
@@ -189,7 +191,7 @@ import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
 import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
 import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
-import { coalesceMarginalAdmissionRetry } from './admission-reclaim.js';
+import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
@@ -227,7 +229,7 @@ import { buildClosedSessionCard } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
-import { cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { ATOMCODE_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { loadFrozenCards, saveFrozenCards } from '../services/frozen-card-store.js';
@@ -443,6 +445,7 @@ import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-targ
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
 import { outputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
+import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
 import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-runtime.js';
@@ -2193,6 +2196,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
           if (settled.receipt?.status === 'delivered' && settled.receipt.messageId
             && !settled.output.turnFailed && !settled.output.emptyCompletedNotice) {
             const { turnId, dispatchAttempt, content } = settled.output;
+            recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, settled.receipt.messageId);
             noteFinalOutputReceipt(ds, turnId, { text: content }, { exactAttempt: { dispatchAttempt } });
             // A worker-less session in the same daemon can still own this exact
             // in-memory hold. After a daemon restart the CoT and hold are gone;
@@ -18630,8 +18634,9 @@ export function interruptCodexAppTurn(
 /** Native settings use their own receipt, without rotating business-turn state. */
 const pendingCodexCliEffort = new WeakSet<DaemonSession>();
 const pendingCodexAppEffort = new WeakSet<DaemonSession>();
+const pendingAtomcodeControl = new WeakSet<DaemonSession>();
 export function isSessionEffortChangeInFlight(ds: DaemonSession): boolean {
-  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds);
+  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds) || pendingAtomcodeControl.has(ds);
 }
 
 /** A native menu receipt saves a future-turn preference, never activeRuntime. */
@@ -18784,6 +18789,195 @@ export function updateCodexAppEffort(
     }
   });
 }
+
+/** Hot-switch AtomCode's reasoning effort in-session without restarting the CLI.
+ *  Idle warm connections apply immediately via ACP `session/set_config_option`;
+ *  busy or cold-idle sessions store the desired level for the next turn/resume. */
+export function updateAtomcodeEffort(
+  ds: DaemonSession,
+  effort: string,
+  timeoutMs = 20_000,
+  canApply: () => boolean = () => true,
+  actor?: PinEffortActor,
+): Promise<import('../types.js').CodexAppEffortResult> {
+  const worker = ds.worker;
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'atomcode'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds) || !effortAuthorityAllowed(canApply)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  const normalized = effort.trim().toLowerCase();
+  if (!ATOMCODE_REASONING_EFFORTS.includes(normalized as import('../services/codex-reasoning-effort.js').CodexReasoningEffort)) {
+    return Promise.resolve({ status: 'invalid', choices: [...ATOMCODE_REASONING_EFFORTS] });
+  }
+  const stamp = effortSelectionStamp(ds);
+  const initialModel = currentEffortModel(ds);
+  const initialPinJson = JSON.stringify(ds.session.modelPin ?? null);
+  const initialEffort = ds.session.reasoningEffort;
+  const initialTopicEffortJson = JSON.stringify(ds.session.topicReasoningEffort ?? null);
+  const generation = ds.workerGeneration;
+  const sessionGeneration = ds.session.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  pendingAtomcodeControl.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const sameSelection = () => effortSelectionStamp(ds) === stamp
+      // First-turn active_runtime arriving mid-/effort populates activeModel without mutating any user preference.
+      || (!initialModel
+        && JSON.stringify(ds.session.modelPin ?? null) === initialPinJson
+        && ds.session.reasoningEffort === initialEffort
+        && JSON.stringify(ds.session.topicReasoningEffort ?? null) === initialTopicEffortJson);
+    const current = () => ds.worker === worker && ds.workerGeneration === generation
+      && ds.session.workerGeneration === sessionGeneration
+      // Before Turn 1 completes session/new, cliSessionId starts undefined and binds once on the same worker generation.
+      && (nativeId === undefined || ds.session.cliSessionId === nativeId)
+      && ds.session.status === 'active'
+      && !isSessionRestartInFlight(ds) && effortAuthorityAllowed(canApply) && sameSelection();
+    const finish = (result: import('../types.js').CodexAppEffortResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      pendingAtomcodeControl.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'atomcode_effort_result' || msg.requestId !== requestId) return;
+      if (!current()) return finish({ status: 'error' });
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        const selected = normalized as NonNullable<Session['reasoningEffort']>;
+        try { persistEffortSelection(ds, selected, currentEffortModel(ds), actor); }
+        catch { return finish({ status: 'error' }); }
+        if (ds.initConfig) ds.initConfig.reasoningEffort = selected;
+        scheduleActiveRuntimePatch(ds);
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => finish({ status: 'error' }), timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (!current()) return finish({ status: 'unavailable' });
+        worker.send({ type: 'atomcode_effort', requestId, effort: normalized } satisfies DaemonToWorker);
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
+  });
+}
+
+/** Hot-switch AtomCode's model (and optional effort) in-session without restarting
+ *  the runner/CLI. Falls back cleanly (`unavailable`) when the session is busy,
+ *  resets to an unknown config.toml default model, clears a previously active
+ *  effort back to CLI default, or is otherwise ineligible for live switching. */
+export function updateAtomcodeRuntimeConfig(
+  ds: DaemonSession,
+  patch?: { model?: string; effort?: string },
+  timeoutMs = 20_000,
+): Promise<import('../types.js').CodexAppEffortResult> {
+  const worker = ds.worker;
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'atomcode'
+    || !worker || worker.killed || !ds.workerReady || !ds.cliReady
+    || ds.session.status !== 'active' || isSessionTransferring(ds)
+    || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
+    || isSessionRestartInFlight(ds) || isSessionEffortChangeInFlight(ds)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  let targetModel = patch?.model?.trim() || undefined;
+  let targetEffort = patch?.effort?.trim().toLowerCase() || undefined;
+  if (!patch) {
+    try {
+      const botCfg = getBot(ds.larkAppId).config;
+      targetModel = resolveSessionLaunchModel(ds, botCfg)?.trim() || undefined;
+      targetEffort = resolveSessionLaunchEffort(ds, botCfg, targetModel, ds.session.reasoningEffort);
+    } catch {
+      return Promise.resolve({ status: 'unavailable' });
+    }
+    // `/modelpin` / `--follow-bot` cannot hot-switch without an explicit target model
+    // (restoring config.toml's default_model requires restart) or when clearing a
+    // previously BotMux-configured effort override back to CLI default.
+    if (!targetModel) {
+      return Promise.resolve({ status: 'unavailable' });
+    }
+    if (!targetEffort && ds.initConfig?.reasoningEffort) {
+      return Promise.resolve({ status: 'unavailable' });
+    }
+  }
+  if (!targetModel && !targetEffort) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
+  if (targetEffort && !ATOMCODE_REASONING_EFFORTS.includes(targetEffort as import('../services/codex-reasoning-effort.js').CodexReasoningEffort)) {
+    return Promise.resolve({ status: 'invalid', choices: [...ATOMCODE_REASONING_EFFORTS] });
+  }
+  const generation = ds.workerGeneration;
+  const sessionGeneration = ds.session.workerGeneration;
+  const nativeId = ds.session.cliSessionId;
+  pendingAtomcodeControl.add(ds);
+  const requestId = randomUUID();
+  return new Promise(resolve => {
+    let settled = false;
+    const current = () => ds.worker === worker && ds.workerGeneration === generation
+      && ds.session.workerGeneration === sessionGeneration
+      && (nativeId === undefined || ds.session.cliSessionId === nativeId)
+      && ds.session.status === 'active'
+      && !isSessionRestartInFlight(ds);
+    const finish = (result: import('../types.js').CodexAppEffortResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      pendingAtomcodeControl.delete(ds);
+      resolve(result);
+    };
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg.type !== 'atomcode_config_result' || msg.requestId !== requestId) return;
+      if (!current()) return finish({ status: 'error' });
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        if (ds.initConfig) {
+          if (targetModel) ds.initConfig.model = targetModel;
+          if (targetEffort && isCodexReasoningEffort(targetEffort)) {
+            ds.initConfig.reasoningEffort = targetEffort;
+          }
+        }
+        scheduleActiveRuntimePatch(ds);
+      }
+      finish(msg);
+    };
+    const onExit = (): void => finish({ status: 'error' });
+    const timer = setTimeout(() => finish({ status: 'error' }), timeoutMs);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    try {
+      if (!afterWorkerIpcBootstrap(worker, () => {
+        if (settled) return;
+        if (!current()) return finish({ status: 'unavailable' });
+        worker.send({
+          type: 'atomcode_config',
+          requestId,
+          ...(targetModel ? { model: targetModel } : {}),
+          ...(targetEffort ? { effort: targetEffort } : {}),
+        } satisfies DaemonToWorker);
+      })) {
+        finish({ status: 'unavailable' });
+      }
+    } catch {
+      finish({ status: 'error' });
+    }
+  });
+}
+
 
 const observeTailInFlight = new WeakSet<ChildProcess>();
 
@@ -22929,12 +23123,7 @@ export type ForkWorkerOptions = {
   marginalReclaimScheduled?: boolean;
 };
 
-/**
- * In-flight marginal-admission retries keyed by session, so two forks racing
- * into the marginal band for the same worker-less session coalesce onto one
- * reclaim+wait+recheck (see coalesceMarginalAdmissionRetry).
- */
-const marginalAdmissionRetries = new WeakMap<DaemonSession, Promise<import('./admission-reclaim.js').MarginalAdmissionRetryOutcome>>();
+const marginalAdmissionRescue = new MarginalAdmissionRescue();
 
 /**
  * Maintain the in-memory `idleSinceAt` stamp alongside a screen-status change:
@@ -24202,30 +24391,33 @@ function forkWorkerPrepared(
         `[${tag(ds)}] Memory admission marginal (${admission.reasons.join('; ')}); `
         + `reclaiming idle workers and re-checking once`,
       );
+      const { larkAppId } = ds;
+      const { sessionId } = ds.session;
+      const isCurrent = () => ds.larkAppId === larkAppId && ds.session.sessionId === sessionId
+        && findActiveBySessionId(sessionId) === ds;
       opts.marginalReclaimScheduled = true;
       reportAdmission('deferred');
-      void coalesceMarginalAdmissionRetry(marginalAdmissionRetries, ds, {
-        reclaim: async () => {
+      void marginalAdmissionRescue.retry(larkAppId, { sessionId, isCurrent }, {
+        reclaim: ({ excludedSessionIds, hasCurrentWaiter }) => {
           const sessions = getActiveSessionsRegistry();
-          if (!sessions || findActiveBySessionId(ds.session.sessionId) !== ds) return [];
-          return reclaimIdleWorkersForAdmissionAfterTurnDrain(ds.larkAppId, sessions, {
-            excludeSessionId: ds.session.sessionId,
+          if (!sessions) return [];
+          return reclaimIdleWorkersForAdmissionAfterTurnDrain(larkAppId, sessions, {
+            excludedSessionIds,
+            shouldAbort: () => !hasCurrentWaiter(),
           });
         },
         readAdmission: () => checkWorkerAdmission(readGlobalConfig().worker),
       }).then(outcome => {
-        // The session may have been closed/superseded while we waited; the
-        // registry guard also rejects revived-generation forks.
-        if (findActiveBySessionId(ds.session.sessionId) !== ds) return;
+        // The session may have been closed, moved, or replaced while waiting.
+        if (!isCurrent()) return;
         if (outcome.result !== 'allowed') {
           if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
           notifyBlocked(outcome.decision, outcome.reclaimed);
           opts.onAdmission?.('rejected');
           return;
         }
-        // A concurrent marginal waiter sharing this outcome may have re-entered
-        // first (its .then runs an earlier microtask and assigns the worker
-        // synchronously). Route this input into the live worker instead of
+        // Another admitted waiter may already have spawned this session.
+        // Route this input into the live worker instead of
         // kill-reforking it; an empty wake-up is already satisfied by the
         // leading spawn. The recursive call below reports its own admission.
         if (ds.worker && !ds.worker.killed) {
@@ -24274,7 +24466,7 @@ function forkWorkerPrepared(
           `[${tag(ds)}] Marginal admission reclaim failed: `
           + `${error instanceof Error ? error.message : String(error)}`,
         );
-        if (findActiveBySessionId(ds.session.sessionId) === ds) {
+        if (isCurrent()) {
           notifyBlocked(admission, 0);
           opts.onAdmission?.('rejected');
         }
@@ -25453,6 +25645,8 @@ function forkWorkerPrepared(
     if (initMsg.turnId) initMsg.sessionCommand = { version: 2, execution: runtimeController.admitInput(initMsg.turnId, initMsg.dispatchAttempt) };
   }
   ds.initConfig = initMsg;
+  rememberCredentialRevision(ds);
+  void preflightRequesterAuth(ds).catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
   // New generation ledger. NOT a plain reset: the previous generation's keys are
   // parked until its worker is observed to exit, because the double-fork guard
   // kills asynchronously and spawns the replacement synchronously.
@@ -27814,6 +28008,9 @@ function setupWorkerHandlers(
         const claim = { type: 'final_output_settled' as const, id: record.id, fingerprint: record.fingerprint, token: ds.initConfig?.finalOutputHandoff?.token ?? '' };
         if (authority() && requiredReplyDelivered) {
           const { turnId, content } = record.output;
+          if (record.receipt?.messageId) {
+            recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, record.receipt.messageId);
+          }
           noteFinalOutputReceipt(ds, turnId, { text: content }, { exactAttempt: { dispatchAttempt: record.output.dispatchAttempt } });
           // A delivered reply alone is not terminal evidence. Only an exact hold
           // or the registered completed turn may settle the reaction.
@@ -28493,6 +28690,11 @@ function setupWorkerHandlers(
         break;
       }
       case 'turn_input_committed': {
+        if (ds.worker === worker && ds.workerGeneration === workerGeneration && ds.session.workerGeneration === workerGeneration
+          && ds.activeInteractiveTurn?.turnId === msg.turnId) {
+          void preflightRequesterAuth(ds, { caller: ds.activeInteractiveTurn.caller, turnId: msg.turnId })
+            .catch(error => logger.debug(`Requester auth preflight unavailable: ${String(error)}`));
+        }
         // Bind the receipt to the exact live worker generation. A late ACK
         // from a replaced worker cannot make the replacement appear to have
         // accepted this dispatch turn.
@@ -32728,6 +32930,9 @@ function setupWorkerHandlers(
           });
           if (msg.responseKind === 'final') noteLateFinalReply(ds, msg.turnId);
         }
+        // NOTE: the substitute route "answered" audit is recorded only after the
+        // own-thread check below: an explicit_reply_observed may report a
+        // detoured/cross-chat send whose messageId does not answer this route.
         if (ds.session.principalLane && msg.messageId) {
           const binding = readPrincipalLaneTurnBinding(ds, msg.turnId);
           if (!binding
@@ -32797,6 +33002,13 @@ function setupWorkerHandlers(
               sessionId: ds.session.sessionId, chatId: ds.chatId, rootMessageId: ds.session.rootMessageId,
             }, marker);
           if (ownThread) {
+            // Only a final message whose marker covers THIS session's thread is
+            // evidence that the substitute route was answered; detoured sends
+            // (deliveryKind !== current_session_send or foreign target) must not
+            // flip the audit row to answered with a foreign message id.
+            if (ownsLifecycleMutation() && msg.messageId && msg.responseKind === 'final') {
+              recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, msg.messageId);
+            }
             const binding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
             observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
               channel: 'im', platform: 'lark',
@@ -35363,6 +35575,7 @@ function setupWorkerHandlers(
           // terminal state.
           if (ownsLifecycleMutation() && msg.turnReply && typeof result.value === 'string' && result.value) {
             recordTurnTerminalCarrier(ds, msg.turnId, { messageId: result.value, kind: 'non_patchable', responseKind: 'final' });
+            recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, result.value);
             noteFinalOutputReceipt(ds, msg.turnId, { text: msg.answer });
           }
           // IPC arrival is not delivery. Only the successful POST lets the
@@ -38268,6 +38481,9 @@ function deliverFinalOutput(
       const messageId = durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+      if (messageId && !managedReceiver && !handoff?.suppressed && !msg.turnFailed && !msg.emptyCompletedNotice) {
+        recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, messageId);
+      }
       if (!isStillOwned()) {
         // The provider already returned its stable message id. Ownership loss
         // only suppresses later local bookkeeping; it cannot make that external

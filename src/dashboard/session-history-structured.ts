@@ -113,6 +113,8 @@ export type HistoryMessagePart =
   | { type: 'merge_forward'; messageId: string; title?: string }
   | { type: 'share_chat'; chatId?: string; name?: string }
   | { type: 'share_user'; userId?: string; name?: string }
+  | { type: 'calendar'; summary: string; startMs?: number; endMs?: number }
+  | { type: 'task'; summary: string; dueMs?: number }
   | { type: 'system'; text: string }
   | { type: 'unsupported'; msgType: string; text: string };
 
@@ -1034,6 +1036,55 @@ function isCardSnapshotStale(updateTime: number | undefined, snapshot: CardSnaps
   );
 }
 
+// Resolve an `at` node inside a task title. The platform post shape often puts
+// only the mention placeholder key (`@_user_N`) in `node.user_id` and leaves
+// `user_name` empty; the display name is carried by the message-level mentions
+// list. Unresolved targets are omitted so placeholder keys or open_ids never
+// reach the projected title.
+function taskTitleMention(node: Record<string, unknown>, mentions: readonly HistoryMention[]): string {
+  const inlineName = typeof node.user_name === 'string' ? node.user_name.trim() : '';
+  if (inlineName) return `@${inlineName}`;
+  const target = typeof node.user_id === 'string' ? node.user_id.trim() : '';
+  if (!target) return '';
+  if (target.toLowerCase() === 'all') return '@所有人';
+  const known = mentions.find(m => m.key === target
+    || m.id === target || m.openId === target || m.appId === target
+    || m.userId === target || m.unionId === target);
+  return known?.name.trim() ? `@${known.name.trim()}` : '';
+}
+
+// Only project the visible task title. Media keys, unlabelled mentions and
+// unrelated task fields do not belong in the history bubble or quote preview.
+function historyTaskSummary(summary: unknown, mentions: readonly HistoryMention[] = []): string {
+  if (!isPlainObject(summary)) return '';
+  const { title, content } = resolvePostBody(summary);
+  const lines = content.map(paragraph => {
+    const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
+    return nodes.map(node => {
+      if (!isPlainObject(node)) return '';
+      switch (node.tag) {
+        case 'text':
+        case 'a':
+        case 'md':
+        case 'code_block':
+          return typeof node.text === 'string' ? node.text : '';
+        case 'at':
+          return taskTitleMention(node, mentions);
+        default:
+          return '';
+      }
+    }).join('').trim();
+  });
+  return [typeof title === 'string' ? title.trim() : '', ...lines].filter(Boolean).join('\n');
+}
+
+// Calendar and task message dates from IM are Unix milliseconds encoded as strings.
+function historyAgendaTime(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) return undefined;
+  const ms = Number(value);
+  return ms > 0 && Number.isFinite(new Date(ms).getTime()) ? ms : undefined;
+}
+
 export interface BuildStructuredMessageOptions {
   cardSnapshot?: CardSnapshotEntry;
   resolvedCard?: {
@@ -1181,6 +1232,19 @@ export function buildStructuredHistoryMessage(
       }];
     } catch {
       parts = [{ type: 'share_user' }];
+    }
+  } else if (msgType === 'calendar' || msgType === 'share_calendar_event' || msgType === 'general_calendar' || msgType === 'todo') {
+    let body: Record<string, unknown> = {};
+    try {
+      const value: unknown = JSON.parse(rawContent);
+      if (isPlainObject(value)) body = value;
+    } catch { /* Render just the message kind if the body is unavailable. */ }
+    if (msgType === 'todo') {
+      content = historyTaskSummary(body.summary, mentions);
+      parts = [{ type: 'task', summary: content, dueMs: historyAgendaTime(body.due_time) }];
+    } else {
+      content = typeof body.summary === 'string' ? body.summary.trim() : '';
+      parts = [{ type: 'calendar', summary: content, startMs: historyAgendaTime(body.start_time), endMs: historyAgendaTime(body.end_time) }];
     }
   } else if (msgType === 'system') {
     parts = [{ type: 'system', text: content }];

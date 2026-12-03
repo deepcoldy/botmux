@@ -1,17 +1,21 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
-import { mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
+import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { cursorBridgeSpec } from '../src/adapters/cli/cursor.js';
+import { appendCursorInputMarker, createCursorInputMarker, cursorBridgeSpec } from '../src/adapters/cli/cursor.js';
 import {
   baselineCursorTranscript,
   drainCursorTranscript,
   cursorChatIdFromStoreDbPath,
+  findCursorChatIdByPid,
   findCursorTranscriptByChatId,
+  findCursorTranscriptByPid,
+  unwrapCursorUserInput,
 } from '../src/services/cursor-transcript.js';
+import { readCursorInputMarker } from '../src/services/codex-transcript.js';
 import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
 import { CodexBridgeQueue, CURSOR_BUSY_REFRESH_MAX_MS, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -94,6 +98,71 @@ describe('findCursorTranscriptByChatId', () => {
 
   it('returns undefined when the projects root is missing', () => {
     expect(findCursorTranscriptByChatId('x', join(dir, 'nope'))).toBeUndefined();
+  });
+});
+
+describe('findCursorChatIdByPid', () => {
+  const chatA = 'c8c78608-0eef-4930-8007-c41ba71ba05d';
+  const chatB = '331a727b-acab-4f8d-8f92-c5b925241747';
+
+  function storePath(project: string, chatId: string): string {
+    return join(dir, '.cursor', 'chats', project, chatId, 'store.db');
+  }
+
+  function withOpenFiles<T>(files: string[], probe: () => T): T {
+    const fds: number[] = [];
+    try {
+      for (const file of files) {
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, '');
+        fds.push(openSync(file, 'r'));
+      }
+      return probe();
+    } finally {
+      for (const fd of fds) closeSync(fd);
+    }
+  }
+
+  function probeOpenFiles(...files: string[]): string | undefined {
+    return withOpenFiles(files, () => findCursorChatIdByPid(process.pid));
+  }
+
+  it('counts a database and its SQLite sidecars as one store', () => {
+    const store = storePath('project', chatA);
+    expect(probeOpenFiles(store, `${store}-wal`, `${store}-shm`)).toBe(chatA);
+    expect(probeOpenFiles(`${store}-wal`)).toBe(chatA);
+  });
+
+  it('leaves two different open chats unresolved in either descriptor order', () => {
+    const first = storePath('first-project', chatA);
+    const second = `${storePath('second-project', chatB)}-shm`;
+    expect(probeOpenFiles(first, second)).toBeUndefined();
+    expect(probeOpenFiles(second, first)).toBeUndefined();
+  });
+
+  it('leaves two open stores with the same chat ID unresolved', () => {
+    expect(probeOpenFiles(storePath('first-project', chatA), storePath('second-project', chatA))).toBeUndefined();
+  });
+
+  it('preserves the unknown result if there is no matching descriptor', () => {
+    expect(probeOpenFiles(path)).toBeUndefined();
+    expect(findCursorChatIdByPid(0)).toBeUndefined();
+  });
+
+  it('only resolves a transcript for the single open store even when other transcripts exist', () => {
+    const projectsRoot = join(dir, 'projects');
+    const firstStore = storePath('first-project', chatA);
+    const secondStore = storePath('second-project', chatB);
+    const firstTranscript = join(projectsRoot, 'first-project', 'agent-transcripts', chatA, `${chatA}.jsonl`);
+    const secondTranscript = join(projectsRoot, 'second-project', 'agent-transcripts', chatB, `${chatB}.jsonl`);
+    for (const transcript of [firstTranscript, secondTranscript]) {
+      mkdirSync(dirname(transcript), { recursive: true });
+      writeFileSync(transcript, '');
+    }
+    const locate = () => findCursorTranscriptByPid(process.pid, projectsRoot);
+    expect(withOpenFiles([firstStore], locate)).toEqual({ path: firstTranscript, chatId: chatA });
+    expect(withOpenFiles([firstStore, secondStore], locate)).toBeUndefined();
+    expect(locate()).toBeUndefined();
   });
 });
 
@@ -769,16 +838,173 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     return q.drainEmittable().map(t => `${t.turnId}:${t.finalText}`);
   }
 
-  function ingestRawPty(q: CodexBridgeQueue): () => void {
+  function ingestRawPty(q: CodexBridgeQueue, cursorInputMarkers = false): () => void {
     let offset = 0;
     let state: unknown;
     return () => {
-      const result = cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, state });
+      const result = cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, state, cursorInputMarkers });
       offset = result.newOffset;
       state = result.state;
       q.ingest(result.events);
     };
   }
+
+  function markManagedCursor(q: CodexBridgeQueue, turnId: string, prompt: string, offsetAtMark = 0): string {
+    const marker = createCursorInputMarker();
+    q.mark(turnId, prompt, undefined, undefined, { jsonlPath: path, offsetAtMark },
+      undefined, false, appendCursorInputMarker(prompt, marker), marker);
+    return marker;
+  }
+
+  it('correlates rewritten raw-PTY input without claiming exact input consumption', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = '<task>\nRead the example project and summarize the README.';
+    const marker = markManagedCursor(q, 'first', prompt);
+    const recorded = appendCursorInputMarker('<task>\\\nRead the example project and summarize the extracted attachment.', marker);
+
+    writeFileSync(path, line(cursorUser(recorded)));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({ started: true, exactUserInputMatch: false });
+    expect(q.peek()[0]?.nativeUserProof).toBeUndefined();
+
+    appendFileSync(path, line(assistantFinal('response to first')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['first:response to first']);
+
+    const exactMarker = markManagedCursor(q, 'exact', prompt, statSync(path).size);
+    appendFileSync(path, line(cursorUser(appendCursorInputMarker(prompt, exactMarker))));
+    ingest();
+    expect(q.peek()[0]?.exactUserInputMatch).toBe(true);
+    expect(q.peek()[0]?.nativeUserProof).toBeDefined();
+  });
+
+  it('never assigns a matching text prefix to another marked turn', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prefix = 'An identical managed prompt prefix long enough for a weak match.';
+    const first = markManagedCursor(q, 'first', prefix + ' First request.');
+    const second = markManagedCursor(q, 'second', prefix + ' Second request.');
+    expect(second).not.toBe(first);
+
+    writeFileSync(path, turnBody(prefix + ' A bare record with no marker.', 'unmarked reply'));
+    ingest();
+    appendFileSync(path, turnBody(appendCursorInputMarker(prefix + ' Second request.', second), 'real second reply'));
+    ingest();
+    expect(q.peek().map(turn => [turn.turnId, turn.started])).toEqual([['first', false], ['second', false]]);
+    expect(emittedFinals(q)).toEqual([]);
+
+    q.dropPendingTurn('first');
+    expect(emittedFinals(q)).toEqual(['second:real second reply']);
+  });
+
+  it('rejects finals associated with an unknown or copied marker across multiple drains', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = 'A live marked turn.';
+    const marker = markManagedCursor(q, 'live', prompt);
+    writeFileSync(path, line(cursorUser(appendCursorInputMarker(prompt, marker))));
+    ingest();
+    expect(q.peek()[0]?.started).toBe(true);
+
+    for (const unrelated of [createCursorInputMarker(), marker]) {
+      appendFileSync(path, line(cursorUser(appendCursorInputMarker('A different record.', unrelated))));
+      ingest();
+      for (const text of ['unowned first assistant row', 'unowned second assistant row']) {
+        appendFileSync(path, line(assistantFinal(text)));
+        ingest();
+      }
+    }
+    const offset = statSync(path).size;
+    appendFileSync(path, line(assistantFinal('a final without a remembered user')));
+    q.ingest(cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, cursorInputMarkers: true }).events);
+    expect(emittedFinals(q)).toEqual([]);
+    expect(q.peek()[0]).toMatchObject({ turnId: 'live', started: true });
+  });
+
+  it('preserves the full marker on journal restore and rejects its stale physical row', () => {
+    const q = new CodexBridgeQueue();
+    const now = Date.now();
+    const prompt = 'Mark a user bound to the current transcript.';
+    const marker = createCursorInputMarker();
+    const submitted = appendCursorInputMarker(prompt, marker);
+    const oldRow = turnBody(submitted, 'stale answer');
+    writeFileSync(path, oldRow);
+    const offsetAtMark = Buffer.byteLength(oldRow);
+    q.mark('restored', prompt, now, undefined, { jsonlPath: path, offsetAtMark }, undefined, false, submitted, marker);
+    const stored = q.peek()[0]!;
+    const resumed = new CodexBridgeQueue();
+    resumed.restorePendingTurns([{
+      turnId: stored.turnId, fingerprint: stored.contentFingerprint!, wholeInputHash: stored.wholeInputHash,
+      markTimeMs: now, jsonlPath: path, offsetAtMark,
+    }]);
+    const ingest = ingestRawPty(resumed, true);
+    ingest();
+    expect(resumed.peek()[0]?.started).toBe(false);
+
+    appendFileSync(path, turnBody(submitted, 'live answer'));
+    ingest();
+    expect(emittedFinals(resumed)).toEqual(['restored:live answer']);
+  });
+
+  it('leaves marker-shaped user text literal in an untagged raw PTY session', () => {
+    const q = new CodexBridgeQueue();
+    const text = appendCursorInputMarker('A literal example string.', createCursorInputMarker());
+    q.mark('literal', text);
+    writeFileSync(path, turnBody(text, 'literal answer'));
+    ingestRawPty(q)();
+    expect(emittedFinals(q)).toEqual(['literal:literal answer']);
+  });
+
+  it('reads the managed marker and preserves whole-input proof through the real timestamp/user_query envelope', () => {
+    // Real cursor-agent transcripts (2026.08–2026.09 fleet artifacts): every
+    // user record is `<timestamp>…</timestamp>\n<user_query>\n<submitted>\n</user_query>`,
+    // so the marker is an inner line and the envelope must be normalised away
+    // before whole-input proof matching (R2 #4390 P2).
+    const marker = createCursorInputMarker();
+    const inner = appendCursorInputMarker('plain prompt', marker);
+    const enveloped = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${inner}\n</user_query>`;
+    expect(readCursorInputMarker(enveloped)).toBe(marker);
+    expect(unwrapCursorUserInput(enveloped)).toBe(inner);
+
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = 'Read the example project and summarize the README.';
+    const managedMarker = markManagedCursor(q, 'enveloped', prompt);
+    const submitted = appendCursorInputMarker(prompt, managedMarker);
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${submitted}\n</user_query>`;
+    writeFileSync(path, line({ role: 'user', message: { content: [{ type: 'text', text: recorded }] } }));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'enveloped', started: true, exactUserInputMatch: true,
+    });
+    expect(q.peek()[0]?.nativeUserProof).toBeDefined();
+
+    appendFileSync(path, line(assistantFinal('enveloped reply')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['enveloped:enveloped reply']);
+  });
+
+  it('keeps marker routing but not exact proof when the enveloped record has soft-newline rewrite', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = '<task>\nRead the example project and summarize the README.';
+    const managedMarker = markManagedCursor(q, 'rewritten', prompt);
+    // Raw PTY soft-newline backslash residue plus altered trailing wording.
+    const rewritten = appendCursorInputMarker(
+      '<task>\\\nRead the example project and summarize the extracted attachment.',
+      managedMarker,
+    );
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${rewritten}\n</user_query>`;
+    writeFileSync(path, line({ role: 'user', message: { content: [{ type: 'text', text: recorded }] } }));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({ turnId: 'rewritten', started: true, exactUserInputMatch: false });
+    expect(q.peek()[0]?.nativeUserProof).toBeUndefined();
+
+    appendFileSync(path, line(assistantFinal('rewritten reply')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['rewritten:rewritten reply']);
+  });
 
   it('zero-prompt fresh spawn: every turn starts and closes, not just the first', () => {
     const q = new CodexBridgeQueue();

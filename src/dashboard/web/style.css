@@ -30396,6 +30396,7 @@ button.skills-issue-badge:hover {
   min-height: 0;
   overflow: hidden;
 }
+.agent-workbench-page.has-link-status { grid-template-rows: auto minmax(0, 1fr); }
 
 .wb-desktop-layout {
   display: grid;
@@ -31243,6 +31244,16 @@ a.wb-session-row-action { text-decoration: none; }
 /* Keep wheel momentum inside the list: at the boundary it would otherwise chain
    to the host document, which in the Feishu WebView reads as endless scrolling. */
 .wb-session-list { overscroll-behavior: contain; }
+.wb-linked-session-status {
+  flex: none;
+  margin: 0 12px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  color: var(--text-1);
+  background: var(--bg-l2);
+}
+.wb-linked-session-status p { margin: 0; }
+.wb-linked-session-status button { margin-top: 6px; }
 
 /* Terminal closed: use the whole column we were given rather than leaving a
    dead band beside a 300px rail — the session list is the entire product here. */
@@ -37416,3 +37427,24 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
     backdrop-filter: none;
   }
 }
+
+.substitute-routes-panel > summary { cursor: pointer; font-weight: 600; }
+.substitute-routes-panel[open] > summary { margin-bottom: 8px; }
+.substitute-routes-toolbar, .substitute-routes-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.substitute-routes-toolbar { justify-content: space-between; }
+.substitute-routes-filters { margin: 12px 0; }
+.substitute-routes-filters strong { margin-inline-start: 6px; }
+.substitute-routes-filters [aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
+.substitute-routes-scroll { overflow-x: auto; margin-bottom: 12px; }
+.substitute-routes-table { width: 100%; border-collapse: collapse; text-align: start; }
+.substitute-routes-table th, .substitute-routes-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: start; }
+.substitute-routes-table th { color: var(--muted); font-size: 12px; }
+.substitute-routes-table :where(time, th, .substitute-routes-status) { white-space: nowrap; }
+.substitute-routes-table td > code { display: block; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; }
+.substitute-routes-status { font-size: 12px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 999px; }
+.substitute-routes-status[data-status=answered] { color: var(--accent); border-color: var(--accent); }
+.substitute-routes-status[data-status=ignored] { color: var(--muted); }
+.substitute-route-messages { display: grid; gap: 8px; padding: 4px 0; }
+.substitute-route-message { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; }
+.substitute-route-message h4 { margin: 0 0 4px; }
+.substitute-route-message p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }

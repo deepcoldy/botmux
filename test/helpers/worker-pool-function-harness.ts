@@ -18,6 +18,7 @@ import { cotMessageFinishStatus } from '../../src/im/lark/cot-message.js';
 import { resetStartingCardHealth } from '../../src/core/starting-card-health.js';
 import { isStructuredNoticeProtocolMessage } from '../../src/services/structured-notice-protocol.js';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
+import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
@@ -81,6 +82,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'traexRuntimeDeferredNotice') return scope[key] ??= new Map();
   if (key === 'getDaemonBootId') return scope[key] ??= () => 'worker-pool-test-boot';
   if (key === 'controllerForSession') return controllerForSession;
+  if (key === 'recordSubstituteRouteReply') return recordSubstituteRouteReply;
   if (key === 'activeSessionKey') return activeSessionKey;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'scheduledSessionRun') return scheduledSessionRun;
