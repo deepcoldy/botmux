@@ -877,6 +877,30 @@ describe('finalizeCotMessage', () => {
     expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
   });
 
+  it('unified mode swallows a late update for an early-finalized older turn without disrupting the live newer turn', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    const ds = makeDs();
+    // The newer turn already owns a live unified CoT bubble and has not finalized.
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 active')], 'om_turn2'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    request.mockClear();
+
+    // The older turn's terminal was processed before any of its own thinking created a state.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    // Its stale late update must be rejected: no new request and turn 2 stays the live state.
+    expect(handleCotThinkingUpdate(ds, upd([think('stale turn 1')], 'om_turn1'), 'unified')).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // The live newer turn still settles its own bubble exactly once.
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(true);
+    await flush();
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
   it('falls back to explicit complete when the terminal batch fails', async () => {
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think('step 1')]));
