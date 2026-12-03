@@ -4270,6 +4270,49 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
     timestamp: new Date().toISOString(),
   });
 
+  it.each(['append order', 'ancestor order'] as const)('attributes the exact HTTP final in %s', order => {
+    const q = new BridgeTurnQueue();
+    const turnId = 'trg_exact_http';
+    const sessionId = '8a67fd00-3528-41d6-a316-2bf960c489ad';
+    const path = `/t/${sessionId}.jsonl`;
+    const prompt = 'Run the exact HTTP append-order check.';
+    const startedAt = Date.now();
+    const at = (offset: number) => new Date(startedAt + offset).toISOString();
+    const attachment = (uuid: string, parentUuid: string, offset: number): TranscriptEvent => ({
+      type: 'attachment', attachment: { type: 'hook_success' }, uuid, parentUuid, sessionId, timestamp: at(offset),
+    });
+    const ready: BridgePendingTurn[] = [];
+    const poll = (events: TranscriptEvent[]) => {
+      q.ingest(events, path);
+      ready.push(...q.drainEmittable({ explicitTerminalOnly: true }));
+    };
+
+    const start = mkUser('user', prompt, { sessionId, timestamp: at(0) });
+    const firstAttachment = attachment('first-attachment', 'user', -1);
+    const lastAttachment = attachment('last-attachment', 'first-attachment', 1490);
+    const final = mkAssistant('final', 'last-attachment', [{ type: 'text', text: 'Exact reply.' }], 'end_turn', {
+      sessionId, timestamp: at(1700),
+    });
+    const afterFinal = attachment('after-final', 'final', 1780);
+    const duration = { ...mkDuration('duration', 'after-final'), sessionId, timestamp: at(1790) };
+    q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+    if (order === 'append order') {
+      // Preserve producer append order, including a duration before a missing ancestor.
+      poll([final]);
+      poll([start, afterFinal, duration, firstAttachment]);
+      poll([lastAttachment]);
+    } else {
+      poll([start, firstAttachment]);
+      poll([lastAttachment]);
+      poll([final, afterFinal, duration]);
+    }
+
+    expect(ready.map(turn => ({
+      turnId: turn.turnId, local: turn.isLocal === true, exact: turn.exactContentMatch === true,
+      assistants: turn.assistantUuids, terminal: turn.terminalObserved,
+    }))).toEqual([{ turnId, local: false, exact: true, assistants: ['final'], terminal: true }]);
+  });
+
   it('tracks api-request, unmatched tool_use (including <synthetic>), tool_result, attachment, progress, and sidechain activity', () => {
     const q = new BridgeTurnQueue();
     q.mark('om_1', makeFingerprint('run full check'), Date.now(), 'run full check');
