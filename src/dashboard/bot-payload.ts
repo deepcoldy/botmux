@@ -400,6 +400,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   autoApprovePermissionRequests: boolean | undefined;
   streamingCardFoldedLayout: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
+  suppressResumeSuccessNotice: boolean | undefined;
   askOptionLayout: any;
   trustSameOwnerBots: boolean | undefined;
   grantDelegateBots: string[] | undefined;
@@ -421,6 +422,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.streamingCardFoldedLayout : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
+    // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true
+    // 在 Dashboard 离线行/读回里被显示成关闭（复审 R2 阻断）。
+    suppressResumeSuccessNotice: typeof rawEntry?.suppressResumeSuccessNotice === 'boolean'
+      ? rawEntry.suppressResumeSuccessNotice : undefined,
     askOptionLayout: rawEntry?.askOptionLayout,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的同机信任显示成开启。
     trustSameOwnerBots: typeof rawEntry?.trustSameOwnerBots === 'boolean' ? rawEntry.trustSameOwnerBots : undefined,

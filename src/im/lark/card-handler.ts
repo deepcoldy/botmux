@@ -4490,11 +4490,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
                 if (resumeMsg) {
                   await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
                 }
+                // 日志措辞要反映是否真的发了文本回执：仅普通恢复且开关开启时 resumeMsg
+                // 为 undefined（静默）；默认回执、新会话提醒、远端进度仍会发文本。
+                const receiptSuffix = resumeMsg ? ' + text' : '';
                 logger.info(
                   `[${targetSessionId.substring(0, 8)}] Resumed via card button `
                   + (reconciled.reposted
-                    ? '(withdraw + repost streaming card)'
-                    : '(withdraw card; streaming card disabled)'),
+                    ? `(withdraw + repost streaming card${receiptSuffix})`
+                    : `(withdraw card; streaming card disabled${receiptSuffix})`),
                 );
               } catch (err) {
                 logger.warn(`[${targetSessionId.substring(0, 8)}] resume card repost failed: ${err instanceof Error ? err.message : String(err)}`);

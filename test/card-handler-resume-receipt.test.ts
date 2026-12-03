@@ -493,6 +493,13 @@ describe('card-handler resume receipt', () => {
       infoSpy.mock.calls.some(call => String(call[0] ?? '').includes('Resumed via card button')),
     ).toBe(true));
 
+    // 静默路径没有文本回执，终态日志不得再带旧的「+ text」措辞（复审 R2 nit）。
+    const resumeLogs = infoSpy.mock.calls
+      .map(call => String(call[0] ?? ''))
+      .filter(message => message.includes('Resumed via card button'));
+    expect(resumeLogs.length).toBeGreaterThan(0);
+    expect(resumeLogs.every(message => !message.includes('+ text'))).toBe(true);
+
     expect(repostedCardCount(sessionReply)).toBe(disableStreamingCard ? 0 : 1);
     expect(textReceipt(sessionReply)).toBe('');
   });
