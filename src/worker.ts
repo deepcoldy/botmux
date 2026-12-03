@@ -42024,7 +42024,15 @@ async function spawnCliBody(
     // (paneProbe) into the state machine, which fail-closes on `unknown` for EVERY
     // backend (refuse-inconclusive-probe) — no longer only ZMX, and no longer
     // collapsed into "dead" (which would clear a still-confined pane's provenance).
-    const rawPaneProbe = zmxOwnedProbe?.probe
+    const tmuxPaneProbe = persistentTarget?.backendType === 'tmux'
+      ? TmuxBackend.probeSessionForReadIsolation(persistentTarget.sessionName, {
+          socketName: persistentTarget.socketName,
+          socketRoot: persistentTarget.socketRoot,
+          reattachSelected: selectedBackend.isReattach === true,
+          onUnknown: diagnostic => log(`[read-isolation] tmux pane probe inconclusive ${JSON.stringify(diagnostic)}`),
+        })
+      : undefined;
+    const rawPaneProbe = zmxOwnedProbe?.probe ?? tmuxPaneProbe?.probe
       ?? (persistentTarget ? probePersistentBackendTarget(persistentTarget) : 'missing');
     // Cold machine (reboot wiped the tmux socket, no tmux process visible): the
     // pane provably died with the box — let the gate cold-spawn instead of
@@ -42032,7 +42040,7 @@ async function spawnCliBody(
     const resolvedPaneProbe = resolveReadIsolationPaneProbe(
       rawPaneProbe,
       effectiveBackendType,
-      () => TmuxBackend.serverAbsentOnColdMachine(persistentTarget?.backendType === 'tmux' ? persistentTarget.socketName : undefined),
+      () => tmuxPaneProbe?.serverAbsentOnColdMachine() === true,
     );
     const paneProbe = resolvedPaneProbe.probe;
     if (resolvedPaneProbe.coldServerAbsent) {
