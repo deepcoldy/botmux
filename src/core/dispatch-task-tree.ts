@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 import type { DispatchRegistry } from './dispatch-registry.js';
-import { deriveSessionTaskStatus, type SessionTaskFacts } from './session-task-status.js';
+import type { SessionTaskFacts, SessionTaskStatus } from './session-task-status.js';
 
 export type TaskTreeNodeState = 'running' | 'waiting' | 'done' | 'failed' | 'dispatched' | 'closed';
 export type TaskTreeNodeKind = 'task' | 'review';
@@ -146,7 +146,12 @@ function currentReport(entry: Record<string, unknown>): DispatchLastReport | und
   return reportIsCurrent(entry, report) ? report : undefined;
 }
 
-function nodeState(entry: Record<string, unknown>, child: TaskTreeSessionRow | undefined, now: number): TaskTreeNodeState {
+function nodeState(
+  entry: Record<string, unknown>,
+  child: TaskTreeSessionRow | undefined,
+  now: number,
+  deriveStatus?: (facts: SessionTaskFacts, now: number) => SessionTaskStatus,
+): TaskTreeNodeState {
   // A report is newer evidence than the dispatch receipt: a child whose
   // acceptance timed out may still pick the task up and report.
   const reported = currentReport(entry)?.status;
@@ -163,9 +168,9 @@ function nodeState(entry: Record<string, unknown>, child: TaskTreeSessionRow | u
   if (reported === 'in_progress') return 'running';
   if (entry.status === 'failed' || entry.status === 'timed_out') return 'failed';
   if (child?.status === 'active') {
-    const derived = deriveSessionTaskStatus(child.taskFacts ?? { status: child.status }, now);
-    if (derived.kind === 'working') return 'running';
-    if (derived.kind === 'needs_you' || derived.kind === 'delivered') return 'waiting';
+    const derived = deriveStatus?.(child.taskFacts ?? { status: child.status }, now);
+    if (derived?.kind === 'working') return 'running';
+    if (derived?.kind === 'needs_you' || derived?.kind === 'delivered') return 'waiting';
     // A dormant session's expired interruption intentionally stops being
     // "needs_you" in the shared derivation. It must not time-travel back to a
     // blue running state merely because that attention window elapsed.
@@ -196,6 +201,12 @@ export function buildDispatchTaskTree(input: {
   threadIds?: Readonly<Record<string, string>>;
   /** Optional clock override shared with SessionTaskFacts derivation. */
   now?: number;
+  /** Optional status derivation injected by the caller. Injection keeps this
+   *  pure builder from importing session-task-status (and its
+   *  pre-start-diagnostic dependency), which would pull both into the
+   *  sandbox-network runtime closure. The card service passes
+   *  `deriveSessionTaskStatus`. */
+  deriveStatus?: (facts: SessionTaskFacts, now: number) => SessionTaskStatus;
 }): TaskTree {
   const now = input.now ?? Date.now();
   const byRoot = new Map<string, TaskTreeSessionRow[]>();
@@ -224,7 +235,7 @@ export function buildDispatchTaskTree(input: {
       dispatchRoot,
       title: str(entry.title) ?? '子任务',
       kind: entry.kind === 'review' ? 'review' : 'task',
-      state: nodeState(entry, child, now),
+      state: nodeState(entry, child, now, input.deriveStatus),
       otherMachine,
       ...(report?.line ?? acceptanceLine(entry) ? { lastLine: report?.line ?? acceptanceLine(entry) } : {}),
       ...(str(report?.at) ?? str(entry.updatedAt) ? { updatedAt: str(report?.at) ?? str(entry.updatedAt) } : {}),

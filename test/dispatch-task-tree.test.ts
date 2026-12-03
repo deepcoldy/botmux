@@ -4,6 +4,7 @@ import {
   TASK_TREE_CARD_MAX_ACTIVE_NODES, TASK_TREE_CARD_STALE_MS,
 } from '../src/core/dispatch-task-tree.js';
 import { turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import type { DispatchRegistry } from '../src/core/dispatch-registry.js';
 
 const ORCH = 'orch-session';
@@ -19,6 +20,7 @@ function entry(extra: Record<string, unknown>): Record<string, unknown> {
 function tree(registry: DispatchRegistry, sessions: Array<Record<string, unknown>> = [], now?: number) {
   return buildDispatchTaskTree({
     registry, orchSessionId: ORCH, title: '主任务', sessions: sessions as never, localAppIds: LOCAL,
+    deriveStatus: deriveSessionTaskStatus,
     ...(now !== undefined ? { now } : {}),
   });
 }

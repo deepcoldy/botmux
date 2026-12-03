@@ -16,6 +16,7 @@ import {
   buildDispatchTaskTree, dispatchTaskTreeDigest, renderDispatchTaskTreeCard, renderDispatchTaskTreeText,
   TASK_TREE_CARD_STALE_MS, type TaskTree, type TaskTreeSessionRow,
 } from '../core/dispatch-task-tree.js';
+import { deriveSessionTaskStatus } from '../core/session-task-status.js';
 import type { Brand } from '../im/lark/lark-hosts.js';
 import { MessageUpdateExpiredError, MessageWithdrawnError } from '../im/lark/client.js';
 import { TopicSendError } from '../cli/topic-send-guard.js';
@@ -168,6 +169,7 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
       registry, orchSessionId: orch.sessionId, title: orch.title,
       ...(requirement ? { requirement } : {}),
       sessions: deps.listSessions(orchRoots), localAppIds: deps.localAppIds(), threadIds,
+      deriveStatus: deriveSessionTaskStatus,
       now: nowMs,
     });
     const text = renderDispatchTaskTreeText(tree);
