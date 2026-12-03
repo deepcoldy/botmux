@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
@@ -544,7 +545,7 @@ import {
   setCodexAppThreadName,
 } from './services/codex-app-threads.js';
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
-import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
+import { CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds } from './services/codex-rollout-replay.js';
 import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
@@ -660,7 +661,7 @@ import {
   decideAntigravityTickerAction,
   shouldAcceptAntigravityDiscoveredSessionId,
 } from './services/antigravity-bridge-decision.js';
-import { shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
+import { cursorChatIdObserveDelayMs, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
 import { extractKiroSessionIdFromOutput } from './services/kiro-session.js';
 import { baselineJsonlCursor, scanJsonlFromOffset, type JsonlCursor } from './services/jsonl-cursor.js';
 import { fileURLToPath } from 'node:url';
@@ -16209,6 +16210,9 @@ function emptyCompletedBridgeFallbackContent(): string {
 }
 
 function failedBridgeFailureText(errorCode?: string, summary?: string): string {
+  if (errorCode === CODEX_MODEL_UNAVAILABLE_ERROR_CODE) {
+    return t('worker.empty_final_failed_model_unavailable');
+  }
   const reason = summary || t('worker.failed_reason_unavailable');
   const key = errorCode === TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE
     ? 'worker.empty_final_failed_tool_image_upload'
@@ -21428,6 +21432,46 @@ function structuredBridgeIngestPath(
   return drainCocoEvents(path, offset);
 }
 
+/** Cursor's late-attach step of the bridge ticker. The transcript usually
+ *  exists at adopt time (the session is already running), so
+ *  cursorBridgeAttach in setup wins; this covers the race where pid→chatId
+ *  resolved but the JSONL hadn't been created yet. Resolution order: chatId
+ *  (cliSessionId) → path; then the observed cursor pid → store.db fd →
+ *  chatId → path. Adopt uses the adopt pid + birthtime-aware attach;
+ *  botmux-spawned uses the live backend pid (wrapper-resolved) and a
+ *  fresh/resume attach so the argv-baked first turn stays attributable. (Both
+ *  branches are footer-aware since #2009 — codexBridgeAttach selects
+ *  baselineCursorTranscript for cursor in every baseline mode.) */
+function cursorBridgeLateAttach(): void {
+  if (codexBridgeRolloutPath) return;
+  let path: string | undefined = codexBridgePendingSessionId
+    ? findCursorTranscriptByChatId(codexBridgePendingSessionId)
+    : undefined;
+  let liveChatId: string | undefined;
+  if (!path) {
+    const pid = lastInitConfig?.adoptMode
+      ? codexAdoptPendingPid
+      : currentCursorObservedPid();
+    const found = pid ? findCursorTranscriptByPid(pid) : undefined;
+    path = found?.path;
+    liveChatId = found?.chatId;
+  }
+  if (!path) return;
+  codexBridgePendingSessionId = undefined;
+  codexAdoptPendingPid = undefined;
+  if (lastInitConfig?.adoptMode) {
+    cursorBridgeAttach(path, cursorLateAttachMode(path));
+    return;
+  }
+  // The spawn observer normally persists the chat id and starts the CoT
+  // reader; cover the race where the ticker's pid probe binds the transcript
+  // first. Without the persist here a session whose observer lost that race
+  // kept no chat id, and its closed card could not resume it.
+  if (liveChatId) recordObservedCursorChatId(liveChatId, 'via bridge pid probe');
+  ensureCursorCotReader(path.split('/').slice(-2, -1)[0]);
+  codexBridgeAttach(path, structuredSpawnAttachMode());
+}
+
 function codexBridgeStartTimer(): void {
   if (codexBridgeTimer) return;
   log(`Structured bridge poller armed (cliId=${lastInitConfig?.cliId ?? 'unknown'})`);
@@ -21481,39 +21525,7 @@ function codexBridgeStartTimer(): void {
         return;
       }
       if (structuredBridgeIs('cursor')) {
-        // Late-attach: the transcript usually exists at adopt time (the
-        // session is already running), so cursorBridgeAttach in setup wins.
-        // This covers the rare race where pid→chatId resolved but the JSONL
-        // hadn't been created yet. Resolution order: chatId (cliSessionId) →
-        // path; then the observed cursor pid → store.db fd → chatId → path.
-        // Adopt uses the adopt pid + birthtime-aware attach; botmux-spawned
-        // uses the live backend pid (wrapper-resolved) and a fresh/resume
-        // attach so the argv-baked first turn stays attributable. (Both
-        // branches are footer-aware since #2009 — codexBridgeAttach selects
-        // baselineCursorTranscript for cursor in every baseline mode.)
-        if (!codexBridgeRolloutPath) {
-          let path: string | undefined = codexBridgePendingSessionId
-            ? findCursorTranscriptByChatId(codexBridgePendingSessionId)
-            : undefined;
-          if (!path) {
-            const pid = lastInitConfig?.adoptMode
-              ? codexAdoptPendingPid
-              : currentCursorObservedPid();
-            if (pid) path = findCursorTranscriptByPid(pid)?.path;
-          }
-          if (path) {
-            codexBridgePendingSessionId = undefined;
-            codexAdoptPendingPid = undefined;
-            if (lastInitConfig?.adoptMode) {
-              cursorBridgeAttach(path, cursorLateAttachMode(path));
-            } else {
-              // The spawn observer normally starts the CoT reader; cover the
-              // race where the ticker's pid probe binds the transcript first.
-              ensureCursorCotReader(path.split('/').slice(-2, -1)[0]);
-              codexBridgeAttach(path, structuredSpawnAttachMode());
-            }
-          }
-        }
+        cursorBridgeLateAttach();
         // Cursor's mirror can flush THIS turn's user line as late as the end
         // of the first assistant step (a tool-less reply flushes the whole
         // turn at once, at the end). While the CLI is visibly busy the queued
@@ -25137,13 +25149,18 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       : {};
     const sourceHermesSessionId = structuredBridgeIs('hermes') ? turn.sourceSessionId : undefined;
     const nextBoundaryMs = (i + 1 < ready.length ? ready[i + 1].markTimeMs : nextPendingMarkTimeMs);
+    // A confirmed native abort still has uncertain effects; change only the
+    // reply text, never the native terminal's ambiguity or replay eligibility.
+    const removalReceiptKey = modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration);
+    const removalAbort = isModelRemovalAbort(modelRemovalReceipts.get(removalReceiptKey), turn, cliSpawnGeneration);
+    const noticeCode = removalAbort ? CODEX_MODEL_UNAVAILABLE_ERROR_CODE : turn.terminalErrorCode;
     const gateInput = bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
       forwardLocalFinal: zeroPromptTerminalSync(),
       finalText: turn.finalText,
-      terminalStatus: turn.terminalStatus,
-      terminalErrorCode: turn.terminalErrorCode,
+      terminalStatus: removalAbort ? 'failed' : turn.terminalStatus,
+      terminalErrorCode: noticeCode,
     }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
     // The rate-limit skip is narrowed to CLIs with a dedicated structured
     // rate-limit chain (Codex): TRAE 429 has no such chain, so skipping the
@@ -25177,7 +25194,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
     const content = fallbackKind === 'failed'
       ? composeFailedBridgeFallbackContent(
-          failedBridgeFailureText(turn.terminalErrorCode, turn.terminalErrorSummary),
+          failedBridgeFailureText(noticeCode, turn.terminalErrorSummary),
           gateInput,
           nextBoundaryMs,
           markers,
@@ -25332,8 +25349,8 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // silently in bot-to-bot sessions.
       ...(fallbackKind === 'failed' ? {
         turnFailed: true,
-        turnFailureCode: turn.terminalErrorCode || 'worker_turn_failed',
-        turnFailureNotice: failedBridgeFailureText(turn.terminalErrorCode, turn.terminalErrorSummary),
+        turnFailureCode: noticeCode || 'worker_turn_failed',
+        turnFailureNotice: failedBridgeFailureText(noticeCode, turn.terminalErrorSummary),
       } : {}),
       ...(fallbackKind === 'empty_completed' ? { emptyCompletedNotice: true } : {}),
     });
@@ -25409,6 +25426,10 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         outputDisposition,
       );
     }
+    // The emit-time notice override already consumed this exact attempt's
+    // receipt; delete only the identity-matching entry so a delayed terminal
+    // for an older attempt cannot remove a newer attempt's receipt.
+    modelRemovalReceipts.delete(modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration));
   }
   retireStructuredTurnAttribution(ready.flatMap(turn => [...(turn.supersededTurns ?? []), turn]));
 }
@@ -28477,8 +28498,25 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
 /** Deliver Ctrl+C only when the daemon's requested turn is still the worker's
  *  active turn. This is deliberately separate from card `term_action`: a stale
  *  HTTP request must never interrupt a newer turn that reused this CLI process. */
-async function handleExactTurnInterrupt(requestId: string, turnId: string): Promise<void> {
-  if (activeTranscriptImagePurge?.turnId === turnId
+/**
+ * Correlation receipts for catalog-driven model-removal interrupts, keyed by
+ * the full exact-attempt identity (`spawnGeneration:turnId:dispatchAttempt`).
+ * A turnId-only slot was overwritten when a second removal targeted a
+ * successor turn before the first turn's terminal was emitted (silently
+ * dropping the first notice), and a turnId-only dedup/delete let a reused
+ * turn id across dispatch attempts swallow a new attempt's keypress or let
+ * an old terminal delete a newer attempt's receipt. Entries are consumed when
+ * the matching turn's terminal is emitted. `writeConfirmed` marks a keypress
+ * actually delivered: unconfirmed entries support the bounded retry but can
+ * never drive the notice override (see isModelRemovalAbort).
+ */
+const modelRemovalReceipts = new Map<string, ModelRemovalInterruptReceipt>();
+
+async function handleExactTurnInterrupt(
+  requestId: string, turnId: string,
+  removal?: Extract<DaemonToWorker, { type: 'interrupt_turn' }>['modelRemoval'],
+): Promise<void> {
+  if (!removal && activeTranscriptImagePurge?.turnId === turnId
     && (!workerSessionEventScope || hasCurrentSessionRuntime()) && activeTranscriptImagePurge.cancel()) {
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: true });
     return;
@@ -28486,7 +28524,16 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   const expectedExecution = workerSessionEventScope?.capture()?.execution;
   const isCurrentExact = () => turnId === currentBotmuxTurnId
     && (!expectedExecution || expectedExecution.dispatchAttempt === currentBotmuxDispatchAttempt)
-    && (!workerSessionEventScope || hasCurrentSessionRuntime());
+    && (!workerSessionEventScope || hasCurrentSessionRuntime())
+    && (!removal || shouldInterruptRemovedModel({ turnId, ...removal },
+      !publishedActiveRuntimeSeeded && publishedActiveRuntime.model
+        && statuslineLaunchGenAtSpawn?.generation === cliSpawnGeneration
+        && !lastInitConfig?.adoptMode && !lastInitConfig?.existingAppServerEndpoint
+        && lastInitConfig?.cliId === 'codex'
+        && !activeTranscriptImagePurge
+        && !turnTerminalEmitted(turnId, currentBotmuxDispatchAttempt)
+        ? { turnId, model: publishedActiveRuntime.model, launchGeneration: statuslineLaunchGenAtSpawn.token }
+        : undefined, removal.observation, Date.now()));
   if (!isCurrentExact()) {
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: false, reason: 'stale_turn' });
     return;
@@ -28527,6 +28574,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
   // Adapters whose CLI treats Ctrl+C as "exit" and Escape as "interrupt",
   // instead of the usual opposite. See CliAdapter.interruptKey.
   const interruptKey: CriticalInterruptKey = cliAdapter?.interruptKey === 'esc' ? 'esc' : 'ctrlc';
+  let duplicateRemoval = false;
   let delivered = false;
   try {
     delivered = await runAfterAmbiguousSubmissionWrites(targetBackend, async () => {
@@ -28537,6 +28585,33 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
       }
       return sendCriticalControlKey(interruptKey, () => {
         if (backend !== targetBackend || !isCurrentExact()) return true;
+        if (removal) {
+          const receiptKey = modelRemovalReceiptKey(turnId, currentBotmuxDispatchAttempt, cliSpawnGeneration);
+          const existing = modelRemovalReceipts.get(receiptKey);
+          if (existing && existing.writeConfirmed === true) {
+            // This exact (turn, dispatch attempt, spawn generation) delivery
+            // was already confirmed: never inject a second keypress that
+            // could quit an already idle CLI. A new dispatch attempt has a
+            // different key and is delivered independently.
+            duplicateRemoval = true;
+            return true;
+          }
+          // Record before the transport write so a lost ACK / duplicate
+          // client request cannot double-send after a successful write. An
+          // unconfirmed entry means the previous write failed and the
+          // critical-key retry / client retry is allowed to write again.
+          const receipt: ModelRemovalInterruptReceipt = existing
+            ?? { turnId, dispatchAttempt: currentBotmuxDispatchAttempt, generation: cliSpawnGeneration };
+          receipt.turnId = turnId;
+          receipt.dispatchAttempt = currentBotmuxDispatchAttempt;
+          receipt.generation = cliSpawnGeneration;
+          receipt.writeConfirmed = false;
+          modelRemovalReceipts.set(receiptKey, receipt);
+          cliInterruptGeneration++;
+          const writeResult = sendTermActionOnce(targetBackend, interruptKey);
+          receipt.writeConfirmed = writeResult !== false;
+          return writeResult;
+        }
         return sendTermActionOnce(targetBackend, interruptKey);
       });
     });
@@ -28547,6 +28622,7 @@ async function handleExactTurnInterrupt(requestId: string, turnId: string): Prom
     send({ type: 'turn_interrupt_result', requestId, turnId, delivered: false, reason: 'stale_turn' });
     return;
   }
+  if (duplicateRemoval) delivered = false;
   if (traexQuotaPending?.failedTurn) settleStoppedTraexRecovery(turnId);
   if (delivered) {
     if (typeof protectedMcpTurnLifetime !== 'undefined') protectedMcpTurnLifetime.clear();
@@ -33778,6 +33854,39 @@ function observeZcodeCliSessionId(): void {
   expiry.unref();
 }
 
+/** The spawn whose Cursor process names this session's chat: set when that
+ *  spawn arms its chat id observer. */
+let cursorChatSpawn: { generation: number; backend: SessionBackend } | undefined;
+
+/** The chat this spawn generation's Cursor process was seen holding, by the
+ *  spawn observer or by the bridge ticker's late attach, whichever came first. */
+let cursorObservedChat: { generation: number; chatId: string } | undefined;
+
+/** Record a chat id read off this spawn's live Cursor process (its open
+ *  store.db) and persist it unless the resume policy keeps the existing
+ *  target. Once per spawn generation and chat. Returns false when nothing was
+ *  persisted. */
+function recordObservedCursorChatId(chatId: string, source: string): boolean {
+  // An owned restart bumps the generation before it tears the old pane down,
+  // and the bridge ticker keeps probing that pane meanwhile: a chat the
+  // outgoing process opens then is not recorded against the next spawn.
+  if (cursorChatSpawn?.generation !== cliSpawnGeneration || cursorChatSpawn.backend !== backend) return false;
+  const persist = shouldPersistObservedCursorChatId({
+    effectiveResume: lastSpawnEffectiveResume,
+    effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
+    observedChatId: chatId,
+  });
+  if (cursorObservedChat?.generation === cliSpawnGeneration && cursorObservedChat.chatId === chatId) return persist;
+  cursorObservedChat = { generation: cliSpawnGeneration, chatId };
+  if (!persist) {
+    log(`Observed Cursor chatId ${source} but kept existing resume target ${lastSpawnEffectiveCliSessionId}`);
+    return false;
+  }
+  persistCliSessionId(chatId);
+  log(`Observed Cursor chatId ${source}: ${chatId}`);
+  return true;
+}
+
 function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (!shouldObserveCursorChatId({
@@ -33790,8 +33899,11 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   // cliPid that launch-layer resolution rewires to Cursor itself mid-poll.
   const backendAtSpawn = backend;
   const generationAtSpawn = cliSpawnGeneration;
-  let attempts = 0;
-  const maxAttempts = 60; // Cursor may open store.db only after its startup render settles.
+  if (backendAtSpawn) cursorChatSpawn = { generation: generationAtSpawn, backend: backendAtSpawn };
+  // No attempt cap: Cursor opens store.db only once the opening prompt is
+  // submitted (30 s+ after spawn when it is typed). The loop ends when the
+  // chat is found, or this spawn is superseded / closed (backend changes).
+  let emptyProbes = 0;
   const tick = () => {
     if (!backend || !shouldObserveCursorChatId({
       cliId: lastInitConfig?.cliId,
@@ -33799,6 +33911,8 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
       effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
     })) return;
     if (backend !== backendAtSpawn || cliSpawnGeneration !== generationAtSpawn) return;
+    // The bridge ticker's late attach already resolved this spawn's chat.
+    if (cursorObservedChat?.generation === generationAtSpawn) return;
 
     // `pid` can be a launch layer (session-scope sh, status relay) that stays
     // Cursor's parent, and Cursor's comm (`MainThread`/`node`) is no Cursor
@@ -33808,16 +33922,7 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
     const realPid = currentCursorObservedPid() ?? pid;
     const chatId = findCursorChatIdByPid(realPid);
     if (chatId) {
-      if (!shouldPersistObservedCursorChatId({
-        effectiveResume: lastSpawnEffectiveResume,
-        effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
-        observedChatId: chatId,
-      })) {
-        log(`Observed Cursor chatId via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label}) but kept existing resume target ${lastSpawnEffectiveCliSessionId}`);
-        return;
-      }
-      persistCliSessionId(chatId);
-      log(`Observed Cursor chatId via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label}): ${chatId}`);
+      if (!recordObservedCursorChatId(chatId, `via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label})`)) return;
       // The chat's store exists now: start the session-long thinking reader,
       // covering the argv-baked first turn (which never enters flushPending).
       ensureCursorCotReader(chatId);
@@ -33829,10 +33934,9 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
       if (codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(chatId);
       return;
     }
-    attempts++;
-    if (attempts < maxAttempts) setTimeout(tick, 500);
+    setTimeout(tick, cursorChatIdObserveDelayMs(emptyProbes++)).unref?.();
   };
-  setTimeout(tick, 250);
+  setTimeout(tick, 250).unref?.();
 }
 
 function observeAntigravityCliSessionId(pid: number, label = 'spawn'): void {
@@ -56994,9 +57098,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'interrupt_turn': {
-      cliInterruptGeneration++;
-      if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
-      await handleExactTurnInterrupt(msg.requestId, msg.turnId);
+      if (!msg.modelRemoval) {
+        cliInterruptGeneration++;
+        if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
+      }
+      await handleExactTurnInterrupt(msg.requestId, msg.turnId, msg.modelRemoval);
       break;
     }
 
