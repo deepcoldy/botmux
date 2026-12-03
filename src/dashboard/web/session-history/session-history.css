@@ -1468,3 +1468,10 @@
     width: 100%;
   }
 }
+
+
+.history-page-error {
+  padding: 8px 16px;
+  color: var(--fh-hdr-orange-fg);
+  background: var(--fh-hdr-orange-bg);
+}
