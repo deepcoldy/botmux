@@ -62,7 +62,32 @@ describe('AtomCode CLI adapter', () => {
     expect(args[args.indexOf('--turn-timeout-ms') + 1]).toBe('120000');
     expect(adapter.authPaths).toEqual([realpathSync(dataDir)]);
     expect(adapter.skillsDir).toBe(join(realpathSync(dataDir), 'skills'));
+    expect(adapter.mcpGateway).toEqual({
+      configPath: join(realpathSync(dataDir), 'mcp.json'),
+      format: 'atomcode-json',
+    });
     expect(adapter.sandboxExtraExecPaths?.()).toHaveLength(1);
+  });
+
+  it('resolves mcpGateway configPath dynamically from ATOMCODE_HOME before buildArgs pins it', () => {
+    const dir = makeTempDir();
+    const first = join(dir, 'first-atomcode');
+    const second = join(dir, 'second-atomcode');
+    vi.stubEnv('ATOMCODE_HOME', first);
+    const adapter = createAtomcodeAdapter('/bin/true');
+    expect(adapter.mcpGateway).toEqual({
+      configPath: join(first, 'mcp.json'),
+      format: 'atomcode-json',
+    });
+    vi.stubEnv('ATOMCODE_HOME', second);
+    expect(adapter.mcpGateway?.configPath).toBe(join(second, 'mcp.json'));
+
+    // A throwing buildArgs() clears any previously pinned dataDir instead of leaving stale state.
+    adapter.buildArgs({ sessionId: 's1', resume: false, env: { ATOMCODE_HOME: first } });
+    expect(adapter.mcpGateway?.configPath).toBe(join(realpathSync(first), 'mcp.json'));
+    expect(() => adapter.buildArgs({ sessionId: 's2', resume: true, resumeSessionId: 'acp-1', forkSession: true }))
+      .toThrow(/does not support session forks/);
+    expect(adapter.mcpGateway?.configPath).toBe(join(second, 'mcp.json'));
   });
 
   it('applies envUnset to inherited ATOMCODE_HOME before the explicit env overlay', () => {

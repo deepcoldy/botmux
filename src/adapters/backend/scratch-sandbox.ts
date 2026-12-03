@@ -950,13 +950,17 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   args.push('--ro-bind', shimBin, '/run/sbxbin');
   let selfExec: string | undefined;
   try { selfExec = realpathSync(process.execPath); } catch { selfExec = undefined; }
+  const boundShimTargets = new Set<string>();
   for (const rawTarget of [...new Set(opts.shimBindTargets ?? [])]) {
     if (typeof rawTarget !== 'string' || !isAbsolute(rawTarget)) continue;
     const target = resolve(rawTarget);
     try {
-      if (!lstatSync(target).isFile()) continue;
-      if (selfExec !== undefined && realpathSync(target) === selfExec) continue;
-      args.push('--ro-bind', shim, target);
+      const resolvedTarget = realpathSync(target);
+      if (!statSync(resolvedTarget).isFile()) continue;
+      if (selfExec !== undefined && resolvedTarget === selfExec) continue;
+      if (boundShimTargets.has(resolvedTarget)) continue;
+      boundShimTargets.add(resolvedTarget);
+      args.push('--ro-bind', shim, resolvedTarget);
     } catch { /* missing/stale target */ }
   }
   let sandboxMcpSocket: string | undefined;
