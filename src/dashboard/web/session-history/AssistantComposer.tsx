@@ -65,7 +65,7 @@ export function usePrivateHistory(sessionId: string | undefined) {
   const [error, setError] = useState('');
   const generation = useRef(0);
   const request = useCallback(async (op: 'open' | 'append' | 'guide' | 'publish-answer', data?: {
-    text?: string; attachments?: DashboardUpload[]; turnId?: string; target?: string; revision?: string;
+    text?: string; attachments?: DashboardUpload[]; allowPublish?: true; turnId?: string; target?: string; revision?: string;
   }) => {
     if (!sessionId) return false;
     const seq = ++generation.current;
@@ -134,13 +134,15 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
 export function AssistantComposer({ history }: { history: ReturnType<typeof usePrivateHistory> }) {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<File[]>([]);
+  const [allowPublish, setAllowPublish] = useState(false);
   const [attachmentError, setAttachmentError] = useState('');
   const [reading, setReading] = useState(false);
   const composer = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const { view, error, sending, request } = history;
   const disabled = !view || sending || reading;
-  const canSend = !disabled && (!!text.trim() || attachments.length > 0);
+  const mayPublish = allowPublish && view?.canAgentPublish === true;
+  const canSend = !disabled && (!!text.trim() || (!mayPublish && attachments.length > 0));
   function addFiles(files: File[]) {
     if (!files.length || sending || reading) return;
     setAttachmentError('');
@@ -160,8 +162,12 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
         const url = await imageFileDataUrl(file);
         return { name: file.name, mimeType: file.type, dataBase64: url.slice(url.indexOf(',') + 1) };
       }));
-      if (await request('append', { text: text.trim(), ...(uploads.length ? { attachments: uploads } : {}), revision: view.revision })) {
-        setText(''); setAttachments([]); setAttachmentError('');
+      if (await request('append', {
+        text: text.trim(), revision: view.revision,
+        ...(uploads.length ? { attachments: uploads } : {}),
+        ...(mayPublish ? { allowPublish: true } : {}),
+      })) {
+        setText(''); setAttachments([]); setAttachmentError(''); setAllowPublish(false);
         composer.current?.focus();
       }
     } catch { setAttachmentError('读取附件失败，请重新选择'); }
@@ -201,6 +207,11 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
           <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="m20 11-8 8a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg>
           添加文件
         </button>
+        {view?.canAgentPublish && <label className="guidance-publish-permission">
+          <input type="checkbox" checked={mayPublish} disabled={disabled}
+            onChange={e => setAllowPublish(e.target.checked)} />
+          允许本轮代发到原群或话题
+        </label>}
         <button type="button" className="user-bridge-send-btn" disabled={!canSend}
           onClick={() => void send()}>{view?.active ? '加入队列' : '私下发送'}</button>
       </div>

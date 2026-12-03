@@ -12935,6 +12935,10 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       });
     }
   }
+  if (isDutyTurn(askSession?.managedTurnOrigin?.turnId ?? askSession?.currentTurnId)
+    || (typeof body.originTurnId === 'string' && isDutyTurn(body.originTurnId))) {
+    return jsonRes(res, 403, { ok: false, error: 'private_dashboard_turn' });
+  }
   // Authentication and routing are separate: host HMAC callers must also use
   // the live session route, never a stale/manually supplied project-card root.
   if (askSession) {

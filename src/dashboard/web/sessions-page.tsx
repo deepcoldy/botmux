@@ -127,6 +127,7 @@ import {
   type UserBridgeOptimisticMessage,
 } from './session-history/UserBridgeComposer.js';
 
+import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
 import { AssistantComposer, useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
 
 type SessionRow = Record<string, any> & { sessionId: string; status: string };
@@ -2456,8 +2457,7 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
-  const assistantSession = ui.authed && historyRow?.cliId === 'codex-app'
-    && historyRow.chatType !== 'p2p' && String(historyRow.chatId).startsWith('oc_') ? historyRow.sessionId : undefined;
+  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];

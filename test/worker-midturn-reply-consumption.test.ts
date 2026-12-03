@@ -1,3 +1,4 @@
+import { hasDutyPublishPermission, isDutyTurn } from '../src/utils/duty-turn.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -175,7 +176,7 @@ describe('sandbox relay authorization supplies reply addressing only for the liv
         sessionStore: { getSessionFresh: () => ({ cliId: opts.cliId ?? 'claude-code', codexAppDispatchLedger: opts.ledger ?? [] }) },
         lastInitConfig: { cliId: opts.cliId ?? 'claude-code' },
         isCodexAppCliId: (id?: string) => id === 'codex-app',
-        validateCodexAppManagedSendOrigin,
+        validateCodexAppManagedSendOrigin, hasDutyPublishPermission, isDutyTurn,
         currentVcMeetingImTurnOrigin: opts.vcOrigin
           ? { larkMessageId: capabilityTurnId, receiverSessionId: 'sid' } : undefined,
         // The VC meeting policy itself is covered elsewhere; this pins only the addressing guard.

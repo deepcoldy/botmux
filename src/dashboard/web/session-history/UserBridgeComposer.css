@@ -237,8 +237,18 @@ span.fh-private-publish {
 }
 
 .guidance-composer-actions {
+  flex-wrap: wrap;
   justify-content: space-between;
   margin-top: 4px;
+}
+
+.guidance-publish-permission {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .guidance-add-file {

@@ -1926,6 +1926,7 @@ async function handleManagedOriginAttestation(
     ds.session.codexAppDispatchLedger,
     origin,
     ds.initConfig?.cliId === 'codex-app' || ds.session.cliId === 'codex-app',
+    true, // A proof identifies the caller; cmdSend still gates the provider write.
   );
   if (!codexDecision.ok) {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });

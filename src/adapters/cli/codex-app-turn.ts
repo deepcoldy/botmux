@@ -153,7 +153,7 @@ export function buildCodexAppTurnStartParams(opts: {
   }
   if (privateContext) {
     params.additionalContext = { ...params.additionalContext,
-      botmux_delivery: { kind: 'application', value: `Current Botmux turn: ${opts.replyTurnId}. ${privateHistoryDeliveryContext}` } };
+      botmux_delivery: { kind: 'application', value: `Current Botmux turn: ${opts.replyTurnId}. ${privateHistoryDeliveryContext(opts.replyTurnId)}` } };
   }
   if (input.clientUserMessageId && supportsClientUserMessageId(opts.codexVersion)) {
     params.clientUserMessageId = input.clientUserMessageId;

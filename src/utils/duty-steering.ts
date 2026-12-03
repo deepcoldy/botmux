@@ -1,3 +1,4 @@
+import { dutyHistoryTurnPrefix, isDutyPublishTurn } from './duty-turn.js';
 import type { CodexAppDispatchLedgerEntry, CodexAppTurnInput, WorkerToDaemon } from '../types.js';
 
 interface Input {
@@ -7,7 +8,7 @@ interface Input {
 }
 
 export function isHistoryInput(id?: string): boolean {
-  return id?.startsWith('trg_duty_history_') === true;
+  return id?.startsWith(dutyHistoryTurnPrefix) === true;
 }
 
 function publicMention(input: Input): boolean {
@@ -16,8 +17,9 @@ function publicMention(input: Input): boolean {
 
 function conversationInput(input: Input): boolean {
   const substitute = input.replyTurnId?.startsWith('om_') && input.codexAppInput?.additionalContext?.botmux_substitute_policy?.kind === 'application';
+  // Publishing permission belongs to one private turn and must never be merged.
   return (publicMention(input) || substitute === true || isHistoryInput(input.replyTurnId))
-    && !input.codexAppInput?.steerTargetTurnId;
+    && !isDutyPublishTurn(input.replyTurnId) && !input.codexAppInput?.steerTargetTurnId;
 }
 
 /** Snapshot the whole queue. A later input or a different turn invalidates a dashboard click. */

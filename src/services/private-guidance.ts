@@ -44,6 +44,7 @@ interface RecordData extends TopicContext {
 export interface GuidanceView extends RecordData {
   title: string;
   busy: boolean;
+  canAgentPublish?: boolean;
   active?: { question: string; queued?: number; target?: string };
   conversation?: GuidanceMessage[];
   conversationError?: string;
@@ -51,7 +52,7 @@ export interface GuidanceView extends RecordData {
 
 export interface GuidanceIo {
   context(): Promise<TopicContext>;
-  generate(prompt: string, attachments?: DashboardUpload[]): Promise<{ answer: string; draft: string; guided?: boolean; target?: FrozenSessionReplyTarget }>;
+  generate(prompt: string, attachments?: DashboardUpload[], allowPublish?: true): Promise<{ answer: string; draft: string; guided?: boolean; target?: FrozenSessionReplyTarget }>;
   publish(draft: string, id: string, target: FrozenSessionReplyTarget | undefined, beforeWrite: () => void): Promise<string>;
   conversation(): Promise<GuidanceMessage[]>;
 }
@@ -73,11 +74,8 @@ export function readGuidanceImage(dir: string, session: Session, turnId: string,
 }
 
 export async function privateGuidance(dir: string, session: Session, input: unknown, io: GuidanceIo): Promise<GuidanceView> {
-  const body = input as Partial<Record<'op'|'text'|'revision'|'turnId'|'images'|'attachments', unknown>> | null;
+  const body = input as Partial<Record<'op'|'text'|'revision'|'turnId'|'images'|'attachments'|'allowPublish', unknown>> | null;
   if (!body || !['open', 'inspect', 'ask', 'publish', 'append', 'publish-answer'].includes(String(body.op))) throw new Error('操作无效');
-  if (!session.larkAppId || session.chatType === 'p2p' || !session.chatId.startsWith('oc_') || session.cliId !== 'codex-app') {
-    throw new Error('请选择飞书群里的 Codex App 会话');
-  }
   const base = guidanceRecordPath(dir, session);
   const folder = join(dir, 'duty-sessions');
   const file = base + '.json';
@@ -141,6 +139,9 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
     } finally { publishing.delete(file); }
     return view();
   }
+  if (body.allowPublish !== undefined && (body.op !== 'append' || body.allowPublish !== true || typeof body.text !== 'string' || !body.text.trim())) {
+    throw new Error('代发需要本轮的文字指令');
+  }
   const parsed = parseDashboardUploads(body.op === 'append' ? body.attachments ?? body.images : undefined, body.attachments !== undefined);
   if (!parsed.ok) throw new Error('附件格式或大小不符合要求');
   const uploads = parsed.images;
@@ -168,7 +169,11 @@ export async function privateGuidance(dir: string, session: Session, input: unkn
   generating.add(turn.id);
   void (async () => {
     let result: Awaited<ReturnType<GuidanceIo['generate']>> | undefined;
-    try { result = uploads.length ? await io.generate(text || '请查看附件。', uploads) : await io.generate(text); }
+    try {
+      result = body.allowPublish === true
+        ? await io.generate(text, uploads, true)
+        : uploads.length ? await io.generate(text || '请查看附件。', uploads) : await io.generate(text);
+    }
     catch { /* The operator's input remains in the timeline. */ }
     try {
       const latest = read();

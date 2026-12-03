@@ -1,5 +1,5 @@
 import { isHistoryInput } from '../utils/duty-steering.js';
-import { isDutyTurn } from '../utils/duty-turn.js';
+import { isDutyTurn, privateHistoryDeliveryContext } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { config } from '../config.js';
@@ -1219,7 +1219,7 @@ async function dispatchSessionTurn(
 
   const dryRun = !!req.options?.dryRun;
   const privateHistoryContext = ownerActor && isDutyTurn(triggerId)
-    ? '<botmux_http_response_mode>该轮已绑定后台会话历史。最终回答仅返回值班人员的窗口，飞书发布由窗口内的按钮单独完成。直接回答本轮问题，不调用发信工具。</botmux_http_response_mode>'
+    ? '<botmux_http_response_mode>' + privateHistoryDeliveryContext(triggerId) + '</botmux_http_response_mode>'
     : '';
   const promptForSession = (target?: DaemonSession) => {
     if (privateHistoryContext) return privateHistoryContext + '\n\n' + req.instruction;
@@ -1948,7 +1948,9 @@ async function dispatchSessionTurn(
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
                 ...(owner ? { trustedCaller: content.trustedCaller } : {}),
-                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId) && !isHistoryInput(triggerId) && !steerRequested) ? { queueAfterActiveTurn: true as const } : {}),
+                ...(runAs !== undefined || (ownerActor && isDutyTurn(triggerId) && !steerRequested
+                  && (!isHistoryInput(triggerId) || (target.session.cliLaunchSnapshot?.cliId ?? target.session.cliId) !== 'codex-app'))
+                  ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
                 ...(steerRequested ? { codexAppSteerable: true as const } : {}),
               });

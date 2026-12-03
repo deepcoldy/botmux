@@ -1,6 +1,7 @@
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import { hasDutyPublishPermission } from '../src/utils/duty-turn.js';
 import type { Session } from '../src/types.js';
 import { decideDashboardAuth } from '../src/dashboard/auth.js';
 import { handlePrivateGuidance } from '../src/services/private-guidance-lark.js';
@@ -100,4 +101,34 @@ it('uses the runner queue snapshot for the arrow without creating another assist
   await handlePrivateGuidance(session, { op: 'guide', target: before.active!.target });
   expect(guide).toHaveBeenLastCalledWith(ds, JSON.stringify(['gen', 7, 'om_C']));
   expect(dispatch.mock.calls).toHaveLength(calls);
+});
+
+
+it.each(['claude-code', 'codex'] as const)('keeps %s guidance on the original session without live steer', async cliId => {
+  const session = { sessionId: randomUUID(), larkAppId: 'app', cliId, chatType: 'group',
+    chatId: 'oc_group', scope: 'chat', cliSessionId: randomUUID() } as Session;
+  live.set(session.sessionId, {
+    session, larkAppId: 'app', chatId: 'oc_group', scope: 'chat', lastScreenStatus: 'working',
+  });
+  const opened = await handlePrivateGuidance(session, { op: 'open' });
+  if (!('revision' in opened)) throw new Error('missing conversation');
+  expect(opened.active).toEqual({ question: '当前会话' });
+  await expect(handlePrivateGuidance(session, { op: 'guide', target: 'fake' })).rejects.toThrow('轮次或队列');
+
+  dispatch.mockResolvedValueOnce({ ok: true, output: { content: 'still private' } });
+  await handlePrivateGuidance(session, {
+    op: 'append', revision: opened.revision, text: 'send the release note', allowPublish: true,
+  });
+  await vi.waitFor(async () => {
+    const view = await handlePrivateGuidance(session, { op: 'open' });
+    if (!('turns' in view)) throw new Error('missing conversation');
+    expect(view.turns.at(-1)?.answer).toBe('still private');
+  });
+  const [request, , internal] = dispatch.mock.lastCall!;
+  expect(request).toMatchObject({
+    actor: 'owner', target: { sessionId: session.sessionId },
+    presentation: { topicMessage: null, thinking: 'hidden' },
+    options: { steer: false, waitForFinalOutput: true },
+  });
+  expect(hasDutyPublishPermission(internal.stableTurnId)).toBe(true);
 });

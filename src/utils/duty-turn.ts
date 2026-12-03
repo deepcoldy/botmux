@@ -1,3 +1,22 @@
+export function supportsPrivateGuidance(session: { cliId?: string; chatType?: string; chatId?: string }): boolean {
+  return session.chatType !== 'p2p' && session.chatId?.startsWith('oc_') === true
+    && (session.cliId === 'codex-app' || session.cliId === 'codex' || session.cliId === 'claude-code');
+}
+
+export const dutyHistoryTurnPrefix = 'trg_duty_history_';
+export const dutyPublishTurnPrefix = dutyHistoryTurnPrefix + 'publish_';
+export const dutyTurnTimeoutMs = 300_000;
+
+export function isDutyPublishTurn(turnId?: string): boolean {
+  return turnId?.startsWith(dutyPublishTurnPrefix) === true;
+}
+
+export function hasDutyPublishPermission(turnId?: string, now = Date.now()): boolean {
+  if (!turnId || !isDutyPublishTurn(turnId)) return false;
+  const expiresAt = Number(turnId.slice(dutyPublishTurnPrefix.length).split('_', 1)[0]);
+  return Number.isSafeInteger(expiresAt) && now < expiresAt;
+}
+
 /** Only the authenticated dashboard mints these IDs. Keep late private output
  * identifiable even after the waiting HTTP caller has timed out. */
 export function isDutyTurn(turnId?: string): boolean {
@@ -16,4 +35,9 @@ export function dutyTurnInProgress(ds: { pendingWaitPromises?: Map<string, unkno
   return false;
 }
 
-export const privateHistoryDeliveryContext = 'Botmux has selected the private dashboard reply channel for this turn. The Feishu auto-forwarder is disabled for this answer. Respond directly to the operator in your final output. Only an explicit dashboard publish action sends a message to Feishu. Do not call messaging or ask-card tools.';
+export function privateHistoryDeliveryContext(turnId?: string): string {
+  const delivery = isDutyPublishTurn(turnId)
+    ? 'The operator enabled sending for this turn. Only if their latest dashboard instruction asks to send, run botmux send --response-kind auxiliary --no-mention with the intended public message and no destination flags. Wait for the send receipt before reporting success. Do not quote private dashboard context.'
+    : 'Do not send messages or call ask-card tools. The operator can publish a selected answer separately.';
+  return 'Your final answer goes only to the private Botmux dashboard. ' + delivery;
+}

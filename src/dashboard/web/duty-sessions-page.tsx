@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { sessionSearchText, workbenchSessionTitle, type WorkbenchSessionRow } from './agent-workbench-model.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
 import { PrivateGuidancePanel } from './private-guidance-panel.js';
 
 function DutySessionRow({ row, open, updated }: { row: WorkbenchSessionRow; open(): void; updated: number }) {
@@ -28,8 +29,7 @@ export function DutySessionsPage({ sessions }: { sessions: WorkbenchSessionRow[]
   const [selected, setSelected] = useState<WorkbenchSessionRow>();
   useClosedHistorySearch(query, undefined, 'duty-sessions');
   const search = query.trim().toLowerCase();
-  const rows = sessions.filter(row => row.cliId === 'codex-app' && row.chatType !== 'p2p'
-    && row.chatId?.startsWith('oc_') && sessionSearchText(row).includes(search));
+  const rows = sessions.filter(row => supportsPrivateGuidance(row) && sessionSearchText(row).includes(search));
   const updated = (row: WorkbenchSessionRow) => row.lastMessageAt || row.closedAt || row.spawnedAt || 0;
   rows.sort((a, b) => updated(b) - updated(a));
 
@@ -41,7 +41,7 @@ export function DutySessionsPage({ sessions }: { sessions: WorkbenchSessionRow[]
     <ul>{rows.slice(0, limit).map(row => <DutySessionRow key={row.sessionId} row={row}
       updated={updated(row)} open={() => setSelected(row)} />)}</ul>
     {rows.length > limit && <button onClick={() => setLimit(n => n + 15)}>显示更多会话</button>}
-    {rows.length === 0 && <p role="status">{search ? '没有找到匹配的会话' : '暂无 Codex App 群会话'}</p>}
+    {rows.length === 0 && <p role="status">{search ? '没有找到匹配的会话' : '暂无可用的飞书群会话'}</p>}
     {selected && <PrivateGuidancePanel sessionId={selected.sessionId} group={selected.chatDisplayName || selected.chatId || ''}
       close={() => setSelected(undefined)} />}
   </main>;

@@ -36577,6 +36577,11 @@ function deliverFinalOutput(
     if (ds.completedIdleTurnId !== msg.turnId) markFailedTurnIdle(ds, msg.turnId);
   }
   const waitPromise = managedReceiver ? undefined : ds.pendingWaitPromises?.get(msg.turnId);
+  if (!waitPromise && isDutyTurn(finalOutputPolicyTurnId(msg))) {
+    // The HTTP waiter can expire while a private input is still in the CLI queue.
+    onComplete?.(true);
+    return;
+  }
   if (waitPromise) {
     waitPromise.resolve(msg.content);
     ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
