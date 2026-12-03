@@ -104,6 +104,11 @@ export type RunnerSubmissionDisposition =
  * keep protocol ids separate from reply-routing ids. */
 export interface WriteInputContext {
   turnId?: string;
+  /** Only a fenced managed Claude opening receives this explicit draft writer. */
+  claudeTmuxFramedDraft?: {
+    paste(text: string): boolean;
+    current(): boolean;
+  };
   /** Commit worker-side turn/write state after the adapter's pre-write input
    * checks, immediately before the actual paste. A pre-write refusal therefore
    * leaves no durable turn, bridge mark, type-ahead or activation side effects.
@@ -646,6 +651,8 @@ export interface CliAdapter {
     context?: WriteInputContext,
   ): Promise<void | {
     submitted: boolean;
+    /** A failed framed draft retains receipt polling without a deferred submit key. */
+    suppressDeferredComposerResubmit?: true;
     cliSessionId?: string;
     /** Positive native ownership of the submit evidence; see SubmitRecheckResult. */
     ownershipProven?: boolean;

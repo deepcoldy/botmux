@@ -52,6 +52,16 @@ process.stdin.on('data', data => appendFileSync(process.argv[2], data));
   const legacy = Buffer.from(mode === 'h' ? '\x1b[200~legacy text\x1b[201~' : 'legacy text');
   await waitFor(() => readFileSync(output).length >= expected.length + legacy.length);
   expect(readFileSync(output)).toEqual(Buffer.concat([expected, legacy]));
+  const claude = new TmuxPipeBackend(pane, { socketName: socket, createSession: true, ownsSession: true });
+  const claudeStart = readFileSync(output).length;
+  const claudeDraft = 'cafe\u0301\n' + content;
+  const claudeFrame = Buffer.from(`\x1b[200~${claudeDraft}\x1b[201~`);
+  expect(backend.pasteClaudeFramedDraft(content)).toBe(false);
+  expect(claude.pasteClaudeFramedDraft(claudeDraft)).toBe(true);
+  await waitFor(() => readFileSync(output).length >= claudeStart + claudeFrame.length);
+  await delay(100);
+  expect(readFileSync(output).subarray(claudeStart)).toEqual(claudeFrame);
+  expect(tmux('list-buffers')).toBe('');
   // Empty input must close its paste frame; the next input must remain intact.
   const emptyStart = readFileSync(output).length;
   const emptyFrame = Buffer.from('\x1b[200~\x1b[201~\r');

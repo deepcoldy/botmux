@@ -25261,6 +25261,19 @@ function forkWorkerPrepared(
   }
   const settledTurnTerminals = completedRecoveryTurnTerminals(ds.session.ordinaryTurnRecovery, initMsg.turnId);
   if (settledTurnTerminals) initMsg.settledTurnTerminals = settledTurnTerminals;
+  if (process.platform === 'linux' && process.env.BOTMUX_FENCED_RUN === '1'
+    && process.env.BOTMUX_EXPERIMENT_CLAUDE_TMUX_FRAMED_DRAFT === '1'
+    && ds.chatId.startsWith('http_async_') && !ds.hasHistory
+    && initMsg.apiOnly === true && initMsg.cliId === 'claude-code' && initMsg.backendType === 'tmux'
+    && !initMsg.resume && !initMsg.adoptMode && !initMsg.forkSession && !initMsg.cliSessionId
+    && !opts.reattachLiveBackend && initMsg.atMostOnce === true && initMsg.turnId) {
+    const opening = ds.idempotentAsyncTurns?.get(initMsg.turnId);
+    if (opening?.kind === 'fresh' && opening.ownerLarkAppId === ds.larkAppId
+      && opening.workerGeneration === workerGeneration
+      && ds.asyncTriggerResults?.get(initMsg.turnId)?.status === 'pending') {
+      initMsg.claudeTmuxFramedDraft = true;
+    }
+  }
   const runtimeController = controllerForSession(ds, true);
   if (runtimeController) {
     initMsg.restartAttemptId = runtimeController.prepareWorkerStart(initMsg.restartAttemptId);

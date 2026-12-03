@@ -113,6 +113,27 @@ describe('late SessionStart re-submit in the deferred submit recheck', () => {
     }
   });
 
+  it('uses a read-only recheck for an unconfirmed experimental paste chip', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { h, pressComposerSubmit } = lateSessionStartHarness('claude-code');
+    h.scope.readyGate.isArmed = false;
+    h.scope.captureBackendScreen = () => ['Claude Code', RULE, '❯ [Pasted text #1 +3 lines]', RULE].join('\n');
+    const chip = h.scope.captureBackendScreen();
+    expect(claudeComposerHoldsInput(chip, 'some other payload')).toBe(true);
+    try {
+      h.schedule('payload', h.recheck, 'history', undefined, undefined, 1, IDENTITY,
+        'failed', false, undefined, false);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.recheck).toHaveBeenCalled();
+      expect(pressComposerSubmit).not.toHaveBeenCalled();
+      expect(h.scope.pressBackendEnter).not.toHaveBeenCalled();
+    } finally {
+      h.submitFailureChains.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it('presses once after an earlier SessionStart when the composer holds the input and a background task keeps the program status working', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);

@@ -34276,6 +34276,7 @@ function scheduleSubmitFailureNotify(
   durableTerminalStatus: 'failed' | 'ambiguous' = 'failed',
   structuredTarget = false,
   onConfirmed?: (cliSessionId?: string, unprovenCliSessionId?: string) => void,
+  allowClaudeComposerResubmit = true,
 ): SubmitFailureChainKey | undefined {
   const preview = buildSubmitMessagePreview(msg);
   const emitDurableTerminal = (errorCode: string): void => {
@@ -34783,7 +34784,7 @@ function scheduleSubmitFailureNotify(
     // armed gate, keep the sole rescue until the real SessionStart has arrived:
     // an earlier key send can be swallowed by the same still-running hooks.
     if (
-      !composerSubmitRescued
+      allowClaudeComposerResubmit && !composerSubmitRescued
       && (!sessionStartGated || (sessionStartSignalAtMs !== undefined
         && (sessionStartSignalAtMs <= activityBaselineMs
           || Date.now() - sessionStartSignalAtMs >= SUBMIT_POST_SESSION_START_GRACE_MS)))
@@ -37204,6 +37205,26 @@ async function flushPending(): Promise<void> {
             pendingMessages.unshift(item);
           }
           deferredQueueOwned = writeAdapter.writeInputDefersPreparation === true;
+          const framedDraftInit = lastInitConfig;
+          const claudeTmuxFramedDraft = framedDraftInit?.claudeTmuxFramedDraft === true
+            && process.platform === 'linux' && process.env.BOTMUX_FENCED_RUN === '1'
+            && writeAdapter.id === 'claude-code' && writeBackend instanceof TmuxPipeBackend
+            && !writeBackend.isReattach && writeGeneration === 1 && cliGenerationTurnWrites === 0
+            && item.noReplay === true && item.turnId && item.turnId === framedDraftInit.turnId
+            && item.dispatchAttempt === framedDraftInit.dispatchAttempt
+            ? {
+                current: () => writeContinuationIsCurrent() && lastInitConfig === framedDraftInit
+                  && cliInterruptGeneration === writeInterruptGeneration
+                  && webTerminalInputGeneration === writeWebInputGeneration
+                  && !webTerminalInputWireDirty() && !nativeSessionForkPending(),
+                paste: (text: string) => {
+                  const started = performance.now();
+                  const issued = writeBackend.pasteClaudeFramedDraft(text);
+                  log(`[claude-tmux-framed-draft] turn=${shortCorrelationId(item.turnId)} issued=${issued} elapsedMs=${Math.round(performance.now() - started)}`);
+                  return issued;
+                },
+              }
+            : undefined;
           const tracePreStart = writeAdapter.id === 'codex' && !lastInitConfig?.adoptMode
             && !durableWrite && !isScheduledWrite && codexBridgeActive
             && writeBackend instanceof TmuxPipeBackend;
@@ -37232,6 +37253,7 @@ async function flushPending(): Promise<void> {
               {
                 turnId: item.turnId,
                 dispatchAttempt: item.dispatchAttempt,
+                ...(claudeTmuxFramedDraft ? { claudeTmuxFramedDraft } : {}),
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {
                   // The adapter's asynchronous precheck may outlive its CLI
                   // generation. Refuse before committing ANY global turn state
@@ -38045,6 +38067,7 @@ async function flushPending(): Promise<void> {
                   { redriveTerminal: true },
                 );
               },
+              result.suppressDeferredComposerResubmit !== true,
             );
             if (result.failureReason && item.queuedActivationToken && !codexAppSafeNonSubmission) {
               // The thread was just told this input was not written; follow-ups

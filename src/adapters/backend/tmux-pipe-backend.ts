@@ -1489,6 +1489,12 @@ export class TmuxPipeBackend implements SessionBackend {
     return this.pasteBuffer(text, false, true);
   }
 
+  /** Explicit framing for the fenced managed Claude draft experiment. */
+  pasteClaudeFramedDraft(text: string): boolean {
+    if (!this.ownsSession || !this.createSession || this.isReattach) return false;
+    return this.pasteBuffer(text, true);
+  }
+
   /** The framed paste is one tmux command batch; Enter follows as a second,
    * back-to-back tmux call. Send ESC markers as literal keys: newer servers
    * sanitize ESC inside buffers.

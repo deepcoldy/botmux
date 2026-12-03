@@ -1360,7 +1360,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // history, and records the command only once that is answered.
     startupCommandConfirmation: decideStartupSwitchConfirm,
 
-    async writeInput(pty, content) {
+    async writeInput(pty, content, context) {
       // HERDR advertises an explicit bracketed-paste frame: send the complete
       // payload once so newlines stay literal rather than depending on per-line
       // backslash + Enter behavior. Keep the existing JSONL receipt gate below.
@@ -1400,16 +1400,6 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
 
       const tick = () => delay(TYPING_THROTTLE_MS);
       const keybindings = resolveClaudeChatKeybindings(join(variant.dataDir, 'keybindings.json'));
-
-      const sendSubmit = (): boolean => {
-        if (pty.sendSpecialKeys && keybindings.submitKeys) {
-          return pty.sendSpecialKeys(...keybindings.submitKeys) !== false;
-        }
-        if (!pty.sendSpecialKeys && keybindings.rawSubmitSequence) {
-          return pty.write(keybindings.rawSubmitSequence) !== false;
-        }
-        return false;
-      };
 
       // Pid-state path resolver: ~/.claude/sessions/<pid>.json carries
       // the spawn-time sessionId (written once at process start; see
@@ -1495,7 +1485,24 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         });
         return !!matched;
       };
-      const unconfirmed = () => ({ ...buildResult(false), recheck });
+      // A raw control can terminate the frame or change the native composer.
+      // Keep the established transport for such inputs before any bytes are sent.
+      const framedDraft = context?.claudeTmuxFramedDraft && sanitizedContent.length > 0
+        && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(sanitizedContent) ? context.claudeTmuxFramedDraft : undefined;
+      const sendSubmit = (): boolean => {
+        if (framedDraft && !framedDraft.current()) return false;
+        if (pty.sendSpecialKeys && keybindings.submitKeys) {
+          return pty.sendSpecialKeys(...keybindings.submitKeys) !== false;
+        }
+        if (!pty.sendSpecialKeys && keybindings.rawSubmitSequence) {
+          return pty.write(keybindings.rawSubmitSequence) !== false;
+        }
+        return false;
+      };
+      const unconfirmed = () => ({
+        ...buildResult(false), recheck,
+        ...(framedDraft ? { suppressDeferredComposerResubmit: true as const } : {}),
+      });
       const submitKeySupportedByBackend = pty.sendSpecialKeys
         ? !!keybindings.submitKeys
         : !!keybindings.rawSubmitSequence;
@@ -1503,7 +1510,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         return buildResult(false, keybindings.failureReason ?? UNSUPPORTED_SUBMIT_KEY_FAILURE);
       }
 
-      if (pty.sendBracketedPaste) {
+      if (framedDraft) {
+        if (!framedDraft.current() || !framedDraft.paste(sanitizedContent)) return unconfirmed();
+      } else if (pty.sendBracketedPaste) {
         if (pty.sendBracketedPaste(sanitizedContent) === false) return unconfirmed();
       } else if (pty.sendText && pty.sendSpecialKeys) {
         const lines = sanitizedContent.split('\n');
@@ -1657,7 +1666,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // UserPromptSubmit / SessionStart hook (e.g. superpowers) defers Claude's
       // jsonl append by 5–15s. The worker calls recheck() after a delay, and
       // suppresses the user-facing warning when the line shows up by then.
-      return { ...buildResult(false), recheck };
+      return unconfirmed();
     },
 
     // One-shot re-submit for a draft parked in the composer (the cold-start
