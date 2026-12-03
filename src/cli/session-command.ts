@@ -360,10 +360,11 @@ export async function cmdSession(args: readonly string[]): Promise<number> {
   dataDir();
 
   if (parsed.kind === 'passthrough') {
-    const result = runBotmux(['headless', parsed.headlessSubcommand, ...parsed.args]);
-    if (result.stdout) process.stdout.write(result.stdout);
-    if (result.stderr) process.stderr.write(result.stderr);
-    return result.status;
+    const resolved = resolveCliSpawn(cliScriptPath(), ['headless', parsed.headlessSubcommand, ...parsed.args]);
+    // Transparent aliases can emit more than spawnSync's captured-output limit.
+    const result = spawnSync(resolved.command, resolved.args, { stdio: ['ignore', 'inherit', 'inherit'] });
+    if (result.error) process.stderr.write(`${result.error.message}\n`);
+    return result.status ?? 1;
   }
 
   if (parsed.kind === 'start') {
