@@ -46,7 +46,13 @@
  */
 
 import type { AskQuestion } from '../ask-types.js';
-import { PERMISSION_ALLOW_KEY, PERMISSION_DENY_KEY, type HookAskAdapter, type ParsedAsk } from './types.js';
+import {
+  PERMISSION_ALLOW_ALWAYS_KEY,
+  PERMISSION_ALLOW_KEY,
+  PERMISSION_DENY_KEY,
+  type HookAskAdapter,
+  type ParsedAsk,
+} from './types.js';
 import { createClaudePermissionWatcher } from './claude-permission-watch.js';
 import { answerWithNote } from '../ask-notes.js';
 import type { Locale } from '../../i18n/types.js';
@@ -157,10 +163,16 @@ const claudeCodeAdapter: HookAskAdapter = {
         prompt,
         multiSelect: false,
         allowCustom: false,
-        options: [
-          { key: PERMISSION_ALLOW_KEY, label: '允许执行' },
-          { key: PERMISSION_DENY_KEY, label: '拒绝' },
-        ],
+        options: isBypassPermissionsMode(p)
+          ? [
+              { key: PERMISSION_ALLOW_KEY, label: '允许执行' },
+              { key: PERMISSION_ALLOW_ALWAYS_KEY, label: '允许，以后本 Bot 自动允许' },
+              { key: PERMISSION_DENY_KEY, label: '拒绝' },
+            ]
+          : [
+              { key: PERMISSION_ALLOW_KEY, label: '允许执行' },
+              { key: PERMISSION_DENY_KEY, label: '拒绝' },
+            ],
       }],
       raw: payload,
     };
@@ -269,6 +281,11 @@ function buildAllowDirective(
       updatedInput: { questions, answers },
     },
   };
+}
+
+export function isBypassPermissionsMode(payload: unknown): boolean {
+  return !!payload && typeof payload === 'object'
+    && (payload as Record<string, unknown>).permission_mode === 'bypassPermissions';
 }
 
 export default claudeCodeAdapter;

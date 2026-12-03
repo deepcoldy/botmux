@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, promises as fsp, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as realSetImmediate, setTimeout as realSetTimeout, clearTimeout as realClearTimeout } from 'node:timers';
@@ -501,16 +501,29 @@ describe('botmux version reminder delivery', () => {
     const entered = deferred(), release = deferred();
     const realSend = deps.send;
     deps.send = async (n, guard) => { entered.resolve(); await release.promise; await realSend(n, guard); };
+    const open = vi.spyOn(fsp, 'open');
+    const lockAcquisitions = () => open.mock.calls.filter(([path, flags]) => path === statePath() + '.lock' && flags === 'wx');
     const c = controller(); c.start();
-    await vi.advanceTimersByTimeAsync(20_000); await entered.promise;
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    expect(deps.fetchLatest).toHaveBeenCalledTimes(1);
-    expect(deliveries).toHaveLength(0);
-    expect(deps.log).not.toHaveBeenCalled();
-    release.resolve(); await ioUntil(() => vi.mocked(deps.log).mock.calls.length > 0);
+    const run = c.tick();
+    try {
+      await entered.promise;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(lockAcquisitions()).toHaveLength(1);
+      expect(deps.fetchLatest).toHaveBeenCalledTimes(1);
+      expect(deliveries).toHaveLength(0);
+      expect(deps.log).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      try { await run; }
+      finally { open.mockRestore(); }
+    }
     expect(deliveries).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    // Move time without scheduling a detached interval tick. Wait for the
+    // explicit check to release its disk lock before the fixture is removed.
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    await c.tick();
     expect(deps.fetchLatest).toHaveBeenCalledTimes(1);
+    expect(existsSync(statePath() + '.lock')).toBe(false);
   });
 
   it('real disk lock contender times out without egress and recovers after the slow holder completes', async () => {

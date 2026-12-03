@@ -25,6 +25,7 @@ import { CLI_MODEL_CHOICES } from '../adapters/cli/model-choices.js';
 import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
+import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
 import { claudeConfigIdentity, readClaudeProbeSnapshot, CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
 import { createHash } from 'node:crypto';
@@ -212,16 +213,20 @@ async function detectModelCatalogWith(
     const claudeSnapshot = opt.cliId === 'claude-code'
       ? readClaudeProbeSnapshot(probeEnv, opts?.probeConfigDir)
       : null;
-    // 配置文件身份在建立早期 operation 去重键前计算一次，缓存键与在途去重共用。
-    // 否则探测在途时 settings/config 被修改，后到的请求会命中同一个 pendingOperation，
-    // 拿到变更前配置的结果——配置指纹原本只保护完成后的 cache lookup。
-    const configIdentity = isCodexReasoningCliId(opt.cliId)
-      ? codexConfigIdentity(probeEnv ?? process.env)
-      : claudeSnapshot
-        ? claudeSnapshot.identity
-        : opt.cliId === 'claude-code'
-          ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
-          : '';
+    // 配置文件身份：Codex/atomcode 在探测前一刻计算（并在写缓存前复核旋转）；
+    // Claude 用 operation 前同源快照身份（快照注入 adapter，探测期间不变）。
+    const readConfigIdentity = (): string => (
+      isCodexReasoningCliId(opt.cliId)
+        ? codexConfigIdentity(probeEnv ?? process.env)
+        : opt.cliId === 'atomcode'
+          ? atomcodeConfigIdentity(probeEnv ?? process.env)
+          : claudeSnapshot
+            ? claudeSnapshot.identity
+            : opt.cliId === 'claude-code'
+              ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+              : ''
+    );
+    const configIdentity = readConfigIdentity();
     // 与 detectClaudeModels 的 replace 短路条件逐字对齐：显式 bot/overlay
     // ANTHROPIC_BASE_URL（网关场景）会禁用 picker；只有同源快照里
     // replaceBuiltInOptions=true 时，返回的 models 才是独占的声明目录。
@@ -253,13 +258,7 @@ async function detectModelCatalogWith(
               executable,
               opts?.resolveExecutable ?? resolveCommand,
             );
-        // 缓存键身份与 adapter 实际读取配置的时机对齐：Claude 复用 operation 前
-        // 同源读取的快照身份；Codex 恢复其原有（探测前一刻）身份计算时机，避免
-        // 早期身份与 adapter 阶段读到的 config.toml 代际错位而把 A 结果缓存到 B 键。
-        const cacheConfigIdentity = isCodexReasoningCliId(opt.cliId)
-          ? codexConfigIdentity(probeEnv ?? process.env)
-          : configIdentity;
-        const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${cacheConfigIdentity}${isolated ? '\0isolated' : ''}`;
+        const cacheKey = `${opt.key}\0${opts?.runtimeContext ?? ''}\0${envKey}\0${runtimeIdentity}\0${configIdentity}${isolated ? '\0isolated' : ''}`;
         const cached = cache.get(cacheKey);
         if (cached && now() - cached.at < MODEL_DETECT_TTL_MS) {
           return {
@@ -312,7 +311,13 @@ async function detectModelCatalogWith(
                 : {}),
               ...(claudePickerReplace ? { claudePickerReplace: true as const } : {}),
             };
-            if (!staticFallback) cache.set(cacheKey, { at: now(), ...detected });
+            // R20：Claude append 静态回退（带标记）不是成功 live 目录，不缓存；
+            // 上游旋转守卫：探测期间 Codex/atomcode 配置身份变化时，不把新读
+            // 结果存到旧身份键下。两者任一命中即跳过缓存写入。
+            const configRotated = Boolean(configIdentity) && readConfigIdentity() !== configIdentity;
+            if (!staticFallback && !configRotated) {
+              cache.set(cacheKey, { at: now(), ...detected });
+            }
             return detected;
           } catch {
             return null;
@@ -500,6 +505,9 @@ export async function buildModelChoicesResponse(
       ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
       ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
       ...(entry.contextVariants ? { contextVariants: entry.contextVariants } : {}),
+    } : selectedCliId === 'atomcode' ? {
+      ...(entry.reasoningEfforts ? { reasoningEfforts: entry.reasoningEfforts } : {}),
+      ...(entry.contextWindow ? { contextWindow: entry.contextWindow } : {}),
     } : {}),
   }));
   const backendVariantsByModel = remoteCatalog

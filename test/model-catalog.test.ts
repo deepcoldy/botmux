@@ -772,4 +772,102 @@ describe('buildModelChoicesResponse（端点 200 响应体构造）', () => {
     expect(body.models).toContain('gateway-model');
     expect(body).not.toHaveProperty('modelCapabilities');
   });
+
+  it('atomcode 透出能力目录与推理档位，且编辑 config.toml 在缓存 TTL 内立即刷新', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-atomcode-catalog-'));
+    try {
+      const configPath = join(dir, 'config.toml');
+      writeFileSync(configPath, `
+[models."AtomGit-qwen3.8-27b"]
+account = "AtomGit"
+model = "qwen3.8-27b"
+context_window = 262144
+reasoning_effort_levels = ["low", "medium", "xhigh"]
+reasoning_effort = "high"
+`);
+      const probeEnv = { ATOMCODE_HOME: dir };
+      const first = await buildModelChoicesResponse('atomcode', {
+        now: () => 200_000,
+        probeEnv,
+        resolveExecutable: async () => '/bin/true',
+      });
+      expect(first.source).toBe('live');
+      expect(first.models).toEqual(['AtomGit-qwen3.8-27b']);
+      expect(first.reasoningEffortsByModel).toEqual({
+        'AtomGit-qwen3.8-27b': ['high', 'max'],
+      });
+      expect(first.modelCapabilities).toEqual([
+        {
+          slug: 'AtomGit-qwen3.8-27b',
+          serviceTiers: [],
+          reasoningEfforts: ['high', 'max'],
+          contextWindow: 262144,
+        },
+      ]);
+      expect(JSON.stringify(first)).not.toContain('defaultReasoningEffort');
+
+      // Mutate config.toml within MODEL_DETECT_TTL_MS: atomcodeConfigIdentity must bust the cache immediately.
+      writeFileSync(configPath, `
+[models."AtomGit-qwen3.8-27b"]
+account = "AtomGit"
+model = "qwen3.8-27b"
+context_window = 262144
+
+[models."AtomGit-glm5.3-flash"]
+account = "AtomGit"
+model = "glm5.3-flash"
+context_window = 512000
+`);
+      const second = await buildModelChoicesResponse('atomcode', {
+        now: () => 200_001,
+        probeEnv,
+        resolveExecutable: async () => '/bin/true',
+      });
+      expect(second.models).toEqual(['AtomGit-glm5.3-flash', 'AtomGit-qwen3.8-27b']);
+      expect(second.modelCapabilities).toEqual([
+        { slug: 'AtomGit-glm5.3-flash', serviceTiers: [], reasoningEfforts: ['high', 'max'], contextWindow: 512000 },
+        { slug: 'AtomGit-qwen3.8-27b', serviceTiers: [], reasoningEfforts: ['high', 'max'], contextWindow: 262144 },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('atomcode 探测期间若 config.toml 发生变化，不将新内容错误缓存到旧指纹键下', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-atomcode-catalog-race-'));
+    try {
+      const configPath = join(dir, 'config.toml');
+      writeFileSync(configPath, '[models.v1]\ncontext_window = 100000\n');
+      const catalog = createModelCatalog();
+      let calls = 0;
+      const first = await catalog.detectModelCatalog('atomcode', {
+        now: () => 300_000,
+        probeEnv: { ATOMCODE_HOME: dir },
+        resolveExecutable: async () => '/bin/true',
+        adapterFactory: () => fakeAdapter(undefined, async () => {
+          calls++;
+          if (calls === 1) {
+            writeFileSync(configPath, '[models.v1]\ncontext_window = 100000\n[models.v2]\ncontext_window = 200000\n');
+          }
+          return [{ slug: calls === 1 ? 'v1' : 'v2', serviceTiers: [] }];
+        }),
+      });
+      expect(first?.models).toEqual(['v1']);
+
+      // Subsequent read sees v2 immediately (and re-probes because v2 has a fresh configIdentity).
+      const second = await catalog.detectModelCatalog('atomcode', {
+        now: () => 300_001,
+        probeEnv: { ATOMCODE_HOME: dir },
+        resolveExecutable: async () => '/bin/true',
+        adapterFactory: () => fakeAdapter(undefined, async () => {
+          calls++;
+          return [{ slug: 'v2', serviceTiers: [] }];
+        }),
+      });
+      expect(second?.models).toEqual(['v2']);
+      expect(calls).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

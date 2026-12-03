@@ -173,6 +173,7 @@ describe('grant-prefs store', () => {
       grantDelegateBots: [],
       scheduleCreateByTalkers: false,
       workflowAutoApproveHumanGates: false,
+      autoApprovePermissionRequests: false,
     });
   });
 
@@ -437,6 +438,26 @@ describe('grant-prefs store', () => {
     expect(disk.restrictGrantCommands).toBe(true);
     expect(disk.messageQuota).toEqual({ defaultLimit: 9 });
     expect(disk.grantDefaultDurationMs).toBe(24 * 60 * 60 * 1000);
+  });
+
+  it('persists autoApprovePermissionRequests sparsely and syncs in-memory config', async () => {
+    writeConfig({ allowedUsers: ['ou_owner'] });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    expect(store.getBotGrantPrefs('app_default').autoApprovePermissionRequests).toBe(false);
+
+    const on = await store.updateBotGrantPrefs('app_default', { autoApprovePermissionRequests: true });
+    expect(on.ok).toBe(true);
+    if (on.ok) expect(on.prefs.autoApprovePermissionRequests).toBe(true);
+    expect(readConfig().autoApprovePermissionRequests).toBe(true);
+    expect(registry.getBot('app_default').config.autoApprovePermissionRequests).toBe(true);
+
+    const off = await store.updateBotGrantPrefs('app_default', { autoApprovePermissionRequests: false });
+    expect(off.ok).toBe(true);
+    if (off.ok) expect(off.prefs.autoApprovePermissionRequests).toBe(false);
+    expect('autoApprovePermissionRequests' in readConfig()).toBe(false);
+    expect(registry.getBot('app_default').config.autoApprovePermissionRequests).toBeUndefined();
   });
 
   it('returns bot_not_registered for an unknown bot', async () => {
