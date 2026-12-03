@@ -150,7 +150,7 @@ import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDelet
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
 import { answerRestartWithoutWorkingDir, reclaimUnstartedOpening, recoveryCardForm, workingDirRecoveryPending } from '../../core/working-dir-recovery.js';
 import { withCodexAppContext } from '../../utils/codex-app-context.js';
-import { configWriteFailureText, createSlashGroup, handleCommand, slashGroupReceiptText } from '../../core/command-handler.js';
+import { configWriteFailureText, createSlashGroup, handleCommand, resolveBotDisabledPassthroughCommands, slashGroupReceiptText } from '../../core/command-handler.js';
 import {
   GROUP_CREATE_DIR_ACTION,
   GROUP_CREATE_SUBMIT_ACTION,
@@ -6002,6 +6002,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (sessionCliId(ds) !== cliId
         || cliHasNoRawPassthroughSurface(cliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+      }
+      // A bot-level `disabledPassthroughCommands: ['/model']` is authoritative
+      // for the whole model-change family. The reply-card picker otherwise
+      // writes the model pin and restarts the session to apply the model via
+      // launch config even when the `/model <slug>` delivery is blocked, which
+      // would bypass the blacklist and show contradictory feedback. Refuse
+      // before any pin/delivery/restart side effect.
+      if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has('/model')) {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_disabled_passthrough', undefined, loc) } };
       }
       const pinError = validateModelPin({ model: slug }, { cliId, backendType: ds.session.backendType });
       if (pinError || ds.adoptedFrom || isRemoteBackendSession(ds) || isSessionRestartInFlight(ds)) {

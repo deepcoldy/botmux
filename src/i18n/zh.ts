@@ -1854,6 +1854,7 @@ export const messages: Record<string, string> = {
   'card.reply_actions.model_failed': '模型切换命令未被接纳，请稍后重试',
   'card.reply_actions.model_busy': '⚠️ 会话正在执行任务，待任务结束后再切换模型',
   'card.reply_actions.model_unsupported': '⚠️ 当前 CLI 不支持指令切换模型，请在终端内使用 /model',
+  'card.reply_actions.model_disabled_passthrough': '⚠️ 当前机器人已在「禁用透传命令」中禁用 /model，回复卡模型选择不会生效（不会发送 /model，也不会通过重启应用该模型）；请先在 Bot 配置中移除 /model',
   'card.reply_actions.model_not_in_custom_picker': '⚠️ 该模型不在当前自定义候选列表中，请重新打开模型菜单选择有效候选',
   'card.reply_actions.close_confirm_title': '确认关闭当前会话？',
   'card.reply_actions.disconnect_confirm_title': '确认断开与该共享会话的连接？',

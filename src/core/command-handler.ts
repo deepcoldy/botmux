@@ -519,6 +519,33 @@ function passthroughArgExample(cmd: string, loc: Locale): string {
   }
 }
 
+/**
+ * Guard for multi-line / discussion-shaped input that the router does not
+ * classify as a command decision (`forward/discussion` — e.g. a blocked
+ * command on the first line followed by body text or another command line).
+ * Such a message still reaches the CLI as an ordinary turn otherwise, and for
+ * the Antigravity modal commands the FIRST line alone opens the blocking
+ * modal: verified in a real PTY through the production adapter writer with
+ * `/usage\nplease explain my quota` and `/usage\n/compact` (both open
+ * `Models & Quota` with `esc Close`, reproducing #4416).
+ *
+ * Only the first line is classified, with the same command-family/token and
+ * transport rules as single-line invocations; arguments present on the first
+ * line keep parameterized forms allowed (the bare-selector guard only fires
+ * when the first line carries no arguments).
+ */
+export function classifyBlockedLeadingInvocation(
+  text: string,
+  larkAppId?: string,
+  cliIdOverride?: string,
+  transport?: 'terminal' | 'acp',
+): PassthroughBlockDecision | undefined {
+  const firstLine = (text.trim().split(/\r?\n/, 1)[0] ?? '').trim();
+  if (!firstLine.startsWith('/')) return undefined;
+  return classifyBlockedPassthroughCommand(firstLine, larkAppId, cliIdOverride, transport)
+    ?? classifyPassthroughRequiresArgs(firstLine, firstLine, larkAppId, cliIdOverride, transport);
+}
+
 /** Format a user-facing IM notice for a blocked/excluded/bare-modal passthrough command. */
 export function formatBlockedPassthroughReply(
   decision: PassthroughBlockDecision,

@@ -4,6 +4,7 @@ import { __testOnly_resetBotRegistry, getBot, registerBot } from '../src/bot-reg
 import { __testOnly_deliverPassthroughToExistingSession as deliverPassthrough } from '../src/daemon.js';
 import {
   classifyBlockedPassthroughCommand,
+  classifyBlockedLeadingInvocation,
   classifyPassthroughRequiresArgs,
   formatBlockedPassthroughReply,
   resolveAdapterArgRequiredPassthroughCommands,
@@ -333,6 +334,46 @@ describe('Antigravity passthrough modal guard & bot-level disable', () => {
     await vi.waitFor(() => expect(replySpy).toHaveBeenCalledTimes(1));
     const sentContent = String((replySpy.mock.calls[0] as any[])[0]?.data?.content ?? '');
     expect(sentContent).toContain('disabledPassthroughCommands');
+  });
+
+  it('blocks multi-line discussion-shaped messages whose first line is a blocked command (R2 blocker 1)', () => {
+    setupBot({ cliId: 'antigravity', lang: 'zh' });
+    // Exact repro strings from the R2 real-PTY probe (production adapter
+    // writeInput + authenticated agy 1.5.22): both open Models & Quota.
+    for (const text of ['/usage\nplease explain my quota', '/usage\n/compact', '/usage\r\nmore body']) {
+      expect(classifyBlockedLeadingInvocation(text, APP_ID, 'antigravity')).toEqual({
+        kind: 'excluded_by_adapter',
+        cmd: '/usage',
+        cliId: 'antigravity',
+      });
+    }
+    // Bare selector first line followed by body lines still opens the modal.
+    expect(classifyBlockedLeadingInvocation('/model\nhello there', APP_ID, 'antigravity')).toEqual({
+      kind: 'requires_args',
+      cmd: '/model',
+      cliId: 'antigravity',
+    });
+    expect(classifyBlockedLeadingInvocation('/effort\nx', APP_ID, 'antigravity')).toMatchObject({ kind: 'requires_args', cmd: '/effort' });
+    expect(classifyBlockedLeadingInvocation('/plugin\nx', APP_ID, 'antigravity')).toMatchObject({ kind: 'requires_args', cmd: '/plugin' });
+    // Arguments on the first line keep the parameterized form allowed.
+    expect(classifyBlockedLeadingInvocation('/model gemini-3.1-pro\nnow explain', APP_ID, 'antigravity')).toBeUndefined();
+    expect(classifyBlockedLeadingInvocation('/plugin list\nmore', APP_ID, 'antigravity')).toBeUndefined();
+    // Prose that merely mentions a command is not a leading invocation.
+    expect(classifyBlockedLeadingInvocation('please run /usage later', APP_ID, 'antigravity')).toBeUndefined();
+    expect(classifyBlockedLeadingInvocation('', APP_ID, 'antigravity')).toBeUndefined();
+
+    // Bot-level disable wins on the first line too, across trailing lines.
+    setupBot({ cliId: 'antigravity', disabledPassthroughCommands: ['/model'] });
+    expect(classifyBlockedLeadingInvocation('/model\nwhy did this happen', APP_ID, 'antigravity')).toEqual({
+      kind: 'disabled_by_bot',
+      cmd: '/model',
+      cliId: 'antigravity',
+    });
+
+    // ACP transport has no TUI modal lists even for multi-line leading commands.
+    setupBot({ cliId: 'antigravity', env: { AGY_BOTMUX_TRANSPORT: 'acp' } });
+    expect(classifyBlockedLeadingInvocation('/usage\nbody', APP_ID, 'antigravity', 'acp')).toBeUndefined();
+    expect(classifyBlockedLeadingInvocation('/model\nbody', APP_ID, 'antigravity', 'acp')).toBeUndefined();
   });
 
   it('never intercepts CLIs with no raw passthrough surface such as riff or codex-app', () => {

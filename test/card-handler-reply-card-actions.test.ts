@@ -497,6 +497,30 @@ describe('reply_model_pick action', () => {
     expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }));
   });
 
+  it('refuses the reply-card model pick before pin/delivery/restart when /model is disabled (R2 blocker 2)', async () => {
+    enableMenu('antigravity');
+    vi.mocked(getBot).mockReturnValue({
+      config: {
+        larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'antigravity', replyCardActions: true,
+        disabledPassthroughCommands: ['/model'],
+      },
+      resolvedAllowedUsers: [],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    } as any);
+    const ds = makeDs({ sessionOverrides: { cliId: 'antigravity' } });
+    // The delivery seam would itself reject (R1 fix); the card handler must
+    // not reach it or write the pin / request the restart either.
+    const deliver = vi.fn(async () => false);
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(result.toast.content).toContain('禁用');
+    expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(ds.session.modelPin).toBeUndefined();
+  });
+
   it('rejects a Claude picker callback after a session switches runtimes', async () => {
     const ds = makeDs();
     const callback = pickData('sonnet', ds, 'session_model_pick');

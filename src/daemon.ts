@@ -769,7 +769,7 @@ import {
   type ResolveSubtopicHandoffDeps,
 } from './services/subtopic-mentionless-handoff.js';
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
-import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
+import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { classifySlash, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
 import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
 import { commandSpec } from './core/command-schema.js';
@@ -28153,6 +28153,20 @@ function passthroughRequiresArgsReply(
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
 
+/** Friendly notice for a multi-line / discussion-shaped message whose first
+ *  line is a blocked command (R2 blocker 1). Same CLI/transport resolution as
+ *  the single-line guards so routing and delivery stay consistent. */
+function blockedLeadingTextReply(
+  text: string,
+  botCfg: BotConfig,
+  ds?: DaemonSession,
+): string | undefined {
+  const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
+  const transport = guardAntigravityTransport(botCfg, ds);
+  const blocked = classifyBlockedLeadingInvocation(text, botCfg.larkAppId, cliId, transport);
+  return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
+}
+
 /** `/fast` is a passthrough keystroke to Codex's native tier toggle — it only
  *  reaches the executor on a real paste TUI. In RPC input mode the pane is a
  *  pure viewer (turns go over JSON-RPC, keystrokes never reach the app-server),
@@ -30765,6 +30779,18 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
     if (replyText) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, replyText, 'text', larkAppId);
+      return true;
+    }
+  }
+  // Multi-line text the router classifies as `forward/discussion` (a blocked
+  // first line plus body/command lines, or a cascade parse that fell back) still
+  // reaches the CLI as an ordinary turn; the first line opens the same blocking
+  // modal. Apply the command-family guard before the ordinary spawn path.
+  if (slashDecision.kind === 'forward' && slashDecision.reason === 'discussion') {
+    const leadingReply = blockedLeadingTextReply(cmdContent, botCfg);
+    if (leadingReply) {
+      await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
+        .sessionReply(anchor, leadingReply, 'text', larkAppId);
       return true;
     }
   }
@@ -35259,6 +35285,17 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
     if (replyText) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, replyText, 'text', larkAppId);
+      return true;
+    }
+  }
+  // Multi-line discussion-shaped input with a blocked first line (R2 blocker 1);
+  // use the frozen session CLI/transport so ACP sessions stay on their lane.
+  if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'discussion') {
+    const discussionBotCfg = getBot(larkAppId).config;
+    const leadingReply = blockedLeadingTextReply(cmdContent, discussionBotCfg, existingDs);
+    if (leadingReply) {
+      await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
+        .sessionReply(anchor, leadingReply, 'text', larkAppId);
       return true;
     }
   }

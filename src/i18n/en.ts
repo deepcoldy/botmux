@@ -1856,6 +1856,7 @@ export const messages: Record<string, string> = {
   'card.reply_actions.model_failed': 'The model command was not accepted. Retry later.',
   'card.reply_actions.model_busy': '⚠️ The session is running a task; switch the model after it finishes',
   'card.reply_actions.model_unsupported': '⚠️ This CLI cannot switch models by command; use /model inside the terminal',
+  'card.reply_actions.model_disabled_passthrough': '⚠️ /model is in this bot’s disabled passthrough list, so the reply-card model picker cannot apply it (no /model is sent and no restart applies the model); remove /model from the disabled passthrough commands in Bot settings first',
   'card.reply_actions.model_not_in_custom_picker': '⚠️ That model is not in the current custom model list. Reopen the model menu and choose a valid option',
   'card.reply_actions.close_confirm_title': 'Close this session?',
   'card.reply_actions.disconnect_confirm_title': 'Disconnect from this shared session?',
