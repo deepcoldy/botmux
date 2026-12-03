@@ -242,6 +242,24 @@ function adhocResignDarwin(outfile) {
   console.log(`🔐 ad-hoc signed ${outfile}`);
 }
 
+function makeLazyLarkSdkPlugin() {
+  const sdkDir = join(REPO_ROOT, 'dist', 'im', 'lark');
+  const sourceAdapter = join(sdkDir, 'lark-sdk.js');
+  const standaloneAdapter = join(sdkDir, 'lark-sdk-standalone.js');
+  return {
+    name: 'lazy-lark-sdk',
+    setup(build) {
+      // Retain regular ESM imports in the source/npm runtime. In the bundled
+      // runtime the synchronous client factories can defer SDK evaluation.
+      build.onResolve({ filter: /(?:^|[\\/])lark-sdk\.js$/ }, ({ path, importer, kind }) => {
+        if (kind === 'import-statement' && resolve(dirname(importer), path) === sourceAdapter) {
+          return { path: standaloneAdapter };
+        }
+      });
+    },
+  };
+}
+
 async function buildOne({ target, out, splitting }) {
   const { platform, arch } = targetToPlatformArch(target);
   // Checked FIRST: compiling from dist/ is a hard prerequisite, and
@@ -279,7 +297,7 @@ async function buildOne({ target, out, splitting }) {
     // this compiled path needs the constant.
     define: { 'process.env.BOTMUX_BAKED_VERSION': JSON.stringify(baked),
       '__BOTMUX_RUNTIME_BUILD_ID__': JSON.stringify(runtimeBuildId) },
-    plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode })],
+    plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode }), makeLazyLarkSdkPlugin()],
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);

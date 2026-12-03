@@ -512,6 +512,17 @@
   white-space: pre;
 }
 
+/* Markdown fences with the per-block copy header reuse the .fh-code-block
+   shell. The legacy .fh-markdown pre frame (border/background/margin) must not
+   render a second box inside that shell; keep the same padding/scroll as
+   .fh-code-pre so both code-block shapes look identical. */
+.fh-markdown .fh-code-block > pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
 /* ── Markdown inside cards & post md ──────────────────────────────────────── */
 .fh-markdown {
   font-size: 13px;
@@ -885,6 +896,16 @@
 .fh-merge-forward-foot {
   font-size: 11.5px;
   color: var(--fh-link);
+}
+
+.fh-agenda {
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.fh-agenda strong {
+  white-space: pre-wrap;
 }
 
 .fh-share-chip {

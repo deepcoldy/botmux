@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
@@ -10,7 +11,7 @@ import { stripAnsiScreenText } from '../../utils/idle-detector.js';
 import { delay } from '../../utils/timing.js';
 import { normaliseTranscriptFingerprintCandidates } from '../../services/claude-transcript.js';
 import { drainCursorTranscript, findCursorTranscriptByChatId, findCursorTranscriptByPid } from '../../services/cursor-transcript.js';
-import type { CodexBridgeEvent } from '../../services/codex-transcript.js';
+import { readCursorInputMarker, type CodexBridgeEvent } from '../../services/codex-transcript.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered } from '../../skills/injection-mode.js';
 
@@ -26,6 +27,14 @@ const cursorFirstWriteSeen = new WeakSet<PtyHandle>();
  *  of truth for both the adapter's `pluginDir` field and the spawn-time flag. */
 export const CURSOR_PLUGIN_DIR = join(homedir(), '.botmux', 'cursor-plugin');
 
+export function createCursorInputMarker(): string {
+  return `<botmux_routing>botmux_input_id: ${randomBytes(16).toString('hex')}</botmux_routing>`;
+}
+
+export function appendCursorInputMarker(content: string, marker: string): string {
+  return `${content}\n\n${marker}`;
+}
+
 /** Cursor agent-transcripts JSONL. Always-on structured fallback (adopt,
  *  ordinary spawns and zero-prompt spawns share the same send-marker-gated
  *  harvest — except under the scratch COW sandbox, where the host cannot read
@@ -39,18 +48,27 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
     // reader must not apply the sentinel-prefix leak strip (rule 1).
     const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true });
     if (ctx.backendType !== 'pty' || ctx.adoptMode) return result;
-    let input = (ctx.state as { input?: CodexBridgeEvent['softNewlineInput'] } | undefined)?.input;
+    const prior = ctx.state as Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> | undefined;
+    let { softNewlineInput, cursorInputMarker } = prior ?? {};
+    if (!ctx.cursorInputMarkers) cursorInputMarker = undefined;
     for (const event of result.events) {
       if (event.kind === 'user') {
-        const [, candidate] = normaliseTranscriptFingerprintCandidates(event.text);
-        input = candidate === undefined ? undefined : { candidate };
-        if (input) event.softNewlineInput = input;
+        const marker = ctx.cursorInputMarkers ? readCursorInputMarker(event.text) : undefined;
+        const userOffset = Number(event.uuid.slice(path.length + 1));
+        cursorInputMarker = marker === undefined ? undefined : { value: marker, userUuid: event.uuid, jsonlPath: path, userOffset };
+        const [, candidate] = cursorInputMarker ? [] : normaliseTranscriptFingerprintCandidates(event.text);
+        softNewlineInput = candidate === undefined ? undefined : { candidate };
+        if (cursorInputMarker) event.cursorInputMarker = cursorInputMarker;
+        if (softNewlineInput) event.softNewlineInput = softNewlineInput;
       } else if (event.kind === 'assistant_final') {
-        if (input) event.softNewlineInput = input;
-        input = undefined;
+        if (cursorInputMarker) event.cursorInputMarker = cursorInputMarker;
+        if (softNewlineInput) event.softNewlineInput = softNewlineInput;
+        softNewlineInput = undefined;
+        // Agent Local can emit multiple text-only rows after the same user
+        // record. Keep their route even if the first row was unclaimed.
       }
     }
-    return { ...result, state: { input } };
+    return { ...result, state: { softNewlineInput, cursorInputMarker } };
   },
   stateCommit: 'ingest',
   locate: {
