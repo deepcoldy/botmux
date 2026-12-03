@@ -14501,7 +14501,9 @@ async function cmdSend(
   }
 
   if (dutyPublish && frozenTurnReplyTarget) {
-    const { sendMessage, replyMessage } = await import('./im/lark/client.js');
+    const dutyLarkClient = await import('./im/lark/client.js');
+    const sendDutyMessage = dutyLarkClient.sendMessage;
+    const replyDutyMessage = dutyLarkClient.replyMessage;
     const appId = s.larkAppId;
     const { getBot: getDutyBot, registerBot, loadBotConfigs } = await import('./bot-registry.js');
     try { getDutyBot(appId); } catch {
@@ -14559,8 +14561,8 @@ async function cmdSend(
       },
     };
     const messageId = target.mode === 'plain'
-      ? await sendMessage(appId, target.chatId, text, 'text', uuid, undefined, options)
-      : await replyMessage(appId, target.rootMessageId, text, 'text', target.mode === 'thread', uuid, undefined, options);
+      ? await sendDutyMessage(appId, target.chatId, text, 'text', uuid, undefined, options)
+      : await replyDutyMessage(appId, target.rootMessageId, text, 'text', target.mode === 'thread', uuid, undefined, options);
     let guidanceReceiptRecorded = false;
     try {
       await dutyPublicationIpc({ op: 'complete', messageId });
