@@ -574,6 +574,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `goalStatusCard` | `true` 时，Codex / TRAE 会话设定原生目标后发一张目标状态卡，原地更新状态和 CLI 累计时长；默认关闭。静默、私有回复、文档、会议等会话不显示 |
 | `privateCard` | `true` 时 `/card` 只发给管理员可见的私有卡片，只在普通群有效，且不会实时刷新 |
 | `silentTurnReactions` | `true` 时，关了实时卡的会话不再给消息贴「冲!」/ ✅ 表情 |
+| `suppressResumeSuccessNotice` | 设为 `true` 后，飞书不再发送普通的「会话已恢复」成功回执。状态卡仍可更新，远端恢复进度、错误和历史缺失提醒仍会发送。默认 `false`。 |
 | `receivedReactionEmoji` / `doneReactionEmoji` | 换掉「已收到」/「已完成」表情（飞书 emoji_type），默认 `GoGoGo` / `DONE`。把两者设成一样，可以避免 CLI 提前判定空闲时过早出现 ✅ |
 | `feedback` | 在最终答复卡上收集「结论可用 / 有效推进 / 结论有误」反馈，默认关闭。见下方[最终答复反馈](#feedback) |
 

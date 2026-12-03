@@ -2573,6 +2573,38 @@ describe('handleCommand', () => {
     });
   });
 
+  it.each([
+    { outcome: 'restored' as const, reply: undefined },
+    { outcome: 'fresh' as const, reply: 'card.action.resume_success_fresh' as const },
+    { outcome: 'failed' as const, reply: 'card.action.resume_start_failed' as const },
+  ])('/resume with quiet notices preserves $outcome behavior', async ({ outcome, reply }) => {
+    vi.mocked(getBot).mockImplementation((id: string) => {
+      const bot = defaultGetBot(id);
+      return { ...bot, config: { ...bot.config, suppressResumeSuccessNotice: true } } as any;
+    });
+    const closed = makeSession({
+      status: 'closed',
+      cliId: 'copilot',
+      cliSessionId: outcome === 'fresh' ? undefined : 'cli-session-id',
+    });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+    vi.mocked(resumeSession).mockResolvedValueOnce(outcome === 'failed'
+      ? { ok: false, error: 'resume_start_failed' }
+      : { ok: true, ds: makeDaemonSession({ session: { ...closed, status: 'active' } }) });
+    const deps = makeDeps();
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage(`/resume ${closed.sessionId}`), deps, LARK_APP_ID);
+
+    expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+    if (reply) {
+      expect(deps.sessionReply).toHaveBeenCalledWith(
+        ROOT_ID, t(reply, { cliName: 'copilot' }, 'zh'), undefined, LARK_APP_ID, 'msg_001',
+      );
+    } else {
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+    }
+  });
+
   describe('/fork sub-topic', () => {
     it.each(['available', 'withdrawn', 'source changed', 'source replaced'] as const)(
       'queues a dedicated-group /fork until idle with original command %s', async condition => {

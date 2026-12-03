@@ -242,6 +242,7 @@ describe('card-handler resume receipt', () => {
   });
 
   it('copilot session without a cliSessionId: receipt says the next message starts a fresh session', async () => {
+    configureBot({ suppressResumeSuccessNotice: true });
     const { handler, workerPool, resumeSession: mockedResume } = await fresh();
     const ds = makeDs('copilot');
     mockedResume.mockResolvedValue({ ok: true, ds });
@@ -424,6 +425,7 @@ describe('card-handler resume receipt', () => {
   });
 
   it('reports a remote provider start failure without reposting a live card', async () => {
+    configureBot({ suppressResumeSuccessNotice: true });
     const { handler, workerPool, resumeSession: mockedResume } = await fresh();
     const ds = makeDs('remote-runner');
     mockedResume.mockResolvedValue({ ok: false, error: 'resume_start_failed' });
@@ -439,7 +441,7 @@ describe('card-handler resume receipt', () => {
   });
 
   it('reports remote recovery as started until the provider becomes ready', async () => {
-    configureBot({ disableStreamingCard: true });
+    configureBot({ disableStreamingCard: true, suppressResumeSuccessNotice: true });
     const { handler, workerPool, resumeSession: mockedResume } = await fresh();
     const ds = makeDs('remote-runner');
     mockedResume.mockResolvedValue({ ok: true, ds, recoveryPending: true });
@@ -469,5 +471,21 @@ describe('card-handler resume receipt', () => {
 
     expect(repostedCardCount(sessionReply)).toBe(0);
     expect(textReceipt(sessionReply)).toContain('会话已恢复');
+  });
+
+  it.each([false, true])('restores an opted-in session without text (cards disabled: %s)', async disableStreamingCard => {
+    configureBot({ suppressResumeSuccessNotice: true, disableStreamingCard });
+    const { handler, workerPool, resumeSession: mockedResume } = await fresh();
+    const ds = makeDs('copilot', 'native-session-id');
+    mockedResume.mockResolvedValue({ ok: true, ds });
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const deps = activeDeps(ds, sessionReply);
+    workerPool.setActiveSessionsRegistry(deps.activeSessions);
+
+    await handler.handleCardAction(resumeAction(), deps, APP_ID);
+    await vi.waitFor(() => expect(deleteMessageMock).toHaveBeenCalledWith(APP_ID, 'om_card'));
+
+    expect(repostedCardCount(sessionReply)).toBe(disableStreamingCard ? 0 : 1);
+    expect(textReceipt(sessionReply)).toBe('');
   });
 });
