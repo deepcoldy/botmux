@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
+import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { codexNativeComposerState } from '../src/services/codex-terminal-session.js';
 import { armPreStartDiagnostic, preStartDiagnosticDetail } from '../src/services/pre-start-diagnostic.js';
@@ -79,6 +80,64 @@ process.stdin.on('data', data => appendFileSync(process.argv[2], data));
   tmux('kill-session', '-t', 'fixture');
   expect(backend.submitBracketedPaste('after disconnect')).toBe(false);
   expect(backend.submitBracketedPaste('')).toBe(false);
+});
+
+it.skipIf(!hasTmux).each([false, true])('routes managed Claude submit only to the original pane process (respawn=%s)', async respawn => {
+  root = mkdtempSync(join(tmpdir(), 'claude-pane-frame-'));
+  socket = `claude-pane-frame-${process.pid}-${Date.now()}`;
+  const oldBytes = join(root, 'original');
+  const newBytes = join(root, 'replacement');
+  const script = join(root, 'capture.mjs');
+  writeFileSync(script, `import { appendFileSync, writeFileSync } from 'node:fs';
+process.stdin.setRawMode(true);
+process.stdin.on('data', data => appendFileSync(process.argv[2], data));
+writeFileSync(process.argv[2], '');
+`);
+  const backend = new TmuxPipeBackend('fixture', { socketName: socket, createSession: true, ownsSession: true });
+  const input = '字节\ncafe\u0301;';
+  const frame = Buffer.from(`\x1b[200~${input}\x1b[201~`);
+  const waitFor = (predicate: () => boolean) => {
+    const end = Date.now() + 3500;
+    while (!predicate() && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    expect(predicate()).toBe(true);
+  };
+  try {
+    backend.spawn(process.execPath, [script, oldBytes], {
+      cwd: root, rows: 24, cols: 80, env: { PATH: process.env.PATH!, HOME: root }, strictEnv: true,
+    });
+    waitFor(() => existsSync(oldBytes));
+    const pane = tmux('display-message', '-p', '-t', 'fixture', '#{pane_id}').trim();
+    const paneIdentity = () => tmux('display-message', '-p', '-t', pane, '#{pane_id} #{pane_pid}').trim();
+    const oldIdentity = paneIdentity();
+    const result = await createClaudeCodeAdapter().writeInput(backend, input, {
+      claudeTmuxFramedDraft: {
+        current: () => true, // No Worker generation changed during the external tmux command.
+        paste: text => {
+          expect(backend.pasteClaudeFramedDraft(text)).toBe(true);
+          waitFor(() => readFileSync(oldBytes).equals(frame));
+          if (respawn) {
+            tmux('respawn-pane', '-k', '-t', pane, process.execPath, script, newBytes);
+            waitFor(() => existsSync(newBytes));
+            expect(paneIdentity()).toMatch(new RegExp(`^${pane} \\d+$`));
+            expect(paneIdentity()).not.toBe(oldIdentity);
+          }
+          return true;
+        },
+      },
+    });
+    if (respawn) {
+      await delay(100);
+      expect(readFileSync(newBytes)).toEqual(Buffer.alloc(0));
+      expect(result?.submitted).toBe(false);
+      expect(result?.suppressDeferredComposerResubmit).toBe(true);
+    } else {
+      waitFor(() => readFileSync(oldBytes).length >= frame.length + 1);
+      expect(readFileSync(oldBytes)).toEqual(Buffer.concat([frame, Buffer.from('\r')]));
+      expect(result?.submitted).not.toBe(false);
+    }
+  } finally {
+    backend.destroySession();
+  }
 });
 
 it.skipIf(!hasTmux)('observes a real Codex-shaped error frame after an acknowledged paste with no history receipt', async () => {
