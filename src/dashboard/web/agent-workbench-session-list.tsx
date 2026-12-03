@@ -133,6 +133,7 @@ function FeishuChatAnchor(props: {
 export interface WorkbenchSessionListProps {
   sessions: readonly WorkbenchSessionRow[];
   selectedSessionId: string | null;
+  linkedSessionId?: string | null;
   collapsed?: boolean;
   locale?: string;
   now?: number;
@@ -229,7 +230,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     [snapshot.contentSearch, query]);
   const [scrollTop, setScrollTop] = useState(0);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const lastScrolledSelectionRef = useRef<string | null>(props.selectedSessionId ?? null);
+  const lastScrolledSelectionRef = useRef<string | null>(props.linkedSessionId ? null : props.selectedSessionId);
   const viewportHeight = useViewportHeight(scrollerRef);
   // 冷却状态挂在列表上而不是按钮上：行是虚拟滚动的，按钮滚出视口就卸载，
   // 状态放按钮里会被一次滚动清空，用户就能连点绕过 30s 限流。
@@ -273,22 +274,33 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   );
 
   // 列表滚动只在选中会话变化时发生一次，避免每次重渲染都把 scrollTop 拽回选中行、和用户滚动打架。
-  // 初始选中不滚动（列表保持置顶的「待你处理」可见），只有用户切换选中才滚动定位。
+  // 默认选中保留列表顶部，深链初次载入和用户切换选中才滚动定位。
   useEffect(() => {
     if (!props.selectedSessionId) {
       lastScrolledSelectionRef.current = null;
       return;
     }
     if (lastScrolledSelectionRef.current === props.selectedSessionId) return;
-    if (!sessionItems.some(item => item.session.sessionId === props.selectedSessionId)) return;
-    lastScrolledSelectionRef.current = props.selectedSessionId;
+    const linked = props.linkedSessionId === props.selectedSessionId;
+    if (linked) {
+      const group = groups.find(candidate => candidate.sessions.some(row => row.sessionId === props.selectedSessionId));
+      if (group && collapsedGroups.has(group.key)) {
+        const expanded = new Set(collapsedGroups);
+        expanded.delete(group.key);
+        setCollapsedGroups(expanded);
+        return;
+      }
+    }
     const index = items.findIndex(item => item.kind === 'session' && item.session.sessionId === props.selectedSessionId);
+    const node = scrollerRef.current;
+    if (index < 0 || !node?.clientHeight) return;
+    lastScrolledSelectionRef.current = props.selectedSessionId;
     const top = visible.positions[index] ?? 0;
     const bottom = top + workbenchListItemHeight(items[index], touchRows);
-    const node = scrollerRef.current;
-    if (!node || (top >= node.scrollTop && bottom <= node.scrollTop + node.clientHeight)) return;
+    if (top >= node.scrollTop && bottom <= node.scrollTop + node.clientHeight) return;
     node.scrollTop = Math.max(0, top - Math.round(node.clientHeight / 3));
-  }, [items, props.selectedSessionId, sessionItems, visible.positions]);
+    setScrollTop(node.scrollTop);
+  }, [collapsedGroups, groups, items, props.collapsed, props.linkedSessionId, props.selectedSessionId, touchRows, viewportHeight, visible.positions]);
 
   // 冷却和成功态都是时间推导出来的，需要一个心跳把它们重绘掉。心跳只在真的有
   // 冷却时存在：过期条目在这里被剪掉，Map 空了 effect 自然清掉定时器。
@@ -341,7 +353,13 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     // 新折叠的组加在末尾：数组按加入序存，封顶时先丢最早折叠的那些。
     if (!next.delete(groupKey)) next.add(groupKey);
     setCollapsedGroups(next);
-    saveWorkbenchCollapsedGroups(browserStorage(), next);
+    // A linked row can temporarily reveal a different group. Only persist the
+    // group the user explicitly toggled.
+    const storage = browserStorage();
+    const saved = new Set(loadWorkbenchCollapsedGroups(storage) ?? []);
+    if (next.has(groupKey)) saved.add(groupKey);
+    else saved.delete(groupKey);
+    saveWorkbenchCollapsedGroups(storage, saved);
   };
 
   const moveSelection = (delta: -1 | 1) => {
