@@ -38,19 +38,12 @@ import {
   type TeamGroupOwnerTransferResult,
 } from './federated-group-core.js';
 import { addUsersToChatByUnionId } from '../services/groups-store.js';
-import { loadBotConfigs, registerBot, getBot } from '../bot-registry.js';
+import { ensureDashboardLarkClient } from './lark-client.js';
 
-/** Ensure a Lark client exists for larkAppId in THIS (dashboard) process, which
- *  has no bot registry — register on demand from bots.json (carries the secret).
- *  Used by delegate-add-owner so it can add a user via a specific local bot. */
+/** Ensure a Lark client exists for larkAppId in THIS (dashboard) process. The
+ * shared helper lazily registers new bots and refuses stale/invalid config. */
 function ensureLocalClient(larkAppId: string): boolean {
-  try { getBot(larkAppId); return true; } catch { /* not registered yet */ }
-  try {
-    const cfg = loadBotConfigs().find(c => c.larkAppId === larkAppId);
-    if (!cfg) return false;
-    registerBot(cfg);
-    return true;
-  } catch { return false; }
+  try { ensureDashboardLarkClient(larkAppId); return true; } catch { return false; }
 }
 
 const MAX_BOTS = 200;

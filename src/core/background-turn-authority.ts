@@ -252,6 +252,10 @@ export class BackgroundTurnAuthorityHold {
     return this.currentPhase === 'WAKE_ACTIVE';
   }
 
+  ownsWakeTasks(taskIds: readonly string[]): boolean {
+    return taskIds.length > 0 && taskIds.every(id => this.allOwnedTaskIds.has(id));
+  }
+
   /** True iff the current owner has any live owned task or unconsumed wake notice. */
   hasOwnedWork(): boolean {
     return this.ownedLiveTasks.size > 0 || this.pendingWakeTaskIds.size > 0;
@@ -460,9 +464,7 @@ export class BackgroundTurnAuthorityHold {
 
     // Fail closed if the notification is unverified, has no task IDs, or names
     // ANY task not owned by the currently-held foreground turn.
-    const allOwned = input.taskIds.length > 0
-      && input.taskIds.every(id => this.allOwnedTaskIds.has(id));
-    if (!input.verifiedSystemWake || !allOwned) {
+    if (!input.verifiedSystemWake || !this.ownsWakeTasks(input.taskIds)) {
       return this.revokeHeld('foreign_task_notification');
     }
 

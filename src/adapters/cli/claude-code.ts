@@ -38,6 +38,8 @@ import { discoverClaudeFamilySessions } from '../../services/resumable-session-d
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered } from '../../skills/injection-mode.js';
 import { ensureLeadOnlyPluginDir } from '../../skills/lead-only-guard.js';
+import { ensureClaudeWakeMod } from '../../skills/claude-wake-mod.js';
+import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../../services/claude-native-wake.js';
 import { decideStartupSwitchConfirm } from '../../utils/claude-switch-confirm.js';
 
 /** Resolve cwd to its canonical (symlink-free) absolute path for project-hash
@@ -1182,7 +1184,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, skillPluginDir, noTransport, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl }) {
+    buildArgs({ sessionId, resume, resumeSessionId, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl }) {
       const args: string[] = [];
       if (resume) {
         args.push('--resume', resumeSessionId ?? sessionId);
@@ -1243,8 +1245,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // ~/.claude/settings.json 的 env 会盖掉 pane 注入的进程 env），只走进程 env
       // 的 bot 供应商配置会被用户全局 settings 静默改写。--settings 优先级高于
       // 用户/项目 settings 文件，是能把 bot env 顶到最上面的最稳渠道。
-      const hasSettingsEnv = !!settingsEnv && Object.keys(settingsEnv).length > 0;
-      if (hasSettingsEnv) inlineSettings.env = settingsEnv;
+      const { [CLAUDE_NATIVE_WAKE_MARKER]: _inheritedWakeMarker, ...claudeSettingsEnv } = settingsEnv ?? {};
+      const hasSettingsEnv = Object.keys(claudeSettingsEnv).length > 0;
+      if (hasSettingsEnv) inlineSettings.env = claudeSettingsEnv;
       // statusLine（仅 claude-code）：Claude 把 context_window / rate_limits 等 JSON 喂给
       // 这条命令的 stdin，`botmux statusline` 落盘到 `<DATA_DIR>/statusline/<sid>/`，
       // 卡片用量段据此渲染 `ctx 23% · 5h 18% · 7d 5%`。它**必须**走进程级 --settings 而
@@ -1304,6 +1307,13 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       args.push('--disallowed-tools', disallowedTools.join(','));
       // Enforcement is orthogonal to promptInjection: mount the guard plugin before the early return below.
       if (leadOnlyPluginDir) args.push('--plugin-dir', leadOnlyPluginDir);
+      // A predicted persistent reattach does not consume these args. Keeping the
+      // Mod in them lets Zellij's authoritative reattach→fresh fallback launch
+      // with the same wake protection instead of reusing an unprotected argv.
+      if (variant.id === 'claude-code' && supportsClaudeNativeWakeMod(cliVersion)) {
+        const wakeMod = ensureClaudeWakeMod(CLAUDE_PLUGIN_DIR);
+        if (wakeMod) args.push('--plugin-dir', wakeMod);
+      }
       // Inject botmux's built-in skills as a plugin scoped to THIS session only.
       // Keeps them out of the user's global ~/.claude/skills so a standalone
       // `claude` never surfaces/mis-fires `botmux send` etc.
