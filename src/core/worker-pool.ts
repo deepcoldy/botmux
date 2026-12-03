@@ -1473,6 +1473,8 @@ import {
   signalRecordedSessionWorker,
   type SessionWorkerProcessRuntime,
 } from './session-worker-identity.js';
+import { readAttestedProcessStartIdentity } from '../utils/process-identity.js';
+import { observeClaudeColdStart } from './claude-cold-start-diagnostics.js';
 
 type WorkerStartupState = {
   ready: boolean;
@@ -1480,6 +1482,7 @@ type WorkerStartupState = {
   onPreReadyExit?: () => void;
   /** Exact process-level worker ready boundary for a caller-owned startup. */
   onWorkerReady?: () => void;
+  claudeColdStart?: ReturnType<typeof observeClaudeColdStart>;
   /** Explicit Remote Runner rebuilds cross two readiness boundaries: the Node
    * worker can initialize before the provider returns its rebuild `ready`
    * state. Keep this callback armed across worker `ready` and backend-state
@@ -22878,6 +22881,8 @@ export type ForkWorkerOptions = {
   memoryNoticeAudience?: 'owner-only';
   deploymentContinuation?: import('../services/deployment-continuation.js').DeploymentContinuation;
   onAdmission?: (admission: WorkerForkAdmission) => void;
+  /** Diagnostic correlation for a reserved opening whose durable Inbox claim owns admission. */
+  claudeColdStartPrimary?: Readonly<{ turnId: string; dispatchAttempt: number }>;
   /** Privileged Remote Runner lifecycle intent for this exact worker spawn. */
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   /** Replace the direct provider reply when the caller owns a durable output lane. */
@@ -24062,7 +24067,17 @@ function forkWorkerPrepared(
       return false;
     }
   }
+  const coldStartDispatchAttempt = initDurablePrimaryInbox === true
+    ? initDispatchAttempt
+    : opts.claudeColdStartPrimary?.turnId === initTurnId ? opts.claudeColdStartPrimary?.dispatchAttempt : undefined;
+  const traceClaudeColdStart = process.env.BOTMUX_CLAUDE_COLD_START_DIAGNOSTICS === '1'
+    && process.platform === 'linux' && coldStartDispatchAttempt !== undefined && !ds.worker
+    && !ds.hasHistory && !ds.session.cliSessionId && !ds.adoptedFrom
+    && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })
+    && !opts.reattachLiveBackend && !opts.remoteResumeMode;
+  const admissionStartedAt = traceClaudeColdStart ? performance.now() : undefined;
   const admission = checkWorkerAdmission(readGlobalConfig().worker);
+  const admittedAt = admissionStartedAt !== undefined ? performance.now() : undefined;
   if (admission.allowed) {
     let recoveringMemoryWait = false;
     try { recoveringMemoryWait = sessionWaiting(ds)?.reason === 'host_memory'; }
@@ -24702,6 +24717,14 @@ function forkWorkerPrepared(
     botCfg.backendType,
     config.daemon.backendType,
   );
+  const claudeColdStartAdmission = admittedAt !== undefined && admissionStartedAt !== undefined
+    && agentCfg.cliId === 'claude-code' && resolvedBackendType === 'tmux' && !agentCfg.wrapperCli
+    && frozenSessionSandboxMode(ds.session.sandbox) === 'off'
+    && !resume && !ds.session.cliSessionId && !!prompt && !!initAttributionTurnId
+    && initAttributionTurnId === initTurnId && initAttributionTurnId.length <= 256
+    && coldStartDispatchAttempt !== undefined && Number.isSafeInteger(coldStartDispatchAttempt) && coldStartDispatchAttempt > 0
+    ? { turnId: initAttributionTurnId, dispatchAttempt: coldStartDispatchAttempt, admissionStartedAt, admittedAt }
+    : undefined;
   if (ds.session.cliId !== agentCfg.cliId || ds.session.backendType !== resolvedBackendType) {
     ds.session.cliId = agentCfg.cliId;
     ds.session.backendType = resolvedBackendType;
@@ -24921,6 +24944,13 @@ function forkWorkerPrepared(
       LARK_APP_SECRET: larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly }) ? botCfg.larkAppSecret : '',
     } as NodeJS.ProcessEnv,
   });
+  const claudeColdStart = claudeColdStartAdmission
+    ? observeClaudeColdStart({
+        ...claudeColdStartAdmission, sessionId: ds.session.sessionId,
+        worker, workerGeneration, decision: admission,
+        afterMarginalRetry: opts.admissionReclaimAttempt === true,
+      }, observation => logger.info('[claude-cold-start]', observation), readAttestedProcessStartIdentity)
+    : undefined;
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
   spawnedWorker = worker;
   startupState = {
@@ -24931,6 +24961,7 @@ function forkWorkerPrepared(
       ? ds.session.queuedActivationToken : undefined,
     onPreReadyExit: opts.onPreReadyExit,
     onWorkerReady: opts.onWorkerReady,
+    claudeColdStart,
     onRemoteBackendStartupExit: opts.onRemoteBackendStartupExit,
   };
 
@@ -25039,6 +25070,7 @@ function forkWorkerPrepared(
     type: 'init',
     sessionId: ds.session.sessionId,
     sessionTag: ds.session.sessionTag ? structuredClone(ds.session.sessionTag) : undefined,
+    ...(claudeColdStart ? { claudeColdStartDiagnostics: true as const } : {}),
     ...(initStatuslineLaunchGen ? { statuslineLaunchGen: initStatuslineLaunchGen } : {}),
     ...(finalOutputHandoffSupported(ds) ? { finalOutputHandoff: { version: 2 as const, token: randomUUID(), admitNew: finalOutputHandoffAdmitNew(ds),
       ...(!globalFinalOutputHandoffEnabled() ? { frozenImOnly: true as const } : {}) } } : {}),
@@ -28783,6 +28815,9 @@ function setupWorkerHandlers(
             : {}),
           ...(ipcSequence !== undefined ? { ipcSequence } : {}),
         };
+        if (startupState.claudeColdStart?.pending() && ownsLifecycleMutation()) {
+          startupState.claudeColdStart.process(worker, workerGeneration, msg);
+        }
         const restoreLaunchFence = (): void => {
           const previous = ds.statuslineLaunchFenceRollback;
           if (!previous) return;
@@ -29622,6 +29657,9 @@ function setupWorkerHandlers(
 
       case 'prompt_ready': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        if (startupState.claudeColdStart?.pending() && msg.claudeColdStart && ownsLifecycleMutation()) {
+          startupState.claudeColdStart.prompt(worker, workerGeneration, msg.claudeColdStart);
+        }
         if (msg.settledTurn?.turnId) {
           settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);
         }
@@ -36290,6 +36328,7 @@ function setupWorkerHandlers(
   worker.on('exit', (code, signal) => {
     cliAutoTitlePoller.dispose();
     if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
+    startupState.claudeColdStart?.exit(worker, workerGeneration);
     const currentWorker = ds.worker === worker;
     if (currentWorker) ds.codexAppInterruptTarget = undefined;
     if (sessionController && contractWorker) { try { sessionController.workerLost(contractWorker); } catch (error) { logger.warn(`[${t}] Worker loss contract not persisted: ${String(error)}`); } }

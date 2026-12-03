@@ -121,6 +121,8 @@ import {
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { observeClaudeColdStart } from '../src/core/claude-cold-start-diagnostics.js';
+import { evaluateWorkerAdmission } from '../src/core/worker-budget.js';
 import { config } from '../src/config.js';
 import {
   writePreparedGroupContext, confirmGroupContextNativeInput,
@@ -157,6 +159,44 @@ function makeDs(worker: any): DaemonSession {
 }
 
 async function flush(): Promise<void> { await new Promise(resolve => setTimeout(resolve, 0)); }
+
+describe('Claude cold-start diagnostics at the worker IPC seam', () => {
+  it.each([false, true])('records an exact first prompt only while the original Worker generation owns the session (%s)', async replaced => {
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/repo', getActiveCount: () => 1, closeSession: vi.fn() } as any);
+    const worker = makeFakeWorker();
+    const ds = makeDs(worker);
+    ds.workerGeneration = ds.session.workerGeneration = 2;
+    const log = vi.fn();
+    const claudeColdStart = observeClaudeColdStart({
+      sessionId: ds.session.sessionId, turnId: 'om_fixture', dispatchAttempt: 1,
+      worker, workerGeneration: 2, admissionStartedAt: 0, admittedAt: 1,
+      decision: evaluateWorkerAdmission({
+        totalMemoryBytes: 16 * 2 ** 30, availableMemoryBytes: 10 * 2 ** 30, warnings: [],
+        totalMemorySource: 'cgroup-v2', availableMemorySource: 'cgroup-v2', memoryFullAvg10Source: 'cgroup-v2',
+      }), afterMarginalRetry: false,
+    }, log, () => '12345');
+    __testOnly_setupWorkerHandlers(ds, worker, { ready: false, failureNotified: false, claudeColdStart }, 2);
+
+    worker.emit('message', {
+      type: 'local_process_attestation', backendType: 'tmux', credentialIsolated: false,
+      cliSpawnGeneration: 1, cliPid: 123, cliProcStart: '12345',
+    });
+    await flush();
+    if (replaced) ds.workerGeneration = ds.session.workerGeneration = 3;
+    worker.emit('message', {
+      type: 'prompt_ready',
+      claudeColdStart: { cliSpawnGeneration: 1, evidence: 'screen', processBirth: { pid: 123, start: '12345' } },
+    });
+    await flush();
+
+    if (replaced) {
+      expect(log).toHaveBeenCalledOnce();
+    } else {
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(log).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'prompt-ready', workerGeneration: 2, attestedPid: 123 }));
+    }
+  });
+});
 
 describe('TraeX fixed context receipt fencing', () => {
   it('persists receipts only from the exact current worker generation and native thread', async () => {
