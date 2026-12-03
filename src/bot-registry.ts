@@ -67,6 +67,7 @@ import type { PricingOverrides } from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
 import { normalizePricingOverrides } from './services/model-pricing.js';
 import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
+import { normalizeSessionTagConfig, type SessionTagConfig } from './services/session-tag-config.js';
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
 import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
@@ -2425,6 +2426,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Fold low-frequency live-card controls. Default on; false restores the classic layout. */
   streamingCardFoldedLayout?: boolean;
   /**
+   * Opt-in (default off): prefer the manual session title or the CLI's native
+   * AI-summarized title (Antigravity, Claude Code, Codex) in streaming card
+   * headers, following updates as the CLI refreshes its summary. Falls back to
+   * the current-turn user input until a title is available. Persisted only when
+   * true.
+   */
+  streamingCardAutoTitle?: boolean;
+  /**
    * Pin the current public streaming card. Default false; best-effort only.
    */
   pinStreamingCard?: boolean;
@@ -2704,6 +2713,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * persists so all of this bot's future sessions default to it. Default false.
    */
   worktreeMultiPicker?: boolean;
+  /** Optional attribution card. Explicit enabled=true is required; command
+   * paths are managed by bots.json/Dashboard, never by group config commands. */
+  sessionTag?: SessionTagConfig;
   /**
    * Per-bot DEFAULT session mode for regular Lark groups (overridable per-chat
    * via `/reply-mode` → `chatReplyModes`). Resolved by
@@ -5219,6 +5231,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
+      streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
@@ -5355,6 +5368,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       messageListeners: legacyMessageListeners,
       commandTriggers,
       worktreeMultiPicker: entry.worktreeMultiPicker === true || undefined,
+      sessionTag: normalizeSessionTagConfig(entry.sessionTag, entry.larkAppId),
       // Per-bot regular-group default mode. Default is 'chat-topic' (顶层平铺
       // 连续会话；群内原生话题各自独立会话), so only the NON-default modes
       // ('chat' | 'new-topic' | 'shared') are meaningful and persist; 'chat-topic'

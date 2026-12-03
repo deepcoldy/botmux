@@ -217,6 +217,7 @@ import { setDisplayNameRefresher, findConfigField, applyConfigField, setAssistan
 import { registerPinStreamingCardChangeHandler } from './services/pin-streaming-card-change.js';
 import { broadcastFollowUpReplyToWorkers, registerFollowUpReplyChangeHandler } from './services/follow-up-reply-change.js';
 import { broadcastFoldBackgroundUpdatesToWorkers, registerFoldBackgroundUpdatesChangeHandler } from './services/fold-background-updates-change.js';
+import { broadcastStreamingCardAutoTitleChange, registerStreamingCardAutoTitleChangeHandler } from './services/streaming-card-auto-title-change.js';
 import { getSkillFeedbackStore } from './services/skill-feedback-store.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
@@ -229,6 +230,7 @@ import { renameBotOnOpenPlatform, changeBotAvatarOnOpenPlatform, readBotDescript
 import { createSerializedBotRenamer, persistRenamedBotName } from './services/bot-name-sync.js';
 import { migrateSandboxConfigAtStartup } from './services/sandbox-migration.js';
 import * as sessionStore from './services/session-store.js';
+import { resubmitPendingSessionTagsAfterRestore } from './services/session-tag.js';
 import { coordinationModeIsPrimary, initializeDurableCoordinationRuntime, type DurableCoordinationMode } from './services/durable-coordination-runtime.js';
 import { effortTaskFingerprint } from './services/codex-effort-task-state.js';
 import { closeLinkRefRuntime, initializeLinkRefRuntime } from './services/link-ref-runtime.js';
@@ -639,6 +641,7 @@ import {
   retiringWorkersForSession,
   reapOrphanWorkers,
   scheduleCardPatch,
+  scheduleStreamingCardTitlePatch,
   setCurrentCliVersion,
   getCurrentCliVersion,
   CARD_POSTING_SENTINEL,
@@ -918,6 +921,7 @@ import { prepareCollabKickoff, startCollabKickoff, cancelCollabKickoff, readColl
 import { collabPayloadHash } from './services/collab-group-config.js';
 import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, isSubstituteTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
+import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
 import {
   cancelCrossPrincipalInterruptionsForFeatureDisable,
@@ -1674,6 +1678,16 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
       if (ds.larkAppId !== opts.larkAppId || !ds.session.crossPrincipalInterruptions?.length) continue;
       void driveCrossPrincipalInterruptions(ds);
     }
+    resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId, {
+      // Keep the resubmit payload on the same live directory the options
+      // command saw, including bot-default / $HOME fallbacks.
+      workingDir: session => {
+        for (const ds of activeSessions.values()) {
+          if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
+        }
+        return session.workingDir ?? '';
+      },
+    });
   });
   return quarantineNotices;
 }
@@ -7807,7 +7821,12 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
     const dsBotCfg = getBot(ds.larkAppId).config;
     const effectiveCliId = ds.session.cliId ?? dsBotCfg.cliId;
     const runtimeDisplayName = sessionConfiguredRuntimeDisplayName(ds.session, dsBotCfg.cliRuntime);
-    const prevTitle = ds.currentTurnTitle || ds.session.title || runtimeDisplayName || getCliDisplayName(effectiveCliId);
+    const prevTitle = resolveStreamingCardTitle(
+      ds.session,
+      ds.currentTurnTitle,
+      runtimeDisplayName || getCliDisplayName(effectiveCliId),
+      { autoTitle: dsBotCfg.streamingCardAutoTitle === true },
+    );
     const prevMode = ds.displayMode ?? 'hidden';
     const previousCodexTierBadge = codexServiceTierBadge(effectiveCliId, ds.codexServiceTier);
     const previousIdleLabel = idleCardLabel(ds);
@@ -38522,6 +38541,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       larkAppId,
       enabled,
       (ds, value) => sendFoldBackgroundUpdatesSetting(ds, value),
+    );
+  });
+  registerStreamingCardAutoTitleChangeHandler(larkAppId => {
+    broadcastStreamingCardAutoTitleChange(
+      activeSessions.values(),
+      larkAppId,
+      ds => scheduleStreamingCardTitlePatch(ds, { force: true }),
     );
   });
 
