@@ -18,6 +18,7 @@ import type {
   TurnTimelineTurn,
 } from '../../services/insight/types.js';
 import { botDisplayName, escapeHtml, relTime, t } from './ui.js';
+import { requestJson } from './dashboard-api.js';
 import { INSIGHT_TABS, INSIGHT_TAB_KEYS, type InsightTab } from './insight-tabs.js';
 
 export { INSIGHT_TABS, INSIGHT_TAB_KEYS, type InsightTab };
@@ -522,11 +523,29 @@ export function initialInsightTab(): InsightTab {
   return INSIGHT_TAB_KEYS.includes(hp.tab as InsightTab) ? hp.tab as InsightTab : 'overview';
 }
 
+function isSummaryRow(row: SafeInsightOverviewSession): boolean {
+  if (typeof row?.sessionId !== 'string' || typeof row.cliId !== 'string'
+    || [row.title, row.botName, row.workingDir, row.larkAppId].some(value => value != null && typeof value !== 'string')) return false;
+  const report = row.report;
+  if (report?.status === 'ok') {
+    return report.agg != null && typeof report.agg === 'object'
+      && Number.isSafeInteger(report.agg.totalSpans)
+      && Number.isSafeInteger(report.agg.failedSpans)
+      && Number.isSafeInteger(report.agg.slowSpans)
+      && Array.isArray(report.suggestions)
+      && report.suggestions.every(s => s != null && typeof s.id === 'string');
+  }
+  return report?.status === 'transcript_missing' || report?.status === 'unsupported_cli' || report?.status === 'parse_error';
+}
+
 export async function fetchInsightsSummary(): Promise<SafeInsightOverview> {
-  const r = await fetch('/api/insights/summary?limit=200', { cache: 'no-store' });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok || d?.ok === false || !d.overview) throw new Error(String(d?.error ?? r.status));
-  return d.overview as SafeInsightOverview;
+  const body = await requestJson<{ overview?: SafeInsightOverview }>('/api/insights/summary?limit=200', { cache: 'no-store' });
+  const overview = body?.overview;
+  if (!Array.isArray(overview?.sessions) || !Number.isSafeInteger(overview.meta?.analyzedSessions)
+    || overview.meta.analyzedSessions < 0 || !overview.sessions.every(isSummaryRow)) {
+    throw new Error('insight_summary_unavailable');
+  }
+  return overview;
 }
 
 export async function fetchInsightDetail(sessionId: string): Promise<SafeInsightReport | null> {

@@ -81,6 +81,7 @@ function stubFetch(wecomConfig?: Record<string, unknown>): void {
     else if (/\/api\/wecom\/connections\/[^/]+\/config$/.test(url)) body = wecomConfig;
     else if (url.includes('/command-triggers')) body = { enabled: false, commands: [], scope: 'all', chats: [], excludedChats: [], prompt: '' };
     else if (url.includes('/codex-profiles')) body = { status: 'empty', candidates: [] };
+    else if (url.includes('/oncall-self-improvement')) body = { candidates: [], proposals: [] };
     return { ok: true, status: 200, json: async () => body };
   }));
 }
@@ -140,7 +141,7 @@ const wecomConfig = (cli: string, botConfig: Record<string, unknown>, backend = 
 type Platform = 'lark' | 'wecom';
 type Deployment = { name: string; provider: Platform; publish(): void; cards(): Promise<Record<Platform, ReactTestInstance[]>> };
 const larkCards = async (): Promise<ReactTestInstance[]> => [
-  await renderCard(larkCard({ cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall', replyCardMode: 'legacy', usageSupported: true })),
+  await renderCard(larkCard({ cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall', defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true })),
   await renderCard(larkCard({ cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true })),
   await renderCard(larkCard({ cliId: 'codex-app', agentSelectionKey: 'codex-app' })),
 ];
