@@ -169,6 +169,44 @@ describe('topic tag query and visibility', () => {
     expect(searchTopics(dataDir, { tag: 'proj-old' }, bots, { liveSessions: [cleared] })
       .results.map(result => result.anchor)).toEqual(['om_sibling']);
   });
+
+  it('binds the summary tag metadata to the queried tag when one anchor has differently tagged sessions', async () => {
+    topic('om_shared', { path: ['proj-b'], activeAt: 1000 });
+    topic('om_shared', { path: ['proj-c'], activeAt: 5000 });
+    await syncTopicIndex(dataDir);
+
+    const byB = searchTopics(dataDir, { tag: 'proj-b' }, bots).results;
+    expect(byB.map(result => result.anchor)).toEqual(['om_shared']);
+    expect(byB[0]?.tag).toEqual({ path: ['proj-b'], normalizedPath: 'proj-b' });
+
+    const byC = searchTopics(dataDir, { tag: 'proj-c' }, bots).results;
+    expect(byC.map(result => result.anchor)).toEqual(['om_shared']);
+    expect(byC[0]?.tag).toEqual({ path: ['proj-c'], normalizedPath: 'proj-c' });
+
+    const byExactB = searchTopics(dataDir, { tag: 'proj-b', exactTag: true }, bots).results;
+    expect(byExactB[0]?.tag?.normalizedPath).toBe('proj-b');
+  });
+
+  it('applies --exclude-anchor to plain keyword searches through the same request path as the CLI', async () => {
+    mkdirSync(join(dataDir, 'queues'), { recursive: true });
+    writeFileSync(join(dataDir, 'queues/om_keep.jsonl'), JSON.stringify({ messageId: 'm_keep', content: 'exclneedle keep topic', createTime: 1000 }) + '\n');
+    writeFileSync(join(dataDir, 'queues/om_drop.jsonl'), JSON.stringify({ messageId: 'm_drop', content: 'exclneedle drop topic', createTime: 2000 }) + '\n');
+    await syncTopicIndex(dataDir);
+
+    const baseline = searchTopics(dataDir, { query: 'exclneedle' }, bots).results.map(result => result.anchor);
+    expect(baseline.sort()).toEqual(['om_drop', 'om_keep']);
+
+    const excluded = searchTopics(dataDir, { query: 'exclneedle', excludeAnchor: 'om_drop' }, bots).results
+      .map(result => result.anchor);
+    expect(excluded).toEqual(['om_keep']);
+
+    const parsed = parseTopicArguments(['search', 'exclneedle', '--exclude-anchor', 'om_drop', '--format', 'json']);
+    expect(parsed.command).toBe('search');
+    if (parsed.command === 'search') {
+      const viaCliRequest = searchTopics(dataDir, parsed.request, bots).results.map(result => result.anchor);
+      expect(viaCliRequest).toEqual(['om_keep']);
+    }
+  });
 });
 
 describe('session store watch scheduling', () => {

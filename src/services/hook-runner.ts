@@ -108,6 +108,12 @@ export type HookRunResult = {
    *  Async hooks keep stdio[1]='ignore' so a chatty hook cannot fill a pipe
    *  nobody drains and wedge itself. */
   stdout?: string;
+  /** `settleAfterExit` only: the process group was still alive after the SIGKILL
+   *  grace and the safety cap, so the timed-out command may still be writing.
+   *  Callers that rely on strict serialization must not automatically retry. */
+  processGroupStillAlive?: boolean;
+  /** `settleAfterExit` cap branch only: pgid of the group that survived. */
+  processGroupId?: number;
 };
 
 type RunHookCommandOptions = {
@@ -118,10 +124,18 @@ type RunHookCommandOptions = {
   /** On timeout, resolve only once the hook's whole process group is gone —
    *  not just the direct child, which may be a wrapper shell that dies on
    *  SIGTERM while what it launched keeps running. The group SIGKILL after the
-   *  grace period bounds this to ~250ms past the timeout. Callers that run the
-   *  same command back to back use it so a timed-out run cannot still be writing
-   *  while the next one starts. Default: resolve at the timeout. */
+   *  grace period usually bounds this to ~250ms past the timeout, but a group
+   *  that survives SIGKILL (e.g. uninterruptible sleep) is capped at 5s and then
+   *  reported with `processGroupStillAlive: true`; callers must treat that as a
+   *  degraded guarantee and not retry as if the old command had stopped writing.
+   *  Default: resolve at the timeout. */
   settleAfterExit?: boolean;
+  /** Max characters of stdout buffered for a captureStdout caller. Defaults to
+   *  STDOUT_CAPTURE_LIMIT (small sync verdicts). Callers whose stdout is a
+   *  bounded-but-large protocol document (e.g. session-tag options JSON covering
+   *  the declared option maxima) pass a larger explicit bound so a legal
+   *  document is not truncated depending on pipe chunk boundaries. */
+  stdoutLimit?: number;
 };
 
 /** SIGTERM → SIGKILL grace for a timed-out hook's process group. */
@@ -139,6 +153,20 @@ function processGroupGone(pgid: number): boolean {
   } catch (err: any) {
     return err?.code === 'ESRCH';
   }
+}
+
+/** Poll until the process group `pgid` is observed gone; resolves false on timeout. */
+export async function waitForProcessGroupGone(
+  pgid: number,
+  timeoutMs = 20_000,
+  intervalMs = 25,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (processGroupGone(pgid)) return true;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  return processGroupGone(pgid);
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -484,7 +512,13 @@ async function runHookCommand(
           settle({ ...timeoutResult, stdout });
         } else if (Date.now() >= deadline) {
           clearInterval(poll);
-          settle({ ...timeoutResult, stdout, error: 'hook timed out; process group still alive after SIGKILL' });
+          settle({
+            ...timeoutResult,
+            stdout,
+            error: 'hook timed out; process group still alive after SIGKILL',
+            processGroupStillAlive: true,
+            processGroupId: pgid,
+          });
         }
       }, GROUP_GONE_POLL_MS);
       if (options.fireAndForget) poll.unref();
@@ -505,7 +539,7 @@ async function runHookCommand(
     // there the last error is what matters.)
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', chunk => {
-      if (stdout.length < STDOUT_CAPTURE_LIMIT) stdout += String(chunk);
+      if (stdout.length < (options.stdoutLimit ?? STDOUT_CAPTURE_LIMIT)) stdout += String(chunk);
     });
 
     child.on('error', (err) => {
@@ -695,13 +729,14 @@ export function runGroupJoinCommand(
 export function runJsonStdinCommand(
   command: string,
   payload: Record<string, unknown> & { event: string },
-  options: { timeoutMs?: number; captureStdout?: boolean; fireAndForget?: boolean; settleAfterExit?: boolean } = {},
+  options: { timeoutMs?: number; captureStdout?: boolean; fireAndForget?: boolean; settleAfterExit?: boolean; stdoutLimit?: number } = {},
 ): Promise<HookRunResult> {
   const hook = { event: payload.event, command, timeoutMs: options.timeoutMs } as unknown as HookConfig;
   return runHookCommand(hook, payload as unknown as HookPayload, {
     captureStdout: options.captureStdout,
     fireAndForget: options.fireAndForget,
     settleAfterExit: options.settleAfterExit,
+    stdoutLimit: options.stdoutLimit,
   });
 }
 

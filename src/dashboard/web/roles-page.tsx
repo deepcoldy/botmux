@@ -57,8 +57,10 @@ import {
   type MessageListenerPreviewResponse,
   type MessageListenerRunPreviewResult,
   type MessageListenerRunPreviewState,
+  type RoleCompositionMode,
   type RoleData,
   type RoleInjectMode,
+  type RoleSavePayload,
   type RoleProfileApplyResult,
   type RoleProfileContext,
   type RoleProfileEntry,
@@ -142,6 +144,7 @@ export function cloneListener(listener: MessageListenerData | null | undefined):
     ...(listener?.contentPolicy ? {
       contentPolicy: {
         ...(listener.contentPolicy.includeKeywords ? { includeKeywords: [...listener.contentPolicy.includeKeywords] } : {}),
+        ...(listener.contentPolicy.excludeKeywords ? { excludeKeywords: [...listener.contentPolicy.excludeKeywords] } : {}),
         ...(listener.contentPolicy.includeMentionedOpenIds ? { includeMentionedOpenIds: [...listener.contentPolicy.includeMentionedOpenIds] } : {}),
         ...(listener.contentPolicy.matchMode ? { matchMode: listener.contentPolicy.matchMode } : {}),
         ...(listener.contentPolicy.resolveDocumentTitles === true ? { resolveDocumentTitles: true } : {}),
@@ -224,6 +227,7 @@ function RolesPage(props: { tab: RolesTab }) {
   const [selectedRole, setSelectedRole] = useState<RoleData | null>(null);
   const [roleReadFailed, setRoleReadFailed] = useState(false);
   const [editingContent, setEditingContent] = useState('');
+  const [editingCompositionMode, setEditingCompositionMode] = useState<RoleCompositionMode | null>(null);
   const [editingInjectMode, setEditingInjectMode] = useState<RoleInjectMode>('every');
   const [editingDispatchCompletionEnabled, setEditingDispatchCompletionEnabled] = useState(false);
   const [privateReplySaving, setPrivateReplySaving] = useState(false);
@@ -247,6 +251,9 @@ function RolesPage(props: { tab: RolesTab }) {
   const [profileFlash, setProfileFlash] = useState<FlashState>(null);
   const [applyStatus, setApplyStatus] = useState<ApplyStatus>({ kind: 'idle' });
   const selectSerial = useRef(0);
+  const loadedRole = useRef<{ key: string; serial: number } | null>(null);
+  const roleSaveSerial = useRef<number | null>(null);
+  const fullSaveRetrySerial = useRef<number | null>(null);
   // Reads and complete write lifecycles are ordered per group+bot. A re-selection
   // while a write is pending reads only after that write and its reconciliation finish.
   const roleOperationChains = useRef(new Map<string, Promise<unknown>>());
@@ -423,10 +430,10 @@ function RolesPage(props: { tab: RolesTab }) {
 
   async function handleSelectBot(groupId: string, botId: string): Promise<void> {
     const serial = ++selectSerial.current;
+    fullSaveRetrySerial.current = null;
     setSelectedGroupId(groupId);
     setSelectedBotId(botId);
     setRoleFlash(null);
-    setRoleSaving(false);
     setRoleDeleting(false);
     setInjectSaving(false);
     setPrivateReplySaving(false);
@@ -438,8 +445,10 @@ function RolesPage(props: { tab: RolesTab }) {
     try {
       const role = await enqueueRoleOperation(groupId, botId, () => loadRole(botId, groupId));
       if (!alive.current || serial !== selectSerial.current) return;
+      loadedRole.current = { key: roleKey(botId, groupId), serial };
       setSelectedRole(role);
       setEditingContent(role.content ?? '');
+      setEditingCompositionMode(role.compositionMode ?? null);
       setEditingPrivateReplyNotice(role.privateReplyNotice ?? '');
       setEditingInjectMode(role.injectMode === 'once' ? 'once' : 'every');
       setEditingDispatchCompletionEnabled(role.dispatchCompletionEnabled === true);
@@ -449,55 +458,82 @@ function RolesPage(props: { tab: RolesTab }) {
   }
 
   async function handleGroupRefresh(): Promise<void> {
-    const serial = selectSerial.current;
-    await refreshRoleGlobalState();
-    if (!alive.current || serial !== selectSerial.current) return;
-    if (selectedGroupId && selectedBotId) await handleSelectBot(selectedGroupId, selectedBotId);
+    const detail = roleSaveSerial.current === null && selectedGroupId && selectedBotId
+      ? handleSelectBot(selectedGroupId, selectedBotId)
+      : undefined;
+    await Promise.all([detail, refreshRoleGlobalState()]);
   }
 
   async function handleSaveRole(): Promise<void> {
     const groupId = selectedGroupId;
     const botId = selectedBotId;
-    if (!groupId || !botId || !selectedRole || roleDeleting) return;
     const serial = selectSerial.current;
+    if (!groupId || !botId || !selectedRole || roleDeleting || roleSaveSerial.current !== null
+      || loadedRole.current?.serial !== serial || loadedRole.current.key !== roleKey(botId, groupId)) return;
+
+    const content = editingContent.trim();
+    if (!content || roleByteLen > MAX_ROLE_BYTES) return;
+    const mode = selectedRole.compositionMode && editingCompositionMode !== selectedRole.compositionMode
+      ? editingCompositionMode
+      : null;
+    const payload: RoleSavePayload = mode && content === selectedRole.content && fullSaveRetrySerial.current !== serial
+      ? { compositionMode: mode }
+      : {
+        content: editingContent,
+        injectMode: editingInjectMode,
+        dispatchCompletionEnabled: editingDispatchCompletionEnabled,
+        ...(mode && { compositionMode: mode }),
+      };
     const injectEditAtSave = injectEditSerial.current;
     const dispatchEditAtSave = dispatchEditSerial.current;
+    roleSaveSerial.current = serial;
     setRoleSaving(true);
-    try {
-      await enqueueRoleOperation(groupId, botId, async () => {
-        const ok = await saveRole(
-          botId,
-          groupId,
-          editingContent,
-          editingInjectMode,
-          editingDispatchCompletionEnabled,
-        );
-        if (!alive.current) return;
-        if (ok) {
-          await refreshRoleGlobalState();
-          if (!alive.current) return;
-          if (serial === selectSerial.current) {
-            // Earlier queued setting writes may have failed and rolled back while
-            // this full save was pending. A successful full save persists these
-            // captured values too, so restore them unless that field has a newer edit.
-            if (injectEditSerial.current === injectEditAtSave) setEditingInjectMode(editingInjectMode);
-            if (dispatchEditSerial.current === dispatchEditAtSave) setEditingDispatchCompletionEnabled(editingDispatchCompletionEnabled);
-            setSelectedRole(prev => prev ? {
-              ...prev,
-              content: editingContent,
-              hasRole: true,
-              injectMode: editingInjectMode,
-              dispatchCompletionEnabled: editingDispatchCompletionEnabled,
-            } : prev);
-            flash(setRoleFlash, tr('roles.saved'));
-          }
-        } else if (serial === selectSerial.current) {
-          flash(setRoleFlash, editingContent.trim().length === 0 ? tr('roles.emptyError') : tr('roles.saveFailed'), true);
+    await enqueueRoleOperation(groupId, botId, async () => {
+      try {
+        const ok = await saveRole(botId, groupId, payload).catch(() => false);
+        if (!alive.current || serial !== selectSerial.current) return;
+        // 读回属于本次写入，不重新加入同一目标队列。
+        const role = await loadRole(botId, groupId).catch(() => null);
+        if (!alive.current || serial !== selectSerial.current) return;
+        if ('content' in payload) {
+          // 完整保存未确认前，保留本次正文和设置的提交意图供重试。
+          fullSaveRetrySerial.current = serial;
+          if (injectEditSerial.current === injectEditAtSave) setEditingInjectMode(payload.injectMode);
+          if (dispatchEditSerial.current === dispatchEditAtSave) setEditingDispatchCompletionEnabled(payload.dispatchCompletionEnabled);
         }
-      });
-    } finally {
-      if (alive.current && serial === selectSerial.current) setRoleSaving(false);
-    }
+        if (!role) {
+          flash(setRoleFlash, tr('roles.saveUnconfirmed'), true);
+          return;
+        }
+        setSelectedRole(role);
+        const settingsMatch = !('content' in payload) || (
+          role.injectMode === payload.injectMode
+          && role.dispatchCompletionEnabled === payload.dispatchCompletionEnabled
+        );
+        const contentMatches = role.content === content;
+        if (!ok || !contentMatches || (mode && role.compositionMode !== mode) || !settingsMatch) {
+          const reason = tr(ok ? 'roles.saveUnconfirmed' : 'roles.saveFailed');
+          const storedMode = role.compositionMode === 'append' ? 'roles.compositionAppend'
+            : role.compositionMode === null ? 'roles.compositionUnavailable' : 'roles.compositionReplace';
+          const stored = tr('roles.saveReadbackState', {
+            mode: tr(storedMode),
+            bytes: byteLength(role.content ?? ''),
+            text: tr(contentMatches ? 'roles.readbackSameText' : 'roles.readbackDifferentText'),
+          });
+          flash(setRoleFlash, reason + ' ' + stored, true);
+          return;
+        }
+        fullSaveRetrySerial.current = null;
+        setEditingContent(content);
+        setEditingCompositionMode(role.compositionMode ?? null);
+        flash(setRoleFlash, tr('roles.saved'));
+      } finally {
+        roleSaveSerial.current = null;
+        if (alive.current) setRoleSaving(false);
+        // 列表与匹配结果继续复用已有刷新序号，不阻塞其它目标的保存。
+        if (alive.current) await refreshRoleGlobalState();
+      }
+    });
   }
 
   async function handleDeleteRole(): Promise<void> {
@@ -518,6 +554,7 @@ function RolesPage(props: { tab: RolesTab }) {
         setSelectedBotId(null);
         setSelectedRole(null);
         setEditingContent('');
+        setEditingCompositionMode(null);
         setEditingPrivateReplyNotice('');
         setEditingInjectMode('every');
         setEditingDispatchCompletionEnabled(false);
@@ -730,6 +767,7 @@ function RolesPage(props: { tab: RolesTab }) {
     }
   }
 
+  const savingCurrentRole = roleSaving && roleSaveSerial.current === selectSerial.current;
   const roleSaveDisabled = roleSaving || roleDeleting || roleByteLen > MAX_ROLE_BYTES || editingContent.trim().length === 0;
   const profileSaveDisabled = profileSaving || profileByteLen > MAX_ROLE_BYTES || profileEditingContent.trim().length === 0;
   const isProfiles = props.tab === 'profiles';
@@ -811,7 +849,7 @@ function RolesPage(props: { tab: RolesTab }) {
                     disabled={roleSaveDisabled}
                     onClick={() => void handleSaveRole()}
                   >
-                    {roleSaving ? '...' : tr('roles.save')}
+                    {savingCurrentRole ? '...' : tr('roles.save')}
                   </button>
                 </div>
               </div>
@@ -884,16 +922,36 @@ function RolesPage(props: { tab: RolesTab }) {
                 />
                 <small>仅对该群新建话题生效；留空继承 Agent 配置。</small>
               </section>}
+              <div className="roles-editor-inject">
+                <span className="roles-field-label">{tr('roles.compositionModeLabel')}</span>
+                <DropdownMenu
+                  id="roles-editor-composition-mode"
+                  className="roles-inline-menu"
+                  ariaLabel={tr('roles.compositionModeLabel')}
+                  disabled={!selectedRole.compositionMode || roleDeleting || savingCurrentRole}
+                  label={tr(editingCompositionMode === 'append' ? 'roles.compositionAppend'
+                    : editingCompositionMode === 'replace' ? 'roles.compositionReplace' : 'roles.compositionUnavailable')}
+                  value={editingCompositionMode ?? ''}
+                  options={[
+                    { value: 'replace', label: tr('roles.compositionReplace') },
+                    { value: 'append', label: tr('roles.compositionAppend') },
+                  ]}
+                  onChange={mode => setEditingCompositionMode(mode === 'append' ? 'append' : 'replace')}
+                />
+                {selectedRole.compositionMode === undefined && <span className="roles-editor-inject-hint">{tr('roles.compositionUpgrade')}</span>}
+                {selectedRole.compositionMode === null && <span className="roles-editor-inject-hint">{tr('roles.compositionUnknown')}</span>}
+              </div>
               <textarea
                 id="roles-editor-textarea"
                 placeholder={tr('roles.editorPlaceholder')}
                 rows={14}
-                disabled={roleDeleting}
+                disabled={roleDeleting || savingCurrentRole}
                 value={editingContent}
                 onChange={ev => setEditingContent(ev.target.value)}
               />
               <div className="roles-editor-footer">
                 <span id="roles-editor-bytecount" className={byteCountClass(roleByteLen)}>{roleByteLen} / {MAX_ROLE_BYTES} bytes</span>
+                {selectedRole.effectiveTruncated && <span className="roles-editor-inject-hint">{tr('roles.effectiveTruncated')}</span>}
                 <Flash flash={roleFlash} />
               </div>
               <RolePreview content={editingContent} tr={tr} id="roles-preview" />
@@ -1220,6 +1278,8 @@ export function MessageListenerEditor(props: {
   // equals what we just patched upward, so the inequality check never resets.
   const [keywordsText, setKeywordsText] = useState(() => (listener.contentPolicy?.includeKeywords ?? []).join('\n'));
   const policyKeywords = listener.contentPolicy?.includeKeywords ?? [];
+  const [excludeKeywordsText, setExcludeKeywordsText] = useState(() => (listener.contentPolicy?.excludeKeywords ?? []).join('\n'));
+  const policyExcludeKeywords = listener.contentPolicy?.excludeKeywords ?? [];
   const identityKeywords = listener.contentPolicy?.includeMentionedOpenIds ?? [];
   useEffect(() => {
     if (!sameStringList(parseListenerKeywords(keywordsText), policyKeywords)) {
@@ -1228,6 +1288,13 @@ export function MessageListenerEditor(props: {
     // Sync is keyed on the persisted list identity only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [policyKeywords]);
+  useEffect(() => {
+    if (!sameStringList(parseListenerKeywords(excludeKeywordsText), policyExcludeKeywords)) {
+      setExcludeKeywordsText(policyExcludeKeywords.join('\n'));
+    }
+    // Sync is keyed on the persisted list identity only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [policyExcludeKeywords]);
   const senderTypes = new Set(listener.senderPolicy?.includeSenderTypes ?? []);
   const msgTypes = new Set(listener.messagePolicy?.includeMsgTypes ?? []);
   const senderMode: 'include_only' | 'all_except_excluded' =
@@ -1438,12 +1505,27 @@ export function MessageListenerEditor(props: {
           <textarea
             rows={2}
             value={keywordsText}
+            aria-label={tr('roles.listenerKeywords')}
             placeholder={tr('roles.listenerKeywordsPlaceholder')}
             onChange={ev => {
               setKeywordsText(ev.currentTarget.value);
               props.onContentPolicyPatch({ includeKeywords: parseListenerKeywords(ev.currentTarget.value) });
             }}
           />
+        </label>
+        <label className="roles-listener-field">
+          <span className="roles-field-label">{tr('roles.listenerExcludeKeywords')}</span>
+          <textarea
+            rows={2}
+            value={excludeKeywordsText}
+            aria-label={tr('roles.listenerExcludeKeywords')}
+            placeholder={tr('roles.listenerExcludeKeywordsPlaceholder')}
+            onChange={ev => {
+              setExcludeKeywordsText(ev.currentTarget.value);
+              props.onContentPolicyPatch({ excludeKeywords: parseListenerKeywords(ev.currentTarget.value) });
+            }}
+          />
+          <small className="roles-listener-scope-help">{tr('roles.listenerExcludeKeywordsHelp')}</small>
         </label>
         <label className="roles-listener-field">
           <span className="roles-field-label">{tr('roles.listenerIdentityKeywords')}</span>

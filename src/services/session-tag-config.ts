@@ -16,7 +16,7 @@ export interface SessionTagConfig {
   submitCommand: string;
   /** 两条命令各自的超时；缺省 5000ms。 */
   timeoutMs?: number;
-  /** Opt-in compact catalog of related tagged topics; independent of card display. */
+  /** Opt-in compact catalog of related tagged topics injected into the prompt; independent of the attribution card. */
   relatedTopicsHint?: boolean;
 }
 
@@ -103,6 +103,15 @@ export interface SessionTagState {
   /** The stored message can no longer be edited (14-day window or withdrawal).
    * `/tag resend` rotates the nonce and posts a replacement card. */
   cardExpired?: boolean;
+  /** Resolved session working directory captured when the card/options payload
+   *  was built, so options and submit payloads share one working_dir source even
+   *  for sessions whose raw `workingDir` is unset (the resolver falls back to the
+   *  bot/default directory ladder). Optional for states created before this. */
+  workingDir?: string;
+  /** The provider accepted this seq but the final card refresh failed
+   * transiently. The next spawn/restore repaints the existing card; submit is
+   * never replayed. Cleared once a refresh succeeds. */
+  cardSyncPending?: boolean;
   sentAt: string;
 }
 

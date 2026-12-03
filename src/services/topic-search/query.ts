@@ -132,7 +132,7 @@ function missingHitSession(hit: Pick<TopicDocument, 'kind' | 'session_id'>, sess
     && (hit.session_id === null || !sessions.ids.has(hit.session_id));
 }
 function summary(db: DatabaseSyncLike, anchor: string, sessionIndex: SessionIndex, bots: readonly BotDisplay[], hitNotes: HitNotes,
-  documents: readonly TopicDocument[]): TopicSummary {
+  documents: readonly TopicDocument[], preferredTag?: { tag: string; exact: boolean }): TopicSummary {
   const sessions = sessionIndex.byAnchor.get(anchor) ?? [];
   const physicalIds = new Set(sessions.map(session => session.sessionId));
   const relatedIds = new Set(documents.flatMap(doc => doc.related_session_ids ?? []));
@@ -157,7 +157,17 @@ function summary(db: DatabaseSyncLike, anchor: string, sessionIndex: SessionInde
   const view = (session: Session) => ({ sessionId: session.sessionId,
     bot: bots.find(item => item.larkAppId === session.larkAppId)?.name ?? session.larkAppId ?? '',
     cliId: session.cliId ?? null,status: session.status });
-  const tagged = sessions.map(session => normalizeTopicTagPath(session.sessionTag?.selection?.path)).find((path): path is string => !!path);
+  // When the result came from a tag query, prefer the tag that actually matched
+  // this anchor: one anchor can hold several sessions with different tags (e.g.
+  // a thread reused after an old session closed), and the representative tag
+  // must not contradict the filter the user queried with.
+  const tagPaths = sessions
+    .map(session => normalizeTopicTagPath(session.sessionTag?.selection?.path))
+    .filter((path): path is string => !!path);
+  const matchedTag = preferredTag
+    ? tagPaths.find(path => preferredTag.exact ? path === preferredTag.tag : topicTagPrefixes(path).includes(preferredTag.tag))
+    : undefined;
+  const tagged = matchedTag ?? tagPaths[0];
   return { anchor,scope,chatId,chatName: representative?.chatDisplayName ?? null,title,
     link: !chatId ? null : scope === 'thread' && isNativeTopicId(threadId)
       ? threadAppLink(chatId,threadId,bot?.brand) : chatAppLink(chatId,bot?.brand),
@@ -277,6 +287,7 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       let sql = isLong ? `SELECT ${columns} FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id WHERE docs_fts MATCH ?`
         : `SELECT ${columns} FROM docs d WHERE d.text LIKE ? ESCAPE '\\'`;
       if (allowedAnchors) { sql += ' AND d.anchor IN (SELECT value FROM json_each(?))'; params.push(allowedAnchors); }
+      if (request.excludeAnchor) { sql += ' AND d.anchor <> ?'; params.push(request.excludeAnchor); }
       if (request.since !== undefined) { sql += ' AND d.time_ms>=?'; params.push(request.since); }
       if (request.until !== undefined) { sql += ' AND d.time_ms<=?'; params.push(request.until); }
       if (!isLong && candidates) { sql += ' AND d.anchor IN (SELECT value FROM json_each(?))'; params.push(JSON.stringify([...candidates])); }
@@ -301,6 +312,9 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
     const ranked: Array<{ anchor: string; docs: MatchingHit[]; lastActiveAt: number; notes: HitNotes }> = [];
     for (const [anchor,group] of matching) {
       if (effectiveAnchors && !effectiveAnchors.has(anchor)) continue;
+      // Final gate for every query shape (notably keyword-only searches, where
+      // effectiveAnchors is undefined and the SQL clause above is the other half).
+      if (request.excludeAnchor && anchor === request.excludeAnchor) continue;
       if (group.terms.size !== request.terms.length) continue;
       const topicSessions = sessions.byAnchor.get(anchor) ?? [];
       if (!request.terms.length) {
@@ -329,7 +343,8 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       }
     }
     const results: TopicResult[] = selected.map(({ anchor, docs, notes }) => {
-      const topic = summary(db,anchor,sessions,bots,notes,fullByAnchor.get(anchor) ?? []);
+      const topic = summary(db,anchor,sessions,bots,notes,fullByAnchor.get(anchor) ?? [],
+        request.tag ? { tag: request.tag, exact: request.exactTag } : undefined);
       const hits = (fullByAnchor.get(anchor) ?? []).sort(compareHits);
       return { ...topic,hits: { count: docs.length,items: hits.map(doc => ({
         kind: doc.kind,messageId: doc.message_id ?? undefined,senderType: doc.sender_type ?? undefined,time: doc.time_ms,

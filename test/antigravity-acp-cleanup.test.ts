@@ -68,7 +68,7 @@ function execute(mode: 'complete' | 'cancel') {
   ].map(quote).join(' ')} "$@"\n`, { mode: 0o700 });
   const controller = new AbortController();
   const task = runAntigravityAcp({
-    executable, cwd: root, env: { ...process.env, AGY_CLEANUP_MODE: mode },
+    executable, cwd: root, env: { ...process.env, BOTMUX_SESSION_ID: undefined, AGY_CLEANUP_MODE: mode },
     content: 'cleanup fixture', onSession: () => {},
   }, controller.signal);
   fixtures.push({ root, stateFile, controller, settled: task.catch(() => {}) });

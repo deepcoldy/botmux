@@ -22,10 +22,11 @@ export function sanitizeDingtalkText(text: string): string {
 /** Code-point iteration: no split surrogate pair and no UTF-8 overrun. */
 export function dingtalkTextParts(text: string, budget = 3000): string[] {
   if (!Number.isInteger(budget) || budget < 4) throw new Error('invalid_text_budget');
-  if (!text.trim()) return [];
+  const content = sanitizeDingtalkText(text).trimEnd();
+  if (!content.trim()) return [];
   const result: string[] = [];
   let part = '', bytes = 0;
-  for (const point of sanitizeDingtalkText(text)) {
+  for (const point of content) {
     const size = Buffer.byteLength(point, 'utf8');
     if (bytes + size > budget) { result.push(part); part = ''; bytes = 0; }
     part += point; bytes += size;
@@ -42,6 +43,7 @@ export interface DingtalkOutboundOptions {
   secret: () => string;
   request?: typeof fetch;
   now?: () => number;
+  signal?: AbortSignal;
 }
 
 /** Tokens and in-flight refresh promises are memory-only. No automatic resend
@@ -62,7 +64,7 @@ export class DingtalkOutbound {
     this.refreshing = (async () => {
       const result = await postDingtalkJson(this.request,
         'https://api.dingtalk.com/v1.0/oauth2/accessToken',
-        { appKey: this.options.clientId, appSecret: this.options.secret() });
+        { appKey: this.options.clientId, appSecret: this.options.secret() }, undefined, this.options.signal);
       if (typeof result.accessToken !== 'string' || !result.accessToken
         || typeof result.expireIn !== 'number' || !Number.isFinite(result.expireIn) || result.expireIn <= 0) {
         throw new DingtalkRequestRejectedError(401);
@@ -93,7 +95,7 @@ export class DingtalkOutbound {
     for (let attempt = 0; ; attempt++) {
       try {
         const response = await postDingtalkJson(this.request,
-          `https://api.dingtalk.com/v1.0/robot/${path}`, body, await this.accessToken());
+          `https://api.dingtalk.com/v1.0/robot/${path}`, body, await this.accessToken(), this.options.signal);
         // Both send APIs return processQueryKey. A 200 alone is not delivery proof.
         if (typeof response.processQueryKey !== 'string' || !response.processQueryKey) {
           if (response.code || response.errcode) throw new DingtalkRequestRejectedError(400);
@@ -122,7 +124,7 @@ export class DingtalkOutbound {
           msgtype: 'markdown', markdown: { title: 'BotMux', text },
           ...(target.chatType === 'group'
             ? { at: { atUserIds: [target.senderStaffId], isAtAll: false } } : {}),
-        });
+        }, undefined, this.options.signal);
         if (response.errcode === 0) return;
         // No guessed vendor error-code mapping (e.g. 310000 is not proof of expiry).
         if (typeof response.errcode === 'number') throw new DingtalkRequestRejectedError(400);

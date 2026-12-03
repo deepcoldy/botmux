@@ -40,6 +40,15 @@ describe('updateSessionTagConfig', () => {
     expect(bot.config.sessionTag).toEqual(config);
   });
 
+  it('rejects incomplete or unparsable enabled commands before any write', async () => {
+    expect(await updateSessionTagConfig('app_1', { enabled: true, optionsCommand: 'x', submitCommand: '' }))
+      .toEqual({ ok: false, reason: 'invalid_session_tag' });
+    expect(await updateSessionTagConfig('app_1', {
+      enabled: true, optionsCommand: 'python3 "unterminated', submitCommand: 'true',
+    })).toEqual({ ok: false, reason: 'invalid_session_tag_command' });
+    expect(rmwBotEntryMock).not.toHaveBeenCalled();
+  });
+
   it('preserves an existing relatedTopicsHint when a save omits that field', async () => {
     bot.config.sessionTag = {
       enabled: true, optionsCommand: 'old-options', submitCommand: 'old-submit', timeoutMs: 4000, relatedTopicsHint: true,
@@ -51,19 +60,11 @@ describe('updateSessionTagConfig', () => {
       optionsCommand: 'new-options', submitCommand: 'new-submit', timeoutMs: 5000, relatedTopicsHint: true,
     } });
     expect(bot.config.sessionTag).toMatchObject({ relatedTopicsHint: true });
+
     const disabled = await updateSessionTagConfig('app_1', {
       enabled: true, optionsCommand: 'new-options', submitCommand: 'new-submit', relatedTopicsHint: false,
     });
     expect(disabled).toMatchObject({ ok: true });
     expect(bot.config.sessionTag).not.toHaveProperty('relatedTopicsHint');
-  });
-
-  it('rejects incomplete or unparsable enabled commands before any write', async () => {
-    expect(await updateSessionTagConfig('app_1', { enabled: true, optionsCommand: 'x', submitCommand: '' }))
-      .toEqual({ ok: false, reason: 'invalid_session_tag' });
-    expect(await updateSessionTagConfig('app_1', {
-      enabled: true, optionsCommand: 'python3 "unterminated', submitCommand: 'true',
-    })).toEqual({ ok: false, reason: 'invalid_session_tag_command' });
-    expect(rmwBotEntryMock).not.toHaveBeenCalled();
   });
 });

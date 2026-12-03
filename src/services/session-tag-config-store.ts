@@ -26,6 +26,9 @@ export async function updateSessionTagConfig(
   let bot: ReturnType<typeof getBot>;
   try { bot = getBot(larkAppId); }
   catch { return { ok: false, reason: 'bot_not_registered' }; }
+
+  // The Dashboard form (and older clients) may omit relatedTopicsHint; preserve
+  // an existing explicit value instead of resetting it to the default off.
   const omittedRelatedTopicsHint = typeof raw === 'object' && raw !== null && !Array.isArray(raw)
     && !Object.prototype.hasOwnProperty.call(raw, 'relatedTopicsHint');
   if (omittedRelatedTopicsHint && bot.config.sessionTag?.relatedTopicsHint !== undefined) {

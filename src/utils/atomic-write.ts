@@ -126,9 +126,20 @@ export function atomicWriteFileSync(
   data: string | Buffer,
   options: AtomicWriteOptions = {},
 ): void {
-  filePath = options.followTargetSymlink === false
+  writeAtomicFileSync(options.followTargetSymlink === false
     ? resolveParentPathSync(filePath)
-    : resolveRealPathSync(filePath);
+    : resolveRealPathSync(filePath), data, options);
+}
+
+/** Replace one leaf in a directory already opened and validated by the caller. */
+export function atomicWriteFileAtSync(directoryFd: number, leaf: string, data: string | Buffer, options: AtomicWriteOptions): void {
+  if (process.platform !== 'linux' || leaf !== basename(leaf) || !leaf || leaf === '.' || leaf === '..') {
+    throw new Error('invalid_anchored_write');
+  }
+  writeAtomicFileSync(join('/proc/self/fd', String(directoryFd), leaf), data, options);
+}
+
+function writeAtomicFileSync(filePath: string, data: string | Buffer, options: AtomicWriteOptions): void {
   const tmp = tmpPathFor(filePath);
   let fd: number | undefined;
   try {
