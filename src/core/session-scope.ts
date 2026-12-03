@@ -411,7 +411,8 @@ export function sessionScopePayloadPid(panePid: number, options: {
       // relationship from proc stat after identifying our exact supervisor.
       const entries = options.readProcEntries?.() ?? readdirSync('/proc');
       const parent = String(panePid);
-      children = entries.filter(pid => /^[1-9]\d*$/.test(pid) && processStatFields(pid, read)?.[1] === parent);
+      children = entries.filter(pid => /^[1-9]\d*$/.test(pid)
+        && processStatFieldsForParent(pid, read)?.[1] === parent);
     }
     children = children.filter(child => !(/^[1-9]\d*$/.test(child) && isZombieProcess(Number(child), read)));
     if (children.length !== 1 || !/^[1-9]\d*$/.test(children[0])) return panePid;
@@ -521,6 +522,25 @@ function processStatFields(pid: string, readFile: (path: string) => string): str
     return stat.slice(stat.lastIndexOf(')') + 2).split(' ');
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Stat fields for the missing-children fallback's parent scan. ENOENT means
+ * the process exited between the /proc listing and this read: answer
+ * `undefined` so the candidate is skipped. Any other read error (EACCES,
+ * EIO, …) is propagated: parentage of that candidate cannot be established,
+ * and the caller's outer guard fails closed by retaining the supervisor pid
+ * instead of silently dropping a possible direct child and relaxing the
+ * input protection.
+ */
+function processStatFieldsForParent(pid: string, readFile: (path: string) => string): string[] | undefined {
+  try {
+    const stat = readFile(`/proc/${pid}/stat`);
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
 }
 
