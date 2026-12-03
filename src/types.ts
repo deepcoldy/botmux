@@ -2859,6 +2859,8 @@ export interface WorkerFinalOutput {
   lastUuid: string;
   turnId: string;
   replyTurnId?: string;
+  /** Shared answer for a folded HTTP caller. Discard if that caller has no sink. */
+  httpOnly?: true;
   /** Zero-injection terminal input uses normal final rendering, with the
    * reply context captured by terminal_turn_started. */
   terminalLocal?: boolean;

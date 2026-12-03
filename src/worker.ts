@@ -19954,13 +19954,6 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
   const handoffOfferedTurns = new Set<(typeof ready)[number]>();
   // Latest explicit final bridge-send marker attributed to each turn in loop 1.
   const explicitFinalMarkerByTurn = new Map<(typeof ready)[number], BridgeSendMarker>();
-  // Managed HTTP merged-turn fanout evidence: a second HTTP trigger can be
-  // type-ahead folded into the running host turn (attachment queued_command);
-  // Claude answers the merged inputs with ONE shared final emitted under the
-  // host turn. The Lark absorption coverage classifier is om_-destination
-  // only, so record the host's delivered transcript final here and fan the same
-  // content to each absorbed HTTP member's own sink in the terminal loop.
-  const hostSharedFinalOutputs = new Map<(typeof ready)[number], { content: string; lastUuid: string }>();
   let emitIndex = 0;
   try {
   for (let i = 0; i < ready.length; i++) {
@@ -20051,6 +20044,14 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       sendDedupTurnId, carrierGateInput, nextBoundaryMs, markers, adoptMode,
     );
     const requiresHttpResult = managedClaudeHttpOutput && !turn.isLocal && !turn.isScheduled;
+    const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
+    const httpMembers = requiresHttpResult && path && turn.turnId.startsWith('trg_') && turn.dispatchAttempt === undefined
+      ? turn.absorbedTurns?.filter(member =>
+        !member.isLocal && !member.isScheduled && member.turnId.startsWith('trg_')
+        && member.dispatchAttempt === undefined && member.absorbedIntoTurnId === turn.turnId
+        && member.absorbedIntoDispatchAttempt === turn.dispatchAttempt
+        && member.sourceJsonlPath === path && member.absorbedAtUuid)
+      : undefined;
     // An incomplete or wrong-attempt receipt cannot answer a managed HTTP
     // caller or suppress the actual transcript answer.
     const explicitReplyMarkers = requiresHttpResult ? windowMarkers.filter(marker => {
@@ -20070,14 +20071,31 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       observedOutputTurns.add(turn);
       finalMarkerTurns.add(turn);
       explicitFinalMarkerByTurn.set(turn, explicitFinalMarker);
+      for (const member of httpMembers ?? []) {
+        if (member.markTimeMs !== undefined && explicitFinalMarker.sentAtMs > member.markTimeMs) {
+          member.absorbedHttpFinal ??= { kind: 'explicit' };
+        }
+      }
     }
     notifyExplicitRepliesObserved(
       sendDedupTurnId,
       explicitReplyMarkers,
       turn.dispatchAttempt,
     );
+    const shared = turn.absorbedHttpFinal;
+    if (requiresHttpResult && !explicitFinalMarker && turn.assistantUuids.length === 0
+      && shared?.kind === 'transcript') {
+      // The assistant UUID belongs to the host, but each caller has its own sink.
+      send({
+        type: 'final_output', content: shared.content,
+        lastUuid: `${shared.lastUuid}#http-fanout:${turn.turnId}`, turnId: turn.turnId,
+        httpOnly: true,
+      });
+      emittedFinalOutputTurns.add(turn);
+      observedOutputTurns.add(turn);
+      continue;
+    }
 
-    const path = turn.sourceJsonlPath ?? bridgeJsonlPath;
     if (!path) continue;
     let drained = cache.get(path);
     if (!drained) {
@@ -20266,6 +20284,24 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // keeps one identity whether it is emitted live or after a restore.
     const deliveredText = postText;
     const restoredTurn = turn.restoredFromJournal ? restoredTurnLabel(turn) : undefined;
+    const { events: hostEvents } = drained;
+    const noteSharedHttpFinal = (content: string, finalUuid: string): void => {
+      if (!httpMembers?.length) return;
+      // Require visible host text after the real fold, rather than a late
+      // thinking-only row following an earlier answer.
+      let answerIndex = hostEvents.length - 1;
+      for (; answerIndex >= 0; answerIndex--) {
+        const event = hostEvents[answerIndex]!;
+        if (event.uuid && set.has(event.uuid) && joinAssistantText([event]).trim()) break;
+      }
+      if (answerIndex < 0) return;
+      for (const member of httpMembers) {
+        const foldIndex = hostEvents.findIndex(event => event.uuid === member.absorbedAtUuid);
+        if (foldIndex >= 0 && foldIndex < answerIndex) {
+          member.absorbedHttpFinal = { kind: 'transcript', content, lastUuid: finalUuid };
+        }
+      }
+    };
     usageLimitTracker.noteTurnCompleted('answered');
     const handoffOutput = { sessionId: sessionId!, content: deliveredText, lastUuid: lastUuid!, turnId: turn.turnId };
     if (workerFinalOutputHandoff && handoffTurnIds.has(turn.turnId) && !turn.isLocal && turn.dispatchAttempt === undefined
@@ -20280,6 +20316,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         break;
       }
       noteFinalCarried(true);
+      noteSharedHttpFinal(deliveredText, lastUuid);
       handoffOfferedTurns.add(turn);
       continue;
     }
@@ -20312,7 +20349,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       ...(restoredTurn ? { restoredTurn } : {}),
     });
     noteFinalCarried(true);
-    hostSharedFinalOutputs.set(turn, { content: deliveredText, lastUuid });
+    noteSharedHttpFinal(deliveredText, lastUuid);
   }
   } catch (error) {
     bridgeQueue.restoreDrained(ready.slice(emitIndex));
@@ -20678,42 +20715,8 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     } else if (!turn.isLocal) {
       if (managedClaudeHttpOutput && !turn.isScheduled) {
         if (!emittedFinalOutputTurns.has(turn) && !handoffOfferedTurns.has(turn)) {
-          // Folded HTTP member: its prompt was merged into the host's single
-          // execution and the host already delivered the shared transcript
-          // answer. Fan that answer out to THIS member's independent Wait/Async
-          // sink via a member-keyed final_output (same IPC ordering as every
-          // final_output-before-terminal pair), then leave the member terminal
-          // bare so the daemon settles the content. The Lark-only absorbed
-          // coverage classifier does not cover trg_ turns, so resolve the host
-          // evidence directly here.
-          const absorbedHost = turn.absorbedIntoTurnId
-            ? ready.find(candidate =>
-              candidate.turnId === turn.absorbedIntoTurnId
-              && candidate.dispatchAttempt === turn.absorbedIntoDispatchAttempt)
-            : undefined;
-          const hostShared = absorbedHost ? hostSharedFinalOutputs.get(absorbedHost) : undefined;
-          if (hostShared) {
-            // The daemon dedupes final_output by session+lastUuid, so the
-            // fanout needs a member-scoped token rather than reusing the
-            // host's transcript uuid (which would collapse into the host's
-            // delivery and never settle this member's sink).
-            send({
-              type: 'final_output',
-              content: hostShared.content,
-              lastUuid: `${hostShared.lastUuid}#http-fanout:${turn.turnId}`,
-              turnId: turn.turnId,
-              ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
-            });
-            emittedFinalOutputTurns.add(turn);
-            log(`Fanned host shared final to folded HTTP member ${turn.turnId.substring(0, 8)}`);
-          } else if (absorbedHost && finalMarkerTurns.has(absorbedHost)) {
-            // The host's answer was proven delivered through an explicit final
-            // send marker; the member inherits the same completed-empty
-            // settlement instead of a false unobserved failure.
-            outputDisposition = 'explicit_final_delivered';
-          } else {
-            outputDisposition = finalMarkerTurns.has(turn) ? 'explicit_final_delivered' : 'boundary_unobserved';
-          }
+          outputDisposition = finalMarkerTurns.has(turn) || turn.absorbedHttpFinal?.kind === 'explicit'
+            ? 'explicit_final_delivered' : 'boundary_unobserved';
         }
       } else if (!turn.terminalObserved) {
         if (finalMarkerTurns.has(turn) && !emittedFinalOutputTurns.has(turn)) {

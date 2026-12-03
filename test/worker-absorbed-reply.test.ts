@@ -364,7 +364,7 @@ describe('worker: Claude transcript HTTP terminal without a captured answer', ()
 
   it('lets a folded member inherit the host confirmed explicit-final settlement', () => {
     const hostMarker: gateModule.BridgeSendMarker = {
-      ...finalMarker(), turnId: 'trg_host',
+      ...finalMarker(), turnId: 'trg_host', sentAtMs: clock + 45,
     };
     const h = harness({
       ...foldedHttp, replyMarkers: [hostMarker],
@@ -974,4 +974,37 @@ describe('worker: Codex mid-turn replies', () => {
     expect(observer({}, 'send').answer()).toEqual([]);
     expect(observer({}, 'send').answer(ordinary())).toEqual([]);
   });
+});
+
+it('independent #4444: retry of the exact previously folded member keeps the delivered host answer', () => {
+  const host = 'trg_retry_host';
+  const member = 'trg_retry_member';
+  const h = harness({ adoptMode: false, apiOnly: true, chatId: 'http_async_fixture', host, folds: [], members: [{ id: member }] });
+  h.live([
+    user('fold-host', PROMPT_A), tool('fold-tool'), result('fold-result'),
+    fold('fold-input', PROMPT_B), text('fold-answer', 'shared answer', 'end_turn'), duration('fold-end'),
+  ]);
+  h.failEmitAt(member);
+  expect(() => h.emit()).toThrow('journal write failed');
+  expect(h.finals()).toEqual([[host, 'shared answer']]);
+  h.emit();
+  expect(h.finals()).toEqual([[host, 'shared answer'], [member, 'shared answer']]);
+  expect(h.terminals).toContainEqual({ turnId: member, status: 'completed' });
+});
+
+it('independent #4444: final marker written before the fold does not settle a later member', () => {
+  const host = 'trg_marker_host';
+  const member = 'trg_marker_member';
+  const managed = { adoptMode: false, apiOnly: true, chatId: 'http_async_fixture', host, folds: [], members: [{ id: member }] };
+  const hostInput = user('marker-host', PROMPT_A);
+  const beforeFoldMs = clock + 3;
+  const h = harness({ ...managed, replyMarkers: [{
+    turnId: host, sessionId: 'session-under-test', sentAtMs: beforeFoldMs,
+    responseKind: 'final', messageId: 'answer-message', attachmentsExpected: 0,
+    deliveryKind: 'current_session_send', targetChatId: managed.chatId, targetRootMessageId: 'om_root',
+  }] });
+  h.live([hostInput, tool('marker-tool'), result('marker-result'), fold('marker-fold', PROMPT_B), duration('marker-end')]);
+  h.emit();
+  expect(h.terminals).toContainEqual({ turnId: host, status: 'completed', disposition: 'explicit_final_delivered' });
+  expect(h.terminals).toContainEqual({ turnId: member, status: 'completed', disposition: 'boundary_unobserved' });
 });

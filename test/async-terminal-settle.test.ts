@@ -971,13 +971,13 @@ describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () =
   });
   afterEach(() => { vi.clearAllMocks(); });
 
-  const finalOutputMsg = (turnId: string, content: string, lastUuid = 'a-shared'): WorkerToDaemon => ({
+  const finalOutputMsg = (turnId: string, content: string, lastUuid = 'a-shared'): Extract<WorkerToDaemon, { type: 'final_output' }> => ({
     type: 'final_output',
     sessionId: 'sid-async-settle',
     turnId,
     content,
     lastUuid,
-  } as WorkerToDaemon);
+  });
 
   const tick = () => new Promise(resolve => setTimeout(resolve, 10));
 
@@ -1034,5 +1034,22 @@ describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () =
     await vi.waitFor(() => expect(resolveMember).toHaveBeenCalledWith('shared answer'));
     expect(rejectMember).not.toHaveBeenCalled();
     expect(recordTerminalFailureStrictMock).not.toHaveBeenCalled();
+  });
+
+  it('discards a shared answer after the folded HTTP wait closes instead of routing it to IM', async () => {
+    const ds = makeDs();
+    ds.session.chatId = ds.chatId = 'http_wait_fixture';
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    (ds.worker as any).emit('message', {
+      ...finalOutputMsg('trg_expired', 'shared answer', 'a-shared#http-fanout:trg_expired'),
+      httpOnly: true,
+      persistAckRequestId: 'expired-fold-final',
+    } satisfies WorkerToDaemon);
+    await vi.waitFor(() => expect(ds.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'final_output_persisted', requestId: 'expired-fold-final', ok: true,
+    })));
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect(recordCompletedStrictMock).not.toHaveBeenCalled();
   });
 });
