@@ -30,6 +30,7 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
   const tr = useT();
   const [settings, setSettings] = useState<GroupModelSettings>(() => groupModelSettings(props.models?.[props.cliId]));
   const [options, setOptions] = useState<string[]>([]);
+  const [strictCatalogue, setStrictCatalogue] = useState(false);
   const [detectedCount, setDetectedCount] = useState(0);
   const [detecting, setDetecting] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -45,6 +46,7 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
       if (stale) return;
       setOptions(mergeModelCandidates(modelSuggestionsForOption(selectedCliOption(catalog.options, props.cliId), catalog), detected?.models ?? null));
       setDetectedCount(detected?.source === 'live' ? detected.models.length : 0);
+      setStrictCatalogue(detected?.claudePickerReplace === true);
       setDetecting(false);
     });
     return () => { stale = true; };
@@ -87,7 +89,8 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
         disabled={props.disabled || saving} busy={detecting} dataInput={`${id}-model`}
         ariaLabel={`${props.botName} 模型`} defaultLabel={`继承 Agent 模型${props.botModel ? `（${props.botModel}）` : ''}`}
         customLabel="自定义模型…" includeDefault menuClassName="bd-field-menu"
-        detectedCount={detectedCount} detectedLabel={`已探测 ${detectedCount} 个可用模型`} />
+        detectedCount={detectedCount} detectedLabel={`已探测 ${detectedCount} 个可用模型`}
+        strictCatalogue={strictCatalogue} />
     </div>
     <div className="group-default-models-field"><span>思考强度</span>
       <DropdownField dataInput={`${id}-effort`} ariaLabel={`${props.botName} 思考强度`}
