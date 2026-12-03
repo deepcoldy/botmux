@@ -90,7 +90,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -3830,6 +3830,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.rename.usage', undefined, loc));
           break;
         }
+        scheduleStreamingCardTitlePatch(ds);
         const agentSync = requestAgentSessionRename(ds, updated.title);
         const cliName = sessionCliDisplayName(ds);
         if (agentSync.status === 'requested') {
@@ -7668,7 +7669,7 @@ export async function handleCommand(
 
         // Front guards (fork needs a clean, real, idle source — same as relay).
         // These MUST run before creating either a topic root or a new group.
-        if (isSharedAdoptSession(ds)) {
+        if (isSharedAdoptSession(ds) && !ds.session.existingAppServerEndpoint) {
           await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
           break;
         }
@@ -7753,6 +7754,8 @@ export async function handleCommand(
               : result.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
               : result.error === 'source_changed' ? 'cmd.fork.source_changed'
               : result.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
+              : result.error === 'fork_source_unavailable' ? 'cmd.fork.fork_source_unavailable'
+              : result.error === 'fork_source_turn_in_progress' ? 'cmd.fork.server_turn_in_progress'
               : undefined;
             if (errKey === 'cmd.fork.unsupported_backend') {
               const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);
@@ -7906,6 +7909,8 @@ export async function handleCommand(
             : forkResult.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
             : forkResult.error === 'source_changed' ? 'cmd.fork.source_changed'
             : forkResult.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
+            : forkResult.error === 'fork_source_unavailable' ? 'cmd.fork.fork_source_unavailable'
+            : forkResult.error === 'fork_source_turn_in_progress' ? 'cmd.fork.server_turn_in_progress'
             : undefined;
           if (errKey === 'cmd.fork.unsupported_backend') {
             const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);

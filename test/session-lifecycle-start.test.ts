@@ -473,6 +473,57 @@ describe('new topics on the existing shared server', () => {
     return replacement;
   }
 
+  it('attaches a shared fork without fabricating an opening user message', async () => {
+    const ds = setup();
+    ds.session.sharedThreadOpening!.sourceThreadId = 'source-thread';
+    sharedOpenMock.mockImplementation(async () => {
+      expect(ds.session.queuedActivationInput).toBeUndefined();
+      ds.session.cliSessionId = 'fork-thread';
+      ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+      return 'fork-thread';
+    });
+    expect(() => forkWorker(ds, '', true)).not.toThrow();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({ cliSessionId: 'fork-thread', resume: true, prompt: '' });
+    expect(ds.session.queuedActivationInput).toBeUndefined();
+  });
+
+  it('replays the first task arriving while the empty fork opener is still creating the thread', async () => {
+    const ds = setup();
+    ds.session.sharedThreadOpening!.sourceThreadId = 'source-thread';
+    let releaseOpening!: () => void;
+    sharedOpenMock.mockImplementation(() => new Promise<void>(resolve => {
+      releaseOpening = () => {
+        // The mocked opener normally binds inside openSharedThread; the IIFE
+        // re-reads the persisted row after the call settles.
+        ds.session.cliSessionId = 'fork-thread';
+        ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+        resolve();
+      };
+    }));
+
+    // /fork --create with no task: the empty opener only reserves the server thread.
+    expect(() => forkWorker(ds, '', true)).not.toThrow();
+    await vi.waitFor(() => expect(sharedOpenMock).toHaveBeenCalledOnce());
+    expect(forkMock).not.toHaveBeenCalled();
+
+    // The user's first real task reaches the new group before thread/fork settles.
+    forkWorker(ds, 'first task', 'om_first_task');
+    expect(ds.session.queuedActivationInput?.content).toBe('first task');
+    expect(ds.session.queuedActivationToken).toBeTruthy();
+
+    // The opener finishes binding; it must serve the promoted head instead of
+    // aborting its replay on the activation-token change from undefined -> token.
+    releaseOpening();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce(), { timeout: 5000 });
+    expect(ds.initConfig).toMatchObject({
+      cliSessionId: 'fork-thread',
+      existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
+      resume: true,
+      prompt: 'first task',
+    });
+  });
+
   it('journals the first input before creation and retains a successor in the existing FIFO', async () => {
     const ds = setup();
     let release!: () => void;
