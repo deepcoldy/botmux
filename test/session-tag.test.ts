@@ -761,6 +761,40 @@ describe('review regressions', () => {
       expect(currentLine((patchCard.mock.calls.at(-1) as unknown as string[])[2])).toContain('同步失败');
     });
 
+    it('does not start a queued newer submit when the old process group survived SIGKILL', async () => {
+      // R4 lane-overlap regression (review 6171720193): seq=1 is in flight;
+      // a second click queues seq=2 as lane.pending; seq=1 then reports its group
+      // survived SIGKILL. The lane must stop instead of racing the surviving group
+      // by launching seq=2, and the latest seq must not be marked delivered.
+      const session = baseSession({ sessionTag: stateFor() });
+      let releaseFirst: (result: unknown) => void = () => {};
+      const run = vi.fn(() => new Promise(resolve => { releaseFirst = resolve; }));
+      const sleep = vi.fn(async () => {});
+      const patchCard = vi.fn(async () => {});
+      const persist = vi.fn();
+      const d = deps(session, { run, persist, submitEnv: { sleep, patchCard } });
+      clickOn(session, d, { action: SESSION_TAG_PICK_ACTION }, 'recA');
+      clickOn(session, d, { action: SESSION_TAG_PICK_ACTION }, 'recB');
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(session.sessionTag).toMatchObject({ seq: 2 });
+
+      releaseFirst({
+        ok: false,
+        timedOut: true,
+        processGroupStillAlive: true,
+        error: 'hook timed out; process group still alive after SIGKILL',
+      });
+      await tick();
+
+      // The queued seq=2 submit never started: only the old job's single attempt ran.
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+      // The latest selection is settled as failed/needs-recovery, not delivered.
+      expect(session.sessionTag).toMatchObject({ seq: 2, failedSeq: 2 });
+      expect(session.sessionTag!.submittedSeq).toBeUndefined();
+      expect(currentLine((patchCard.mock.calls.at(-1) as unknown as string[])[2])).toContain('同步失败');
+    });
+
     it('a superseded submit is neither retried nor shown as failed', async () => {
       const session = baseSession({ sessionTag: stateFor() });
       let first = true;

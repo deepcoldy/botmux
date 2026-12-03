@@ -304,6 +304,7 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
     for (;;) {
       const job = lane.running;
       let ok = false;
+      let groupStillAlive = false;
       for (let attempt = 1; attempt <= SESSION_TAG_SUBMIT_ATTEMPTS && !lane.pending; attempt++) {
         const slot = acquireSubmitSlot(job.priority);
         if (slot) await slot;
@@ -320,9 +321,11 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
           });
           ok = result.ok;
           if (result.processGroupStillAlive) {
-            // The timed-out command survived SIGKILL, so it may still be writing.
-            // Retrying would race that write; settle this job as failed instead.
-            logger.warn(`${tag} submit #${job.seq} left its process group alive after SIGKILL; not retrying`);
+            // The timed-out command survived SIGKILL and may still be writing.
+            // Retrying would race that write; mark the degraded guarantee and
+            // stop the lane below so a queued newer job never starts against it.
+            groupStillAlive = true;
+            logger.warn(`${tag} submit #${job.seq} left its process group alive after SIGKILL; lane stops without advancing`);
             break;
           }
           if (!ok) logger.warn(`${tag} submit #${job.seq} attempt ${attempt} failed: ${result.error ?? `code=${result.code}`}`);
@@ -338,6 +341,18 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
           await Promise.race([job.env.sleep(SUBMIT_BACKOFF_MS[Math.min(attempt - 1, SUBMIT_BACKOFF_MS.length - 1)]), woken]);
           lane.wake = undefined;
         }
+      }
+      if (groupStillAlive) {
+        // Serialization boundary degraded: the old process group may still be
+        // writing, so this lane must not advance to a queued newer submit. Settle
+        // the LATEST selection as failed/needs-recovery and refresh the current
+        // card — when a newer click queued `lane.pending`, that pending seq is
+        // the card's current seq and must not run while the old group survives.
+        // Dropping the pending leaves a visible 同步失败 state the user can retry.
+        const latest = lane.pending ?? job;
+        await settleSubmit(latest, 'failed');
+        lane.pending = undefined;
+        break;
       }
       // 被更新的改动取代时不算失败：接着跑的那条会给出结论。
       await settleSubmit(job, ok ? 'ok' : lane.pending ? 'superseded' : 'failed');
