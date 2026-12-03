@@ -12445,6 +12445,33 @@ describe('/role subcommand routing', () => {
     expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, '--mode append as text');
   });
 
+  it.each([
+    ['/role set group text', true],
+    ['/role set group text', false],
+    ['/role set-mode append', true],
+    ['/role set-mode replace', false],
+    ['/role set-mode append group text', true],
+    ['/role set-mode append group text', false],
+  ] as const)('reports effective role truncation after a successful "%s" (truncated=%s)', async (command, effectiveTruncated) => {
+    const modeOnlyOrCombined = command.startsWith('/role set-mode ');
+    const write = modeOnlyOrCombined ? writeRoleComposition : writeRoleFile;
+    vi.mocked(resolveRole).mockImplementationOnce(() => {
+      expect(write).toHaveBeenCalledTimes(1);
+      return {
+        content: 'effective role', source: 'chat',
+        compositionMode: command === '/role set-mode replace' ? 'replace' : 'append',
+        effectiveTruncated,
+      };
+    });
+
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+    expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+    const [, reply] = vi.mocked(deps.sessionReply).mock.calls[0];
+    expect(reply.includes(t('role.effective_truncated', undefined, 'zh'))).toBe(effectiveTruncated);
+  });
+
   it('does not apply a non-empty profile when the target role cannot be read, even with force', async () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
     vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'read-error', error: 'EISDIR' });

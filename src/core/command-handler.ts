@@ -754,6 +754,12 @@ async function handleRoleCommand(
     }, loc);
   }
 
+  function replyAfterWrite(reply: string): Promise<string> {
+    const { effectiveTruncated } = resolveRole(larkAppId, chatId);
+    const truncation = effectiveTruncated ? '\n' + t('role.effective_truncated', undefined, loc) : '';
+    return sessionReply(rootId, reply + truncation);
+  }
+
   // /role profile [...] — reusable suites of per-bot chat roles. Profiles are
   // not a runtime role layer; applying one materializes this bot's entry into
   // the current chat role.
@@ -998,7 +1004,7 @@ async function handleRoleCommand(
         : writeFailure());
       return;
     }
-    await sessionReply(rootId, t('role.mode_saved', { mode }, loc));
+    await replyAfterWrite(t('role.mode_saved', { mode }, loc));
     return;
   }
 
@@ -1012,7 +1018,7 @@ async function handleRoleCommand(
     }
     writeRoleFile(larkAppId, chatId, content);
     const len = Buffer.byteLength(content, 'utf-8');
-    await sessionReply(rootId, t('role.saved_via_cmd', { bytes: len, max: MAX_ROLE_BYTES }, loc));
+    await replyAfterWrite(t('role.saved_via_cmd', { bytes: len, max: MAX_ROLE_BYTES }, loc));
     return;
   }
 

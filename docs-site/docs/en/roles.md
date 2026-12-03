@@ -46,7 +46,7 @@ Example:
 ```
 
 - Personas are written in Markdown and injected into the CLI as a `<role>` block.
-- Each role file can hold up to 32 KiB. Append mode puts the default first, and the combined role is capped at 32 KiB.
+- Each role file can hold up to 32 KiB. Append mode puts the default first, and the combined role is capped at 32 KiB. The default role keeps priority when the combined text is truncated. Successful Feishu saves warn when the effective text was truncated.
 - With existing group text, `set-mode` can change just the mode. Deleting group text restores the default role and keeps the mode for the next edit.
 - After a change, "every turn" mode picks it up from the next message; "only once" mode picks it up on a new or rebuilt session (see [Per-group switches](#per-group-switches)).
 
