@@ -595,8 +595,10 @@ export interface CliAdapter {
     isCurrent: () => boolean;
   }): Promise<string>;
 
-  /** Exact active identity for a CLI which retains retired conversation DB
-   * handles (Antigravity after /fork). Prefer over the generic first-FD probe. */
+  /** Exact active identity for a CLI which can rotate its native session in one
+   * process (Antigravity /fork; CodeBuddy /clear and /new). Prefer over the
+   * generic first-FD probe. Implementations must apply their own ownership /
+   * ambiguity gates rather than guessing the newest transcript. */
   resolveActiveSessionId?(pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): string | undefined;
 
   /** Atomic identity + provenance when the adapter has both an authoritative
@@ -661,6 +663,12 @@ export interface CliAdapter {
      *  it can no longer claim a record. */
     settleConsumed?: () => void;
   }>;
+
+  /** Prepare a literal native command line before raw passthrough. The returned
+   *  line is what the backend writes. Adapters can attach process-unique proof
+   *  to native session resets (CodeBuddy /clear and /new) so the replacement
+   *  transcript can be identified without guessing from a shared cwd. */
+  prepareRawCommand?(command: string): string;
 
   /** Press the composer's SUBMIT key once for a draft already parked in the
    *  input box (the cold-start late-SessionStart re-submit path). Must use the

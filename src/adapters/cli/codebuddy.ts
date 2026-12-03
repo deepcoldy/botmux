@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -116,7 +117,9 @@ export function locateCodebuddyTranscript(sessionId: string, cwd?: string, env: 
 }
 
 /** CodeBuddy keeps `<data>/sessions/<pid>.json` ({pid, sessionId, cwd}) for
- *  every live interactive process. */
+ *  every live interactive process. The sessionId is only guaranteed to describe
+ *  the initial conversation: 2.188.0 syncs it once, so /clear and /new need the
+ *  post-launch file discovery below as well. */
 function locateCodebuddyTranscriptByPid(pid: number, env: NodeJS.ProcessEnv = process.env): string | undefined {
   try {
     const info = JSON.parse(readFileSync(join(codebuddyDataDir(env), 'sessions', `${pid}.json`), 'utf8')) as
@@ -126,6 +129,72 @@ function locateCodebuddyTranscriptByPid(pid: number, env: NodeJS.ProcessEnv = pr
   } catch {
     return undefined;
   }
+}
+
+interface LaunchedCodebuddySession {
+  sessionId: string;
+  workingDir?: string;
+  dataDir: string;
+  /** Transcripts already present at launch plus every identity accepted since.
+   *  Only a post-launch file can be a /clear or /new rotation candidate. */
+  knownSessionIds: Set<string>;
+  /** Native reset commands prepared through raw passthrough. Each carries a
+   *  per-command unique token recorded by CodeBuddy in the new JSONL, so a
+   *  sibling issuing the same slash command cannot supply the same proof. */
+  pendingResets: Array<{ command: '/clear' | '/new'; token: string }>;
+}
+
+function codebuddyProjectSessionIds(cwd: string, env: NodeJS.ProcessEnv): Set<string> {
+  const ids = new Set<string>();
+  try {
+    for (const entry of readdirSync(codebuddyProjectDir(cwd, env), { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+      const id = entry.name.slice(0, -'.jsonl'.length);
+      if (NATIVE_SESSION_ID.test(id)) ids.add(id);
+    }
+  } catch { /* A missing/unreadable project dir has no candidates. */ }
+  return ids;
+}
+
+function adoptCodebuddySession(launched: LaunchedCodebuddySession, sessionId: string): void {
+  launched.knownSessionIds.add(sessionId);
+  launched.sessionId = sessionId;
+  launched.pendingResets.length = 0;
+}
+
+/** Accept a new transcript only when it contains THIS reset's unique command
+ *  argument. CodeBuddy writes command-name + command-args into the new file
+ *  after switching sessions. Directory uniqueness and same-command sibling
+ *  records are not ownership evidence; ambiguous matches keep the old binding. */
+function followCodebuddyResetFile(launched: LaunchedCodebuddySession, cwd: string | undefined): boolean {
+  const reset = launched.pendingResets.at(-1);
+  if (!reset || !cwd) return false;
+  const env = { CODEBUDDY_CONFIG_DIR: launched.dataDir };
+  const marker = `<command-name>${reset.command}</command-name><command-args>${reset.token}</command-args>`;
+  const hits = [...codebuddyProjectSessionIds(cwd, env)]
+    .filter(id => !launched.knownSessionIds.has(id))
+    .filter(id => codebuddyTranscriptHasUserMessage(codebuddyTranscriptPath(id, cwd, env), 0, marker));
+  if (hits.length !== 1) return false;
+  adoptCodebuddySession(launched, hits[0]!);
+  return true;
+}
+
+/** A direct terminal /clear does not pass through prepareRawCommand. Recover on the
+ *  next botmux input only when exactly one post-launch transcript contains that
+ *  exact new user record; never pick a new file by mtime or by directory order. */
+function followCodebuddyInputFile(
+  launched: LaunchedCodebuddySession,
+  cwd: string | undefined,
+  expected: string,
+): boolean {
+  if (!cwd) return false;
+  const env = { CODEBUDDY_CONFIG_DIR: launched.dataDir };
+  const hits = [...codebuddyProjectSessionIds(cwd, env)]
+    .filter(id => !launched.knownSessionIds.has(id))
+    .filter(id => codebuddyTranscriptHasUserMessage(codebuddyTranscriptPath(id, cwd, env), 0, expected));
+  if (hits.length !== 1) return false;
+  adoptCodebuddySession(launched, hits[0]!);
+  return true;
 }
 
 /** Final answers come from the session transcript (see codebuddy-transcript.ts):
@@ -205,7 +274,7 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
   const dataDir = codebuddyDataDir();
   // The native session this process runs, recorded at launch so writeInput can
   // find its transcript. One adapter instance serves one worker / session.
-  let launched: { sessionId: string; workingDir?: string; dataDir: string } | undefined;
+  let launched: LaunchedCodebuddySession | undefined;
 
   return {
     id: 'codebuddy',
@@ -256,7 +325,13 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
       // CODEBUDDY_CONFIG_DIR set on the daemon still decides where it writes.
       const inheritedEnv: NodeJS.ProcessEnv = { ...process.env };
       for (const key of envUnset ?? []) delete inheritedEnv[key];
-      launched = { sessionId: nativeId, workingDir, dataDir: codebuddyDataDir({ ...inheritedEnv, ...env }) };
+      const launchEnv = { ...inheritedEnv, ...env };
+      const launchDataDir = codebuddyDataDir(launchEnv);
+      const knownSessionIds = workingDir
+        ? codebuddyProjectSessionIds(workingDir, { CODEBUDDY_CONFIG_DIR: launchDataDir })
+        : new Set<string>();
+      knownSessionIds.add(nativeId);
+      launched = { sessionId: nativeId, workingDir, dataDir: launchDataDir, knownSessionIds, pendingResets: [] };
 
       if (!disableCliBypass) {
         args.push('--dangerously-skip-permissions');
@@ -300,14 +375,37 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
       return `codebuddy --resume ${cliSessionId ?? sessionId}`;
     },
 
+    prepareRawCommand(command) {
+      if (!launched) return command;
+      const cmd = command.trim().toLowerCase();
+      const reset = cmd === '/clear' || cmd.startsWith('/clear ') ? '/clear'
+        : cmd === '/new' || cmd.startsWith('/new ') ? '/new' : undefined;
+      if (!reset) return command;
+      const token = `botmux-reset-${randomUUID()}`;
+      // Native command-args is the original argument list followed by our
+      // token, canonicalised to single spaces. Match that complete value, not
+      // just the token, so `/clear existing-args` remains reconcilable.
+      const originalArgs = command.trim().slice(reset.length).trim().split(/\s+/).filter(Boolean).join(' ');
+      const recordedArgs = originalArgs ? `${originalArgs} ${token}` : token;
+      launched.pendingResets.push({ command: reset, token: recordedArgs });
+      return `${command} ${token}`;
+    },
+
+    resolveActiveSessionId(pty) {
+      if (!launched) return undefined;
+      followCodebuddyResetFile(launched, pty.cliCwd ?? launched.workingDir);
+      return launched.sessionId;
+    },
+
     async writeInput(pty: PtyHandle, content: string) {
       const text = sanitizeForPaste(content);
       if (!text.trim()) return { submitted: false };
       const cwd = pty.cliCwd ?? launched?.workingDir;
-      const transcript = launched && cwd
+      if (launched) followCodebuddyResetFile(launched, cwd);
+      let transcript = launched && cwd
         ? codebuddyTranscriptPath(launched.sessionId, cwd, { CODEBUDDY_CONFIG_DIR: launched.dataDir })
         : undefined;
-      const baseByte = transcript ? fileSize(transcript) : 0;
+      let baseByte = transcript ? fileSize(transcript) : 0;
 
       // One bracketed paste keeps multi-line input in one turn (CodeBuddy
       // folds big pastes into `[Pasted text #n]` but stores the full text);
@@ -326,7 +424,13 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
 
       // Slash commands are handled by the TUI and leave no user record.
       if (!transcript || text.trimStart().startsWith('/')) return;
-      const seen = () => codebuddyTranscriptHasUserMessage(transcript, baseByte, text);
+      const seen = () => {
+        if (transcript && codebuddyTranscriptHasUserMessage(transcript, baseByte, text)) return true;
+        if (!launched || !followCodebuddyInputFile(launched, cwd, text)) return false;
+        transcript = codebuddyTranscriptPath(launched.sessionId, cwd!, { CODEBUDDY_CONFIG_DIR: launched.dataDir });
+        baseByte = 0;
+        return true;
+      };
       for (let attempt = 0; attempt < 3; attempt++) {
         const deadline = Date.now() + scaleMs(800);
         while (Date.now() < deadline) {

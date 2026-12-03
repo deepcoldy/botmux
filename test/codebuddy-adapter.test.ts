@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,16 +21,23 @@ const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
 
 /** One CodeBuddy 2.188.0 user record, as the CLI appends it on submit. */
-function userRecord(text: string): string {
+function userRecord(text: string, sessionId = SID, timestamp = Date.now()): string {
   return `${JSON.stringify({
     id: '01a22c28-4b66-7eaa-ae4a-61c76bef26ce',
-    timestamp: Date.now(),
+    timestamp,
     type: 'message',
     role: 'user',
     content: [{ type: 'input_text', text }],
     providerData: { agent: 'cli' },
-    sessionId: SID,
+    sessionId,
   })}\n`;
+}
+
+function commandRecord(command: '/clear' | '/new', sessionId: string, args?: string): string {
+  return userRecord(
+    `<command-name>${command}</command-name>${args ? `<command-args>${args}</command-args>` : ''}`,
+    sessionId,
+  );
 }
 
 function settingsArg(args: string[]): Record<string, unknown> {
@@ -155,6 +162,7 @@ describe('CodeBuddy Code adapter: input submission', () => {
     const writes: string[] = [];
     let draft = '';
     let enters = 0;
+    let activeSessionId = SID;
     const pty: PtyHandle = {
       cliCwd: cwd,
       write(data: string) {
@@ -164,12 +172,21 @@ describe('CodeBuddy Code adapter: input submission', () => {
         } else if (data === '\r') {
           enters++;
           if (enters <= (opts.dropEnters ?? 0) || !draft) return;
-          if (!opts.neverRecord) appendFileSync(codebuddyTranscriptPath(SID, cwd, env), userRecord(draft));
+          if (!opts.neverRecord) {
+            const path = codebuddyTranscriptPath(activeSessionId, cwd, env);
+            mkdirSync(join(path, '..'), { recursive: true });
+            appendFileSync(path, userRecord(draft, activeSessionId));
+          }
           draft = '';
         }
       },
     };
-    return { pty, writes, enters: () => enters };
+    return {
+      pty,
+      writes,
+      enters: () => enters,
+      rotate: (sessionId: string) => { activeSessionId = sessionId; },
+    };
   }
 
   function launchedAdapter() {
@@ -236,6 +253,102 @@ describe('CodeBuddy Code adapter: input submission', () => {
     const result = await launchedAdapter().writeInput(pty, 'a\nb');
     expect(result).toMatchObject({ submitted: true });
     expect(calls).toEqual(['paste:a\nb', 'keys:Enter']);
+  });
+
+  it.each(['/clear', '/new'])('follows the unique post-launch transcript after %s and persists it in write results', async command => {
+    const composer = fakeComposer();
+    const adapter = launchedAdapter();
+    await expect(adapter.writeInput(composer.pty, 'before reset')).resolves.toMatchObject({ submitted: true, cliSessionId: SID });
+    composer.rotate(NATIVE);
+    const prepared = adapter.prepareRawCommand?.(command)!;
+    expect(prepared).toMatch(new RegExp(`^${command} botmux-reset-[0-9a-f-]+$`));
+    const token = prepared.split(' ').at(-1)!;
+    // Native /clear and /new write command-name + command-args into the next file.
+    const nextPath = codebuddyTranscriptPath(NATIVE, cwd, env);
+    writeFileSync(nextPath, commandRecord(command, NATIVE, token));
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(NATIVE);
+    await expect(adapter.writeInput(composer.pty, 'after reset')).resolves.toMatchObject({ submitted: true, cliSessionId: NATIVE });
+    expect(readFileSync(codebuddyTranscriptPath(SID, cwd, env), 'utf8')).not.toContain('after reset');
+    expect(readFileSync(nextPath, 'utf8')).toContain('after reset');
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(NATIVE);
+  });
+
+  it('matches the native command-args value when the reset already has arguments', () => {
+    const composer = fakeComposer();
+    const adapter = launchedAdapter();
+    const prepared = adapter.prepareRawCommand?.('/clear keep   this')!;
+    const token = prepared.split(' ').at(-1)!;
+    writeFileSync(codebuddyTranscriptPath(NATIVE, cwd, env), commandRecord('/clear', NATIVE, `keep this ${token}`));
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(NATIVE);
+  });
+
+  it('ignores a same-command sibling while the real reset record is lazy', () => {
+    const composer = fakeComposer();
+    const adapter = launchedAdapter();
+    const prepared = adapter.prepareRawCommand?.('/clear')!;
+    const token = prepared.split(' ').at(-1)!;
+    const siblingPath = codebuddyTranscriptPath('sibling-session', cwd, env);
+    writeFileSync(siblingPath, commandRecord('/clear', 'sibling-session', 'botmux-reset-sibling'));
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(SID);
+
+    const nextPath = codebuddyTranscriptPath(NATIVE, cwd, env);
+    writeFileSync(nextPath, commandRecord('/clear', NATIVE, token));
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(NATIVE);
+    expect(readFileSync(siblingPath, 'utf8')).not.toContain(token);
+  });
+
+  it('does not accept a bare same-command record without the unique reset argument', () => {
+    const composer = fakeComposer();
+    const adapter = launchedAdapter();
+    adapter.prepareRawCommand?.('/clear');
+    writeFileSync(codebuddyTranscriptPath(NATIVE, cwd, env), commandRecord('/clear', NATIVE));
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(SID);
+  });
+
+  it('recovers a direct-terminal reset by unique exact input, without claiming an unrelated new session', async () => {
+    const composer = fakeComposer();
+    const adapter = launchedAdapter();
+    // No prepareRawCommand: a sibling process's new file must not rotate this adapter.
+    const siblingPath = codebuddyTranscriptPath('sibling-session', cwd, env);
+    writeFileSync(siblingPath, '');
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(SID);
+
+    composer.rotate(NATIVE);
+    await expect(adapter.writeInput(composer.pty, 'after local clear')).resolves.toMatchObject({ submitted: true, cliSessionId: NATIVE });
+    expect(readFileSync(codebuddyTranscriptPath(SID, cwd, env), 'utf8')).not.toContain('after local clear');
+    expect(readFileSync(codebuddyTranscriptPath(NATIVE, cwd, env), 'utf8')).toContain('after local clear');
+    expect(readFileSync(siblingPath, 'utf8')).toBe('');
+  });
+
+  it('lets recheck discover a late user record in the rotated transcript', async () => {
+    const composer = fakeComposer({ neverRecord: true });
+    const adapter = launchedAdapter();
+    composer.rotate(NATIVE);
+    const result = await adapter.writeInput(composer.pty, 'late after clear');
+    expect(result).toMatchObject({ submitted: false });
+    const nextPath = codebuddyTranscriptPath(NATIVE, cwd, env);
+    appendFileSync(nextPath, userRecord('late after clear', NATIVE));
+    const recheck = (result as { recheck?: () => unknown }).recheck!;
+    expect(recheck()).toMatchObject({ submitted: true, cliSessionId: NATIVE });
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(NATIVE);
+  });
+
+  it('fails closed on ambiguous reset candidates and ambiguous late input matches', async () => {
+    const composer = fakeComposer({ neverRecord: true });
+    const adapter = launchedAdapter();
+    composer.rotate(NATIVE);
+    adapter.prepareRawCommand?.('/clear');
+    writeFileSync(codebuddyTranscriptPath(NATIVE, cwd, env), '');
+    writeFileSync(codebuddyTranscriptPath('other-new-session', cwd, env), '');
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(SID);
+
+    const result = await adapter.writeInput(composer.pty, 'ambiguous after clear');
+    expect(result).toMatchObject({ submitted: false });
+    const recheck = (result as { recheck?: () => unknown }).recheck!;
+    appendFileSync(codebuddyTranscriptPath(NATIVE, cwd, env), userRecord('ambiguous after clear', NATIVE));
+    appendFileSync(codebuddyTranscriptPath('other-new-session', cwd, env), userRecord('ambiguous after clear', 'other-new-session'));
+    expect(recheck()).toBe(false);
+    expect(adapter.resolveActiveSessionId?.(composer.pty)).toBe(SID);
   });
 });
 
