@@ -33,13 +33,13 @@
 // The exclusion list is COMPUTED, never hardcoded: a stale literal list would
 // quietly start skipping files (or fail on files that have since been fixed).
 
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
-import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 
 let options;
 try {
@@ -243,6 +243,45 @@ const deferred = loadDeferredSet(all);
 const allRunnable = all.filter(f => !deferred.has(f));
 const skipped = all.filter(f => deferred.has(f));
 
+// Partition integrity gate (R3 review fix): the REAL content-deferred set must
+// exactly equal the checked-in Vitest-only allowlist. Enforcing this inside the
+// Bun runner — for self-check, full shards and targeted runs alike — means the
+// invariant cannot be bypassed when the guard suite file is deleted OR itself
+// becomes deferred (e.g. a future edit adds a `vi.hoisted` call to the guard,
+// so Bun skips it and the allowlist-only Vitest leg never selects it).
+// Synthetic runner fixtures (integration tests) ship no allowlist JSON; the
+// standalone scripts/check-vitest-partition.mjs CI step owns the real repo.
+const allowlistRel = 'test/vitest-only-allowlist.json';
+const allowlistPath = resolve(process.cwd(), allowlistRel);
+if (existsSync(allowlistPath)) {
+  let allowlist;
+  try {
+    allowlist = JSON.parse(readFileSync(allowlistPath, 'utf8'));
+  } catch (error) {
+    console.error(`[partition-gate] cannot parse ${allowlistRel}: ${error instanceof Error ? error.message : String(error)}`);
+    exitCleanly(1);
+  }
+  if (!Array.isArray(allowlist)) {
+    console.error(`[partition-gate] ${allowlistRel} must be a JSON array of repo-relative test paths`);
+    exitCleanly(1);
+  }
+  const partitionDiff = diffDeferredAllowlist([...deferred], allowlist);
+  if (partitionDiff.extraDeferred.length > 0 || partitionDiff.missingDeferred.length > 0 || partitionDiff.duplicateAllowlist.length > 0) {
+    console.error('[partition-gate] real Bun deferral set != test/vitest-only-allowlist.json; the two must be exactly equal:');
+    for (const file of partitionDiff.extraDeferred) {
+      console.error(`  new-deferred (Bun skips it but it is not allowlisted): ${file}`);
+    }
+    for (const file of partitionDiff.missingDeferred) {
+      console.error(`  stale-missing (allowlisted but the Bun selector now runs it): ${file}`);
+    }
+    for (const file of partitionDiff.duplicateAllowlist) {
+      console.error(`  duplicate allowlist entry: ${file}`);
+    }
+    console.error('Migrate the test into the allowlist flow (test/vitest-only-allowlist.json) or fix the test/selector; do not bypass this gate.');
+    exitCleanly(1);
+  }
+}
+
 if (allRunnable.length === 0) {
   console.error('Refusing to report success: no runnable files were found. Is the test/ directory present?');
   exitCleanly(1);
@@ -293,6 +332,18 @@ if (selfCheck) {
   targetSelectionSkipped = selection.skipped;
   if (runnable.length === 0) {
     console.error(`Refusing to report success: --files-from "${options.filesFrom}" resolved to 0 runnable Bun test files`);
+    exitCleanly(1);
+  }
+  // An explicitly requested target that the runner cannot execute (content
+  // deferred or missing) must fail the leg instead of being counted as a
+  // harmless skip: otherwise a guard/canary that lost Bun eligibility would
+  // vanish from the run while the rest of the targeted files stay green.
+  if (targetSelectionSkipped.length > 0) {
+    console.error(`Refusing targeted run: ${targetSelectionSkipped.length} explicitly requested file(s) are deferred or absent from the Bun runnable set:`);
+    for (const file of targetSelectionSkipped) {
+      console.error(`  - ${file}`);
+    }
+    console.error('The CI classifier must only target Bun-runnable files; a skipped explicit target means the partition/allowlist is stale.');
     exitCleanly(1);
   }
 } else {

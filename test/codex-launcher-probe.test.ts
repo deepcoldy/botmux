@@ -51,8 +51,17 @@ describe('Codex launcher probes', () => {
   });
 
   it('leaves the process-discovery contract of other CLIs unchanged', () => {
+    // The Codex argv filter is gated to targetCliId === 'codex' and must not
+    // be applied to another CLI. `cloud` is a Codex non-interactive command
+    // but not a TRAE root command: with the target gate intact the TRAE search
+    // still selects 200, while removing the Codex target gate would classify
+    // this argv as non-interactive and make the assertion fail. TRAE's own
+    // non-interactive classification (including `debug models`) is covered in
+    // traex-leaf-pid.test.ts.
     expect(findLaunchedCliPid(100, 'traex', 6, {
-      ...candidates(['debug', 'models']), commOf: () => 'traex',
+      ...candidates([]),
+      commOf: () => 'traex',
+      cmdlineOf: () => ['/opt/traex', 'cloud'],
     })).toBe(200);
   });
 
