@@ -25,8 +25,9 @@ function oldRow(value: any) { return Object.values(value.state.records).find((ro
 function pending(value: any) {
   const row = oldRow(value);
   expect(value.intent, 'retry responsibility must be fsynced, not only an in-memory timer or wider rescan').toMatchObject({ version: 1, status: 'pending', binding: value.binding ?? { runId: 'settlement-original', attemptId: 'work#001/attempts/001' }, grant: { receiverBot: 'durable_settlement', subjectId: row.sessionId, requestId: row.inFlight[0]?.id ?? row.history[0]?.id, ownerEpoch: row.ownerEpoch }, leaseIdentity: row.leaseIdentity });
-  expect(value.originalGrant, 'the original token must be independently observed before native init, not inferred from a released row').toMatchObject({
-    receiverBot: 'durable_settlement', subjectId: row.sessionId, token: expect.any(String), ownerEpoch: row.ownerEpoch,
+  expect(typeof value.originalGrant?.token).toBe('string');
+  expect(value.originalGrant).toMatchObject({
+    receiverBot: 'durable_settlement', subjectId: row.sessionId, ownerEpoch: row.ownerEpoch,
   });
   expect(value.intent.grant).toEqual(value.originalGrant);
   expect(value.intent.terminalProof).toMatch(/^[a-f0-9]{64}$/);
@@ -37,6 +38,10 @@ function recovered(value: any) {
   expect(oldRow(value).history).toHaveLength(1); expect(oldRow(value).terminalProof).toBe(value.intent.terminalProof);
   expect(value.native.filter((event: any) => event.type === 'native_input' && event.attemptDir.includes('/settlement-original/'))).toHaveLength(1);
 }
+
+// chmod-based denial is real for the non-root CI runner, but root bypasses it
+// with CAP_DAC_OVERRIDE. Do not turn that host capability into a product red.
+const itWithPermissionFault = process.platform === 'win32' || process.getuid?.() === 0 ? it.skip : it;
 
 describe('durable settlement responsibility across process owner exit', () => {
   for (const verdict of ['success', 'failed', 'blocked', 'cancelled']) it(`persists exact pending responsibility before failed SQLite release; durable ${verdict}`, async () => {
@@ -70,12 +75,12 @@ describe('durable settlement responsibility across process owner exit', () => {
 
   it('rejects a corrupted pending-intent token against the independently observed original grant after SQL release', async () => {
     const f = fixture('exact-grant-assertion'); const seed = await stage(f, 'seed-prefix', { prefix: 'release' });
-    pending(seed); expect(oldRow(seed).token).toBeUndefined(); expect(seed.originalGrant.token).toEqual(expect.any(String));
+    pending(seed); expect(oldRow(seed).token).toBeUndefined(); expect(typeof seed.originalGrant.token).toBe('string');
     const corrupt = structuredClone(seed); corrupt.intent.grant.token = 'not-the-original-grant';
     expect(() => pending(corrupt)).toThrow();
   }, 25000);
 
-  it('real persistent-intent write failure holds capacity and leaves cleanup for a fresh owner', async () => {
+  itWithPermissionFault('real persistent-intent write failure holds capacity and leaves cleanup for a fresh owner', async () => {
     const f = fixture('write-failure'); const seed = await stage(f, 'seed-write-fault');
     expect(seed.faulted.intent).toBeNull(); expect(oldRow(seed.faulted).token).toBeTruthy(); expect(oldRow(seed.faulted).history).toHaveLength(0);
     expect(seed.faulted.fence.status).toBe('dead'); recovered(await stage(f, 'recover'));

@@ -1,7 +1,6 @@
 // Bounded process stages for durable settlement and prefix recovery.
 // Real facade, SQLite, journal, pool and worker-fence provider throughout.
 import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
 import { join, dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
@@ -47,6 +46,11 @@ const provider = createBotmuxAttemptLeaseProvider();
 const observedProvider: AttemptLeaseProvider = { ...provider, drainExternallyOwned(exact) {
   const result = provider.drainExternallyOwned(exact);
   if (result.status !== 'closed') return result;
+  // A stable cross-runtime prefix: the pending artifact has already completed
+  // its file+parent fsync, while SQL release and provider finalization have not.
+  if (spec.stage === 'seed-prefix' && spec.prefix === 'pending' && intent()?.status === 'pending') {
+    save({ prefix: 'pending', ...facts() }); process.exit(0);
+  }
   return { status: 'closed', finalizeAfterProof() {
     if (spec.stage === 'seed-prefix' && spec.prefix === 'release') { save({ prefix: 'release', ...facts() }); process.exit(0); }
     result.finalizeAfterProof();
@@ -75,17 +79,6 @@ const safety = setTimeout(() => { for (const child of children) if (child.connec
 
 if (spec.stage.startsWith('seed')) {
   let blocker: DatabaseSync | undefined;
-  if (spec.stage === 'seed-prefix' && spec.prefix === 'pending') {
-    // Delegate the real fsync, then exit only after the pending artifact and its
-    // directory entry are durable. No product source instrumentation.
-    const original = fs.fsyncSync;
-    fs.fsyncSync = fd => {
-      original(fd);
-      const path = fs.readlinkSync(`/proc/self/fd/${fd}`);
-      if (path === binding.attemptDir && intent()?.status === 'pending') { save({ prefix: 'pending', ...facts() }); process.exit(0); }
-    };
-    syncBuiltinESMExports();
-  }
   const capacity = spec.stage === 'seed-prefix' ? createBotmuxExecutionCapacityPort(APP, { leaseProvider: observedProvider }) : undefined;
   const cancel = new AbortController(); const nativePool = pool(spec.verdict === 'cancelled');
   const running = runWorkflow(dag, { runNode: nativePool.runNode, resolveBotSnapshot: snapshot, attemptLeaseProvider: spec.stage === 'seed-prefix' ? observedProvider : provider, ...(capacity ? { executionCapacity: capacity } : {}), validateManifest: async (path, dir) => {
