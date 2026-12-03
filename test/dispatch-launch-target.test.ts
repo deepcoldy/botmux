@@ -18,6 +18,8 @@ import { createDispatchLaunchAdmissionStore } from '../src/core/dispatch-launch-
 import { createDispatchLaunchOperationStore } from '../src/core/dispatch-launch-operation-store.js';
 import { createDispatchLaunchSourceCoordinator } from '../src/core/dispatch-launch-source.js';
 import { createDispatchLaunchTargetCoordinator } from '../src/core/dispatch-launch-target.js';
+import { resolveDispatchLaunchIdentity } from '../src/core/dispatch-launch-identity.js';
+import type { BotConfig } from '../src/bot-registry.js';
 
 const DISPATCH_ID = `dl_${'1'.repeat(32)}`;
 const SHA = `sha256:${'a'.repeat(64)}`;
@@ -47,6 +49,7 @@ function setup(
   resolveTopicStart?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveTopicStart'],
   defaults = false,
   defaultsPolicy?: Pick<DispatchLaunchPolicyV1, 'enabled' | 'allowedSourceAppIds'>,
+  identityOverride?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveIdentity'],
 ) {
   const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-target-'));
   const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
@@ -72,7 +75,8 @@ function setup(
     target: defaults
       ? { larkAppId: 'cli_target', cliId: 'claude-code', ...(defaultsPolicyConfig ? { policy: defaultsPolicyConfig } : {}) }
       : { larkAppId: 'cli_target', cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high', policy },
-    resolveTopicStart, operationStore, admissionStore, now, resolveIdentity: () => defaults ? { ...identity, cliId: 'claude-code' } : identity,
+    resolveTopicStart, operationStore, admissionStore, now,
+    resolveIdentity: identityOverride ?? (() => defaults ? { ...identity, cliId: 'claude-code' } : identity),
     resolveWorkingDir: () => '/repo', resolveChatType: async () => 'group', capacityAvailable: () => true,
     resolveSourceOpenId: async () => 'ou_source',
     authorizeTalk: effects.authorizeTalk,
@@ -179,6 +183,41 @@ describe('dispatch launch target coordinator', () => {
     const result = await coordinator.start(start);
     expect(result).toMatchObject({ ok: true, operation: { state: 'awaiting_proof' } });
     expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      label: 'Claude config profile',
+      before: { cliId: 'claude-code', cliConfigDir: '/profile/a' },
+      after: { cliConfigDir: '/profile/b' },
+    },
+    {
+      label: 'DSH runtime variant',
+      before: { cliId: 'dsh', dshRuntime: 'official' },
+      after: { dshRuntime: 'tui' },
+    },
+  ])('rejects a $label change between prepare and start', async ({ before, after }) => {
+    let liveBot = { larkAppId: 'cli_target', backendType: 'pty', ...before } as BotConfig;
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, effects } = setup(
+      check, true, undefined,
+      targetDefaults => resolveDispatchLaunchIdentity(liveBot, targetDefaults),
+    );
+    const prepared = await coordinator.prepare(req, { sourceProofVerified: true });
+    if (!prepared.ok || prepared.operation.state !== 'prepared') {
+      throw new Error(`prepare failed: ${JSON.stringify(prepared)}`);
+    }
+    start.policyDigest = prepared.operation.launchIdentity.policyDigest;
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest(prepared.operation.launchIdentity);
+
+    liveBot = { ...liveBot, ...after } as BotConfig;
+    await expect(coordinator.start(start)).resolves.toMatchObject({
+      ok: true,
+      operation: { state: 'failed', errorCode: 'LAUNCH_IDENTITY_CHANGED' },
+    });
+    expect(effects.worker).not.toHaveBeenCalled();
   });
 
   it('pins an existing topic and the verified directory through duplicate deliveries', async () => {

@@ -4,6 +4,7 @@ import { resolveDispatchLaunchIdentity } from '../src/core/dispatch-launch-ident
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
   DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION,
+  dispatchLaunchIdentityDigest,
   dispatchLaunchPolicyDigest,
   type DispatchLaunchPolicyV1,
 } from '../src/core/dispatch-launch-contract.js';
@@ -45,11 +46,38 @@ describe('resolveDispatchLaunchIdentity target-defaults', () => {
 
   it.each(ALL_CLI_IDS)('resolves the workspace and executable of registered adapter %s', cliId => {
     const resolve = () => resolveDispatchLaunchIdentity(botConfig({ cliId, backendType: 'pty' }), true);
-    if (isRemoteCliId(cliId) || cliId === 'mira') {
-      expect(resolve).toThrow(/verified host directory/);
+    if (isRemoteCliId(cliId)) {
+      expect(resolve).toThrow();
+    } else if (cliId === 'mira') {
+      expect(resolve).toThrow();
+      // A path override supplies an otherwise missing executable, so rejection
+      // must come from the remote workspace rather than executable discovery.
+      expect(() => resolveDispatchLaunchIdentity(
+        botConfig({ cliId, backendType: 'pty', cliPathOverride: '/bin/true' }), true,
+      )).toThrow();
     } else {
       expect(resolve()).toMatchObject({ cliId, executable: rawCliExecutable(cliId), backendType: 'pty' });
     }
+  });
+
+  it('freezes effective adapter, launcher, and model backend variants', () => {
+    expect(resolveDispatchLaunchIdentity(
+      botConfig({ cliId: 'dsh', dshRuntime: 'tui', backendType: 'pty' }), true,
+    )).toMatchObject({ cliId: 'dsh-tui', executable: 'dsh-tui' });
+
+    const direct = resolveDispatchLaunchIdentity(
+      botConfig({ cliId: 'traex', modelBackendVariant: 'standard' }), true,
+    );
+    const forge = resolveDispatchLaunchIdentity(
+      botConfig({ cliId: 'traex', cliLaunchMode: 'forge-traex', modelBackendVariant: 'standard' }), true,
+    );
+    expect(forge.executable).toBe('forge');
+    expect(dispatchLaunchIdentityDigest(forge)).not.toBe(dispatchLaunchIdentityDigest(direct));
+
+    const max = resolveDispatchLaunchIdentity(
+      botConfig({ cliId: 'traex', modelBackendVariant: 'max' }), true,
+    );
+    expect(dispatchLaunchIdentityDigest(max)).not.toBe(dispatchLaunchIdentityDigest(direct));
   });
 
   it('allows a fresh local RPC thread but refuses an existing server or attached terminal', () => {

@@ -5,7 +5,7 @@ import { config } from '../config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
-import { rawCliExecutable, createCliAdapterSync } from '../adapters/cli/registry.js';
+import { rawCliExecutable, createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
@@ -33,19 +33,24 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
     cliId: bot.cliId, cliRuntime: bot.cliRuntime, cliPathOverride: bot.cliPathOverride,
     context: 'dispatch launch target',
   });
+  const effectiveCliId = resolveEffectiveCliId(bot.cliId, bot.dshRuntime);
   const backendType = resolvePairedSpawnBackendType(
     bot.cliId, undefined, bot.backendType, config.daemon.backendType,
   );
   if (!(DISPATCH_LAUNCH_BACKEND_TYPES as readonly string[]).includes(backendType)) {
     throw new Error(`backend ${backendType} cannot start a fresh worker in the verified host directory`);
   }
-  if (targetDefaults && createCliAdapterSync(bot.cliId, bot.cliPathOverride).remoteWorkspace) {
-    throw new Error(`adapter ${bot.cliId} runs tasks in a remote workspace, outside the verified host directory`);
+  if (targetDefaults && createCliAdapterSync(effectiveCliId, bot.cliPathOverride, {
+    configDir: bot.cliConfigDir,
+  }).remoteWorkspace) {
+    throw new Error(`adapter ${effectiveCliId} runs tasks in a remote workspace, outside the verified host directory`);
   }
-  const executable = runtime?.executable ?? rawCliExecutable(bot.cliId, bot.cliPathOverride);
-  if (!executable) throw new Error(`no local executable for adapter ${bot.cliId}`);
+  const executable = bot.cliLaunchMode === 'forge-traex'
+    ? 'forge'
+    : runtime?.executable ?? rawCliExecutable(effectiveCliId, bot.cliPathOverride);
+  if (!executable) throw new Error(`no local executable for adapter ${effectiveCliId}`);
   return {
-    cliId: bot.cliId,
+    cliId: effectiveCliId,
     // A default Claude Code bot has no structured runtime descriptor (the
     // adapter resolves its bin at spawn); hash the absent snapshot as null so
     // the identity freeze does not throw on canonicalJson(undefined).
@@ -56,7 +61,14 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
     codexRpcInput,
     existingAppServer: false,
     botConfigDigest: digest({
-      cliId: bot.cliId, cliRuntime: snapshotCliRuntime(runtime), wrapperCli: bot.wrapperCli ?? null,
+      cliId: bot.cliId,
+      effectiveCliId,
+      cliRuntime: snapshotCliRuntime(runtime),
+      cliConfigDir: bot.cliConfigDir ?? null,
+      wrapperCli: bot.wrapperCli ?? null,
+      cliLaunchMode: bot.cliLaunchMode ?? null,
+      dshRuntime: bot.cliId === 'dsh' ? bot.dshRuntime ?? 'official' : null,
+      modelBackendVariant: bot.modelBackendVariant ?? null,
       backendType, model: bot.model ?? null, reasoningEffort: bot.reasoningEffort ?? null,
       workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
     }),
