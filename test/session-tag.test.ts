@@ -1640,3 +1640,85 @@ describe('command /tag clear via durable submit lane (stack P2 fixes)', () => {
     expect(submitPayload.working_dir).toBe('/resolved/ladder');
   });
 });
+
+// R6（Kimi R5 review 6172001765，方案①）：降级 lane 拆除后，session 级
+// quarantine 必须拦住后续人工点击创建的新 lane，直到旧进程组有退出证据。
+describe('R6 session quarantine gates post-degradation clicks on group exit', () => {
+  const cfg = { optionsCommand: 'opts', submitCommand: 'submit', timeoutMs: 1000 };
+  const tick = async (n = 12) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 0)); };
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(r => { resolve = r; });
+    return { promise, resolve };
+  }
+
+  function setup(waitGroupGone: (pgid: number) => Promise<boolean>) {
+    const session = baseSession({ sessionTag: stateFor() });
+    const first = deferred<{ ok: boolean; timedOut?: boolean; processGroupStillAlive?: boolean; processGroupId?: number }>();
+    const secondRun = vi.fn(async () => ({ ok: true }));
+    const run = vi.fn((_command: string, payload: { seq?: number }) =>
+      (payload.seq === 1 ? first.promise : secondRun()));
+    const patchCard = vi.fn(async () => {});
+    const persist = vi.fn();
+    const deps = {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: () => false,
+      getConfig: () => cfg,
+      persist,
+      run,
+      submitEnv: { sleep: async () => {}, patchCard, waitGroupGone },
+    };
+    const click = (option: string) => handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: session.sessionTag!.nonce, action: SESSION_TAG_PICK_ACTION },
+      option, operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, deps);
+    return { session, first, run, secondRun, patchCard, waitGroupGone: deps.submitEnv.waitGroupGone, click };
+  }
+
+  it('waits for group-exit evidence before starting the post-degradation submit, then delivers it', async () => {
+    let releaseWait!: (gone: boolean) => void;
+    const groupWait = new Promise<boolean>(r => { releaseWait = r; });
+    const ctx = setup(vi.fn(async (_pgid: number) => groupWait));
+
+    ctx.click('recA'); // seq=1 在途
+    await vi.waitFor(() => expect(ctx.run).toHaveBeenCalledOnce());
+    ctx.click('recB'); // seq=2 排队
+    await tick();
+    ctx.first.resolve({ ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: 424242 });
+    await tick();
+    // R5 降级结算完成、lane 拆除；seq=2 标记 failed。
+    expect(ctx.run).toHaveBeenCalledTimes(1);
+    expect(ctx.session.sessionTag).toMatchObject({ seq: 2, failedSeq: 2 });
+
+    // 降级结算后的再次点击 → seq=3，新 lane 必须被 quarantine 门拦住。
+    ctx.click('recA');
+    await tick();
+    expect(ctx.session.sessionTag!.seq).toBe(3);
+    expect(ctx.waitGroupGone).toHaveBeenCalledWith(424242);
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+
+    // 旧组退出证据到达 → 门放行，seq=3 提交启动并成功送达。
+    releaseWait(true);
+    await tick();
+    expect(ctx.secondRun).toHaveBeenCalledOnce();
+    expect(ctx.session.sessionTag!.submittedSeq).toBe(3);
+  });
+
+  it('fails the new submit without starting it when the quarantined group is still alive', async () => {
+    const ctx = setup(vi.fn(async () => false));
+    ctx.click('recA');
+    await vi.waitFor(() => expect(ctx.run).toHaveBeenCalledOnce());
+    ctx.click('recB');
+    await tick();
+    ctx.first.resolve({ ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: 424243 });
+    await tick();
+    expect(ctx.run).toHaveBeenCalledTimes(1);
+
+    ctx.click('recA'); // seq=3
+    await tick();
+    expect(ctx.waitGroupGone).toHaveBeenCalledWith(424243);
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+    expect(ctx.session.sessionTag).toMatchObject({ seq: 3, failedSeq: 3 });
+    expect(ctx.session.sessionTag!.submittedSeq).toBeUndefined();
+  });
+});

@@ -21,7 +21,7 @@ import { localeForBot, t, type Locale } from '../i18n/index.js';
 import { buildSessionTagCard } from '../im/lark/card-builder.js';
 import { MessageUpdateExpiredError, MessageWithdrawnError, updateMessage } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
-import { runJsonStdinCommand } from './hook-runner.js';
+import { runJsonStdinCommand, waitForProcessGroupGone } from './hook-runner.js';
 import * as sessionStore from './session-store.js';
 import {
   SESSION_TAG_CHILD_ACTION,
@@ -221,6 +221,9 @@ export interface SessionTagSubmitEnv {
   /** 原地更新卡片（显示 同步中 / 已同步 / 同步失败）。 */
   patchCard: (larkAppId: string, messageId: string, cardJson: string) => Promise<unknown>;
   sleep: (ms: number) => Promise<void>;
+  /** Test seam: wait for a quarantined process group to exit. Production uses
+   *  the hook-runner group-gone poller. */
+  waitGroupGone?: (pgid: number) => Promise<boolean>;
 }
 
 const defaultSubmitEnv: SessionTagSubmitEnv = {
@@ -285,6 +288,17 @@ function releaseSubmitSlot(): void {
  */
 const submitLanes = new Map<string, SubmitLane>();
 
+/**
+ * Session-level quarantine: sessionId → pgid of a submit command's process
+ * group that survived SIGKILL+cap. After the degraded lane is torn down, a
+ * later click creates a fresh lane; its run waits here until the group is
+ * observed gone, so the new provider write cannot race the still-writing old
+ * group. The entry is removed once the group exits; a daemon restart clears the
+ * map (the detached group has normally been reaped by then, and payload seq
+ * dedupe is the backstop).
+ */
+const groupQuarantine = new Map<string, number>();
+
 function enqueueSubmit(job: SubmitJob): void {
   const lane = submitLanes.get(job.sessionId);
   if (lane) {
@@ -306,6 +320,23 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
   try {
     for (;;) {
       const job = lane.running;
+      // Session quarantine gate: a previous submit's group survived SIGKILL.
+      // Wait for exit evidence before any new provider run for this session.
+      const quarantinedPgid = groupQuarantine.get(sessionId);
+      if (quarantinedPgid !== undefined) {
+        const waitGone = job.env.waitGroupGone ?? waitForProcessGroupGone;
+        const gone = await waitGone(quarantinedPgid);
+        if (gone) {
+          groupQuarantine.delete(sessionId);
+        } else {
+          // The group is still unkillable after the bounded wait: do not race
+          // it. Settle this job failed and tear the lane down; the quarantine
+          // entry stays so the next click retries the exit wait.
+          logger.warn(`${tag} quarantined group ${quarantinedPgid} still alive; failing submit #${job.seq} without starting`);
+          await settleSubmit(job, 'failed');
+          break;
+        }
+      }
       let ok = false;
       let groupStillAlive = false;
       for (let attempt = 1; attempt <= SESSION_TAG_SUBMIT_ATTEMPTS && !lane.pending; attempt++) {
@@ -328,6 +359,7 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
             // Retrying would race that write; mark the degraded guarantee and
             // stop the lane below so a queued newer job never starts against it.
             groupStillAlive = true;
+            if (result.processGroupId !== undefined) groupQuarantine.set(sessionId, result.processGroupId);
             logger.warn(`${tag} submit #${job.seq} left its process group alive after SIGKILL; lane stops without advancing`);
             break;
           }
