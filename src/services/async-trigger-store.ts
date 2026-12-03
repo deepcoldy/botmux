@@ -524,6 +524,19 @@ export function lookup(sessionId: string, triggerId?: string): {
   return { triggerId: resolved, result, ownerLarkAppId: file.ownerLarkAppId };
 }
 
+/** True when the session's async-trigger file owned by `ownerLarkAppId`
+ *  contains at least one trigger record other than `excludeTriggerId`. */
+export function hasOtherOwnedTrigger(
+  sessionId: string,
+  excludeTriggerId: string,
+  ownerLarkAppId: string,
+): boolean {
+  if (!ownerLarkAppId) return false;
+  const file = load(sessionId);
+  if (file.ownerLarkAppId !== ownerLarkAppId) return false;
+  return Object.keys(file.results).some(id => id !== excludeTriggerId);
+}
+
 /** STRICT variant of `lookup`: ONLY a genuinely absent file (ENOENT) or an
  *  absent trigger id yields `undefined`. A present-but-unreadable file
  *  (EIO/EACCES), corrupt JSON, or invalid shape THROWS. Use this wherever a

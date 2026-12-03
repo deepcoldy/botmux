@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -12,9 +12,18 @@ import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/
 import * as sessionStore from '../src/services/session-store.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as idempotencyStore from '../src/services/idempotency-store.js';
+import * as groupsStore from '../src/services/groups-store.js';
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
-import { reconcileIdempotencyLeasesOnBoot } from '../src/core/trigger-session.js';
-import type { DaemonSession } from '../src/core/types.js';
+import {
+  acquireDeviceIsolationFreeze,
+  releaseDeviceIsolationFreeze,
+  resetDeviceIsolationActivationForTest,
+} from '../src/core/device-isolation-activation.js';
+import {
+  convergeIdempotentAsyncTurnOnWorkerExit,
+  reconcileIdempotencyLeasesOnBoot,
+} from '../src/core/trigger-session.js';
+import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 
 const app = 'local_admission_test';
 const gib = 1024 ** 3;
@@ -24,6 +33,7 @@ let handle: IpcServerHandle | undefined;
 let journal: ReturnType<typeof outputDeliveryJournal> | undefined;
 
 afterEach(async () => {
+  resetDeviceIsolationActivationForTest();
   await handle?.close();
   workerPool.__testOnly_setWorkerSpawner();
   workerPool.setActiveSessionsRegistry(undefined);
@@ -37,12 +47,12 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code') {
+async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code', apiOnly = true) {
   root = mkdtempSync(join(dataDir, 'trigger-admission-'));
   config.session.dataDir = root;
   sessionStore.init(app);
   vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: {
-    apiOnly: true, cliId, larkAppId: app, larkAppSecret: '', defaultWorkingDir: root,
+    apiOnly, cliId, larkAppId: app, larkAppSecret: '', defaultWorkingDir: root,
   }, botName: 'Offline', botOpenId: 'ou_bench' } as ReturnType<typeof botRegistry.getBot>);
   const onMemoryAdmissionBlocked = vi.fn();
   const suppressedReply = vi.fn(async () => '');
@@ -150,8 +160,8 @@ it.each([
   if (key) expect(await post(key)).toMatchObject({ status: 200, body: { ...failure, idempotent: true } });
 });
 
-it.each([false, true])('a marginal retry with healthy memory does not produce a host-memory terminal (launch error=%s)', async launchError => {
-  const { onMemoryAdmissionBlocked, post, poll } = await startFixture();
+it.each([false, true])('a marginal retry with healthy memory converges cleanly without a host-memory terminal (launch error=%s)', async launchError => {
+  const { onMemoryAdmissionBlocked, registry, post, poll } = await startFixture();
   const child = fakeWorker();
   const spawn = vi.fn(() => {
     if (launchError) throw new Error('unrelated fixture launch failure');
@@ -165,11 +175,30 @@ it.each([false, true])('a marginal retry with healthy memory does not produce a 
   expect(opening).toMatchObject({ status: 200, body: { action: 'queued' } });
   expect(await post('deferred-key')).toMatchObject({ status: 200, body: { action: 'queued', triggerId, idempotent: true } });
   await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 3500 });
-  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status).toBe('pending');
-  expect(await poll(sessionId, triggerId)).toMatchObject({ status: 200, body: { state: 'running' } });
   if (launchError) {
+    await vi.waitFor(async () => {
+      const read = await poll(sessionId, triggerId);
+      expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+      expect(read.body.terminalErrorCode).toBeUndefined();
+    }, { timeout: 3500 });
     expect(workerPool.findActiveBySessionId(sessionId)?.worker).toBeNull();
+    const persisted = asyncTriggerStore.lookup(sessionId, triggerId);
+    expect(persisted?.result).toMatchObject({ status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown' });
+    expect(persisted?.result.terminalErrorCode).toBeUndefined();
+    const retry = await post('deferred-key');
+    expect(retry).toMatchObject({ status: 200, body: { ok: false, state: 'failed', triggerId, errorCode: 'no_output', idempotent: true } });
+    expect(retry.body.terminalErrorCode).toBeUndefined();
+    expect(spawn).toHaveBeenCalledOnce();
+    registry.clear();
+    const postRestartPoll = await poll(sessionId, triggerId);
+    expect(postRestartPoll).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+    expect(postRestartPoll.body.terminalErrorCode).toBeUndefined();
+    const postRestartRetry = await post('deferred-key');
+    expect(postRestartRetry).toMatchObject({ status: 200, body: { ok: false, state: 'failed', triggerId, errorCode: 'no_output', idempotent: true } });
+    expect(postRestartRetry.body.terminalErrorCode).toBeUndefined();
   } else {
+    expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status).toBe('pending');
+    expect(await poll(sessionId, triggerId)).toMatchObject({ status: 200, body: { state: 'running' } });
     expect(onMemoryAdmissionBlocked).not.toHaveBeenCalled();
     const ds = workerPool.findActiveBySessionId(sessionId)!;
     expect(ds.worker).toBe(child);
@@ -177,6 +206,167 @@ it.each([false, true])('a marginal retry with healthy memory does not produce a 
     workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'DONE', lastUuid: triggerId, turnId: triggerId }, 'test', 0);
     expect(await poll(sessionId, triggerId)).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'DONE' } } });
   }
+});
+
+it('converges to durable dispatch_unknown when marginal re-entry recursive forkWorker returns false', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { registry, post, poll } = await startFixture();
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValueOnce(memoryAvailable(3900)).mockReturnValue(memoryAvailable(8192));
+  const opening = await post('reentry-false-key');
+  const { sessionId } = opening.body.target;
+  const { triggerId } = opening.body;
+  expect(opening).toMatchObject({ status: 200, body: { action: 'queued' } });
+  expect(await post('reentry-false-key')).toMatchObject({ status: 200, body: { action: 'queued', triggerId, idempotent: true } });
+  // Activate feedback maintenance during the marginal defer window so the
+  // recursive forkWorker re-entry hits its maintenance guard and returns false.
+  writeFileSync(join(root!, 'feedback-maintenance.json'), JSON.stringify({
+    migrationId: 'mig-reentry-false', state: 'draining', generation: 1, participants: [], blockers: [],
+  }));
+  await vi.waitFor(async () => {
+    const read = await poll(sessionId, triggerId);
+    expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+    expect(read.body.terminalErrorCode).toBeUndefined();
+  }, { timeout: 3500 });
+  expect(spawn).not.toHaveBeenCalled();
+  const persisted = asyncTriggerStore.lookup(sessionId, triggerId);
+  expect(persisted?.result).toMatchObject({ status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown' });
+  expect(persisted?.result.terminalErrorCode).toBeUndefined();
+  const retry = await post('reentry-false-key');
+  expect(retry).toMatchObject({ status: 200, body: { ok: false, state: 'failed', triggerId, errorCode: 'no_output', idempotent: true } });
+  expect(retry.body.terminalErrorCode).toBeUndefined();
+  registry.clear();
+  expect(await poll(sessionId, triggerId)).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+  expect(await post('reentry-false-key')).toMatchObject({ status: 200, body: { ok: false, state: 'failed', triggerId, errorCode: 'no_output', idempotent: true } });
+});
+
+it('retries persistence on poll and same-key retry when marginal re-entry launch failure hits unavailable storage', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { post, poll } = await startFixture();
+  const spawn = vi.fn(() => { throw new Error('spawn boom under unavailable store'); });
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValueOnce(memoryAvailable(3900)).mockReturnValue(memoryAvailable(8192));
+  const failingStore = vi.spyOn(asyncTriggerStore, 'recordFailedStrict').mockImplementation(() => {
+    throw new Error('fixture storage unavailable');
+  });
+  const opening = await post('reentry-store-fault-key');
+  const { sessionId } = opening.body.target;
+  const { triggerId } = opening.body;
+  expect(opening).toMatchObject({ status: 200, body: { action: 'queued' } });
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 3500 });
+  await vi.waitFor(async () => {
+    const unavailable = await poll(sessionId, triggerId);
+    expect(unavailable).toMatchObject({ status: 500, body: { ok: false, errorCode: 'trigger_failed', triggerId } });
+    expect(unavailable.body.state).toBeUndefined();
+  }, { timeout: 3500 });
+  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status).toBe('pending');
+  const retryUnavailable = await post('reentry-store-fault-key');
+  expect(retryUnavailable).toMatchObject({ status: 500, body: { ok: false, errorCode: 'trigger_failed', triggerId } });
+  expect(retryUnavailable.body.state).toBeUndefined();
+
+  failingStore.mockRestore();
+  const converged = await poll(sessionId, triggerId);
+  expect(converged).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+  expect(converged.body.terminalErrorCode).toBeUndefined();
+  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result).toMatchObject({
+    status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+  });
+  const retryConverged = await post('reentry-store-fault-key');
+  expect(retryConverged).toMatchObject({ status: 200, body: { ok: false, state: 'failed', triggerId, errorCode: 'no_output', idempotent: true } });
+  expect(retryConverged.body.terminalErrorCode).toBeUndefined();
+  expect(spawn).toHaveBeenCalledOnce();
+});
+
+it('converges only the failed deferred turn without harming a sibling live turn on the same virtual session', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { post, poll } = await startFixture();
+  const childB = fakeWorker();
+  const spawn = vi.fn(() => childB);
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900)) // A initial: marginal -> defer
+    .mockReturnValue(memoryAvailable(8192)); // B + A recheck: allowed
+  const opening = await post('sibling-isolation-a');
+  const { sessionId } = opening.body.target;
+  const triggerA = opening.body.triggerId;
+  expect(opening).toMatchObject({ status: 200, body: { action: 'queued' } });
+  // Sibling turn B spawns a healthy live worker on the same virtual session.
+  const sibling = await post('sibling-isolation-b', sessionId);
+  const triggerB = sibling.body.triggerId;
+  expect(sibling).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId } } });
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 3500 });
+  // Activate maintenance before A's recheck runs so A's live-worker sendWorkerInput
+  // returns false while B's worker keeps running untouched.
+  writeFileSync(join(root!, 'feedback-maintenance.json'), JSON.stringify({
+    migrationId: 'mig-sibling-route-false', state: 'draining', generation: 1, participants: [], blockers: [],
+  }));
+  await vi.waitFor(async () => {
+    const readA = await poll(sessionId, triggerA);
+    expect(readA).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId: triggerA, errorCode: 'no_output' } });
+    expect(readA.body.terminalErrorCode).toBeUndefined();
+  }, { timeout: 3500 });
+  expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result).toMatchObject({
+    status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+  });
+  expect(await post('sibling-isolation-a')).toMatchObject({
+    status: 200, body: { ok: false, state: 'failed', triggerId: triggerA, errorCode: 'no_output', idempotent: true },
+  });
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  expect(ds.worker).toBe(childB);
+  expect(await poll(sessionId, triggerB)).toMatchObject({ status: 200, body: { state: 'running', triggerId: triggerB } });
+  workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'SIBLING_DONE', lastUuid: triggerB, turnId: triggerB }, 'test', 0);
+  expect(await poll(sessionId, triggerB)).toMatchObject({
+    status: 200, body: { state: 'completed', triggerId: triggerB, output: { content: 'SIBLING_DONE' } },
+  });
+});
+
+it('converges a dormant follow-up turn when marginal re-entry spawn throws without disturbing an earlier completed turn', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { post, poll } = await startFixture();
+  const child1 = fakeWorker();
+  let shouldThrow = false;
+  const spawn = vi.fn(() => {
+    if (shouldThrow) throw new Error('dormant followup re-entry spawn failed');
+    return child1;
+  });
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  const checkAdmission = vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+  const first = await post('dormant-first-key');
+  const { sessionId } = first.body.target;
+  const firstTriggerId = first.body.triggerId;
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'FIRST_DONE', lastUuid: firstTriggerId, turnId: firstTriggerId }, 'test', 0);
+  expect(await poll(sessionId, firstTriggerId)).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'FIRST_DONE' } } });
+
+  // Simulate worker going dormant (idle-suspended / exited), then post a keyed
+  // follow-up turn under marginal memory whose re-entry spawn throws.
+  ds.worker = null;
+  shouldThrow = true;
+  checkAdmission.mockReturnValueOnce(memoryAvailable(3900)).mockReturnValue(memoryAvailable(8192));
+  const followup = await post('dormant-followup-key', sessionId);
+  const followupId = followup.body.triggerId;
+  expect(followup).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId } } });
+  expect(await post('dormant-followup-key', sessionId)).toMatchObject({
+    status: 200, body: { action: 'queued', triggerId: followupId, idempotent: true },
+  });
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2), { timeout: 3500 });
+  await vi.waitFor(async () => {
+    const read = await poll(sessionId, followupId);
+    expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId: followupId, errorCode: 'no_output' } });
+    expect(read.body.terminalErrorCode).toBeUndefined();
+  }, { timeout: 3500 });
+  expect(asyncTriggerStore.lookup(sessionId, followupId)?.result).toMatchObject({
+    status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+  });
+  expect(await post('dormant-followup-key', sessionId)).toMatchObject({
+    status: 200, body: { ok: false, state: 'failed', triggerId: followupId, errorCode: 'no_output', idempotent: true },
+  });
+  expect(spawn).toHaveBeenCalledTimes(2);
+  expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+  expect(await poll(sessionId, firstTriggerId)).toMatchObject({
+    status: 200, body: { state: 'completed', triggerId: firstTriggerId, output: { content: 'FIRST_DONE' } },
+  });
 });
 
 it('the previous refused lease does not retire a session that completed a later explicit turn', async () => {
@@ -233,4 +423,349 @@ it('a sibling turn that wins a live worker during the marginal defer window does
   }, { timeout: 6000, interval: 300 });
   expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result.status).toBe('failed');
   expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+});
+
+it('boot reconcile preserves a virtual session used by a later or sibling turn after a fresh deferred launch failure', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { closeSession, registry, post, poll } = await startFixture();
+  const child = fakeWorker();
+  let failSpawn = true;
+  const spawn = vi.fn(() => {
+    if (failSpawn) throw new Error('initial marginal re-entry spawn failure');
+    return child;
+  });
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  const checkAdmission = vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+  const opening = await post('boot-keep-fresh-key');
+  const { sessionId } = opening.body.target;
+  const triggerA = opening.body.triggerId;
+  await vi.waitFor(async () => {
+    expect(await poll(sessionId, triggerA)).toMatchObject({ status: 200, body: { state: 'failed', errorCode: 'no_output' } });
+  }, { timeout: 3500 });
+
+  failSpawn = false;
+  checkAdmission.mockReturnValue(memoryAvailable(8192));
+  const later = await post('boot-keep-later-key', sessionId);
+  const triggerB = later.body.triggerId;
+  expect(later).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId } } });
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'LATER_OK', lastUuid: triggerB, turnId: triggerB }, 'test', 0);
+  expect(await poll(sessionId, triggerB)).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'LATER_OK' } } });
+
+  registry.clear();
+  const quarantined = await reconcileIdempotencyLeasesOnBoot(app, 'different-boot');
+  expect(quarantined.has(sessionId)).toBe(false);
+  expect(closeSession).not.toHaveBeenCalled();
+  expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+  expect(await poll(sessionId, triggerA)).toMatchObject({ status: 200, body: { state: 'failed', errorCode: 'no_output' } });
+  expect(await poll(sessionId, triggerB)).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'LATER_OK' } } });
+});
+
+it('converges a dormant real-chat async follow-up during marginal defer and re-entry launch failure', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { registry, post, poll } = await startFixture('claude-code', false);
+  vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+  const spawn = vi.fn(() => { throw new Error('real-chat dormant spawn failure'); });
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  const session = sessionStore.createSession(
+    'oc_real_group_4411',
+    'om_real_root_4411',
+    'Real chat dormant session',
+    'group',
+    'thread',
+  );
+  session.workingDir = root!;
+  session.cliId = 'claude-code';
+  sessionStore.updateSession(session);
+  const ds: DaemonSession = {
+    session,
+    worker: null,
+    workerPort: null,
+    workerToken: null,
+    chatId: session.chatId,
+    chatType: 'group',
+    larkAppId: app,
+    scope: 'thread',
+    hasHistory: true,
+    workingDir: root!,
+  };
+  registry.set(activeSessionKey(ds), ds);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+
+  const followup = await post('real-chat-dormant-key', session.sessionId);
+  const { triggerId } = followup.body;
+  expect(followup).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId: session.sessionId } } });
+  // Same-key retry during the marginal defer window must stay queued (not fail early while spawn is still pending).
+  expect(await post('real-chat-dormant-key', session.sessionId)).toMatchObject({
+    status: 200, body: { action: 'queued', triggerId, idempotent: true },
+  });
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 3500 });
+  await vi.waitFor(async () => {
+    const read = await poll(session.sessionId, triggerId);
+    expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+    expect(read.body.terminalErrorCode).toBeUndefined();
+  }, { timeout: 3500 });
+  expect(asyncTriggerStore.lookup(session.sessionId, triggerId)?.result).toMatchObject({
+    status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+  });
+  expect(await post('real-chat-dormant-key', session.sessionId)).toMatchObject({
+    status: 200, body: { ok: false, state: 'failed', triggerId, errorCode: 'no_output', idempotent: true },
+  });
+  expect(spawn).toHaveBeenCalledOnce();
+});
+
+it.each(['still_blocked', 'reentry_blocked'] as const)(
+  'converges a dormant follow-up when marginal retry ends in memory rejection without onHostMemoryAdmissionRejected (%s)',
+  async mode => {
+    vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+    const { post, poll } = await startFixture();
+    const child = fakeWorker();
+    const spawn = vi.fn(() => child);
+    workerPool.__testOnly_setWorkerSpawner(spawn);
+    const checkAdmission = vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+    const first = await post(`dormant-mem-first-${mode}`);
+    const { sessionId } = first.body.target;
+    const ds = workerPool.findActiveBySessionId(sessionId)!;
+    workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'INIT', lastUuid: first.body.triggerId, turnId: first.body.triggerId }, 'test', 0);
+    ds.worker = null;
+
+    if (mode === 'still_blocked') {
+      checkAdmission.mockReturnValueOnce(memoryAvailable(3900)).mockReturnValue(memoryAvailable(3900));
+    } else {
+      checkAdmission
+        .mockReturnValueOnce(memoryAvailable(3900))
+        .mockReturnValueOnce(memoryAvailable(8192))
+        .mockReturnValue(memoryAvailable(1024));
+    }
+    const followup = await post(`dormant-mem-key-${mode}`, sessionId);
+    const followupId = followup.body.triggerId;
+    expect(followup).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId } } });
+    await vi.waitFor(async () => {
+      const read = await poll(sessionId, followupId);
+      expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId: followupId, errorCode: 'no_output' } });
+    }, { timeout: 3500 });
+    expect(asyncTriggerStore.lookup(sessionId, followupId)?.result).toMatchObject({
+      status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+    });
+    expect(await post(`dormant-mem-key-${mode}`, sessionId)).toMatchObject({
+      status: 200, body: { ok: false, state: 'failed', triggerId: followupId, errorCode: 'no_output', idempotent: true },
+    });
+    expect(spawn).toHaveBeenCalledOnce();
+  },
+);
+
+it('converges on non-memory rejected admission returning true (remote retirement fence) during marginal re-entry', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { post, poll } = await startFixture();
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+  const opening = await post('remote-retire-reentry-key');
+  const { sessionId } = opening.body.target;
+  const { triggerId } = opening.body;
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  ds.remoteCloseState = { phase: 'stopping', startedAt: Date.now() } as DaemonSession['remoteCloseState'];
+  await vi.waitFor(async () => {
+    const read = await poll(sessionId, triggerId);
+    expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+    expect(read.body.terminalErrorCode).toBeUndefined();
+  }, { timeout: 3500 });
+  expect(spawn).not.toHaveBeenCalled();
+  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result).toMatchObject({
+    status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+  });
+  expect(await post('remote-retire-reentry-key')).toMatchObject({
+    status: 200, body: { ok: false, state: 'failed', triggerId, errorCode: 'no_output', idempotent: true },
+  });
+});
+
+it('skips worker-exit convergence while awaiting marginal admission and tracks the actual spawned worker generation', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { post, poll } = await startFixture();
+  const child1 = fakeWorker();
+  const child2 = fakeWorker();
+  const spawn = vi.fn().mockReturnValueOnce(child1).mockReturnValueOnce(child2);
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900)) // A: marginal -> defer
+    .mockReturnValue(memoryAvailable(8192)); // B + A re-entry: allowed
+
+  const turnA = await post('gen-track-a-key');
+  const { sessionId } = turnA.body.target;
+  const triggerA = turnA.body.triggerId;
+  const turnB = await post('gen-track-b-key', sessionId);
+  const triggerB = turnB.body.triggerId;
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 3500 });
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  expect(ds.workerGeneration).toBe(1);
+
+  // Sibling B's gen-1 worker exits while A is still awaiting marginal admission.
+  ds.worker = null;
+  expect(convergeIdempotentAsyncTurnOnWorkerExit(ds, 1)).toBe('converged');
+  expect(asyncTriggerStore.lookup(sessionId, triggerB)?.result.status).toBe('failed');
+  expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result.status).toBe('pending');
+
+  // A's marginal re-entry now spawns gen 2 and must re-bind its generation stamp to 2.
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2), { timeout: 3500 });
+  expect(ds.workerGeneration).toBe(2);
+  expect(ds.idempotentAsyncTurns?.get(triggerA)?.workerGeneration).toBe(2);
+  ds.worker = null;
+  expect(convergeIdempotentAsyncTurnOnWorkerExit(ds, 2)).toBe('converged');
+  expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result).toMatchObject({
+    status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+  });
+  expect(await poll(sessionId, triggerA)).toMatchObject({
+    status: 200, body: { ok: true, state: 'failed', triggerId: triggerA, errorCode: 'no_output' },
+  });
+});
+
+it('recovers a dormant follow-up deferred launch failure on same-key retry first after transient storage outage', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { post, poll } = await startFixture();
+  const child1 = fakeWorker();
+  let shouldThrow = false;
+  const spawn = vi.fn(() => {
+    if (shouldThrow) throw new Error('dormant followup store-fault spawn error');
+    return child1;
+  });
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  const checkAdmission = vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+  const first = await post('dormant-store-first-key');
+  const { sessionId } = first.body.target;
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'FIRST_OK', lastUuid: first.body.triggerId, turnId: first.body.triggerId }, 'test', 0);
+
+  ds.worker = null;
+  shouldThrow = true;
+  checkAdmission.mockReturnValueOnce(memoryAvailable(3900)).mockReturnValue(memoryAvailable(8192));
+  const failingStore = vi.spyOn(asyncTriggerStore, 'recordFailedStrict').mockImplementation(() => {
+    throw new Error('ENOSPC during dormant followup');
+  });
+  const followup = await post('dormant-store-followup-key', sessionId);
+  const followupId = followup.body.triggerId;
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2), { timeout: 3500 });
+  await vi.waitFor(async () => {
+    const retryErr = await post('dormant-store-followup-key', sessionId);
+    expect(retryErr).toMatchObject({ status: 500, body: { ok: false, errorCode: 'trigger_failed', triggerId: followupId } });
+    expect(retryErr.body.state).toBeUndefined();
+  }, { timeout: 3500 });
+  expect(asyncTriggerStore.lookup(sessionId, followupId)?.result.status).toBe('pending');
+
+  // Restore storage and hit same-key retry BEFORE polling: retry must persist and converge.
+  failingStore.mockRestore();
+  const retrySettled = await post('dormant-store-followup-key', sessionId);
+  expect(retrySettled).toMatchObject({
+    status: 200, body: { ok: false, state: 'failed', triggerId: followupId, errorCode: 'no_output', idempotent: true },
+  });
+  expect(retrySettled.body.terminalErrorCode).toBeUndefined();
+  expect(asyncTriggerStore.lookup(sessionId, followupId)?.result).toMatchObject({
+    status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+  });
+  expect(await poll(sessionId, followupId)).toMatchObject({
+    status: 200, body: { ok: true, state: 'failed', triggerId: followupId, errorCode: 'no_output' },
+  });
+});
+
+it.each(['maintenance', 'spawn_throw'] as const)(
+  'converges when marginal re-entry defers behind device-isolation freeze and post-freeze replay fails (%s)',
+  async mode => {
+    vi.stubEnv('BOTMUX_TIME_SCALE', '0.05');
+    const { post, poll } = await startFixture();
+    const spawn = vi.fn(() => {
+      if (mode === 'spawn_throw') throw new Error('post-freeze spawn boom');
+      return fakeWorker();
+    });
+    workerPool.__testOnly_setWorkerSpawner(spawn);
+    vi.spyOn(workerBudget, 'checkWorkerAdmission')
+      .mockReturnValueOnce(memoryAvailable(3900))
+      .mockReturnValue(memoryAvailable(8192));
+
+    const opening = await post(`freeze-replay-${mode}`);
+    const { sessionId } = opening.body.target;
+    const { triggerId } = opening.body;
+    expect(opening).toMatchObject({ status: 200, body: { action: 'queued' } });
+
+    acquireDeviceIsolationFreeze({
+      nonce: 'n'.repeat(32),
+      inventoryGeneration: 'g-replay',
+      leaseIdFactory: () => `lease-${mode}`,
+    });
+    // Wait for the marginal recheck to run and hit the device-isolation deferral gate.
+    await new Promise(resolve => setTimeout(resolve, 180));
+    expect(spawn).not.toHaveBeenCalled();
+
+    if (mode === 'maintenance') {
+      writeFileSync(join(root!, 'feedback-maintenance.json'), JSON.stringify({
+        migrationId: 'mig-post-freeze', state: 'draining', generation: 1, participants: [], blockers: [],
+      }));
+    }
+    releaseDeviceIsolationFreeze({ nonce: 'n'.repeat(32), leaseId: `lease-${mode}` });
+
+    await vi.waitFor(async () => {
+      const read = await poll(sessionId, triggerId);
+      expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+      expect(read.body.terminalErrorCode).toBeUndefined();
+    }, { timeout: 3500 });
+    expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result).toMatchObject({
+      status: 'failed', errorCode: 'no_output', reason: 'dispatch_unknown',
+    });
+    expect(await post(`freeze-replay-${mode}`)).toMatchObject({
+      status: 200, body: { ok: false, state: 'failed', triggerId, errorCode: 'no_output', idempotent: true },
+    });
+  },
+);
+
+it('converges a coalesced second marginal waiter that is skipped behind device-isolation freeze while the first waiter completes', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { post, poll } = await startFixture();
+  const childA = fakeWorker();
+  const spawn = vi.fn(() => childA);
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900)) // A: marginal -> defer
+    .mockReturnValueOnce(memoryAvailable(3900)) // B: marginal -> coalesces onto A
+    .mockReturnValue(memoryAvailable(8192)); // shared recheck + post-freeze replay: allowed
+
+  const turnA = await post('freeze-coalesce-a');
+  const { sessionId } = turnA.body.target;
+  const triggerA = turnA.body.triggerId;
+  const turnB = await post('freeze-coalesce-b', sessionId);
+  const triggerB = turnB.body.triggerId;
+  expect(turnA).toMatchObject({ status: 200, body: { action: 'queued' } });
+  expect(turnB).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId } } });
+
+  acquireDeviceIsolationFreeze({
+    nonce: 'm'.repeat(32),
+    inventoryGeneration: 'g-coalesce',
+    leaseIdFactory: () => 'lease-coalesce',
+  });
+
+  // Once the coalesced marginal recheck fires during freeze, A is queued for
+  // replay while skipped waiter B converges immediately to durable failed.
+  await vi.waitFor(async () => {
+    const readB = await poll(sessionId, triggerB);
+    expect(readB).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId: triggerB, errorCode: 'no_output' } });
+    expect(readB.body.terminalErrorCode).toBeUndefined();
+  }, { timeout: 3500 });
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  expect(ds.asyncTriggerResults?.get(triggerB)).toBeUndefined();
+
+  // Releasing freeze replays A and lets A complete cleanly; same-key retry for B
+  // now also resolves to durable failed without re-dispatching.
+  releaseDeviceIsolationFreeze({ nonce: 'm'.repeat(32), leaseId: 'lease-coalesce' });
+  await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce(), { timeout: 3500 });
+  expect(await post('freeze-coalesce-b', sessionId)).toMatchObject({
+    status: 200, body: { ok: false, state: 'failed', triggerId: triggerB, errorCode: 'no_output', idempotent: true },
+  });
+  expect(ds.worker).toBe(childA);
+  workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'A_AFTER_FREEZE', lastUuid: triggerA, turnId: triggerA }, 'test', 0);
+  expect(await poll(sessionId, triggerA)).toMatchObject({
+    status: 200, body: { state: 'completed', triggerId: triggerA, output: { content: 'A_AFTER_FREEZE' } },
+  });
 });
