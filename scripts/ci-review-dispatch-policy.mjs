@@ -1,0 +1,1232 @@
+#!/usr/bin/env node
+/**
+ * Pure policy engine and GitHub Actions gate/status runner for Review Bot /
+ * maintainer `/ci <40-hex-sha>` PR dispatch (`.github/workflows/ci-dispatch.yml`).
+ *
+ * Security invariants enforced here (all executed from trusted default branch
+ * `master`, never from untrusted PR code):
+ *   Gate 1 — PR comment only (`issue.pull_request != null`), strict command line
+ *            `/ci <40-char lowercase hex SHA> [--runner=hosted|self-hosted]`,
+ *            comment author in `CI_DISPATCH_MAINTAINERS` (defaults to repo owner
+ *            when empty). Non-maintainers exit silently with zero API calls.
+ *   Gate 2 — Zero-TOCTOU exact SHA binding via GitHub PR API: PR must be `open`,
+ *            `pr.head.sha === requestedSha`, and `pr.base.sha` must be a verified
+ *            ancestor of the default branch (`master`).
+ *   Gate 3 — Sensitive path hard block on external fork PRs using immutable SHA
+ *            Compare API (`base_sha...requested_sha`, checking both `filename`
+ *            and `previous_filename` for renames, failing closed on >=300 file
+ *            truncation or API error). External fork PRs touching any sensitive
+ *            path are ALWAYS routed to `ubuntu-latest` regardless of fork author
+ *            trust or `--runner=self-hosted`.
+ *   Gate 4 — Tiered self-hosted pool routing: when `SELF_HOSTED_TEST_RUNNERS ==
+ *            'true'`, not downgraded by `--runner=hosted`, and not blocked by
+ *            Gate 3, same-repo PRs and external fork PRs authored by logins in
+ *            `SELF_HOSTED_TRUSTED_FORK_AUTHORS` route to `botmux-ci`; all other
+ *            external PRs run safely on `ubuntu-latest`. `--runner=self-hosted`
+ *            never escalates privilege past any gate.
+ *
+ * Zero external dependencies — Node built-ins only (Node >= 22 / Bun compatible).
+ */
+
+import { appendFileSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const DEFAULT_MAINTAINER_FALLBACK = 'deepcoldy';
+export const SELF_HOSTED_LABELS = Object.freeze(['self-hosted', 'Linux', 'X64', 'botmux-ci']);
+export const HOSTED_RUNNER = 'ubuntu-latest';
+export const GITHUB_COMPARE_FILE_CAP = 300;
+export const CORE_STATUS_CONTEXTS = Object.freeze(['build', 'test', 'bun-test']);
+export const OPTIONAL_BINARY_STATUS_CONTEXTS = Object.freeze([
+  'bun-binary',
+  'bun-binary-musl',
+  'bun-binary-darwin',
+]);
+
+const SHA40_LOWER_PATTERN = /^[0-9a-f]{40}$/;
+const SHA40_ANY_CASE_PATTERN = /^[0-9a-f]{40}$/i;
+const GITHUB_LOGIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\[bot\])?$/i;
+const COMMAND_TRIGGER_LINE_PATTERN = /^[ \t]*\/ci(?:$|[ \t])/;
+const COMMAND_STRICT_PATTERN = /^[ \t]*\/ci[ \t]+([0-9a-f]{40})(?:[ \t]+--runner=(hosted|self-hosted))?[ \t]*$/;
+const FENCE_OPEN_PATTERN = /^[ \t]{0,3}(`{3,}|~{3,})/;
+
+export const SENSITIVE_PATH_RULES = Object.freeze([
+  Object.freeze({
+    id: 'github-workflows-and-actions',
+    description: '.github/** workflows, composite actions, scripts, and repo automation',
+    exact: Object.freeze(['.github']),
+    prefixes: Object.freeze(['.github/']),
+    patterns: Object.freeze([]),
+  }),
+  Object.freeze({
+    id: 'ci-and-test-runner-scripts',
+    description: 'CI gate, Bun/Vitest test runner, partition checker, and shard planner scripts',
+    exact: Object.freeze([
+      'scripts/run-bun-tests.mjs',
+      'scripts/check-vitest-partition.mjs',
+      'scripts/run-vitest-targeted.mjs',
+      'scripts/duration-shards.mjs',
+    ]),
+    prefixes: Object.freeze(['scripts/ci-']),
+    patterns: Object.freeze([
+      /^scripts\/bun-test-.*\.mjs$/i,
+    ]),
+  }),
+  Object.freeze({
+    id: 'manifests-lockfiles-and-test-configs',
+    description: 'Package manifests, lockfiles, Bun preload config, Vitest configs, and TypeScript configs',
+    exact: Object.freeze([
+      'package.json',
+      'bun.lock',
+      'bun.lockb',
+      'package-lock.json',
+      'bunfig.toml',
+    ]),
+    prefixes: Object.freeze([]),
+    patterns: Object.freeze([
+      /^vitest(?:\.[^/]+)?\.config\.[^/]+$/i,
+      /^tsconfig[^/]*\.json$/i,
+    ]),
+  }),
+]);
+
+export function isValidLowerSha40(value) {
+  return typeof value === 'string' && SHA40_LOWER_PATTERN.test(value);
+}
+
+export function isValidSha40(value) {
+  return typeof value === 'string' && SHA40_ANY_CASE_PATTERN.test(value.trim());
+}
+
+/**
+ * Parse a comma/whitespace-separated list of GitHub logins into deduplicated,
+ * sorted, lowercase logins. Rejects wildcards or malformed tokens.
+ *
+ * @param {string | null | undefined} raw
+ * @returns {string[]}
+ */
+export function parseLoginList(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return [];
+  const entries = new Set();
+  for (const token of raw.split(/[\s,]+/)) {
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+    if (!GITHUB_LOGIN_PATTERN.test(trimmed)) continue;
+    entries.add(trimmed.toLowerCase());
+  }
+  return [...entries].sort();
+}
+
+/**
+ * Resolve the maintainer allowlist from `vars.CI_DISPATCH_MAINTAINERS`.
+ * When empty/unset, defaults strictly to the repository owner (fallback `deepcoldy`).
+ *
+ * @param {string | null | undefined} raw
+ * @param {string | null | undefined} [repository]
+ * @returns {string[]}
+ */
+export function resolveMaintainerAllowlist(raw, repository = '') {
+  const configured = parseLoginList(raw);
+  if (configured.length > 0) return configured;
+  const repoOwner = typeof repository === 'string' && repository.includes('/')
+    ? repository.split('/')[0].trim()
+    : '';
+  const fallback = GITHUB_LOGIN_PATTERN.test(repoOwner)
+    ? repoOwner.toLowerCase()
+    : DEFAULT_MAINTAINER_FALLBACK;
+  return [fallback];
+}
+
+/**
+ * Resolve the trusted external fork authors list from
+ * `vars.SELF_HOSTED_TRUSTED_FORK_AUTHORS`. Never hardcodes any external login.
+ *
+ * @param {string | null | undefined} raw
+ * @returns {string[]}
+ */
+export function parseTrustedForkAuthors(raw) {
+  return parseLoginList(raw);
+}
+
+/**
+ * Parse a PR comment body for a strict `/ci <40-hex-sha> [--runner=hosted|self-hosted]`
+ * directive on the first line or any standalone line outside Markdown fenced
+ * code blocks and blockquotes.
+ *
+ * @param {string | null | undefined} commentBody
+ * @returns {{ kind: 'none' } | { kind: 'valid', requestedSha: string, requestedRunner: 'auto' | 'hosted' | 'self-hosted', lineNumber: number, rawLine: string } | { kind: 'invalid', reason: string, lineNumber: number, rawLine: string }}
+ */
+export function parseCiCommand(commentBody) {
+  if (typeof commentBody !== 'string' || commentBody.length === 0) {
+    return { kind: 'none' };
+  }
+  const lines = commentBody.split(/\r?\n/);
+  let activeFenceChar = null;
+  let activeFenceLen = 0;
+  const directiveLines = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (activeFenceChar !== null) {
+      const closeRe = new RegExp(`^[ \\t]{0,3}${activeFenceChar}{${activeFenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      continue;
+    }
+
+    const fenceOpen = FENCE_OPEN_PATTERN.exec(line);
+    if (fenceOpen) {
+      const marker = fenceOpen[1];
+      activeFenceChar = marker[0];
+      activeFenceLen = marker.length;
+      continue;
+    }
+
+    if (COMMAND_TRIGGER_LINE_PATTERN.test(line)) {
+      directiveLines.push({ lineNumber: i + 1, rawLine: line });
+    }
+  }
+
+  if (directiveLines.length === 0) {
+    return { kind: 'none' };
+  }
+  if (directiveLines.length > 1) {
+    return {
+      kind: 'invalid',
+      reason: 'multiple-commands',
+      lineNumber: directiveLines[1].lineNumber,
+      rawLine: directiveLines[1].rawLine.trim(),
+    };
+  }
+
+  const { lineNumber, rawLine } = directiveLines[0];
+  const strict = COMMAND_STRICT_PATTERN.exec(rawLine);
+  if (!strict) {
+    const tokens = rawLine.trim().split(/[ \t]+/);
+    let reason = 'invalid-syntax';
+    if (tokens.length < 2) {
+      reason = 'missing-sha';
+    } else if (!SHA40_LOWER_PATTERN.test(tokens[1])) {
+      reason = SHA40_ANY_CASE_PATTERN.test(tokens[1]) ? 'sha-not-lowercase' : 'invalid-sha';
+    } else if (tokens.length > 3) {
+      reason = 'unexpected-extra-args';
+    } else if (tokens.length === 3) {
+      reason = 'invalid-runner-flag';
+    }
+    return { kind: 'invalid', reason, lineNumber, rawLine: rawLine.trim() };
+  }
+
+  return {
+    kind: 'valid',
+    requestedSha: strict[1],
+    requestedRunner: strict[2] ?? 'auto',
+    lineNumber,
+    rawLine: rawLine.trim(),
+  };
+}
+
+/**
+ * Normalize a repository-relative path for sensitive-path matching.
+ * Returns `{ ok: false }` on absolute paths, traversal segments, empty paths,
+ * or NUL bytes so callers fail closed.
+ *
+ * @param {string | null | undefined} rawPath
+ * @returns {{ ok: true, normalized: string } | { ok: false, raw: string }}
+ */
+export function normalizeRepoPath(rawPath) {
+  if (typeof rawPath !== 'string') {
+    return { ok: false, raw: String(rawPath ?? '') };
+  }
+  if (rawPath.includes('\0')) {
+    return { ok: false, raw: rawPath };
+  }
+  let normalized = rawPath.replace(/\\/g, '/').trim();
+  while (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  if (!normalized || normalized.startsWith('/')) {
+    return { ok: false, raw: rawPath };
+  }
+  const segments = normalized.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return { ok: false, raw: rawPath };
+  }
+  return { ok: true, normalized };
+}
+
+/**
+ * Match a single file path against sensitive self-hosted isolation rules.
+ * Matching is case-insensitive on normalized POSIX paths and fails closed on
+ * malformed/traversal paths.
+ *
+ * @param {string | null | undefined} filePath
+ * @returns {string | null} matching rule id, or null if non-sensitive
+ */
+export function matchSensitivePath(filePath) {
+  const norm = normalizeRepoPath(filePath);
+  if (!norm.ok) {
+    return 'invalid-or-traversal-path';
+  }
+  const lower = norm.normalized.toLowerCase();
+  for (const rule of SENSITIVE_PATH_RULES) {
+    if (rule.exact.some((item) => item.toLowerCase() === lower)) return rule.id;
+    if (rule.prefixes.some((prefix) => lower.startsWith(prefix.toLowerCase()))) return rule.id;
+    if (rule.patterns.some((pattern) => pattern.test(norm.normalized))) return rule.id;
+  }
+  return null;
+}
+
+/**
+ * Classify a list of changed paths (strings or GitHub Compare/PR file entries
+ * `{ filename, previous_filename? }`). Inspects both current and previous
+ * filenames so renaming a sensitive file cannot bypass Gate 3.
+ *
+ * @param {Array<string | { filename?: string, previous_filename?: string }>} files
+ * @returns {{ hasSensitive: boolean, matched: Array<{ file: string, rule: string }> }}
+ */
+export function classifySensitiveFiles(files) {
+  if (!Array.isArray(files)) {
+    return {
+      hasSensitive: true,
+      matched: [{ file: '<unreadable-file-list>', rule: 'invalid-file-list' }],
+    };
+  }
+  const seen = new Map();
+  for (const entry of files) {
+    const candidates = typeof entry === 'string'
+      ? [entry]
+      : [
+          entry?.filename,
+          ...(entry?.previous_filename ? [entry.previous_filename] : []),
+        ];
+    for (const candidate of candidates) {
+      const rule = matchSensitivePath(candidate);
+      if (rule) {
+        const key = typeof candidate === 'string' ? candidate : String(candidate ?? '<missing>');
+        if (!seen.has(key)) {
+          seen.set(key, rule);
+        }
+      }
+    }
+  }
+  const matched = [...seen.entries()]
+    .map(([file, rule]) => ({ file, rule }))
+    .sort((a, b) => a.file.localeCompare(b.file));
+  return {
+    hasSensitive: matched.length > 0,
+    matched,
+  };
+}
+
+/**
+ * Gate 1 pre-API evaluation: runs before ANY GitHub API request.
+ * Non-PR comments, non-`/ci` comments, and non-maintainer comments exit
+ * silently (`shouldComment: false`).
+ */
+export function evaluatePreApiGate({
+  isPullRequest,
+  commentBody,
+  commentAuthor,
+  repository = '',
+  maintainersRaw = '',
+}) {
+  if (!isPullRequest) {
+    return {
+      proceed: false,
+      action: 'ignore',
+      reason: 'not-pull-request',
+      shouldComment: false,
+      command: { kind: 'none' },
+      maintainers: [],
+    };
+  }
+
+  const command = parseCiCommand(commentBody);
+  if (command.kind === 'none') {
+    return {
+      proceed: false,
+      action: 'ignore',
+      reason: 'no-command',
+      shouldComment: false,
+      command,
+      maintainers: [],
+    };
+  }
+
+  const maintainers = resolveMaintainerAllowlist(maintainersRaw, repository);
+  const normalizedAuthor = typeof commentAuthor === 'string' ? commentAuthor.trim().toLowerCase() : '';
+  if (!normalizedAuthor || !maintainers.includes(normalizedAuthor)) {
+    return {
+      proceed: false,
+      action: 'ignore',
+      reason: 'not-maintainer',
+      shouldComment: false,
+      command,
+      maintainers,
+    };
+  }
+
+  if (command.kind === 'invalid') {
+    return {
+      proceed: false,
+      action: 'reject',
+      reason: `invalid-command:${command.reason}`,
+      shouldComment: true,
+      command,
+      maintainers,
+    };
+  }
+
+  return {
+    proceed: true,
+    action: 'continue',
+    reason: 'gate1-passed',
+    shouldComment: false,
+    command,
+    maintainers,
+  };
+}
+
+/**
+ * Full 4-gate dispatch decision engine (pure & synchronous).
+ */
+export function evaluateDispatchGates({
+  isPullRequest,
+  commentBody,
+  commentAuthor,
+  repository = '',
+  defaultBranch = 'master',
+  maintainersRaw = '',
+  selfHostedEnabledRaw = '',
+  trustedForkAuthorsRaw = '',
+  pr = null,
+  baseAncestry = null,
+  compareDiff = null,
+}) {
+  const pre = evaluatePreApiGate({
+    isPullRequest,
+    commentBody,
+    commentAuthor,
+    repository,
+    maintainersRaw,
+  });
+  if (!pre.proceed) {
+    return {
+      approved: false,
+      action: pre.action,
+      reason: pre.reason,
+      shouldComment: pre.shouldComment,
+      command: pre.command,
+      useSelfHosted: false,
+      routingReason: null,
+      sensitiveFiles: [],
+      prNumber: null,
+      baseSha: null,
+      baseRef: null,
+      headSha: null,
+      currentHeadSha: null,
+      prState: null,
+    };
+  }
+
+  const { requestedSha, requestedRunner } = pre.command;
+
+  // Gate 2: Zero-TOCTOU PR state, exact head SHA, and trusted base SHA checks.
+  if (!pr || typeof pr !== 'object') {
+    return {
+      approved: false,
+      action: 'reject',
+      reason: 'pr-not-found',
+      shouldComment: true,
+      command: pre.command,
+      useSelfHosted: false,
+      routingReason: null,
+      sensitiveFiles: [],
+      prNumber: null,
+      baseSha: null,
+      baseRef: null,
+      headSha: null,
+      currentHeadSha: null,
+      prState: null,
+    };
+  }
+
+  const prState = typeof pr.state === 'string' ? pr.state.toLowerCase() : '';
+  const currentHeadSha = typeof pr.head?.sha === 'string' ? pr.head.sha.trim().toLowerCase() : null;
+  if (prState !== 'open') {
+    return {
+      approved: false,
+      action: 'reject',
+      reason: 'pr-not-open',
+      shouldComment: true,
+      command: pre.command,
+      useSelfHosted: false,
+      routingReason: null,
+      sensitiveFiles: [],
+      prNumber: pr.number ?? null,
+      baseSha: null,
+      baseRef: pr.base?.ref ?? null,
+      headSha: null,
+      currentHeadSha,
+      prState,
+    };
+  }
+
+  if (!currentHeadSha || !isValidLowerSha40(currentHeadSha) || currentHeadSha !== requestedSha) {
+    return {
+      approved: false,
+      action: 'reject',
+      reason: 'sha-mismatch',
+      shouldComment: true,
+      command: pre.command,
+      useSelfHosted: false,
+      routingReason: null,
+      sensitiveFiles: [],
+      prNumber: pr.number ?? null,
+      baseSha: null,
+      baseRef: pr.base?.ref ?? null,
+      headSha: null,
+      currentHeadSha,
+      prState,
+    };
+  }
+
+  const baseSha = typeof pr.base?.sha === 'string' ? pr.base.sha.trim().toLowerCase() : '';
+  const baseRef = typeof pr.base?.ref === 'string' ? pr.base.ref.trim() : '';
+  const baseRepoFull = typeof pr.base?.repo?.full_name === 'string' ? pr.base.repo.full_name.trim() : '';
+  if (!isValidLowerSha40(baseSha) || !baseRef) {
+    return {
+      approved: false,
+      action: 'reject',
+      reason: 'invalid-base-ref',
+      shouldComment: true,
+      command: pre.command,
+      useSelfHosted: false,
+      routingReason: null,
+      sensitiveFiles: [],
+      prNumber: pr.number ?? null,
+      baseSha: null,
+      baseRef: baseRef || null,
+      headSha: requestedSha,
+      currentHeadSha,
+      prState,
+    };
+  }
+
+  if (repository && baseRepoFull.toLowerCase() !== repository.trim().toLowerCase()) {
+    return {
+      approved: false,
+      action: 'reject',
+      reason: 'unexpected-base-repo',
+      shouldComment: true,
+      command: pre.command,
+      useSelfHosted: false,
+      routingReason: null,
+      sensitiveFiles: [],
+      prNumber: pr.number ?? null,
+      baseSha,
+      baseRef,
+      headSha: requestedSha,
+      currentHeadSha,
+      prState,
+    };
+  }
+
+  // Requirement 4: `base_sha` must be a verified ancestor of origin/<defaultBranch>.
+  // When Compare API checks `base_sha...<defaultBranch>`, `status` is 'identical'
+  // (base_sha == master) or 'ahead' (master is ahead of base_sha, so base_sha is
+  // an ancestor of master). Anything else ('behind', 'diverged', error, missing)
+  // fails closed.
+  const ancestryStatus = typeof baseAncestry?.status === 'string' ? baseAncestry.status.toLowerCase() : '';
+  if (!baseAncestry?.ok || (ancestryStatus !== 'identical' && ancestryStatus !== 'ahead')) {
+    return {
+      approved: false,
+      action: 'reject',
+      reason: 'untrusted-base-sha',
+      shouldComment: true,
+      command: pre.command,
+      useSelfHosted: false,
+      routingReason: null,
+      sensitiveFiles: [],
+      prNumber: pr.number ?? null,
+      baseSha,
+      baseRef,
+      headSha: requestedSha,
+      currentHeadSha,
+      prState,
+      detail: baseAncestry?.error ?? `base_sha ${baseSha.slice(0, 12)} is not an ancestor of ${defaultBranch} (status=${ancestryStatus || 'unknown'})`,
+    };
+  }
+
+  // Gate 3 & Gate 4: Sensitive file hard block + tiered self-hosted routing.
+  const headRepoFull = typeof pr.head?.repo?.full_name === 'string' ? pr.head.repo.full_name.trim() : '';
+  const isSameRepo = Boolean(repository && headRepoFull)
+    && headRepoFull.toLowerCase() === repository.trim().toLowerCase();
+  const prAuthor = typeof pr.user?.login === 'string' ? pr.user.login.trim().toLowerCase() : '';
+  const selfHostedEnabled = String(selfHostedEnabledRaw ?? '').trim() === 'true';
+  const trustedForkAuthors = parseTrustedForkAuthors(trustedForkAuthorsRaw);
+
+  let diffVerified = false;
+  let sensitiveBlocked = false;
+  let sensitiveFiles = [];
+
+  if (compareDiff?.ok && compareDiff.truncated !== true && Array.isArray(compareDiff.files)) {
+    const compareFileCount = typeof compareDiff.totalFiles === 'number'
+      ? compareDiff.totalFiles
+      : compareDiff.files.length;
+    const prChangedFiles = typeof pr.changed_files === 'number' ? pr.changed_files : 0;
+    if (
+      compareDiff.files.length < GITHUB_COMPARE_FILE_CAP
+      && compareFileCount < GITHUB_COMPARE_FILE_CAP
+      && prChangedFiles < GITHUB_COMPARE_FILE_CAP
+      && !(prChangedFiles > 0 && compareDiff.files.length === 0)
+    ) {
+      const classified = classifySensitiveFiles(compareDiff.files);
+      diffVerified = true;
+      sensitiveBlocked = classified.hasSensitive;
+      sensitiveFiles = classified.matched;
+    } else {
+      diffVerified = false;
+      sensitiveBlocked = true;
+    }
+  } else {
+    diffVerified = false;
+    sensitiveBlocked = true;
+  }
+
+  let useSelfHosted = false;
+  let routingReason = 'untrusted-fork-author';
+
+  if (!selfHostedEnabled) {
+    useSelfHosted = false;
+    routingReason = 'kill-switch-disabled';
+  } else if (requestedRunner === 'hosted') {
+    useSelfHosted = false;
+    routingReason = 'forced-hosted-by-flag';
+  } else if (isSameRepo) {
+    useSelfHosted = true;
+    routingReason = 'same-repo-pr';
+  } else if (!diffVerified) {
+    // External fork PR whose diff could not be verified completely (error or
+    // >=300-file Compare API cap) ALWAYS fails closed to ubuntu-latest.
+    useSelfHosted = false;
+    routingReason = 'external-fork-diff-unverified';
+  } else if (sensitiveBlocked) {
+    // Gate 3 hard block: external fork touching sensitive paths NEVER enters
+    // self-hosted pool, even for trusted fork authors or `--runner=self-hosted`.
+    useSelfHosted = false;
+    routingReason = 'external-fork-sensitive-paths';
+  } else if (prAuthor && trustedForkAuthors.includes(prAuthor)) {
+    useSelfHosted = true;
+    routingReason = 'trusted-fork-author';
+  } else {
+    useSelfHosted = false;
+    routingReason = 'untrusted-fork-author';
+  }
+
+  return {
+    approved: true,
+    action: 'dispatch',
+    reason: 'approved',
+    shouldComment: true,
+    command: pre.command,
+    isSameRepo,
+    prAuthor,
+    useSelfHosted,
+    routingReason,
+    sensitiveFiles,
+    prNumber: pr.number ?? null,
+    baseSha,
+    baseRef,
+    headSha: requestedSha,
+    currentHeadSha,
+    prState,
+  };
+}
+
+const ROUTING_REASON_LABELS = Object.freeze({
+  'kill-switch-disabled': 'SELF_HOSTED_TEST_RUNNERS kill-switch is disabled',
+  'forced-hosted-by-flag': 'explicitly downgraded via `--runner=hosted`',
+  'same-repo-pr': 'same-repository PR',
+  'trusted-fork-author': 'trusted external fork author with clean diff',
+  'external-fork-sensitive-paths': 'external fork PR touched sensitive CI/build/config paths (hard-blocked to hosted)',
+  'external-fork-diff-unverified': 'external fork PR diff could not be fully verified or hit 300-file cap (fail-closed to hosted)',
+  'untrusted-fork-author': 'external fork author not in SELF_HOSTED_TRUSTED_FORK_AUTHORS (fail-closed to hosted)',
+});
+
+export function formatDispatchReceiptComment({
+  headSha,
+  baseSha,
+  useSelfHosted,
+  routingReason,
+  sensitiveFiles = [],
+  runUrl,
+}) {
+  const poolLabel = useSelfHosted
+    ? `\`self-hosted\` (\`${JSON.stringify(SELF_HOSTED_LABELS)}\`)`
+    : `\`${HOSTED_RUNNER}\``;
+  const reasonText = ROUTING_REASON_LABELS[routingReason] ?? String(routingReason ?? 'default');
+  const lines = [
+    `CI dispatched for \`${headSha}\` (base \`${String(baseSha ?? '').slice(0, 12)}\`).`,
+    `- **Runner pool**: ${poolLabel}`,
+    `- **Routing reason**: ${reasonText}`,
+  ];
+  if (routingReason === 'external-fork-sensitive-paths' && sensitiveFiles.length > 0) {
+    const shown = sensitiveFiles.slice(0, 5).map((item) => `\`${item.file}\``).join(', ');
+    const more = sensitiveFiles.length > 5 ? ` (+${sensitiveFiles.length - 5} more)` : '';
+    lines.push(`- **Sensitive paths matched**: ${shown}${more}`);
+  }
+  lines.push(`- **Workflow run**: ${runUrl}`);
+  return lines.join('\n');
+}
+
+export function formatGateRejectionComment({
+  reason,
+  requestedSha = null,
+  currentHeadSha = null,
+  prState = null,
+  detail = null,
+  runUrl = '',
+}) {
+  const suffix = runUrl ? `\n- **Run**: ${runUrl}` : '';
+  if (reason === 'sha-mismatch') {
+    return [
+      'CI dispatch aborted (Gate 2 — SHA mismatch / TOCTOU protection):',
+      `- Requested SHA: \`${requestedSha ?? '<unknown>'}\``,
+      `- Current PR head SHA: \`${currentHeadSha ?? '<unknown>'}\``,
+      'Please review the latest commit and re-run `/ci <40-char-head-sha>`.',
+    ].join('\n') + suffix;
+  }
+  if (reason === 'pr-not-open') {
+    return `CI dispatch aborted: pull request state is \`${prState ?? 'unknown'}\` (must be \`open\`).${suffix}`;
+  }
+  if (reason === 'untrusted-base-sha') {
+    return `CI dispatch aborted (Gate 2 — untrusted base commit): ${detail ?? 'base commit is not an ancestor of default branch'}.${suffix}`;
+  }
+  if (typeof reason === 'string' && reason.startsWith('invalid-command:')) {
+    const subReason = reason.slice('invalid-command:'.length);
+    return [
+      `CI dispatch ignored (\`${subReason}\`): expected a single standalone line matching:`,
+      '`/ci <40-char-lowercase-hex-sha> [--runner=hosted|self-hosted]`',
+    ].join('\n') + suffix;
+  }
+  return `CI dispatch aborted (\`${reason}\`): ${detail ?? 'failed safety gate'}.${suffix}`;
+}
+
+export function computePendingStatusPayloads({ headSha, runUrl, useSelfHosted }) {
+  const poolShort = useSelfHosted ? 'self-hosted' : HOSTED_RUNNER;
+  return CORE_STATUS_CONTEXTS.map((context) => ({
+    sha: headSha,
+    context,
+    state: 'pending',
+    target_url: runUrl,
+    description: `Dispatched CI (${poolShort}) for ${headSha.slice(0, 12)}`,
+  }));
+}
+
+/**
+ * Map a GitHub Actions job record to a Commit Status state (`success` | `failure`).
+ */
+export function mapJobConclusionToCommitStatus(job) {
+  if (!job || job.status !== 'completed') return 'failure';
+  return job.conclusion === 'success' ? 'success' : 'failure';
+}
+
+function findJobByContext(jobs, context) {
+  if (!Array.isArray(jobs)) return null;
+  const prefixed = `ci / ${context}`;
+  return (
+    jobs.find((job) => job?.name === prefixed)
+    ?? jobs.find((job) => job?.name === context)
+    ?? null
+  );
+}
+
+function detectMergeConflictFailure(jobs) {
+  if (!Array.isArray(jobs)) return false;
+  for (const job of jobs) {
+    const steps = Array.isArray(job?.steps) ? job.steps : [];
+    if (steps.some((step) => step?.name === 'Synthesize verified PR test merge' && step?.conclusion === 'failure')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Compute final Commit Status payloads from GitHub Actions Jobs API results,
+ * with fallback to `workflow_call` outputs if the Jobs API is unavailable.
+ */
+export function computeFinalStatusPayloadsFromJobs({
+  headSha,
+  runUrl,
+  jobs = null,
+  fallbackOutputs = {},
+}) {
+  const mergeConflict = detectMergeConflictFailure(jobs);
+  const payloads = [];
+  const fallbackMap = {
+    build: fallbackOutputs.buildResult,
+    test: fallbackOutputs.testResult,
+    'bun-test': fallbackOutputs.bunTestResult,
+  };
+
+  for (const context of CORE_STATUS_CONTEXTS) {
+    const job = findJobByContext(jobs, context);
+    let state;
+    let description;
+    let targetUrl = runUrl;
+
+    if (job) {
+      state = mapJobConclusionToCommitStatus(job);
+      if (typeof job.html_url === 'string' && job.html_url.length > 0) {
+        targetUrl = job.html_url;
+      }
+      if (state === 'success') {
+        description = `${context} succeeded (${headSha.slice(0, 12)})`;
+      } else if (mergeConflict) {
+        description = `${context} failed: merge conflict or test-merge error (${headSha.slice(0, 12)})`;
+      } else {
+        description = `${context} ${job.conclusion ?? job.status ?? 'failed'} (${headSha.slice(0, 12)})`;
+      }
+    } else if (jobs === null) {
+      // Jobs API unavailable: fall back to workflow_call outputs (fail-closed).
+      state = fallbackMap[context] === 'success' ? 'success' : 'failure';
+      description = state === 'success'
+        ? `${context} succeeded (${headSha.slice(0, 12)})`
+        : `${context} failed or did not complete (${headSha.slice(0, 12)})`;
+    } else {
+      // Jobs API succeeded but this required job never completed (e.g. cancelled).
+      state = 'failure';
+      description = mergeConflict
+        ? `${context} failed: merge conflict (${headSha.slice(0, 12)})`
+        : `${context} did not complete (${headSha.slice(0, 12)})`;
+    }
+
+    payloads.push({
+      sha: headSha,
+      context,
+      state,
+      target_url: targetUrl,
+      description: description.slice(0, 140),
+    });
+  }
+
+  // Optional binary canary jobs: report exact outcome only when they actually executed.
+  if (Array.isArray(jobs)) {
+    for (const context of OPTIONAL_BINARY_STATUS_CONTEXTS) {
+      const job = findJobByContext(jobs, context);
+      if (!job || job.conclusion === 'skipped') continue;
+      const state = mapJobConclusionToCommitStatus(job);
+      const targetUrl = typeof job.html_url === 'string' && job.html_url.length > 0 ? job.html_url : runUrl;
+      payloads.push({
+        sha: headSha,
+        context,
+        state,
+        target_url: targetUrl,
+        description: (state === 'success'
+          ? `${context} succeeded (${headSha.slice(0, 12)})`
+          : `${context} ${job.conclusion ?? job.status ?? 'failed'} (${headSha.slice(0, 12)})`).slice(0, 140),
+      });
+    }
+  }
+
+  return payloads;
+}
+
+// ---------------------------------------------------------------------------
+// GitHub REST API client & CLI orchestration (injectable for full unit tests)
+// ---------------------------------------------------------------------------
+
+async function githubRequest({
+  fetchImpl = globalThis.fetch,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  apiBase = 'https://api.github.com',
+  token,
+  method = 'GET',
+  path,
+  body = undefined,
+  maxAttempts = 3,
+}) {
+  const url = `${apiBase.replace(/\/$/, '')}${path}`;
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await fetchImpl(url, {
+        method,
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${token}`,
+          'User-Agent': 'botmux-ci-dispatch',
+          'X-GitHub-Api-Version': '2022-11-28',
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const text = await res.text();
+      let data = null;
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = text;
+        }
+      }
+      if (res.ok) {
+        return { ok: true, status: res.status, data };
+      }
+      const retryable = res.status === 429 || (res.status >= 500 && res.status <= 599);
+      if (retryable && attempt < maxAttempts) {
+        await sleepImpl(1000 * attempt);
+        continue;
+      }
+      return {
+        ok: false,
+        status: res.status,
+        data,
+        error: `HTTP ${res.status}: ${typeof data === 'object' && data?.message ? data.message : String(text).slice(0, 200)}`,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts) {
+        await sleepImpl(1000 * attempt);
+        continue;
+      }
+    }
+  }
+  return { ok: false, status: 0, data: null, error: lastError ?? 'request failed' };
+}
+
+function defaultWriteOutput(outputPath, entries) {
+  if (!outputPath) return;
+  const lines = Object.entries(entries).map(([k, v]) => `${k}=${String(v ?? '').replace(/[\r\n]/g, '')}`);
+  appendFileSync(outputPath, `${lines.join('\n')}\n`, 'utf8');
+}
+
+export async function runDispatchGate({
+  env = process.env,
+  eventPayload,
+  fetchImpl = globalThis.fetch,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  writeOutput = (entries) => defaultWriteOutput(env.GITHUB_OUTPUT, entries),
+  log = (msg) => console.log(msg),
+} = {}) {
+  const repository = String(env.GITHUB_REPOSITORY ?? '').trim();
+  const defaultBranch = String(env.DEFAULT_BRANCH ?? eventPayload?.repository?.default_branch ?? 'master').trim() || 'master';
+  const serverUrl = String(env.GITHUB_SERVER_URL ?? 'https://github.com').replace(/\/$/, '');
+  const runId = String(env.GITHUB_RUN_ID ?? '').trim();
+  const runUrl = repository && runId ? `${serverUrl}/${repository}/actions/runs/${runId}` : '';
+  const apiBase = String(env.GITHUB_API_URL ?? 'https://api.github.com').replace(/\/$/, '');
+  const token = String(env.GITHUB_TOKEN ?? '');
+
+  const isPullRequest = Boolean(eventPayload?.issue?.pull_request);
+  const prNumber = Number(eventPayload?.issue?.number ?? 0);
+  const commentBody = typeof eventPayload?.comment?.body === 'string' ? eventPayload.comment.body : '';
+  const commentAuthor = typeof eventPayload?.comment?.user?.login === 'string' ? eventPayload.comment.user.login : '';
+
+  const pre = evaluatePreApiGate({
+    isPullRequest,
+    commentBody,
+    commentAuthor,
+    repository,
+    maintainersRaw: env.CI_DISPATCH_MAINTAINERS ?? '',
+  });
+
+  if (!pre.proceed) {
+    log(`[ci-dispatch] Gate 1 stopped: action=${pre.action} reason=${pre.reason}`);
+    if (pre.shouldComment && prNumber > 0 && repository && token) {
+      const body = formatGateRejectionComment({ reason: pre.reason, runUrl });
+      await githubRequest({
+        fetchImpl,
+        sleepImpl,
+        apiBase,
+        token,
+        method: 'POST',
+        path: `/repos/${repository}/issues/${prNumber}/comments`,
+        body: { body },
+      });
+    }
+    writeOutput({ approved: 'false', routing_reason: pre.reason });
+    return { approved: false, action: pre.action, reason: pre.reason };
+  }
+
+  // Gate 2: fetch PR state & head/base SHAs from GitHub API (zero local PR checkout).
+  const prRes = await githubRequest({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    path: `/repos/${repository}/pulls/${prNumber}`,
+  });
+  const pr = prRes.ok ? prRes.data : null;
+
+  let baseAncestry = null;
+  let compareDiff = null;
+
+  if (
+    pr
+    && String(pr.state ?? '').toLowerCase() === 'open'
+    && typeof pr.head?.sha === 'string'
+    && pr.head.sha.toLowerCase() === pre.command.requestedSha
+    && isValidSha40(pr.base?.sha)
+  ) {
+    const baseSha = pr.base.sha.trim().toLowerCase();
+    const ancestryRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      path: `/repos/${repository}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(defaultBranch)}`,
+    });
+    baseAncestry = ancestryRes.ok
+      ? { ok: true, status: ancestryRes.data?.status }
+      : { ok: false, error: ancestryRes.error };
+
+    // Gate 3: compare immutable base_sha...requested_sha (zero TOCTOU).
+    const compareRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      path: `/repos/${repository}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(pre.command.requestedSha)}`,
+    });
+    compareDiff = compareRes.ok
+      ? {
+          ok: true,
+          files: Array.isArray(compareRes.data?.files) ? compareRes.data.files : [],
+          totalFiles: Array.isArray(compareRes.data?.files) ? compareRes.data.files.length : 0,
+        }
+      : { ok: false, error: compareRes.error };
+  }
+
+  const decision = evaluateDispatchGates({
+    isPullRequest,
+    commentBody,
+    commentAuthor,
+    repository,
+    defaultBranch,
+    maintainersRaw: env.CI_DISPATCH_MAINTAINERS ?? '',
+    selfHostedEnabledRaw: env.SELF_HOSTED_TEST_RUNNERS ?? '',
+    trustedForkAuthorsRaw: env.SELF_HOSTED_TRUSTED_FORK_AUTHORS ?? '',
+    pr,
+    baseAncestry,
+    compareDiff,
+  });
+
+  if (!decision.approved) {
+    log(`[ci-dispatch] Gate rejected: reason=${decision.reason}`);
+    if (decision.shouldComment && prNumber > 0 && repository && token) {
+      const body = formatGateRejectionComment({
+        reason: decision.reason,
+        requestedSha: pre.command.requestedSha,
+        currentHeadSha: decision.currentHeadSha,
+        prState: decision.prState,
+        detail: decision.detail ?? (prRes.ok ? null : prRes.error),
+        runUrl,
+      });
+      await githubRequest({
+        fetchImpl,
+        sleepImpl,
+        apiBase,
+        token,
+        method: 'POST',
+        path: `/repos/${repository}/issues/${prNumber}/comments`,
+        body: { body },
+      });
+    }
+    writeOutput({ approved: 'false', routing_reason: decision.reason });
+    return decision;
+  }
+
+  // Write pending Commit Statuses on exact head_sha.
+  const pendingPayloads = computePendingStatusPayloads({
+    headSha: decision.headSha,
+    runUrl,
+    useSelfHosted: decision.useSelfHosted,
+  });
+  for (const payload of pendingPayloads) {
+    const statusRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      method: 'POST',
+      path: `/repos/${repository}/statuses/${decision.headSha}`,
+      body: {
+        state: payload.state,
+        context: payload.context,
+        target_url: payload.target_url,
+        description: payload.description,
+      },
+    });
+    if (!statusRes.ok) {
+      throw new Error(`Failed to write pending commit status for ${payload.context}: ${statusRes.error}`);
+    }
+  }
+
+  // Post concise receipt comment on the PR.
+  const receiptBody = formatDispatchReceiptComment({
+    headSha: decision.headSha,
+    baseSha: decision.baseSha,
+    useSelfHosted: decision.useSelfHosted,
+    routingReason: decision.routingReason,
+    sensitiveFiles: decision.sensitiveFiles,
+    runUrl,
+  });
+  const commentRes = await githubRequest({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    method: 'POST',
+    path: `/repos/${repository}/issues/${prNumber}/comments`,
+    body: { body: receiptBody },
+  });
+  if (!commentRes.ok) {
+    log(`[ci-dispatch] Warning: failed to post dispatch receipt comment: ${commentRes.error}`);
+  }
+
+  log(
+    `[ci-dispatch] Approved PR #${prNumber} head=${decision.headSha} base=${decision.baseSha} `
+    + `use_self_hosted=${decision.useSelfHosted} reason=${decision.routingReason}`,
+  );
+  writeOutput({
+    approved: 'true',
+    pr_number: String(prNumber),
+    base_sha: decision.baseSha,
+    base_ref: decision.baseRef,
+    head_sha: decision.headSha,
+    use_self_hosted: decision.useSelfHosted ? 'true' : 'false',
+    routing_reason: decision.routingReason,
+  });
+  return decision;
+}
+
+async function fetchAllRunJobs({ fetchImpl, sleepImpl, apiBase, token, repository, runId }) {
+  const jobs = [];
+  for (let page = 1; page <= 5; page += 1) {
+    const res = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      path: `/repos/${repository}/actions/runs/${encodeURIComponent(runId)}/jobs?per_page=100&page=${page}`,
+    });
+    if (!res.ok) {
+      return { ok: false, error: res.error, jobs: null };
+    }
+    const batch = Array.isArray(res.data?.jobs) ? res.data.jobs : [];
+    jobs.push(...batch);
+    if (batch.length < 100) break;
+  }
+  return { ok: true, jobs };
+}
+
+export async function runReportStatuses({
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  log = (msg) => console.log(msg),
+} = {}) {
+  const repository = String(env.GITHUB_REPOSITORY ?? '').trim();
+  const serverUrl = String(env.GITHUB_SERVER_URL ?? 'https://github.com').replace(/\/$/, '');
+  const runId = String(env.GITHUB_RUN_ID ?? '').trim();
+  const runUrl = repository && runId ? `${serverUrl}/${repository}/actions/runs/${runId}` : '';
+  const apiBase = String(env.GITHUB_API_URL ?? 'https://api.github.com').replace(/\/$/, '');
+  const token = String(env.GITHUB_TOKEN ?? '');
+  const headSha = String(env.DISPATCH_HEAD_SHA ?? '').trim().toLowerCase();
+
+  if (!isValidLowerSha40(headSha)) {
+    throw new Error(`Invalid DISPATCH_HEAD_SHA for status writeback: ${headSha}`);
+  }
+
+  let jobs = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const fetched = await fetchAllRunJobs({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      repository,
+      runId,
+    });
+    if (!fetched.ok) {
+      log(`[ci-dispatch] Warning: Jobs API query failed (attempt ${attempt}): ${fetched.error}`);
+      jobs = null;
+      if (attempt < 3) {
+        await sleepImpl(1500 * attempt);
+        continue;
+      }
+      break;
+    }
+    jobs = fetched.jobs;
+    const allCoreCompleted = CORE_STATUS_CONTEXTS.every((ctx) => {
+      const job = findJobByContext(jobs, ctx);
+      return job && job.status === 'completed';
+    });
+    if (allCoreCompleted || attempt === 3) break;
+    await sleepImpl(1500 * attempt);
+  }
+
+  const payloads = computeFinalStatusPayloadsFromJobs({
+    headSha,
+    runUrl,
+    jobs,
+    fallbackOutputs: {
+      buildResult: env.BUILD_RESULT ?? '',
+      testResult: env.TEST_RESULT ?? '',
+      bunTestResult: env.BUN_TEST_RESULT ?? '',
+    },
+  });
+
+  for (const payload of payloads) {
+    const res = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      method: 'POST',
+      path: `/repos/${repository}/statuses/${headSha}`,
+      body: {
+        state: payload.state,
+        context: payload.context,
+        target_url: payload.target_url,
+        description: payload.description,
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to write final commit status for ${payload.context}: ${res.error}`);
+    }
+    log(`[ci-dispatch] Reported status ${payload.context}=${payload.state} on ${headSha}`);
+  }
+  return payloads;
+}
+
+async function main() {
+  const mode = process.argv[2] ?? '';
+  if (mode === 'gate') {
+    const eventPath = process.env.GITHUB_EVENT_PATH;
+    if (!eventPath) {
+      throw new Error('GITHUB_EVENT_PATH is required in gate mode');
+    }
+    const eventPayload = JSON.parse(readFileSync(eventPath, 'utf8'));
+    await runDispatchGate({ env: process.env, eventPayload });
+    return;
+  }
+  if (mode === 'report-status') {
+    await runReportStatuses({ env: process.env });
+    return;
+  }
+  throw new Error(`Unknown mode "${mode}" (expected "gate" or "report-status")`);
+}
+
+const invokedDirectly = process.argv[1]
+  && pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error(`[ci-dispatch] ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}
