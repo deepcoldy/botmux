@@ -38299,6 +38299,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       },
       operationStore, admissionStore, now: () => new Date(),
       resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(getBot(cfg.larkAppId).config, targetDefaults),
+      resolvePolicy: () => getBot(cfg.larkAppId).config.dispatchLaunchPolicy,
       resolveWorkingDir: (chatId) => {
         const candidate = findOncallChat(cfg.larkAppId, chatId)?.workingDir
           ?? effectiveDefaultWorkingDir(cfg) ?? cfg.workingDir;

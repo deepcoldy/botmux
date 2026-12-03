@@ -31,6 +31,8 @@ export interface DispatchLaunchTargetDependencies {
   admissionStore: DispatchLaunchAdmissionStore;
   now(): Date;
   resolveIdentity(targetDefaults?: boolean): DispatchLaunchIdentityV1;
+  /** Live policy source; undefined is authoritative when the getter is injected. */
+  resolvePolicy?(): DispatchLaunchTargetConfig['policy'];
   resolveWorkingDir(chatId: string): Promise<string | undefined> | string | undefined;
   resolveTopicStart?(operation: DispatchLaunchOperationV1, sourceOpenId: string):
     Promise<{ ok: true; workingDir: string } | DispatchLaunchFailure>;
@@ -180,12 +182,15 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     }
 
     const targetDefaults = request.requestedOverride === null;
+    // An injected getter is authoritative even when the live policy is absent;
+    // falling back to the boot snapshot on undefined would revive a removed policy.
+    const targetPolicy = deps.resolvePolicy ? deps.resolvePolicy() : deps.target.policy;
     if (targetDefaults && (!created.kickoff.payload.topicStart || request.source.callerUnionId)) {
       failOperation(created, 'BAD_REQUEST');
       return fail('BAD_REQUEST', 'target defaults require an authenticated topic start without caller delegation');
     }
-    if (targetDefaults && deps.target.policy &&
-        (!deps.target.policy.enabled || !deps.target.policy.allowedSourceAppIds.includes(request.source.larkAppId))) {
+    if (targetDefaults && targetPolicy &&
+        (!targetPolicy.enabled || !targetPolicy.allowedSourceAppIds.includes(request.source.larkAppId))) {
       failOperation(created, 'POLICY_DENIED');
       return fail('POLICY_DENIED', 'target launch policy does not allow this source');
     }
@@ -202,7 +207,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     const policy = resolved.effective === null
       ? { ok: true as const, policyDigest: identity.policyDigest }
       : evaluateDispatchLaunchPolicy({
-        policy: deps.target.policy, sourceLarkAppId: request.source.larkAppId, effective: resolved.effective,
+        policy: targetPolicy, sourceLarkAppId: request.source.larkAppId, effective: resolved.effective,
       });
     if (!policy.ok) { failOperation(created, policy.errorCode); return policy; }
     if (identity.policyDigest !== policy.policyDigest) {
