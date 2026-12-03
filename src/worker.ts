@@ -43849,8 +43849,10 @@ async function spawnCliBody(
       } catch (error) { log(`Codex cleanup launch target unavailable: ${error}`); }
     }
   }
-  let spawnBin = cfg.cliId === 'codex' && codexCleanupLaunchTarget
-    ? codexCleanupLaunchTarget.codexBin : cliAdapter.resolvedBin;
+  // Cleanup's canonical snapshot is not an interchangeable launch entry:
+  // multicall shims dispatch on argv[0], and wrappers may load files beside $0.
+  // Keep the configured/resolved entry for execution, as for the other CLIs.
+  let spawnBin = cliAdapter.resolvedBin;
   let spawnArgs = args;
   let configuredWrapperLaunch: { bin: string; args: string[] } | undefined;
   let sandboxDirectCliIdentityAtSpawn: { generation: number; identity: ExecutableIdentity | undefined } | undefined;
