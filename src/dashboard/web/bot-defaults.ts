@@ -91,7 +91,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.autoModelTitle', 'botDefaults.autoModelPreflightLoadCheck',
       'botDefaults.autoModelOverloadThreshold', 'botDefaults.autoModelPreflightTimeout',
       'botDefaults.autoModelReselectPerTurn',
-      'botDefaults.agentCli', 'botDefaults.runtimeDisplayName', 'botDefaults.runtimeLegacyPath',
+      'botDefaults.agentCli', 'botDefaults.launcherCompatibility', 'botDefaults.launcherTitle',
+      'botDefaults.runtimeDisplayName', 'botDefaults.runtimeLegacyPath',
       'botDefaults.runtimeUpdateProvider', 'botDefaults.nativeSubagentModel', 'botDefaults.nativeSubagentCustomModel',
       'botDefaults.nativeSubagentReasoningEffort', 'botDefaults.nativeSubagentCustomReasoningEffort',
       'botDefaults.riffBaseUrl', 'botDefaults.riffSystemPrompt', 'botDefaults.riffSetupCommands',
@@ -106,6 +107,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoStartJoin',
       'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
       'botDefaults.ownerGroupFollow', 'botDefaults.ownerGroupFollowEnabled', 'botDefaults.ownerGroupFollowExcluded',
+      'botDefaults.ownerGroupFollowMaxMembers',
       'botDefaults.ownerGroupFollowScope', 'botDefaults.ownerGroupFollowAll', 'botDefaults.ownerGroupFollowFiltered',
       'botDefaults.ownerGroupFollowPresetDefect', 'botDefaults.ownerGroupFollowPresetAlertDesc',
       'botDefaults.ownerGroupFollowPresetAlert', 'botDefaults.ownerGroupFollowPresetClosed',
@@ -121,6 +123,11 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.workingDirField', 'botDefaults.autoStartJoinPrompt',
     ],
   },
+  { id: 'oncall-self-improve', tab: 'common', titleKey: 'botDefaults.sectionOncallSelfImprove', fieldKeys: [
+    'botDefaults.oncallImproveEnabled', 'botDefaults.oncallImproveTime', 'botDefaults.oncallImproveTimezone',
+    'botDefaults.oncallImproveExpansion', 'botDefaults.oncallImproveTargets', 'botDefaults.oncallImproveRole', 'botDefaults.oncallImproveAnalyzer',
+    'botDefaults.oncallImproveEndpoint', 'botDefaults.oncallImproveModel', 'botDefaults.oncallImproveKeyEnv',
+  ] },
   { id: 'role', tab: 'common', titleKey: 'botDefaults.sectionRole', fieldKeys: ['botDefaults.profileRoles', 'roles.injectModeLabel'] },
   {
     id: 'session-mode',
@@ -128,7 +135,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     titleKey: 'botDefaults.sectionSessionMode',
     fieldKeys: [
       'botDefaults.groupP2p', 'botDefaults.groupRegular', 'botDefaults.groupMention', 'botDefaults.sgTag',
-      'botDefaults.docSubscribeMode', 'botDefaults.chatManagerTitle', 'botDefaults.chatManagerSharedTopicTitle', 'botDefaults.groupSecretaryTitle', 'botDefaults.sgTagAuthPasteLabel',
+      'botDefaults.docSubscribeMode', 'botDefaults.chatManagerTitle', 'botDefaults.chatManagerSharedTopicTitle', 'botDefaults.sgTagAuthPasteLabel',
       'botDefaults.sgTagName', 'botDefaults.sgClosedTagName',
     ],
   },
@@ -158,8 +165,14 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteEnabled', 'botDefaults.substituteTargets', 'botDefaults.substituteChats',
       'botDefaults.substituteExcludedChats', 'botDefaults.substituteReplyMode', 'botDefaults.substituteDisclosure',
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
-      'botDefaults.substituteKeywords',
+      'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
+      'botDefaults.substituteTopicSessions', 'botDefaults.substituteIntentPlugin',
     ],
+  },
+  {
+    id: 'substitute-routes',
+    tab: 'sessions',
+    titleKey: 'substituteRoutes.title',
   },
   {
     id: 'command-trigger',
@@ -212,7 +225,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tab: 'security',
     titleKey: 'botDefaults.sectionGrant',
     fieldKeys: [
-      'botDefaults.p2pOpen', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
+      'botDefaults.p2pOpen', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.workflowAutoApproveHumanGates',
+      'botDefaults.autoApprovePermissionRequests', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
       'botDefaults.grantRequestToOwnerDm', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
       'botDefaults.grantDurationDefault', 'botDefaults.quotaDefault',
     ],
@@ -231,7 +245,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming',
-      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
+      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap',
       'botDefaults.cotEnabled', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterModel',
@@ -241,6 +255,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.streamingButton.stop', 'botDefaults.streamingButton.close',
       'botDefaults.streamingButton.substitute',
       'botDefaults.streamingCardFoldedLayout',
+      'botDefaults.streamingCardAutoTitle',
       'quietPreset.title', 'quietPreset.switch',
     ],
   },
@@ -425,6 +440,7 @@ export type CliOption = {
   available?: boolean;
   availabilityStatus?: import('../../setup/cli-availability.js').CliAvailabilityStatus;
   command?: string;
+  wrapperCli?: string;
   /** Launch commands and short aliases from the CLI registry, used only for search. */
   searchTerms?: readonly string[];
   availabilityReason?: string;
@@ -447,6 +463,9 @@ export function cliSearchTerms(option: Pick<CliOption, 'command' | 'searchTerms'
 
 export type ModelCapabilities = {
   slug: string;
+  displayName?: string;
+  aliases?: string[];
+  nameAliasesComplete?: boolean;
   serviceTiers: string[];
   reasoningEfforts?: string[];
   contextWindow?: number;
@@ -474,6 +493,8 @@ export type BotSubstituteTarget = {
 };
 
 export type BotSubstituteMode = {
+  ignoreMentionsBetweenTargets?: boolean;
+  ignoredSenderOpenIds?: string[];
   enabled: boolean;
   targets: BotSubstituteTarget[];
   keywords?: string[];
@@ -507,6 +528,8 @@ export type BotDefaultsRow = {
   /** Legacy path-only executable override, returned only by private Bot Defaults APIs. */
   cliPathOverride?: string | null;
   wrapperCli?: string | null;
+  localLauncherConfigSupported?: boolean;
+  antigravityTransport?: 'terminal' | 'acp';
   cliLaunchMode?: 'forge-traex' | null;
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
@@ -645,8 +668,10 @@ export type BotDefaultsRow = {
   replyCardMode?: 'legacy' | 'unified';
   hiddenStreamingCardButtons?: StreamingCardButtonId[];
   streamingCardFoldedLayout?: boolean;
+  streamingCardAutoTitle?: boolean;
   pinStreamingCard?: boolean;
   silentTurnReactions?: boolean;
+  suppressResumeSuccessNotice?: boolean;
   codexAppCleanInput?: boolean;
   codexBrowser?: boolean;
   codexBrowserAutoApproveOrigins?: boolean;
@@ -710,6 +735,10 @@ export type BotDefaultsRow = {
   regularGroupReplyMode?: string;
   regularGroupMentionMode?: string;
   substituteMode?: BotSubstituteMode | null;
+  /** 替身意图判定插件 id；null/缺省 = 不接判定插件，沿用现有替身路由。 */
+  substituteIntentPlugin?: string | null;
+  /** 普通群替身问题是否按消息开独立话题会话；缺省/false = 共享群会话。 */
+  substituteTopicSessions?: boolean;
   feedback?: FeedbackPolicyLayer | null;
   oncallGroup?: import('../../services/oncall-group-policy.js').OncallGroupPolicy | null;
   /** 管家（决策看板）配置；null / 缺省 = 未开启。 */
@@ -746,6 +775,7 @@ export type BotDefaultsRow = {
   herdr?: import('../../adapters/backend/types.js').HerdrBackendConfig | null;
   /** 被动入群时自动把 owner 拉进群。缺省 ON —— 只有显式 false 表示关闭。 */
   autoInviteOwnerOnGroupAdd?: boolean;
+  oncallSelfImprovement?: import('../../services/oncall-improvement/policy.js').OncallSelfImprovementConfig | null;
   ownerGroupFollow?: import('../../services/owner-group-follow-policy.js').OwnerGroupFollowConfig | null;
   /** undefined = older daemon cannot report this; modified-only must fail open. */
   commandTriggersConfigured?: boolean;
@@ -760,12 +790,13 @@ export type BotDefaultsRow = {
   autoStartOnNewTopic?: boolean;
   chatManagerEnabled?: boolean;
   chatManagerSharedTopic?: boolean;
-  groupSecretaryEnabled?: boolean;
   autoStartExcludedChats?: string[];
   autoGrantRequestCards?: boolean;
   restrictGrantCommands?: boolean;
   p2pOpen?: boolean;
   scheduleCreateByTalkers?: boolean;
+  workflowAutoApproveHumanGates?: boolean;
+  autoApprovePermissionRequests?: boolean;
   grantRequestToOwnerDm?: boolean;
   trustSameOwnerBots?: boolean;
   grantDelegateBots?: string[];
@@ -843,8 +874,9 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
+    ['oncall-self-improve', bot.oncallSelfImprovement != null],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled
-      || bot.chatManagerSharedTopic || bot.groupSecretaryEnabled || bot.docSubscribeDefaultMode === 'all'
+      || bot.chatManagerSharedTopic || bot.docSubscribeDefaultMode === 'all'
       || (bot.regularGroupReplyMode != null && bot.regularGroupReplyMode !== 'chat-topic')
       || (bot.regularGroupMentionMode != null && bot.regularGroupMentionMode !== 'always')],
     ['steward', fields(bot.steward)],
@@ -868,13 +900,14 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['trigger-user-auth', bot.triggerUserAuth?.enabled],
     ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false],
     ['approval-compat', bot.autoAvoidApproval === false],
-    ['grant', bot.p2pOpen || bot.scheduleCreateByTalkers || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
+    ['grant', bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
+      || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
       || bot.grantRequestToOwnerDm || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
       || bot.grantDefaultDurationMs != null || bot.messageQuotaDefaultLimit != null],
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.pinStreamingCard || bot.silentTurnReactions || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.suppressResumeSuccessNotice || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
       || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.cotEnabled === false
@@ -963,6 +996,31 @@ export function mergeModelCandidates(
   return out;
 }
 
+/** Only catalog-proven, unique names can resolve an old display-name choice.
+ * Unknown or ambiguous names stay editable; an exact ID always wins. */
+export function resolveCatalogModelValue(value: string, capabilities: readonly ModelCapabilities[] = []): string {
+  if (capabilities.some(entry => entry.slug === value)) return value;
+  if (capabilities.some(entry => entry.nameAliasesComplete === false)) return value;
+  const normalize = (name: string) => name.trim().toLowerCase().replace(/[-\s]+/g, '');
+  const matches = capabilities.filter(entry =>
+    [entry.displayName, ...(entry.aliases ?? [])].some(name => name && normalize(name) === normalize(value)));
+  const ids = new Set(matches.map(entry => entry.slug));
+  return ids.size === 1 ? [...ids][0]! : value;
+}
+
+export function catalogModelLabels(models: readonly string[], capabilities: readonly ModelCapabilities[] = []): Record<string, string> {
+  const names = new Map(capabilities.map(entry => [entry.slug, entry.displayName]));
+  const counts = new Map<string, number>();
+  for (const slug of models) {
+    const name = names.get(slug) || slug;
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return Object.fromEntries(models.map(slug => {
+    const name = names.get(slug) || slug;
+    return [slug, counts.get(name)! > 1 ? `${name} (${slug})` : name];
+  }));
+}
+
 /**
  * 按需探测某个 CLI 当前可用的模型列表（live 成功时权威，失败时回退静态）。
  * fail-soft：任何错误（网络/404/400/形状异常）都返回 null，调用方回退静态候选。
@@ -994,6 +1052,9 @@ export async function fetchDetectedModels(
   source: 'live' | 'static';
   modelCapabilities?: ModelCapabilities[];
   reasoningEffortsByModel?: Record<string, string[]>;
+  capabilityStatus?: 'confirmed' | 'unconfirmed';
+  /** Claude settings replaceBuiltInOptions：models 为独占声明目录。 */
+  claudePickerReplace?: boolean;
 } | null> {
   try {
     const query = new URLSearchParams({ key });
@@ -1006,7 +1067,7 @@ export async function fetchDetectedModels(
     const modelCapabilities = Array.isArray(body.modelCapabilities)
       ? body.modelCapabilities.flatMap((item: unknown) => {
           if (typeof item !== 'object' || item === null) return [];
-          const { slug, serviceTiers, reasoningEfforts, contextWindow, contextVariants } = item as Record<string, unknown>;
+          const { slug, displayName, aliases, nameAliasesComplete, serviceTiers, reasoningEfforts, contextWindow, contextVariants } = item as Record<string, unknown>;
           if (typeof slug !== 'string' || !Array.isArray(serviceTiers)) return [];
           const tiers = serviceTiers.filter((tier): tier is string => typeof tier === 'string');
           const variants = Array.isArray(contextVariants) ? contextVariants.flatMap(variant => {
@@ -1018,6 +1079,9 @@ export async function fetchDetectedModels(
             }];
           }) : undefined;
           return [{ slug, serviceTiers: tiers,
+            ...(typeof displayName === 'string' && displayName.trim() ? { displayName: displayName.trim() } : {}),
+            ...(Array.isArray(aliases) ? { aliases: aliases.filter((name): name is string => typeof name === 'string' && !!name.trim()).map(name => name.trim()) } : {}),
+            ...(nameAliasesComplete === false ? { nameAliasesComplete: false } : {}),
             ...(Array.isArray(reasoningEfforts) ? { reasoningEfforts: reasoningEfforts.filter((effort): effort is string => typeof effort === 'string') } : {}),
             ...(Number.isSafeInteger(contextWindow) && (contextWindow as number) > 0 ? { contextWindow: contextWindow as number } : {}),
             ...(variants?.length ? { contextVariants: variants } : {}),
@@ -1034,6 +1098,8 @@ export async function fetchDetectedModels(
     return {
       models,
       source,
+      ...(body.claudePickerReplace === true ? { claudePickerReplace: true } : {}),
+      ...(body.capabilityStatus === 'confirmed' || body.capabilityStatus === 'unconfirmed' ? { capabilityStatus: body.capabilityStatus } : {}),
       ...(modelCapabilities ? { modelCapabilities } : {}),
       ...(reasoningEffortsByModel ? { reasoningEffortsByModel } : {}),
     };

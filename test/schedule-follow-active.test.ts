@@ -51,6 +51,10 @@ vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn(() => ({})),
   composeRowFromClosed: vi.fn(() => ({})),
   composeRowFromPersistedActive: vi.fn(() => ({})),
+  // session-activity.ts statically imports this alongside the compose helpers;
+  // the Bun leg links the mock factory strictly and fails at module load when
+  // the named export is absent (Vitest tolerates the missing binding).
+  setDashboardRestoreFailure: vi.fn(),
 }));
 vi.mock('../src/core/session-message-preview.js', () => ({ buildSessionMessagePreview: vi.fn(() => undefined) }));
 
@@ -283,6 +287,14 @@ describe('applyFollowActive', () => {
     expect(out.rootMessageId).toBe('om_live');
   });
 
+  it('step 2: the scheduled execution path can require persistence and fail closed', () => {
+    expect(() => applyFollowActive(task(), {
+      listCandidates: () => [liveHuman()],
+      persist: () => { throw new Error('sidecar corrupt'); },
+      persistRequired: true,
+    })).toThrow('sidecar corrupt');
+  });
+
   it('step 4: switches THIS fire to new-topic without touching the stored task', () => {
     const persist = vi.fn();
     const t = task();
@@ -319,11 +331,17 @@ describe('step 4 completion', () => {
     expect(followActiveOpenedFreshTopic(t, t)).toBe(false);
   });
 
-  it('recordFollowActiveFreshTopic persists the fresh root as the landing point and swallows persist errors', () => {
+  it('recordFollowActiveFreshTopic persists the fresh root as the landing point and swallows persist errors by default', () => {
     const persist = vi.fn();
     recordFollowActiveFreshTopic(task(), 'om_fresh', persist);
-    expect(persist).toHaveBeenCalledWith('task-1', 'om_fresh', 'cli_app_1');
+    expect(persist).toHaveBeenCalledWith('task-1', 'om_fresh', 'cli_app_1', { awaitSession: true });
     expect(() => recordFollowActiveFreshTopic(task(), 'om_fresh', () => { throw new Error('disk full'); })).not.toThrow();
+  });
+
+  it('recordFollowActiveFreshTopic can fail the scheduled fire when persistence is required', () => {
+    expect(() => recordFollowActiveFreshTopic(
+      task(), 'om_fresh', () => { throw new Error('sidecar corrupt'); }, { persistRequired: true },
+    )).toThrow('sidecar corrupt');
   });
 
   it('by default persists via schedule-store', () => {

@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ request: vi.fn() }));
+const mocks = { request: vi.fn() };
 vi.mock('../src/bot-registry.js', () => ({
-  getBotClient: () => ({ request: mocks.request }),
+  getBotClient: () => ({ request: (...a: any[]) => mocks.request(...a) }),
+  getBotUploadClient: vi.fn(),
   getAllBots: () => [],
+  loadBotConfigs: () => [],
   getBot: () => ({ config: { larkAppId: 'cli_test', larkAppSecret: 'test-only', brand: 'feishu' } }),
   formatLarkError: String,
   LarkTransportDisabledError: class extends Error {},
+  LARK_REQUEST_TIMEOUT_MS: 10_000,
 }));
 
 import {

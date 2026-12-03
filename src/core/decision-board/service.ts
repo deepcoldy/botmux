@@ -1461,7 +1461,12 @@ export class DecisionBoardService {
         await this.deps.deliver({
           turnId,
           prompt: content.prompt,
-          announcement: { texts: splitEchoText(content.notice), images: [], ...(content.card ? { card: content.card } : {}) },
+          // 子任务提醒是给管家会话消费的核对输入，看板本身已经记录了同一份结果。
+          // 再往主人私聊顶部投一条横幅/卡片只会把真正的交办和结论顶下去，所以这一类
+          // 只投提示、不投可见回显；巡检的关闭/推进提示仍照原样可见。
+          announcement: content.channel === 'task'
+            ? { texts: [], images: [] }
+            : { texts: splitEchoText(content.notice), images: [], ...(content.card ? { card: content.card } : {}) },
           attachments: [],
           chatId: steward.chatId,
           sessionTitle: locale === 'en' ? 'Steward' : '管家',

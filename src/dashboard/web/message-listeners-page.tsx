@@ -1,3 +1,4 @@
+import { listenerPreflightProblem, MAX_LISTENER_PREFLIGHT_PROMPT_BYTES } from '../../services/message-listener-preflight-config.js';
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { Html, LoadingState } from './dashboard-components.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
@@ -62,6 +63,8 @@ function isListening(group: ListenerGroup, savedGlobal: MessageListenerData): bo
 function listenerProblem(listener: MessageListenerData): string | null {
   // The size limit applies to disabled drafts too; the rest only to enabled rules.
   if (new TextEncoder().encode(listener.prompt.trim()).length > MAX_MESSAGE_LISTENER_PROMPT_BYTES) return 'prompt_too_large';
+  const preflight = listenerPreflightProblem(listener.preflight);
+  if (preflight) return preflight;
   if (!listener.enabled) return null;
   if (!listener.prompt.trim()) return 'prompt_required';
   if (listener.contentPolicy?.includeMentionedOpenIds !== undefined && listener.contentPolicy.includeMentionedOpenIds.length === 0) return 'keyword_identity_required';
@@ -77,6 +80,9 @@ function listenerErrorText(error: unknown, tr: Translator): string {
     case 'sender_required': return tr('roles.listenerSenderRequired');
     case 'keyword_identity_required': return tr('roles.listenerIdentityKeywordRequired');
     case 'prompt_too_large': return tr('listeners.errorPromptTooLarge', { max: MAX_MESSAGE_LISTENER_PROMPT_BYTES });
+    case 'preflight_prompt_required': return tr('listeners.preflightPromptRequired');
+    case 'preflight_prompt_too_large': return tr('listeners.errorPromptTooLarge', { max: MAX_LISTENER_PREFLIGHT_PROMPT_BYTES });
+    case 'preflight_codex_required': return tr('listeners.preflightCodexRequired');
     case 'invalid_listener': return tr('listeners.errorInvalid');
     default: return reason;
   }
@@ -134,14 +140,25 @@ function ListenerTabs(props: {
   );
 }
 
-function mergeRunResults(
-  previous: MessageListenerRunPreviewResult[] | undefined,
-  next: MessageListenerRunPreviewResult[] | undefined,
-): MessageListenerRunPreviewResult[] {
-  const merged = new Map<string, MessageListenerRunPreviewResult>();
-  for (const result of previous ?? []) merged.set(result.messageId, result);
-  for (const result of next ?? []) merged.set(result.messageId, { ...merged.get(result.messageId), ...result });
-  return [...merged.values()];
+const RUN_STATES = new Set(['triggered', 'running', 'replied', 'completed', 'failed']);
+
+function mergeRunReceipt(
+  admitted: readonly MessageListenerRunPreviewResult[],
+  results: readonly MessageListenerRunPreviewResult[],
+  runId: string,
+): MessageListenerRunPreviewResult[] | undefined {
+  // The run-status endpoint returns a full snapshot of the original batch.
+  const byMessage = new Map(admitted.map(row => [row.messageId, row]));
+  if (results.length !== byMessage.size) return undefined;
+  const merged: MessageListenerRunPreviewResult[] = [];
+  for (const row of results) {
+    const original = row && byMessage.get(row.messageId);
+    if (!original || (row.runId !== undefined && row.runId !== runId)
+      || typeof row.ok !== 'boolean' || !RUN_STATES.has(row.state ?? '')) return undefined;
+    byMessage.delete(row.messageId);
+    merged.push({ ...original, ...row });
+  }
+  return merged;
 }
 
 export function MessageListenersPage() {
@@ -378,6 +395,8 @@ export function MessageListenersPage() {
   useEffect(() => { invalidatePreview('global'); }, [botId, sampleChatId]);
   useEffect(() => { invalidatePreview('group'); }, [botId, expanded]);
   useEffect(() => () => {
+    globalPreviewGeneration.current += 1;
+    groupPreviewGeneration.current += 1;
     if (globalRunTimer.current !== undefined) window.clearTimeout(globalRunTimer.current);
     if (groupRunTimer.current !== undefined) window.clearTimeout(groupRunTimer.current);
   }, []);
@@ -488,7 +507,8 @@ export function MessageListenersPage() {
     ids.forEach(id => listening === (mode === 'include_only') ? previous.add(id) : previous.delete(id));
     return { ...current, senderPolicy: { ...current.senderPolicy, [key]: [...previous] } };
   });
-  const previewFor = async (scope: EditorScope, run: boolean, listener: MessageListenerData) => {
+  const previewFor = async (scope: EditorScope, mode: 'preview' | 'run' | 'preflight', listener: MessageListenerData) => {
+    const run = mode === 'run';
     const chatId = scope === 'global' ? sampleChatId : expanded;
     const limit = scope === 'global' ? globalPreviewLimit : groupPreviewLimit;
     const generationRef = scope === 'global' ? globalPreviewGeneration : groupPreviewGeneration;
@@ -504,34 +524,48 @@ export function MessageListenersPage() {
       confirmLabel: tr('listeners.confirmRunLabel'),
     })) return;
     const generation = ++generationRef.current;
-    setStatus({ kind: 'loading', mode: run ? 'run' : 'preview' });
+    setStatus({ kind: 'loading', mode });
     try {
       const payload = payloadFor(scope, listener);
-      const response = run ? await runMessageListenerPreview(botId, chatId, payload, limit) : await previewMessageListener(botId, chatId, payload, limit);
+      const response = run ? await runMessageListenerPreview(botId, chatId, payload, limit) : await previewMessageListener(botId, chatId, payload, mode === 'preflight' ? 1 : limit, mode === 'preflight');
       if (generation !== generationRef.current) return;
-      setStatus(response.ok ? { kind: 'result', response, mode: run ? 'run' : 'preview' } : { kind: 'error', text: response.error ? listenerErrorText(response.error, tr) : tr('roles.listenerPreviewFailed') });
-      if (run && response.ok && response.runId) {
-        const timerRef = scope === 'global' ? globalRunTimer : groupRunTimer;
-        const poll = async (): Promise<void> => {
-          if (generation !== generationRef.current) return;
-          try {
-            const status = await loadMessageListenerRunPreviewStatus(botId, chatId, response.runId!);
-            if (generation !== generationRef.current) return;
-            if (!status.ok || !status.results) { timerRef.current = undefined; return; }
-            setStatus(previous => previous.kind === 'result' && previous.mode === 'run' && previous.response.runId === response.runId
-              ? { ...previous, response: { ...previous.response, results: mergeRunResults(previous.response.results, status.results) } }
-              : previous);
-            if (status.results.some(result => result.state === 'triggered' || result.state === 'running')) {
-              timerRef.current = window.setTimeout(() => void poll(), 1500);
-            } else {
-              timerRef.current = undefined;
-            }
-          } catch {
-            if (generation === generationRef.current) timerRef.current = window.setTimeout(() => void poll(), 2500);
-          }
-        };
-        timerRef.current = window.setTimeout(() => void poll(), 1500);
+      const runId = run ? response.runId : undefined;
+      const rows = response.results;
+      // A run may have admitted some messages even when another message failed.
+      // The daemon returns their individual receipts together with the run ID.
+      const tracked = runId && Array.isArray(rows) && rows.length > 0;
+      if (!response.ok && !tracked) {
+        setStatus({ kind: 'error', text: response.error ? listenerErrorText(response.error, tr) : tr('roles.listenerPreviewFailed') });
+        return;
       }
+      setStatus({ kind: 'result', response, mode });
+      const pending = (row: MessageListenerRunPreviewResult) => row.state === 'triggered' || row.state === 'running';
+      if (!tracked || !rows.some(pending)) return;
+
+      const timerRef = scope === 'global' ? globalRunTimer : groupRunTimer;
+      let reading = false;
+      const poll = async (): Promise<void> => {
+        if (generation !== generationRef.current || reading) return;
+        reading = true;
+        timerRef.current = undefined;
+        try {
+          const status = await loadMessageListenerRunPreviewStatus(botId, chatId, runId);
+          if (generation !== generationRef.current) return;
+          const merged = status.ok && status.results ? mergeRunReceipt(rows, status.results, runId) : undefined;
+          if (!merged) throw new Error('run_status_unavailable');
+          setStatus(previous => previous.kind === 'result' && previous.response.runId === runId
+            ? { ...previous, retryStatus: undefined, response: { ...previous.response, results: merged } }
+            : previous);
+          if (merged.some(pending)) timerRef.current = window.setTimeout(poll, 1500);
+        } catch {
+          if (generation === generationRef.current) {
+            setStatus(previous => previous.kind === 'result' && previous.response.runId === runId
+              ? { ...previous, retryStatus: poll }
+              : previous);
+          }
+        } finally { reading = false; }
+      };
+      timerRef.current = window.setTimeout(poll, 1500);
     } catch (error) {
       if (generation === generationRef.current) setStatus({ kind: 'error', text: listenerErrorText(error, tr) });
     }
@@ -547,7 +581,7 @@ export function MessageListenersPage() {
     const update = (next: (current: MessageListenerData) => MessageListenerData) => { invalidatePreview(scope); setter(next); };
     const setTargetsForScope = (ids: string[], listening: boolean) => { invalidatePreview(scope); setTargets(setter, ids, listening); };
     const scopedFlash = flash?.scope === scope ? flash : null;
-    return <MessageListenerEditor listener={listener} members={members} memberById={memberById} promptByteLen={new TextEncoder().encode(listener.prompt).length} loading={false} membersLoading={isGlobal ? !globalMembersReady : !groupMembersReady} flash={scopedFlash} tr={tr} previewLimit={previewLimit} previewStatus={previewStatus} previewScope={scope} onPatch={patch(scope, setter)} onSenderPolicyPatch={senderPolicy => update(current => patchListenerSenderPolicy(current, senderPolicy))} onMessagePolicyPatch={messagePolicy => update(current => patchListenerMessagePolicy(current, messagePolicy))} onContentPolicyPatch={contentPolicy => update(current => patchListenerContentPolicy(current, contentPolicy))} onToggleSenderType={(type, checked) => update(current => toggleListenerSenderType(current, type, checked))} onToggleMsgType={(type, checked) => update(current => toggleListenerMsgType(current, type, checked))} onSetTargetPolicy={(id, listening) => setTargetsForScope([id], listening)} onSetTargetsPolicy={setTargetsForScope} onSetSenderMode={mode => update(current => patchListenerSenderPolicy(current, { mode }))} onPreview={() => void previewFor(scope, false, listener)} onRunPreview={() => void previewFor(scope, true, listener)} onPreviewLimitChange={limit => { invalidatePreview(scope); (isGlobal ? setGlobalPreviewLimit : setGroupPreviewLimit)(limit); }} />;
+    return <MessageListenerEditor listener={listener} members={members} memberById={memberById} promptByteLen={new TextEncoder().encode(listener.prompt).length} loading={false} membersLoading={isGlobal ? !globalMembersReady : !groupMembersReady} flash={scopedFlash} tr={tr} previewLimit={previewLimit} previewStatus={previewStatus} previewScope={scope} onPatch={patch(scope, setter)} onSenderPolicyPatch={senderPolicy => update(current => patchListenerSenderPolicy(current, senderPolicy))} onMessagePolicyPatch={messagePolicy => update(current => patchListenerMessagePolicy(current, messagePolicy))} onContentPolicyPatch={contentPolicy => update(current => patchListenerContentPolicy(current, contentPolicy))} onToggleSenderType={(type, checked) => update(current => toggleListenerSenderType(current, type, checked))} onToggleMsgType={(type, checked) => update(current => toggleListenerMsgType(current, type, checked))} onSetTargetPolicy={(id, listening) => setTargetsForScope([id], listening)} onSetTargetsPolicy={setTargetsForScope} onSetSenderMode={mode => update(current => patchListenerSenderPolicy(current, { mode }))} onPreview={() => void previewFor(scope, 'preview', listener)} onRunPreview={() => void previewFor(scope, 'run', listener)} onPreflightPreview={isGlobal ? undefined : () => void previewFor(scope, 'preflight', listener)} onPreviewLimitChange={limit => { invalidatePreview(scope); (isGlobal ? setGlobalPreviewLimit : setGroupPreviewLimit)(limit); }} />;
   };
 
   const selectedPending = !!selected && customEdit?.chatId === selected.chatId && !customEdit.persisted;
@@ -621,9 +655,14 @@ export function MessageListenersPage() {
                       <p>{savedGlobal.enabled
                         ? tr('listeners.inheritSummary', {
                           reply: tr(savedGlobal.replyPolicy?.mode === 'none' ? 'listeners.replyNone' : savedGlobal.replyPolicy?.mode === 'chat' ? 'listeners.replyChat' : 'listeners.replyThread'),
-                          keywords: savedGlobal.contentPolicy?.includeKeywords?.length
-                            ? tr('listeners.keywords', { keywords: savedGlobal.contentPolicy.includeKeywords.join(tr('listeners.listSeparator')) })
-                            : tr('listeners.noKeywords'),
+                          keywords: [
+                            ...(savedGlobal.contentPolicy?.includeKeywords?.length
+                              ? [tr('listeners.keywords', { keywords: savedGlobal.contentPolicy.includeKeywords.join(tr('listeners.listSeparator')) })]
+                              : []),
+                            ...(savedGlobal.contentPolicy?.excludeKeywords?.length
+                              ? [tr('listeners.excludeKeywords', { keywords: savedGlobal.contentPolicy.excludeKeywords.join(tr('listeners.listSeparator')) })]
+                              : []),
+                          ].join(' · ') || tr('listeners.noKeywords'),
                         })
                         : tr('listeners.inheritOffHint')}</p>
                       <button type="button" className="message-listener-link" onClick={() => setTab('global')}>{tr(savedGlobal.enabled ? 'listeners.viewGlobal' : 'listeners.enableGlobal')} →</button>

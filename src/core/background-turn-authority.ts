@@ -41,8 +41,11 @@ import {
   extractTaskNotificationParts,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeStopHookContinuationEvent,
+  isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnDurationEvent,
   isClaudeTurnTerminalEvent,
+  isMainThreadApiRequestEvent,
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
   isMidTurnAbsorbedQueuedCommand,
@@ -247,6 +250,10 @@ export class BackgroundTurnAuthorityHold {
   /** True iff a wake-up micro-turn is actively executing under the held authority. */
   isWakeActive(): boolean {
     return this.currentPhase === 'WAKE_ACTIVE';
+  }
+
+  ownsWakeTasks(taskIds: readonly string[]): boolean {
+    return taskIds.length > 0 && taskIds.every(id => this.allOwnedTaskIds.has(id));
   }
 
   /** True iff the current owner has any live owned task or unconsumed wake notice. */
@@ -457,9 +464,7 @@ export class BackgroundTurnAuthorityHold {
 
     // Fail closed if the notification is unverified, has no task IDs, or names
     // ANY task not owned by the currently-held foreground turn.
-    const allOwned = input.taskIds.length > 0
-      && input.taskIds.every(id => this.allOwnedTaskIds.has(id));
-    if (!input.verifiedSystemWake || !allOwned) {
+    if (!input.verifiedSystemWake || !this.ownsWakeTasks(input.taskIds)) {
       return this.revokeHeld('foreign_task_notification');
     }
 
@@ -491,6 +496,13 @@ export class BackgroundTurnAuthorityHold {
   onForegroundProvisionalEnd(): void {
     if (this.currentPhase === 'FOREGROUND') {
       this.foregroundProvisionalEndObserved = true;
+    }
+  }
+
+  /** Clear provisional foreground-end when a Stop hook forces same-turn continuation. */
+  onForegroundActivity(): void {
+    if (this.currentPhase === 'FOREGROUND') {
+      this.foregroundProvisionalEndObserved = false;
     }
   }
 
@@ -982,7 +994,19 @@ export function applyClaudeTranscriptEventToAuthorityHold(
     );
   }
 
-  // 11. Tool result continuation during WAKE_ACTIVE clears any provisional end timer.
+  // 11. Stop-hook continuation / halted continuation / tool result continuation.
+  if (isClaudeStopHookStoppedContinuationEvent(ev)) {
+    if (hold.phase() === 'FOREGROUND') hold.onForegroundProvisionalEnd();
+    else if (hold.phase() === 'WAKE_ACTIVE') {
+      return pickHigherPriorityTransition(transition, hold.onWakeTurnProvisionalEnd(nowMs));
+    }
+    return transition;
+  }
+  if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+    if (hold.phase() === 'FOREGROUND') hold.onForegroundActivity();
+    else if (hold.phase() === 'WAKE_ACTIVE') hold.onWakeTurnActivity();
+    return transition;
+  }
   if (isUserRole && hold.phase() === 'WAKE_ACTIVE') {
     hold.onWakeTurnActivity();
   }

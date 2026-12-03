@@ -9,7 +9,9 @@ import {
   DISPATCH_LAUNCH_IPC_HEADERS,
   canonicalDispatchLaunchIpcMaterial,
   createDispatchLaunchIpcNonceStore,
+  dispatchLaunchIpcSourceAccepted,
   signDispatchLaunchIpcRequest,
+  signDispatchLaunchIpcSourceProof,
   signDispatchLaunchIpcResponse,
   verifyDispatchLaunchIpcRequestSignature,
   verifyDispatchLaunchIpcResponseSignature,
@@ -60,11 +62,16 @@ function makeRequest(input: {
   }) as unknown as IncomingMessage;
 }
 
-function verify(req: IncomingMessage, store = createDispatchLaunchIpcNonceStore(clock)) {
+function verify(
+  req: IncomingMessage,
+  store = createDispatchLaunchIpcNonceStore(clock),
+  resolveSourceCredential?: (sourceLarkAppId: string) => string | undefined,
+) {
   return verifyDispatchLaunchIpcRequest(req, {
     secret: request.secret,
     target: { larkAppId: target.larkAppId, bootInstanceId: target.bootInstanceId },
     nonceStore: store, clock,
+    ...(resolveSourceCredential ? { resolveSourceCredential } : {}),
   });
 }
 
@@ -125,6 +132,50 @@ describe('dispatch launch IPC request verifier', () => {
     await expect(verify(makeRequest(), store)).resolves.toEqual({
       ok: false, reason: 'replay', httpStatus: 401,
     });
+  });
+
+  it('authenticates source app proof independently of the shared channel secret', async () => {
+    const sourceLarkAppId = 'cli_sib';
+    const sourceSecret = 'sib-app-secret';
+    const sourceSignature = signDispatchLaunchIpcSourceProof({
+      ...request, secret: sourceSecret, sourceLarkAppId,
+    });
+    const req = makeRequest({ headers: {
+      [DISPATCH_LAUNCH_IPC_HEADERS.sourceAppId]: sourceLarkAppId,
+      [DISPATCH_LAUNCH_IPC_HEADERS.sourceSignature]: sourceSignature,
+    } });
+    const resolveSourceCredential = (appId: string) => appId === sourceLarkAppId ? sourceSecret : 'other-app-secret';
+    await expect(verify(req, createDispatchLaunchIpcNonceStore(clock), resolveSourceCredential)).resolves.toEqual({
+      ok: true, bodyRaw: request.body, nonce: request.nonce, target, sourceLarkAppId,
+    });
+
+    const wrongProof = signDispatchLaunchIpcSourceProof({
+      ...request, secret: 'attacker-owned-secret', sourceLarkAppId,
+    });
+    await expect(verify(makeRequest({ headers: {
+      [DISPATCH_LAUNCH_IPC_HEADERS.sourceAppId]: sourceLarkAppId,
+      [DISPATCH_LAUNCH_IPC_HEADERS.sourceSignature]: wrongProof,
+    } }), createDispatchLaunchIpcNonceStore(clock), resolveSourceCredential)).resolves.toEqual({
+      ok: false, reason: 'signature_mismatch', httpStatus: 401,
+    });
+
+    const otherProof = signDispatchLaunchIpcSourceProof({
+      ...request, secret: 'other-app-secret', sourceLarkAppId: 'cli_other',
+    });
+    await expect(verify(makeRequest({ headers: {
+      [DISPATCH_LAUNCH_IPC_HEADERS.sourceAppId]: 'cli_other',
+      [DISPATCH_LAUNCH_IPC_HEADERS.sourceSignature]: otherProof,
+    } }), createDispatchLaunchIpcNonceStore(clock), resolveSourceCredential)).resolves.toMatchObject({
+      ok: true, sourceLarkAppId: 'cli_other',
+    });
+    expect(dispatchLaunchIpcSourceAccepted({
+      authenticatedSourceLarkAppId: 'cli_other', claimedSourceLarkAppId: 'cli_sib', topicStart: true,
+    })).toBe(false);
+    expect(dispatchLaunchIpcSourceAccepted({
+      authenticatedSourceLarkAppId: 'cli_sib', claimedSourceLarkAppId: 'cli_sib', topicStart: true,
+    })).toBe(true);
+    expect(dispatchLaunchIpcSourceAccepted({ claimedSourceLarkAppId: 'cli_sib', topicStart: true })).toBe(false);
+    expect(dispatchLaunchIpcSourceAccepted({ claimedSourceLarkAppId: 'cli_sib', topicStart: false })).toBe(true);
   });
 
   it('rejects peer, path, target, and body tampering', async () => {

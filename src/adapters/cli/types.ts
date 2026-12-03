@@ -15,9 +15,18 @@ export interface PtyHandle {
    *  occurred, so callers must treat false as ambiguous rather than proof that
    *  zero bytes landed. `void`/`true` means the write was issued. */
   sendText?(text: string): void | boolean;
+  /** Unframed text in one operation, without argv size limits. Only for CLIs
+   * with synchronous native text/key parsing. Terminal control keys must be
+   * sent separately: newer tmux versions escape control bytes in paste buffers. */
+  sendUnbracketedText?(text: string): void | boolean;
   /** Send special keys via tmux send-keys, e.g. 'Enter', 'Escape', 'C-c' (tmux mode only).
    *  Returns `false` on an unconfirmed write (see sendText). */
   sendSpecialKeys?(...keys: string[]): void | boolean;
+  /** Paste unframed literal text, then synchronously send one named submit key.
+   * Keeps terminal control bytes out of tmux paste buffers. Empty text skips the
+   * buffer. `false` means the paste or key was not confirmed; a rejected paste
+   * must never be followed by the key. */
+  submitUnbracketedText?(text: string, submitKey: string): void | boolean;
   /** Deliver one explicit bracketed-paste frame, preserving embedded newlines.
    * Unlike pasteText, this capability guarantees the boundary markers. */
   sendBracketedPaste?(text: string): void | boolean;
@@ -107,6 +116,8 @@ export interface WriteInputContext {
    * Returning false vetoes the paste when the worker's generation became stale. */
   beforeSubmit?: () => boolean | void;
   onInputPrepared?: (content: string) => void;
+  /** Transport acknowledged both paste and submit key; not a native receipt. */
+  onPasteAcknowledged?: () => void;
   /** Durable replay identity. Runner adapters may forward this with turnId so
    * late output from an older attempt cannot settle its successor. */
   dispatchAttempt?: number;
@@ -168,7 +179,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -225,6 +236,11 @@ export interface CliModelDetectionOptions {
    *  runs in this process's own environment switch to `env` only when this
    *  is set; adapters that already use `env` may ignore it. */
   isolatedEnv?: boolean;
+  /** Claude Code only: a settings snapshot already read by the catalog cache
+   *  layer for this probe generation. When provided, detectClaudeModels uses it
+   *  instead of re-reading settings.json, so the cache key identity and the
+   *  probed configuration are the same generation (rollback-safe caching). */
+  claudeSettingsSnapshot?: import('./claude-model-catalog.js').ClaudeSettingsSnapshot;
 }
 
 export interface CliAdapter {
@@ -335,9 +351,6 @@ export interface CliAdapter {
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;
-    /** BotConfig.hideLocalAddresses when the worker was forked: adapters that
-     *  build the Botmux system prompt add the full local-address rule. */
-    hideLocalAddresses?: boolean;
     /** UI / response language for prompts injected into the CLI (e.g. zh / en). */
     locale?: import('../../i18n/index.js').Locale;
     /** Optional model name from BotConfig.model. Adapters whose CLI accepts a
@@ -678,6 +691,9 @@ export interface CliAdapter {
    *  Returns undefined when no such evidence is available — the worker then
    *  falls back to PTY evidence (output after the submit key, then the prompt). */
   commandExecutionProbe?(pty: PtyHandle, commandLine: string): (() => boolean) | undefined;
+
+  /** Wait for the first startup command to be accepted by a newly drawn TUI. */
+  readonly waitForStartupCommandInput?: (pty: PtyHandle, isCurrent: () => boolean) => Promise<void>;
 
   /** Optional: a confirmation dialog the CLI raised for a startup-command LINE
    *  botmux typed itself (e.g. Claude Code's "Change effort level?" prompt-cache
@@ -1338,6 +1354,14 @@ export interface CliAdapter {
      *  (claude-family), before parsing — so a host with many live sessions still
      *  surfaces `limit` resumable ones instead of being starved by exclusion. */
     exclude?: ReadonlySet<string>;
+    /** Effective bot env (when the adapter's session store relocates with per-bot
+     *  env such as `ATOMCODE_HOME`). Omitted by legacy callers → `process.env`. */
+    env?: NodeJS.ProcessEnv;
+    /** Exact id from a direct `/adopt <id>` invocation (`acp-<native>` wire id
+     *  or the CLI's bare native id). When set, adapters that can narrow their
+     *  store scan return only that session and are not bounded by the display
+     *  `limit`; the display-cap listing calls omit it. */
+    targetId?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */
@@ -1436,6 +1460,8 @@ export interface StructuredBridgeDrainContext {
   adoptMode: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
+  /** The worker may have tagged managed raw-PTY Cursor inputs. */
+  cursorInputMarkers?: boolean;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */

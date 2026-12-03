@@ -112,6 +112,7 @@ describe('fetchObserveSnapshot', () => {
       larkAppId: 'cli_ghost',
       now: () => OBSERVED_AT,
       secret: 'test',
+      hostedLocally: () => true,
       discover: () => [makeDaemon()],
       fetch: async () => { throw new Error('should not fetch'); },
     });
@@ -292,6 +293,7 @@ describe('fetchObserveSession', () => {
       now: () => OBSERVED_AT,
       secret: 'test',
       discover: () => [],
+      hostedLocally: () => true,
       fetch: async () => { throw new Error('unreached'); },
       larkAppId: 'cli_missing',
     });
@@ -384,5 +386,25 @@ describe('fetchObserveSession', () => {
     expect(session.identity.sessionId).toBe('s_mixed_miss');
     expect(session.probe.status).toBe('unauthorized');
     expect(session.liveness).toBe('unknown');
+  });
+});
+
+describe('observe: a bot configured on another machine', () => {
+  const remote = { now: () => OBSERVED_AT, secret: 'test', discover: () => [], fetch: async () => { throw new Error('unreached'); } };
+
+  it('snapshot reports not_hosted_here instead of daemon_offline', async () => {
+    const snapshot = await fetchObserveSnapshot({ ...remote, larkAppId: 'cli_remote', hostedLocally: () => false });
+    expect(snapshot.daemons[0]?.probe).toMatchObject({ status: 'not_hosted_here', larkAppId: 'cli_remote' });
+    expect(snapshot.daemons[0]?.probe.error).toEqual(expect.any(String));
+  });
+
+  it('single session reports not_hosted_here', async () => {
+    const session = await fetchObserveSession('s_x', { ...remote, larkAppId: 'cli_remote', hostedLocally: () => false });
+    expect(session.probe.status).toBe('not_hosted_here');
+  });
+
+  it('keeps daemon_offline when local config cannot be read', async () => {
+    const snapshot = await fetchObserveSnapshot({ ...remote, larkAppId: 'cli_remote', hostedLocally: () => undefined });
+    expect(snapshot.daemons[0]?.probe.status).toBe('daemon_offline');
   });
 });

@@ -8,12 +8,13 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as handler from '../src/im/lark/card-handler.js';
+
 let tempDir = '';
 
 async function fresh() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const handler = await import('../src/im/lark/card-handler.js');
+  registry.__testOnly_resetBotRegistry();
   registry.loadBotConfigs().forEach(config => registry.registerBot(config));
   return handler;
 }
