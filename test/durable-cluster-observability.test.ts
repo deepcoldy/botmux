@@ -8,6 +8,7 @@ import {
 import {
   createDurableScheduleCoordinator,
   DURABLE_SCHEDULE_FIRE_GC_LEASE_KEY,
+  DURABLE_SCHEDULE_FIRE_PREFIX,
   durableScheduleFireKey,
 } from '../src/services/durable-schedule-coordinator.js';
 import {
@@ -17,6 +18,7 @@ import {
   formatClusterMetricsPrometheus,
   listClusterScheduleClaims,
   summarizeDurableSessions,
+  type ClusterObservabilityOverview,
 } from '../src/services/durable-cluster-observability.js';
 import type { ScheduledTask } from '../src/types.js';
 
@@ -534,5 +536,106 @@ describe('durable cluster observability and readiness probe', () => {
     expect(partialOverview.schedules.activeClaims).toBe(2);
 
     await store.close();
+  });
+
+  it('quarantines a parseable schedule record stored under a key that disagrees with its envelope identity', async () => {
+    const now = 90_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const sched = createDurableScheduleCoordinator({
+      store,
+      replicaId: 'pod-a',
+      ownerId: 'sched-keyguard',
+      now: () => now,
+    });
+    const task = makeScheduleTask({ id: 'task-keyguard', larkAppId: 'cli_app_a' });
+    const claim = await sched.claimOccurrence({
+      task,
+      larkAppId: 'cli_app_a',
+      deadlineDue: false,
+      runId: 'run-keyguard',
+    });
+    expect(claim.kind).toBe('claimed');
+
+    // Take the genuine envelope and re-seed its payload under a tampered key
+    // whose segments do not match the record's larkAppId/taskId/occurrenceKey.
+    const listed = await store.listAuxiliaryStates({ prefix: DURABLE_SCHEDULE_FIRE_PREFIX, limit: 100 });
+    const genuine = listed.records.find(
+      rec => rec.stateKey.startsWith(DURABLE_SCHEDULE_FIRE_PREFIX) && rec.stateKey.includes('task-keyguard'),
+    );
+    expect(genuine).toBeDefined();
+    const tamperedKey = durableScheduleFireKey('cli_app_a', 'task-TAMPERED', 'occ-tampered');
+    const lease = await store.acquireSessionLease({
+      sessionKey: tamperedKey,
+      ownerId: 'seed',
+      leaseDurationMs: 5_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.writeAuxiliaryState({ lease: lease.lease, expectedRevision: null, value: genuine!.value });
+    await store.releaseSessionLease(lease.lease);
+
+    const result = await listClusterScheduleClaims(store, { now, includeExpired: true, limit: 200 });
+    // The tampered key/envelope mismatch is quarantined exactly once; the genuine
+    // record is still counted once and the tampered identity never appears.
+    expect(result.quarantinedCount).toBe(1);
+    expect(result.claims.some(c => c.taskId === 'task-TAMPERED')).toBe(false);
+    expect(result.claims.filter(c => c.taskId === 'task-keyguard')).toHaveLength(1);
+
+    await store.close();
+  });
+
+  it('escapes Prometheus label values and caps samples per metric family', () => {
+    const evilReplicaId = 'pod"x\n\\y';
+    const overview = {
+      observedAt: 1,
+      coordinationMode: 'primary',
+      localReplicaId: 'local-1',
+      replicas: {
+        observedAt: 1,
+        replicas: [{
+          replicaId: evilReplicaId,
+          liveness: 'online',
+          effectiveStatus: 'serving',
+          desiredMode: 'serving',
+          controlGeneration: 0,
+          drainConfirmed: false,
+          drained: false,
+          claimPausedReasons: [],
+          activeSessions: 0,
+          activeTurns: 0,
+        }],
+        summary: {
+          total: 1, online: 1, serving: 1, draining: 0, drained: 0, offline: 0,
+          totalActiveSessions: 0, totalActiveTurns: 0,
+        },
+        quarantinedCount: 0,
+      },
+      resources: { onlineReplicas: 1, reportingCpuReplicas: 0, reportingMemoryReplicas: 0 },
+      sessions: { supported: false, total: 0, active: 0, closed: 0, quarantined: 0, byApp: [], truncated: false },
+      schedules: {
+        supported: true,
+        activeClaims: 250,
+        expiredClaims: 0,
+        quarantined: 0,
+        byReplica: Array.from({ length: 250 }, (_, i) => ({
+          replicaId: `pod-cap-${i}`,
+          activeClaims: 1,
+          lastClaimedAt: 1,
+        })),
+        byApp: [],
+        recentClaims: [],
+        truncated: false,
+      },
+      degradedSections: [],
+    } as unknown as ClusterObservabilityOverview;
+
+    const prom = formatClusterMetricsPrometheus(overview);
+    const replicaUpLine = prom.split('\n').find(line => line.startsWith('botmux_replica_up{'))!;
+    expect(replicaUpLine).toContain('replica_id="pod\\"x\\n\\\\y"');
+    expect(replicaUpLine).not.toContain('pod"x');
+    expect(prom.split('\n').filter(line => line.startsWith('botmux_replica_up{'))).toHaveLength(1);
+
+    const claimByReplicaLines = prom.split('\n')
+      .filter(line => line.startsWith('botmux_cluster_schedule_claims_by_replica{'));
+    expect(claimByReplicaLines).toHaveLength(200);
   });
 });
