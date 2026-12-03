@@ -27,7 +27,7 @@ const CI = parse(readFileSync(resolve(import.meta.dirname, '../.github/workflows
     needs?: string | string[];
     if?: string;
     strategy?: { 'fail-fast'?: boolean; matrix?: { shard?: unknown } };
-    steps?: Array<{ name?: string; run?: string }>;
+    steps?: Array<{ name?: string; run?: string; env?: Record<string, string> }>;
   }>;
 };
 
@@ -41,12 +41,15 @@ describe('unit test shards in ci.yml', () => {
     expect(shards).toEqual(Array.from({ length: count }, (_, i) => i + 1));
   });
 
-  it('divides the suite into the same N the matrix runs', () => {
+  it('divides the Vitest allowlist slice into the same N the matrix runs', () => {
     expect(shardJob.name).toBe(`test (\${{ matrix.shard }}/${count})`);
     const unitSteps = (shardJob.steps ?? []).filter(step => step.run?.includes('--shard='));
     expect(unitSteps).toHaveLength(1);
     expect(unitSteps[0]!.run).toBe(`bun run test -- --shard=\${{ matrix.shard }}/${count}`);
     expect(unitSteps[0]!.name).toBe(`Unit tests (shard \${{ matrix.shard }}/${count})`);
+    // CI Vitest shards must run ONLY test/vitest-only-allowlist.json so the 3,000+
+    // Bun-compatible tests are not executed twice across both engines.
+    expect(unitSteps[0]!.env?.BOTMUX_VITEST_ALLOWLIST_ONLY).toBe('1');
     // A red shard must not cancel the others: their walls are the evidence
     // for the next shard-count decision.
     expect(shardJob.strategy?.['fail-fast']).toBe(false);

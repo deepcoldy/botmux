@@ -33,13 +33,13 @@
 // The exclusion list is COMPUTED, never hardcoded: a stale literal list would
 // quietly start skipping files (or fail on files that have since been fixed).
 
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
-import { bunSuiteHash, createBunPostResultIdleMonitor, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 
 let options;
 try {
@@ -68,28 +68,6 @@ function checkpointTimings() {
 checkpointTimings();
 
 const TEST_DIR = 'test';
-
-// Mirror vitest's unit include/exclude exactly: `test/**/*.{test,spec}.ts`,
-// minus `test/e2e-browser/**` and `*.e2e.ts`. A non-recursive `readdirSync`
-// looked right but silently skipped every nested file (measured: 19 files under
-// test/desktop/), and the count line would have looked perfectly healthy — the
-// worst shape of a miss. Recurse so a newly added subdirectory joins this leg
-// automatically instead of quietly sitting out.
-const EXCLUDED_DIRS = new Set(['e2e-browser', 'node_modules', 'helpers', 'fixtures', '__snapshots__']);
-
-function collectTestFiles(dir) {
-  const found = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (EXCLUDED_DIRS.has(entry.name)) continue;
-      found.push(...collectTestFiles(full));
-    } else if (/\.(test|spec)\.ts$/.test(entry.name) && !entry.name.endsWith('.e2e.ts')) {
-      found.push(full);
-    }
-  }
-  return found;
-}
 
 /**
  * A scratch dir plus the env that confines a Bun process to it from BIRTH.
@@ -213,7 +191,7 @@ const FILE_WALL_MS = TEST_TIMEOUT_MS * 4;
 // silent integration test whose explicit timeout exceeds this idle budget.
 const POST_RESULT_IDLE_MS = TEST_TIMEOUT_MS;
 
-const all = collectTestFiles(TEST_DIR).map(file => file.split(sep).join('/')).sort();
+const all = collectBunTestFiles(TEST_DIR);
 
 // Parsed before anything spawns bun: the canary home below depends on it, and a `const`
 // read before its declaration is a TDZ ReferenceError — the same runtime-only failure
@@ -265,6 +243,45 @@ const deferred = loadDeferredSet(all);
 const allRunnable = all.filter(f => !deferred.has(f));
 const skipped = all.filter(f => deferred.has(f));
 
+// Partition integrity gate (R3 review fix): the REAL content-deferred set must
+// exactly equal the checked-in Vitest-only allowlist. Enforcing this inside the
+// Bun runner — for self-check, full shards and targeted runs alike — means the
+// invariant cannot be bypassed when the guard suite file is deleted OR itself
+// becomes deferred (e.g. a future edit adds a `vi.hoisted` call to the guard,
+// so Bun skips it and the allowlist-only Vitest leg never selects it).
+// Synthetic runner fixtures (integration tests) ship no allowlist JSON; the
+// standalone scripts/check-vitest-partition.mjs CI step owns the real repo.
+const allowlistRel = 'test/vitest-only-allowlist.json';
+const allowlistPath = resolve(process.cwd(), allowlistRel);
+if (existsSync(allowlistPath)) {
+  let allowlist;
+  try {
+    allowlist = JSON.parse(readFileSync(allowlistPath, 'utf8'));
+  } catch (error) {
+    console.error(`[partition-gate] cannot parse ${allowlistRel}: ${error instanceof Error ? error.message : String(error)}`);
+    exitCleanly(1);
+  }
+  if (!Array.isArray(allowlist)) {
+    console.error(`[partition-gate] ${allowlistRel} must be a JSON array of repo-relative test paths`);
+    exitCleanly(1);
+  }
+  const partitionDiff = diffDeferredAllowlist([...deferred], allowlist);
+  if (partitionDiff.extraDeferred.length > 0 || partitionDiff.missingDeferred.length > 0 || partitionDiff.duplicateAllowlist.length > 0) {
+    console.error('[partition-gate] real Bun deferral set != test/vitest-only-allowlist.json; the two must be exactly equal:');
+    for (const file of partitionDiff.extraDeferred) {
+      console.error(`  new-deferred (Bun skips it but it is not allowlisted): ${file}`);
+    }
+    for (const file of partitionDiff.missingDeferred) {
+      console.error(`  stale-missing (allowlisted but the Bun selector now runs it): ${file}`);
+    }
+    for (const file of partitionDiff.duplicateAllowlist) {
+      console.error(`  duplicate allowlist entry: ${file}`);
+    }
+    console.error('Migrate the test into the allowlist flow (test/vitest-only-allowlist.json) or fix the test/selector; do not bypass this gate.');
+    exitCleanly(1);
+  }
+}
+
 if (allRunnable.length === 0) {
   console.error('Refusing to report success: no runnable files were found. Is the test/ directory present?');
   exitCleanly(1);
@@ -281,6 +298,11 @@ const extraArgs = options.extraArgs;
 // ran **0 of 994** — caught only by CI, on a green-looking headline. The failure lives
 // inside `runOne`, so nothing short of launching a child can see it.
 const hasOwnTimeout = extraArgs.some(a => a === '--timeout' || a.startsWith('--timeout='));
+// Bun's default `--max-concurrency` is 20, which oversubscribes 2-4 vCPU CI
+// runners that already run 4 test files concurrently (`4 at a time`). Bounding
+// per-file concurrency to 2 keeps `it.concurrent` suites (such as CLI capture
+// tests) bounded without starting extra per-test timeout clocks early.
+const hasOwnMaxConcurrency = extraArgs.some(a => a === '--max-concurrency' || a.startsWith('--max-concurrency='));
 
 // In self-check mode, run the guard for the selectors themselves: it is fast, has no
 // external dependencies, and asserts a real result — so "the runner works" and "the
@@ -310,6 +332,18 @@ if (selfCheck) {
   targetSelectionSkipped = selection.skipped;
   if (runnable.length === 0) {
     console.error(`Refusing to report success: --files-from "${options.filesFrom}" resolved to 0 runnable Bun test files`);
+    exitCleanly(1);
+  }
+  // An explicitly requested target that the runner cannot execute (content
+  // deferred or missing) must fail the leg instead of being counted as a
+  // harmless skip: otherwise a guard/canary that lost Bun eligibility would
+  // vanish from the run while the rest of the targeted files stay green.
+  if (targetSelectionSkipped.length > 0) {
+    console.error(`Refusing targeted run: ${targetSelectionSkipped.length} explicitly requested file(s) are deferred or absent from the Bun runnable set:`);
+    for (const file of targetSelectionSkipped) {
+      console.error(`  - ${file}`);
+    }
+    console.error('The CI classifier must only target Bun-runnable files; a skipped explicit target means the partition/allowlist is stale.');
     exitCleanly(1);
   }
 } else {
@@ -534,7 +568,13 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 
 function runOne(file) {
   return new Promise(resolve => {
-    const args = ['test', ...(hasOwnTimeout ? [] : [`--timeout=${TEST_TIMEOUT_MS}`]), ...extraArgs, file];
+    const args = [
+      'test',
+      ...(hasOwnTimeout ? [] : [`--timeout=${TEST_TIMEOUT_MS}`]),
+      ...(hasOwnMaxConcurrency ? [] : ['--max-concurrency=2']),
+      ...extraArgs,
+      file,
+    ];
     // Per-child scratch root, used for BOTH tmp and home.
     //
     // TMPDIR: most `tmpdir()` uses in `src/` go through `mkdtemp`, but a few derive

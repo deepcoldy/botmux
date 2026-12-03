@@ -1,33 +1,69 @@
 #!/usr/bin/env node
 /**
- * Classify changed paths for CI gates:
+ * Classify changed paths for CI gates (split-engine partition: Bun runs all
+ * Bun-compatible unit tests; Vitest runs ONLY `test/vitest-only-allowlist.json`):
  *   1. `run_binaries=true|false`: whether the heavy standalone-binary CI jobs
  *      (`bun-binary`, `bun-binary-musl`, `bun-binary-darwin`) must run.
  *   2. `docs_only=true|false`: whether a pull request touches ONLY pure
  *      documentation/static media assets and may use the docs-only fast-path.
  *   3. `bun_mode=full|targeted|skip`: how `bun-test-shards` and `bun-test` run.
- *      - `full`: all 2 Bun shards + full timing artifact verification. ALWAYS
- *        used on `push` to master, diff errors, binary-triggering PRs, and PRs
- *        touching Bun runtime/sandbox/test-runner sensitive paths.
- *      - `targeted`: routine code PRs where Vitest still runs 100% of the unit
- *        suite (`test (1..3/3)`). `bun-test (1/2)` runs `test:bun:self-check`
- *        plus every PR-changed unit test file and the Bun runtime canary suite
- *        (`BUN_RUNTIME_CANARY_TESTS`); `bun-test (2/2)` exits immediately.
+ *      - `full`: all 2 Bun shards covering 100% of non-allowlist unit tests +
+ *        full timing artifact verification. ALWAYS used on `push` to master,
+ *        diff errors, binary/Bun-triggering PRs, and ANY PR where Vitest falls
+ *        back to `full` (because Vitest now runs allowlist-only, so Bun must
+ *        cover the full non-allowlist suite with zero gap).
+ *      - `targeted`: localized PRs eligible for reverse-dependency targeting.
+ *        `bun-test (1/2)` runs `test:bun:self-check` plus every non-allowlist
+ *        reverse-dependency affected test, non-allowlist PR-changed unit test,
+ *        `VITEST_CORE_CANARY_TESTS`, and `BUN_RUNTIME_CANARY_TESTS` (including
+ *        `test/vitest-only-allowlist.test.ts`); `bun-test (2/2)` exits fast.
  *      - `skip`: pure docs PRs (`docs_only=true`), where doc consistency tests
- *        run in `test (1/3)`.
+ *        run in `test (1/1)`.
+ *   4. `vitest_mode=full|targeted|targeted-empty|skip`: how `test (1/1)` runs.
+ *      - `full`: runs the full checked-in `test/vitest-only-allowlist.json`
+ *        slice (`BOTMUX_VITEST_ALLOWLIST_ONLY=1`). ALWAYS used on `push` to
+ *        master, diff errors, missing outputs, core/infra/unknown-dir changes,
+ *        large diffs (> `VITEST_MAX_TARGETED_CHANGED_FILES`), untrackable or
+ *        deleted `src/` / allowlist files, unreadable allowlist, or high
+ *        reverse-dependency fan-out (> `VITEST_MAX_TARGETED_TESTS`).
+ *      - `targeted`: localized PRs whose reverse-dependency affected tests /
+ *        PR-changed unit tests intersect `test/vitest-only-allowlist.json`.
+ *        Vitest runs ONLY that allowlist subset while `bun-test` covers all
+ *        remaining non-allowlist affected tests + canaries.
+ *      - `targeted-empty`: localized PRs where 0 allowlist files are affected
+ *        (100% of affected tests + canaries run in `bun-test`). Vitest skips
+ *        install/build/tests and fast-passes in ~5s.
+ *      - `skip`: pure docs PRs (`docs_only=true`), preserving the existing
+ *        docs-only fast-path in `test (1/1)`.
+ *   5. `vitest_partition=allowlist`: marker proving the base classifier uses
+ *      split-engine partitioning (so an older base classifier without this
+ *      marker automatically fails safe to full Bun + full Vitest allowlist).
  *
  * Output:
  *   When `GITHUB_OUTPUT` is set, appends:
  *     run_binaries=true|false
  *     docs_only=true|false
  *     bun_mode=full|targeted|skip
+ *     vitest_mode=full|targeted|targeted-empty|skip
+ *     vitest_partition=allowlist
  *   When `BUN_TARGET_FILES_OUT` is set and `bun_mode=targeted`, writes one
  *   repo-relative test path per line to that file for `run-bun-tests.mjs --files-from`.
+ *   When `VITEST_TARGET_FILES_OUT` is set and `vitest_mode=targeted`, writes one
+ *   repo-relative allowlist test path per line to that file for
+ *   `run-vitest-targeted.mjs --files-from`.
  */
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const BINARY_TRIGGER_RULES = Object.freeze([
@@ -62,6 +98,8 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
       'scripts/ci-net-retry.mjs',
       'scripts/ci-binary-trigger.mjs',
       'scripts/sign-macos-cli-binaries.sh',
+      'scripts/release-native-macos-desktop.sh',
+      'scripts/prepare-macos-desktop-binaries.sh',
       'scripts/botmux-launcher.sh',
       'scripts/postinstall-bin.mjs',
       'scripts/install-path-entry.mjs',
@@ -71,7 +109,9 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
       'scripts/clean-dist.mjs',
       'scripts/zcode-provider-helper.mjs',
     ]),
-    prefixes: Object.freeze([]),
+    prefixes: Object.freeze([
+      'src/desktop/native/',
+    ]),
     patterns: Object.freeze([
       /^scripts\/build-.*\.(?:mjs|sh)$/,
       /^scripts\/smoke-.*\.(?:mjs|sh|ts)$/,
@@ -189,6 +229,7 @@ export const BUN_FULL_TRIGGER_RULES = Object.freeze([
       'scripts/ci-enable-bwrap.sh',
       'test/bun-test-shim.ts',
       'test/bun-shard-timings.json',
+      'test/vitest-only-allowlist.json',
     ]),
     prefixes: Object.freeze([]),
     patterns: Object.freeze([
@@ -233,7 +274,115 @@ export const BUN_RUNTIME_CANARY_TESTS = Object.freeze([
   'test/session-observe-fetch.test.ts',
   'test/session-store-sqlite-bun-import.test.ts',
   'test/sqlite-compat-warning.test.ts',
+  'test/vitest-only-allowlist.test.ts',
 ]);
+
+/**
+ * Maximum number of changed files allowed for `vitest_mode=targeted`.
+ * Larger diffs always fail-closed to all 3 full Vitest shards.
+ */
+export const VITEST_MAX_TARGETED_CHANGED_FILES = 20;
+
+/**
+ * Maximum total targeted Vitest files allowed before automatically falling back
+ * to `vitest_mode=full` (high fan-out guard).
+ */
+export const VITEST_MAX_TARGETED_TESTS = 120;
+
+/**
+ * Conservative full-suite trigger rules for Vitest (`test (1..3/3)`).
+ * Any file matching `BINARY_TRIGGER_RULES`, `BUN_FULL_TRIGGER_RULES`, or any
+ * rule below unconditionally forces `vitest_mode=full`.
+ */
+export const VITEST_FULL_TRIGGER_RULES = Object.freeze([
+  Object.freeze({
+    id: 'vitest-and-build-infra',
+    description: 'Vitest/TS configs, scripts, workflows, shared test setup/helpers/fixtures, and shard/allowlist metadata',
+    exact: Object.freeze([
+      'test/shard-timings.json',
+    ]),
+    prefixes: Object.freeze([
+      'scripts/',
+      '.github/',
+      'test/helpers/',
+      'test/fixtures/',
+      'test/legacy-oracle/',
+    ]),
+    patterns: Object.freeze([
+      /^vitest(?:\.[^/]+)?\.config\.[cm]?[jt]s$/,
+      /^tsconfig(?:\.[^/]+)?\.json$/,
+      /^test\/vitest-only-allowlist\.json$/,
+      /^(?!.*\.(?:test|spec)\.[cm]?[jt]s$)test\/(?:setup[^/]*|.*-setup|.*-global-setup|bun-test-[^/]+)\.[cm]?[jt]s$/,
+      /\.fixture\.[cm]?[jt]s$/,
+    ]),
+  }),
+  Object.freeze({
+    id: 'shared-core-and-entrypoints',
+    description: 'Shared core layers, backend adapters, root runtime entrypoints, and high-fan-out base directories',
+    exact: Object.freeze([
+      'src/types.ts',
+      'src/config.ts',
+      'src/global-config.ts',
+      'src/bot-registry.ts',
+      'src/daemon.ts',
+      'src/worker.ts',
+      'src/cli.ts',
+      'src/dashboard.ts',
+      'src/standalone-entry.ts',
+    ]),
+    prefixes: Object.freeze([
+      'src/types/',
+      'src/config/',
+      'src/utils/',
+      'src/core/',
+      'src/adapters/backend/',
+    ]),
+    patterns: Object.freeze([
+      /^src\/index[^/]*\.[cm]?[jt]s$/,
+    ]),
+  }),
+]);
+
+/**
+ * Strict allowlist of localized `src/` directories eligible to enter reverse-
+ * dependency analysis for `vitest_mode=targeted`. Any `src/` file outside these
+ * directories (or any non-trackable file type) fails closed to `vitest_mode=full`.
+ */
+export const VITEST_TARGETED_SOURCE_PREFIXES = Object.freeze([
+  'src/dashboard/',
+  'src/im/',
+  'src/adapters/cli/',
+  'src/services/',
+  'src/cli/',
+  'src/setup/',
+  'src/desktop/',
+  'src/features/',
+  'src/vc-agent/',
+]);
+
+/**
+ * Fast (~13s total), high-signal repo-wide invariant tests that always run even
+ * when `vitest_mode=targeted`, merged with reverse-dependency affected tests and
+ * PR-changed unit tests.
+ */
+export const VITEST_CORE_CANARY_TESTS = Object.freeze([
+  'test/child-env.test.ts',
+  'test/ci-binary-trigger.test.ts',
+  'test/ci-unit-shards.test.ts',
+  'test/index-dashboard-entry.test.ts',
+  'test/slash-commands-doc-sync.test.ts',
+  'test/test-hygiene.test.ts',
+  'test/update-badges.test.ts',
+  'test/vitest-config-fences.test.ts',
+  'test/vitest-only-allowlist.test.ts',
+]);
+
+export const VITEST_ONLY_ALLOWLIST_REL_PATH = 'test/vitest-only-allowlist.json';
+export const VITEST_PARTITION_MODE = 'allowlist';
+
+const VITEST_TRACKABLE_SOURCE_EXTENSION = /\.(?:[cm]?[jt]sx?|css|html)$/i;
+const GRAPH_WALK_SKIP_DIRS = Object.freeze(new Set(['node_modules', 'dist', 'dist-bin', '.git']));
+const TEST_GRAPH_SKIP_DIRS = Object.freeze(new Set(['node_modules', 'e2e-browser', 'midscene', '__snapshots__']));
 
 const DOCS_ONLY_PATTERNS = Object.freeze([
   // Top-level repository documentation files
@@ -365,6 +514,965 @@ export function classifyDocsOnlyFiles(files) {
     docsOnly: unique.length > 0 && nonDocFiles.length === 0,
     changedCount: unique.length,
     nonDocFiles,
+  };
+}
+
+/** Return the matching rule id if `filePath` must trigger full Vitest shards, else null. */
+export function matchVitestFullTriggerPath(filePath) {
+  const normalized = normalizeRepoPath(filePath);
+  if (!normalized) return null;
+  const bunRule = matchBunFullTriggerPath(normalized);
+  if (bunRule) return bunRule.startsWith('binary:') ? bunRule : `bun:${bunRule}`;
+  for (const rule of VITEST_FULL_TRIGGER_RULES) {
+    if (rule.exact.includes(normalized)) return rule.id;
+    if (rule.prefixes.some((prefix) => normalized.startsWith(prefix))) return rule.id;
+    if (rule.patterns.some((pattern) => pattern.test(normalized))) return rule.id;
+  }
+  return null;
+}
+
+/**
+ * Strict allowlist for files permitted in a `vitest_mode=targeted` diff:
+ *   - pure documentation/static doc media (`isDocsOnlyPath`),
+ *   - Vitest unit test files (`isUnitTestFilePath`), or
+ *   - statically trackable source files under `VITEST_TARGETED_SOURCE_PREFIXES`.
+ * Everything else (unknown directories, root files, non-code assets, e2e tests)
+ * returns false and fails closed to `vitest_mode=full`.
+ */
+export function isVitestTargetedAllowedPath(filePath) {
+  const normalized = normalizeRepoPath(filePath);
+  if (!normalized || normalized.startsWith('/') || normalized.split('/').includes('..')) {
+    return false;
+  }
+  if (isDocsOnlyPath(normalized) || isUnitTestFilePath(normalized)) {
+    return true;
+  }
+  return VITEST_TARGETED_SOURCE_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+    && VITEST_TRACKABLE_SOURCE_EXTENSION.test(normalized);
+}
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'in', 'of', 'instanceof', 'typeof', 'void',
+  'delete', 'await', 'yield', 'else', 'do', 'new', 'export', 'default',
+]);
+
+function isIdentStartCode(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+
+function isIdentPartCode(code) {
+  return isIdentStartCode(code) || (code >= 48 && code <= 57);
+}
+
+function isAsciiLetterCode(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Linear-time comment stripper that preserves string literals, template literals
+ * (including nested `${...}` expressions), and regex literals so quotes inside
+ * regexes (e.g. `/'/g`) never corrupt downstream import/mock scanning.
+ */
+export function stripJsComments(source) {
+  const src = String(source ?? '');
+  const n = src.length;
+  // Fast path: if the file has no `//` or `/*`, nothing to strip.
+  if (src.indexOf('//') === -1 && src.indexOf('/*') === -1) {
+    return src;
+  }
+  const chunks = [];
+  const templateBraceDepths = [];
+  let i = 0;
+  let expectRegex = true;
+
+  const scanTemplateChunk = (startIdx) => {
+    let idx = startIdx;
+    while (idx < n) {
+      const code = src.charCodeAt(idx);
+      if (code === 92 /* \ */) {
+        idx += 2;
+        continue;
+      }
+      if (code === 96 /* ` */) {
+        idx += 1;
+        chunks.push(src.slice(startIdx, idx));
+        expectRegex = false;
+        return idx;
+      }
+      if (code === 36 /* $ */ && src.charCodeAt(idx + 1) === 123 /* { */) {
+        idx += 2;
+        chunks.push(src.slice(startIdx, idx));
+        templateBraceDepths.push(0);
+        expectRegex = true;
+        return idx;
+      }
+      idx += 1;
+    }
+    chunks.push(src.slice(startIdx, n));
+    return n;
+  };
+
+  while (i < n) {
+    const code = src.charCodeAt(i);
+
+    // String literal ('...' or "..."), bounded to a single line on unescaped newline.
+    if (code === 39 /* ' */ || code === 34 /* " */) {
+      const q = code;
+      const start = i++;
+      while (i < n) {
+        const c = src.charCodeAt(i);
+        if (c === 92 /* \ */) {
+          i += 2;
+          continue;
+        }
+        if (c === q) {
+          i += 1;
+          break;
+        }
+        if (c === 10 /* \n */ || c === 13 /* \r */) break;
+        i += 1;
+      }
+      chunks.push(src.slice(start, i));
+      expectRegex = false;
+      continue;
+    }
+
+    // Template literal (`...`)
+    if (code === 96 /* ` */) {
+      chunks.push('`');
+      i = scanTemplateChunk(i + 1);
+      continue;
+    }
+
+    // Slash: line comment, block comment, regex literal, or division operator
+    if (code === 47 /* / */) {
+      const next = src.charCodeAt(i + 1);
+      if (next === 47 /* / */) {
+        i += 2;
+        while (i < n && src.charCodeAt(i) !== 10 /* \n */) i += 1;
+        chunks.push(' ');
+        continue;
+      }
+      if (next === 42 /* * */) {
+        i += 2;
+        let hasNewline = false;
+        while (i < n && !(src.charCodeAt(i) === 42 && src.charCodeAt(i + 1) === 47)) {
+          if (src.charCodeAt(i) === 10) hasNewline = true;
+          i += 1;
+        }
+        if (i < n) i += 2;
+        chunks.push(hasNewline ? '\n' : ' ');
+        continue;
+      }
+      if (expectRegex) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < n) {
+          const rc = src.charCodeAt(j);
+          if (rc === 92 /* \ */) {
+            j += 2;
+            continue;
+          }
+          if (rc === 10 || rc === 13) break;
+          if (rc === 91 /* [ */) inClass = true;
+          else if (rc === 93 /* ] */) inClass = false;
+          else if (rc === 47 /* / */ && !inClass) {
+            j += 1;
+            while (j < n && isAsciiLetterCode(src.charCodeAt(j))) j += 1;
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        if (closed) {
+          chunks.push(src.slice(i, j));
+          i = j;
+          expectRegex = false;
+          continue;
+        }
+      }
+      chunks.push('/');
+      i += 1;
+      expectRegex = true;
+      continue;
+    }
+
+    // Track template `${...}` brace nesting
+    if (code === 123 /* { */) {
+      if (templateBraceDepths.length > 0) {
+        templateBraceDepths[templateBraceDepths.length - 1] += 1;
+      }
+      chunks.push('{');
+      i += 1;
+      expectRegex = true;
+      continue;
+    }
+    if (code === 125 /* } */) {
+      if (templateBraceDepths.length > 0) {
+        const depth = templateBraceDepths[templateBraceDepths.length - 1];
+        if (depth === 0) {
+          templateBraceDepths.pop();
+          chunks.push('}');
+          i = scanTemplateChunk(i + 1);
+          continue;
+        }
+        templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
+      }
+      chunks.push('}');
+      i += 1;
+      expectRegex = true;
+      continue;
+    }
+
+    // Identifier / keyword
+    if (isIdentStartCode(code)) {
+      const start = i++;
+      while (i < n && isIdentPartCode(src.charCodeAt(i))) i += 1;
+      const word = src.slice(start, i);
+      chunks.push(word);
+      expectRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+      continue;
+    }
+
+    // Number literal
+    if (code >= 48 && code <= 57) {
+      const start = i++;
+      while (i < n) {
+        const c = src.charCodeAt(i);
+        if ((c >= 48 && c <= 57) || isIdentStartCode(c) || c === 46 /* . */) i += 1;
+        else break;
+      }
+      chunks.push(src.slice(start, i));
+      expectRegex = false;
+      continue;
+    }
+
+    // Whitespace preserves `expectRegex`
+    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12) {
+      const start = i++;
+      while (i < n) {
+        const c = src.charCodeAt(i);
+        if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12) i += 1;
+        else break;
+      }
+      chunks.push(src.slice(start, i));
+      continue;
+    }
+
+    // Punctuators / operators
+    chunks.push(src[i]);
+    i += 1;
+    expectRegex = code !== 41 /* ) */ && code !== 93 /* ] */;
+  }
+
+  return chunks.join('');
+}
+
+const FROM_SPEC_RE = /\bfrom\s*(['"])(\.\.?\/[^'"\r\n]+)\1/g;
+const SIDE_EFFECT_IMPORT_RE = /(?:^|[;\n\r{}])\s*import\s*(['"])(\.\.?\/[^'"\r\n]+)\1/g;
+const CALL_DEP_RE = /\b(import|require|vi\s*\.\s*(?:mock|doMock|unmock|doUnmock|importActual|importMock)|mock\s*\.\s*module)\s*(?:<[^>]*>\s*)?\(\s*(['"])(\.\.?\/[^'"\r\n]+)\2\s*(?:,|\))/g;
+const NEW_URL_RE = /\bnew\s+URL\s*\(\s*(['"])(\.\.?\/[^'"\r\n]+)\1\s*,\s*import\.meta\.url\s*\)/g;
+const INLINE_REPO_FROM_RE = /\bfrom\s*(['"])(?:\.\/)?(src\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|css|html|json))\1/g;
+const REPO_LITERAL_RE = /(['"])(?:\.\/)?((?:src|dist)\/[A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?|css|html|json))\1/g;
+const DIR_TEMPLATE_PREFIX_RE = /`(?:\.\.\/|\.\/)*(src\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\/)\$\{/g;
+const SPAWN_CONTEXT_RE = /\b(?:spawn(?:Sync|TsScript|SyncTsScript|NodeTsScript|TsEval|TsEvalWithRepoImports)?|execFile(?:Sync)?|fork)\s*\(/g;
+const READ_FILE_CONTEXT_RE = /\breadFile(?:Sync)?\s*\(/g;
+
+function lastMatchIndex(re, text) {
+  re.lastIndex = 0;
+  let last = -1;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    last = m.index;
+  }
+  return last;
+}
+
+function hasReadFileCallContext(clean, matchIdx) {
+  const before = clean.slice(Math.max(0, matchIdx - 140), matchIdx);
+  const lastRead = lastMatchIndex(READ_FILE_CONTEXT_RE, before);
+  if (lastRead < 0) return false;
+  const lastSpawn = lastMatchIndex(SPAWN_CONTEXT_RE, before);
+  return lastRead > lastSpawn;
+}
+
+function hasSpawnCallContext(clean, matchIdx, fileHasSpawn) {
+  if (hasReadFileCallContext(clean, matchIdx)) return false;
+  const before = clean.slice(Math.max(0, matchIdx - 140), matchIdx);
+  if (lastMatchIndex(SPAWN_CONTEXT_RE, before) >= 0) return true;
+  // Also catch top-level path constants like `const RUNNER = resolve('src/foo.ts')`
+  // spawned later in the same test file, while still keeping `readFileSync(...)`
+  // text-read harnesses (e.g. worker-function-harness) direct-only above.
+  return fileHasSpawn && /\b(?:resolve|join|fileURLToPath)\s*\(/.test(before);
+}
+
+function isTypeOnlyFromClause(clean, fromIdx) {
+  const start = Math.max(0, fromIdx - 4000);
+  const slice = clean.slice(start, fromIdx);
+  const kwRe = /(?:^|[;\n\r{}])\s*(?:import|export)\b/g;
+  let lastKw = -1;
+  let km;
+  while ((km = kwRe.exec(slice)) !== null) {
+    lastKw = km.index;
+  }
+  if (lastKw < 0) return false;
+  const stmt = slice.slice(lastKw).replace(/^[;\n\r{}\s]+/, '').trimEnd();
+  if (/^(?:import|export)\s+type\s+(?:\{|\*|[A-Za-z_$])/.test(stmt)) {
+    return true;
+  }
+  const braceMatch = /^(?:import|export)\s*\{([^}]*)\}$/.exec(stmt);
+  if (braceMatch) {
+    const items = braceMatch[1].split(',').map((item) => item.trim()).filter(Boolean);
+    if (items.length > 0 && items.every((item) => /^type\s+[A-Za-z_$]/.test(item))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extract static/dynamic runtime module dependencies and test asset references
+ * from a JS/TS/TSX source string. Pure string scan (no AST / node_modules).
+ */
+export function extractModuleDependencies(source, { isTest = false } = {}) {
+  const clean = stripJsComments(source);
+  const runtimeRelativeSpecs = [];
+  const urlRelativeSpecs = [];
+  const runtimeRepoPaths = [];
+  const directRepoPaths = [];
+  const dirPrefixes = [];
+
+  let m;
+  FROM_SPEC_RE.lastIndex = 0;
+  while ((m = FROM_SPEC_RE.exec(clean)) !== null) {
+    if (!isTypeOnlyFromClause(clean, m.index)) {
+      runtimeRelativeSpecs.push(m[2]);
+    }
+  }
+
+  SIDE_EFFECT_IMPORT_RE.lastIndex = 0;
+  while ((m = SIDE_EFFECT_IMPORT_RE.exec(clean)) !== null) {
+    runtimeRelativeSpecs.push(m[2]);
+  }
+
+  CALL_DEP_RE.lastIndex = 0;
+  while ((m = CALL_DEP_RE.exec(clean)) !== null) {
+    if (m[1] === 'import') {
+      const before = clean.slice(Math.max(0, m.index - 24), m.index);
+      const isTypeofQuery = /\btypeof\s+$/.test(before);
+      // `as typeof import('../src/...')` is a type-assertion cast. In TEST
+      // files it usually names the source module behind a computed runtime
+      // import of a compiled artifact (e.g. test/companion-cli-dist.test.ts
+      // loads dist/cli/<x>.js via pathToFileURL(join(DIST, ...)) and casts
+      // to the src type; the computed join path itself is not a literal edge).
+      // Keep it as a conservative runtime hint so an upstream src change
+      // reaches the compiled-artifact test (R3 review #4266). Pure
+      // type-position typeof queries (`type T = typeof import(...)`, type
+      // annotations) stay excluded for every file.
+      const isAsTypeCast = /\bas\s+typeof\s+$/.test(before);
+      if (isTypeofQuery && !(isTest && isAsTypeCast)) continue;
+      // TypeScript inline import type: `import('./foo.js').Bar`
+      let after = CALL_DEP_RE.lastIndex;
+      while (after < clean.length && (clean[after] === ' ' || clean[after] === '\t')) after += 1;
+      if (clean[after] === '.') continue;
+    }
+    runtimeRelativeSpecs.push(m[3]);
+  }
+
+  if (isTest) {
+    SPAWN_CONTEXT_RE.lastIndex = 0;
+    const fileHasSpawn = SPAWN_CONTEXT_RE.test(clean);
+
+    INLINE_REPO_FROM_RE.lastIndex = 0;
+    while ((m = INLINE_REPO_FROM_RE.exec(clean)) !== null) {
+      runtimeRepoPaths.push(m[2]);
+    }
+
+    NEW_URL_RE.lastIndex = 0;
+    while ((m = NEW_URL_RE.exec(clean)) !== null) {
+      urlRelativeSpecs.push({
+        spec: m[2],
+        spawnContext: hasSpawnCallContext(clean, m.index, fileHasSpawn),
+        // A URL directly handed to readFileSync is a source-text read, not a
+        // runtime module edge; every other test URL reference is conservative
+        // runtime (spawn/import/eval entry), see buildReverseDependencyGraph.
+        readContext: hasReadFileCallContext(clean, m.index),
+      });
+    }
+
+    REPO_LITERAL_RE.lastIndex = 0;
+    while ((m = REPO_LITERAL_RE.exec(clean)) !== null) {
+      const lit = m[2];
+      if (lit.startsWith('dist/')) {
+        // Built artifacts are executed by spawned harnesses; map them to the
+        // corresponding src path and keep them as runtime edges.
+        runtimeRepoPaths.push(`src/${lit.slice('dist/'.length)}`);
+      } else if (hasReadFileCallContext(clean, m.index)) {
+        // Pure source-text reads (readFileSync(...)) do not execute the module;
+        // keep the direct-only asset-reader optimization so text-harness tests
+        // are not pulled into every transitive change.
+        directRepoPaths.push(lit);
+      } else {
+        // Conservative default for test references to repo source paths: they
+        // may be spawn/eval/snippet entry references (execFileAsync,
+        // runRepoSnippet, resolve() constants, ...) whose callee is not
+        // enumerable here. Link as a runtime edge so the transitive BFS from
+        // an upstream dependency change reaches the test (R2 review #4266:
+        // src/im/wecom/protocol/identity-challenge.ts ->
+        // src/cli/wecom/identify.ts -> test/wecom-identify-entry.test.ts).
+        runtimeRepoPaths.push(lit);
+      }
+    }
+
+    DIR_TEMPLATE_PREFIX_RE.lastIndex = 0;
+    while ((m = DIR_TEMPLATE_PREFIX_RE.exec(clean)) !== null) {
+      dirPrefixes.push(m[1]);
+    }
+  }
+
+  return {
+    runtimeRelativeSpecs,
+    urlRelativeSpecs,
+    runtimeRepoPaths,
+    directRepoPaths,
+    dirPrefixes,
+  };
+}
+
+const EXT_SUBSTITUTIONS = Object.freeze({
+  '.js': Object.freeze(['.ts', '.tsx', '.js', '.jsx', '.d.ts']),
+  '.jsx': Object.freeze(['.tsx', '.jsx']),
+  '.mjs': Object.freeze(['.mts', '.mjs']),
+  '.cjs': Object.freeze(['.cts', '.cjs']),
+});
+
+const EXTENSIONLESS_CANDIDATES = Object.freeze([
+  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
+  '/index.ts', '/index.tsx', '/index.mts', '/index.js', '/index.jsx', '/index.mjs', '/index.cjs',
+]);
+
+/** Resolve a relative specifier from `fromFile` against the known repo `fileSet`. */
+export function resolveModuleTarget(fromFile, rawSpec, fileSet) {
+  const spec = String(rawSpec ?? '').replace(/[?#].*$/, '');
+  if (!spec) return null;
+  const base = posix.normalize(posix.join(posix.dirname(fromFile), spec));
+  if (!base || base === '.' || base.startsWith('/') || base === '..' || base.startsWith('../')) {
+    return null;
+  }
+  if (fileSet.has(base)) return base;
+
+  for (const [ext, replacements] of Object.entries(EXT_SUBSTITUTIONS)) {
+    if (base.endsWith(ext)) {
+      const stem = base.slice(0, -ext.length);
+      for (const replacement of replacements) {
+        const direct = `${stem}${replacement}`;
+        if (fileSet.has(direct)) return direct;
+      }
+      for (const replacement of replacements) {
+        const idx = `${stem}/index${replacement}`;
+        if (fileSet.has(idx)) return idx;
+      }
+    }
+  }
+
+  for (const suffix of EXTENSIONLESS_CANDIDATES) {
+    const candidate = `${base}${suffix}`;
+    if (fileSet.has(candidate)) return candidate;
+  }
+
+  return null;
+}
+
+function walkRepoSourceTree(cwd, relDir, skipDirs, out) {
+  const absDir = join(cwd, relDir);
+  if (!existsSync(absDir)) return;
+  for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+    const relPath = `${relDir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (skipDirs.has(entry.name)) continue;
+      walkRepoSourceTree(cwd, relPath, skipDirs, out);
+    } else if (entry.isFile() && VITEST_TRACKABLE_SOURCE_EXTENSION.test(entry.name)) {
+      out.push(relPath);
+    }
+  }
+}
+
+function addToMapSet(map, key, value) {
+  if (!key || !value || key === value) return;
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(value);
+}
+
+/**
+ * Build the repository reverse dependency graph over `src/` and `test/` using
+ * only Node built-ins.
+ */
+export function buildReverseDependencyGraph(cwd = process.cwd()) {
+  const files = [];
+  walkRepoSourceTree(cwd, 'src', GRAPH_WALK_SKIP_DIRS, files);
+  walkRepoSourceTree(cwd, 'test', TEST_GRAPH_SKIP_DIRS, files);
+  const fileSet = new Set(files);
+  const revRuntime = new Map();
+  const directAssetReaders = new Map();
+  const dirPrefixTests = [];
+
+  for (const relPath of files) {
+    if (relPath.endsWith('.css') || relPath.endsWith('.html')) continue;
+    const source = readFileSync(join(cwd, relPath), 'utf8');
+    const isTest = relPath.startsWith('test/');
+    const deps = extractModuleDependencies(source, { isTest });
+
+    for (const spec of deps.runtimeRelativeSpecs) {
+      const target = resolveModuleTarget(relPath, spec, fileSet);
+      if (target) addToMapSet(revRuntime, target, relPath);
+    }
+
+    if (isTest) {
+      for (const { spec, readContext } of deps.urlRelativeSpecs) {
+        const target = resolveModuleTarget(relPath, spec, fileSet);
+        if (!target) continue;
+        if (readContext) {
+          // readFileSync(new URL(...)): source-text read, direct-only reader.
+          addToMapSet(directAssetReaders, target, relPath);
+        } else {
+          // Any other test URL reference to a repo module is a conservative
+          // runtime edge (the URL may locate a spawned/imported entry).
+          addToMapSet(revRuntime, target, relPath);
+        }
+      }
+
+      for (const repoPath of deps.runtimeRepoPaths) {
+        const target = fileSet.has(repoPath)
+          ? repoPath
+          : resolveModuleTarget('__repo_root__.ts', `./${repoPath}`, fileSet);
+        if (target) addToMapSet(revRuntime, target, relPath);
+      }
+
+      for (const repoPath of deps.directRepoPaths) {
+        const target = fileSet.has(repoPath)
+          ? repoPath
+          : resolveModuleTarget('__repo_root__.ts', `./${repoPath}`, fileSet);
+        if (target) addToMapSet(directAssetReaders, target, relPath);
+      }
+
+      for (const prefix of deps.dirPrefixes) {
+        dirPrefixTests.push({ prefix, file: relPath });
+      }
+    }
+  }
+
+  return {
+    fileCount: files.length,
+    fileSet,
+    revRuntime,
+    directAssetReaders,
+    dirPrefixTests,
+  };
+}
+
+/**
+ * Given a list of changed `src/` repo-relative files, return all directly or
+ * transitively dependent unit test files plus any changed `src/` files that had
+ * zero statically traceable test dependents.
+ */
+export function resolveAffectedUnitTests(changedSrcFiles, { cwd = process.cwd(), graph } = {}) {
+  const activeGraph = graph ?? buildReverseDependencyGraph(cwd);
+  const allAffected = new Set();
+  const untraceableSrcFiles = [];
+
+  for (const rawSrc of changedSrcFiles) {
+    const srcFile = normalizeRepoPath(rawSrc);
+    if (!srcFile || !activeGraph.fileSet.has(srcFile)) {
+      untraceableSrcFiles.push(srcFile || String(rawSrc));
+      continue;
+    }
+
+    const visited = new Set([srcFile]);
+    const queue = [srcFile];
+    const perFileTests = new Set();
+
+    const directReaders = activeGraph.directAssetReaders.get(srcFile);
+    if (directReaders) {
+      for (const reader of directReaders) {
+        if (!visited.has(reader)) {
+          visited.add(reader);
+          queue.push(reader);
+        }
+      }
+    }
+    for (const entry of activeGraph.dirPrefixTests) {
+      if (srcFile.startsWith(entry.prefix) && !visited.has(entry.file)) {
+        visited.add(entry.file);
+        queue.push(entry.file);
+      }
+    }
+
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++];
+      if (isUnitTestFilePath(current)) {
+        perFileTests.add(current);
+      }
+      const importers = activeGraph.revRuntime.get(current);
+      if (!importers) continue;
+      for (const importer of importers) {
+        if (!visited.has(importer)) {
+          visited.add(importer);
+          queue.push(importer);
+        }
+      }
+    }
+
+    if (perFileTests.size === 0) {
+      untraceableSrcFiles.push(srcFile);
+    } else {
+      for (const testFile of perFileTests) {
+        allAffected.add(testFile);
+      }
+    }
+  }
+
+  return {
+    affectedTests: [...allAffected].sort(),
+    untraceableSrcFiles: [...new Set(untraceableSrcFiles)].sort(),
+    scannedFileCount: activeGraph.fileCount,
+  };
+}
+
+/**
+ * Load and validate `test/vitest-only-allowlist.json` relative to `cwd` using
+ * only Node built-ins (required because CI executes this file from `$RUNNER_TEMP`).
+ * Fails closed (`ok: false`) if missing, unreadable, malformed, or containing
+ * invalid paths so CI never silently drops coverage.
+ */
+export function loadVitestOnlyAllowlistSet(cwd = process.cwd(), explicitAllowlist = undefined) {
+  let rawEntries;
+  if (explicitAllowlist !== undefined) {
+    if (!Array.isArray(explicitAllowlist) && !(explicitAllowlist instanceof Set)) {
+      return { ok: false, files: [], set: new Set(), error: 'vitestAllowlist option must be an Array or Set' };
+    }
+    rawEntries = [...explicitAllowlist];
+  } else {
+    const allowlistPath = join(cwd, VITEST_ONLY_ALLOWLIST_REL_PATH);
+    try {
+      const parsed = JSON.parse(readFileSync(allowlistPath, 'utf8'));
+      if (!Array.isArray(parsed)) {
+        return { ok: false, files: [], set: new Set(), error: `${VITEST_ONLY_ALLOWLIST_REL_PATH} is not a JSON array` };
+      }
+      rawEntries = parsed;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, files: [], set: new Set(), error: `cannot read ${VITEST_ONLY_ALLOWLIST_REL_PATH} (${message})` };
+    }
+  }
+
+  const seen = new Set();
+  const files = [];
+  for (const entry of rawEntries) {
+    if (typeof entry !== 'string') {
+      return { ok: false, files: [], set: new Set(), error: `non-string entry in ${VITEST_ONLY_ALLOWLIST_REL_PATH}` };
+    }
+    const normalized = normalizeRepoPath(entry);
+    if (!normalized || normalized.startsWith('/') || normalized.split('/').includes('..') || !isUnitTestFilePath(normalized)) {
+      return { ok: false, files: [], set: new Set(), error: `invalid unit test path in ${VITEST_ONLY_ALLOWLIST_REL_PATH}: ${entry}` };
+    }
+    if (seen.has(normalized)) {
+      return { ok: false, files: [], set: new Set(), error: `duplicate entry in ${VITEST_ONLY_ALLOWLIST_REL_PATH}: ${normalized}` };
+    }
+    seen.add(normalized);
+    files.push(normalized);
+  }
+  files.sort();
+  return { ok: true, files, set: seen, error: null };
+}
+
+/**
+ * Classify Vitest execution mode (`full | targeted | targeted-empty | skip`) and
+ * split targeted unit tests between Vitest (`test/vitest-only-allowlist.json`
+ * subset) and Bun (all remaining non-allowlist affected tests + canaries).
+ * Fails closed to `full` on any rule match, disallowed directory, oversized diff,
+ * missing/deleted `src/` or allowlist file, unreadable allowlist, graph scan
+ * failure, untraceable `src/` file, or high reverse-dependency fan-out.
+ */
+export function classifyVitestTestMode(files, {
+  cwd = process.cwd(),
+  docsOnly = false,
+  canaries = VITEST_CORE_CANARY_TESTS,
+  maxChangedFiles = VITEST_MAX_TARGETED_CHANGED_FILES,
+  maxTargetTests = VITEST_MAX_TARGETED_TESTS,
+  graph,
+  vitestAllowlist,
+} = {}) {
+  const unique = [...new Set(files.map(normalizeRepoPath).filter(Boolean))].sort();
+  if (docsOnly) {
+    return {
+      vitestMode: 'skip',
+      vitestReason: 'docs-only PR preserves docs-only fast-path (doc consistency tests run in test 1/1)',
+      vitestFallbackReason: null,
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests: [],
+      changedSrcFiles: [],
+    };
+  }
+
+  const changedUnitTests = unique.filter(isUnitTestFilePath);
+  const changedSrcFiles = unique.filter((file) => file.startsWith('src/'));
+
+  if (unique.length === 0) {
+    return {
+      vitestMode: 'full',
+      vitestReason: '0 changed files in diff; failing safe to full Vitest allowlist',
+      vitestFallbackReason: 'empty-diff',
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  const vitestFullMatched = [];
+  const vitestDisallowedFiles = [];
+  for (const file of unique) {
+    const rule = matchVitestFullTriggerPath(file);
+    if (rule) {
+      vitestFullMatched.push({ file, rule });
+    } else if (!isVitestTargetedAllowedPath(file)) {
+      vitestDisallowedFiles.push(file);
+    }
+  }
+
+  if (vitestFullMatched.length > 0) {
+    return {
+      vitestMode: 'full',
+      vitestReason: `${vitestFullMatched.length} of ${unique.length} changed file(s) matched full-Vitest trigger rules`,
+      vitestFallbackReason: 'full-trigger-rule',
+      vitestFullMatched,
+      vitestDisallowedFiles,
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  if (vitestDisallowedFiles.length > 0) {
+    return {
+      vitestMode: 'full',
+      vitestReason: `${vitestDisallowedFiles.length} of ${unique.length} changed file(s) outside targeted Vitest allowlist (${vitestDisallowedFiles.slice(0, 5).join(', ')}); failing safe to full Vitest allowlist`,
+      vitestFallbackReason: 'outside-allowlist',
+      vitestFullMatched: [],
+      vitestDisallowedFiles,
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  if (unique.length > maxChangedFiles) {
+    return {
+      vitestMode: 'full',
+      vitestReason: `${unique.length} changed file(s) exceeds targeted limit (${maxChangedFiles}); failing safe to full Vitest allowlist`,
+      vitestFallbackReason: 'too-many-changed-files',
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  const allowlistLoaded = loadVitestOnlyAllowlistSet(cwd, vitestAllowlist);
+  if (!allowlistLoaded.ok) {
+    return {
+      vitestMode: 'full',
+      vitestReason: `${allowlistLoaded.error}; failing safe to full Bun + Vitest allowlist`,
+      vitestFallbackReason: 'allowlist-unreadable',
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+  const allowlistSet = allowlistLoaded.set;
+
+  // Deleted or missing `src/` files cannot be traced reliably on disk (removed exports / stale references).
+  const missingSrcFiles = changedSrcFiles.filter((file) => !existsSync(join(cwd, file)));
+  if (missingSrcFiles.length > 0) {
+    return {
+      vitestMode: 'full',
+      vitestReason: `${missingSrcFiles.length} changed src file(s) missing or deleted on disk (${missingSrcFiles.slice(0, 5).join(', ')}); failing safe to full Vitest allowlist`,
+      vitestFallbackReason: 'missing-or-deleted-src',
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  // Deleting an allowlisted test without updating test/vitest-only-allowlist.json must fail closed to full.
+  const deletedAllowlistTests = changedUnitTests.filter((file) => allowlistSet.has(file) && !existsSync(join(cwd, file)));
+  if (deletedAllowlistTests.length > 0) {
+    return {
+      vitestMode: 'full',
+      vitestReason: `allowlisted Vitest file(s) deleted (${deletedAllowlistTests.slice(0, 5).join(', ')}); failing safe to full Bun + Vitest allowlist`,
+      vitestFallbackReason: 'deleted-allowlist-test',
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  // Deleting a core canary test must fail safe to full suite.
+  const deletedCanaries = canaries.filter((file) => unique.includes(file) && !existsSync(join(cwd, file)));
+  if (deletedCanaries.length > 0) {
+    return {
+      vitestMode: 'full',
+      vitestReason: `core Vitest canary file(s) deleted (${deletedCanaries.join(', ')}); failing safe to full Vitest allowlist`,
+      vitestFallbackReason: 'deleted-canary',
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  let vitestAffectedTests = [];
+  if (changedSrcFiles.length > 0) {
+    try {
+      const trace = resolveAffectedUnitTests(changedSrcFiles, { cwd, graph });
+      if (trace.untraceableSrcFiles.length > 0) {
+        return {
+          vitestMode: 'full',
+          vitestReason: `${trace.untraceableSrcFiles.length} changed src file(s) have no statically traceable unit test dependents (${trace.untraceableSrcFiles.slice(0, 5).join(', ')}); failing safe to full Vitest allowlist`,
+          vitestFallbackReason: 'untraceable-src',
+          vitestFullMatched: [],
+          vitestDisallowedFiles: [],
+          vitestAffectedTests: trace.affectedTests,
+          vitestTargetFiles: [],
+          bunPartitionTests: [],
+          changedUnitTests,
+          changedSrcFiles,
+        };
+      }
+      vitestAffectedTests = trace.affectedTests;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        vitestMode: 'full',
+        vitestReason: `reverse dependency graph resolution failed (${message}); failing safe to full Vitest allowlist`,
+        vitestFallbackReason: 'graph-error',
+        vitestFullMatched: [],
+        vitestDisallowedFiles: [],
+        vitestAffectedTests: [],
+        vitestTargetFiles: [],
+        bunPartitionTests: [],
+        changedUnitTests,
+        changedSrcFiles,
+      };
+    }
+  }
+
+  const existingChangedTests = changedUnitTests.filter((file) => existsSync(join(cwd, file)));
+  const existingCanaries = canaries.filter((file) => existsSync(join(cwd, file)));
+  const existingAffectedTests = vitestAffectedTests.filter((file) => existsSync(join(cwd, file)));
+
+  const allTargetedTests = [
+    ...new Set([
+      ...existingAffectedTests,
+      ...existingChangedTests,
+      ...existingCanaries,
+    ]),
+  ].sort();
+
+  if (allTargetedTests.length === 0) {
+    return {
+      vitestMode: 'full',
+      vitestReason: '0 executable targeted unit test files resolved; failing safe to full Vitest allowlist',
+      vitestFallbackReason: 'empty-targets',
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: existingAffectedTests,
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  if (allTargetedTests.length > maxTargetTests) {
+    return {
+      vitestMode: 'full',
+      vitestReason: `high fan-out: ${allTargetedTests.length} targeted unit test file(s) (${existingAffectedTests.length} reverse-dep + ${existingChangedTests.length} changed + ${existingCanaries.length} canaries) exceeds threshold (${maxTargetTests}); failing safe to full Bun + Vitest allowlist`,
+      vitestFallbackReason: 'high-fan-out',
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: existingAffectedTests,
+      vitestTargetFiles: [],
+      bunPartitionTests: [],
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  const vitestTargetFiles = allTargetedTests.filter((file) => allowlistSet.has(file));
+  const bunPartitionTests = allTargetedTests.filter((file) => !allowlistSet.has(file));
+
+  if (vitestTargetFiles.length === 0) {
+    return {
+      vitestMode: 'targeted-empty',
+      vitestReason: `localized PR affects 0 Vitest-only allowlist file(s) (all ${bunPartitionTests.length} targeted non-allowlist unit test(s) run in bun-test); Vitest fast-pass`,
+      vitestFallbackReason: null,
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: existingAffectedTests,
+      vitestTargetFiles: [],
+      bunPartitionTests,
+      changedUnitTests,
+      changedSrcFiles,
+    };
+  }
+
+  return {
+    vitestMode: 'targeted',
+    vitestReason: `localized PR runs ${vitestTargetFiles.length} affected allowlist file(s) on Vitest (${bunPartitionTests.length} non-allowlist targeted file(s) routed to bun-test; ${allTargetedTests.length} total unique targeted file(s))`,
+    vitestFallbackReason: null,
+    vitestFullMatched: [],
+    vitestDisallowedFiles: [],
+    vitestAffectedTests: existingAffectedTests,
+    vitestTargetFiles,
+    bunPartitionTests,
+    changedUnitTests,
+    changedSrcFiles,
   };
 }
 
@@ -522,8 +1630,17 @@ export function resolvePullRequestChangedFiles({
 
 /**
  * Unified top-level CI gate decision: resolves PR diff at most once and computes
- * `runBinaries`, `docsOnly`, and `bunMode`. Non-PR events and diff errors always
- * fall back to full CI (`runBinaries: true, docsOnly: false, bunMode: 'full'`).
+ * `runBinaries`, `docsOnly`, `bunMode`, `vitestMode`, and `vitestPartition`.
+ * Under split-engine partitioning (`vitestPartition: 'allowlist'`), Vitest runs
+ * ONLY `test/vitest-only-allowlist.json` and Bun runs all remaining unit tests:
+ *   - Whenever either leg requires `full`, BOTH legs run `full` (Bun runs 100%
+ *     of non-allowlist tests; Vitest runs 100% of allowlist tests → 0 gaps).
+ *   - On localized PRs, targeted tests are partitioned strictly by the allowlist
+ *     so Bun executes all non-allowlist affected/changed tests + canaries and
+ *     Vitest executes only the affected allowlist subset (or fast-passes via
+ *     `targeted-empty` when 0 allowlist files are affected).
+ * Non-PR events and diff errors always fall back to full CI (`runBinaries: true,
+ * docsOnly: false, bunMode: 'full', vitestMode: 'full'`).
  */
 export function decideCiGates({
   eventName = '',
@@ -532,6 +1649,7 @@ export function decideCiGates({
   baseSha = '',
   headSha = '',
   runGit = defaultRunGit,
+  vitestOptions = {},
 } = {}) {
   const normalizedEvent = String(eventName ?? '').trim();
   if (normalizedEvent !== 'pull_request') {
@@ -540,16 +1658,24 @@ export function decideCiGates({
       runBinaries: true,
       docsOnly: false,
       bunMode: 'full',
+      vitestMode: 'full',
+      vitestPartition: VITEST_PARTITION_MODE,
       failClosed: false,
       strategy: 'non-pr-event',
       reason: `event "${label}" always runs full CI and all binary jobs`,
       docsReason: `event "${label}" always runs full suite`,
       bunReason: `event "${label}" always runs full Bun shards`,
+      vitestReason: `event "${label}" always runs full Vitest allowlist`,
+      vitestFallbackReason: 'non-pr-event',
       changedCount: 0,
       matched: [],
       nonDocFiles: [],
       bunFullMatched: [],
       bunTargetFiles: [],
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
       changedUnitTests: [],
     };
   }
@@ -560,16 +1686,24 @@ export function decideCiGates({
       runBinaries: true,
       docsOnly: false,
       bunMode: 'full',
+      vitestMode: 'full',
+      vitestPartition: VITEST_PARTITION_MODE,
       failClosed: true,
       strategy: 'fail-closed',
       reason: `unable to compute PR diff (${resolved.error}); failing safe to run full CI and all binary jobs`,
       docsReason: `unable to compute PR diff (${resolved.error}); failing open to full suite`,
       bunReason: `unable to compute PR diff (${resolved.error}); failing safe to full Bun shards`,
+      vitestReason: `unable to compute PR diff (${resolved.error}); failing safe to full Vitest allowlist`,
+      vitestFallbackReason: 'diff-failed',
       changedCount: 0,
       matched: [],
       nonDocFiles: [],
       bunFullMatched: [],
       bunTargetFiles: [],
+      vitestFullMatched: [],
+      vitestDisallowedFiles: [],
+      vitestAffectedTests: [],
+      vitestTargetFiles: [],
       changedUnitTests: [],
     };
   }
@@ -577,17 +1711,85 @@ export function decideCiGates({
   const binary = classifyChangedFiles(resolved.files);
   const docs = classifyDocsOnlyFiles(resolved.files);
   const bun = classifyBunTestMode(resolved.files, { docsOnly: docs.docsOnly });
-  const bunReason = bun.bunMode === 'skip'
-    ? 'docs-only PR skips Bun shards (doc consistency tests run in test 1/3)'
-    : bun.bunMode === 'full'
-      ? bun.bunFullMatched.length > 0
-        ? `${bun.bunFullMatched.length} of ${binary.changedCount} changed file(s) matched full-Bun trigger rules`
-        : '0 changed files in diff; failing safe to full Bun shards'
-      : `routine PR uses targeted Bun leg (${bun.changedUnitTests.length} changed unit test(s) + ${BUN_RUNTIME_CANARY_TESTS.length} runtime canaries = ${bun.bunTargetFiles.length} file(s); Vitest still runs 100% full suite)`;
+  const vitest = classifyVitestTestMode(resolved.files, {
+    cwd,
+    docsOnly: docs.docsOnly,
+    ...vitestOptions,
+  });
+
+  let finalBunMode = bun.bunMode;
+  let finalBunTargetFiles = bun.bunTargetFiles;
+  let finalVitestMode = vitest.vitestMode;
+  let finalVitestTargetFiles = vitest.vitestTargetFiles;
+  let finalVitestReason = vitest.vitestReason;
+  let finalVitestFallbackReason = vitest.vitestFallbackReason;
+  let bunReason;
+
+  if (docs.docsOnly) {
+    bunReason = 'docs-only PR skips Bun shards (doc consistency tests run in test 1/1)';
+  } else if (
+    bun.bunMode === 'full'
+    || vitest.vitestMode === 'full'
+    || BUN_RUNTIME_CANARY_TESTS.some((file) => bun.changedUnitTests.includes(file) && !existsSync(join(cwd, file)))
+  ) {
+    // Split-engine zero-gap invariant: Vitest full runs ONLY allowlist files, so
+    // any full-suite trigger on either leg (or deleting a Bun runtime canary)
+    // MUST run full Bun shards and full Vitest allowlist.
+    finalBunMode = 'full';
+    finalBunTargetFiles = [];
+    finalVitestMode = 'full';
+    finalVitestTargetFiles = [];
+    const deletedBunCanaries = BUN_RUNTIME_CANARY_TESTS.filter(
+      (file) => bun.changedUnitTests.includes(file) && !existsSync(join(cwd, file)),
+    );
+    if (deletedBunCanaries.length > 0) {
+      bunReason = `Bun runtime canary file(s) deleted (${deletedBunCanaries.join(', ')}); failing safe to full Bun shards`;
+      if (vitest.vitestMode !== 'full') {
+        finalVitestFallbackReason = 'deleted-bun-canary';
+        finalVitestReason = `Bun runtime canary file(s) deleted (${deletedBunCanaries.join(', ')}); failing safe to full Vitest allowlist`;
+      }
+    } else if (bun.bunFullMatched.length > 0) {
+      bunReason = `${bun.bunFullMatched.length} of ${binary.changedCount} changed file(s) matched full-Bun trigger rules`;
+    } else if (binary.changedCount === 0) {
+      bunReason = '0 changed files in diff; failing safe to full Bun shards';
+    } else {
+      bunReason = `promoted to full Bun shards because Vitest runs allowlist-only and fell back to full (${vitest.vitestFallbackReason ?? 'full'})`;
+    }
+    if (vitest.vitestMode !== 'full' && deletedBunCanaries.length === 0) {
+      finalVitestFallbackReason = 'bun-full-trigger';
+      finalVitestReason = 'promoted to full Vitest allowlist because full-Bun trigger matched';
+    }
+  } else {
+    // Localized PR: partition targeted tests cleanly by vitest-only-allowlist.json
+    // so Bun covers 100% of non-allowlist affected/changed tests + all canaries,
+    // and Vitest runs only the affected allowlist subset (or fast-passes if empty).
+    const allowlistLoaded = loadVitestOnlyAllowlistSet(cwd, vitestOptions?.vitestAllowlist);
+    if (!allowlistLoaded.ok) {
+      finalBunMode = 'full';
+      finalBunTargetFiles = [];
+      finalVitestMode = 'full';
+      finalVitestTargetFiles = [];
+      finalVitestFallbackReason = 'allowlist-unreadable';
+      finalVitestReason = `${allowlistLoaded.error}; failing safe to full Bun + Vitest allowlist`;
+      bunReason = `${allowlistLoaded.error}; failing safe to full Bun shards`;
+    } else {
+      const allowlistSet = allowlistLoaded.set;
+      finalBunTargetFiles = [
+        ...new Set([
+          ...BUN_RUNTIME_CANARY_TESTS,
+          ...(vitest.bunPartitionTests ?? []),
+        ]),
+      ].filter((file) => !allowlistSet.has(file)).sort();
+      bunReason = `localized PR uses targeted Bun leg (${(vitest.bunPartitionTests ?? []).length} non-allowlist affected/core-canary + ${BUN_RUNTIME_CANARY_TESTS.length} runtime canaries = ${finalBunTargetFiles.length} unique file(s))`;
+    }
+  }
+
   return {
     runBinaries: binary.runBinaries,
     docsOnly: docs.docsOnly,
-    bunMode: bun.bunMode,
+    bunMode: finalBunMode,
+    vitestMode: finalVitestMode,
+    vitestPartition: VITEST_PARTITION_MODE,
     failClosed: false,
     strategy: resolved.strategy,
     reason: binary.runBinaries
@@ -599,11 +1801,17 @@ export function decideCiGates({
         ? '0 changed files in diff; failing open to full suite'
         : `${docs.nonDocFiles.length} of ${docs.changedCount} changed file(s) outside docs-only allowlist`,
     bunReason,
+    vitestReason: finalVitestReason,
+    vitestFallbackReason: finalVitestFallbackReason,
     changedCount: binary.changedCount,
     matched: binary.matched,
     nonDocFiles: docs.nonDocFiles,
     bunFullMatched: bun.bunFullMatched,
-    bunTargetFiles: bun.bunTargetFiles,
+    bunTargetFiles: finalBunTargetFiles,
+    vitestFullMatched: vitest.vitestFullMatched,
+    vitestDisallowedFiles: vitest.vitestDisallowedFiles,
+    vitestAffectedTests: vitest.vitestAffectedTests,
+    vitestTargetFiles: finalVitestTargetFiles,
     changedUnitTests: bun.changedUnitTests,
   };
 }
@@ -620,10 +1828,13 @@ function main(env = process.env) {
   const runBinaries = decision.runBinaries ? 'true' : 'false';
   const docsOnly = decision.docsOnly ? 'true' : 'false';
   const bunMode = decision.bunMode;
-  console.log(`[ci-gate] run_binaries=${runBinaries} docs_only=${docsOnly} bun_mode=${bunMode} (strategy=${decision.strategy})`);
+  const vitestMode = decision.vitestMode;
+  const vitestPartition = decision.vitestPartition;
+  console.log(`[ci-gate] run_binaries=${runBinaries} docs_only=${docsOnly} bun_mode=${bunMode} vitest_mode=${vitestMode} vitest_partition=${vitestPartition} (strategy=${decision.strategy})`);
   console.log(`[ci-gate] binaries: ${decision.reason}`);
   console.log(`[ci-gate] docs: ${decision.docsReason}`);
   console.log(`[ci-gate] bun: ${decision.bunReason}`);
+  console.log(`[ci-gate] vitest: ${decision.vitestReason}`);
   if (decision.failClosed) {
     console.log(`::warning::ci-gate failed safe and enabled full CI + all binary jobs: ${decision.reason}`);
   }
@@ -639,6 +1850,18 @@ function main(env = process.env) {
       console.log(`  - ${entry.file} [${entry.rule}]`);
     }
   }
+  if (decision.vitestFullMatched.length > 0) {
+    console.log('[ci-gate] full-vitest-matched files:');
+    for (const entry of decision.vitestFullMatched) {
+      console.log(`  - ${entry.file} [${entry.rule}]`);
+    }
+  }
+  if (decision.vitestDisallowedFiles.length > 0) {
+    console.log('[ci-gate] vitest-outside-allowlist files:');
+    for (const file of decision.vitestDisallowedFiles) {
+      console.log(`  - ${file}`);
+    }
+  }
   if (decision.docsOnly) {
     console.log(`[ci-gate] docs-only fast-path active; doc consistency tests: ${DOCS_CONSISTENCY_TESTS.join(', ')}`);
   }
@@ -647,9 +1870,18 @@ function main(env = process.env) {
     writeFileSync(env.BUN_TARGET_FILES_OUT, `${decision.bunTargetFiles.join('\n')}\n`, 'utf8');
     console.log(`[ci-gate] wrote ${decision.bunTargetFiles.length} targeted Bun test path(s) to ${env.BUN_TARGET_FILES_OUT}`);
   }
+  if (vitestMode === 'targeted' && env.VITEST_TARGET_FILES_OUT) {
+    mkdirSync(dirname(env.VITEST_TARGET_FILES_OUT), { recursive: true });
+    writeFileSync(env.VITEST_TARGET_FILES_OUT, `${decision.vitestTargetFiles.join('\n')}\n`, 'utf8');
+    console.log(`[ci-gate] wrote ${decision.vitestTargetFiles.length} targeted Vitest allowlist test path(s) to ${env.VITEST_TARGET_FILES_OUT}`);
+  }
 
   if (env.GITHUB_OUTPUT) {
-    appendFileSync(env.GITHUB_OUTPUT, `run_binaries=${runBinaries}\ndocs_only=${docsOnly}\nbun_mode=${bunMode}\n`, 'utf8');
+    appendFileSync(
+      env.GITHUB_OUTPUT,
+      `run_binaries=${runBinaries}\ndocs_only=${docsOnly}\nbun_mode=${bunMode}\nvitest_mode=${vitestMode}\nvitest_partition=${vitestPartition}\n`,
+      'utf8',
+    );
   }
 }
 
