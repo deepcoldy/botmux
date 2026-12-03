@@ -1,3 +1,4 @@
+import { listenerPreflightProblem, MAX_LISTENER_PREFLIGHT_PROMPT_BYTES } from '../../services/message-listener-preflight-config.js';
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { Html, LoadingState } from './dashboard-components.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
@@ -62,6 +63,8 @@ function isListening(group: ListenerGroup, savedGlobal: MessageListenerData): bo
 function listenerProblem(listener: MessageListenerData): string | null {
   // The size limit applies to disabled drafts too; the rest only to enabled rules.
   if (new TextEncoder().encode(listener.prompt.trim()).length > MAX_MESSAGE_LISTENER_PROMPT_BYTES) return 'prompt_too_large';
+  const preflight = listenerPreflightProblem(listener.preflight);
+  if (preflight) return preflight;
   if (!listener.enabled) return null;
   if (!listener.prompt.trim()) return 'prompt_required';
   if (listener.contentPolicy?.includeMentionedOpenIds !== undefined && listener.contentPolicy.includeMentionedOpenIds.length === 0) return 'keyword_identity_required';
@@ -77,6 +80,9 @@ function listenerErrorText(error: unknown, tr: Translator): string {
     case 'sender_required': return tr('roles.listenerSenderRequired');
     case 'keyword_identity_required': return tr('roles.listenerIdentityKeywordRequired');
     case 'prompt_too_large': return tr('listeners.errorPromptTooLarge', { max: MAX_MESSAGE_LISTENER_PROMPT_BYTES });
+    case 'preflight_prompt_required': return tr('listeners.preflightPromptRequired');
+    case 'preflight_prompt_too_large': return tr('listeners.errorPromptTooLarge', { max: MAX_LISTENER_PREFLIGHT_PROMPT_BYTES });
+    case 'preflight_codex_required': return tr('listeners.preflightCodexRequired');
     case 'invalid_listener': return tr('listeners.errorInvalid');
     default: return reason;
   }
@@ -501,7 +507,8 @@ export function MessageListenersPage() {
     ids.forEach(id => listening === (mode === 'include_only') ? previous.add(id) : previous.delete(id));
     return { ...current, senderPolicy: { ...current.senderPolicy, [key]: [...previous] } };
   });
-  const previewFor = async (scope: EditorScope, run: boolean, listener: MessageListenerData) => {
+  const previewFor = async (scope: EditorScope, mode: 'preview' | 'run' | 'preflight', listener: MessageListenerData) => {
+    const run = mode === 'run';
     const chatId = scope === 'global' ? sampleChatId : expanded;
     const limit = scope === 'global' ? globalPreviewLimit : groupPreviewLimit;
     const generationRef = scope === 'global' ? globalPreviewGeneration : groupPreviewGeneration;
@@ -517,10 +524,10 @@ export function MessageListenersPage() {
       confirmLabel: tr('listeners.confirmRunLabel'),
     })) return;
     const generation = ++generationRef.current;
-    setStatus({ kind: 'loading', mode: run ? 'run' : 'preview' });
+    setStatus({ kind: 'loading', mode });
     try {
       const payload = payloadFor(scope, listener);
-      const response = run ? await runMessageListenerPreview(botId, chatId, payload, limit) : await previewMessageListener(botId, chatId, payload, limit);
+      const response = run ? await runMessageListenerPreview(botId, chatId, payload, limit) : await previewMessageListener(botId, chatId, payload, mode === 'preflight' ? 1 : limit, mode === 'preflight');
       if (generation !== generationRef.current) return;
       const runId = run ? response.runId : undefined;
       const rows = response.results;
@@ -531,7 +538,7 @@ export function MessageListenersPage() {
         setStatus({ kind: 'error', text: response.error ? listenerErrorText(response.error, tr) : tr('roles.listenerPreviewFailed') });
         return;
       }
-      setStatus({ kind: 'result', response, mode: run ? 'run' : 'preview' });
+      setStatus({ kind: 'result', response, mode });
       const pending = (row: MessageListenerRunPreviewResult) => row.state === 'triggered' || row.state === 'running';
       if (!tracked || !rows.some(pending)) return;
 
@@ -574,7 +581,7 @@ export function MessageListenersPage() {
     const update = (next: (current: MessageListenerData) => MessageListenerData) => { invalidatePreview(scope); setter(next); };
     const setTargetsForScope = (ids: string[], listening: boolean) => { invalidatePreview(scope); setTargets(setter, ids, listening); };
     const scopedFlash = flash?.scope === scope ? flash : null;
-    return <MessageListenerEditor listener={listener} members={members} memberById={memberById} promptByteLen={new TextEncoder().encode(listener.prompt).length} loading={false} membersLoading={isGlobal ? !globalMembersReady : !groupMembersReady} flash={scopedFlash} tr={tr} previewLimit={previewLimit} previewStatus={previewStatus} previewScope={scope} onPatch={patch(scope, setter)} onSenderPolicyPatch={senderPolicy => update(current => patchListenerSenderPolicy(current, senderPolicy))} onMessagePolicyPatch={messagePolicy => update(current => patchListenerMessagePolicy(current, messagePolicy))} onContentPolicyPatch={contentPolicy => update(current => patchListenerContentPolicy(current, contentPolicy))} onToggleSenderType={(type, checked) => update(current => toggleListenerSenderType(current, type, checked))} onToggleMsgType={(type, checked) => update(current => toggleListenerMsgType(current, type, checked))} onSetTargetPolicy={(id, listening) => setTargetsForScope([id], listening)} onSetTargetsPolicy={setTargetsForScope} onSetSenderMode={mode => update(current => patchListenerSenderPolicy(current, { mode }))} onPreview={() => void previewFor(scope, false, listener)} onRunPreview={() => void previewFor(scope, true, listener)} onPreviewLimitChange={limit => { invalidatePreview(scope); (isGlobal ? setGlobalPreviewLimit : setGroupPreviewLimit)(limit); }} />;
+    return <MessageListenerEditor listener={listener} members={members} memberById={memberById} promptByteLen={new TextEncoder().encode(listener.prompt).length} loading={false} membersLoading={isGlobal ? !globalMembersReady : !groupMembersReady} flash={scopedFlash} tr={tr} previewLimit={previewLimit} previewStatus={previewStatus} previewScope={scope} onPatch={patch(scope, setter)} onSenderPolicyPatch={senderPolicy => update(current => patchListenerSenderPolicy(current, senderPolicy))} onMessagePolicyPatch={messagePolicy => update(current => patchListenerMessagePolicy(current, messagePolicy))} onContentPolicyPatch={contentPolicy => update(current => patchListenerContentPolicy(current, contentPolicy))} onToggleSenderType={(type, checked) => update(current => toggleListenerSenderType(current, type, checked))} onToggleMsgType={(type, checked) => update(current => toggleListenerMsgType(current, type, checked))} onSetTargetPolicy={(id, listening) => setTargetsForScope([id], listening)} onSetTargetsPolicy={setTargetsForScope} onSetSenderMode={mode => update(current => patchListenerSenderPolicy(current, { mode }))} onPreview={() => void previewFor(scope, 'preview', listener)} onRunPreview={() => void previewFor(scope, 'run', listener)} onPreflightPreview={isGlobal ? undefined : () => void previewFor(scope, 'preflight', listener)} onPreviewLimitChange={limit => { invalidatePreview(scope); (isGlobal ? setGlobalPreviewLimit : setGroupPreviewLimit)(limit); }} />;
   };
 
   const selectedPending = !!selected && customEdit?.chatId === selected.chatId && !customEdit.persisted;

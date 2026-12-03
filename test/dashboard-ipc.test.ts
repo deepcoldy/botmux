@@ -4536,6 +4536,25 @@ describe('PUT /api/group-message-listeners/:chatId — the answer is what the gr
     method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
 
+  it('rejects preflight configuration for non-Codex bots and global listener rules', async () => {
+    const listener = {
+      enabled: true, prompt: 'Handle the report',
+      senderPolicy: { mode: 'all_except_excluded' },
+      preflight: { enabled: true, prompt: 'Accept actionable reports' },
+    };
+    await withDaemon({}, async base => {
+      const group = await put(base, { mode: 'custom', listener });
+      expect(group.status).toBe(400);
+      expect(await group.json()).toMatchObject({ error: 'preflight_codex_required' });
+      const global = await fetch(`${base}/api/global-message-listener`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(listener),
+      });
+      expect(global.status).toBe(400);
+      expect(await global.json()).toMatchObject({ error: 'preflight_group_only' });
+      expect(findMessageListenerForChat(getBot(appId), chatId)).toBeUndefined();
+    });
+  });
+
   it('keeps a custom rule saved switched off with no prompt, so the group stays off the global rule', async () => {
     await withDaemon({
       globalMessageListener: { enabled: true, prompt: '全局规则' },
@@ -5990,6 +6009,37 @@ describe('GET /api/sessions/:sessionId', () => {
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
     const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/nonexistent-id`);
     expect(res.status).toBe(404);
+  });
+});
+
+describe('model removal target honors daemon-only spawn overrides', () => {
+  it('exposes an ordinary turn but excludes a per-trigger pinned model', async () => {
+    const ds = {
+      larkAppId: 'cli_model_removal_test', chatId: 'oc_model_removal_test',
+      session: { sessionId: 's-model-removal', creationSource: 'ordinary-feishu', status: 'active', cliId: 'codex' },
+      activeInteractiveTurn: { turnId: 'turn-model-removal', caller: { senderType: 'user' } },
+      worker: { killed: false }, activeModel: 'removed-model', statuslineLaunchGen: 'launch-model-removal',
+    } as any;
+    const find = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const path = '/api/sessions/s-model-removal/model-removal-interrupt';
+    const secret = 'model-removal-test-secret';
+    try {
+      setLarkAppId(ds.larkAppId);
+      setIpcAuthSecret(secret);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const read = () => fetch(`http://127.0.0.1:${handle!.port}${path}`, {
+        headers: trustedHostHeaders('GET', path, handle!.port, secret),
+      });
+      const ordinary = await read();
+      expect(ordinary.status).toBe(200);
+      expect(await ordinary.json()).toEqual({ ok: true, target: {
+        turnId: 'turn-model-removal', model: 'removed-model', launchGeneration: 'launch-model-removal',
+      } });
+      ds.spawnModelOverride = 'removed-model';
+      const pinned = await read();
+      expect(pinned.status).toBe(200);
+      expect(await pinned.json()).toEqual({ ok: true, target: null });
+    } finally { find.mockRestore(); }
   });
 });
 
@@ -13653,6 +13703,52 @@ describe('role profile IPC routes', () => {
       expect(body.matches.map((match: any) => match.messageId)).toEqual(['om_draft_hit']);
     } finally {
       historySpy.mockRestore();
+    }
+  });
+
+  it('preflight preview returns only a verdict for the latest candidate in the bound chat', async () => {
+    const appId = 'cli_preflight_preview';
+    const chatId = 'oc_preflight_preview';
+    setLarkAppId(appId);
+    sessionStore.init(appId);
+    registerBot({ larkAppId: appId, larkAppSecret: 'secret', cliId: 'codex', workingDir: process.cwd() });
+    const messages = ['om_older', 'om_latest'].map((message_id, index) => ({
+      chat_id: chatId, message_id, msg_type: 'post', create_time: String(Date.now() - 4000 + index * 1000),
+      body: { content: JSON.stringify({ title: '', content: [[{ tag: 'img', image_key: `img_${index}` }]] }) },
+      sender: { id: 'ou_allowed', sender_type: 'user' },
+    }));
+    const history = vi.spyOn(larkClient, 'listChatMessagesUntil').mockResolvedValue(messages);
+    const detail = vi.spyOn(larkClient, 'getMessageDetail').mockResolvedValue({ items: [messages[1]] });
+    const intake = await import('../src/services/message-listener-preflight.js');
+    const classify = vi.spyOn(intake, 'classifyListenerMessage').mockResolvedValue({ decision: 'deny', elapsedMs: 37 });
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/message-listeners/${chatId}/preflight-preview`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ listener: {
+          enabled: true,
+          prompt: 'Formal processing',
+          preflight: { enabled: true, prompt: 'Check for a valid bug report' },
+          senderPolicy: { mode: 'all_except_excluded' },
+          messagePolicy: { includeMsgTypes: ['post'] },
+        } }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        ok: true, requestedLimit: 1, matches: [], preflight: { decision: 'deny', elapsedMs: 37 },
+      });
+      expect(detail).toHaveBeenCalledOnce();
+      expect(detail.mock.calls[0]?.[1]).toBe('om_latest');
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classify.mock.calls[0]?.[2]).toMatchObject({
+        messageId: 'om_latest', rawContent: messages[1]?.body.content,
+      });
+      expect(classify.mock.calls[0]?.[3]).toEqual({ preview: true });
+    } finally {
+      classify.mockRestore();
+      detail.mockRestore();
+      history.mockRestore();
     }
   });
 
