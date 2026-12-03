@@ -171,8 +171,20 @@ export function startFeedbackMaintenanceParticipant(
         if (state.pending) blockers.push('pending_terminal_writes');
         if (state.failed) blockers.push('failed_terminal_writes');
         if (!blockers.length) {
-          await stopOutbox();
+          // Record the stop intent BEFORE awaiting. The injected stopOutbox
+          // wraps the dispatcher's quiesce(), which commits the stop
+          // (stopped=true and interval cleared) before it waits on the in-flight
+          // tick. If that tick rejects (e.g. transient SQLite BUSY/IO),
+          // quiesce() rejects and the old assignment-after-await left
+          // stoppedOutbox=false even though the dispatcher was already dead.
+          // A cancel landing in that window writes control=complete, so the
+          // `else if (stoppedOutbox)` resume branch was never reached and the
+          // outbox stayed unpolled until restart. The early marker makes every
+          // later complete/absent-control tick reconcile by rebuilding the
+          // dispatcher; a failed resume keeps the marker set and retries on the
+          // next tick (the assignment stays after the await in the resume branch).
           stoppedOutbox = true;
+          await stopOutbox();
           // Lazy import keeps `pg` out of the daemon/send module-load graph.
           const { closeFeedbackStorage, getFeedbackStorage } = await import('./feedback-storage.js');
           await closeFeedbackStorage(dataDir);

@@ -6,13 +6,15 @@ import type { DaemonSession } from '../src/core/types.js';
 import { isFeedbackMaintenanceBusy } from '../src/core/feedback-maintenance-health.js';
 import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
 import {
-  assertFeedbackAdmission, beginFeedbackMaintenance, freezeFeedbackSource,
+  assertFeedbackAdmission, beginFeedbackMaintenance, cancelFeedbackMaintenance, freezeFeedbackSource,
   inspectFeedbackMaintenance, restoreFeedbackSource, startFeedbackMaintenanceParticipant,
 } from '../src/services/feedback-maintenance.js';
 import { SkillFeedbackStore, getSkillFeedbackStore, __testOnly_closeSkillFeedbackStores } from '../src/services/skill-feedback-store.js';
 import { openDatabaseSync } from '../src/services/sqlite-compat.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { enqueueTurnTerminal, getTurnTerminalPersistenceHealth, __testOnly_reopenTurnTerminalAdmission } from '../src/services/turn-completion-events.js';
+import { startFeedbackWebhookDispatcher } from '../src/services/feedback-webhook-dispatcher.js';
+import { deferred } from './helpers/feedback-deferred.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -265,5 +267,227 @@ describe('feedback maintenance participant with runtime health', () => {
     }
     await f.checkpoint(true);
     expect(f.outboxRunning()).toBe(false);
+  });
+});
+
+// #4470: the participant's stoppedOutbox marker used to be assigned only after
+// `await stopOutbox()` returned. quiesce() commits the stop (stopped=true,
+// interval cleared) before waiting on the in-flight tick; when that tick rejects
+// (transient SQLite BUSY/IO), quiesce rejects and the marker stayed false. A
+// cancel writing control=complete in that window then skipped resume forever,
+// leaving the already-stopped dispatcher's outbox unpolled until restart.
+describe('feedback maintenance participant × outbox quiesce overlap (#4470)', () => {
+  type DispatcherHandle = ReturnType<typeof startFeedbackWebhookDispatcher>;
+
+  function routeParticipantClock(): { participantTicks: Array<() => void>; restore: () => void } {
+    // Only the participant's hard-coded 500ms clock is captured and driven
+    // manually; dispatcher intervals (short real ms) keep the real timer path.
+    const realSetInterval = globalThis.setInterval;
+    const participantTicks: Array<() => void> = [];
+    const spy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((callback: (...args: any[]) => void, ms?: number) => {
+      if (ms === 500) {
+        participantTicks.push(callback as () => void);
+        return { unref() {}, ref() {} } as unknown as ReturnType<typeof setInterval>;
+      }
+      return realSetInterval(callback as (...args: any[]) => void, ms) as ReturnType<typeof setInterval>;
+    }) as unknown as typeof setInterval);
+    return { participantTicks, restore: () => spy.mockRestore() };
+  }
+
+  function enqueueOutboxRow(db: SkillFeedbackStore): void {
+    db.recordTurnTerminal({ botAppId: 'app', sessionId: 's', turnId: 't', status: 'completed' });
+    db.recordTurnDelivery({
+      botAppId: 'app', sessionId: 's', turnId: 't', platform: 'lark', platformAppId: 'app', platformMessageId: 'm',
+      content: 'answer', cardMode: 'card', status: 'delivered',
+      webhookDestinations: [{ id: 'd', enabled: true, url: 'https://hook.example/x', eventTypes: ['turn.completed'], secretRef: 'secret', timeoutMs: 1000 }],
+    });
+  }
+
+  it('rebuilds the real outbox dispatcher when quiesce rejects on an in-flight tick and maintenance is cancelled', async () => {
+    const migrationId = 'issue-4470-overlap';
+    const directory = await mkdtemp(join(tmpdir(), 'feedback-4470-overlap-'));
+    cleanups.push(() => rm(directory, { recursive: true, force: true }));
+    const maintenance = await beginFeedbackMaintenance(directory, migrationId);
+
+    const db = await SkillFeedbackStore.open(directory);
+    cleanups.push(async () => { try { db.close(); } catch { /* already closed */ } });
+
+    const delivered = vi.fn(async () => ({ kind: 'delivered' as const, status: 200 }));
+    const dispatcherErrors: unknown[] = [];
+    const dispatchers: DispatcherHandle[] = [];
+    const createDispatcher = (): DispatcherHandle => {
+      const handle = startFeedbackWebhookDispatcher({
+        store: db, readSecret: () => 'secret', dispatch: delivered, intervalMs: 50,
+        onError: error => dispatcherErrors.push(error),
+      });
+      dispatchers.push(handle);
+      return handle;
+    };
+    // Daemon-shaped wiring: one mutable handle; stop quiesces the current one,
+    // resume builds a fresh dispatcher and publishes it.
+    let activeDispatcher: DispatcherHandle = createDispatcher();
+    await activeDispatcher.ready;
+
+    // Gate the next periodic tick's storage reset so its in-flight promise stays
+    // pending until the participant has entered quiesce().
+    const faultEntered = deferred<void>();
+    let rejectFaultTick!: (error: Error) => void;
+    const faultGate = new Promise<never>((_, reject) => { rejectFaultTick = reject; });
+    const resetSpy = vi.spyOn(db, 'tryResetExpiredFeedbackOutboxClaims').mockImplementation((() => {
+      faultEntered.resolve();
+      return faultGate;
+    }) as unknown as typeof db.tryResetExpiredFeedbackOutboxClaims);
+    await faultEntered.promise;
+
+    const clock = routeParticipantClock();
+    const stopOutbox = vi.fn(async () => { await activeDispatcher?.quiesce(); });
+    const resumeOutbox = vi.fn(async () => {
+      activeDispatcher = createDispatcher();
+      await activeDispatcher.ready;
+    });
+    const stopParticipant = startFeedbackMaintenanceParticipant(
+      directory,
+      () => ({ busy: false, failed: 0, pending: 0 }),
+      stopOutbox,
+      resumeOutbox,
+    );
+    cleanups.push(async () => {
+      stopParticipant();
+      clock.restore();
+      resetSpy.mockRestore();
+      await Promise.all(dispatchers.map(handle => handle.stop(0).catch(() => {})));
+    });
+
+    const participantTick = clock.participantTicks[0];
+    expect(participantTick).toBeTypeOf('function');
+
+    // The participant's immediate tick reaches stopOutbox and parks inside
+    // quiesce() waiting on the gated in-flight dispatcher tick.
+    await vi.waitFor(() => expect(stopOutbox).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+
+    // Cancel in the same window: control flips to complete while the failed
+    // stop tick is still unwinding.
+    cancelFeedbackMaintenance(directory, migrationId, maintenance.generation);
+
+    // The in-flight periodic tick fails with a transient storage error:
+    // quiesce() rejects after it already cleared the interval.
+    rejectFaultTick(new Error('SQLITE_BUSY: database is locked'));
+    resetSpy.mockRestore();
+
+    await vi.waitFor(async () => {
+      const report = await inspectFeedbackMaintenance(directory, migrationId);
+      expect(report.participants[0]?.blockers).toContain('participant_check_failed');
+    }, { timeout: 10_000 });
+    expect(dispatcherErrors.some(error => String((error as Error)?.message ?? error).includes('SQLITE_BUSY'))).toBe(true);
+
+    // A queued event appears after the dead first dispatcher was stopped; the
+    // old dispatcher must never claim it.
+    enqueueOutboxRow(db);
+
+    // Next participant tick reads complete; the early stop marker must route
+    // through resumeOutbox and rebuild a live dispatcher that delivers.
+    participantTick();
+    await vi.waitFor(async () => {
+      expect(resumeOutbox).toHaveBeenCalledTimes(1);
+      expect(delivered).toHaveBeenCalled();
+      expect(db.listFeedbackOutbox()[0]?.status).toBe('delivered');
+    }, { timeout: 15_000 });
+
+    // The recovery tick reports the complete-state pass with no check failure
+    // and clears the marker; later complete ticks must not build another one.
+    await vi.waitFor(async () => {
+      const report = await inspectFeedbackMaintenance(directory, migrationId);
+      expect(report.participants[0]?.blockers).toEqual([]);
+    }, { timeout: 10_000 });
+    participantTick();
+    participantTick();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(resumeOutbox).toHaveBeenCalledTimes(1);
+    expect(dispatchers).toHaveLength(2);
+    expect(delivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries resume on later participant ticks until the outbox dispatcher is rebuilt', async () => {
+    const migrationId = 'issue-4470-resume-retry';
+    const directory = await mkdtemp(join(tmpdir(), 'feedback-4470-retry-'));
+    cleanups.push(() => rm(directory, { recursive: true, force: true }));
+    const maintenance = await beginFeedbackMaintenance(directory, migrationId);
+
+    const db = await SkillFeedbackStore.open(directory);
+    cleanups.push(async () => { try { db.close(); } catch { /* already closed */ } });
+
+    const delivered = vi.fn(async () => ({ kind: 'delivered' as const, status: 200 }));
+    const dispatchers: DispatcherHandle[] = [];
+    let activeDispatcher: DispatcherHandle | undefined;
+
+    const clock = routeParticipantClock();
+    const stopOutbox = vi.fn(async () => {});
+    let resumeAttempts = 0;
+    const resumeOutbox = vi.fn(async () => {
+      resumeAttempts += 1;
+      if (resumeAttempts < 3) throw new Error('feedback_resume_unavailable');
+      const handle = startFeedbackWebhookDispatcher({
+        store: db, readSecret: () => 'secret', dispatch: delivered, intervalMs: 50, onError: () => {},
+      });
+      dispatchers.push(handle);
+      activeDispatcher = handle;
+      await handle.ready;
+    });
+    const stopParticipant = startFeedbackMaintenanceParticipant(
+      directory,
+      () => ({ busy: false, failed: 0, pending: 0 }),
+      stopOutbox,
+      resumeOutbox,
+    );
+    cleanups.push(async () => {
+      stopParticipant();
+      clock.restore();
+      await Promise.all(dispatchers.map(handle => handle.stop(0).catch(() => {})));
+    });
+
+    const participantTick = clock.participantTicks[0];
+    expect(participantTick).toBeTypeOf('function');
+
+    // The immediate bootstrap tick drains (stop is a no-op) and reports ready.
+    await vi.waitFor(() => expect(stopOutbox).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+    await vi.waitFor(async () => {
+      const report = await inspectFeedbackMaintenance(directory, migrationId);
+      expect(report.participants[0]?.ready).toBe(true);
+    }, { timeout: 10_000 });
+
+    // Cancel and queue an event; the first two resume attempts fail and the
+    // participant must keep the marker set and retry on the next tick.
+    cancelFeedbackMaintenance(directory, migrationId, maintenance.generation);
+    enqueueOutboxRow(db);
+
+    participantTick();
+    await vi.waitFor(() => expect(resumeOutbox).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+    await vi.waitFor(async () => {
+      const report = await inspectFeedbackMaintenance(directory, migrationId);
+      expect(report.participants[0]?.blockers).toContain('participant_check_failed');
+    }, { timeout: 10_000 });
+
+    participantTick();
+    await vi.waitFor(() => expect(resumeOutbox).toHaveBeenCalledTimes(2), { timeout: 10_000 });
+    await vi.waitFor(async () => {
+      const report = await inspectFeedbackMaintenance(directory, migrationId);
+      expect(report.participants[0]?.blockers).toContain('participant_check_failed');
+    }, { timeout: 10_000 });
+
+    participantTick();
+    await vi.waitFor(async () => {
+      expect(resumeOutbox).toHaveBeenCalledTimes(3);
+      expect(delivered).toHaveBeenCalled();
+      expect(db.listFeedbackOutbox()[0]?.status).toBe('delivered');
+    }, { timeout: 15_000 });
+
+    // Success clears the marker: further ticks neither retry nor create a
+    // second active dispatcher.
+    participantTick();
+    participantTick();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(resumeOutbox).toHaveBeenCalledTimes(3);
+    expect(dispatchers).toHaveLength(1);
+    expect(activeDispatcher).toBe(dispatchers[0]);
   });
 });
