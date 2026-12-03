@@ -57,7 +57,10 @@ import {
   codexRecoveryEnabled, isCodexRecoverableErrorCode, isCodexTransientErrorCode,
 } from '../services/codex-app-failure.js';
 import { codexAppSettlementOutcome } from '../services/runner-final-outcome.js';
+import { isBoundedObserveTail } from '../services/observe-terminal-tail-ipc.js';
+import { parseObserveTailLines } from '../services/observe-terminal-tail.js';
 import { turnFailureDiagnostics } from '../services/turn-failure-diagnostics.js';
+import { preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
@@ -421,7 +424,7 @@ import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from '../im/lark
 import { resolveWorkflowEntryLink } from './workflow-entry-link.js';
 import { beginFinalOutputDelivery, onFinalOutputDeliverySettled, waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
-import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome } from './turn-outcome.js';
+import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
 import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
@@ -18588,6 +18591,58 @@ export function updateCodexAppEffort(
   });
 }
 
+const observeTailInFlight = new WeakSet<ChildProcess>();
+
+/** A transient read of the exact current child; never pass through the session
+ * event reducer, create an operation or acquire any terminal input authority. */
+export async function readWorkerObserveTerminalTail(ds: DaemonSession, lines: number): Promise<string[] | undefined> {
+  const { worker, workerGeneration, session } = ds;
+  if (!worker || observeTailInFlight.has(worker) || parseObserveTailLines(lines) === undefined) return;
+  const sessionId = session.sessionId;
+  const controller = controllerForSession(ds);
+  const runtime = controller?.currentRuntime();
+  const isCurrent = (): boolean => (
+    ds.worker === worker && ds.workerGeneration === workerGeneration && ds.session === session
+    && session.workerGeneration === workerGeneration && session.status === 'active'
+    && !worker.killed && worker.connected && ds.workerReady === true
+    && findActiveBySessionId(sessionId) === ds
+    && !isSessionTransferring(ds) && !isSessionLifecycleInFlight(ds)
+    && (!controller || (controller.allowsInput() && sameRuntime(runtime, controller.currentRuntime())))
+  );
+  if (!isCurrent()) return;
+  const requestId = randomUUID();
+  observeTailInFlight.add(worker);
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (tail?: string[]): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      observeTailInFlight.delete(worker);
+      worker.off('message', onMessage);
+      worker.off('exit', onExit);
+      worker.off('disconnect', onExit);
+      resolve(tail);
+    };
+    const onExit = (): void => finish();
+    const onMessage = (msg: WorkerToDaemon): void => {
+      if (msg?.type !== 'observe_terminal_tail_result' || msg.requestId !== requestId || msg.sessionId !== sessionId) return;
+      finish(isCurrent() && isBoundedObserveTail(msg.lines, lines) ? msg.lines : undefined);
+    };
+    const timer = setTimeout(onExit, 3_000);
+    timer.unref?.();
+    worker.on('message', onMessage);
+    worker.once('exit', onExit);
+    worker.once('disconnect', onExit);
+    try {
+      // A ready worker has already crossed the process IPC bootstrap. Do not
+      // queue reads for a future runtime if that ever changes.
+      worker.send({ type: 'observe_terminal_tail', requestId, sessionId, lines } satisfies DaemonToWorker,
+        err => { if (err) finish(); });
+    } catch { finish(); }
+  });
+}
+
 /** Ask the currently owning worker to interrupt one exact turn and wait for its
  * acknowledgement. IPC delivery alone is not proof: the worker compares the
  * immutable turn id with its active turn before it can inject Ctrl+C. */
@@ -27452,6 +27507,27 @@ function setupWorkerHandlers(
             schedulePostTerminalStatusSettle(ds, { turnId: terminalTurnId, status: 'completed' });
           }
         }
+        // An ordinary pre-start lease expiry never emits turn_terminal: the
+        // transcript never showed the turn starting, so the bridge cannot
+        // collect its reply. Persist the interrupted outcome for the exact
+        // current turn while it still represents the session state; the
+        // freshness/exclusion guards live in the outcome module. Durable
+        // attempts keep their own ambiguous terminal settlement above.
+        // A deferred exact receipt check may retire the mark before the
+        // lease does. Only an allowlisted, write-attributed diagnostic makes
+        // that ordinary submit failure equivalent to the no-start expiry.
+        // A verified precise botmux-send final marker means the turn was
+        // already answered out of the transcript path: skip the projection
+        // (the worker's notice suppression trusts the same evidence) so the
+        // session is not left on needs_you with no later terminal correction.
+        if ((msg.reason === 'structured_pre_start_expired'
+          || (msg.reason === 'submit_failed_bridge_mark_dropped'
+            && preStartDiagnosticDetail(msg.preStartDiagnostic) !== undefined))
+          && msg.dispatchAttempt === undefined
+          && msg.finalSendDelivered !== true
+          && ownsLifecycleMutation()) {
+          recordUnstartedTurnExpiry(ds, { turnId: msg.turnId, diagnostic: msg.preStartDiagnostic });
+        }
         // Terminal-like attempt-less supersession needs an EXACT tombstone for
         // late starts, not the legacy null wildcard that also fences numeric
         // retries by timestamp. Reconfirmable drops write neither kind.
@@ -35201,6 +35277,8 @@ function setupWorkerHandlers(
     if (metadata && !retainPhysicalExit) sessionController.store.acknowledgeDeferred(sessionController.ref, metadata.eventId);
   };
   worker.on('message', msg => {
+    // Consumed only by the exact child's correlated private read listener.
+    if ((msg as WorkerToDaemon)?.type === 'observe_terminal_tail_result') return;
     const pending = handleWorkerMessage(msg as WorkerToDaemon);
     // EventEmitter ignores the return value, so keep an explicit rejection
     // observer. Direct callers can still await the actual admission/effect.
