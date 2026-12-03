@@ -4,6 +4,8 @@ import { resolveTopicReasoningEffort } from '../src/core/session-model.js';
 
 const rule = '─'.repeat(80);
 const screen = (effort = 'high', mode = '') => `${rule}\n❯ Explain this codebase\n${rule}\n  GPT-6.1-Sol${mode} ${effort} · /tmp/example · Context 97% left\n  ? for shortcuts`;
+const longCwdScreen = (effort = 'high', mode = '') =>
+  screen(effort, mode).replace('/tmp/example · Context 97% left', '/tmp/long-directory-name-compo…');
 const request = { model: 'GPT-6.1-Sol', effort: 'medium' as const, nativeSessionId: 'native1' };
 const cfg = { cliId: 'traex', cliSessionId: 'native1' };
 
@@ -11,6 +13,43 @@ describe('TraeX topic effort reload preflight', () => {
   it('reads an initialized empty composer and preserves standard context', () => {
     expect(readTraexEffortComposer(screen())).toEqual({ model: 'GPT-6.1-Sol', effort: 'high', variant: 'standard' });
     expect(validateTraexTopicEffortRestart(cfg, request, screen())).toEqual({ model: request.model, effort: 'high', variant: 'standard' });
+  });
+  it.each([
+    ['', 'standard'],
+    [' (MAX)', 'max'],
+  ])('accepts a genuine truncated cwd footer for the same model (%s)', (mode, variant) => {
+    expect(validateTraexTopicEffortRestart(cfg, request, longCwdScreen('high', mode))).toEqual({
+      model: request.model, effort: 'high', variant,
+    });
+  });
+  it.each([
+    ['draft', longCwdScreen().replace('Explain this codebase', 'unsent user question')],
+    ['busy', `✧ Working… (1s • esc to interrupt)\n${longCwdScreen()}`],
+    ['other model', longCwdScreen().replace('GPT-6.1-Sol', 'Gemini-3.1-Pro-Preview')],
+    ['loading model', longCwdScreen().replace('GPT-6.1-Sol high', 'loading')],
+    ['third row', `${longCwdScreen()}\n  unexpected row`],
+    ['extra text after a permission hint', longCwdScreen().replace('? for shortcuts', 'Default · ? for shortcuts unexpected text')],
+    ['suffix after truncation', longCwdScreen().replace('…', '… extra text')],
+    ['arbitrary tail', longCwdScreen().replace('/tmp/long-directory-name-compo…', 'sample content…')],
+    ['truncated third cell', longCwdScreen().replace('/tmp/long-directory-name-compo…', '/tmp · arbitrary draft…')],
+    ['marker that looks like a home path', longCwdScreen().replace('/tmp/long-directory-name-compo…', '~looks-like-a-note…')],
+    ['loaded footer quoted before a shortcut-only composer', `${longCwdScreen().split('\n')[3]}
+❯ Explain this codebase
+  ? for shortcuts`],
+  ])('refuses %s even with a truncated model row', (_name, value) => {
+    expect(validateTraexTopicEffortRestart(cfg, request, value)).toBeUndefined();
+  });
+  it('accepts a home-relative cwd containing the word loading', () => {
+    const value = longCwdScreen().replace('/tmp/long-directory-name-compo…', '~/loading/long-directory…');
+    expect(validateTraexTopicEffortRestart(cfg, request, value)?.model).toBe(request.model);
+  });
+  it.each([
+    '▧ Workspace Edit (shift+tab to cycle) · ? for shortcuts · ← for agents',
+    'Default · ? for shortcuts  ⚠ 12 warnings · f2 to view',
+    '⚠ 2 · f2',
+  ])('reads a truncated cwd with native hints and warnings (%s)', hint => {
+    const value = longCwdScreen().replace('? for shortcuts', hint);
+    expect(validateTraexTopicEffortRestart(cfg, request, value)?.model).toBe(request.model);
   });
   it('keeps MAX distinct from the model identity', () => {
     expect(validateTraexTopicEffortRestart(cfg, request, screen('high', ' (MAX)'))?.variant).toBe('max');
