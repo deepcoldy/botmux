@@ -581,7 +581,7 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | --- | --- | --- |
 | `replyFooterEnabled` | on | Master switch for the whole footer (including the divider and voice button) |
 | `replyFooterBrand` | on | Brand signature, still subject to `brandLabel` and the global signature switch |
-| `replyFooterModel` | on | Model name, reasoning effort and backend tier |
+| `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
 | `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
@@ -627,6 +627,21 @@ Edit it visually in Dashboard "Bot Config → Message Cards → Final answer fee
 | `turnResults` | Structured per-turn results for external systems to read. See [Turn results](/en/turn-results) |
 
 > For Claude Code on local backends with the `UserPromptSubmit` hook installed, per-turn context injection via hook is now enabled by default (falling back automatically to inline when zero-injection is set, on remote backends, in non-loopback sandboxes, or when the hook is absent). Legacy `envelopeInjection` entries in existing `bots.json` files are compatibly ignored without errors.
+
+### Recovering an empty Codex reply
+
+Enable both fields in the selected bot entry and reload that bot. The setting applies to newly accepted messages.
+
+```json
+{
+  "durableImReplies": true,
+  "imEmptyReplyRecovery": true
+}
+```
+
+`durableImReplies` tracks receipts for turns that require a reply. `imEmptyReplyRecovery` defaults to off. When a human DM or an explicit group mention ends with an empty Codex answer, Botmux first checks for a delivered or pending original reply. A complete final text attributable to that exact turn can be delivered once to the original destination. With partial evidence, the user sees verified progress and delivery remains incomplete. Recovery uses existing evidence and never reruns the original task. It skips automatic delivery when a human starts a newer turn, a previous delivery has an unknown outcome, or background work is still running.
+
+Delivering recovered text and reporting verified progress both work without a model. To rank multiple progress items, configure a bot-specific loopback model proxy under `<dataDir>/im-delivery-model-proxy/<larkAppId>/`. Bind the proxy to `127.0.0.1`. Its `config.json` must restrict that client to the alias `im-delivery-<larkAppId>` mapped to the original model. Store its private client credential in `client-token` and set both files to mode `0600`.
 
 ### Auto-forward final reply (`replyDelivery: "transcript"`)
 
