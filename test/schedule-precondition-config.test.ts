@@ -793,6 +793,12 @@ describe('runtime rootMessageId binding with Bash preconditions and authority st
     // Startup/managed recovery must not clear the session half prematurely.
     expect(repairAuthoritativePreconditionBindings(APP_ID, [getRuntimeTask(created.id, APP_ID)!])).toBe(0);
     expect(getRuntimeTaskRootAwaitingSession(created.id, APP_ID)).toBe('om_fresh_waiting');
+    expect(updateTaskWithOptionalPrecondition(created.id, { name: 'too early' }, APP_ID))
+      .toMatchObject({ ok: false, error: 'schedule_runtime_root_session_pending' });
+    expect(toggleTaskDeliveryWithPrecondition(created.id, APP_ID))
+      .toMatchObject({ ok: false, error: 'schedule_runtime_root_session_pending' });
+    expect(authority.getPendingRuntimeRootTransition(APP_ID, created.id)?.transition)
+      .toMatchObject({ state: 'awaiting-session', afterRootMessageId: 'om_fresh_waiting' });
     expect(() => completeRuntimeTaskRootSession(created.id, 'om_other', APP_ID))
       .toThrow('schedule_runtime_root_session_root_mismatch');
     expect(completeRuntimeTaskRootSession(created.id, 'om_fresh_waiting', APP_ID)).toBe(true);
@@ -929,6 +935,60 @@ describe('runtime rootMessageId binding with Bash preconditions and authority st
     expect(repairAuthoritativePreconditionBindings(APP_ID, [pending.afterTask])).toBe(1);
     expect(authority.getPendingRuntimeRootTransition(APP_ID, created.id)).toBeUndefined();
 
+    const nextFire = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(
+      getRuntimeTask(created.id, APP_ID)!, APP_ID, nextFire,
+    )).resolves.toBe('executed');
+    expect(nextFire).toHaveBeenCalledOnce();
+  });
+
+  it('upgrades a pending-only transitions table and replays its preserved row', async () => {
+    const created = createTaskWithOptionalPrecondition({
+      ...createParams('transition schema upgrade'),
+      executionPosition: 'topic', scope: 'thread', followActive: true,
+      rootMessageId: 'om_creator', creatorRootMessageId: 'om_creator',
+    }, APP_ID, 'printf 1');
+    authority.updateTask(APP_ID, created.id, current => ({ ...current, rootMessageId: 'om_pending_v1' }), {
+      reason: 'follow-active', afterRoot: 'om_pending_v1',
+    });
+    expect(authority.getPendingRuntimeRootTransition(APP_ID, created.id)).toBeDefined();
+    setScheduleAuthorityStore(null);
+    authority.close();
+
+    const legacyDb = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(config.session.dataDir));
+    legacyDb.exec('BEGIN IMMEDIATE;');
+    legacyDb.exec(`CREATE TABLE schedule_runtime_root_transitions_v1 (
+      app_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK(reason IN ('task-materialize','follow-active')),
+      state TEXT NOT NULL CHECK(state = 'pending'),
+      before_root TEXT,
+      after_root TEXT NOT NULL,
+      before_canonical_hash TEXT NOT NULL,
+      after_canonical_hash TEXT NOT NULL,
+      task_created_at TEXT NOT NULL,
+      precondition_ref TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (app_id, task_id)
+    );`);
+    legacyDb.exec(`INSERT INTO schedule_runtime_root_transitions_v1
+      (app_id, task_id, reason, state, before_root, after_root,
+       before_canonical_hash, after_canonical_hash, task_created_at,
+       precondition_ref, created_at, updated_at)
+      SELECT app_id, task_id, reason, state, before_root, after_root,
+             before_canonical_hash, after_canonical_hash, task_created_at,
+             precondition_ref, created_at, updated_at
+      FROM schedule_runtime_root_transitions;`);
+    legacyDb.exec('DROP TABLE schedule_runtime_root_transitions;');
+    legacyDb.exec('ALTER TABLE schedule_runtime_root_transitions_v1 RENAME TO schedule_runtime_root_transitions;');
+    legacyDb.exec('COMMIT;');
+    legacyDb.close();
+
+    authority = ScheduleAuthorityStore.open(config.session.dataDir);
+    setScheduleAuthorityStore(authority);
+    expect(repairAuthoritativePreconditionBindings(APP_ID, [getRuntimeTask(created.id, APP_ID)!])).toBe(1);
+    expect(authority.getPendingRuntimeRootTransition(APP_ID, created.id)).toBeUndefined();
     const nextFire = vi.fn(async () => undefined);
     await expect(executeScheduledTaskWithPrecondition(
       getRuntimeTask(created.id, APP_ID)!, APP_ID, nextFire,

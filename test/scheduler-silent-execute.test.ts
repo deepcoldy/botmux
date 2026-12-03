@@ -229,7 +229,7 @@ vi.mock('../src/adapters/hook-installer.js', () => ({
 }));
 
 import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } from '../src/core/session-manager.js';
-import { createTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
+import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
 import { executeScheduledTaskWithPrecondition } from '../src/services/schedule-precondition-gate.js';
 import { recordDispatchInputCommit, foldableChatSessionAppIds } from '../src/core/dispatch.js';
 import { sessionKey } from '../src/core/types.js';
@@ -3103,6 +3103,76 @@ describe('executeScheduledTaskWithPrecondition + executeScheduledTask — cross-
     expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_follow_fresh_1');
     expect(active.get(sessionKey('om_follow_fresh_1', APP))).toBeTruthy();
     expect(active.has(sessionKey('om_follow_fresh_2', APP))).toBe(false);
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)).toBeUndefined();
+  });
+
+  it('followActive awaiting-session rejects edits while admission is blocked and still reuses seed1', async () => {
+    const task = createTaskWithOptionalPrecondition({
+      name: '等待投递时编辑',
+      schedule: 'every 30m',
+      prompt: '检查状态',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'topic',
+      scope: 'thread',
+      rootMessageId: ROOT,
+      creatorChatId: CHAT,
+      creatorRootMessageId: ROOT,
+      followActive: true,
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    findActiveThreadSessionsByChatMock.mockImplementation(() => []);
+    let seq = 0;
+    sendMessageMock.mockImplementation(async () => `om_awaiting_edit_${++seq}`);
+    forkWorkerMock.mockImplementation((ds: DaemonSession) => {
+      ds.worker = { killed: false, send: vi.fn() } as any;
+    });
+    forkWorkerMock.mockClear();
+    const active = new Map<string, DaemonSession>();
+    const run = (onBeforeDispatch?: () => Promise<boolean>) => executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(
+        realScheduler.getRuntimeTask(task.id, APP)!,
+        active,
+        refreshCliVersion,
+        extra,
+        { onBeforeDispatch },
+      ),
+    );
+
+    let admissionStarted!: () => void;
+    const started = new Promise<void>(resolve => { admissionStarted = resolve; });
+    let releaseAdmission!: (accepted: boolean) => void;
+    const admission = new Promise<boolean>(resolve => { releaseAdmission = resolve; });
+    const firstRun = run(() => {
+      admissionStarted();
+      return admission;
+    });
+    await started;
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ state: 'awaiting-session', afterRootMessageId: 'om_awaiting_edit_1' });
+
+    expect(updateTaskWithOptionalPrecondition(task.id, { name: '改名仍太早' }, APP))
+      .toMatchObject({ ok: false, error: 'schedule_runtime_root_session_pending' });
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ state: 'awaiting-session', afterRootMessageId: 'om_awaiting_edit_1' });
+
+    releaseAdmission(false);
+    await expect(firstRun).resolves.toBe('deferred');
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+    expect(active.size).toBe(0);
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ state: 'awaiting-session', afterRootMessageId: 'om_awaiting_edit_1' });
+
+    await expect(run()).resolves.toBe('executed');
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_awaiting_edit_1');
+    expect(active.get(sessionKey('om_awaiting_edit_1', APP))).toBeTruthy();
+    expect(active.has(sessionKey('om_awaiting_edit_2', APP))).toBe(false);
     expect(authority.getPendingRuntimeRootTransition(APP, task.id)).toBeUndefined();
   });
 });

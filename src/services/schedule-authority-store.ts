@@ -214,6 +214,65 @@ function migrateLegacyGrantUnique(db: DatabaseSyncLike): void {
   db.exec(`ALTER TABLE ${replacement} RENAME TO schedule_authority_tasks;`);
 }
 
+function createRuntimeRootTransitionsTableSql(tableName: string, ifNotExists = false): string {
+  return `
+    CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${tableName} (
+      app_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK(reason IN ('task-materialize','follow-active')),
+      state TEXT NOT NULL CHECK(state IN ('pending','awaiting-session')),
+      await_session INTEGER NOT NULL DEFAULT 0 CHECK(await_session IN (0,1)),
+      before_root TEXT,
+      after_root TEXT NOT NULL,
+      before_canonical_hash TEXT NOT NULL,
+      after_canonical_hash TEXT NOT NULL,
+      task_created_at TEXT NOT NULL,
+      precondition_ref TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (app_id, task_id)
+    );
+  `;
+}
+
+/** Rebuild the pending-only v1 transition table. ADD COLUMN alone cannot relax
+ * its CHECK(state='pending'), and every gate reads await_session. Old rows are
+ * deliberately replayed from pending with no session-wait privilege. */
+function migrateRuntimeRootTransitions(db: DatabaseSyncLike): void {
+  const row = db.prepare(`
+    SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'schedule_runtime_root_transitions'
+  `).get() as { sql?: unknown } | undefined;
+  if (!row) {
+    db.exec(createRuntimeRootTransitionsTableSql('schedule_runtime_root_transitions', true));
+    return;
+  }
+  if (typeof row.sql !== 'string') throw new Error('schedule_runtime_root_transition_schema_missing');
+  const columns = new Set((db.prepare('PRAGMA table_info(schedule_runtime_root_transitions)').all() as Array<{
+    name?: unknown;
+  }>).flatMap(column => typeof column.name === 'string' ? [column.name] : []));
+  if (columns.has('await_session') && row.sql.includes("'awaiting-session'")) return;
+
+  const replacement = 'schedule_runtime_root_transitions_v2';
+  const occupied = db.prepare(`
+    SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?
+  `).get(replacement);
+  if (occupied) throw new Error('schedule_runtime_root_transition_migration_conflict');
+  db.exec(createRuntimeRootTransitionsTableSql(replacement));
+  db.exec(`
+    INSERT INTO ${replacement}
+      (app_id, task_id, reason, state, await_session, before_root, after_root,
+       before_canonical_hash, after_canonical_hash, task_created_at,
+       precondition_ref, created_at, updated_at)
+    SELECT app_id, task_id, reason, 'pending', 0, before_root, after_root,
+           before_canonical_hash, after_canonical_hash, task_created_at,
+           precondition_ref, created_at, updated_at
+    FROM schedule_runtime_root_transitions;
+  `);
+  db.exec('DROP TABLE schedule_runtime_root_transitions;');
+  db.exec(`ALTER TABLE ${replacement} RENAME TO schedule_runtime_root_transitions;`);
+}
+
+
 export class ScheduleAuthorityStore {
   private constructor(private readonly db: DatabaseSyncLike) {}
 
@@ -260,24 +319,7 @@ export class ScheduleAuthorityStore {
       db.exec(`UPDATE schedule_authority_tasks
         SET root_repair_provenance = 'json-import' WHERE kind = 'legacy';`);
       migrateLegacyGrantUnique(db);
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS schedule_runtime_root_transitions (
-          app_id TEXT NOT NULL,
-          task_id TEXT NOT NULL,
-          reason TEXT NOT NULL CHECK(reason IN ('task-materialize','follow-active')),
-          state TEXT NOT NULL CHECK(state IN ('pending','awaiting-session')),
-          await_session INTEGER NOT NULL DEFAULT 0 CHECK(await_session IN (0,1)),
-          before_root TEXT,
-          after_root TEXT NOT NULL,
-          before_canonical_hash TEXT NOT NULL,
-          after_canonical_hash TEXT NOT NULL,
-          task_created_at TEXT NOT NULL,
-          precondition_ref TEXT,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          PRIMARY KEY (app_id, task_id)
-        );
-      `);
+      migrateRuntimeRootTransitions(db);
       db.exec(`
         CREATE TABLE IF NOT EXISTS schedule_identity_claim_cards (
           app_id TEXT NOT NULL,
@@ -612,6 +654,14 @@ export class ScheduleAuthorityStore {
           || pending.preconditionRef !== record.task.preconditionRef
           || pending.awaitSession !== (runtimeRootTransition.awaitSession === true))) {
           throw new Error('schedule_runtime_root_transition_conflict');
+        }
+      } else if (beforeHash !== afterHash) {
+        const existing = this.readRuntimeRootTransition(appId, taskId);
+        if (existing?.awaitSession) {
+          // A fresh published root is not yet owned by a session. A canonical
+          // edit may not silently delete its only reuse proof; callers receive
+          // an in-flight refusal and may retry after dispatch settles.
+          throw new Error('schedule_runtime_root_session_pending');
         }
       }
 

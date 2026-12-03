@@ -333,6 +333,9 @@ export function updateTaskWithOptionalPrecondition(
   // never come from the sandbox-writable schedules.json projection.
   let before = scheduler.getRuntimeTask(id, appId);
   if (!before) return { ok: false, error: 'not_found' };
+  if (Object.keys(updates).length > 0 && scheduler.hasRuntimeTaskRootAwaitingSession(id, appId)) {
+    return { ok: false, error: 'schedule_runtime_root_session_pending' };
+  }
 
   // CLI managed updates and Dashboard edits share this seam. A schedule edit
   // must not strand an active message trigger on a lifecycle that cannot accept
@@ -481,6 +484,9 @@ export function toggleTaskDeliveryWithPrecondition(
 ): ScheduleDeliveryUpdateResult {
   const before = scheduler.getRuntimeTask(id, appId);
   if (!before) return { ok: false, error: 'not_found' };
+  if (scheduler.hasRuntimeTaskRootAwaitingSession(id, appId)) {
+    return { ok: false, error: 'schedule_runtime_root_session_pending' };
+  }
   const resolved = resolveExistingPreconditionForManagedEdit(before, appId);
   const configured = resolved.condition.kind === 'configured';
 

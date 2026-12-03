@@ -397,6 +397,13 @@ export function getRuntimeTaskRootAwaitingSession(id: string, appId?: string): s
   return pending?.transition.awaitSession ? pending.transition.afterRootMessageId : undefined;
 }
 
+export function hasRuntimeTaskRootAwaitingSession(id: string, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  return authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id)?.transition.awaitSession === true;
+}
+
 /** Complete the session half of a fresh-root transition. The caller invokes
  * this only after a worker accepted the turn; failure is safe to retry on a
  * later fire because the awaiting intent still pins the same root. */
