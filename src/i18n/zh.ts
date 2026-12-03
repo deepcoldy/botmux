@@ -1395,6 +1395,7 @@ export const messages: Record<string, string> = {
   'cmd.fork.session_group_topic_root': '⚠️ 请在专属群顶层直接发送 /fork，不要引用其他消息或在已有话题内发送。',
   'cmd.fork.source_changed': '等待期间源会话已切换。本次 /fork 已取消。',
   'cmd.fork.source_check_failed': '无法确认原 /fork 指令仍可用，本次未创建分支。',
+  'cmd.fork.fork_source_unavailable': '⚠️ 读取共享 App Server 源会话的最近轮次失败，本次未创建分支，请稍后重试。',
   'cmd.fork.not_started_yet': '⚠️ 会话还没真正跑起来（没选仓库 / CLI 没起 / 无上下文），无法 fork。',
   'cmd.fork.adopt_not_forkable': '⚠️ 该会话是 /adopt 接入的外部会话，无法 fork。',
   'cmd.fork.created': '✅ 已创建群「{name}」并 fork 出分身（源会话原样保留继续）\n👉 {link}\n\n分身带着 fork 时刻的完整上下文，去新群 @ 机器人即可继续。',

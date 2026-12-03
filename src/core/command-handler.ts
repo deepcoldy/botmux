@@ -7732,6 +7732,7 @@ export async function handleCommand(
               : result.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
               : result.error === 'source_changed' ? 'cmd.fork.source_changed'
               : result.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
+              : result.error === 'fork_source_unavailable' ? 'cmd.fork.fork_source_unavailable'
               : undefined;
             if (errKey === 'cmd.fork.unsupported_backend') {
               const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);
@@ -7885,6 +7886,7 @@ export async function handleCommand(
             : forkResult.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
             : forkResult.error === 'source_changed' ? 'cmd.fork.source_changed'
             : forkResult.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
+            : forkResult.error === 'fork_source_unavailable' ? 'cmd.fork.fork_source_unavailable'
             : undefined;
           if (errKey === 'cmd.fork.unsupported_backend') {
             const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);

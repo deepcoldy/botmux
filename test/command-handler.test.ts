@@ -2622,6 +2622,17 @@ describe('handleCommand', () => {
       },
     );
 
+    it('maps a shared source read failure to the localized fork-source notice', async () => {
+      const { ds, deps } = await queueDedicatedForkForTest('om_fork_src_unavailable');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_unavailable' } as any);
+      ds.lastScreenStatus = 'idle';
+      await drainQueuedForks(ds);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
+      // The raw internal error code must never be rendered to the user.
+      expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+    });
+
     async function queueDedicatedForkForTest(messageId = 'om_queued_fixture') {
       vi.mocked(isSessionGroup).mockReturnValue(true);
       onTestFinished(() => { vi.mocked(isSessionGroup).mockReturnValue(false); });
@@ -3668,6 +3679,21 @@ describe('handleCommand', () => {
       expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].regularGroupReplyMode).toBe('new-topic');
       expect(ds.session.forkChildSessionIds).toEqual(['child-pinned']);
+    });
+
+    it('renders the localized fork-source notice when the shared source read fails in the --create path', async () => {
+      useBotDefault('chat');
+      vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_unavailable' } as any);
+      const ds = makeDaemonSession({
+        scope: 'chat',
+        lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+      expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
+      expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
     });
 
     it.each(['chat', 'chat-topic', 'shared'] as const)('Bot 默认 %s：顶层本来就落在 chatId，不写群级覆盖', async (mode) => {
