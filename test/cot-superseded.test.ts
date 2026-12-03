@@ -58,6 +58,27 @@ describe('CoT superseded display notification', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it('retires a superseded turn with no prior activity so a late thinking_update cannot spawn a zombie bubble or disrupt the successor', async () => {
+    const session = ds();
+    expect(handleCotThinkingSuperseded(session, supersede('om-old', 1))).toBe(false);
+    // Late thinking_update for the superseded turn must be swallowed without POST.
+    handleCotThinkingUpdate(session, update('om-old', 1));
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // Successor turn runs cleanly, is unaffected by another late update for om-old, and finishes normally.
+    handleCotThinkingUpdate(session, update('om-new', 1));
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    request.mockClear();
+    handleCotThinkingUpdate(session, update('om-old', 1));
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(handleCotThinkingSuperseded(session, supersede('om-new', 1))).toBe(true);
+    await flush();
+    expect(events().filter(event => event.event_type === 'RUN_FINISHED')).toHaveLength(1);
+  });
+
   it('rejects a foreign session and a stale dispatch attempt, retaining the current cache', async () => {
     const session = ds();
     session.lastThinkingUpdate = update('om-old', 2);
