@@ -29503,9 +29503,15 @@ function setupWorkerHandlers(
         }
         // A timeout does not undo native settings already acknowledged by this
         // worker. Checkpoint that fact without reopening the timed-out attempt.
-        if (validSettingReceipt && msg.status === 'succeeded' && msg.appliedModelPin
-          && confirmCodexModelPinApplication(ds.session, msg.appliedModelPin)) {
-          sessionStore.updateSession(ds.session);
+        // A transient store failure is retryable by a duplicate receipt and must
+        // not veto the already-settled restart's readiness/lifecycle handling.
+        try {
+          if (validSettingReceipt && msg.status === 'succeeded' && msg.appliedModelPin
+            && confirmCodexModelPinApplication(ds.session, msg.appliedModelPin)) {
+            sessionStore.updateSession(ds.session);
+          }
+        } catch (error) {
+          logger.warn(`[${t}] Could not persist Codex model pin checkpoint: ${String(error)}`);
         }
         if (restartSettled && validSettingReceipt && msg.status === 'succeeded') {
           // The worker reports the adapter that actually reached the prompt.

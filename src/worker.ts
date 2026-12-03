@@ -5155,13 +5155,18 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
   } as const;
   /** `thread`: the upgrade pass resumes the thread on its own model / effort.
    *  `requested`: a convergence pass runs the launch settings a restart folded
-   *  into the upgrade asked for (the latest lastInitConfig). */
-  const restoreCfg = (launch: 'thread' | 'requested') => ({
-    ...cfg, resume: true, prompt: '', cliSessionId: upgradeContext.threadId, forkSession: false,
-    cliPathOverride: upgradeContext.executable,
-    nativeSessionTitle: undefined, nativeSessionTitlePrompt: undefined,
-    ...(launch === 'thread' ? { model: undefined, reasoningEffort: undefined } : {}),
-  });
+   *  into the upgrade asked for (the latest lastInitConfig). An explicit pin is
+   *  consumed only by that requested pass, never replayed by a later recovery. */
+  const restoreCfg = (launch: 'thread' | 'requested') => {
+    const codexModelPinApply = launch === 'requested' ? takeCodexModelPinApply(cfg) : undefined;
+    return {
+      ...cfg, resume: true, prompt: '', cliSessionId: upgradeContext.threadId, forkSession: false,
+      cliPathOverride: upgradeContext.executable,
+      nativeSessionTitle: undefined, nativeSessionTitlePrompt: undefined,
+      codexModelPinApply,
+      ...(launch === 'thread' ? { model: undefined, reasoningEffort: undefined } : {}),
+    };
+  };
   let readyTimer: ReturnType<typeof setTimeout> | undefined;
   /** Stop the current generation and resume the exact thread on the verified
    *  executable; returns the verified replacement processes. */
@@ -32937,6 +32942,13 @@ function foldRestartIntoWindow(attemptId: string | undefined): 'adopt' | 'conver
     pendingLaunchConvergence = { attemptId: attemptId ?? pendingLaunchConvergence?.attemptId, requested };
     log('Restart folded into in-flight window asks for different launch settings — converging with one more respawn before settling it');
     return disposition;
+  }
+  // A duplicate IPC re-adds the intent to lastInitConfig after the captured
+  // replacement already consumed it. Adopt that same generation, but do not
+  // let the duplicate become a fresh intent for a later ordinary recovery.
+  // With no captured window the future replacement still needs the intent.
+  if (lastInitConfig && restartWindowLaunch?.codexModelPinApply) {
+    takeCodexModelPinApply(lastInitConfig);
   }
   activeRestartAttemptId ??= attemptId;
   return disposition;

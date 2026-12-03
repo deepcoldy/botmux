@@ -33,6 +33,7 @@ import { isRemoteBackendType } from '../src/core/persistent-backend.js';
 import { decideRestartFollowup, restartLaunchSettings } from '../src/core/restart-followup-policy.js';
 import { restartSpendsFreshBudget } from '../src/core/restart-fresh-budget.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { readPersistedSessionRows } from './helpers/session-store-disk.js';
 
 const t0 = Date.parse('2026-11-04T10:00:00.000Z');
 const appId = 'model-pin-restart-tests';
@@ -280,5 +281,30 @@ describe('Codex model pin restart overlaps', () => {
     await timers.shift()!();
     expect(scope.sendFatalWorkerErrorAndExit).not.toHaveBeenCalled();
     expect(scope.spawnCli.mock.calls[1][0].codexModelPinApply).toBeUndefined();
+  });
+
+  it('a transient checkpoint write failure neither strands readiness nor blocks receipt replay', async () => {
+    const ds = subject();
+    appendFileSync(path, settings('A', 10));
+    now(200); writeSessionModelPin(ds, pin('C'));
+    const selected = ds.session.modelPin;
+    now(210); const request = requestSessionRestart(ds, observer(), { applyModelPinNow: true });
+    const boundary = { startedAtMs: Date.now(), settingsCursor: readCodexModelSettingsCursor(path)?.cursor };
+    now(220); appendFileSync(path, settings('C', 220));
+    const receipt = { type: 'restart_result', attemptId: request!.attemptId, status: 'succeeded',
+      appliedModelPin: { model: 'C', setAt: selected.setAt, nativeSessionId: sid, ...boundary } };
+    store.__testOnly_setBeforeRowPersist(() => { throw new Error('injected checkpoint SQLITE_BUSY'); });
+    await message(ds, receipt);
+    expect(ds.workerReady).toBe(true);
+    expect(readPersistedSessionRows(dataDir, appId)[ds.session.sessionId]
+      .codexModelSelection?.appliedPinSetAt).toBeUndefined();
+
+    store.__testOnly_setBeforeRowPersist(undefined);
+    await message(ds, receipt);
+    expect(ds.workerReady).toBe(true);
+    expect(readPersistedSessionRows(dataDir, appId)[ds.session.sessionId]
+      .codexModelSelection?.appliedPinSetAt).toBe(selected.setAt);
+    store.init(appId);
+    expect(store.getSession(ds.session.sessionId).codexModelSelection?.appliedPinSetAt).toBe(selected.setAt);
   });
 });
