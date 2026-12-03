@@ -400,7 +400,10 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
   } catch (err) {
     logger.warn(`${tag} persist after submit failed: ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (cardGenerationChanged || next.seq !== job.seq || !next.messageId || !session.larkAppId) return;
+  // 走到这里若 cardGenerationChanged 为真，outcome 必为 'ok'（失败的代际切换已在上面
+  // 提前返回）。next.messageId 是从最新活会话解析出的「当前代」卡片 id（resend 已轮换到
+  // 新卡），不是 job 发起时的旧 id；成功结算后必须刷新当前卡，否则新卡徽章会停在「同步中」。
+  if (next.seq !== job.seq || !next.messageId || !session.larkAppId) return;
   try {
     await job.env.patchCard(session.larkAppId, next.messageId, cardFor(session, next, localeForBot(session.larkAppId)));
   } catch (err) {
@@ -766,6 +769,8 @@ export interface SessionTagActionInput {
   value: Record<string, unknown> | undefined;
   option: unknown;
   operatorOpenId: string | undefined;
+  /** Platform event operator union_id, forwarded to canOperate for the team/roster trust legs. */
+  operatorUnionId?: string;
   larkAppId: string | undefined;
   cardMessageId: string | undefined;
 }
@@ -773,7 +778,7 @@ export interface SessionTagActionInput {
 export interface SessionTagActionDeps {
   /** daemon 的 activeSessions：优先用活会话上的 session 对象，避免旧对象整行回写。 */
   activeSessions: ReadonlyMap<string, { session: Session }>;
-  canOperate: (larkAppId: string, chatId: string | undefined, openId: string | undefined) => boolean;
+  canOperate: (larkAppId: string, chatId: string | undefined, openId: string | undefined, unionId?: string) => boolean;
   getStoredSession?: (sessionId: string) => Session | undefined;
   getConfig?: (larkAppId: string) => SessionTagConfig | undefined;
   persist?: (session: Session) => void;
@@ -799,7 +804,7 @@ function findSession(deps: SessionTagActionDeps, sessionId: string): Session | u
  * 连点不会互相覆盖。
  */
 export function handleSessionTagCardAction(input: SessionTagActionInput, deps: SessionTagActionDeps): any {
-  const { value, operatorOpenId, larkAppId } = input;
+  const { value, operatorOpenId, operatorUnionId, larkAppId } = input;
   const locale = localeForBot(larkAppId);
   const action = typeof value?.action === 'string' ? value.action : '';
   const sessionId = typeof value?.session_id === 'string' ? value.session_id : '';
@@ -823,7 +828,7 @@ export function handleSessionTagCardAction(input: SessionTagActionInput, deps: S
   }
 
   const isOwner = !!operatorOpenId && operatorOpenId === session.ownerOpenId;
-  if (!isOwner && !deps.canOperate(larkAppId, session.chatId, operatorOpenId)) {
+  if (!isOwner && !deps.canOperate(larkAppId, session.chatId, operatorOpenId, operatorUnionId)) {
     logger.info(`[session-tag] ${action} blocked for ${operatorOpenId ?? '?'} (chat=${session.chatId})`);
     return toast('error', 'card.session_tag.toast_no_perm', locale);
   }

@@ -349,12 +349,34 @@ describe('handleSessionTagCardAction', () => {
   it('only the session owner or an operator may change it', () => {
     const denied = click({ action: SESSION_TAG_PICK_ACTION }, { option: 'recA', operator: 'ou_stranger' });
     expect(denied.toast.type).toBe('error');
-    expect(canOperate).toHaveBeenCalledWith('app_1', 'oc_chat', 'ou_stranger');
+    expect(canOperate).toHaveBeenCalledWith('app_1', 'oc_chat', 'ou_stranger', undefined);
     expect(run).not.toHaveBeenCalled();
 
     canOperate.mockReturnValue(true);
     click({ action: SESSION_TAG_PICK_ACTION }, { option: 'recA', operator: 'ou_admin' });
     expect(lastSubmit().selection.path).toEqual(['recA']);
+  });
+
+  it('forwards the platform operator union_id to canOperate for the team/roster trust leg', () => {
+    const unionCanOperate = vi.fn(() => false);
+    const res = handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: 'n1', action: SESSION_TAG_PICK_ACTION },
+      option: 'recA',
+      operatorOpenId: 'ou_stranger',
+      operatorUnionId: 'on_union_xyz',
+      larkAppId: 'app_1',
+      cardMessageId: 'om_card',
+    }, {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: unionCanOperate,
+      getConfig: () => cfg,
+      persist,
+      run,
+      submitEnv: { sleep: async () => {}, patchCard: async () => {} },
+    });
+    expect(unionCanOperate).toHaveBeenCalledWith('app_1', 'oc_chat', 'ou_stranger', 'on_union_xyz');
+    expect(res.toast.type).toBe('error');
+    expect(run).not.toHaveBeenCalled();
   });
 });
 
@@ -1336,5 +1358,49 @@ describe('sessionTag adversarial timing regressions', () => {
     await tick();
     expect(clearSessionTag(session, persist)).toBe('cleared');
     expect(session.sessionTag).toBeUndefined();
+  });
+
+  it('a successful old-generation submit after resend converges the NEW card badge to synced', async () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    const pending = deferred<{ ok: boolean }>();
+    const run = vi.fn(() => pending.promise);
+    const persist = vi.fn();
+    const patchCard = vi.fn(async () => {});
+    const actionDeps = {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: () => false,
+      getConfig: () => cfg,
+      persist,
+      run,
+      submitEnv: { sleep: async () => {}, patchCard },
+    };
+    // 用户在 N1 卡上点击：seq=1，提交 J1 挂在飞行中（run 由 deferred 门控）。
+    const clickRes = handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: session.sessionTag!.nonce, action: SESSION_TAG_PICK_ACTION },
+      option: 'recA', operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, actionDeps);
+    expect(clickRes.card).toBeDefined();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    const oldNonce = session.sessionTag!.nonce;
+
+    // J1 未结算时 resend 轮换到 N2 并发出新卡 om_new（/tag resend 或残留草稿补发）。
+    const ds = { session, scope: 'thread', chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const resend = await resendSessionTagCard(ds, { sessionReply: async () => 'om_new' }, {
+      persist,
+      submitEnv: { patchCard },
+    });
+    expect(resend).toMatchObject({ ok: true, messageId: 'om_new' });
+    expect(session.sessionTag!.nonce).not.toBe(oldNonce);
+    // resend 自己的补发渲染发生在 J1 结算前，徽章仍是「同步中」。
+    const backfill = patchCard.mock.calls.filter(c => c[1] === 'om_new').at(-1) as unknown as string[];
+    expect(String(backfill[2])).toContain('同步中');
+
+    // J1 成功：settle 落 submittedSeq=1 后必须刷新「当前代」的新卡，而不是因 nonce 代际变化跳过 PATCH。
+    pending.resolve({ ok: true });
+    await tick();
+    await vi.waitFor(() => expect(session.sessionTag!.submittedSeq).toBe(1));
+    expect(session.sessionTag).toMatchObject({ seq: 1, submittedSeq: 1, messageId: 'om_new' });
+    const synced = patchCard.mock.calls.some(c => c[1] === 'om_new' && String(c[2]).includes('已同步'));
+    expect(synced).toBe(true);
   });
 });
