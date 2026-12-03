@@ -8853,10 +8853,13 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     let claudePreStart: LocalPassthroughClaudePreStartEvidence | undefined;
     const writeGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
     try {
-      const previousNativeId = structuredBridgeIs('codebuddy')
+      const isCodebuddy = structuredBridgeIs('codebuddy');
+      const previousNativeId = isCodebuddy
         ? cliAdapter?.resolveActiveSessionId?.(adapterInputHandle(targetBackend))
         : undefined;
-      const rawCommandContent = cliAdapter?.prepareRawCommand?.(msg.content) ?? msg.content;
+      const rawCommandContent = isCodebuddy
+        ? cliAdapter?.prepareRawCommand?.(msg.content) ?? msg.content
+        : msg.content;
       await sendRawCommandLineWithRecoveryFence(targetBackend, rawCommandContent, () => {
         // A passthrough (/compact, /model, ...) lands as a REAL mojo turn, so the
         // credential snapshot has to be applied here — at the write moment, which
@@ -8913,7 +8916,11 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         if (btwQuestion) armBtwCapture(btwQuestion, msg.turnId);
       }, msg.turnId);
       sent = true;
-      await reconcileCodebuddyNativeResetAfterRawCommand(msg.content, previousNativeId, targetBackend);
+      // Keep non-CodeBuddy raw delivery synchronous as before: even an async
+      // no-op would yield a microtask and perturb authority revocation ordering.
+      if (isCodebuddy) {
+        await reconcileCodebuddyNativeResetAfterRawCommand(msg.content, previousNativeId, targetBackend);
+      }
       if (fence && !adoptWriteFenceIsCurrent(fence)) {
         send({
           type: 'user_notify',
