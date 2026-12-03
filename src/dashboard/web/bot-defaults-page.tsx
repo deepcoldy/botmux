@@ -84,6 +84,8 @@ import {
   createDshProfile,
   fmtSince,
   mergeModelCandidates,
+  catalogModelLabels,
+  resolveCatalogModelValue,
   modelSuggestionsForOption,
   resolveSubstituteTarget,
   selectedCliOption,
@@ -3751,7 +3753,16 @@ export function BotAgentSection(props: {
     setModelCatalogSettled(false);
     const cancel = afterNextPaint(() => {
       void fetchDetectedModels(cliKey, isWecomSource(bot)?undefined:bot.larkAppId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
-        .then(result => { if (!stale) setDetectedModels(result); })
+        .then(result => {
+          if (stale) return;
+          setDetectedModels(result);
+          // Resolve only from the response for this exact runtime, not from
+          // the previous CLI's catalog while a replacement probe is loading.
+          if (selectedAgentCliId(cliKey) === 'doubao' && !customLauncherMode && result?.source === 'live') {
+            setModel(current => resolveCatalogModelValue(current,
+              result.modelCapabilities?.filter(entry => result.models.includes(entry.slug))));
+          }
+        })
         .finally(() => {
           if (stale) return;
           setDetectingModels(false);
@@ -3761,7 +3772,7 @@ export function BotAgentSection(props: {
     return () => { stale = true; cancel(); };
     // Runtime/path/env-policy/env edits save into the bot row first. A new row
     // identity is the probe revision; env values themselves stay write-only.
-  }, [cliKey, bot]);
+  }, [cliKey, bot, customLauncherMode]);
   // Fetch DSH profile list when dsh is selected.
   useEffect(() => {
     if (cliKey !== 'dsh') return;
@@ -3773,6 +3784,9 @@ export function BotAgentSection(props: {
   const modelCandidates = customLauncherMode
     ? launcherCatalogReady ? detectedModels?.models ?? [] : []
     : mergeModelCandidates(suggestions, detectedModels?.models ?? null);
+  const catalogCapabilities = detectedModels?.modelCapabilities
+    ?.filter(entry => modelCandidates.includes(entry.slug));
+  const modelLabels = catalogModelLabels(modelCandidates, catalogCapabilities);
   const detectedLiveCount = (!customLauncherMode || launcherCatalogReady) && detectedModels?.source === 'live' ? detectedModels.models.length : 0;
   const modelName = model.trim().toLowerCase();
   const modelCapabilities = detectedModels?.modelCapabilities
@@ -4429,7 +4443,7 @@ export function BotAgentSection(props: {
   </>);
   if (props.commonOnly) return <BotSettingSection title={tr('botDefaults.sectionAgent')}>
     {launcherCliField}{launcherControls}
-    <BotModelField value={model} onChange={setModel} options={modelCandidates} disabled={agentBusy || modelDisabledByCli}
+    <BotModelField value={model} onChange={setModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
       dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
       customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu" />
     <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={() => void saveAgent()}
@@ -4561,6 +4575,7 @@ export function BotAgentSection(props: {
               value={model}
               onChange={setModel}
               options={autoModelEnabled && selectedCliId === 'traex' ? ['auto', ...modelCandidates] : modelCandidates}
+              modelLabels={modelLabels}
               disabled={agentBusy || modelDisabledByCli || (selectedCliId === 'traex' && autoModelEnabled)}
               busy={detectingModels}
               dataInput="agentModel"
