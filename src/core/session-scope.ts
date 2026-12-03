@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import type { WorkerConfig } from '../global-config.js';
 
@@ -396,13 +396,24 @@ function scopeSupervisorUnit(pid: string | number, read: (path: string) => strin
 export function sessionScopePayloadPid(panePid: number, options: {
   platform?: NodeJS.Platform;
   readFile?: (path: string) => string;
+  readProcEntries?: () => string[];
 } = {}): number {
   if ((options.platform ?? process.platform) !== 'linux') return panePid;
   const read = options.readFile ?? (path => readFileSync(path, 'utf8'));
   if (!scopeSupervisorUnit(panePid, read)) return panePid;
   try {
-    const children = read(`/proc/${panePid}/task/${panePid}/children`).trim().split(/\s+/)
-      .filter(child => !(/^[1-9]\d*$/.test(child) && isZombieProcess(Number(child), read)));
+    let children: string[];
+    try {
+      children = read(`/proc/${panePid}/task/${panePid}/children`).trim().split(/\s+/);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return panePid;
+      // Some kernels omit the task children file. Use the same direct parent
+      // relationship from proc stat after identifying our exact supervisor.
+      const entries = options.readProcEntries?.() ?? readdirSync('/proc');
+      const parent = String(panePid);
+      children = entries.filter(pid => /^[1-9]\d*$/.test(pid) && processStatFields(pid, read)?.[1] === parent);
+    }
+    children = children.filter(child => !(/^[1-9]\d*$/.test(child) && isZombieProcess(Number(child), read)));
     if (children.length !== 1 || !/^[1-9]\d*$/.test(children[0])) return panePid;
     const child = Number(children[0]);
     return Number.isSafeInteger(child) && child > 1 && child !== panePid ? child : panePid;
