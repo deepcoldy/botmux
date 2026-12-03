@@ -235,7 +235,7 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
     buildArgs({
       sessionId, resume, resumeSessionId, forkSession, workingDir, model, reasoningEffort,
       disableCliBypass, botName, botOpenId, larkAppId, locale, noTransport, triggerUserAuth,
-      larkToolAppId, hideLocalAddresses, promptInjection, replyDelivery, solo, env, envUnset,
+      larkToolAppId, promptInjection, replyDelivery, solo, env, envUnset,
     }) {
       const args: string[] = [];
       let nativeId = sessionId;
@@ -287,7 +287,6 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),
           }),
-          hideLocalAddresses,
           // v3 workflow nodes keep the send wording (as grok / claude do).
           replyDelivery: process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery,
           solo,
