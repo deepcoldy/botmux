@@ -31,16 +31,14 @@ import { isStdioSinkWriteError } from './stdio-epipe-guard.js';
  *    a broken stderr cannot recurse into itself. If fd 2 is itself the broken
  *    sink (e.g. stderr → /dev/full), the write throws and is swallowed.
  *
- * The 'error' listener is attached lazily on the first sink write and only
- * contains the stdio-sink family; it never throws from inside the listener, so
- * it cannot abort another listener's handling of the same event or turn a host
- * handler's handled error into an uncaughtException (this module is also
- * bundled into the portable workflow-core package). Escalation for errors
- * outside the family stays with the process backstops:
- * `installStdioEpipeGuard`'s re-throwing listener plus the daemon fatal guard
- * in botmux entries, and the stream's default escalation in one-shot CLI
- * processes. A synchronous throw from `stream.write` outside the family is
- * still re-thrown to the caller.
+ * The 'error' listener is attached lazily on the first sink write. It
+ * contains the stdio-sink family; for other errors it stays cooperative when
+ * a sibling 'error' listener exists (a host handler in the bundled
+ * workflow-core package, or `installStdioEpipeGuard` in botmux entries), and
+ * re-throws when it is the sole listener so Node's default uncaught escalation
+ * (non-zero exit) is preserved in one-shot CLI processes without the guard.
+ * A synchronous throw from `stream.write` outside the family is still
+ * re-thrown to the caller.
  *
  * Lazy attachment also ensures a sink that never writes (the CLI stdout sink
  * after `setSilent(true)` routes logger output to stderr) installs no
@@ -143,12 +141,20 @@ export function createSafeLogSink(
         contain(err);
         return;
       }
-      // Cooperative for non-family errors: never throw inside this listener.
-      // Throwing here would abort EventEmitter iteration over the remaining
-      // listeners (a host's own handler, or installStdioEpipeGuard's
-      // re-throwing guard) and surface the error as uncaughtException even
-      // when another listener handles it. Escalation is owned by those
-      // backstops and by the stream's default no-listener behavior.
+      // Non-family errors need the same escalation as before this module
+      // existed, but only when no OTHER effective 'error' listener owns the
+      // event. With a sibling listener — a host handler in a bundled
+      // workflow-core consumer, or installStdioEpipeGuard's re-throwing
+      // listener in botmux entries — stay cooperative and let that listener
+      // handle or re-throw; throwing here would abort EventEmitter iteration
+      // past it. When this sink is the sole listener, its presence already
+      // replaces Node's zero-listener default throw, so return would silently
+      // swallow the error (the R1.3 review P2): re-throw to reach
+      // uncaughtException / the process backstop, preserving RC=1 for
+      // one-shot CLI processes without the stdio guard.
+      if (stream.listenerCount('error') <= 1) {
+        throw err;
+      }
     });
   }
 

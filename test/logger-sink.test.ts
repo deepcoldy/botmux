@@ -227,21 +227,25 @@ describe('createSafeLogSink non-sink async errors', () => {
     stream.on('error', err => hostCodes.push((err as NodeJS.ErrnoException).code ?? ''));
     const sink = createSafeLogSink(stream, { writeEmergency: () => {} });
     sink.write('prime'); // attaches the sink listener after the host handler
+    expect(stream.listenerCount('error')).toBe(2);
 
-    // The sink listener must not throw inside EventEmitter dispatch: doing so
-    // would abort iteration past the host handler and become uncaughtException.
+    // With a sibling listener present the sink must not throw inside
+    // EventEmitter dispatch (which would abort past the host handler).
     expect(() => stream.emit('error', withCode('ENOENT'))).not.toThrow();
     expect(() => stream.emit('error', withCode('EAGAIN'))).not.toThrow();
     expect(hostCodes).toEqual(['ENOENT', 'EAGAIN']);
     expect(sink.failureCount()).toBe(0); // unrelated codes are not contained failures
   });
 
-  it('does not throw from its listener when it is the only error listener', () => {
+  it('re-throws unrelated codes when it is the sole error listener (default escalation)', () => {
     const stream = new FakeLogStream();
     const sink = createSafeLogSink(stream, { writeEmergency: () => {} });
-    sink.write('prime');
-    // Escalation for non-family errors is owned by installStdioEpipeGuard /
-    // process backstops, not by a throw inside this sink listener.
-    expect(() => stream.emit('error', withCode('ENOENT'))).not.toThrow();
+    sink.write('prime'); // attaches the lazy sink listener
+    expect(stream.listenerCount('error')).toBe(1);
+    // With no host handler or stdio guard sibling, returning would silently
+    // swallow the error (the listener replaces Node's zero-listener throw);
+    // the sink must re-throw to preserve the pre-PR RC=1 escalation.
+    expect(() => stream.emit('error', withCode('ENOENT'))).toThrow('write ENOENT');
+    expect(() => stream.emit('error', withCode('EAGAIN'))).toThrow('write EAGAIN');
   });
 });
