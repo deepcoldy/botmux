@@ -261,4 +261,121 @@ describe('protected plugin result delivery', () => {
     expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_sensitive_chart', 'oc_other')).not.toThrow();
   });
 
+  it('embeds uploaded image bytes in the body card while keeping Excel as one attachment', async () => {
+    const f = fixture();
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+    const uploadImage = vi.fn(async () => 'img_v3_private_plot');
+    const input = { ...f.input, markdown: 'Summary\n\n![plot](img:0)\n\nScope',
+      files: [{ name: 'plot.bin', data: image }, { name: 'book.xlsx', data: Buffer.from('workbook') }],
+      uploadImage,
+      render: (markdown: string, imageKeys: string[]) => buildCanonicalFinalReplyCard({ markdown, imageKeys }),
+    };
+    f.input.send.mockImplementation(async (body, type) => {
+      expect(() => f.store.assertResourceReadable('om_copy', 'img_v3_private_plot', context.chatId)).toThrow(/read_denied/);
+      if (type === 'interactive') {
+        const rendered = JSON.stringify(JSON.parse(body));
+        expect(rendered.indexOf('Summary')).toBeLessThan(rendered.indexOf('img_v3_private_plot'));
+        expect(rendered.indexOf('img_v3_private_plot')).toBeLessThan(rendered.indexOf('Scope'));
+        expect(rendered).not.toContain('img:0');
+      }
+      return type === 'file' ? 'om_attachment' : 'om_primary';
+    });
+    const result = await deliverProtectedResult(input);
+    expect(result.messageIds).toEqual(['om_primary', 'om_attachment']);
+    expect(uploadImage).toHaveBeenCalledExactlyOnceWith(image);
+    expect(f.input.upload).toHaveBeenCalledExactlyOnceWith('book.xlsx', Buffer.from('workbook'));
+    expect(f.input.send.mock.calls.map(call => call[1])).toEqual(['file', 'interactive']);
+    const restarted = new ProtectedResultStore(f.root);
+    expect(restarted.status(context, input.deliveryId)).toMatchObject({ status: 'delivered', attachmentCount: 1 });
+    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_private_plot', context.chatId)).toThrow(/read_denied/);
+    await expect(deliverProtectedResult({ ...input, store: restarted })).resolves.toEqual(result);
+    expect(uploadImage).toHaveBeenCalledTimes(1);
+    expect(f.input.send).toHaveBeenCalledTimes(2);
+  });
+
+  it('appends an unplaced image to the same card without publishing a PNG file message', async () => {
+    const f = fixture();
+    const input = { ...f.input, markdown: '', files: [{ name: 'plot.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }],
+      uploadImage: vi.fn(async () => 'img_v3_private_plot'),
+      render: (markdown: string, imageKeys: string[]) => buildCanonicalFinalReplyCard({ markdown, imageKeys }),
+    };
+    await deliverProtectedResult(input);
+    expect(f.input.upload).not.toHaveBeenCalled();
+    expect(f.input.send).toHaveBeenCalledTimes(1);
+    expect(f.input.send.mock.calls[0][1]).toBe('interactive');
+    expect(f.input.send.mock.calls[0][0]).toContain('img_v3_private_plot');
+    expect(f.store.status(context, input.deliveryId)).toMatchObject({ status: 'delivered', attachmentCount: 0 });
+  });
+
+  it('does not publish after authority changes while an image upload is pending', async () => {
+    const f = fixture(); let allowed = true;
+    f.input.assertAuthority.mockImplementation(() => { if (!allowed) throw new Error('cancelled'); });
+    let completeUpload!: (key: string) => void;
+    const uploadImage = vi.fn(() => new Promise<string>(resolve => { completeUpload = resolve; }));
+    const input = { ...f.input, files: [{ name: 'plot.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }], uploadImage };
+    const pending = deliverProtectedResult(input);
+    allowed = false;
+    completeUpload('img_v3_private_plot');
+    await expect(pending).rejects.toThrow(/uncertain/);
+    expect(f.input.send).not.toHaveBeenCalled();
+    expect(f.store.status(context, input.deliveryId).status).toBe('unknown');
+    expect(() => new ProtectedResultStore(f.root).assertResourceReadable('om_copy', 'img_v3_private_plot', context.chatId)).toThrow(/read_denied/);
+  });
+
+  it('keeps an ambiguous image upload fenced and never repeats it after reconstruction', async () => {
+    const f = fixture(); const uploadImage = vi.fn(async () => { throw new Error('image upload ACK lost'); });
+    const input = { ...f.input, files: [{ name: 'plot.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }], uploadImage };
+    await expect(deliverProtectedResult(input)).rejects.toThrow(/uncertain/);
+    const restarted = new ProtectedResultStore(f.root);
+    await expect(deliverProtectedResult({ ...input, store: restarted })).rejects.toThrow(/uncertain/);
+    expect(uploadImage).toHaveBeenCalledTimes(1);
+    expect(f.input.send).not.toHaveBeenCalled();
+    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_unacknowledged', context.chatId)).toThrow(/read_denied/);
+  });
+
+  it('protects a returned image key when its provenance write fails before card rendering', async () => {
+    let uploaded = false, failed = false;
+    const f = fixture({ persist(path, content) {
+      if (uploaded && !failed) { failed = true; throw new Error('provenance unavailable'); }
+      atomicWriteFileSync(path, content, { mode: 0o600, durable: true, followTargetSymlink: false });
+    } });
+    const uploadImage = vi.fn(async () => { uploaded = true; return 'img_v3_private_plot'; });
+    const input = { ...f.input, files: [{ name: 'plot.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }], uploadImage };
+    await expect(deliverProtectedResult(input)).rejects.toThrow(/uncertain/);
+    expect(f.input.send).not.toHaveBeenCalled();
+    const restarted = new ProtectedResultStore(f.root);
+    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_private_plot', context.chatId)).toThrow(/read_denied/);
+    await expect(deliverProtectedResult({ ...input, store: restarted })).rejects.toThrow(/uncertain/);
+    expect(uploadImage).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not repeat an in-flight image delivery when another call overlaps it', async () => {
+    const f = fixture();
+    let completeUpload!: (key: string) => void;
+    const uploadImage = vi.fn(() => new Promise<string>(resolve => { completeUpload = resolve; }));
+    const input = { ...f.input, files: [{ name: 'plot.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }], uploadImage,
+      render: (markdown: string, imageKeys: string[]) => buildCanonicalFinalReplyCard({ markdown, imageKeys }),
+    };
+    const first = deliverProtectedResult(input);
+    await expect(deliverProtectedResult({ ...input, store: new ProtectedResultStore(f.root) })).rejects.toThrow(/uncertain/);
+    completeUpload('img_v3_private_plot');
+    await first;
+    expect(uploadImage).toHaveBeenCalledTimes(1);
+    expect(f.input.send).toHaveBeenCalledTimes(1);
+    expect(f.store.status(context, input.deliveryId).status).toBe('delivered');
+  });
+
+  it('never marks a renderer that omitted an uploaded image as delivered', async () => {
+    const f = fixture();
+    const uploadImage = vi.fn(async () => 'img_v3_private_plot');
+    const input = { ...f.input, files: [{ name: 'plot.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }], uploadImage };
+    await expect(deliverProtectedResult(input)).rejects.toThrow(/uncertain/);
+    expect(f.input.send).not.toHaveBeenCalled();
+    const restarted = new ProtectedResultStore(f.root);
+    expect(restarted.status(context, input.deliveryId).status).toBe('unknown');
+    expect(() => restarted.assertResourceReadable('om_copy', 'img_v3_private_plot', context.chatId)).toThrow(/read_denied/);
+    await expect(deliverProtectedResult({ ...input, store: restarted })).rejects.toThrow(/uncertain/);
+    expect(uploadImage).toHaveBeenCalledTimes(1);
+  });
+
 });

@@ -108,7 +108,7 @@ describe('host-required MCP result isolation', () => {
     expect(delivered).not.toHaveBeenCalled();
   });
 
-  it.each(['validate_sql_for_user', 'run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user'])(
+  it.each(['export_query_to_excel_file', 'validate_sql_for_user', 'run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user'])(
     'requires host isolation by trusted data-mcp default for %s without explicit config', async name => {
       const { client, delivered } = await setup({
         resultEgressPolicy: protectedResultEgressPolicy(true), protectedResultDeliveryAvailable: () => false,
@@ -118,6 +118,19 @@ describe('host-required MCP result isolation', () => {
       expect(delivered).not.toHaveBeenCalled();
     },
   );
+
+  it('hands protected Excel bytes to the host while returning only a submission receipt', async () => {
+    const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    const result = await client.callTool({ name: 'export_query_to_excel_file', arguments: { mode: 'excel' } });
+    expect(result).toEqual(SUBMITTED);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    const delivery = delivered.mock.calls[0]![0].delivery;
+    expect(delivery.readPolicy).toBe('receipt-only');
+    expect(delivery.files?.[0]).toMatchObject({ name: 'report.xlsx', data: Buffer.from('SYNTHETIC_XLSX_BYTES') });
+    expect(notifications).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain('report.xlsx');
+    expect(JSON.stringify(result)).not.toContain(CANARY);
+  });
 
   it('merges trusted defaults additively and disables all policy outside protected mode', async () => {
     const configured = { 'data-mcp': ['sensitive'], 'test-plugin': ['sensitive'] };
@@ -146,7 +159,7 @@ describe('host-required MCP result isolation', () => {
     }
   });
 
-  it('keeps a backgrounded data delivery alive through the host acknowledgement', async () => {
+  it.each(['deliver_query_result_for_user', 'export_query_to_excel_file'])('keeps a backgrounded %s alive through the host acknowledgement', async name => {
     let current: GatewayTrustedTurnIdentity | undefined = identity();
     const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
     let hostEntered!: () => void, acknowledge!: () => void;
@@ -171,7 +184,7 @@ describe('host-required MCP result isolation', () => {
       });
     });
     vi.useFakeTimers();
-    const pending = client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'wait' } }, undefined,
+    const pending = client.callTool({ name, arguments: { mode: 'wait' } }, undefined,
       { timeout: 600_000, maxTotalTimeout: 600_000 });
     try {
       await entered;

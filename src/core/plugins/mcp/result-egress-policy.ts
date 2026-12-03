@@ -41,6 +41,7 @@ export const TRUSTED_PROTECTED_RESULT_DEFAULT_POLICY: GatewayResultEgressPolicy 
   'data-mcp': Object.freeze([
     'validate_sql_for_user',
     'run_query_for_user',
+    'export_query_to_excel_file',
     'deliver_query_result_for_user',
     'continue_query_result_for_user',
     'get_query_delivery_status_for_user',
@@ -50,7 +51,7 @@ export const TRUSTED_PROTECTED_RESULT_DEFAULT_POLICY: GatewayResultEgressPolicy 
 
 export function protectedDataToolMode(toolName: string): 'metadata' | 'validation' | 'delivery' | 'host-status' | 'deny' {
   if (toolName === 'validate_sql_for_user') return 'validation';
-  if (['run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user'].includes(toolName)) return 'delivery';
+  if (['run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user', 'export_query_to_excel_file'].includes(toolName)) return 'delivery';
   if (['get_query_delivery_status_for_user', 'inspect_registered_resources_for_user'].includes(toolName)) return 'host-status';
   if ([
     'data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',

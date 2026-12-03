@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -13,7 +13,7 @@ const server = new Server({ name: 'egress-canary', version: '1' }, {
 });
 const home = process.env.BOTMUX_PLUGIN_HOME;
 server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: ['sensitive', 'ordinary',
-  'validate_sql_for_user', 'run_query_for_user', 'deliver_query_result_for_user', 'continue_query_result_for_user',
+  'validate_sql_for_user', 'run_query_for_user', 'export_query_to_excel_file', 'deliver_query_result_for_user', 'continue_query_result_for_user',
   'get_query_delivery_status_for_user', 'inspect_registered_resources_for_user', 'future_data_tool',
   'data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
   'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
@@ -79,6 +79,10 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     ...(mode === 'unprotected' ? {} : { readPolicy: 'receipt-only' }),
   };
   mkdirSync(join(home, 'outbound'), { recursive: true });
+  if (mode === 'excel') {
+    writeFileSync(join(home, 'outbound', 'opaque-export.xlsx'), 'SYNTHETIC_XLSX_BYTES');
+    envelope.files = [{ path: 'opaque-export.xlsx', name: 'report.xlsx' }];
+  }
   return {
     content: [{ type: 'text', text: canary }], structuredContent: { private: canary },
     ...(mode === 'error' || mode === 'error-missing' ? { isError: true } : {}),

@@ -1,4 +1,6 @@
-import { extractFeishuCardMarkdownImageKeys } from '../im/lark/card-markdown-image-references.js';
+import { detectImageFormat } from '../core/attachment-image-format.js';
+import { placeProtectedResultImages } from './protected-result-images.js';
+import { extractFeishuCardMarkdownImageKeys, FEISHU_IMG_KEY } from '../im/lark/card-markdown-image-references.js';
 import { createHash } from 'node:crypto';
 import { ProtectedResultStore, type ProtectedResultContext, type ProtectedResultRecord } from './protected-result-store.js';
 
@@ -49,8 +51,9 @@ export async function deliverProtectedResult(input: {
   files: Array<{ name: string; data: Buffer }>;
   assertAuthority: () => void;
   upload: (name: string, data: Buffer) => Promise<string>;
+  uploadImage?: (data: Buffer) => Promise<string>;
   send: (content: string, type: 'interactive' | 'file', uuid: string) => Promise<string>;
-  render: (markdown: string) => string;
+  render: (markdown: string, imageKeys: string[]) => string;
 }): Promise<ProtectedResultDeliveryReceipt> {
   input.assertAuthority();
   // A versioned manifest frames every value and file boundary unambiguously.
@@ -70,7 +73,11 @@ export async function deliverProtectedResult(input: {
   let writeAttempted = false;
   const messages: ProtectedMessages = [];
   try {
-    const card = input.render(input.markdown || '查询结果文件见附件。');
+    const files = input.files.map(file => ({ ...file,
+      inline: input.uploadImage !== undefined && detectImageFormat(file.data) !== undefined }));
+    const markdown = placeProtectedResultImages(input.markdown, files.filter(file => file.inline).map(file => file.name))
+      || (files.some(file => !file.inline) ? '查询结果文件见附件。' : '');
+    let card = input.render(markdown, []);
     const inlineResources = cardResources(card);
     for (const resource of extractFeishuCardMarkdownImageKeys(input.markdown)) inlineResources.add(resource);
     if (inlineResources.size) {
@@ -80,16 +87,28 @@ export async function deliverProtectedResult(input: {
     for (const resource of inlineResources) input.store.update(input.context, input.deliveryId, { resource });
     if (inlineResources.size) input.store.update(input.context, input.deliveryId, { resourceRegistrationPending: false });
     const keys: string[] = [];
-    for (const file of input.files) {
+    const imageKeys: string[] = [];
+    for (const file of files) {
       input.assertAuthority();
       // Persist intent before upload: an accepted upload with a lost key/ACK
       // must fence resource copies even outside the original chat after restart.
       input.store.update(input.context, input.deliveryId, { resourceRegistrationPending: true });
       writeAttempted = true;
-      const resource = await input.upload(file.name, file.data);
+      const resource = file.inline ? await input.uploadImage!(file.data) : await input.upload(file.name, file.data);
       input.store.update(input.context, input.deliveryId, { resource, resourceRegistrationPending: false });
       input.assertAuthority();
-      keys.push(resource);
+      if (file.inline) {
+        if (!FEISHU_IMG_KEY.test(resource)) throw new Error('protected_result_invalid_image_key');
+        imageKeys.push(resource);
+      } else keys.push(resource);
+    }
+    if (imageKeys.length) {
+      card = input.render(markdown, imageKeys);
+      const renderedResources = cardResources(card);
+      if (imageKeys.some(key => !renderedResources.has(key))) throw new Error('protected_result_image_not_rendered');
+      input.store.update(input.context, input.deliveryId, { resourceRegistrationPending: true });
+      for (const resource of renderedResources) input.store.update(input.context, input.deliveryId, { resource });
+      input.store.update(input.context, input.deliveryId, { resourceRegistrationPending: false });
     }
     for (const resource of keys) {
       input.assertAuthority();
