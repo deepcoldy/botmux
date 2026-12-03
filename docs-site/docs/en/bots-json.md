@@ -580,7 +580,7 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | --- | --- | --- |
 | `replyFooterEnabled` | on | Master switch for the whole footer (including the divider and voice button) |
 | `replyFooterBrand` | on | Brand signature, still subject to `brandLabel` and the global signature switch |
-| `replyFooterModel` | on | Model name, reasoning effort and backend tier |
+| `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the summary line on Feishu task and terminal status cards |
 | `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |

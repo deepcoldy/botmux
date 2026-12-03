@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import * as registry from '../src/bot-registry.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 vi.mock('../src/bot-registry.js', async importOriginal => ({
@@ -54,6 +56,23 @@ describe('remote runner card usage', () => {
     expect(getDaemonReplyCardUsageSnapshot(remoteSession(1), 'remote-runner')).toEqual({
       context: null, tokens: null, model: 'configured-model',
     });
+  });
+
+  it('hides model information on the terminal status card while leaving usage visible', () => {
+    const ds = remoteSession();
+    const configuredBot = { config: { replyFooterModel: false } } as ReturnType<typeof registry.getBot>;
+    const getBot = vi.spyOn(registry, 'getBot').mockReturnValue(configuredBot);
+    try {
+      const usage = getDaemonStreamingCardUsageSnapshot(ds, 'remote-runner');
+      const card = buildStreamingCard(ds.session.sessionId, 'om_root', '', 'Active task', '', 'working', 'remote-runner', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false, usage);
+      expect(card).toContain('7.3K/258.4K');
+      expect(card).not.toContain('GPT-5.4');
+      expect(card).not.toContain('high');
+      expect(getDaemonReplyCardUsageSnapshot(ds, 'remote-runner').model).toBe('GPT-5.4');
+    } finally {
+      getBot.mockRestore();
+    }
   });
 
   it('ignores a snapshot from a stale remote generation', () => {
