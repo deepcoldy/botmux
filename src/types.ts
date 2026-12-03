@@ -16,6 +16,7 @@ import type { AntigravityTranscriptWriteBoundary, CliUsageLimitState } from './u
 import type { VcMeetingActivityType } from './vc-agent/types.js';
 import type { CodexServiceTier, CodexServiceTierPreference, CodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import type { CliId } from './adapters/cli/types.js';
+import type { SessionTagState } from './services/session-tag-config.js';
 import type { CliRuntimeSnapshot } from './adapters/cli/runtime.js';
 import type { CliLaunchMode } from './core/cli-launch-mode.js';
 import type { TurnTerminalCarrierKind } from './core/types.js';
@@ -765,6 +766,12 @@ export interface Session {
   title: string;
   /** 同步给 CLI 原生会话列表的标题；与 Dashboard 展示标题分开持久化。 */
   nativeSessionTitle?: string;
+  /** Latest AI-summarized title observed from the underlying CLI (e.g. Antigravity, Claude Code, Codex). */
+  cliAutoTitle?: string;
+  /** Native conversation that produced cliAutoTitle and/or titleSource='cli'.
+   *  Card rendering must not promote those titles after /clear, /resume or a
+   *  native fork; the canonical session.title itself remains untouched. */
+  cliTitleNativeSessionId?: string;
   /** 用户显式改名后，不再用首次话题内容覆盖原生标题。 */
   nativeSessionTitleUserDefined?: boolean;
   /** 首轮只有机器人 mention 时，等待第一条有效正文生成原生标题。 */
@@ -1122,6 +1129,9 @@ export interface Session {
    *  resolveAssistantOwnerOpenId 定死，worker 生命周期内不变；非助理模式恒 undefined。
    *  与 ownerOpenId 分开：后者是「谁收 owner-only 回复」，群里可能被 @ 自动建会话时清空。 */
   assistantOwnerOpenId?: string;
+  /** Optional session attribution card snapshot. Only the dedicated atomic
+   * session-tag writer may create, advance, replace, or clear this field. */
+  sessionTag?: SessionTagState;
   /** Best-effort human-readable chat name. Group sessions use the Lark group
    *  name when available; p2p sessions fall back to the initiating user name. */
   chatDisplayName?: string;
@@ -1354,6 +1364,8 @@ export interface Session {
   /** Frozen at ordinary-topic creation; input stays in the activation journal. */
   sharedThreadOpening?: {
     endpoint: string;
+    sourceThreadId?: string;
+    sourceLastTurnId?: string;
     cwd?: string;
     title?: string;
     projectRouteRevision?: number;
@@ -2787,6 +2799,7 @@ export type DaemonToWorker = DaemonToWorkerTransport & {
 type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
   ? Message extends { type: 'init' }
     ? Omit<Message, 'loadedBotsConfigPath' | 'adoptSource'> & {
+        sessionTag?: SessionTagState;
         adoptSource?: 'tmux' | 'herdr' | 'zellij' | 'orca';
         adoptOrcaIdentity?: import('./services/orca-cli.js').OrcaExpectedTerminalIdentity;
         adoptOrcaSizeVerified?: boolean;

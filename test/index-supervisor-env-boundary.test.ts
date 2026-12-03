@@ -42,6 +42,7 @@ vi.mock('../src/core/fleet-runtime.js', () => ({
   resolveFleetMembers: () => [],
   resolveFleetDaemonEnv: () => ({ ...process.env }),
   resolveWecomGroup: () => ({ members: [], indeterminate: [], notes: [] }),
+  resolveDingtalkGroup: () => ({ members: [], indeterminate: [], notes: [] }),
   fleetDaemonNodeArgs: () => [],
 }));
 

@@ -422,6 +422,9 @@ export interface CardUsageSnapshot {
   } | null;
   /** Observed runtime model, or the configured launch model when unavailable. */
   model?: string;
+  /** Optional presentation label, bound to its exact runtime ID below. */
+  modelDisplayName?: string;
+  modelDisplayNameModel?: string;
   /** Observed reasoning effort. Non-Claude CLIs may fall back to session configuration. */
   reasoningEffort?: string;
   /** Native settings can change before the running turn adopts them. */
@@ -433,8 +436,9 @@ export interface CardUsageSnapshot {
     choices: readonly import('../../services/codex-reasoning-effort.js').CodexReasoningEffort[];
     selected?: string;
     pending: boolean;
-    /** Claude's session-only setting is applied by the next CLI launch. */
-    claude?: { model: string; disabledBy?: 'env' | 'startup' };
+    /** Claude's session-only setting is applied by the next CLI launch;
+     *  `applyNow` reloads the idle session in place right after a pick. */
+    claude?: { model: string; disabledBy?: 'env' | 'startup'; applyNow?: true };
   };
   /** Frozen TraeX backend variant selected for this session. */
   modelBackendVariant?: string;
@@ -455,6 +459,14 @@ export interface CardUsageSnapshot {
   /** Per-session 缓存过期自动压缩 toggle (core/kimi-cache-expiry.ts), Kimi
    *  Code only. Absent ⇒ unsupported here, toggle not rendered. */
   kimiCacheExpiryAutoCompact?: { enabled: boolean };
+  /** bots.json `streamingCardCommandButtons` this session can run (a Claude
+   *  Code session botmux launched). Rides the snapshot like the toggles above
+   *  so every live-card call site gets it. Index = position in the bot config. */
+  commandButtons?: { label: string; digest: string }[];
+  /** Latest `/advisor` result in this conversation (bots.json `claudeAdvisorButton`
+   *  on): advisor on with its display name, or the CLI's own words when it
+   *  set but will not use it. Absent ⇒ no note line. */
+  advisorNote?: { kind: 'on'; name: string } | { kind: 'text'; text: string };
   /** bots.json `cardFooterExtension` 命令给出的自定义段（已收成短单行纯文本），
    *  渲染时转义并接在用量段末尾。缺省 ⇒ 与未配置时逐字节相同。 */
   extensionSegments?: string[];
@@ -930,6 +942,26 @@ export function cardUsageFooterSegment(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+/** Format the effort token for the runtime identity segment and apply the
+ *  provenance wording (`selected` vs `last-execution`) shared by the mapped and
+ *  unmapped model-label branches. The mapped `Name (Effort)` form capitalizes
+ *  the token (xhigh → XHigh); the raw branch keeps the executor's casing. */
+function runtimeEffortLabel(
+  reasoningEffort: string | undefined,
+  source: CardUsageSnapshot['reasoningEffortSource'],
+  locale: Locale | undefined,
+  capitalize: boolean,
+): string {
+  const compact = compactRuntimeLabel(reasoningEffort, 10);
+  if (!compact) return '';
+  const effort = capitalize
+    ? (compact === 'xhigh' ? 'XHigh' : compact.charAt(0).toUpperCase() + compact.slice(1))
+    : compact;
+  if (source === 'selected') return t('card.usage.effort_selected', { effort }, locale);
+  if (source === 'last-execution') return t('card.usage.effort_last_execution', { effort }, locale);
+  return effort;
+}
+
 /** Runtime identity shared by status and reply cards, independent of metrics.
  * Missing model/effort is never guessed. Keep the selected model ID intact
  * within the label budget: CLIs such as Cursor encode effort in that ID. */
@@ -941,18 +973,22 @@ export function cardUsageRuntimeSegment(
   // \u2192 `es1_orange_o48`) so the card shows the bare model name, not the relay's
   // internal namespace. A value with no slash (e.g. `gpt-5.6-sol`) is untouched.
   // Keep the tail compact so the continuous usage paragraph wraps predictably.
-  const model = compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
+  const mappedName = usage.model && usage.modelDisplayNameModel === usage.model
+    ? compactRuntimeLabel(usage.modelDisplayName, 64) : null;
+  const model = mappedName || compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
   if (!model) return null;
+  if (mappedName) {
+    // Explicit labels own variant naming; the raw variant remains in the snapshot.
+    // The effort-source qualifier is preserved exactly as on the raw-ID path.
+    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true);
+    return `**${model}**${label ? ` (${label})` : ''}`;
+  }
   const variant = usage.modelBackendVariant === 'standard'
     ? 'Standard'
     : usage.modelBackendVariant === 'max'
       ? 'Max'
       : '';
-  const reasoningEffort = compactRuntimeLabel(usage.reasoningEffort, 10);
-  const effortLabel = reasoningEffort && usage.reasoningEffortSource === 'selected'
-    ? t('card.usage.effort_selected', { effort: reasoningEffort }, locale)
-    : reasoningEffort && usage.reasoningEffortSource === 'last-execution'
-      ? t('card.usage.effort_last_execution', { effort: reasoningEffort }, locale) : reasoningEffort;
+  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false);
   const tail = [variant, effortLabel].filter(Boolean);
   return `**${model}**${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }

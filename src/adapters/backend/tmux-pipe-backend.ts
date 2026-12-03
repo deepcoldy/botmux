@@ -1624,6 +1624,15 @@ export class TmuxPipeBackend implements SessionBackend {
     return this.pasteBuffer(text, false, true);
   }
 
+  /** Keep submit controls out of the paste buffer: tmux 3.8 renders them as
+   * caret notation (`^S` for Ctrl+S). A named key reaches the pane as the exact
+   * control byte on both old and new servers. Skip load-buffer for empty text;
+   * it creates no buffer. Never follow a rejected paste with the submit key. */
+  submitUnbracketedText(text: string, submitKey: string): boolean {
+    if (text.length > 0 && !this.sendUnbracketedText(text)) return false;
+    return this.sendSpecialKeys(submitKey);
+  }
+
   /** The framed paste is one tmux command batch; Enter follows as a second,
    * back-to-back tmux call. Send ESC markers as literal keys: newer servers
    * sanitize ESC inside buffers.

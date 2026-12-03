@@ -2729,6 +2729,15 @@ describe('loadBotConfigs', () => {
     expect(config.signedChatDefaultsRegistryUrl).toBeUndefined();
   });
 
+  it('parses sessionTag with an explicit default-off switch', () => {
+    const base = { larkAppId: 'session-tag-app', larkAppSecret: 'test-secret' };
+    const commands = { optionsCommand: 'python3 /opt/tag.py options', submitCommand: 'python3 /opt/tag.py submit' };
+    const disabled = mod.parseBotConfigsFromText(JSON.stringify([{ ...base, sessionTag: commands }]))[0];
+    expect(disabled.sessionTag).toEqual({ ...commands, enabled: false });
+    const enabled = mod.parseBotConfigsFromText(JSON.stringify([{ ...base, sessionTag: { ...commands, enabled: true } }]))[0];
+    expect(enabled.sessionTag).toEqual({ ...commands, enabled: true });
+  });
+
   // ── defaultOncall parsing ────────────────────────────────────────────────
 
   it('should parse a fully-formed defaultOncall entry', () => {

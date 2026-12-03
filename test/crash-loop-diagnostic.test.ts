@@ -20,15 +20,17 @@ import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 // The DSH initialize-timeout retry case drives a real worker.ts subprocess plus
-// two DSH runner processes; the first initialize RPC is shortened to 3s by
-// test/fixtures/dsh-initialize-timeout-runner.ts, but process boot and the
-// restart chain still contend with the rest of the Bun full shard. Under
-// self-hosted-pool oversubscription the old 20s assertion window saturated at
-// ~20.1s on two different runners (issue #4423: the same prompt_ready timeout
-// recurred in PRs #4400/#4418/#4424, always with 1555/1556 files green).
-// waitFor resolves as soon as the chain settles, so the larger cap only bounds
-// slow CI; the per-case timeout is raised above it so the window is not killed
-// first under either the Bun runner (--timeout=180s) or a direct vitest run.
+// two DSH runner processes. The fake first-initialize timeout is deliberately
+// short (250ms in test/fixtures/dsh-initialize-timeout-runner.ts; the resumed
+// retry generation keeps the production deadline), and this scenario shortens
+// the two real idle-quiet edges via BOTMUX_TEST_IDLE_QUIESCENCE_MS. Process
+// boot and the restart chain still contend with the rest of the Bun full shard:
+// under self-hosted-pool oversubscription the old 20s assertion window
+// saturated at ~20.1s on two different runners (issues #4423/#4430, same
+// prompt_ready timeout recurring in PRs #4400/#4418/#4424, always with
+// 1555/1556 files green). The larger caps only bound slow CI — waitFor resolves
+// as soon as the chain settles — and the per-case timeout stays below the Bun
+// runner --timeout=180s and works under a direct vitest run.
 const DSH_RETRY_CHAIN_WAIT_MS = 60_000;
 const DSH_RETRY_CASE_TIMEOUT_MS = 90_000;
 
@@ -244,6 +246,10 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
         HOME: root,
         DSH_HOME: join(root, '.dsh'),
         NODE_ENV: 'test',
+        // This scenario still crosses both real idle edges (before the queued
+        // prompt and after its final), but need not pay the production 2s
+        // quiet window twice on an already CPU-saturated CI runner.
+        BOTMUX_TEST_IDLE_QUIESCENCE_MS: '100',
         NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx'].filter(Boolean).join(' '),
         BOTMUX_TEST_DSH_RUNNER_PATH: resolve('test/fixtures/dsh-initialize-timeout-runner.ts'),
         BOTMUX_WORKER_HTTP_HOST: '127.0.0.1',
@@ -293,13 +299,20 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
       }, { timeout: DSH_RETRY_CHAIN_WAIT_MS });
 
       const requests = readJsonLines(sdkLog);
-      expect(requests.flatMap((row) => {
+      const timeline = requests.flatMap((row) => {
         if (row.initialize) return ['initialize'];
         if (row.rpcTimedOut) return [`timeout:${row.rpcTimedOut}`];
         if (row.resume) return ['resume'];
         if (row.prompt) return ['prompt'];
         return [];
-      })).toEqual(['initialize', 'timeout:initialize', 'initialize', 'resume', 'prompt']);
+      });
+      // The short transport timer starts when initialize is queued. Under CPU
+      // starvation the fake server's receive log can therefore land just after
+      // the timeout log. Preserve the protocol requirement: exactly one timed-
+      // out first attempt, then one fresh initialize → resume → prompt sequence.
+      expect(timeline).toHaveLength(5);
+      expect(timeline.slice(0, 2)).toEqual(expect.arrayContaining(['initialize', 'timeout:initialize']));
+      expect(timeline.slice(-3)).toEqual(['initialize', 'resume', 'prompt']);
       expect(requests.filter(row => row.resume)).toEqual([{ resume: { sessionId: `session-${sid}` } }]);
       const sentPrompt = requests.find(row => row.prompt)?.prompt;
       expect(sentPrompt.sessionId).toBe(`session-${sid}`);
