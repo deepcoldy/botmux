@@ -35,12 +35,13 @@ describe('cursor plan B worker wiring (on #2009)', () => {
     const tickBody = source.slice(tickStart, source.indexOf("if (isPromptReady) emitReadyCodexTurns();", tickStart));
     // Refreshes EVERY queued head (argv confirmed first turn + successors),
     // BEFORE codexBridgeIngest()'s own prune runs.
-    const refreshAt = tickBody.indexOf('codexBridgeQueue.refreshUnstartedHeadAttributionLease(Date.now(), CURSOR_BUSY_REFRESH_MAX_MS)');
+    const refreshAt = tickBody.indexOf('codexBridgeQueue.refreshUnstartedHeadAttributionLease(');
     const ingestAt = tickBody.indexOf('codexBridgeIngest()');
     expect(refreshAt).toBeGreaterThanOrEqual(0);
     expect(ingestAt).toBeGreaterThan(refreshAt);
     // Only while the CLI is busy and not in adopt mode.
     expect(tickBody).toContain('!isPromptReady && !lastInitConfig?.adoptMode');
+    expect(tickBody).toContain('CURSOR_BUSY_REFRESH_MAX_MS, turn => !cliHeldInputReleased.has(turn)');
   });
 
   // scratch 判定已抽成可导出的纯函数，直接验证行为而非读取实现文本。

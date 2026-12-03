@@ -5,7 +5,8 @@ import { dirname, extname, basename, join, sep } from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
-import { Client } from '@larksuiteoapi/node-sdk';
+import type { Client } from '@larksuiteoapi/node-sdk';
+import { larkSdk } from './lark-sdk.js';
 import { getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
 import { config } from '../../config.js';
@@ -124,6 +125,7 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
       normalizeBrand(cfg.brand as any),
     ]));
     if (!allBotClients || allBotClientsFingerprint !== fingerprint) {
+      const { Client } = larkSdk();
       allBotClients = cfgs.map((cfg) => ({
         appId: cfg.larkAppId,
         cliId: cfg.cliId,
