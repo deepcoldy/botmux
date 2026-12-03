@@ -896,6 +896,54 @@ describe('durable cluster observability and readiness probe', () => {
     await store.close();
   });
 
+  it('preserves host-only draining in the app-scoped projection so recommendedTarget does not invert', async () => {
+    const now = 50_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'pod-target', now: () => now, ttlMs: 30_000 });
+
+    // Two replicas host the same app; both app bots are serving, pod-a is less loaded.
+    await reg.publishBotNode({
+      replicaId: 'pod-a', larkAppId: 'cli_app_a', status: 'serving', claimPausedReason: 'none',
+      activeSessions: 0, activeTurns: 0, maxSessions: 10, startedAt: 1_000, appliedControlGeneration: 0,
+    });
+    await reg.publishBotNode({
+      replicaId: 'pod-b', larkAppId: 'cli_app_a', status: 'serving', claimPausedReason: 'none',
+      activeSessions: 1, activeTurns: 0, maxSessions: 10, startedAt: 1_000, appliedControlGeneration: 0,
+    });
+    // pod-a reports a HOST-only draining heartbeat with no control record and a serving bot.
+    await reg.publishHostNode({
+      replicaId: 'pod-a', status: 'draining', claimPausedReason: 'operator_drain',
+      startedAt: 1_000, appliedControlGeneration: 0,
+    });
+    await reg.publishHostNode({
+      replicaId: 'pod-b', status: 'serving', claimPausedReason: 'none',
+      cpuPercent: 10, memoryUsedBytes: 1, memoryLimitBytes: 2,
+      startedAt: 1_000, appliedControlGeneration: 0,
+    });
+
+    const fallback = { localReplicaId: 'pod-a', startedAt: 1_000, listLocalBots: () => [] };
+
+    // Unscoped cluster honors the host drain and prefers the healthy pod-b.
+    const cluster = await collectClusterOverview({
+      coordinationMode: 'primary', localReplicaId: 'pod-a', store, localFallback: fallback, now: () => now,
+    });
+    expect(cluster.replicas).not.toBeNull();
+    expect(cluster.replicas?.recommendedTarget).toBe('pod-b');
+    expect(cluster.replicas?.replicas.find(r => r.replicaId === 'pod-a')?.effectiveStatus).toBe('draining');
+
+    // App-scoped view must keep the replica-wide host drain instead of inverting to pod-a.
+    const scoped = await collectClusterOverview({
+      coordinationMode: 'primary', localReplicaId: 'pod-a', store, localFallback: fallback,
+      larkAppId: 'cli_app_a', now: () => now,
+    });
+    expect(scoped.scope).toEqual({ kind: 'app', larkAppId: 'cli_app_a' });
+    expect(scoped.replicas).not.toBeNull();
+    expect(scoped.replicas?.replicas.find(r => r.replicaId === 'pod-a')?.effectiveStatus).toBe('draining');
+    expect(scoped.replicas?.recommendedTarget).toBe('pod-b');
+
+    await store.close();
+  });
+
   it('quarantines a parseable schedule record stored under a key that disagrees with its envelope identity', async () => {
     const now = 90_000;
     const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });

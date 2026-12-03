@@ -547,9 +547,17 @@ export function scopeReplicaClusterToApp(
     const utilizationRatio = maxSessions !== undefined && maxSessions > 0
       ? Number((activeSessions / maxSessions).toFixed(4))
       : undefined;
+    // The aggregated snapshot's effectiveStatus folds in replica-wide signals the
+    // matched bot row does not carry: the control mode and the HOST heartbeat
+    // draining status (a host-only drain has no control record and no draining bot).
+    // Recomputing from desiredMode + the matched bot alone would drop that signal and
+    // invert recommendedTarget onto a draining replica. Treat any replica-wide drain
+    // as draining for this app scope (conservative placement exclusion).
+    const replicaWideDraining = replica.desiredMode === 'draining'
+      || replica.effectiveStatus === 'draining';
     const effectiveStatus = !online
       ? 'offline'
-      : (replica.desiredMode === 'draining' || bot.status === 'draining')
+      : (replicaWideDraining || bot.status === 'draining')
         ? 'draining'
         : 'serving';
     const drainConfirmed = replica.desiredMode === 'draining' && (
