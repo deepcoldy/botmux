@@ -59,6 +59,7 @@ import * as sessionModel from '../src/core/session-model.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { recordCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { applyWorkerLaunchModel, takeCodexModelPinApply } from '../src/core/worker-launch-model.js';
 
 let sessionCounter = 0;
 
@@ -291,6 +292,30 @@ describe('an in-worker respawn converges the rule-3 record too', () => {
 
 describe('topic pin across launch channels', () => {
   const pin = { model: 'gpt-6.1-terra', effort: 'high' as const, source: 'topic-header' as const, setBy: 'owner', setAt: '2026-11-06T00:00:00.000Z' };
+  it('an explicit card selection supersedes an older native override for this restart only', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'codex', model: 'gpt-6.1-sol' } });
+    const { ds, send } = makeDs({ cliSessionId: 'native-1', modelPin: pin,
+      codexModelSelection: { nativeSessionId: 'native-1', launchStartedAtMs: Date.now(), override: 'old-native' } });
+    transcriptPathMock.mockReturnValue(undefined);
+    const result = requestSessionRestart(ds, observer(), { applyModelPinNow: true });
+    expect(result?.startFailure).toBeUndefined();
+    expect(send.mock.calls[0][0]).toMatchObject({ model: pin.model, reasoningEffort: pin.effort,
+      codexModelPinApply: { model: pin.model, reasoningEffort: pin.effort, setAt: pin.setAt } });
+    const snapshot: Parameters<typeof applyWorkerLaunchModel>[0] = {};
+    applyWorkerLaunchModel(snapshot, send.mock.calls[0][0]);
+    expect(takeCodexModelPinApply(snapshot!)).toEqual({ model: pin.model, reasoningEffort: pin.effort, setAt: pin.setAt });
+    expect(takeCodexModelPinApply(snapshot!)).toBeUndefined();
+    expect(snapshot).toMatchObject({ model: pin.model, reasoningEffort: pin.effort });
+  });
+
+  it('an ordinary restart restores native settings without replaying a saved pin', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'codex', model: 'gpt-6.1-sol' } });
+    const { ds, send } = makeDs({ cliSessionId: 'native-1', modelPin: pin,
+      codexModelSelection: { nativeSessionId: 'native-1', launchStartedAtMs: Date.now(), override: 'old-native' } });
+    transcriptPathMock.mockReturnValue(undefined);
+    requestSessionRestart(ds, observer());
+    expect(send.mock.calls[0][0]).toMatchObject({ model: 'old-native', codexModelPinApply: null });
+  });
   it.each(['slash', 'dashboard', 'cwd_move', 'cli_crash'] as const)('%s respawn carries pinned launch model AND effort', source => {
     getBotMock.mockReturnValue({ config: { cliId: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'low' } });
     const { ds, send } = makeDs({ modelPin: pin, reasoningEffort: 'low' });

@@ -37494,3 +37494,75 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
 
 .wb-private-guidance .wg-pinned { position: sticky; top: -1.4rem; z-index: 1; background: var(--bg); padding-block: .3rem; }
 .wb-private-guidance .wg-pinned .wg-question p { max-height: 5rem; overflow: auto; }
+
+.oncall-improve-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.75rem;
+}
+
+.oncall-improve-fields input {
+  width: 100%;
+}
+
+.oncall-improve-actions,
+.oncall-improve-check {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.oncall-improve-check span,
+.oncall-improve-edit strong {
+  overflow-wrap: anywhere;
+}
+
+.oncall-improve-status,
+.oncall-improve-proposal {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+  overflow-wrap: anywhere;
+}
+
+.oncall-improve-proposal > summary {
+  cursor: pointer;
+}
+
+.oncall-improve-proposals,
+.oncall-improve-edit {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.oncall-improve-edit {
+  padding-block: 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.oncall-improve-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 0.6rem;
+}
+
+.oncall-improve-comparison > div {
+  min-width: 0;
+}
+
+.oncall-improve-diff {
+  padding: 0.6rem;
+  margin: 0;
+  overflow: auto;
+  max-height: 22rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+}
+
+.oncall-improve-diff .is-added { color: var(--success); }
+.oncall-improve-diff .is-removed { color: var(--danger); }

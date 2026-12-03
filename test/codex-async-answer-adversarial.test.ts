@@ -16,7 +16,7 @@ import { randomBytes } from 'node:crypto';
 import { ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
-import { managedOriginCapabilityPath, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
+import { managedOriginCapabilityPath, managedOriginScopedCapabilityPath, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureCodexAsyncAskOrigin } from '../src/core/codex-async-ask-origin.js';
@@ -305,7 +305,7 @@ describe('correlated async answer adversarial production probes', () => {
       sandboxRelayOutbox: undefined, readIsolationOriginChannelId: 'a'.repeat(64),
       lastInitConfig: { larkAppId: 'app', daemonBootId: 'boot' },
       process: { env: { SESSION_DATA_DIR: dir } }, config: { session: { dataDir: dir } },
-      parseDaemonIpcPort: () => undefined, randomBytes, managedOriginCapabilityPath,
+      parseDaemonIpcPort: () => undefined, randomBytes, managedOriginCapabilityPath, managedOriginScopedCapabilityPath,
       replaceManagedOriginCapabilityFile, writeCliPidMarker: vi.fn(), send: vi.fn(), log: vi.fn(),
       // markActiveTurnStarted now calls the AGY footer-baseline hook first; this
       // is a Codex turn-origin probe with no AGY viewport, so stub it to a no-op.

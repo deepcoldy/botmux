@@ -39,6 +39,23 @@ export interface CodexModelSelection {
   override?: string;
   observedModel?: string;
   awaitingLaunchModel?: boolean;
+  /** A native settings record has confirmed this launch's requested model. */
+  launchModelObserved?: boolean;
+  settingsCursor?: CodexModelSettingsCursor;
+  appliedPinSetAt?: string;
+}
+
+/** One explicit BotMux pin application, not an ordinary cold restore. */
+export interface CodexModelPinApply {
+  model: string;
+  reasoningEffort?: import('./codex-reasoning-effort.js').CodexReasoningEffort | null;
+  setAt: string;
+}
+
+export interface CodexModelPinApplied extends CodexModelPinApply {
+  nativeSessionId: string;
+  /** Replay native choices made between the settings ACK and prompt readiness. */
+  startedAtMs?: number;
   settingsCursor?: CodexModelSettingsCursor;
 }
 
@@ -51,6 +68,37 @@ export interface CodexModelSelectionSession {
   existingAppServerEndpoint?: string;
   dispatchLaunchSpec?: unknown;
   codexModelSelection?: CodexModelSelection;
+  modelPin?: { model: string; setAt: string };
+}
+
+/** Checkpoint only the exact pin whose replacement was confirmed ready. */
+export function confirmCodexModelPinApplication(
+  session: CodexModelSelectionSession,
+  applied: CodexModelPinApplied,
+  now = Date.now(),
+): boolean {
+  if (!supportsCodexModelSelection(session) || session.cliSessionId !== applied.nativeSessionId
+    || session.modelPin?.model !== applied.model || session.modelPin.setAt !== applied.setAt
+    || session.codexModelSelection?.appliedPinSetAt === applied.setAt) return false;
+  const previous = session.codexModelSelection;
+  if (previous && ((applied.startedAtMs !== undefined && previous.launchStartedAtMs > applied.startedAtMs)
+    || (previous.launchModel === applied.model && previous.launchModelObserved
+      && previous.observedModel !== applied.model))) {
+    // A later launch or native choice is already durable. An old ACK may mark
+    // its pin handled, but must not require rereading history to retain it.
+    previous.appliedPinSetAt = applied.setAt;
+    return true;
+  }
+  session.codexModelSelection = {
+    nativeSessionId: applied.nativeSessionId,
+    launchModel: applied.model,
+    observedModel: applied.model,
+    launchStartedAtMs: applied.startedAtMs ?? session.codexModelSelection?.launchStartedAtMs ?? now,
+    awaitingLaunchModel: false,
+    settingsCursor: applied.startedAtMs !== undefined ? applied.settingsCursor : session.codexModelSelection?.settingsCursor,
+    appliedPinSetAt: applied.setAt,
+  };
+  return true;
 }
 
 export function supportsCodexModelSelection(session: CodexModelSelectionSession): boolean {
@@ -109,11 +157,16 @@ export function refreshCodexModelSelection(
   let model = rotated ? undefined : previous?.observedModel ?? previous?.launchModel ?? session.model;
   let override = previous?.override;
   let awaitingLaunchModel = previous?.awaitingLaunchModel ?? false;
+  let launchModelObserved = previous?.launchModelObserved ?? false;
   // Legacy rows have no process-time boundary: only the newest snapshot can
   // be compared with their last launch. Replaying old transitions would turn
   // an ordinary inherited model into a permanent preference.
   const changes = previous || rotated ? observations.reverse() : observations.slice(0, 1);
   for (const observed of changes) {
+    if (observed === previous?.launchModel) launchModelObserved = true;
+    // A confirmed pin application can precede a lost/late restart receipt.
+    // Its native settings still supersede the previous terminal override.
+    if (observed === inheritedModel) override = undefined;
     // A requested launch is not proof that the old process was replaced. A
     // failed IPC must not turn its unchanged settings into a manual override.
     if (awaitingLaunchModel && observed === previous?.launchModel) {
@@ -135,6 +188,7 @@ export function refreshCodexModelSelection(
     launchStartedAtMs: startedAtMs,
     observedModel: model,
     awaitingLaunchModel,
+    launchModelObserved,
     settingsCursor: source,
     ...(override ? { override } : {}),
   };
@@ -160,6 +214,7 @@ export function recordCodexModelLaunch(
     awaitingLaunchModel: true,
     ...(sameConversation && previous?.settingsCursor ? { settingsCursor: previous.settingsCursor } : {}),
     ...(sameConversation && previous?.override ? { override: previous.override } : {}),
+    ...(sameConversation && previous?.appliedPinSetAt ? { appliedPinSetAt: previous.appliedPinSetAt } : {}),
   };
   return true;
 }
@@ -195,6 +250,7 @@ export function confirmCodexModelLaunch(session: CodexModelSelectionSession, lau
   state.awaitingLaunchModel = false;
   state.launchStartedAtMs = launch.startedAtMs;
   state.settingsCursor = launch.settingsCursor;
+  if (launch.model === session.modelPin?.model) delete state.override;
   return true;
 }
 

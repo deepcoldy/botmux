@@ -68,6 +68,11 @@ vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
 }));
 
+const offerSessionTagOnSpawnMock = vi.hoisted(() => vi.fn());
+vi.mock('../src/services/session-tag.js', () => ({
+  offerSessionTagOnSpawn: offerSessionTagOnSpawnMock,
+}));
+
 vi.mock('../src/core/self-spawn.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/self-spawn.js')>();
   return {
@@ -472,6 +477,57 @@ describe('new topics on the existing shared server', () => {
     setActiveSessionsRegistry(new Map([[activeSessionKey(replacement), replacement]]));
     return replacement;
   }
+
+  it('attaches a shared fork without fabricating an opening user message', async () => {
+    const ds = setup();
+    ds.session.sharedThreadOpening!.sourceThreadId = 'source-thread';
+    sharedOpenMock.mockImplementation(async () => {
+      expect(ds.session.queuedActivationInput).toBeUndefined();
+      ds.session.cliSessionId = 'fork-thread';
+      ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+      return 'fork-thread';
+    });
+    expect(() => forkWorker(ds, '', true)).not.toThrow();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({ cliSessionId: 'fork-thread', resume: true, prompt: '' });
+    expect(ds.session.queuedActivationInput).toBeUndefined();
+  });
+
+  it('replays the first task arriving while the empty fork opener is still creating the thread', async () => {
+    const ds = setup();
+    ds.session.sharedThreadOpening!.sourceThreadId = 'source-thread';
+    let releaseOpening!: () => void;
+    sharedOpenMock.mockImplementation(() => new Promise<void>(resolve => {
+      releaseOpening = () => {
+        // The mocked opener normally binds inside openSharedThread; the IIFE
+        // re-reads the persisted row after the call settles.
+        ds.session.cliSessionId = 'fork-thread';
+        ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+        resolve();
+      };
+    }));
+
+    // /fork --create with no task: the empty opener only reserves the server thread.
+    expect(() => forkWorker(ds, '', true)).not.toThrow();
+    await vi.waitFor(() => expect(sharedOpenMock).toHaveBeenCalledOnce());
+    expect(forkMock).not.toHaveBeenCalled();
+
+    // The user's first real task reaches the new group before thread/fork settles.
+    forkWorker(ds, 'first task', 'om_first_task');
+    expect(ds.session.queuedActivationInput?.content).toBe('first task');
+    expect(ds.session.queuedActivationToken).toBeTruthy();
+
+    // The opener finishes binding; it must serve the promoted head instead of
+    // aborting its replay on the activation-token change from undefined -> token.
+    releaseOpening();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce(), { timeout: 5000 });
+    expect(ds.initConfig).toMatchObject({
+      cliSessionId: 'fork-thread',
+      existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
+      resume: true,
+      prompt: 'first task',
+    });
+  });
 
   it('journals the first input before creation and retains a successor in the existing FIFO', async () => {
     const ds = setup();
@@ -8781,6 +8837,38 @@ describe('adopt worker re-fork forwards the incoming turn (PR#293 issue #3)', ()
 });
 
 describe('session.start lifecycle integration', () => {
+  it('offers sessionTag after session.start with a detached read-only snapshot', () => {
+    const base = makeDs();
+    const sessionTag = {
+      nonce: 'nonce-one', messageId: 'om_card',
+      options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+      selection: { path: ['proj-a'], toggles: {} }, seq: 1, submittedSeq: 1,
+      sentAt: '2026-11-28T00:00:00.000Z',
+    };
+    const ds = makeDs({ session: { ...base.session, sessionTag } });
+    forkWorker(ds, 'hello', false);
+
+    const startCall = emitHookEventMock.mock.calls.find(call => call[0] === 'session.start');
+    expect(startCall).toBeDefined();
+    expect(offerSessionTagOnSpawnMock).toHaveBeenCalledOnce();
+    expect(offerSessionTagOnSpawnMock.mock.invocationCallOrder[0]!)
+      .toBeGreaterThan(emitHookEventMock.mock.invocationCallOrder[emitHookEventMock.mock.calls.indexOf(startCall!)]!);
+    expect(ds.initConfig?.sessionTag).toEqual(sessionTag);
+    expect(ds.initConfig?.sessionTag).not.toBe(sessionTag);
+
+    const options = offerSessionTagOnSpawnMock.mock.calls[0]![1];
+    expect(options.sessionGone()).toBe(false);
+    contractController.value = { store: { read: () => ({ lifecycle: 'closing' }) } };
+    try { expect(options.sessionGone()).toBe(true); }
+    finally { contractController.value = undefined; }
+  });
+
+  it('does not offer sessionTag to a meeting receiver', () => {
+    const base = makeDs();
+    forkWorker(makeDs({ session: { ...base.session, vcMeetingReceiver: true } }), 'hello', false);
+    expect(offerSessionTagOnSpawnMock).not.toHaveBeenCalled();
+  });
+
   it('emits session.start after forkWorker spawns a worker', () => {
     forkWorker(makeDs(), 'hello', false);
 

@@ -17,6 +17,7 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   // loaded by cli-identity; the renewal test still owns the mocked renewal call.
   bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
   bytedcliLoginFingerprint: () => undefined,
+  bytedcliAccountBindingFingerprint: () => undefined,
   parseEnvelope: () => null,
   serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));

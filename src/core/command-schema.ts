@@ -118,7 +118,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: '/role', sessionPolicy: 'default', multiline: true,
-    help: ['help.role_show', 'help.role_set', 'help.role_team', 'help.role_cap', 'help.role_profile'],
+    help: ['help.role_show', 'help.role_set', 'help.role_mode', 'help.role_raw', 'help.role_team', 'help.role_cap', 'help.role_profile'],
     notes: '`set` 吃多行 Markdown 正文',
   },
   {
