@@ -322,13 +322,27 @@ function enqueueSubmit(job: SubmitJob): void {
  * down. The session quarantine entry is intentionally left in place.
  */
 async function failDrainQuarantinedLane(lane: SubmitLane, job: SubmitJob, sessionId: string): Promise<void> {
+  // When the helper drains a queued newer job instead of the lane's running job
+  // (e.g. a command-driven `/tag clear` whose group survived), the running job's
+  // own onSettled would otherwise never fire and the command would wait out its
+  // full timeout (P3 review 6174337617). Notify it once with the failure outcome.
+  let runningNotified = false;
+  const notifyRunning = (): void => {
+    if (!runningNotified) {
+      runningNotified = true;
+      job.onSettled?.('failed');
+    }
+  };
   for (;;) {
     const queued = lane.pending;
     lane.pending = undefined;
+    const isRunningJob = !queued;
     const settleJob = { ...(queued ?? job), env: queued?.env ?? job.env };
     const latestSeq = settleJob.env.resolve(sessionId)?.sessionTag?.seq ?? queued?.seq ?? job.seq;
     await settleSubmit({ ...settleJob, seq: latestSeq }, 'failed');
     settleJob.onSettled?.('failed');
+    if (isRunningJob) runningNotified = true;
+    else notifyRunning();
     if (!lane.pending) return;
   }
 }

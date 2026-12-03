@@ -1887,4 +1887,76 @@ describe('P2 acceptance matrix: clear durability and workingDir sources', () => 
     await tick();
     expect((run.mock.calls[0]![1] as Record<string, unknown>).working_dir).toBe('/bot/default/ladder');
   });
+
+  it('notifies the running clear when quarantine drain settles a queued click (P3 6174337617)', async () => {
+    // Kimi P3 (review 6174337617 @66d2): failDrainQuarantinedLane drains a
+    // queued click instead of the lane's running /tag clear job. The clear's
+    // onSettled must still fire once, otherwise clearSessionTagViaSubmit waits
+    // out the full 240s CLEAR_COMMAND_WAIT_MS. Prescribed sequence: a prior
+    // degraded submit seeds the session quarantine -> clear enters a deferred
+    // waitGroupGone -> a new card click queues during the wait -> the wait
+    // resolves false -> the clear returns 'failed' promptly, no Provider run
+    // happens for the clear/queued jobs, and the newest seq is failed.
+    const sessionId = 'sess-p3-clear-on-settled';
+    const session = baseSession({ sessionId, sessionTag: stateFor() });
+    const PGID = 555017;
+    const flush = async (rounds = 12) => { for (let i = 0; i < rounds; i++) await new Promise(r => setTimeout(r, 0)); };
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>(r => { resolve = r; });
+      return { promise, resolve };
+    }
+
+    // Seed the quarantine entry: the seq=1 card submit's group survives SIGKILL.
+    const seedFirst = deferred<{ ok: boolean; timedOut?: boolean; processGroupStillAlive?: boolean; processGroupId?: number }>();
+    const seedRun = vi.fn(() => seedFirst.promise);
+    const patchCard = vi.fn(async () => {});
+    const cardDeps = {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: () => true,
+      getConfig: () => cfg,
+      persist: vi.fn(),
+      run: seedRun,
+      submitEnv: { sleep: async () => {}, patchCard, waitGroupGone: vi.fn(async () => false) },
+    };
+    const clickCard = (option: string) => handleSessionTagCardAction({
+      value: { session_id: sessionId, nonce: session.sessionTag!.nonce, action: SESSION_TAG_PICK_ACTION },
+      option, operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, cardDeps as never);
+
+    clickCard('recA'); // seq=1 seed submit in flight
+    await vi.waitFor(() => expect(seedRun).toHaveBeenCalledOnce());
+    seedFirst.resolve({ ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: PGID });
+    await flush();
+    expect(seedRun).toHaveBeenCalledTimes(1);
+    expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1 });
+
+    // /tag clear bumps to seq=2 (empty path) and blocks at the quarantine gate.
+    let releaseClearWait!: (gone: boolean) => void;
+    const clearWait = vi.fn((_pgid: number) => new Promise<boolean>(r => { releaseClearWait = r; }));
+    const clearRun = vi.fn(async () => ({ ok: true }));
+    const clearPromise = clearSessionTagViaSubmit(session, 'app_1', {
+      getConfig: () => cfg,
+      persist: vi.fn(),
+      submitEnv: { waitGroupGone: clearWait, run: clearRun, patchCard, sleep: async () => {} },
+    });
+    await vi.waitFor(() => expect(clearWait).toHaveBeenCalledWith(PGID));
+    expect(clearRun).not.toHaveBeenCalled();
+
+    // A card click landing during the wait becomes the lane's pending job (seq=3).
+    clickCard('recB');
+    await flush();
+    expect(session.sessionTag!.seq).toBe(3);
+
+    // Group still alive: the drain settles the queued click failed and must
+    // notify the running clear exactly once; the command resolves without the
+    // 240s cap (Vitest's per-test timeout would otherwise bite).
+    releaseClearWait(false);
+    const result = await clearPromise;
+    expect(result).toBe('failed');
+    expect(clearRun).not.toHaveBeenCalled();
+    expect(seedRun).toHaveBeenCalledTimes(1);
+    expect(session.sessionTag).toMatchObject({ seq: 3, failedSeq: 3 });
+    expect(sessionTagSyncStatus(session.sessionTag!)).toBe('failed');
+  }, 15_000);
 });
