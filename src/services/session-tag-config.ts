@@ -1,11 +1,10 @@
 /**
- * bots.json `sessionTag` 字段（会话归属卡）的配置形状与加载校验。
+ * bots.json `sessionTag` 字段（会话归属卡）的共享配置与持久状态。
  *
- * 单独成文件、只依赖 logger：bot-registry 加载时要用它，而运行时逻辑
- * （services/session-tag.ts）依赖卡片构建与命令执行，放进 bot-registry 的
- * import 图会绕出循环。协议说明见 docs-site 的 bots-json 页 `sessionTag` 一节。
+ * Dashboard 浏览器端也读取默认值。服务端加载校验与日志在
+ * session-tag-config-validation.ts，避免把 Node 依赖引入浏览器。
+ * 协议说明见 docs-site 的 bots-json 页 `sessionTag` 一节。
  */
-import { logger } from '../utils/logger.js';
 
 export interface SessionTagConfig {
   /** Explicit opt-in. Missing or false keeps the feature completely off. */
@@ -27,29 +26,6 @@ export const SESSION_TAG_TOGGLE_ACTION = 'session_tag_toggle';
 export const SESSION_TAG_DEFAULT_TIMEOUT_MS = 5_000;
 /** 超时上限：options 命令卡在会话开头，等太久卡片就失去意义。 */
 export const SESSION_TAG_MAX_TIMEOUT_MS = 60_000;
-
-/** 两条命令都是非空字符串才启用；否则整块忽略并告警（不阻断 bot 启动）。 */
-export function normalizeSessionTagConfig(raw: unknown, botLabel = ''): SessionTagConfig | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  const where = `[bot-registry${botLabel ? `:${botLabel}` : ''}] sessionTag`;
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    logger.warn(`${where} ignored: expected an object`);
-    return undefined;
-  }
-  const rec = raw as Record<string, unknown>;
-  const optionsCommand = typeof rec.optionsCommand === 'string' ? rec.optionsCommand.trim() : '';
-  const submitCommand = typeof rec.submitCommand === 'string' ? rec.submitCommand.trim() : '';
-  const enabled = rec.enabled === true;
-  if (enabled && (!optionsCommand || !submitCommand)) {
-    logger.warn(`${where} ignored: enabled sessionTag requires non-empty optionsCommand and submitCommand`);
-    return undefined;
-  }
-  const out: SessionTagConfig = { enabled, optionsCommand, submitCommand };
-  if (typeof rec.timeoutMs === 'number' && Number.isFinite(rec.timeoutMs) && rec.timeoutMs > 0) {
-    out.timeoutMs = Math.min(Math.round(rec.timeoutMs), SESSION_TAG_MAX_TIMEOUT_MS);
-  }
-  return out;
-}
 
 // ─── 持久形状（Session.sessionTag）。放这里是为了让 types.ts 只做 type import。 ───
 

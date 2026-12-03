@@ -1,7 +1,8 @@
 import { getBot } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { parseHookCommand } from './hook-runner.js';
-import { normalizeSessionTagConfig, type SessionTagConfig } from './session-tag-config.js';
+import type { SessionTagConfig } from './session-tag-config.js';
+import { normalizeSessionTagConfig } from './session-tag-config-validation.js';
 
 /** Dashboard-only sessionTag writer. Deliberately outside bot-config-store's
  * CONFIG_FIELDS: chat commands cannot edit executable paths or this switch. */
