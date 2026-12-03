@@ -1006,6 +1006,121 @@ describe('durable Lark session control runtime', () => {
     await store.close();
   });
 
+  it('refreshes the active card at canonical resume commit so a deadline expiring in the readiness-to-commit window reaches the outbox', async () => {
+    // Regression for PR #4093 review blocker: the remote-rebuild readiness
+    // snapshot is built before the canonical commit clears
+    // suppressRecoveryCard. A usage-limit deadline can become ready inside that
+    // window; the suppressed timer patch is intentionally dropped, so the
+    // commit must rebuild the projection before enqueueing the outbox card.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-resume-deadline-window-'));
+    tempDirs.push(dir);
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const closed = session({
+      status: 'closed',
+      closedAt: '2026-10-09T00:01:00.000Z',
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 2,
+        agentThreadId: 'thread-1',
+      },
+    });
+    let persisted: Session = closed;
+    let active: DaemonSession | undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: closed });
+    const resumeSession = vi.fn(async () => {
+      persisted = {
+        ...closed,
+        status: 'active',
+        closedAt: undefined,
+        remoteBackendState: {
+          version: 1,
+          provider: 'test-runner',
+          generation: 3,
+          remoteSessionId: 'compute-2',
+          agentThreadId: 'thread-1',
+        },
+        usageLimit: {
+          limited: true,
+          kind: 'usage',
+          retryReady: false,
+          retryAtMs: 9999,
+          retryLabel: '15:05',
+        },
+      };
+      active = {
+        session: persisted,
+        larkAppId: 'cli_test',
+        chatId: 'oc_chat',
+        streamCardId: 'om_card',
+        suppressRecoveryCard: true,
+        worker: { killed: false },
+        workerReady: true,
+        usageLimit: persisted.usageLimit,
+      } as DaemonSession;
+      return { ok: true as const, ds: active, recoveryPending: true as const };
+    });
+    let activeCardCalls = 0;
+    const buildActiveCard = vi.fn((ds: DaemonSession) => {
+      activeCardCalls += 1;
+      if (activeCardCalls === 1) {
+        // The readiness snapshot is captured while the deadline is still
+        // pending; model the deadline flipping right after that snapshot.
+        if (ds.usageLimit) ds.usageLimit = { ...ds.usageLimit, retryReady: true };
+        return JSON.stringify({ projection: 'readiness-snapshot', retryReady: false });
+      }
+      return JSON.stringify({
+        projection: 'commit-refresh',
+        retryReady: ds.usageLimit?.retryReady === true,
+      });
+    });
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => [persisted],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession,
+      isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
+      buildClosedCard: () => 'closed',
+      buildActiveCard,
+      resumeRefusedText: error => error,
+      resumeReadinessPollMs: 10,
+      resumeReadinessStabilityMs: 0,
+      resumeReadinessTimeoutMs: 1_000,
+      now: () => now,
+      wait: async ms => { now += ms; },
+    });
+    const input = control('resume');
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(active?.suppressRecoveryCard).toBeUndefined();
+    expect(buildActiveCard).toHaveBeenCalledTimes(2);
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const outbox = parseDurableLarkOutboxRecord((await store.readOutbox(`control_update_${digest}`))!);
+    expect(outbox?.target).toMatchObject({ kind: 'update', messageId: 'om_card' });
+    expect(outbox?.content).toContain('"projection":"commit-refresh"');
+    expect(outbox?.content).toContain('"retryReady":true');
+    await facade.stop();
+    await store.close();
+  });
+
   it('durably reports a close residual instead of rendering an ordinary closed card', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-residual-'));
     tempDirs.push(dir);

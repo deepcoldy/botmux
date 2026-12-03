@@ -898,6 +898,25 @@ export function createDurableLarkSessionControlRuntime(
               // after RDS is authoritative; the outbox update below then owns
               // the first active projection.
               active.suppressRecoveryCard = undefined;
+              // The result's cardJson was captured by the readiness wait before
+              // this commit. A usage-limit deadline (or another card state
+              // transition) can land in that window: while suppression was set
+              // the timer-driven patch was intentionally dropped, because the
+              // provisional rebuild must not repaint the canonical closed card.
+              // Rebuild the projection here so the outbox card carries the latest
+              // state instead of the stale readiness snapshot (PR #4093 review).
+              try {
+                const freshCardJson = options.buildActiveCard(active);
+                if (typeof freshCardJson === 'string' && freshCardJson) {
+                  parsed.cardJson = freshCardJson;
+                }
+              } catch (error) {
+                logger.warn(
+                  `[durable-control] resume ${control.sessionId.substring(0, 8)} rebuild active card at commit failed: ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                );
+              }
             }
           }
           const digest = createHash('sha256').update(control.operationId, 'utf8').digest('hex');
