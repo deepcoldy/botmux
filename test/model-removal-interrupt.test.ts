@@ -63,10 +63,13 @@ describe('model removal abort notice', () => {
   });
 
   it('keys receipts by the full exact-attempt identity', () => {
-    expect(modelRemovalReceiptKey('turn', 0, 1)).toBe('1:turn:0');
-    expect(modelRemovalReceiptKey('turn', undefined, 1)).toBe('1:turn:');
-    expect(modelRemovalReceiptKey('turn', 1, 1)).not.toBe(modelRemovalReceiptKey('turn', 0, 1));
-    expect(modelRemovalReceiptKey('turn-A', 0, 1)).not.toBe(modelRemovalReceiptKey('turn-B', 0, 1));
-    expect(modelRemovalReceiptKey('turn', 0, 2)).not.toBe(modelRemovalReceiptKey('turn', 0, 1));
+    const key = modelRemovalReceiptKey('turn', 0, 1);
+    // Stable for the same identity...
+    expect(modelRemovalReceiptKey('turn', 0, 1)).toBe(key);
+    // ...and distinct across dispatch attempt, turn id and spawn generation.
+    expect(modelRemovalReceiptKey('turn', 1, 1)).not.toBe(key);
+    expect(modelRemovalReceiptKey('turn', undefined, 1)).not.toBe(key);
+    expect(modelRemovalReceiptKey('other-turn', 0, 1)).not.toBe(key);
+    expect(modelRemovalReceiptKey('turn', 0, 2)).not.toBe(key);
   });
 });

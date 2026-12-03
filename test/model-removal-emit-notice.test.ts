@@ -107,9 +107,9 @@ describe('model removal abort emit notice', () => {
   });
 
   it('does not rewrite the notice when the removal keypress was never confirmed delivered', () => {
-    // Kimi R1 P2-1: a failed write leaves writeConfirmed:false for retry
-    // bookkeeping; a later native abort (e.g. the human pressed Stop) must
-    // not be attributed to the undelivered automated removal.
+    // A failed write leaves writeConfirmed:false for retry bookkeeping; a
+    // later native abort (e.g. the human pressed Stop) must not be attributed
+    // to the undelivered automated removal.
     const queue = new CodexBridgeQueue(() => 0);
     const turnId = 'om_model_removal_failed';
     const receiptKey = modelRemovalReceiptKey(turnId, 0, 1);
@@ -178,9 +178,9 @@ describe('model removal abort emit notice', () => {
   });
 
   it('an older attempt terminal deletes only its own receipt and keeps a newer attempt receipt', () => {
-    // Kimi R1 P2-2 scenario 2: receipts are keyed by full attempt identity and
-    // terminal cleanup must not delete a newer attempt's entry when an older
-    // attempt's terminal is emitted late.
+    // Receipts are keyed by full attempt identity; terminal cleanup must not
+    // delete a newer attempt's entry when an older attempt's terminal is
+    // emitted late.
     const queue = new CodexBridgeQueue(() => 0);
     const turnId = 'om_model_removal_reuse';
     const oldKey = modelRemovalReceiptKey(turnId, 0, 1);

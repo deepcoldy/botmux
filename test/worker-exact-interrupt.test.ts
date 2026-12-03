@@ -399,10 +399,9 @@ describe('catalog-driven exact worker interrupt', () => {
   });
 
   it('delivers a new dispatch attempt for the same turn id instead of deduping on the old attempt receipt', async () => {
-    // Kimi R1 P2-2 scenario 1: the duplicate guard must compare the full
-    // (turnId, dispatchAttempt, generation) identity. After attempt 0 is
-    // confirmed, attempt 1 of the same logical turn must write the key again
-    // and ACK delivered — not be swallowed as a duplicate of attempt 0.
+    // The duplicate guard must compare the full (turnId, dispatchAttempt,
+    // generation) identity: after attempt 0 is confirmed, attempt 1 of the
+    // same logical turn must write the key again and ACK delivered.
     const h = harness();
     const syncWrite = vi.fn(() => true);
     h.context.sendTermActionOnce = syncWrite;
