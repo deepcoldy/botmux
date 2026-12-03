@@ -730,7 +730,7 @@ import { isNativeReasoningEffort, type NativeReasoningObservation, type AppliedR
 import { readGrokRuntimeObservation } from './services/grok-runtime-observer.js';
 import { readNativeReasoningFooter } from './utils/native-reasoning-footer.js';
 import { turnSendLedgerSessionDir } from './services/turn-send-ledger.js';
-import { prepareCursorUsageJournal } from './services/cursor-usage-hook.js';
+import { cursorHookProcess, isCursorChatId, prepareCursorSessionJournal, prepareCursorUsageJournal, readCursorSessionChatId } from './services/cursor-usage-hook.js';
 import { readySignalLogDir, readySignalLogPath } from './services/ready-signal-log.js';
 import { mtrSessionIdForBotmuxSession } from './adapters/cli/mtr.js';
 import { ompSessionDir } from './adapters/cli/oh-my-pi.js';
@@ -5805,7 +5805,7 @@ function uncollectedStructuredTurnNotice(): string {
  *  wrote one. A bound transcript means the file was located after all (TRAE's
  *  writer-lock fallback): whatever lost the turn then, it was not this. */
 function uncollectedTranscriptFdDenial(): { pid: number; code: string } | undefined {
-  if (codexBridgeRolloutPath) return undefined;
+  if (codexBridgeRolloutPath || (structuredBridgeIs('cursor') && cursorHookChatId)) return undefined;
   const pids = [
     structuredBridgeIs('traex') ? currentTraexObservedPid() : undefined,
     structuredBridgeIs('codex') ? currentCodexObservedPid() : undefined,
@@ -10782,6 +10782,8 @@ function writeCliPidMarker(): void {
           ...(queuedTurns.length > 0 ? { queuedTurns } : {}),
           ...(currentHostSettled.length > 0 ? { settledAbsorbedTurns: currentHostSettled } : {}),
           ...(procStart ? { procStart } : {}),
+          ...(procStart && markerPath === cliPidMarker && typeof cursorHookLaunchId !== 'undefined'
+            ? { cursorHookLaunchId } : {}),
           ...(currentTurnSteerPromoted ? { steerPromotedTurn: true } : {}),
           ...(currentTurnSteerPromoted && currentPromotedAbsorbedTurn && currentPromotedFromTurnId ? {
             promotedAbsorbedTurn: true as const,
@@ -10886,6 +10888,8 @@ function bindCliPidMarker(markerPath: string, pid: number): void {
         const raw = readFileSync(markerPath, 'utf-8');
         if (markerBelongsToLiveProcess(raw, { sessionId: sessionId!, procStart: readProcessStartIdentity(pid) })) {
           const parsed = JSON.parse(raw);
+          if (lastSpawnPersistentReattach && lastInitConfig?.cliId === 'cursor' && !lastInitConfig.adoptMode
+            && isCursorChatId(parsed.cursorHookLaunchId)) cursorHookLaunchId = parsed.cursorHookLaunchId;
           if (parsed.backgroundHeld !== true && typeof parsed.turnId === 'string') previousLiveTurn = {
             turnId: parsed.turnId,
             ...(typeof parsed.dispatchAttempt === 'number' ? { dispatchAttempt: parsed.dispatchAttempt } : {}),
@@ -20732,6 +20736,7 @@ function codexBridgeStartTimer(): void {
         return;
       }
       if (structuredBridgeIs('cursor')) {
+        observeCursorHookChatId();
         // Late-attach: the transcript usually exists at adopt time (the
         // session is already running), so cursorBridgeAttach in setup wins.
         // This covers the rare race where pid→chatId resolved but the JSONL
@@ -20746,7 +20751,7 @@ function codexBridgeStartTimer(): void {
           let path: string | undefined = codexBridgePendingSessionId
             ? findCursorTranscriptByChatId(codexBridgePendingSessionId)
             : undefined;
-          if (!path) {
+          if (!path && !cursorHookChatId) {
             const pid = lastInitConfig?.adoptMode
               ? codexAdoptPendingPid
               : currentCursorObservedPid();
@@ -20761,7 +20766,9 @@ function codexBridgeStartTimer(): void {
               // The spawn observer normally starts the CoT reader; cover the
               // race where the ticker's pid probe binds the transcript first.
               ensureCursorCotReader(path.split('/').slice(-2, -1)[0]);
-              codexBridgeAttach(path, structuredSpawnAttachMode());
+              const chatId = path.split('/').slice(-2, -1)[0];
+              codexBridgeAttach(path, cursorResumeTranscriptMissingAtSpawn && chatId === lastSpawnEffectiveCliSessionId
+                ? 'fresh-empty' : structuredSpawnAttachMode());
             }
           }
         }
@@ -21563,6 +21570,9 @@ function cursorLateAttachMode(path: string): CursorAttachMode {
  *  the transcript is created after /adopt, attach fresh so the first
  *  post-adopt Lark/user turn can still be attributed. */
 let cursorCotReaderChatId: string | undefined;
+let cursorHookLaunchId: string | undefined;
+let cursorHookChatId: string | undefined;
+let cursorResumeTranscriptMissingAtSpawn = false;
 
 /** Start the session-long CoT reader once the Cursor chat's store is known.
  *  Entries arriving with no active botmux turn are dropped by the callback
@@ -21588,7 +21598,7 @@ function ensureCursorCotReader(chatId: string): void {
  *  Called from spawn/observation, adopt and Goal paths. */
 function armCursorCotForTurn(): void {
   if (lastInitConfig?.cliId !== 'cursor') return;
-  let chatId = lastSpawnEffectiveCliSessionId;
+  let chatId = cursorHookChatId ?? lastSpawnEffectiveCliSessionId;
   if (!chatId) {
     const pid = (backend as { cliPid?: number } | null)?.cliPid ?? backend?.getChildPid?.();
     if (pid) chatId = findCursorChatIdByPid(findLaunchedCliPid(pid, 'cursor') ?? pid);
@@ -24580,6 +24590,8 @@ function stopCodexBridge(): void {
   resetThinkingChannel();
   stopAllCursorCot();
   cursorCotReaderChatId = undefined;
+  cursorHookLaunchId = undefined;
+  cursorHookChatId = undefined;
   stopAllAntigravityCot();
   antigravityCotReaderSessionId = undefined;
   stopKimiActivityObserver();
@@ -32762,6 +32774,35 @@ function observeZcodeCliSessionId(): void {
   expiry.unref();
 }
 
+function observeCursorHookChatId(): void {
+  if (cursorHookChatId || !cursorHookLaunchId || !sessionId) return;
+  const rootPid = (backend as { cliPid?: number } | null)?.cliPid ?? backend?.getChildPid?.();
+  if (!rootPid) return;
+  let observedProcess = cursorHookProcess(rootPid);
+  if (!observedProcess) {
+    const leafPid = findLaunchedCliPid(rootPid, 'cursor');
+    if (leafPid) observedProcess = cursorHookProcess(leafPid);
+  }
+  if (!observedProcess) return;
+  const chatId = readCursorSessionChatId(config.session.dataDir, sessionId, cursorHookLaunchId, observedProcess);
+  if (!chatId || !shouldPersistObservedCursorChatId({
+    effectiveResume: lastSpawnEffectiveResume,
+    effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
+    observedChatId: chatId,
+  })) return;
+  cursorHookChatId = chatId;
+  persistCliSessionId(chatId);
+  ensureCursorCotReader(chatId);
+  const path = cursorResumeTranscriptMissingAtSpawn && !codexBridgeRolloutPath ? findCursorTranscriptByChatId(chatId) : undefined;
+  if (path) {
+    codexBridgePendingSessionId = undefined;
+    codexBridgeAttach(path, 'fresh-empty');
+  } else {
+    codexBridgeNotifyCliSessionId(chatId);
+  }
+  log(`Observed Cursor chatId via prompt hook: ${chatId}`);
+}
+
 function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (!shouldObserveCursorChatId({
@@ -32777,6 +32818,7 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   let attempts = 0;
   const maxAttempts = 60; // Cursor may open store.db only after its startup render settles.
   const tick = () => {
+    if (cursorHookChatId) return;
     if (!backend || !shouldObserveCursorChatId({
       cliId: lastInitConfig?.cliId,
       effectiveResume: lastSpawnEffectiveResume,
@@ -37573,7 +37615,8 @@ function attachStructuredBridgeAtSpawn(
       ? 'split-live'
       : spawn.baseline === 'birth-aware'
         ? antigravityLateAttachMode(path)
-        : ids.resume ? 'baseline-existing' : 'fresh-empty';
+        : ids.resume && !(cfg.cliId === 'cursor' && cursorResumeTranscriptMissingAtSpawn)
+          ? 'baseline-existing' : 'fresh-empty';
     codexBridgeAttach(path, mode);
   } else {
     if (sid) codexBridgePendingSessionId = sid;
@@ -42363,6 +42406,22 @@ async function spawnCliBody(
   // daemon socket, route the card back to this thread, and resolve the
   // approver allowlist against session.owner. Missing env → exit 2.
   childEnv.BOTMUX_SESSION_ID = cfg.sessionId;
+  delete childEnv.BOTMUX_CURSOR_LAUNCH_ID;
+  delete perBotInjectEnv.BOTMUX_CURSOR_LAUNCH_ID;
+  cursorHookLaunchId = undefined;
+  cursorHookChatId = undefined;
+  cursorResumeTranscriptMissingAtSpawn = cfg.cliId === 'cursor' && effectiveResume
+    && !!effectiveCliSessionId && !willReattachPersistent && !findCursorTranscriptByChatId(effectiveCliSessionId);
+  if (cfg.cliId === 'cursor' && !cfg.adoptMode && !willReattachPersistent && codexBridgeFallbackActive()) {
+    try {
+      prepareCursorSessionJournal(config.session.dataDir, cfg.sessionId);
+      cursorHookLaunchId = randomUUID();
+      childEnv.BOTMUX_CURSOR_LAUNCH_ID = cursorHookLaunchId;
+      childEnv.SESSION_DATA_DIR ??= config.session.dataDir;
+    } catch (err) {
+      log(`Cursor session journal unavailable: ${String(err)}`);
+    }
+  }
   childEnv.BOTMUX_CHAT_ID = cfg.chatId;
   if (cfg.chatType) childEnv.BOTMUX_CHAT_TYPE = cfg.chatType;
   else delete childEnv.BOTMUX_CHAT_TYPE;
@@ -43377,6 +43436,7 @@ async function spawnCliBody(
       // (--setenv/--unsetenv) so policy == CLI by construction. Ignored on darwin.
       larkCliLinuxStore: canonicalNearestAncestor(resolveLarkCliLinuxStoreDir(process.env.LARKSUITE_CLI_DATA_DIR, lexicalHome)),
       redirectedCliData: willRedirectCliData,
+      cursorSessionJournal: !!cursorHookLaunchId,
       cliDataPaths: willRedirectCliData ? undefined : keepExisting([
         cliAdapter.claudeDataDir,
         claudeDataDir ? `${sandboxHome}/.claude.json` : undefined,

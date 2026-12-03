@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { openDatabaseSyncNow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
 import { readCursorContext, readCursorUsage, resetCursorUsageCacheForTest } from '../src/services/cursor-usage.js';
-import { appendCursorUsage, cursorUsageJournalPath, installCursorUsageHook, parseCursorUsageHook, prepareCursorUsageJournal, runCursorUsageHook } from '../src/services/cursor-usage-hook.js';
+import { appendCursorUsage, cursorUsageJournalPath, installCursorUsageHook, parseCursorUsageHook, prepareCursorSessionJournal, prepareCursorUsageJournal, readCursorSessionChatId, runCursorSessionHook, runCursorUsageHook } from '../src/services/cursor-usage-hook.js';
 import { getSessionTokenUsage, getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
 import { cursorConfigDirForBot } from '../src/services/cursor-paths.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
@@ -244,18 +244,60 @@ describe('Cursor hook installation', () => {
     const path = join(root, 'hooks.json');
     const user = { command: 'my-user-hook', timeout: 9 };
     writeFileSync(path, JSON.stringify({ version: 1, custom: 'keep', hooks: { stop: [user], beforeSubmitPrompt: [user] } }));
-    installCursorUsageHook(path, 'old __cursor-usage-v1');
-    installCursorUsageHook(path, 'new __cursor-usage-v1');
+    installCursorUsageHook(path, 'old __cursor-usage-v1', 'old __cursor-session-v1');
+    installCursorUsageHook(path, 'new __cursor-usage-v1', 'new __cursor-session-v1');
     const saved = JSON.parse(readFileSync(path, 'utf8'));
-    expect(saved.custom).toBe('keep'); expect(saved.hooks.beforeSubmitPrompt).toEqual([user]);
+    expect(saved.custom).toBe('keep');
+    expect(saved.hooks.beforeSubmitPrompt).toEqual([user, { command: 'new __cursor-session-v1', timeout: 5 }]);
     expect(saved.hooks.stop).toEqual([user, { command: 'new __cursor-usage-v1', timeout: 5, loop_limit: null }]);
     const mtime = statSync(path).mtimeMs;
-    installCursorUsageHook(path, 'new __cursor-usage-v1'); expect(statSync(path).mtimeMs).toBe(mtime);
+    installCursorUsageHook(path, 'new __cursor-usage-v1', 'new __cursor-session-v1');
+    expect(statSync(path).mtimeMs).toBe(mtime);
   });
 
   it.each(['bad json', '[]', '{"version":2}', '{"hooks":[]}', '{"hooks":{"stop":{}}}'])('preserves unsupported user configuration %s', content => {
     const path = join(root, 'hooks.json'); writeFileSync(path, content);
     expect(() => installCursorUsageHook(path, 'cmd __cursor-usage-v1')).toThrow();
     expect(readFileSync(path, 'utf8')).toBe(content);
+  });
+});
+
+describe('Cursor prompt hook chat identity', () => {
+  const owner = { pids: [101, 15], start: '12345' };
+  const report = (chatId: string, launchId: string, event = 'beforeSubmitPrompt', caller = owner) =>
+    runCursorSessionHook(Readable.from([JSON.stringify({
+      hook_event_name: event, conversation_id: chatId, prompt: 'must not be persisted',
+    })]), { SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sid, BOTMUX_CURSOR_LAUNCH_ID: launchId }, () => caller);
+
+  it('keeps reports from overlapping launches and selects only the current launch', async () => {
+    prepareCursorSessionJournal(dataDir, sid);
+    await report(other, other);
+    expect(readCursorSessionChatId(dataDir, sid, generation, owner)).toBeUndefined();
+    await report(chat, generation);
+    await report(other, other);
+    await report(chat, generation);
+    expect(readCursorSessionChatId(dataDir, sid, generation, owner)).toBe(chat);
+    expect(readCursorSessionChatId(dataDir, 'unrelated-session', generation, owner)).toBeUndefined();
+    const raw = readFileSync(join(dataDir, 'cursor-session', `${sid}.jsonl`), 'utf8');
+    expect(raw.trim().split('\n')).toHaveLength(2);
+    expect(raw).not.toContain('must not be persisted');
+  });
+
+  it('ignores a nested Cursor sharing the launch env and rejects reused PIDs', async () => {
+    prepareCursorSessionJournal(dataDir, sid);
+    await report(chat, generation, 'beforeSubmitPrompt', { pids: [15], start: owner.start });
+    await report(other, generation, 'beforeSubmitPrompt', { pids: [102], start: owner.start });
+    expect(readCursorSessionChatId(dataDir, sid, generation, owner)).toBe(chat);
+    expect(readCursorSessionChatId(dataDir, sid, generation, { ...owner, start: '45678' })).toBeUndefined();
+  });
+
+  it('ignores malformed callbacks and never creates a session journal itself', async () => {
+    await report(chat, generation);
+    const path = join(dataDir, 'cursor-session', `${sid}.jsonl`);
+    expect(existsSync(path)).toBe(false);
+    prepareCursorSessionJournal(dataDir, sid);
+    await report('../invalid', generation);
+    await report(chat, generation, 'stop');
+    expect(readCursorSessionChatId(dataDir, sid, generation, owner)).toBeUndefined();
   });
 });

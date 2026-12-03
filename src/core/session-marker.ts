@@ -96,7 +96,7 @@ function systemPsBin(): string | undefined {
   return undefined;
 }
 
-function readParentPid(pid: number): number | undefined {
+export function readParentPid(pid: number): number | undefined {
   if (process.platform === 'linux') {
     try {
       const fields = procStatFieldsAfterComm(readFileSync(`/proc/${pid}/stat`, 'utf8'));
