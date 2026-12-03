@@ -11,6 +11,7 @@ import {
   PromptInjectionSection,
   QuotaFallbackChainSection,
   ReplyDeliverySection,
+  SessionTagSection,
   StartupCommandsSection,
   startupCommandsAgentDrift,
   zeroPromptSupportedFor,
@@ -460,5 +461,70 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
 
     act(() => { renderer.update(element('app_b', '默认文案')); });
     expect(seedInput().props.value).toBe('默认文案');
+  });
+});
+
+describe('SessionTagSection related-topics switch', () => {
+  function renderSection(bot: Record<string, unknown>) {
+    const calls: Array<{ url: string; body?: any }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: any, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(init.body as string) : undefined;
+      calls.push({ url: String(url), body });
+      return { ok: true, status: 200, json: async () => ({ ok: true, sessionTag: body }) };
+    }));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(SessionTagSection, {
+        bot: { larkAppId: 'cli_session_tag_ui', ...bot } as any,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+    const relatedToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-session-related-topics' });
+    const masterToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-session-tag' });
+    const saveButton = () => renderer.root.findByProps({ 'data-action': 'save-session-tag' });
+    return { renderer, patchBot, calls, relatedToggle, masterToggle, saveButton };
+  }
+
+  it('shows the saved related-topics value and disables the sub-switch while the master switch is off', () => {
+    const h = renderSection({
+      sessionTag: { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000, relatedTopicsHint: true },
+    });
+    expect(h.masterToggle().props.checked).toBe(false);
+    expect(h.relatedToggle().props.checked).toBe(true);
+    expect(h.relatedToggle().props.disabled).toBe(true);
+  });
+
+  it('persists relatedTopicsHint when turned on and patches the row from the daemon echo', async () => {
+    const h = renderSection({
+      sessionTag: { enabled: true, optionsCommand: '/opt/session_tag.py options', submitCommand: '/opt/session_tag.py submit', timeoutMs: 4000 },
+    });
+    expect(h.relatedToggle().props.checked).toBe(false);
+    expect(h.relatedToggle().props.disabled).toBe(false);
+    await act(async () => { h.relatedToggle().props.onChange({ currentTarget: { checked: true } }); });
+    expect(h.relatedToggle().props.checked).toBe(true);
+    await act(async () => { await h.saveButton().props.onClick(); });
+    const puts = h.calls.filter(call => call.url.endsWith('/api/bots/cli_session_tag_ui/session-tag'));
+    expect(puts).toHaveLength(1);
+    expect(puts[0].body).toMatchObject({
+      enabled: true,
+      relatedTopicsHint: true,
+      optionsCommand: '/opt/session_tag.py options',
+      submitCommand: '/opt/session_tag.py submit',
+      timeoutMs: 4000,
+    });
+    expect(h.patchBot).toHaveBeenCalledWith('cli_session_tag_ui', {
+      sessionTag: expect.objectContaining({ relatedTopicsHint: true }),
+    });
+  });
+
+  it('sends relatedTopicsHint false when the sub-switch is unchecked', async () => {
+    const h = renderSection({
+      sessionTag: { enabled: true, optionsCommand: 'options-cmd', submitCommand: 'submit-cmd', timeoutMs: 5000, relatedTopicsHint: true },
+    });
+    await act(async () => { h.relatedToggle().props.onChange({ currentTarget: { checked: false } }); });
+    await act(async () => { await h.saveButton().props.onClick(); });
+    expect(h.calls.at(-1)?.body).toMatchObject({ enabled: true, relatedTopicsHint: false });
   });
 });

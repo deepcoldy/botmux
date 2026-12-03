@@ -786,7 +786,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 
 已建立的话题索引会同步这个选择路径。`botmux topic search --tag proj-a` 不带关键词时按最近活跃时间列出 `proj-a` 及其子路径下的话题；加 `--exact-tag` 只保留完整路径完全相同的话题，加 `--exclude-anchor <anchor>` 排除当前话题。也可以同时提供正文关键词以及 `--since`、`--until`、`--bot`、`--limit`、`--format`。权限域过滤仍然先生效，标签不会扩大可见范围。
 
-关联话题目录提示默认关闭。只有同时显式设置 `"enabled": true` 和 `"relatedTopicsHint": true`，才会在新会话首轮或标签首次设置、变更后的下一轮尝试注入一次。目录最多 5 条、整块最多 1200 字，只含标题、anchor、open/closed 状态和最近活跃时间，不含历史正文；需要详情时再按提示运行 `botmux topic show` 或 `botmux topic search`。它低于白板、发送者、提及等核心块的优先级，空间不足会先减条数再整块省略。`promptInjection: "none"`、会议接收会话和不可见权限域一律跳过；无论是否开启个人助理模式，带 `assistantOwnerOpenId` 的私有会话都只对相同 owner 的当前会话可见，个人助理模式还要求当前会话必须有 owner，并只查同一 `assistantOwnerOpenId` 的话题。
+关联话题目录提示默认关闭。只有同时显式设置 `"enabled": true` 和 `"relatedTopicsHint": true`，才会在新会话首轮或标签首次设置、变更后的下一轮尝试注入一次。目录最多 5 条、整块最多 1200 字，只含标题、anchor、open/closed 状态和最近活跃时间，不含历史正文；需要详情时再按提示运行 `botmux topic show` 或 `botmux topic search`。它低于白板、发送者、提及等核心块的优先级，空间不足会先减条数再整块省略。`promptInjection: "none"`、会议接收会话和不可见权限域一律跳过；无论是否开启个人助理模式，带 `assistantOwnerOpenId` 的私有会话都只对相同 owner 的当前会话可见，个人助理模式还要求当前会话必须有 owner，并只查同一 `assistantOwnerOpenId` 的话题。该开关在 Dashboard「Bot 配置 → 消息卡片 → 会话归属标签卡」Section 内（命令与超时下方的「关联话题目录提示」），需先启用上方的标签卡总开关；也可以直接在 `bots.json` 配置。
 
 ## 主动开工
 
