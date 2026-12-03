@@ -36,10 +36,24 @@ function stateFor(larkAppId: string): GateState {
   return state;
 }
 
-function waitUntilOpen(state: GateState): Promise<void> {
-  return state.mutating
-    ? new Promise(resolve => state.openWaiters.push({ wake: resolve }))
-    : Promise.resolve();
+function waitUntilOpen(state: GateState, signal?: AbortSignal): Promise<void> {
+  if (!state.mutating || signal?.aborted) return Promise.resolve();
+  if (!signal) return new Promise(resolve => state.openWaiters.push({ wake: resolve }));
+  return new Promise(resolve => {
+    const waiter: GateWaiter = {
+      wake: () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+    };
+    function onAbort(): void {
+      const index = state.openWaiters.indexOf(waiter);
+      if (index !== -1) state.openWaiters.splice(index, 1);
+      waiter.wake();
+    }
+    state.openWaiters.push(waiter);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function waitUntilDrained(state: GateState): Promise<void> {
@@ -169,10 +183,13 @@ function waitUntilBefore(
   });
 }
 
+/** Cancellation removes a queued waiter. An admitted action retains its lease. */
 export async function withBotTurnAdmission<T>(
   larkAppId: string,
   action: () => Promise<T> | T,
+  cancellation?: { signal: AbortSignal; onAbort: () => T },
 ): Promise<T> {
+  if (cancellation?.signal.aborted) return cancellation.onAbort();
   // A mutation already owns the bot exclusively. Re-entering an admission
   // boundary from that mutation must not wait for the gate it owns.
   const inheritedMutation = mutationContext.getStore()?.get(larkAppId);
@@ -187,7 +204,10 @@ export async function withBotTurnAdmission<T>(
   const state = stateFor(larkAppId);
   // A mutation may finish and another queued mutation may close the gate again
   // before this continuation runs, so re-check after every wake.
-  while (state.mutating) await waitUntilOpen(state);
+  while (state.mutating) {
+    await waitUntilOpen(state, cancellation?.signal);
+    if (cancellation?.signal.aborted) return cancellation.onAbort();
+  }
   state.activeAdmissions++;
   const lease: AdmissionLease = {
     active: true,

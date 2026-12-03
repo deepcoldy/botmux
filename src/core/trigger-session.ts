@@ -43,6 +43,7 @@ import {
   getCurrentCliVersion,
   getDaemonBootId,
   hasQueuedActivationAdmissionGate,
+  hasUnacceptedCliInput,
   sendWorkerInput,
   setActiveSessionIfActive,
   withActiveSessionKeyLock,
@@ -58,6 +59,7 @@ import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
 import type { CliTurnPayload } from '../types.js';
 import { withBotTurnAdmission } from './bot-turn-mutation-gate.js';
+import { configuredFreshBootstrapLimit, configuredFreshBootstrapRelease, createFreshBootstrapWindow, type FreshBootstrapPermit } from './fresh-bootstrap-window.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
@@ -71,6 +73,8 @@ export interface TriggerSessionDeps {
    *  from outside (core/turn-origin isExternallySubmittedTriggerSource).
    *  Internal relays calling triggerSessionTurn directly never set it. */
   externalRequest?: boolean;
+  /** Only the validated ordinary HTTP route supplies this cancellation signal. */
+  freshBootstrapSignal?: AbortSignal;
   /** Set by the signed webhook's dedicated host IPC route. */
   verifiedUserWebhook?: boolean;
   webhookCredentialProof?: string;
@@ -89,6 +93,8 @@ export interface TriggerSessionInternalOptions {
    * Public trigger JSON cannot supply this callback. */
   validateBeforeDispatch?: () => void;
   stableTurnId?: string;
+  freshBootstrapPermit?: FreshBootstrapPermit;
+  freshBootstrapReplayOnly?: true;
   /** Trusted dashboard listener execution; never accepted from the public trigger API. */
   messageListenerRun?: import('./message-listener-silence.js').SilentMessageListenerRun;
   messageListenerAutoClose?: boolean;
@@ -1386,6 +1392,10 @@ async function dispatchSessionTurn(
     }
   }
 
+  // A reserved lease seen before the Bot gate can disappear during an earlier
+  // request's rollback. This path may replay or conflict, but cannot create.
+  if (internal?.freshBootstrapReplayOnly) return bootstrapRetryResponse();
+
   // ── Turn-level idempotency (follow-up async append; validator guarantees the
   // shape: target.sessionId set, asyncReturnSessionId, no wait/dryRun, and
   // mutually exclusive with the fresh-session idempotencyKey above) ──
@@ -2370,6 +2380,7 @@ async function dispatchSessionTurn(
   // check and then have this trigger overwrite it.
   const key = sessionKey(anchor, larkAppId);
   const claim = await withActiveSessionKeyLock(deps.activeSessions, key, () => {
+    if (internal?.freshBootstrapPermit && deps.freshBootstrapSignal?.aborted) return { kind: 'aborted' as const };
     const current = deps.activeSessions.get(key);
     if (current) return { kind: 'existing' as const, ds: current };
 
@@ -2485,6 +2496,7 @@ async function dispatchSessionTurn(
     return { kind: 'created' as const, ds: newDs };
   });
 
+  if (claim.kind === 'aborted') return bootstrapRetryResponse();
   if (claim.kind === 'existing') return deliverToExisting(claim.ds);
   if (claim.kind === 'refused') {
     return {
@@ -2946,8 +2958,31 @@ async function dispatchSessionTurn(
         ? triggerId
         : { turnId: triggerId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}), ...(atMostOnce ? { atMostOnce: true } : {}) };
       let admissionResponse: TriggerResponse | undefined;
+      const freshBootstrap = internal?.freshBootstrapPermit;
+      freshBootstrap?.beginLaunch(session.sessionId, () => {
+        const pending = newDs.asyncTriggerResults?.get(triggerId);
+        if (activeBySessionId(deps.activeSessions, session.sessionId) !== newDs || pending?.status !== 'pending') return;
+        try {
+          asyncTriggerStore.recordTerminalFailureStrict(session.sessionId, triggerId, Date.now(), larkAppId, 'fresh_bootstrap_start_expired');
+          newDs.asyncTriggerResults?.delete(triggerId);
+          newDs.idempotentAsyncTurns?.delete(triggerId);
+          disarmTriggerFinalSuppression(newDs, triggerId);
+        } catch (error) {
+          logger.warn(`[${session.sessionId.slice(0, 8)}] Could not persist expired deferred Claude bootstrap: ${String(error)}`);
+        }
+      }, worker => {
+        if (deps.activeSessions.get(key) !== newDs || newDs.worker !== worker
+          || newDs.session.status !== 'active' || newDs.lastScreenStatus !== 'idle'
+          || (newDs.backgroundTaskCount ?? 0) > 0 || hasUnacceptedCliInput(newDs)) return false;
+        const result = newDs.asyncTriggerResults?.get(triggerId);
+        if (result?.status === 'pending' && !newDs.settledHttpTerminalTurns?.has(triggerId)) return false;
+        const terminal = asyncTriggerStore.lookupStrict(session.sessionId, triggerId);
+        return terminal?.ownerLarkAppId === larkAppId && terminal.result.status !== 'pending';
+      });
       forkWorker(newDs, promptInput, forkArg, httpVirtual ? {
+        ...(freshBootstrap ? { freshBootstrap } : {}),
         onAdmission(admission) {
+          if (admission !== 'deferred') freshBootstrap?.releaseUnstarted(admission === 'accepted' ? 'no-fork' : 'rejected');
           const pending = newDs.asyncTriggerResults?.get(triggerId);
           if (pending?.status !== 'pending') return;
           if (admission === 'deferred') pending.awaitingWorkerAdmission = true;
@@ -2971,6 +3006,7 @@ async function dispatchSessionTurn(
       releaseInitialReservation();
       if (admissionResponse) return freshAdmissionPostResponse(admissionResponse, idempotencyKey);
     } catch (err) {
+      internal?.freshBootstrapPermit?.releaseUnstarted('rejected');
       // The ONLY thing that lets us honestly report a terminal `failed` is a
       // DURABLE failed record (that is what trigger-result reads). If the strict
       // write itself fails (disk full/EIO), we must NOT claim `state:failed` —
@@ -3052,11 +3088,46 @@ async function dispatchSessionTurn(
   };
 }
 
+let freshBootstrapWindow: ReturnType<typeof createFreshBootstrapWindow> | undefined;
+
+function bootstrapRetryResponse(): TriggerResponse {
+  return { ok: false, errorCode: 'trigger_failed', error: 'Claude startup queue unavailable; retry the same key', retryable: true };
+}
+
 export async function triggerSessionTurn(
   req: TriggerRequest,
   deps: TriggerSessionDeps,
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
+  const limit = configuredFreshBootstrapLimit();
+  const signal = deps.freshBootstrapSignal;
+  const key = req.options?.idempotencyKey?.trim();
+  let permit: FreshBootstrapPermit | undefined;
+  if (limit && signal && key && !internal && !isNativeGatewayCoreProcess() && req.target.kind === 'turn'
+    && !req.target.sessionId && !req.target.chatId && !req.target.rootMessageId
+    && !req.actor && !req.runAs && req.source.type !== 'headless'
+    && req.options?.asyncReturnSessionId && !req.options.waitForFinalOutput && !req.options.dryRun) {
+    const bot = getBot(deps.larkAppId).config;
+    if (bot.apiOnly === true && bot.cliId === 'claude-code') {
+      const canUseCanonicalPath = () => {
+        try {
+          const existing = idempotencyStore.lookup(deps.larkAppId, key);
+          return existing !== undefined && (existing.state !== 'reserved' || existing.ownerBootId === getDaemonBootId());
+        } catch {
+          return true; // Canonical idempotency admission reports unreadable evidence.
+        }
+      };
+      freshBootstrapWindow ??= createFreshBootstrapWindow(limit, configuredFreshBootstrapRelease());
+      const outcome = await freshBootstrapWindow.reserve(signal, () => Buffer.byteLength(JSON.stringify(req)), canUseCanonicalPath);
+      if (outcome.kind === 'aborted' || outcome.kind === 'busy') return bootstrapRetryResponse();
+      if (outcome.kind === 'granted') {
+        permit = outcome.permit;
+        internal = { freshBootstrapPermit: permit };
+      } else if (outcome.kind === 'canonical') {
+        internal = { freshBootstrapReplayOnly: true };
+      }
+    }
+  }
   const result = await withBotTurnAdmission(
     deps.larkAppId,
     () => {
@@ -3082,7 +3153,8 @@ export async function triggerSessionTurn(
           },
         }));
     },
-  );
+    permit && signal ? { signal, onAbort: bootstrapRetryResponse } : undefined,
+  ).finally(() => permit?.releaseIfUnused());
   // Echo the steer AUTHORIZATION at the single response chokepoint (the many
   // buildAsyncQueuedResponse sites stay untouched). Skip an idempotent REUSE:
   // nothing was dispatched on this call, so the echo must not claim it was.

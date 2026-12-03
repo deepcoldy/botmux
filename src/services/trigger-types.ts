@@ -207,6 +207,8 @@ export type AsyncTriggerState = 'running' | 'completed' | 'failed' | 'interrupte
 
 export interface TriggerResponse {
   ok: boolean;
+  /** This dispatch crossed no durable attempt barrier and can be retried. */
+  retryable?: true;
   actor?: 'owner';
   triggerId?: string;
   action?: TriggerAction;
