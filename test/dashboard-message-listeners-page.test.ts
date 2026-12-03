@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageListenersPage } from '../src/dashboard/web/message-listeners-page.js';
 import { pendingLeavePrompt } from '../src/dashboard/web/leave-guard.js';
 import { ui } from '../src/dashboard/web/ui.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -205,6 +206,22 @@ describe('message-listener page', () => {
     await act(async () => { renderer.unmount(); });
   });
 
+  it('keeps the inherited exclusion summary on the saved rule until the global draft is saved', async () => {
+    mockApi({ global: savedGlobal({ contentPolicy: { excludeKeywords: ['saved_noise'] } }) });
+    const renderer = await renderPage();
+    try {
+      const summary = () => text(byClass(renderer.root, 'message-listener-inherit-summary')[0]!);
+      act(() => editorOf(renderer.root, 'global').props.onContentPolicyPatch({ excludeKeywords: ['draft_noise'] }));
+      expect(summary()).toContain('saved_noise');
+      expect(summary()).not.toContain('draft_noise');
+      await click(globalSave(renderer.root));
+      expect(summary()).toContain('draft_noise');
+      expect(summary()).not.toContain('saved_noise');
+    } finally {
+      await act(async () => renderer.unmount());
+    }
+  });
+
   it('selects and removes identity keywords through the rendered controls and saves stable IDs', async () => {
     const requests = mockApi({ global: savedGlobal({ contentPolicy: { includeKeywords: ['ask'], includeMentionedOpenIds: ['ou_not_in_sample'], matchMode: 'all' } }) });
     const renderer = await renderPage();
@@ -225,6 +242,28 @@ describe('message-listener page', () => {
     await click(globalSave(root));
     expect(puts(requests, GLOBAL_URL).at(-1)?.body.contentPolicy).toEqual({ includeKeywords: ['ask'], matchMode: 'all' });
     await act(async () => { renderer.unmount(); });
+  });
+
+  it('edits and reloads hard exclusion keywords in group custom settings without dropping positive keywords', async () => {
+    const requests = mockApi();
+    const renderer = await renderPage();
+    const root = renderer.root;
+    await click(groupItem(root, 'Custom group'));
+    const editor = () => editorOf(root, 'group');
+    const contentFields = () => byClass(editor(), 'roles-listener-content-policy')[0]!.findAllByType('textarea');
+    const field = () => contentFields()[1]!;
+    act(() => field().props.onChange({ currentTarget: { value: ' 测试,RECOVERED\n测试' } }));
+    act(() => editor().props.onContentPolicyPatch({ matchMode: 'all' }));
+    await click(groupSave(root));
+    const url = `/api/group-message-listeners/${BOT}/${CUSTOM}`;
+    expect(puts(requests, url).at(-1)?.body.listener.contentPolicy).toEqual({ includeKeywords: ['bug'], excludeKeywords: ['测试', 'RECOVERED'], matchMode: 'all' });
+    await click(groupItem(root, 'Inherit group'));
+    await click(groupItem(root, 'Custom group'));
+    expect(field().props.value).toBe('测试\nRECOVERED');
+    act(() => contentFields()[0]!.props.onChange({ currentTarget: { value: '' } }));
+    await click(groupSave(root));
+    expect(puts(requests, url).at(-1)?.body.listener.contentPolicy).toEqual({ excludeKeywords: ['测试', 'RECOVERED'] });
+    await act(async () => renderer.unmount());
   });
 
   it('cannot select the previous Bot identity while the new Bot roster is loading', async () => {
@@ -611,6 +650,26 @@ describe('localization', () => {
     act(() => { ui.setLocale('zh'); });
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it.each((['zh', 'en'] as const).flatMap(locale => [
+    { locale, contentPolicy: { includeKeywords: ['signal_one', 'signal_two'] } },
+    { locale, contentPolicy: { excludeKeywords: ['noise_one', 'noise_two'] } },
+    { locale, contentPolicy: { includeKeywords: ['signal_one'], excludeKeywords: ['noise_one'] } },
+    { locale, contentPolicy: { includeKeywords: [], excludeKeywords: [] } },
+  ]))('shows saved inclusion and exclusion terms in the inherited summary: $locale $contentPolicy', async ({ locale, contentPolicy }) => {
+    act(() => ui.setLocale(locale));
+    mockApi({ global: savedGlobal({ contentPolicy }) });
+    const renderer = await renderPage();
+    try {
+      const summary = text(byClass(renderer.root, 'message-listener-inherit-summary')[0]!);
+      const terms = [...(contentPolicy.includeKeywords ?? []), ...(contentPolicy.excludeKeywords ?? [])];
+      for (const term of terms) expect(summary).toContain(term);
+      const noFilter = createDashboardTranslator(locale)('listeners.noKeywords');
+      expect(summary.includes(noFilter)).toBe(terms.length === 0);
+    } finally {
+      await act(async () => renderer.unmount());
+    }
   });
 
   it('renders every page string in English, both tabs and every group state', async () => {

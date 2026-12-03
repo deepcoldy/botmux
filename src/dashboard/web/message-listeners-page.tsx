@@ -648,9 +648,14 @@ export function MessageListenersPage() {
                       <p>{savedGlobal.enabled
                         ? tr('listeners.inheritSummary', {
                           reply: tr(savedGlobal.replyPolicy?.mode === 'none' ? 'listeners.replyNone' : savedGlobal.replyPolicy?.mode === 'chat' ? 'listeners.replyChat' : 'listeners.replyThread'),
-                          keywords: savedGlobal.contentPolicy?.includeKeywords?.length
-                            ? tr('listeners.keywords', { keywords: savedGlobal.contentPolicy.includeKeywords.join(tr('listeners.listSeparator')) })
-                            : tr('listeners.noKeywords'),
+                          keywords: [
+                            ...(savedGlobal.contentPolicy?.includeKeywords?.length
+                              ? [tr('listeners.keywords', { keywords: savedGlobal.contentPolicy.includeKeywords.join(tr('listeners.listSeparator')) })]
+                              : []),
+                            ...(savedGlobal.contentPolicy?.excludeKeywords?.length
+                              ? [tr('listeners.excludeKeywords', { keywords: savedGlobal.contentPolicy.excludeKeywords.join(tr('listeners.listSeparator')) })]
+                              : []),
+                          ].join(' · ') || tr('listeners.noKeywords'),
                         })
                         : tr('listeners.inheritOffHint')}</p>
                       <button type="button" className="message-listener-link" onClick={() => setTab('global')}>{tr(savedGlobal.enabled ? 'listeners.viewGlobal' : 'listeners.enableGlobal')} →</button>
