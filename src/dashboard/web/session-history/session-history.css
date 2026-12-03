@@ -1164,6 +1164,12 @@
   font-size: 12px;
 }
 
+.fh-card-input-box.has-value {
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .fh-card-note {
   display: flex;
   flex-wrap: wrap;
@@ -1461,4 +1467,11 @@
     min-width: 0;
     width: 100%;
   }
+}
+
+
+.history-page-error {
+  padding: 8px 16px;
+  color: var(--fh-hdr-orange-fg);
+  background: var(--fh-hdr-orange-bg);
 }

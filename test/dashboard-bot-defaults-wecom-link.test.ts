@@ -11,8 +11,8 @@ import React from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const toastSpy = vi.hoisted(() => vi.fn());
-vi.mock('../src/dashboard/web/toast.js', () => ({ toast: toastSpy, ToastStack: () => null }));
+const toastSpy = vi.fn();
+vi.mock('../src/dashboard/web/toast.js', () => ({ toast: (...a: any[]) => toastSpy(...a), ToastStack: () => null }));
 // 配置页里「等页面画完再做」的可选探测（模型列表等）也走 requestAnimationFrame；这里的 frames 只用来
 // 观察深链落点，所以让那类探测直接执行，不占用 frames。
 vi.mock('../src/dashboard/web/deferred-task.js', () => ({

@@ -32,9 +32,6 @@ import type { DaemonSession } from '../src/core/types.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
-const fixtureConfig = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return fixtureConfig.dataDir; } } } }));
-
 /** The default live-worker cap: a restart re-attaching that many sessions. */
 const LIVE_WORKER_CAP = 30;
 /** What one worker message costs a daemon that is restoring every session. */
@@ -44,12 +41,14 @@ const directories: string[] = [];
 const handles: Array<{ close(): void }> = [];
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const handle of handles.splice(0)) try { handle.close(); } catch { /* already closed */ }
   for (const data of directories.splice(0)) rmSync(data, { recursive: true, force: true });
 });
 
 function scratch(): string {
   const data = mkdtempSync(join(tmpdir(), 'reservation-late-')); directories.push(data);
+  vi.stubEnv('SESSION_DATA_DIR', data);
   return data;
 }
 
@@ -117,7 +116,7 @@ function exitingWorker(data: string, pendingMessages: unknown[], tookPredecessor
 describe('a CLI start waiting on the daemon to confirm its runtime reservation', () => {
   it('the re-attach that lands at the live-worker cap, answered last by a busy daemon, still starts its CLI', async () => {
     vi.useFakeTimers();
-    const data = scratch(); fixtureConfig.dataDir = data;
+    const data = scratch();
     const store = new SessionContractStore(data, 'cli_reservation_test'); handles.push(store);
     const daemon = busyDaemon(DAEMON_MS_PER_MESSAGE);
     const workers = Array.from({ length: LIVE_WORKER_CAP }, (_, i) => reattachingWorker(store, i + 1, daemon));
@@ -137,7 +136,7 @@ describe('a CLI start waiting on the daemon to confirm its runtime reservation',
 
   it('a start the daemon never answers fails at the deadline as a transient startup failure, not as superseded', async () => {
     vi.useFakeTimers();
-    const data = scratch(); fixtureConfig.dataDir = data;
+    const data = scratch();
     const store = new SessionContractStore(data, 'cli_reservation_test'); handles.push(store);
     const worker = reattachingWorker(store, 1, () => undefined);
     const failure = worker.start().then(() => undefined, (error: unknown) => error);
