@@ -123,6 +123,7 @@ import {
   writeManagedOriginAttestationProof,
 } from './managed-origin-attestation.js';
 import * as sessionStore from '../services/session-store.js';
+import { sessionTagSnapshot } from '../services/session-tag.js';
 import { applySessionRowCommand } from '../services/session-commands.js';
 import { cliSupportsNativeUsage } from '../services/transcript-resolver.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
@@ -479,6 +480,7 @@ import { locateLimiter } from './dashboard-locate.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from './session-owner-reminder.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../services/long-task-reminder-policy.js';
 import { updateLongTaskReminderConfig } from '../services/long-task-reminder-config-store.js';
+import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
 import {
   selectIdleSuspendCandidates,
   suspendSelectedIdleCandidatesAfterTurnDrain,
@@ -1674,6 +1676,8 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   if (method === 'POST' && /^\/api\/sessions\/[^/]+\/prompt-ctx\/claim$/.test(pathname)) return true;
   if (method === 'POST' && /^\/api\/sessions\/[^/]+\/native-subagent-runtime$/.test(pathname)) return true;
   if (method === 'POST' && pathname === '/api/hooks/emit') return true;
+  // Read-only tag readback authenticates the exact session in its handler.
+  if (method === 'GET' && pathname === '/api/session-tag') return true;
   if (method === 'POST' && pathname === '/api/attention') return true;
   // A sandboxed report cannot read the host HMAC secret. This narrow route
   // validates the current session's rotating capability, binds the dispatch
@@ -2815,6 +2819,34 @@ ipcRoute('GET', OBSERVE_TERMINAL_TAIL_ROUTE, async (req, res, params) => {
   const tail = ds ? await readWorkerObserveTerminalTail(ds, lines) : undefined;
   if (tail === undefined) return jsonRes(res, 503, { error: 'terminal_tail_unavailable' });
   jsonRes(res, 200, { lines: tail });
+});
+
+ipcRoute('GET', '/api/session-tag', (req, res) => {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const sessionId = url.searchParams.get('sessionId') ?? '';
+  const ds = sessionId ? findActiveBySessionId(sessionId) : undefined;
+  const trustedHost = isTrustedHostIpcRequest(req);
+  const session = ds?.session ?? (trustedHost && sessionId ? sessionStore.getOwnedSession(sessionId) : undefined);
+  const attemptHeader = req.headers['x-botmux-origin-attempt'];
+  const parsedAttempt = typeof attemptHeader === 'string' ? Number(attemptHeader) : NaN;
+  const decision = authorizeSessionScopedIpc({
+    trustedHost,
+    sessionExists: !!ds || (trustedHost && !!session),
+    receiverSession: !!ds?.session.vcMeetingReceiver,
+    allowReceiver: true,
+    sessionId,
+    liveOrigin: ds?.managedTurnOrigin,
+    claimedCapability: typeof req.headers['x-botmux-origin-capability'] === 'string'
+      ? req.headers['x-botmux-origin-capability'] : undefined,
+    claimedTurnId: typeof req.headers['x-botmux-origin-turn-id'] === 'string'
+      ? req.headers['x-botmux-origin-turn-id'] : undefined,
+    claimedDispatchAttempt: Number.isSafeInteger(parsedAttempt) && parsedAttempt > 0 ? parsedAttempt : undefined,
+  });
+  if (!decision.ok) return jsonRes(res, 403, { ok: false, error: decision.error });
+  if (!session || !cachedLarkAppId || session.larkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 404, { ok: false, error: 'session_not_found' });
+  }
+  return jsonRes(res, 200, { ok: true, sessionId, sessionTag: sessionTagSnapshot(session) });
 });
 
 ipcRoute('GET', '/api/sessions/:sessionId', (_req, res, params) => {
@@ -13326,6 +13358,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     idleSuspendMinutes,
     sessionOwnerReminder,
     longTaskReminder,
+    sessionTag: (() => { try { return getBot(cachedLarkAppId).config.sessionTag ?? null; } catch { return null; } })(),
     logicalSessionCount,
     residentSessionCount,
     dormantSessionCount,
@@ -15965,6 +15998,14 @@ ipcRoute('PUT', '/api/bot-long-task-reminder', requireBoundBot(async (req, res) 
     return jsonRes(res, 400, { ok: false, error: result.reason });
   }
   return jsonRes(res, 200, { ok: true, longTaskReminder: result.config });
+}));
+
+ipcRoute('PUT', '/api/bot-session-tag', requireBoundBot(async (req, res) => {
+  const raw = await readJsonBodyOrBadJson<unknown>(req, res);
+  if (raw === BAD_JSON) return;
+  const result = await updateSessionTagConfig(cachedLarkAppId, raw);
+  if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
+  return jsonRes(res, 200, { ok: true, sessionTag: result.config });
 }));
 
 // Per-bot skill policy. Dashboard uses this for attach/detach; JSON policy

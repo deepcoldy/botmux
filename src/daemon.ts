@@ -1681,13 +1681,14 @@ async function restoreSessionsAndScheduleStartupRecovery(opts: {
       void driveCrossPrincipalInterruptions(ds);
     }
     resubmitPendingSessionTagsAfterRestore(activeSessions, opts.larkAppId, {
-      // Keep the resubmit payload on the same live directory the options
-      // command saw, including bot-default / $HOME fallbacks.
-      workingDir: session => {
+      // Old tag states may lack the workingDir snapshot and have an unset raw
+      // workingDir; resolve the same effective directory layering as the options
+      // payload so restore/backlog submit and options share one working_dir.
+      workingDir: (session) => {
         for (const ds of activeSessions.values()) {
           if (ds.session.sessionId === session.sessionId) return getSessionWorkingDir(ds);
         }
-        return session.workingDir ?? '';
+        return getSessionWorkingDir({ larkAppId: opts.larkAppId } as DaemonSession);
       },
     });
   });

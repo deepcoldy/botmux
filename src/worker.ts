@@ -62,6 +62,7 @@ import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js'
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
 import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
 import { clearBotmuxPromptEnv } from './skills/zero-injection.js';
+import { applySessionTagPathEnv } from './core/session-tag-env.js';
 import {
   BackgroundTurnAuthorityHold,
   LegacyAgentAckPairer,
@@ -2258,6 +2259,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     if (rpcLeaseContext?.lease.snapshot.helperPath) engineEnv.TRAEX_CODE_MODE_HOST_PATH = rpcLeaseContext.lease.snapshot.helperPath;
     else delete engineEnv.TRAEX_CODE_MODE_HOST_PATH;
     applyTraexRuntimeOwnershipEnv(engineEnv, rpcLeaseContext?.lease);
+    applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
     applyCodexInstanceEnv(engineEnv, cfg.cliInstanceBinding);
     // Session identity is host-owned. Pin it after the config-controlled merge,
@@ -41263,6 +41265,11 @@ async function spawnCliBody(
     // merge so a stale or user-supplied backend env cannot impersonate another
     // owner (or resurrect an owner on an ownerless session).
     applySessionOwnerEnv(mergedEnv, cfg.ownerOpenId);
+    // Session attribution path is likewise host-owned: project the nonce-free
+    // JSON path after the raw riff env merge so a stale/forged backendConfig.env
+    // cannot drop or forge BOTMUX_SESSION_TAG_PATH in the remote sandbox.
+    applySessionTagPathEnv(mergedEnv, cfg.sessionTag);
+    if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(mergedEnv);
     // `riffCfg` is `cfg.backendConfig` already narrowed once at the top of this
     // riff-only branch — same object, so master's owner re-freeze above is
     // unaffected; keeping the typed alias avoids re-widening to the shared union.
@@ -43770,6 +43777,7 @@ async function spawnCliBody(
   // Older callers interpret this retired flag as a required socket contract.
   // Never let a stale daemon environment poison an unprotected CLI launch.
   delete childEnv.BOTMUX_PROTECTED_EGRESS_REQUIRED;
+  applySessionTagPathEnv(childEnv, cfg.sessionTag);
   if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(childEnv);
   const runtimeBinding = workerSessionEventScope?.contextBinding();
   if (runtimeBinding) childEnv.BOTMUX_RUNTIME_BINDING_ID = runtimeBinding.bindingId;

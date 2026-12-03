@@ -1453,6 +1453,7 @@ export const messages: Record<string, string> = {
   'cmd.tag.resend_failed': 'Could not resend the tag card: {reason}. If no tag exists, wait for the automatic card on a new session.',
   'cmd.tag.operator_only': 'Only the session starter or an operator can clear or resend its tag card.',
   'cmd.tag.clear_busy': 'A tag submission is still running. Wait for it to finish before clearing.',
+  'cmd.tag.clear_failed': 'The clear could not be delivered to the attribution provider; the tag is kept and the card shows sync failure. You can retry from the card.',
   'card.fork_panel.col_link': 'Open',
   'card.fork_panel.empty': 'This session has no forked tasks yet. Use `/fork <task>` to create one.',
 
