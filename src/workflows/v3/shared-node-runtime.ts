@@ -18,7 +18,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync, type BigIntStats } from 'node:fs';
 import { join, dirname, relative, isAbsolute, resolve, sep } from 'node:path';
 import { computeInputHash } from '../../utils/canonical-input-hash.js';
 import type { V3ActiveWorkerPermitQueue, V3ActiveWorkerPermits } from './active-worker-permits.js';
@@ -1477,6 +1477,8 @@ async function runWorkflowWithPermits(
     await new Promise<void>((resolve, reject) => {
       let done = false;
       let timer: NodeJS.Timeout | undefined;
+      let lastReplayStat: BigIntStats | undefined;
+      let skippedReplays = 0;
       const signal = opts.cancelSignal;
       const finish = (): void => {
         if (done) return;
@@ -1489,16 +1491,38 @@ async function runWorkflowWithPermits(
       const poll = (): void => {
         if (done) return;
         try {
-          const latest = readJournal(journalPath);
-          if (
-            signal?.aborted ||
-            canAcquireWorker?.() ||
-            (queuedGates && latest.length !== queuedGates.observedEvents) ||
-            materialize(latest).runStatus === 'cancelling' ||
-            revisionSignature(latest) !== revisionSignatureAtStart
-          ) {
+          if (signal?.aborted || canAcquireWorker?.()) {
             finish();
             return;
+          }
+          // Worker-cap waiters often have long, quiescent journals. Stat before
+          // replay so an append racing the read cannot bless a stale snapshot
+          // with later metadata. Keep periodically replaying for filesystems
+          // with coarse metadata and use the old read path on stat failure.
+          let currentStat: BigIntStats | undefined;
+          if (canAcquireWorker) {
+            try { currentStat = statSync(journalPath, { bigint: true }); }
+            catch { /* readJournal below keeps its missing/error semantics */ }
+          }
+          if (
+            skippedReplays < 7 && currentStat && lastReplayStat &&
+            currentStat.dev === lastReplayStat.dev && currentStat.ino === lastReplayStat.ino &&
+            currentStat.size === lastReplayStat.size && currentStat.mtimeNs === lastReplayStat.mtimeNs &&
+            currentStat.ctimeNs === lastReplayStat.ctimeNs
+          ) {
+            skippedReplays++;
+          } else {
+            const latest = readJournal(journalPath);
+            if (
+              (queuedGates && latest.length !== queuedGates.observedEvents) ||
+              materialize(latest).runStatus === 'cancelling' ||
+              revisionSignature(latest) !== revisionSignatureAtStart
+            ) {
+              finish();
+              return;
+            }
+            lastReplayStat = currentStat;
+            skippedReplays = 0;
           }
           if (queuedGates) deps.onGatesWhileWaitingForWorker?.(queuedGates.pendingGates);
           timer = setTimeout(poll, 250);
