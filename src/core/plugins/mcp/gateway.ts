@@ -1049,7 +1049,9 @@ export class PluginMcpGateway {
             throw methodUnsupported('protected_result_status_invalid');
           }
           if (isolatedStatus) return { content: [{ type: 'text', text: JSON.stringify({
-            status: ['pending', 'delivered'].includes(result.status) ? result.status : 'unknown',
+            // A persisted pending row is not evidence of a live call after restart.
+            // The in-memory Data MCP status route is the source of live pending.
+            status: result.status === 'delivered' ? 'delivered' : 'unknown',
           }) }] };
           const safe = {
             status: result.status,
@@ -1209,7 +1211,10 @@ export class PluginMcpGateway {
             pluginId: route.connection.pluginId,
             identity,
             delivery,
-            ...(mandatoryIsolation ? { assertCurrent: assertResultIsolation } : {}),
+            assertCurrent: mandatoryIsolation ? assertResultIsolation : () => {
+              if (!this.protectedResultDeliveryAvailable?.()
+                || resultAuthorityScope(this.trustedTurnIdentity?.()) !== authorityScope) throw protectedFailure();
+            },
           });
           if (mandatoryIsolation) assertResultIsolation();
           if (mandatoryIsolation && (receipt.delivered !== true || receipt.deliveryId !== delivery.deliveryId)) {

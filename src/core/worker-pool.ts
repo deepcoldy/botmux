@@ -32462,7 +32462,7 @@ function setupWorkerHandlers(
         const reply = (value: Extract<DaemonToWorker, { type: 'plugin_result_delivery_result' }>) => {
           if (worker.connected) worker.send(value);
         };
-        const reject = (error: 'stale_worker' | 'delivery_suppressed_for_turn' | 'trusted_caller_mismatch' | 'plugin_result_delivery_failed') => {
+        const reject = (error: 'stale_worker' | 'delivery_suppressed_for_turn' | 'trusted_caller_mismatch' | 'missing_frozen_reply_context' | 'plugin_result_delivery_failed') => {
           logger.warn(`[${t}] Plugin result delivery rejected reason=${error} delivery=${msg.deliveryId.slice(0, 24)}`);
           reply({
           type: 'plugin_result_delivery_result',
@@ -32484,6 +32484,10 @@ function setupWorkerHandlers(
         if (!expectedCaller || msg.callerOpenId !== expectedCaller) {
           logger.warn(`[${t}] Rejected plugin result delivery with mismatched turn caller`);
           reject('trusted_caller_mismatch');
+          break;
+        }
+        if (msg.readPolicy === 'receipt-only' && !ds.session.turnReplyContexts?.[msg.turnId]) {
+          reject('missing_frozen_reply_context');
           break;
         }
         const frozen = frozenReplyContextForTurn(ds, msg.turnId);

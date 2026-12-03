@@ -622,7 +622,7 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
     expect(lease.isCurrent(original)).toBe(false);
   });
 
-  it.each(['closeRequested', 'cliRestartInProgress', 'cliSpawnGeneration'] as const)('the production call fence refuses a changed %s', async field => {
+  it.each(['closeRequested', 'cliRestartInProgress', 'cliSpawnGeneration', 'runtimeId', 'runtimeEpoch', 'binding'] as const)('the production call fence refuses a changed %s', async field => {
     const h = await createEndToEndHarness();
     await h.startManagedTurn('om_turn_a', { ...USER_A, requestUserUnionId: 'on_fixture_a' });
     const identity = () => ({ ...h.authority.identity(),
@@ -632,8 +632,15 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
       isClaudeFamilyCli: () => true, resultAuthorityScope, closeRequested: false, cliRestartInProgress: false });
     h.env.lastInitConfig.protectedResults = true;
     const begin = loadWorkerFunction<any>('beginProtectedMcpCallLifetime', h.env);
+    if (field === 'binding') delete h.runtimeBinding.runtime;
     const original = identity(), finish = begin({ identity: original, deadlineMs: Date.now() + 60_000, signal: new AbortController().signal });
-    h.env[field] = field === 'cliSpawnGeneration' ? 2 : true;
+    if (field === 'runtimeId' || field === 'runtimeEpoch') {
+      const runtime = h.runtimeBinding.runtime!;
+      const replacement = h.scope.beginRuntime();
+      h.scope.assign(replacement.bindingId, { ...runtime,
+        ...(field === 'runtimeId' ? { runtimeId: 'replacement_runtime' } : { epoch: runtime.epoch + 1 }) });
+    } else if (field === 'binding') h.scope.beginRuntime();
+    else h.env[field] = field === 'cliSpawnGeneration' ? 2 : true;
     expect(finish.isCurrent(original)).toBe(false);
     work.clear(); finish();
   });
@@ -2727,7 +2734,7 @@ describe('Issue #3636 Class A — End-to-End Worker + Daemon + IPC (botmux send 
 
 
 describe('protected result handoff across foreground turns', () => {
-  it.each(['none', 'cancel', 'close', 'generation', 'deadline'] as const)('checks the original call after upload intervention: %s', async mode => {
+  it.each(['none', 'cancel', 'close', 'generation', 'deadline', 'missingContext'] as const)('checks the original call after upload intervention: %s', async mode => {
     const h = await createEndToEndHarness();
     const caller = { ...USER_A, requestUserUnionId: 'on_fixture_a' };
     const execution = await h.startManagedTurn('om_turn_a', caller);
@@ -2768,7 +2775,7 @@ describe('protected result handoff across foreground turns', () => {
       renderBrandTemplate: () => '', resolveBrandLabel: () => '', localeForBot: () => 'zh',
       uploadImage: async () => {
         noteUpload();
-        await new Promise<void>(resolve => setTimeout(resolve, mode === 'deadline' ? 61_000 : 1000));
+        if (mode !== 'missingContext') await new Promise<void>(resolve => setTimeout(resolve, mode === 'deadline' ? 61_000 : 1000));
         return 'img_v3_synthetic';
       },
       scopedReply: async (body: string, type: string, turnId: string, options: any) => {
@@ -2796,11 +2803,22 @@ describe('protected result handoff across foreground turns', () => {
       }
     });
     const deliver = loadWorkerFunction<any>('deliverPluginResultThroughHost', h.env);
+    if (mode === 'missingContext') delete h.ds.session.turnReplyContexts;
     const delivering = deliver({ pluginId: 'data-mcp', identity: original,
       assertCurrent: () => { if (!lease.isCurrent(original)) throw new Error('stale_call'); },
       delivery: { schemaVersion: 1, deliveryId: 'delivery_overlap_fixture', readPolicy: 'receipt-only',
         markdown: 'synthetic result', files: [{ name: 'synthetic.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) }] },
     }).then(() => true, () => false);
+    if (mode === 'missingContext') {
+      // Remove the frozen route before the real host handler starts. The artifact
+      // is otherwise valid, so dropping the guard would visibly send to fallback.
+      expect(await delivering).toBe(false);
+      expect(writes).toHaveLength(0);
+      expect(h.worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'plugin_result_delivery_result', ok: false, error: 'missing_frozen_reply_context',
+      }));
+      lease(); work.clear(); return;
+    }
     await atUpload;
     if (mode === 'cancel') work.clear();
     if (mode === 'close') h.env.closeRequested = true;

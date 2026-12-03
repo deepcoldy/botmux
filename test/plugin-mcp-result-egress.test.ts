@@ -346,6 +346,7 @@ describe('host-required MCP result isolation', () => {
       await entered; work.clear();
       expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({ content: [{ type: 'text', text: '{"status":"unknown"}' }] });
       current = { ...identity(), turnId: 'om_progress', identityTurnId: 'om_progress' };
+      expect(await client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({ content: [{ type: 'text', text: '{"status":"unknown"}' }] });
       current = identity();
       writeFileSync(join(directory, 'release'), 'release');
       expect(await pending).toEqual(SUBMITTED);
@@ -362,6 +363,38 @@ describe('host-required MCP result isolation', () => {
       plugin_id: 'data-mcp', delivery_id: 'host_delivery_123',
     } })).toEqual({ content: [{ type: 'text', text: '{"status":"delivered"}' }] });
     expect(provider).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports persisted pending as unknown after the gateway restarts', async () => {
+    const context = { appId: 'cli_host', pluginId: 'data-mcp', sessionId: 'result-egress-test',
+      turnId: 'om_original', ownerUnionId: 'on_human', chatId: 'oc_chat' };
+    const dataDir = process.env.SESSION_DATA_DIR!;
+    new ProtectedResultStore(dataDir).begin(context, 'interrupted_delivery', 'a'.repeat(64));
+    const overrides = { resultEgressPolicy: protectedResultEgressPolicy(true), trustedResultStatus: async () =>
+      new ProtectedResultStore(dataDir).status(context, 'interrupted_delivery') };
+    const first = await setup(overrides, ['data-mcp']);
+    await first.client.close(); await first.gateway.close();
+    const restarted = await setup(overrides, ['data-mcp']);
+    expect(await restarted.client.callTool({ name: 'botmux_result_delivery_status', arguments: {
+      plugin_id: 'data-mcp', delivery_id: 'interrupted_delivery',
+    } })).toEqual({ content: [{ type: 'text', text: '{"status":"unknown"}' }] });
+    expect(await restarted.client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual({
+      content: [{ type: 'text', text: '{"status":"unknown"}' }],
+    });
+  });
+
+  it('keeps opt-in receipt-only plugins current-turn bound without requiring mandatory isolation', async () => {
+    let current = identity(); let check!: () => void;
+    const { client } = await setup({ resultEgressPolicy: {}, trustedTurnIdentity: () => current,
+      trustedResultDelivery: async ({ delivery, assertCurrent }) => {
+        check = assertCurrent!; expect(check).toBeTypeOf('function'); check();
+        return { delivered: true, deliveryId: delivery.deliveryId, fileCount: 0 };
+      },
+    });
+    await client.callTool({ name: 'sensitive' });
+    expect(check).toBeTypeOf('function');
+    current = { ...current, turnId: 'om_next', identityTurnId: 'om_next' };
+    expect(check).toThrow('protected_result_unavailable');
   });
 
   it('does not retain turns for validation, metadata or another plugin', async () => {

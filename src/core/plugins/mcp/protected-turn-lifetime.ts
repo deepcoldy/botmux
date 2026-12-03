@@ -86,7 +86,8 @@ export class ProtectedMcpTurnLifetime {
   deferTerminal(turnId: string, dispatchAttempt: number | undefined, resume: () => void): boolean {
     if (!this.holds(turnId, dispatchAttempt)) return false;
     const key = turnKey(turnId, dispatchAttempt);
-    const call = [...this.calls].find(call => call.key === key && call.current())!;
+    const call = [...this.calls].find(call => call.key === key && call.current());
+    if (!call) return false;
     if (!this.terminals.has(key)) this.terminals.set(key, { scope: call.scope,
       current: call.current, resume });
     return true;

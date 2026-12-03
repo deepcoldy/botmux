@@ -52,6 +52,27 @@ describe('host-observed protected MCP turn work', () => {
     expect(work.holds(current.turnId)).toBe(false);
   });
 
+  it('checks the absolute deadline before the timeout callback runs', () => {
+    vi.useFakeTimers();
+    const current = identity(), now = vi.fn(() => 0);
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current, now });
+    const lease = work.begin({ identity: current, deadlineMs: 1000, signal: new AbortController().signal });
+    now.mockReturnValue(1000);
+    expect(lease.isCurrent(current)).toBe(false);
+    expect(work.holds(current.turnId)).toBe(false);
+    work.clear();
+  });
+
+  it('does not throw when the deadline crosses between holds and terminal lookup', () => {
+    vi.useFakeTimers();
+    const current = identity(), now = vi.fn(() => 0);
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current, now });
+    work.begin({ identity: current, deadlineMs: 1000, signal: new AbortController().signal });
+    now.mockReturnValueOnce(999).mockReturnValue(1000);
+    expect(work.deferTerminal(current.turnId!, undefined, vi.fn())).toBe(false);
+    work.clear();
+  });
+
   it.each(['turn', 'attempt', 'principal', 'runtime'] as const)('cannot retire or borrow a superseding %s scope', async field => {
     vi.useFakeTimers();
     let current: GatewayTrustedTurnIdentity = identity();
