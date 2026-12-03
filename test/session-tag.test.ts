@@ -795,6 +795,47 @@ describe('review regressions', () => {
       expect(currentLine((patchCard.mock.calls.at(-1) as unknown as string[])[2])).toContain('同步失败');
     });
 
+    it('drains a click queued while the group-alive failure card patch is in flight', async () => {
+      // P2 regression (PR #4482 review 6172044257): the stop branch settles seq1
+      // as failed and awaits its card PATCH; a second click landing in that window
+      // enqueues seq2. The lane must detach and drain seq2 as failed instead of
+      // clearing lane.pending after the await and dropping the newer selection.
+      const session = baseSession({ sessionTag: stateFor() });
+      let releaseRun!: (value: unknown) => void;
+      const runPending = new Promise<unknown>(resolve => { releaseRun = resolve; });
+      const submitSeqCalls: number[] = [];
+      const run = vi.fn((_command: string, payload: { seq?: number }) => {
+        submitSeqCalls.push(payload.seq ?? -1);
+        return runPending;
+      });
+      let releasePatch!: () => void;
+      const patchGate = new Promise<void>(resolve => { releasePatch = resolve; });
+      const patchCard = vi.fn(() => patchGate);
+      const sleep = vi.fn(async () => {});
+      const persisted: Array<Record<string, unknown>> = [];
+      const persist = vi.fn((s: Session) => { persisted.push(JSON.parse(JSON.stringify(s.sessionTag))); });
+      const d = deps(session, { run, persist, submitEnv: { sleep, patchCard } });
+
+      clickOn(session, d, { action: SESSION_TAG_PICK_ACTION }, 'recA');
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      releaseRun({ ok: false, timedOut: true, processGroupStillAlive: true, error: 'group alive' });
+      // The lane settles seq1 failed and blocks inside its deferred card PATCH.
+      await vi.waitFor(() => expect(patchCard).toHaveBeenCalled());
+      // Second click arrives during the blocked PATCH -> seq2 is queued.
+      clickOn(session, d, { action: SESSION_TAG_PICK_ACTION }, 'recB');
+      expect(session.sessionTag).toMatchObject({ seq: 2 });
+      // Release the seq1 PATCH; the drain loop must then settle queued seq2 failed.
+      releasePatch();
+      await vi.waitFor(() => expect(session.sessionTag).toMatchObject({ seq: 2, failedSeq: 2 }));
+      await tick();
+
+      expect(run).toHaveBeenCalledOnce();
+      expect(submitSeqCalls).toEqual([1]);
+      expect(session.sessionTag!.submittedSeq).toBeUndefined();
+      expect(persisted.at(-1)).toMatchObject({ seq: 2, failedSeq: 2 });
+      expect(currentLine((patchCard.mock.calls.at(-1) as unknown as string[])[2])).toContain('同步失败');
+    });
+
     it('a superseded submit is neither retried nor shown as failed', async () => {
       const session = baseSession({ sessionTag: stateFor() });
       let first = true;

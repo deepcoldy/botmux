@@ -343,15 +343,21 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
         }
       }
       if (groupStillAlive) {
-        // Serialization boundary degraded: the old process group may still be
-        // writing, so this lane must not advance to a queued newer submit. Settle
-        // the LATEST selection as failed/needs-recovery and refresh the current
-        // card — when a newer click queued `lane.pending`, that pending seq is
-        // the card's current seq and must not run while the old group survives.
-        // Dropping the pending leaves a visible 同步失败 state the user can retry.
-        const latest = lane.pending ?? job;
-        await settleSubmit(latest, 'failed');
-        lane.pending = undefined;
+        // The old process group may still be writing, so this lane must not start
+        // any queued job. Settle the newest selection as failed/needs-recovery
+        // (never mark it delivered). Detach each pending BEFORE awaiting its
+        // settlement: a click arriving during the (possibly slow) card PATCH lands
+        // in a fresh lane.pending that the next iteration drains instead of being
+        // dropped by a post-await clear (P2 review 6172044257).
+        for (;;) {
+          const queued = lane.pending;
+          lane.pending = undefined;
+          const settleJob = queued ?? job;
+          const env = settleJob.env;
+          const latestSeq = env.resolve(sessionId)?.sessionTag?.seq ?? queued?.seq ?? job.seq;
+          await settleSubmit({ ...settleJob, env, seq: latestSeq }, 'failed');
+          if (!lane.pending) break;
+        }
         break;
       }
       // 被更新的改动取代时不算失败：接着跑的那条会给出结论。
