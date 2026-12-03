@@ -893,9 +893,9 @@ import { createDispatchLaunchAdmissionStore } from './core/dispatch-launch-admis
 import { resolveDispatchLaunchIdentity } from './core/dispatch-launch-identity.js';
 import { createDispatchLaunchTargetCoordinator, type DispatchLaunchTargetCoordinator } from './core/dispatch-launch-target.js';
 import { parseDispatchLaunchIpcBody, type DispatchLaunchIpcMutation } from './core/dispatch-launch-ipc-body.js';
+import { handleDispatchLaunchIpcAction } from './core/dispatch-launch-ipc-action.js';
 import {
   createDispatchLaunchIpcNonceStore,
-  dispatchLaunchIpcSourceAccepted,
   DISPATCH_LAUNCH_IPC_HEADERS,
   DISPATCH_LAUNCH_IPC_ROUTE_PREFIX,
   loadDispatchLaunchIpcSecret,
@@ -9586,47 +9586,27 @@ async function dispatchLaunchIpcRoute(
     return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
   }
   try {
-    // Keep the existing managed-launch surface closed when its policy is off.
-    // Only authenticated repo selection can use the independent default path.
-    const managedEnabled = getBot(selfV3LarkAppId).config.dispatchLaunchPolicy?.enabled === true;
-    const sourceAccepted = (claimedSourceLarkAppId: string, topicStart: boolean) =>
-      dispatchLaunchIpcSourceAccepted({
-        authenticatedSourceLarkAppId: verified.sourceLarkAppId,
-        claimedSourceLarkAppId, topicStart,
-      });
-    const sourceRefusal = () => reply(403, {
-      ok: false, errorCode: 'UNAUTHORIZED_SOURCE', message: 'source app proof is missing or does not match the operation',
+    let body: import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1
+      | import('./core/dispatch-launch-contract.js').DispatchLaunchStartRequestV1
+      | import('./core/dispatch-launch-contract.js').DispatchLaunchCancelRequestV1
+      | undefined;
+    if (action) {
+      const parsed = parseDispatchLaunchIpcBody(action, verified.bodyRaw);
+      if (!parsed.ok || parsed.body.value.dispatchId !== params.dispatchId) {
+        return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
+      }
+      body = parsed.body.value as typeof body;
+    }
+    const result = await handleDispatchLaunchIpcAction({
+      coordinator: dispatchLaunchTargetCoordinator!,
+      dispatchId: params.dispatchId,
+      action,
+      ...(body ? { body } : {}),
+      managedEnabled: getBot(selfV3LarkAppId).config.dispatchLaunchPolicy?.enabled === true,
+      verifiedSourceLarkAppId: verified.sourceLarkAppId,
+      runMutation: callback => withBotTurnMutation(selfV3LarkAppId!, callback),
     });
-    if (!action) {
-      const operation = dispatchLaunchTargetCoordinator.query(params.dispatchId);
-      if (operation && operation.requestedOverride !== null && !managedEnabled) return reply(403, { ok: false, errorCode: 'POLICY_DENIED' });
-      if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) return sourceRefusal();
-      return operation ? reply(200, { ok: true, operation }) : reply(404, { ok: false, errorCode: 'OPERATION_NOT_FOUND' });
-    }
-    const parsed = parseDispatchLaunchIpcBody(action, verified.bodyRaw);
-    if (!parsed.ok || parsed.body.value.dispatchId !== params.dispatchId) {
-      return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
-    }
-    if (action === 'prepare') {
-      const body = parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1;
-      if (body.requestedOverride !== null && !managedEnabled) return reply(403, { ok: false, errorCode: 'POLICY_DENIED' });
-      if (!sourceAccepted(body.source.larkAppId, !!body.kickoff.payload.topicStart)) return sourceRefusal();
-    } else {
-      const operation = dispatchLaunchTargetCoordinator.query(params.dispatchId);
-      if (operation && operation.requestedOverride !== null && !managedEnabled) return reply(403, { ok: false, errorCode: 'POLICY_DENIED' });
-      if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) return sourceRefusal();
-    }
-    const result = action === 'prepare'
-      ? await dispatchLaunchTargetCoordinator.prepare(
-          parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1,
-          { sourceProofVerified: verified.sourceLarkAppId === (parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1).source.larkAppId },
-        )
-      : action === 'start'
-        ? await withBotTurnMutation(selfV3LarkAppId, () => dispatchLaunchTargetCoordinator!.start(
-            parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchStartRequestV1,
-          ))
-        : await withBotTurnMutation(selfV3LarkAppId, () => dispatchLaunchTargetCoordinator!.cancel(params.dispatchId));
-    return reply(result.ok ? 200 : result.errorCode === 'OPERATION_NOT_FOUND' ? 404 : 409, result);
+    return reply(result.status, result.payload);
   } catch (error) {
     logger.error(`[dispatch-launch-ipc] ${action ?? 'query'} failed: ${error instanceof Error ? error.message : String(error)}`);
     return reply(500, { ok: false, errorCode: 'INTERNAL_ERROR' });
