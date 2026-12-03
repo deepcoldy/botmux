@@ -19,6 +19,11 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *                                  the trigger message in card-off sessions, and
  *                                  suppress Codex App steer acknowledgement
  *                                  messages in any card mode
+ *   • suppressResumeSuccessNotice — omit the ordinary "session resumed" text
+ *                                  receipt from the resume button, /resume,
+ *                                  /adopt <id> and Dashboard resume; card
+ *                                  updates, progress, errors and the fresh
+ *                                  history warning still appear (opt-in, off)
  *   • writableTerminalLinkInCard — embed a directly-usable writable terminal
  *                                  link in the streaming card body
  *   • goalStatusCard            — Codex / TRAE native-goal status card
@@ -90,6 +95,10 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   claudeAdvisorButton: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
+  /** Suppress the ordinary Feishu "session resumed" success receipt.
+   *  Card updates, recovery progress, failures and the fresh-history warning
+   *  are unaffected. Default false; only an explicit true persists. */
+  suppressResumeSuccessNotice: boolean;
   /** Experimental Codex App presentation mode. Default false preserves the
    * legacy full-prompt UserMessage; true moves Botmux metadata to hidden
    * app-server context for newly dispatched turns. */
@@ -194,6 +203,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       claudeAdvisorButton: c.claudeAdvisorButton === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
+      suppressResumeSuccessNotice: c.suppressResumeSuccessNotice === true,
       codexAppCleanInput: c.codexAppCleanInput === true,
       codexBrowser: c.codexBrowser?.enabled === true,
       codexBrowserAutoApproveOrigins: c.codexBrowser?.autoApproveOrigins === true,
@@ -245,6 +255,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       claudeAdvisorButton: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
+      suppressResumeSuccessNotice: false,
       codexAppCleanInput: false,
       codexBrowser: false,
       codexBrowserAutoApproveOrigins: false,
@@ -384,6 +395,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'claudeAdvisorButton', patch.claudeAdvisorButton);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
+    apply(entry, 'suppressResumeSuccessNotice', patch.suppressResumeSuccessNotice);
     apply(entry, 'codexAppCleanInput', patch.codexAppCleanInput);
     if (patch.codexBrowser === false) delete entry.codexBrowser;
     else if (patch.codexBrowser === true && !entry.codexBrowser) entry.codexBrowser = true;
@@ -448,6 +460,7 @@ async function updateBotCardPrefsInternal(
         claudeAdvisorButton: entry.claudeAdvisorButton === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
+        suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true,
         codexAppCleanInput: entry.codexAppCleanInput === true,
         codexBrowser: entry.codexBrowser === true
           || (typeof entry.codexBrowser === 'object' && entry.codexBrowser?.enabled === true),
@@ -534,6 +547,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.silentTurnReactions !== undefined) {
     bot.config.silentTurnReactions = patch.silentTurnReactions || undefined;
+  }
+  if (patch.suppressResumeSuccessNotice !== undefined) {
+    bot.config.suppressResumeSuccessNotice = patch.suppressResumeSuccessNotice || undefined;
   }
   if (patch.codexAppCleanInput !== undefined) {
     bot.config.codexAppCleanInput = patch.codexAppCleanInput || undefined;
