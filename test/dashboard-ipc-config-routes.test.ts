@@ -56,6 +56,9 @@ const followExclude = { field: 'name', op: 'contains', pattern: '[已关单]' };
 const followConfig = { enabled: true, includeRules: [followInclude], excludeRules: [followExclude] };
 const CASES: readonly Case[] = [
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":true,"excludeChatIds":["oc_skip"]}}', 200, { ok: true, ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }, { ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }],
+  ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"maxOncallChatMembers":25}}', 200, { ok: true, ownerGroupFollow: { maxOncallChatMembers: 25 } }, { ownerGroupFollow: { maxOncallChatMembers: 25 } }],
+  ...[0, -1, 3.5, '25', null, 9007199254740992].map((maxOncallChatMembers): Case =>
+    ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { maxOncallChatMembers } }), 400, { ok: false, error: 'invalid_json' }]),
   ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { ...followConfig, includeRules: [followInclude, { ...followInclude, caseSensitive: false }] } }), 200, { ok: true, ownerGroupFollow: followConfig }, { ownerGroupFollow: followConfig }],
   ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { excludeRules: [{ field: 'any', op: 'regex', pattern: '(a|aa)+' }] } }), 400, { ok: false, error: 'invalid_json' }],
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":false}}', 200, { ok: true, ownerGroupFollow: null }, { ownerGroupFollow: undefined }],
