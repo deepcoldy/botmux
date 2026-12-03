@@ -258,6 +258,16 @@ interface SubmitJob {
   payload: Record<string, unknown> & { event: string };
   timeoutMs: number;
   env: SessionTagSubmitEnv;
+  /** Set while this job is queued for a global submit slot. */
+  slotWaiter?: SubmitSlotWaiter;
+  /** A superseded job handed its already-acquired slot to this one. */
+  slotHeld?: boolean;
+}
+
+interface SubmitSlotWaiter {
+  priority: SubmitJob['priority'];
+  resolve: (granted: boolean) => void;
+  granted: boolean;
 }
 
 interface SubmitLane {
@@ -274,22 +284,57 @@ interface SubmitLane {
 export const SESSION_TAG_SUBMIT_CONCURRENCY = 4;
 let submitSlotsInUse = 0;
 /** 等名额的队列：用户点击的排在重启补交前面，否则一次恢复几百个会话会让点击干等。 */
-const submitSlotWaiters: Record<SubmitJob['priority'], Array<() => void>> = { click: [], backlog: [] };
+const submitSlotWaiters: Record<SubmitJob['priority'], SubmitSlotWaiter[]> = { click: [], backlog: [] };
 
-/** 有空名额就同步占上（不让出事件循环）；否则返回一个等名额的 promise。 */
-function acquireSubmitSlot(priority: SubmitJob['priority']): Promise<void> | undefined {
+/** 有空名额就同步占上（不让出事件循环）；否则返回一个可升级/可识别的 waiter。 */
+function acquireSubmitSlot(priority: SubmitJob['priority']): {
+  waiter?: SubmitSlotWaiter;
+  promise?: Promise<boolean>;
+} {
   if (submitSlotsInUse < SESSION_TAG_SUBMIT_CONCURRENCY) {
     submitSlotsInUse++;
-    return undefined;
+    return {};
   }
-  // 拿到名额的一方由 release 直接转交，计数不变。
-  return new Promise<void>(resolve => submitSlotWaiters[priority].push(resolve));
+  let resolve!: (granted: boolean) => void;
+  const promise = new Promise<boolean>(r => { resolve = r; });
+  const waiter: SubmitSlotWaiter = { priority, resolve, granted: false };
+  submitSlotWaiters[priority].push(waiter);
+  return { waiter, promise };
 }
 
 function releaseSubmitSlot(): void {
   const next = submitSlotWaiters.click.shift() ?? submitSlotWaiters.backlog.shift();
-  if (next) next();
-  else submitSlotsInUse--;
+  if (next) {
+    // 拿到名额的一方由 release 直接转交，计数不变。
+    next.granted = true;
+    next.resolve(true);
+  } else {
+    submitSlotsInUse--;
+  }
+}
+
+/** 同会话的新点击到来时，把仍在 backlog 队列里的旧 waiter 提升到 click
+ *  队列。它一旦拿到名额，旧 job 会把名额转交给 pending 的点击，而不是先让
+ *  更早的无关 backlog waiter 运行。已 granted 的 waiter 无需移动：旧 job 醒来
+ *  后会直接转交。 */
+function promoteSubmitSlotWaiter(waiter: SubmitSlotWaiter | undefined): void {
+  if (!waiter || waiter.granted || waiter.priority !== 'backlog') return;
+  const queue = submitSlotWaiters.backlog;
+  const index = queue.indexOf(waiter);
+  if (index < 0) return;
+  queue.splice(index, 1);
+  waiter.priority = 'click';
+  submitSlotWaiters.click.push(waiter);
+}
+
+/** Remove a waiter that will never be awaited again (lane crash) without
+ *  consuming a slot. */
+function cancelSubmitSlotWaiter(waiter: SubmitSlotWaiter | undefined): void {
+  if (!waiter || waiter.granted) return;
+  const queue = submitSlotWaiters[waiter.priority];
+  const index = queue.indexOf(waiter);
+  if (index >= 0) queue.splice(index, 1);
+  waiter.resolve(false);
 }
 
 /**
@@ -299,11 +344,29 @@ function releaseSubmitSlot(): void {
  */
 const submitLanes = new Map<string, SubmitLane>();
 
+/** Read the pending job through a call so TypeScript does not narrow it to
+ *  `never` across an `await` that can enqueue a newer job. */
+function pendingSubmitJob(lane: SubmitLane): SubmitJob | undefined {
+  return lane.pending;
+}
+
 function enqueueSubmit(job: SubmitJob): void {
   const lane = submitLanes.get(job.sessionId);
   if (lane) {
     const sameAs = (other: SubmitJob | undefined) => !!other && other.nonce === job.nonce && other.seq === job.seq;
     if (sameAs(lane.running) || sameAs(lane.pending)) return;
+    if (job.priority === 'click') {
+      // A click must not sit behind the same session's old backlog job in the
+      // global queue. Promote that waiter now; if it is already granted, the
+      // old job transfers the slot when it wakes.
+      promoteSubmitSlotWaiter(lane.running.slotWaiter);
+    }
+    // If the pending job already owns a slot (transferred from a superseded
+    // run), carry it to the newest pending job instead of leaking it.
+    if (lane.pending?.slotHeld) {
+      job.slotHeld = true;
+      lane.pending.slotHeld = false;
+    }
     if (lane.pending) logger.debug(`[session-tag:${job.sessionId.slice(0, 8)}] submit #${lane.pending.seq} superseded by #${job.seq}`);
     lane.pending = job;
     lane.wake?.();
@@ -317,16 +380,32 @@ function enqueueSubmit(job: SubmitJob): void {
 async function drainSubmitLane(lane: SubmitLane): Promise<void> {
   const sessionId = lane.running.sessionId;
   const tag = `[session-tag:${sessionId.slice(0, 8)}]`;
+  let holdingSlot = false;
   try {
     for (;;) {
       const job = lane.running;
       let ok = false;
+      if (job.slotHeld) {
+        job.slotHeld = false;
+        holdingSlot = true;
+      }
       for (let attempt = 1; attempt <= SESSION_TAG_SUBMIT_ATTEMPTS && !lane.pending; attempt++) {
-        const slot = acquireSubmitSlot(job.priority);
-        if (slot) await slot;
-        // 等名额期间已被更新的改动取代：别再跑它，名额直接让出去。
-        if (lane.pending) {
-          releaseSubmitSlot();
+        if (!holdingSlot) {
+          const acquisition = acquireSubmitSlot(job.priority);
+          job.slotWaiter = acquisition.waiter;
+          if (acquisition.promise) {
+            const granted = await acquisition.promise;
+            job.slotWaiter = undefined;
+            if (!granted) break; // cancelled: no slot was acquired
+          }
+          holdingSlot = true;
+        }
+        // 等名额期间已被更新的改动取代：把名额直接转交给 pending 的点击，
+        // 不再先释放给更早的无关 backlog waiter。
+        const pending = pendingSubmitJob(lane);
+        if (pending) {
+          pending.slotHeld = true;
+          holdingSlot = false;
           break;
         }
         try {
@@ -340,7 +419,12 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
         } catch (err) {
           logger.warn(`${tag} submit #${job.seq} attempt ${attempt} crashed: ${err instanceof Error ? err.message : String(err)}`);
         } finally {
-          releaseSubmitSlot();
+          // A click that arrived while the provider was running inherits this
+          // slot, so it still runs before unrelated backlog waiters.
+          const pending = pendingSubmitJob(lane);
+          if (pending) pending.slotHeld = true;
+          else releaseSubmitSlot();
+          holdingSlot = false;
         }
         if (ok) break;
         if (attempt < SESSION_TAG_SUBMIT_ATTEMPTS && !lane.pending) {
@@ -350,15 +434,36 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
           lane.wake = undefined;
         }
       }
+      // The attempt loop can exit with a slot in hand (pending arrived between
+      // iterations). Hand it to the pending job or release it.
+      if (holdingSlot) {
+        const pending = pendingSubmitJob(lane);
+        if (pending) pending.slotHeld = true;
+        else releaseSubmitSlot();
+        holdingSlot = false;
+      }
       // 被更新的改动取代时不算失败：接着跑的那条会给出结论。
-      await settleSubmit(job, ok ? 'ok' : lane.pending ? 'superseded' : 'failed');
-      if (!lane.pending) break;
-      lane.running = lane.pending;
+      await settleSubmit(job, ok ? 'ok' : pendingSubmitJob(lane) ? 'superseded' : 'failed');
+      const pending = pendingSubmitJob(lane);
+      if (!pending) break;
+      lane.running = pending;
       lane.pending = undefined;
     }
   } catch (err) {
     logger.warn(`${tag} submit lane crashed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
+    const waiting = lane.running.slotWaiter;
+    lane.running.slotWaiter = undefined;
+    if (waiting?.granted) releaseSubmitSlot();
+    else cancelSubmitSlotWaiter(waiting);
+    if (holdingSlot) {
+      holdingSlot = false;
+      releaseSubmitSlot();
+    }
+    if (lane.pending?.slotHeld) {
+      lane.pending.slotHeld = false;
+      releaseSubmitSlot();
+    }
     submitLanes.delete(sessionId);
   }
 }
@@ -712,10 +817,26 @@ export async function offerSessionTagOnSpawn(
     if (staleDraft && existing && existing.seq > 0) {
       // A replacement failed after the selection had already been used. Reuse
       // its options and counters instead of resetting the user's choice.
-      await resendSessionTagCard(ds, {
-        sessionReply: opts.sessionReply,
-        sessionGone: opts.sessionGone,
-      }, { persist: deps.persist, locale: deps.locale, submitEnv: deps.submitEnv });
+      try {
+        await resendSessionTagCard(ds, {
+          sessionReply: opts.sessionReply,
+          sessionGone: opts.sessionGone,
+        }, { persist: deps.persist, locale: deps.locale, submitEnv: deps.submitEnv });
+      } finally {
+        // Republishing the card does not deliver the pending selection. If the
+        // latest live row still has seq > submittedSeq, the spawn contract
+        // requires a backlog submit even when the publish failed.
+        const latest = ds.session.sessionTag;
+        if (latest && latest.seq > (latest.submittedSeq ?? 0)) {
+          resubmitPendingSessionTag(ds.session, {
+            getConfig: () => cfg,
+            persist: deps.persist,
+            findLive: id => (ds.session.sessionId === id ? ds.session : undefined),
+            workingDir: () => opts.workingDir(),
+            ...deps.submitEnv,
+          });
+        }
+      }
       return;
     }
     if (staleDraft) {
@@ -730,6 +851,16 @@ export async function offerSessionTagOnSpawn(
     inFlight.add(sessionId);
     ownsInFlight = true;
 
+    // Capture the tag identity this retry is about to replace. A click on the
+    // old visible card (or a concurrent spawn) may advance it while options is
+    // loading; installing a fresh seq0 draft would then clobber seq1.
+    const tagBeforeOptions = session.sessionTag
+      ? {
+        nonce: session.sessionTag.nonce,
+        seq: session.sessionTag.seq,
+        messageId: session.sessionTag.messageId,
+      }
+      : undefined;
     const payload = buildSessionTagPayload('options', session, opts.workingDir());
     const result = await deps.run(cfg.optionsCommand, payload, {
       timeoutMs: cfg.timeoutMs ?? SESSION_TAG_DEFAULT_TIMEOUT_MS,
@@ -754,6 +885,21 @@ export async function offerSessionTagOnSpawn(
     // options command ran (principal-lane hydrate). Write the draft to the
     // latest row, not the object captured at spawn time.
     session = ds.session;
+    // The old card may have been clicked while options was loading: seq/message
+    // id/nonce moved on. Installing a seq0 draft would roll the live row back
+    // (the durable CAS rejects it, splitting memory from storage) and would
+    // drop the in-flight submit's settlement. Keep the newer state instead.
+    const latestTag = session.sessionTag;
+    const tagUnchanged = tagBeforeOptions
+      ? !!latestTag
+        && latestTag.nonce === tagBeforeOptions.nonce
+        && latestTag.seq === tagBeforeOptions.seq
+        && latestTag.messageId === tagBeforeOptions.messageId
+      : !latestTag;
+    if (!tagUnchanged) {
+      logger.info(`${tag} tag changed while options were loading; keeping the newer state`);
+      return;
+    }
 
     const toggles: Record<string, boolean> = {};
     for (const toggle of options.toggles) toggles[toggle.key] = toggle.default === true;

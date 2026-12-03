@@ -1779,3 +1779,148 @@ describe('fifth-round review regressions (R3 provider boundaries)', () => {
     }
   }, 30_000);
 });
+
+describe('R4 review regressions', () => {
+  const cfg = { optionsCommand: 'opts', submitCommand: 'submit', timeoutMs: 1000 };
+  const tick = async () => { for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 0)); };
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(r => { resolve = r; });
+    return { promise, resolve };
+  }
+  function spawnTarget(over: Partial<Session> = {}): SessionTagSpawnTarget {
+    return { session: baseSession(over), scope: 'thread', chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+  }
+
+  it('R4-P2-1: a click during a seq0 options retry keeps seq1 and never installs a new draft', async () => {
+    const session = baseSession({ sessionTag: stateFor({ messageId: '', seq: 0, nonce: 'old' }) });
+    const ds = { session, scope: 'thread', chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    let durable = structuredClone(session.sessionTag!);
+    const persist = vi.fn((s: Session) => {
+      const next = s.sessionTag;
+      if (next && next.seq < durable.seq) throw new Error('durable CAS rejected seq rollback');
+      durable = next ? structuredClone(next) : undefined;
+    });
+    const optionsGate = deferred<{ ok: boolean; stdout: string }>();
+    const optionsRun = vi.fn(() => optionsGate.promise);
+    const reply = vi.fn(async () => 'om_new_card');
+    const offer = offerSessionTagOnSpawn(ds, { resume: true, workingDir: () => '/repo', sessionReply: reply }, {
+      getConfig: () => cfg, run: optionsRun, persist,
+    });
+    await vi.waitFor(() => expect(optionsRun).toHaveBeenCalledOnce());
+
+    const submitGate = deferred<{ ok: boolean }>();
+    const submitRun = vi.fn(() => submitGate.promise);
+    const click = handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: 'old', action: SESSION_TAG_PICK_ACTION },
+      option: 'recA', operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_visible',
+    }, {
+      activeSessions: new Map([['k', ds]]), canOperate: () => false, getConfig: () => cfg,
+      persist, run: submitRun, submitEnv: { sleep: async () => {}, patchCard: async () => {} },
+    });
+    expect(click.card).toBeDefined();
+    expect(session.sessionTag).toMatchObject({ seq: 1, messageId: 'om_visible' });
+    expect(durable).toMatchObject({ seq: 1, messageId: 'om_visible' });
+
+    optionsGate.resolve({ ok: true, stdout: JSON.stringify(PROVIDER) });
+    await offer;
+    // The retry must abandon its seq0 draft instead of rolling the live row back.
+    expect(reply).not.toHaveBeenCalled();
+    expect(session.sessionTag).toMatchObject({ seq: 1, messageId: 'om_visible', nonce: 'old' });
+    expect(durable).toMatchObject({ seq: 1, messageId: 'om_visible' });
+    expect(persist.mock.calls.every(([s]) => (s as Session).sessionTag?.seq !== 0)).toBe(true);
+
+    submitGate.resolve({ ok: true });
+    await vi.waitFor(() => expect(session.sessionTag!.submittedSeq).toBe(1));
+    expect(durable).toMatchObject({ seq: 1, submittedSeq: 1 });
+  });
+
+  it('R4-P2-2: a stale seq>0 respawn resubmits the pending selection after a successful resend', async () => {
+    const session = baseSession({ sessionTag: stateFor({ seq: 2, submittedSeq: 1, messageId: '', nonce: 'old' }) });
+    const ds = { session, scope: 'thread', chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const submitRun = vi.fn(async () => ({ ok: true }));
+    const reply = vi.fn(async () => 'om_replacement');
+    await offerSessionTagOnSpawn(ds, { resume: true, workingDir: () => '/repo', sessionReply: reply }, {
+      getConfig: () => cfg, persist: vi.fn(),
+      submitEnv: { run: submitRun, sleep: async () => {}, patchCard: async () => {} },
+    });
+    await vi.waitFor(() => expect(session.sessionTag!.submittedSeq).toBe(2));
+    expect(submitRun).toHaveBeenCalledOnce();
+    expect(submitRun.mock.calls[0]![1]).toMatchObject({ session_id: session.sessionId, seq: 2 });
+  });
+
+  it('R4-P2-2: a failed replacement publish still resubmits the pending selection', async () => {
+    const session = baseSession({ sessionTag: stateFor({ seq: 2, submittedSeq: 1, messageId: '', nonce: 'old' }) });
+    const ds = { session, scope: 'thread', chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const submitRun = vi.fn(async () => ({ ok: true }));
+    await offerSessionTagOnSpawn(ds, { resume: true, workingDir: () => '/repo', sessionReply: async () => { throw new Error('publish failed'); } }, {
+      getConfig: () => cfg, persist: vi.fn(),
+      submitEnv: { run: submitRun, sleep: async () => {}, patchCard: async () => {} },
+    });
+    await vi.waitFor(() => expect(session.sessionTag!.submittedSeq).toBe(2));
+    expect(submitRun).toHaveBeenCalledOnce();
+    expect(session.sessionTag!.messageId).toBe('');
+  });
+
+  it('R4-P2-3: a click promotes the session backlog waiter ahead of earlier backlog jobs', async () => {
+    const calls: Array<{ sessionId: string; seq: number; released: boolean; release: () => void }> = [];
+    const run = vi.fn((_cmd: string, payload: any) => new Promise<{ ok: boolean }>(resolve => {
+      const call = {
+        sessionId: String(payload.session_id), seq: Number(payload.seq), released: false,
+        release: () => { call.released = true; resolve({ ok: true }); },
+      };
+      calls.push(call);
+    }));
+    const sessions = new Map<string, { session: Session; larkAppId: string }>();
+    const add = (id: string, seq = 1, submittedSeq = 0) => {
+      const session = baseSession({ sessionId: id, sessionTag: stateFor({ seq, submittedSeq }) });
+      sessions.set(id, { session, larkAppId: 'app_1' });
+      return session;
+    };
+    for (let i = 0; i < SESSION_TAG_SUBMIT_CONCURRENCY; i++) add(`sess-r4-block-${i}`);
+    add('sess-r4-old-a');
+    add('sess-r4-old-b');
+    const target = add('sess-r4-target');
+
+    resubmitPendingSessionTagsAfterRestore(sessions, 'app_1', {
+      getConfig: () => cfg, run, sleep: async () => {}, patchCard: async () => {}, persist: vi.fn(),
+    });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(SESSION_TAG_SUBMIT_CONCURRENCY));
+
+    const click = handleSessionTagCardAction({
+      value: { session_id: target.sessionId, nonce: target.sessionTag!.nonce, action: SESSION_TAG_PICK_ACTION },
+      option: 'recB', operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, {
+      activeSessions: new Map([['k', { session: target }]]), canOperate: () => false,
+      getConfig: () => cfg, persist: vi.fn(), run,
+      submitEnv: { sleep: async () => {}, patchCard: async () => {} },
+    });
+    expect(click.card).toBeDefined();
+    expect(target.sessionTag!.seq).toBe(2);
+
+    // Free exactly one slot. The promoted waiter must hand it to the click,
+    // not to the earlier unrelated backlog jobs.
+    calls[0]!.release();
+    await vi.waitFor(() => expect(calls).toHaveLength(SESSION_TAG_SUBMIT_CONCURRENCY + 1));
+    expect(calls[SESSION_TAG_SUBMIT_CONCURRENCY]).toMatchObject({ sessionId: 'sess-r4-target', seq: 2 });
+    expect(calls.some(c => c.sessionId === 'sess-r4-old-a')).toBe(false);
+
+    while (calls.some(c => !c.released)) {
+      for (const call of calls) if (!call.released) call.release();
+      await tick();
+    }
+    expect(calls.some(c => c.sessionId === 'sess-r4-old-a')).toBe(true);
+    expect(calls.some(c => c.sessionId === 'sess-r4-old-b')).toBe(true);
+    expect(calls.filter(c => c.sessionId === 'sess-r4-target').map(c => c.seq)).toEqual([2]);
+    expect(target.sessionTag).toMatchObject({ seq: 2, submittedSeq: 2 });
+
+    // No leaked slot: a fresh session must acquire one immediately.
+    const after = baseSession({ sessionId: 'sess-r4-after', sessionTag: stateFor({ seq: 1 }) });
+    resubmitPendingSessionTag(after, {
+      getConfig: () => cfg, run, sleep: async () => {}, patchCard: async () => {}, persist: vi.fn(),
+      findLive: () => after,
+    });
+    await vi.waitFor(() => expect(calls.some(c => c.sessionId === 'sess-r4-after')).toBe(true));
+    for (const call of calls) if (!call.released) call.release();
+  });
+});
