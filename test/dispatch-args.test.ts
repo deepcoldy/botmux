@@ -124,6 +124,22 @@ describe('parseDispatchArgs', () => {
     expect(topicDispatchDirectory(parsed.value)).toBe(expected);
   });
 
+  it('keeps --standby on the prime path even with --bot-app and --repo', () => {
+    const parsed = parseDispatchArgs([
+      '--into', 'om_root', '--bot-app', 'cli_b', '--repo', '/work', '--standby',
+    ]);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(topicDispatchDirectory(parsed.value)).toBeUndefined();
+  });
+
+  it('refuses two directory spellings instead of silently preferring one', () => {
+    const parsed = parseDispatchArgs([
+      '--into', 'om_root', '--bot-app', 'cli_b', '--repo', '/work', '--start-in', '/other',
+    ]);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(() => topicDispatchDirectory(parsed.value)).toThrow('--repo 和 --start-in 只能指定一个目录');
+  });
+
   it('parses --start-in as one directory option in both spellings', () => {
     expect(parseDispatchArgs([
       '--into', 'om_root', '--bot-app', 'cli_target',

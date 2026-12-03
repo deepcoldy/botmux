@@ -38,7 +38,10 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
   }
   return {
     cliId: bot.cliId,
-    cliRuntimeDigest: digest(snapshotCliRuntime(runtime)),
+    // A default Claude Code bot has no structured runtime descriptor (the
+    // adapter resolves its bin at spawn); hash the absent snapshot as null so
+    // the identity freeze does not throw on canonicalJson(undefined).
+    cliRuntimeDigest: digest(snapshotCliRuntime(runtime) ?? null),
     executable: runtime?.executable ?? bot.cliPathOverride ?? (bot.cliId === 'codex' ? 'codex' : 'claude'),
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
     backendType: backendType as DispatchLaunchBackendType,

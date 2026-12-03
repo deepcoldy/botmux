@@ -250,6 +250,51 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow('less than or equal');
   });
 
+  it('pins target-default invariants: null override requires a topic start without caller delegation', () => {
+    const topicKickoff = canonicalizeDispatchLaunchKickoff({
+      title: 'Task', brief: 'Do the work', sourceDisplay: 'Coordinator', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'om_root', workingDir: '/work' },
+    });
+    const defaultsOperation = {
+      ...operation(),
+      owner: 'target' as const,
+      kickoff: topicKickoff,
+      requestedOverride: null,
+      effectiveOverride: null,
+      launchIdentity: { ...identity, cliId: 'claude-code' as const },
+    };
+    expect(parseDispatchLaunchOperation(defaultsOperation)).toMatchObject({
+      requestedOverride: null, effectiveOverride: null,
+      launchIdentity: { cliId: 'claude-code' },
+    });
+
+    // A Claude identity is only legal on the target-default (null override) shape.
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), launchIdentity: { ...identity, cliId: 'claude-code' },
+    })).toThrow('invalid target-default topic launch');
+    // Null override on a non-topic kickoff is rejected by the cross-field refine.
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), requestedOverride: null, effectiveOverride: null,
+    })).toThrow('invalid target-default topic launch');
+
+    const prepareRequest = {
+      schemaVersion: 1,
+      protocol: 'v1' as const,
+      dispatchId: `dl_${'a'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 'source-session', turnId: 'source-turn' },
+      targetLarkAppId: 'cli_target',
+      chatId: 'oc_chat',
+      kickoff: topicKickoff,
+      requestedOverride: null,
+      expiresAt: LATER,
+    };
+    expect(parseDispatchLaunchPrepareRequest(prepareRequest)).toMatchObject({ requestedOverride: null });
+    expect(() => parseDispatchLaunchPrepareRequest({
+      ...prepareRequest,
+      source: { ...prepareRequest.source, callerUnionId: 'on_delegated' },
+    })).toThrow('target defaults require a topic start without delegated caller identity');
+  });
+
   it('enforces state-specific required and forbidden fields', () => {
     const prepared = operation();
     const common = {
