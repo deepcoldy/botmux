@@ -2182,7 +2182,13 @@ export function persistActiveRemoteLineagesExactBatch(
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
  *  state, …) and many of them change nothing. */
-function persistRow(session: Session, modelPinWrite = false, executionCapacityWrite = false, sharedThreadOpeningWrite = false): void {
+// Parameter order is a three-way union of boolean write-projection flags:
+// #4408 capacity (executionCapacityWrite, positional 2nd flag — the
+// persistRow(row, false, true) capacity write at the ledger path depends on
+// it), the shared-thread opening checkpoint (#4488-era), and #4475 session
+// tags (sessionTagWrite, appended last). All call sites pass flags
+// positionally, so the order is canonical across the module.
+function persistRow(session: Session, modelPinWrite = false, executionCapacityWrite = false, sharedThreadOpeningWrite = false, sessionTagWrite = false): void {
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2206,6 +2212,10 @@ function persistRow(session: Session, modelPinWrite = false, executionCapacityWr
       session = { ...session, cliSessionId: durable.cliSessionId,
         existingAppServerEndpoint: durable.existingAppServerEndpoint };
     }
+    // Session attribution has one dedicated transactional writer. Ordinary
+    // whole-row writers may carry a stale snapshot, so they cannot create,
+    // erase, or rewind either submission counter.
+    if (!sessionTagWrite) session = { ...session, sessionTag: durable.sessionTag };
     // Only explicit pin writers may change intent. Late metadata copies cannot
     // resurrect a cleared pin or erase a newer choice.
     if (!modelPinWrite) session = { ...session, modelPin: durable.modelPin };
@@ -2258,6 +2268,11 @@ function persistRow(session: Session, modelPinWrite = false, executionCapacityWr
         cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
         wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
     }
+  } else if (!sessionTagWrite && session.sessionTag !== undefined) {
+    // updateSession also supports inserting a brand-new row; keep that path
+    // from becoming a second sessionTag writer.
+    session = { ...session };
+    delete session.sessionTag;
   }
   if (ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='contracts'").get()) {
     const hit = ownStore.db.prepare('SELECT value,revision FROM contracts WHERE session_key=?').get(JSON.stringify([currentAppId, session.sessionId])) as { value: string; revision: number } | undefined;
@@ -3287,6 +3302,8 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     // in-memory pin explicitly instead of leaving a lingering own `undefined`.
     if (row.modelPin === undefined) delete session.modelPin;
     else session.modelPin = row.modelPin;
+    if (row.sessionTag === undefined) delete session.sessionTag;
+    else session.sessionTag = row.sessionTag;
   }
   sessions.set(session.sessionId, session);
 }
@@ -3465,6 +3482,8 @@ export function mutateOwnedSessionsAtomically<T>(
     modelPinWrite?: true;
     /** Creation checkpoints are changed only from fresh transactional rows. */
     sharedThreadOpeningWrite?: true;
+    /** Dedicated sessionTag writer; ordinary atomic mutations stay read-only for it. */
+    sessionTagWrite?: true;
   } = {},
 ): { result: T; rows: Map<string, Session> } {
   loadForWrite();
@@ -3485,7 +3504,10 @@ export function mutateOwnedSessionsAtomically<T>(
       fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
     }
     result = mutate(fresh);
-    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, false, options.sharedThreadOpeningWrite);
+    // Canonical flag order: modelPin, executionCapacity (bulk atomic mutations
+    // preserve the durable capacity projection -> false), sharedThreadOpening,
+    // sessionTag.
+    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, false, options.sharedThreadOpeningWrite, options.sessionTagWrite);
   });
   for (const [sessionId, row] of fresh) {
     const cached = sessions.get(sessionId);
@@ -3498,6 +3520,31 @@ export function mutateOwnedSessionsAtomically<T>(
     }
   }
   return { result, rows: fresh };
+}
+
+/** Atomically mutate only the sessionTag projection on a fresh durable row.
+ * Returning undefined deliberately clears it. Other fields are never copied
+ * from a caller's stale Session object. */
+export function updateSessionTag(
+  sessionId: string,
+  mutate: (current: Session['sessionTag']) => Session['sessionTag'],
+): Session {
+  const { rows } = mutateOwnedSessionsAtomically([sessionId], fresh => {
+    const row = fresh.get(sessionId)!;
+    const current = row.sessionTag ? structuredClone(row.sessionTag) : undefined;
+    const next = mutate(current);
+    if (current && next) {
+      if (next.seq < current.seq || (next.submittedSeq ?? 0) < (current.submittedSeq ?? 0)) {
+        throw new Error('session tag sequence regression refused');
+      }
+    }
+    if (next && (next.submittedSeq ?? 0) > next.seq) {
+      throw new Error('session tag submitted sequence exceeds current sequence');
+    }
+    if (next) row.sessionTag = structuredClone(next);
+    else delete row.sessionTag;
+  }, { sessionTagWrite: true });
+  return rows.get(sessionId)!;
 }
 
 export type EnsurePrincipalLaneSourceResult =

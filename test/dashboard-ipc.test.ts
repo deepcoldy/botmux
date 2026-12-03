@@ -73,7 +73,7 @@ import { createTurnResultRuntime, setTurnResultRuntime } from '../src/core/turn-
 import { TurnResultStore } from '../src/services/turn-result-store.js';
 import { setDeploymentOwner } from '../src/services/deployment-identity.js';
 import { sessionKey } from '../src/core/types.js';
-import { writeRoleFile, writeTeamRoleFile } from '../src/core/role-resolver.js';
+import { writeRoleComposition, writeRoleFile, writeTeamRoleFile } from '../src/core/role-resolver.js';
 import {
   _allAskIds,
   _resetForTest as resetAskBrokerForTest,
@@ -14539,10 +14539,19 @@ describe('role profile IPC routes', () => {
         content: '# Reviewer\nBe strict.',
       });
 
-      const apply = await fetch(`${base}/api/role-profiles/collab-main/apply`, {
+      writeTeamRoleFile('cli_profile', '# Default');
+      writeRoleComposition('cli_profile', 'oc_role', 'append', '# Supplement');
+      const refused = await fetch(`${base}/api/role-profiles/collab-main/apply`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ chatId: 'oc_role', larkAppId: 'cli_profile' }),
+      });
+      expect(refused.status).toBe(409);
+
+      const apply = await fetch(`${base}/api/role-profiles/collab-main/apply`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chatId: 'oc_role', larkAppId: 'cli_profile', force: true }),
       });
       expect(apply.status).toBe(200);
       expect((await apply.json()).changed).toBe(true);
@@ -14553,6 +14562,8 @@ describe('role profile IPC routes', () => {
         chatId: 'oc_role',
         content: '# Reviewer\nBe strict.',
         hasRole: true,
+        compositionMode: 'replace',
+        effectiveContent: '# Reviewer\nBe strict.',
       });
     } finally {
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;

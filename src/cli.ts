@@ -9763,7 +9763,7 @@ ${SEND_HELP_BODY}
 预设分享（导出某 bot 的可分享配置给同事，绝不含密钥）:
   preset export <bot> [--from-chat <chatId>] [--out <file>] [--yes]
                                        导出 cliId/model/角色/能力标签 + 接入指引；
-                                       默认 team 级角色，--from-chat 取某群角色内容；
+                                       默认 team 级角色，--from-chat 导出已配置群角色的生效快照（追加模式包含默认角色）；
                                        缺省写 ./<name或appid>.botmux-preset.json，--out - 走 stdout
 
 botmux skills 注入方式（仅影响 codex/opencode 等只支持全局 skills 目录的 CLI）:
@@ -23144,7 +23144,7 @@ async function cmdPreset(sub: string, rest: string[]): Promise<void> {
  * agent-preset.ts:buildPreset for the allow-list guarantee.
  *
  * Role source: team-level by default; `--from-chat <chatId>` exports that
- * group's role content instead (the chatId itself is dropped). Both role and
+ * group's effective role when it has chat-specific text (the chatId is dropped). Both role and
  * capability resolve under the effective data dir: this fn sets
  * `SESSION_DATA_DIR ??= resolveDataDir()` (SESSION_DATA_DIR → ~/.botmux
  * breadcrumb → default), and reads it via config.session.dataDir's lazy getter —
@@ -23218,19 +23218,20 @@ async function cmdPresetExport(rest: string[]): Promise<void> {
   // is honored — correct for both agent sessions AND bare-shell runs (no longer
   // the frozen packaged default).
   const dataDir = config.session.dataDir;
-  const { resolveTeamRoleFile, resolveRoleFile } = await import('./core/role-resolver.js');
+  const { resolveTeamRoleFile, resolveRole } = await import('./core/role-resolver.js');
   const { getBotCapability } = await import('./services/bot-profile-store.js');
 
   let teamRole: string | null;
   if (fromChat) {
-    teamRole = resolveRoleFile(appId, fromChat);
+    const role = resolveRole(appId, fromChat);
+    teamRole = role.source === 'chat' ? role.content : null;
     if (teamRole === null) {
       console.error(`⚠️  群 ${fromChat} 下没有为该 bot 配置角色；导出将不含 teamRole（仍含 cliId/model/capability）。`);
     }
   } else {
     teamRole = resolveTeamRoleFile(appId);
     if (teamRole === null) {
-      console.error('⚠️  该 bot 没有 team 级角色；导出将不含 teamRole。可加 `--from-chat <chatId>` 导出某群的角色内容。');
+      console.error('⚠️  该 bot 没有 team 级角色；导出将不含 teamRole。可加 `--from-chat <chatId>` 导出已配置群角色的生效正文。');
     }
   }
 
