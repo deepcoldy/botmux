@@ -304,6 +304,7 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
     for (;;) {
       const job = lane.running;
       let ok = false;
+      let groupStillAlive = false;
       for (let attempt = 1; attempt <= SESSION_TAG_SUBMIT_ATTEMPTS && !lane.pending; attempt++) {
         const slot = acquireSubmitSlot(job.priority);
         if (slot) await slot;
@@ -322,6 +323,7 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
           if (result.processGroupStillAlive) {
             // The timed-out command survived SIGKILL, so it may still be writing.
             // Retrying would race that write; settle this job as failed instead.
+            groupStillAlive = true;
             logger.warn(`${tag} submit #${job.seq} left its process group alive after SIGKILL; not retrying`);
             break;
           }
@@ -338,6 +340,20 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
           await Promise.race([job.env.sleep(SUBMIT_BACKOFF_MS[Math.min(attempt - 1, SUBMIT_BACKOFF_MS.length - 1)]), woken]);
           lane.wake = undefined;
         }
+      }
+      if (groupStillAlive) {
+        // The old group may still be writing, so this lane must not start any
+        // queued job. Settle the newest selection as failed instead (never mark
+        // it delivered), and re-check in case a click lands while persisting.
+        for (;;) {
+          const queued = lane.pending;
+          lane.pending = undefined;
+          const env = queued?.env ?? job.env;
+          const latestSeq = env.resolve(sessionId)?.sessionTag?.seq ?? queued?.seq ?? job.seq;
+          await settleSubmit({ ...(queued ?? job), env, seq: latestSeq }, 'failed');
+          if (!lane.pending) break;
+        }
+        break;
       }
       // 被更新的改动取代时不算失败：接着跑的那条会给出结论。
       await settleSubmit(job, ok ? 'ok' : lane.pending ? 'superseded' : 'failed');
