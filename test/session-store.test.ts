@@ -160,6 +160,30 @@ function makeTempDir(): string {
 }
 
 describe('shared new topic persistence', () => {
+  it('shows the originally selected weighted template after config deletion and store reload', async () => {
+    const { selectEntryAgent } = await import('../src/core/entry-agent.js');
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    const { composeRowFromPersistedActive, composeRowFromClosed } = await import('../src/core/dashboard-rows.js');
+    init('weighted-test');
+    const path = join(tempDir, 'agents.json');
+    const template = { kind: 'template', agentId: 'ag_weighted' } as const;
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [
+      { id: template.agentId, name: 'Group Agent', exec: { cliId: 'traex', model: 'model-b' } },
+    ] }));
+    const choice = selectEntryAgent({ kind: 'weighted', candidates: [
+      { agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 }, { agent: template, weight: 1 },
+    ] }, 'oc_group', () => 0.9)!;
+    const session = createSession('oc_group', 'om_weighted', 'weighted', 'group', 'thread',
+      { source: 'external', cliLaunchSnapshot: resolveEntryAgent(choice, path) });
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [] }));
+    init('weighted-test');
+    const restored = getSession(session.sessionId)!;
+    expect(resolveSessionLaunchModel({ session: restored }, { cliId: 'codex', model: 'model-a' })).toBe('model-b');
+    const expected = { cliId: 'traex', entryAgent: template };
+    expect(composeRowFromPersistedActive(restored, { includeTokenUsage: false })).toMatchObject(expected);
+    expect(composeRowFromClosed({ ...restored, status: 'closed' }, { includeTokenUsage: false })).toMatchObject(expected);
+  });
+
   it('writes the effective entry CLI on the first row and skips the default Codex pool', async () => {
     const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
     init('entry-agent-bot');

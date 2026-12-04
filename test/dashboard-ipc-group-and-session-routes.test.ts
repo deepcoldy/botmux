@@ -247,6 +247,13 @@ describe('IPC group idle-close, reply-mode, and session-group naming config', ()
     vi.mocked(configStore.rmwBotEntry).mockRejectedValueOnce(new Error('disk full'));
     expect((await request(path, { agent: null })).status).toBe(500);
     expect(botConfig.feishuMentionAgent).toEqual(agent);
+    const weighted = { kind: 'weighted', candidates: [], groups: [{ chatId: 'oc_ops', candidates: [{ agent, weight: 3 }] }] };
+    expect((await request(path, { agent: weighted })).body.agent).toEqual(weighted);
+    expect((await request(path)).body.agent).toEqual(weighted);
+    const missing = { kind: 'template', agentId: 'ag_deleted' };
+    const invalidPool = { ...weighted, candidates: [{ agent, weight: 99 }, { agent: missing, weight: 1 }] };
+    expect((await request(path, { agent: invalidPool })).status).toBe(400);
+    expect((await request(path)).body.agent).toEqual(weighted);
     expect((await request(path, { agent: null })).body.agent).toBeNull();
     expect(entry).not.toHaveProperty('feishuMentionAgent');
   });

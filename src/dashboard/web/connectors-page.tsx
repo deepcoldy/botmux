@@ -753,7 +753,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
             />
           </div>
 
-          {form.kind === 'turn' && <div className="cn-field">
+          {form.kind === 'turn' && <div className={form.agent?.kind === 'weighted' ? 'cn-field-wide' : 'cn-field'}>
             <EntryAgentField label={tr('entryAgent.webhook')} dataInput="connectorEntryAgent" menuClassName="connector-form-menu"
               value={form.agent} onChange={agent => patchForm({ agent })} />
           </div>}

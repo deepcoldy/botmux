@@ -66,9 +66,6 @@ vi.mock('../src/services/message-queue.js', () => ({
 
 const mockForkWorker = vi.fn();
 const mockQueuedTailAdmission = vi.fn();
-const activeKeyLocks = vi.hoisted(() => ({
-  byMap: new WeakMap<Map<string, any>, Map<string, Promise<void>>>(),
-}));
 /** Routing keys the registration gate treats as reserved by a quarantined
  *  session (the real gate consults findQuarantinedRoutingConflict). */
 const routeQuarantine = vi.hoisted(() => ({ keys: new Set<string>() }));
@@ -101,24 +98,7 @@ vi.mock('../src/core/worker-pool.js', async (importOriginal) => {
   admitQueuedActivationTail: actual.admitQueuedActivationTail,
   __testOnly_sessionAgentConfig: actual.__testOnly_sessionAgentConfig,
   getCurrentCliVersion: vi.fn(() => 'test-cli-version'),
-  withActiveSessionKeyLock: vi.fn(async (map: Map<string, any>, key: string, action: () => any) => {
-    let locks = activeKeyLocks.byMap.get(map);
-    if (!locks) {
-      locks = new Map();
-      activeKeyLocks.byMap.set(map, locks);
-    }
-    const previous = locks.get(key) ?? Promise.resolve();
-    let release!: () => void;
-    const hold = new Promise<void>(resolve => { release = resolve; });
-    const tail = previous.catch(() => {}).then(() => hold);
-    locks.set(key, tail);
-    await previous.catch(() => {});
-    try { return await action(); }
-    finally {
-      release();
-      if (locks.get(key) === tail) locks.delete(key);
-    }
-  }),
+  withActiveSessionKeyLock: actual.withActiveSessionKeyLock,
   setActiveSessionIfActive: (map: Map<string, any>, key: string, ds: any) => {
     if (routeQuarantine.keys.has(key)) return false;
     if (map.has(key) && map.get(key) !== ds) return false;
@@ -262,6 +242,18 @@ describe('triggerSessionTurn rootMessageId target', () => {
     }));
   });
 
+  it('uses the connector default pool for a private chat even if its ID is listed in group overrides', async () => {
+    mockGetChatMode.mockResolvedValue('p2p');
+    const connectorAgent = {
+      kind: 'weighted' as const,
+      candidates: [{ agent: { kind: 'cli' as const, selectionKey: 'traex' }, weight: 1 }],
+      groups: [{ chatId: CHAT, candidates: [{ agent: { kind: 'cli' as const, selectionKey: 'codex' }, weight: 1 }] }],
+    };
+    const result = await triggerSessionTurn(request(), { larkAppId: APP, activeSessions: new Map(), connectorAgent });
+    expect(result.ok).toBe(true);
+    expect(mockCreateSession.mock.calls[0][5].cliLaunchSnapshot.cliId).toBe('traex');
+  });
+
   function ownerRequest(): TriggerRequest {
     return {
       actor: 'owner',
@@ -278,7 +270,11 @@ describe('triggerSessionTurn rootMessageId target', () => {
     mockGetBot.mockReturnValue({ config: {
       larkAppId: APP, cliId: 'claude-code', cliPathOverride: '/fixture/bot-claude', workingDir: '/tmp',
     } });
-    expect(await triggerSessionTurn(request(), { larkAppId: APP, activeSessions, connectorAgent: agent })).toMatchObject({ ok: true });
+    const connectorAgent = { kind: 'weighted' as const,
+      candidates: [{ agent: { kind: 'cli' as const, selectionKey: 'traex' }, weight: 1 }],
+      groups: [{ chatId: CHAT, candidates: [{ agent, weight: 3 }] }],
+    };
+    expect(await triggerSessionTurn(request(), { larkAppId: APP, activeSessions, connectorAgent })).toMatchObject({ ok: true });
     expect(mockCreateSession.mock.calls[0][5].cliLaunchSnapshot).toMatchObject({ cliId: 'codex', entryAgent: agent });
     expect(mockBuildNewTopicCliInput.mock.calls.at(-1)?.slice(2, 4)).toEqual(['codex', undefined]);
     const ds = activeSessions.get(sessionKey(ROOT, APP))!;
@@ -2757,8 +2753,9 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const newSeed = source === 'human reply to newly posted seed';
     if (newSeed) mockSendMessage.mockResolvedValueOnce(ROOT);
     const triggering = triggerSessionTurn(newSeed ? request({ rootMessageId: undefined }) : request(), {
-      larkAppId: APP, activeSessions, connectorAgent: newSeed
-        ? { kind: 'cli', selectionKey: 'traex' } : { kind: 'template', agentId: 'deleted-template' },
+      larkAppId: APP, activeSessions, connectorAgent: {
+        kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'deleted-template' }, weight: 1 }],
+      },
     });
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(mockCreateSession).not.toHaveBeenCalled();

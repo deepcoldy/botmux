@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from 'esbuild';
-import { chromium, type Browser } from 'playwright';
+import { chromium, type Browser, type Locator } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const origin = 'http://entry-agents.test';
@@ -34,7 +34,9 @@ describe('Dashboard entry Agent settings', () => {
   });
   afterAll(async () => { await browser?.close(); });
 
-  it.each(['bot', 'connectors'] as const)('restores the saved entry Agent after reload on %s', async surface => {
+  it.each([
+    ['bot', 'single'], ['connectors', 'single'], ['bot', 'weighted'], ['connectors', 'weighted'],
+  ] as const)('saves and restores %s %s entry settings', async (surface, mode) => {
     const page = await browser.newPage({ viewport: { width: 1000, height: 760 } });
     let saved: unknown = null;
     const targetPath = surface === 'bot' ? '/api/bots/cli_demo/feishu-mention-agent' : '/api/connectors/hooks';
@@ -69,21 +71,75 @@ describe('Dashboard entry Agent settings', () => {
       await openForm();
       const label = surface === 'bot' ? '飞书话题 @ 提问' : 'Webhook Agent';
       const picker = page.getByLabel(label, { exact: true });
-      await picker.click({ timeout: 5000 });
-      const choice = surface === 'bot' ? 'Codex' : '模板 · 代码评审';
-      await page.getByText(choice, { exact: true }).last().click();
       const save = surface === 'bot' ? picker.locator('xpath=ancestor::div[contains(@class,"bd-row")][1]').getByRole('button', { name: '保存', exact: true }) : page.locator('#cn-create');
+      async function choose(control: Locator, choice: string) {
+        await control.click({ timeout: 5000 });
+        await page.getByRole('option', { name: choice, exact: true }).click({ timeout: 5000 });
+      }
+      if (mode === 'single') {
+        const choice = surface === 'bot' ? 'Codex' : '模板 · 代码评审';
+        await picker.click({ timeout: 5000 });
+        await page.getByText(choice, { exact: true }).last().click();
+        await save.click();
+        await expect.poll(() => saved).toEqual(surface === 'bot' ? { kind: 'cli', selectionKey: 'codex' } : { kind: 'template', agentId: template.id });
+        await page.reload();
+        await openForm();
+        await expect.poll(() => picker.textContent()).toContain(choice);
+        if (process.env.BOTMUX_ENTRY_AGENT_SCREENSHOTS) {
+          if (surface === 'bot') await picker.evaluate(node => node.scrollIntoView({ block: 'center' }));
+          await picker.click({ timeout: 5000 });
+          await page.getByText('Antigravity', { exact: true }).last().waitFor();
+          await page.screenshot({ path: join(process.env.BOTMUX_ENTRY_AGENT_SCREENSHOTS, surface + '.png'), animations: 'disabled' });
+        }
+        return;
+      }
+
+      const defaults = page.getByRole('group', { name: '默认分流' });
+      const group = page.getByRole('group', { name: '群组专属分流' });
+      const add = (pool: Locator) => pool.getByLabel('添加候选 Agent', { exact: true });
+      await choose(picker, '按权重分流');
+      await choose(add(defaults), 'Codex');
+      await choose(add(defaults), 'Antigravity');
+      await defaults.getByRole('spinbutton').first().fill('3');
+      await expect.poll(() => defaults.getByText('75%', { exact: true }).count()).toBe(1);
+      await page.getByRole('button', { name: '添加群组规则' }).click();
+      await group.getByLabel('飞书群 ID').fill('oc_demo');
+      await choose(add(group), 'TraeX');
+      const expected = { kind: 'weighted', candidates: [
+        { agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 },
+        { agent: { kind: 'cli', selectionKey: 'antigravity' }, weight: 1 },
+      ], groups: [{ chatId: 'oc_demo', candidates: [{ agent: { kind: 'cli', selectionKey: 'traex' }, weight: 1 }] }] };
       await save.click();
-      await expect.poll(() => saved).toEqual(surface === 'bot' ? { kind: 'cli', selectionKey: 'codex' } : { kind: 'template', agentId: template.id });
+      await expect.poll(() => saved).toEqual(expected);
       await page.reload();
       await openForm();
-      await expect.poll(() => picker.textContent()).toContain(choice);
-      if (process.env.BOTMUX_ENTRY_AGENT_SCREENSHOTS) {
-        if (surface === 'bot') await picker.evaluate(node => node.scrollIntoView({ block: 'center' }));
-        await picker.click({ timeout: 5000 });
-        await page.getByText('Antigravity', { exact: true }).last().waitFor();
-        await page.screenshot({ path: join(process.env.BOTMUX_ENTRY_AGENT_SCREENSHOTS, surface + '.png'), animations: 'disabled' });
+      await expect.poll(() => defaults.getByRole('spinbutton').first().inputValue()).toBe('3');
+      await expect.poll(() => group.getByLabel('飞书群 ID').inputValue()).toBe('oc_demo');
+      if (process.env.BOTMUX_WEIGHTED_AGENT_SCREENSHOTS) {
+        const editor = picker.locator('xpath=ancestor::div[contains(@class,"entry-agent-field")][1]');
+        await editor.screenshot({ path: join(process.env.BOTMUX_WEIGHTED_AGENT_SCREENSHOTS, surface + '.png'), animations: 'disabled' });
       }
+      await defaults.getByRole('spinbutton').first().fill('4');
+      await save.click();
+      await expect.poll(() => saved).toEqual({ ...expected, candidates: [
+        { ...expected.candidates[0], weight: 4 }, expected.candidates[1],
+      ] });
+      await page.reload();
+      await openForm();
+      await defaults.getByRole('button', { name: '移除', exact: true }).first().click();
+      await group.getByRole('button', { name: '移除群组规则' }).click();
+      await defaults.getByLabel('候选 Agent', { exact: true }).click();
+      await page.getByRole('option', { name: /模板 · 代码评审/ }).click();
+      await save.click();
+      await expect.poll(() => saved).toEqual({ kind: 'weighted', candidates: [
+        { agent: { kind: 'template', agentId: template.id }, weight: 1 },
+      ] });
+      // Revert a saved weighted rule to inheritance in both persistence paths.
+      await page.reload();
+      await openForm();
+      await choose(picker, '继承机器人默认 CLI');
+      await save.click();
+      await expect.poll(() => saved).toBe(null);
     } finally { await page.close(); }
   });
 });

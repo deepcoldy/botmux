@@ -1,4 +1,4 @@
-import { resolveEntryAgent } from './resolve-entry-agent.js';
+import { validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
@@ -15005,7 +15005,7 @@ ipcRoute('PUT', '/api/feishu-mention-agent', requireBoundBot(async (req, res) =>
   let agent: EntryAgent | undefined;
   try {
     agent = parseEntryAgent(body.agent);
-    if (agent) resolveEntryAgent(agent);
+    if (agent) validateEntryAgent(agent);
   } catch (error) {
     return jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' });
   }

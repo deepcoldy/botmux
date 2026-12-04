@@ -37579,3 +37579,23 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
 .dingtalk-facts dt { color: var(--muted); }
 .dingtalk-facts dd { margin: 0; overflow-wrap: anywhere; }
 .dingtalk-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; font: 12px/1.6 var(--mono); }
+
+/* Shared by the bot mention settings and the Webhook editor. */
+.entry-agent-field { display: grid; gap: 8px; min-width: 0; }
+.entry-agent-pool {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+}
+.entry-agent-pool legend { padding: 0 4px; color: var(--fg); font-weight: 600; }
+.entry-agent-candidates { display: grid; gap: 8px; min-width: 0; }
+.entry-agent-candidate, .entry-agent-group-id { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.entry-agent-candidate > .bd-field-menu, .entry-agent-group-id > label { flex: 1 1 150px; min-width: 0; }
+.entry-agent-candidate > label { display: grid; gap: 4px; width: 5em; }
+.entry-agent-candidate input { width: 100%; box-sizing: border-box; }
+.entry-agent-candidate small { align-self: end; line-height: var(--button-height); min-width: 4ch; text-align: right; }
+.entry-agent-add-group { justify-self: start; }

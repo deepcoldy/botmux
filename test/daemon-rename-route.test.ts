@@ -1404,6 +1404,28 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(repliedText()).toContain('没有活跃的会话');
   });
 
+  it.each(['new-topic', 'thread'] as const)('keeps host commands usable at %s when a weighted template has been removed', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    for (const cmd of ['/sessions', '/rename Example']) {
+      const id = cmd === '/sessions' ? 'om_list_sessions' : 'om_rename_session';
+      const root = entry === 'thread' ? 'om_empty_topic' : undefined;
+      const data = makeMentionOnlyEventData(id, root);
+      data.message.content = JSON.stringify({ text: '@_user_1 ' + cmd });
+      const ctx = makeCtx(root ?? id, id);
+      if (entry === 'thread') await handleThreadReply(data, ctx);
+      else await handleNewTopic(data, ctx);
+    }
+    expect(mocks.daemonRequest).toHaveBeenCalledWith({ method: 'GET', path: '/__daemon/sessions-list?fresh=1' });
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(repliedText()).toContain('没有活跃的会话');
+  });
+
   it('serializes pool creation before drawing or persisting a second same-topic binding', async () => {
     mkdirSync(mocks.dataDir, { recursive: true });
     const home = mkdtempSync(join(mocks.dataDir, 'instance-'));
@@ -2780,7 +2802,7 @@ describe('/rename production routing — must not pre-create a session (review P
     );
   });
 
-  it('routes a colliding daemon command to the canonical pending owner and closes only the loser', async () => {
+  it('routes a daemon command to the pending owner without creating a second session', async () => {
     const anchor = 'om_pending_owner';
     const incumbent = seedThreadSession(anchor, 'durable owner');
     incumbent.session.codexAppDispatchLedger = [{
@@ -2795,10 +2817,8 @@ describe('/rename production routing — must not pre-create a session (review P
     await handleNewTopic(makeEventData(anchor, '/status'), makeCtx(anchor, anchor));
 
     expect(activeSessions.get(sessionKey(anchor, APP))).toBe(incumbent);
-    expect(mocks.createSession).toHaveBeenCalledTimes(1);
-    const incomingId = mocks.createSession.mock.results[0]!.value.sessionId;
-    expect(mocks.closeSession).toHaveBeenCalledWith(incomingId);
-    expect(mocks.closeSession).not.toHaveBeenCalledWith(incumbent.session.sessionId);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
     expect(repliedText()).toContain(`Session: ${incumbent.session.sessionId}`);
   });
 
@@ -3036,7 +3056,7 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.getChatNameAndMode).toHaveBeenCalledTimes(2);
   });
 
-  it('delivers an ordinary loser turn to the canonical owner exactly once', async () => {
+  it('delivers an ordinary turn to the existing owner exactly once without creating a second session', async () => {
     const anchor = 'om_collision_delivery';
     const incumbent = seedThreadSession(anchor, 'canonical owner');
     const send = vi.fn();
@@ -3048,10 +3068,8 @@ describe('/rename production routing — must not pre-create a session (review P
     );
 
     expect(activeSessions.get(sessionKey(anchor, APP))).toBe(incumbent);
-    expect(mocks.createSession).toHaveBeenCalledTimes(1);
-    expect(mocks.closeSession).toHaveBeenCalledWith(
-      mocks.createSession.mock.results[0]!.value.sessionId,
-    );
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
     const inputCalls = send.mock.calls.filter(call => call[0]?.type === 'message');
     expect(inputCalls).toHaveLength(1);
     expect(JSON.stringify(inputCalls[0]![0])).toContain('deliver this once');

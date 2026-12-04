@@ -4,26 +4,44 @@ import { cliModelSupportsReasoningEffort, isCodexReasoningEffort } from '../serv
 import type { SessionCliLaunchSnapshotV1 } from '../types.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { cliSelectionSnapshot } from './cli-selection-snapshot.js';
-import type { EntryAgent } from './entry-agent.js';
+import type { EntryAgent, EntryAgentChoice } from './entry-agent.js';
 
 export class EntryAgentConfigError extends Error {}
 
-function templateExecution(agentId: string, path: string) {
-  let doc;
+function readTemplates(agentId: string, path?: string) {
   try {
-    doc = readAgentProfilesSync(path);
+    const doc = readAgentProfilesSync(path ?? defaultAgentProfilesPath());
+    return new Map(doc.agents.map(agent => [agent.id, agent.exec]));
   } catch (cause) {
     throw new EntryAgentConfigError(`Cannot read Agent template ${agentId}`, { cause });
   }
-  const exec = doc.agents.find(agent => agent.id === agentId)?.exec;
+}
+
+/** Called for new sessions only. A template may have been edited or deleted since the rule was saved. */
+export function resolveEntryAgent(agent: EntryAgentChoice, profilesPath?: string): SessionCliLaunchSnapshotV1 {
+  const templates = agent.kind === 'template' ? readTemplates(agent.agentId, profilesPath) : undefined;
+  return resolveChoice(agent, templates);
+}
+
+/** Saving a rule validates every referenced template against a single reading of agents.json. */
+export function validateEntryAgent(rule: EntryAgent, profilesPath?: string): void {
+  const choices = rule.kind === 'weighted'
+    ? [...rule.candidates, ...(rule.groups ?? []).flatMap(group => group.candidates)].map(candidate => candidate.agent)
+    : [rule];
+  const firstTemplate = choices.find(choice => choice.kind === 'template');
+  const templates = firstTemplate?.kind === 'template' ? readTemplates(firstTemplate.agentId, profilesPath) : undefined;
+  for (const choice of choices) resolveChoice(choice, templates);
+}
+
+function templateExecution(agentId: string, templates: ReturnType<typeof readTemplates> | undefined) {
+  const exec = templates?.get(agentId);
   if (!exec) throw new EntryAgentConfigError(`Agent template ${agentId} is missing or has no execution configuration`);
   return exec;
 }
 
-/** Called for new sessions only. A template may have been edited or deleted since the rule was saved. */
-export function resolveEntryAgent(agent: EntryAgent, profilesPath?: string): SessionCliLaunchSnapshotV1 {
+function resolveChoice(agent: EntryAgentChoice, templates?: ReturnType<typeof readTemplates>): SessionCliLaunchSnapshotV1 {
   const exec = agent.kind === 'template'
-    ? templateExecution(agent.agentId, profilesPath ?? defaultAgentProfilesPath())
+    ? templateExecution(agent.agentId, templates)
     : { cliId: agent.selectionKey, model: '', reasoningEffort: '', configDir: '' };
   const key = exec.cliId;
   const option = lookupCliSelection(key);

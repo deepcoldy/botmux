@@ -126,7 +126,7 @@ describe('dashboard connector payload logging controls', () => {
     await click('编辑');
     expect(field().props.options).toContainEqual(expect.objectContaining({ value: 'template:ag_deleted', disabled: true }));
     expect(field().props.options.map((option: { value: string }) => option.value))
-      .toEqual(['', 'cli:forge-x-traex', 'template:ag_ciagent', 'template:ag_deleted']);
+      .toEqual(['', 'weighted', 'cli:forge-x-traex', 'template:ag_ciagent', 'template:ag_deleted']);
     for (const value of ['cli:forge-x-traex', 'template:ag_ciagent', '']) {
       await act(async () => field().props.onChange(value));
       await click('保存');

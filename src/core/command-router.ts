@@ -102,6 +102,17 @@ export function isSessionlessCommandInvocation(cmd: string, content: string): bo
   return !docWatchCommandNeedsSession(content);
 }
 
+/** Commands that a fresh topic can handle before selecting an Agent. CLI-specific
+ * commands still need the prospective CLI to decide between handling and passthrough. */
+export function isCliIndependentNoSessionCommand(text: string, multilineCommands?: ReadonlySet<string>): boolean {
+  const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
+  if (!invocation) return false;
+  const spec = commandSpec(invocation.cmd);
+  if (!spec || spec.cliId) return false;
+  return !!spec.special || !!spec.claimWithoutSessionOnly || spec.sessionPolicy === 'existingOnly'
+    || isSessionlessCommandInvocation(invocation.cmd, invocation.content);
+}
+
 export type RouteContext = 'new-topic' | 'thread';
 
 export interface SlashRouteInput {

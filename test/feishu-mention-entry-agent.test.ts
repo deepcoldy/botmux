@@ -32,6 +32,15 @@ describe('Feishu explicit human mention entry Agent', () => {
     const message = { content: JSON.stringify({ content: [[{ tag: 'at', user_id: bot.botOpenId }]] }) };
     expect(feishuMentionLaunchSnapshot(ctx, { sender, message }, false, bot)?.cliId).toBe('traex');
   });
+  it('routes a human mention using the current group and inherits for unconfigured groups', () => {
+    const groupAgent = { kind: 'cli' as const, selectionKey: 'codex' };
+    const groups = [{ chatId: ctx.chatId, candidates: [{ agent: groupAgent, weight: 2 }] }];
+    const config = { feishuMentionAgent: { kind: 'weighted' as const, candidates: [], groups } };
+    expect(feishuMentionLaunchSnapshot(ctx, event, false, { ...bot, config })).toMatchObject({
+      cliId: 'codex', entryAgent: groupAgent,
+    });
+    expect(feishuMentionLaunchSnapshot({ ...ctx, chatId: 'oc_other' }, event, false, { ...bot, config })).toBeUndefined();
+  });
   it('accepts a coalesced mention only from the same human sender', () => {
     const followup = { sender, message: {} };
     expect(feishuMentionLaunchSnapshot({ ...ctx, forwardSeedData: event }, followup, false, bot)?.cliId).toBe('traex');

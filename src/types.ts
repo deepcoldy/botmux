@@ -1816,7 +1816,7 @@ export interface TaskContinuationDispatchMarker {
 
 export interface SessionCliLaunchSnapshotV1 {
   /** Entry-selected executions freeze their model and config directory at admission. */
-  entryAgent?: import('./core/entry-agent.js').EntryAgent;
+  entryAgent?: import('./core/entry-agent.js').EntryAgentChoice;
   cliConfigDir?: string | null;
   version: 1;
   state: 'pending' | 'resolved';
