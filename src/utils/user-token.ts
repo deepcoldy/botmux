@@ -32,6 +32,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { t } from '../i18n/index.js';
 import { type AppVersionReviewLookup, lookupAppVersionReview, reviewHoldsScopes } from './lark-app-version.js';
 import { ON_DEMAND_USER_SCOPES, RESOURCE_DOWNLOAD_OAUTH_SCOPES } from './lark-scope-catalog.js';
+import { isUsableOpenId } from './open-id.js';
 
 // ─── Token paths ──────────────────────────────────────────────────────────────
 
@@ -41,13 +42,11 @@ const PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
 const LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
 const BUFFER_MS = 60_000; // 60s safety margin before expiry
 
-/** open_id 形状校验。用于文件名拼接，必须先过滤掉路径分隔符等字符 —— 一个
- *  `../` 的 openId 会让 token 写到 TOKEN_DIR 之外。 */
-const OPEN_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
-
-export function isUsableOpenId(openId: string | undefined): openId is string {
-  return typeof openId === 'string' && OPEN_ID_RE.test(openId);
-}
+// open_id 形状校验的实现移至零依赖叶子 ./open-id.js，以切断
+// user-token → lark-app-version → lark-runtime-hosts → global-config →
+// bytedcli-broker-credentials → bytedcli-auth → user-token 的 Bun 链接循环。
+// 这里 re-export 保持既有 `from '../utils/user-token.js'` 导入路径不变。
+export { isUsableOpenId };
 
 /**
  * Token 文件路径。
