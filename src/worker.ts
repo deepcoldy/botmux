@@ -8171,9 +8171,9 @@ function sessionInputSurfaceNow(command: string): SessionRenameSurface | undefin
   const target = backend;
   if (!adapter?.sessionRenameSurface || !command || !target
     || !backendScreenEvidenceIsAuthoritativeForMutation()) return undefined;
-  let evidence: { viewport: string; cursor?: { x: number; y: number } } | undefined;
+  let evidence: Parameters<NonNullable<CliAdapter['sessionRenameSurface']>>[0] | undefined;
   try {
-    evidence = target.captureInputState?.() ?? { viewport: captureBackendScreen(target) };
+    evidence = target.captureInputState?.(lastInitConfig?.cliId === 'traex') ?? { viewport: captureBackendScreen(target) };
   } catch { evidence = undefined; }
   if (!evidence?.viewport.trim()) return 'unknown';
   try { return adapter.sessionRenameSurface(evidence, command); } catch { return 'unknown'; }

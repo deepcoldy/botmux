@@ -132,6 +132,20 @@ describe.skipIf(!tmuxAvailable)('ScreenMirror against TmuxPipeBackend on a priva
     mirror.dispose();
   });
 
+  it('preserves composer styling when the input guard requests it', async () => {
+    const file = join(root, 'styled-composer.bin');
+    writeFileSync(file, 'Title\r\n❯ \x1b[2;3mSummarize the next step\x1b[0m\x1b[2;3H');
+    const pane = newPane(`stty -onlcr; cat ${shellQuote(file)}; printf '\\033]2;fixture-done\\033\\\\'; exec sleep 600`);
+    await waitFor(() => tmux('display-message', '-p', '-t', pane, '#{pane_title}').trim() === 'fixture-done', 'the composer');
+    const backend = new TmuxPipeBackend(pane, { socketName: socket });
+    const plain = backend.captureInputState();
+    const styled = backend.captureInputState(true);
+    expect(plain?.viewport).toContain('❯ Summarize the next step');
+    expect(styled?.cursor).toEqual({ x: 2, y: 1 });
+    expect(styled?.viewport).toBe(plain?.viewport);
+    expect(styled?.styledViewport).toMatch(/\x1b\[[0-9;]*mSummarize the next step/);
+  });
+
   /** Every key name botmux hands to sendSpecialKeys, plus the editing keys tmux and hc encode alike. */
   const SHARED_KEYS = [
     'Enter', 'M-Enter', 'C-c', 'C-j', 'Escape', 'Tab', 'Space', 'Up', 'Down', 'Left', 'Right', 'PPage', 'NPage',

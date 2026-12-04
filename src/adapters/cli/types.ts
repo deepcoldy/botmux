@@ -1400,7 +1400,7 @@ export interface CliAdapter {
    *  classified. Undefined keeps the historical bounded fail-open for
    *  CLIs/backends without this capability. */
   sessionRenameSurface?(
-    evidence: { viewport: string; cursor?: { x: number; y: number } },
+    evidence: { viewport: string; cursor?: { x: number; y: number }; styledViewport?: string },
     command: string,
   ): SessionRenameSurface;
 

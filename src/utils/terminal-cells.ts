@@ -15,6 +15,8 @@ export interface ScreenCell {
   /** The cell's character; ' ' for an empty cell. */
   ch: string;
   dim: boolean;
+  /** SGR 3. TraeX draws its dynamic prompt suggestion in dim italic. */
+  italic?: true;
   /** SGR 7. Claude Code draws its own cursor as one inverse cell. */
   inverse: boolean;
 }
@@ -39,7 +41,10 @@ export function readViewportCells(
       for (let x = 0; x < line.length; x++) {
         const current = line.getCell(x, cell);
         if (!current || current.getWidth() === 0) continue;
-        row.push({ ch: current.getChars() || ' ', dim: current.isDim() !== 0, inverse: current.isInverse() !== 0 });
+        row.push({
+          ch: current.getChars() || ' ', dim: current.isDim() !== 0, inverse: current.isInverse() !== 0,
+          ...(current.isItalic() ? { italic: true } : {}),
+        });
       }
     }
     result.push(row);

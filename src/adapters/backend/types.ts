@@ -466,11 +466,13 @@ export interface SessionBackend {
   /**
    * Plain current viewport plus the real terminal cursor. Adopt-mode input
    * guards use this to detect an unsubmitted local composer draft before a
-   * remote message is written into the same TUI.
+   * remote message is written into the same TUI. The styled viewport, when
+   * requested and supported, comes from the same capture as its plain text.
    */
-  captureInputState?(): {
+  captureInputState?(preserveStyles?: boolean): {
     viewport: string;
     cursor: { x: number; y: number };
+    styledViewport?: string;
   } | null;
   /**
    * The pane's current viewport as cells (dim / inverse kept), read

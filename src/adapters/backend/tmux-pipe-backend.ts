@@ -55,6 +55,7 @@ import { readUnreapedPaneExit, type UnreapedPaneExit } from './unreaped-pane-exi
 import { pipePaneShellCommand } from './tmux-pipe-relay.js';
 import { createTmuxBootGate } from './tmux-anti-fork.js';
 import { parseCapturedScreenRows } from '../../utils/captured-screen-rows.js';
+import { stripAnsiScreenText } from '../../utils/idle-detector.js';
 import type { ScreenRow } from '../../utils/terminal-cells.js';
 import {
   clampObserveTailLines,
@@ -3022,16 +3023,17 @@ export class TmuxPipeBackend implements SessionBackend {
     });
   }
 
-  captureInputState(): {
+  captureInputState(preserveStyles = false): {
     viewport: string;
     cursor: { x: number; y: number };
+    styledViewport?: string;
   } | null {
     if (this.exited) return null;
     const cursor = this.getCursorPosition();
     if (!cursor) return null;
     try {
       const viewport = execFileSync(
-        'tmux', [...this.tmuxArgs, 'capture-pane', '-p', '-t', this.paneTarget],
+        'tmux', [...this.tmuxArgs, 'capture-pane', preserveStyles ? '-ep' : '-p', '-t', this.paneTarget],
         {
           encoding: 'utf-8',
           stdio: ['ignore', 'pipe', 'ignore'],
@@ -3040,7 +3042,9 @@ export class TmuxPipeBackend implements SessionBackend {
           env: tmuxEnv(),
         },
       );
-      return { viewport, cursor };
+      return preserveStyles
+        ? { viewport: stripAnsiScreenText(viewport), cursor, styledViewport: viewport }
+        : { viewport, cursor };
     } catch {
       return null;
     }

@@ -10,7 +10,7 @@
  * while a web terminal resizes the real pane — see transient-snapshot.ts).
  *
  * Only what the recognizers read is kept: each character with its dim (SGR 2)
- * and inverse (SGR 7) state, attributes carrying over from row to row exactly
+ * italic (SGR 3), and inverse (SGR 7) state, attributes carrying over from row to row exactly
  * as a terminal fed the same bytes would. Any other escape is skipped. A row
  * holds the characters capture-pane printed (no padding to the pane width), a
  * wide character is one entry and combining marks join the character before
@@ -25,14 +25,17 @@ export function parseCapturedScreenRows(capture: string): ScreenRow[] {
   // capture-pane ends every row with a newline, the last one included.
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
   let dim = false;
+  let italic = false;
   let inverse = false;
   const applySgr = (params: string): void => {
     const codes = params === '' ? [0] : params.split(/[;:]/).map(p => (p === '' ? 0 : Number(p)));
     for (let i = 0; i < codes.length; i++) {
       const code = codes[i];
-      if (code === 0) { dim = false; inverse = false; }
+      if (code === 0) { dim = false; italic = false; inverse = false; }
       else if (code === 2) dim = true;
+      else if (code === 3) italic = true;
       else if (code === 22) dim = false;
+      else if (code === 23) italic = false;
       else if (code === 7) inverse = true;
       else if (code === 27) inverse = false;
       else if (code === 38 || code === 48 || code === 58) {
@@ -72,7 +75,7 @@ export function parseCapturedScreenRows(capture: string): ScreenRow[] {
         row[row.length - 1].ch += ch;
         continue;
       }
-      row.push({ ch, dim, inverse });
+      row.push({ ch, dim, inverse, ...(italic ? { italic: true } : {}) });
     }
     rows.push(row);
   }

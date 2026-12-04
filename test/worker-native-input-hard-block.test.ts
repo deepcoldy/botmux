@@ -168,6 +168,49 @@ afterEach(() => {
 });
 
 describe('native hard input-focus blocks across real delivery paths', () => {
+  it('delivers through a grey TRAE suggestion and keeps the same text as a draft queued', async () => {
+    const example = 'Find and fix a bug in @filename';
+    const suggestion = 'Summarize the next step';
+    const viewport = fixture('traex-0.216.0-renamed.txt').replace(example, suggestion);
+    const y = viewport.split('\n').findIndex(row => row.startsWith('❯ '));
+    const cursor = { x: 2, y };
+    const styledViewport = viewport.replace(suggestion, `\x1b[2;3m${suggestion}\x1b[0m`);
+    const ghost = inputHarness('traex', viewport);
+    ghost.backend.captureInputState = () => ({ viewport, cursor, styledViewport });
+    await ghost.flush();
+    expect(ghost.scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(ghost.scope.pendingMessages).toHaveLength(0);
+
+    for (const evidence of [
+      { viewport, cursor, styledViewport: viewport },
+      { viewport, cursor, styledViewport: styledViewport.replace('\x1b[2;3m', '\x1b[2m') },
+      { viewport, cursor: { ...cursor, x: 5 }, styledViewport },
+      { viewport, cursor },
+    ]) {
+      const draft = inputHarness('traex', viewport);
+      draft.backend.captureInputState = () => evidence;
+      const original = draft.scope.pendingMessages[0];
+      await draft.flush();
+      expect(draft.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(draft.scope.pendingMessages).toEqual([original]);
+    }
+  });
+
+  it('keeps a collapsed paste blocked even when it has suggestion styling', () => {
+    const chip = '[Pasted Content 42 chars]';
+    const viewport = fixture('traex-0.216.0-renamed.txt').replace('Find and fix a bug in @filename', chip);
+    const y = viewport.split('\n').findIndex(row => row.startsWith('❯ '));
+    const evidence = { viewport, cursor: { x: 2, y }, styledViewport: viewport.replace(chip, `\x1b[2;3m${chip}\x1b[0m`) };
+    expect(createTraexAdapter().sessionRenameSurface!(evidence, COMMAND)).toBe('blocked');
+  });
+
+  it('keeps a TRAE confirmation blocked even when it has suggestion styling', () => {
+    const viewport = fixture('traex-0.216.0-rename-dialog.txt');
+    const y = viewport.split('\n').findIndex(row => row === '❯ ok');
+    const evidence = { viewport, cursor: { x: 2, y }, styledViewport: viewport.replace('❯ ok', '❯ \x1b[2;3mok\x1b[0m') };
+    expect(createTraexAdapter().sessionRenameSurface!(evidence, COMMAND)).toBe('blocked');
+  });
+
   it.each([
     { name: 'TRAE native rename dialog', cliId: 'traex' as const, viewport: fixture('traex-0.216.0-rename-dialog.txt') },
     { name: 'TRAE partial rename', cliId: 'traex' as const, viewport: fixture('traex-0.216.0-rename-left-in-composer.txt').replace(COMMAND, '/rename [BotMux·Lark] 修复') },

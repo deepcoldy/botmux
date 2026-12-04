@@ -1,4 +1,6 @@
 import { stripAnsiScreenText } from '../../utils/idle-detector.js';
+import { parseCapturedScreenRows } from '../../utils/captured-screen-rows.js';
+import { screenRowText } from '../../utils/terminal-cells.js';
 import { composerTextKey } from '../../utils/composer-text-key.js';
 import { traexQuestionFlowVisible } from '../../utils/traex-question-page.js';
 import { detectCodexChoiceModal } from '../../utils/codex-choice-modal.js';
@@ -87,6 +89,7 @@ const STATUS_ROW = new RegExp(
  *  continuations and composer-draft continuations are indented two columns,
  *  so a quoted "❯ …" never reaches column 0. */
 const PROMPT_ROW = /^[›❯](?:[ \t]|$)/;
+const COLLAPSED_PASTE = /^\[Pasted Content (\d+) chars?\]$/i;
 /** Native status cells can be cut off by a cwd wider than the pane. */
 const TRUNCATED_STATUS_ROW = /^[ \t]*(?![^\r\n]*│)\S[^\r\n]* · [^\r\n]*…[ \t]*$/;
 const MODEL_CONTEXT_ROW = /^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|—)(?: · [^\r\n]*)?[ \t]*$/;
@@ -197,7 +200,7 @@ function traexComposerDraft(
     })) continue;
     const body = [rows[composer]!.slice(1), ...rows.slice(composer + 1, end)]
       .join('\n').trim();
-    const chip = /^\[Pasted Content (\d+) chars?\]$/i.exec(body);
+    const chip = COLLAPSED_PASTE.exec(body);
     return { body, ...(chip ? { collapsedChars: Number(chip[1]) } : {}) };
   }
   return undefined;
@@ -235,6 +238,24 @@ function traexRenameDialogVisible(screen: string): boolean {
   return rows.slice(-8).some(row => /^\s*Rename thread\s*$/.test(row));
 }
 
+type TraexComposerStyle = { cursor?: { x: number; y: number }; styledViewport?: string };
+
+function traexSuggestionOnEmptyComposer(screen: string, evidence?: TraexComposerStyle): boolean {
+  const { cursor, styledViewport } = evidence ?? {};
+  if (!styledViewport || cursor?.x !== 2) return false;
+  const lines = stripAnsiScreenText(screen).split(/\r?\n/);
+  const line = lines[cursor.y];
+  if (!line || !PROMPT_ROW.test(line) || lines.slice(cursor.y + 1).some(row => PROMPT_ROW.test(row))) return false;
+  if (COLLAPSED_PASTE.test(line.slice(1).trim())) return false;
+  const styledRow = parseCapturedScreenRows(styledViewport)[cursor.y];
+  if (!styledRow || screenRowText(styledRow) !== line) return false;
+  const body = styledRow.slice(2).filter(cell => cell.ch.trim());
+  if (body.length === 0 || !body.every(cell => cell.dim && cell.italic)) return false;
+  // 动态建议仍停留在空输入位置，用空行验证原生输入框和底部状态栏。
+  lines[cursor.y] = '❯';
+  return traexRestoredComposerReady(lines.join('\n'));
+}
+
 /**
  * Where a native `/rename <title>` stands after its Enter (0.216.0, recorded).
  * `settled` only describes an empty composer; the worker still requires this
@@ -243,12 +264,12 @@ function traexRenameDialogVisible(screen: string): boolean {
  * owns the input focus and must never time out into delivery. `unknown` preserves
  * the receipt-based fallback for future native footer layouts.
  */
-export function traexSessionRenameSurface(screen: string, command: string): SessionRenameSurface {
+export function traexSessionRenameSurface(screen: string, command: string, evidence?: TraexComposerStyle): SessionRenameSurface {
   if (traexModelPickerPage(screen) || traexRenameDialogVisible(screen) || traexQuestionFlowVisible(screen)
     || detectCodexChoiceModal(screen)) {
     return 'blocked';
   }
-  if (traexRestoredComposerReady(screen)) return 'settled';
+  if (traexRestoredComposerReady(screen) || traexSuggestionOnEmptyComposer(screen, evidence)) return 'settled';
   // Dialogs and actual composer content outrank busy chrome: a running turn
   // can coexist with a draft, paste chip or half-typed /rename.
   const draft = traexComposerDraft(screen, { allowBusy: true, requireThreadReady: false });
