@@ -34037,7 +34037,11 @@ function setupWorkerHandlers(
         code,
       });
     }
-    settleStartupRetryExit?.(unexpectedWorkerExit && preReadyExit && !retiredRuntimeExit);
+    // The retry signal covers every unexpected exit of the failing generation,
+    // including a post-ready worker whose CLI recovery/restart failed with a
+    // turn-less transient error. Deliberate or stale exits pass false and the
+    // retry callback cancels the pending backoff instead of resurrecting.
+    settleStartupRetryExit?.(unexpectedWorkerExit && !retiredRuntimeExit);
   });
 }
 

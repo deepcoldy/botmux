@@ -10986,6 +10986,78 @@ describe('worker startup failure delivery', () => {
     expect(String(sessionReply.mock.calls[0]?.[1])).toContain('workspace unavailable');
   });
 
+  it('keeps the silent retry for a previously-ready managed worker whose exit precedes backoff', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    // This generation already reached prompt-ready; the transient error comes
+    // from a later CLI recovery/restart failure, not the initial launch.
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.workerReady).toBe(true);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.startupAutoRetry?.attempts).toBe(1);
+    // The fatal worker exits before the first backoff elapses.
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ resume: true });
+  });
+
+  it('keeps the silent retry for a previously-ready managed worker when backoff elapses first', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    forkWorker(ds, '', true);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    // Backoff fires while the failed child still occupies the slot: the restart
+    // gate waits for the exit signal instead of forking a second worker.
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(1);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ resume: true });
+  });
+
+  it('keeps the adopt bridge retry for a previously-ready adopted worker whose exit precedes backoff', async () => {
+    vi.useFakeTimers();
+    const sessionReply = vi.fn(async () => 'om_failure');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    const adoptedFrom = { source: 'tmux', tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'original-cli-session', cliId: 'traex', cwd: REPO } as const;
+    const ds = makeDs({ adoptedFrom });
+    ds.session.adoptedFrom = ds.adoptedFrom;
+    forkAdoptWorker(ds);
+    const previous = ds.worker as any;
+    previous.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.workerReady).toBe(true);
+    previous.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    previous.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(sessionReply).not.toHaveBeenCalled();
+    const init = (ds.worker as any).send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(init).toMatchObject({ adoptMode: true, adoptTmuxTarget: 'original:0.0' });
+  });
+
   it('still retries an ordinary CLI startup through the managed launch path', async () => {
     vi.useFakeTimers();
     const ds = makeDs();
