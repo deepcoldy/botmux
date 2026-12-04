@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
 import { WorkspaceAgentsDialog } from '../src/dashboard/web/workspace-agents-editor.js';
 import { store } from '../src/dashboard/web/store.js';
 import { pendingLeavePrompt } from '../src/dashboard/web/leave-guard.js';
+import { readWorkspaceAgents, saveWorkspaceAgents } from '../src/services/bot-workspace-agents.js';
 
 const renderers: ReactTestRenderer[] = [];
 const snapshot = { ok: true, path: '/project/AGENTS.md', directoryRevision: 'dir', revision: 'v1', exists: true, content: 'original', maxBytes: 256 * 1024 };
@@ -84,5 +88,38 @@ describe('workspace editor refresh and response boundaries', () => {
     }));
     expect(renderer.root.findByProps({ 'data-action': 'save-workspace-agents' }).props.disabled).toBe(true);
     expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+  });
+
+  it('edits BOM files from a BOM-free draft so typing at the start keeps exactly one BOM on save', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-agents-bom-regression-')));
+    try {
+      const file = join(root, 'AGENTS.md');
+      writeFileSync(file, '\ufeff# rules\n'); // one leading UTF-8 BOM, LF convention
+      const config = { defaultWorkingDir: root };
+      vi.stubGlobal('fetch', vi.fn(async (_path: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') {
+          const saved = saveWorkspaceAgents(() => config, JSON.parse(String(init.body)));
+          return Response.json({ ok: true, ...saved });
+        }
+        return Response.json({ ok: true, ...readWorkspaceAgents(config) });
+      }));
+      const renderer = await mount(createElement(WorkspaceAgentsDialog, { appId: 'cli_test', onClose: vi.fn() }));
+      await act(async () => renderer.root.findAllByType('button').find(button => button.props['aria-pressed'] === false)!.props.onClick());
+      const textarea = renderer.root.findByProps({ 'data-workspace-agents-source': true });
+      // The editable draft must not carry the invisible BOM as its first character.
+      expect(textarea.props.value.charCodeAt(0)).not.toBe(0xfeff);
+      expect(textarea.props.value).toBe('# rules\n');
+      // Simulate typing at the very start (Ctrl+Home then a character) on the clean draft.
+      await act(async () => textarea.props.onChange({ currentTarget: { value: `X${textarea.props.value}` } }));
+      await act(async () => renderer.root.findByProps({ 'data-action': 'save-workspace-agents' }).props.onClick());
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      const raw = readFileSync(file);
+      expect([...raw.subarray(0, 5)].map(byte => byte.toString(16))).toEqual(['ef', 'bb', 'bf', '58', '23']);
+      expect(readFileSync(file, 'utf8')).toBe('\ufeffX# rules\n');
+      // The success receipt reconciles the editor back to the BOM-free draft.
+      expect(renderer.root.findByProps({ 'data-workspace-agents-source': true }).props.value).toBe('X# rules\n');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

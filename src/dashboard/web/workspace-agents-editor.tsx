@@ -10,7 +10,11 @@ import { ModalDialog } from './modal-dialog.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { useT } from './react-hooks.js';
 
-const editableText = (text: string) => text.replace(/\r\n/g, '\n');
+// The server decodes UTF-8 with BOM preserved, so the snapshot content starts
+// with U+FEFF. The textarea must edit BOM-free text: otherwise typing before
+// the invisible BOM leaves it mid-draft and the save-time BOM restore prepends
+// a second one. The shared format helper re-adds exactly the original BOM.
+const editableText = (text: string) => text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 type EditorTarget = { appId: string; autoWorktree?: boolean };
 const OpenWorkspaceAgentsContext = createContext<((target: EditorTarget) => void) | null>(null);
 
