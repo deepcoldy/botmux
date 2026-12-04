@@ -1219,7 +1219,10 @@ describe('durable Lark session control runtime', () => {
         if (resolved.kind === 'target') {
           const originalCommit = resolved.target.commit.bind(resolved.target);
           resolved.target.commit = async (result, signal) => {
-            replayCommit = () => originalCommit(result, signal);
+            // Recovery reads the serialized operation result, not the object
+            // that the first commit mutates while refreshing its cardJson.
+            const replayResult = structuredClone(result);
+            replayCommit = () => originalCommit(replayResult, signal);
             return originalCommit(result, signal);
           };
         }
@@ -1248,6 +1251,231 @@ describe('durable Lark session control runtime', () => {
     expect(replayEnvelope.content).toBe(firstEnvelope.content);
     expect(replayEnvelope.content).toContain('"version":1');
     expect(replayEnvelope.content).toContain('"retryReady":true');
+    await facade.stop();
+    await store.close();
+  });
+
+  it('replays a serialized resume result without an in-memory active session', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-resume-replay-no-active-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const closed = session({
+      status: 'closed',
+      closedAt: '2026-10-09T00:01:00.000Z',
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 2,
+        agentThreadId: 'thread-1',
+      },
+    });
+    let persisted: Session = closed;
+    let active: DaemonSession | undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: closed });
+    const buildActiveCard = vi.fn((ds: DaemonSession) => JSON.stringify({
+      projection: 'commit-refresh',
+      retryReady: ds.usageLimit?.retryReady === true,
+    }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => [persisted],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => 'closed',
+      buildActiveCard,
+      resumeRefusedText: error => error,
+      now: () => 10,
+    });
+    const input = control('resume');
+    const resolved = await runtime.resolve(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error('expected resume target');
+    persisted = {
+      ...closed,
+      status: 'active',
+      closedAt: undefined,
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 3,
+        remoteSessionId: 'compute-2',
+        agentThreadId: 'thread-1',
+      },
+      usageLimit: {
+        limited: true,
+        kind: 'usage',
+        retryReady: true,
+        retryAtMs: 1,
+        retryLabel: '15:05',
+      },
+    };
+    active = {
+      session: persisted,
+      larkAppId: 'cli_test',
+      chatId: 'oc_chat',
+      streamCardId: 'om_card',
+      suppressRecoveryCard: true,
+      worker: { killed: false },
+      workerReady: true,
+      usageLimit: persisted.usageLimit,
+    } as DaemonSession;
+    const readinessResult = {
+      version: 1,
+      type: 'botmux.lark.session-control-result',
+      action: 'resume',
+      sessionId: 'session-1',
+      status: 'active',
+      cardJson: JSON.stringify({ projection: 'readiness-snapshot', retryReady: false }),
+    };
+    // Clone before the first commit mutates its in-memory input. This is the
+    // durable payload a recovery pass reads back after the first card insert.
+    const serializedResult = structuredClone(readinessResult);
+    await resolved.target.commit(readinessResult, new AbortController().signal);
+    expect(buildActiveCard).toHaveBeenCalledOnce();
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const cardMessageId = `control_update_${digest}`;
+    const first = parseDurableLarkOutboxRecord((await store.readOutbox(cardMessageId))!);
+    expect(first.content).toContain('"projection":"commit-refresh"');
+    expect(first.content).toContain('"retryReady":true');
+
+    // A restarted replica can have the persisted active row before its local
+    // runtime owner is hydrated. Existing output still has to make the replay
+    // idempotent without rebuilding from (or clearing flags on) a live object.
+    active = undefined;
+    await expect(resolved.target.commit(serializedResult, new AbortController().signal))
+      .resolves.toBeUndefined();
+    expect(buildActiveCard).toHaveBeenCalledOnce();
+    const replayed = parseDurableLarkOutboxRecord((await store.readOutbox(cardMessageId))!);
+    expect(replayed.content).toBe(first.content);
+    await facade.stop();
+    await store.close();
+  });
+
+  it('replays a completed resume through a fresh dispatch after canonical commit precedes outbox failure', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-resume-half-commit-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const closed = session({
+      status: 'closed',
+      closedAt: '2026-10-09T00:01:00.000Z',
+      remoteBackendState: {
+        version: 1,
+        provider: 'test-runner',
+        generation: 2,
+        agentThreadId: 'thread-1',
+      },
+    });
+    let persisted: Session | undefined = closed;
+    let active: DaemonSession | undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: closed });
+    const resumeSession = vi.fn(async () => {
+      persisted = {
+        ...closed,
+        status: 'active',
+        closedAt: undefined,
+        remoteBackendState: {
+          version: 1,
+          provider: 'test-runner',
+          generation: 3,
+          remoteSessionId: 'compute-2',
+          agentThreadId: 'thread-1',
+        },
+        usageLimit: {
+          limited: true,
+          kind: 'usage',
+          retryReady: false,
+          retryAtMs: 9999,
+          retryLabel: '15:05',
+        },
+      };
+      active = {
+        session: persisted,
+        larkAppId: 'cli_test',
+        chatId: 'oc_chat',
+        streamCardId: 'om_card',
+        suppressRecoveryCard: true,
+        worker: { killed: false },
+        workerReady: true,
+        usageLimit: persisted.usageLimit,
+      } as DaemonSession;
+      return { ok: true as const, ds: active, recoveryPending: true as const };
+    });
+    const buildActiveCard = vi.fn((ds: DaemonSession) => JSON.stringify({
+      projection: 'active-card', retryReady: ds.usageLimit?.retryReady === true,
+    }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => persisted ? [persisted] : [],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: async () => ({ ok: false, error: 'not active' }),
+      resumeSession,
+      isResumeReady: ds => !!ds.worker && !ds.worker.killed && ds.workerReady === true,
+      buildClosedCard: () => 'closed',
+      buildActiveCard,
+      resumeRefusedText: error => error,
+      resumeReadinessStabilityMs: 0,
+      now: () => 10,
+      wait: async () => undefined,
+    });
+    const input = control('resume');
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    const enqueue = store.enqueueOutbox.bind(store);
+    let failCardInsert = true;
+    vi.spyOn(store, 'enqueueOutbox').mockImplementation(async value => {
+      if (failCardInsert && value.message.messageId.startsWith('control_update_')) {
+        failCardInsert = false;
+        throw new Error('injected failure before card outbox insert');
+      }
+      return enqueue(value);
+    });
+
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).rejects.toThrow('injected failure before card outbox insert');
+    expect(resumeSession).toHaveBeenCalledOnce();
+    expect((await store.readControlOperation(input.control.operationId))?.state).toBe('completed');
+    expect(canonicalPrimarySession((await store.readSession('om_root::cli_test'))!)).toMatchObject({ status: 'active' });
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const cardMessageId = `control_update_${digest}`;
+    expect(await store.readOutbox(cardMessageId)).toBeUndefined();
+
+    // A later claim must finish the existing operation's commit rather than
+    // re-executing resume or terminally ignoring it just because canonical is
+    // active. The takeover replica has neither an in-memory owner nor a local
+    // Session row; canonical and the completed operation must be sufficient.
+    active = undefined;
+    persisted = undefined;
+    await expect(dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(resumeSession).toHaveBeenCalledOnce();
+    expect(await store.readOutbox(cardMessageId)).toBeDefined();
+    expect(persisted).toBeUndefined();
     await facade.stop();
     await store.close();
   });

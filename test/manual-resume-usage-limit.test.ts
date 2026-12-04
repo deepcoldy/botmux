@@ -7,7 +7,7 @@ import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card
 import { resumeSession } from '../src/core/session-manager.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { closeSession, forkWorker, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
-import { updateMessage } from '../src/im/lark/client.js';
+import { deleteMessage, updateMessage } from '../src/im/lark/client.js';
 import * as sessionStore from '../src/services/session-store.js';
 
 vi.mock('../src/core/worker-pool.js', async importOriginal => ({
@@ -126,6 +126,71 @@ describe('manual resume of a persisted usage limit', () => {
     sessionStore.__testOnly_setBeforeRowPersist(undefined);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(sessionStore.getSessionFresh(id)?.usageLimit?.retryReady).toBe(true);
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('patches a published retry-ready successor even when its final identity write fails', async () => {
+    const id = closedWithLimit(1_000);
+    sessionStore.__testOnly_setBeforeRowPersist(() => {
+      if ([...active.values()].some(candidate => candidate.usageLimit?.retryReady)) {
+        throw new Error('quota write unavailable');
+      }
+    });
+    const ds = await resume(id);
+    let posted = '';
+    await expect(reconcileResumedStreamingCard(ds, 'om_closed', async json => {
+      posted = json;
+      // The deadline write fails while the POST is in flight; the successor
+      // commit below fails too because the outage spans both writes.
+      await vi.advanceTimersByTimeAsync(1_000);
+      return 'om_resumed';
+    })).rejects.toThrow('quota write unavailable');
+    expect(posted).not.toContain('retry_last_task');
+    expect(ds.streamCardId).toBe('om_resumed');
+    expect(ds.lastPublishedStreamingCardIdentity?.messageId).toBe('om_resumed');
+
+    // Publication already crossed its commit fence, so the latest-state PATCH
+    // is owed immediately; it must not depend on another worker frame or on the
+    // persistence retry producing a second retryReady edge.
+    expect(vi.mocked(updateMessage).mock.calls.filter(([, target, json]) =>
+      target === 'om_resumed' && json.includes('retry_last_task'))).toHaveLength(1);
+    expect(deleteMessage).not.toHaveBeenCalled();
+
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sessionStore.getSessionFresh(id)).toMatchObject({
+      streamCardId: 'om_resumed', usageLimit: { retryReady: true },
+    });
+    expect(vi.mocked(updateMessage).mock.calls.filter(([, target, json]) =>
+      target === 'om_resumed' && json.includes('retry_last_task'))).toHaveLength(1);
+    expect(deleteMessage).toHaveBeenCalledWith(appId, 'om_closed');
+  });
+
+  it('retries successor identity and predecessor cleanup without any future deadline', async () => {
+    const id = closedWithLimit(-1);
+    const ds = await resume(id);
+    expect(ds.usageLimit?.retryReady).toBe(true);
+    expect(ds.usageLimitRetryTimer).toBeUndefined();
+    let failOnce = true;
+    sessionStore.__testOnly_setBeforeRowPersist(() => {
+      if (failOnce && ds.streamCardId === 'om_resumed') {
+        failOnce = false;
+        throw new Error('identity write unavailable');
+      }
+    });
+    await expect(reconcileResumedStreamingCard(ds, 'om_closed', async () => 'om_resumed'))
+      .rejects.toThrow('identity write unavailable');
+    expect(ds.streamCardId).toBe('om_resumed');
+    expect(sessionStore.getSessionFresh(id)?.streamCardId).toBe('om_closed');
+    expect(deleteMessage).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sessionStore.getSessionFresh(id)).toMatchObject({
+      status: 'active', streamCardId: 'om_resumed', usageLimit: { retryReady: true },
+    });
+    expect(deleteMessage).toHaveBeenCalledWith(appId, 'om_closed');
+    // The original POST already carried retryReady=true, so no extra PATCH is
+    // needed; recovery owes durable identity and predecessor withdrawal only.
     expect(updateMessage).not.toHaveBeenCalled();
   });
 

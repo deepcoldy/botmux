@@ -6131,12 +6131,16 @@ export function resetUsageLimitForNewTurn(ds: DaemonSession): void {
 
 /** Schedule a fenced background persistence retry after a caller-side
  *  `persistStreamCardState(ds)` failure (e.g. right after `resetUsageLimitForNewTurn`). */
-export function scheduleUsageLimitPersistenceRetry(ds: DaemonSession): void {
+export function scheduleUsageLimitPersistenceRetry(
+  ds: DaemonSession,
+  opts?: { afterRecovered?: () => void },
+): void {
   const sessionId = ds.session.sessionId;
   retryUsageLimitPersistence(
     ds,
     ds.usageLimit,
     () => findActiveBySessionId(sessionId) === ds && ds.session.status === 'active',
+    opts,
   );
 }
 
@@ -6399,6 +6403,7 @@ interface UsageLimitPersistRetryEntry {
   owns: () => boolean;
   digest: string;
   provenTurn?: string;
+  afterRecovered?: () => void;
 }
 
 const usageLimitPersistRetries = new WeakMap<DaemonSession, UsageLimitPersistRetryEntry>();
@@ -6416,20 +6421,32 @@ function retryUsageLimitPersistence(
   ds: DaemonSession,
   previous: CliUsageLimitState | undefined,
   owns: () => boolean,
-  opts?: { provenTurn?: string },
+  opts?: { provenTurn?: string; afterRecovered?: () => void },
 ): void {
   const digest = usageLimitPersistenceDigest(ds);
   const existing = usageLimitPersistRetries.get(ds);
   if (existing && existing.digest === digest && existing.owns()) {
     if (opts?.provenTurn) existing.provenTurn = opts.provenTurn;
+    if (opts?.afterRecovered) {
+      const earlier = existing.afterRecovered;
+      const later = opts.afterRecovered;
+      existing.afterRecovered = earlier ? () => { earlier(); later(); } : later;
+    }
     return;
   }
+  // A publication continuation outlives a digest replacement: its own card and
+  // generation fence decides whether cleanup is still valid after this persist.
+  const earlierAfterRecovered = existing?.afterRecovered;
+  const nextAfterRecovered = opts?.afterRecovered;
   cancelUsageLimitPersistRetry(ds);
   const entry: UsageLimitPersistRetryEntry = {
     timer: undefined as unknown as ReturnType<typeof setTimeout>,
     owns,
     digest,
     provenTurn: opts?.provenTurn,
+    afterRecovered: earlierAfterRecovered || nextAfterRecovered
+      ? () => { earlierAfterRecovered?.(); nextAfterRecovered?.(); }
+      : undefined,
   };
   let delayMs = 500;
   const schedule = (): void => {
@@ -6455,6 +6472,11 @@ function retryUsageLimitPersistence(
         persistStreamCardState(ds, { forceWrite: shouldSyncProvisionalProof });
         if (ds.usageLimit) armUsageLimitRetryTimer(ds, previous);
         ds.usageLimitPersistPending = false;
+        if (entry.afterRecovered) {
+          try { entry.afterRecovered(); } catch (error) {
+            logger.warn(`[${tag(ds)}] Usage-limit persistence completion callback failed: ${String(error)}`);
+          }
+        }
       } catch (error) {
         if (shouldSyncProvisionalProof) ds.session.lastFailedTurn = prevFailed;
         ds.usageLimitPersistPending = true;

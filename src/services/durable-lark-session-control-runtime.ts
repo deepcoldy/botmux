@@ -416,7 +416,22 @@ export function createDurableLarkSessionControlRuntime(
     if (canonicalSession.sessionId !== control.sessionId) {
       return terminalIgnore('canonical Session was replaced');
     }
-    if (control.action === 'resume' && canonicalSession.status !== 'closed') {
+    // A completed resume whose canonical commit landed before its output write
+    // still owes commit replay. Let dispatch read that completed operation and
+    // skip its effect; terminally ignoring it here would acknowledge the claim
+    // without ever restoring the missing card output after a fresh resolve.
+    const completedResume = control.action === 'resume' && canonicalSession.status === 'active'
+      ? await options.store.readControlOperation(control.operationId)
+      : undefined;
+    const completedResumeResult = record(completedResume?.result);
+    const canReplayCompletedResume = completedResume?.state === 'completed'
+      && completedResume.sessionKey === canonicalKey
+      && completedResumeResult?.version === 1
+      && completedResumeResult.type === 'botmux.lark.session-control-result'
+      && completedResumeResult.action === 'resume'
+      && completedResumeResult.sessionId === control.sessionId
+      && completedResumeResult.status === 'active';
+    if (control.action === 'resume' && canonicalSession.status !== 'closed' && !canReplayCompletedResume) {
       return terminalIgnore('canonical Session is no longer closed');
     }
     if ((control.action === 'handoff' || control.action === 'terminalize_orphan')
@@ -526,11 +541,11 @@ export function createDurableLarkSessionControlRuntime(
         return { kind: 'ignored', reason: 'close card no longer owns the active Session lifecycle' };
       }
     }
-    if (control.action === 'resume' && !persisted) {
+    if (control.action === 'resume' && !persisted && !canReplayCompletedResume) {
       persisted = options.materializeClosedSession(structuredClone(canonicalSession));
     }
     const session = live?.session ?? persisted ?? canonicalSession;
-    if (control.action === 'resume' && !live && persisted?.status !== 'closed') {
+    if (control.action === 'resume' && !live && persisted?.status !== 'closed' && !canReplayCompletedResume) {
       throw new Error('canonical closed Session could not be materialized locally');
     }
     const resumeBaselineState = control.action === 'resume'
@@ -878,7 +893,11 @@ export function createDurableLarkSessionControlRuntime(
               || (parsed.noticeText !== undefined && typeof parsed.noticeText !== 'string')) {
             throw new Error('durable lifecycle control result is invalid');
           }
-          const current = options.getPersistedSession(control.sessionId);
+          const persisted = options.getPersistedSession(control.sessionId);
+          // A commit-only replay is anchored on the canonical active snapshot;
+          // a takeover replica may not have a local row yet, and an old local
+          // closed row must never be promoted back to active for this purpose.
+          const current = canReplayCompletedResume ? canonicalSession : persisted;
           if (!current || current.status !== status) {
             throw new Error('local Session state does not match the completed control result');
           }
@@ -894,6 +913,35 @@ export function createDurableLarkSessionControlRuntime(
           const digest = createHash('sha256').update(control.operationId, 'utf8').digest('hex');
           const cardOutboxMessageId = `control_update_${digest}`;
           if (control.action === 'resume' && status === 'active') {
+            // The result's cardJson was captured by the readiness wait before
+            // this commit. A deterministic outbox row is the output already
+            // accepted for this operation, so it must win on EVERY replay —
+            // including a replica with the persisted active row but no hydrated
+            // in-memory owner. Rebuilding drifted live state under the same
+            // outbox id would otherwise turn recovery into a payload conflict.
+            let cardPayloadReused = false;
+            const priorCard = await options.store.readOutbox(cardOutboxMessageId);
+            if (priorCard) {
+              try {
+                const priorEnvelope = parseDurableLarkOutboxRecord(priorCard);
+                if (priorEnvelope.larkAppId === options.larkAppId
+                    && priorEnvelope.target.kind === 'update'
+                    && priorEnvelope.target.messageId === effectiveCardMessageId
+                    && priorEnvelope.msgType === 'interactive'
+                    && priorEnvelope.providerUuid === `bct_${digest.slice(0, 40)}`
+                    && typeof priorEnvelope.content === 'string'
+                    && priorEnvelope.content) {
+                  parsed.cardJson = priorEnvelope.content;
+                  cardPayloadReused = true;
+                }
+              } catch (error) {
+                logger.warn(
+                  `[durable-control] resume ${control.sessionId.substring(0, 8)} reuse prior card outbox failed: ${
+                    error instanceof Error ? error.message : String(error)
+                  }`,
+                );
+              }
+            }
             const active = options.findActiveSession(control.sessionId);
             if (active?.session.sessionId === control.sessionId) {
               // Remote resume keeps automatic worker cards silent until the
@@ -901,43 +949,11 @@ export function createDurableLarkSessionControlRuntime(
               // after RDS is authoritative; the outbox update below then owns
               // the first active projection.
               active.suppressRecoveryCard = undefined;
-              // The result's cardJson was captured by the readiness wait before
-              // this commit. A usage-limit deadline (or another card state
-              // transition) can land in that window: while suppression was set
-              // the timer-driven patch was intentionally dropped, because the
-              // provisional rebuild must not repaint the canonical closed card.
-              // Rebuild the projection here on the FIRST commit so the outbox
-              // card carries the latest state instead of the stale readiness
-              // snapshot (PR #4093 review R2).
-              //
-              // commit is part of the at-least-once dispatch contract and must be
-              // idempotent. The card outbox id is deterministic per operation;
-              // if an earlier commit attempt already inserted the card row
-              // (canonical commit + outbox insert succeeded, then a later step
-              // failed or recovery replayed commit), replay the exact stored
-              // payload instead of rebuilding from drifted live state — the
-              // outbox store rejects same-id/different-hash inserts as conflict
-              // (PR #4093 review R3).
-              let cardPayloadReused = false;
-              const priorCard = await options.store.readOutbox(cardOutboxMessageId);
-              if (priorCard) {
-                try {
-                  const priorEnvelope = parseDurableLarkOutboxRecord(priorCard);
-                  if (priorEnvelope.target.kind === 'update'
-                      && typeof priorEnvelope.content === 'string'
-                      && priorEnvelope.content) {
-                    parsed.cardJson = priorEnvelope.content;
-                    cardPayloadReused = true;
-                  }
-                } catch (error) {
-                  logger.warn(
-                    `[durable-control] resume ${control.sessionId.substring(0, 8)} reuse prior card outbox failed: ${
-                      error instanceof Error ? error.message : String(error)
-                    }`,
-                  );
-                }
-              }
               if (!cardPayloadReused) {
+                // First commit only: a usage-limit deadline (or another card
+                // state transition) can land after the readiness snapshot while
+                // the provisional rebuild intentionally suppresses timer PATCHes.
+                // Refresh now so the outbox carries the latest active state.
                 try {
                   const freshCardJson = options.buildActiveCard(active);
                   if (typeof freshCardJson === 'string' && freshCardJson) {
