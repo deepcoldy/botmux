@@ -801,7 +801,7 @@ describe('process-boundary env scrub call sites', () => {
         'scrubClaudeSessionMarkerEnv', 'scrubWorkflowWorkerEnv'],
       'dashboard.ts': ['scrubWorkflowWorkerEnv'],
       'worker.ts': ['scrubSessionCliHomeEnv', 'scrubClaudeSessionMarkerEnv'],
-      'index-plugin-supervisor.ts': ['scrubExternalMemberEnv'],
+      'index-plugin-supervisor.ts': ['scrubExternalMemberEnv', 'scrubSessionTempEnv'],
     };
     for (const [rel, fns] of Object.entries(required)) {
       const src = read(rel);
@@ -821,6 +821,7 @@ describe('process-boundary env scrub call sites', () => {
     expect(callsOnProcessEnv(read('worker.ts'), 'scrubWorkflowWorkerEnv')).toBe(false);
     // The external-member launcher scrubs the env it hands the plugin supervisor.
     expect(read('core/plugins/supervisor-client.ts')).toMatch(/\bscrubExternalMemberEnv\(/);
+    expect(read('core/plugins/supervisor-client.ts')).toMatch(/\bscrubSessionTempEnv\(/);
   });
 
   // 源码结构护栏(K2)：worker 的 CLI child / engine / runner env 都在 worker.ts 巨型闭包里拼装，没有

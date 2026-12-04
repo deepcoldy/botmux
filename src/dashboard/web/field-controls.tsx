@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { DropdownMenu, dropdownLabel } from './dashboard-components.js';
 import { useT } from './react-hooks.js';
 
@@ -62,6 +62,7 @@ export function ModelPickerField(props: {
   value: string;
   onChange(next: string): void;
   options: readonly string[];
+  modelLabels?: Readonly<Record<string, string>>;
   disabled?: boolean;
   busy?: boolean;
   dataInput: string;
@@ -71,6 +72,12 @@ export function ModelPickerField(props: {
   includeDefault?: boolean;
   detectedCount?: number;
   detectedLabel?: string;
+  /**
+   * 严格目录（Claude settings modelPicker.replaceBuiltInOptions）：options 是
+   * 独占权威集合，当前值不在其中时只由下拉按钮 label 作状态展示，不再把当前值
+   * 作为额外选项插回（避免被替换掉的内置模型在 Dashboard 仍可选）。
+   */
+  strictCatalogue?: boolean;
   /** 下拉菜单样式类：defaults 页传 bd-field-menu，onboarding 传 onboarding-menu。 */
   menuClassName?: string;
 }): React.JSX.Element {
@@ -78,16 +85,40 @@ export function ModelPickerField(props: {
   const [customMode, setCustomMode] = useState(false);
   const datalistId = useId();
   const current = props.value;
+  // R20：进入严格目录（replace）后不得再走自由文本自定义入口；若 customMode
+  // 已打开（例如探测结果晚到把 strictCatalogue 从 false 翻 true），立即退回下拉。
+  useEffect(() => {
+    if (props.strictCatalogue) setCustomMode(false);
+  }, [props.strictCatalogue]);
+  // master 的模型显示名映射（与本 PR 的 strictCatalogue 正交，合并保留）。
+  const labelFor = (value: string) => props.modelLabels && Object.hasOwn(props.modelLabels, value)
+    ? props.modelLabels[value]! : value;
   const dropdownOptions = useMemo(() => {
     const opts: { value: string; label: ReactNode }[] = [];
     if (props.includeDefault) opts.push({ value: '', label: props.defaultLabel });
-    if (current && !props.options.includes(current)) {
-      opts.push({ value: current, label: current });
+    if (current && !props.strictCatalogue && !props.options.includes(current)) {
+      opts.push({ value: current, label: labelFor(current) });
     }
-    for (const item of props.options) opts.push({ value: item, label: item });
-    opts.push({ value: MODEL_PICKER_CUSTOM, label: props.customLabel });
+    for (const item of props.options) opts.push({ value: item, label: labelFor(item) });
+    // 严格名单是独占集合：不提供「自定义模型」入口（持久化边界也会拒绝名单外值）。
+    if (!props.strictCatalogue) opts.push({ value: MODEL_PICKER_CUSTOM, label: props.customLabel });
+    // Include injected saved/default/custom choices in collision handling.
+    // A natural name can also equal a generated caption, so re-check after
+    // adding the quoted launch value (without changing the submitted value).
+    for (let round = 0; round < opts.length; round++) {
+      const counts = new Map<string, number>();
+      for (const option of opts) {
+        if (typeof option.label === 'string') counts.set(option.label, (counts.get(option.label) ?? 0) + 1);
+      }
+      if (![...counts.values()].some(count => count > 1)) break;
+      for (const option of opts) {
+        if (typeof option.label === 'string' && counts.get(option.label)! > 1) {
+          option.label = `${option.label} (${JSON.stringify(option.value)})`;
+        }
+      }
+    }
     return opts;
-  }, [current, props.options, props.customLabel, props.includeDefault, props.defaultLabel]);
+  }, [current, props.options, props.modelLabels, props.customLabel, props.includeDefault, props.defaultLabel, props.strictCatalogue]);
 
   return (
     <span className="bd-model-picker">
@@ -124,7 +155,8 @@ export function ModelPickerField(props: {
             className={['bd-model-menu', props.menuClassName].filter(Boolean).join(' ')}
             ariaLabel={props.ariaLabel}
             disabled={props.disabled}
-            label={current || props.defaultLabel}
+            label={dropdownOptions.find(option => option.value === current)?.label
+              ?? (current ? labelFor(current) : props.defaultLabel)}
             value={current}
             options={dropdownOptions}
             searchable

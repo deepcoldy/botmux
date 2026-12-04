@@ -458,25 +458,29 @@ describe('contract gateway and real worker boundaries', () => {
     expect(readBridgeTurnJournal(journalPath)).toEqual([]);
   });
 
-  it.each([true, false])('does not let a retired %s-filter capture poison the next runtime screen cache', async delayedFilter => {
+  it('does not let a retired coalesced screen capture poison the next runtime screen cache', async () => {
     vi.useFakeTimers();
     const s = fixture();
     const scope = new WorkerSessionEventScope(s.ref, s.worker);
     const first = scope.beginRuntime(); scope.assign(first.bindingId, s.runtime);
     const messages: any[] = [];
-    const captures: Array<{ backend: unknown; filter: boolean; resolve: (value: any) => void }> = [];
+    const captures: Array<{ backend: unknown; options: any; resolve: (value: any) => void }> = [];
     let status = 'working';
+    const oldBackend = { id: 'old' };
     const env: any = {
       workerSessionEventScope: scope, renderCols: 160, renderRows: 40,
       TerminalRenderer: class { rawSnapshot() { return ''; } }, PromptSuggestionPublisher, promptSuggestionReportTurn,
       turnTerminalEmitted: () => false,
-      awaitingFirstPrompt: false, backend: { id: 'old' }, cliSpawnGeneration: 1, cliAdapter: {},
+      awaitingFirstPrompt: false, backend: oldBackend, cliSpawnGeneration: 1, cliAdapter: {},
       lastInitConfig: { cliId: 'grok' }, SCREEN_UPDATE_INTERVAL_MS: 100,
       observedPaneGridRevision: 0, lastPtyActivityAtMs: 1, lastAnalyzerSnapshot: '',
       shouldCaptureScreen: ({ ptyActivity, lastCapturedPtyActivity }: any) => ptyActivity !== lastCapturedPtyActivity,
       isScreenSelfDriven: () => false,
+      // The screen tick coalesces the card filter and the analyzer's unfiltered
+      // view into ONE capture (includeUnfiltered). The queue records the call
+      // shape so the single-frame contract is pinned at the real worker boundary.
       snapshotToText: (backend: unknown, _cols: number, _rows: number, options: any) =>
-        new Promise(resolve => captures.push({ backend, filter: options.filter, resolve })),
+        new Promise(resolve => captures.push({ backend, options, resolve })),
       hasCurrentSessionRuntime: () => scope.isCurrentContext(), projectedRuntimeScreenStatus: () => status,
       observeTraexAutoModelCapacity() {},
       classifyUsageLimitWithNativeEvidence: (_text: string, value: string) => ({ status: value }),
@@ -487,31 +491,51 @@ describe('contract gateway and real worker boundaries', () => {
     env.snapshotWithLatestRuntimeStatus = loadWorkerFunction('snapshotWithLatestRuntimeStatus', env);
     const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', env);
     loadWorkerFunction<() => void>('startScreenUpdates', env)();
-    const finish = async (capture: (typeof captures)[number], text: string) => {
-      capture.resolve({ content: text, cols: 160, rows: 40, ansi: text });
+    const finish = async (capture: (typeof captures)[number], value: any) => {
+      capture.resolve(value);
       await vi.advanceTimersByTimeAsync(0);
     };
+    const newFrame = { content: 'NEW', unfilteredContent: 'RAW-NEW', cols: 160, rows: 40, ansi: 'NEW' };
+    const retiredFrame = { content: 'OLD-CARD', unfilteredContent: 'OLD-ANALYZER', cols: 160, rows: 40, ansi: 'OLD' };
+
+    // First tick on the old runtime: exactly one coalesced capture, still pending.
     await vi.advanceTimersByTimeAsync(100);
-    if (!delayedFilter) await finish(captures.shift()!, 'OLD');
-    const delayed = captures.shift()!;
-    expect(delayed.filter).toBe(delayedFilter);
+    expect(captures).toHaveLength(1);
+    const retired = captures.shift()!;
+    expect(retired.backend).toBe(oldBackend);
+    expect(retired.options).toMatchObject({ filter: true, includeUnfiltered: true });
+    expect(retired.options.cells).toBeUndefined();
+
+    // The runtime is replaced while the old capture is still in flight.
     const nextBinding = scope.beginRuntime();
     const next = s.controller.reserveBinding(nextBinding.bindingId, s.worker);
     s.controller.bindRuntime(nextBinding.bindingId, s.worker,
       { backend: 'pty', physicalId: 'next-process', proof: 'process_start' });
     scope.assign(nextBinding.bindingId, next);
     env.backend = { id: 'new' }; env.cliSpawnGeneration++; env.lastPtyActivityAtMs++;
+
+    // The new runtime's tick issues its own single capture; the card content and
+    // the analyzer cache both come from that same resolved frame.
     await vi.advanceTimersByTimeAsync(100);
-    const filtered = captures.shift()!;
-    expect(filtered.backend).toBe(env.backend);
-    await finish(filtered, 'NEW');
-    const raw = captures.shift()!;
-    expect(raw.backend).toBe(env.backend);
-    await finish(raw, 'RAW-NEW');
-    expect(messages).toHaveLength(1);
-    await finish(delayed, 'OLD-RETIRED-CONTENT');
+    expect(captures).toHaveLength(1);
+    const current = captures.shift()!;
+    expect(current.backend).toBe(env.backend);
+    expect(current.options).toMatchObject({ filter: true, includeUnfiltered: true });
+    await finish(current, newFrame);
     expect(captures).toHaveLength(0);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ content: 'NEW', status: 'working' });
     expect(env.lastAnalyzerSnapshot).toBe('RAW-NEW');
+
+    // The retired old-runtime capture resolves late. The ownership fence drops
+    // it before commit: no extra capture, no message, no cache overwrite.
+    await finish(retired, retiredFrame);
+    expect(captures).toHaveLength(0);
+    expect(messages).toHaveLength(1);
+    expect(env.lastAnalyzerSnapshot).toBe('RAW-NEW');
+
+    // A status-only tick on the new runtime reuses the committed card content
+    // and reports under the new contract scope.
     status = 'idle';
     await vi.advanceTimersByTimeAsync(100);
     expect(messages).toHaveLength(2);
@@ -643,6 +667,21 @@ describe('contract gateway and real worker boundaries', () => {
     // Still only from this worker.
     const forged = { ...report, sessionContract: { ...report.sessionContract, producer: { workerId: 'retired-worker', generation: 0 } } };
     expect(s.controller.ingest(forged, s.worker)).toMatchObject({ kind: 'reject' });
+  });
+  it('admits a side answer from the live worker without creating a main-turn execution', () => {
+    const s = fixture();
+    const workerScope = new WorkerSessionEventScope(s.ref, s.worker);
+    const binding = workerScope.beginRuntime();
+    workerScope.assign(binding.bindingId, s.runtime);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: workerScope });
+    const result = workerScope.run(binding, () => metadata({
+      type: 'codex_app_btw_result', messageId: 'om_side', nativeSessionId: 'native1', question: 'Context?', answer: 'Side answer',
+    }));
+    expect(s.controller.ingest(result, s.worker)).toMatchObject({ kind: 'worker' });
+    expect(s.store.executions(s.ref)).toHaveLength(0);
+
+    const replacement = s.controller.bindWorker(2).worker;
+    expect(s.controller.ingest(result, replacement)).toMatchObject({ kind: 'reject' });
   });
   it.each(['init', 'replacement', 'in-process', 'argv'] as const)('admits durable notices through the current worker channel (%s)', scenario => {
     const s = fixture();
@@ -2568,6 +2607,25 @@ describe('contract gateway and real worker boundaries', () => {
     expect(first.outputs[0].state).toBe('pending'); expect(next.outputs[0].state).toBe('processing');
     expect(next.execution.phase).toBe('succeeded'); expect(next.resultRevision).toBeGreaterThan(first.resultRevision);
   });
+  it('admits a scoped internal output without publishing it as the execution answer', () => {
+    const s = fixture();
+    const execution = s.controller.admitInput('om_turn');
+    s.store.bindQueuedExecution(s.ref, execution, s.runtime);
+    const internal = {
+      type: 'final_output' as const, sessionId: s.ref.sessionId, turnId: 'om_turn', content: 'ROUTE: generic',
+      lastUuid: 'internal', sessionContract: s.context(1, { runtime: s.runtime, execution }),
+    };
+    const admission = s.controller.ingest(internal, s.worker, undefined, { suppressOutputProjection: true });
+    expect(admission.kind).toBe('current');
+    expect(s.store.execution(s.ref, execution.executionId)?.output).toBeUndefined();
+    expect(internal.content).toBe('ROUTE: generic');
+    const realAnswer = { ...internal, lastUuid: 'answer', content: 'I am here.',
+      sessionContract: s.context(2, { runtime: s.runtime, execution }) };
+    expect(s.controller.ingest(realAnswer, s.worker).kind).toBe('current');
+    expect(s.store.execution(s.ref, execution.executionId)?.output).toMatchObject({
+      availability: 'available', content: 'I am here.', completeness: 'final',
+    });
+  });
   it.each(['restart', 'interrupt_turn', 'suspend', 'close_commit', 'raw_input', 'term_action', 'inject_command', 'session_ready', 'turn_idle'])('requires a frozen RuntimeRef for %s', type => {
     const s = fixture(); expect(admitSessionCommand(type, { version: 2, operationId: 'op' }, s.runtime, 'op').allowed).toBe(false);
   });
@@ -2581,6 +2639,65 @@ describe('contract gateway and real worker boundaries', () => {
     const controller = controllerForSession(s.ds, true)!;
     expect(controller).toBeDefined(); expect(controller.ingest({ type: 'ready' }, s.worker).kind).toBe('reject');
   });
+});
+
+describe('codex_app_btw contract rejection receipts', () => {
+  // A stale-runtime rejection happens inside dispatchDaemonMessage BEFORE the
+  // codex_app_btw handler establishes its pending/timeout. The unified reject
+  // branch must still emit a codex_app_btw_result so the Feishu user gets a
+  // receipt instead of a silent no-response. Mirrors the two binding shapes:
+  // the old runtime binding is still in the scope, or it has been retired.
+  function btwRejectHarness(mode: 'old-binding-present' | 'old-binding-absent') {
+    const ref = { appId: 'app', sessionId: 'session' };
+    const worker = { workerId: 'worker', generation: 1 };
+    const scope = new WorkerSessionEventScope(ref, worker);
+    const oldRuntime = { runtimeId: 'runtime-old', epoch: 1 };
+    const newRuntime = { runtimeId: 'runtime-new', epoch: 2 };
+    if (mode === 'old-binding-present') {
+      const oldBinding = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(oldBinding.bindingId, oldRuntime);
+      const next = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(next.bindingId, newRuntime);
+    } else {
+      const next = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(next.bindingId, newRuntime);
+    }
+    const sent: any[] = [];
+    const state: any = {
+      workerSessionEventScope: scope,
+      admitSessionCommand,
+      log: vi.fn(),
+      send: (message: any) => { sent.push(message); },
+      handleContractDaemonMessage: vi.fn(),
+      restoreFocusForDaemonMessage: () => {},
+    };
+    state.sendCodexAppBtwResult = loadWorkerFunction('sendCodexAppBtwResult', state);
+    state.dispatchDaemonMessage = loadWorkerFunction<(msg: any) => void>('dispatchDaemonMessage', state);
+    const message = {
+      type: 'codex_app_btw',
+      question: 'What is the label?',
+      messageId: 'om_btw_contract_reject',
+      nativeSessionId: 'native1',
+      sessionCommand: { version: 2 as const, runtime: oldRuntime },
+    };
+    return { state, sent, message };
+  }
+
+  it.each(['old-binding-present', 'old-binding-absent'] as const)(
+    'emits an unavailable btw receipt when the contract fence rejects a stale target (%s)',
+    mode => {
+      const h = btwRejectHarness(mode);
+      h.state.dispatchDaemonMessage(h.message);
+      expect(h.state.handleContractDaemonMessage).not.toHaveBeenCalled();
+      expect(h.sent).toEqual([{
+        type: 'codex_app_btw_result',
+        messageId: 'om_btw_contract_reject',
+        nativeSessionId: 'native1',
+        question: 'What is the label?',
+        reason: 'unavailable',
+      }]);
+    },
+  );
 });
 
 describe('session_ready across a worker-local rebind', () => {
