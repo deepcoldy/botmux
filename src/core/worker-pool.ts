@@ -15765,15 +15765,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // restart settle. The clear is a single owned-row transaction; the
   // post-commit cache refresh updates ds.session in place.
   if (reason !== 'prompt_injection_update' && ds.session.promptInjectionUpdate?.resume) {
-    try {
-      sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], rows => {
-        const update = rows.get(ds.session.sessionId)!.promptInjectionUpdate;
-        if (update) update.resume = false;
-      }, { promptInjectionWrite: true });
-    } catch (error) {
-      logger.warn(`[${tag(ds)}] suspend refused before retirement: failed to clear prompt-injection resume obligation: ${String(error)}`);
-      return false;
-    }
+    if (!clearPromptInjectionResumeForExternalSuspend(ds.session.sessionId)) return false;
   }
   if (isSessionTransferring(ds)) {
     logger.warn(`[${tag(ds)}] Suspend refused while routing transfer is in progress`);
@@ -16295,6 +16287,29 @@ function canSafelyReplaceIdleWorker(ds: DaemonSession, suspendOperationId?: stri
   return true;
 }
 
+/**
+ * Cancel the bulk prompt-injection update's cold-resume obligation for an
+ * external suspend intent (Dashboard/IPC manual suspend, idle sweep, install
+ * reclaim). Shared by suspendWorker (including its no-live-worker early
+ * return) and the IPC suspend route's idempotent no-worker branch, so an
+ * operator pause after a failed launch cannot be reopened by the reconciler.
+ * The mode is still committed by the reconciler, which settles the record to
+ * 'applied' once resume is false and the session is cold. Returns false when
+ * the durable clear failed; callers must fail closed.
+ */
+export function clearPromptInjectionResumeForExternalSuspend(sessionId: string): boolean {
+  try {
+    sessionStore.mutateOwnedSessionsAtomically([sessionId], rows => {
+      const update = rows.get(sessionId)!.promptInjectionUpdate;
+      if (update?.resume) update.resume = false;
+    }, { promptInjectionWrite: true });
+    return true;
+  } catch (error) {
+    logger.warn(`[prompt-injection-update] failed to clear external-suspend resume obligation for ${sessionId}: ${String(error)}`);
+    return false;
+  }
+}
+
 const promptInjectionUpdaters = new Map<string, SessionPromptInjectionUpdater>();
 
 function promptInjectionUpdater(appId: string): SessionPromptInjectionUpdater {
@@ -16354,9 +16369,12 @@ function promptInjectionUpdater(appId: string): SessionPromptInjectionUpdater {
           // the SIGTERM backstop; on timeout we proceed anyway because the
           // armed backstop still reaps the old generation.
           if (retiringWorker && !retiringWorker.killed) {
+            // Bound past the SIGTERM (2s) -> SIGKILL (7s) backstop escalation
+            // so the old generation is reaped before the cap is reached; the
+            // wait resolves early on the worker's own exit event.
             await waitForWorkerExit(
               retiringWorker as unknown as ChildProcess,
-              WORKER_SIGTERM_BACKSTOP_MS + 1000,
+              WORKER_SIGKILL_BACKSTOP_MS + 1000,
             );
           }
         } else if (!await suspendWorkerAsync(ds, 'prompt_injection_update', () =>

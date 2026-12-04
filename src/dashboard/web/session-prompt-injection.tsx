@@ -16,6 +16,7 @@ export function SessionPromptInjectionBulk(props: { bots: { larkAppId: string; b
   const [error, setError] = useState('');
   const request = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pollErrors = useRef(0);
   useEffect(() => () => { request.current++; if (timer.current) clearTimeout(timer.current); }, []);
 
   async function apply() {
@@ -34,7 +35,8 @@ export function SessionPromptInjectionBulk(props: { bots: { larkAppId: string; b
         try {
           const response = await sendJson('GET', `/api/session-prompt-injection?botIds=${encodeURIComponent(statusBotIds.join(','))}`);
           if (generation !== request.current) return;
-          if (!response.ok) { setError(response.body.error ?? `http_${response.status}`); return; }
+          if (!response.ok) throw new Error(`http_${response.status}`);
+          pollErrors.current = 0;
           const next = (response.body.results as Result[]).map(result => {
             const submitted = first.find(prior => prior.botId === result.botId);
             if (submitted && !submitted.ok) return submitted;
@@ -43,7 +45,17 @@ export function SessionPromptInjectionBulk(props: { bots: { larkAppId: string; b
           });
           setResults(next);
           if (next.some(result => result.items?.some(item => ['pending', 'retiring', 'restarting'].includes(item.status)))) timer.current = setTimeout(() => void poll(), 1500);
-        } catch { if (generation === request.current) setError(tr('sessionInjection.requestFailed')); }
+        } catch {
+          if (generation !== request.current) return;
+          // A transient status-read failure must not freeze the progress view:
+          // retry with bounded backoff, then surface the error after the cap.
+          pollErrors.current += 1;
+          if (pollErrors.current <= 5) {
+            timer.current = setTimeout(() => void poll(), Math.min(1500 * pollErrors.current, 5000));
+          } else {
+            setError(tr('sessionInjection.requestFailed'));
+          }
+        }
       };
       if (first.some(result => result.items?.some(item => ['pending', 'retiring', 'restarting'].includes(item.status)))) timer.current = setTimeout(() => void poll(), 1500);
     } catch { if (generation === request.current) setError(tr('sessionInjection.requestFailed')); }

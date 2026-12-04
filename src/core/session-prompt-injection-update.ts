@@ -49,7 +49,10 @@ export class SessionPromptInjectionUpdater {
           state: applied ? 'applied' : cold && recovering ? 'retiring' : 'pending',
           resume: !applied && resume };
         if (applied) row.promptInjection = mode;
-        return this.item(row, mode, applied ? 'applied' : 'pending');
+        const itemStatus: PromptInjectionUpdateItem['status'] = applied
+          ? 'applied'
+          : row.promptInjectionUpdate!.state === 'retiring' ? 'retiring' : 'pending';
+        return this.item(row, mode, itemStatus);
       });
     }, { promptInjectionWrite: true });
     for (const item of result) if (['pending', 'retiring', 'restarting'].includes(item.status)) this.pending.add(item.sessionId);

@@ -167,7 +167,8 @@ describe('durable bulk prompt injection update', () => {
     });
     await updater.flush();
     expect(store.getSessionFresh(f.row.sessionId)?.promptInjectionUpdate).toMatchObject({ state: 'restarting', resume: true });
-    updater.queue('default');
+    const supersedeItems = updater.queue('default');
+    expect(supersedeItems.find(item => item.sessionId === f.row.sessionId)?.status).toBe('retiring');
     expect(store.getSessionFresh(f.row.sessionId)?.promptInjectionUpdate).toMatchObject({ state: 'retiring', resume: true });
     await updater.flush();
     expect(f.cold).toHaveBeenCalledTimes(2);

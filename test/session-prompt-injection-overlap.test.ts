@@ -269,5 +269,23 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       await tick();
       expect(transport.spawn).toHaveBeenCalledTimes(1);
     });
+
+    it('cancels the recovery retry when a workerless manual suspend reaches the helper early return', async () => {
+      const f = fixture();
+      transport.spawn.mockImplementationOnce(() => { throw new Error('controlled first launch failure'); });
+      await pool.updateExistingSessionPromptInjection(appId, 'none');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
+      expect(f.ds.worker).toBeNull();
+      expect(store.getSessionFresh(f.row.sessionId)?.promptInjectionUpdate).toMatchObject({ state: 'restarting', resume: true });
+
+      // suspendWorker's no-live-worker early return must still clear the obligation.
+      expect(pool.suspendWorker(f.ds, 'manual')).toBe(false);
+      await tick();
+      await tick();
+
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
+      expect(store.getSessionFresh(f.row.sessionId)?.promptInjectionUpdate).toMatchObject({ state: 'applied', resume: false });
+    });
   });
 });
