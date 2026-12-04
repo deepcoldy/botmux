@@ -62,7 +62,7 @@
  *
  * Pure I/O. Attribution belongs in CodexBridgeQueue.
  */
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { CodexBridgeEvent } from './codex-transcript.js';
@@ -155,12 +155,16 @@ export function cursorChatIdFromTranscriptPath(path: string): string | undefined
   return CURSOR_TRANSCRIPT_PATH_RE.exec(path)?.[1];
 }
 
-/** Cursor names the project directory from the real cwd: drop the leading
- *  slash and turn the remaining slashes into dashes. */
+/** Cursor's own project-directory slug rule (verified against the bundled
+ *  cursor-agent workspace-paths normalization): every character outside
+ *  `[a-zA-Z0-9]` becomes `-`, runs of `-` collapse to one, and leading/trailing
+ *  `-` are trimmed; letter case is preserved. Applied to the real cwd so a
+ *  symlinked workdir resolves to the same slug Cursor derives from getcwd.
+ *  Dots, underscores, spaces and non-ASCII path segments all matter. */
 export function cursorProjectSlug(cwd: string): string {
   let abs = resolve(cwd);
   try { abs = realpathSync(abs); } catch { /* the path may not exist yet */ }
-  return abs.replace(/^\/+/, '').replaceAll('/', '-');
+  return abs.replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
 }
 
 function transcriptHead(path: string): string | undefined {
@@ -177,14 +181,43 @@ function transcriptHead(path: string): string | undefined {
   }
 }
 
+export interface CursorSessionMarkerOptions {
+  /** Generation fence: only transcripts whose last write is at/after this
+   *  spawn-generation start (minus a small ordering margin) count. The
+   *  `<session_id>` marker is the stable botmux session id and survives
+   *  worker/CLI restarts, so a marker found in an older generation's
+   *  transcript is not proof of the current spawn's chat. Omit to disable
+   *  the freshness filter (callers without a generation timestamp). */
+  sinceMs?: number;
+}
+
+/** Margin for arm-vs-spawn ordering and filesystem timestamp granularity. */
+const MARKER_FRESH_MARGIN_MS = 2_000;
+
+/** Read-through cache of parsed marker heads keyed by file identity, so the
+ *  periodic scan does not re-read up to 256KiB of every unchanged candidate
+ *  (a 1000-file scan otherwise blocks the worker event loop ~150ms). */
+const markerHeadCache = new Map<string, { size: number; mtimeMs: number; marker: string | undefined }>();
+
+function markerInTranscriptHead(path: string, st: { size: number; mtimeMs: number }): string | undefined {
+  const cached = markerHeadCache.get(path);
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached.marker;
+  const marker = SESSION_ID_MARKER_RE.exec(transcriptHead(path) ?? '')?.[1]?.toLowerCase();
+  markerHeadCache.set(path, { size: st.size, mtimeMs: st.mtimeMs, marker });
+  return marker;
+}
+
 /** Locate this botmux session's Cursor chat when the process fd table cannot
  *  be read. The opening prompt carries `<session_id>`, and Cursor writes that
  *  into the project transcript before it is visible through store.db. More
- *  than one match is not a safe identity, so it returns nothing. */
+ *  than one CURRENT-generation match is not a safe identity, so it returns
+ *  nothing; a marker match that only exists in a stale (pre-generation)
+ *  transcript is ignored so the caller keeps polling for the new spawn. */
 export function findCursorChatBySessionMarker(
   sessionId: string,
   cwd: string,
   projectsRoot: string = cursorProjectsRoot(),
+  options: CursorSessionMarkerOptions = {},
 ): { chatId: string; path: string } | undefined {
   if (!new RegExp(`^${CHAT_ID_RE}$`, 'i').test(sessionId)) return undefined;
   const dir = join(projectsRoot, cursorProjectSlug(cwd), 'agent-transcripts');
@@ -197,8 +230,13 @@ export function findCursorChatBySessionMarker(
   for (const name of names) {
     if (!chatName.test(name)) continue;
     const path = join(dir, name, `${name}.jsonl`);
-    const marker = SESSION_ID_MARKER_RE.exec(transcriptHead(path) ?? '')?.[1]?.toLowerCase();
+    let st: ReturnType<typeof statSync>;
+    try { st = statSync(path); } catch { continue; }
+    const marker = markerInTranscriptHead(path, st);
     if (marker !== wanted) continue;
+    // Stable session marker across restarts: exclude transcripts last written
+    // before this spawn generation armed (the previous attempt's chat).
+    if (options.sinceMs !== undefined && st.mtimeMs < options.sinceMs - MARKER_FRESH_MARGIN_MS) continue;
     if (found) return undefined;
     found = { chatId: name, path };
   }

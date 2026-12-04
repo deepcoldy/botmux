@@ -621,7 +621,7 @@ import {
 } from './services/structured-bridge-clis.js';
 import { hasAppRunnerOscControlChannel, hasStructuredBridgeTurnTerminal } from './services/turn-terminal-capability.js';
 import { baselineCursorTranscript, cursorChatIdFromTranscriptPath, drainCursorTranscript, findCursorChatBySessionMarker, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid } from './services/cursor-transcript.js';
-import { startCursorCot, stopAllCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
+import { startCursorCot, stopAllCursorCot, stopCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
 import { KimiActivityObserver } from './services/kimi-cot.js';
 import { findAntigravityConversationIdByPid, findAttestedAntigravityConversationId } from './services/antigravity-discovery.js';
@@ -22070,10 +22070,16 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   codexBridgeRolloutPath = rolloutPath;
   // The transcript path already names the chat. Start the thinking reader
   // here: a reattached Cursor session otherwise waits for the next write,
-  // and a denied fd table may never have produced a pid→store.db hit.
+  // and a denied fd table may never have produced a pid→store.db hit. This
+  // is a cosmetic side channel sitting BEFORE baseline/watcher/timer setup,
+  // so any reader startup failure must be contained and never abort attach.
   if (structuredBridgeIs('cursor')) {
-    const chatId = cursorChatIdFromTranscriptPath(rolloutPath);
-    if (chatId) ensureCursorCotReader(chatId);
+    try {
+      const chatId = cursorChatIdFromTranscriptPath(rolloutPath);
+      if (chatId) ensureCursorCotReader(chatId);
+    } catch (err) {
+      log(`Cursor CoT arm at bridge attach failed; transcript bridge continues: ${(err as Error)?.message ?? err}`);
+    }
   }
   codexBridgeUnprovenSession = undefined;
   codexSubagentLimitTracker.clear();
@@ -22512,17 +22518,32 @@ let cursorCotReaderChatId: string | undefined;
  *  per-turn arm hooks — covers every delivery mode: ordinary queued turns,
  *  argv-baked first prompts, adopted sessions and autonomous Goal turns.
  *  The reader chat is marked only on success so an unresolved store cannot
- *  make later attempts short-circuit. */
+ *  make later attempts short-circuit.
+ *
+ *  Lifecycle fences (R2 review): a startup throw is contained (the bubble is
+ *  decorative and must never break the transcript bridge); switching to a
+ *  different chat retires the previous reader so its poller cannot deliver
+ *  the old chat's late entries into the new chat's turn; the callback also
+ *  checks the active bound chat as a belt-and-suspenders generation fence. */
 function ensureCursorCotReader(chatId: string): void {
   if (!chatId || cursorCotReaderChatId === chatId) return;
-  const ok = startCursorCot(chatId, (entries: readonly CursorCotEntry[]) => {
-    if (!currentBotmuxTurnId) return;
-    observeCotEntries(entries, { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt });
-  });
-  if (ok) {
-    cursorCotReaderChatId = chatId;
-    log(`Cursor CoT reader started for chat ${chatId}`);
+  let ok = false;
+  try {
+    ok = startCursorCot(chatId, (entries: readonly CursorCotEntry[]) => {
+      if (cursorCotReaderChatId !== chatId) return;
+      if (!currentBotmuxTurnId) return;
+      observeCotEntries(entries, { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt });
+    });
+  } catch (err) {
+    log(`Cursor CoT reader startup failed for chat ${chatId}: ${(err as Error)?.message ?? err}`);
+    return;
   }
+  if (!ok) return;
+  if (cursorCotReaderChatId && cursorCotReaderChatId !== chatId) {
+    try { stopCursorCot(cursorCotReaderChatId); } catch { /* cosmetic channel */ }
+  }
+  cursorCotReaderChatId = chatId;
+  log(`Cursor CoT reader started for chat ${chatId}`);
 }
 
 /** Start the Cursor thinking bubble as soon as the chatId is resolvable —
@@ -22530,13 +22551,18 @@ function ensureCursorCotReader(chatId: string): void {
  *  Called from spawn/observation, adopt and Goal paths. */
 function armCursorCotForTurn(): void {
   if (lastInitConfig?.cliId !== 'cursor') return;
-  let chatId = lastSpawnEffectiveCliSessionId;
+  // The bridge-bound transcript path is the authoritative live chat (resolved
+  // from the running process / its transcript). It wins over the spawn-time
+  // persisted id, which a restart or chat rebind may have left stale — otherwise
+  // this arm could re-start the old chat's reader after attach already bound B.
+  let chatId: string | undefined;
+  if (codexBridgeRolloutPath && typeof cursorChatIdFromTranscriptPath === 'function') {
+    chatId = cursorChatIdFromTranscriptPath(codexBridgeRolloutPath);
+  }
+  if (!chatId) chatId = lastSpawnEffectiveCliSessionId;
   if (!chatId) {
     const pid = (backend as { cliPid?: number } | null)?.cliPid ?? backend?.getChildPid?.();
     if (pid) chatId = findCursorChatIdByPid(findLaunchedCliPid(pid, 'cursor') ?? pid);
-  }
-  if (!chatId && codexBridgeRolloutPath && typeof cursorChatIdFromTranscriptPath === 'function') {
-    chatId = cursorChatIdFromTranscriptPath(codexBridgeRolloutPath);
   }
   if (!chatId && typeof cursorChatFromSessionMarker === 'function') chatId = cursorChatFromSessionMarker()?.chatId;
   if (!chatId) return;
@@ -34173,8 +34199,10 @@ let cursorFdDenialLogged = false;
 let cursorMarkerMissLogged = false;
 
 /** Cursor inside a user namespace hides store.db from /proc. The opening
- *  prompt still names this botmux session in the project transcript. */
-function cursorChatFromSessionMarker(): { chatId: string; path: string } | undefined {
+ *  prompt still names this botmux session in the project transcript. `sinceMs`
+ *  is this observer generation's arm time, used to reject marker matches that
+ *  only exist in a previous (restarted) generation's transcript. */
+function cursorChatFromSessionMarker(sinceMs?: number): { chatId: string; path: string } | undefined {
   const pid = currentCursorObservedPid();
   const denial = pid && typeof processOpenFilesDenial === 'function' ? processOpenFilesDenial(pid) : undefined;
   if (!denial || !sessionId || !lastInitConfig?.workingDir) return undefined;
@@ -34182,10 +34210,10 @@ function cursorChatFromSessionMarker(): { chatId: string; path: string } | undef
     cursorFdDenialLogged = true;
     log(`Cursor chat discovery: pid ${pid} fd table ${denial.code} at ${denial.stage}; trying the session marker`);
   }
-  const found = findCursorChatBySessionMarker(sessionId, lastInitConfig.workingDir);
+  const found = findCursorChatBySessionMarker(sessionId, lastInitConfig.workingDir, undefined, { sinceMs });
   if (!found && !cursorMarkerMissLogged) {
     cursorMarkerMissLogged = true;
-    log(`Cursor chat discovery: session marker did not identify a unique chat for ${sessionId}`);
+    log(`Cursor chat discovery: session marker did not identify a unique current-generation chat for ${sessionId}`);
   }
   return found;
 }
@@ -34231,6 +34259,10 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   // cliPid that launch-layer resolution rewires to Cursor itself mid-poll.
   const backendAtSpawn = backend;
   const generationAtSpawn = cliSpawnGeneration;
+  // Generation start for the marker freshness fence: the stable <session_id>
+  // matches transcripts from earlier restarts too, so the marker scan must
+  // only accept a transcript written by this spawn generation.
+  const generationArmedAtMs = Date.now();
   if (backendAtSpawn) cursorChatSpawn = { generation: generationAtSpawn, backend: backendAtSpawn };
   // No attempt cap: Cursor opens store.db only once the opening prompt is
   // submitted (30 s+ after spawn when it is typed). The loop ends when the
@@ -34257,7 +34289,7 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
     // marker on the fast cadence, then on the same backoff as an empty probe.
     let viaMarker = false;
     if (!chatId && emptyProbes % 10 === 0 && typeof cursorChatFromSessionMarker === 'function') {
-      chatId = cursorChatFromSessionMarker()?.chatId;
+      chatId = cursorChatFromSessionMarker(generationArmedAtMs)?.chatId;
       viaMarker = Boolean(chatId);
     }
     if (chatId) {

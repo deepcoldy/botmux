@@ -421,6 +421,100 @@ describe('Cursor CoT wiring', () => {
     const otherCli = attachWithCli('codex');
     expect(otherCli.ensureCursorCotReader).not.toHaveBeenCalled();
   });
+
+  it('stops the previous Cursor reader and fences its late entries after a chat switch', () => {
+    // R2 finding 3: attach(A) -> attach(B) must retire reader A; A's late CoT
+    // entries must not be attributed to B's current turn.
+    const callbacks = new Map<string, (entries: unknown[]) => void>();
+    const observeCotEntries = vi.fn();
+    const stopCursorCot = vi.fn();
+    const scope: Record<string, unknown> = {
+      cursorCotReaderChatId: undefined,
+      startCursorCot: vi.fn((chatId: string, cb: (entries: unknown[]) => void) => {
+        callbacks.set(chatId, cb);
+        return true;
+      }),
+      stopCursorCot,
+      observeCotEntries,
+      currentBotmuxTurnId: 'turn-new',
+      currentBotmuxDispatchAttempt: 7,
+      log: vi.fn(),
+    };
+    const ensure = loadWorkerFunction<(chatId: string) => void>('ensureCursorCotReader', scope);
+
+    ensure('chat-A');
+    expect(scope.cursorCotReaderChatId).toBe('chat-A');
+    ensure('chat-B');
+    expect(scope.cursorCotReaderChatId).toBe('chat-B');
+    expect(stopCursorCot).toHaveBeenCalledExactlyOnceWith('chat-A');
+
+    callbacks.get('chat-A')?.([{ kind: 'thinking', text: 'late A' }]);
+    expect(observeCotEntries).not.toHaveBeenCalled();
+
+    callbacks.get('chat-B')?.([{ kind: 'thinking', text: 'live B' }]);
+    expect(observeCotEntries).toHaveBeenCalledExactlyOnceWith(
+      [{ kind: 'thinking', text: 'live B' }],
+      { turnId: 'turn-new', dispatchAttempt: 7 },
+    );
+  });
+
+  it('contains CoT startup exceptions and keeps the previous reader when a switch fails', () => {
+    // R2 finding 4 (reader side): a throwing startCursorCot must not escape
+    // ensureCursorCotReader; a failed switch must not stop the healthy reader A.
+    const stopCursorCot = vi.fn();
+    const scope: Record<string, unknown> = {
+      cursorCotReaderChatId: 'chat-A',
+      startCursorCot: vi.fn(() => { throw new Error('ENOTDIR chats root'); }),
+      stopCursorCot,
+      log: vi.fn(),
+    };
+    const ensure = loadWorkerFunction<(chatId: string) => void>('ensureCursorCotReader', scope);
+    expect(() => ensure('chat-B')).not.toThrow();
+    expect(stopCursorCot).not.toHaveBeenCalled();
+    expect(scope.cursorCotReaderChatId).toBe('chat-A');
+  });
+
+  it('prefers the bridge-bound transcript chat over a stale spawn-time session id', () => {
+    // R2 finding 3 precedence: after the bridge binds path B, a stale
+    // lastSpawnEffectiveCliSessionId=A must not re-arm reader A.
+    const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+    const scope: Record<string, unknown> = {
+      lastInitConfig: { cliId: 'cursor' },
+      lastSpawnEffectiveCliSessionId: 'stale-spawn-chat-A',
+      backend: null,
+      findLaunchedCliPid: vi.fn(() => undefined),
+      findCursorChatIdByPid: vi.fn(() => undefined),
+      ensureCursorCotReader: vi.fn(),
+      codexBridgeRolloutPath: `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`,
+      cursorChatIdFromTranscriptPath: (transcript: string) => transcript.match(/agent-transcripts\/([0-9a-f-]{36})\//)?.[1],
+    };
+    loadWorkerFunction<() => void>('armCursorCotForTurn', scope)();
+    expect(scope.ensureCursorCotReader).toHaveBeenCalledExactlyOnceWith(chatId);
+    expect(scope.findCursorChatIdByPid).not.toHaveBeenCalled();
+  });
+
+  it('continues codexBridgeAttach initialization when the Cursor CoT arm throws', () => {
+    // R2 finding 4 (attach side): the CoT arm sits before baseline/watcher/timer
+    // setup; a throw from the reader arm must be contained and attach must finish.
+    const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+    const transcriptPath = `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`;
+    const codexBridgeStartTimer = vi.fn();
+    const scope: Record<string, unknown> = {
+      nativeSessionForkPending: () => false,
+      structuredBridgeIs: (id: string) => id === 'cursor',
+      cursorChatIdFromTranscriptPath,
+      ensureCursorCotReader: () => { throw new Error('cot arm boom'); },
+      log: vi.fn(),
+      fsWatch: () => ({ close: vi.fn() }),
+      codexServiceTierTracker: { bind: vi.fn(), observe: vi.fn() },
+      codexSubagentLimitTracker: { clear: vi.fn() },
+      codexBridgeStartTimer,
+      checkpointStructuredBridgeRecovery: vi.fn(),
+    };
+    const attach = loadWorkerFunction<(path: string, mode: string) => void>('codexBridgeAttach', scope);
+    expect(() => attach(transcriptPath, 'fresh-empty')).not.toThrow();
+    expect(codexBridgeStartTimer).toHaveBeenCalledOnce();
+  });
 });
 
 describe('worker CoT intake with malformed entries', () => {

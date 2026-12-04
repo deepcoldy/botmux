@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
-import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync, symlinkSync } from 'node:fs';
+import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync, symlinkSync, utimesSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -106,6 +106,31 @@ describe('cursor chat discovery without a readable fd table', () => {
     expect(cursorProjectSlug(real)).toBe(resolve(real).replace(/^\/+/, '').replaceAll('/', '-'));
   });
 
+  it('applies Cursor full slug normalization to dots, underscores, spaces and non-ASCII', () => {
+    // Independent oracle: the normalization shipped in cursor-agent's
+    // workspace-paths (`s(e)`): every non-[a-zA-Z0-9] char -> '-', collapse
+    // runs, trim leading/trailing '-', case preserved. Expected strings are
+    // written literally, not derived from cursorProjectSlug.
+    expect(cursorProjectSlug('/data00/home/boming.zhang/botmux-cursor'))
+      .toBe('data00-home-boming-zhang-botmux-cursor');
+    expect(cursorProjectSlug('/Users/Name/Application Support/Cursor Workspace'))
+      .toBe('Users-Name-Application-Support-Cursor-Workspace');
+    expect(cursorProjectSlug('/proj/my_project_v2')).toBe('proj-my-project-v2');
+    expect(cursorProjectSlug('/A.B__C  D')).toBe('A-B-C-D');
+    expect(cursorProjectSlug('/tmp/café-项目')).toBe('tmp-caf');
+  });
+
+  it('finds the marker transcript under the Cursor slug of a dot-containing cwd', () => {
+    const projects = join(dir, 'projects');
+    const cwd = '/data00/home/boming.zhang/botmux-cursor';
+    // Directory name hardcoded from Cursor's own rule (the SUT must map cwd here).
+    const slugDir = join(projects, 'data00-home-boming-zhang-botmux-cursor', 'agent-transcripts', chatId);
+    mkdirSync(slugDir, { recursive: true });
+    const transcript = join(slugDir, `${chatId}.jsonl`);
+    writeFileSync(transcript, line(userMsg(`hello <session_id>${sessionId}</session_id>`)));
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects)).toEqual({ chatId, path: transcript });
+  });
+
   function writeTranscript(projects: string, cwd: string, id: string, body: string): string {
     const folder = join(projects, cursorProjectSlug(cwd), 'agent-transcripts', id);
     mkdirSync(folder, { recursive: true });
@@ -146,6 +171,52 @@ describe('cursor chat discovery without a readable fd table', () => {
     mkdirSync(cwd);
     writeTranscript(projects, cwd, chatId, `${'x'.repeat(256 * 1024)}<session_id>${sessionId}</session_id>`);
     expect(findCursorChatBySessionMarker(sessionId, cwd, projects)).toBeUndefined();
+  });
+
+  function writeMarkerWithMtime(projects: string, cwd: string, id: string, body: string, mtimeMs: number): string {
+    const transcript = writeTranscript(projects, cwd, id, body);
+    const when = new Date(mtimeMs);
+    utimesSync(transcript, when, when);
+    return transcript;
+  }
+
+  it('does not bind a stale previous-generation marker when sinceMs is set', () => {
+    const projects = join(dir, 'projects');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd);
+    const body = line(userMsg(`<session_id>${sessionId}</session_id>`));
+    // Previous worker/spawn generation's transcript: marker present, last write an hour ago.
+    writeMarkerWithMtime(projects, cwd, chatId, body, Date.now() - 3_600_000);
+
+    // New generation armed now; the current spawn's transcript does not exist yet.
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, { sinceMs: Date.now() })).toBeUndefined();
+    // Without a generation fence the unique stale match is still returned (callers
+    // that have no generation timestamp keep the original best-effort behavior).
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects)?.chatId).toBe(chatId);
+  });
+
+  it('binds the new-generation chat when a stale and a fresh marker transcript coexist', () => {
+    const projects = join(dir, 'projects');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd);
+    const body = line(userMsg(`<session_id>${sessionId}</session_id>`));
+    writeMarkerWithMtime(projects, cwd, chatId, body, Date.now() - 3_600_000);
+    const freshPath = writeMarkerWithMtime(projects, cwd, otherChatId, body, Date.now());
+
+    const found = findCursorChatBySessionMarker(sessionId, cwd, projects, { sinceMs: Date.now() });
+    expect(found).toEqual({ chatId: otherChatId, path: freshPath });
+  });
+
+  it('refuses two current-generation marker matches even when a stale third exists', () => {
+    const projects = join(dir, 'projects');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd);
+    const body = line(userMsg(`<session_id>${sessionId}</session_id>`));
+    const thirdChat = 'cccccccc-dddd-4eee-8fff-000000000001';
+    writeMarkerWithMtime(projects, cwd, chatId, body, Date.now() - 3_600_000);
+    writeMarkerWithMtime(projects, cwd, otherChatId, body, Date.now());
+    writeMarkerWithMtime(projects, cwd, thirdChat, body, Date.now());
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, { sinceMs: Date.now() })).toBeUndefined();
   });
 });
 

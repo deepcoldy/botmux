@@ -272,6 +272,8 @@ describe('observeCursorCliSessionId after its first 30 s', () => {
     expect(findCursorChatBySessionMarker).toHaveBeenCalledWith(
       '0abd9031-96ef-4cda-8095-1ea4e27df20e',
       '/data00/home/boming.zhang/botmux-cursor',
+      undefined,
+      expect.objectContaining({ sinceMs: expect.any(Number) }),
     );
     expect(persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
     expect(scope.ensureCursorCotReader).toHaveBeenCalledWith(CHAT);
