@@ -525,14 +525,23 @@ export function lookup(sessionId: string, triggerId?: string): {
 }
 
 /** True when the session's async-trigger file owned by `ownerLarkAppId`
- *  contains at least one trigger record other than `excludeTriggerId`. */
+ *  contains at least one trigger record other than `excludeTriggerId`.
+ *
+ *  Uses the STRICT loader: a present-but-unreadable file (EIO/EACCES/EISDIR,
+ *  e.g. the path was replaced by a directory), corrupt JSON or invalid shape
+ *  THROWS instead of folding into "no sibling". Boot reconcile calls this while
+ *  deciding whether a failed FRESH lease may quarantine+close a shared virtual
+ *  session; a soft read here would turn a transient second-read fault into
+ *  "no other owned turn" and wrongly close a session that still holds a
+ *  completed sibling (R11 adversarial finding 2, #4415). The caller's
+ *  phase-2 catch routes the throw into the fail-closed reconcile path. */
 export function hasOtherOwnedTrigger(
   sessionId: string,
   excludeTriggerId: string,
   ownerLarkAppId: string,
 ): boolean {
   if (!ownerLarkAppId) return false;
-  const file = load(sessionId);
+  const file = loadStrict(sessionId); // ENOENT → empty; unreadable/corrupt → throws
   if (file.ownerLarkAppId !== ownerLarkAppId) return false;
   return Object.keys(file.results).some(id => id !== excludeTriggerId);
 }

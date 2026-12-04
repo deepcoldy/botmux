@@ -23578,6 +23578,14 @@ function deferForkBehindDeviceIsolationFreeze(
         onAdmission: value => {
           if (replaying) replayAdmission = value;
           opts.onAdmission?.(value);
+          // Late async rejection from a nested deferral after the replay's
+          // synchronous window closed: route it through replay failure
+          // convergence (same gap as the marginal re-entry wrapper, R11
+          // adversarial finding 1). Guards dedupe with the sync post-call
+          // check and the precise host-memory rejection terminal.
+          if (value === 'rejected' && !replaying) {
+            reportReplayFailure();
+          }
         },
         ...(opts.onHostMemoryAdmissionRejected ? {
           onHostMemoryAdmissionRejected: (rejectedTurnId: string) => {
@@ -24513,10 +24521,20 @@ function forkWorkerPrepared(
             ...opts,
             admissionReclaimAttempt: true,
             admissionReclaimedCount: outcome.reclaimed,
-            onAdmission: value => {
-              if (reentering) reenteredAdmission = value;
-              opts.onAdmission?.(value);
-            },
+        onAdmission: value => {
+          if (reentering) reenteredAdmission = value;
+          opts.onAdmission?.(value);
+          // A 'rejected' arriving AFTER the synchronous re-entry window closed
+          // is a late async rejection from a nested deferral (strict broker
+          // retirement / protected-egress / another freeze replay) whose own
+          // failure path only forwards admission. The post-call checks below
+          // have already run, so drive deferred-launch convergence here; the
+          // reporter guards dedupe against the synchronous rejection path and
+          // against a precise host-memory terminal (R11 adversarial finding 1).
+          if (value === 'rejected' && !reentering) {
+            reportDeferredLaunchFailed();
+          }
+        },
             ...(opts.onHostMemoryAdmissionRejected ? {
               onHostMemoryAdmissionRejected: (turnId: string) => {
                 if (reentering) reenteredMemoryRejected = true;

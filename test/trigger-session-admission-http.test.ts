@@ -1,6 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
 import { join } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -8,6 +9,7 @@ import { config } from '../src/config.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as workerBudget from '../src/core/worker-budget.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import { __testOnly_resetBytedcliWorkerRetirement } from '../src/core/bytedcli-worker-retirement.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
@@ -57,9 +59,10 @@ async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code', apiO
   const onMemoryAdmissionBlocked = vi.fn();
   const suppressedReply = vi.fn(async () => '');
   const closeSession = vi.fn();
+  const onWorkerGenerationRetired = vi.fn(async () => {});
   const registry = new Map<string, DaemonSession>();
   workerPool.initWorkerPool({ larkAppId: app, onMemoryAdmissionBlocked, sessionReply: suppressedReply,
-    getSessionWorkingDir: () => root!, getActiveCount: () => 0, closeSession });
+    getSessionWorkingDir: () => root!, getActiveCount: () => 0, closeSession, onWorkerGenerationRetired });
   workerPool.setActiveSessionsRegistry(registry);
   setLarkAppId(app);
   handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
@@ -75,7 +78,7 @@ async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code', apiO
     const response = await fetch(`${endpoint}/api/sessions/${sessionId}/trigger-result?triggerId=${triggerId}`);
     return { status: response.status, body: await response.json() };
   };
-  return { onMemoryAdmissionBlocked, suppressedReply, closeSession, registry, post, poll };
+  return { onMemoryAdmissionBlocked, suppressedReply, closeSession, onWorkerGenerationRetired, registry, post, poll };
 }
 
 function memoryAvailable(availableMiB: number) {
@@ -882,4 +885,173 @@ it('converges a coalesced second marginal waiter that is skipped behind device-i
   expect(await poll(sessionId, triggerA)).toMatchObject({
     status: 200, body: { state: 'completed', triggerId: triggerA, output: { content: 'A_AFTER_FREEZE' } },
   });
+});
+
+// ── R11 adversarial review (review 6182794187) regressions ──────────────────
+
+it('hasOtherOwnedTrigger throws on an EISDIR sibling store instead of folding to no-sibling', async () => {
+  await startFixture();
+  const sessionId = 'sibling-read-fault-store-session';
+  const asyncDir = join(root!, 'async-triggers');
+  nodeFs.mkdirSync(asyncDir, { recursive: true });
+  const asyncFile = join(asyncDir, `${sessionId}.json`);
+  writeFileSync(asyncFile, JSON.stringify({
+    ownerLarkAppId: app,
+    latestTriggerId: 'trg_fresh_a',
+    results: {
+      trg_fresh_a: { status: 'failed', createdAt: 1, failedAt: 2, reason: 'dispatch_unknown', errorCode: 'no_output' },
+      trg_sibling_b: { status: 'completed', createdAt: 1, completedAt: 3 },
+    },
+  }));
+  // Replace the store file with a directory: the strict loader's read must
+  // surface EISDIR (fail-closed), whereas the old soft load folded it into {}.
+  rmSync(asyncFile, { force: true });
+  nodeFs.mkdirSync(asyncFile);
+  expect(() => asyncTriggerStore.hasOtherOwnedTrigger(sessionId, 'trg_fresh_a', app)).toThrow(/EISDIR/);
+});
+
+it('boot reconcile fails closed when the sibling-evidence read faults and never closes the shared session', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { closeSession, registry, post, poll } = await startFixture();
+  // Fresh A fails durably (marginal re-entry spawn throws); sibling B then
+  // spawns and completes on the same shared session.
+  const child = fakeWorker();
+  let failSpawn = true;
+  const spawn = vi.fn(() => {
+    if (failSpawn) throw new Error('fresh launch failure for sibling-read-fault reconcile');
+    return child;
+  });
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+  const opening = await post('sibling-read-fault-fresh-key');
+  const { sessionId } = opening.body.target;
+  const triggerA = opening.body.triggerId;
+  await vi.waitFor(async () => {
+    expect(await poll(sessionId, triggerA)).toMatchObject({ status: 200, body: { state: 'failed', errorCode: 'no_output' } });
+  }, { timeout: 3500 });
+
+  // Sibling follow-up B completes on the SAME shared session — its completed
+  // record is the protection evidence the sibling check must read.
+  failSpawn = false;
+  const later = await post('sibling-read-fault-later-key', sessionId);
+  const triggerB = later.body.triggerId;
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'SIBLING_OK', lastUuid: triggerB, turnId: triggerB }, 'test', 0);
+  expect(await poll(sessionId, triggerB)).toMatchObject({ status: 200, body: { state: 'completed' } });
+
+  // The strict sibling evidence read faults (EIO/EISDIR class). The reconcile
+  // must route the throw into its fail-closed catch: reject the sweep and do
+  // NOT quarantine+close the healthy shared session (the old soft load turned
+  // this into "no sibling" and closed it — R11 finding 2).
+  const siblingSpy = vi.spyOn(asyncTriggerStore, 'hasOtherOwnedTrigger');
+  siblingSpy.mockImplementation(() => {
+    const err = new Error('EISDIR: injected sibling evidence read fault') as NodeJS.ErrnoException;
+    err.code = 'EISDIR';
+    throw err;
+  });
+
+  registry.clear();
+  await expect(reconcileIdempotencyLeasesOnBoot(app, 'new-boot-read-fault')).rejects.toThrow(/failed to converge/);
+
+  expect(closeSession).not.toHaveBeenCalled();
+  expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+  siblingSpy.mockRestore();
+  expect(asyncTriggerStore.lookup(sessionId, triggerB)?.result).toMatchObject({ status: 'completed' });
+  expect(asyncTriggerStore.lookup(sessionId, triggerA)?.result).toMatchObject({ status: 'failed', reason: 'dispatch_unknown' });
+});
+
+it('marginal re-entry nested broker-retirement late rejection converges the deferred async turn', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
+  const { post, poll, registry, onWorkerGenerationRetired, closeSession } = await startFixture();
+  __testOnly_resetBytedcliWorkerRetirement();
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+  onWorkerGenerationRetired.mockImplementation(async () => {
+    throw new Error('injected broker retirement failure');
+  });
+
+  const opening = await post('nested-retire-marginal-key');
+  const { sessionId } = opening.body.target;
+  const triggerId = opening.body.triggerId;
+  expect(opening).toMatchObject({ status: 200, body: { action: 'queued' } });
+
+  // The initial fork passed the broker gate with the seam off and took the
+  // marginal memory defer. Arm the strict broker-retirement seam before the
+  // marginal recheck's recursive fork enters it; the async retire failure then
+  // delivers a LATE rejected admission after the re-entry window closed.
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  ds.session.bytecloudBrokerStrict = true;
+  ds.workerGeneration = 1;
+
+  await vi.waitFor(async () => {
+    const read = await poll(sessionId, triggerId);
+    expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+  }, { timeout: 15_000 });
+
+  expect(onWorkerGenerationRetired).toHaveBeenCalledOnce();
+  expect(spawn).not.toHaveBeenCalled();
+  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result).toMatchObject({
+    status: 'failed', reason: 'dispatch_unknown', errorCode: 'no_output',
+  });
+  expect(closeSession).not.toHaveBeenCalled();
+  registry.clear();
+});
+
+it('device-isolation replay routes a nested broker-retirement late rejection to replay failure convergence', async () => {
+  vi.stubEnv('BOTMUX_TIME_SCALE', '0.05');
+  const { post, poll, registry, onWorkerGenerationRetired } = await startFixture();
+  __testOnly_resetBytedcliWorkerRetirement();
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+
+  // POST first through the marginal memory defer (response carries target);
+  // then arm the device freeze so the marginal recheck's recursive fork is
+  // deferred into the device-isolation replay path.
+  const opening = await post('nested-replay-key');
+  const { sessionId } = opening.body.target;
+  const triggerId = opening.body.triggerId;
+  expect(opening).toMatchObject({ status: 200, body: { action: 'queued' } });
+
+  const nonce = 'c'.repeat(32);
+  acquireDeviceIsolationFreeze({
+    nonce,
+    inventoryGeneration: 'g-replay-nested',
+    leaseIdFactory: () => 'lease-replay-nested',
+  });
+  // Let the marginal recheck reach the device-freeze deferral (same fixed
+  // window as the existing freeze-replay regressions).
+  await new Promise(resolve => setTimeout(resolve, 300));
+  expect(spawn).not.toHaveBeenCalled();
+
+  // Arm the broker seam while the replay is still gated by the freeze; after
+  // release the replay fork passes the device gate and enters the broker
+  // retirement defer, whose async failure rejects late through the replay
+  // admission wrapper (the second R11 finding-1 site).
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  ds.session.bytecloudBrokerStrict = true;
+  ds.workerGeneration = 1;
+  onWorkerGenerationRetired.mockImplementation(async () => {
+    throw new Error('injected replay retirement failure');
+  });
+  releaseDeviceIsolationFreeze({ nonce, leaseId: 'lease-replay-nested' });
+
+  await vi.waitFor(async () => {
+    const read = await poll(sessionId, triggerId);
+    expect(read).toMatchObject({ status: 200, body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' } });
+  }, { timeout: 15_000 });
+
+  expect(onWorkerGenerationRetired).toHaveBeenCalledOnce();
+  expect(spawn).not.toHaveBeenCalled();
+  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result).toMatchObject({
+    status: 'failed', reason: 'dispatch_unknown', errorCode: 'no_output',
+  });
+  registry.clear();
 });
