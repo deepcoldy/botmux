@@ -1312,10 +1312,22 @@ describe('dispatch delivery hides the completion protocol from the topic', () =>
       undefined, undefined, expect.anything());
   });
 
-  it('leaves no pending record behind when the post itself fails', async () => {
+  it('leaves no pending record behind when the provider definitively rejects the post', async () => {
     const h = harness({ content: inline, visibleContent: visible, completionProtocol: protocol });
     h.scope.getBot = () => ({ config: {} });
-    h.send.mockRejectedValueOnce(new Error('reply failed'));
+    h.send.mockRejectedValueOnce(Object.assign(new Error('reply rejected'), { response: { status: 403 } }));
+    expect((await h.run()).status).toBe(502);
+    const store = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'));
+    expect(Object.keys(store)).toEqual([]);
+  });
+
+  it('leaves no pending record behind when a local pre-provider origin fence stops the post', async () => {
+    const h = harness({ content: inline, visibleContent: visible, completionProtocol: protocol });
+    h.scope.getBot = () => ({ config: {} });
+    h.send.mockRejectedValueOnce(Object.assign(
+      new Error('dispatch origin changed before provider effect'),
+      { code: 'dispatch_origin_changed_before_provider' },
+    ));
     expect((await h.run()).status).toBe(502);
     const store = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'));
     expect(Object.keys(store)).toEqual([]);
