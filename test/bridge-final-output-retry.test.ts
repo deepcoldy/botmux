@@ -32,8 +32,11 @@ import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/services/final-output-handoff-host.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
+const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
+vi.mock('../src/services/codex-app-btw-quota.js', () => ({ settleCodexAppBtwQuota: settleCodexAppBtwQuotaMock }));
 const updateMessageMock = vi.fn(async () => {});
 const uploadReplyFile = vi.fn(async (_appId: string, _file: { name: string; bytes: Buffer }) => 'file_reply');
 const uploadImageMock = vi.fn(async (_appId: string, _image: string | Buffer) => 'img_v3_uploaded_preview');
@@ -358,6 +361,34 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     clearMessageListenerRunPreviewStore();
     linkRefRuntime.current = undefined;
     vi.useRealTimers();
+  });
+
+  it('persists a late duty final through the real no-waiter final_output branch after restart', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = 'app_test';
+    ds.session.sessionId = 'sid-duty-restart';
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    await call({ op: 'append', revision: opened.revision, text: 'long task' });
+    const running = await call({ op: 'open' });
+    const turn = running.turns[0]!;
+    expect(turn.state).toBe('running');
+    ds.pendingWaitPromises = undefined; // daemon restart drops the expired waiter
+    const sessionReply = vi.fn(async () => 'om_should_not_send');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: turn.dispatchTurnId!, content: 'late after restart' }, 'tag', 0, complete);
+    expect(complete).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({
+      answer: 'late after restart', answeredAt: expect.any(Number),
+    });
   });
 
   it.each([3_000_000, 8_000_000])('delivers a %i-byte MiniMax final as one Markdown file after a transient send failure', async size => {
@@ -1328,6 +1359,46 @@ describe('Bridge final_output delivery (P2 retry)', () => {
   });
 
   it.each([
+    { cliId: 'claude-code', configuredMode: 'legacy' },
+    { cliId: 'minimax', configuredMode: 'unified' },
+  ] as const)('attaches private Oncall to $cliId legacy final cards (configured=$configuredMode)', async ({ cliId, configuredMode }) => {
+    vi.useRealTimers();
+    const bot = getBot('app_test');
+    bot.config.cliId = cliId;
+    bot.config.replyCardMode = configuredMode;
+    bot.config.oncallGroup = { enabled: true, chatIds: ['oc_source'] };
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = cliId;
+    ds.session.chatId = ds.chatId = 'oc_private_dm';
+    ds.session.chatType = ds.chatType = 'p2p';
+    ds.session.rootMessageId = 'om_private_legacy_root';
+    ds.session.scope = ds.scope = 'thread';
+    ds.currentTurnId = `om_private_${cliId}_turn`;
+    const binding = {
+      appId: ds.larkAppId, groupChatId: 'oc_source', groupMessageId: `om_${cliId}_source`,
+      chatId: ds.chatId, rootMessageId: 'om_private_legacy_root', ownerOpenId: 'ou_owner', createdAtMs: Date.now(),
+    };
+    const { OncallPrivateIntakeStore } = await import('../src/services/oncall-private-intake.js');
+    new OncallPrivateIntakeStore(config.session.dataDir).record(binding);
+    const sessionReply = vi.fn(async () => `om_${cliId}_legacy_answer`);
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { type: 'final_output', kind: 'bridge', content: 'private answer', lastUuid: `uuid-${cliId}`,
+      turnId: ds.currentTurnId }, 'private-legacy', 0);
+    const { OncallGroupStore } = await import('../src/services/oncall-group-store.js');
+    const groups = new OncallGroupStore(config.session.dataDir);
+    await vi.waitFor(() => {
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(sessionReply.mock.calls[0]?.[1]).toContain('oncall_group_create');
+      expect(groups.findSource(ds.larkAppId, `om_${cliId}_legacy_answer`)).toMatchObject({
+        chatId: 'oc_private_dm', questionId: ds.currentTurnId, answer: '',
+        privateIntake: { groupChatId: 'oc_source', ownerOpenId: 'ou_owner', rootMessageId: 'om_private_legacy_root' },
+      });
+    }, { timeout: 5000 });
+  });
+
+  it.each([
     ['claude-code', 'on'], ['claude-code', 'bot-off'], ['claude-code', 'chat-off'],
     ['codex', 'on'], ['codex', 'bot-off'], ['codex', 'chat-off'],
     ['grok', 'on'], ['grok', 'bot-off'], ['grok', 'chat-off'],
@@ -2159,7 +2230,12 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply.mock.calls[0][5]).not.toHaveProperty('suppressHook');
   });
 
-  it('posts an Antigravity side answer below its command with a valid, stable Lark dedupe key', async () => {
+  it.each([
+    ['antigravity', 'antigravity_btw_result', false],
+    ['antigravity', 'antigravity_btw_result', true],
+    ['codex-app', 'codex_app_btw_result', false],
+    ['codex-app', 'codex_app_btw_result', true],
+  ] as const)('posts a %s side answer (%s, long question: %s) below its own command with a stable Lark dedupe key', async (cliId, type, longQuestion) => {
     const sessionReply = vi.fn(async () => 'om_side_reply');
     initWorkerPool({
       sessionReply,
@@ -2171,24 +2247,104 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.adoptedFrom = undefined;
     ds.scope = 'chat';
     ds.session.scope = 'chat';
-    ds.session.cliId = 'antigravity';
+    ds.session.cliId = cliId;
+    ds.session.cliSessionId = 'native-current';
     __testOnly_setupWorkerHandlers(ds, ds.worker!);
     const messageId = 'om_0123456789abcdef0123456789abcdef';
-    const result = { type: 'antigravity_btw_result', messageId, question: 'Read the inherited value', answer: 'QA-42' } as const;
-    ds.worker!.emit('message', { type: result.type, messageId, question: result.question, reason: 'busy' });
+    const result = {
+      type, messageId, nativeSessionId: 'native-current',
+      question: 'What is `status`?' + (longQuestion ? ` ${'Include the context. '.repeat(110).trim()}` : ''),
+      answer: 'QA-42 [See the archive](https://example.com/archive.zip)',
+    } as const;
+    if (cliId === 'codex-app') {
+      ds.worker!.emit('message', { ...result, nativeSessionId: 'native-replaced', answer: 'Stale answer' });
+    }
+    ds.worker!.emit('message', { type, messageId, nativeSessionId: 'native-current', question: result.question, reason: 'busy' });
     ds.worker!.emit('message', result);
     ds.worker!.emit('message', result);
     await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(3));
     const [status, ...replies] = sessionReply.mock.calls as unknown as [string, string, string, string, string, { replyTarget: unknown; uuid: string }][];
     expect(status[2]).toBe('text');
+    expect(status[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
     expect(status[5].uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
     expect(status[5].uuid).not.toBe(replies[0][5].uuid);
     for (const call of replies) {
-      expect(call[1]).toContain('QA-42');
+      const card = JSON.parse(call[1]);
+      expect(card.config.width_mode).toBe('default');
+      const [title, answer] = card.body.elements;
+      if (longQuestion) {
+        expect(title).toMatchObject({
+          tag: 'collapsible_panel',
+          expanded: false,
+          header: { title: { tag: 'plain_text', content: expect.stringMatching(/What is `status`\?.*…$/) } },
+          elements: [{ tag: 'div', text: { tag: 'plain_text', content: result.question } }],
+        });
+      } else {
+        expect(title).toMatchObject({ tag: 'column_set', background_style: 'turquoise-50' });
+        expect(title.columns).toHaveLength(1);
+        expect(title.columns[0].elements[0].text).toMatchObject({
+          tag: 'plain_text', content: expect.stringContaining(result.question), lines: 1,
+        });
+      }
+      expect(answer).toMatchObject({ tag: 'markdown', content: result.answer });
       expect(call[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
       expect(call[5].uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
     }
     expect(replies[1][5].uuid).toBe(replies[0][5].uuid);
+  });
+
+  it('delivers a stale-native Codex negative receipt but still drops a same-shape stale answer', () => {
+    const sessionReply = vi.fn(async () => 'om_side_reply');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.cliId = 'codex-app';
+    // The native session moved from N1 (the /btw command target) to N2 before
+    // the worker's contract-rejection receipt arrived.
+    ds.session.cliSessionId = 'native-new';
+    __testOnly_setupWorkerHandlers(ds, ds.worker!);
+    const messageId = 'om_0123456789abcdef0123456789abcdef';
+
+    // A model-content-free negative receipt echoing the old native session must
+    // still reach the command's thread; the handler delivers it synchronously.
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId, nativeSessionId: 'native-old',
+      question: 'What is the label?', reason: 'unavailable',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    const [, content, msgType, , , options] = sessionReply.mock.calls[0] as unknown as [
+      string, string, string, string, string, { replyTarget: { mode: string; rootMessageId: string }; uuid: string },
+    ];
+    expect(msgType).toBe('text');
+    expect(content.length).toBeGreaterThan(0);
+    expect(options.replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
+    expect(options.uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, messageId, 'released');
+
+    // A same-shape message carrying model content from the old native session
+    // is a stale answer and the strict native correlation still drops it.
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId, nativeSessionId: 'native-old',
+      question: 'What is the label?', answer: 'Stale old-session answer',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    // Accounting runs even though this stale model-bearing card is suppressed.
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, messageId, 'answered');
+
+    const unconfirmedMessageId = 'om_1123456789abcdef0123456789abcdef';
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId: unconfirmedMessageId, nativeSessionId: 'native-new',
+      question: 'What is the label?', reason: 'unconfirmed',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, unconfirmedMessageId, 'answered');
   });
 
   it('routes sequential Codex App settlements through each ledger-frozen shared-chat root', async () => {

@@ -8,7 +8,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 
-const admission = vi.hoisted(() => ({ decision: { kind: 'allow' } as any }));
+const admission = { decision: { kind: 'allow' } as any };
 vi.mock('../src/core/assistant-spawn.js', () => ({
   decideAssistantAdmission: () => admission.decision,
   decideAssistantLiveInputAdmission: () => admission.decision,

@@ -72,7 +72,7 @@ Hook 分两种：
 |------|------|------|
 | `event` | 是 | 订阅的事件名，见下面的「事件一览」。写错的条目会被忽略 |
 | `command` | 是 | 要执行的命令，可以带参数（支持引号）。**不经 shell**，见下文「执行环境」 |
-| `timeoutMs` | 否 | 超时毫秒数，默认 `5000`。超时后先 `SIGTERM`，再 `SIGKILL` 整个进程组 |
+| `timeoutMs` | 否 | 超时毫秒数，默认 `5000`。超时先对整个进程组发 `SIGTERM`，250ms 后一律对整个进程组发 `SIGKILL`（外层包装脚本已退出也照发，忽略 `SIGTERM` 的子进程同样会被杀） |
 | `mode` | 否 | `async`（默认，通知）或 `sync`（裁决）。`sync` 只对 `prompt.submit`、`chat.bot_added` 有效，写在其它事件上会被当成 `async`，日志里有告警 |
 | `onError` | 否 | 只对 `sync` 有用：hook 自己出故障（超时、找不到命令、崩溃）时怎么办。默认 `allow`（放行），可改 `deny`（拒绝） |
 | `filter.larkAppId` | 否 | 只对某个（或某几个）Bot 应用生效。字符串或数组 |

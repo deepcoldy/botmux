@@ -3662,45 +3662,107 @@ describe('/rename production routing — must not pre-create a session (review P
     }));
   });
 
-  it('fails closed on /fast for RPC-input / Riff backends (no raw_input, clear reply)', async () => {
-    const bot = registerBot({
-      larkAppId: APP,
-      larkAppSecret: 's',
-      cliId: 'codex',
-      allowedUsers: [OWNER],
-      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
-    });
-    bot.resolvedAllowedUsers = [OWNER];
-
-    // A codex session whose backend can't receive the /fast keystroke: Riff runs
-    // turns off the terminal (text+CR would become two remote tasks); RPC input
-    // mode's pane is a pure viewer. Either way the toggle can't reach the
-    // executor, so /fast must be rejected — never delivered as a no-op/junk.
-    for (const setup of [
-      (ds: any) => { ds.session.backendType = 'riff'; },
-      (ds: any) => { ds.initConfig = { type: 'init', codexRpcInput: true }; },
-    ]) {
-      activeSessions.clear();
-      mocks.replyMessage.mockClear();
-      const send = vi.fn();
-      const ds = seedLiveChatSession(send);
-      ds.session.cliId = 'codex';
-      setup(ds);
-      await handleThreadReply(
-        makeEventData('om_fast_fc', '/fast', 'om_fast_fc_root'),
-        {
-          chatId: CHAT,
-          messageId: 'om_fast_fc',
-          chatType: 'group',
-          scope: 'chat',
-          anchor: CHAT,
-          replyRootId: 'om_fast_fc_root',
-          larkAppId: APP,
-        },
-      );
-      expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
-      expect(repliedText()).toMatch(/切不了 Codex 档位|can't toggle/);
+  describe('Riff /fast at production slash ingress', () => {
+    function riffBot(extra: Record<string, unknown> = {}) {
+      const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'riff',
+        allowedUsers: [OWNER], defaultWorkingDir: '/tmp', ...extra });
+      bot.resolvedAllowedUsers = [OWNER];
     }
+
+    for (const entry of ['new-topic', 'thread'] as const) {
+      const call = async (text: string, id: string, sender = OWNER) => {
+        const root = entry === 'thread' ? 'om_riff_parent' : id;
+        const data = makeEventData(id, text, entry === 'thread' ? root : undefined);
+        data.sender.sender_id.open_id = sender;
+        const handle = entry === 'thread' ? handleThreadReply : handleNewTopic;
+        await handle(data, makeCtx(root, id));
+      };
+
+      it(`rejects /fast before creating a remote task at ${entry}`, async () => {
+        riffBot();
+        await call('/fast', 'om_riff_fast');
+        expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+        expect(mocks.createSession).not.toHaveBeenCalled();
+        expect(mocks.forkWorker).not.toHaveBeenCalled();
+        expect(activeSessions.size).toBe(0);
+      });
+
+      it(`preserves the grant restriction before the capability reply at ${entry}`, async () => {
+        const guest = 'ou_granted';
+        riffBot({ globalGrants: [guest], restrictGrantCommands: true });
+        await call('/fast', 'om_riff_grant', guest);
+        expect(repliedKey('cmd.grant_restricted', { cmd: '/fast' })).toBe(true);
+        expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+        expect(mocks.createSession).not.toHaveBeenCalled();
+      });
+    }
+
+    it('rejects /fast for a restored Riff session whose old row has only the frozen CLI', async () => {
+      const root = 'om_old_riff';
+      const ds = seedThreadSession(root, 'restored');
+      ds.hasHistory = true;
+      ds.session.cliId = 'riff';
+      await handleThreadReply(makeEventData('om_restored_riff', '/fast', root), makeCtx(root, 'om_restored_riff'));
+      expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+      expect(mocks.forkWorker).not.toHaveBeenCalled();
+      expect(activeSessions.get(sessionKey(root, APP))).toBe(ds);
+    });
+
+    it.each(['/fast', '/fast on', '/fastest', '/compact', '/fast\nplease review these paths'])(
+      'keeps the frozen Riff CLI and delivers ordinary slash messages (%s)', async text => {
+        // The bot now starts local Claude sessions. The already-running session is still Riff.
+        const send = vi.fn();
+        const ds = seedLiveChatSession(send);
+        ds.session.cliId = 'riff';
+        ds.session.backendType = 'riff';
+        await handleThreadReply(makeEventData('om_frozen_riff', text, CHAT),
+          { ...makeCtx(CHAT, 'om_frozen_riff'), scope: 'chat' });
+        if (text === '/fast' || text === '/fast on') {
+          expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+          expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+        } else {
+          expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+          expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: 'om_frozen_riff' }));
+        }
+        expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
+      },
+    );
+  });
+
+  it.each([
+    ['codex', 'riff', false], // Legacy frozen backend, before CLI/backend pairing.
+    ['mojo', 'mojo', false],
+    ['codex', 'tmux', true],
+    ['traex', 'tmux', true],
+  ] as const)('rejects a live /fast with cli=%s, backend=%s and RPC=%s', async (cliId, backendType, codexRpcInput) => {
+    const send = vi.fn();
+    const ds = seedLiveChatSession(send);
+    ds.session.cliId = cliId;
+    ds.session.backendType = backendType;
+    ds.initConfig = { type: 'init', codexRpcInput } as any;
+    await handleThreadReply(makeEventData('om_fast_fc', '/fast', CHAT), {
+      ...makeCtx(CHAT, 'om_fast_fc'), scope: 'chat',
+    });
+    expect(repliedKey('daemon.fast_unsupported_backend')).toBe(true);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+  });
+
+  it.each([
+    { cliId: 'codex', backendType: 'riff' }, // Launch pairing repairs a stale backend.
+    { cliId: 'traex', model: 'auto', codexRpcInput: true, traexAutoModel: { enabled: true } },
+    { cliId: 'codex', existingAppServer: { endpoint: 'ws://127.0.0.1:1' } },
+    { cliId: 'claude-code' },
+  ] as const)('preserves cold local /fast behavior for $cliId', async botConfig => {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', allowedUsers: [OWNER],
+      ...botConfig } as Parameters<typeof registerBot>[0]);
+    bot.resolvedAllowedUsers = [OWNER];
+    const id = 'om_local_fast';
+    await handleNewTopic(makeEventData(id, '/fast'), makeCtx(id, id));
+    expect(repliedKey('daemon.fast_unsupported_backend')).toBe(false);
+    expect(repliedText()).toMatch(/需要活跃的 CLI 进程|需要在已有会话内使用/);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
   });
 
   it.each(['persisted', 'live legacy'] as const)('zero-injection %s pending-repo attachments remain on separate turns', async (snapshot) => {
@@ -5282,6 +5344,47 @@ describe('runtime passthrough cascade (PR-3)', () => {
       learn.mockRestore();
       hook.mockRestore();
     }
+  });
+
+  it('级联 busy-timeout 的原始正文项保留外部 bot 首过 @steer 事实', async () => {
+    __testOnly_setCascadeTiming({ idleTimeoutMs: 40, busyGraceMs: 5, pollMs: 2 });
+    const { ds } = seedLiveThreadSession('om_root_casc_original_steer');
+    ds.lastScreenStatus = 'working';
+    const event = makeEventData('om_casc_original_steer', '@steer\n/model opus\nUse the new API', 'om_root_casc_original_steer');
+    event.sender = { sender_id: { open_id: OWNER }, sender_type: 'app' };
+
+    await handleThreadReply(event, makeCtx('om_root_casc_original_steer', 'om_casc_original_steer'));
+    await tick(140);
+
+    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
+      .find((m: any) => m.type === 'message' && m.turnId === 'om_casc_original_steer');
+    expect(sent).toBeDefined();
+    expect(sent.content).toContain('Use the new API');
+    expect(sent.content).not.toContain('@steer');
+    expect(sent).not.toHaveProperty('queueAfterActiveTurn');
+    expect(sent).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('级联正文重入不继承命令前缀渲染出的 mention 名字', async () => {
+    __testOnly_setCascadeTiming({ idleTimeoutMs: 40, busyGraceMs: 5, pollMs: 2 });
+    const { ds } = seedLiveThreadSession('om_root_casc_body_names');
+    ds.lastScreenStatus = 'working';
+    const id = 'om_casc_body_names';
+    await handleThreadReply({
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'app' },
+      message: { message_id: id, chat_id: CHAT, chat_type: 'group', message_type: 'post',
+        content: JSON.stringify({ zh_cn: { title: '', content: [
+          [{ tag: 'text', text: '/compact ' }, { tag: 'at', user_id: 'ou_target', user_name: 'Claude Code' }],
+          [{ tag: 'text', text: '@Claude Code @steer keep this literal' }],
+        ] } }), create_time: String(Date.now()) },
+    }, makeCtx('om_root_casc_body_names', id));
+    await tick(140);
+
+    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
+      .find((m: any) => m.type === 'message' && m.turnId === id);
+    expect(sent).toBeDefined();
+    expect(sent.content).toContain('@Claude Code @steer keep this literal');
+    expect(sent).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
   });
 
   it('级联在飞时推迟的语音：只转写一次，放开后 CLI 拿到转写文本', async () => {

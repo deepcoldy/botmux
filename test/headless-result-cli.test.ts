@@ -146,8 +146,12 @@ it('rejects a completed receipt that omits the requested trigger id instead of t
   expect(requests).toEqual([get]);
 }, 30000);
 
-it('preserves a confirmed running result, including a wait that expires before completion', async () => {
+it('preserves the last running state in the timeout body while the wait exits non-zero', async () => {
   replies = [[200, { ok: true, state: 'running', triggerId }]];
   expect(await cli('result', id)).toEqual({ code: 0, body: { ok: true, state: 'running', triggerId } });
-  expect(await cli('wait', id, '--timeout', '1')).toEqual({ code: 0, body: { ok: true, state: 'running', triggerId, timedOut: true } });
+  // Reconciled with master #4368's total-deadline contract: a wait that
+  // expires on a still-running turn is a non-success for automation
+  // (code 1, ok:false), while the last observed running state is preserved.
+  const timedOut = await cli('wait', id, '--timeout', '1');
+  expect(timedOut).toMatchObject({ code: 1, body: { ok: false, state: 'running', triggerId, timedOut: true } });
 }, 30000);

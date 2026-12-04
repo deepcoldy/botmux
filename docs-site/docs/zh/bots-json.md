@@ -91,7 +91,9 @@
 | 字段 | 说明 |
 |------|------|
 | `larkAppId` | 飞书应用的 App ID |
-| `larkAppSecret` | 飞书应用的 App Secret |
+| `larkAppSecret` | 飞书应用的 App Secret；如果配置了 `clientAssertion`，可以省略 |
+
+也可以使用 TSP / clientAssertion 替代 App Secret。详见 [Lark 机器人使用 TSP / clientAssertion 接入](/lark-tsp-client-assertion)。
 
 可选的 `brand` 说明这个应用属于哪个平台：`feishu`（默认，中国版飞书）或 `lark`（国际版 Lark）。接口地址、授权链接都按它来。`botmux setup` 会自动识别并写入；一个 bot 绑定一个租户，要换平台就重新配一个 bot。
 
@@ -105,7 +107,7 @@
 | `model` | 启动 CLI 用的模型名（比如 `claude --model opus`）；不填就用 CLI 自己的默认值。同一种 CLI 的多个 bot 可以跑不同模型。每次启动或恢复会话时都按当前配置取值，所以改完后，没设群级模型的老会话下次恢复时也会用新模型 |
 | `customModels` | 飞书模型选择器中的额外候选，最多 50 个，例如 `["gateway/model-v2:1"]`。按配置顺序置于目录前，适用于 `/models`、`/models default`、`/botconfig` 和普通回复卡中的模型菜单。ID 区分大小写，最长 64 字符，以 ASCII 字母或数字开头，可包含 `.`、`_`、`:`、`/`、`-`。模型须受当前 CLI 或网关支持 |
 | `customModelsOnly` | 设为 `true` 后，上述飞书菜单只展示当前 Bot 运行时配置的 `customModels`。列表为空时没有具体模型可选。默认将 `customModels` 添加到运行时目录。实际可调用的模型仍由 CLI 或网关校验 |
-| `reasoningEffort` | 新会话默认的思考强度，取值 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。支持的 CLI：Claude Code、Codex、Codex App、TraeX、Grok、Kimi、ZCode、Doubao、`remote-runner`。会按 CLI 和模型的能力校验，不支持的组合会被忽略。例如 Kimi 只在模型是 `kimi-code/k3` 或 `kimi-code/k3-256k` 时生效，且只有 `low` / `high` / `max` 三档；Claude 的 Haiku 模型不支持思考强度 |
+| `reasoningEffort` | 新会话默认的思考强度，取值 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。支持的 CLI：Claude Code、Codex、Codex App、TraeX、Grok、Kimi、ZCode、Doubao、CodeBuddy Code、`remote-runner`。会按 CLI 和模型的能力校验，不支持的组合会被忽略。例如 Kimi 只在模型是 `kimi-code/k3` 或 `kimi-code/k3-256k` 时生效，且只有 `low` / `high` / `max` 三档；Claude 的 Haiku 模型不支持思考强度 |
 | `groupDefaultModels` | 按群设置新话题的默认模型，目前支持 Codex 和 Claude Code。见下方[群级新话题默认模型](#group-default-models) |
 | `serviceTier` | 仅 Codex：新会话的速度档位 `default` / `priority` / `ultrafast`；不填沿用 Codex 自己的配置 |
 | `codexProfile` | 仅 Codex：使用的 Codex 配置 profile 名，可在 Dashboard 扫描选择 |
@@ -120,11 +122,13 @@
 | `providerRecovery` | 仅 Claude Code：模型服务暂时出错时自动续跑，例如 `{"enabled":true,"maxWaitMinutes":30}`。没写的字段沿用全局设置，默认关闭。说明见[全局设置：暂态故障自动续跑](/global-settings#provider-recovery) |
 | `skillInjection` | botmux 自带 skill 怎么交给 CLI：`prompt`（按会话注入）、`global`（装进 CLI 全局 skill 目录）、`off`。不填时跟随全局设置，全局默认是 `prompt`。见 [Skill](/skill-cli) |
 | `customPassthroughCommands` | 额外允许透传给 CLI 的斜杠命令，例如 `["/export"]`。会和 botmux 自己命令重名的项会被丢掉。用 `/list-slash-command` 看完整放行清单。见[斜杠命令](/slash-commands) |
+| `disabledPassthroughCommands` | 按 bot 禁用透传给 CLI 的斜杠命令，例如 `["/usage", "/diff"]`。命中后会在飞书直接拦截并提示，不再发给 CLI；与 `customPassthroughCommands` 同名时禁用优先（deny-wins），daemon 命令不可禁用。见[斜杠命令](/slash-commands) |
 | `bareRenamePassthrough` | 默认关闭。设 `true` 后，不带标题的 `/rename` 会原样交给 CLI，由 CLI 根据对话给会话起名（目前只有 Claude Code 支持，接管的会话也算）。见[斜杠命令](/slash-commands#rename-cli) |
 | `startupCommands` | 会话启动后、第一条消息之前自动发给 CLI 的命令，例如 `["/effort ultracode"]`。每次新启动或恢复都会重发 |
 | `quotaFallbackChain` | CLI 额度用完后，同一个 bot 换到下一个 CLI / 模型继续当前会话。默认关闭。见下方[额度用完切换 CLI / 模型](#quota-fallback-chain) |
 | `quotaFallbackBot` | CLI 额度用完后自动交接给另一个 bot。默认关闭。见下方[额度用完自动交接](#quota-fallback) |
 | `codexCapacityRecovery` | 仅 Codex / Codex App：遇到明确的模型容量错误时自动续跑。默认关闭；每个任务最多追加两条续跑输入。普通限流和额度用完不算 |
+| `codexTransientRecovery` | 仅 Codex / Codex App：遇到模型网关/上游 5xx（如 503）或连接中断时自动续跑，15/30/60/120/240 秒后最多 5 次。默认关闭；每个任务最多追加五条续跑输入。鉴权、请求无效、限流和额度用完不算 |
 | `suppressDeliveredFinalFailureNotice` | 实验性，默认关闭。同一轮已经送达最终答复后，再遇到模型服务错误时不再补发「模型连接失败」通知 |
 | `turnTimeoutMs` | 仅 dsh / MiniMax：单轮时长限制（毫秒，正整数），默认不设、不限时。dsh：空闲看门狗，超过这么久没有新事件就结束本轮，另有本值 4 倍的硬上限；MiniMax：单轮总执行时长，模型输出和工具进度不会重置它，等人回复的时间不计入。其它 CLI 忽略这个字段 |
 | `codexRpcInput` | 实验性，仅 Codex / TraeX：改用 app-server JSON-RPC 发送输入，而不是往终端里打字。`true` 开、`false` 关，不写时跟随 Dashboard 全局开关。这个模式下不支持 `/stop`（改用 `/close`）和 `/fast`。不能和 `existingAppServer` 一起用 |
@@ -561,7 +565,12 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
+| `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
+| `claudeEffortApplyNow` | 仅 Claude Code：实时卡上改思考强度后，空闲会话原地重载（`--resume`，对话保留），新强度马上生效。默认关闭，此时只保存到本会话，下次启动时生效 |
+| `claudeAdvisorButton` | 仅 Claude Code：实时卡上加「🧠 Advisor」按钮，点一下在会话里输入 `/advisor <claudeAdvisorButtonModel>`；Claude Code 回报设置成功后卡片显示「Advisor 已开启」。默认关闭。见[实时流式卡片](/cards#advisor-按钮) |
+| `claudeAdvisorButtonModel` | Advisor 按钮传给 `/advisor` 的模型，比如 `fable`、`opus`、`sonnet` 或完整模型 id，默认 `opus` |
 | `pinStreamingCard` | `true` 时自动置顶当前的实时状态卡，默认关闭。置顶失败不影响其它功能。单个群可以用 `/card pin off` 关掉 |
+| `streamingCardAutoTitle` | 实时卡片标题优先显示手动重命名标题或 CLI 原生自动总结标题（Antigravity、Claude Code / Aiden / Seed / Relay〔暂不含 Genius〕与 Codex），并随 CLI 最新总结动态更新；默认关闭。标题生成前回退为本轮用户输入，只读本地元数据、不产生额外模型调用。Codex adopt / 外部历史会话没有可重放的原生标题事件时继续显示回退标题，不补采既有标题。可在 Dashboard 卡片行为区、`/botconfig set streamingCardAutoTitle on` 或 `botmux setup add/edit --streaming-card-auto-title true` 配置 |
 | `cotEnabled` | 默认开启：用飞书原生「思考过程」消息实时展示模型的思考和工具调用。单个群可用 `/cot off` 关掉 |
 | `usageDisplay` | Context / Token 用量显示在哪：`streaming`（默认，实时卡正文）、`footer`（答复卡页脚）、`off`（不显示）。只影响显示，不影响用量统计。旧字段 `showUsageInCardFooter: false` 等同 `off` |
 | `showUsageQuota` | 是否在卡片用量行中显示 `5h` / `7d` 账号周期额度，默认开启；设 `false` 仅隐藏 `5h` / `7d`，仍保留上下文占用、token 统计、自定义扩展段与模型名。只影响显示，不影响后台额度检测 |
@@ -573,6 +582,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `goalStatusCard` | `true` 时，Codex / TRAE 会话设定原生目标后发一张目标状态卡，原地更新状态和 CLI 累计时长；默认关闭。静默、私有回复、文档、会议等会话不显示 |
 | `privateCard` | `true` 时 `/card` 只发给管理员可见的私有卡片，只在普通群有效，且不会实时刷新 |
 | `silentTurnReactions` | `true` 时，关了实时卡的会话不再给消息贴「冲!」/ ✅ 表情 |
+| `suppressResumeSuccessNotice` | 设为 `true` 后，飞书不再发送普通的「会话已恢复」成功回执。状态卡仍可更新，远端恢复进度、错误和历史缺失提醒仍会发送。默认 `false`。 |
 | `receivedReactionEmoji` / `doneReactionEmoji` | 换掉「已收到」/「已完成」表情（飞书 emoji_type），默认 `GoGoGo` / `DONE`。把两者设成一样，可以避免 CLI 提前判定空闲时过早出现 ✅ |
 | `feedback` | 在最终答复卡上收集「结论可用 / 有效推进 / 结论有误」反馈，默认关闭。见下方[最终答复反馈](#feedback) |
 
@@ -590,7 +600,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | --- | --- | --- |
 | `replyFooterEnabled` | 开 | 整个页脚（含分隔线和语音按钮）的总开关 |
 | `replyFooterBrand` | 开 | 品牌签名，仍受 `brandLabel` 和全局签名开关约束 |
-| `replyFooterModel` | 开 | 模型名、思考强度和后端规格 |
+| `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
 | `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
@@ -636,6 +646,21 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `turnResults` | 提供每一轮的结构化结果，供外部系统读取。见[单轮结果](/turn-results) |
 
 > Claude Code 在本地后端且已安装 `UserPromptSubmit` hook 时，默认通过 hook 注入每轮上下文（输入框只保留消息本身；零注入、远端后端、非回环沙盒或未安装 hook 时自动回退内联）。旧配置中已有的 `envelopeInjection` 字段会被兼容忽略，不会引起解析报错。
+
+### Codex 空答复补交
+
+在需要试点的机器人条目中同时启用以下两个字段，然后重新加载该机器人。设置对新受理的消息生效。
+
+```json
+{
+  "durableImReplies": true,
+  "imEmptyReplyRecovery": true
+}
+```
+
+`durableImReplies` 为应答消息保留投递回执。`imEmptyReplyRecovery` 默认关闭。开启后，如果 Codex 在真人私聊或群内明确 @ 机器人的回合以空正文结束，Botmux 会先检查原答复是否已送达或正在投递。原生记录里有完整、归属明确的最终文字时，Botmux 可以向原话题补交一次。只有进展时，消息会标明缺少完整答复，交付状态保持未完成。补交只处理已有结果，原任务的业务操作只执行原来那一次。用户进入下一轮、原投递结果未知或后台任务仍在运行时，Botmux 会跳过自动补发。
+
+补交原文和列出已验证的进展都无需配置模型。需要模型为多条进展排序时，可使用该机器人专用的本地模型代理。配置放在 `<dataDir>/im-delivery-model-proxy/<larkAppId>/`。代理监听 `127.0.0.1`，`config.json` 只允许该客户端访问 `im-delivery-<larkAppId>`，指向原轮模型，`client-token` 存放对应的私有凭据。两个文件的权限设为 `0600`。
 
 ### 自动转发最终回复（`replyDelivery: "transcript"`）
 
@@ -723,6 +748,55 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 
 技术细节见 [`docs/zero-prompt-injection.md`](https://github.com/deepcoldy/botmux/blob/master/docs/zero-prompt-injection.md)。
 
+## 会话归属标签卡（`sessionTag`） {#session-tag}
+
+默认关闭。只有显式写 `"enabled": true`，新会话首次启动 CLI 时才会执行 `optionsCommand`、发送归属标签卡；resume、daemon 重启恢复和 adopt 不会重新取选项。也可以在 Dashboard「Bot 配置 → 消息卡片 → 会话归属标签卡」里编辑开关、命令和超时。群聊 `/config` 不能修改这些可执行命令路径或开关。
+
+```json
+"sessionTag": {
+  "enabled": true,
+  "optionsCommand": "python3 /opt/session_tag.py options",
+  "submitCommand": "python3 /opt/session_tag.py submit",
+  "timeoutMs": 5000,
+  "relatedTopicsHint": true
+}
+```
+
+两条命令的执行方式同 [Hooks](/hooks)：不经 shell、只带最小环境变量、不含应用密钥，stdin 是 JSON，超时杀整个进程组。`timeoutMs` 默认 5000，上限 60000。关闭时会保留命令草稿；启用时两条命令都必填。
+
+- `optionsCommand` 的 stdin：`{ "event", "session_id", "lark_app_id", "chat_id", "root_message_id", "scope", "owner_open_id", "working_dir", "title" }`；stdout 必须恰好是一个 JSON 对象。
+- `submitCommand` 另收 `"selection": { "path": ["一级值", "二级值（可选）"], "toggles": { "<key>": true } }` 和递增的 `"seq"`。空 `path` 表示清空；`submittedSeq` 用来记录已送达进度，失败会退避重试，daemon 重启后会补交未送达选择。
+- 卡片最多两级，另有开关按钮；一级推荐项置顶并标 ⭐，末尾固定「不选 / 清空」。最多 60 个一级项、每项 40 个子项、子项总计 400 个、6 个开关。
+- 选项命令失败、超时或输出非法时只记录警告，不发卡，也不阻塞会话启动。提交按会话串行，只保留最新待提交状态。
+- 只有会话发起人或对该群有操作权限的人能改。卡片带会话 id 和 nonce；旧卡或其他会话的回调会被拒绝。
+- 卡片 id、选项快照、选择和提交进度都存在会话记录里，回调不重新执行 `optionsCommand`。
+- 超过 14 天编辑窗口或原卡撤回后会标记 `cardExpired`。发送 `/tag resend` 可用原快照重发新卡并轮换 nonce；`/tag` 或 `/tag status` 查询，`/tag clear` 清空；有提交正在执行时 clear 会提示稍后再试。
+
+选项输出示例：
+
+```json
+{
+  "title": "选择会话归属",
+  "note": "不选可留空",
+  "placeholder": "选一项",
+  "options": [
+    {
+      "value": "proj-a",
+      "text": "核心服务性能优化",
+      "recommended": true,
+      "children": [{ "value": "proj-a-cache", "text": "缓存路径" }]
+    }
+  ],
+  "toggles": [{ "key": "security", "text": "安全检查", "default": false }]
+}
+```
+
+会话内可运行 `botmux tag get` 查看实时只读结果，或 `botmux tag get --json` 取 JSON。CLI 启动环境另有 `BOTMUX_SESSION_TAG_PATH`，值是选择路径的 JSON 数组，例如 `["proj-a","proj-a-cache"]`；它在下一次 CLI 启动时按快照更新，没有选择时不设置，`promptInjection: "none"` 时清空。
+
+已建立的话题索引会同步这个选择路径。`botmux topic search --tag proj-a` 不带关键词时按最近活跃时间列出 `proj-a` 及其子路径下的话题；加 `--exact-tag` 只保留完整路径完全相同的话题，加 `--exclude-anchor <anchor>` 排除当前话题。也可以同时提供正文关键词以及 `--since`、`--until`、`--bot`、`--limit`、`--format`。权限域过滤仍然先生效，标签不会扩大可见范围。
+
+关联话题目录提示默认关闭。只有同时显式设置 `"enabled": true` 和 `"relatedTopicsHint": true`，才会在新会话首轮或标签首次设置、变更后的下一轮尝试注入一次。目录最多 5 条、整块最多 1200 字，只含标题、anchor、open/closed 状态和最近活跃时间，不含历史正文；需要详情时再按提示运行 `botmux topic show` 或 `botmux topic search`。它低于白板、发送者、提及等核心块的优先级，空间不足会先减条数再整块省略。`promptInjection: "none"`、会议接收会话和不可见权限域一律跳过；无论是否开启个人助理模式，带 `assistantOwnerOpenId` 的私有会话都只对相同 owner 的当前会话可见，个人助理模式还要求当前会话必须有 owner，并只查同一 `assistantOwnerOpenId` 的话题。该开关在 Dashboard「Bot 配置 → 消息卡片 → 会话归属标签卡」Section 内（命令与超时下方的「关联话题目录提示」），需先启用上方的标签卡总开关；也可以直接在 `bots.json` 配置。
+
 ## 主动开工
 
 默认 bot 只在被 @ 时才开工。下面这些字段让它主动一点，都可以在 Dashboard「Bot 配置 → 常用 → 默认工作目录」下的「主动开工」里设置。
@@ -788,6 +862,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `senderPolicy.excludeSelf` | 默认 `true`，总是忽略 bot 自己发的消息，防止自己触发自己 |
 | `messagePolicy.includeMsgTypes` | 监听哪些消息类型，默认文本和富文本（`post`） |
 | `contentPolicy.includeKeywords` | 关键词过滤，不区分大小写的子串匹配 |
+| `contentPolicy.excludeKeywords` | 排除关键词硬过滤：命中任意词即跳过该消息，大小写不敏感子串匹配；优先于正向关键词和真实 @ 身份，不受 `matchMode` 影响；缺省或空列表不排除 |
 | `contentPolicy.includeMentionedOpenIds` | 按消息里真实 @ 了谁来匹配（`ou_xxx`，本应用视角的 open_id） |
 | `contentPolicy.matchMode` | `any`（默认）任一条件命中即可；`all` 要求全部命中 |
 | `contentPolicy.resolveDocumentTitles` | 默认 `false`。关键词没命中时，再用 bot 身份查一下消息里飞书文档链接的**标题**来匹配（不读正文） |

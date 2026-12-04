@@ -165,3 +165,53 @@ describe('command tag input', () => {
     await editor.close();
   });
 });
+
+describe('disabled passthrough commands editor', () => {
+  it('saves disabled commands, strikes matching default badges, and respects supportsDisabledPassthrough=false', async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => ({
+      ok: true, status: 200,
+      json: async () => init?.method === 'PUT'
+        ? { ok: true, disabledPassthroughCommands: '/usage /diff' }
+        : { ok: true, commands: [], summary: { total: 0, synced: 0, missing: 0, outdated: 0, remoteExtra: 0 } },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SlashCommandPermissionsSection, {
+        bot: {
+          larkAppId: 'app1',
+          cliId: 'claude-code',
+          defaultPassthroughCommands: ['/usage', '/diff', '/clear'],
+          customPassthroughCommands: '',
+          disabledPassthroughCommands: '',
+        },
+        patchBot,
+      }));
+    });
+    const input = renderer.root.findByProps({ 'data-input': 'disabledPassthroughCommands' });
+    await act(async () => input.props.onChange({ currentTarget: { value: '/usage /diff' } }));
+    await act(async () => input.props.onKeyDown({ key: 'Enter', nativeEvent: { isComposing: false }, preventDefault() {} }));
+    const defaults = renderer.root.findByProps({ 'data-default-passthrough-commands': '' });
+    expect(defaults.findAllByType('code').filter(node => node.props['data-disabled-default'] === 'true').map(n => n.children.join('')))
+      .toEqual(['/usage', '/diff']);
+    await act(async () => { await renderer.root.findByProps({ 'data-action': 'save-disabled-passthrough' }).props.onClick(); });
+    expect(fetchMock).toHaveBeenCalledWith('/api/bots/app1/disabled-passthrough', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ disabledPassthroughCommands: '/usage /diff' }),
+    }));
+    expect(patchBot).toHaveBeenCalledWith('app1', { disabledPassthroughCommands: '/usage /diff' });
+    await act(async () => renderer.unmount());
+
+    // WeCom hides disabledPassthrough via supportsDisabledPassthrough: false.
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(SlashCommandPermissionsSection, {
+        supportsDisabledPassthrough: false,
+        bot: { larkAppId: 'app1', cliId: 'claude-code', customPassthroughCommands: '' },
+        patchBot,
+      }));
+    });
+    expect(renderer.root.findAllByProps({ 'data-input': 'disabledPassthroughCommands' })).toHaveLength(0);
+    await act(async () => renderer.unmount());
+  });
+});

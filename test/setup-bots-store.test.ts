@@ -14,6 +14,7 @@ import {
   readConfiguredBotCount,
   mutateBotsJsonAtomic,
 } from '../src/setup/bots-store.js';
+import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
 import { persistRenamedBotName } from '../src/services/bot-name-sync.js';
 
 let tmpDir: string;
@@ -26,6 +27,22 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
+});
+
+describe('protectedResultTools setup validation', () => {
+  const entry = { larkAppId: 'cli_protected', larkAppSecret: 'synthetic', sandbox: true, protectedResults: true };
+  it('accepts the same explicit tool map as the daemon parser', () => {
+    expect(validateBotConfigEntries([{ ...entry,
+      protectedResultTools: { 'data-plugin': ['query', 'export.v1'] } }])).toEqual({ ok: true, count: 1 });
+  });
+  it.each([
+    { protectedResults: false, protectedResultTools: { 'data-plugin': ['query'] } },
+    { protectedResultTools: { 'data-plugin': [] } },
+    { protectedResultTools: { 'bad/plugin': ['query'] } },
+    { protectedResultTools: { 'data-plugin': ['*'] } },
+  ])('rejects malformed isolation configuration before daemon startup: %j', change => {
+    expect(validateBotConfigEntries([{ ...entry, ...change }])).toMatchObject({ ok: false });
+  });
 });
 
 describe('writeBotsJsonAtomic', () => {

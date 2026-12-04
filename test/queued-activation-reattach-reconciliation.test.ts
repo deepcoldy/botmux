@@ -1443,6 +1443,7 @@ describe('Adapter & backend parity (RemoteRunner, OpenCode/MiMoCode, Pi, Hybrid 
       isCodexAppCliId: (id?: string) => id === 'codex-app',
       decideRawInputSubmissionReconciliation,
       workerSessionEventScope: {
+        currentBinding: () => undefined,
         inspectSubmissionGate: () => ({ canSubmit: false, reason: 'persisted_non_queued', phase: 'accepted', terminal: false }),
       },
       acknowledgeQueuedActivationToken: (tok: string) => acked.push(tok),
@@ -1479,6 +1480,7 @@ describe('Adapter & backend parity (RemoteRunner, OpenCode/MiMoCode, Pi, Hybrid 
     const ambiguousScope: Record<string, any> = {
       ...rawScope,
       workerSessionEventScope: {
+        currentBinding: () => undefined,
         inspectSubmissionGate: () => ({ canSubmit: false, reason: 'persisted_non_queued', phase: 'reconciling', terminal: false }),
       },
       acknowledgeQueuedActivationToken: (tok: string) => ambiguousAcked.push(tok),

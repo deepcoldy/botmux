@@ -12,6 +12,7 @@ import type {
   TurnTimelineTurn,
 } from '../../services/insight/types.js';
 import { useT } from './react-hooks.js';
+import { DashboardRequestError } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { botDisplayName, loadNameMaps, relTime, t } from './ui.js';
 import { DropdownMenu, LoadingState, RefreshIconButton } from './dashboard-components.js';
@@ -1172,19 +1173,22 @@ function ConvoOps({ unit, convo, recByTurn, onToggleOp }: { unit: { turnIndex: n
   );
 }
 
-function Conversation({ convo, recByTurn, onQuery, onRole, onTag, onLoadMore, onToggleOp, onOpenPrompt }: {
+function Conversation({ convo, recByTurn, onQuery, onRole, onTag, onLoadMore, onRetry, onToggleOp, onOpenPrompt }: {
   convo: ConvoState;
   recByTurn: Map<number, string[]>;
   onQuery: (q: string) => void;
   onRole: (role: string) => void;
   onTag: (tag: string) => void;
   onLoadMore: () => void;
+  onRetry: (reset: boolean) => void;
   onToggleOp: (id: string) => void;
   onOpenPrompt: (idx: number) => void;
 }) {
   const [draft, setDraft] = useState(convo.q);
   useEffect(() => setDraft(convo.q), [convo.q]);
   const units = groupConvo(convo.messages);
+  const loading = convo.status === 'loading' || convo.status === 'idle';
+  const needsRetry = convo.status === 'retry-first' || convo.status === 'retry-more';
   return (
     <div className="convo">
       <div className="convo-controls">
@@ -1195,7 +1199,7 @@ function Conversation({ convo, recByTurn, onQuery, onRole, onTag, onLoadMore, on
           value={draft}
           onChange={event => setDraft(event.currentTarget.value)}
           onKeyDown={event => {
-            if (event.key !== 'Enter') return;
+            if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return;
             event.preventDefault();
             const next = draft.trim();
             if (next !== convo.q) onQuery(next);
@@ -1214,17 +1218,22 @@ function Conversation({ convo, recByTurn, onQuery, onRole, onTag, onLoadMore, on
       </div>
       <div className="convothread">
         {!convo.messages.length ? (
-          convo.loading ? <LoadingState label={t('insights.detailLoading')} compact /> : <p className="mut">{t('insights.replayEmpty')}</p>
+          loading ? <LoadingState label={t('insights.detailLoading')} compact />
+            : !needsRetry ? <p className="mut">{t('insights.replayEmpty')}</p> : null
         ) : (
           <>
             {units.map((u, i) => u.kind === 'prompt'
               ? <ConvoPrompt key={u.msg.id} msg={u.msg} recByTurn={recByTurn} onOpenPrompt={onOpenPrompt} />
               : <ConvoOps key={`${u.turnIndex}:${i}`} unit={u} convo={convo} recByTurn={recByTurn} onToggleOp={onToggleOp} />)}
-            {convo.hasMore ? (
-              <div className="convo-more"><button type="button" className="primary convo-loadmore" disabled={convo.loading} onClick={onLoadMore}>{convo.loading ? t('insights.detailLoading') : t('insights.replayLoadMore', { shown: convo.messages.length, total: convo.total })}</button></div>
+            {needsRetry ? null : convo.hasMore ? (
+              <div className="convo-more"><button type="button" className="primary convo-loadmore" disabled={loading} onClick={onLoadMore}>{loading ? t('insights.detailLoading') : t('insights.replayLoadMore', { shown: convo.messages.length, total: convo.total })}</button></div>
             ) : <p className="convo-more mut">{t('insights.replayAllLoaded', { total: convo.total })}</p>}
           </>
         )}
+        {needsRetry ? <div className="convo-more">
+          <p role="alert" className="hint-warn">{t(convo.status === 'retry-first' ? 'insights.replayFailed' : 'insights.replayMoreFailed')}</p>
+          <button type="button" className="primary convo-loadmore" onClick={() => onRetry(convo.status === 'retry-first')}>{t('insights.replayRetry')}</button>
+        </div> : null}
       </div>
     </div>
   );
@@ -1427,10 +1436,7 @@ function DetailBody({ report, view, onViewChange, onOpenPrompt, onJumpTurn, onOp
   ].filter(Boolean).join(' · ');
   const spanCount = report.spans?.length ?? 0;
   const turnTotal = report.turnTimeline?.length ?? 0;
-  const setTab = (tab: DetailTab) => {
-    onViewChange({ tab });
-    if (tab === 'convo' && !view.convo.messages.length && !view.convo.loading) onLoadConvo(true);
-  };
+  const setTab = (tab: DetailTab) => onViewChange({ tab });
   const toggleSpan = (idx: number) => onViewChange({ openSpans: toggleSet(view.openSpans, idx) });
   const toggleTurn = (idx: number) => onViewChange({ openTurns: toggleSet(view.openTurns, idx) });
   const togglePrompt = (idx: number) => onViewChange({ openPrompts: toggleSet(view.openPrompts, idx) });
@@ -1486,6 +1492,7 @@ function DetailBody({ report, view, onViewChange, onOpenPrompt, onJumpTurn, onOp
               onRole={role => { if (role !== view.convo.role) onLoadConvo(true, { role }); }}
               onTag={tag => { if (tag !== view.convo.tag) onLoadConvo(true, { tag }); }}
               onLoadMore={() => onLoadConvo(false)}
+              onRetry={onLoadConvo}
               onToggleOp={id => onViewChange({ convo: { ...view.convo, openOps: toggleSet(view.convo.openOps, id) } })}
               onOpenPrompt={onOpenPrompt}
             />
@@ -1597,6 +1604,12 @@ function InsightsPage() {
   const [overviewData, setOverviewData] = useState<SafeInsightOverview | null>(null);
   const [records, setRecords] = useState<InsightRecord[]>([]);
   const [statusText, setStatusText] = useState('');
+  const [summaryReadFailed, setSummaryReadFailed] = useState(false);
+  const summaryRead = useRef(0);
+  // Generation of the most recent summary refresh whose response was applied
+  // as an authorized success. Lets a stale 401/403 be dropped only when a
+  // newer authorized success already won; otherwise the denial must clear data.
+  const summaryAppliedRead = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<InsightTab>(initial.tab);
   const [filter, setFilter] = useState<InsightFilter>(initial.filter);
@@ -1707,6 +1720,7 @@ function InsightsPage() {
   }, []);
 
   const resetDetailState = useCallback(() => {
+    convoReqRef.current += 1;
     setDetailReport(null);
     setDetailError('');
     setDetailLoading(false);
@@ -1748,7 +1762,7 @@ function InsightsPage() {
 
   const loadConvo = useCallback((reset: boolean, overrides: Partial<Pick<ConvoState, 'q' | 'role' | 'tag'>> = {}) => {
     const sid = selectedIdRef.current;
-    if (!sid || detailView.convo.loading) return;
+    if (!sid || (!reset && (detailView.convo.status === 'loading' || !detailView.convo.hasMore))) return;
     const nextQ = overrides.q ?? detailView.convo.q;
     const nextRole = overrides.role ?? detailView.convo.role;
     const nextTag = overrides.tag ?? detailView.convo.tag;
@@ -1760,8 +1774,9 @@ function InsightsPage() {
         ...overrides,
         messages: reset ? [] : prev.convo.messages,
         nextOffset: reset ? 0 : prev.convo.nextOffset,
+        total: reset ? 0 : prev.convo.total,
         hasMore: reset ? false : prev.convo.hasMore,
-        loading: true,
+        status: 'loading',
       },
     }));
     const req = ++convoReqRef.current;
@@ -1777,32 +1792,57 @@ function InsightsPage() {
             total: c.total,
             hasMore: c.hasMore,
             nextOffset: c.nextOffset,
-            loading: false,
+            status: 'ready',
           },
         }));
       } catch {
         if (req !== convoReqRef.current || selectedIdRef.current !== sid) return;
-        setDetailView(prev => ({ ...prev, convo: { ...prev.convo, loading: false } }));
+        setDetailView(prev => ({ ...prev, convo: { ...prev.convo, status: reset ? 'retry-first' : 'retry-more' } }));
       }
     })();
   }, [detailView.convo]);
 
   const refresh = useCallback(async () => {
+    const read = ++summaryRead.current;
     setRefreshing(true);
+    setSummaryReadFailed(false);
     setStatusText(tr('insights.loading'));
     try {
       const overviewNext = await fetchInsightsSummary();
+      if (read !== summaryRead.current) return;
+      const nextRecords = overviewNext.sessions.map(toRecord);
       setOverviewData(overviewNext);
-      setRecords(overviewNext.sessions.map(toRecord));
+      setRecords(nextRecords);
+      // A successful apply clears any failure banner a superseded request's
+      // late error may have set after this refresh started.
+      setSummaryReadFailed(false);
+      summaryAppliedRead.current = read;
       setStatusText(tr('insights.loaded', { count: overviewNext.meta.analyzedSessions }));
     } catch (e) {
-      setOverviewData(null);
-      setRecords([]);
-      setStatusText(`${tr('insights.unavailable')}: ${String(e)}`);
+      const denied = e instanceof DashboardRequestError && (e.status === 401 || e.status === 403);
+      if (denied) {
+        // 401/403 is a page-wide authorization signal, not a data response.
+        // A superseded request's denial still clears retained data unless a
+        // newer refresh has already applied an authorized summary: that newer
+        // success is the later truth and the stale denial must not undo it.
+        if (summaryAppliedRead.current <= read) {
+          setOverviewData(null);
+          setRecords([]);
+          selectedIdRef.current = null;
+          setSelectedId(null);
+          resetDetailState();
+          setSummaryReadFailed(true);
+          setStatusText(`${tr('insights.unavailable')}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        return;
+      }
+      if (read !== summaryRead.current) return;
+      setSummaryReadFailed(true);
+      setStatusText(`${tr('insights.unavailable')}: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setRefreshing(false);
+      if (read === summaryRead.current) setRefreshing(false);
     }
-  }, [tr]);
+  }, [resetDetailState, tr]);
 
   const openPromptModal = useCallback((turnIndex: number) => {
     const sid = selectedIdRef.current;
@@ -1858,6 +1898,7 @@ function InsightsPage() {
 
   useEffect(() => {
     void refresh();
+    return () => { summaryRead.current += 1; };
   }, [refresh]);
 
   useEffect(() => {
@@ -1897,8 +1938,8 @@ function InsightsPage() {
   }, [records, selectSession, selectedId]);
 
   useEffect(() => {
-    if (detailView.tab === 'convo' && !detailView.convo.messages.length && !detailView.convo.loading) loadConvo(true);
-  }, [detailView.convo.loading, detailView.convo.messages.length, detailView.tab, loadConvo]);
+    if (detailView.tab === 'convo' && detailView.convo.status === 'idle') loadConvo(true);
+  }, [detailView.convo.status, detailView.tab, loadConvo]);
 
   useEffect(() => {
     const p: Record<string, string> = {};
@@ -1967,7 +2008,9 @@ function InsightsPage() {
           <div className="insight-title-line">
             <h1>{tr('insights.title')}</h1>
             <InsightTabs active={tab} onChange={next => setTab(next)} />
-            <div id="insight-status" className="insight-page-status">{statusText}</div>
+            <div id="insight-status" className="insight-page-status" role={summaryReadFailed ? 'alert' : 'status'}>
+              {statusText}{summaryReadFailed && overviewData ? <span data-testid="insight-showing-previous"> · {tr('insights.showingPrevious')}</span> : ''}
+            </div>
           </div>
         </div>
         <div className="page-heading-actions insight-heading-actions">

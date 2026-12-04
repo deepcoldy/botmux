@@ -4,7 +4,7 @@ import { CreateActionButton, DropdownMenu, FieldTitle, LoadingState, dropdownLab
 import { jget, jsend } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { WebhookLogsContent } from './webhook-logs-page.js';
 import { copyText } from './clipboard.js';
 import { confirm } from './confirm-modal.js';
@@ -36,6 +36,7 @@ interface Connector {
     extractors?: Record<string, ConnectorTopicMessageExtractor>;
   };
   suppressFinalOutput?: boolean;
+  hideThinking?: boolean;
   loggingPolicy?: { storePayload: boolean; storeHeaders: boolean; retentionDays: number };
   lifecycleExtractors?: { dedupKey: string } | null;
   lifecycleGroupName?: {
@@ -82,6 +83,7 @@ interface CreateForm {
   topicMessageText: string;
   topicMessageExtractors: string;
   suppressFinalOutput: boolean;
+  hideThinking: boolean;
   trustPayload: boolean;
   verify: 'token' | 'hmac-sha256';
   secret: string;
@@ -126,6 +128,7 @@ const emptyForm: CreateForm = {
   topicMessageText: '',
   topicMessageExtractors: '{}',
   suppressFinalOutput: false,
+  hideThinking: false,
   trustPayload: false,
   verify: 'token',
   secret: '',
@@ -265,6 +268,7 @@ function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm
     topicMessageText: connector.topicMessage?.text || '',
     topicMessageExtractors: JSON.stringify(connector.topicMessage?.extractors || {}, null, 2),
     suppressFinalOutput: connector.suppressFinalOutput === true,
+    hideThinking: connector.hideThinking === true,
     trustPayload: connector.promptEnvelope?.trustPayload === true,
     verify: connector.verify?.type || 'token',
     secret: '',
@@ -286,6 +290,10 @@ function ConnectorsSubNav(props: { active: ConnectorsTab }): React.JSX.Element {
 
 export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const tr = useT();
+  // useT returns the stable module-level t; subscribe to the locale so the
+  // translated synthetic group names built inside allowlistGroups recompute
+  // after a dashboard language switch instead of keeping the old language.
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [bots, setBots] = useState<BotOpt[]>([]);
@@ -302,6 +310,16 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const groupsForBot = useMemo(() => botGroups(groups, form.botId), [groups, form.botId]);
+  const allowlistGroups = useMemo(() => {
+    const savedTarget = editingConnector?.target;
+    if (savedTarget?.mode !== 'dynamic' || savedTarget.botId !== form.botId) return groupsForBot;
+    const listed = new Set(groupsForBot.map(group => group.chatId));
+    const storedOnly = [...new Set(savedTarget.allowChats ?? [])].filter(chatId => !listed.has(chatId));
+    return [...groupsForBot, ...storedOnly.map(chatId => ({
+      chatId,
+      name: tr('connectors.allowSavedGroupUnavailable', { id: chatId }),
+    }))];
+  }, [editingConnector, form.botId, groupsForBot, tr, locale]);
   const additionalBotOptions = useMemo(() => bots.filter(bot => bot.larkAppId !== form.botId), [bots, form.botId]);
   const additionalBotGroups = useMemo(
     () => additionalBotOptions.map(bot => ({ chatId: bot.larkAppId, name: bot.botName || bot.larkAppId, bots: [] })),
@@ -354,14 +372,12 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       const chatId = cur.chatId && availableGroups.some(g => g.chatId === cur.chatId)
         ? cur.chatId
         : (availableGroups[0]?.chatId ?? '');
-      const allowSet = new Set(availableGroups.map(g => g.chatId));
       const botSet = new Set(nextBots.map(b => b.larkAppId));
       return {
         ...cur,
         botId,
         additionalBotIds: cur.additionalBotIds.filter(id => id !== botId && botSet.has(id)),
         chatId,
-        allowChats: cur.allowChats.filter(id => allowSet.has(id)),
       };
     });
   }, []);
@@ -400,13 +416,14 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
 
   useEffect(() => {
     const valid = new Set(groupsForBot.map(g => g.chatId));
+    const allowlistIds = new Set(allowlistGroups.map(group => group.chatId));
     setForm(cur => ({
       ...cur,
       additionalBotIds: cur.additionalBotIds.filter(id => id !== cur.botId),
       chatId: cur.chatId && valid.has(cur.chatId) ? cur.chatId : (groupsForBot[0]?.chatId ?? ''),
-      allowChats: cur.allowChats.filter(id => valid.has(id)),
+      allowChats: cur.allowChats.filter(id => allowlistIds.has(id)),
     }));
-  }, [groupsForBot]);
+  }, [allowlistGroups, groupsForBot]);
 
   function modeLabel(m: string): string {
     return m === 'fixed'
@@ -494,8 +511,12 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       promptEnvelope: { sourceName: name, instruction: form.instruction.trim(), trustPayload: form.trustPayload && trustPayloadAllowed },
       topicMessage: topicMessage.value,
       suppressFinalOutput: form.suppressFinalOutput,
+      ...(form.kind === 'turn' ? { hideThinking: form.hideThinking } : {}),
       verify: { type: form.verify },
-      loggingPolicy: { storePayload: form.storePayload, storeHeaders: true, retentionDays: 14 },
+      // The form owns only body recording. Let the server preserve other
+      // policy fields, and an unchanged checkbox, on an existing connector.
+      ...(!editingConnector || form.storePayload !== (editingConnector.loggingPolicy?.storePayload !== false)
+        ? { loggingPolicy: { storePayload: form.storePayload } } : {}),
     };
     if (form.mode === 'new-group') {
       const dedup = form.dedup.trim();
@@ -594,6 +615,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
           topicMessageText: '',
           topicMessageExtractors: '{}',
           suppressFinalOutput: false,
+          hideThinking: false,
           trustPayload: false,
           allowChats: [],
           storePayload: true,
@@ -629,11 +651,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     const current = connector.loggingPolicy?.storePayload !== false;
     setEditMsg({ id: connector.id, text: tr('connectors.saving') });
     const r = await jsend('PUT', `/api/connectors/${encodeURIComponent(connector.id)}`, {
-      loggingPolicy: {
-        storePayload: !current,
-        storeHeaders: connector.loggingPolicy?.storeHeaders !== false,
-        retentionDays: connector.loggingPolicy?.retentionDays ?? 14,
-      },
+      loggingPolicy: { storePayload: !current },
     });
     if (!mountedRef.current) return;
     if (r.status === 200 && r.body?.ok) {
@@ -732,11 +750,18 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               label={tr('connectors.fBot')}
               value={form.botId}
               options={botOptions}
-              onChange={botId => setForm(cur => ({
-                ...cur,
-                botId,
-                additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
-              }))}
+              onChange={botId => setForm(cur => {
+                if (botId === cur.botId) return cur;
+                // Stored-only selections belong to the original bot. When a
+                // user changes bots, keep only groups seen in both rosters.
+                const visible = new Set(botGroups(groups, cur.botId).map(group => group.chatId));
+                return {
+                  ...cur,
+                  botId,
+                  allowChats: cur.allowChats.filter(id => visible.has(id)),
+                  additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
+                };
+              })}
             />
           </div>
 
@@ -810,7 +835,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               <SearchableGroupPicker
                 id="cn-allow-chats"
                 label={tr('connectors.fAllow')}
-                groups={groupsForBot}
+                groups={allowlistGroups}
                 value={form.allowChats}
                 multiple
                 allLabel={tr('connectors.allowAll')}
@@ -1030,6 +1055,18 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               <small>{tr('connectors.storePayloadHint')}</small>
             </span>
           </label>
+
+          {form.kind === 'turn' ? (
+            <label className="connector-log-policy cn-field-wide" htmlFor="cn-hide-thinking">
+              <input id="cn-hide-thinking" type="checkbox" checked={form.hideThinking}
+                aria-labelledby="cn-hide-thinking-label" aria-describedby="cn-hide-thinking-hint"
+                onChange={e => patchForm({ hideThinking: e.currentTarget.checked })} />
+              <span>
+                <strong id="cn-hide-thinking-label">{tr('connectors.hideThinking')}</strong>
+                <small id="cn-hide-thinking-hint">{tr('connectors.hideThinkingHint')}</small>
+              </span>
+            </label>
+          ) : null}
 
           <label className="connector-log-policy cn-field-wide" htmlFor="cn-suppress-final">
             <input id="cn-suppress-final" type="checkbox" checked={form.suppressFinalOutput} onChange={e => patchForm({ suppressFinalOutput: e.currentTarget.checked })} />

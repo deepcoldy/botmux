@@ -40,6 +40,14 @@ describe('WeCom message configuration changes while turns are in flight', () => 
     await bridge.receive(message('removed', '/native-check denied'));
     expect(f.core.slash).toHaveBeenCalledTimes(1); expect(f.core.trigger).toHaveBeenCalledTimes(1);
   });
+  it('passes an @-mentioned custom passthrough in a group to the CLI as the bare command', async () => {
+    // WeCom delivers group messages with the bot mention in the text.
+    const f = fixture(), bridge = f.create(); f.change({ customPassthroughCommands: ['/native-check'] });
+    await bridge.receive(message()); await bridge.tick();
+    await bridge.receive(message('mention', '@bot /native-check preserve case'));
+    expect(f.core.slash).toHaveBeenCalledExactlyOnceWith('sid', '/native-check preserve case');
+    expect(f.core.trigger).toHaveBeenCalledTimes(1);
+  });
   it('applies a privacy policy changed while the progress API is awaiting', async () => {
     const f = fixture(); vi.useFakeTimers(); f.running();
     // `reached` settles once the tick is waiting on progress: the policy change below lands mid-await, under either test runner.

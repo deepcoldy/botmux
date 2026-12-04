@@ -29,6 +29,7 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   beginBytedcliLogin: vi.fn(async () => ({ authUrl: 'https://cloud.example.test/local', completeToken: 'tok' })),
   bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
   bytedcliLoginFingerprint: () => undefined,
+  bytedcliAccountBindingFingerprint: () => undefined,
   parseEnvelope: () => null,
   serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));
@@ -37,6 +38,8 @@ vi.mock('../src/services/cli-auth-epoch.js', () => ({
   readCliAuthEpoch: () => authEpoch,
   bumpCliAuthEpoch: () => ++authEpoch,
   cliAuthEpochAllows: () => true,
+  cliAuthEpochChangedAt: () => Number.NEGATIVE_INFINITY,
+  withCliAuthEpochLock: (_key: string, fn: (epoch: number) => unknown) => fn(authEpoch),
   stampCliAuthEpoch: () => undefined,
 }));
 vi.mock('../src/services/lark-cli-auth.js', () => ({

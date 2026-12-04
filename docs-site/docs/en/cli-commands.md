@@ -150,6 +150,8 @@ botmux list --plain  # Plain-text table for scripts / pipes
 botmux list --json   # JSON output
 ```
 
+When a relevant bot still has a legacy JSON store awaiting SQLite migration, `--json` includes `partial: true` and `reason: "unmigrated_store"`. Readable active sessions stay in `sessions`. If none are visible, this incomplete result exits with code 1.
+
 Keys in the interactive list:
 
 | Key | Action |
@@ -168,7 +170,7 @@ Keys in the interactive list:
 | `botmux delete <id>` | Close a session (aliases `del` / `rm`). The first few characters of the ID are enough; if several match, you'll be asked for a longer prefix |
 | `botmux delete all` | Close all active sessions |
 | `botmux delete stopped` | Clean up zombie sessions whose process has exited (suspended sessions that can still resume are left alone) |
-| `botmux resume <id>` | Resume a closed session and relaunch the CLI with its previous context (local sessions relaunch when the next message arrives) |
+| `botmux resume <id>` | Reactivate a closed topic. The local CLI starts on the next message. The receipt indicates when it must start a fresh conversation without the old context or when remote recovery is still starting. |
 | `botmux suspend <id\|all>` | Suspend a session: the CLI process ends, but the session stays, and the next message picks up the context |
 | `botmux suspend --bot <appId>` | Suspend all sessions of one bot |
 | `botmux suspend --isolated` | Suspend sessions of every bot with read isolation. Use after updating CLI login credentials; the next launch syncs the new credentials |
@@ -278,7 +280,7 @@ When run inside a botmux session, these commands detect the current session and 
 | `botmux slash "/command"` | Once the CLI is idle, inject one native slash command (such as `/compact`) into this session's CLI; see the notes below |
 | `botmux preview <port>` | Register a local web service started in the session, so you can preview it after signing in to the Dashboard without exposing the local address |
 | `botmux role switch <role dir>` | Switch the current topic to a role (the directory must be under `~/botmux-roles`); see [Roles](/en/roles) |
-| `botmux skill list` / `skill show <name>` | List / read available skill instructions |
+| `botmux skill list [--json]` / `skill show <name>` | List (optionally as JSON) / read available skill instructions |
 
 `botmux slash` **rejects everything by default**. First set `tuiSlashAllow` for the bot in [bots.json](/en/bots-json), listing the command names allowed, for example `["/compact"]` (case-insensitive; the leading `/` is optional). Also:
 

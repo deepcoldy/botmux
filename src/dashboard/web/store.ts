@@ -457,6 +457,8 @@ export interface DashboardBootstrapOptions {
    * 附加字段（`wecomConnectionCount`）。
    */
   onSessionSnapshot?: (body: Record<string, unknown>) => void;
+  /** Board-only discovery; a WeCom session response says nothing about DingTalk. */
+  onBoardSnapshot?: (body: Record<string, unknown>) => void;
 }
 
 /**
@@ -556,6 +558,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = await response.json();
           store.replaceSessionsSnapshot(s.sessions ?? [], s);
+          options.onBoardSnapshot?.(s);
           options.onSessionSnapshot?.(s);
           sessionsReady = true;
           // Session events must remain live even while an optional schedule
