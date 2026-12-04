@@ -28,7 +28,41 @@ export const DOUBAO_QUEUE_LINE = /^\s*(?:Queue paused · )?\d+ queued · /m;
 const DOUBAO_COMPOSER_RULE = /^\s*─{8,}\s*$/;
 const DOUBAO_COMPOSER_PLACEHOLDER = /^(?:Ask Doubao to do anything|Enter newline · Ctrl\+S send)$/;
 
+/**
+ * The two composer key layouts Doubao ships, read from the live hint next to
+ * the composer box:
+ *  - `enter`: `Enter send · Ctrl+J newline` — CR/Enter submits and LF/Ctrl+J
+ *    inserts a line. Sending Ctrl+S (`\x13`) in this layout is unbound and
+ *    Doubao renders a literal `^S` into the draft, so the turn never submits
+ *    (issue #4550, reproduced on 2.36.2 and 2.39.2).
+ *  - `ctrl-s`: `Enter newline · Ctrl+S send` — Enter inserts a line and
+ *    Ctrl+S submits (the layout botmux historically assumed).
+ * Whitespace around the middle dot is tolerated because snapshots come from
+ * different render paths; the key words and their pairing are anchored.
+ */
+export type DoubaoSendMode = 'enter' | 'ctrl-s';
+
+const DOUBAO_ENTER_SEND_HINT = /Enter\s+send\s*[·•]\s*Ctrl\+J\s+newline/;
+const DOUBAO_CTRL_SEND_HINT = /Enter\s+newline\s*[·•]\s*Ctrl\+S\s+send/;
+
+/** A 4+ line paste folded to Doubao's own chip. The row is the whole composer
+ *  body: `[Pasted text #<pasteNumber> +<hiddenLines> lines]`. The `+M` count
+ *  is the number of hidden continuation lines, so L delivered lines render as
+ *  `+ (L - 1) lines` (modeled on the 2.37 composer source). */
+const DOUBAO_PASTE_CHIP_RE = /^\s*❯\s*\[Pasted text #(\d+)\s*\+\s*(\d+)\s*lines\]\s*$/i;
+
 export type DoubaoComposerState = 'empty' | 'draft' | 'unknown';
+
+/** Locate the bottom-most composer `❯` row that sits directly under a
+ *  horizontal rule — the same box anchor every composer reader uses. */
+function findDoubaoComposerAnchor(lines: readonly string[]): { index: number; body: string } | undefined {
+  for (let i = lines.length - 1; i > 0; i--) {
+    const row = /^\s*❯\s?(.*)$/.exec(lines[i]!);
+    if (!row || !DOUBAO_COMPOSER_RULE.test(lines[i - 1]!)) continue;
+    return { index: i, body: row[1]! };
+  }
+  return undefined;
+}
 
 /**
  * What the composer box holds on an authoritative screen. The box is the
@@ -39,20 +73,41 @@ export type DoubaoComposerState = 'empty' | 'draft' | 'unknown';
  */
 export function doubaoComposerText(screen: string): string | undefined {
   const lines = stripAnsiScreenText(screen).split(/\r?\n/);
-  for (let i = lines.length - 1; i > 0; i--) {
-    const row = /^\s*❯\s?(.*)$/.exec(lines[i]!);
-    if (!row || !DOUBAO_COMPOSER_RULE.test(lines[i - 1]!)) continue;
-    // Continuation rows are indented and sit between the ❯ row and the closing
-    // rule. A blank first visual row does not make a multiline draft empty.
-    const body = [row[1]!];
-    for (let j = i + 1; j < lines.length && !DOUBAO_COMPOSER_RULE.test(lines[j]!); j++) {
-      const continuation = /^\s+(.*)$/.exec(lines[j]!);
-      if (!continuation) break;
-      body.push(continuation[1]!);
-    }
-    const text = body.join(' ').trim();
-    return DOUBAO_COMPOSER_PLACEHOLDER.test(text) ? '' : text;
+  const anchor = findDoubaoComposerAnchor(lines);
+  if (!anchor) return undefined;
+  // Continuation rows are indented and sit between the ❯ row and the closing
+  // rule. A blank first visual row does not make a multiline draft empty.
+  const body = [anchor.body];
+  for (let j = anchor.index + 1; j < lines.length && !DOUBAO_COMPOSER_RULE.test(lines[j]!); j++) {
+    const continuation = /^\s+(.*)$/.exec(lines[j]!);
+    if (!continuation) break;
+    body.push(continuation[1]!);
   }
+  const text = body.join(' ').trim();
+  return DOUBAO_COMPOSER_PLACEHOLDER.test(text) ? '' : text;
+}
+
+/**
+ * Read the send-key layout from the hint in the composer neighborhood. The
+ * hint is either the row immediately below the box's closing rule
+ * (`  Enter send · Ctrl+J newline · / commands`) or, on builds that use the
+ * key line as the empty-composer placeholder, the `❯` row itself. Scanning
+ * only that neighborhood keeps the same phrase quoted in the conversation
+ * from selecting the wrong submit key. `undefined` when no hint is readable;
+ * callers keep the historical Ctrl+S default rather than guessing.
+ */
+export function doubaoComposerSendMode(screen: string): DoubaoSendMode | undefined {
+  const lines = stripAnsiScreenText(screen).split(/\r?\n/);
+  const anchor = findDoubaoComposerAnchor(lines);
+  if (!anchor) return undefined;
+  const neighborhood = [
+    lines[anchor.index]!,
+    lines[anchor.index + 1] ?? '',
+    lines[anchor.index + 2] ?? '',
+    lines[anchor.index + 3] ?? '',
+  ].join('\n');
+  if (DOUBAO_ENTER_SEND_HINT.test(neighborhood)) return 'enter';
+  if (DOUBAO_CTRL_SEND_HINT.test(neighborhood)) return 'ctrl-s';
   return undefined;
 }
 
@@ -61,12 +116,62 @@ export function doubaoComposerState(screen: string): DoubaoComposerState {
   return text === undefined ? 'unknown' : text ? 'draft' : 'empty';
 }
 
-/** Only a fully visible draft can prove paste readiness. A collapsed label
- * exposes a line count, not the text: a same-sized human replacement is ambiguous. */
-export function doubaoComposerMatchesPaste(screen: string, content: string): boolean {
+export type DoubaoDraftEvidence =
+  | { kind: 'full' }
+  | { kind: 'collapsed'; pasteNumber: number; hiddenLines: number }
+  | { kind: 'none' };
+
+function normalizeDraftText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function doubaoComposerPasteChip(screen: string): { pasteNumber: number; hiddenLines: number } | undefined {
+  const lines = stripAnsiScreenText(screen).split(/\r?\n/);
+  const anchor = findDoubaoComposerAnchor(lines);
+  if (!anchor) return undefined;
+  const match = DOUBAO_PASTE_CHIP_RE.exec(lines[anchor.index]!);
+  if (!match) return undefined;
+  return { pasteNumber: Number(match[1]), hiddenLines: Number(match[2]) };
+}
+
+/**
+ * Grade the screen evidence that the composer currently holds exactly the
+ * draft the adapter just wrote (`content` is the delivered body, before any
+ * submit key):
+ *
+ *  - `full`: every line is visible (❯ row plus indented continuation rows)
+ *    and the whitespace-normalized reconstructed draft equals the content.
+ *    Exact content proof; valid at any line count, including 4+ line drafts
+ *    that stay fully rendered.
+ *  - `collapsed`: a long paste is folded to Doubao's own chip. The chip hides
+ *    the text, so acceptance requires the anchored ❯ row to be EXACTLY the
+ *    chip shape and its hidden-line count to agree with the delivered line
+ *    count. A bare suffix (`[Pasted text …]` anywhere), an unrelated chip, or
+ *    a disagreeing count is `none` — a human-replaced draft or a partial
+ *    write must never be submitted on a guess. The write loop additionally
+ *    requires the same chip on two consecutive polls before pressing Enter.
+ *  - `none`: empty, unknown, or a different/unprovable draft.
+ */
+export function doubaoComposerDraftEvidence(screen: string, content: string): DoubaoDraftEvidence {
+  const wanted = normalizeDraftText(content.replace(/\r\n?/g, '\n'));
   const text = doubaoComposerText(screen);
-  if (content.replace(/\r\n?/g, '\n').split('\n').length >= 4) return false;
-  return text !== undefined && text.replace(/\s+/g, ' ') === content.replace(/\s+/g, ' ').trim();
+  if (text !== undefined && normalizeDraftText(text) === wanted) return { kind: 'full' };
+  const chip = doubaoComposerPasteChip(screen);
+  if (chip) {
+    const lineCount = content.replace(/\r\n?/g, '\n').split('\n').length;
+    if (chip.hiddenLines === lineCount - 1) {
+      return { kind: 'collapsed', pasteNumber: chip.pasteNumber, hiddenLines: chip.hiddenLines };
+    }
+  }
+  return { kind: 'none' };
+}
+
+/** Only a fully visible draft or a line-count-consistent collapse chip can
+ *  prove paste readiness. A collapsed label exposes a line count, not the
+ *  text: a same-sized human replacement is ambiguous, so the write loop
+ *  re-confirms a stable chip and otherwise withholds the submit key. */
+export function doubaoComposerMatchesPaste(screen: string, content: string): boolean {
+  return doubaoComposerDraftEvidence(screen, content).kind !== 'none';
 }
 
 /** Doubao is visibly still holding input it already took: a turn is running

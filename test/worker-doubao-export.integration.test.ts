@@ -87,17 +87,24 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
       .toEqual([expect.objectContaining({ status: 'completed' })]);
   }, 80_000);
 
-  it('never treats an opaque collapsed control-bearing paste as proof of the complete draft', async () => {
+  it('auto-submits a stable line-count-consistent collapsed Tab paste', async () => {
+    // Regression for #4550: a >=4-line paste containing Tab is folded to
+    // `[Pasted text #1 +3 lines]`. The chip's line count matches the delivered
+    // content and the chip stays stable across polls, so the adapter sends the
+    // submit key and the native assignment receives the full paste. Replacement
+    // / mismatched-chip rejection is covered by the adapter screen tests.
     const s = startScenario({ fresh: true, exportOnly: true });
     await finishFirstTurn(s);
-    s.sendMessage('om_turn_2', 'opaque paste\t\nsecond line\nthird line\nfourth line');
+    const opaque = 'opaque paste\t\nsecond line\nthird line\nfourth line';
+    s.sendMessage('om_turn_2', opaque);
     await s.waitUntil(() => s.pane().includes('[Pasted text'), 'opaque paste rendered');
-    await s.waitUntil(() => s.logs.some(line => line.includes('Quarantined input delivery')), 'unproven draft quarantined', 30_000);
-    expect(s.assignmentText()).not.toContain('opaque paste');
-    expect(s.finals('om_turn_2')).toEqual([]);
-    // A human may submit this draft; Botmux must never guess from its line count.
-    s.pressInTerminal('C-u');
-  }, 60_000);
+    await s.waitUntil(() => s.assignmentText().includes('opaque paste'), 'consistent collapsed paste submitted', 30_000);
+    expect(s.assignmentText()).toContain('fourth line');
+    expect(s.logs.some(line => line.includes('Quarantined input delivery') && line.includes('om_turn_2'))).toBe(false);
+    s.control('finish-2', 'OPAQUE_PASTE_ANSWER');
+    await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'opaque paste reply forwarded', 30_000);
+    expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['OPAQUE_PASTE_ANSWER']);
+  }, 90_000);
 
   it('never submits a delayed paste after the user stops it, and holds the successor off that draft', async () => {
     const s = startScenario({ fresh: true, exportOnly: true });
