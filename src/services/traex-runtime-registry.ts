@@ -51,6 +51,13 @@ export const TRAEX_OCCUPANCY_ORPHAN_GRACE_MS = 30 * 60_000;
 
 export type TraexOccupantPhase = 'starting' | 'running' | 'draining';
 
+/** In-process settlement fence, checked under the registry lock immediately
+ * before removal. Not persisted or accepted from an external request. */
+export interface TraexReleaseFence {
+  isCurrent?: () => boolean;
+  onReleased?: () => void;
+}
+
 export interface TraexRuntimeOccupant {
   occupantId: string;
   /** `''` means the content identity could not be proven. Unknown is never
@@ -1060,7 +1067,7 @@ export function traexCliLiveness(occupant: TraexRuntimeOccupant): OccupantLivene
 export async function releaseTraexRuntime(
   domain: TraexRuntimeDomain,
   occupantId: string,
-  options: { requireCliGone?: boolean; now?: number } = {},
+  options: { requireCliGone?: boolean; now?: number } & TraexReleaseFence = {},
 ): Promise<boolean> {
   const requireCliGone = options.requireCliGone === true;
   const locked = await withExclusiveFileLockAsync(domain.lockPath, TRAEX_RUNTIME_LOCK_TIMEOUT_MS, async () => {
@@ -1082,7 +1089,12 @@ export async function releaseTraexRuntime(
         };
         const target = read.registry.occupants.find((occupant) => occupant.occupantId === occupantId);
         // Also repair a mirror left by a crash between the two writes.
-        if (!target) return syncMirror(read.registry.occupants);
+        if (!target) {
+          if (options.isCurrent?.() === false) return false;
+          const synced = syncMirror(read.registry.occupants);
+          if (synced) options.onReleased?.();
+          return synced;
+        }
         if (requireCliGone) {
           // No recorded PID means the pre-exec/registration race is unresolved.
           // Keep `starting` for bounded orphan recovery; never turn it into a
@@ -1119,9 +1131,25 @@ export async function releaseTraexRuntime(
             return false;
           }
         }
+        if (options.isCurrent?.() === false) return false;
         const next = read.registry.occupants.filter((occupant) => occupant.occupantId !== occupantId);
-        writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: next });
-        return syncMirror(next);
+        // Remove the lossy legacy mirror first. A failure must retain the
+        // primary PID/birth for retry, not resurrect a PID-less mirror as the
+        // only surviving identity on the next seed.
+        if (!syncMirror(next)) return false;
+        try {
+          writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: next });
+        } catch (error) {
+          // A failed removal must not expose an empty legacy domain while this
+          // unsettled worker can still accept a later ownership observation.
+          // Restore the blocker before releasing either lock.
+          if (!syncMirror(read.registry.occupants)) {
+            throw new Error(`TRAE release rollback could not restore its legacy blocker: ${errorText(error)}`);
+          }
+          throw error;
+        }
+        options.onReleased?.();
+        return true;
       },
     );
     return legacyLocked.acquired && legacyLocked.value;
