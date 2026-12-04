@@ -409,6 +409,18 @@ describe('saved launcher capability adversarial probes', () => {
     expect(registry.loadBotConfigs()[0]?.wrapperCli).toBe(oldCommand);
   });
 
+  it('does not emit the retained-effort warning when the save clears or lacks a reasoning effort', async () => {
+    const launcher = echoCatalog();
+    const command = `"${launcher}" -c model_provider=llmgw`;
+    await setup({ wrapperCli: command, model: 'gemini-4-carbon', env: env('malformed JSON') });
+    const response = await save({ cliId: 'codex', wrapperCli: command, model: 'gemini-4-carbon', reasoningEffort: '' });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, wrapperCli: command, model: 'gemini-4-carbon' });
+    expect(String(body.availabilityWarning ?? '')).not.toContain('思考强度');
+    expect(registry.loadBotConfigs()[0]?.reasoningEffort).toBeUndefined();
+  });
+
   it('shows an explicit not-saved error for reasoning_capabilities_unconfirmed and clears launcherTouched after saving normalized whitespace', async () => {
     const launcher = echoCatalog();
     const command = `"${launcher}" -c model_provider=llmgw`;
@@ -557,6 +569,113 @@ describe('saved launcher capability adversarial probes', () => {
         await flush(24);
       });
       expect(agentRequests.map(request => request.reasoningEffort)).toEqual(['high', 'high']);
+    } finally {
+      if (renderer) act(() => renderer!.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('ignores an in-flight previous-launcher catalogue response that lands after a save invalidation', async () => {
+    // R3 P1 regression: clearing detectedModels on save is not enough when the
+    // old catalogue request is still in flight. Its response can resolve in the
+    // window after patchBot but before the passive effect cleanup marks the old
+    // closure stale, write the confirmed old catalogue back and re-arm the clear
+    // effect, wiping the retained effort so a second save persists ''. A
+    // generation ref invalidated synchronously in the save batch must reject the
+    // stale response in both .then and .finally.
+    const oldCommand = '" /tmp/pr4518-r3-stale-old" -c model_provider=oldgw';
+    const newCommand = '" /tmp/pr4518-r3-stale-new" -c model_provider=newgw';
+    const oldCatalogBody = {
+      models: ['old-model', 'new-model'], source: 'live', capabilityStatus: 'confirmed',
+      reasoningEffortsByModel: { 'old-model': ['low', 'medium', 'high'], 'new-model': ['low'] },
+      modelCapabilities: [{ slug: 'old-model', serviceTiers: [] }, { slug: 'new-model', serviceTiers: [] }],
+    };
+    const newUnconfirmedBody = { models: [], source: 'static', capabilityStatus: 'unconfirmed' };
+    const jsonResponse = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+    const microFlush = async (n = 10) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+    const macroFlush = async (n = 12) => {
+      for (let i = 0; i < n; i++) { await Promise.resolve(); await new Promise(resolve => setTimeout(resolve, 0)); }
+    };
+    const agentRequests: Record<string, unknown>[] = [];
+    const modelDeferreds: Array<ReturnType<typeof deferred<unknown>>> = [];
+    let modelsCalls = 0;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/api/cli-options/models')) {
+        modelsCalls++;
+        const pending = deferred<unknown>();
+        modelDeferreds.push(pending);
+        // The probe triggered by the second save settles immediately; the first
+        // (old launcher) and first post-save probes stay controlled below.
+        if (modelsCalls >= 3) pending.resolve(jsonResponse(newUnconfirmedBody));
+        return pending.promise;
+      }
+      if (u.includes('/api/cli-options/availability')) return jsonResponse({ status: 'available' });
+      if (u.endsWith('/agent')) {
+        agentRequests.push(JSON.parse(String(init?.body ?? '{}')));
+        return jsonResponse({
+          ok: true, cliId: 'codex', wrapperCli: newCommand, model: 'new-model',
+          reasoningEffort: 'high', selectionKey: 'codex', availabilityWarning: 'warn',
+        });
+      }
+      throw new Error(`unexpected fixture request: ${u}`);
+    });
+    const initialBot = {
+      larkAppId: appId, botName: 'R3 stale in-flight', cliId: 'codex',
+      wrapperCli: oldCommand, model: 'old-model', reasoningEffort: 'high',
+      localLauncherConfigSupported: true, agentSelectionKey: 'codex',
+    } as BotDefaultsRow;
+    function Harness() {
+      const [bot, setBot] = React.useState<BotDefaultsRow>(initialBot);
+      return React.createElement(BotAgentSection, {
+        bot, sessionFallback: 'codex',
+        cliState: { options: [{ id: 'codex', label: 'Codex', modelChoices: [] }], ttadkModelDefault: '', ttadkModelSuggestions: [] },
+        patchBot: (_id: string, patch: Partial<BotDefaultsRow>) => setBot(current => ({ ...current, ...patch })),
+      });
+    }
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(Harness));
+        await macroFlush();
+      });
+      const effortValue = () => renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.value as string;
+      expect(effortValue()).toBe('high');
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-input': 'agentLauncherCommand' }).props.onChange({
+          currentTarget: { value: newCommand },
+        });
+        await macroFlush();
+        renderer!.root.findAllByProps({ dataInput: 'agentModel' }).pop()!.props.onChange('new-model');
+        await macroFlush();
+      });
+
+      // First save; release the OLD in-flight catalogue inside the save flush,
+      // in the window where its closure is not yet invalidated by cleanup.
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await microFlush(10);
+        modelDeferreds[0]!.resolve(jsonResponse(oldCatalogBody));
+        await microFlush(10);
+        await macroFlush(20);
+      });
+      expect(effortValue()).toBe('high');
+
+      // Second save must still send the retained effort, not the wiped empty draft.
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await macroFlush(20);
+      });
+      expect(agentRequests.map(request => request.reasoningEffort)).toEqual(['high', 'high']);
+
+      // Let the first post-save replacement probe settle; it must not resurrect
+      // the old catalogue either.
+      modelDeferreds[1]?.resolve(jsonResponse(newUnconfirmedBody));
+      await act(async () => { await macroFlush(10); });
+      expect(effortValue()).toBe('high');
+      expect(modelsCalls).toBeGreaterThanOrEqual(3);
     } finally {
       if (renderer) act(() => renderer!.unmount());
       vi.unstubAllGlobals();

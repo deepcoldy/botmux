@@ -14568,10 +14568,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       if (isCustomCodexLauncher && nextReasoningEffort && catalogUnconfirmed && !keepUnconfirmedEffort) {
         return { write: false, result: { error: 'reasoning_capabilities_unconfirmed' } };
       }
-      if (isCustomCodexLauncher && keepUnconfirmedEffort) {
+      if (isCustomCodexLauncher && keepUnconfirmedEffort && nextReasoningEffort) {
         // This covers both the unchanged re-save and an edited launcher/model
         // whose saved effort is unchanged: only the effort is carried over, and
         // the worker launch gate still drops it when the catalogue cannot vouch.
+        // Without a configured effort there is nothing to retain, so no warning.
         availabilityWarning ||= '启动器模型能力暂未确认，已保存的思考强度暂予保留；实际启动只会传递启动器确认支持的思考强度。';
       }
       if (nextReasoningEffort && effortModels.some(candidate =>

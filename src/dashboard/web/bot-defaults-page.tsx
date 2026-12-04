@@ -3784,6 +3784,12 @@ export function BotAgentSection(props: {
   // Unlike detectingModels it starts false, so effects that run in the same
   // commit as the probe's start still see "not answered yet".
   const [modelCatalogSettled, setModelCatalogSettled] = useState(false);
+  // Monotonic identity of the catalogue probe generation. A save that changes
+  // the launch shape invalidates the current generation synchronously (the
+  // passive effect cleanup's `stale` flag can lose the window where an in-flight
+  // response resolves first); every probe captures its generation and its
+  // .then/.finally only apply while it is still current.
+  const catalogGenerationRef = useRef(0);
   useEffect(() => {
     const current = autoDraftRef.current;
     let settings = current.modelSettings;
@@ -3796,6 +3802,7 @@ export function BotAgentSection(props: {
     if (settings !== current.modelSettings) editAutoDraft({ modelSettings: settings });
   }, [detectedModels]);
   useEffect(() => {
+    const generation = ++catalogGenerationRef.current;
     if (option?.gateway === 'ttadk') {
       setDetectedModels(null);
       setDetectingModels(false);
@@ -3803,14 +3810,17 @@ export function BotAgentSection(props: {
       return;
     }
     // stale 标志防卸载/竞态：cliKey 快速切换时旧响应不得覆盖新 CLI 的候选。
+    // generation 是同步失效闸：保存等状态转换可在 passive cleanup 之前递增它，
+    // 此时在途旧响应即使先返回也会被下面的代际检查丢弃。
     let stale = false;
     setDetectedModels(null);
     setDetectingModels(true);
     setModelCatalogSettled(false);
+    const currentGeneration = generation;
     const cancel = afterNextPaint(() => {
       void fetchDetectedModels(cliKey, isWecomSource(bot)?undefined:bot.larkAppId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
         .then(result => {
-          if (stale) return;
+          if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
           // Resolve only from the response for this exact runtime, not from
           // the previous CLI's catalog while a replacement probe is loading.
@@ -3820,7 +3830,7 @@ export function BotAgentSection(props: {
           }
         })
         .finally(() => {
-          if (stale) return;
+          if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectingModels(false);
           setModelCatalogSettled(true);
         });
@@ -4193,8 +4203,13 @@ export function BotAgentSection(props: {
         // auto-clear effect: otherwise the stale catalogue can refute the retained
         // effort for the newly selected model and clear it before the replacement
         // probe lands, so a second save would silently persist the empty effort.
-        // The bot-row change below re-triggers the catalogue fetch for the saved
-        // shape; the clear effect only runs again once that catalogue answers.
+        // Bump the generation too: an old probe still in flight must not write its
+        // response back after this point (its .then/.finally check the generation),
+        // which the passive effect cleanup's stale flag cannot guarantee in the
+        // window before cleanup runs. The bot-row change below re-triggers the
+        // catalogue fetch for the saved shape; the clear effect only runs again
+        // once that catalogue answers.
+        catalogGenerationRef.current += 1;
         setDetectedModels(null);
         setModelCatalogSettled(false);
         setNativePolicyTouched(false);
