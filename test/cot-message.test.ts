@@ -5,7 +5,7 @@
  * cumulative segment list → one reasoning message (node) per segment,
  * latest-wins pumping, RUN_FINISHED terminal batch on finalize, per-turn
  * disable on API failure (handleCotThinkingUpdate returns false; thinking is
- * simply not displayed), and the error-path explicit complete when the
+ * simply not displayed), and the explicit completion fallback when the
  * terminal batch fails.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -973,19 +973,40 @@ describe('finalizeCotMessage', () => {
     expect(terminalEvents).toHaveLength(2);
   });
 
-  it('falls back to explicit complete when the terminal batch fails', async () => {
+  it('preserves success when falling back after a failed terminal batch', async () => {
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think('step 1')]));
     await flush();
     request.mockImplementation(async (req: any) => {
-      if (req.method === 'PUT') throw new Error('COT already in terminal state');
+      if (req.method === 'PUT') throw new Error('terminal update unavailable');
       return { code: 0, data: {} };
     });
     finalizeCotMessage(ds, 'om_turn1', 'completed');
     await flush();
     const complete = request.mock.calls.find(([req]) => String(req.url).includes('/message_cot/complete/'));
     expect(complete).toBeTruthy();
-    expect(complete![0].params).toEqual({ message_id: 'om_cot_msg1', reason: 'error' });
+    expect(complete![0].params).toEqual({ message_id: 'om_cot_msg1', reason: 'done' });
+  });
+
+  it('retries successful completion after Feishu rejects the fallback', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('first')]));
+    await flush();
+    request.mockImplementation(async req => {
+      if (req.method === 'PUT') throw new Error('terminal update unavailable');
+      return { code: 123, msg: 'completion rejected' };
+    });
+
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    const completes = () => request.mock.calls.filter(([req]) => req.url === '/open-apis/im/v1/message_cot/complete/cot1');
+    expect(completes().map(([req]) => req.params.reason)).toEqual(['done']);
+    expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(true);
+
+    request.mockResolvedValue({ code: 0 });
+    await sweepOrphanCotMessages('app1');
+    expect(completes().map(([req]) => req.params.reason)).toEqual(['done', 'done']);
+    expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(false);
   });
 
   it('closes a bubble disabled mid-turn (push failure before terminal) at finalize', async () => {
@@ -1360,6 +1381,33 @@ describe('CoT stop policy', () => {
     expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(policy === 'stop');
     if (policy === 'legacy') expect(request.mock.calls.some(([r]) => r.method === 'GET')).toBe(false);
   });
+
+  it.each([
+    ['completed', 'done'],
+    ['failed', 'error'],
+  ] as const)('uses the %s turn outcome after Feishu rejects a progress update', async (status, reason) => {
+    stopPolicy();
+    const ds = makeDs({ session: { cliId: 'claude-code', backendType: 'tmux' } });
+    handleCotThinkingUpdate(ds, upd([think('first')]));
+    await vi.waitFor(() => expect(pushedEvents().some(e => e.content.delta === 'first')).toBe(true));
+
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async req => req.method === 'PUT' ? { code: 123, msg: 'append rejected' } : original(req));
+    const next = upd([think('first'), think('second')]);
+    handleCotThinkingUpdate(ds, next);
+    await vi.waitFor(() => expect(handleCotThinkingUpdate(ds, next)).toBe(false));
+
+    const completes = () => request.mock.calls.filter(([req]) => req.url === '/open-apis/im/v1/message_cot/complete/cot1');
+    expect(completes()).toHaveLength(0);
+    finalizeCotMessage(ds, 'om_turn1', status);
+    await vi.waitFor(() => expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(false));
+    expect(completes().map(([req]) => req.params)).toEqual([{ message_id: 'om_cot_msg1', reason }]);
+
+    finalizeCotMessage(ds, 'om_turn1', status);
+    await flush();
+    expect(completes()).toHaveLength(1);
+  });
+
   it('does not create a thinking bubble for a withdrawn source topic', async () => {
     const unavailable = stopPolicy(); unavailable(true);
     const ds = makeDs(); handleCotThinkingUpdate(ds, upd([think('private')]));
