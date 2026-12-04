@@ -378,6 +378,7 @@
   "test/workflow-v3-ephemeral-pool.test.ts",
   "test/working-dir-recovery.test.ts",
   "test/workspace-recycle-session-group.test.ts",
+  "test/zellij-adopt-traex-root.test.ts",
   "test/zellij-server-pid-compiled.test.ts",
   "test/zero-prompt-relay-integration.test.ts",
   "test/zmx-backend-recovery.test.ts"
