@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
+import { dutyPublicationTextHash, dutyPublicationUuid } from './services/duty-publication.js';
 import { scheduleCreatePlacement, scheduleSupportLines } from './core/schedule-followup.js';
 import { replyDeliveryFromEnv, sendCompletionHintKey } from './services/send-completion-hint.js';
 import {
@@ -5463,6 +5465,7 @@ interface AdoptedFromData {
 
 interface SessionData {
   sessionId: string;
+  dutyPrivateTranscript?: boolean;
   followThreadEpoch?: string;
   messageListenerRun?: import('./core/message-listener-silence.js').SilentMessageListenerRun;
   chatId: string;
@@ -7568,7 +7571,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'durable-send' | 'turn-delivery' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -9704,7 +9707,7 @@ ${SEND_HELP_BODY}
   ask buttons [--multi] --options "a,b" "<问题>"
                                        把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key
                                        （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）
-  skill list                           列出本会话可用的技能（用户自定义 + botmux 内置）及其描述
+  skill list [--json]                  列出本会话可用的技能（用户自定义 + botmux 内置）及其描述
   skill show <name>                    读取某技能的完整 SKILL.md 说明（prompt 注入模式下按需拉取内置技能全文）
 
 编排 / workflow（v3）:
@@ -13869,6 +13872,22 @@ async function cmdSend(
   // transport-capable, and regardless of any `--chat-id` override — a no-transport
   // turn may not originate ANY Feishu write. Closes the env-only gap for send.
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: s.larkAppId }, 'send');
+  const dutyTurn = isDutyTurn(originTurnId);
+  if (!authoritativeOriginTurnCtx && originSession?.dutyPrivateTranscript && inheritedSessionId) {
+    console.error('botmux send: 当前会话需要可核验的轮次身份。');
+    process.exit(2);
+  }
+  const dutyPublish = dutyTurn && hasDutyPublishPermission(originTurnId)
+    && originSession?.status === 'active' && originSessionId === sid
+    && !privateReplyEnabled(s) && responseKind === 'auxiliary'
+    && !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined && explicitReplyTo === undefined
+    && !asVoice && !isSlashSend && !customCardRequested && !preview && !diff.requested
+    && !attention.requested && !urgent.requested && mentionArgs.length === 0 && !mentionBack
+    && images.length === 0 && files.length === 0 && videos.length === 0;
+  if (dutyTurn && !dutyPublish) {
+    console.error('botmux send: 此后台轮次只允许经操作人授权后，用 --response-kind auxiliary 向原群或话题发送文字。');
+    process.exit(2);
+  }
   let deferredMaterializedByThisCommand = false;
   let deferredTopicRootMessageIdForOutput: string | undefined;
   let privateReplyDeliveredRecipient: string | undefined;
@@ -13943,7 +13962,7 @@ async function cmdSend(
   // A crash can leave a committed final without its bridge marker even when
   // there is no queued successor to advance. Restore that marker independently
   // of the queue-advance loop; the journal lock keeps the operation idempotent.
-  if (!scheduleRemoveSelfRequested
+  if (!dutyTurn && !scheduleRemoveSelfRequested
     && liveMarkerCtx?.markerPid && liveMarkerCtx.turnId
     && !liveMarkerCtx.queuedTurnId && !(liveMarkerCtx.queuedTurns && liveMarkerCtx.queuedTurns.length > 0)) {
     const activeMarkerKey = {
@@ -13959,7 +13978,7 @@ async function cmdSend(
       recordCatchupFinalMarker(activeMarkerKey, activePrior.final);
     }
   }
-  while (!scheduleRemoveSelfRequested
+  while (!dutyTurn && !scheduleRemoveSelfRequested
     && liveMarkerCtx?.markerPid && liveMarkerCtx.turnId
     && (liveMarkerCtx.queuedTurnId || (liveMarkerCtx.queuedTurns && liveMarkerCtx.queuedTurns.length > 0))) {
     const activeMarkerKey = {
@@ -14096,7 +14115,7 @@ async function cmdSend(
   try {
     replyMessageId = selectReplyMessageId(s, currentTurnId,
       !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined
-        && !vcMeetingManagedSendOrigin && originSessionId === sid ? replyMarker : undefined,
+        && !dutyTurn && !vcMeetingManagedSendOrigin && originSessionId === sid ? replyMarker : undefined,
       explicitReplyTo);
   } catch (error) {
     console.error(`botmux send: ${error instanceof Error ? error.message : error}`);
@@ -14208,6 +14227,11 @@ async function cmdSend(
     ?? (replyMessageId === currentTurnId && originSessionId === sid
       ? parseReplyMessageTarget(s.turnReplyContexts?.[currentTurnId ?? '']?.target)
       : undefined);
+  if (dutyPublish && (!frozenTurnReplyTarget
+    || (s.cliId === 'codex-app' && exactOriginDispatch?.deliverySink !== 'http_wait'))) {
+    console.error('botmux send: 当前后台轮的原话题已不可用，未发送。');
+    process.exit(2);
+  }
   const isCrossChatOriginTurn = !!crossChatOriginForSend({
     replyContext: replyContextForQuote,
     replyTarget: s.replyTargets?.[replyMessageId ?? ''],
@@ -14219,7 +14243,7 @@ async function cmdSend(
       ?? replyContextForQuote?.quoteTargetId
       ?? (turnReplyTarget?.turnId?.startsWith('om_') ? turnReplyTarget.turnId : undefined)
       ?? (replyMessageId?.startsWith('om_') ? replyMessageId : undefined));
-  if (exactOriginDispatch?.deliverySink === 'http_wait'
+  if ((exactOriginDispatch?.deliverySink === 'http_wait' && !dutyPublish)
     || exactOriginDispatch?.deliverySink === 'http_async'
     || exactOriginDispatch?.deliverySink === 'suppressed') {
     console.error(
@@ -14297,6 +14321,7 @@ async function cmdSend(
       currentOriginSession?.codexAppDispatchLedger,
       fresh,
       fresh.requiresCodexAppLedger,
+      dutyPublish,
     );
     if (!ledgerDecision.ok
       || ledgerDecision.requiresLedger !== fresh.requiresCodexAppLedger) {
@@ -14481,6 +14506,83 @@ async function cmdSend(
       console.error('botmux send refused: a document-comment turn supports only its exact plain-text comment reply');
       process.exit(2);
     }
+  }
+
+  if (dutyPublish && frozenTurnReplyTarget) {
+    const dutyLarkClient = await import('./im/lark/client.js');
+    const sendDutyMessage = dutyLarkClient.sendMessage;
+    const replyDutyMessage = dutyLarkClient.replyMessage;
+    const appId = s.larkAppId;
+    const { getBot: getDutyBot, registerBot, loadBotConfigs } = await import('./bot-registry.js');
+    try { getDutyBot(appId); } catch {
+      const bot = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
+      if (bot) registerBot(bot);
+    }
+    const text = stripTrailingOaiMemoryCitation(sendPlan.contentFile
+      ? readFileSync(sendPlan.contentFile, 'utf8')
+      : (sendPlan.stdinContent ?? normalizePositionalSendContent(sendPlan.invocation.positionals.join(' ')))).trim();
+    if (!text) throw new Error('botmux send: 请输入代发正文。');
+    const target = frozenTurnReplyTarget;
+    // Agent and manual publication share one provider key and one durable
+    // write-ahead attempt. A retry of either channel is safe even after a lost
+    // receipt, and never crosses Feishu's one-hour dedup boundary blind.
+    const uuid = dutyPublicationUuid(appId, sid, originTurnId!, target, text);
+    const dutyPublicationIpc = async (payload: Record<string, unknown>) => {
+      let discoveredPort: number | undefined;
+      try { discoveredPort = findDaemon(appId)?.ipcPort; } catch { /* sandboxed process: use the inherited fallback */ }
+      const ipcPort = resolveDaemonIpcPort(discoveredPort ?? isolatedAttestationContext?.ipcPortFallback, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (!ipcPort) throw new Error('daemon IPC unavailable');
+      const response = await postSessionCliIpc(ipcPort, sid, 'duty-publication', {
+        expectedTurnId: originTurnId, uuid, ...payload,
+      });
+      const detail = await response.json().catch(() => undefined) as { error?: string; published?: string } | undefined;
+      if (!response.ok) throw new Error(detail?.error ?? `HTTP ${response.status}`);
+      return detail ?? {};
+    };
+    let begin: { published?: string };
+    try {
+      begin = await dutyPublicationIpc({ op: 'begin', textHash: dutyPublicationTextHash(text) });
+    } catch (error) {
+      throw new Error(`botmux send: 代发写前记录失败，未发送：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (begin.published) {
+      console.log(JSON.stringify({ success: true, messageId: begin.published, guidanceReceiptRecorded: true, reused: true }));
+      return;
+    }
+    const options = {
+      suppressHook: true,
+      beforeWrite: async () => {
+        await revalidateIsolatedOrigin();
+        const current = await resolveSessionById(sid, { dataDir: resolveDataDir() });
+        const marker = liveMarkerCtx && findLiveAncestorSessionContext(sendDataDir);
+        if (!hasDutyPublishPermission(originTurnId)
+          || (liveMarkerCtx && (marker?.turnId !== originTurnId || marker?.dispatchAttempt !== originDispatchAttempt))
+          || !current.ok || current.session.status !== 'active'
+          || privateReplyEnabled(current.session)
+          || oncallPrivateIntakeEnabled(getDutyBot(appId).config.oncallGroup, current.session.chatId)) {
+          throw new Error('botmux send: 本轮代发授权或原话题已不可用。');
+        }
+        if (exactOriginDispatch && !current.session.codexAppDispatchLedger?.some(entry =>
+          entry.dispatchId === exactOriginDispatch.dispatchId && entry.turnId === originTurnId)) {
+          throw new Error('botmux send: 原轮次已结束，未发送。');
+        }
+      },
+    };
+    const messageId = target.mode === 'plain'
+      ? await sendDutyMessage(appId, target.chatId, text, 'text', uuid, undefined, options)
+      : await replyDutyMessage(appId, target.rootMessageId, text, 'text', target.mode === 'thread', uuid, undefined, options);
+    let guidanceReceiptRecorded = false;
+    try {
+      await dutyPublicationIpc({ op: 'complete', messageId });
+      guidanceReceiptRecorded = true;
+    } catch (error) {
+      // The provider effect already happened. Never turn this into a generic
+      // send failure that invites a blind retry; make the unbound receipt
+      // explicit to both the agent and the operator instead.
+      console.error(`botmux send: 消息已发送，但代发回执尚未回绑，请勿手动重发：${error instanceof Error ? error.message : String(error)}`);
+    }
+    console.log(JSON.stringify({ success: true, messageId, guidanceReceiptRecorded }));
+    return;
   }
 
   // Read content from: --content-file > positional arg > stdin
@@ -19135,6 +19237,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   }
 
   const dispatchContext = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+  if (isDutyTurn(dispatchContext?.turnId)) {
+    console.error('botmux dispatch: 后台私聊轮次不能向飞书派发任务。');
+    process.exit(2);
+  }
   const sid = sessionIdArg ?? dispatchContext?.sessionId;
   if (!sid) {
     console.error('无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
@@ -20183,6 +20289,10 @@ async function cmdReport(rest: string[]): Promise<void> {
     resolveDataDir(),
     process.env.BOTMUX_SESSION_ID,
   );
+  if (isDutyTurn(reportContext?.turnId)) {
+    console.error('botmux report: 后台私聊轮次请直接在后台回复。');
+    process.exit(2);
+  }
   const sid = sessionIdArg ?? reportContext?.sessionId;
   if (!sid) {
     console.error('无法推断 session-id。请在当前 Botmux 会话（issue 领取群 / 被 dispatch 派活的会话）里运行，或传 --session-id <id>。');

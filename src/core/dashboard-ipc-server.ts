@@ -308,6 +308,7 @@ import {
   type RelayedTurnReplyRequestAuth,
 } from './relayed-turn-reply.js';
 import { FEEDBACK_SEND_LEASE_ROUTE, handleFeedbackSendLeaseRelay } from '../services/feedback-send-lease-relay.js';
+import { hasDutyPublishPermission } from '../utils/duty-turn.js';
 import { resolveNamespaceLocalPid } from './pid-namespace-peer.js';
 import {
   emptyLinkRefExtractionStats,
@@ -455,7 +456,7 @@ import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-sta
 import type { RestartObserver } from './restart-coordinator.js';
 
 import { parseSpawnRequest } from './session-create.js';
-import { cleanupMaterializedDashboardImages, materializeDashboardImages } from './dashboard-images.js';
+import { DASHBOARD_IMAGE_JSON_LIMIT, cleanupMaterializedDashboardImages, materializeDashboardImages } from './dashboard-images.js';
 import { getCliDisplayName } from '../im/lark/card-builder.js';
 import {
   APP_SLASH_COMMAND_READ_SCOPE,
@@ -1669,7 +1670,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|durable-send|turn-delivery|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|task-routing|project-dispatch-policy|continuation|self-continue|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -1943,6 +1944,7 @@ async function handleManagedOriginAttestation(
     ds.session.codexAppDispatchLedger,
     origin,
     ds.initConfig?.cliId === 'codex-app' || ds.session.cliId === 'codex-app',
+    true, // A proof identifies the caller; cmdSend still gates the provider write.
   );
   if (!codexDecision.ok) {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
@@ -9039,6 +9041,58 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
   errorText: err => ipcErrorText(err),
 };
 
+ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req, 16 * 1024).catch(() => undefined);
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  const turnId = body?.expectedTurnId;
+  if (typeof turnId !== 'string' || !hasDutyPublishPermission(turnId)
+    || (body?.originTurnId !== undefined && body.originTurnId !== turnId)
+    || ds.managedTurnOrigin?.turnId !== turnId) {
+    return jsonRes(res, 409, { ok: false, error: 'duty_publication_turn_mismatch' });
+  }
+  try {
+    const { recordAgentGuidancePublication, recordAgentGuidancePublicationAttempt } = await import('../services/private-guidance.js');
+    const op = body?.op ?? 'complete';
+    const uuid = body?.uuid;
+    if (typeof uuid !== 'string' || !/^duty_[0-9a-f]{32}$/.test(uuid)) {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_duty_publication_uuid' });
+    }
+    if (op === 'begin') {
+      const textHash = body?.textHash;
+      if (typeof textHash !== 'string' || !/^[0-9a-f]{64}$/.test(textHash)) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_duty_publication_content' });
+      }
+      const result = recordAgentGuidancePublicationAttempt(config.session.dataDir, ds.session, turnId, {
+        uuid, textHash, source: 'agent',
+      });
+      if (!result.found) return jsonRes(res, 404, { ok: false, error: 'duty_guidance_turn_not_found' });
+      return jsonRes(res, 200, { ok: true, published: result.published });
+    }
+    if (op !== 'complete') return jsonRes(res, 400, { ok: false, error: 'invalid_duty_publication_op' });
+    const recorded = recordAgentGuidancePublication(config.session.dataDir, ds.session, turnId, String(body?.messageId ?? ''), uuid);
+    if (!recorded) return jsonRes(res, 404, { ok: false, error: 'duty_guidance_turn_not_found' });
+    return jsonRes(res, 200, { ok: true });
+  } catch (error) {
+    return jsonRes(res, 400, { ok: false, error: ipcErrorText(error) });
+  }
+});
+
+ipcRoute('POST', '/api/sessions/:sessionId/private-guidance', async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+  const session = findOwnedSessionRecord(params.sessionId);
+  if (!session || session.larkAppId !== cachedLarkAppId) return jsonRes(res, 404, { error: 'unknown_session' });
+  const body = await readJsonBodyOrBadJson<{ operatorUnionId?: string }>(req, res, DASHBOARD_IMAGE_JSON_LIMIT);
+  if (body === BAD_JSON) return;
+  try {
+    const { handlePrivateGuidance } = await import('../services/private-guidance-lark.js');
+    const view = await handlePrivateGuidance(session, body, body?.operatorUnionId);
+    return jsonRes(res, 200, view);
+  } catch (err) { return jsonRes(res, 400, { error: ipcErrorText(err) }); }
+});
+
 ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
   handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
 );
@@ -9051,9 +9105,21 @@ ipcRoute('GET', '/api/sessions/:sessionId/history/:messageId/merge-forward', (re
   handleSessionHistoryMergeForwardGet(req, res, params.sessionId, params.messageId, sessionHistoryRouteDeps),
 );
 
-ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', (req, res, params) =>
-  handleSessionHistoryMediaGet(req, res, params.sessionId, params.messageId, params.resourceKey, sessionHistoryRouteDeps),
-);
+ipcRoute('GET', '/api/sessions/:sessionId/media/:messageId/:resourceKey', async (req, res, params) => {
+  if (params.messageId.startsWith('duty-image-')) {
+    if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { error: 'trusted_host_required' });
+    const session = findOwnedSessionRecord(params.sessionId);
+    const { readGuidanceImage } = await import('../services/private-guidance.js');
+    const image = session && readGuidanceImage(config.session.dataDir, session, params.messageId.slice('duty-image-'.length), params.resourceKey);
+    if (!image) return jsonRes(res, 404, { error: 'image_not_found' });
+    res.writeHead(200, { 'content-type': image.mimeType,
+      ...(image.mimeType === 'application/octet-stream' ? { 'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(image.name) } : {}),
+      'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
+    res.end(image.bytes);
+    return;
+  }
+  return handleSessionHistoryMediaGet(req, res, params.sessionId, params.messageId, params.resourceKey, sessionHistoryRouteDeps);
+});
 
 const daemonImUserBridgeForbiddenPorts = (req: IncomingMessage): Set<number> => {
   const ports = new Set<number>();
@@ -14545,30 +14611,52 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // the model: an explicit answer is judged as it stands.
       const entryRuntimePath = (entry.cliRuntime as { executable?: string } | undefined)?.executable
         ?? (typeof entry.cliPathOverride === 'string' && entry.cliPathOverride ? entry.cliPathOverride : undefined);
+      const entryWrapperCli = typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim() ? entry.wrapperCli : undefined;
+      const isCustomCodexLauncher = selected.cliId === 'codex'
+        && Boolean(selected.wrapperCli)
+        && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId;
+      const hadCustomCodexLauncher = entry.cliId === 'codex'
+        && Boolean(entryWrapperCli)
+        && selectionKeyForBot(entry.cliId, entryWrapperCli) === entry.cliId;
       const effortCatalog = nextProfile ? null : preflightCodexCatalog;
+      const catalogUnconfirmed = !catalogReasoningEffortsForModel(model, effortCatalog);
       const savedPairUnchanged = selected.cliId === entry.cliId
-        && (selected.wrapperCli ?? undefined) === (typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim() ? entry.wrapperCli : undefined)
+        && (selected.wrapperCli ?? undefined) === entryWrapperCli
         && (effectivePath || undefined) === entryRuntimePath
         && (nextProfile || undefined) === (typeof entry.codexProfile === 'string' && entry.codexProfile ? entry.codexProfile : undefined)
         && (model || undefined) === (typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined)
         && nextReasoningEffort === entry.reasoningEffort
-        && !catalogReasoningEffortsForModel(model, effortCatalog);
+        && catalogUnconfirmed;
+      // Editing an existing custom Codex launcher (or its model) without changing
+      // the already-saved reasoning effort must not deadlock when the launcher
+      // probe is temporarily unreachable: keep the saved effort with a warning
+      // while the worker launch gate (requireCatalog: true) still enforces it.
+      const keepSavedEffortOnCustomLauncherEdit = isCustomCodexLauncher
+        && hadCustomCodexLauncher
+        && (effectivePath || undefined) === entryRuntimePath
+        && (nextProfile || undefined) === (typeof entry.codexProfile === 'string' && entry.codexProfile ? entry.codexProfile : undefined)
+        && Boolean(nextReasoningEffort)
+        && nextReasoningEffort === entry.reasoningEffort
+        && catalogUnconfirmed;
+      const keepUnconfirmedEffort = savedPairUnchanged || keepSavedEffortOnCustomLauncherEdit;
       // The live-catalogue confirmation gate is Codex-only: the launcher model
       // probe and capabilityStatus exist only for Codex-compatible launchers.
       // Other configurable-reasoning CLIs with a custom launcher keep their
       // existing static-table validation below (review #4033 P2-2).
-      if (selected.cliId === 'codex'
-        && selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId
-        && nextReasoningEffort && !catalogReasoningEffortsForModel(model, effortCatalog) && !savedPairUnchanged) {
+      if (isCustomCodexLauncher && nextReasoningEffort && catalogUnconfirmed && !keepUnconfirmedEffort) {
         return { write: false, result: { error: 'reasoning_capabilities_unconfirmed' } };
       }
-      if (selected.cliId === 'codex' && selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId && savedPairUnchanged) {
-        availabilityWarning ||= '启动器模型能力暂未确认，已保存的设置保持不变；实际启动只会传递确认支持的思考强度。';
+      if (isCustomCodexLauncher && keepUnconfirmedEffort && nextReasoningEffort) {
+        // This covers both the unchanged re-save and an edited launcher/model
+        // whose saved effort is unchanged: only the effort is carried over, and
+        // the worker launch gate still drops it when the catalogue cannot vouch.
+        // Without a configured effort there is nothing to retain, so no warning.
+        availabilityWarning ||= '启动器模型能力暂未确认，已保存的思考强度暂予保留；实际启动只会传递启动器确认支持的思考强度。';
       }
       if (nextReasoningEffort && effortModels.some(candidate =>
         !(model.toLowerCase() === TRAEX_AUTO_MODEL_ID && candidate && nextTraexAutoModel?.modelSettings && Object.prototype.hasOwnProperty.call(nextTraexAutoModel.modelSettings, candidate)) &&
         !(fixedTraexEfforts ? fixedTraexEfforts.includes(nextReasoningEffort)
-          : savedPairUnchanged ? cliModelMayKeepReasoningEffort(selected.cliId, candidate, nextReasoningEffort)
+          : keepUnconfirmedEffort ? cliModelMayKeepReasoningEffort(selected.cliId, candidate, nextReasoningEffort)
           : cliModelSupportsReasoningEffort(selected.cliId, candidate, nextReasoningEffort, effortCatalog)))) {
         return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
       }

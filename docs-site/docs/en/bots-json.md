@@ -744,7 +744,8 @@ Off by default. Only an explicit `"enabled": true` runs `optionsCommand` and pos
   "enabled": true,
   "optionsCommand": "python3 /opt/session_tag.py options",
   "submitCommand": "python3 /opt/session_tag.py submit",
-  "timeoutMs": 5000
+  "timeoutMs": 5000,
+  "relatedTopicsHint": true
 }
 ```
 
@@ -780,6 +781,8 @@ Example options output:
 Inside a session, `botmux tag get` reads the live metadata and `botmux tag get --json` prints JSON. The CLI launch environment also exposes `BOTMUX_SESSION_TAG_PATH` as a JSON array such as `["proj-a","proj-a-cache"]`. It follows the snapshot on the next CLI launch, is absent with no selection, and is cleared by `promptInjection: "none"`.
 
 The topic index also synchronizes this selection path. `botmux topic search --tag proj-a` without keywords lists topics under `proj-a` and its child paths, most recently active first. Add `--exact-tag` for a full-path match only, or `--exclude-anchor <anchor>` to omit the current topic. Keywords and the existing `--since`, `--until`, `--bot`, `--limit`, and `--format` options can be combined with tag filtering. Visibility filtering still applies first; tags never widen it.
+
+The related-topic catalog is off by default. Both `"enabled": true` and `"relatedTopicsHint": true` must be explicit before botmux offers it once on a new session's opening turn, or on the turn after a tag is first set or changed. The catalog has at most 5 items and 1200 characters. It contains only title, anchor, open/closed status, and last-active time—never historical message bodies. Details are fetched on demand with `botmux topic show` or `botmux topic search`. Core blocks such as whiteboards, senders, and mentions take priority; the catalog sheds items and then disappears entirely when space is tight. Zero prompt injection, meeting-receiver sessions, and invisible permission domains are always skipped. Whether or not personal-assistant mode is enabled, a private session with `assistantOwnerOpenId` is visible only to a current session owned by the same owner. Personal-assistant mode additionally requires that owner on the current session and limits results to topics with the same `assistantOwnerOpenId`. The switch is also available in Dashboard under Bot Config → Cards → Session attribution tag card (the "Related-topics catalog hint" row below the command and timeout settings); it stays disabled until the master tag-card switch above is enabled. It can also be set directly in `bots.json`.
 
 ## Proactive start
 

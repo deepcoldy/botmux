@@ -63,9 +63,9 @@ import {
  *      .system_generated/logs/transcript_full.jsonl` (line-delimited JSON,
  *      fields: step_index/source/type/status/created_at/content), next to a
  *      compact `transcript.jsonl` that cuts long fields (see
- *      services/antigravity-transcript.ts). Not consumed for submit
- *      verification (the conversationId rotates per spawn and we don't
- *      capture it here).
+ *      services/antigravity-transcript.ts). The process-scoped native log
+ *      supplies its conversationId, allowing the full USER_INPUT to prove
+ *      submit ownership when history.jsonl cannot hold the complete display.
  *
  *    - Bracketed paste (`\e[200~...\e[201~`) does NOT work: agy treats the
  *      markers as literal text. Use sendText + Enter directly.
@@ -140,7 +140,9 @@ export const ANTIGRAVITY_ARG_REQUIRED_PASSTHROUGH_COMMANDS: readonly string[] = 
 ];
 
 const HISTORY_PATH = join(homedir(), '.gemini', 'antigravity-cli', 'history.jsonl');
-
+/** agy hard-truncates history.jsonl's display value at this UTF-8 byte offset.
+ *  The full USER_INPUT in transcript_full.jsonl is not truncated. */
+const HISTORY_DISPLAY_BYTES = 8_192;
 
 function currentFileSize(path: string): number {
   if (!existsSync(path)) return 0;
@@ -925,8 +927,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>,
     preSize: number | null,
     transcriptCreatedAfter: boolean,
+    provenCliSessionId?: string,
   ): string | undefined => {
-    const cliSessionId = activeSessionId(pty);
+    const cliSessionId = provenCliSessionId ?? activeSessionId(pty);
     lastConfirmedSubmitAtMs = Date.now();
     preSubmitTranscriptSize = preSize;
     submitTranscriptCreatedAfter = transcriptCreatedAfter;
@@ -1065,6 +1068,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // acknowledgement is not submission evidence: both paths still use the
       // post-write history delta and never replay an unconfirmed input.
       const baseByte = currentFileSize(HISTORY_PATH);
+      const historyDisplayTruncated = Buffer.byteLength(content, 'utf8') > HISTORY_DISPLAY_BYTES;
       const marker = historyMarker(content);
       const initialCid = activeSessionId(pty) ?? knownCliSessionId;
       const initialTranscriptPath = initialCid ? resolveAntigravityTranscriptPath(initialCid) : null;
@@ -1073,8 +1077,13 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // No transcript exists yet for the conversation this input lands in: a
       // known id whose brain file agy creates lazily (e.g. right after /new),
       // or a fresh launch whose native log is already being written with no
-      // streamed conversation yet. Any USER_INPUT that later appears there is
-      // this submit's.
+      // streamed conversation yet. Later USER_INPUT records are post-write,
+      // but a fresh zero-CID baseline alone cannot prove causation if a sibling
+      // consumes identical text and the user then resumes that sibling: the
+      // native evidence is identical whether that happens during or after this
+      // write. #4478 tracks the worker-side manual-intervention fence; adapter
+      // time-window guards cannot close it and also reject legitimate late own
+      // streams.
       const transcriptCreatedAfterSubmit = !initialTranscriptPath
         && !(initialCid && antigravityTranscriptExistenceUnknown(initialCid))
         && (!!initialCid || (awaitNativeStreamLog && !!sessionLog?.hasLogFile()));
@@ -1196,7 +1205,25 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // slow agy (cold start, large initial prompt, network-bound auth)
       // can still resolve the warning before user-facing Lark notify.
       const recheck = (): SubmitRecheckResult => {
-        if (!historyDeltaContains(HISTORY_PATH, baseByte, marker)) return false;
+        // agy truncates display at 8 KiB, so a full-marker miss can never
+        // resolve a longer input. Try the existing strict transcript proof
+        // before touching the shared history file; never degrade to a prefix.
+        if (historyDisplayTruncated) {
+          const proof = proveConsumed();
+          if (proof?.cliSessionId) {
+            recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, proof.cliSessionId);
+            return confirmedResult(proof.cliSessionId, true)!;
+          }
+        }
+        let historyMatched = false;
+        try {
+          historyMatched = historyDeltaContains(HISTORY_PATH, baseByte, marker);
+        } catch (error) {
+          // A long input may still gain its owned transcript proof on the next
+          // poll. An unreadable shared history file is not positive evidence.
+          if (!historyDisplayTruncated) throw error;
+        }
+        if (!historyMatched) return false;
         const cliSessionId = recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit);
         const proofCid = cliSessionId ?? knownCliSessionId;
         if (proveOwned(proofCid)) return confirmedResult(proofCid, true)!;

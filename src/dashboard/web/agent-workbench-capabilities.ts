@@ -29,6 +29,7 @@ export function parseWorkbenchCapabilities(value: unknown): WorkbenchCapabilitie
     ? body.capabilities as Record<string, unknown>
     : null;
   return {
+    ...(raw?.canRequestGuidance === true ? { canRequestGuidance: true } : {}),
     canLocate: raw?.canLocate === true,
     canControl: raw?.canControl === true,
     canInteract: raw?.canInteract === true,

@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { SessionProbe } from './types.js';
 import { probeTmuxFunctional, scrubTmuxServerGlobalEnv, tmuxEnv, getTmuxVersionCached, tmuxVersionAtLeast } from '../../setup/ensure-tmux.js';
-import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
+import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, ATOMCODE_HOME_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
 import { sanitizePerBotEnv } from '../../core/per-bot-env.js';
 import { sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/session-env.js';
 import { logger } from '../../utils/logger.js';
@@ -255,24 +255,47 @@ function coldLinuxTmuxEvidence(err: unknown, expectedSocket?: string): 'absent' 
   };
   const initiallyMissing = pathIsMissing();
   if (initiallyMissing !== true) return initiallyMissing === false ? 'appeared' : null;
+  const bound = linuxTmuxSocketBound(socketPath);
+  if (bound === null) return null;
+  // A concurrent creator may have bound the path after the first lstat.
+  // Re-probe that server normally; its appearance is not permission to use it.
+  const stillMissing = pathIsMissing();
+  if (stillMissing === false) return 'appeared';
+  return stillMissing === true && !bound ? 'absent' : null;
+}
+
+function linuxTmuxSocketBound(socketPath: string): boolean | null {
   try {
     const lines = readFileSync('/proc/net/unix', 'utf8').split('\n');
     if (!/^Num\s+RefCount\s+Protocol\s+Flags\s+Type\s+St\s+Inode\s+Path\s*$/.test(lines.shift() ?? '')) return null;
     let bound = false;
     for (const line of lines) {
       if (!line) continue;
-      // Preserve the entire pathname, including spaces. Any malformed census
-      // leaves the server state unknown instead of granting a fresh launch.
+      // Preserve spaces in the socket path. Malformed rows are inconclusive.
       const row = /^[\da-f]+:\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+[\da-f]+\s+\d+(?:\s+(.*))?$/i.exec(line);
       if (!row) return null;
       if (row[1] === socketPath) bound = true;
     }
-    // A concurrent creator may have bound the path after the first lstat.
-    // Re-probe that server normally; its appearance is not permission to use it.
-    const stillMissing = pathIsMissing();
-    if (stillMissing === false) return 'appeared';
-    return stillMissing === true && !bound ? 'absent' : null;
+    return bound;
   } catch { return null; }
+}
+
+function exactLinuxTmuxSocketUnbound(socketPath: string): boolean {
+  if (process.platform !== 'linux') return false;
+  const socketIdentity = (): string | null | undefined => {
+    try {
+      const entry = lstatSync(socketPath, { bigint: true });
+      return entry.isSocket() ? `${entry.dev}:${entry.ino}` : undefined;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? null : undefined;
+    }
+  };
+  const before = socketIdentity();
+  // tmux prints "no server running" for ECONNREFUSED. A daemon that just
+  // suspended its last pane can leave a stale socket inode, while an unlinked
+  // or stalled live server still has a kernel binding. Trust the census only
+  // while the same socket entry (or its absence) holds on both sides of it.
+  return before !== undefined && linuxTmuxSocketBound(socketPath) === false && socketIdentity() === before;
 }
 
 /**
@@ -382,6 +405,11 @@ export class TmuxBackend {
     return TmuxBackend.classifyHasSession(name, false, socketName, false, socketRoot);
   }
 
+  /** Confirm presence or absence on a previously recorded absolute socket. */
+  static probeSessionAtSocket(name: string, socketPath: string): SessionProbe {
+    return TmuxBackend.classifyHasSession(`=${name}`, false, undefined, true, undefined, undefined, socketPath);
+  }
+
   /** A strict retry before the read-isolation gate makes any migration decision. */
   static probeSessionForReadIsolation(name: string, options: {
     socketName?: string;
@@ -431,7 +459,6 @@ export class TmuxBackend {
         && TmuxBackend.serverAbsentOnColdMachine(socketName, socket),
     };
   }
-
   /**
    * Launch-selection variant of {@link probeSession} (reattach vs create), used
    * by the worker's backend gate. Identical except for ONE shape: "error
@@ -481,10 +508,14 @@ export class TmuxBackend {
     coldEvidenceOnDefaultServer = false,
     socketRoot?: string,
     readIsolation?: FrozenTmuxProbeSocket & { onUnknown: (failure: TmuxProbeFailure) => void },
+    socketPath?: string,
   ): SessionProbe {
     const started = readIsolation && performance.now();
     try {
-      const socketArgs = readIsolation ? ['-S', readIsolation.path] : tmuxSocketArgs(socketName, socketRoot);
+      const socketArgs = socketPath !== undefined
+        ? ['-u', '-S', socketPath]
+        : readIsolation ? ['-S', readIsolation.path]
+        : tmuxSocketArgs(socketName, socketRoot);
       execFileSync('tmux', [...socketArgs, 'has-session', '-t', name], {
         stdio: ['ignore', 'ignore', 'pipe'],
         env: readIsolation?.env ?? tmuxEnv(),
@@ -518,14 +549,16 @@ export class TmuxBackend {
           // evidence there: independent of socketMissingIsMissing, which skips it.
           // (A missing census, a still-bound unlinked path, or 'appeared' = a
           // server bound the path after this answer: all stay unknown.)
-          // An explicit-root launch that may reattach is the exception: launch
-          // selection may have reached a live fallback server, so this pathname
-          // cannot prove that pane is absent.
+          const evidenceSocket = socketPath ?? readIsolation?.path;
           if ((socketName !== undefined || coldEvidenceOnDefaultServer)
             && !readIsolation?.socketMissingMustStayUnknown
-            && coldLinuxTmuxEvidence(e, readIsolation?.path) === 'absent') return 'missing';
+            && coldLinuxTmuxEvidence(e, evidenceSocket) === 'absent') return 'missing';
         }
         if (isTmuxServerLevelErrorText(stderrText)) return unknown();
+        if (socketPath !== undefined && !/^can't find session:/i.test(stderrText)) {
+          return e.status === 1 && stderrText === `no server running on ${socketPath}` && exactLinuxTmuxSocketUnbound(socketPath)
+            ? 'missing' : 'unknown';
+        }
         return 'missing';
       }
       return unknown();
@@ -886,6 +919,14 @@ export function buildBotmuxEnvAssignments(
     // (same pattern as CA_BUNDLE_ENV_KEYS) without scrubbing user-owned server
     // globals or rcfile exports on older agy / ACP / non-botmux panes.
     for (const key of ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS) {
+      const val = env[key];
+      if (val === undefined) continue;
+      out.push(`${key}=${val}`);
+    }
+    // AtomCode data-root pointer: forwarded per pane when present on childEnv
+    // (same pattern as CA_BUNDLE_ENV_KEYS / ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS)
+    // without scrubbing user-owned tmux-server or rcfile ATOMCODE_HOME exports.
+    for (const key of ATOMCODE_HOME_TRANSPORT_ENV_KEYS) {
       const val = env[key];
       if (val === undefined) continue;
       out.push(`${key}=${val}`);
