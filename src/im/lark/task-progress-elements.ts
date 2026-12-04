@@ -15,18 +15,17 @@ import type { TodoItem } from '../../services/todo-state.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { stripCardMarkdownImages } from './md-card.js';
 
-export const TASK_PROGRESS_TURN_ELEMENT_ID = 'botmux_turn_plan';
-export const TASK_PROGRESS_STREAM_ELEMENT_ID = 'botmux_stream_plan';
+import {
+  TASK_PROGRESS_TURN_ELEMENT_ID,
+  TASK_PROGRESS_STREAM_ELEMENT_ID,
+} from './task-progress-element-id.js';
+
+// Re-exported so existing importers (and tests) keep importing the ids and
+// predicate from the renderer module; the dependency-free home is
+// task-progress-element-id.ts for the low-level text extractors.
+export * from './task-progress-element-id.js';
 
 const MAX_INLINE_STEPS_BEFORE_FOLD = 6;
-
-export function isTaskProgressElementId(value: unknown): boolean {
-  return typeof value === 'string'
-    && (value === TASK_PROGRESS_TURN_ELEMENT_ID
-      || value === `${TASK_PROGRESS_TURN_ELEMENT_ID}_hr`
-      || value === TASK_PROGRESS_STREAM_ELEMENT_ID
-      || value === `${TASK_PROGRESS_STREAM_ELEMENT_ID}_hr`);
-}
 
 function escapeCardInline(raw: string): string {
   return stripCardMarkdownImages(raw.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))

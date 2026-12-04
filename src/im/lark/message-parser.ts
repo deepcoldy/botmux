@@ -14,7 +14,7 @@ import { hasBotmuxCallbackMarker } from './callback-button-marker.js';
 import { isWorkflowSidebarEntryUrl } from '../../core/workflow-sidebar-link.js';
 import { NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
-import { isTaskProgressElementId } from './task-progress-elements.js';
+import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-references.js';
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
