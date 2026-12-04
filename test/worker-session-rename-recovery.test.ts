@@ -188,10 +188,10 @@ describe('native rename recovery after persistent worker reattach', () => {
   });
 
   it.each([
-    { before: 'unsubmitted' as const, after: 'settled' as const },
-    { before: 'occupied' as const, after: 'unknown' as const },
-    { before: 'blocked' as const, after: 'unknown' as const },
-  ])('preserves reattach readiness provenance across $before → $after before timer release', async ({ before, after }) => {
+    { before: 'unsubmitted' as const, after: 'settled' as const, cancelled: false },
+    { before: 'occupied' as const, after: 'unknown' as const, cancelled: false },
+    { before: 'blocked' as const, after: 'unknown' as const, cancelled: true },
+  ])('preserves reattach readiness provenance across $before → $after before timer settlement', async ({ before, after, cancelled }) => {
     vi.useFakeTimers();
     const h = recoveryHarness(before);
     Object.assign(h.scope, {
@@ -205,6 +205,7 @@ describe('native rename recovery after persistent worker reattach', () => {
       recoverUnconfirmedSessionRename: vi.fn(() => false),
       resubmitSessionRename: vi.fn(() => false),
       flushPending: vi.fn(),
+      notifySessionRenameBlockedRecoveryCancelled: vi.fn(),
       cliName: () => 'Codex',
     });
     h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
@@ -217,7 +218,14 @@ describe('native rename recovery after persistent worker reattach', () => {
     h.scope.sessionRenameSurfaceSnapshotNow = () => ({ surface: after, fingerprint: `surface:${after}` });
     await vi.advanceTimersByTimeAsync(46_000);
 
-    expect(h.scope.sessionRenamePhase).toBe('idle');
+    if (cancelled) {
+      expect(h.scope.sessionRenamePhase).toBe('sent');
+      expect(h.scope.flushPending).not.toHaveBeenCalled();
+      expect(h.scope.recoverUnconfirmedSessionRename).not.toHaveBeenCalled();
+      expect(h.scope.notifySessionRenameBlockedRecoveryCancelled).toHaveBeenCalled();
+    } else {
+      expect(h.scope.sessionRenamePhase).toBe('idle');
+    }
     expect(h.scope.isPromptReady).toBe(false);
     expect(h.scope.reattachOpenTurnGate).toBe(true);
     expect(h.scope.idleDetector.adoptPromptReady).not.toHaveBeenCalled();

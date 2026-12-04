@@ -1596,6 +1596,7 @@ describe('STOP after a tmux-attach Web terminal submitted while the scheduled wr
       webTerminalInputWireState: () => wire,
       cancelDeploymentForTerminalInput: async () => true,
       noteTerminalEffortInput: vi.fn(),
+      noteWebTerminalInput: vi.fn(),
       revokeDeferredClaudePtyAuthority: vi.fn(),
       supersedeBackgroundAuthorityHold: vi.fn(),
       auditTerminalInput: vi.fn(),

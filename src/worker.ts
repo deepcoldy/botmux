@@ -8715,6 +8715,15 @@ function settleSessionRename(source: 'prompt' | 'timer'): void {
     fromPrompt: source === 'prompt',
     holdExpired,
   });
+  const blockedReattachRecovery = sessionRenameBlockedReattachRecoveryAllowed(surfaceSnapshot);
+  if (sessionRenameBlockedReattachRecovery?.cancelReason) {
+    // Human intervention cancels this whole automatic recovery operation, not
+    // merely its blocked branch. Never restart a later settled surface, release
+    // an unknown/occupied cap, or press Enter into an intervening user draft.
+    notifySessionRenameBlockedRecoveryCancelled();
+    armSessionRenameIdleTimeout(SESSION_RENAME_SLOW_RECHECK_MS);
+    return;
+  }
   // A prompt edge may clear only a positively releasable rename. In particular
   // it must never start a CLI restart and then continue markPromptReady on the
   // dying generation; the armed timer exclusively owns recovery and timeout.
@@ -8725,7 +8734,6 @@ function settleSessionRename(source: 'prompt' | 'timer'): void {
   // draft). Persistent reattach is the exception: the predecessor can leave a
   // stale rename dialog that no prompt edge will ever clear, so replace the
   // exact owned CLI once instead of holding queued input forever.
-  const blockedReattachRecovery = sessionRenameBlockedReattachRecoveryAllowed(surfaceSnapshot);
   if (source === 'timer' && !recorded && recoverUnconfirmedSessionRename(surface, {
     allowBlocked: blockedReattachRecovery,
     timeoutMs: recoveryAfterMs,
@@ -8783,11 +8791,7 @@ function settleSessionRename(source: 'prompt' | 'timer'): void {
       sessionRenameHoldTimeoutLogged = true;
       log(`WARN Native session rename confirmation exceeded ${SESSION_RENAME_HOLD_TIMEOUT_MS}ms on a ${surface} surface; queued input remains held for safety`);
     }
-    if (surface === 'blocked' && sessionRenameBlockedReattachRecovery?.cancelReason) {
-      notifySessionRenameBlockedRecoveryCancelled();
-    } else {
-      notifySessionRenameInputTimeout('held');
-    }
+    notifySessionRenameInputTimeout('held');
   } else {
     notifySessionRenameInputHeld();
   }
@@ -50476,6 +50480,8 @@ function makeWebTerminalInputController(ws: WebSocket, auditUser: string | undef
     // held scheduled write. Attach routes (countHuman=false) never advance
     // webTerminalSubmitGeneration, so invalidate the held slots at the write
     // itself; input queued before the attach PTY exists does so on replay.
+    // They still advance the activity generation used by rename recovery:
+    // attach input is human intervention even though submit attribution differs.
     write: (target, data, owner, maySubmit = false) => {
       let written: ReturnType<typeof write>;
       try { written = write(target, data, owner, maySubmit); } catch (err) {
@@ -50492,8 +50498,8 @@ function makeWebTerminalInputController(ws: WebSocket, auditUser: string | undef
         revokeDeferredClaudePtyAuthority();
         supersedeBackgroundAuthorityHold(data.includes('\x03') ? 'superseded_by_interrupt' : 'superseded_by_local_turn');
       }
+      noteWebTerminalInput(data, countHuman && submits);
       if (!countHuman) return;
-      noteWebTerminalInput(data, submits);
       if (usesHerdrSnapshotWebHistory()) {
         if (data.includes('\x1b[<64;')) herdrWebScrollDirection = 'up';
         else if (data.includes('\x1b[<65;')) herdrWebScrollDirection = 'down';
