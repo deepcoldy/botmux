@@ -29986,7 +29986,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Consume it only from a positively classified bot sender; a human writing
   // the same text keeps the literal body (human turns are already steerable).
   const botSteerDirective = isForeignBotSender
-    ? parseBotSteerDirective(parsed.content)
+    ? parseBotSteerDirective(parsed.content, parsed.mentions?.map(mention => mention.name))
     : { requested: false, content: parsed.content };
   if (botSteerDirective.requested) parsed.content = botSteerDirective.content;
 
@@ -32661,7 +32661,7 @@ async function handleThreadReplyAdmittedInner(
   // Cross-chat follow-ups are literal conversational text even when a bot sent
   // them: their transport directives must not steer or replace the origin session.
   const botSteerDirective = isForeignBot && !ctx.crossChatThreadFollowUp
-    ? parseBotSteerDirective(parsed.content)
+    ? parseBotSteerDirective(parsed.content, parsed.mentions?.map(mention => mention.name))
     : { requested: false, content: parsed.content };
   if (botSteerDirective.requested) parsed.content = botSteerDirective.content;
   // `@session resume|fresh` (botmux dispatch --into … --session-mode): a peer
@@ -34621,6 +34621,10 @@ async function handleThreadReplyAdmittedInner(
           ...(durablePrimaryActiveTurnSteer && steerTrustedCaller
             ? { trustedCaller: steerTrustedCaller }
             : turnTrustedCaller ? { trustedCaller: turnTrustedCaller } : {}),
+          // Bot→bot input waits for the running turn unless it opened with
+          // `@steer`; a human's message keeps the CLI's busy-input behavior.
+          ...(isForeignBot ? { foreignBotSender: true as const } : {}),
+          ...(botSteerDirective.requested ? { botSteerRequested: true as const } : {}),
           // Design §5.5: a main-topic handoff lands in this bot's ordinary
           // session there, which may be busy with someone else's turn. It
           // must start as a turn of its own (its node deadline counts from

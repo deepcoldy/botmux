@@ -2131,6 +2131,108 @@ describe('configured serial group input', () => {
   });
 });
 
+// Real join, talk gate, `@steer` parsing and sendWorkerInput; only worker IPC is mocked.
+// Whether the CLI is mid-turn is the worker's call (worker-idle-queue-stall.test.ts):
+// the daemon only decides which inputs may not join a running turn.
+async function busyOrdinarySession(cliId: 'claude-code' | 'codex', opts: { serialGroup?: true } = {}) {
+  const { daemon, registry, types } = modules;
+  const appId = `app_bot_queue_${cliId}${opts.serialGroup ? '_serial' : ''}`;
+  const chatId = `oc_bot_queue_${cliId}${opts.serialGroup ? '_serial' : ''}`;
+  mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+  registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId,
+    allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+    autoStartOnGroupJoinPrompt: 'Investigate the shared incident',
+    defaultWorkingDir: tempDir(`bot-queue-${cliId}`), regularGroupReplyMode: 'shared',
+    ...(opts.serialGroup ? { groupSerialInput: { [chatId]: true } } : {}) });
+  await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+  const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId))!;
+  ds.activeInteractiveTurn = {
+    turnId: 'om_owner_active',
+    caller: { requestUserOpenId: 'ou_owner', requestLarkAppId: appId, senderType: 'user' },
+  };
+  const send = async (id: string, text: string, sender: { openId: string; type: 'user' | 'app' }, mentions?: unknown[]) => {
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: sender.openId }, sender_type: sender.type },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text }), create_time: String(Date.now()), ...(mentions ? { mentions } : {}) },
+    }, { chatId, messageId: id, chatType: 'group', scope: 'chat',
+      anchor: chatId, replyRootId: id, larkAppId: appId });
+    return vi.mocked(ds.worker!.send).mock.calls.map(c => c[0] as any)
+      .find(m => m.type === 'message' && m.turnId === id);
+  };
+  return { ds, send };
+}
+
+describe('bot→bot input on a session with a running turn', () => {
+  beforeEach(() => { vi.stubEnv('BOTMUX_XPI_ENABLED', 'false'); });
+
+  it.each(['claude-code', 'codex'] as const)('%s: a foreign bot waits for the running turn unless it sent @steer', async cliId => {
+    const { send } = await busyOrdinarySession(cliId);
+
+    const queued = await send('om_bot_plain', 'Here is the review result', { openId: 'ou_peer_bot', type: 'app' });
+    expect(queued).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: { senderType: 'bot' } });
+    expect(queued.content).toContain('Here is the review result');
+
+    const steered = await send('om_bot_steer', '@steer\nUse the new API instead', { openId: 'ou_peer_bot', type: 'app' });
+    expect(steered).toBeDefined();
+    expect(steered).not.toHaveProperty('queueAfterActiveTurn');
+    expect(steered.content).toContain('Use the new API instead');
+    expect(steered.content).not.toContain('@steer');
+
+    // The directive may follow the recipient mention on the same line.
+    const inline = await send('om_bot_inline_steer', '@TargetBot @steer Stop and rebase first', { openId: 'ou_peer_bot', type: 'app' });
+    expect(inline).toBeDefined();
+    expect(inline).not.toHaveProperty('queueAfterActiveTurn');
+    expect(inline.content).toContain('Stop and rebase first');
+    expect(inline.content).not.toContain('@steer');
+
+    // A rendered display name may contain spaces; its exact mention name is stripped.
+    const spaced = await send('om_bot_spaced_steer', '@_user_1 @steer use the new API', { openId: 'ou_peer_bot', type: 'app' },
+      [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target' } }]);
+    expect(spaced).toBeDefined();
+    expect(spaced).not.toHaveProperty('queueAfterActiveTurn');
+    expect(spaced.content).toContain('use the new API');
+    expect(spaced.content).not.toContain('@steer');
+  });
+
+  it('leaves a human message with the same text untouched', async () => {
+    const { send } = await busyOrdinarySession('claude-code');
+    const human = await send('om_human_spaced', '@_user_1 @steer use the new API', { openId: 'ou_owner', type: 'user' },
+      [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target' } }]);
+    expect(human).not.toHaveProperty('queueAfterActiveTurn');
+    expect(human.content).toContain('@steer use the new API');
+  });
+
+  it('keeps a bot message in a serial group on the group rule only', async () => {
+    const { send } = await busyOrdinarySession('claude-code', { serialGroup: true });
+    const serial = await send('om_serial_bot', 'Here is the review result', { openId: 'ou_peer_bot', type: 'app' });
+    expect(serial).toMatchObject({ queueAfterActiveTurn: true, trustedCaller: { senderType: 'bot' } });
+    expect(serial).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('keeps a human follow-up on the CLI busy-input path', async () => {
+    const { send } = await busyOrdinarySession('claude-code');
+
+    const human = await send('om_human_followup', 'Also check the logs', { openId: 'ou_owner', type: 'user' });
+    expect(human).toMatchObject({ trustedCaller: { senderType: 'user' } });
+    expect(human).not.toHaveProperty('queueAfterActiveTurn');
+  });
+
+  it('leaves Codex App, Remote Runner, adopted sessions and durable delivery to their own rules', async () => {
+    const { ds } = await busyOrdinarySession('claude-code');
+    const policy = modules.policy.shouldQueueAfterActiveTurn;
+    const bot = { foreignBotSender: true as const };
+    expect(policy(ds, bot)).toBe(true);
+    expect(policy(ds, {})).toBe(false);
+    expect(policy(ds, { ...bot, botSteerRequested: true })).toBe(false);
+    expect(policy(ds, { ...bot, dispatchAttempt: 1 })).toBe(false);
+    expect(policy({ ...ds, session: { ...ds.session, cliLaunchSnapshot: undefined, cliId: 'codex-app' } }, bot)).toBe(false);
+    expect(policy({ ...ds, initConfig: undefined, session: { ...ds.session, backendType: 'remote-runner' } }, bot)).toBe(false);
+    expect(policy({ ...ds, session: { ...ds.session, cliLaunchSnapshot: undefined, cliId: 'remote-runner' } }, bot)).toBe(false);
+    expect(policy({ ...ds, adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0' } } as typeof ds, bot)).toBe(false);
+  });
+});
+
 describe('confirmation delivery failure', () => {
   // #1456 made the durable XPI driver run only while the XPI switch is on
   // (OFF sweeps staged records); these helper-retry cases exercise that driver.

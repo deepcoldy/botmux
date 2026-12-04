@@ -540,6 +540,18 @@ describe('native startup evidence and real backend exit classification', () => {
 });
 
 describe('pre-ready input receipts', () => {
+  it('keeps the daemon\'s bot→bot marker on the queued input and adds it to nothing else', async () => {
+    const h = harness('claude-code');
+    h.scope.initPromptMaterialized = false;
+    const bot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const handle = loadWorkerMessageHandler('message', h.scope);
+    await handle({ type: 'message', content: 'review result', turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: bot });
+    await handle({ type: 'message', content: 'group fifo', turnId: 'om_serial', queueAfterActiveTurn: true, trustedCaller: bot });
+    expect(h.scope.pendingMessages.map((entry: any) => [entry.turnId, entry.foreignBotInput === true])).toEqual([
+      ['om_bot', true], ['om_serial', false],
+    ]);
+  });
+
   it('does not acknowledge a queued message as committed before init materializes', async () => {
     const h = harness('traex');
     h.scope.initPromptMaterialized = false;
