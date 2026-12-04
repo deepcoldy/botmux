@@ -374,7 +374,6 @@ async function getJson(daemon: OnlineDaemonInfo, path: string, signal?: AbortSig
   });
   return { status: response.status, body };
 }
-
 async function createHeadless(
   daemon: OnlineDaemonInfo,
   input: { title?: string; workingDir?: string; model?: string; reasoningEffort?: ReasoningEffort },
@@ -453,12 +452,45 @@ async function dispatchHeadlessRun(input: {
 async function lookupResult(
   daemon: OnlineDaemonInfo,
   sessionId: string,
-  triggerId?: string,
+  triggerId: string | undefined,
   signal?: AbortSignal,
 ): Promise<TriggerResponse> {
+  return (await fetchTriggerResult(daemon, sessionId, triggerId, signal)).result;
+}
+
+/**
+ * Validate a trigger-result response and normalize it to a trusted
+ * TriggerResponse. A state receipt is only accepted when it is positively
+ * bound to the requested trigger id: every trigger-result state branch
+ * (since the feature shipped in v3.22) echoes the trigger id, so a missing or
+ * different id means the response cannot be attributed to this query and
+ * must fail closed instead of reporting another turn's outcome.
+ */
+function normalizeTriggerResult(status: number, body: any, triggerId: string | undefined): TriggerResponse {
+  const valid = status >= 200 && status < 300 && body?.ok === true
+    && (triggerId === undefined || body?.triggerId === triggerId)
+    && typeof body?.state === 'string'
+    && ['running', 'completed', 'failed', 'interrupted', 'not_found'].includes(body.state);
+  if (valid) return body as TriggerResponse;
+  const diagnostic = body?.ok === false && (triggerId === undefined || body?.triggerId === triggerId) ? body : null;
+  return {
+    ok: false,
+    error: typeof diagnostic?.error === 'string' ? diagnostic.error : `Invalid trigger-result response (HTTP ${status})`,
+    ...(typeof diagnostic?.errorCode === 'string' ? { errorCode: diagnostic.errorCode } : {}),
+    ...(typeof diagnostic?.message === 'string' ? { message: diagnostic.message } : {}),
+    ...(diagnostic?.triggerId === triggerId ? { triggerId } : {}),
+  };
+}
+
+async function fetchTriggerResult(
+  daemon: OnlineDaemonInfo,
+  sessionId: string,
+  triggerId: string | undefined,
+  signal?: AbortSignal,
+): Promise<{ status: number; result: TriggerResponse }> {
   const suffix = triggerId ? `?triggerId=${encodeURIComponent(triggerId)}` : '';
-  const response = await getJson(daemon, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, signal);
-  return response.body as TriggerResponse;
+  const { status, body } = await getJson(daemon, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, signal);
+  return { status, result: normalizeTriggerResult(status, body, triggerId) };
 }
 
 async function waitResult(
@@ -468,6 +500,8 @@ async function waitResult(
   timeoutMs: number,
 ): Promise<TriggerResponse & { timedOut?: boolean }> {
   const deadline = Date.now() + timeoutMs;
+  // One overall deadline covers every query (headers + body) and the pauses
+  // between queries; the abort signal also tears down a stuck request.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(0, timeoutMs));
   let latest: TriggerResponse = { ok: false, triggerId };
@@ -475,23 +509,39 @@ async function waitResult(
   try {
     for (;;) {
       if (controller.signal.aborted || Date.now() >= deadline) return timedOut();
-      latest = await lookupResult(daemon, sessionId, triggerId, controller.signal);
+      let status: number;
+      try {
+        const fetched = await fetchTriggerResult(daemon, sessionId, triggerId, controller.signal);
+        status = fetched.status;
+        latest = fetched.result;
+      } catch (error) {
+        if (controller.signal.aborted) return timedOut();
+        throw error;
+      }
       if (controller.signal.aborted || Date.now() >= deadline) return timedOut();
-      if (!latest.ok || (latest.state && latest.state !== 'running')) return latest;
-      await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(0, deadline - Date.now()))));
+      const transient = status === 408 || status === 429 || status >= 500;
+      const terminal = latest.ok === true && typeof latest.state === 'string' && latest.state !== 'running';
+      if (terminal) return latest;
+      // A definitive error or an unverifiable receipt stops immediately; only
+      // the still-running state and retryable HTTP failures keep polling.
+      if (!latest.ok && !transient) return latest;
+      if (Date.now() >= deadline) return timedOut();
+      await new Promise(resolve => setTimeout(resolve, Math.min(1000, Math.max(50, deadline - Date.now()))));
     }
-  } catch (error) {
-    if (controller.signal.aborted) return timedOut();
-    throw error;
   } finally {
     clearTimeout(timer);
   }
 }
 
 function resultExitCode(result: TriggerResponse & { timedOut?: boolean }): number {
-  return !result.ok || result.timedOut || result.state === 'failed' || result.state === 'not_found' ? 1 : 0;
+  // Timeout is a non-success for an automation waiting on a turn (#4368);
+  // interrupted/failed/not_found and any unverifiable receipt are failures
+  // too (#4219). A single `result` read of `running` has no timedOut flag
+  // and still exits 0 so callers can observe the state themselves.
+  return !result.ok || result.timedOut
+    || result.state === 'failed' || result.state === 'not_found' || result.state === 'interrupted'
+    ? 1 : 0;
 }
-
 function compactSession(record: HeadlessSessionRecord): Record<string, unknown> {
   return {
     id: record.id,
@@ -601,7 +651,9 @@ export async function cmdHeadless(args: readonly string[]): Promise<number> {
         return 1;
       }
       if (parsed.wait) {
-        const result = await waitResult(daemon, record.sessionId, queued.triggerId, parsed.timeoutMs);
+        const result = queued.triggerId
+          ? await waitResult(daemon, record.sessionId, queued.triggerId, parsed.timeoutMs)
+          : { ok: false, error: 'trigger accepted without a trigger id; result cannot be verified' };
         if (parsed.json) printJson({ ok: resultExitCode(result) === 0, created, trigger: queued, result });
         else printResult(result, false);
         return resultExitCode(result);
