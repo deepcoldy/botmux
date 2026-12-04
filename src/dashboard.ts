@@ -1143,7 +1143,8 @@ const sessionPresentation = createSessionPresentationCoordinator(aggregator, asy
       `/api/sessions/${encodeURIComponent(String(row.sessionId))}/workspace${options.force ? '?force=1' : ''}`,
       { signal: AbortSignal.timeout(10_000) });
     if (!response.ok) return null; // Older daemons remain usable without metadata.
-    const body = await response.json() as { workingDir?: string; workspace?: WorkspaceMetadata };
+    const body = await response.json() as { workingDir?: string; backendType?: string | null; workspace?: WorkspaceMetadata };
+    if (body.backendType !== undefined && body.backendType !== (row.backendType ?? null)) return null;
     return body.workingDir === row.workingDir ? body.workspace ?? null : null;
   });
 const groupsMatrixSnapshot = createGroupsMatrixSnapshot(buildGroupsMatrix, {
