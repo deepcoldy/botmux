@@ -43,7 +43,10 @@ describe('quotaFallbackChain config', () => {
     expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'thread' }, CLAUDE_BOT))
       .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps } });
     expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'group' }, CLAUDE_BOT))
-      .toEqual({ error: expect.stringMatching(/quotaFallbackChain\.notice/) });
+      .toEqual({
+        config: { enabled: true, kinds: ['usage', 'rate'], steps },
+        warning: expect.stringMatching(/quotaFallbackChain\.notice .*using thread/),
+      });
   });
 
   it.each([
@@ -60,6 +63,26 @@ describe('quotaFallbackChain config', () => {
     const result = normalizeQuotaFallbackChainConfig({ enabled: true, steps }, CLAUDE_BOT);
     expect(result.config).toBeUndefined();
     expect(result.error).toMatch(error);
+  });
+
+  it('keeps the chain from bots.json when only its notice is misspelled', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'quota-chain-notice-'));
+    const path = join(dir, 'bots.json');
+    const previous = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = path;
+      writeFileSync(path, JSON.stringify([
+        { larkAppId: 'cli_chainnotice', larkAppSecret: 'fixture', cliId: 'claude-code',
+          quotaFallbackChain: { enabled: true, steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }], notice: 'owner-dm' } },
+      ]));
+      expect(loadBotConfigs().map(bot => bot.quotaFallbackChain)).toEqual([
+        { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }] },
+      ]);
+    } finally {
+      if (previous === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('loads a valid chain from bots.json and disables an invalid one as a unit', () => {

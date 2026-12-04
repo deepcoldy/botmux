@@ -486,7 +486,7 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
     const title = ds.session.title?.trim();
     const dm = title ? `${t('worker.quota_chain.owner_dm_context', { title }, locale)}\n${text}` : text;
     trigger.notifyOwner(dm).catch(error => {
-      logger.debug(`${tagged}: owner notice failed: ${error instanceof Error ? error.message : String(error)}`);
+      logger.warn(`${tagged}: owner notice failed (${text.slice(0, 60)}): ${error instanceof Error ? error.message : String(error)}`);
     });
   };
   const previous = ds.quotaFallbackChainRetries;

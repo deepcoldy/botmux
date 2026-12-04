@@ -52,8 +52,8 @@ export interface QuotaFallbackChainBot {
 }
 
 export type QuotaFallbackChainNormalization =
-  | { config: QuotaFallbackChainConfig; error?: undefined }
-  | { config?: undefined; error?: string };
+  | { config: QuotaFallbackChainConfig; error?: undefined; warning?: string }
+  | { config?: undefined; error?: string; warning?: undefined };
 
 function knownCliId(value: unknown): CliId | undefined {
   if (typeof value !== 'string') return undefined;
@@ -82,10 +82,12 @@ export function normalizeQuotaFallbackChainConfig(
   const normalizedKinds = normalizeQuotaFallbackKinds(value.kinds, 'quotaFallbackChain');
   if ('error' in normalizedKinds) return { error: normalizedKinds.error };
 
-  if (value.notice !== undefined && value.notice !== null
-    && !QUOTA_FALLBACK_NOTICES.includes(value.notice as QuotaFallbackNotice)) {
-    return { error: `quotaFallbackChain.notice must be one of ${QUOTA_FALLBACK_NOTICES.join(', ')}` };
-  }
+  // Only decides where notices go: an unknown value falls back to `thread`
+  // instead of disabling the whole chain.
+  const warning = value.notice !== undefined && value.notice !== null
+    && !QUOTA_FALLBACK_NOTICES.includes(value.notice as QuotaFallbackNotice)
+    ? `quotaFallbackChain.notice must be one of ${QUOTA_FALLBACK_NOTICES.join(', ')}; using thread`
+    : undefined;
   const notice = value.notice === 'owner_dm' || value.notice === 'off' ? value.notice : undefined;
 
   if (!Array.isArray(value.steps) || value.steps.length === 0) {
@@ -128,7 +130,10 @@ export function normalizeQuotaFallbackChainConfig(
     steps.push(model ? { cliId, model } : { cliId });
     previous = { cliId, model };
   }
-  return { config: { enabled: true, kinds: normalizedKinds.kinds, steps, ...(notice ? { notice } : {}) } };
+  return {
+    config: { enabled: true, kinds: normalizedKinds.kinds, steps, ...(notice ? { notice } : {}) },
+    ...(warning ? { warning } : {}),
+  };
 }
 
 /** The step a session moves to after a limit of `kind`, if the chain has one. */

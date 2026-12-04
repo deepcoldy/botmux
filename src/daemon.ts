@@ -38542,7 +38542,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     notifyOwner: async (appId, content) => {
       const owner = resolveWorkerAdmissionOwner(appId, { getBot, getOwnerOpenId });
       if (!owner) {
-        logger.warn(`[backend-outage] no owner to send the outage summary to for ${appId}`);
+        logger.warn(`[owner-dm] no owner for ${appId}`);
         return;
       }
       await sendUserMessage(appId, owner, content, 'text', undefined, { timeoutMs: 10_000 });

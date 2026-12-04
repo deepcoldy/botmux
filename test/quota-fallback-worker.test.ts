@@ -485,6 +485,7 @@ describe('same-bot quota fallback chain wiring', () => {
   function setupChain(
     sessionReply: ReturnType<typeof vi.fn>,
     startSwitch: (ds: DaemonSession, trigger: any) => boolean,
+    notifyOwner?: ReturnType<typeof vi.fn>,
   ): void {
     initWorkerPool({
       sessionReply,
@@ -492,6 +493,7 @@ describe('same-bot quota fallback chain wiring', () => {
       getActiveCount: () => 1,
       closeSession: vi.fn(),
       startQuotaFallbackChainSwitch: startSwitch,
+      ...(notifyOwner ? { notifyOwner } : {}),
     } as any);
   }
 
@@ -507,8 +509,9 @@ describe('same-bot quota fallback chain wiring', () => {
 
   it('hands a limited edge to the chain before the owner notice and backup-bot handoff', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
-    const chain = vi.fn(() => true);
-    setupChain(sessionReply, chain);
+    const chain = vi.fn((..._args: any[]) => true);
+    const notifyOwner = vi.fn(async () => {});
+    setupChain(sessionReply, chain, notifyOwner);
     const worker = fakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
     __testOnly_setupWorkerHandlers(ds, worker);
@@ -518,6 +521,8 @@ describe('same-bot quota fallback chain wiring', () => {
 
     expect(chain).toHaveBeenCalledTimes(1);
     expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'rate', transient: false, sourceTurnId: TURN, worker });
+    await chain.mock.calls[0]![1].notifyOwner('x');
+    expect(notifyOwner).toHaveBeenCalledWith(SOURCE, 'x');
     expect(sessionReply.mock.calls.filter(call => String(call[1]).includes('<at id=ou_owner>'))).toHaveLength(0);
     expect(fallbackReplies(sessionReply)).toHaveLength(0);
   });
@@ -641,8 +646,9 @@ describe('same-bot quota fallback chain wiring', () => {
 
   it('treats a TraeX quota failure terminal as a usage limit', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
-    const chain = vi.fn(() => true);
-    setupChain(sessionReply, chain);
+    const chain = vi.fn((..._args: any[]) => true);
+    const notifyOwner = vi.fn(async () => {});
+    setupChain(sessionReply, chain, notifyOwner);
     const worker = fakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
     __testOnly_setupWorkerHandlers(ds, worker);
@@ -655,6 +661,8 @@ describe('same-bot quota fallback chain wiring', () => {
 
     expect(chain).toHaveBeenCalledTimes(1);
     expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'usage', sourceTurnId: TURN, worker });
+    await chain.mock.calls[0]![1].notifyOwner('x');
+    expect(notifyOwner).toHaveBeenCalledWith(SOURCE, 'x');
   });
 
   it('hands a TraeX quota terminal to the backup bot when the chain declines', async () => {

@@ -186,7 +186,7 @@ With `quotaFallbackChain`, when a session hits a quota limit the same bot moves 
 | `enabled` | Only `true` turns it on |
 | `kinds` | `usage` (usage cap) and/or `rate` (rate limit); both if omitted. Claude Code quota exhaustion is only recognized as `rate`, so with `usage` alone Claude never switches |
 | `steps` | Ordered switch steps, each with a `cliId`; omit `model` to use that CLI's default model. A step that stays on the same CLI must name a model |
-| `notice` | Where the same-CLI retry and successful switch notices go: `thread` (default) posts in the current topic; `owner_dm` only DMs the bot owner (see `ownerOpenId`) and posts nothing in the topic; `off` only logs. The switch itself is unaffected, and a failed switch that needs a resend is still reported in the topic. Use it to keep quota and model-switch notices out of shared groups |
+| `notice` | Where the same-CLI retry and successful switch notices go: `thread` (default) posts in the current topic; `owner_dm` only DMs the bot owner (see `ownerOpenId`) and posts nothing in the topic; `off` only logs. An unknown value logs a warning and falls back to `thread`; the chain stays on. The switch itself is unaffected, and a failed switch that needs a resend is still reported in the topic. Use it to keep quota and model-switch notices out of shared groups |
 
 Good to know:
 
