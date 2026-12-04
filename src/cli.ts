@@ -17071,6 +17071,10 @@ async function cmdSend(
     // "获取群组中其他机器人和用户@当前机器人的消息"权限），不再走任何本地
     // 转发——botmux 历史上为绕过 Lark 不投递跨 bot 事件搞过 signal-file，
     // 那套已经在该权限上线后整体下线。
+    // Capture explicit --mention/--mention-back targets before prose expansion.
+    // If live bot membership is unavailable, these are the ids for which a
+    // footer-only fallback would otherwise report success without waking anyone.
+    const explicitMentionOpenIds = new Set(mentions.map(mention => mention.open_id));
     try {
       // --no-mention 显式不 @ 任何人：跳过正文 @BotName 的自动注入，否则正文里
       // 出现的 @名字 仍会被注入成 <at>，破坏 --no-mention 语义、还可能误触发对方
@@ -17109,8 +17113,54 @@ async function cmdSend(
     } catch { /* best-effort */ }
 
     const knownBotOpenIds = knownBotOpenIdsFromCrossRef(crossRef, botEntries, appId);
+    // Explicit --mention targets are executable dispatches and must render in
+    // the body even when the local cross-ref is incomplete. Read the live group
+    // bot membership exactly once: the same snapshot drives body placement and
+    // coordinator-topic filtering, so two disagreeing reads cannot drop a target.
+    const bodyBotOpenIds = new Set(knownBotOpenIds);
+    let liveBotOpenIds: string[] | undefined;
+    let liveBotMembershipError: unknown;
+    let liveBotMembershipFailed = false;
+    try {
+      const { listCurrentChatBotMembers } = await import('./im/lark/client.js');
+      liveBotOpenIds = (await listCurrentChatBotMembers(appId, targetChatId))
+        .map(bot => bot.openId).filter((id): id is string => Boolean(id));
+      for (const openId of liveBotOpenIds) bodyBotOpenIds.add(openId);
+    } catch (error) {
+      liveBotMembershipFailed = true;
+      liveBotMembershipError = error;
+    }
     const topicRoot = threadRootForReachability(reachabilityTarget);
     const coordinator = !!topicRoot && dispatchReg[topicRoot]?.orchAppId === appId && dispatchReg[topicRoot]?.targetChatId === targetChatId;
+    const dispatchTopicRoot = sendTarget.mode === 'thread' ? sendTarget.rootMessageId : undefined;
+    const dispatchDispatcherAppId = dispatchTopicRoot
+      && !sendInto && !sendTopLevel && !overrideChatId
+      ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
+      : undefined;
+    const unprovenExplicit = [...explicitMentionOpenIds].filter(openId =>
+      !knownBotOpenIds.has(openId)
+      && !(openId === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
+    if (unprovenExplicit.length > 0 && (dispatchDispatcherAppId || (coordinator && liveBotMembershipFailed))) {
+      // Live membership proves only that the target is SOME bot, never that it is
+      // NOT the dispatcher named by the signed binding. In a verified dispatch
+      // topic an unproven explicit target therefore fails before sending. The
+      // same rule protects coordinator topics when their live snapshot is absent.
+      const reason = liveBotMembershipFailed
+        ? ` 实时成员名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
+        : '';
+      console.error(
+        `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
+        + `（${unprovenExplicit.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
+        + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
+      );
+      process.exit(1);
+    }
+    if (liveBotMembershipFailed) {
+      // Outside coordinator/verified-dispatch topics an explicit target is
+      // intentional even when bot-ness is unknown. Keep it executable in the
+      // body rather than emitting a footer-only card the receiver suppresses.
+      for (const openId of unprovenExplicit) bodyBotOpenIds.add(openId);
+    }
     const allowedHumanOpenIds = new Set<string>();
     if (topicRoot && coordinator && !noMention) {
       try {
@@ -17122,12 +17172,11 @@ async function cmdSend(
       } catch { /* no readable active binding → keep the original scrub */ }
     }
     const topicMentions = await resolveCoordinatorTopicMentions({ silent: !!topicRoot && coordinator,
-      knownBotOpenIds, allowedHumanOpenIds, mentions, text, card: customCard,
-      listChatBotOpenIds: async () => {
-        // 只认飞书实时的群 Bot 成员接口：/introduce、/grant 记下的"观察到的 Bot"可能其实是真人。
-        const { listCurrentChatBotMembers } = await import('./im/lark/client.js');
-        return (await listCurrentChatBotMembers(appId, targetChatId)).map(bot => bot.openId).filter(Boolean);
-      } });
+      knownBotOpenIds: bodyBotOpenIds, allowedHumanOpenIds, mentions, text, card: customCard,
+      // Reuse the one snapshot above. If it failed, unresolved explicit targets
+      // already failed closed; raw card/text mentions still retain the original
+      // conservative coordinator filtering rather than issuing a second request.
+      listChatBotOpenIds: async () => liveBotOpenIds ?? [] });
     const droppedNotice = droppedTopicMentionsNotice(topicMentions.dropped, mentions);
     if (droppedNotice) console.error(droppedNotice);
 
@@ -17151,17 +17200,16 @@ async function cmdSend(
     //    this CLI never mints signing authority.
     // The binding is signed per root, so a root that verifies IS this topic: look
     // it up with the root the message actually lands on, never the session's.
-    const dispatchTopicRoot = sendTarget.mode === 'thread' ? sendTarget.rootMessageId : undefined;
-    const dispatchDispatcherAppId = dispatchTopicRoot
-      && !sendInto && !sendTopLevel && !overrideChatId
-      ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
-      : undefined;
     if (dispatchDispatcherAppId && dispatchTopicRoot) {
       const addressedMentions = withoutDispatchDispatcherAddressing({
         dispatcherAppId: dispatchDispatcherAppId,
         entries: botEntries, crossRef, selfAppId: appId,
         mentionIds: mentions.map(mention => mention.open_id),
-      });
+      }).filter(openId =>
+        // The current reply target is per-turn identity evidence independent of
+        // the learned cross-ref. Unless explicitly human, do not promote that
+        // possible dispatcher into a body @ inside the verified dispatch topic.
+        openId !== replyTargetSenderOpenId || replyTargetSenderIsBot === false);
       // 派单 Bot 在本话题里已有会话时照常寻址：@ 落到这个现有会话，不会另起无上下文会话。
       // 只在这条消息确实 @ 了派单 Bot 时才读会话，且读此刻的状态而不是前段的 allSessions
       // （那份快照读在图片上传等等待之前）
@@ -17212,6 +17260,24 @@ async function cmdSend(
       const inlineResult = applyInlineMentionsToCard(customCard, mentions);
       customCardUsedIds = inlineResult.usedIds;
       customCard = inlineResult.card;
+      // A known bot's explicit --mention is an executable dispatch, not footer
+      // chrome. Put any not already named in the prose at the start of the body;
+      // receivers can then distinguish it from an automatic reply's implicit
+      // footer recipient. Invalid custom-card shapes keep the old footer path,
+      // whose validation below still reports the schema error. Repeated
+      // --mention args for the same open_id render exactly one body @.
+      const bodyBotMentions = [...new Map(mentions
+        .filter(mention =>
+          bodyBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id))
+        .map(mention => [mention.open_id, mention] as const))
+        .values()];
+      const customBody = customCard.body as { elements?: unknown } | undefined;
+      if (bodyBotMentions.length > 0 && customCard.schema === '2.0' && Array.isArray(customBody?.elements)) {
+        const content = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
+        customCard = { ...customCard, body: { ...customBody,
+          elements: [{ tag: 'markdown', content }, ...customBody.elements as unknown[]] } };
+        for (const mention of bodyBotMentions) customCardUsedIds.add(mention.open_id);
+      }
       const mentionFooter = orderedFooterRecipients({
         sendTo: footerAddressing.sendTo,
         mentionIds: mentions.map(m => m.open_id),
@@ -17381,12 +17447,27 @@ async function cmdSend(
       const layoutHeader = replyLayout
         ? buildReplyLayoutHeader(replyLayout, layoutBody.heading, replyStyle)
         : undefined;
-      const { text: md, usedIds } = customCard
+      const inlineLayoutMentions = customCard
         ? { text: '', usedIds: customCardUsedIds }
         : applyInlineMentions(layoutBody.markdown, mentions);
-      // Non-inlined mentions are no longer dangled as a trailing @ block at the
-      // body bottom — they're consolidated onto the footer `发送给：` line below
-      // (human addressee first, then explicit targets). See orderedFooterRecipients.
+      // Dedupe by open_id (first occurrence wins) so repeated --mention args
+      // do not render the same bot @ twice in the body prefix.
+      const bodyBotMentions = customCard ? [] : [...new Map(mentions
+        .filter(mention =>
+          bodyBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
+        .map(mention => [mention.open_id, mention] as const))
+        .values()];
+      const bodyBotPrefix = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
+      const md = bodyBotPrefix
+        ? `${bodyBotPrefix}${inlineLayoutMentions.text ? ` ${inlineLayoutMentions.text}` : ''}`
+        : inlineLayoutMentions.text;
+      const usedIds = new Set(inlineLayoutMentions.usedIds);
+      for (const mention of bodyBotMentions) usedIds.add(mention.open_id);
+      // Explicit bot targets stay in the body; `usedIds` removes them from the
+      // footer whether they were named in prose or prefixed above. Human
+      // addressees retain the existing footer rendering.
+      // Non-inlined human mentions remain consolidated on the footer `发送给：`
+      // line below. See orderedFooterRecipients.
 
       // Resolve image placeholders into card elements. A single-index
       // `![alt](img:N)` inlines a full-width image; a grouped `![](img:0,1[,2…])`
@@ -17419,9 +17500,9 @@ async function cmdSend(
       // default botmux, '' → suppressed, else custom). Only attached to final
       // replies (or top-level broadcasts); interim sends (progress / auxiliary)
       // omit brand to avoid noisy repeated signatures across turns.
-      // All real mentions land on one footer line: human addressee first, then
-      // explicit @ targets (incl. handoff bots), then cc. Ids already inlined in
-      // the body prose are skipped. Top-level publish keeps sendTo empty.
+      // All remaining real mentions land on one footer line. Explicit bot
+      // targets were already rendered in the body above; human addressees and
+      // other non-inlined recipients keep the existing footer presentation.
       const footerRecipients = orderedFooterRecipients({
         sendTo: footerAddressing.sendTo,
         mentionIds: mentions.map(m => m.open_id),
