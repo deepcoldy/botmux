@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useId, useState, type ReactNode } from 'react';
 import type { WorkspaceAgentsSnapshot } from '../../services/bot-workspace-agents.js';
 import { workspaceAgentsSaveContent } from '../../services/workspace-agents-format.js';
-import { Html, InfoTip, LoadingState, OverflowText, RefreshIconButton } from './dashboard-components.js';
+import { FieldTitle, Html, InfoTip, LoadingState, OverflowText, RefreshIconButton } from './dashboard-components.js';
 import { sendJson } from './dashboard-api.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { confirm } from './confirm-modal.js';
@@ -44,7 +44,7 @@ export function WorkspaceAgentsEditor(props: { appId: string; autoWorktree?: boo
   const openHosted = useContext(OpenWorkspaceAgentsContext);
   const [open, setOpen] = useState(false);
   return <section className="bd-section">
-    <h3 className="bd-section-title">{tr('workspaceAgents.title')} <InfoTip>{tr('workspaceAgents.help')}</InfoTip></h3>
+    <h3 className="bd-section-title"><FieldTitle help={tr('workspaceAgents.help')}>{tr('workspaceAgents.title')}</FieldTitle></h3>
     <div className="workspace-agents-entry">
     <button type="button" data-action="open-workspace-agents"
       onClick={() => { if (openHosted) openHosted({ appId: props.appId, autoWorktree: props.autoWorktree }); else setOpen(true); }}>{tr('workspaceAgents.open')}</button>
