@@ -1,4 +1,4 @@
-import type { OncallGroupPolicy } from './oncall-group-policy.js';
+import { hasOncallGroupChat, type OncallGroupPolicy } from './oncall-group-policy.js';
 import type { OncallPrivateIntake } from './oncall-private-intake.js';
 
 export interface PrivateOncallAccessSubject {
@@ -38,7 +38,7 @@ export async function evaluatePrivateOncallAccess(
     return { allowed: false, reason: 'identity' };
   }
   const group = intake.groupChatId;
-  if (!deps.policy?.chatIds.includes(group)) return { allowed: false, reason: 'policy' };
+  if (!hasOncallGroupChat(deps.policy, group)) return { allowed: false, reason: 'policy' };
   const groupTalk = deps.evaluateTalk(source.appId, group, subject.openId, undefined, subject.unionId, 'group');
   if (!groupTalk.allowed) return { allowed: false, reason: 'group_talk' };
   const dmTalk = deps.evaluateTalk(source.appId, source.chatId, subject.openId, undefined, subject.unionId, 'p2p');

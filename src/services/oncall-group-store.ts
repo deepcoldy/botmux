@@ -25,6 +25,10 @@ export interface OncallGroupSource {
   publicQuestionId?: string;
 }
 
+export function sourceGroupChatId(source: Pick<OncallGroupSource, 'chatId' | 'privateIntake'>): string {
+  return source.privateIntake?.groupChatId ?? source.chatId;
+}
+
 export function oncallSourceEnabled(policy: OncallGroupPolicy | undefined, source: Pick<OncallGroupSource, 'chatId' | 'privateIntake'>): boolean {
   // An already delivered DM keeps its private route when group intake changes.
   // Revoking the feature or the originating group's authorization still applies.

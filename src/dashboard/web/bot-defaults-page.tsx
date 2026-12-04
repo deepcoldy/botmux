@@ -35,7 +35,7 @@ import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminde
 import type { OncallPresetOptions } from '../../services/oncall-preset-options.js';
 import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../core/passthrough-commands.js';
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
-import type { OncallGroupPolicy } from '../../services/oncall-group-policy.js';
+import type { OncallCustomFormMode, OncallFlowMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides, OncallRouteRule } from '../../services/oncall-group-policy.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
@@ -1945,40 +1945,170 @@ function OncallIdentitySettings(props: { source: 'bot' | 'shared'; draft: Oncall
   </div>;
 }
 
-function OncallBasicSettings(props: { draft: OncallBasicDraft; busy: boolean; connectionPending: boolean;
-  onTargetChange: (target: OncallGroupBusinessTarget) => void; onSecretChange: (secret: string) => void; onCheck: () => void }) {
+type OncallRouteMeta = { tenantName?: string; connectionOk?: boolean; connectionError?: string };
+
+type OncallRuleDraft = {
+  id: string;
+  name: string;
+  chatIds: string[];
+  privateIntakeChatIds: string[];
+  target: OncallGroupBusinessTarget;
+  flowMode: OncallFlowMode;
+  overrides?: OncallRouteOverrides;
+};
+
+function hasRuleOverrides(overrides?: OncallRouteOverrides): boolean {
+  if (!overrides) return false;
+  return overrides.forwardMode !== undefined
+    || overrides.formDisplay !== undefined
+    || overrides.customFormMode !== undefined
+    || overrides.button?.timing !== undefined
+    || overrides.button?.minTurns !== undefined;
+}
+
+function countRuleOverrides(overrides?: OncallRouteOverrides): number {
+  if (!overrides) return 0;
+  let count = 0;
+  if (overrides.forwardMode !== undefined) count++;
+  if (overrides.formDisplay !== undefined) count++;
+  if (overrides.customFormMode !== undefined) count++;
+  if (overrides.button?.timing !== undefined) count++;
+  if (overrides.button?.minTurns !== undefined) count++;
+  return count;
+}
+
+function canonicalUiFormDisplay(value: string | undefined): OncallFormDisplay | undefined {
+  return value === 'private_card' ? 'thread_card' : value as OncallFormDisplay | undefined;
+}
+
+function cleanRuleOverrides(overrides?: OncallRouteOverrides): OncallRouteOverrides | undefined {
+  if (!overrides) return undefined;
+  const next: OncallRouteOverrides = {};
+  if (overrides.forwardMode !== undefined) next.forwardMode = overrides.forwardMode;
+  const formDisplay = canonicalUiFormDisplay(overrides.formDisplay);
+  if (formDisplay !== undefined) next.formDisplay = formDisplay;
+  if (overrides.customFormMode !== undefined) next.customFormMode = overrides.customFormMode;
+  const timing = overrides.button?.timing;
+  const minTurns = overrides.button?.minTurns;
+  if (timing !== undefined || minTurns !== undefined) {
+    next.button = { ...(timing !== undefined ? { timing } : {}), ...(minTurns !== undefined ? { minTurns } : {}) };
+  }
+  return Object.keys(next).length ? next : undefined;
+}
+
+function defaultOncallPolicy(policy?: OncallGroupPolicy | null): OncallGroupPolicy {
+  if (!policy) return { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } };
+  const formDisplay = canonicalUiFormDisplay(policy.formDisplay);
+  const routes = policy.routes?.map(route => {
+    const cleaned = cleanRuleOverrides(route.overrides);
+    return cleaned === route.overrides ? route : { ...route, ...(cleaned ? { overrides: cleaned } : { overrides: undefined }) };
+  });
+  return {
+    ...policy,
+    ...(formDisplay !== undefined ? { formDisplay } : {}),
+    ...(routes ? { routes } : {}),
+  };
+}
+
+function rulesFromPolicy(policy: OncallGroupPolicy, fallbackTarget: OncallGroupBusinessTarget): OncallRuleDraft[] {
+  if (policy.routes?.length) {
+    return policy.routes.map(route => ({
+      id: route.id,
+      name: route.name ?? '',
+      chatIds: [...route.chatIds],
+      privateIntakeChatIds: [...(route.privateIntakeChatIds ?? [])],
+      target: { ...route.target },
+      flowMode: route.flowMode,
+      overrides: cleanRuleOverrides(route.overrides),
+    }));
+  }
+  return [{
+    id: 'rule_1',
+    name: '',
+    chatIds: [...policy.chatIds],
+    privateIntakeChatIds: [...(policy.privateIntakeChatIds ?? [])],
+    target: { ...fallbackTarget },
+    flowMode: policy.flowMode ?? 'direct',
+  }];
+}
+
+function nextRuleId(rules: OncallRuleDraft[]): string {
+  const used = new Set(rules.map(rule => rule.id));
+  let n = rules.length + 1;
+  while (used.has(`rule_${n}`)) n++;
+  return `rule_${n}`;
+}
+
+function buildPolicyFromRules(base: OncallGroupPolicy, rules: OncallRuleDraft[]): OncallGroupPolicy {
+  const normalizedRules = rules.length ? rules : [{
+    id: 'rule_1', name: '', chatIds: [], privateIntakeChatIds: [], target: { tenantId: 0 }, flowMode: base.flowMode ?? 'classify',
+  }];
+  const singleLegacy = normalizedRules.length === 1 && !hasRuleOverrides(normalizedRules[0].overrides);
+  const { routes: _oldRoutes, ...rest } = base;
+  if (singleLegacy) {
+    const only = normalizedRules[0];
+    return {
+      ...rest,
+      chatIds: [...only.chatIds],
+      privateIntakeChatIds: only.privateIntakeChatIds.length ? [...only.privateIntakeChatIds] : undefined,
+      flowMode: only.flowMode,
+    };
+  }
+  const routes: OncallRouteRule[] = normalizedRules.map(rule => {
+    const overrides = cleanRuleOverrides(rule.overrides);
+    const trimmedName = rule.name.trim();
+    return {
+      id: rule.id,
+      ...(trimmedName ? { name: trimmedName } : {}),
+      chatIds: [...rule.chatIds],
+      ...(rule.privateIntakeChatIds.length ? { privateIntakeChatIds: [...rule.privateIntakeChatIds] } : {}),
+      target: {
+        tenantId: rule.target.tenantId,
+        ...(rule.target.region ? { region: rule.target.region } : {}),
+        ...(rule.target.typeId ? { typeId: rule.target.typeId } : {}),
+      },
+      flowMode: rule.flowMode,
+      ...(overrides ? { overrides } : {}),
+    };
+  });
+  const allChatIds = [...new Set(routes.flatMap(route => route.chatIds))];
+  const allPrivateChatIds = [...new Set(routes.flatMap(route => route.privateIntakeChatIds ?? []))];
+  return {
+    ...rest,
+    chatIds: allChatIds,
+    privateIntakeChatIds: allPrivateChatIds.length ? allPrivateChatIds : undefined,
+    flowMode: routes[0].flowMode,
+    routes,
+  };
+}
+
+function oncallSecretStatusText(draft: OncallBasicDraft): string {
+  if (oncallSecretDirty(draft)) return '待保存';
+  if (draft.credentialActive) return '已配置 · 当前可用';
+  if (draft.secretConfigured === true) return '已保存 · 待加载';
+  if (draft.secretConfigured === null) return '无法确认凭据状态';
+  return '尚未配置';
+}
+
+function OncallServiceSecretFields(props: { draft: OncallBasicDraft; busy: boolean; onSecretChange: (secret: string) => void }) {
   const { draft, busy } = props;
   const secretId = useId();
-  const dirty = oncallTargetDirty(draft);
-  return <details className="bd-oncall-details" open><summary>基础设置</summary>
-    <fieldset className="bd-oncall-fields" disabled={!draft.loaded || busy}>
-      <div className="bd-oncall-grid bd-oncall-basic-grid">
-        <div className="bd-oncall-field">
-          <label><FieldTitle help="填写 Oncall 平台的业务线（租户）ID。保存后会自动读取业务线名称。">业务线 ID</FieldTitle><span className="bd-oncall-required">必需</span>
-            <input name="tenantId" type="number" min={1} step={1} value={draft.target.tenantId || ''} onChange={event => props.onTargetChange({ ...draft.target, tenantId: Number(event.currentTarget.value) })} />
-          </label>
-          <div className="bd-oncall-business-meta" role="status">
-            <span>{draft.loadError ? '配置读取失败' : !draft.loaded ? '读取中…' : dirty ? '保存后读取业务线名称' : draft.tenantName || (draft.savedTarget ? `业务线 ${draft.savedTarget.tenantId}` : '未设置业务线')}</span>
-            {draft.loaded && <><span className="bd-oncall-status" data-state={!props.connectionPending && !dirty && draft.connectionOk === true ? 'ok' : !props.connectionPending && !dirty && draft.connectionOk === false ? 'error' : 'idle'}>{props.connectionPending ? '连接待更新' : dirty ? '待保存' : !draft.connectionReady || !draft.credentialActive ? '待配置' : draft.connectionOk === true ? '连接正常' : draft.connectionOk === false ? '连接异常' : '待检测'}</span>
-              <InfoTip>检测已保存业务线的平台连接。连通成功不代表已验证建群及入群权限。</InfoTip>
-              <button type="button" disabled={busy || props.connectionPending || !draft.savedTarget || dirty || oncallSecretDirty(draft) || !draft.connectionReady || !draft.credentialActive} onClick={props.onCheck}>检测连接</button></>}
-          </div>
-
-        </div>
-        <div className="bd-oncall-field">
-          <label htmlFor={secretId}><FieldTitle help="获取方式：联系 Oncall 平台或服务账号管理员，申请目标业务线访问和建群权限，获取该服务账号的 Service Secret。它不是个人 JWT，也不是 AK/SK 中的 SK。已保存凭据默认以密码圆点显示；修改后点击底部保存，保存后自动生效。">服务凭据</FieldTitle><span className="bd-oncall-required">必需</span>
-            <input id={secretId} name="serviceSecret" type="password" autoComplete="new-password" spellCheck={false} maxLength={8192}
-              value={draft.secret} disabled={busy || draft.secretConfigured === null}
-              placeholder="输入服务账号的 Service Secret"
-              onChange={event => props.onSecretChange(event.currentTarget.value)} />
-          </label>
-          <small className="bd-section-note">{oncallSecretDirty(draft) ? '待保存' : draft.credentialActive ? '已配置 · 当前可用' : draft.secretConfigured === true ? '已保存 · 待加载' : draft.secretConfigured === null ? '无法确认凭据状态' : '尚未配置'}</small>
-        </div>
+  const statusText = oncallSecretStatusText(draft);
+  return <div className="bd-oncall-subgroup">
+    <div className="bd-oncall-subgroup-title">服务凭据（全局共用）</div>
+    <div className="bd-oncall-grid bd-oncall-basic-grid">
+      <div className="bd-oncall-field bd-oncall-field-wide">
+        <label htmlFor={secretId}><FieldTitle help="获取方式：联系 Oncall 平台或服务账号管理员，申请目标业务线访问和建群权限，获取该服务账号的 Service Secret。同一部署下的所有规则共用此凭据；已保存凭据默认以密码圆点显示，修改后点击底部保存生效。">Service Secret</FieldTitle><span className="bd-oncall-required">必需</span>
+          <input id={secretId} name="serviceSecret" type="password" autoComplete="new-password" spellCheck={false} maxLength={8192}
+            value={draft.secret} disabled={!draft.loaded || busy || draft.secretConfigured === null}
+            placeholder="输入服务账号的 Service Secret"
+            onChange={event => props.onSecretChange(event.currentTarget.value)} />
+        </label>
+        <small className="bd-section-note">{statusText}</small>
       </div>
-    </fieldset>
+    </div>
     {draft.loadError && <p className="bd-section-note bd-warn" role="alert">{draft.loadError}。修复后刷新页面重新读取。</p>}
-    {draft.connectionError && <p className="bd-section-note bd-warn">{draft.connectionError}</p>}
-  </details>;
+  </div>;
 }
 
 function OncallPresetSettings(props: { appId: string; target: OncallGroupBusinessTarget; busy: boolean; credentialActive: boolean;
@@ -2024,27 +2154,248 @@ function OncallPresetSettings(props: { appId: string; target: OncallGroupBusines
   </div>;
 }
 
+function OncallRuleCard(props: {
+  appId: string;
+  rule: OncallRuleDraft;
+  index: number;
+  totalRules: number;
+  policyEnabled: boolean;
+  globalDefaults: OncallGroupPolicy;
+  replyCardMode?: string;
+  busy: boolean;
+  basicLoaded: boolean;
+  credentialActive: boolean;
+  connectionReady: boolean;
+  connectionPending: boolean;
+  secretDirty: boolean;
+  targetDirty: boolean;
+  meta?: OncallRouteMeta;
+  savedTargetExists: boolean;
+  presetRevision: number;
+  collapsed: boolean;
+  groupOptions: Array<{ chatId: string; name?: string }>;
+  disabledGroups: Record<string, string>;
+  onToggleCollapse: () => void;
+  onChange: (next: OncallRuleDraft) => void;
+  onPresetValidChange: (valid: boolean) => void;
+  onCheck: () => void;
+  onDuplicate: () => void;
+  onDelete: () => void;
+}) {
+  const { rule, index, totalRules, busy } = props;
+  const fieldPrefix = useId();
+  const multi = totalRules > 1;
+  // A persisted single route may already carry overrides. Keep those settings
+  // visible and editable; clearing the last one still returns to legacy format.
+  const showOverrides = multi || hasRuleOverrides(rule.overrides);
+  const defaultTitle = `规则 ${index + 1}`;
+  const displayTitle = rule.name.trim() || defaultTitle;
+  const meta = props.meta;
+  const statusState = !props.connectionPending && !props.targetDirty && meta?.connectionOk === true
+    ? 'ok'
+    : !props.connectionPending && !props.targetDirty && meta?.connectionOk === false ? 'error' : 'idle';
+  const statusLabel = props.connectionPending ? '连接待更新'
+    : props.targetDirty ? '待保存'
+      : !props.connectionReady || !props.credentialActive ? '待配置'
+        : meta?.connectionOk === true ? '连接正常'
+          : meta?.connectionOk === false ? '连接异常' : '待检测';
+  const tenantDisplay = !props.basicLoaded ? '读取中…'
+    : props.targetDirty ? '保存后读取业务线名称'
+      : meta?.tenantName || (rule.target.tenantId > 0 ? `业务线 ${rule.target.tenantId}` : '未设置业务线');
+  const canCheck = !busy && !props.connectionPending && !props.targetDirty && !props.secretDirty
+    && props.connectionReady && props.credentialActive && rule.target.tenantId > 0
+    && (showOverrides || props.savedTargetExists);
+  const overrideCount = countRuleOverrides(rule.overrides);
+  const forwardLabels: Record<OncallForwardMode, string> = { none: '无', individual: '逐条消息', merge: '聊天记录' };
+  const formLabels: Record<OncallFormDisplay, string> = { thread_card: '群内分类卡', native: '直接打开 Oncall 侧栏' };
+  const customFormLabels: Record<OncallCustomFormMode, string> = { native: '打开侧栏补填', botmux: '优先在分类卡填写' };
+  const timingLabels = { first: '开始处理时', final: '回答完成后' };
+  const defaultForward = props.globalDefaults.forwardMode ?? 'individual';
+  const defaultForm = props.globalDefaults.formDisplay ?? 'native';
+  const defaultCustomForm = props.globalDefaults.customFormMode ?? 'native';
+  const defaultTiming = props.globalDefaults.button?.timing ?? 'final';
+  const defaultMinTurns = props.globalDefaults.button?.minTurns ?? 1;
+  const effectiveFormDisplay = rule.overrides?.formDisplay ?? defaultForm;
+  const updateOverrides = (patch: Partial<OncallRouteOverrides>) => {
+    props.onChange({ ...rule, overrides: cleanRuleOverrides({ ...rule.overrides, ...patch }) });
+  };
+  return <div className="bd-oncall-rule-card" data-collapsed={props.collapsed ? 'true' : 'false'} data-rule-id={rule.id}>
+    <div className="bd-oncall-rule-head">
+      <div className="bd-oncall-rule-head-left">
+        <button type="button" className="bd-oncall-rule-toggle" aria-expanded={!props.collapsed} aria-label={props.collapsed ? `展开${displayTitle}` : `收起${displayTitle}`} onClick={props.onToggleCollapse}>
+          {props.collapsed ? '▶' : '▼'}
+        </button>
+        {multi
+          ? <input type="text" className="bd-oncall-rule-name-input" name={`ruleName-${rule.id}`} maxLength={80} disabled={busy}
+            placeholder={defaultTitle} value={rule.name}
+            onChange={event => props.onChange({ ...rule, name: event.currentTarget.value })} />
+          : <span className="bd-oncall-rule-title">{defaultTitle}</span>}
+        <span className="bd-oncall-rule-summary">
+          {rule.chatIds.length ? `${rule.chatIds.length} 个群` : '未选群'} · {tenantDisplay} · {rule.flowMode === 'classify' ? '先选分类' : '按预设建群'}
+        </span>
+      </div>
+      <div className="bd-oncall-rule-head-actions">
+        {props.basicLoaded && <>
+          <span className="bd-oncall-status" data-state={statusState}>{statusLabel}</span>
+          <InfoTip>检测已保存业务线的平台连接。连通成功不代表已验证建群及入群权限。</InfoTip>
+          <button type="button" disabled={!canCheck} onClick={props.onCheck}>检测连接</button>
+        </>}
+        <button type="button" disabled={busy} onClick={props.onDuplicate}>复制</button>
+        {multi && <button type="button" disabled={busy} onClick={props.onDelete}>删除</button>}
+      </div>
+    </div>
+    {!props.collapsed && <div className="bd-oncall-rule-body">
+      <fieldset className="bd-oncall-settings" disabled={!props.basicLoaded || busy} aria-busy={busy}>
+        <div className="bd-oncall-grid">
+          <div className="bd-oncall-field">
+            <label htmlFor={`${fieldPrefix}-chats`}><FieldTitle help="仅在选定群聊的回答卡片中展示入口；同一群聊只能归属一条路由规则。">适用群聊</FieldTitle></label>
+            <SearchableGroupPicker id={`${fieldPrefix}-chats`} label={`${displayTitle} 生效群`} groups={props.groupOptions} value={rule.chatIds} multiple
+              disabled={busy || !props.policyEnabled} disabledGroups={props.disabledGroups}
+              placeholder="选择生效群" searchPlaceholder="搜索生效群" emptyLabel="暂无匹配群" selectedCountLabel={count => `已选 ${count} 个群`}
+              onChange={value => {
+                const chatIds = value as string[];
+                props.onChange({ ...rule, chatIds, privateIntakeChatIds: rule.privateIntakeChatIds.filter(id => chatIds.includes(id)) });
+              }} />
+          </div>
+          <div className="bd-oncall-field">
+            <label><FieldTitle help="填写 Oncall 平台的业务线（租户）ID。保存后会自动读取业务线名称。">业务线 ID</FieldTitle><span className="bd-oncall-required">必需</span>
+              <input name={index === 0 ? 'tenantId' : `tenantId-${rule.id}`} type="number" min={1} step={1} value={rule.target.tenantId || ''}
+                onChange={event => {
+                  const tenantId = Number(event.currentTarget.value);
+                  const nextTarget = tenantId !== rule.target.tenantId ? { tenantId } : { ...rule.target, tenantId };
+                  props.onPresetValidChange(false);
+                  props.onChange({ ...rule, target: nextTarget });
+                }} />
+            </label>
+            <div className="bd-oncall-business-meta" role="status">
+              <span>{tenantDisplay}</span>
+            </div>
+            {meta?.connectionError && !props.targetDirty && <p className="bd-section-note bd-warn">{meta.connectionError}</p>}
+          </div>
+          <div className="bd-oncall-field bd-oncall-field-wide">
+            <FieldTitle help="先选分类再建群：用户点击转人工后，在表单中选择或确认问题区域、分类，再提交建群。按预设直接建群：使用下方预设的区域和分类，用户无需填写分类，点击转人工后需再次确认才会建群。">建群方式</FieldTitle>
+            <DropdownField dataInput={index === 0 ? 'oncallFlowMode' : `oncallFlowMode-${rule.id}`} ariaLabel="建群方式" disabled={busy} value={rule.flowMode}
+              options={[{ value: 'classify', label: '先选分类再建群', hint: '用户选择问题区域和分类，确认提交后创建人工群' }, { value: 'direct', label: '按预设直接建群', hint: '使用预设的问题区域和分类，用户无需选择' }]}
+              onChange={flowMode => { props.onPresetValidChange(false); props.onChange({ ...rule, flowMode }); }} />
+            <small className="bd-section-note">{rule.flowMode === 'classify' ? '用户点击转人工后，先填写分类，再确认建群。' : '使用下方预设分类，用户确认后创建人工群。'}</small>
+            {rule.flowMode === 'direct' && <OncallPresetSettings key={`${rule.id}-${props.presetRevision}`} appId={props.appId} target={rule.target} busy={busy} credentialActive={props.credentialActive}
+              onValidChange={props.onPresetValidChange} onChange={target => props.onChange({ ...rule, target })} />}
+          </div>
+        </div>
+        <details className="bd-oncall-rule-overrides">
+          <summary>高级选项<span className="bd-oncall-summary-meta">{[
+            rule.privateIntakeChatIds.length ? `仅私聊 ${rule.privateIntakeChatIds.length} 个群` : null,
+            showOverrides && overrideCount ? `覆盖 ${overrideCount} 项交接` : null,
+          ].filter(Boolean).join(' · ') || '默认'}</span></summary>
+          <div className="bd-oncall-subgroup">
+            <div className="bd-oncall-grid">
+              <div className="bd-oncall-field bd-oncall-field-wide">
+                <label htmlFor={`${fieldPrefix}-private`}><FieldTitle help="这些群收到 @ 后只在私聊处理。私聊失败时群内只显示固定提示。转人工仅提交用户填写的信息。">仅私聊处理的群</FieldTitle></label>
+                <SearchableGroupPicker id={`${fieldPrefix}-private`} label={`${displayTitle} 仅私聊处理的群`} groups={props.groupOptions.filter(chat => rule.chatIds.includes(chat.chatId))}
+                  value={rule.privateIntakeChatIds} multiple disabled={busy || !rule.chatIds.length}
+                  placeholder="选择需要保护的群" searchPlaceholder="搜索适用群" emptyLabel="请先选择适用群聊"
+                  selectedCountLabel={count => `已选 ${count} 个群`}
+                  onChange={value => props.onChange({ ...rule, privateIntakeChatIds: value as string[] })} />
+              </div>
+            </div>
+          </div>
+          {showOverrides && <div className="bd-oncall-subgroup">
+            <div className="bd-oncall-subgroup-title">覆盖默认交接与按钮设置</div>
+            <div className="bd-oncall-grid">
+              <div className="bd-oncall-field">
+                <FieldTitle help="覆盖本规则转人工按钮的显示时机。">显示时机</FieldTitle>
+                <DropdownField dataInput={`oncallRuleButtonTiming-${rule.id}`} ariaLabel="规则显示时机" disabled={busy} value={rule.overrides?.button?.timing ?? ''}
+                  options={[
+                    { value: '', label: `沿用全局默认（${timingLabels[defaultTiming]}）` },
+                    { value: 'first', label: '开始处理时', disabled: props.replyCardMode !== 'unified' },
+                    { value: 'final', label: '回答完成后' },
+                  ]}
+                  onChange={value => updateOverrides({ button: { ...rule.overrides?.button, timing: value ? value as 'first' | 'final' : undefined } })} />
+              </div>
+              <label className="bd-oncall-field"><FieldTitle help="留空则沿用全局默认起始轮次。">起始轮次</FieldTitle>
+                <input type="number" min={1} max={100} placeholder={`沿用默认（第 ${defaultMinTurns} 轮）`}
+                  value={rule.overrides?.button?.minTurns ?? ''}
+                  onChange={event => {
+                    const raw = event.currentTarget.value.trim();
+                    updateOverrides({ button: { ...rule.overrides?.button, minTurns: raw ? Number(raw) : undefined } });
+                  }} />
+              </label>
+              {rule.flowMode === 'classify' && <>
+                <div className="bd-oncall-field">
+                  <FieldTitle help="覆盖本规则的分类提单入口。">提单入口</FieldTitle>
+                  <DropdownField dataInput={`oncallRuleFormDisplay-${rule.id}`} ariaLabel="规则提单入口" disabled={busy} value={rule.overrides?.formDisplay ?? ''}
+                    options={[
+                      { value: '', label: `沿用全局默认（${formLabels[defaultForm]}）` },
+                      { value: 'thread_card', label: '群内分类卡（推荐）' },
+                      { value: 'native', label: '直接打开 Oncall 侧栏' },
+                    ]}
+                    onChange={value => updateOverrides({ formDisplay: value ? value as OncallFormDisplay : undefined })} />
+                </div>
+                {effectiveFormDisplay !== 'native' && <div className="bd-oncall-field">
+                  <FieldTitle help="覆盖本规则的自定义字段填写方式。">自定义字段在哪填</FieldTitle>
+                  <DropdownField dataInput={`oncallRuleCustomFormMode-${rule.id}`} ariaLabel="规则自定义字段在哪填" disabled={busy} value={rule.overrides?.customFormMode ?? ''}
+                    options={[
+                      { value: '', label: `沿用全局默认（${customFormLabels[defaultCustomForm]}）` },
+                      { value: 'native', label: '打开侧栏补填' },
+                      { value: 'botmux', label: '优先在分类卡填写' },
+                    ]}
+                    onChange={value => updateOverrides({ customFormMode: value ? value as OncallCustomFormMode : undefined })} />
+                </div>}
+              </>}
+              <div className="bd-oncall-field">
+                <FieldTitle help="覆盖本规则命中群聊的对话交接方式；选择沿用则跟随下方默认交接设置。">对话交接</FieldTitle>
+                <DropdownField dataInput={`oncallRuleForwardMode-${rule.id}`} ariaLabel="规则对话交接" disabled={busy} value={rule.overrides?.forwardMode ?? ''}
+                  options={[
+                    { value: '', label: `沿用全局默认（${forwardLabels[defaultForward]}）` },
+                    { value: 'none', label: '无', hint: '仅创建人工群，不自动转发当前对话' },
+                    { value: 'individual', label: '逐条消息', hint: '按原顺序发送' },
+                    { value: 'merge', label: '聊天记录', hint: '合并展示' },
+                  ]}
+                  onChange={value => updateOverrides({ forwardMode: value ? value as OncallForwardMode : undefined })} />
+              </div>
+            </div>
+          </div>}
+        </details>
+      </fieldset>
+    </div>}
+  </div>;
+}
+
 export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: PatchBot; chats: GroupChat[]; active: boolean }) {
   const tr = useT();
   const [visited, setVisited] = useState(props.active);
   useEffect(() => { if (props.active) setVisited(true); }, [props.active]);
-  const [policy, setPolicy] = useState<OncallGroupPolicy>(props.bot.oncallGroup ?? { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } });
+  const savedPolicy = defaultOncallPolicy(props.bot.oncallGroup);
+  const [policy, setPolicy] = useState<OncallGroupPolicy>(savedPolicy);
+  const [rules, setRules] = useState<OncallRuleDraft[]>(() => rulesFromPolicy(savedPolicy, { tenantId: 0 }));
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [basic, setBasic] = useState<OncallBasicDraft>(emptyOncallBasicDraft);
+  const [routeMeta, setRouteMeta] = useState<Record<string, OncallRouteMeta>>({});
   const [connection, setConnection] = useState<OncallConnectionDraft>(emptyOncallConnection);
   const [identity, setIdentity] = useState<OncallIdentityDraft>(emptyOncallIdentity);
-  const [presetValid, setPresetValid] = useState(false);
+  const [presetValidByRule, setPresetValidByRule] = useState<Record<string, boolean>>({});
   const [presetRevision, setPresetRevision] = useState(0);
-  const groupLabel = useId();
-  const savedPolicy = props.bot.oncallGroup ?? { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } };
+  const [collapsedRules, setCollapsedRules] = useState<Record<string, boolean>>({});
   const latestSavedPolicy = useRef(savedPolicy);
   latestSavedPolicy.current = savedPolicy;
-  useEffect(() => { setPolicy(props.bot.oncallGroup ?? { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } }); }, [props.bot.oncallGroup]);
+  const latestSavedTarget = useRef<OncallGroupBusinessTarget | null>(basic.savedTarget);
+  latestSavedTarget.current = basic.savedTarget;
+
+  useEffect(() => {
+    const next = defaultOncallPolicy(props.bot.oncallGroup);
+    setPolicy(next);
+    setRules(previous => {
+      if (next.routes?.length) return rulesFromPolicy(next, latestSavedTarget.current ?? { tenantId: 0 });
+      const currentTarget = previous[0]?.target ?? latestSavedTarget.current ?? { tenantId: 0 };
+      return rulesFromPolicy(next, currentTarget);
+    });
+  }, [props.bot.oncallGroup]);
+
   useEffect(() => {
     if (!visited || !ui.authed) return;
     let current = true;
-    setBasic(emptyOncallBasicDraft()); setConnection(emptyOncallConnection()); setIdentity(emptyOncallIdentity()); setStatus(null);
+    setBasic(emptyOncallBasicDraft()); setRouteMeta({}); setConnection(emptyOncallConnection()); setIdentity(emptyOncallIdentity()); setStatus(null);
     void Promise.allSettled([
       sendJson('GET', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target`),
       sendJson('GET', '/api/oncall-service-secret'),
@@ -2072,11 +2423,25 @@ export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: Patc
       const target = body.target as OncallGroupBusinessTarget | null;
       const savedSecret = secretResult.status === 'fulfilled' && secretResult.value.ok && typeof secretResult.value.body.secret === 'string'
         ? secretResult.value.body.secret : null;
-      setBasic({ ...emptyOncallBasicDraft(), target: target ?? { tenantId: 0 }, savedTarget: target,
+      const nextBasic: OncallBasicDraft = { ...emptyOncallBasicDraft(), target: target ?? { tenantId: 0 }, savedTarget: target,
         secret: savedSecret ?? '', savedSecret,
         secretConfigured: savedSecret !== null && secretResult.status === 'fulfilled' ? secretResult.value.body.configured === true : null,
         credentialActive: body.credentialActive === true, connectionReady: body.connectionReady === true,
-        connectionOk: body.connectionOk, connectionError: body.connectionError ?? '', tenantName: body.tenantName ?? '', loaded: true });
+        connectionOk: body.connectionOk, connectionError: body.connectionError ?? '', tenantName: body.tenantName ?? '', loaded: true };
+      setBasic(nextBasic);
+      const nextMeta: Record<string, OncallRouteMeta> = { ...(body.routeTargets ?? {}) };
+      if (target?.tenantId) {
+        nextMeta[String(target.tenantId)] = {
+          tenantName: body.tenantName ?? nextMeta[String(target.tenantId)]?.tenantName ?? '',
+          connectionOk: body.connectionOk ?? nextMeta[String(target.tenantId)]?.connectionOk,
+          connectionError: body.connectionError ?? nextMeta[String(target.tenantId)]?.connectionError ?? '',
+        };
+      }
+      setRouteMeta(nextMeta);
+      const currentPolicy = latestSavedPolicy.current;
+      if (!currentPolicy.routes?.length) {
+        setRules(rulesFromPolicy(currentPolicy, target ?? { tenantId: 0 }));
+      }
     }).catch(error => {
       if (!current) return;
       const text = caughtErrorText(error);
@@ -2085,26 +2450,119 @@ export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: Patc
     });
     return () => { current = false; };
   }, [props.bot.larkAppId, visited]);
-  function updateDraft(next: OncallGroupPolicy): void {
-    setPolicy(next);
+
+  function syncDraft(nextBase: OncallGroupPolicy, nextRules: OncallRuleDraft[]): void {
+    const built = buildPolicyFromRules(nextBase, nextRules);
+    setPolicy(built);
+    setRules(nextRules);
+    if (nextRules.length === 1) {
+      setBasic(previous => ({ ...previous, target: nextRules[0].target }));
+    }
     setStatus(null);
   }
-  async function save(next: typeof policy): Promise<void> {
+
+  function updateRule(ruleId: string, nextRule: OncallRuleDraft): void {
+    const nextRules = rules.map(item => item.id === ruleId ? nextRule : item);
+    syncDraft(policy, nextRules);
+  }
+
+  function addRule(): void {
+    const id = nextRuleId(rules);
+    const nextRule: OncallRuleDraft = {
+      id,
+      name: '',
+      chatIds: [],
+      privateIntakeChatIds: [],
+      target: { tenantId: 0 },
+      flowMode: policy.flowMode ?? 'classify',
+    };
+    const nextRules = [...rules, nextRule];
+    setCollapsedRules(previous => ({ ...previous, [id]: false }));
+    syncDraft(policy, nextRules);
+  }
+
+  function duplicateRule(source: OncallRuleDraft, index: number): void {
+    const id = nextRuleId(rules);
+    const baseName = source.name.trim() || `规则 ${index + 1}`;
+    const copy: OncallRuleDraft = {
+      id,
+      name: `${baseName} 副本`,
+      chatIds: [],
+      privateIntakeChatIds: [],
+      target: { ...source.target },
+      flowMode: source.flowMode,
+      overrides: source.overrides ? { ...source.overrides, ...(source.overrides.button ? { button: { ...source.overrides.button } } : {}) } : undefined,
+    };
+    const nextRules = [...rules];
+    nextRules.splice(index + 1, 0, copy);
+    setCollapsedRules(previous => ({ ...previous, [id]: false }));
+    syncDraft(policy, nextRules);
+  }
+
+  function deleteRule(ruleId: string): void {
+    if (rules.length <= 1) return;
+    const remaining = rules.filter(item => item.id !== ruleId);
+    let nextBase = policy;
+    let nextRules = remaining;
+    if (remaining.length === 1 && hasRuleOverrides(remaining[0].overrides)) {
+      const ov = remaining[0].overrides!;
+      nextBase = {
+        ...policy,
+        ...(ov.forwardMode !== undefined ? { forwardMode: ov.forwardMode } : {}),
+        ...(ov.formDisplay !== undefined ? { formDisplay: ov.formDisplay } : {}),
+        ...(ov.customFormMode !== undefined ? { customFormMode: ov.customFormMode } : {}),
+        ...(ov.button ? { button: { ...policy.button, ...ov.button } } : {}),
+      };
+      nextRules = [{ ...remaining[0], name: '', overrides: undefined }];
+    } else if (remaining.length === 1) {
+      nextRules = [{ ...remaining[0], name: '', overrides: undefined }];
+    }
+    syncDraft(nextBase, nextRules);
+  }
+
+  const isMultiRule = rules.length > 1 || (rules.length === 1 && hasRuleOverrides(rules[0].overrides));
+  const candidatePolicy = buildPolicyFromRules(policy, rules);
+  const policyChanged = JSON.stringify(candidatePolicy) !== JSON.stringify(savedPolicy);
+  const singleTargetChanged = !isMultiRule && oncallTargetDirty({ ...basic, target: rules[0]?.target ?? basic.target });
+
+  function findRuleValidationError(nextPolicy: OncallGroupPolicy): string | null {
+    const seenChats = new Set<string>();
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i];
+      const label = rule.name.trim() || `规则 ${i + 1}`;
+      const needTarget = nextPolicy.enabled || isMultiRule || singleTargetChanged;
+      if (needTarget && (!oncallTargetValid(rule.target, rule.flowMode === 'direct') || (rule.flowMode === 'direct' && !presetValidByRule[rule.id]))) {
+        return rules.length > 1 ? `请为「${label}」填写有效业务线，并在预设建群模式下选择区域和分类` : '请填写有效业务线，并在建群方式下选择预设区域和分类';
+      }
+      for (const chatId of rule.chatIds) {
+        if (seenChats.has(chatId)) return '同一群聊只能归属一条 Oncall 路由规则';
+        seenChats.add(chatId);
+      }
+      if (nextPolicy.enabled && !rule.chatIds.length) {
+        return rules.length > 1 ? `请为「${label}」选择适用群聊` : '请选择适用群聊';
+      }
+    }
+    return null;
+  }
+
+  async function save(next: OncallGroupPolicy): Promise<void> {
     const policyBaseline = JSON.stringify(savedPolicy);
-    const policyChanged = JSON.stringify(next) !== policyBaseline;
+    const nextPolicy = buildPolicyFromRules(next, rules);
+    const nextPolicyChanged = JSON.stringify(nextPolicy) !== policyBaseline;
     const secret = basic.secret.trim();
     const secretChanged = oncallSecretDirty(basic);
-    const targetChanged = oncallTargetDirty(basic);
+    const targetChanged = !isMultiRule && oncallTargetDirty({ ...basic, target: rules[0]?.target ?? basic.target });
     const connectionChanged = oncallConnectionDirty(connection);
-    const identityChanged = next.identitySource === 'shared' && oncallIdentityDirty(identity);
-    if ((identityChanged || (policyChanged && next.enabled && next.identitySource === 'shared')) && !oncallIdentityValid(identity)) {
+    const identityChanged = nextPolicy.identitySource === 'shared' && oncallIdentityDirty(identity);
+    if ((identityChanged || (nextPolicyChanged && nextPolicy.enabled && nextPolicy.identitySource === 'shared')) && !oncallIdentityValid(identity)) {
       setStatus({ text: '请在高级设置中填写有效的统一查询应用 App ID 和 App Secret' }); return;
     }
     if (connectionChanged && !oncallConnectionValid(connection)) {
       setStatus({ text: '请填写有效的 HTTPS 网关地址和邮箱域（不含 @）' }); return;
     }
-    if ((targetChanged || (policyChanged && next.enabled)) && (!oncallTargetValid(basic.target, (next.flowMode ?? 'direct') === 'direct') || ((next.flowMode ?? 'direct') === 'direct' && !presetValid))) {
-      setStatus({ text: '请填写有效业务线，并在建群方式下选择预设区域和分类' }); return;
+    if (targetChanged || (nextPolicyChanged && (nextPolicy.enabled || isMultiRule))) {
+      const ruleError = findRuleValidationError(nextPolicy);
+      if (ruleError) { setStatus({ text: ruleError }); return; }
     }
     if (secretChanged && (!secret || secret.length > 8192 || /[^\x21-\x7e]/.test(secret))) {
       setStatus({ text: '服务凭据必须是有效的单行 Service Secret' }); return;
@@ -2133,8 +2591,9 @@ export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: Patc
       }
       if (targetChanged || secretChanged || connectionChanged) {
         const url = `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target`;
+        const primaryTarget = rules[0]?.target ?? basic.target;
         const response = targetChanged
-          ? await sendJson('PUT', url, { target: basic.target }, controlCsrfHeaders())
+          ? await sendJson('PUT', url, { target: primaryTarget }, controlCsrfHeaders())
           : await sendJson('GET', url);
         if (!response.ok) throw new Error(responseErrorText(response));
         savedParts = true;
@@ -2142,151 +2601,215 @@ export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: Patc
         setBasic(previous => ({ ...previous, target: body.target ?? previous.target, savedTarget: body.target, tenantName: body.tenantName ?? '',
           connectionReady: body.connectionReady ?? previous.connectionReady, credentialActive: body.credentialActive ?? previous.credentialActive,
           connectionOk: body.connectionOk, connectionError: body.connectionError ?? '' }));
+        if (!isMultiRule && body.target) {
+          setRules(previous => previous.length === 1 ? [{ ...previous[0], target: { ...body.target } }] : previous);
+        }
+        setRouteMeta(previous => ({
+          ...previous,
+          ...(body.routeTargets ?? {}),
+          ...(body.target?.tenantId ? { [String(body.target.tenantId)]: { tenantName: body.tenantName ?? '', connectionOk: body.connectionOk, connectionError: body.connectionError ?? '' } } : {}),
+        }));
       }
-      if (policyChanged) {
+      if (nextPolicyChanged) {
         if (JSON.stringify(latestSavedPolicy.current) !== policyBaseline) {
           throw new Error('交接配置已在其他页面更新，请重新确认后保存');
         }
-        const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-group`, { oncallGroup: next }, controlCsrfHeaders());
+        const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-group`, { oncallGroup: nextPolicy }, controlCsrfHeaders());
         if (!res.ok) throw new Error(responseErrorText(res));
         setPolicy(res.body.oncallGroup);
         props.patchBot(props.bot.larkAppId, { oncallGroup: res.body.oncallGroup });
+        if (isMultiRule) {
+          const refresh = await sendJson('GET', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target`);
+          if (refresh.ok && refresh.body.routeTargets) {
+            setRouteMeta(previous => ({ ...previous, ...refresh.body.routeTargets }));
+          }
+        }
       }
       setStatus({ text: '✓ 已保存并生效', ok: true });
     } catch (error) { setStatus({ text: `${savedParts ? '部分配置已保存，请重试剩余项：' : ''}${caughtErrorText(error)}` }); }
     finally { setBusy(false); }
   }
-  async function checkConnection(): Promise<void> {
+
+  async function checkRuleConnection(rule: OncallRuleDraft): Promise<void> {
     setBusy(true); setStatus(null);
     try {
-      const response = await sendJson('POST', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target/check`, {}, controlCsrfHeaders());
+      const payload = isMultiRule ? { tenantId: rule.target.tenantId } : {};
+      const response = await sendJson('POST', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target/check`, payload, controlCsrfHeaders());
       if (!response.ok) throw new Error(responseErrorText(response));
-      setBasic(previous => ({ ...previous, connectionOk: true, connectionError: '' }));
+      const key = String(rule.target.tenantId);
+      setRouteMeta(previous => ({
+        ...previous,
+        [key]: { tenantName: response.body.tenantName ?? previous[key]?.tenantName ?? '', connectionOk: true, connectionError: '' },
+      }));
+      if (!isMultiRule) setBasic(previous => ({ ...previous, connectionOk: true, connectionError: '' }));
       setStatus({ text: '连接正常', ok: true });
     } catch (error) {
-      setBasic(previous => ({ ...previous, connectionOk: false }));
-      setStatus({ text: caughtErrorText(error) });
+      const key = String(rule.target.tenantId);
+      const errText = caughtErrorText(error);
+      setRouteMeta(previous => ({ ...previous, [key]: { ...previous[key], connectionOk: false, connectionError: errText } }));
+      if (!isMultiRule) setBasic(previous => ({ ...previous, connectionOk: false }));
+      setStatus({ text: errText });
     } finally { setBusy(false); }
   }
-  const targetValid = oncallTargetValid(basic.target, (policy.flowMode ?? 'direct') === 'direct') && ((policy.flowMode ?? 'direct') !== 'direct' || presetValid);
+
+  const allTargetsValid = rules.every(rule => oncallTargetValid(rule.target, rule.flowMode === 'direct') && (rule.flowMode !== 'direct' || presetValidByRule[rule.id] === true));
   const hasCredential = basic.credentialActive || basic.secretConfigured === true || Boolean(basic.secret.trim());
   const connectionChanged = oncallConnectionDirty(connection);
   const connectionValid = oncallConnectionValid(connection);
-  const identityChanged = policy.identitySource === 'shared' && oncallIdentityDirty(identity);
-  const identityReady = policy.identitySource !== 'shared' || oncallIdentityValid(identity);
-  const canEnable = basic.loaded && targetValid && (basic.connectionReady || (connectionChanged && connectionValid)) && hasCredential && identityReady;
-  const policyChanged = JSON.stringify(policy) !== JSON.stringify(savedPolicy);
-  const dirty = identityChanged || connectionChanged || oncallTargetDirty(basic) || oncallSecretDirty(basic) || policyChanged;
-  const options = [...props.chats, ...policy.chatIds.filter(id => !props.chats.some(chat => chat.chatId === id)).map(chatId => ({ chatId }))];
+  const identityChanged = candidatePolicy.identitySource === 'shared' && oncallIdentityDirty(identity);
+  const identityReady = candidatePolicy.identitySource !== 'shared' || oncallIdentityValid(identity);
+  const canEnable = basic.loaded && allTargetsValid && (basic.connectionReady || (connectionChanged && connectionValid)) && hasCredential && identityReady;
+  const dirty = identityChanged || connectionChanged || singleTargetChanged || oncallSecretDirty(basic) || policyChanged;
+  const allSelectedChatIds = [...new Set(rules.flatMap(rule => rule.chatIds))];
+  const options = [...props.chats, ...allSelectedChatIds.filter(id => !props.chats.some(chat => chat.chatId === id)).map(chatId => ({ chatId }))];
   const formDisplay = policy.formDisplay ?? 'native';
+  const showGlobalFormDisplay = isMultiRule || rules.some(rule => rule.flowMode === 'classify');
+  const ruleValidationError = (singleTargetChanged || (policyChanged && (candidatePolicy.enabled || isMultiRule))) ? findRuleValidationError(candidatePolicy) : null;
+  const saveDisabled = busy || !basic.loaded || !dirty
+    || (identityChanged && !oncallIdentityValid(identity))
+    || (oncallSecretDirty(basic) && !basic.secret.trim())
+    || (connectionChanged && !connectionValid)
+    || Boolean(ruleValidationError)
+    || (policyChanged && candidatePolicy.enabled && !canEnable);
+
   return <section className="bd-section bd-oncall-section">
     <h3 className="bd-section-title"><FieldTitle help="同一会话的回答卡片共用一个人工群。建群后统一显示进群入口，并按对话交接设置同步提交前的会话记录。">{tr('botDefaults.sectionOncall')}</FieldTitle></h3>
     {!savedPolicy.enabled && <p className="bd-section-note" role="note">使用前，请由应用管理员选择身份查询方式：为当前机器人申请全员通讯录邮箱读取范围，或在下方高级设置中配置统一查询应用。两种方式均不改变 AI 使用授权；权限需审核发布后生效。</p>}
-    <ToggleRow checked={policy.enabled} disabled={busy || (!policy.enabled && !canEnable)} title="启用转人工 Oncall" help="需要先配置业务线和服务凭据。此处修改为草稿，点击底部保存后生效。" description="在回答卡片中显示转人工入口。" onChange={enabled => updateDraft({ ...policy, enabled })} />
-    {visited && ui.authed ? <OncallBasicSettings draft={basic} busy={busy} connectionPending={connectionChanged}
-      onTargetChange={target => { setBasic(previous => ({ ...previous, target: target.tenantId !== previous.target.tenantId ? { tenantId: target.tenantId } : target })); setPresetValid(false); setStatus(null); }}
-      onSecretChange={secret => { setBasic(previous => ({ ...previous, secret })); setStatus(null); }} onCheck={() => void checkConnection()} /> : null}
-    <details className="bd-oncall-details"><summary>交接设置<span className="bd-oncall-summary-meta">{policy.chatIds.length ? `${policy.chatIds.length} 个群聊` : '未选择群聊'}</span></summary>
-    <fieldset className="bd-oncall-settings" disabled={busy} aria-busy={busy}>
-    <div className="bd-oncall-grid">
-    <div className="bd-oncall-field">
-      <label htmlFor={groupLabel}><FieldTitle help="仅在选定群聊的回答卡片中展示入口；未选择的群聊不受影响。">适用群聊</FieldTitle></label>
-      <SearchableGroupPicker id={groupLabel} label="生效群" groups={options} value={policy.chatIds} multiple disabled={busy || !policy.enabled}
-        placeholder="选择生效群" searchPlaceholder="搜索生效群" emptyLabel="暂无匹配群" selectedCountLabel={count => `已选 ${count} 个群`}
-        onChange={value => {
-          const chatIds = value as string[];
-          updateDraft({ ...policy, chatIds, privateIntakeChatIds: policy.privateIntakeChatIds?.filter(id => chatIds.includes(id)) });
-        }} />
+    <ToggleRow checked={policy.enabled} disabled={busy || (!policy.enabled && !canEnable)} title="启用转人工 Oncall" help="需要先配置业务线和服务凭据。此处修改为草稿，点击底部保存后生效。" description="在回答卡片中显示转人工入口。" onChange={enabled => syncDraft({ ...policy, enabled }, rules)} />
+    <div className="bd-oncall-rules-header">
+      <div className="bd-oncall-rules-header-left">
+        <span className="bd-oncall-rules-title">路由规则</span>
+        <span className="bd-oncall-summary-meta">共 {rules.length} 条 · 覆盖 {allSelectedChatIds.length} 个群聊</span>
+      </div>
+      <button type="button" disabled={busy || !basic.loaded || rules.length >= 100} onClick={addRule}>+ 添加规则</button>
     </div>
-    <div className="bd-oncall-field">
-      <label htmlFor={`${groupLabel}-private`}><FieldTitle help="这些群收到 @ 后只在私聊处理。私聊失败时群内只显示固定提示。转人工仅提交用户填写的信息。">仅私聊处理的群</FieldTitle></label>
-      <SearchableGroupPicker id={`${groupLabel}-private`} label="仅私聊处理的群" groups={options.filter(chat => policy.chatIds.includes(chat.chatId))}
-        value={policy.privateIntakeChatIds ?? []} multiple disabled={busy || !policy.chatIds.length}
-        placeholder="选择需要保护的群" searchPlaceholder="搜索适用群" emptyLabel="请先选择适用群聊"
-        selectedCountLabel={count => `已选 ${count} 个群`}
-        onChange={value => updateDraft({ ...policy, privateIntakeChatIds: value as string[] })} />
+    <div className="bd-oncall-rules-list">
+      {rules.map((rule, index) => {
+        const disabledGroups: Record<string, string> = {};
+        rules.forEach((other, otherIndex) => {
+          if (other.id === rule.id) return;
+          const label = other.name.trim() || `规则 ${otherIndex + 1}`;
+          for (const chatId of other.chatIds) disabledGroups[chatId] = `已在「${label}」使用`;
+        });
+        const savedRouteTarget = savedPolicy.routes?.find(item => item.id === rule.id)?.target ?? (index === 0 ? basic.savedTarget : null);
+        const ruleTargetDirty = savedRouteTarget ? JSON.stringify(rule.target) !== JSON.stringify(savedRouteTarget) : rule.target.tenantId !== 0;
+        const meta = routeMeta[String(rule.target.tenantId)] ?? (index === 0 && !isMultiRule ? { tenantName: basic.tenantName, connectionOk: basic.connectionOk, connectionError: basic.connectionError } : undefined);
+        return <OncallRuleCard
+          key={rule.id}
+          appId={props.bot.larkAppId}
+          rule={rule}
+          index={index}
+          totalRules={rules.length}
+          policyEnabled={policy.enabled}
+          globalDefaults={policy}
+          replyCardMode={props.bot.replyCardMode}
+          busy={busy}
+          basicLoaded={basic.loaded}
+          credentialActive={basic.credentialActive}
+          connectionReady={basic.connectionReady}
+          connectionPending={connectionChanged}
+          secretDirty={oncallSecretDirty(basic)}
+          targetDirty={ruleTargetDirty}
+          meta={meta}
+          savedTargetExists={Boolean(basic.savedTarget)}
+          presetRevision={presetRevision}
+          collapsed={Boolean(collapsedRules[rule.id])}
+          groupOptions={options}
+          disabledGroups={disabledGroups}
+          onToggleCollapse={() => setCollapsedRules(previous => ({ ...previous, [rule.id]: !previous[rule.id] }))}
+          onChange={nextRule => updateRule(rule.id, nextRule)}
+          onPresetValidChange={valid => setPresetValidByRule(previous => previous[rule.id] === valid ? previous : ({ ...previous, [rule.id]: valid }))}
+          onCheck={() => void checkRuleConnection(rule)}
+          onDuplicate={() => duplicateRule(rule, index)}
+          onDelete={() => deleteRule(rule.id)}
+        />;
+      })}
     </div>
-    <div className="bd-oncall-field">
-      <FieldTitle help="先选分类再建群：用户点击转人工后，在表单中选择或确认问题区域、分类，再提交建群。按预设直接建群：使用下方预设的区域和分类，用户无需填写分类，点击转人工后需再次确认才会建群。">建群方式</FieldTitle>
-      <DropdownField dataInput="oncallFlowMode" ariaLabel="建群方式" disabled={busy} value={policy.flowMode ?? 'direct'}
-        options={[{ value: 'classify', label: '先选分类再建群', hint: '用户选择问题区域和分类，确认提交后创建人工群' }, { value: 'direct', label: '按预设直接建群', hint: '使用预设的问题区域和分类，用户无需选择' }]}
-        onChange={flowMode => { setPresetValid(false); updateDraft({ ...policy, flowMode }); }} />
-      <small className="bd-section-note">{(policy.flowMode ?? 'direct') === 'classify' ? '用户点击转人工后，先填写分类，再确认建群。' : '使用下方预设分类，用户确认后创建人工群。'}</small>
-      {(policy.flowMode ?? 'direct') === 'direct' && <OncallPresetSettings key={presetRevision} appId={props.bot.larkAppId} target={basic.target} busy={busy} credentialActive={basic.credentialActive}
-        onValidChange={setPresetValid} onChange={target => { setBasic(previous => ({ ...previous, target })); setStatus(null); }} />}
-    </div>
-    <div className="bd-oncall-field">
-      <FieldTitle help="选择“无”时只建群，不自动转发当前对话记录；提单的问题描述仍保留。聊天记录会合并展示，超过 100 条自动分批；逐条消息保持原始发送顺序。只影响新发起的交接，已发起的交接仍按提交时的设置继续。">对话交接</FieldTitle>
-      <DropdownField dataInput="oncallForwardMode" ariaLabel="对话交接" disabled={busy} value={policy.forwardMode ?? 'individual'}
-        options={[{ value: 'none', label: '无', hint: '仅创建人工群，不自动转发当前对话' }, { value: 'individual', label: '逐条消息', hint: '按原顺序发送' }, { value: 'merge', label: '聊天记录', hint: '合并展示' }]}
-        onChange={forwardMode => updateDraft({ ...policy, forwardMode })} />
-    </div>
-    {policy.flowMode === 'classify' && <div className="bd-oncall-field">
-      <FieldTitle help="决定用户点击转人工后，先在哪选择问题区域和分类。">提单入口</FieldTitle>
-      <DropdownField dataInput="oncallFormDisplay" ariaLabel="提单入口" disabled={busy} value={formDisplay}
-        options={[
-          { value: 'thread_card', label: '群内分类卡（推荐）', hint: '在原群聊或话题中选分类，群成员可见，仅发起人可操作' },
-          { value: 'private_card', label: '仅本人可见的分类卡', hint: '仅发起人可见和操作，适用于普通群' },
-          { value: 'native', label: '直接打开 Oncall 侧栏', hint: '从选择分类开始就在侧栏操作' },
-        ]}
-        onChange={formDisplay => updateDraft({ ...policy, formDisplay })} />
-      {formDisplay === 'native'
-        ? <small className="bd-section-note bd-warn">从侧栏直接提单暂不自动关联人工群或转交对话。</small>
-        : <>
-          {formDisplay === 'private_card' && <small className="bd-section-note">仅支持普通群。话题群请选择群内分类卡。</small>}
-          <div className="bd-oncall-field bd-oncall-form-followup">
-            <FieldTitle help="只有所选分类要求补充自定义字段时才生效。分类卡支持单行、多行文本和静态单选、下拉选项，保留必填校验。图片上传、动态选项、条件联动及 P0 自定义表单使用 Oncall 侧栏，卡片会提示原因。">自定义字段在哪填</FieldTitle>
-            <DropdownField dataInput="oncallCustomFormMode" ariaLabel="自定义字段在哪填" disabled={busy} value={policy.customFormMode ?? 'native'}
-              options={[
-                { value: 'native', label: '打开侧栏补填', hint: '先在分类卡选分类，再到 Oncall 侧栏补充信息' },
-                { value: 'botmux', label: '优先在分类卡填写', hint: '文本和静态单选可在卡内提交；未支持的表单会提示并转到侧栏' },
-              ]}
-              onChange={customFormMode => updateDraft({ ...policy, customFormMode })} />
+    <details className="bd-oncall-details">
+      <summary>{isMultiRule ? '默认交接与按钮设置' : '交接与按钮设置'}<span className="bd-oncall-summary-meta">{policy.button?.timing === 'first' ? '开始处理时' : '回答完成后'} · 第 {policy.button?.minTurns ?? 1} 轮起 · {(policy.forwardMode ?? 'individual') === 'none' ? '不转发对话' : (policy.forwardMode ?? 'individual') === 'merge' ? '聊天记录' : '逐条消息'}</span></summary>
+      <fieldset className="bd-oncall-settings" disabled={busy} aria-busy={busy}>
+        <div className="bd-oncall-subgroup">
+          <div className="bd-oncall-subgroup-title">1. 按钮触发</div>
+          <div className="bd-oncall-grid">
+            <div className="bd-oncall-field">
+              <FieldTitle help="选择转人工按钮的出现时机。“开始处理时”需要启用动态单卡。关联人工群后会持续显示进群入口。">显示时机</FieldTitle>
+              <DropdownField dataInput="oncallButtonTiming" ariaLabel="显示时机" disabled={busy} value={policy.button?.timing ?? 'final'}
+                options={[{ value: 'first', label: '开始处理时', disabled: props.bot.replyCardMode !== 'unified' }, { value: 'final', label: '回答完成后' }]}
+                onChange={timing => syncDraft({ ...policy, button: { ...policy.button, timing } }, rules)} />
+            </div>
+            <label className="bd-oncall-field"><FieldTitle help="从当前会话的第几轮开始显示按钮。设为 1 表示首轮即可转人工。">起始轮次</FieldTitle>
+              <input type="number" min={1} max={100} value={policy.button?.minTurns ?? 1}
+                onChange={event => syncDraft({ ...policy, button: { ...policy.button, minTurns: Number(event.currentTarget.value) } }, rules)} />
+            </label>
           </div>
-        </>}
-    </div>}
-    </div>
-    <details className="bd-oncall-details"><summary>按钮显示<span className="bd-oncall-summary-meta">{policy.button?.timing === 'first' ? '开始处理时' : '回答完成后'} · 第 {policy.button?.minTurns ?? 1} 轮起</span></summary>
-      <div className="bd-oncall-grid">
-      <div className="bd-oncall-field">
-        <FieldTitle help="选择转人工按钮的出现时机。“开始处理时”需要启用动态单卡。关联人工群后会持续显示进群入口。">显示时机</FieldTitle>
-        <DropdownField dataInput="oncallButtonTiming" ariaLabel="显示时机" disabled={busy} value={policy.button?.timing ?? 'final'}
-          options={[{ value: 'first', label: '开始处理时', disabled: props.bot.replyCardMode !== 'unified' }, { value: 'final', label: '回答完成后' }]}
-          onChange={timing => updateDraft({ ...policy, button: { ...policy.button, timing } })} />
-      </div>
-      <label className="bd-oncall-field"><FieldTitle help="从当前会话的第几轮开始显示按钮。设为 1 表示首轮即可转人工。">起始轮次</FieldTitle>
-        <input type="number" min={1} max={100} value={policy.button?.minTurns ?? 1}
-          onChange={event => updateDraft({ ...policy, button: { ...policy.button, minTurns: Number(event.currentTarget.value) } })} />
-      </label>
-      </div>
-    </details>
-    </fieldset>
-    </details>
-    {visited && ui.authed ? <details className="bd-oncall-details bd-oncall-advanced"><summary>高级设置</summary>
-      <fieldset className="bd-oncall-fields" disabled={busy || connection.saved === null}>
-        <div className="bd-oncall-grid">
-          <label className="bd-oncall-field"><FieldTitle help="Oncall 建群接口的完整 HTTPS 地址，由部署方提供。同一部署的机器人共用，保存后自动生效。">网关地址</FieldTitle>
-            <input type="text" name="oncallEndpoint" autoComplete="off" spellCheck={false} placeholder="输入完整的 HTTPS 接口地址" value={connection.endpoint}
-              onChange={event => { const endpoint = event.currentTarget.value; setConnection(previous => ({ ...previous, endpoint })); setStatus(null); }} />
-          </label>
-          <label className="bd-oncall-field"><FieldTitle help="用于识别提单人企业邮箱，不填写 @。同一部署的机器人共用，保存后自动生效。">企业邮箱域</FieldTitle>
-            <input type="text" name="oncallEmailDomain" autoComplete="off" spellCheck={false} placeholder="例如 example.com，不含 @" value={connection.emailDomain}
-              onChange={event => { const emailDomain = event.currentTarget.value; setConnection(previous => ({ ...previous, emailDomain })); setStatus(null); }} />
-          </label>
+        </div>
+        {showGlobalFormDisplay && <div className="bd-oncall-subgroup">
+          <div className="bd-oncall-subgroup-title">2. 提单表单</div>
+          <div className="bd-oncall-grid">
+            <div className="bd-oncall-field">
+              <FieldTitle help="决定用户点击转人工后，先在哪选择问题区域和分类。">提单入口</FieldTitle>
+              <DropdownField dataInput="oncallFormDisplay" ariaLabel="提单入口" disabled={busy} value={formDisplay}
+                options={[
+                  { value: 'thread_card', label: '群内分类卡（推荐）', hint: '在原群聊或话题中选分类，群成员可见，仅发起人可操作' },
+                  { value: 'native', label: '直接打开 Oncall 侧栏', hint: '从选择分类开始就在侧栏操作' },
+                ]}
+                onChange={nextFormDisplay => syncDraft({ ...policy, formDisplay: nextFormDisplay }, rules)} />
+              {formDisplay === 'native' && <small className="bd-section-note bd-warn">从侧栏直接提单暂不自动关联人工群或转交对话。</small>}
+            </div>
+            {formDisplay !== 'native' && <div className="bd-oncall-field">
+              <FieldTitle help="只有所选分类要求补充自定义字段时才生效。分类卡支持单行、多行文本和静态单选、下拉选项，保留必填校验。图片上传、动态选项、条件联动及未支持字段使用 Oncall 侧栏，卡片会提示原因。">自定义字段在哪填</FieldTitle>
+              <DropdownField dataInput="oncallCustomFormMode" ariaLabel="自定义字段在哪填" disabled={busy} value={policy.customFormMode ?? 'native'}
+                options={[
+                  { value: 'native', label: '打开侧栏补填', hint: '先在分类卡选分类，再到 Oncall 侧栏补充信息' },
+                  { value: 'botmux', label: '优先在分类卡填写', hint: '文本和静态单选可在卡内提交；未支持的表单会提示并转到侧栏' },
+                ]}
+                onChange={customFormMode => syncDraft({ ...policy, customFormMode }, rules)} />
+            </div>}
+          </div>
+        </div>}
+        <div className="bd-oncall-subgroup">
+          <div className="bd-oncall-subgroup-title">{showGlobalFormDisplay ? '3. 对话交接' : '2. 对话交接'}</div>
+          <div className="bd-oncall-grid">
+            <div className="bd-oncall-field">
+              <FieldTitle help="选择“无”时只建群，不自动转发当前对话记录；提单的问题描述仍保留。聊天记录会合并展示，超过 100 条自动分批；逐条消息保持原始发送顺序。只影响新发起的交接，已发起的交接仍按提交时的设置继续。">同步方式</FieldTitle>
+              <DropdownField dataInput="oncallForwardMode" ariaLabel="对话交接" disabled={busy} value={policy.forwardMode ?? 'individual'}
+                options={[{ value: 'none', label: '无', hint: '仅创建人工群，不自动转发当前对话' }, { value: 'individual', label: '逐条消息', hint: '按原顺序发送' }, { value: 'merge', label: '聊天记录', hint: '合并展示' }]}
+                onChange={forwardMode => syncDraft({ ...policy, forwardMode }, rules)} />
+            </div>
+          </div>
         </div>
       </fieldset>
-      <p className={`bd-section-note${connection.error ? ' bd-warn' : ''}`}>{connection.error || '已提供默认值；同一部署的机器人共用，修改后点击底部保存即可生效。'}</p>
-      <OncallIdentitySettings source={policy.identitySource ?? 'bot'} draft={identity} busy={busy}
-        onSourceChange={identitySource => updateDraft({ ...policy, identitySource })}
-        onChange={value => { setIdentity(previous => ({ ...previous, ...value })); setStatus(null); }} />
+    </details>
+    {visited && ui.authed ? <details className="bd-oncall-details bd-oncall-advanced" open={!basic.credentialActive || oncallSecretDirty(basic) || Boolean(basic.loadError)}>
+      <summary>接入与高级设置<span className="bd-oncall-summary-meta">凭据{oncallSecretStatusText(basic)}</span></summary>
+      <OncallServiceSecretFields draft={basic} busy={busy}
+        onSecretChange={secret => { setBasic(previous => ({ ...previous, secret })); setStatus(null); }} />
+      <div className="bd-oncall-subgroup">
+        <div className="bd-oncall-subgroup-title">网关与身份查询</div>
+        <fieldset className="bd-oncall-fields" disabled={busy || connection.saved === null}>
+          <div className="bd-oncall-grid">
+            <label className="bd-oncall-field"><FieldTitle help="Oncall 建群接口的完整 HTTPS 地址，由部署方提供。同一部署的机器人共用，保存后自动生效。">网关地址</FieldTitle>
+              <input type="text" name="oncallEndpoint" autoComplete="off" spellCheck={false} placeholder="输入完整的 HTTPS 接口地址" value={connection.endpoint}
+                onChange={event => { const endpoint = event.currentTarget.value; setConnection(previous => ({ ...previous, endpoint })); setStatus(null); }} />
+            </label>
+            <label className="bd-oncall-field"><FieldTitle help="用于识别提单人企业邮箱，不填写 @。同一部署的机器人共用，保存后自动生效。">企业邮箱域</FieldTitle>
+              <input type="text" name="oncallEmailDomain" autoComplete="off" spellCheck={false} placeholder="例如 example.com，不含 @" value={connection.emailDomain}
+                onChange={event => { const emailDomain = event.currentTarget.value; setConnection(previous => ({ ...previous, emailDomain })); setStatus(null); }} />
+            </label>
+          </div>
+        </fieldset>
+        <p className={`bd-section-note${connection.error ? ' bd-warn' : ''}`}>{connection.error || '已提供默认值；同一部署的机器人共用，修改后点击底部保存即可生效。'}</p>
+        <OncallIdentitySettings source={policy.identitySource ?? 'bot'} draft={identity} busy={busy}
+          onSourceChange={identitySource => syncDraft({ ...policy, identitySource }, rules)}
+          onChange={value => { setIdentity(previous => ({ ...previous, ...value })); setStatus(null); }} />
+      </div>
     </details> : null}
     <div className="actions bd-oncall-actions">
-      <StatusSpan status={status ?? (identityChanged && !oncallIdentityValid(identity) ? { text: '请填写有效的查询应用 App ID 和 App Secret' } : policy.enabled && !policy.chatIds.length ? { text: '请选择适用群聊' } : basic.loaded && !hasCredential ? { text: '请先填写服务凭据' } : dirty ? { text: '有未保存的修改' } : null)} />
-      <button type="button" className="primary" disabled={busy || !basic.loaded || !dirty || (identityChanged && !oncallIdentityValid(identity)) || (oncallSecretDirty(basic) && !basic.secret.trim()) || (connectionChanged && !connectionValid) || (oncallTargetDirty(basic) && !targetValid) || (policyChanged && policy.enabled && (!policy.chatIds.length || !canEnable))} onClick={() => void save(policy)}>{busy ? '保存中…' : '保存配置'}</button>
+      <StatusSpan status={status ?? (identityChanged && !oncallIdentityValid(identity) ? { text: '请填写有效的查询应用 App ID 和 App Secret' } : ruleValidationError ? { text: ruleValidationError } : basic.loaded && !hasCredential ? { text: '请先填写服务凭据' } : dirty ? { text: '有未保存的修改' } : null)} />
+      <button type="button" className="primary" disabled={saveDisabled} onClick={() => void save(policy)}>{busy ? '保存中…' : '保存配置'}</button>
     </div>
   </section>;
 }
-
 function useBotChats(appId: string, active: boolean): GroupChat[] {
   const [chats, setChats] = useState<Record<string, GroupChat[]>>({});
   const gate = useRef(createOncePerKeyGate());
