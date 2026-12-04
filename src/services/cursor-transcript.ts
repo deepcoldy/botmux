@@ -62,10 +62,10 @@
  *
  * Pure I/O. Attribution belongs in CodexBridgeQueue.
  */
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { CodexBridgeEvent } from './codex-transcript.js';
+import { isCursorInputMarker, readCursorInputMarker, type CodexBridgeEvent } from './codex-transcript.js';
 import type { JsonlCursor } from './jsonl-cursor.js';
 import {
   BRIDGE_NOTHING_TO_SEND_SENTINEL,
@@ -77,7 +77,7 @@ import { listProcessOpenFiles } from '../utils/process-open-files.js';
 const CHAT_ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const CURSOR_STORE_DB_PATH_RE = new RegExp(`/\\.cursor/chats/[^/]+/(${CHAT_ID_RE})/store\\.db(-wal|-shm)?$`, 'i');
 const CURSOR_TRANSCRIPT_PATH_RE = new RegExp(`/agent-transcripts/(${CHAT_ID_RE})/\\1\\.jsonl$`, 'i');
-const SESSION_ID_MARKER_RE = /<session_id>([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})<\/session_id>/i;
+const SESSION_ID_LINE_RE = new RegExp(`^<session_id>(${CHAT_ID_RE})<\/session_id>$`, 'i');
 const MARKER_HEAD_BYTES = 256 * 1024;
 
 /** Default `~/.cursor/projects` root. Overridable by callers (tests) so the
@@ -167,13 +167,84 @@ export function cursorProjectSlug(cwd: string): string {
   return abs.replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
 }
 
-function transcriptHead(path: string): string | undefined {
+interface CursorOpeningUserIdentity {
+  sessionId: string;
+  spawnMarker: string;
+}
+
+interface CursorFileIdentity {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
+
+interface CursorOpeningUserRead {
+  identity: CursorFileIdentity;
+  opening: CursorOpeningUserIdentity | undefined;
+}
+
+/** Only successful reads are cached. The identity comes from the OPENED file,
+ * not a prior path stat, so replacement cannot inherit the old marker even when
+ * size and mtime are preserved. */
+const markerHeadCache = new Map<string, {
+  identity: CursorFileIdentity;
+  opening: CursorOpeningUserIdentity | undefined;
+  readAtMs: number;
+}>();
+
+/** Some filesystems expose coarse ctime. Do not reuse a just-read entry inside
+ * that timestamp tick: an immediate same-size rewrite must be observed. Normal
+ * observer scans are seconds apart, so steady-state caching remains effective. */
+const MARKER_CACHE_COARSE_STAT_GRACE_MS = 2_000;
+
+function sameCursorFileIdentity(a: CursorFileIdentity, b: CursorFileIdentity): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size
+    && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+/** Parse the FIRST user JSONL record, not arbitrary assistant/quoted text. The
+ * stable session envelope and the per-spawn input marker must coexist there. */
+function parseCursorOpeningUserIdentity(head: string): CursorOpeningUserIdentity | undefined {
+  for (const rawLine of head.split('\n')) {
+    if (!rawLine.trim()) continue;
+    let record: any;
+    try { record = JSON.parse(rawLine); } catch { continue; }
+    if (record?.role !== 'user') continue;
+    const text = joinTextBlocks(record.message?.content);
+    let sessionId: string | undefined;
+    for (const line of text.split(/\r?\n/)) {
+      // Raw-PTY soft newlines can leave one Cursor-generated backslash on the
+      // preceding envelope line. It is transport residue, not prompt content.
+      const candidate = line.trim().replace(/\\$/, '');
+      sessionId = SESSION_ID_LINE_RE.exec(candidate)?.[1]?.toLowerCase() ?? sessionId;
+    }
+    const spawnMarker = readCursorInputMarker(text);
+    return sessionId && spawnMarker ? { sessionId, spawnMarker } : undefined;
+  }
+  return undefined;
+}
+
+function readCursorOpeningUserIdentity(path: string): CursorOpeningUserRead | undefined {
   let fd: number;
-  try { fd = openSync(path, 'r'); } catch { return undefined; }
+  try { fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); } catch { return undefined; }
   try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return undefined;
+    const identity: CursorFileIdentity = {
+      dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs,
+    };
+    const cached = markerHeadCache.get(path);
+    if (cached && sameCursorFileIdentity(cached.identity, identity)
+      && Date.now() - cached.readAtMs >= MARKER_CACHE_COARSE_STAT_GRACE_MS) {
+      return { identity, opening: cached.opening };
+    }
     const buf = Buffer.alloc(MARKER_HEAD_BYTES);
     const n = readSync(fd, buf, 0, buf.length, 0);
-    return buf.subarray(0, n).toString('utf8');
+    const opening = parseCursorOpeningUserIdentity(buf.subarray(0, n).toString('utf8'));
+    markerHeadCache.set(path, { identity, opening, readAtMs: Date.now() });
+    return { identity, opening };
   } catch {
     return undefined;
   } finally {
@@ -182,44 +253,23 @@ function transcriptHead(path: string): string | undefined {
 }
 
 export interface CursorSessionMarkerOptions {
-  /** Generation fence: only transcripts whose last write is at/after this
-   *  spawn-generation start (minus a small ordering margin) count. The
-   *  `<session_id>` marker is the stable botmux session id and survives
-   *  worker/CLI restarts, so a marker found in an older generation's
-   *  transcript is not proof of the current spawn's chat. Omit to disable
-   *  the freshness filter (callers without a generation timestamp). */
-  sinceMs?: number;
+  /** Full <botmux_routing>botmux_input_id marker embedded in THIS physical
+   * spawn's opening prompt. Required: without it there is no safe discovery. */
+  spawnMarker: string;
 }
 
-/** Margin for arm-vs-spawn ordering and filesystem timestamp granularity. */
-const MARKER_FRESH_MARGIN_MS = 2_000;
-
-/** Read-through cache of parsed marker heads keyed by file identity, so the
- *  periodic scan does not re-read up to 256KiB of every unchanged candidate
- *  (a 1000-file scan otherwise blocks the worker event loop ~150ms). */
-const markerHeadCache = new Map<string, { size: number; mtimeMs: number; marker: string | undefined }>();
-
-function markerInTranscriptHead(path: string, st: { size: number; mtimeMs: number }): string | undefined {
-  const cached = markerHeadCache.get(path);
-  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached.marker;
-  const marker = SESSION_ID_MARKER_RE.exec(transcriptHead(path) ?? '')?.[1]?.toLowerCase();
-  markerHeadCache.set(path, { size: st.size, mtimeMs: st.mtimeMs, marker });
-  return marker;
-}
-
-/** Locate this botmux session's Cursor chat when the process fd table cannot
- *  be read. The opening prompt carries `<session_id>`, and Cursor writes that
- *  into the project transcript before it is visible through store.db. More
- *  than one CURRENT-generation match is not a safe identity, so it returns
- *  nothing; a marker match that only exists in a stale (pre-generation)
- *  transcript is ignored so the caller keeps polling for the new spawn. */
+/** Locate this physical Cursor spawn's chat when the process fd table cannot
+ * be read. The first user record must carry both this botmux session's stable
+ * <session_id> and this spawn's unique input marker. More than one match is
+ * ambiguous and fails closed. No wall-clock freshness heuristic is used. */
 export function findCursorChatBySessionMarker(
   sessionId: string,
   cwd: string,
   projectsRoot: string = cursorProjectsRoot(),
-  options: CursorSessionMarkerOptions = {},
+  options: CursorSessionMarkerOptions,
 ): { chatId: string; path: string } | undefined {
-  if (!new RegExp(`^${CHAT_ID_RE}$`, 'i').test(sessionId)) return undefined;
+  if (!new RegExp(`^${CHAT_ID_RE}$`, 'i').test(sessionId)
+    || !isCursorInputMarker(options?.spawnMarker)) return undefined;
   const dir = join(projectsRoot, cursorProjectSlug(cwd), 'agent-transcripts');
   if (!existsSync(dir)) return undefined;
   let names: string[];
@@ -230,13 +280,8 @@ export function findCursorChatBySessionMarker(
   for (const name of names) {
     if (!chatName.test(name)) continue;
     const path = join(dir, name, `${name}.jsonl`);
-    let st: ReturnType<typeof statSync>;
-    try { st = statSync(path); } catch { continue; }
-    const marker = markerInTranscriptHead(path, st);
-    if (marker !== wanted) continue;
-    // Stable session marker across restarts: exclude transcripts last written
-    // before this spawn generation armed (the previous attempt's chat).
-    if (options.sinceMs !== undefined && st.mtimeMs < options.sinceMs - MARKER_FRESH_MARGIN_MS) continue;
+    const opening = readCursorOpeningUserIdentity(path)?.opening;
+    if (opening?.sessionId !== wanted || opening.spawnMarker !== options.spawnMarker) continue;
     if (found) return undefined;
     found = { chatId: name, path };
   }

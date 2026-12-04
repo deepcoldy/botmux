@@ -709,7 +709,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveCommandReal, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
-import { appendCursorInputMarker, createCursorInputMarker, CURSOR_FOLLOW_UPS_PANEL, cursorStopLeftParkedFollowUp } from './adapters/cli/cursor.js';
+import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
 import {
@@ -22511,26 +22511,32 @@ function cursorLateAttachMode(path: string): CursorAttachMode {
  *  the transcript is created after /adopt, attach fresh so the first
  *  post-adopt Lark/user turn can still be attributed. */
 let cursorCotReaderChatId: string | undefined;
+let cursorCotAuthorizedChatId: string | undefined;
+let cursorCotReaderEpoch: object = {};
 
-/** Start the session-long CoT reader once the Cursor chat's store is known.
- *  Entries arriving with no active botmux turn are dropped by the callback
- *  (cosmetic channel, never buffered). One session-long reader — instead of
- *  per-turn arm hooks — covers every delivery mode: ordinary queued turns,
- *  argv-baked first prompts, adopted sessions and autonomous Goal turns.
- *  The reader chat is marked only on success so an unresolved store cannot
- *  make later attempts short-circuit.
- *
- *  Lifecycle fences (R2 review): a startup throw is contained (the bubble is
- *  decorative and must never break the transcript bridge); switching to a
- *  different chat retires the previous reader so its poller cannot deliver
- *  the old chat's late entries into the new chat's turn; the callback also
- *  checks the active bound chat as a belt-and-suspenders generation fence. */
+/** Authorize the requested chat BEFORE attempting reader startup. Switching
+ * authorization immediately retires the previous reader and invalidates every
+ * older callback. If the new store is not ready, the correct state is no bubble
+ * until a later retry — never continued writes from the old chat. The epoch
+ * also distinguishes A→B→A incarnations of the same chat id. */
 function ensureCursorCotReader(chatId: string): void {
-  if (!chatId || cursorCotReaderChatId === chatId) return;
+  if (!chatId || (cursorCotReaderChatId === chatId && cursorCotAuthorizedChatId === chatId)) return;
+  if (cursorCotAuthorizedChatId !== chatId) {
+    cursorCotAuthorizedChatId = chatId;
+    const previous = cursorCotReaderChatId;
+    cursorCotReaderChatId = undefined;
+    cursorCotReaderEpoch = {};
+    if (previous && previous !== chatId) {
+      try { stopCursorCot(previous); } catch { /* cosmetic channel */ }
+    }
+  }
+  const epoch = {};
+  cursorCotReaderEpoch = epoch;
   let ok = false;
   try {
     ok = startCursorCot(chatId, (entries: readonly CursorCotEntry[]) => {
-      if (cursorCotReaderChatId !== chatId) return;
+      if (cursorCotReaderEpoch !== epoch || cursorCotAuthorizedChatId !== chatId
+        || cursorCotReaderChatId !== chatId) return;
       if (!currentBotmuxTurnId) return;
       observeCotEntries(entries, { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt });
     });
@@ -22539,9 +22545,6 @@ function ensureCursorCotReader(chatId: string): void {
     return;
   }
   if (!ok) return;
-  if (cursorCotReaderChatId && cursorCotReaderChatId !== chatId) {
-    try { stopCursorCot(cursorCotReaderChatId); } catch { /* cosmetic channel */ }
-  }
   cursorCotReaderChatId = chatId;
   log(`Cursor CoT reader started for chat ${chatId}`);
 }
@@ -25779,6 +25782,8 @@ function stopCodexBridge(): void {
   resetThinkingChannel();
   stopAllCursorCot();
   cursorCotReaderChatId = undefined;
+  cursorCotAuthorizedChatId = undefined;
+  cursorCotReaderEpoch = {};
   stopAllAntigravityCot();
   antigravityCotReaderSessionId = undefined;
   stopKimiActivityObserver();
@@ -34192,6 +34197,16 @@ function observeZcodeCliSessionId(): void {
   expiry.unref();
 }
 
+interface CursorSpawnDiscovery {
+  generation: number;
+  sessionId: string;
+  marker: string;
+}
+
+/** Credential embedded in the current physical Cursor launch's opening prompt.
+ * Reset on every spawn; observer and per-turn arm share exactly this value. */
+let cursorSpawnDiscovery: CursorSpawnDiscovery | undefined;
+
 /** The spawn whose Cursor process names this session's chat: set when that
  *  spawn arms its chat id observer. */
 let cursorChatSpawn: { generation: number; backend: SessionBackend } | undefined;
@@ -34199,21 +34214,27 @@ let cursorFdDenialLogged = false;
 let cursorMarkerMissLogged = false;
 
 /** Cursor inside a user namespace hides store.db from /proc. The opening
- *  prompt still names this botmux session in the project transcript. `sinceMs`
- *  is this observer generation's arm time, used to reject marker matches that
- *  only exist in a previous (restarted) generation's transcript. */
-function cursorChatFromSessionMarker(sinceMs?: number): { chatId: string; path: string } | undefined {
+ * prompt carries this physical spawn's nonce. Without a current-generation
+ * credential there is no safe marker fallback, including the per-turn arm. */
+function cursorChatFromSessionMarker(discovery?: CursorSpawnDiscovery): { chatId: string; path: string } | undefined {
   const pid = currentCursorObservedPid();
   const denial = pid && typeof processOpenFilesDenial === 'function' ? processOpenFilesDenial(pid) : undefined;
-  if (!denial || !sessionId || !lastInitConfig?.workingDir) return undefined;
+  const credential = discovery ?? cursorSpawnDiscovery;
+  if (!denial || !credential || credential.generation !== cliSpawnGeneration
+    || credential.sessionId !== sessionId || !lastInitConfig?.workingDir) return undefined;
   if (!cursorFdDenialLogged) {
     cursorFdDenialLogged = true;
-    log(`Cursor chat discovery: pid ${pid} fd table ${denial.code} at ${denial.stage}; trying the session marker`);
+    log(`Cursor chat discovery: pid ${pid} fd table ${denial.code} at ${denial.stage}; trying the spawn marker`);
   }
-  const found = findCursorChatBySessionMarker(sessionId, lastInitConfig.workingDir, undefined, { sinceMs });
+  const found = findCursorChatBySessionMarker(
+    credential.sessionId,
+    lastInitConfig.workingDir,
+    undefined,
+    { spawnMarker: credential.marker },
+  );
   if (!found && !cursorMarkerMissLogged) {
     cursorMarkerMissLogged = true;
-    log(`Cursor chat discovery: session marker did not identify a unique current-generation chat for ${sessionId}`);
+    log(`Cursor chat discovery: spawn marker did not identify a unique chat for ${credential.sessionId}`);
   }
   return found;
 }
@@ -34259,10 +34280,11 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   // cliPid that launch-layer resolution rewires to Cursor itself mid-poll.
   const backendAtSpawn = backend;
   const generationAtSpawn = cliSpawnGeneration;
-  // Generation start for the marker freshness fence: the stable <session_id>
-  // matches transcripts from earlier restarts too, so the marker scan must
-  // only accept a transcript written by this spawn generation.
-  const generationArmedAtMs = Date.now();
+  // Capture this physical spawn's content credential. A late async arm uses
+  // exactly the same nonce as argv/queued opening delivery; no clock is read.
+  const markerDiscoveryAtSpawn = cursorSpawnDiscovery?.generation === generationAtSpawn
+    ? cursorSpawnDiscovery
+    : undefined;
   if (backendAtSpawn) cursorChatSpawn = { generation: generationAtSpawn, backend: backendAtSpawn };
   // No attempt cap: Cursor opens store.db only once the opening prompt is
   // submitted (30 s+ after spawn when it is typed). The loop ends when the
@@ -34288,8 +34310,8 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
     // A denied fd table never opens store.db to us. Retry the transcript
     // marker on the fast cadence, then on the same backoff as an empty probe.
     let viaMarker = false;
-    if (!chatId && emptyProbes % 10 === 0 && typeof cursorChatFromSessionMarker === 'function') {
-      chatId = cursorChatFromSessionMarker(generationArmedAtMs)?.chatId;
+    if (!chatId && markerDiscoveryAtSpawn && emptyProbes % 10 === 0 && typeof cursorChatFromSessionMarker === 'function') {
+      chatId = cursorChatFromSessionMarker(markerDiscoveryAtSpawn)?.chatId;
       viaMarker = Boolean(chatId);
     }
     if (chatId) {
@@ -36740,12 +36762,17 @@ async function flushPending(): Promise<void> {
       // The raw Cursor PTY can rewrite soft newlines and share the same
       // prompt prefix across messages. Give each managed write its own
       // transcript marker, leaving zero-injection and native commands alone.
-      const cursorInputMarker = writeAdapter.id === 'cursor' && effectiveBackendType === 'pty' && codexBridgeActive
-        && !!item.turnId && lastInitConfig?.adoptMode !== true && lastInitConfig?.promptInjection !== 'none'
-        && !/^\s*[/]/.test(item.content) && !/^\s*[/]/.test(logicalMsg)
-        ? createCursorInputMarker()
-        : undefined;
-      const msg = cursorInputMarker ? appendCursorInputMarker(item.content, cursorInputMarker) : item.content;
+      const currentSpawnMarker = cursorSpawnDiscovery?.generation === cliSpawnGeneration
+        && cursorSpawnDiscovery.sessionId === sessionId ? cursorSpawnDiscovery.marker : undefined;
+      const cursorWrite = prepareCursorManagedWrite({
+        content: item.content,
+        currentSpawnMarker,
+        eligible: writeAdapter.id === 'cursor' && effectiveBackendType === 'pty' && codexBridgeActive
+          && !!item.turnId && lastInitConfig?.adoptMode !== true && lastInitConfig?.promptInjection !== 'none'
+          && !/^\s*[/]/.test(item.content) && !/^\s*[/]/.test(logicalMsg),
+      });
+      const cursorInputMarker = cursorWrite.marker;
+      const msg = cursorWrite.content;
       let submittedText = item.codexAppInput?.text ?? msg;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
@@ -40573,6 +40600,7 @@ async function spawnCliBody(
   });
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
   const spawnGeneration = ++cliSpawnGeneration;
+  cursorSpawnDiscovery = undefined;
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
   const spawnStartedAtMs = Date.now();
@@ -43529,6 +43557,22 @@ async function spawnCliBody(
     : cfg.deferredScheduleRun && cliAdapter.findInitialPromptArgSubmission
       ? cliAdapter.captureInitialPromptArgSubmission?.() ?? null
       : null;
+  const cursorOpeningMarker = createCursorOpeningPromptMarker({
+    cliId: cfg.cliId,
+    prompt: cfg.prompt,
+    promptInjection: cfg.promptInjection,
+    adoptMode: cfg.adoptMode,
+    resume: effectiveResume,
+    reattach: willReattachPersistent,
+  });
+  if (cursorOpeningMarker) {
+    cursorSpawnDiscovery = { generation: spawnGeneration, sessionId: cfg.sessionId, marker: cursorOpeningMarker };
+  }
+  // The nonce counts toward Cursor's argv budget even when it tips an exactly-
+  // sized prompt into the queued transport; both transports are marked below.
+  const openingPromptForArgLimit = cursorOpeningMarker && cfg.prompt
+    ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
+    : cfg.prompt;
   const deferInitialPrompt = shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
     hasStartupCommands: spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename),
     adoptMode: cfg.adoptMode === true,
@@ -43547,17 +43591,17 @@ async function spawnCliBody(
   }) || (effectiveResume && cliAdapter.initialPromptArgsIgnoredOnResume === true)
     || (!promptArgPreparationChanged && shouldDeferInitialPromptForArgLimit({
       passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
-      prompt: cfg.prompt,
+      prompt: openingPromptForArgLimit,
       maxInitialPromptArgBytes: cliAdapter.maxInitialPromptArgBytes,
     }));
-  const initialPromptDelivery = resolveInitialPromptDelivery({
+  const initialPromptDelivery = applyCursorOpeningPromptMarker(resolveInitialPromptDelivery({
     originalPrompt: cfg.prompt,
     preparedArg: preparedInitialPrompt,
     preparedDeferredContent: preparedDeferredInput?.content,
     defer: deferInitialPrompt,
     willReattachPersistent,
     passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
-  });
+  }), cursorOpeningMarker);
   preparedInitialPrompt = initialPromptDelivery.argvPrompt;
   lastSpawnStructuredArgvPrompt = preparedInitialPrompt;
   lastSpawnQueuedInitialPrompt = initialPromptDelivery.queuedContent;
@@ -55558,7 +55602,23 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // Mark it here before the CLI starts processing; late-attach is fine
           // because CodexBridgeQueue is path-agnostic until ingest discovers the
           // transcript file.
-          argvBridgeTurnId = codexBridgeMarkPendingTurn(effectiveInitialPrompt, preArgvTurnId, msg.dispatchAttempt);
+          const currentSpawnMarker = cursorSpawnDiscovery?.generation === cliSpawnGeneration
+            && cursorSpawnDiscovery.sessionId === sessionId ? cursorSpawnDiscovery.marker : undefined;
+          const argvMarkInput = cursorOpeningBridgeMarkInput({
+            logicalPrompt: effectiveInitialPrompt,
+            physicalPrompt: lastSpawnStructuredArgvPrompt ?? effectiveInitialPrompt,
+            spawnMarker: currentSpawnMarker,
+            backendType: effectiveBackendType,
+          });
+          argvBridgeTurnId = codexBridgeMarkPendingTurn(
+            effectiveInitialPrompt,
+            preArgvTurnId,
+            msg.dispatchAttempt,
+            argvEvidenceStartedAtMs,
+            undefined,
+            argvMarkInput.submittedMessage,
+            argvMarkInput.cursorInputMarker,
+          );
           if (argvBridgeTurnId) codexBridgeQueue.confirmPendingTurn(argvBridgeTurnId, undefined, msg.dispatchAttempt);
         }
         // Queue the initial prompt for flushPending (pure decision, unit-tested):

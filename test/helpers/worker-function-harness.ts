@@ -43,6 +43,7 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
@@ -657,6 +658,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'isAuthoritativeStructuredTranscriptTurn') return isAuthoritativeStructuredTranscriptTurn;
     if (key === 'isAuthoritativeSubmitSendMarker') return isAuthoritativeSubmitSendMarker;
     if (key === 'randomBytes') return randomBytes;
+    if (key === 'prepareCursorManagedWrite') return prepareCursorManagedWrite;
+    if (key === 'cursorOpeningBridgeMarkInput') return cursorOpeningBridgeMarkInput;
     if (key === 'sanitizeClaudeInput') return sanitizeClaudeInput;
     if (key === 'rekeyPromptContextWithFallback') return rekeyPromptContextWithFallback;
     if (key === 'removePromptContextForTurn') return removePromptContextForTurn;

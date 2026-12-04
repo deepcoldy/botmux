@@ -392,6 +392,44 @@ describe('Cursor CoT wiring', () => {
     expect(fromMarker.ensureCursorCotReader).toHaveBeenCalledWith('chat-marker');
   });
 
+  it('uses only the current spawn credential in the real per-turn marker arm', () => {
+    const sessionId = '0abd9031-96ef-4cda-8095-1ea4e27df20e';
+    const marker = '<botmux_routing>botmux_input_id: 00000000000000000000000000000001</botmux_routing>';
+    const findCursorChatBySessionMarker = vi.fn(() => ({ chatId: 'chat-current', path: '/tmp/current.jsonl' }));
+    const scope: Record<string, unknown> = {
+      lastInitConfig: { cliId: 'cursor', workingDir: '/work/cursor' },
+      sessionId,
+      cliSpawnGeneration: 2,
+      cursorSpawnDiscovery: { generation: 2, sessionId, marker },
+      lastSpawnEffectiveCliSessionId: undefined,
+      codexBridgeRolloutPath: undefined,
+      backend: null,
+      findLaunchedCliPid: vi.fn(() => undefined),
+      findCursorChatIdByPid: vi.fn(() => undefined),
+      currentCursorObservedPid: () => 100,
+      processOpenFilesDenial: () => ({ code: 'EACCES', stage: 'readlink' }),
+      findCursorChatBySessionMarker,
+      ensureCursorCotReader: vi.fn(),
+      cursorFdDenialLogged: false,
+      cursorMarkerMissLogged: false,
+      log: vi.fn(),
+    };
+    scope.cursorChatFromSessionMarker = loadWorkerFunction('cursorChatFromSessionMarker', scope);
+    const arm = loadWorkerFunction<() => void>('armCursorCotForTurn', scope);
+    arm();
+    expect(findCursorChatBySessionMarker).toHaveBeenCalledExactlyOnceWith(
+      sessionId, '/work/cursor', undefined, { spawnMarker: marker },
+    );
+    expect(scope.ensureCursorCotReader).toHaveBeenCalledExactlyOnceWith('chat-current');
+
+    scope.cursorSpawnDiscovery = { generation: 1, sessionId, marker };
+    findCursorChatBySessionMarker.mockClear();
+    (scope.ensureCursorCotReader as ReturnType<typeof vi.fn>).mockClear();
+    arm();
+    expect(findCursorChatBySessionMarker).not.toHaveBeenCalled();
+    expect(scope.ensureCursorCotReader).not.toHaveBeenCalled();
+  });
+
   it('starts the Cursor CoT reader in codexBridgeAttach as soon as the path names the chat', () => {
     const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
     const transcriptPath = `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`;
@@ -458,20 +496,77 @@ describe('Cursor CoT wiring', () => {
     );
   });
 
-  it('contains CoT startup exceptions and keeps the previous reader when a switch fails', () => {
-    // R2 finding 4 (reader side): a throwing startCursorCot must not escape
-    // ensureCursorCotReader; a failed switch must not stop the healthy reader A.
-    const stopCursorCot = vi.fn();
+  it('fences the first reader incarnation after an A→B→A switch', () => {
+    const callbacks: Array<(entries: unknown[]) => void> = [];
+    const observeCotEntries = vi.fn();
     const scope: Record<string, unknown> = {
-      cursorCotReaderChatId: 'chat-A',
-      startCursorCot: vi.fn(() => { throw new Error('ENOTDIR chats root'); }),
-      stopCursorCot,
+      cursorCotReaderChatId: undefined,
+      startCursorCot: vi.fn((_chatId: string, cb: (entries: unknown[]) => void) => {
+        callbacks.push(cb);
+        return true;
+      }),
+      stopCursorCot: vi.fn(),
+      observeCotEntries,
+      currentBotmuxTurnId: 'turn-current',
+      currentBotmuxDispatchAttempt: 1,
       log: vi.fn(),
     };
     const ensure = loadWorkerFunction<(chatId: string) => void>('ensureCursorCotReader', scope);
-    expect(() => ensure('chat-B')).not.toThrow();
-    expect(stopCursorCot).not.toHaveBeenCalled();
-    expect(scope.cursorCotReaderChatId).toBe('chat-A');
+    ensure('chat-A');
+    const staleA = callbacks[0]!;
+    ensure('chat-B');
+    ensure('chat-A');
+
+    staleA([{ kind: 'thinking', text: 'stale first A' }]);
+    expect(observeCotEntries).not.toHaveBeenCalled();
+    callbacks[2]!([{ kind: 'thinking', text: 'current second A' }]);
+    expect(observeCotEntries).toHaveBeenCalledOnce();
+  });
+
+  it.each(['false', 'throw'] as const)('retires the old reader when attach switches chat and the new startup returns %s', (failure) => {
+    const chatA = 'aaaaaaaa-1111-4222-8333-444455556666';
+    const chatB = 'bbbbbbbb-2222-4333-8444-555566667777';
+    const callbacks = new Map<string, (entries: unknown[]) => void>();
+    const observeCotEntries = vi.fn();
+    const stopCursorCot = vi.fn();
+    const codexBridgeStartTimer = vi.fn();
+    const scope: Record<string, unknown> = {
+      nativeSessionForkPending: () => false,
+      structuredBridgeIs: (id: string) => id === 'cursor',
+      cursorChatIdFromTranscriptPath,
+      cursorCotReaderChatId: undefined,
+      startCursorCot: vi.fn((chatId: string, cb: (entries: unknown[]) => void) => {
+        if (chatId === chatB) {
+          if (failure === 'throw') throw new Error('store not ready');
+          return false;
+        }
+        callbacks.set(chatId, cb);
+        return true;
+      }),
+      stopCursorCot,
+      observeCotEntries,
+      currentBotmuxTurnId: 'turn-B',
+      currentBotmuxDispatchAttempt: 7,
+      log: vi.fn(),
+      fsWatch: () => ({ close: vi.fn() }),
+      codexServiceTierTracker: { bind: vi.fn(), observe: vi.fn() },
+      codexSubagentLimitTracker: { clear: vi.fn() },
+      codexBridgeStartTimer,
+      checkpointStructuredBridgeRecovery: vi.fn(),
+    };
+    scope.ensureCursorCotReader = loadWorkerFunction('ensureCursorCotReader', scope);
+    const attach = loadWorkerFunction<(path: string, mode: string) => void>('codexBridgeAttach', scope);
+    const pathFor = (id: string) => `/home/u/.cursor/projects/slug/agent-transcripts/${id}/${id}.jsonl`;
+
+    attach(pathFor(chatA), 'fresh-empty');
+    attach(pathFor(chatB), 'fresh-empty');
+    expect(stopCursorCot).toHaveBeenCalledExactlyOnceWith(chatA);
+    expect(scope.cursorCotReaderChatId).toBeUndefined();
+    expect(scope.cursorCotAuthorizedChatId).toBe(chatB);
+    expect(codexBridgeStartTimer).toHaveBeenCalledTimes(2);
+
+    callbacks.get(chatA)?.([{ kind: 'thinking', text: 'late A' }]);
+    expect(observeCotEntries).not.toHaveBeenCalled();
   });
 
   it('prefers the bridge-bound transcript chat over a stale spawn-time session id', () => {

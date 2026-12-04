@@ -13,6 +13,8 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 const PANE = 100;
 const CURSOR = 101;
 const CHAT = 'c0ffee00-1111-4222-8333-444455556666';
+const SESSION = '0abd9031-96ef-4cda-8095-1ea4e27df20e';
+const SPAWN_MARKER = '<botmux_routing>botmux_input_id: 00000000000000000000000000000001</botmux_routing>';
 
 interface Proc { comm: string; cmdline: string[]; children: number[]; chatId?: string }
 
@@ -43,6 +45,7 @@ function harness(opts: {
     lastSpawnEffectiveCliSessionId: undefined,
     codexAdoptPendingPid: undefined,
     cliSpawnGeneration: 1,
+    cursorSpawnDiscovery: undefined,
     cursorChatSpawn: undefined,
     cursorObservedChat: undefined,
     backend: opts.backend,
@@ -65,7 +68,8 @@ function harness(opts: {
   };
   if (opts.marker !== undefined) {
     scope.processOpenFilesDenial = () => ({ code: 'EACCES', stage: 'readlink' });
-    scope.sessionId = '0abd9031-96ef-4cda-8095-1ea4e27df20e';
+    scope.sessionId = SESSION;
+    scope.cursorSpawnDiscovery = { generation: 1, sessionId: SESSION, marker: SPAWN_MARKER };
     scope.lastInitConfig = { cliId: 'cursor', workingDir: '/data00/home/boming.zhang/botmux-cursor' };
     scope.findCursorChatBySessionMarker = findCursorChatBySessionMarker;
     scope.cursorFdDenialLogged = false;
@@ -273,7 +277,7 @@ describe('observeCursorCliSessionId after its first 30 s', () => {
       '0abd9031-96ef-4cda-8095-1ea4e27df20e',
       '/data00/home/boming.zhang/botmux-cursor',
       undefined,
-      expect.objectContaining({ sinceMs: expect.any(Number) }),
+      { spawnMarker: SPAWN_MARKER },
     );
     expect(persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
     expect(scope.ensureCursorCotReader).toHaveBeenCalledWith(CHAT);
@@ -305,7 +309,9 @@ describe('observeCursorCliSessionId after its first 30 s', () => {
       currentCursorObservedPid: () => CURSOR,
       // Readable fd table (or no probe record): the pid path owns discovery.
       processOpenFilesDenial: () => undefined,
-      sessionId: '0abd9031-96ef-4cda-8095-1ea4e27df20e',
+      sessionId: SESSION,
+      cliSpawnGeneration: 1,
+      cursorSpawnDiscovery: { generation: 1, sessionId: SESSION, marker: SPAWN_MARKER },
       lastInitConfig: { cliId: 'cursor', workingDir: '/data00/home/boming.zhang/botmux-cursor' },
       findCursorChatBySessionMarker,
       log,
@@ -320,6 +326,27 @@ describe('observeCursorCliSessionId after its first 30 s', () => {
     expect(cursorChatFromSessionMarker()).toBeUndefined();
     expect(findCursorChatBySessionMarker).not.toHaveBeenCalled();
     expect(log).not.toHaveBeenCalled();
+  });
+
+  it('refuses marker discovery without a credential for the current spawn generation', () => {
+    const findCursorChatBySessionMarker = vi.fn(() => undefined);
+    const scope: Record<string, unknown> = {
+      currentCursorObservedPid: () => CURSOR,
+      processOpenFilesDenial: () => ({ code: 'EACCES', stage: 'readlink' }),
+      sessionId: SESSION,
+      cliSpawnGeneration: 2,
+      cursorSpawnDiscovery: { generation: 1, sessionId: SESSION, marker: SPAWN_MARKER },
+      lastInitConfig: { cliId: 'cursor', workingDir: '/data00/home/boming.zhang/botmux-cursor' },
+      findCursorChatBySessionMarker,
+      log: vi.fn(),
+      cursorFdDenialLogged: false,
+      cursorMarkerMissLogged: false,
+    };
+    const cursorChatFromSessionMarker = loadWorkerFunction<() => { chatId: string; path: string } | undefined>(
+      'cursorChatFromSessionMarker', scope,
+    );
+    expect(cursorChatFromSessionMarker()).toBeUndefined();
+    expect(findCursorChatBySessionMarker).not.toHaveBeenCalled();
   });
 });
 
