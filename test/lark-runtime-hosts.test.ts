@@ -73,7 +73,7 @@ describe('lark-runtime-hosts', () => {
     expect(existsSync(platformClientDefaultsPath())).toBe(true);
     expect(changed).toHaveBeenCalledTimes(1);
 
-    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: 'http://open-api.example.com' } });
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: 'http://open-api.example.com' } }, OWNER_PLATFORM);
     expect(larkHosts('feishu').openApi).toBe(FEISHU_CUSTOM);
     clearPlatformBinding();
     expect(larkHosts('feishu').openApi).toBe('https://open.feishu.cn');
@@ -145,6 +145,59 @@ describe('lark-runtime-hosts', () => {
     // B 的 registered 帧随后下发带 B owner 的默认值，网关恢复为 B。
     applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: 'https://open-api-b.example.com' } }, ownerB);
     expect(larkHosts('feishu').openApi).toBe('https://open-api-b.example.com');
+  });
+
+  it('re-stamps the cache owner when a new binding delivers the same URLs (owner transition is a change)', () => {
+    // R4 阻断场景 1：A 缓存与 B 帧下发相同网关，但 owner 从 A 切到 B；
+    // 只按 URL 判变会提前返回，缓存仍标 owner A，运行时身份校验拒绝 B 的值。
+    const ownerA = { platformUrl: 'https://platform-a.example.com', machineId: 'machine-a' };
+    const ownerB = { platformUrl: 'https://platform-b.example.com', machineId: 'machine-b' };
+    const sameGateway = 'https://open-api-same.example.com';
+    writePlatformBinding({ ...ownerA, machineToken: 'token-a' });
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: sameGateway } }, ownerA);
+    expect(readPlatformClientDefaults().owner).toEqual(ownerA);
+
+    // 绑定身份切到 B（直接落 B 绑定，保留缓存，模拟 owner 转换时缓存仍在）。
+    writeSecureHostFileSync(
+      PLATFORM_BINDING_PATH,
+      `${JSON.stringify({ ...ownerB, machineToken: 'token-b' }, null, 2)}\n`,
+    );
+    invalidatePlatformClientDefaultsCache();
+    // B 下发与 A 完全相同的 URL。
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: sameGateway } }, ownerB);
+    invalidatePlatformClientDefaultsCache();
+
+    expect(readPlatformClientDefaults().owner).toEqual(ownerB);
+    expect(larkHosts('feishu').openApi).toBe(sameGateway);
+  });
+
+  it('does not inherit the previous owner other-brand URLs on a partial frame from a new owner', () => {
+    // R4 阻断场景 2：A 缓存含 feishu/lark 两品牌，B 的部分帧只下发 lark；
+    // owner 变化必须从空品牌层 merge，A 的 feishu 不得被继承并盖成 owner B。
+    const ownerA = { platformUrl: 'https://platform-a.example.com', machineId: 'machine-a' };
+    const ownerB = { platformUrl: 'https://platform-b.example.com', machineId: 'machine-b' };
+    writePlatformBinding({ ...ownerA, machineToken: 'token-a' });
+    applyPlatformClientDefaults(
+      { larkOpenApiBaseUrls: { feishu: 'https://feishu-a.example.com', lark: 'https://lark-a.example.com' } },
+      ownerA,
+    );
+
+    writeSecureHostFileSync(
+      PLATFORM_BINDING_PATH,
+      `${JSON.stringify({ ...ownerB, machineToken: 'token-b' }, null, 2)}\n`,
+    );
+    invalidatePlatformClientDefaultsCache();
+    applyPlatformClientDefaults(
+      { larkOpenApiBaseUrls: { lark: 'https://lark-b.example.com' } },
+      ownerB,
+    );
+    invalidatePlatformClientDefaultsCache();
+
+    const cached = readPlatformClientDefaults();
+    expect(cached.owner).toEqual(ownerB);
+    expect(cached.larkOpenApiBaseUrls).toEqual({ lark: 'https://lark-b.example.com' });
+    expect(larkHosts('lark').openApi).toBe('https://lark-b.example.com');
+    expect(larkHosts('feishu').openApi).toBe('https://open.feishu.cn');
   });
 
   it('falls back after empty platform defaults without touching user config', () => {

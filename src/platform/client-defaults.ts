@@ -128,7 +128,14 @@ export function applyPlatformClientDefaults(raw: unknown, owner?: PlatformClient
     warnOnce(`shape:${String(raw)}`, '忽略非法的 clientDefaults 控制帧字段');
     return;
   }
-  const current = readPlatformClientDefaults().larkOpenApiBaseUrls ?? {};
+  const cached = readPlatformClientDefaults();
+  // 只有缓存 owner 与本次帧的绑定身份完全一致时才允许增量继承旧 URL；
+  // owner 变化（重绑、旧残留、不同平台下发）必须从空品牌层开始 merge，
+  // 否则新 owner 的部分帧会把旧 owner 的另一品牌配置继承并「洗」成新 owner。
+  const sameOwner = !!owner && !!cached.owner
+    && cached.owner.platformUrl === owner.platformUrl
+    && cached.owner.machineId === owner.machineId;
+  const current: LarkOpenApiBaseUrls = sameOwner ? (cached.larkOpenApiBaseUrls ?? {}) : {};
   const next: LarkOpenApiBaseUrls = { ...current };
   const input = (raw as Record<string, unknown>).larkOpenApiBaseUrls;
   if (input === undefined || input === null) {
@@ -149,7 +156,14 @@ export function applyPlatformClientDefaults(raw: unknown, owner?: PlatformClient
       catch { warnOnce(`frame:${brand}:${String(candidate)}`, `忽略平台下发的非法 ${brand} OpenAPI 基址`); }
     }
   }
-  const changed = BRANDS.some(brand => current[brand] !== next[brand]);
+  const urlsChanged = BRANDS.some(brand => current[brand] !== next[brand]);
+  // owner 变化本身也要落盘：即使 URL 完全相同，也必须把缓存的 owner 重盖为
+  // 本次身份，否则运行时身份校验会拒绝新平台明确下发的同值网关。
+  const ownerChanged = owner !== undefined
+    && (!cached.owner
+      || cached.owner.platformUrl !== owner.platformUrl
+      || cached.owner.machineId !== owner.machineId);
+  const changed = urlsChanged || ownerChanged;
   if (Object.keys(next).length === 0) {
     clearPlatformClientDefaults();
     return;
