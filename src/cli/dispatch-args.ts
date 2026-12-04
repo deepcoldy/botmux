@@ -14,6 +14,10 @@ export interface DispatchArgs {
   /** `--into` only: continue the topic's (possibly closed) session or start fresh. */
   sessionMode?: string;
   resultDelivery?: string;
+  /** Standalone: ask the host to move a thread-scoped report binding to this live session. */
+  continueBinding?: string;
+  /** With --continue-binding: perform the transfer instead of only prechecking it. */
+  apply?: boolean;
   /** Requirement shown in the task-tree card header. */
   taskId?: string;
   taskUrl?: string;
@@ -39,7 +43,7 @@ export type DispatchArgsResult =
 
 const VALUE_FLAGS = new Map<string, keyof Pick<DispatchArgs,
   'sessionId' | 'title' | 'brief' | 'briefFile' | 'chatId' | 'repo' | 'into' | 'sessionMode' | 'resultDelivery' | 'model' | 'reasoningEffort'
-  | 'taskId' | 'taskUrl' | 'kind'
+  | 'taskId' | 'taskUrl' | 'kind' | 'continueBinding'
 >>([
   ['--session-id', 'sessionId'],
   ['--title', 'title'],
@@ -50,6 +54,7 @@ const VALUE_FLAGS = new Map<string, keyof Pick<DispatchArgs,
   ['--into', 'into'],
   ['--session-mode', 'sessionMode'],
   ['--result-delivery', 'resultDelivery'],
+  ['--continue-binding', 'continueBinding'],
   ['--model', 'model'],
   ['--reasoning-effort', 'reasoningEffort'],
   ['--task-id', 'taskId'],
@@ -65,11 +70,12 @@ const REPEATABLE_VALUE_FLAGS = new Map<string, 'bots' | 'botApps'>([
 const DELEGATE_FLAG = '--delegate';
 const NO_DELEGATE_FLAG = '--no-delegate';
 
-const BOOLEAN_FLAGS = new Map<string, 'standby' | 'steer' | 'help'>([
+const BOOLEAN_FLAGS = new Map<string, 'standby' | 'steer' | 'help' | 'apply'>([
   ['--standby', 'standby'],
   ['--steer', 'steer'],
   ['--help', 'help'],
   ['-h', 'help'],
+  ['--apply', 'apply'],
 ]);
 
 function fail(
