@@ -81,6 +81,7 @@ import {
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
 } from './core/session-marker.js';
+import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
 import {
   CurrentTurnProvenanceError,
@@ -19860,7 +19861,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       : full;
     const response = await dispatchRoute(DISPATCH_USER_DELIVERY_ROUTE,
       { rootId, chatId: targetChatId, content: delivery.content, visibleContent: delivery.visibleContent,
-        ...(delivery.completionProtocol ? { completionProtocol: delivery.completionProtocol } : {}),
+        ...(delivery.completionProtocol ? { completionProtocol: {
+          ...delivery.completionProtocol,
+          ...(rootId === intoRoot ? { reportRequiresExact: true } : {}),
+        } } : {}),
         targetAppIds: parsedBotApps.map(item => item.appId), hasLegacyBots: legacyBots.length > 0,
         ...(delegateScheduleCreate ? { delegateScheduleCreate: true } : {}),
         ...(suppressScheduleCreate ? { suppressScheduleCreate: true } : {}) });
@@ -20302,6 +20306,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   --into <root_id>       显式发进指定话题（覆盖默认落点）
   --top-level            显式发到当前群顶层（覆盖默认落点）
   --dispatch-root <id>   dispatch 注入的精确 seed；优先且不命中时 fail closed
+  --dispatch-kickoff <id>  派单约定中给出的本次派单消息 id；同话题再次派单后用于区分旧任务
   --recipient-root <id>  仅指定历史收件人来源根消息；校验失败不降级，不代替 --dispatch-root
   --delivery <mode>      relay（默认，仅回传来源会话；主编排不在线、会话已关闭或还没启动好、
                          派单目标已不在时，改为在当前派单话题可见发布并注明未送达原因）|
@@ -20343,6 +20348,13 @@ async function cmdReport(rest: string[]): Promise<void> {
   const explicitDispatchRoot = argValue(rest, '--dispatch-root')?.trim();
   if (explicitDispatchRoot && !/^om_[A-Za-z0-9_-]{1,128}$/.test(explicitDispatchRoot)) {
     console.error('--dispatch-root 必须是有效的 om_ 消息 id。');
+    process.exit(1);
+  }
+  const dispatchKickoffId = argValue(rest, '--dispatch-kickoff')?.trim();
+  if (flagPresentButValueMissing(rest, '--dispatch-kickoff') || (dispatchKickoffId !== undefined
+    && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(dispatchKickoffId) || !explicitDispatchRoot
+      || explicitInto || explicitTopLevel || legacyDispatch))) {
+    console.error('--dispatch-kickoff 需要有效的 om_ 派单消息 id，且必须与 --dispatch-root 一起使用。');
     process.exit(1);
   }
   if (rest.filter(arg => arg === '--recipient-root' || arg.startsWith('--recipient-root=')).length > 1) {
@@ -20673,7 +20685,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   // Resolve the registry and its target only inside the source daemon. Full fs
   // isolation may hide the registry entirely, while credential-only bwrap used
   // to let the CLI rewrite it. The daemon verifies the host-signed binding and
-  // exact live-turn route before forwarding. A 404 for an implicit candidate
+  // the exact live or accepted kickoff route before forwarding. A 404 for an implicit candidate
   // means this is an ordinary report and falls through to normal placement;
   // an explicit root, invalid signature, or any other failure stays fail-closed.
   if (!hasExplicitPlacement && dispatchRootCandidate) {
@@ -20686,6 +20698,7 @@ async function cmdReport(rest: string[]): Promise<void> {
         larkAppId: s.larkAppId,
         body: {
           ...reportRelayBase.body,
+          ...(dispatchKickoffId ? { dispatchKickoffId } : {}),
           ...(projectStatusRaw ? { status: projectStatusRaw } : {}),
           ...(projectProgressRaw !== undefined ? { progress: Number(projectProgressRaw) } : {}),
           ...(projectRemaining ? { remaining: projectRemaining } : {}),
@@ -20707,6 +20720,30 @@ async function cmdReport(rest: string[]): Promise<void> {
       process.exit(1);
     }
     const triggerBody: any = await response.json().catch(() => ({}));
+    const recordRelayedReportMarker = (receipt: Parameters<typeof recordSuccessfulReportMarker>[0]): void => {
+      // The marker suppresses the empty-final fallback for the turn that ran
+      // this report command. Two credit cases:
+      //  1. exact origin: the daemon's attributed report origin is the
+      //     executing turn itself (the live kickoff, a real cct_ card-click
+      //     turn, ...) — the original behavior, preserved for every turn shape;
+      //  2. inbound message follow-up: the report is attributed to an earlier
+      //     signed kickoff after a human om_/join_ follow-up or a resume, so
+      //     the executing follow-up turn still earns its own marker.
+      // Daemon-minted synthetic wakes (schedule:*, mlrp_turn_*, trg_*,
+      // workflow-event:*, background:*) whose historical origin differs from
+      // the executing turn satisfy neither branch and keep their own
+      // empty-final behavior.
+      const executingTurnId = reportContext?.turnId;
+      const origin = triggerBody?.reportOrigin;
+      const exactOrigin = reportContext?.sessionId === sid
+        && !!origin && origin.turnId === executingTurnId
+        && origin.dispatchAttempt === reportContext.dispatchAttempt;
+      const inboundFollowup = reportContext?.sessionId === sid
+        && !!executingTurnId && isInboundMessageTurnId(executingTurnId);
+      if (exactOrigin || inboundFollowup) {
+        recordSuccessfulReportMarker(receipt);
+      }
+    };
     if (response.status === 409 && triggerBody?.error === 'workflow_handoff_root') {
       // A workflow node's handoff: status / summary go to the run instead.
       await postWorkflowNodeReport({
@@ -20748,7 +20785,7 @@ async function cmdReport(rest: string[]): Promise<void> {
         process.exit(1);
       }
       const notice = describeReportRelayFallback(relayFallback);
-      recordSuccessfulReportMarker({
+      recordRelayedReportMarker({
         messageId: triggerBody.publishedMessageId,
         targetChatId: s.chatId,
         ...(typeof publicationTarget?.rootMessageId === 'string'
@@ -20790,7 +20827,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           console.error(JSON.stringify({ success: false, error: 'report_reply_receipt_incomplete' }));
           process.exit(1);
         }
-        recordSuccessfulReportMarker({ messageId: triggerBody.publishedMessageId,
+        recordRelayedReportMarker({ messageId: triggerBody.publishedMessageId,
           targetChatId: triggerBody.publicationTarget.chatId,
           targetRootMessageId: triggerBody.publicationTarget.rootMessageId,
           dispatchRootId: dispatchRootCandidate });
@@ -20800,7 +20837,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           messageTarget: triggerBody.publicationTarget, relayDelivered: false }));
         return;
       }
-      recordSuccessfulReportMarker({
+      recordRelayedReportMarker({
         ...(typeof triggerBody.publishedMessageId === 'string'
           ? { messageId: triggerBody.publishedMessageId }
           : {}),

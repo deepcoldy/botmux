@@ -29533,7 +29533,7 @@ function setupWorkerHandlers(
             cb.onTriggerTurnStarted?.(target, title, turnId);
           }
         });
-        if (recordDispatchInputCommit(ds.session, msg.turnId, workerGeneration)) {
+        if (recordDispatchInputCommit(ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt)) {
           sessionStore.updateSession(ds.session);
           if (msg.turnId.startsWith('mlrp_turn_')) {
             markMessageListenerRunPreviewRunning(msg.turnId);
