@@ -42,7 +42,9 @@ for line in sys.stdin:
  text = line.strip().replace('\\x1b[200~', '').replace('\\x1b[201~', '')
  if not text: continue
  with open(path, 'a') as transcript:
-  transcript.write(row('user', text) + row('assistant', 'PRIVATE_HC_FOLLOWUP_REPLY'))
+  transcript.write('\\n' + row('user', text)); transcript.flush()
+  time.sleep(1.2)
+  transcript.write(row('assistant', 'PRIVATE_HC_FOLLOWUP_REPLY').rstrip('\\n'))
  sys.stdout.write('→ Add a follow-up\\r\\n'); sys.stdout.flush()
 while True: time.sleep(1)
 `, { mode: 0o755 });
@@ -96,6 +98,11 @@ while True: time.sleep(1)
         expect(messages.filter(message => message.type === 'cli_session_id'), logs.join('')).toEqual([
           expect.objectContaining({ cliSessionId: report().chatId, turnId: 'om_followup' }),
         ]);
+        child.send({ type: 'message', turnId: 'om_later', content: 'another isolated fixture input' } satisfies DaemonToWorker);
+        await vi.waitFor(() => expect(messages.filter(message => message.type === 'final_output'), logs.join('')).toEqual([
+          expect.objectContaining({ turnId: 'om_followup', content: 'PRIVATE_HC_FOLLOWUP_REPLY' }),
+          expect.objectContaining({ turnId: 'om_later', content: 'PRIVATE_HC_FOLLOWUP_REPLY' }),
+        ]), { timeout: 12_000, interval: 100 });
         return;
       }
       writeFileSync(join(workingDir, 'open'), 'go');

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { cursorBridgeSpec } from '../src/adapters/cli/cursor.js';
 import { CodexBridgeQueue, wholeInputHash, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { prepareCursorHcLaunch } from '../src/services/cursor-hc-launch.js';
-import { baselineCursorTranscript, confirmCursorAllocatedTranscript, cursorAllocatedFollowUpOffset } from '../src/services/cursor-transcript.js';
+import { baselineCursorTranscript, confirmCursorAllocatedTranscript, recoverCursorAllocatedFollowUps, type CursorDrainResult } from '../src/services/cursor-transcript.js';
 import { normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
@@ -128,16 +128,53 @@ describe('confirmCursorAllocatedTranscript', () => {
     expect(cursorBridgeSpec.drain(path, first.newOffset, ctx)).toMatchObject({ events: [], newOffset: first.newOffset });
   });
 
-  it('keeps a pinned recovery baseline before an incomplete footer that the next turn overwrites', () => {
+  const footerPrefix = '{"type":"turn_ended"';
+
+  it.each(Array.from({ length: footerPrefix.length }, (_, index) => index + 1))('keeps the pinned recovery frontier before a %i-byte footer prefix', length => {
     const { path, input } = transcriptFixture();
     const history = row('user', 'First\n\nsecond') + row('assistant', 'Old reply 🧪');
-    writeFileSync(path, history + '{"type":"tu');
+    writeFileSync(path, history + footerPrefix.slice(0, length));
     const identity = confirmCursorAllocatedTranscript(input);
     expect(identity).toBeDefined();
-    const offset = baselineCursorTranscript(path, { skipTail: true, identity })?.newOffset;
-    expect(offset).toBe(Buffer.byteLength(history));
-    writeFileSync(path, history + row('user', 'next request'));
-    expect(cursorAllocatedFollowUpOffset(identity!, offset!, text => text === 'next request')).toBe(offset);
+    const cursor = baselineCursorTranscript(path, { skipTail: true, identity });
+    const offset = Buffer.byteLength(history);
+    expect(cursor?.newOffset).toBe(offset);
+    writeFileSync(path, history + row('user', 'next request') + row('assistant', 'next reply'));
+    const recovery = recoverCursorAllocatedFollowUps(identity!, [{
+      offsetAtMark: offset, ambiguousTailOffset: cursor?.ambiguousTailOffset, matches: text => text === 'next request',
+    }], () => false);
+    expect(recovery?.offset).toBe(length < 3 ? undefined : offset);
+  });
+
+  it('does not give a pre-mark partial user record to a new identical input', () => {
+    const { path, input } = transcriptFixture();
+    const history = row('user', 'First\n\nsecond') + row('assistant', 'Old reply');
+    const pending = row('user', 'same request');
+    writeFileSync(path, history + pending.slice(0, 2));
+    const identity = confirmCursorAllocatedTranscript(input)!;
+    const cursor = baselineCursorTranscript(path, { skipTail: true, identity })!;
+    writeFileSync(path, history + pending + row('assistant', 'old response'));
+    expect(recoverCursorAllocatedFollowUps(identity, [{
+      offsetAtMark: cursor.newOffset, ambiguousTailOffset: cursor.ambiguousTailOffset, matches: text => text === 'same request',
+    }], () => false)).toBeUndefined();
+  });
+
+  it.each([false, true])('keeps the first owned reply with an extra text row (split read: %s)', split => {
+    const { path, input } = transcriptFixture();
+    const history = row('user', 'First\n\nsecond') + row('assistant', 'Old reply');
+    const user = row('user', 'next request');
+    const reply = row('assistant', 'next reply');
+    const extra = row('assistant', 'additional text');
+    writeFileSync(path, history + user + (split ? '' : reply + extra));
+    const identity = confirmCursorAllocatedTranscript(input)!;
+    const proof = [{ offsetAtMark: Buffer.byteLength(history), matches: (text: string) => text === 'next request' }];
+    const first = recoverCursorAllocatedFollowUps(identity, proof, () => false);
+    if (split) writeFileSync(path, history + user + reply + extra);
+    const result = split && first
+      ? recoverCursorAllocatedFollowUps(identity, [], () => false, { offset: first.snapshot.newOffset, collecting: true })
+      : first;
+    expect(result?.snapshot.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['next reply']);
+    expect(result?.snapshot.newOffset).toBe(Buffer.byteLength(history + user + reply + extra));
   });
 });
 
@@ -152,7 +189,7 @@ describe('Cursor allocated hc launch binding', () => {
     const persist = vi.fn();
     const scope: Record<string, unknown> = {
       backend, cursorHcLaunch: launch, cliSpawnGeneration: 4, closeRequested: false,
-      confirmCursorAllocatedTranscript, cursorAllocatedFollowUpOffset, normaliseForFingerprint,
+      confirmCursorAllocatedTranscript, recoverCursorAllocatedFollowUps, normaliseForFingerprint,
       persistCliSessionId: persist, codexBridgeQueue: queue,
       wholeInputHash, CURSOR_HC_RETIRED_INPUT_LIMIT: 128,
       currentBotmuxTurnId: launch.turnId, currentBotmuxDispatchAttempt: launch.dispatchAttempt,
@@ -162,16 +199,23 @@ describe('Cursor allocated hc launch binding', () => {
       structuredTurnsWithSubmitNotice: new Set<string>(),
       structuredBridgeRecoveryCursorAtMark: vi.fn(),
       lastInitConfig: { cliId: 'cursor' },
+      bridgeSpecFor: vi.fn(() => cursorBridgeSpec),
       checkpointCodexAdoptRecovery: vi.fn(),
       checkpointStructuredBridgeRecovery: vi.fn(),
       findCursorTranscriptByPid: vi.fn(), findCursorTranscriptByChatId: vi.fn(),
       codexBridgePendingSessionId: 'older-id',
-      codexBridgeAttach: vi.fn((bound: string) => { scope.codexBridgeRolloutPath = bound; }),
+      codexBridgeAttach: vi.fn((bound: string, _mode: string, offset: number) => {
+        scope.codexBridgeRolloutPath = bound;
+        scope.codexBridgeOffset = offset;
+      }),
     };
     recordDrop.mockImplementation(loadWorkerFunction('recordDroppedCursorHcTurn', scope));
+    scope.recordDroppedCursorHcTurn = recordDrop;
+    scope.readCursorHcRecovery = loadWorkerFunction('readCursorHcRecovery', scope);
     const stop = loadWorkerFunction<(target: object, lifetime: number) => void>('handleCursorStopDelivered', scope);
-    const tick = loadWorkerFunction<() => void>('cursorBridgeLateAttach', scope);
-    return { scope, tick, persist, path, launch, queue, stop: () => stop(backend, 1) };
+    const tick = loadWorkerFunction<() => CursorDrainResult | undefined>('cursorBridgeLateAttach', scope);
+    const ingest = loadWorkerFunction<(path: string, offset: number) => CursorDrainResult>('structuredBridgeIngestPath', scope);
+    return { scope, tick, persist, path, launch, queue, ingest, stop: () => stop(backend, 1) };
   }
 
   it('binds once to the confirmed file and preserves the opening turn owner', () => {
@@ -286,6 +330,88 @@ describe('Cursor allocated hc launch binding', () => {
     writeFileSync(path, row('user', 'First\n\nsecond') + row('user', 'later request'));
     tick();
     expect(persist).not.toHaveBeenCalled();
+  });
+
+  it.each(['FIFO', 'expired head', 'waiting successor', 'incomplete successor', 'out of order', 'same text'])(
+    'settles only attributable queued replies with %s', scenario => {
+      const { tick, path, persist, queue, stop } = bindingFixture();
+      stop();
+      const history = row('user', 'First\n\nsecond') + row('assistant', 'Retired opening');
+      const frontier = { jsonlPath: path, offsetAtMark: Buffer.byteLength(history) };
+      const firstPrompt = 'first queued request';
+      const secondPrompt = scenario === 'same text' ? firstPrompt : 'second queued request';
+      const firstTime = Date.now() - (scenario === 'expired head' ? 240_000 : 0);
+      queue.mark('first', firstPrompt, firstTime, 3, frontier);
+      queue.confirmPendingTurn('first', firstTime, 3);
+      queue.mark('second', secondPrompt, Date.now(), 4, frontier);
+      if (scenario !== 'waiting successor') queue.confirmPendingTurn('second', undefined, 4);
+      if (scenario === 'expired head') expect(queue.pruneExpiredPreStartHeads().map(turn => turn.turnId)).toEqual(['first']);
+      const first = row('user', firstPrompt) + row('assistant', 'first queued reply');
+      const second = row('user', secondPrompt) + (scenario === 'incomplete successor' ? '' : row('assistant', 'second queued reply'));
+      writeFileSync(path, history + (scenario === 'out of order' ? second + first
+        : scenario === 'waiting successor' || scenario === 'same text' ? first : first + second));
+      const recovery = tick();
+      if (recovery) queue.ingest(recovery.events);
+      const published = queue.drainEmittable();
+      const expected = scenario === 'FIFO' ? ['first', 'second'] : scenario === 'expired head' ? ['second']
+        : scenario === 'waiting successor' || scenario === 'incomplete successor' ? ['first'] : [];
+      expect(published.map(turn => [turn.turnId, turn.finalText])).toEqual(expected.map(turnId => [turnId, `${turnId} queued reply`]));
+      if (expected.length === 0) expect(persist).not.toHaveBeenCalled();
+      else expect(persist).toHaveBeenCalledExactlyOnceWith(chatId, expect.objectContaining({ turnId: expected[0] }));
+    },
+  );
+
+  it('continues requiring full-input proof after the first recovered reply', () => {
+    const { tick, path, queue, scope, ingest, stop } = bindingFixture();
+    stop();
+    const history = row('user', 'First\n\nsecond') + row('assistant', 'Retired opening');
+    const frontier = { jsonlPath: path, offsetAtMark: Buffer.byteLength(history) };
+    const first = row('user', 'first queued request') + row('assistant', 'first queued reply');
+    const secondPrompt = 'the next request has a shared prefix but a distinct ending';
+    queue.mark('first', 'first queued request', Date.now(), 3, frontier);
+    queue.confirmPendingTurn('first', undefined, 3);
+    queue.mark('second', secondPrompt, Date.now(), 4, frontier);
+    writeFileSync(path, history + first);
+    const recovery = tick()!;
+    queue.ingest(recovery.events);
+    expect(queue.drainEmittable()).toMatchObject([{ turnId: 'first', finalText: 'first queued reply' }]);
+    scope.codexBridgeOffset = recovery.newOffset;
+    queue.confirmPendingTurn('second', undefined, 4);
+    writeFileSync(path, history + first + row('user', 'the next request has a shared prefix but an unrelated ending') + row('assistant', 'not the reply'));
+    expect(ingest(path, recovery.newOffset).events).toEqual([]);
+    writeFileSync(path, history + first + row('user', secondPrompt));
+    const started = ingest(path, recovery.newOffset);
+    queue.ingest(started.events);
+    expect(queue.peek()).toMatchObject([{ turnId: 'second', started: true, exactUserInputMatch: true }]);
+    expect(queue.pruneExpiredPreStartHeads(Date.now() + 180_000)).toEqual([]);
+    scope.codexBridgeOffset = started.newOffset;
+    writeFileSync(path, history + first + row('user', secondPrompt) + row('assistant', 'second queued reply').trimEnd());
+    queue.ingest(ingest(path, started.newOffset).events);
+    expect(queue.drainEmittable()).toMatchObject([{ turnId: 'second', finalText: 'second queued reply' }]);
+  });
+
+  it('can retire an already started recovered turn without collecting its late reply', () => {
+    const { tick, path, queue, scope, ingest, stop } = bindingFixture();
+    stop();
+    const history = row('user', 'First\n\nsecond') + row('assistant', 'Retired opening');
+    const first = row('user', 'first queued request');
+    const frontier = { jsonlPath: path, offsetAtMark: Buffer.byteLength(history) };
+    queue.mark('first', 'first queued request', Date.now(), 3, frontier);
+    queue.confirmPendingTurn('first', undefined, 3);
+    writeFileSync(path, history + first);
+    const started = tick()!;
+    queue.ingest(started.events);
+    scope.codexBridgeOffset = started.newOffset;
+    scope.currentBotmuxTurnId = 'first';
+    scope.currentBotmuxDispatchAttempt = 3;
+    stop();
+    expect(queue.peek()).toEqual([]);
+    queue.mark('second', 'next queued request', Date.now(), 4, { jsonlPath: path, offsetAtMark: started.newOffset });
+    queue.confirmPendingTurn('second', undefined, 4);
+    writeFileSync(path, history + first + row('assistant', 'late stopped reply')
+      + row('user', 'next queued request') + row('assistant', 'next queued reply'));
+    queue.ingest(ingest(path, started.newOffset).events);
+    expect(queue.drainEmittable()).toMatchObject([{ turnId: 'second', finalText: 'next queued reply' }]);
   });
 
   it('does not guess which post-write user record owns the follow-up', () => {

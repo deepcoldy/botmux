@@ -620,7 +620,7 @@ import {
   isStructuredBridgeLifecycleBlockingCli,
 } from './services/structured-bridge-clis.js';
 import { hasAppRunnerOscControlChannel, hasStructuredBridgeTurnTerminal } from './services/turn-terminal-capability.js';
-import { baselineCursorTranscript, confirmCursorAllocatedTranscript, cursorAllocatedFollowUpOffset, drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, type CursorAllocatedTranscript, type CursorTranscriptIdentity } from './services/cursor-transcript.js';
+import { baselineCursorTranscript, confirmCursorAllocatedTranscript, drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, recoverCursorAllocatedFollowUps, type CursorAllocatedTranscript, type CursorDrainResult } from './services/cursor-transcript.js';
 import { prepareCursorHcLaunch } from './services/cursor-hc-launch.js';
 import { startCursorCot, stopAllCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
@@ -5951,7 +5951,7 @@ function uncollectedStructuredTurnNotice(): string {
   if (blocked) {
     return t('worker.structured_turn_not_started_blocked', { cliName: cliName(), blocker: startupBlockerLabel(blocked) });
   }
-  if (cursorHcLaunch && cursorHcLaunch.phase !== 'bound' && cursorHcLaunch.backend === backend
+  if (cursorHcLaunch && (cursorHcLaunch.phase !== 'bound' || cursorHcLaunch.recovered) && cursorHcLaunch.backend === backend
     && cursorHcLaunch.generation === cliSpawnGeneration) return t('worker.cursor_hc_transcript_unproven');
   const fdDenied = uncollectedTranscriptFdDenial();
   if (fdDenied) {
@@ -16010,8 +16010,9 @@ let cursorHcLaunch: ({
   openingInput: string;
   turnId: string | undefined;
   dispatchAttempt: number | undefined;
-} & ({ phase: 'pending' | 'retired'; verified?: CursorAllocatedTranscript; retiredInputs?: Set<string> }
-  | { phase: 'bound'; identity: CursorTranscriptIdentity })) | undefined;
+  retiredInputs?: Set<string>;
+} & ({ phase: 'pending' | 'retired'; verified?: CursorAllocatedTranscript }
+  | { phase: 'bound'; identity: CursorAllocatedTranscript; recovered?: true })) | undefined;
 const CURSOR_HC_RETIRED_INPUT_LIMIT = 128;
 /** Same-process marker evidence; never populated by a cold --resume spawn. */
 let doubaoRestoredExecution: { turnId: string; dispatchAttempt?: number } | undefined;
@@ -21539,6 +21540,7 @@ function structuredBridgeIngestPath(
     flushOmpTrailingFinal?: boolean;
     flushAntigravityTrailingFinal?: boolean;
     expectedAntigravityTrailingFinal?: { uuid: string; offset: number };
+    cursorRecoverySnapshot?: CursorDrainResult;
   } = {},
 ): StructuredBridgeDrainResult {
   const spec = bridgeSpecFor(lastInitConfig?.cliId);
@@ -21546,6 +21548,11 @@ function structuredBridgeIngestPath(
   if (cursorLaunch && (cursorLaunch.phase !== 'bound' || cursorLaunch.generation !== cliSpawnGeneration
     || cursorLaunch.backend !== backend || cursorLaunch.identity.path !== path)) {
     return { events: [], newOffset: offset, pendingTail: '' };
+  }
+  if (cursorLaunch?.phase === 'bound' && cursorLaunch.recovered) {
+    return opts.cursorRecoverySnapshot
+      ?? readCursorHcRecovery(cursorLaunch, cursorLaunch.identity, Math.max(offset, codexBridgeOffset))?.snapshot
+      ?? { events: [], newOffset: offset, pendingTail: '' };
   }
   if (spec) {
     if (structuredBridgeIs('doubao') && doubaoExportOwnsTerminals(config.session.dataDir, path)) {
@@ -21631,41 +21638,57 @@ function structuredBridgeIngestPath(
  *  fresh/resume attach so the argv-baked first turn stays attributable. (Both
  *  branches are footer-aware since #2009 — codexBridgeAttach selects
  *  baselineCursorTranscript for cursor in every baseline mode.) */
-function cursorBridgeLateAttach(): void {
+function readCursorHcRecovery(
+  launch: NonNullable<typeof cursorHcLaunch>,
+  identity: CursorAllocatedTranscript,
+  fromOffset?: number,
+): ReturnType<typeof recoverCursorAllocatedFollowUps> {
+  const pending = codexBridgeQueue.peek().filter(turn => turn.finalText === undefined);
+  if (pending.length > CURSOR_HC_RETIRED_INPUT_LIMIT
+    || (launch.retiredInputs?.size ?? 0) >= CURSOR_HC_RETIRED_INPUT_LIMIT) return undefined;
+  const started = pending.filter(turn => turn.started);
+  if (started.length > 0 && (launch.phase !== 'bound' || !launch.recovered || fromOffset === undefined
+    || started.length !== 1 || started[0] !== pending[0] || started[0]?.exactUserInputMatch !== true)) return undefined;
+  return recoverCursorAllocatedFollowUps(identity, pending.slice(started.length).map(turn => ({
+    offsetAtMark: !turn.started && !turn.passedBySuccessor
+      && (turn.turnId !== launch.turnId || turn.dispatchAttempt !== launch.dispatchAttempt)
+      && (turn.writeSettledAtMs !== undefined || turn.cliQueuedAtMs !== undefined)
+      && turn.recoveryJsonlPathAtMark === identity.path ? turn.recoveryOffsetAtMark : undefined,
+    ambiguousTailOffset: turn.recoveryAmbiguousTailOffset,
+    matches: text => {
+      const input = normaliseForFingerprint(text);
+      return input === turn.nativeInputText || input === turn.submittedInputText;
+    },
+  })), text => launch.retiredInputs?.has(wholeInputHash(text)) === true,
+  fromOffset === undefined ? undefined : { offset: fromOffset, collecting: started.length === 1 });
+}
+
+function cursorBridgeLateAttach(): CursorDrainResult | undefined {
   if (codexBridgeRolloutPath) return;
   const launch = cursorHcLaunch;
   if (launch) {
     if (launch.phase === 'bound' || launch.generation !== cliSpawnGeneration || launch.backend !== backend || closeRequested) return;
     if (!launch.turnId) return;
     const opening = launch.phase === 'pending' && codexBridgeQueue.hasPendingTurn(launch.turnId, launch.dispatchAttempt);
-    const [successor, later] = opening ? [] : codexBridgeQueue.peek();
-    if (successor && (later || successor.started || successor.finalText !== undefined || successor.passedBySuccessor
-      || (successor.turnId === launch.turnId && successor.dispatchAttempt === launch.dispatchAttempt))) return;
+    const pending = opening ? [] : codexBridgeQueue.peek();
+    const successor = pending[0];
     if (!opening && !successor) return;
     const identity = launch.verified ?? confirmCursorAllocatedTranscript(launch);
     if (!identity) return;
-    let offset = 0;
+    let recovery: ReturnType<typeof recoverCursorAllocatedFollowUps>;
     if (successor) {
-      if (successor.writeSettledAtMs === undefined && successor.cliQueuedAtMs === undefined) return;
-      if (successor.recoveryJsonlPathAtMark !== identity.path || successor.recoveryOffsetAtMark === undefined) return;
-      if (launch.retiredInputs && launch.retiredInputs.size >= CURSOR_HC_RETIRED_INPUT_LIMIT) return;
-      const laterOffset = cursorAllocatedFollowUpOffset(identity, successor.recoveryOffsetAtMark, text => {
-        const input = normaliseForFingerprint(text);
-        return (input === successor.nativeInputText || input === successor.submittedInputText)
-          && !launch.retiredInputs?.has(wholeInputHash(input));
-      });
-      if (laterOffset === undefined) return;
-      offset = laterOffset;
+      recovery = readCursorHcRecovery(launch, identity);
+      if (!recovery) return;
     }
-    cursorHcLaunch = { ...launch, phase: 'bound', identity };
-    codexBridgeAttach(identity.path, 'fresh-empty', offset);
+    cursorHcLaunch = { ...launch, phase: 'bound', identity, ...(recovery ? { recovered: true } : {}) };
+    codexBridgeAttach(identity.path, 'fresh-empty', recovery?.offset ?? 0);
     if (codexBridgeRolloutPath !== identity.path) {
       cursorHcLaunch = launch;
       return;
     }
     const owner = successor ?? launch;
     persistCliSessionId(launch.chatId, { turnId: owner.turnId, dispatchAttempt: owner.dispatchAttempt });
-    return;
+    return recovery?.snapshot;
   }
   let path: string | undefined = codexBridgePendingSessionId
     ? findCursorTranscriptByChatId(codexBridgePendingSessionId)
@@ -21697,8 +21720,9 @@ function cursorBridgeLateAttach(): void {
 
 function recordDroppedCursorHcTurn(turn: CodexPendingTurn, hashes: readonly string[]): void {
   const launch = cursorHcLaunch;
-  if (!launch || launch.phase === 'bound' || launch.generation !== cliSpawnGeneration || launch.backend !== backend) return;
-  if (turn.turnId === launch.turnId && turn.dispatchAttempt === launch.dispatchAttempt) {
+  if (!launch || (launch.phase === 'bound' && !launch.recovered)
+    || launch.generation !== cliSpawnGeneration || launch.backend !== backend) return;
+  if (launch.phase !== 'bound' && turn.turnId === launch.turnId && turn.dispatchAttempt === launch.dispatchAttempt) {
     cursorHcLaunch = { ...launch, phase: 'retired' };
     return;
   }
@@ -21762,7 +21786,7 @@ function codexBridgeStartTimer(): void {
         return;
       }
       if (structuredBridgeIs('cursor')) {
-        cursorBridgeLateAttach();
+        const cursorRecoverySnapshot = cursorBridgeLateAttach();
         // Cursor's mirror can flush THIS turn's user line as late as the end
         // of the first assistant step (a tool-less reply flushes the whole
         // turn at once, at the end). While the CLI is visibly busy the queued
@@ -21778,7 +21802,7 @@ function codexBridgeStartTimer(): void {
             Date.now(), CURSOR_BUSY_REFRESH_MAX_MS, turn => !cliHeldInputReleased.has(turn),
           );
         }
-        codexBridgeIngest();
+        codexBridgeIngest({ cursorRecoverySnapshot });
         if (isPromptReady) emitReadyCodexTurns();
         return;
       }
@@ -23795,6 +23819,7 @@ function codexBridgeIngest(opts: {
   retireAntigravityPendingTurns?: boolean;
   expectedAntigravityTrailingFinal?: { uuid: string; offset: number };
   onDrainedEvents?: (events: readonly CodexBridgeEvent[]) => void;
+  cursorRecoverySnapshot?: CursorDrainResult;
 } = {}): boolean {
   // An authoritative rebind is pending: freeze the possibly-misbound file.
   // This includes quiet flushes, whose waiting narration or sibling answer
@@ -23835,6 +23860,7 @@ function codexBridgeIngest(opts: {
     flushOmpTrailingFinal: opts.flushOmpTrailingFinal,
     flushAntigravityTrailingFinal: opts.flushAntigravityTrailingFinal,
     expectedAntigravityTrailingFinal: opts.expectedAntigravityTrailingFinal,
+    ...(opts.cursorRecoverySnapshot ? { cursorRecoverySnapshot: opts.cursorRecoverySnapshot } : {}),
   });
   codexBridgeOffset = result.newOffset;
   codexBridgePendingTail = result.pendingTail;
@@ -24381,18 +24407,18 @@ function maybeEmitCodexStructuredRateLimit(events: readonly CodexBridgeEvent[]):
 /** Mark a pending Lark turn for Codex. Crucially this works even before a
  *  rollout path is known — the queue is path-agnostic, and ingest after
  *  late-attach picks up the user_message and matches the fingerprint. */
-function structuredBridgeRecoveryCursorAtMark(): { jsonlPath: string; offsetAtMark: number } | undefined {
+function structuredBridgeRecoveryCursorAtMark(): { jsonlPath: string; offsetAtMark: number; ambiguousTailOffset?: number } | undefined {
+  const launch = lastInitConfig?.cliId === 'cursor' ? cursorHcLaunch : undefined;
+  if (launch && (launch.phase !== 'bound' || launch.recovered) && launch.turnId
+    && launch.generation === cliSpawnGeneration && launch.backend === backend) {
+    const identity = launch.phase === 'bound' ? launch.identity : launch.verified ?? confirmCursorAllocatedTranscript(launch);
+    if (!identity) return undefined;
+    if (launch.phase !== 'bound') launch.verified = identity;
+    const cursor = baselineCursorTranscript(identity.path, { skipTail: true, identity });
+    return cursor && { jsonlPath: identity.path, offsetAtMark: cursor.newOffset, ambiguousTailOffset: cursor.ambiguousTailOffset };
+  }
   if (codexBridgeRolloutPath) {
     return { jsonlPath: codexBridgeRolloutPath, offsetAtMark: codexBridgeOffset };
-  }
-  const launch = cursorHcLaunch;
-  if (launch && launch.phase !== 'bound' && launch.turnId
-    && launch.generation === cliSpawnGeneration && launch.backend === backend) {
-    const identity = launch.verified ?? confirmCursorAllocatedTranscript(launch);
-    if (!identity) return undefined;
-    launch.verified = identity;
-    const cursor = baselineCursorTranscript(identity.path, { skipTail: true, identity });
-    return cursor && { jsonlPath: identity.path, offsetAtMark: cursor.newOffset };
   }
   const cliId = lastInitConfig?.cliId;
   const spec = bridgeSpecFor(cliId);
@@ -28539,12 +28565,19 @@ let cursorParkedFollowUpTimer: ReturnType<typeof setTimeout> | undefined;
  *  into it, and on a non-empty composer it would submit something else. */
 function handleCursorStopDelivered(target: SessionBackend, lifetime: number): void {
   const launch = cursorHcLaunch;
-  if (launch && launch.phase !== 'bound' && launch.backend === target && launch.generation === cliSpawnGeneration
+  if (launch && (launch.phase !== 'bound' || launch.recovered) && launch.backend === target && launch.generation === cliSpawnGeneration
     && currentBotmuxTurnId) {
     if (launch.phase === 'pending' && launch.turnId === currentBotmuxTurnId && launch.dispatchAttempt === currentBotmuxDispatchAttempt) {
       cursorHcLaunch = { ...launch, phase: 'retired' };
     }
-    codexBridgeQueue.dropPendingTurn(currentBotmuxTurnId, currentBotmuxDispatchAttempt);
+    const active = launch.phase === 'bound' && launch.recovered && codexBridgeQueue.peek().find(turn => turn.started
+      && turn.finalText === undefined && turn.turnId === currentBotmuxTurnId && turn.dispatchAttempt === currentBotmuxDispatchAttempt);
+    const dropped = codexBridgeQueue.dropPendingTurn(currentBotmuxTurnId, currentBotmuxDispatchAttempt, !!active);
+    if (dropped?.started) {
+      const hashes = dropped.wholeInputHash === undefined ? [] : [dropped.wholeInputHash];
+      if (dropped.submittedInputText) hashes.push(wholeInputHash(dropped.submittedInputText));
+      recordDroppedCursorHcTurn(dropped, hashes);
+    }
   }
   if (!backendScreenEvidenceIsAuthoritativeForMutation()) return;
   clearTimeout(cursorParkedFollowUpTimer);
