@@ -50,7 +50,7 @@ describe('strict worker IPC to real CLI child', () => {
       mkdirSync(join(dir, '.botmux'), { recursive: true });
       cpSync(process.env.BOTMUX_TEST_FONT_DIR, join(dir, '.botmux', 'fonts'), { recursive: true });
     }
-    const socket = join(dir, 'socket'); let oldPid: number | undefined;
+    let oldPid: number | undefined;
     const script = join(dir, 'fake-cli'); const report = join(dir, 'report');
     const bots = join(dir, 'bots.json');
     const codexHome = join(dir, 'bots/app_probe/codex');
@@ -80,17 +80,16 @@ console.log('Ready >'); setTimeout(() => {}, 30000);
 `;
     writeFileSync(script, source, { mode: 0o700 });
     writeFileSync(bots, JSON.stringify([{ larkAppId: 'app_probe', larkAppSecret: '', apiOnly: true, cliId }]));
-    // The command shim redirects -S, while the boot guard also scans the
-    // configured socket label. Keep both away from the host's live server.
-    const env = { ...inheritBotEnv(process.env, { mode: 'strict' }), HOME: dir, SESSION_DATA_DIR: join(dir, 'data'),
+    const env: NodeJS.ProcessEnv = { ...inheritBotEnv(process.env, { mode: 'strict' }), HOME: dir, SESSION_DATA_DIR: join(dir, 'data'),
       BOTMUX_TMUX_SOCKET: `strict-env-${sessionId}`,
       BOTS_CONFIG: bots, BOTMUX_NO_CLAIM: '1', HOUSEHOLD_API_CREDENTIAL: 'household-sentinel', FINANCE_SERVICE_SECRET: 'finance-sentinel', UNLISTED_CLOUD_CREDENTIAL: 'host-sentinel', SIBLING_AUTH: 'sibling-sentinel', HTTPS_PROXY: 'proxy-sentinel' };
     if (restore) {
-      const bin = join(dir, 'bin'); mkdirSync(bin);
-      writeFileSync(join(bin, 'tmux'), `#!/bin/sh\nexec '${realTmux}' -S '${socket}' "$@"\n`, { mode: 0o700 });
-      env.PATH = `${bin}:${env.PATH}`;
-      execFileSync(realTmux!, ['-S', socket, '-f', '/dev/null', 'new-session', '-d', '-s', tmuxSession, '/bin/sleep', '60'], { env, stdio: 'ignore' });
-      oldPid = Number(execFileSync(realTmux!, ['-S', socket, 'display-message', '-p', '-t', tmuxSession, '#{pane_pid}'], { encoding: 'utf8' }));
+      // Seed the legacy default server in a private root. Both the worker's
+      // label-based launch probe and its absolute socket probe use this root.
+      env.TMUX_TMPDIR = dir;
+      env.BOTMUX_TMUX_SOCKET = 'default';
+      execFileSync(realTmux!, ['-L', 'default', '-f', '/dev/null', 'new-session', '-d', '-s', tmuxSession, '/bin/sleep', '60'], { env, stdio: 'ignore' });
+      oldPid = Number(execFileSync(realTmux!, ['-L', 'default', 'display-message', '-p', '-t', tmuxSession, '#{pane_pid}'], { env, encoding: 'utf8' }));
     }
     const worker = spawnNodeTsScript('src/worker.ts', [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     let diagnostics = '';
@@ -118,7 +117,7 @@ console.log('Ready >'); setTimeout(() => {}, 30000);
       const killTimeout = setTimeout(() => worker.kill('SIGKILL'), 5000);
       try { if (worker.exitCode === null && worker.signalCode === null) await exited; }
       finally { clearTimeout(killTimeout); }
-      if (restore) { try { execFileSync(realTmux!, ['-S', socket, 'kill-server'], { stdio: 'ignore' }); } catch { /* already gone */ } }
+      if (restore) { try { execFileSync(realTmux!, ['-L', 'default', 'kill-server'], { env, stdio: 'ignore' }); } catch { /* already gone */ } }
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30000);

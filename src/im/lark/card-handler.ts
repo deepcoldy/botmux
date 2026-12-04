@@ -17,7 +17,7 @@ import { canSaveClaudeSessionSettings, sessionUsesClaudeCode, supportsClaudeSess
  * from Feishu interactive cards.
  * Extracted from daemon.ts for modularity.
  */
-import { sessionPromptInjection } from '../../core/prompt-injection.js';
+import { sessionPromptInjection, CodexAppAdoptZeroInjectionError } from '../../core/prompt-injection.js';
 import { plannedOpeningBackendType } from '../../core/opening-backend.js';
 import { prepareHookEnvelopeForReplay } from '../../core/prompt-hook-replay.js';
 import { normalizeCardActionData } from './card-action-data.js';
@@ -6667,7 +6667,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const { startCodexAppThreadSession } = await import('../../core/command-handler.js');
-    await startCodexAppThreadSession(target, ds, { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan }, larkAppId);
+    try {
+      await startCodexAppThreadSession(target, ds, { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan }, larkAppId);
+    } catch (err) {
+      // Surface the capability rejection as an error toast instead of letting
+      // the card-action ack boundary log-and-empty-ack the click.
+      if (err instanceof CodexAppAdoptZeroInjectionError) {
+        return { toast: { type: 'error', content: t('cmd.codex_app_adopt.zero_injection_unsupported', undefined, localeForBot(ds.larkAppId)) } };
+      }
+      throw err;
+    }
     if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
     return;
   }
