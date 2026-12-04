@@ -37,6 +37,19 @@ import {
 
 export const TRAEX_RUNTIME_REGISTRY_VERSION = 1;
 const TRAEX_LEGACY_MIRROR_RETRY_MS = 100;
+/**
+ * Backoff for in-critical-section retries that restore the legacy mirror after
+ * a primary removal failure which followed the mirror-first delete. The mirror
+ * row is already gone on disk, but this callback still holds the legacy flock,
+ * so old-protocol workers cannot enter the legacy registry while the repair
+ * runs. The retry is UNBOUNDED (capped per-attempt delay): ending the call and
+ * releasing the locks while the barrier is still missing would reopen the
+ * first-failure window, and a bounded attempt count only delays it. The call
+ * stays fail-closed until the barrier is durably restored; the next release's
+ * drift reconciliation additionally covers crash/persistent residue.
+ */
+const TRAEX_RELEASE_ROLLBACK_RETRY_BASE_MS = 25;
+const TRAEX_RELEASE_ROLLBACK_RETRY_MAX_MS = 1_000;
 /** A starting/running occupant renews this lease. It is only used where the
  *  process-birth source is unavailable; on Linux pid+starttime is authoritative. */
 export const TRAEX_RUNTIME_LEASE_MS = 60_000;
@@ -50,6 +63,13 @@ export const TRAEX_STARTING_ORPHAN_GRACE_MS = 10 * 60_000;
 export const TRAEX_OCCUPANCY_ORPHAN_GRACE_MS = 30 * 60_000;
 
 export type TraexOccupantPhase = 'starting' | 'running' | 'draining';
+
+/** In-process settlement fence, checked under the registry lock immediately
+ * before removal. Not persisted or accepted from an external request. */
+export interface TraexReleaseFence {
+  isCurrent?: () => boolean;
+  onReleased?: () => void;
+}
 
 export interface TraexRuntimeOccupant {
   occupantId: string;
@@ -155,6 +175,9 @@ type SeedResult =
       kind: 'ok';
       legacyOccupantIds: ReadonlySet<string>;
       protectedOccupantIds: ReadonlySet<string>;
+      /** Full occupant ids of the synthetic `.botmux-relocated:` mirror rows
+       *  present in the legacy file at seed time. */
+      mirrorIds: ReadonlySet<string>;
     }
   | { kind: 'corrupt'; detail: string }
   | { kind: 'unreadable'; detail: string };
@@ -281,7 +304,7 @@ function isLegacyMirror(occupant: TraexRuntimeOccupant): boolean {
  */
 function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
   if (!existsSync(domain.legacyRegistryPath)) {
-    return { kind: 'ok', ...legacyOccupantState([]) };
+    return { kind: 'ok', ...legacyOccupantState([]), mirrorIds: new Set<string>() };
   }
   let raw: string;
   try {
@@ -337,7 +360,11 @@ function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
   } catch (err) {
     return { kind: 'unreadable', detail: `legacy registry merge failed: ${errorText(err)}` };
   }
-  return { kind: 'ok', ...legacyOccupantState(legacyOccupants) };
+  return {
+    kind: 'ok',
+    ...legacyOccupantState(legacyOccupants),
+    mirrorIds: new Set(mirrorOccupants.map((occupant) => occupant.occupantId)),
+  };
 }
 
 /**
@@ -1060,7 +1087,7 @@ export function traexCliLiveness(occupant: TraexRuntimeOccupant): OccupantLivene
 export async function releaseTraexRuntime(
   domain: TraexRuntimeDomain,
   occupantId: string,
-  options: { requireCliGone?: boolean; now?: number } = {},
+  options: { requireCliGone?: boolean; now?: number } & TraexReleaseFence = {},
 ): Promise<boolean> {
   const requireCliGone = options.requireCliGone === true;
   const locked = await withExclusiveFileLockAsync(domain.lockPath, TRAEX_RUNTIME_LOCK_TIMEOUT_MS, async () => {
@@ -1082,7 +1109,12 @@ export async function releaseTraexRuntime(
         };
         const target = read.registry.occupants.find((occupant) => occupant.occupantId === occupantId);
         // Also repair a mirror left by a crash between the two writes.
-        if (!target) return syncMirror(read.registry.occupants);
+        if (!target) {
+          if (options.isCurrent?.() === false) return false;
+          const synced = syncMirror(read.registry.occupants);
+          if (synced) options.onReleased?.();
+          return synced;
+        }
         if (requireCliGone) {
           // No recorded PID means the pre-exec/registration race is unresolved.
           // Keep `starting` for bounded orphan recovery; never turn it into a
@@ -1119,9 +1151,53 @@ export async function releaseTraexRuntime(
             return false;
           }
         }
+        // The legacy mirror is a derived, lossy copy of the primary. A previous
+        // mirror-first attempt may have removed this occupant's legacy row and
+        // then failed the primary removal with its rollback also failing (or the
+        // process crashed in that window), leaving the primary owner in place
+        // but no legacy-protocol blocker. Republish the mirror from the durable
+        // primary before attempting another removal; if the repair write fails,
+        // stay fail-closed and let the caller retry instead of releasing the
+        // locks with the old-protocol side unprotected.
+        const hasLegacyBarrier = seed.legacyOccupantIds.has(occupantId)
+          || seed.mirrorIds.has(`${TRAEX_LEGACY_MIRROR_PREFIX}${occupantId}`);
+        if (!hasLegacyBarrier) {
+          if (!syncMirror(read.registry.occupants)) return false;
+          return false;
+        }
+        if (options.isCurrent?.() === false) return false;
         const next = read.registry.occupants.filter((occupant) => occupant.occupantId !== occupantId);
-        writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: next });
-        return syncMirror(next);
+        // Remove the lossy legacy mirror first. A failure must retain the
+        // primary PID/birth for retry, not resurrect a PID-less mirror as the
+        // only surviving identity on the next seed.
+        if (!syncMirror(next)) return false;
+        try {
+          writeRegistry(domain, { version: TRAEX_RUNTIME_REGISTRY_VERSION, occupants: next });
+        } catch (error) {
+          // The mirror-first delete already removed this occupant's legacy row
+          // and the primary removal did not commit. Restore the complete legacy
+          // barrier INSIDE this dual-lock critical section before surfacing the
+          // failure: the held legacy flock excludes old-protocol workers for the
+          // whole repair window. Retry until the barrier is durably restored
+          // (capped backoff); we must not throw and unlock while it is missing,
+          // or the first-failure window reopens for as long as the storage fault
+          // lasts. Only after restoration do we throw the original primary
+          // error and release the locks.
+          let attempt = 0;
+          for (;;) {
+            if (syncMirror(read.registry.occupants)) break;
+            attempt += 1;
+            await new Promise<void>((resolve) => {
+              setTimeout(
+                resolve,
+                Math.min(TRAEX_RELEASE_ROLLBACK_RETRY_BASE_MS * attempt, TRAEX_RELEASE_ROLLBACK_RETRY_MAX_MS),
+              );
+            });
+          }
+          throw error;
+        }
+        options.onReleased?.();
+        return true;
       },
     );
     return legacyLocked.acquired && legacyLocked.value;

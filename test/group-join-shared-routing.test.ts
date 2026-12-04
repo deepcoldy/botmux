@@ -2131,6 +2131,335 @@ describe('configured serial group input', () => {
   });
 });
 
+// Real join, talk gate, `@steer` parsing and sendWorkerInput; only worker IPC is mocked.
+// Whether the CLI is mid-turn is the worker's call (worker-idle-queue-stall.test.ts):
+// the daemon only decides which inputs may not join a running turn.
+async function busyOrdinarySession(cliId: 'claude-code' | 'codex', opts: { serialGroup?: true } = {}) {
+  const { daemon, registry, types } = modules;
+  const appId = `app_bot_queue_${cliId}${opts.serialGroup ? '_serial' : ''}`;
+  const chatId = `oc_bot_queue_${cliId}${opts.serialGroup ? '_serial' : ''}`;
+  mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+  registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId,
+    allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+    autoStartOnGroupJoinPrompt: 'Investigate the shared incident',
+    defaultWorkingDir: tempDir(`bot-queue-${cliId}`), regularGroupReplyMode: 'shared',
+    ...(opts.serialGroup ? { groupSerialInput: { [chatId]: true } } : {}) });
+  await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+  const ds = daemon.__testOnly_activeSessions.get(types.sessionKey(chatId, appId))!;
+  ds.activeInteractiveTurn = {
+    turnId: 'om_owner_active',
+    caller: { requestUserOpenId: 'ou_owner', requestLarkAppId: appId, senderType: 'user' },
+  };
+  const send = async (id: string, text: string, sender: { openId: string; type: 'user' | 'app' }, mentions?: unknown[]) => {
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: sender.openId }, sender_type: sender.type },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text }), create_time: String(Date.now()), ...(mentions ? { mentions } : {}) },
+    }, { chatId, messageId: id, chatType: 'group', scope: 'chat',
+      anchor: chatId, replyRootId: id, larkAppId: appId });
+    return vi.mocked(ds.worker!.send).mock.calls.map(c => c[0] as any)
+      .find(m => m.type === 'message' && m.turnId === id);
+  };
+  return { ds, send, appId, chatId };
+}
+
+describe('bot→bot input on a session with a running turn', () => {
+  beforeEach(() => { vi.stubEnv('BOTMUX_XPI_ENABLED', 'false'); });
+
+  it.each(['claude-code', 'codex'] as const)('%s: a foreign bot waits for the running turn unless it sent @steer', async cliId => {
+    const { send } = await busyOrdinarySession(cliId);
+
+    const queued = await send('om_bot_plain', 'Here is the review result', { openId: 'ou_peer_bot', type: 'app' });
+    expect(queued).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: { senderType: 'bot' } });
+    expect(queued.content).toContain('Here is the review result');
+
+    const steered = await send('om_bot_steer', '@steer\nUse the new API instead', { openId: 'ou_peer_bot', type: 'app' });
+    expect(steered).toBeDefined();
+    expect(steered).not.toHaveProperty('queueAfterActiveTurn');
+    expect(steered.content).toContain('Use the new API instead');
+    expect(steered.content).not.toContain('@steer');
+
+    // The directive may follow the recipient mention on the same line.
+    const inline = await send('om_bot_inline_steer', '@TargetBot @steer Stop and rebase first', { openId: 'ou_peer_bot', type: 'app' });
+    expect(inline).toBeDefined();
+    expect(inline).not.toHaveProperty('queueAfterActiveTurn');
+    expect(inline.content).toContain('Stop and rebase first');
+    expect(inline.content).not.toContain('@steer');
+
+    // A rendered display name may contain spaces; its exact mention name is stripped.
+    const spaced = await send('om_bot_spaced_steer', '@_user_1 @steer use the new API', { openId: 'ou_peer_bot', type: 'app' },
+      [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target' } }]);
+    expect(spaced).toBeDefined();
+    expect(spaced).not.toHaveProperty('queueAfterActiveTurn');
+    expect(spaced.content).toContain('use the new API');
+    expect(spaced.content).not.toContain('@steer');
+  });
+
+  it('leaves a human message with the same text untouched', async () => {
+    const { send } = await busyOrdinarySession('claude-code');
+    const human = await send('om_human_spaced', '@_user_1 @steer use the new API', { openId: 'ou_owner', type: 'user' },
+      [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target' } }]);
+    expect(human).not.toHaveProperty('queueAfterActiveTurn');
+    expect(human.content).toContain('@steer use the new API');
+  });
+
+  it('keeps a bot message in a serial group on the group rule only', async () => {
+    const { send } = await busyOrdinarySession('claude-code', { serialGroup: true });
+    const serial = await send('om_serial_bot', 'Here is the review result', { openId: 'ou_peer_bot', type: 'app' });
+    expect(serial).toMatchObject({ queueAfterActiveTurn: true, trustedCaller: { senderType: 'bot' } });
+    expect(serial).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('keeps a human follow-up on the CLI busy-input path', async () => {
+    const { send } = await busyOrdinarySession('claude-code');
+
+    const human = await send('om_human_followup', 'Also check the logs', { openId: 'ou_owner', type: 'user' });
+    expect(human).toMatchObject({ trustedCaller: { senderType: 'user' } });
+    expect(human).not.toHaveProperty('queueAfterActiveTurn');
+  });
+
+  it('leaves Codex App, Remote Runner, adopted sessions and durable delivery to their own rules', async () => {
+    const { ds } = await busyOrdinarySession('claude-code');
+    const policy = modules.policy.shouldQueueAfterActiveTurn;
+    const bot = { foreignBotSender: true as const };
+    expect(policy(ds, bot)).toBe(true);
+    expect(policy(ds, {})).toBe(false);
+    expect(policy(ds, { ...bot, botSteerRequested: true })).toBe(false);
+    expect(policy(ds, { ...bot, dispatchAttempt: 1 })).toBe(false);
+    expect(policy({ ...ds, session: { ...ds.session, cliLaunchSnapshot: undefined, cliId: 'codex-app' } }, bot)).toBe(false);
+    expect(policy({ ...ds, initConfig: undefined, session: { ...ds.session, backendType: 'remote-runner' } }, bot)).toBe(false);
+    expect(policy({ ...ds, session: { ...ds.session, cliLaunchSnapshot: undefined, cliId: 'remote-runner' } }, bot)).toBe(false);
+    expect(policy({ ...ds, adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0' } } as typeof ds, bot)).toBe(false);
+  });
+
+  it('recognizes same-line @steer after a spaced post-at name when message.mentions is absent', async () => {
+    // Post rich-text often carries @s only as inline `at` nodes while
+    // `message.mentions` is empty; the daemon must merge post-at display names
+    // into the steer parser, otherwise a spaced recipient name hides @steer and
+    // an explicit steer is wrongly queued (review blocker on 096b55f).
+    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
+    const postEvent = (id: string, nodes: unknown[]) => ({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'post',
+        content: JSON.stringify({ zh_cn: { title: '', content: [nodes] } }), create_time: String(Date.now()) },
+    });
+    const ctxFor = (id: string) => ({ chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: id, larkAppId: appId });
+    const captured = (id: string) => vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+
+    // Positive control: the same post shape without @steer is still held as a bot input.
+    await modules.daemon.__testOnly_handleThreadReply(postEvent('om_post_plain', [
+      { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' },
+      { tag: 'text', text: ' here is the review result' },
+    ]), ctxFor('om_post_plain'));
+    const plain = captured('om_post_plain');
+    expect(plain).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(plain.content).toContain('here is the review result');
+
+    // The spaced display name is rendered from the inline at node; same-line @steer is consumed.
+    await modules.daemon.__testOnly_handleThreadReply(postEvent('om_post_steer', [
+      { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' },
+      { tag: 'text', text: ' @steer fix the rebase first' },
+    ]), ctxFor('om_post_steer'));
+    const steered = captured('om_post_steer');
+    expect(steered).toBeDefined();
+    expect(steered).not.toHaveProperty('queueAfterActiveTurn');
+    expect(steered).not.toHaveProperty('foreignBotInput');
+    expect(steered.content).toContain('fix the rebase first');
+    expect(steered.content).not.toContain('@steer');
+    expect(steered.content).toContain('@Claude Code');
+  });
+
+  it('recognizes same-line @steer in non-zh post locales and interactive cards', async () => {
+    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
+    const rawReply = async (id: string, messageType: string, payload: unknown, mentions?: unknown[]) => {
+      await modules.daemon.__testOnly_handleThreadReply({
+        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: messageType,
+          content: JSON.stringify(payload), create_time: String(Date.now()), ...(mentions ? { mentions } : {}) },
+      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+        anchor: chatId, replyRootId: id, larkAppId: appId });
+      return vi.mocked(ds.worker!.send).mock.calls
+        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+    };
+    const atNode = { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' };
+    const steerNode = { tag: 'text', text: ' @steer fix the locale and card shapes' };
+
+    const ja = await rawReply('om_ja_steer', 'post', { ja_jp: { title: '', content: [[atNode, steerNode]] } });
+    expect(ja).toBeDefined();
+    expect(ja).not.toHaveProperty('queueAfterActiveTurn');
+    expect(ja).not.toHaveProperty('foreignBotInput');
+    expect(ja.content).toContain('fix the locale and card shapes');
+    expect(ja.content).not.toContain('@steer');
+
+    const cardA = await rawReply('om_card_a_steer', 'interactive', { title: '', elements: [[atNode, steerNode]] });
+    expect(cardA).toBeDefined();
+    expect(cardA).not.toHaveProperty('queueAfterActiveTurn');
+    expect(cardA.content).toContain('fix the locale and card shapes');
+    expect(cardA.content).not.toContain('@steer');
+
+    const cardV2 = await rawReply('om_card_v2_steer', 'interactive',
+      { schema: '2.0', body: { elements: [[atNode, steerNode]] } });
+    expect(cardV2).toBeDefined();
+    expect(cardV2).not.toHaveProperty('queueAfterActiveTurn');
+    expect(cardV2.content).toContain('fix the locale and card shapes');
+    expect(cardV2.content).not.toContain('@steer');
+
+    // A/B resolution carries the renderer-produced names beside merged text.
+    const merged = await rawReply('om_card_merged_steer', 'interactive', {
+      elements: [{ tag: 'markdown', content: 'structured body without the A-only mention' }],
+      __botmux_card_text__: '@Claude Code @steer fix the merged card',
+      __botmux_card_mention_names__: ['Claude Code'],
+    });
+    expect(merged).toBeDefined();
+    expect(merged).not.toHaveProperty('queueAfterActiveTurn');
+    expect(merged.content).toContain('fix the merged card');
+    expect(merged.content).not.toContain('@steer');
+
+    // Even a top-level structured mention must not lend its name to a literal
+    // prefix in the selected locale when its at-node exists only in ja_jp.
+    const mixed = await rawReply('om_mixed_locale_structured', 'post', {
+      zh_cn: { title: '', content: [[{ tag: 'text', text: '@Claude Code @steer discuss the syntax' }]] },
+      ja_jp: { title: '', content: [[atNode, { tag: 'text', text: ' unrelated translation' }]] },
+    }, [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target_bot' } }]);
+    expect(mixed).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(mixed.content).toContain('@steer discuss the syntax');
+  });
+
+  it('carries the consumed @steer through the new-topic registration-race reroute', async () => {
+    // New-topic first pass consumes @steer and strips parsed.content; when the
+    // CAS loses to the canonical owner, the prepared reply re-enters the thread
+    // handler. The steer fact must survive that handoff (R4 blocker 3).
+    const { daemon, registry, types } = modules;
+    const appId = 'app_bot_queue_race_steer';
+    const chatId = 'oc_bot_queue_race_steer';
+    const key = types.sessionKey(chatId, appId);
+    mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+      autoStartOnGroupJoinPrompt: 'Investigate the shared incident',
+      defaultWorkingDir: tempDir('bot-queue-race-steer'), regularGroupReplyMode: 'shared' });
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const winner = daemon.__testOnly_activeSessions.get(key)!;
+    const winnerSend = vi.mocked(winner.worker!.send);
+    winnerSend.mockClear();
+
+    const id = 'om_race_steer';
+    await daemon.__testOnly_handleNewTopic({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: '@TargetBot @steer fix it' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: id, chatType: 'group', scope: 'chat', anchor: chatId,
+      replyRootId: id, larkAppId: appId } as any);
+
+    const routed = winnerSend.mock.calls.map(c => c[0] as any)
+      .find(m => m.type === 'message' && m.turnId === id);
+    expect(routed).toBeDefined();
+    expect(routed).not.toHaveProperty('queueAfterActiveTurn');
+    expect(routed).not.toHaveProperty('foreignBotInput');
+    expect(routed.content).toContain('fix it');
+    expect(routed.content).not.toContain('@steer');
+  });
+
+  it('resolves same-line @steer from at name/registry mentions and honors cascade replay fact', async () => {
+    // R5 blockers: <at name=…> / id-only registry-resolved names must feed the
+    // steer parser from the same resolution as the renderer; and a cascade
+    // deferred replay snapshot must carry the first-pass steer fact.
+    const { daemon, registry, types } = modules;
+    const appId = 'app_bot_queue_r5';
+    const chatId = 'oc_bot_queue_r5';
+    const key = types.sessionKey(chatId, appId);
+    mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+      autoStartOnGroupJoinPrompt: 'Investigate the incident',
+      defaultWorkingDir: tempDir('bot-queue-r5'), regularGroupReplyMode: 'shared' });
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const ds = daemon.__testOnly_activeSessions.get(key)!;
+    // The local bot registry resolves the id-only <at> target to this display name.
+    const localBot = registry.getBot(appId);
+    localBot.botOpenId = 'ou_registry_target';
+    localBot.botName = 'Claude Code';
+
+    const sendText = async (id: string, text: string) => {
+      await daemon.__testOnly_handleThreadReply({
+        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text }), create_time: String(Date.now()) },
+      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+        anchor: chatId, replyRootId: id, larkAppId: appId });
+      return vi.mocked(ds.worker!.send).mock.calls
+        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+    };
+
+    const nameAttr = await sendText('om_r5_nameattr', '<at name="Claude Code"></at> @steer fix the name attr');
+    expect(nameAttr).toBeDefined();
+    expect(nameAttr).not.toHaveProperty('queueAfterActiveTurn');
+    expect(nameAttr.content).toContain('fix the name attr');
+    expect(nameAttr.content).not.toContain('@steer');
+
+    const registryId = await sendText('om_r5_regid', '<at id="ou_registry_target"></at> @steer use the registry name');
+    expect(registryId).toBeDefined();
+    expect(registryId).not.toHaveProperty('queueAfterActiveTurn');
+    expect(registryId.content).toContain('use the registry name');
+    expect(registryId.content).not.toContain('@steer');
+
+    // The real mention resolver accepts self-closing tags too; both explicit
+    // name attributes and id-only registry lookup must reach the directive.
+    const selfClosingName = await sendText('om_r6_selfclosing_name',
+      '<at name="Claude Code" /> @steer fix a self-closing name');
+    expect(selfClosingName).toBeDefined();
+    expect(selfClosingName).not.toHaveProperty('queueAfterActiveTurn');
+    expect(selfClosingName.content).toContain('fix a self-closing name');
+    expect(selfClosingName.content).not.toContain('@steer');
+
+    const selfClosingRegistry = await sendText('om_r6_selfclosing_registry',
+      '<at id="ou_registry_target" /> @steer use a self-closing registry mention');
+    expect(selfClosingRegistry).toBeDefined();
+    expect(selfClosingRegistry).not.toHaveProperty('queueAfterActiveTurn');
+    expect(selfClosingRegistry.content).toContain('use a self-closing registry mention');
+    expect(selfClosingRegistry.content).not.toContain('@steer');
+
+    // Cascade deferred replay: the snapshot carries the first-pass steer fact.
+    const replayId = 'om_r5_replay';
+    vi.mocked(ds.worker!.send).mockClear();
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: replayId, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: 'Use the new API' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: replayId, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: replayId, larkAppId: appId },
+    undefined,
+    { parsed: { messageId: replayId, msgType: 'text', content: 'Use the new API',
+      senderId: 'ou_peer_bot', senderType: 'app', mentions: [] }, resources: [], botSteerRequested: true });
+    const replayed = vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === replayId);
+    expect(replayed).toBeDefined();
+    expect(replayed).not.toHaveProperty('queueAfterActiveTurn');
+    expect(replayed).not.toHaveProperty('foreignBotInput');
+    // The fresh join session may wrap the first turn with opening context; the
+    // replay body itself must survive verbatim and carry no directive.
+    expect(replayed.content).toContain('Use the new API');
+    expect(replayed.content).not.toContain('@steer');
+
+    // Negative control: the same replay snapshot WITHOUT the fact keeps the queue rule.
+    const replayNegId = 'om_r5_replay_neg';
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: replayNegId, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: 'queued body' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: replayNegId, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: replayNegId, larkAppId: appId },
+    undefined,
+    { parsed: { messageId: replayNegId, msgType: 'text', content: 'queued body',
+      senderId: 'ou_peer_bot', senderType: 'app', mentions: [] }, resources: [] });
+    const replayedNeg = vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === replayNegId);
+    expect(replayedNeg).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+  });
+});
+
 describe('confirmation delivery failure', () => {
   // #1456 made the durable XPI driver run only while the XPI switch is on
   // (OFF sweeps staged records); these helper-retry cases exercise that driver.

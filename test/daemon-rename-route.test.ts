@@ -5371,6 +5371,47 @@ describe('runtime passthrough cascade (PR-3)', () => {
     }
   });
 
+  it('级联 busy-timeout 的原始正文项保留外部 bot 首过 @steer 事实', async () => {
+    __testOnly_setCascadeTiming({ idleTimeoutMs: 40, busyGraceMs: 5, pollMs: 2 });
+    const { ds } = seedLiveThreadSession('om_root_casc_original_steer');
+    ds.lastScreenStatus = 'working';
+    const event = makeEventData('om_casc_original_steer', '@steer\n/model opus\nUse the new API', 'om_root_casc_original_steer');
+    event.sender = { sender_id: { open_id: OWNER }, sender_type: 'app' };
+
+    await handleThreadReply(event, makeCtx('om_root_casc_original_steer', 'om_casc_original_steer'));
+    await tick(140);
+
+    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
+      .find((m: any) => m.type === 'message' && m.turnId === 'om_casc_original_steer');
+    expect(sent).toBeDefined();
+    expect(sent.content).toContain('Use the new API');
+    expect(sent.content).not.toContain('@steer');
+    expect(sent).not.toHaveProperty('queueAfterActiveTurn');
+    expect(sent).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('级联正文重入不继承命令前缀渲染出的 mention 名字', async () => {
+    __testOnly_setCascadeTiming({ idleTimeoutMs: 40, busyGraceMs: 5, pollMs: 2 });
+    const { ds } = seedLiveThreadSession('om_root_casc_body_names');
+    ds.lastScreenStatus = 'working';
+    const id = 'om_casc_body_names';
+    await handleThreadReply({
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'app' },
+      message: { message_id: id, chat_id: CHAT, chat_type: 'group', message_type: 'post',
+        content: JSON.stringify({ zh_cn: { title: '', content: [
+          [{ tag: 'text', text: '/compact ' }, { tag: 'at', user_id: 'ou_target', user_name: 'Claude Code' }],
+          [{ tag: 'text', text: '@Claude Code @steer keep this literal' }],
+        ] } }), create_time: String(Date.now()) },
+    }, makeCtx('om_root_casc_body_names', id));
+    await tick(140);
+
+    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
+      .find((m: any) => m.type === 'message' && m.turnId === id);
+    expect(sent).toBeDefined();
+    expect(sent.content).toContain('@Claude Code @steer keep this literal');
+    expect(sent).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+  });
+
   it('级联在飞时推迟的语音：只转写一次，放开后 CLI 拿到转写文本', async () => {
     const client = await import('../src/im/lark/client.js');
     const voice = await import('../src/services/voice/index.js');

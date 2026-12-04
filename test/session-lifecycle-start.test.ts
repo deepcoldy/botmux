@@ -8635,6 +8635,38 @@ describe('TraeX RPC ordinary follow-up steer policy', () => {
   });
 });
 
+describe('bot→bot queue marker', () => {
+  const peerBot = {
+    requestUserOpenId: 'ou_peer_bot', requestUserUnionId: 'on_peer_bot',
+    requestLarkAppId: 'app_test', senderType: 'bot' as const,
+  };
+
+  function claudeSession(): { ds: DaemonSession; worker: ReturnType<typeof makeFakeWorker> } {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', groupSerialInput: undefined }));
+    const worker = makeFakeWorker();
+    const base = makeDs();
+    return { ds: makeDs({ worker, session: { ...base.session, cliId: 'claude-code' } }), worker };
+  }
+
+  it('marks only an input the bot→bot rule alone holds', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'review result', 'om_bot', { trustedCaller: peerBot, foreignBotSender: true })).toBe(true);
+    expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true,
+    }));
+  });
+
+  it('keeps a workflow main-topic handoff on its own serial rule', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'node handoff', 'om_handoff', {
+      trustedCaller: peerBot, foreignBotSender: true, queueAfterActiveTurn: true,
+    })).toBe(true);
+    const message = worker.send.mock.calls.at(-1)?.[0];
+    expect(message).toMatchObject({ turnId: 'om_handoff', queueAfterActiveTurn: true });
+    expect(message).not.toHaveProperty('foreignBotInput');
+  });
+});
+
 describe('OpenCode version in worker init', () => {
   it.each(['managed', 'adopted'])('sends the probed installation version to the %s worker', mode => {
     const bin = join(REPO, 'fixture-opencode');

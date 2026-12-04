@@ -1325,7 +1325,7 @@ import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-re
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
-import { shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
+import { isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -21829,6 +21829,12 @@ export function sendWorkerInput(
     /** Queue behind a running turn instead of folding into it (type-ahead):
      *  the input must start as a turn of its own. */
     queueAfterActiveTurn?: true;
+    /** Set only by the inbound IM path: the message's sender is a foreign bot.
+     *  Bot→bot input queues behind a running turn (shouldQueueAfterActiveTurn)
+     *  unless that bot asked to steer (`botSteerRequested`). */
+    foreignBotSender?: true;
+    /** The foreign bot's message opened with an explicit `@steer` directive. */
+    botSteerRequested?: true;
     /** This input retries this failed turn (failure card button, /retry,
      *  a recovery card, automatic continuation of that logical turn): when
      *  the session's failed record is that turn — or what a chain of cuts
@@ -22007,6 +22013,18 @@ export function sendWorkerInput(
     try { sessionStore.updateSession(ds.session); }
     catch (err) { logger.warn(`[${tag(ds)}] Could not restore idle-compact retry after rejected input: ${err instanceof Error ? err.message : String(err)}`); }
   };
+  // Explicit serial inputs keep their own rules; `foreignBotInput` marks only
+  // an input that the bot→bot Queue rule alone holds behind the running turn.
+  const explicitSerialInput = !!opts.queueAfterActiveTurn
+    || !!opts.trustedCaller?.taskContinuation
+    || (opts.dispatchAttempt === undefined && opts.trustedCaller?.source === 'schedule_creator');
+  const activeTurnQueue = shouldQueueAfterActiveTurn(ds, {
+    turnId: effectiveTurnId, dispatchAttempt: opts.dispatchAttempt,
+    codexAppSteerable: opts.codexAppSteerable, caller: opts.trustedCaller,
+    ...(opts.foreignBotSender ? { foreignBotSender: true as const } : {}),
+    ...(opts.botSteerRequested ? { botSteerRequested: true as const } : {}),
+  });
+  const foreignBotInput = activeTurnQueue && !explicitSerialInput && !isSerialGroupInput(ds, opts.trustedCaller);
   // Route through sendWorkerSessionInput so an in-flight routing transfer
   // buffers this turn instead of dropping it (master's transfer input gate),
   // while preserving PR #597's accepted-dispatch ledger + reply-context wiring.
@@ -22042,18 +22060,12 @@ export function sendWorkerInput(
     ...(opts.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
     ...(trustedController ? { trustedController } : {}),
     ...(normalized.rerouteEnvelope ? { rerouteEnvelope: normalized.rerouteEnvelope } : {}),
-    ...(opts.queueAfterActiveTurn
-      // A peer bot may deliver several followed cross-chat replies for
-      // different source humans/tasks. Each attested continuation is a
-      // separate principal and must reach the worker as an independent turn,
-      // even while the experimental cross-principal gate is disabled.
-      || !!opts.trustedCaller?.taskContinuation
-      || (opts.dispatchAttempt === undefined && opts.trustedCaller?.source === 'schedule_creator')
-      || shouldQueueAfterActiveTurn(ds, {
-        turnId: effectiveTurnId, dispatchAttempt: opts.dispatchAttempt,
-        codexAppSteerable: opts.codexAppSteerable, caller: opts.trustedCaller,
-      })
-      ? { queueAfterActiveTurn: true as const } : {}),
+    // A peer bot may deliver several followed cross-chat replies for
+    // different source humans/tasks. Each attested continuation is a
+    // separate principal and must reach the worker as an independent turn,
+    // even while the experimental cross-principal gate is disabled.
+    ...(explicitSerialInput || activeTurnQueue ? { queueAfterActiveTurn: true as const } : {}),
+    ...(foreignBotInput ? { foreignBotInput: true as const } : {}),
     ...(vcMeetingImTurnOrigin
       ? { vcMeetingImTurnOrigin }
       : {}),
