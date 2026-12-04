@@ -639,6 +639,18 @@ export interface NativeStatusRelayWitness {
   relay: NativeStatusRelayImageIdentity;
 }
 
+/** Creation-time attribution for an entry rule that selected this session's Agent. */
+export type SessionEntryAgentHit = (
+  | { source: 'feishu-mention'; connectorId?: never }
+  | { source: 'webhook'; connectorId: string }
+) & {
+  groupChatId?: string;
+  agent: import('./core/entry-agent.js').EntryAgentChoice;
+  cliId: CliId;
+  /** Requested opening model; null leaves selection to the CLI. */
+  model: string | null;
+};
+
 export interface Session {
   /** Terminal screenshots may retain operator input after a private turn finishes. */
   dutyPrivateTranscript?: boolean;
@@ -1431,6 +1443,7 @@ export interface Session {
   replyDeliveryLegacy?: { cliId: CliId; mode: 'send' | 'transcript' };
   /** Bot-owned /cli selection, authoritative when present. */
   cliLaunchSnapshot?: SessionCliLaunchSnapshotV1;
+  entryAgentHit?: SessionEntryAgentHit;
   /** Durable account-directory routing, independent of the live bot defaults. */
   cliInstanceBinding?: import('./services/codex-instance-pool.js').SessionCliInstanceBindingV1;
   /** Host-managed Antigravity account alias active when this session's `agy` spawned. */
@@ -1827,7 +1840,7 @@ export interface TaskContinuationDispatchMarker {
 
 export interface SessionCliLaunchSnapshotV1 {
   /** Entry-selected executions freeze their model and config directory at admission. */
-  entryAgent?: import('./core/entry-agent.js').EntryAgent;
+  entryAgent?: import('./core/entry-agent.js').EntryAgentChoice;
   cliConfigDir?: string | null;
   version: 1;
   state: 'pending' | 'resolved';

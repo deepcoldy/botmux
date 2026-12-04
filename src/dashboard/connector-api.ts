@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { parseEntryAgent } from '../core/entry-agent.js';
-import { resolveEntryAgent } from '../core/resolve-entry-agent.js';
+import { validateEntryAgent } from '../core/resolve-entry-agent.js';
 import {
   deleteConnector,
   getConnector,
@@ -307,7 +307,7 @@ function normalizeConnectorInput(
     try {
       agent = parseEntryAgent(target.agent);
       if (agent && targetKind !== 'turn') return { ok: false, error: 'agent_requires_turn_target' };
-      if (agent && JSON.stringify(agent) !== JSON.stringify(prior?.target.agent)) resolveEntryAgent(agent);
+      if (agent && JSON.stringify(agent) !== JSON.stringify(prior?.target.agent)) validateEntryAgent(agent);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' };
     }
