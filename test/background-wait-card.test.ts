@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { t } from '../src/i18n/index.js';
+import { getCliDisplayName } from '../src/im/lark/card-builder.js';
 
 const mocks = vi.hoisted(() => ({ request: vi.fn(), create: vi.fn(), reply: vi.fn(), patch: vi.fn(), upload: vi.fn() }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
@@ -23,8 +24,10 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry, streamCardLabel,
   usageRefreshShouldRun, syncUsageRefreshTimer, USAGE_REFRESH_INTERVAL_MS, sendWorkerInput, retireWorkerProcessOnly,
+  refreshStreamingCardUsage,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
+import { clearMemoryWaiting, recordMemoryWaiting, sessionWaiting } from '../src/core/session-waiting.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { mergeDashboardConfig } from '../src/global-config.js';
@@ -109,6 +112,11 @@ async function screenUpdate(status: 'working' | 'idle' | 'limited', backgroundTa
 
 function patchedHeaders(): string[] {
   return mocks.patch.mock.calls.map(([request]) => JSON.parse(request.data.content).header.title.content as string);
+}
+
+function patchedWaitingContent(): string | undefined {
+  const card = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+  return card.elements.find((element: any) => element.element_id === 'botmux_stream_waiting')?.content;
 }
 
 async function withActivityClock(run: () => Promise<void>): Promise<void> {
@@ -229,7 +237,7 @@ describe('activity-triggered refresh boundaries', () => {
   });
 
   it.each([
-    ['codex', 'streaming', 0], ['codex', 'footer', 0], ['codex', 'off', 0],
+    ['codex', 'streaming', 1], ['codex', 'footer', 1], ['codex', 'off', 1],
     ['traex', 'streaming', 1], ['traex', 'footer', 1], ['traex', 'off', 1],
   ] as const)('%s with usage %s adds %s stage-change PATCH', async (cliId, usageDisplay, patches) => {
     await withActivityClock(async () => {
@@ -237,10 +245,183 @@ describe('activity-triggered refresh boundaries', () => {
       await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started' });
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       expect(mocks.patch).toHaveBeenCalledTimes(patches);
+      const waitingCard = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      expect(waitingCard.elements.some((element: any) => element.element_id === 'botmux_stream_waiting')).toBe(true);
+      expect(streamCardLabel(ds)).toMatchObject({ waiting: { reason: 'tool' } });
       if (cliId === 'traex') {
         const content = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
         expect(content.elements.some((element: any) => element.element_id === 'botmux_stream_activity')).toBe(true);
       }
+      await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_returned' });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const resumed = JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      expect(resumed.elements.some((element: any) => element.element_id === 'botmux_stream_waiting')).toBe(false);
+      if (cliId === 'codex' && usageDisplay !== 'streaming') expect(ds.usageRefreshTimer).toBeUndefined();
+    });
+  });
+
+  it('advances host_memory without a worker or native usage and clears on recovery', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_turn';
+      ds.worker = undefined;
+      ds.workerReady = false;
+      ds.lastScreenStatus = 'idle';
+      recordMemoryWaiting(ds, 'om_turn', Date.now());
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+      expect(ds.usageRefreshTimer).toBeDefined();
+      // First observation lands on elapsedSeconds === 0: the card shows the
+      // hint only, never the "已等待 0 秒 ·" prefix.
+      const firstWaitingLine = patchedWaitingContent()!;
+      expect(firstWaitingLine).toContain(t('card.wait.hint.host_memory', undefined, 'zh'));
+      expect(firstWaitingLine).not.toContain(t('card.wait.elapsed', { seconds: 0 }, 'zh'));
+      expect(firstWaitingLine).not.toContain('已等待');
+
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+
+      clearMemoryWaiting(ds);
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(ds.usageRefreshTimer).toBeUndefined();
+      expect(patchedWaitingContent()).toBeUndefined();
+
+      ds.streamCardId = undefined;
+      recordMemoryWaiting(ds, 'om_turn', Date.now());
+      syncUsageRefreshTimer(ds);
+      expect(ds.usageRefreshTimer).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      expect(mocks.patch).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it('advances model_limit while limited without enabling native usage reads', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_turn';
+      ds.lastScreenStatus = 'limited';
+      ds.usageLimit = { limited: true, kind: 'rate', retryAtMs: Date.now() + 60_000,
+        retryLabel: 'later', retryReady: false };
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+      expect(ds.usageRefreshTimer).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+    });
+  });
+
+  it('advances cli_start before the worker is ready', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_turn';
+      ds.lastScreenStatus = 'starting';
+      ds.workerReady = false;
+      ds.cliReady = false;
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+      expect(ds.usageRefreshTimer).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+    });
+  });
+
+  it('advances previous_turn for a CLI without native usage', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'opencode', replyCardMode: 'legacy', usageDisplay: 'off' });
+      ds.session.cliId = 'opencode';
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      syncUsageRefreshTimer(ds);
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(mocks.patch).toHaveBeenCalledTimes(1);
+      expect(ds.usageRefreshTimer).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(USAGE_REFRESH_INTERVAL_MS);
+      await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2));
+      expect(patchedWaitingContent()).toContain(t('card.wait.elapsed', { seconds: 12 }, 'zh'));
+    });
+  });
+
+  it('fans out Pending → Steer only after the completed-write receipt arrives', async () => {
+    await withActivityClock(async () => {
+      // Default beforeEach bot is claude-code (Claude family → Steer delivery class).
+      ds.currentTurnId = 'om_next';
+      ds.session.cliId = 'claude-code';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      // Mirror the Dashboard store: seed the row, then merge SSE patches over JSON.
+      let row: Record<string, any> = JSON.parse(JSON.stringify(composeRowFromActive(ds, { includeTokenUsage: false })));
+      const stopView = dashboardEventBus.subscribe((event: any) => {
+        if (event.type !== 'session.update' || event.body.sessionId !== ds.session.sessionId) return;
+        row = { ...row, ...JSON.parse(JSON.stringify(event.body.patch)) };
+      });
+      try {
+        // Before the worker reports the queue observation: still in Botmux buffer → Pending.
+        refreshStreamingCardUsage(ds, { stateChange: true });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(mocks.patch).toHaveBeenCalledTimes(1);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.pending', undefined, 'zh'));
+        expect(patchedWaitingContent()).toContain(
+          t('card.wait.hint.dispatch.pending', { cliName: getCliDisplayName('claude-code') }, 'zh'));
+        expect(row.waiting).toMatchObject({ reason: 'previous_turn', dispatch: { state: 'pending' } });
+
+        // The pre-write queue observation alone must keep every surface Pending.
+        await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(ds.typeAheadPromptTurnIds).toEqual(['om_next']);
+        expect(mocks.patch).toHaveBeenCalledTimes(2);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.pending', undefined, 'zh'));
+        expect(row.waiting).toMatchObject({ reason: 'previous_turn', dispatch: { state: 'pending' } });
+
+        // Only the completed-write receipt moves the projection to Steer.
+        await worker.listeners('message')[0]({
+          type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+        });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(mocks.patch).toHaveBeenCalledTimes(3);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.steer', undefined, 'zh'));
+        expect(patchedWaitingContent()).toContain(
+          t('card.wait.hint.dispatch.steer', { cliName: getCliDisplayName('claude-code') }, 'zh'));
+        expect(row.waiting).toMatchObject({
+          reason: 'previous_turn', dispatch: { state: 'steer', cliId: 'claude-code' },
+        });
+      } finally {
+        stopView();
+      }
+    });
+  });
+
+  it('renders the Queued state for a CLI without a native steer channel on the delivery edge', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'doubao', replyCardMode: 'legacy' });
+      ds.session.cliId = 'doubao';
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+      await worker.listeners('message')[0]({
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+      });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.queued', undefined, 'zh'));
+      expect(patchedWaitingContent()).toContain(
+        t('card.wait.hint.dispatch.queued', { cliName: getCliDisplayName('doubao') }, 'zh'));
+      expect(sessionWaiting(ds)?.dispatch).toMatchObject({ state: 'queued', cliId: 'doubao' });
     });
   });
 
@@ -350,6 +531,86 @@ describe('Dashboard execution activity patches', () => {
       await screenUpdate('idle');
       expect(view.current().backgroundTaskCount ?? null).toBeNull();
     } finally { view.stop(); }
+  });
+
+  it('publishes capacity entry and exit to the merged row even when card queue notify is off', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('traex', 'off');
+      mergeDashboardConfig({ modelQueueNotify: false });
+      const view = dashboardRow();
+      try {
+        await activityScreen('◆ Queued for capacity (3s • esc to interrupt)');
+        expect(view.current().waiting).toMatchObject({ reason: 'model_capacity' });
+        await activityScreen('✧ Thinking… (5s • esc to interrupt)');
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
+  });
+
+  it('clears tool waiting through the working to idle status patch', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('codex', 'off');
+      const view = dashboardRow();
+      try {
+        await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started' });
+        expect(view.current().waiting).toMatchObject({ reason: 'tool' });
+        await settle('om_turn');
+        expect(view.current().status).toBe('idle');
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
+  });
+
+  it('clears tool waiting through a screenshot idle status patch', async () => {
+    await withActivityClock(async () => {
+      await beginActivity('codex', 'off');
+      const view = dashboardRow();
+      try {
+        await worker.listeners('message')[0]({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started' });
+        expect(view.current().waiting).toMatchObject({ reason: 'tool' });
+        await worker.listeners('message')[0]({ type: 'screenshot_uploaded', imageKey: 'img_idle',
+          status: 'idle', turnId: 'om_turn', dispatchAttempt: 1, captureRevision: 1 });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(view.current().status).toBe('idle');
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
+  });
+
+  it('clears cli_start on prompt_ready in the merged row', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_turn';
+      ds.lastScreenStatus = 'starting';
+      ds.workerReady = false;
+      ds.cliReady = false;
+      expect(sessionWaiting(ds)).toMatchObject({ reason: 'cli_start' });
+      const view = dashboardRow();
+      try {
+        expect(view.current().waiting).toMatchObject({ reason: 'cli_start' });
+        await worker.listeners('message')[0]({ type: 'prompt_ready' });
+        expect(sessionWaiting(ds)).toBeUndefined();
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
+  });
+
+  it('clears previous_turn when capture promotes the exact waiting card target', async () => {
+    await withActivityClock(async () => {
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      expect(sessionWaiting(ds)).toMatchObject({ reason: 'previous_turn' });
+      const view = dashboardRow();
+      try {
+        expect(view.current().waiting).toMatchObject({ reason: 'previous_turn' });
+        await worker.listeners('message')[0]({ type: 'capture_identity', revision: 2,
+          turnId: 'om_next', dispatchAttempt: 1 });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(view.current().waiting ?? null).toBeNull();
+      } finally { view.stop(); }
+    });
   });
 
   it('releases an excluded HTTP round after its terminal without inventing a new result', async () => {

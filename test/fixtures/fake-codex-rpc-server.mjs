@@ -147,6 +147,9 @@ wss.on('connection', (ws) => {
       return;
     }
     if (typeof msg.id !== 'number' || typeof msg.method !== 'string') return;
+    if (process.env.FAKE_RPC_REQUESTS_FILE) {
+      appendFileSync(process.env.FAKE_RPC_REQUESTS_FILE, `${JSON.stringify(msg)}\n`);
+    }
     const reply = (result) => ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }));
     switch (msg.method) {
       case 'initialize': return reply({ ok: true });
@@ -160,7 +163,14 @@ wss.on('connection', (ws) => {
         if (process.env.FAKE_RESUME_CONFIG_FILE) {
           try { writeFileSync(process.env.FAKE_RESUME_CONFIG_FILE, JSON.stringify(msg.params ?? {})); } catch { /* test-only */ }
         }
-        return reply({ thread: { id: msg.params?.threadId ?? 'thread-fake-1' } });
+        return reply({ thread: { id: process.env.FAKE_RESUME_THREAD_ID ?? msg.params?.threadId ?? 'thread-fake-1' } });
+      }
+      case 'thread/settings/update': {
+        if (process.env.FAKE_SETTINGS_ERROR) {
+          return ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
+            error: { code: -32602, message: process.env.FAKE_SETTINGS_ERROR } }));
+        }
+        return reply({});
       }
       case 'thread/read':
         threadReadAttempt += 1;

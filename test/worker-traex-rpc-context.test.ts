@@ -134,6 +134,58 @@ describe('actual worker TraeX RPC write edge', () => {
     });
   });
 
+  it('keeps a type-ahead Pending until a serial RPC turn is ACKed', async () => {
+    const h = rpcHarness();
+    Object.assign(h.scope, { currentBotmuxTurnId: 'om_active', isPromptReady: false });
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+      turnId: 'om_next', dispatchAttempt: 1, content: prompt('A', 'hello'),
+    });
+    let releaseAck!: () => void;
+    const ackGate = new Promise<void>(resolve => { releaseAck = resolve; });
+    h.scope.codexRpcEngine.sendTurn = vi.fn(async (_text: string, _identity: unknown, opts?: SendTurnOpts) => {
+      opts?.onDispatch?.();
+      await ackGate;
+      return { nativeTurnId: 'native-next' };
+    });
+    const flushing = h.flush();
+    await vi.waitFor(() => expect(h.scope.codexRpcEngine.sendTurn).toHaveBeenCalledOnce());
+    expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'type_ahead_queued', turnId: 'om_next' }));
+    expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
+      .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([]);
+
+    releaseAck();
+    await flushing;
+    expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
+      .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'rpc', steer: false },
+      }]);
+  });
+
+  it('reports an ACKed active-native steer with steer=true', async () => {
+    const h = rpcHarness();
+    Object.assign(h.scope, { currentBotmuxTurnId: 'om_active', isPromptReady: false });
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+      turnId: 'om_next', dispatchAttempt: undefined, content: prompt('A', 'hello'),
+      trustedCaller: { senderType: 'user', source: 'im' },
+    });
+    h.scope.codexRpcEngine = {
+      activeThreadId: 'thread', activeNativeTurnId: 'native-active',
+      canSteerTurn: () => true,
+      steerTurn: vi.fn(async (_text: string, _identity: unknown, _active: string, opts?: SendTurnOpts) => {
+        opts?.onDispatch?.();
+        return { nativeTurnId: 'native-active' };
+      }),
+      sendTurn: vi.fn(),
+    };
+    await h.flush();
+    expect(h.scope.codexRpcEngine.steerTurn).toHaveBeenCalledOnce();
+    expect(h.scope.codexRpcEngine.sendTurn).not.toHaveBeenCalled();
+    expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
+      .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'rpc', steer: true },
+      }]);
+  });
+
   it('keeps the exact FIFO head when a native turn is still active', async () => {
     const h = rpcHarness();
     h.scope.codexRpcEngine.activeNativeTurnId = 'running';
@@ -378,6 +430,7 @@ function engageHarness(opts: {
     readProcessStartIdentity: (pid: number) => `start-${pid}`,
     resolveInstallIdentity: () => ({}),
     applyTraexRuntimeOwnershipEnv: (env: NodeJS.ProcessEnv, lease: any) => {
+      if (!lease) return;
       env.BOTMUX_TRAEX_OCCUPANT_ID = lease.occupantId;
       env.BOTMUX_TRAEX_DOMAIN_KEY = lease.domain.domainKey;
     },
@@ -404,7 +457,7 @@ function engageHarness(opts: {
     sessionMcpGatewayHost: null,
     MCP_GATEWAY_SOCKET_ENV: 'MCP_SOCKET', MCP_GATEWAY_REQUIRED_ENV: 'MCP_REQUIRED',
     botInjectedEnv: () => ({}), clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
-    applySessionOwnerEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
+    applySessionOwnerEnv: noop, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
     cleanupLarkToolBinding: noop, resolveIdentityStorageModel: () => 'none',
     prepareTurnGitConfigEnv: noop, parseDaemonIpcPort: noop, prepareLarkToolEnv: noop,
     workerCliExecutionReport: () => undefined,
@@ -424,6 +477,9 @@ function engageHarness(opts: {
     syncFreshCodexNativeSessionTitle: vi.fn(async () => {}),
     deferredPluginSkillCatalog: '<botmux_skills_refresh>catalog</botmux_skills_refresh>',
     deferredPluginSkillCatalogDigest: 'catalog-version',
+    deferredPluginSkillCatalogFingerprint: 'catalog-fingerprint',
+    deliveredPluginSkillCatalogFingerprint: undefined,
+    pendingInitialSkillCatalogFingerprint: undefined,
     lastInitConfig: { cliId: 'traex', codexRpcInput: true },
     send: vi.fn(), log: vi.fn(),
   };
@@ -525,8 +581,32 @@ describe('actual worker TraeX RPC engagement', () => {
     expect(h.engines[0].sendFirstTurn.mock.calls[0][0]).toContain('catalog');
     expect(h.cfg.prompt).toBe(prompt('A', 'hello'));
     expect(h.base.deferredPluginSkillCatalog).toBe('<botmux_skills_refresh>catalog</botmux_skills_refresh>');
+    expect(h.base.deferredPluginSkillCatalogFingerprint).toBe('catalog-fingerprint');
+    expect(h.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
     expect(h.lease.release).toHaveBeenCalledTimes(1);
     expect(h.engines[0].stopAndWait.mock.invocationCallOrder[0]).toBeLessThan(h.lease.release.mock.invocationCallOrder[0]);
+  });
+
+  it('reports a later busy follow-up as an adapter write after RPC not-sent paste fallback', async () => {
+    const fallback = engageHarness({ firstOutcome: 'not-sent', receipt: acceptedOld });
+    await expect(fallback.engage()).resolves.toBe('not-engaged');
+    expect(fallback.cfg.codexRpcInput).toBe(true);
+    expect(fallback.base.codexRpcEngine).toBeUndefined();
+
+    const h = rpcHarness();
+    h.scope.lastInitConfig = fallback.cfg;
+    h.scope.codexRpcEngine = fallback.base.codexRpcEngine;
+    Object.assign(h.scope, { currentBotmuxTurnId: 'om_active', isPromptReady: false });
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+      turnId: 'om_next', dispatchAttempt: 1, content: prompt('A', 'hello'),
+    });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true }));
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
+      .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' },
+      }]);
   });
 
   it.each(['false', 'throw'] as const)('keeps a not-sent RPC lease when final teardown cannot prove death (%s)', async mode => {
@@ -542,6 +622,8 @@ describe('actual worker TraeX RPC engagement', () => {
     const sent = h.engines[0].sendFirstTurn.mock.calls[0][0];
     expect(sent).toBe(`${prompt('A', 'hello')}\n\n<botmux_skills_refresh>catalog</botmux_skills_refresh>`);
     expect(h.base.deferredPluginSkillCatalog).toBeNull();
+    expect(h.base.deferredPluginSkillCatalogFingerprint).toBeUndefined();
+    expect(h.base.deliveredPluginSkillCatalogFingerprint).toBe('catalog-fingerprint');
     expect(h.base.activateRpcTurnLifecycle).toHaveBeenCalledWith(
       expect.objectContaining({ turnId: 'om_first' }), sent, false, expect.anything(), true,
     );
@@ -703,5 +785,68 @@ describe('actual worker TraeX RPC engagement', () => {
     h.base.acquireTraexRuntimeLease = vi.fn(async () => ({ kind: 'error', reason: 'snapshot-failed', detail: 'bad' }));
     await expect(h.engage()).rejects.toThrow('TRAE runtime gate refused the RPC start');
     expect(h.engines).toHaveLength(0);
+  });
+
+  it('promotes Codex RPC pendingInitialSkillCatalogFingerprint only on non-not-sent current engagement', async () => {
+    // 1. Accepted Codex RPC fresh turn promotes pending fingerprint
+    const accepted = engageHarness({ firstOutcome: 'accepted' });
+    accepted.cfg.cliId = 'codex';
+    accepted.base.lastInitConfig.cliId = 'codex';
+    accepted.base.realpathSync = (p: string) => p;
+    accepted.base.deferredPluginSkillCatalog = null;
+    accepted.base.deferredPluginSkillCatalogFingerprint = undefined;
+    accepted.base.pendingInitialSkillCatalogFingerprint = 'fp-codex-1';
+    await expect(accepted.engage()).resolves.toBe('accepted');
+    expect(accepted.base.deliveredPluginSkillCatalogFingerprint).toBe('fp-codex-1');
+    expect(accepted.base.pendingInitialSkillCatalogFingerprint).toBeUndefined();
+
+    // 2. not-sent paste fallback keeps pending fingerprint intact
+    const notSent = engageHarness({ firstOutcome: 'not-sent' });
+    notSent.cfg.cliId = 'codex';
+    notSent.base.lastInitConfig.cliId = 'codex';
+    notSent.base.realpathSync = (p: string) => p;
+    notSent.base.deferredPluginSkillCatalog = null;
+    notSent.base.deferredPluginSkillCatalogFingerprint = undefined;
+    notSent.base.pendingInitialSkillCatalogFingerprint = 'fp-codex-2';
+    await expect(notSent.engage()).resolves.toBe('not-engaged');
+    expect(notSent.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+    expect(notSent.base.pendingInitialSkillCatalogFingerprint).toBe('fp-codex-2');
+
+    // 3. Superseded engagement must not clobber the replacement generation's fingerprint
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    const superseded = engageHarness({ firstOutcome: 'accepted' });
+    superseded.cfg.cliId = 'codex';
+    superseded.base.lastInitConfig.cliId = 'codex';
+    superseded.base.realpathSync = (p: string) => p;
+    superseded.base.deferredPluginSkillCatalog = null;
+    superseded.base.deferredPluginSkillCatalogFingerprint = undefined;
+    superseded.base.pendingInitialSkillCatalogFingerprint = 'fp-gen-1';
+    let currentGen = 0;
+    superseded.base.rpcEngagementFence = {
+      begin: () => ++currentGen,
+      isCurrent: (token: number) => token === currentGen,
+      isLive: () => true,
+      markDead: () => undefined,
+    };
+    const origCtor = superseded.base.CodexRpcEngine;
+    superseded.base.CodexRpcEngine = class extends origCtor {
+      constructor(opts: any) {
+        super(opts);
+        this.sendFirstTurn = vi.fn(async () => {
+          await sendGate;
+          return { outcome: 'accepted', nativeTurnId: 'native-1' };
+        });
+      }
+    };
+    const pendingAttempt = superseded.engageRaw();
+    for (let i = 0; i < 30 && superseded.engines.length === 0; i++) await Promise.resolve();
+    // Replacement generation supersedes this attempt and stages its own fingerprint
+    currentGen += 1;
+    superseded.base.pendingInitialSkillCatalogFingerprint = 'fp-gen-2';
+    releaseSend();
+    await expect(pendingAttempt).rejects.toBeInstanceOf(superseded.base.CliSpawnSupersededError);
+    expect(superseded.base.pendingInitialSkillCatalogFingerprint).toBe('fp-gen-2');
+    expect(superseded.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
   });
 });

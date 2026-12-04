@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import {
+  __setAtomcodeUsageMonotonicClockForTest,
   findAtomcodeSessionIndexPath,
   normalizeAtomcodeNativeSessionId,
   readAtomcodeUsage,
+  readAtomcodeUsageWithMtime,
 } from '../src/services/atomcode-usage.js';
 import {
   getSessionTokenUsage,
@@ -87,6 +89,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  __setAtomcodeUsageMonotonicClockForTest(null);
   if (prevAtomcodeHome === undefined) delete process.env.ATOMCODE_HOME;
   else process.env.ATOMCODE_HOME = prevAtomcodeHome;
   __resetTranscriptResolverCacheForTest();
@@ -876,5 +879,317 @@ describe('AtomCode native session usage and context accounting', () => {
     expect(findAtomcodeSessionIndexPath(root, WIRE_ID, '/tmp/atomcode-proj')).toBe(v1Path);
     expect(readAtomcodeUsage(v2Path, WIRE_ID, true)).toBeNull();
     expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(500);
+  });
+
+  it('skips re-parsing unchanged .index files on fresh reads outside the racy-stat window and skips directory rescans', () => {
+    // Seed 20 project buckets so a rescan would be obvious.
+    for (let i = 0; i < 20; i++) {
+      mkdirSync(join(root, 'sessions', `proj-bucket-${String(i).padStart(2, '0')}`), { recursive: true });
+    }
+    const indexPath = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 400, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 400, output: 20, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'proj-bucket-07' });
+    // Backdate mtime outside the 50ms racy window; ctime is still recent until we advance fake clock.
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(indexPath, oldTime, oldTime);
+    utimesSync(join(root, 'sessions'), oldTime, oldTime);
+
+    vi.useFakeTimers();
+    try {
+      // Advance Date.now() 5s ahead of real ctime so both file and sessions dir are non-racy.
+      vi.advanceTimersByTime(5_000);
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const indexParseCount = () => parseSpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'string' && arg.includes(NATIVE_ID),
+      ).length;
+      // Cold call #1: scans sessions/ once, parses .index once.
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(400);
+      expect(indexParseCount()).toBe(1);
+
+      // Next 5 fresh:true calls on the unchanged file must trigger ZERO .index JSON.parse calls!
+      for (let i = 0; i < 5; i++) {
+        const res = getSessionUsageWithContext(query());
+        expect(res.snapshot.tokens?.in).toBe(400);
+        expect(res.contextObservation?.measuredAtMs).toBe(Math.round(statSync(indexPath).mtimeMs));
+      }
+      expect(indexParseCount()).toBe(1);
+      parseSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips JSON.parse during same-ms turn-end bursts via racy-stat digest while still catching same-size in-place overwrites', () => {
+    const writeTokens = (input: number) => writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: input, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input, output: 10, cached_input: 0 } }] },
+      ],
+    });
+    writeTokens(10);
+
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    const indexParseCount = () => parseSpy.mock.calls.filter(
+      ([arg]) => typeof arg === 'string' && arg.includes(NATIVE_ID),
+    ).length;
+    // Call 1 (inside 50ms racy window): parses once and records SHA-256 digest.
+    expect(getSessionTokenUsage(query(), true)?.inputTokens).toBe(10);
+    expect(indexParseCount()).toBe(1);
+
+    // Calls 2-4 back-to-back within the same millisecond: digest matches → ZERO extra JSON.parse!
+    expect(getSessionUsageSnapshot(query()).tokens?.inputTokens).toBe(10);
+    expect(getSessionUsageWithContext(query()).snapshot.tokens?.inputTokens).toBe(10);
+    expect(getSessionTokenUsage(query(), true)?.inputTokens).toBe(10);
+    expect(indexParseCount()).toBe(1);
+
+    // Same-millisecond, same-byte-size in-place overwrite (10 → 20): digest differs → immediately re-parsed!
+    writeTokens(20);
+    expect(getSessionUsageSnapshot(query()).tokens?.inputTokens).toBe(20);
+    expect(indexParseCount()).toBe(2);
+    parseSpy.mockRestore();
+  });
+
+  it('parses each duplicate bucket at most once instead of 2M+1 times and reuses cache for subsequent fresh reads', () => {
+    const a = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 100, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 100, output: 10, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'aaaaaaaaaaaaaaaa' });
+    const b = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 300, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm2', tokens: { input: 300, output: 30, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'bbbbbbbbbbbbbbbb' });
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(a, oldTime, oldTime);
+    utimesSync(b, oldTime, oldTime);
+    utimesSync(join(root, 'sessions'), oldTime, oldTime);
+
+    vi.useFakeTimers();
+    try {
+      vi.advanceTimersByTime(5_000);
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const indexParseCount = () => parseSpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'string' && arg.includes(NATIVE_ID),
+      ).length;
+      // Cold query with 2 duplicate buckets: previously 5 parses (2M+1), now at most 2 (1 per candidate)!
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(300);
+      expect(indexParseCount()).toBe(2);
+
+      // Warm fresh:true queries with unchanged duplicates: 0 additional parses!
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(300);
+      expect(getSessionUsageWithContext(query()).snapshot.tokens?.in).toBe(300);
+      expect(indexParseCount()).toBe(2);
+      parseSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('detects a duplicate written into an already-existing sibling bucket on fresh reads', () => {
+    const bucketA = join(root, 'sessions', 'existing-bucket-a');
+    const bucketB = join(root, 'sessions', 'existing-bucket-b');
+    mkdirSync(bucketA, { recursive: true });
+    mkdirSync(bucketB, { recursive: true });
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(join(root, 'sessions'), oldTime, oldTime);
+
+    const pathA = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 100, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 100, output: 10, cached_input: 0 } }] },
+      ],
+    }, { bucket: 'existing-bucket-a' });
+    utimesSync(pathA, oldTime, oldTime);
+
+    vi.useFakeTimers();
+    try {
+      vi.advanceTimersByTime(5_000);
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(100);
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(100);
+
+      // Write a higher-water duplicate into already-existing bucketB (sessions/ dir stamp unchanged!).
+      const pathB = writeIndex({
+        v: 1,
+        id: NATIVE_ID,
+        working_dir: '/tmp/atomcode-proj',
+        turn_stats: [
+          { turn_id: 1, used_tokens: 500, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm2', tokens: { input: 500, output: 50, cached_input: 0 } }] },
+        ],
+      }, { bucket: 'existing-bucket-b' });
+      expect(findAtomcodeSessionIndexPath(root, WIRE_ID, '/tmp/atomcode-proj')).toBe(pathB);
+      expect(getSessionUsageSnapshot(query()).tokens?.in).toBe(500);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stays racy-safe when Date.now() lags behind filesystem ctime (clock skew / past fake time)', () => {
+    const writeTokens = (input: number) => writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: input, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input, output: 10, cached_input: 0 } }] },
+      ],
+    });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2020-01-01T00:00:00Z'));
+      const indexPath = writeTokens(100);
+      expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(100);
+
+      // Same-size in-place overwrite while Date.now() is years behind real kernel ctime:
+      // must NOT silently trust stale stat stamp.
+      writeTokens(200);
+      expect(readAtomcodeUsage(indexPath, WIRE_ID, true)?.tokens?.inputTokens).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('isolates assistant-mode AtomCode transcripts strictly under USER_HOME/atomcode without probing host ATOMCODE_HOME', () => {
+    const appId = 'asst-atom-bot';
+    const ownerId = 'ou_0123456789abcdef0123456789abcdef';
+    const botmuxRoot = join(root, 'botmux-asst');
+    const sessionDataDir = join(botmuxRoot, 'data');
+    mkdirSync(sessionDataDir, { recursive: true });
+    // Host ATOMCODE_HOME (process.env.ATOMCODE_HOME = root) has a session with the same wire ID
+    writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 999, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'host-secret', tokens: { input: 999, output: 99, cached_input: 0 } }] },
+      ],
+    });
+    registerAtomcodeBot(appId);
+
+    const prevEnvDataDir = process.env.SESSION_DATA_DIR;
+    const prevConfigDataDir = config.session.dataDir;
+    process.env.SESSION_DATA_DIR = sessionDataDir;
+    config.session.dataDir = sessionDataDir;
+    initSessionStore(appId, { owner: true });
+    try {
+      const session = createSession('oc_asst_atom', 'om_asst_atom', 'Assistant AtomCode', 'p2p', 'thread');
+      Object.assign(session, {
+        larkAppId: appId,
+        cliId: 'atomcode',
+        cliSessionId: WIRE_ID,
+        workingDir: '/tmp/atomcode-proj',
+        assistantOwnerOpenId: ownerId,
+      });
+
+      // Before owner's USER_HOME/atomcode has the index, host ATOMCODE_HOME MUST NOT be read!
+      expect(resolveSessionTranscriptPath({
+        cliId: 'atomcode',
+        sessionId: session.sessionId,
+        cliSessionId: WIRE_ID,
+        cwd: '/tmp/atomcode-proj',
+        larkAppId: appId,
+        fresh: true,
+      })).toBeNull();
+
+      // Once written under <BOT_HOME>/users/<owner>/atomcode, it resolves strictly there with writableTreeRoot
+      const ownerAtomcodeHome = join(botmuxRoot, 'bots', appId, 'users', ownerId, 'atomcode');
+      const ownerIndex = writeIndex({
+        v: 1,
+        id: NATIVE_ID,
+        working_dir: '/tmp/atomcode-proj',
+        turn_stats: [
+          { turn_id: 1, used_tokens: 123, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'owner-model', tokens: { input: 123, output: 12, cached_input: 0 } }] },
+        ],
+      }, { home: ownerAtomcodeHome, bucket: 'eeeeeeeeeeeeeeee' });
+
+      const resolved = resolveSessionTranscriptPath({
+        cliId: 'atomcode',
+        sessionId: session.sessionId,
+        cliSessionId: WIRE_ID,
+        cwd: '/tmp/atomcode-proj',
+        larkAppId: appId,
+        fresh: true,
+      });
+      expect(resolved).toEqual({
+        path: ownerIndex,
+        kind: 'atomcode',
+        writableTreeRoot: join(botmuxRoot, 'bots'),
+      });
+      expect(getSessionUsageSnapshot({
+        cliId: 'atomcode',
+        sessionId: session.sessionId,
+        cliSessionId: WIRE_ID,
+        cwd: '/tmp/atomcode-proj',
+        larkAppId: appId,
+        fresh: true,
+      }).tokens?.in).toBe(123);
+    } finally {
+      config.session.dataDir = prevConfigDataDir;
+      if (prevEnvDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevEnvDataDir;
+      initSessionStore('atomcode-usage-cleanup', { owner: true });
+    }
+  });
+
+  it('re-validates writableTreeRoot ancestors even on sealed stat-cache hits after a post-seal symlink swap', () => {
+    const botsRoot = join(root, 'bots');
+    const botHome = join(botsRoot, 'cli_isolated');
+    const atomcodeHome = join(botHome, 'atomcode');
+    const siblingAtomcode = join(botsRoot, 'cli_sibling', 'atomcode');
+    const indexPath = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 150, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 150, output: 15, cached_input: 0 } }] },
+      ],
+    }, { home: atomcodeHome, bucket: BUCKET });
+    writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 999, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'stolen', tokens: { input: 999, output: 99, cached_input: 0 } }] },
+      ],
+    }, { home: siblingAtomcode, bucket: BUCKET });
+
+    let mono = 1_000;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    const indexParseCount = () => parseSpy.mock.calls.filter(
+      ([arg]) => typeof arg === 'string' && arg.includes(NATIVE_ID),
+    ).length;
+
+    // Cold read + post-horizon seal + sealed stat-only hit all reuse cache cleanly.
+    expect(readAtomcodeUsageWithMtime(indexPath, WIRE_ID, true, botsRoot).snapshot?.tokens?.in).toBe(150);
+    expect(indexParseCount()).toBe(1);
+    mono = 4_000;
+    expect(readAtomcodeUsageWithMtime(indexPath, WIRE_ID, true, botsRoot).snapshot?.tokens?.in).toBe(150);
+    expect(readAtomcodeUsageWithMtime(indexPath, WIRE_ID, true, botsRoot).snapshot?.tokens?.in).toBe(150);
+    expect(indexParseCount()).toBe(1);
+    parseSpy.mockRestore();
+
+    // Swap <BOT_HOME>/atomcode to a symlink pointing at a sibling bot's atomcode dir:
+    // even though the cache entry is sealed, fresh reads MUST reject the symlinked ancestor!
+    rmSync(atomcodeHome, { recursive: true, force: true });
+    symlinkSync(siblingAtomcode, atomcodeHome);
+    expect(readAtomcodeUsageWithMtime(indexPath, WIRE_ID, true, botsRoot))
+      .toEqual({ snapshot: null, mtimeMs: null });
   });
 });

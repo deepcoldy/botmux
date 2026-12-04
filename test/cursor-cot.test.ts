@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabaseSync } from '../src/services/sqlite-compat.js';
@@ -281,5 +281,19 @@ describe('cursor CoT mapping', () => {
   it('returns false when the store cannot be resolved', () => {
     const ok = startCursorCot('missing-chat-id', () => {}, { chatsRoot: join(tmpdir(), 'no-such-root') });
     expect(ok).toBe(false);
+  });
+
+  it('returns false (does not throw) when the chats root exists but is not a directory', () => {
+    // R2 finding 4 probe shape: readdirSync on a file throws ENOTDIR; the CoT
+    // channel must contain that so the transcript bridge attach is not aborted.
+    const dir = mkdtempSync(join(tmpdir(), 'cursor-cot-badroot-'));
+    const fileRoot = join(dir, 'chats-is-a-file');
+    writeFileSync(fileRoot, 'not a directory');
+    try {
+      expect(() => startCursorCot('some-chat-id', () => {}, { chatsRoot: fileRoot })).not.toThrow();
+      expect(startCursorCot('some-chat-id', () => {}, { chatsRoot: fileRoot })).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

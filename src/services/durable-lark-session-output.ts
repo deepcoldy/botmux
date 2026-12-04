@@ -39,7 +39,11 @@ export async function enqueueDurableLarkSessionOutput(input: {
   message: DurableOutboxMessage;
   intervalMs?: number;
   signal?: AbortSignal;
+  onPhase?: (phase: 'admitted' | 'enqueued') => void;
 }): Promise<DurableLarkSessionOutputResult> {
+  const notePhase = (phase: 'admitted' | 'enqueued'): void => {
+    try { input.onPhase?.(phase); } catch { /* timing only: never affects delivery */ }
+  };
   const projection = durablePrimarySessionProjection(input.session, input.inbound);
   if (input.message.sessionKey !== projection.sessionKey) {
     throw new Error('durable Lark output does not belong to the admitted Session');
@@ -48,10 +52,12 @@ export async function enqueueDurableLarkSessionOutput(input: {
     facade: input.facade,
     message: input.inbound,
     session: input.session,
+    requireProvenSuccessor: true,
   });
   if (admitted.kind !== 'committed') {
     return { kind: 'session_unavailable', reason: admitted.kind };
   }
+  notePhase('admitted');
   const output = await enqueueDurableOutboxWithSettlement({
     store: input.store,
     enqueue: { lease: admitted.lease, message: input.message },
@@ -60,6 +66,7 @@ export async function enqueueDurableLarkSessionOutput(input: {
   });
   if (output.kind === 'conflict') return { kind: 'outbox_conflict' };
   if (output.kind === 'stale_lease') return output;
+  notePhase('enqueued');
   return {
     kind: 'accepted',
     admissionReceipt: admitted.receipt,

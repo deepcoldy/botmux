@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 
-const mocks = vi.hoisted(() => ({ request: vi.fn(), create: vi.fn(), reply: vi.fn(), patch: vi.fn(), upload: vi.fn() }));
+const mocks = { request: vi.fn(), create: vi.fn(), reply: vi.fn(), patch: vi.fn(), upload: vi.fn() };
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
-  request = mocks.request;
+  request = (...a: any[]) => mocks.request(...a);
   im = { v1: {
-    message: { create: mocks.create, reply: mocks.reply, patch: mocks.patch },
-    file: { create: mocks.upload },
+    message: { create: (...a: any[]) => mocks.create(...a), reply: (...a: any[]) => mocks.reply(...a), patch: (...a: any[]) => mocks.patch(...a) },
+    file: { create: (...a: any[]) => mocks.upload(...a) },
     chat: { get: async () => ({ code: 0, data: { chat_mode: 'group' } }) },
   } };
 } }));

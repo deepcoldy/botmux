@@ -2,10 +2,57 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
-import { bunSuiteHash, parseBunRunnerArgs, selectBunShard } from '../scripts/bun-test-shards.mjs';
+import { bunSuiteHash, createBunPostResultIdleMonitor, parseBunRunnerArgs, selectBunShard, selectBunTargetFiles } from '../scripts/bun-test-shards.mjs';
 import { mergeBunShardReports } from '../scripts/merge-bun-test-timings.mjs';
+import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
 
 const names = Array.from({ length: 97 }, (_, i) => `test/file-${i}.test.ts`);
+
+describe('Bun idle cleanup waits for the whole file to finish', () => {
+  it('does not kill a silent long test after an earlier case passed', () => {
+    let now = 0;
+    const monitor = createBunPostResultIdleMonitor(() => now);
+    monitor.noteOutput('(pass) quick case [2ms]\n');
+    now = 250;
+    expect(monitor.timedOut(180)).toBe(false);
+    monitor.noteOutput('Ran 3 tests across 1 file. [250.00s]\n');
+    now += 179;
+    expect(monitor.timedOut(180)).toBe(false);
+    now += 1;
+    expect(monitor.timedOut(180)).toBe(true);
+  });
+
+  it('recognizes a fragmented final summary and still resets idle on later output', () => {
+    let now = 0;
+    const monitor = createBunPostResultIdleMonitor(() => now);
+    monitor.noteOutput('(fail) one case\nRa');
+    now += 200;
+    expect(monitor.timedOut(180)).toBe(false);
+    monitor.noteOutput('n 2 tests across 1 file. [1.00s]\n');
+    now += 180;
+    expect(monitor.timedOut(180)).toBe(true);
+    monitor.noteOutput('cleanup in progress\n');
+    expect(monitor.timedOut(180)).toBe(false);
+  });
+
+  it('keeps the final summary even when the same chunk contains a long cleanup log', () => {
+    let now = 0;
+    const monitor = createBunPostResultIdleMonitor(() => now);
+    monitor.noteOutput('Ran 1 test across 1 file. [1.00s]\n' + 'cleanup detail\n'.repeat(100));
+    now = 180;
+    expect(monitor.timedOut(180)).toBe(true);
+  });
+
+  it('does not mistake embedded summary text for a line start after truncating a long log', () => {
+    let now = 0;
+    const monitor = createBunPostResultIdleMonitor(() => now);
+    const summary = 'Ran 1 test across 1 file.';
+    monitor.noteOutput('diagnostic prefix: ' + summary + 'x'.repeat(128 - summary.length));
+    monitor.noteOutput(' still running\n');
+    now = 250;
+    expect(monitor.timedOut(180)).toBe(false);
+  });
+});
 
 function reportsFor(files = names, count = 4) {
   return Array.from({ length: count }, (_, i) => {
@@ -26,30 +73,59 @@ describe('Bun runner arguments and duration shards', () => {
       ['--shard', '2/4', '--timings-output', 'out.json', '--bail'],
     ]) {
       expect(parseBunRunnerArgs(args)).toEqual({
-        selfCheck: false, shard: { index: 2, count: 4 }, timingsOutput: 'out.json', extraArgs: ['--bail'],
+        selfCheck: false, shard: { index: 2, count: 4 }, timingsOutput: 'out.json', filesFrom: undefined, extraArgs: ['--bail'],
       });
     }
     expect(parseBunRunnerArgs(['--self-check']).selfCheck).toBe(true);
+    for (const args of [
+      ['--files-from=targets.txt', '--bail'],
+      ['--files-from', 'targets.txt', '--bail'],
+    ]) {
+      expect(parseBunRunnerArgs(args)).toEqual({
+        selfCheck: false, shard: undefined, timingsOutput: undefined, filesFrom: 'targets.txt', extraArgs: ['--bail'],
+      });
+    }
   });
 
-  it('rejects invalid slices and refuses to label a self-check as suite evidence', () => {
+  it('rejects invalid slices and refuses to label a self-check or targeted subset as full suite evidence', () => {
     for (const args of [
       ['--shard=0/4'], ['--shard=5/4'], ['--shard=1/0'], ['--shard=1.5/4'],
       ['--shard=1/9007199254740992'], ['--shard'], ['--shard='],
       ['--shard=1/4', '--shard=2/4'], ['--self-check', '--shard=1/4'],
-      ['--self-check', '--timings-output=out.json'], ['--timings-output'],
+      ['--self-check', '--timings-output=out.json'], ['--self-check', '--files-from=a.txt'],
+      ['--files-from'], ['--files-from='], ['--files-from=a.txt', '--files-from=b.txt'],
+      ['--files-from=a.txt', '--shard=1/2'], ['--files-from=a.txt', '--timings-output=out.json'],
+      ['--timings-output'],
     ]) expect(() => parseBunRunnerArgs(args)).toThrow();
   });
 
+  it('selects deduplicated runnable target files and reports absent/deferred entries', () => {
+    const allRunnable = ['test/a.test.ts', 'test/b.test.ts', 'test/sub/c.test.ts'];
+    expect(selectBunTargetFiles(allRunnable, [
+      '# comment line',
+      '',
+      './test/b.test.ts',
+      'test\\sub\\c.test.ts',
+      'test/b.test.ts',
+      'test/deferred-or-deleted.test.ts',
+    ])).toEqual({
+      selected: ['test/b.test.ts', 'test/sub/c.test.ts'],
+      skipped: ['test/deferred-or-deleted.test.ts'],
+    });
+  });
+
   it('covers the current file list exactly once with missing, stale, or unequal weights', () => {
-    for (const table of [
-      { files: {} },
-      { files: { [names[0]!]: 600, [names[1]!]: 300, 'test/deleted.test.ts': 9000 } },
-    ]) {
-      const slices = [1, 2, 3, 4].map(index => selectBunShard(names, { index, count: 4 }, table));
-      expect(slices.flat()).toHaveLength(names.length);
-      expect(new Set(slices.flat())).toEqual(new Set(names));
-      expect([1, 2, 3, 4].map(index => selectBunShard([...names].reverse(), { index, count: 4 }, table))).toEqual(slices);
+    for (const count of [2, 4]) {
+      const indices = Array.from({ length: count }, (_, i) => i + 1);
+      for (const table of [
+        { files: {} },
+        { files: { [names[0]!]: 600, [names[1]!]: 300, 'test/deleted.test.ts': 9000 } },
+      ]) {
+        const slices = indices.map(index => selectBunShard(names, { index, count }, table));
+        expect(slices.flat()).toHaveLength(names.length);
+        expect(new Set(slices.flat())).toEqual(new Set(names));
+        expect(indices.map(index => selectBunShard([...names].reverse(), { index, count }, table))).toEqual(slices);
+      }
     }
   });
 
@@ -125,9 +201,22 @@ describe('Bun CI matrix and stable required check', () => {
     expect(shards.strategy['fail-fast']).toBe(false);
     expect(shards.name).toBe(`bun-test (\${{ matrix.shard }}/${count})`);
     const run = shards.steps.find((step: { run?: string }) => step.run?.includes('--shard='));
-    expect(run.run).toBe(`bun run test:bun -- --shard=\${{ matrix.shard }}/${count} --timings-output=artifacts/bun-shard-\${{ matrix.shard }}.json`);
+    expect(run.run.trim().split('\n').at(-1)).toBe(`bun run test:bun -- --shard=\${{ matrix.shard }}/${count} --timings-output=artifacts/bun-shard-\${{ matrix.shard }}.json`);
     const upload = shards.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
-    expect(upload.if).toBe('always()');
+    const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
+    const uploadIf = unwrap(String(upload.if ?? ''));
+    // Must still invoke always() so partial timings upload even when a shard fails,
+    // while skipping cleanly on docs-only or targeted PR fast-paths.
+    expect(uploadIf).toMatch(/\balways\s*\(\s*\)/);
+    const evalUpload = (docsOnly: string, bunMode: string) => isTruthy(evaluateExpression(uploadIf, {
+      steps: { 'pr-gate': { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
+    }, { format, always: () => true }));
+    expect(evalUpload('false', 'full')).toBe(true);
+    expect(evalUpload('false', '')).toBe(true);
+    expect(evalUpload('', '')).toBe(true);
+    expect(evalUpload('true', 'skip')).toBe(false);
+    expect(evalUpload('false', 'targeted')).toBe(false);
+    expect(evalUpload('false', 'skip')).toBe(false);
     expect(upload.with.name).toBe('bun-test-timings-${{ matrix.shard }}');
     expect(upload.with.path).toBe('artifacts/bun-shard-${{ matrix.shard }}.json');
     expect(upload.with['if-no-files-found']).toBe('error');
@@ -144,9 +233,27 @@ describe('Bun CI matrix and stable required check', () => {
     expect(guard).toContain('${{ needs.bun-test-shards.result }}');
     expect(guard).toMatch(/^\s*success\) exit 0 ;;$/m);
     expect(guard).toMatch(/^\s*\*\).*exit 1 ;;$/m);
+    const download = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/download-artifact@'));
     const merge = aggregate.steps.find((step: { run?: string }) => step.run?.includes('merge-bun-test-timings'));
     expect(merge.run).toBe(`node scripts/merge-bun-test-timings.mjs artifacts/bun-shards --shards=${count} --output=artifacts/bun-shard-timings.json`);
     const upload = aggregate.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
     expect(upload.with.overwrite).toBe(true);
+    // On docs-only or targeted PRs, shards skip full-suite timings so the
+    // aggregator skips download/merge/upload while still running full
+    // verification on full PRs, master pushes, and fail-open (empty) outputs.
+    const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
+    for (const step of [download, merge, upload]) {
+      const expr = unwrap(String(step.if ?? ''));
+      expect(expr).toBeTruthy();
+      const evalStep = (docsOnly: string, bunMode: string) => isTruthy(evaluateExpression(expr, {
+        steps: { 'pr-gate': { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
+      }, { format }));
+      expect(evalStep('false', 'full')).toBe(true);
+      expect(evalStep('false', '')).toBe(true);
+      expect(evalStep('', '')).toBe(true);
+      expect(evalStep('true', 'skip')).toBe(false);
+      expect(evalStep('false', 'targeted')).toBe(false);
+      expect(evalStep('false', 'skip')).toBe(false);
+    }
   });
 });

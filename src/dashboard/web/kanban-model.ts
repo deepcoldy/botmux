@@ -11,6 +11,7 @@ import {
   RECENT_TURN_WINDOW_MS,
   currentLastTurn,
   deriveSessionTaskStatus,
+  deriveDisplayTaskStatus,
   normalizeLastTurn,
   taskStatusChangedAt,
   type SessionTaskFacts,
@@ -22,6 +23,7 @@ export { KANBAN_COLUMN_IDS, normalizeKanbanColumn, type SessionKanbanColumn };
 interface KanbanRowLike extends SessionTaskFacts {
   status?: string;
   queued?: unknown;
+  restoreFailed?: boolean;
   backgroundTaskCount?: unknown;
   kanbanColumn?: unknown;
   kanbanColumnAt?: unknown;
@@ -73,11 +75,12 @@ export function kanbanColumnForTaskStatus(status: SessionTaskStatus): SessionKan
 }
 
 /** 会话归属哪一列：已关闭一律「已完成」；停起未开始的在「待办池」；仍有效的手动
- *  放置以手动为准；其余按会话任务状态归列。 */
+ *  放置以手动为准；其余按会话任务状态归列。启动恢复失败的非关闭行按 needs_you
+ *  归入「需要你」列（deriveDisplayTaskStatus），与卡片 need 色状态行一致。 */
 export function deriveKanbanColumn(s: KanbanRowLike): SessionKanbanColumn {
   if (s.status === 'closed') return 'done';
   if (s.queued) return 'backlog';
-  return activeManualColumn(s) ?? kanbanColumnForTaskStatus(deriveSessionTaskStatus(s));
+  return activeManualColumn(s) ?? kanbanColumnForTaskStatus(deriveDisplayTaskStatus(s));
 }
 
 /** 排队输入、后台工作和未结事项不因 CLI 休眠而消失。 */
@@ -91,7 +94,7 @@ function hasPendingWork(s: KanbanRowLike, now: number = Date.now()): boolean {
     ? (openTodos as Record<string, unknown>).remaining : undefined;
   // A delivered turn still owns status/column derivation, but it must not hide
   // unfinished TODO evidence from the independent off-board decision.
-  return !!s.queued || finiteOrZero(s.backgroundTaskCount) > 0
+  return s.restoreFailed === true || !!s.queued || finiteOrZero(s.backgroundTaskCount) > 0
     || (typeof remaining === 'number' && remaining > 0) || awaitingTurnOutcome
     || task.kind === 'unfinished' || task.kind === 'needs_you';
 }

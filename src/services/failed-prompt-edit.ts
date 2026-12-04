@@ -21,5 +21,6 @@ export function editFailedPrompt(record: FailedTurnRecord, text: string, keepIma
     if (record.codexAppInput) return;
   }
   return { content, attachments: (record.attachments ?? []).filter(a => keepImages || a.type !== 'image'),
+    ...(record.isFollowUp ? { isFollowUp: true as const } : {}),
     ...(record.trustedCaller ? { trustedCaller: { ...record.trustedCaller } } : {}) };
 }

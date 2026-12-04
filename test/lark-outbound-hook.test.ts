@@ -326,6 +326,22 @@ describe('Lark send gate retry keeps one dedupe uuid', () => {
     isAxiosError: true, response: { status: 502, data: {} },
   });
 
+  it.each(['create', 'reply'] as const)('%s single-attempt delivery never retries a provider rejection or unknown result', async method => {
+    for (const status of [429, 502]) {
+      const error = Object.assign(new Error('provider_failure'), { isAxiosError: true, response: { status, data: {} } });
+      mocks[method].mockReset().mockRejectedValue(error);
+      const beforeWrite = vi.fn();
+      const action = method === 'create'
+        ? sendMessage(`single-${method}-${status}`, 'oc_chat', 'body', 'text', undefined, undefined, { singleAttempt: true, beforeWrite })
+        : replyMessage(`single-${method}-${status}`, 'om_root', 'body', 'text', true, undefined, undefined, { singleAttempt: true, beforeWrite });
+      const rejected = expect(action).rejects.toBe(error);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await rejected;
+      expect(mocks[method]).toHaveBeenCalledTimes(1);
+      expect(beforeWrite).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it.each(['create', 'reply'] as const)('%s retried after a lost response reuses the same uuid', async method => {
     mocks[method]
       .mockRejectedValueOnce(transient502())

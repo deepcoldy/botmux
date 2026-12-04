@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { t } from '../ui.js';
+import { useDashboardLocale } from '../react-hooks.js';
 import { renderFeishuMarkdownHtml } from './markdown.js';
 import { FeishuImageThumb, type LightboxImage } from './FeishuMediaRenderer.js';
 import {
@@ -9,6 +10,7 @@ import {
   type HistoryCardData,
   type HistoryMention,
 } from './types.js';
+import { copyMarkdownFence } from './markdown-copy.js';
 
 const KNOWN_HEADER_TEMPLATES = new Set([
   'blue', 'wathet', 'turquoise', 'green', 'yellow', 'orange',
@@ -67,6 +69,7 @@ function MarkdownBlock(props: {
     sessionId: props.ctx.sessionId,
     messageId: props.ctx.messageId,
     mentions: props.ctx.mentions,
+    copyFences: true,
   });
   if (!html) return null;
   const sizeClass = props.textSize === 'notation' || props.textSize === 'xx-small' || props.textSize === 'x-small'
@@ -80,6 +83,7 @@ function MarkdownBlock(props: {
       dangerouslySetInnerHTML={rawHtml(html)}
       onClick={event => {
         const target = event.target as HTMLElement | null;
+        void copyMarkdownFence(target);
         const src = target?.getAttribute?.('data-fh-lightbox-src');
         if (src) {
           props.ctx.onOpenLightbox?.({ src, alt: target?.getAttribute('data-fh-lightbox-alt') ?? undefined });
@@ -459,11 +463,13 @@ function CardElementView(props: {
 
   if (tag === 'input') {
     const label = extractText(el.label);
-    const ph = extractText(el.placeholder) || extractText(el.default_value) || '';
+    const plainInput = el.input_type == null || el.input_type === 'text' || el.input_type === 'multiline_text';
+    const value = plainInput && typeof el.default_value === 'string' ? el.default_value : '';
+    const placeholder = extractText(el.placeholder);
     return (
       <div className="fh-card-input" title={t('sessions.history.readOnlyControl')}>
         {label ? <span className="fh-card-input-label">{label}</span> : null}
-        <span className="fh-card-input-box">{ph || '…'}</span>
+        <span className={`fh-card-input-box${value ? ' has-value' : ''}`}>{value || placeholder || '…'}</span>
       </div>
     );
   }
@@ -550,6 +556,8 @@ export function FeishuCardRenderer(props: {
   onOpenLightbox?: (img: LightboxImage) => void;
 }): React.JSX.Element {
   const card = props.card;
+  const locale = useDashboardLocale();
+  const localized = (locale === 'en' && card?.localizedText?.en) || card?.localizedText?.default;
   const ctx: CardRenderContext = {
     sessionId: props.sessionId,
     messageId: props.messageId,
@@ -567,24 +575,25 @@ export function FeishuCardRenderer(props: {
     );
   }
 
-  const tpl = normalizeTemplate(card.header?.template);
+  const header = localized?.title ? { ...card.header, title: localized.title } : card.header;
+  const tpl = normalizeTemplate(header?.template);
   const hasElements = card.elements.length > 0;
 
   return (
     <div className={`fh-card fh-card-tpl-${tpl}`} data-card-schema={card.schema}>
-      {card.header ? (
+      {header ? (
         <div className={`fh-card-header fh-card-header-${tpl}`}>
           <div className="fh-card-header-row">
-            {card.header.title ? <div className="fh-card-title">{card.header.title}</div> : null}
-            {card.header.textTags?.length ? (
+            {header.title ? <div className="fh-card-title">{header.title}</div> : null}
+            {header.textTags?.length ? (
               <div className="fh-card-header-tags">
-                {card.header.textTags.map((tag, i) => (
+                {header.textTags.map((tag, i) => (
                   <span key={i} className={`fh-text-tag fh-tag-${tag.color || 'blue'}`}>{tag.text}</span>
                 ))}
               </div>
             ) : null}
           </div>
-          {card.header.subtitle ? <div className="fh-card-subtitle">{card.header.subtitle}</div> : null}
+          {header.subtitle ? <div className="fh-card-subtitle">{header.subtitle}</div> : null}
         </div>
       ) : null}
       <div className="fh-card-body">
@@ -592,6 +601,10 @@ export function FeishuCardRenderer(props: {
           card.elements.map((el, index) => (
             <CardElementView key={`el-${index}`} element={el} ctx={ctx} depth={0} />
           ))
+        ) : localized ? (
+          localized.blocks.map((block, index) => block.kind === 'plain'
+            ? <div key={index} className="fh-card-plain">{block.text}</div>
+            : <MarkdownBlock key={index} content={block.text} ctx={ctx} />)
         ) : card.fallbackText ? (
           <MarkdownBlock content={card.fallbackText} ctx={ctx} />
         ) : null}
