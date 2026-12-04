@@ -128,7 +128,7 @@ export function WorkspaceAgentsDialog(props: { appId: string; autoWorktree?: boo
     setNotice(null);
     try {
       const result = await sendJson<unknown>('PUT', url,
-        { content: draft, revision: file.revision, directoryRevision: file.directoryRevision }, controlCsrfHeaders());
+        { content: draft, revision: file.revision, directoryRevision: file.directoryRevision, expectedContent: saveContent }, controlCsrfHeaders());
       if (result.ok && validSnapshot(result.body) && result.body.exists
         && result.body.path === file.path && result.body.directoryRevision === file.directoryRevision
         && result.body.content === saveContent) {

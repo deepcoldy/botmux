@@ -37,7 +37,7 @@ export async function handleBotWorkspaceAgentsApi(req: IncomingMessage, res: Ser
     try {
       const value = await readJsonBodyWithLimit(req, MAX_WORKSPACE_AGENTS_BYTES * 6 + 4096);
       if (!value || typeof value !== 'object' || Array.isArray(value)
-        || Object.keys(value).some(key => !['content', 'revision', 'directoryRevision'].includes(key))) throw new Error();
+        || Object.keys(value).some(key => !['content', 'revision', 'directoryRevision', 'expectedContent'].includes(key))) throw new Error();
       body = value as WorkspaceAgentsEdit;
     } catch { return reply(400, { ok: false, error: 'invalid_agents_edit' }); }
     return reply(200, { ok: true, ...saveWorkspaceAgents(getBot, body) });

@@ -22,6 +22,14 @@ export interface WorkspaceAgentsEdit {
   directoryRevision: string;
   revision: string;
   content: string;
+  /**
+   * The final formatted text the client predicts from the snapshot its revision
+   * is bound to (BOM/CRLF convention applied via the shared format helper).
+   * Used by the stale-revision retry path to recognize the first attempt's
+   * result after a lost response: the server must not re-derive the target from
+   * the current file, whose BOM convention the first write may have migrated.
+   */
+  expectedContent?: string;
 }
 
 export class WorkspaceAgentsError extends Error {
@@ -121,6 +129,11 @@ export function saveWorkspaceAgents(getConfig: () => WorkspaceConfig, edit: Work
   if (typeof edit?.content !== 'string' || typeof edit.revision !== 'string' || typeof edit.directoryRevision !== 'string') {
     throw new WorkspaceAgentsError('invalid_agents_edit');
   }
+  if (edit.expectedContent !== undefined
+    && (typeof edit.expectedContent !== 'string'
+      || Buffer.byteLength(edit.expectedContent, 'utf8') > MAX_WORKSPACE_AGENTS_BYTES * 2 + 64)) {
+    throw new WorkspaceAgentsError('invalid_agents_edit');
+  }
   const bytes = Buffer.from(edit.content, 'utf8');
   if (bytes.length > MAX_WORKSPACE_AGENTS_BYTES) throw new WorkspaceAgentsError('agents_too_large', 413);
   if (bytes.toString('utf8') !== edit.content || edit.content.includes('\0')) throw new WorkspaceAgentsError('agents_not_utf8');
@@ -132,15 +145,21 @@ export function saveWorkspaceAgents(getConfig: () => WorkspaceConfig, edit: Work
     // Keep an existing CRLF convention when a browser textarea normalizes it.
     const content = workspaceAgentsSaveContent(before?.content ?? null, edit.content);
     if (Buffer.byteLength(content, 'utf8') > MAX_WORKSPACE_AGENTS_BYTES) throw new WorkspaceAgentsError('agents_too_large', 413);
-    const verifiedSnapshot = () => {
+    const verifiedSnapshot = (expected: string = content) => {
       if (directoryFor(getConfig()) !== path || inode(lstatSync(path)) !== inode(directory)) throw new WorkspaceAgentsError('workspace_changed', 409);
       const after = readLeaf(leaf);
-      if (!after || after.content !== content) throw new WorkspaceAgentsError('agents_changed', 409);
+      if (!after || after.content !== expected) throw new WorkspaceAgentsError('agents_changed', 409);
       return snapshot(path, directory, after);
     };
     if (current.revision !== edit.revision) {
-      // A lost response can be retried safely; no second write or chmod.
-      if (before?.content === content) { confirmDurable(leaf, path, directory, fd); return verifiedSnapshot(); }
+      // A lost response is retried with the same revision. The intended bytes
+      // are bound to the snapshot that revision refers to: the client sends the
+      // formatted expectation computed from that old snapshot. Comparing the
+      // current file against a re-derivation from the CURRENT file would
+      // double-restore the BOM when the first write migrated the BOM convention
+      // (e.g. a no-BOM file whose draft starts with U+FEFF).
+      const retryTarget = typeof edit.expectedContent === 'string' ? edit.expectedContent : content;
+      if (before?.content === retryTarget) { confirmDurable(leaf, path, directory, fd); return verifiedSnapshot(retryTarget); }
       throw new WorkspaceAgentsError('agents_changed', 409);
     }
     if (before?.content === content) { confirmDurable(leaf, path, directory, fd); return verifiedSnapshot(); }

@@ -78,7 +78,7 @@ describe('workspace AGENTS.md editor', () => {
       await source.fill(content);
       await page.locator('[data-action="save-workspace-agents"]').click();
       await page.getByRole('status').filter({ hasText: 'AGENTS.md 已保存' }).waitFor();
-      expect(calls[1]).toEqual({ method: 'PUT', csrf: 'fixture-csrf', body: { content, revision: 'v1', directoryRevision: 'directory' } });
+      expect(calls[1]).toEqual({ method: 'PUT', csrf: 'fixture-csrf', body: { content, expectedContent: content, revision: 'v1', directoryRevision: 'directory' } });
       expect(await page.locator('[data-action="save-workspace-agents"]').isDisabled()).toBe(true);
       mkdirSync('docs/assets/workspace-agents', { recursive: true });
       if (process.env.BOTMUX_WORKSPACE_AGENTS_SCREENSHOTS === '1') await page.screenshot({ path: 'docs/assets/workspace-agents/desktop.png' });

@@ -77,7 +77,7 @@ describe('workspace AGENTS.md behind real Dashboard auth and routing', () => {
     expect(initialResponse.headers.get('cache-control')).toBe('no-store');
     const initial = await initialResponse.json();
     expect(initial).toMatchObject({ ok: true, exists: false, content: '' });
-    const edit = { content: '# rules\n', revision: initial.revision, directoryRevision: initial.directoryRevision };
+    const edit = { content: '# rules\n', expectedContent: '# rules\n', revision: initial.revision, directoryRevision: initial.directoryRevision };
     const put = (body: unknown, extra: Record<string, string> = {}) => fetch(base + path, { method: 'PUT',
       headers: { cookie, origin: base, 'content-type': 'application/json', ...extra }, body: JSON.stringify(body) });
     expect((await put(edit)).status).toBe(403);

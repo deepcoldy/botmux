@@ -127,7 +127,7 @@ describe('workspace editor refresh and response boundaries', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-agents-bom-type-')));
     try {
       const file = join(root, 'AGENTS.md');
-      writeFileSync(file, '﻿# rules\n'); // one encoding BOM, LF convention
+      writeFileSync(file, '\uFEFF# rules\n'); // one encoding BOM, LF convention
       const config = { defaultWorkingDir: root };
       vi.stubGlobal('fetch', vi.fn(async (_path: string, init?: RequestInit) => {
         if (init?.method === 'PUT') {
@@ -141,16 +141,61 @@ describe('workspace editor refresh and response boundaries', () => {
       const textarea = renderer.root.findByProps({ 'data-workspace-agents-source': true });
       expect(textarea.props.value).toBe('# rules\n'); // encoding BOM stripped for editing
       // Operator explicitly types U+FEFF at the very start of the draft.
-      await act(async () => textarea.props.onChange({ currentTarget: { value: '﻿' + textarea.props.value } }));
+      await act(async () => textarea.props.onChange({ currentTarget: { value: '\uFEFF' + textarea.props.value } }));
       await act(async () => renderer.root.findByProps({ 'data-action': 'save-workspace-agents' }).props.onClick());
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
       const raw = readFileSync(file);
       expect([...raw.subarray(0, 6)].map(byte => byte.toString(16))).toEqual(['ef', 'bb', 'bf', 'ef', 'bb', 'bf']);
-      expect(readFileSync(file, 'utf8')).toBe('﻿﻿# rules\n');
+      expect(readFileSync(file, 'utf8')).toBe('\uFEFF\uFEFF# rules\n');
       // Receipt reconciliation strips only the restored encoding BOM; the
       // typed content U+FEFF must remain visible in the draft.
-      expect(renderer.root.findByProps({ 'data-workspace-agents-source': true }).props.value).toBe('﻿# rules\n');
+      expect(renderer.root.findByProps({ 'data-workspace-agents-source': true }).props.value).toBe('\uFEFF# rules\n');
       expect(renderer.root.findAllByProps({ role: 'status' })).toHaveLength(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('R3: a lost first response retries idempotently when a no-BOM file migrates to a BOM-leading draft', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-agents-r3-retry-')));
+    try {
+      const file = join(root, 'AGENTS.md');
+      writeFileSync(file, '# rules\n'); // no encoding BOM
+      const config = { defaultWorkingDir: root };
+      let puts = 0;
+      vi.stubGlobal('fetch', vi.fn(async (_path: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') {
+          puts += 1;
+          const body = JSON.parse(String(init.body));
+          const saved = saveWorkspaceAgents(() => config, body); // real service, incl. expectedContent
+          if (puts === 1) {
+            // The write landed, but the success response is lost in transit.
+            throw new Error('simulated lost response');
+          }
+          return Response.json({ ok: true, ...saved });
+        }
+        return Response.json({ ok: true, ...readWorkspaceAgents(config) });
+      }));
+      const renderer = await mount(createElement(WorkspaceAgentsDialog, { appId: 'cli_test', onClose: vi.fn() }));
+      await act(async () => renderer.root.findAllByType('button').find(button => button.props['aria-pressed'] === false)!.props.onClick());
+      const textarea = renderer.root.findByProps({ 'data-workspace-agents-source': true });
+      expect(textarea.props.value).toBe('# rules\n');
+      // Operator types a leading U+FEFF (draft content) and changed text.
+      await act(async () => textarea.props.onChange({ currentTarget: { value: '\uFEFF# changed\n' } }));
+      // First save: service writes, response lost -> error notice, draft and old revision kept.
+      await act(async () => renderer.root.findByProps({ 'data-action': 'save-workspace-agents' }).props.onClick());
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(puts).toBe(1);
+      expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+      // User clicks save again with the same old revision and the same draft;
+      // the request now carries expectedContent bound to the old no-BOM snapshot.
+      await act(async () => renderer.root.findByProps({ 'data-action': 'save-workspace-agents' }).props.onClick());
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(puts).toBe(2);
+      expect(readFileSync(file, 'utf8')).toBe('\uFEFF# changed\n');
+      expect(renderer.root.findAllByProps({ role: 'status' })).toHaveLength(1);
+      expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+      expect(renderer.root.findByProps({ 'data-workspace-agents-source': true }).props.value).toBe('# changed\n');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

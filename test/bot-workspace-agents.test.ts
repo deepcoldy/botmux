@@ -3,6 +3,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MAX_WORKSPACE_AGENTS_BYTES, readWorkspaceAgents, saveWorkspaceAgents } from '../src/services/bot-workspace-agents.js';
+import { workspaceAgentsSaveContent } from '../src/services/workspace-agents-format.js';
 import * as atomic from '../src/utils/atomic-write.js';
 
 const roots: string[] = [];
@@ -169,6 +170,53 @@ describe('bot workspace AGENTS.md', () => {
     const draft = '\ufeff# rules\n- a\n';
     saveWorkspaceAgents(() => config, { ...snap, content: draft });
     expect(readFileSync(file)).toEqual(Buffer.from('\ufeff\ufeff# rules\r\n- a\r\n', 'utf8'));
+  });
+
+  it('R3: lost-response retry stays idempotent when a no-BOM file migrates to a BOM-leading draft', () => {
+    // The client binds the retry target to the OLD snapshot format via
+    // expectedContent; re-deriving from the current (already migrated) file
+    // would double-restore the BOM and falsely report agents_changed.
+    const { file, config } = workspace();
+    writeFileSync(file, '# rules\n');
+    const snap = readWorkspaceAgents(config);
+    const draft = '\ufeff# changed\n'; // operator-typed leading U+FEFF is draft content
+    const expectedContent = workspaceAgentsSaveContent(snap.content, draft);
+    expect(expectedContent).toBe('\ufeff# changed\n');
+    const edit = { ...snap, content: draft, expectedContent };
+    const first = saveWorkspaceAgents(() => config, edit);
+    expect(first.content).toBe('\ufeff# changed\n');
+    const inodeAfterFirst = statSync(file).ino;
+    const retry = saveWorkspaceAgents(() => config, edit);
+    expect(retry.content).toBe('\ufeff# changed\n');
+    expect(statSync(file).ino).toBe(inodeAfterFirst);
+    expect(readFileSync(file, 'utf8')).toBe('\ufeff# changed\n');
+  });
+
+  it('R3: retry of a create whose draft starts with U+FEFF is idempotent', () => {
+    const { file, config } = workspace();
+    const snap = readWorkspaceAgents(config); // file does not exist yet
+    expect(snap.exists).toBe(false);
+    const draft = '\ufeff# new\n';
+    const expectedContent = workspaceAgentsSaveContent(snap.content, draft);
+    const edit = { ...snap, content: draft, expectedContent };
+    const first = saveWorkspaceAgents(() => config, edit);
+    expect(first.exists).toBe(true);
+    const retry = saveWorkspaceAgents(() => config, edit);
+    expect(retry.content).toBe(first.content);
+    expect(readFileSync(file, 'utf8')).toBe('\ufeff# new\n');
+  });
+
+  it('R3: stale retry still reports agents_changed when another editor changed the file', () => {
+    const { file, config } = workspace();
+    writeFileSync(file, '# rules\n');
+    const snap = readWorkspaceAgents(config);
+    const draft = '# changed\n';
+    const expectedContent = workspaceAgentsSaveContent(snap.content, draft);
+    const edit = { ...snap, content: draft, expectedContent };
+    saveWorkspaceAgents(() => config, edit);
+    writeFileSync(file, 'human edit after save');
+    expect(() => saveWorkspaceAgents(() => config, edit)).toThrow('agents_changed');
+    expect(readFileSync(file, 'utf8')).toBe('human edit after save');
   });
 
   it('does not confirm another editor\'s post-write replacement as the submitted content', async () => {
