@@ -24458,7 +24458,7 @@ export const __testOnly_resolvePinnedWorkingDir = resolvePinnedWorkingDir;
 // that `/rename` in a fresh topic/thread does NOT pre-create a phantom session,
 // which unit tests calling handleCommand directly can never catch.
 export const __testOnly_handleNewTopic = (data: any, ctx: RoutingContext): Promise<void> => handleNewTopic(data, ctx);
-export const __testOnly_handleThreadReply = (data: any, ctx: RoutingContext): Promise<void> => handleThreadReply(data, ctx);
+export const __testOnly_handleThreadReply = (data: any, ctx: RoutingContext, prepared?: any, replay?: any): Promise<void> => handleThreadReply(data, ctx, prepared, replay);
 export const __testOnly_executeThreadSlash = (slash: import('./daemon.js').ThreadSlashContext): Promise<boolean> => executeThreadSlash(slash);
 export const __testOnly_computeCodexAppSteerable = computeCodexAppSteerable;
 
@@ -28493,12 +28493,13 @@ async function runPassthroughCascade(args: {
 
 /** 级联推迟项在首过 preamble 之后记下的解析结果。没有快照时重入退回重新 parse。 */
 function cascadeDeferredSnapshot(
-  item: { parsed?: unknown; resources?: unknown },
-): { parsed: LarkMessage; resources: MessageResource[] } | undefined {
+  item: { parsed?: unknown; resources?: unknown; botSteerRequested?: unknown },
+): { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean } | undefined {
   if (!item.parsed || typeof item.parsed !== 'object') return undefined;
   return {
     parsed: item.parsed as LarkMessage,
     resources: Array.isArray(item.resources) ? item.resources as MessageResource[] : [],
+    ...(item.botSteerRequested === true ? { botSteerRequested: true as const } : {}),
   };
 }
 
@@ -29986,7 +29987,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Consume it only from a positively classified bot sender; a human writing
   // the same text keeps the literal body (human turns are already steerable).
   const botSteerDirective = isForeignBotSender
-    ? parseBotSteerDirective(parsed.content, steerDirectiveMentionNames(parsed.mentions, data.message))
+    ? parseBotSteerDirective(parsed.content, steerDirectiveMentionNames(parsed, data.message))
     : { requested: false, content: parsed.content };
   if (botSteerDirective.requested) parsed.content = botSteerDirective.content;
 
@@ -32502,7 +32503,7 @@ async function handleThreadReply(
   ctx: RoutingContext,
   prepared?: PreparedThreadReply,
   /** 级联推迟重入：首过 preamble 的 parsed + resources。不是 PreparedThreadReply，配额与下载仍重跑。 */
-  replay?: { parsed: LarkMessage; resources: MessageResource[] },
+  replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
 ): Promise<void> {
 
   if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry) {
@@ -32530,7 +32531,7 @@ async function handleThreadReplyAdmitted(
   data: any,
   ctx: RoutingContext,
   prepared?: PreparedThreadReply,
-  replay?: { parsed: LarkMessage; resources: MessageResource[] },
+  replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
   effortSessionIsCurrent?: () => boolean,
 ): Promise<void> {
   return runProtectedHumanInboundRead(data, ctx,
@@ -32541,7 +32542,7 @@ async function handleThreadReplyAdmittedInner(
   data: any,
   ctx: RoutingContext,
   prepared?: PreparedThreadReply,
-  replay?: { parsed: LarkMessage; resources: MessageResource[] },
+  replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
   effortSessionIsCurrent?: () => boolean,
 ): Promise<void> {
   if (!crossChatFollowUpIsCurrent(ctx)) return;
@@ -32667,14 +32668,16 @@ async function handleThreadReplyAdmittedInner(
   // Cross-chat follow-ups are literal conversational text even when a bot sent
   // them: their transport directives must not steer or replace the origin session.
   const botSteerDirective = isForeignBot && !ctx.crossChatThreadFollowUp
-    ? parseBotSteerDirective(parsed.content, steerDirectiveMentionNames(parsed.mentions, data.message))
+    ? parseBotSteerDirective(parsed.content, steerDirectiveMentionNames(parsed, data.message))
     : { requested: false, content: parsed.content };
   if (botSteerDirective.requested) parsed.content = botSteerDirective.content;
   // A prepared reroute (registration-race handoff) may arrive with the directive
   // already consumed and `parsed.content` stripped by the first pass; carry that
   // authenticated fact so the downstream steer gates do not re-parse the stripped
   // body and drop `botSteerRequested` (R4 blocker 3).
-  const botSteerRequested = botSteerDirective.requested || prepared?.botSteerRequested === true;
+  const botSteerRequested = botSteerDirective.requested
+    || prepared?.botSteerRequested === true
+    || replay?.botSteerRequested === true;
   // `@session resume|fresh` (botmux dispatch --into … --session-mode): a peer
   // bot's explicit choice for a topic whose session may have been closed.
   // Transport-only like @steer; a human's text is left as written.
@@ -33099,6 +33102,7 @@ async function handleThreadReplyAdmittedInner(
     senderOpenId: threadSenderOpenId, senderUnionId: threadSenderUnionId, teamTrustUnionId: threadTeamTrustUnionId,
     teamTrustAppId: threadTeamTrustAppId,
     isBotSenderType, isForeignBotSender: isForeignBot, substituteTrigger, getThreadSender, trustedCaller: threadTrustedCaller,
+    botSteerRequested,
   })) return;
 
   // 自定义回复拦截：该话题有未结的 ask 时，把这条文字当答案，走 submitCustomReply
@@ -35308,10 +35312,12 @@ export interface ThreadSlashContext {
   isForeignBotSender: boolean;
   substituteTrigger: RoutingContext['substituteTrigger'];
   getThreadSender: () => Promise<Parameters<typeof setDirectChatDisplayNameFromSender>[2]>;
+  /** First-pass authenticated `@steer` fact, carried into cascade-deferred snapshots. */
+  botSteerRequested?: boolean;
 }
 
 async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
-  const { ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent, routingChatId, chatType, chatId, senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger, getThreadSender } = slash;
+  const { ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent, routingChatId, chatType, chatId, senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger, getThreadSender, botSteerRequested } = slash;
   ctx.acceptedInput = undefined;
   if (ctx.effortTaskReentry) return false;
   // Intercept daemon commands
@@ -35413,6 +35419,9 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         ctx: { ...ctx, ingressAdmission: undefined, cascadeBodyReentry: true },
         parsed: { ...parsed },
         resources: resources.slice(),
+        // The first pass already consumed @steer and stripped parsed.content;
+        // carry the authenticated fact through the deferred replay (R5 blocker 2).
+        botSteerRequested,
       });
       markIngressAdmitted(ctx);
       logger.info(`[${anchor.substring(0, 12)}] deferred ${parsed.messageId.substring(0, 12)} behind an in-flight cascade`);

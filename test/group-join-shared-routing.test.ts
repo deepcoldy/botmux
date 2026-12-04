@@ -2341,6 +2341,87 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(routed.content).toContain('fix it');
     expect(routed.content).not.toContain('@steer');
   });
+
+  it('resolves same-line @steer from at name/registry mentions and honors cascade replay fact', async () => {
+    // R5 blockers: <at name=…> / id-only registry-resolved names must feed the
+    // steer parser from the same resolution as the renderer; and a cascade
+    // deferred replay snapshot must carry the first-pass steer fact.
+    const { daemon, registry, types } = modules;
+    const appId = 'app_bot_queue_r5';
+    const chatId = 'oc_bot_queue_r5';
+    const key = types.sessionKey(chatId, appId);
+    mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+      autoStartOnGroupJoinPrompt: 'Investigate the incident',
+      defaultWorkingDir: tempDir('bot-queue-r5'), regularGroupReplyMode: 'shared' });
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const ds = daemon.__testOnly_activeSessions.get(key)!;
+    // The local bot registry resolves the id-only <at> target to this display name.
+    const localBot = registry.getBot(appId);
+    localBot.botOpenId = 'ou_registry_target';
+    localBot.botName = 'Claude Code';
+
+    const sendText = async (id: string, text: string) => {
+      await daemon.__testOnly_handleThreadReply({
+        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+          content: JSON.stringify({ text }), create_time: String(Date.now()) },
+      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+        anchor: chatId, replyRootId: id, larkAppId: appId });
+      return vi.mocked(ds.worker!.send).mock.calls
+        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+    };
+
+    const nameAttr = await sendText('om_r5_nameattr', '<at name="Claude Code"></at> @steer fix the name attr');
+    expect(nameAttr).toBeDefined();
+    expect(nameAttr).not.toHaveProperty('queueAfterActiveTurn');
+    expect(nameAttr.content).toContain('fix the name attr');
+    expect(nameAttr.content).not.toContain('@steer');
+
+    const registryId = await sendText('om_r5_regid', '<at id="ou_registry_target"></at> @steer use the registry name');
+    expect(registryId).toBeDefined();
+    expect(registryId).not.toHaveProperty('queueAfterActiveTurn');
+    expect(registryId.content).toContain('use the registry name');
+    expect(registryId.content).not.toContain('@steer');
+
+    // Cascade deferred replay: the snapshot carries the first-pass steer fact.
+    const replayId = 'om_r5_replay';
+    vi.mocked(ds.worker!.send).mockClear();
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: replayId, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: 'Use the new API' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: replayId, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: replayId, larkAppId: appId },
+    undefined,
+    { parsed: { messageId: replayId, msgType: 'text', content: 'Use the new API',
+      senderId: 'ou_peer_bot', senderType: 'app', mentions: [] }, resources: [], botSteerRequested: true });
+    const replayed = vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === replayId);
+    expect(replayed).toBeDefined();
+    expect(replayed).not.toHaveProperty('queueAfterActiveTurn');
+    expect(replayed).not.toHaveProperty('foreignBotInput');
+    // The fresh join session may wrap the first turn with opening context; the
+    // replay body itself must survive verbatim and carry no directive.
+    expect(replayed.content).toContain('Use the new API');
+    expect(replayed.content).not.toContain('@steer');
+
+    // Negative control: the same replay snapshot WITHOUT the fact keeps the queue rule.
+    const replayNegId = 'om_r5_replay_neg';
+    await daemon.__testOnly_handleThreadReply({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: replayNegId, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: 'queued body' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: replayNegId, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: replayNegId, larkAppId: appId },
+    undefined,
+    { parsed: { messageId: replayNegId, msgType: 'text', content: 'queued body',
+      senderId: 'ou_peer_bot', senderType: 'app', mentions: [] }, resources: [] });
+    const replayedNeg = vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === replayNegId);
+    expect(replayedNeg).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+  });
 });
 
 describe('confirmation delivery failure', () => {

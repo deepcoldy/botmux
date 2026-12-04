@@ -205,65 +205,118 @@ export function extractPostAtParticipants(message: { content?: string } | null |
   return out;
 }
 
+/** Regex for inline `<at …>…</at>` tags in decoded text/markdown; groups: attrs, inner. */
+const INLINE_AT_TAG_RE = /<at\b([^>]*)>([\s\S]*?)<\/at>/gi;
+
+/** Display name of one inline `<at>` tag, mirroring resolveMentions' resolution sources. */
+function resolveInlineAtTagName(
+  attrs: string,
+  inner: string,
+  mentionList: ReadonlyArray<{ name?: string | null; openId?: string; appId?: string }>,
+): string | undefined {
+  const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
+  const id = idMatch?.[1] ?? '';
+  const nameMatch = attrs.match(/\bname=["']([^"']+)["']?/i);
+  const nameAttr = nameMatch?.[1]?.trim() ?? '';
+  const innerText = inner.replace(/<[^>]*>/g, '').trim();
+  if (id) {
+    const exact = mentionList.find(m => (m.openId && m.openId === id) || (m.appId && m.appId === id));
+    if (exact?.name?.trim()) return exact.name.trim();
+  }
+  if (innerText && !/^@?_user_\d+$/i.test(innerText)) {
+    return innerText.startsWith('@') ? innerText.slice(1).trim() : innerText;
+  }
+  if (nameAttr) return nameAttr;
+  if (id) return lookupBotDisplayName(id);
+  return undefined;
+}
+
 /**
- * Walk a parsed Lark message payload and collect the display names of every
- * inline `{ tag: 'at', user_name }` node. This covers the same visible `@Name`
- * text the renderers produce across shapes: post rich-text in ANY language
- * wrapper (zh_cn / en_us / ja_jp / ko_kr / … or unwrapped `{ content }`),
- * interactive card Format A `elements` paragraph arrays, v2 `body.elements`,
- * and at nodes nested inside card component trees (column_set / etc.).
- * Transport-only: it never mutates `parsed.mentions`.
+ * Walk a renderer-selected tree (the selected post body, the card's selected
+ * root elements, or a decoded text string) and collect the mention display names
+ * the renderer actually turns into `@Name` text: structured `{tag:'at',
+ * user_name}` nodes (with local-registry fallback for id-only nodes) and
+ * `<at …>…</at>` tags in string fields resolved like resolveMentions.
  */
-function collectInlineAtDisplayNames(value: unknown, out: string[], seen: WeakSet<object>): void {
+function collectSelectedMentionNames(
+  value: unknown,
+  out: string[],
+  mentionList: ReadonlyArray<{ name?: string | null; openId?: string; appId?: string }>,
+  seen: WeakSet<object> = new WeakSet(),
+): void {
+  if (typeof value === 'string') {
+    for (const match of value.matchAll(INLINE_AT_TAG_RE)) {
+      const name = resolveInlineAtTagName(match[1] ?? '', match[2] ?? '', mentionList);
+      if (name) out.push(name);
+    }
+    return;
+  }
   if (!value || typeof value !== 'object') return;
   if (seen.has(value as object)) return;
   seen.add(value as object);
   if (Array.isArray(value)) {
-    for (const item of value) collectInlineAtDisplayNames(item, out, seen);
+    for (const item of value) collectSelectedMentionNames(item, out, mentionList, seen);
     return;
   }
   const record = value as Record<string, unknown>;
-  if (record.tag === 'at' && typeof record.user_name === 'string' && record.user_name.trim()) {
-    out.push(record.user_name.trim());
+  if (record.tag === 'at') {
+    if (typeof record.user_name === 'string' && record.user_name.trim()) {
+      out.push(record.user_name.trim());
+    } else {
+      const id = typeof record.user_id === 'string' ? record.user_id
+        : typeof record.id === 'string' ? record.id : undefined;
+      if (id) {
+        const registryName = lookupBotDisplayName(id);
+        if (registryName) out.push(registryName);
+      }
+    }
   }
   for (const key of Object.keys(record)) {
-    collectInlineAtDisplayNames(record[key], out, seen);
+    collectSelectedMentionNames(record[key], out, mentionList, seen);
   }
 }
 
-/** `<at id="ou_…">Display Name</at>` markdown tags inside card/post text. */
-const INLINE_AT_TAG_NAME_RE = /<at\b[^>]*>([\s\S]*?)<\/at>/gi;
-
 /**
- * Display names to feed the transport-only `@steer` same-line parser at an
- * inbound IM entry: structured `message.mentions[]` names PLUS every inline
- * at-node / at-tag display name found in the raw message content (all post
- * locales and card shapes — see {@link collectInlineAtDisplayNames}). This only
- * assembles a name list for the directive parser; these transport names are
- * deliberately NOT folded into `parsed.mentions`, whose routing / prompt
- * rendering lanes keep their existing shape.
+ * Display names the `@steer` same-line parser needs, sourced from the SAME
+ * selected view and mention resolution that produced `parsed.content`:
+ * structured `message.mentions[]` names; the post body `resolvePostBody`
+ * selects (one locale wrapper only — never borrowing from unselected locales);
+ * the interactive card's selected `body.elements` / `elements` tree; and
+ * `<at>` tags resolved with the same name-attr / inner-text / local-registry
+ * sources as `resolveMentions`. Transport-only: it never mutates
+ * `parsed.mentions`, so routing / prompt-rendering lanes are unchanged.
  */
 export function steerDirectiveMentionNames(
-  parsedMentions: ReadonlyArray<{ name?: string | null }> | undefined,
+  parsed: {
+    msgType?: string;
+    mentions?: ReadonlyArray<{ name?: string | null; openId?: string; appId?: string }>;
+  } | undefined,
   message: { content?: string } | null | undefined,
 ): string[] {
   const names: string[] = [];
-  for (const mention of parsedMentions ?? []) {
-    if (typeof mention?.name === 'string' && mention.name.trim()) names.push(mention.name.trim());
-  }
+  const push = (n: unknown) => { if (typeof n === 'string' && n.trim()) names.push(n.trim()); };
+  for (const mention of parsed?.mentions ?? []) push(mention?.name);
+
   const rawContent = typeof message?.content === 'string' ? message.content : '';
   if (rawContent) {
-    try {
-      collectInlineAtDisplayNames(JSON.parse(rawContent), names, new WeakSet<object>());
-    } catch {
-      // Non-JSON content (plain text) has no structured at nodes.
-    }
-    // Card markdown may carry `<at …>Display Name</at>` whose inner text is the
-    // rendered @Name when no structured mention resolves the tag.
-    for (const match of rawContent.matchAll(INLINE_AT_TAG_NAME_RE)) {
-      const inner = (match[1] ?? '').replace(/<[^>]*>/g, '').trim();
-      if (inner && !/^@?_user_\d+$/i.test(inner)) {
-        names.push(inner.startsWith('@') ? inner.slice(1).trim() : inner);
+    let json: any;
+    try { json = JSON.parse(rawContent); } catch { json = undefined; }
+    const mentionList = parsed?.mentions ?? [];
+    if (json && typeof json === 'object') {
+      // Post: exactly the body resolvePostBody selects (unwrapped or first locale key).
+      const postBody = resolvePostBody(json);
+      if (postBody.content.length > 0) {
+        collectSelectedMentionNames(postBody.content, names, mentionList);
+      } else {
+        // Interactive card: exactly the root elements extractCardContent selects.
+        const cardRoot = Array.isArray(json.body?.elements) ? json.body.elements
+          : Array.isArray(json.elements) ? json.elements : null;
+        if (cardRoot) {
+          collectSelectedMentionNames(cardRoot, names, mentionList);
+        } else if (typeof json.text === 'string') {
+          // Plain text message: the decoded text carries the <at> tags.
+          collectSelectedMentionNames(json.text, names, mentionList);
+        }
       }
     }
   }

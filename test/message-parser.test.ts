@@ -1697,12 +1697,30 @@ describe('Post message parsing', () => {
         ]] },
       }),
     };
-    expect(steerDirectiveMentionNames([{ name: 'Claude Code' }, { name: 'Owner' }], postMessage))
+    expect(steerDirectiveMentionNames({ mentions: [{ name: 'Claude Code' }, { name: 'Owner' }] }, postMessage))
       .toEqual(['Claude Code', 'Owner', 'Code Review Bot']);
     // A plain text message has no post at nodes; the structured list is absent too.
     expect(steerDirectiveMentionNames(undefined, { content: JSON.stringify({ text: '@_user_1 hi' }) })).toEqual([]);
     // Blank names and missing messages are filtered instead of producing empty tokens.
-    expect(steerDirectiveMentionNames([{ name: '   ' }], null)).toEqual([]);
+    expect(steerDirectiveMentionNames({ mentions: [{ name: '   ' }] }, null)).toEqual([]);
+  });
+
+  it('steerDirectiveMentionNames uses the renderer-selected view and resolves at tags', () => {
+    // <at name="…"> explicit name attribute in decoded text.
+    const nameAttrText = { content: JSON.stringify({ text: '<at name="Claude Code"></at> @steer fix it' }) };
+    expect(steerDirectiveMentionNames({ msgType: 'text', mentions: [] }, nameAttrText)).toContain('Claude Code');
+    // Mixed locales: only the renderer-selected zh_cn view is scanned; the
+    // unselected ja_jp at node must not lend its name (no cross-locale borrow).
+    const mixed = {
+      content: JSON.stringify({
+        zh_cn: { title: '', content: [[{ tag: 'text', text: '@Claude Code @steer discuss the syntax' }]] },
+        ja_jp: { title: '', content: [[{ tag: 'at', user_id: 'ou_x', user_name: 'Claude Code' }, { tag: 'text', text: ' unrelated translation' }]] },
+      }),
+    };
+    expect(steerDirectiveMentionNames({ msgType: 'post', mentions: [] }, mixed)).toEqual([]);
+    // A ja_jp-only post is the selected view and still contributes its at name.
+    const jaOnly = { content: JSON.stringify({ ja_jp: { title: '', content: [[{ tag: 'at', user_name: 'Claude Code' }, { tag: 'text', text: ' x' }]] } }) };
+    expect(steerDirectiveMentionNames({ msgType: 'post', mentions: [] }, jaOnly)).toContain('Claude Code');
   });
 
   it('steerDirectiveMentionNames covers every post locale and interactive card at nodes', () => {
