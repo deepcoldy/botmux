@@ -823,7 +823,7 @@ export function __testOnly_setBeforeRowPersist(hook: ((sessionId: string) => voi
   testOnlyBeforeRowPersist = hook;
 }
 
-/** Runs after the cross-process creation fence is held, before the row write. */
+/** Runs after the fenced row write and before any outer transaction commits. */
 export function __testOnly_setAfterChatCreationFence(hook: ((sessionId: string) => void) | undefined): void {
   testOnlyAfterChatCreationFence = hook;
 }
@@ -2311,11 +2311,10 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       config.session.dataDir,
       session.chatId,
       sqliteTransactionOpen(ownStore.db),
-      () => {
-        testOnlyAfterChatCreationFence?.(session.sessionId);
-        writeRow();
-      },
+      writeRow,
     );
+    // Test hook: after the fenced row write, but still inside any outer transaction.
+    testOnlyAfterChatCreationFence?.(session.sessionId);
     return;
   }
   writeRow();
