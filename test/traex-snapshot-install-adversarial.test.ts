@@ -1,4 +1,5 @@
 /** Independent behavior probes: real release/snapshot files, controlled clocks, fake worker IPC. */
+import './helpers/require-fenced-data-dir.js';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
