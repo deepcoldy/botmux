@@ -286,6 +286,14 @@ export interface DaemonSession {
    * new conversation surface as far as this once-per-session courtesy goes.
    */
   resumeFreshFallbackNotified?: boolean;
+  /** Version-gated launch notices whose visible delivery is owned by the daemon.
+   * Suppressed reports stay pending for the next visible input; only a settled
+   * visible handoff forms the delivered latch. These fields are in-memory only. */
+  cliLaunchNoticePending?: import('../services/cli-launch-notice-delivery.js').CliLaunchNoticeSessionState['cliLaunchNoticePending'];
+  cliLaunchNoticeDelivered?: import('../services/cli-launch-notice-delivery.js').CliLaunchNoticeSessionState['cliLaunchNoticeDelivered'];
+  cliLaunchNoticeInFlight?: import('../services/cli-launch-notice-delivery.js').CliLaunchNoticeSessionState['cliLaunchNoticeInFlight'];
+  cliLaunchNoticeVisibleAttribution?: import('../services/cli-launch-notice-delivery.js').CliLaunchNoticeSessionState['cliLaunchNoticeVisibleAttribution'];
+  cliLaunchNoticeLatest?: import('../services/cli-launch-notice-delivery.js').CliLaunchNoticeSessionState['cliLaunchNoticeLatest'];
   workingDir?: string;
   initConfig?: Extract<DaemonToWorker, { type: 'init' }>;   // stored for restart
   /** Actual turn-terminal capability reported by a correlated, successful

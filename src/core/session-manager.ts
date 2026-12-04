@@ -1739,7 +1739,18 @@ function buildNewTopicBlocks(
     }).filter(entry => entry.name === 'botmux-schedule');
     skillBlock = buildBuiltinSkillCatalogBlock(scheduleEntries, locale, { remoteRunner: true });
   } else if (!adapter.injectsSessionContext && adapter.skillsDir && !adapter.pluginDir) {
-    const mode = resolveSkillInjectionModeForApp(opts?.larkAppId);
+    const launchWrapperCli = (() => {
+      try {
+        const snapshot = sessionStore.getSession(sessionId)?.cliLaunchSnapshot;
+        // null is meaningful: /cli explicitly clears the bot's default wrapper.
+        return snapshot ? snapshot.wrapperCli : undefined;
+      } catch { return undefined; }
+    })();
+    const mode = resolveSkillInjectionModeForApp(opts?.larkAppId, {
+      cliId: effectiveCliId,
+      backendType: opts?.sessionBackendType,
+      wrapperCli: launchWrapperCli,
+    });
     if (mode === 'prompt') {
       // history/quoted/bots are fully covered by <botmux_routing>; send stays in
       // the catalog as a compact trigger for complex delivery and safety rules.
