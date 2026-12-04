@@ -784,6 +784,7 @@ import {
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
+import { resolveSessionEnv } from './core/session-env-resolve.js';
 
 import { classifySlash, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
 import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
@@ -28436,13 +28437,50 @@ function guardAntigravityTransport(botCfg: BotConfig, ds?: DaemonSession): 'term
   }
 }
 
+/**
+ * Transport the passthrough guards classify with for an opening that has no
+ * live DaemonSession yet. A fresh opening carrying a launch snapshot (entry
+ * Agent or per-session /cli) launches under the snapshot session env contract:
+ * the bot's own `env` set targets the bot default CLI and is not injected
+ * (sessionSkipsBotEnvSet). Composing the same overlay env as the spawn keeps
+ * routing guards and the actual worker on one transport — otherwise a bot env
+ * opt-in such as AGY_BOTMUX_TRANSPORT=acp would make routing classify ACP
+ * while the entry session launches terminal, letting terminal-only blocked
+ * commands reach cold start. Without a snapshot the bot env does apply, so
+ * the raw botCfg.env resolution stays correct.
+ */
+function resolveOpeningAntigravityTransport(
+  botCfg: BotConfig,
+  cliLaunchSnapshot: Session['cliLaunchSnapshot'],
+  existingDs?: DaemonSession,
+): 'terminal' | 'acp' {
+  if (existingDs) return guardAntigravityTransport(botCfg, existingDs);
+  const cliId = cliLaunchSnapshot?.cliId ?? botCfg.cliId;
+  if (cliId !== 'antigravity') return 'terminal';
+  try {
+    if (cliLaunchSnapshot) {
+      const resolved = resolveSessionEnv({
+        bot: botCfg,
+        backendType: config.daemon.backendType,
+        skipBotSet: true,
+        facts: {},
+      });
+      return antigravityTransport(resolved.env);
+    }
+    return antigravityTransport(botCfg.env);
+  } catch {
+    return 'terminal';
+  }
+}
+
 function blockedPassthroughCommandReply(
   cmd: string,
   botCfg: BotConfig,
   ds?: DaemonSession,
+  transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
   const blocked = classifyBlockedPassthroughCommand(cmd, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -28452,9 +28490,10 @@ function passthroughRequiresArgsReply(
   content: string,
   botCfg: BotConfig,
   ds?: DaemonSession,
+  transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
   const blocked = classifyPassthroughRequiresArgs(cmd, content, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -28466,9 +28505,10 @@ function blockedLeadingTextReply(
   text: string,
   botCfg: BotConfig,
   ds?: DaemonSession,
+  transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
   const blocked = classifyBlockedLeadingInvocation(text, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -31105,6 +31145,10 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // ordinary message handling — the peer bot can still talk, it just can't drive
   // /clear /model /close … into this bot. Human senders are never gated here.
   const senderIsBotForSlashGate = isBotSenderType || isForeignBotSender;
+  // Routing guards must classify Antigravity commands with the transport the
+  // prospective opening will actually launch on (entry snapshots skip the bot
+  // env set), not the raw bot config env.
+  const openingTransport = resolveOpeningAntigravityTransport(botCfg, cliLaunchSnapshot);
   // 分类交给纯函数路由器（core/command-router.ts，设计 R1）：bot 门、parse、前置特判、
   // 透传闸、DAEMON_COMMANDS 与会话政策全在 schema 驱动的一处判定里；下面只按决策执行。
   const slashDecision = classifySlash({
@@ -31112,7 +31156,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
     text: cmdContent,
     context: 'new-topic',
     phase: 'none',
-    passthrough: resolvePassthroughCommands(larkAppId, botCfg.cliId, true, guardAntigravityTransport(botCfg)),
+    passthrough: resolvePassthroughCommands(larkAppId, botCfg.cliId, true, openingTransport),
     coldStartPassthrough: coldStartPassthroughCommands(larkAppId, botCfg.cliId),
     senderIsBot: senderIsBotForSlashGate,
     acceptSlashFromBots: botAcceptsSlashFromBots(larkAppId),
@@ -31187,7 +31231,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // 与命令是否注册无关）：受限成员的 CLI 自定义斜杠命令不能绕过这道闸进 CLI。
   if (slashDecision.kind === 'forward' && slashDecision.reason === 'unknown_slash') {
     const replyText = grantRestrictedSlashCommandText(larkAppId, chatId, senderOpenId, slashDecision.cmd)
-      ?? blockedPassthroughCommandReply(slashDecision.cmd, botCfg)
+      ?? blockedPassthroughCommandReply(slashDecision.cmd, botCfg, undefined, openingTransport)
       ?? unsupportedForwardedFastReply(slashDecision.cmd, botCfg);
     if (replyText) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
@@ -31200,7 +31244,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // reaches the CLI as an ordinary turn; the first line opens the same blocking
   // modal. Apply the command-family guard before the ordinary spawn path.
   if (slashDecision.kind === 'forward' && slashDecision.reason === 'discussion') {
-    const leadingReply = blockedLeadingTextReply(cmdContent, botCfg);
+    const leadingReply = blockedLeadingTextReply(cmdContent, botCfg, undefined, openingTransport);
     if (leadingReply) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, leadingReply, 'text', larkAppId);
@@ -31213,7 +31257,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // a blocked modal command on the first line must not reach the CLI either
   // (a peer bot's /usage otherwise opens the same focus-stealing modal).
   if (slashDecision.kind === 'forward' && slashDecision.reason === 'bot_gated') {
-    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, botCfg);
+    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, botCfg, undefined, openingTransport);
     if (gatedLeadingReply) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, gatedLeadingReply, 'text', larkAppId);
@@ -31330,7 +31374,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         await invocationDeps.sessionReply(anchor, tr(remoteRunnerPassthroughReplyKey(cmd), { cmd }, localeForBot(larkAppId)), 'text', larkAppId);
         return true;
       }
-      const argRequiredReply = passthroughRequiresArgsReply(cmd, commandContent, botCfg);
+      const argRequiredReply = passthroughRequiresArgsReply(cmd, commandContent, botCfg, undefined, openingTransport);
       if (argRequiredReply) {
         await invocationDeps.sessionReply(anchor, argRequiredReply, 'text', larkAppId);
         return true;
@@ -35585,9 +35629,10 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   const passthroughCliId = existingDs?.session.cliLaunchSnapshot?.cliId
     ?? existingDs?.session.cliId
     ?? botCfg.cliId;
-  // Transport is frozen per session (Antigravity ACP vs terminal TUI); the
-  // routing set and the delivery guards must resolve the same adapter lists.
-  const passthroughTransport = guardAntigravityTransport(botCfg, existingDs);
+  // Transport is frozen per session (Antigravity ACP vs terminal TUI); for a
+  // fresh opening with an entry snapshot it must match the launch env contract
+  // (bot env set skipped), so resolve it the same way the spawn will.
+  const passthroughTransport = resolveOpeningAntigravityTransport(botCfg, cliLaunchSnapshot, existingDs);
   // 分类交给纯函数路由器（core/command-router.ts）：相位按 existingDs 推导，透传集按
   // 冻结的会话 CLI 求值（R2）。thread 入口今天与新话题入口的差异（/card /cot 无前置特判、
   // /term 在透传闸之后）由 schema 的 special.thread 如实保留。
@@ -35766,7 +35811,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // grant 限制闸对认不出的 `/xxx` 同样要查（与新话题入口、改造前一致）。
   if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'unknown_slash') {
     const replyText = grantRestrictedSlashCommandText(larkAppId, existingDs?.chatId ?? chatId, senderOpenId, slashDecision.cmd)
-      ?? blockedPassthroughCommandReply(slashDecision.cmd, botCfg, existingDs)
+      ?? blockedPassthroughCommandReply(slashDecision.cmd, botCfg, existingDs, passthroughTransport)
       ?? unsupportedForwardedFastReply(slashDecision.cmd, botCfg, existingDs);
     if (replyText) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
@@ -35778,7 +35823,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // use the frozen session CLI/transport so ACP sessions stay on their lane.
   if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'discussion') {
     const discussionBotCfg = getBot(larkAppId).config;
-    const leadingReply = blockedLeadingTextReply(cmdContent, discussionBotCfg, existingDs);
+    const leadingReply = blockedLeadingTextReply(cmdContent, discussionBotCfg, existingDs, passthroughTransport);
     if (leadingReply) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, leadingReply, 'text', larkAppId);
@@ -35790,7 +35835,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // frozen session CLI/transport. Safe bot conversation still falls through.
   if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'bot_gated') {
     const gatedBotCfg = getBot(larkAppId).config;
-    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, gatedBotCfg, existingDs);
+    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, gatedBotCfg, existingDs, passthroughTransport);
     if (gatedLeadingReply) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, gatedLeadingReply, 'text', larkAppId);

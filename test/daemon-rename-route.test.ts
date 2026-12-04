@@ -225,6 +225,7 @@ vi.mock('../src/services/grant-store.js', async () => {
 });
 
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionAnchorId, sessionKey } from '../src/core/types.js';
 import { __testOnly_setCascadeTiming } from '../src/core/cli-idle-wait.js';
@@ -3080,6 +3081,78 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(text).toContain('requires backend');
     expect(mocks.createSession).not.toHaveBeenCalled();
     expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('uses the launch-consistent terminal transport for an entry Antigravity bare selector despite bot ACP env', async () => {
+    // Cross-PR P2 (#4556 entry env contract x #4426 transport guards): the
+    // bot env opts Antigravity ACP for the bot's own CLI, but an entry
+    // snapshot session skips the bot env set at launch (sessionSkipsBotEnvSet),
+    // so the actual opening transports terminal. Routing guards must classify
+    // with that same terminal transport and block bare /model before creation.
+    const anchor = 'om_entry_agy_terminal';
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'antigravity',
+      allowedUsers: [OWNER],
+      env: { AGY_BOTMUX_TRANSPORT: 'acp' },
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'antigravity' },
+    } as any);
+    bot.botOpenId = 'ou_bot';
+
+    const data = makeEventData(anchor, '/model');
+    data.message.mentions = [{ key: '@_user_1', name: 'TestBot', id: { open_id: 'ou_bot' } }];
+    await handleNewTopic(data, makeCtx(anchor, anchor));
+
+    // The launch-consistent terminal transport fires the #4426 bare-selector
+    // interception (not the generic session-required / ingress reply).
+    const text = repliedText();
+    expect(text).toContain('不带参数');
+    expect(text).toContain('已拦截');
+    expect(text).toContain('/model');
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('allows a bare entry Antigravity selector when the inherited global env resolves ACP', async () => {
+    // Positive control: ACP transport that survives the snapshot env contract
+    // (the global session env layer is still composed) must let bare /model
+    // through the guards into the cold-start opening.
+    const anchor = 'om_entry_agy_acp';
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const globalConfig = join(mocks.dataDir, 'global-config-entry-agy.json');
+    writeFileSync(globalConfig, JSON.stringify({ sessionEnv: { set: { AGY_BOTMUX_TRANSPORT: 'acp' } } }));
+    const prevGlobalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = globalConfig;
+    invalidateGlobalConfigCache();
+    try {
+      const bot = registerBot({
+        larkAppId: APP,
+        larkAppSecret: 's',
+        cliId: 'antigravity',
+        allowedUsers: [OWNER],
+        feishuMentionAgent: { kind: 'cli', selectionKey: 'antigravity' },
+      } as any);
+      bot.botOpenId = 'ou_bot';
+
+      const data = makeEventData(anchor, '/model');
+      data.message.mentions = [{ key: '@_user_1', name: 'TestBot', id: { open_id: 'ou_bot' } }];
+      await handleNewTopic(data, makeCtx(anchor, anchor));
+
+      // The inherited global env resolves the opening transport to ACP, so the
+      // terminal modal-args guard must NOT fire: the bare selector passes the
+      // transport guard and reaches the delivery gate (in this unit catalog
+      // Antigravity has no adapter-scoped cold-start defaults, so the gate
+      // replies that an existing session is required). The ACP allow-to-spawn
+      // path itself is covered by antigravity-passthrough-guard.test.ts.
+      const text = repliedText();
+      expect(text).toContain('需要在已有会话内使用');
+      expect(text).not.toContain('不带参数');
+    } finally {
+      if (prevGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
+      invalidateGlobalConfigCache();
+    }
   });
 
   it('buffers a later turn while the winning initial start is paused, then forks once in input order', async () => {
