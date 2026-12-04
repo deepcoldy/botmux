@@ -623,6 +623,7 @@ describe('target daemon consumes signed message authority', () => {
     const { isTalkerScheduledTask, authorizeTalkerScheduleRun, talkerSchedulePolicy, talkerScheduleChatType, effectiveTalkerSchedulePolicy } = await import('../src/core/schedule-talker.js');
     const { buildUntilDoneRunPrompt, isAutoCompletedSchedule } = await import('../src/services/schedule-until-done.js');
     const { scheduleTimeZone } = await import('../src/utils/timezone.js');
+    const { admitSubstituteRoute } = await import('../src/services/substitute-route-audit.js');
     const source = ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
     const { clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentityContent, removeUngovernedIdentityWrappers } = await import('../src/core/cli-identity.js');
     const { rememberLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
@@ -633,7 +634,7 @@ describe('target daemon consumes signed message authority', () => {
       'talkerScheduleRuntimeDeps', 'talkerSchedulePolicyFor',
       'delegatedScheduleCliIdentity', 'prepareScheduledTurnCliIdentity', 'prepareDelegatedScheduledTurnIdentity',
       'refreshTurnCliIdentity', 'identityPublicationConflicted', 'identityModelForPublication',
-      'handleIdentityDecisionFlip', 'noteTurnReceived'].map(name => {
+      'handleIdentityDecisionFlip', 'observeAdmittedSubstituteTurn', 'noteTurnReceived'].map(name => {
       const fn = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name);
       if (!fn) throw new Error('Missing production handler');
       return ts.transpileModule(fn.getText(source).replace(/^export\s+/, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -719,7 +720,7 @@ describe('target daemon consumes signed message authority', () => {
       talkerScheduleRuntimeDeps: undefined as any,
       noteScheduledIdentityGap: vi.fn(),
       noteScheduledIdentityRestored: vi.fn(),
-      isAutoCompletedSchedule, buildUntilDoneRunPrompt, scheduleTimeZone,
+      isAutoCompletedSchedule, buildUntilDoneRunPrompt, scheduleTimeZone, admitSubstituteRoute,
       scheduleStore: { effectiveScheduleChatIds: (task: any) => task.chatIds ?? [task.chatId] },
       randomUUID,
       getDashboardAdminOpenIds: () => [ALICE],

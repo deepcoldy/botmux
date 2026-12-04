@@ -64,6 +64,7 @@ export function turnReplyAskSummary(entry: ReplyCardAsk, locale: Locale = 'zh'):
   if (result?.kind === 'answered') {
     if (result.comment) lines.push(`💬 ${safe(result.comment)}`);
     else if (!result.inputs?.some(Boolean) && !result.customAnswers?.some(Boolean) && result.answers.every(keys => keys.length === 0)) lines.push(locale === 'en' ? '✓ No options selected' : '✓ 未选择任何选项');
+    if (permission?.autoApproveEnabled) lines.push(permission.detail);
   } else if (permission) {
     lines.push(`${permission.headline}\n${permission.detail}`);
   } else {

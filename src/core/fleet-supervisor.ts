@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
+import { scrubSessionTempEnv } from './session-temp.js';
 import {
   canFleetIdentityProvePidReuse,
   isLinuxZombie,
@@ -61,9 +62,9 @@ import { FLEET_DAEMON_KILL_TIMEOUT_MS } from './shutdown-budgets.js';
  * members are addressable by `start-member` / `stop-member`, and only they are
  * added or removed by {@link FleetSupervisor.reconcileGroup}.
  */
-export type FleetMemberGroup = 'wecom';
+export type FleetMemberGroup = 'wecom' | 'dingtalk';
 
-export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom'];
+export const FLEET_MEMBER_GROUPS: readonly FleetMemberGroup[] = ['wecom', 'dingtalk'];
 
 /**
  * The recorded intent behind one group member (today: a WeCom connection's
@@ -714,28 +715,50 @@ export class FleetSupervisor {
     if (this.stopping) return refuse('supervisor_stopping', 'the supervisor is shutting down');
     if (!this.opts.resolveGroup) return refuse('unknown_member', 'no member group is configured');
 
+    const known = this.knownSpecs.get(cmd.name);
+    const heldGroup = known?.group !== undefined && FLEET_MEMBER_GROUPS.includes(known.group)
+      ? known.group
+      : undefined;
+    const groupsToResolve: readonly FleetMemberGroup[] = heldGroup ? [heldGroup] : FLEET_MEMBER_GROUPS;
+
     let resolved: FleetBotSpec | undefined;
     let indeterminate = false;
     let intent: FleetMemberIntent | undefined;
     let shuttingDownPid: number | undefined;
-    for (const group of FLEET_MEMBER_GROUPS) {
+    let resolveError: string | undefined;
+    for (const group of groupsToResolve) {
       let resolution: FleetGroupResolution;
       try {
         resolution = this.opts.resolveGroup(group);
       } catch (err) {
-        return refuse('resolve_failed', err instanceof Error ? err.message : String(err));
+        resolveError ??= err instanceof Error ? err.message : String(err);
+        continue;
       }
-      intent ??= resolution.intents?.get(cmd.name);
-      shuttingDownPid ??= resolution.shuttingDown?.get(cmd.name);
+      const groupIntent = resolution.intents?.get(cmd.name);
+      const groupShuttingDown = resolution.shuttingDown?.get(cmd.name);
       const spec = resolution.members.find(m => m.name === cmd.name && m.group === group && m.external);
       if (spec) {
         resolved = spec;
+        intent = groupIntent;
+        shuttingDownPid = groupShuttingDown;
         break;
       }
       if (resolution.indeterminate.includes(cmd.name)) {
         indeterminate = true;
+        intent = groupIntent;
+        shuttingDownPid = groupShuttingDown;
         break;
       }
+      if (groupIntent !== undefined || groupShuttingDown !== undefined) {
+        intent ??= groupIntent;
+        shuttingDownPid ??= groupShuttingDown;
+      }
+    }
+    if (heldGroup && resolveError !== undefined) {
+      return refuse('resolve_failed', resolveError);
+    }
+    if (!heldGroup && !resolved && !indeterminate && intent === undefined && shuttingDownPid === undefined && resolveError !== undefined) {
+      return refuse('resolve_failed', resolveError);
     }
     // The intent, when it was recorded at or after this command was enqueued.
     const enqueuedAt = Date.parse(cmd.at);
@@ -769,8 +792,7 @@ export class FleetSupervisor {
       return done('started');
     }
 
-    const known = this.knownSpecs.get(cmd.name);
-    const heldMember = known?.group !== undefined && FLEET_MEMBER_GROUPS.includes(known.group);
+    const heldMember = heldGroup !== undefined;
     if (!resolved && !indeterminate && !heldMember) {
       return refuse('unknown_member', 'not a member of any group');
     }
@@ -961,16 +983,23 @@ export class FleetSupervisor {
     // (a sibling's CLI home, the dashboard app secret, the graceful sentinel).
     // A service needing its own data root must resolve it internally.
     let childEnv: NodeJS.ProcessEnv;
+    // The spawn cwd is decided here and reused below. The env scrub must resolve
+    // RELATIVE manifest values against this same cwd: a manifest can pair a
+    // relative session-shaped TMPDIR with its own absolute cwd, and resolving
+    // against the supervisor's cwd would let the value evade the layout check
+    // while the child resolves it back to the session scratch.
+    const childCwd = spec.external?.cwd ?? this.opts.cwd;
     if (spec.external) {
       childEnv = { ...this.opts.daemonEnv, ...(spec.external.env ?? {}) };
       scrubExternalMemberEnv(childEnv);
+      scrubSessionTempEnv(childEnv, childCwd);
     } else if (entry === 'daemon') {
       childEnv = { ...this.opts.daemonEnv, BOTMUX_BOT_INDEX: String(spec.botIndex) };
     } else {
       childEnv = { ...this.opts.daemonEnv };
     }
     const child = spawn(command, [...nodeArgs, ...args], {
-      cwd: spec.external?.cwd ?? this.opts.cwd,
+      cwd: childCwd,
       stdio,
       env: childEnv,
       windowsHide: true,

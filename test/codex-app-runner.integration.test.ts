@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -14,8 +14,9 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isBunRuntime, resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
 import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '../src/services/codex-app-engine-identity.js';
@@ -41,6 +42,7 @@ import {
   encodeCodexAppControlAccepted,
   encodeCodexAppControlChallenge,
   encodeCodexAppControlInterrupt,
+  encodeCodexAppControlSideQuestion,
   ensureCodexAppControlDirectory,
   generateCodexAppControlChallenge,
   generateCodexAppControlEpoch,
@@ -83,6 +85,134 @@ interface RunResult {
 const liveChildren = new Set<ChildProcessWithoutNullStreams>();
 const liveCollectors = new Set<ControlCollector>();
 const liveLocatorCollectors = new Set<LocatorControlCollector>();
+
+// Precompile src/ once under Node (Vitest) so ~148 runner spawns skip cold
+// `node --import tsx` transforms; Bun runs src/codex-app-runner.ts natively.
+let runnerModules: ReturnType<typeof workerTestModules> | undefined;
+let nodeExecutable: string | undefined;
+let cachedCompiledFakeServerDir: string | undefined;
+let cachedCompiledFakeServerPromise: Promise<{ outFile: string; status: number | null; stderr: string }> | undefined;
+
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!isBunRuntime() && !process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY) {
+    runnerModules = workerTestModules();
+    nodeExecutable = resolveNodeExecutable();
+  }
+}, 60_000);
+
+async function ensureCompiledFakeServer(): Promise<{ outFile: string; status: number | null; stderr: string }> {
+  if (!cachedCompiledFakeServerPromise) {
+    cachedCompiledFakeServerPromise = (async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-fake-codex-bin-'));
+      cachedCompiledFakeServerDir = dir;
+      const outFile = join(dir, 'codex');
+      return new Promise<{ outFile: string; status: number | null; stderr: string }>((resolveBuild, rejectBuild) => {
+        const child = spawn(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', outFile], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr?.on('data', chunk => { stderr += chunk; });
+        const timer = setTimeout(() => { child.kill('SIGKILL'); rejectBuild(new Error('bun build --compile timed out')); }, 60_000);
+        child.once('error', err => { clearTimeout(timer); rejectBuild(err); });
+        child.once('close', status => {
+          clearTimeout(timer);
+          resolveBuild({ outFile, status, stderr });
+        });
+      });
+    })();
+  }
+  return cachedCompiledFakeServerPromise;
+}
+
+// Batch concurrent tests into pairs behind an afterAll hook barrier so bare
+// `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  skipIf(condition: boolean): {
+    (name: string, fn: () => unknown, timeout?: number): void;
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+  sequential: {
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+}
+function describeBatched(
+  title: string,
+  batchSize: number,
+  body: (test: BatchedIt) => void,
+  options?: { timeout?: number; retry?: number },
+): void {
+  const entries: Array<{ kind: 'concurrent' | 'sequential'; add: () => void }> = [];
+  const makeEach = (skip: boolean) => <const T>(rows: readonly T[]) =>
+    (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+      for (const row of rows) {
+        entries.push({
+          kind: 'concurrent',
+          add: () => {
+            const target = skip ? it.skipIf(true) : it;
+            target.concurrent.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+          },
+        });
+      }
+    };
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      entries.push({ kind: 'concurrent', add: () => { it.concurrent(name, fn as () => Promise<void> | void, timeout); } });
+    },
+    {
+      each: makeEach(false),
+      skipIf: (condition: boolean) => Object.assign(
+        (name: string, fn: () => unknown, timeout?: number) => {
+          entries.push({ kind: 'concurrent', add: () => { it.skipIf(condition).concurrent(name, fn as () => Promise<void> | void, timeout); } });
+        },
+        { each: makeEach(condition) },
+      ),
+      sequential: {
+        each: <const T>(rows: readonly T[]) => (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+          entries.push({
+            kind: 'sequential',
+            add: () => { it.each(rows)(name, fn as (...args: any[]) => unknown, timeout); },
+          });
+        },
+      },
+    },
+  );
+  body(batchedIt);
+  const register = () => {
+    let pending: Array<() => void> = [];
+    let batchNum = 0;
+    const flushPending = () => {
+      for (let i = 0; i < pending.length; i += batchSize) {
+        const slice = pending.slice(i, i + batchSize);
+        const num = ++batchNum;
+        describe(`batch ${num}`, () => {
+          afterAll(() => {});
+          for (const add of slice) add();
+        });
+      }
+      pending = [];
+    };
+    for (const entry of entries) {
+      if (entry.kind === 'sequential') {
+        flushPending();
+        const num = ++batchNum;
+        describe(`sequential ${num}`, () => {
+          afterAll(() => {});
+          entry.add();
+        });
+      } else {
+        pending.push(entry.add);
+      }
+    }
+    flushPending();
+  };
+  if (options) describe(title, options, register);
+  else describe(title, register);
+}
 
 class ControlCollector {
   readonly bootstrap;
@@ -133,6 +263,16 @@ class ControlCollector {
       sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
       challenge: connection.challenge, requestId, turnEpoch,
     })}\n`);
+  }
+
+  askSideQuestion(requestId: string, threadId: string, question: string): void {
+    const connection = this.interruptConnection;
+    if (!connection) throw new Error('No authenticated control connection');
+    const record = encodeCodexAppControlSideQuestion({
+      sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
+      challenge: connection.challenge, requestId, threadId, question,
+    });
+    connection.socket.write(record + '\n');
   }
 
   listen(): Promise<void> {
@@ -515,9 +655,12 @@ function startRunner(
   const compiledRunner = process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY;
   const { command: runnerCommand, prefixArgs } = compiledRunner
     ? { command: compiledRunner, prefixArgs: ['__codex-app-runner'] }
-    : tsRunnerPrefix();
+    : runnerModules && nodeExecutable
+      ? { command: nodeExecutable, prefixArgs: [] }
+      : tsRunnerPrefix();
+  const runnerEntry = runnerModules ? runnerModules.path('codex-app-runner.ts') : RUNNER_PATH;
   const runnerArgs = [
-    ...prefixArgs, ...(compiledRunner ? [] : [RUNNER_PATH]),
+    ...prefixArgs, ...(compiledRunner ? [] : [runnerEntry]),
     '--session-id', SESSION_ID,
     '--codex-bin', fakeCodex,
     '--cwd', cwd,
@@ -680,13 +823,18 @@ async function exerciseRunner(opts: {
   }
 }
 
-afterEach(async () => {
+afterAll(async () => {
   await Promise.all([...liveChildren].map(stopChild));
   await Promise.all([...liveCollectors].map(collector => collector.close()));
   await Promise.all([...liveLocatorCollectors].map(collector => collector.close()));
+  if (cachedCompiledFakeServerDir) {
+    rmSync(cachedCompiledFakeServerDir, { recursive: true, force: true });
+    cachedCompiledFakeServerDir = undefined;
+  }
+  cachedCompiledFakeServerPromise = undefined;
 });
 
-describe('codex-app-runner native thread titles', { timeout: 20_000 }, () => {
+describeBatched('codex-app-runner native thread titles', 2, it => {
   it.each([
     { scenario: 'structured input wins over the legacy wrapper' },
     { scenario: 'first metadata read precedes persistence', notLoadedReads: '1' },
@@ -900,7 +1048,7 @@ Headless request received from the local Botmux CLI.
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 60_000 });
 
 // Per-test budget matches the widened waitFor budget: a test performs several
 // sequential progress waits, so the vitest cap must not undercut them and
@@ -912,7 +1060,60 @@ Headless request received from the local Botmux CLI.
 // repo's PR CI). Retrying is an honest mitigation for a nondeterministic race,
 // not a mask: a real regression fails all three attempts deterministically.
 // Root-causing the runner/fixture protocol race is tracked as separate work.
-describe('codex-app-runner app-server protocol integration', { timeout: 120_000, retry: 2 }, () => {
+describeBatched('codex-app-runner app-server protocol integration', 2, it => {
+  it('answers a side question on an ephemeral fork while the main turn keeps running', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-side-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.173.0', 'side-question', control.bootstrap.path);
+    const question = 'What does <ref> refer to?\n/compact is part of this question.';
+    try {
+      await waitFor(harness, () => control.states.some(state => state.acceptingInput && state.sideQuestionThreadId === 'thread-fake'));
+      harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
+        'main task', { text: 'main task', clientUserMessageId: 'om_main' }, 'om_main',
+      ) + '\r');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+
+      control.askSideQuestion('wrong-parent', 'thread-stale', question);
+      control.askSideQuestion('right-parent', 'thread-fake', question);
+      control.askSideQuestion('concurrent', 'thread-fake', 'A second side question');
+      await waitFor(harness, () => control.markers.filter(m => m.kind === 'btw_result').length === 3);
+      expect(control.markers.filter(m => m.kind === 'btw_result').map(m => m.payload)).toEqual([
+        { requestId: 'wrong-parent', reason: 'unavailable' },
+        { requestId: 'concurrent', reason: 'busy' },
+        { requestId: 'right-parent', answer: 'Side answer using inherited context' },
+      ]);
+
+      await waitFor(harness, () => control.finals.length === 1);
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'thread/fork')).toEqual([expect.objectContaining({
+        params: expect.objectContaining({
+          threadId: 'thread-fake', ephemeral: true, excludeTurns: true, sandbox: 'read-only', approvalPolicy: 'never',
+          config: expect.objectContaining({ mcp_servers: { example: { enabled: false } }, web_search: 'disabled' }),
+        }),
+      })]);
+      expect(requests.filter(r => r.method === 'turn/start').map(r => r.params.threadId)).toEqual(['thread-fake', 'thread-side']);
+      expect(requests.find(r => r.method === 'turn/start' && r.params.threadId === 'thread-side')?.params).toMatchObject({
+        environments: [], input: [{ type: 'text', text: question }],
+      });
+      expect(requests.find(r => r.id === 9455)?.error).toBeDefined();
+      expect(requests.filter(r => r.method === 'thread/unsubscribe').map(r => r.params.threadId)).toEqual(['thread-side']);
+      expect(requests.filter(r => r.method === 'turn/steer' || r.method === 'turn/interrupt')).toEqual([]);
+      expect(control.finals[0]).toMatchObject({ replyTurnId: 'om_main', content: 'fake answer 0' });
+      const kinds = control.markers.map(m => m.kind);
+      expect(kinds.lastIndexOf('btw_result')).toBeLessThan(kinds.indexOf('final-end'));
+      expect(harness.stdout).not.toContain('Side answer using inherited context');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('publishes capacity failure as a signed structured terminal rather than a successful reply', async () => {
     const result = await exerciseRunner({ version: '0.162.1', behavior: 'capacity-error' });
     expect(result.final.errorCode).toBe('codex_capacity_exceeded');
@@ -1023,7 +1224,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
+  it.sequential.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
     'routes async messages without blocking the turn, through the real runner: %s', async outcome => {
       resetAskBroker();
       setCanTalkChecker(() => true);
@@ -2367,10 +2568,11 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     const finishGate = join(dir, 'finish-gate');
     writeFileSync(finishGate, 'ready');
     // A Node script cannot reach process attestation (/proc/exe is node).
-    // Compile to an actual codex executable; do not mock the kernel proof.
-    const build = spawnSync(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', fakeCodex],
-      { encoding: 'utf8', timeout: 60_000 });
+    // Compile to an actual codex executable once and copy per case; do not mock the kernel proof.
+    const build = await ensureCompiledFakeServer();
     expect(build.status, build.stderr).toBe(0);
+    copyFileSync(build.outFile, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
     let codexBin = fakeCodex;
     if (launchMode === 'node-launcher') {
       codexBin = join(dir, 'codex-launcher.mjs');
@@ -4008,9 +4210,9 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 120_000, retry: 2 });
 
-describe('Codex App native stop', () => {
+describeBatched('Codex App native stop', 2, it => {
   it.each(['operator-interrupt', 'operator-interrupt-reject', 'operator-interrupt-timeout'])('handles %s without closing the thread', async behavior => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-'));
     const fakeCodex = join(dir, 'fake-codex');
@@ -4153,7 +4355,7 @@ describe('Codex App native stop', () => {
   }, 60_000);
 });
 
-describe('Codex App live reasoning effort', () => {
+describeBatched('Codex App live reasoning effort', 2, it => {
   it.each([
     ['effort-live', 'ultra', 'applied', true],
     ['effort-paginated', 'high', 'applied', true],

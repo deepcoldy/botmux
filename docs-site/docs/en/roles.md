@@ -17,9 +17,9 @@ What's on this page:
 There are two levels:
 
 - **Default role**: the bot's persona in **every group**.
-- **Group role**: applies only to the **current group** and overrides the default role.
+- **Group role**: applies only to the **current group**. It replaces the default role unless you choose to append it.
 
-The order is always: **group role > default role > none**. For example, the same bot can be a "strict code reviewer" in group A, a "patient Q&A helper" in group B, and use its default role everywhere else.
+A group with no role text uses the default role. For example, the same bot can be a "strict code reviewer" in group A, a "patient Q&A helper" in group B, and use its default role everywhere else.
 
 ### With commands in the group
 
@@ -28,7 +28,10 @@ The order is always: **group role > default role > none**. For example, the same
 | Command | Effect |
 |------|------|
 | `/role` | Show the persona in effect and where it comes from (group / default) |
-| `/role set <Markdown>` | Set the group role; multi-line is fine |
+| `/role raw` | View the group role text |
+| `/role set <Markdown>` | Edit group role text without changing its mode. Markdown may span multiple lines |
+| `/role set-mode append [Markdown]` | Append to the default role. Include Markdown to update the group text too |
+| `/role set-mode replace [Markdown]` | Replace the default role. Include Markdown to update the group text too |
 | `/role delete` | Delete the group role and fall back to the default role |
 | `/role team` | Show the default role |
 | `/role team set <Markdown>` | Set the default role (the command keeps the old name `team`; it means "default role") |
@@ -43,7 +46,8 @@ Example:
 ```
 
 - Personas are written in Markdown and injected into the CLI as a `<role>` block.
-- Each persona can be up to 32 KB (about 10,000 CJK characters); anything beyond that is truncated.
+- Each role file can hold up to 32 KiB. Append mode puts the default first, and the combined role is capped at 32 KiB. The default role keeps priority when the combined text is truncated. Successful Feishu saves warn when the effective text was truncated.
+- With existing group text, `set-mode` can change just the mode. Deleting group text restores the default role and keeps the mode for the next edit.
 - After a change, "every turn" mode picks it up from the next message; "only once" mode picks it up on a new or rebuilt session (see [Per-group switches](#per-group-switches)).
 
 ### In the Dashboard
@@ -53,12 +57,18 @@ If you'd rather not type commands, open `botmux dashboard`:
 | What to change | Where |
 |------|------|
 | Default role | **Bot Config** page, each bot's "**Default Role**" section (same config as `/role team set`; saving it empty deletes it) |
-| Group role | **Role Management** page → "By Group": expand a group, pick a bot, edit |
+| Group role | **Role Management** page → "By Group": expand a group, pick a bot, and edit the text and mode |
 | Jump there from a group | **Group Management** page: in a bot's settings for that group, click "Edit chat role" |
 
 ![Dashboard Bot Config — Default Role editor](https://magic-builder.tos-cn-beijing.volces.com/uploads/1780051089378_default-role-shot.png)
 
-When you use "Duplicate" on the Group Management page to copy a group, you can tick "Also copy chat roles" to carry the source group's group roles (plus the per-group switches below) into the new group. Default roles are inherited automatically, so they don't need copying.
+When you use "Duplicate" on the Group Management page to copy a group, you can tick "Also copy chat roles" to carry the source group's group roles (including their modes and the switches below) into the new group. Default roles are inherited automatically, so they don't need copying.
+
+### Recovering an unconfirmed mode and rolling back
+
+If the dashboard cannot confirm the mode, pause role writes for that bot and group and back up `roles/<appId>/<chatId>.meta.json`. In a valid JSON object, set only `compositionMode` to the known `append` or `replace` value, or remove that key to restore replace mode. Keep the other keys and read the role again. For an unreadable or damaged file, restore permissions or a readable backup first.
+
+Back up the role and its metadata before rolling back an append-mode group. Older versions treat group text as a replacement and can drop the mode during a role or settings save. Compare the saved mode with the backup after upgrading again.
 
 ## Per-group switches
 
@@ -87,9 +97,9 @@ It's only a shortcut for writing: once applied, it becomes an ordinary group rol
 | `/role profile list` | List all profiles and show whether the current bot has its own entry |
 | `/role profile show <name>` | Show the current bot's persona in that profile; add `--all` to see every bot's |
 | `/role profile set <name> <Markdown>` | Write the current bot's entry directly |
-| `/role profile save <name>` | Save the current bot's effective persona (group role, or the default role if there's none) into the profile |
+| `/role profile save <name>` | Save a static snapshot of the bot's effective persona into the profile |
 | `/role profile delete <name>` | Delete the current bot's entry |
-| `/role profile apply <name>` | Write the current bot's entry as the group role |
+| `/role profile apply <name>` | Write the current bot's entry as the group role, using replace mode for a non-empty entry |
 
 Flags for `apply`:
 
