@@ -4729,9 +4729,13 @@ async function cmdLogs(): Promise<void> {
   // Support --bot <0-based-index|name|appId> to filter one bot's logs; otherwise
   // tail every bot's files. The supervisor writes daemon-<index>-out/err.log
   // (see fleet-supervisor spawnBot), replacing pm2's out_file/error_file.
-  const botArg = process.argv.includes('--bot')
-    ? process.argv[process.argv.indexOf('--bot') + 1]
-    : undefined;
+  const args = process.argv.slice(3);
+  const selectors = args.filter(arg => arg === '--bot' || arg.startsWith('--bot='));
+  if (selectors.length > 1 || flagPresentButValueMissing(args, '--bot')) {
+    console.error('❌ 请提供一个 --bot <序号、名称或 appId> 选择。');
+    process.exit(1);
+  }
+  const botArg = argValue(args, '--bot');
 
   const { fleetLogDir } = await import('./core/fleet-runtime.js');
   const logDir = fleetLogDir();

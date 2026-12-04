@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { isExecutablePathReference, resolveCommandAsync } from '../adapters/cli/registry.js';
-import { selectCodexRuntimeUpdateTargets, type ConfiguredCliRuntime } from '../core/cli-runtime-update.js';
+import { cliRuntimeUpdateEnabled, selectCodexRuntimeUpdateTargets, type ConfiguredCliRuntime, type ReadBuiltinCodexUpdateSource } from '../core/cli-runtime-update.js';
 
 /** Per-request de-duplication. Login-shell PATH discovery must never run
  * synchronously on the shared Dashboard HTTP event loop.
@@ -34,6 +34,7 @@ export function createDashboardExecutableResolver(
 export async function resolveDashboardRuntimeUpdateTargets(
   configs: ConfiguredCliRuntime[],
   resolve: (command: string) => Promise<string> = createDashboardExecutableResolver(),
+  readBuiltinSource?: ReadBuiltinCodexUpdateSource,
 ) {
   const commandOf = (override?: string | null) => override?.trim() || 'codex';
   const commands = new Set(configs.filter(bot => bot.cliId === 'codex' || bot.cliId === 'codex-app')
@@ -42,9 +43,14 @@ export async function resolveDashboardRuntimeUpdateTargets(
   await Promise.all([...commands].map(async command => {
     try { resolved.set(command, await resolve(command)); } catch { /* unavailable target stays hidden */ }
   }));
-  return selectCodexRuntimeUpdateTargets(configs, override => {
+  const targets = selectCodexRuntimeUpdateTargets(configs, override => {
     const path = resolved.get(commandOf(override));
     if (!path) throw new Error('cli_executable_unresolved');
     return path;
   });
+  const visible = [];
+  for (const target of targets) {
+    if (await cliRuntimeUpdateEnabled(target, readBuiltinSource)) visible.push(target);
+  }
+  return visible;
 }
