@@ -658,6 +658,19 @@ describe('parseBotConfigsFromText — brand', () => {
     expect(invalid.globalMessageListener?.contentPolicy).toEqual({ includeKeywords: ['ask'], includeMentionedOpenIds: [], matchMode: 'all' });
   });
 
+  it('retains exclusion-only filters across global, custom and legacy config reloads', () => {
+    const listener = { enabled: true, prompt: 'triage', contentPolicy: { excludeKeywords: [' 测试 ', '测试', 'RECOVERED'] } };
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([makeCfg({
+      globalMessageListener: listener,
+      groupMessageListenerOverrides: { oc_custom: { mode: 'custom', listener } },
+      messageListeners: { oc_legacy: listener },
+    })]));
+    const contentPolicy = { excludeKeywords: ['测试', 'RECOVERED'] };
+    expect(cfg.globalMessageListener?.contentPolicy).toEqual(contentPolicy);
+    expect(cfg.groupMessageListenerOverrides?.oc_custom).toMatchObject({ mode: 'custom', listener: { contentPolicy } });
+    expect(cfg.messageListeners?.oc_legacy.contentPolicy).toEqual(contentPolicy);
+  });
+
   it('normalizes per-chat messageListeners without enabling them by default', () => {
     const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
       {
@@ -2302,6 +2315,40 @@ describe('loadBotConfigs', () => {
     expect(configs[0].cliId).toBe('claude-code'); // default
   });
 
+  it.each([
+    { protectedResults: false, protectedResultTools: { 'data-plugin': ['query'] } },
+    { protectedResultTools: [] }, { protectedResultTools: null },
+    { protectedResultTools: { 'data-plugin': 'query' } }, { protectedResultTools: { 'data-plugin': [] } },
+    { protectedResultTools: { 'bad/plugin': ['query'] } }, { protectedResultTools: { 'data-plugin': ['*'] } },
+    { protectedResultTools: { 'data-plugin': [123] } },
+  ])('rejects malformed protected tool declarations through the real config loader: %j', invalid => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json';
+    fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, ...invalid }]));
+    expect(() => mod.loadBotConfigs()).toThrow(/protectedResultTools/);
+  });
+
+  it('loads explicit protected tool maps for managed sandbox configurations', () => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json'; fsMock.existsSync.mockReturnValue(true);
+    const tools = { 'data-plugin': ['query', 'export'], 'report-plugin': ['report.summary'] };
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, protectedResultTools: tools }]));
+    expect(mod.loadBotConfigs()[0]).toMatchObject({ protectedResults: true, protectedResultTools: tools });
+  });
+
+  it.each([
+    [{}, undefined], [{ sandboxWithholdBotSecret: false }, undefined],
+    [{ sandboxWithholdBotSecret: true }, true], [{ assistantMode: true }, true],
+  ])('does not derive credential withholding from protected results: %j', (extra, expected) => {
+    process.env.BOTS_CONFIG = '/tmp/bots.json'; fsMock.existsSync.mockReturnValue(true);
+    fsMock.readFileSync.mockReturnValue(JSON.stringify([{ larkAppId: 'cli_protected', larkAppSecret: 'secret',
+      sandbox: true, protectedResults: true, ...extra }]));
+    const loaded = mod.loadBotConfigs()[0];
+    expect(loaded.protectedResults).toBe(true);
+    expect(loaded.sandboxWithholdBotSecret).toBe(expected);
+  });
+
   it('compatibly ignores legacy envelopeInjection for the indexed daemon slot', () => {
     process.env.BOTS_CONFIG = '/tmp/bots.json';
     fsMock.existsSync.mockReturnValue(true);
@@ -2680,6 +2727,15 @@ describe('loadBotConfigs', () => {
       signedChatDefaultsRegistryUrl: endpoint,
     }]))[0];
     expect(config.signedChatDefaultsRegistryUrl).toBeUndefined();
+  });
+
+  it('parses sessionTag with an explicit default-off switch', () => {
+    const base = { larkAppId: 'session-tag-app', larkAppSecret: 'test-secret' };
+    const commands = { optionsCommand: 'python3 /opt/tag.py options', submitCommand: 'python3 /opt/tag.py submit' };
+    const disabled = mod.parseBotConfigsFromText(JSON.stringify([{ ...base, sessionTag: commands }]))[0];
+    expect(disabled.sessionTag).toEqual({ ...commands, enabled: false });
+    const enabled = mod.parseBotConfigsFromText(JSON.stringify([{ ...base, sessionTag: { ...commands, enabled: true } }]))[0];
+    expect(enabled.sessionTag).toEqual({ ...commands, enabled: true });
   });
 
   // ── defaultOncall parsing ────────────────────────────────────────────────

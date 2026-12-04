@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { copyText } from '../clipboard.js';
-import { t } from '../ui.js';
+import { t, ui } from '../ui.js';
 import { renderFeishuMarkdownHtml } from './markdown.js';
 import {
   FeishuAudioPlayer,
@@ -19,6 +19,7 @@ import {
   type HistoryMessagePart,
   type HistoryTextStyle,
 } from './types.js';
+import { copyMarkdownFence } from './markdown-copy.js';
 
 function CodeBlockView(props: { code: string; language?: string }): React.JSX.Element {
   const [copied, setCopied] = useState(false);
@@ -65,6 +66,15 @@ export interface FeishuPostRendererProps {
   onOpenMergeForward?: (messageId: string, title?: string) => void;
 }
 
+function agendaTime(label: string, ms?: number): React.JSX.Element | null {
+  if (ms === undefined) return null;
+  const date = new Date(ms);
+  const text = date.toLocaleString(ui.locale, {
+    year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short',
+  });
+  return <div>{label} <time dateTime={date.toISOString()}>{text}</time></div>;
+}
+
 function renderPart(
   part: HistoryMessagePart,
   key: string,
@@ -109,6 +119,7 @@ function renderPart(
         sessionId: props.sessionId,
         messageId: props.messageId,
         mentions: props.mentions,
+        copyFences: true,
       });
       return (
         <div
@@ -117,6 +128,7 @@ function renderPart(
           dangerouslySetInnerHTML={rawHtml(html)}
           onClick={event => {
             const target = event.target as HTMLElement | null;
+            void copyMarkdownFence(target);
             const src = target?.getAttribute?.('data-fh-lightbox-src');
             if (src) {
               props.onOpenLightbox?.({ src, alt: target?.getAttribute('data-fh-lightbox-alt') ?? undefined });
@@ -222,6 +234,18 @@ function renderPart(
         <div key={key} className="fh-share-chip">
           <span className="fh-share-kind">{t('sessions.history.shareUser')}</span>
           <span className="fh-share-name">{part.name || part.userId || t('sessions.history.shareUser')}</span>
+        </div>
+      );
+    case 'calendar':
+    case 'task':
+      return (
+        <div key={key} className="fh-agenda">
+          <div className="fh-share-kind">{part.type === 'calendar' ? t('sessions.history.calendar') : t('sessions.history.task')}</div>
+          {part.summary && <strong>{part.summary}</strong>}
+          {part.type === 'calendar' ? <>
+            {agendaTime(t('sessions.history.eventStart'), part.startMs)}
+            {agendaTime(t('sessions.history.eventEnd'), part.endMs)}
+          </> : agendaTime(t('sessions.history.taskDue'), part.dueMs)}
         </div>
       );
     case 'system':

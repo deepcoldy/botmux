@@ -8,6 +8,7 @@ import { appendBridgeTurnJournalEntry, readBridgeTurnJournal, stageBridgeTurnNot
 import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
 import { RECOVERY_NOTICE_MAX_AGE_MS } from '../src/services/ordinary-recovery-notice.js';
 import { StructuredMissingFinalWatchdog } from '../src/services/structured-missing-final.js';
+import { commitDoubaoExportMode, doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
 import { PtyOutputGeneration } from '../src/utils/runtime-screen-status.js';
 import {
   attributableBridgeReplyMarkers,
@@ -38,6 +39,8 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
     }]);
   }
   const scope: Record<string, any> = {
+    config: { session: { dataDir: rigDir } },
+    commitDoubaoExportMode,
     lastInitConfig: { cliId, replyDelivery: opts.delivery ?? 'transcript', adoptMode: false, chatId: 'oc_own', rootMessageId: 'om_root', larkAppId: 'app-own', ...(opts.ack === false ? {} : { structuredNoticeAck: true as const }) },
     replyDeliveryMode: () => opts.delivery ?? 'transcript',
     zeroPromptTerminalSync: () => opts.zeroPrompt === true,
@@ -53,6 +56,10 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
     codexBridgeQueue: queue,
     codexBridgeRolloutPath: 'live-transcript',
     codexBridgeBaselineDone: true,
+    inputDeliveryObservedCliSessionId: undefined,
+    backend: {},
+    cliRestartInProgress: false,
+    lastResolvedSandboxMode: undefined,
     rpcTranscriptIngestBlockedByAwaitingActivation: () => false,
     backendScreenEvidenceIsAuthoritativeForMutation: () => true,
     backgroundTaskTracker: { pendingTurnAgents: () => 0 },
@@ -79,6 +86,9 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
     ptyOutputGeneration: new PtyOutputGeneration(),
     lastStructuredBridgeActivityAtMs: 0,
     cliSpawnGeneration: 1,
+    cliInterruptGeneration: 0,
+    webTerminalInputGeneration: 0,
+    renderer: undefined,
     rpcTurnsAwaitingActivation: new Map(),
     rpcLifecycleFailClosedOwners: new Map(),
     rpcTerminalHydrationOwners: new Map(),
@@ -107,12 +117,14 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
   scope.structuredRpcLifecycleOwnerActive = loadWorkerFunction('structuredRpcLifecycleOwnerActive', scope);
   scope.structuredMissingFinalHasLifecycleSignals = loadWorkerFunction('structuredMissingFinalHasLifecycleSignals', scope);
   scope.structuredMissingFinalBlockedByPage = loadWorkerFunction('structuredMissingFinalBlockedByPage', scope);
+  scope.doubaoExportRecoveryAvailable = loadWorkerFunction('doubaoExportRecoveryAvailable', scope);
+  scope.currentDoubaoExportRecoveryView = loadWorkerFunction('currentDoubaoExportRecoveryView', scope);
   scope.structuredMissingFinalTarget = loadWorkerFunction('structuredMissingFinalTarget', scope);
   scope.transmitMissingFinalNotice = loadWorkerFunction('transmitMissingFinalNotice', scope);
   scope.notifyMissingFinalTurn = loadWorkerFunction('notifyMissingFinalTurn', scope);
   scope.missingFinalTurnDeliveredBySend = loadWorkerFunction('missingFinalTurnDeliveredBySend', scope);
   const settle = loadWorkerFunction<() => void>('maybeSettleMissingStructuredFinal', scope);
-  return { scope, queue, settle, advance: (ms: number) => { now += ms; } };
+  return { scope, queue, settle, rigDir, advance: (ms: number) => { now += ms; } };
 }
 
 function restoreStartedTurn(r: ReturnType<typeof workerRig>, markTimeMs: number): CodexPendingTurn {
@@ -130,6 +142,85 @@ afterEach(() => {
 });
 
 describe('worker: missing structured final timeout', () => {
+  it('lets Doubao export recovery own the idle window only when its native evidence is available', () => {
+    const r = workerRig('doubao');
+    r.scope.inputDeliveryObservedCliSessionId = '38451111111111111';
+    r.scope.cliAdapter.screenShowsNoPendingInput = () => true;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle();
+    clock.mockReturnValue(60_001);
+    r.settle();
+    expect(r.queue.peek()).toHaveLength(1);
+    expect(r.scope.send).not.toHaveBeenCalled();
+    expect(r.scope.emitTurnTerminal).not.toHaveBeenCalled();
+  });
+
+  it('keeps the legacy watchdog when Doubao screen evidence is not authoritative', () => {
+    const r = workerRig('doubao');
+    r.scope.inputDeliveryObservedCliSessionId = '38451111111111111';
+    r.scope.cliAdapter.screenShowsNoPendingInput = () => true;
+    r.scope.backendScreenEvidenceIsAuthoritativeForMutation = () => false;
+    r.scope.idleDetector.programStatusActive = () => true;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle();
+    clock.mockReturnValue(20_002);
+    r.settle();
+    expect(r.queue.peek()).toEqual([]);
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledOnce();
+  });
+
+  it.each(['empty', 'throw'] as const)('keeps the legacy watchdog when Doubao viewport capture is %s', mode => {
+    const r = workerRig('doubao');
+    r.scope.inputDeliveryObservedCliSessionId = '38451111111111111';
+    if (mode === 'throw') r.scope.backend.captureCurrentScreen = () => { throw new Error('capture failed'); };
+    r.scope.cliAdapter.screenShowsNoPendingInput = () => false;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle();
+    clock.mockReturnValue(20_002);
+    r.settle();
+    expect(r.queue.peek()).toEqual([]);
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the Doubao owner and retries when its terminal-source barrier cannot be persisted', () => {
+    const r = workerRig('doubao');
+    r.scope.structuredMissingFinalWatchdog = new StructuredMissingFinalWatchdog(0);
+    const barrier = join(r.rigDir, 'doubao-export');
+    writeFileSync(barrier, 'not a directory');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle(); clock.mockReturnValue(2); r.settle();
+    expect(r.queue.peek()).toHaveLength(1);
+    expect(r.scope.send).not.toHaveBeenCalled();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(false);
+
+    rmSync(barrier);
+    clock.mockReturnValue(3); r.settle(); clock.mockReturnValue(4); r.settle();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(true);
+    expect(r.queue.peek()).toEqual([]);
+    expect(r.scope.send).toHaveBeenCalledOnce();
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledOnce();
+    r.settle();
+    expect(r.scope.send).toHaveBeenCalledOnce();
+  });
+
+  it('retains the committed Doubao barrier through a partial notice write and finishes once on retry', () => {
+    const r = workerRig('doubao');
+    r.scope.structuredMissingFinalWatchdog = new StructuredMissingFinalWatchdog(0);
+    r.scope.stageBridgeTurnNotice = vi.fn().mockImplementationOnce(() => { throw new Error('notice write unavailable'); })
+      .mockImplementation(stageBridgeTurnNotice);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+    r.settle(); clock.mockReturnValue(2); r.settle();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(true);
+    expect(r.queue.peek()).toHaveLength(1);
+    expect(r.scope.send).not.toHaveBeenCalled();
+
+    clock.mockReturnValue(3); r.settle(); clock.mockReturnValue(4); r.settle();
+    expect(r.queue.peek()).toEqual([]);
+    expect(r.scope.send).toHaveBeenCalledOnce();
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledOnce();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(true);
+  });
+
   it.each(['codex', 'doubao', 'grok'])('retires the same idle started head for %s with a Web-terminal notice', cliId => {
     const r = workerRig(cliId);
     vi.spyOn(Date, 'now').mockImplementation(() => 0);

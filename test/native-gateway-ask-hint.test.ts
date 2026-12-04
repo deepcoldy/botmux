@@ -76,7 +76,7 @@ function channels(core: Core, cli: CliId): { opening: string; systemPrompt: stri
   try {
     const env: Record<string, string> = {};
     const argv = adapter.buildArgs({ sessionId: SID, resume: false, workingDir: tmpdir(), botName: APP, botOpenId: `bot_${APP}`,
-      larkAppId: APP, noTransport: true, locale: 'zh', promptInjection: 'default', hideLocalAddresses: false, disableCliBypass: false, env });
+      larkAppId: APP, noTransport: true, locale: 'zh', promptInjection: 'default', disableCliBypass: false, env });
     systemPrompt = [...(Array.isArray(argv) ? argv : []), ...Object.values(env)].join('\n');
   } catch { /* an adapter whose binary is missing renders no system prompt here, in either mode */ }
   // mojo's block is resolved by the worker (worker.ts) with exactly this call.

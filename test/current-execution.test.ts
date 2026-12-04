@@ -1,7 +1,12 @@
+import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import { resolveDaemonCurrentActor, attestCurrentExecutionLoopbackPeer } from '../src/core/current-actor-attestation.js';
 import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js';
 import { configuredCliExecutionMode } from '../src/core/cli-execution-mode.js';
@@ -412,4 +417,42 @@ describe('identity fetch refusal reasons', () => {
     await expect(resolveCurrentExecutionIdentity({ ...options, tool: 'lark-cli' })).rejects.toMatchObject({ reason: 'invalid_invocation' });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
+});
+
+it.each([
+  { args: ['--region', 'i18n'], demand: { region: 'i18n', codebase: undefined } },
+  { args: ['--codebase'], demand: { region: undefined, codebase: true } },
+])('forwards $args from the identity runner argv to the IPC request', async ({ args, demand }) => {
+  const requests: Array<{ method?: string; url?: string; body: string }> = [];
+  const env = "BOTMUX_IDENTITY_MODE='user'";
+  const server = createServer(async (req, res) => {
+    requests.push({ method: req.method, url: req.url, body: await text(req) });
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified', larkAppId: 'cli_runner_test',
+      sessionId: 'session-a', tool: 'bytedcli', identityTurnId: 'turn-a', env,
+    }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const { port } = server.address() as AddressInfo;
+    const child = spawnTsScript('src/cli-identity-runner.ts', [
+      '--session-id', 'session-a', '--app-id', 'cli_runner_test', '--ipc-port', String(port),
+      '--tool', 'bytedcli', ...args,
+    ], { env: { ...process.env, BOTMUX_AS: '' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 });
+    const [[code], stdout, stderr] = await Promise.all([
+      once(child, 'close'), text(child.stdout!), text(child.stderr!),
+    ]);
+    expect(code, stderr).toBe(0);
+    expect(stdout).toBe(env);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ method: 'POST', url: '/api/current-execution-identity' });
+    const body = JSON.parse(requests[0].body);
+    expect(body).toMatchObject({ sessionId: 'session-a', tool: 'bytedcli' });
+    expect({ region: body.region, codebase: body.codebase }).toStrictEqual(demand);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

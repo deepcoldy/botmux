@@ -11,13 +11,11 @@ import * as realSessions from '../src/services/session-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
-const cfg = vi.hoisted(() => ({ dir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return cfg.dir; } } } }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } }));
 const cleanup: Array<() => void> = [];
-afterEach(() => { vi.useRealTimers(); for (const fn of cleanup.splice(0).reverse()) fn(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); for (const fn of cleanup.splice(0).reverse()) fn(); });
 function fixture(options: { native?: string; ledgerState?: string; ledgerAttempt?: number; cli?: string } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'observer-probe-')); cfg.dir = dir;
+  const dir = mkdtempSync(join(tmpdir(), 'observer-probe-')); vi.stubEnv('SESSION_DATA_DIR', dir);
   cleanup.push(() => rmSync(dir, { force: true, recursive: true }));
   const appId = 'cli_observer_probe'; realSessions.init(appId);
   const session: any = realSessions.createSession('oc_probe', 'om_probe', 'probe', 'group', 'thread');

@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 vi.mock('node:child_process', () => ({
   execFileSync: vi.fn(),
@@ -7,11 +11,13 @@ vi.mock('node:child_process', () => ({
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  probeLiveTmuxServerVersion,
   probeTmuxFunctional,
   probeTmuxFunctionalWithRetry,
   classifyTmuxProbeFailure,
   parseTmuxVersion,
   tmuxSupportsRemainOnExitFailed,
+  resolveTmuxStartupServerVersion,
   resolveTmuxVersionAtSessionBoundary,
   serverTmuxVersion,
   getTmuxVersionCached,
@@ -110,6 +116,119 @@ describe('tmux functional probe diagnostics', () => {
     const result = probeTmuxFunctionalWithRetry({ attempts: 3, baseDelayMs: 0 });
     expect(result).toEqual({ ok: true, version: 'tmux 3.3a' });
     expect(newSessionAttempts).toBe(3);
+  });
+});
+
+describe.skipIf(process.getuid === undefined)('selected live tmux server evidence', () => {
+  let root: string;
+  let socket: string;
+  let listener: Server;
+
+  beforeEach(async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'bp-')));
+    vi.stubEnv('TMUX_TMPDIR', root);
+    const socketDir = join(root, `tmux-${process.getuid!()}`);
+    mkdirSync(socketDir);
+    socket = join(socketDir, 'selected');
+    listener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      listener.once('error', reject);
+      listener.listen(socket, resolve);
+    });
+  });
+
+  afterEach(async () => {
+    if (listener?.listening) await new Promise<void>(resolve => listener.close(() => resolve()));
+    if (root) rmSync(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+
+  it('reads the version only from the exact selected socket', () => {
+    mockedExecFileSync.mockReturnValue('3.5a\n');
+    const observed = probeLiveTmuxServerVersion('selected');
+    expect(observed).toEqual({ socketPath: socket, version: { major: 3, minor: 5 } });
+    expect(mockedExecFileSync.mock.calls[0]?.[1]).toEqual(['-S', socket, 'display-message', '-p', '#{version}']);
+    expect(resolveTmuxStartupServerVersion({ socketName: 'selected', observed, clientVersion: null }))
+      .toEqual({ major: 3, minor: 5 });
+    expect(probeLiveTmuxServerVersion('other')).toBeNull();
+    expect(probeLiveTmuxServerVersion()).toBeNull();
+    expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('queries the witnessed relay socket even when the default server is modern', async () => {
+    const defaultSocket = join(root, `tmux-${process.getuid!()}`, 'default');
+    const defaultListener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      defaultListener.once('error', reject);
+      defaultListener.listen(defaultSocket, resolve);
+    });
+    try {
+      mockedExecFileSync.mockReturnValueOnce('3.5a\n').mockReturnValueOnce('3.1c\n');
+      const observed = probeLiveTmuxServerVersion();
+      expect(observed).toEqual({ socketPath: defaultSocket, version: { major: 3, minor: 5 } });
+      const version = resolveTmuxStartupServerVersion({
+        exactSocketPath: socket, observed, clientVersion: { major: 3, minor: 5 },
+      });
+      expect(version).toEqual({ major: 3, minor: 1 });
+      expect(tmuxSupportsRemainOnExitFailed(version)).toBe(false);
+      expect(mockedExecFileSync.mock.calls.map(call => call[1])).toEqual([
+        ['-S', defaultSocket, 'display-message', '-p', '#{version}'],
+        ['-S', socket, 'display-message', '-p', '#{version}'],
+      ]);
+    } finally {
+      await new Promise<void>(resolve => defaultListener.close(() => resolve()));
+    }
+  });
+
+  it.each(['', '3.1c', 'warning from a wrapper mentioning 3.5'])('rejects a non-modern version reply %j', (reply) => {
+    mockedExecFileSync.mockReturnValue(reply);
+    expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+  });
+
+  it('rejects even valid-looking stdout if the query timed out', () => {
+    mockedExecFileSync.mockImplementation(() => {
+      throw Object.assign(new Error('timeout'), {
+        code: 'ETIMEDOUT', status: 0, signal: null, stdout: '3.5a\n',
+      });
+    });
+    expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+    const options = mockedExecFileSync.mock.calls[0]?.[2] as { timeout: number };
+    expect(options.timeout).toBeGreaterThan(0);
+    expect(options.timeout).toBeLessThanOrEqual(250);
+  });
+
+  it('leaves cwd-relative roots to the full probe', () => {
+    vi.stubEnv('TMUX_TMPDIR', 'relative');
+    expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+  });
+
+  it('bails on a relative TMUX_TMPDIR even when the relative root resolves and holds a socket', async () => {
+    // The pane launch resolves a relative TMUX_TMPDIR against its own cwd, which
+    // can differ from the worker cwd this probe runs in. The early relative-root
+    // guard must fire before any socket lookup; otherwise the probe could read a
+    // sibling server that the launch will not use.
+    const fakeCwd = realpathSync(mkdtempSync(join(tmpdir(), 'bp-cwd-')));
+    const relRoot = 'rel-root';
+    const relSocketDir = join(fakeCwd, relRoot, `tmux-${process.getuid!()}`);
+    mkdirSync(relSocketDir, { recursive: true });
+    const relSocket = join(relSocketDir, 'selected');
+    const relListener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      relListener.once('error', reject);
+      relListener.listen(relSocket, resolve);
+    });
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(fakeCwd);
+    vi.stubEnv('TMUX_TMPDIR', relRoot);
+    mockedExecFileSync.mockReturnValue('3.5a\n');
+    try {
+      expect(probeLiveTmuxServerVersion('selected')).toBeNull();
+      expect(mockedExecFileSync).not.toHaveBeenCalled();
+    } finally {
+      cwdSpy.mockRestore();
+      await new Promise<void>(resolve => relListener.close(() => resolve()));
+      rmSync(fakeCwd, { recursive: true, force: true });
+    }
   });
 });
 

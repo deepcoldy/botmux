@@ -150,6 +150,8 @@ botmux list --plain  # 纯文本表格，适合脚本 / 管道
 botmux list --json   # JSON 输出
 ```
 
+如果相关机器人的旧 JSON 会话库尚未迁移到 SQLite，`--json` 会附带 `partial: true` 和 `reason: "unmigrated_store"`。已能读取的活跃会话仍列在 `sessions` 中。如果没有可见的活跃会话，这份不完整结果的退出码为 1。
+
 交互式列表里的按键：
 
 | 按键 | 作用 |
@@ -168,7 +170,7 @@ botmux list --json   # JSON 输出
 | `botmux delete <id>` | 关闭指定会话（别名 `del` / `rm`）。ID 写前几位即可，匹配到多个会提示你写长一点 |
 | `botmux delete all` | 关闭所有活跃会话 |
 | `botmux delete stopped` | 清理进程已退出的僵尸会话（休眠中、还能恢复的不动） |
-| `botmux resume <id>` | 恢复一个已关闭的会话，带着原上下文重新拉起 CLI（本地会话在下一条消息到来时拉起） |
+| `botmux resume <id>` | 重新激活已关闭的话题。本地 CLI 在收到下一条消息时启动。回执会提示是否需要开启没有旧上下文的新对话，或远程运行环境是否仍在恢复。 |
 | `botmux suspend <id\|all>` | 挂起会话：结束 CLI 进程，但会话保留，下条消息自动续上上下文 |
 | `botmux suspend --bot <appId>` | 挂起某个机器人的全部会话 |
 | `botmux suspend --isolated` | 挂起所有开了读隔离的机器人的会话。更新 CLI 登录凭证后用，下次启动会同步新凭证 |
@@ -284,7 +286,7 @@ botmux autostart status   # 查看状态
 | `botmux slash "/命令"` | 等 CLI 空闲后，向本会话的 CLI 注入一条原生斜杠命令（如 `/compact`），见下方说明 |
 | `botmux preview <端口>` | 把会话里启动的本机网页服务登记进来，登录 Dashboard 后即可预览，不暴露本机地址 |
 | `botmux role switch <角色目录>` | 把当前话题切换到某个角色（目录必须在 `~/botmux-roles` 下），见 [角色](/roles) |
-| `botmux skill list` / `skill show <名称>` | 列出 / 读取可用的技能说明 |
+| `botmux skill list [--json]` / `skill show <名称>` | 列出（可输出 JSON）/ 读取可用的技能说明 |
 
 `botmux slash` 默认**全部拒绝**，要先在 [bots.json](/bots-json) 里给该机器人配 `tuiSlashAllow`，列出允许注入的命令名，例如 `["/compact"]`（不区分大小写，可省略开头的 `/`）。另外：
 

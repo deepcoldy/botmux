@@ -57,6 +57,7 @@ export function stagePendingRepoSetup(
     ...(ds.pendingAttachments?.length
       ? { attachments: ds.pendingAttachments.map(attachment => ({ ...attachment })) }
       : {}),
+    ...(ds.pendingInlineMention ? { inlineMention: true as const } : {}),
     ...(ds.pendingMentions?.length
       ? { mentions: ds.pendingMentions.map(mention => ({ ...mention })) }
       : {}),
@@ -121,6 +122,7 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   ds.pendingCodexAppApplicationContext = setup.codexAppApplicationContext;
   ds.pendingCodexAppMessageContext = setup.codexAppMessageContext;
   ds.pendingAttachments = setup.attachments?.map(attachment => ({ ...attachment }));
+  ds.pendingInlineMention = setup.inlineMention;
   ds.pendingMentions = setup.mentions?.map(mention => ({ ...mention }));
   ds.pendingSubstituteTrigger = setup.substituteTrigger
     ? structuredClone(setup.substituteTrigger)
