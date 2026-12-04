@@ -93,6 +93,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('startup-commands'),
   // custom-passthrough：`{ customPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，名字内空格归一为连字符，'' = 清除）。
   putBotConfig('custom-passthrough'),
+  // disabled-passthrough：`{ disabledPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，'' = 清除）。
+  putBotConfig('disabled-passthrough'),
   // cantalk-daemon-commands：`{ canTalkDaemonCommands: string }`（逗号/空格分隔，'' = 清除）。
   putBotConfig('cantalk-daemon-commands'),
   // bare-rename-passthrough：`{ bareRenamePassthrough: boolean }`（裸 /rename 交给 CLI 自己起名）。

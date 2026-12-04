@@ -222,7 +222,9 @@ Claude Code 等其它 CLI 的 `/effort` 仍按下面的透传规则处理。
 
 部分 CLI 还有 adapter 默认放行的命令：Claude Code / Codex / Seed / Relay / TRAE CLI（`traex`）默认放行 `/goal`，因此新话题第一条发 `/goal ...` 也会先启动/选择仓库，再把 `/goal ...` 原样投给 CLI。`/goal` 的子命令和行为以所用 CLI 版本为准。
 
-想放行更多命令，给该 bot 配 [`customPassthroughCommands`](/bots-json)（如 `["/export"]`）即可在上面白名单之外按需扩展。会遮蔽 botmux daemon 命令的项（如 `/status`、`/help`、`/cd`）会被自动丢弃——daemon 命令始终保留自身语义，无法被透传覆盖。也可以在 Dashboard「Bot 配置 → Slash 命令 → 额外透传命令」里改：上方列出当前 CLI 已默认透传的命令，下方逐个增删额外命令（Enter、逗号或 Tab 生成一项，也可一次粘贴多个）。这里只填命令名，参数在会话里随命令一起发；额外命令只在 CLI 正在运行的会话里透传，不会像 `/goal` 那样在新话题里冷启动会话。
+**Antigravity 交互式弹窗保护**：Antigravity CLI（`agy`）的 `/usage`、`/context`、`/mcp`、`/diff` 会打开需要按 `Esc` 退出的全屏交互式 TUI 弹窗、不回传飞书并占住焦点，因此 Antigravity 适配器默认排除这四条命令并在飞书直接拦截提示（可改用 `/term` 或 `/status`）；`/model`、`/effort`、`/plugin` 不带参数时同样会弹出选择器，裸发会被拦截提示，附带参数（如 `/model <模型名>`、`/effort high`、`/plugin list`）时仍正常透传。
+
+想放行更多命令，给该 bot 配 [`customPassthroughCommands`](/bots-json)（如 `["/export"]`）即可在上面白名单之外按需扩展；如果想按 bot 禁用某些默认透传命令，可配 [`disabledPassthroughCommands`](/bots-json)（如 `["/usage", "/diff"]`），命中后会在飞书拦截并提示，不再发给 CLI。与 `customPassthroughCommands` 同名时，**`disabledPassthroughCommands` 优先（deny-wins）**；会遮蔽 botmux daemon 命令的项（如 `/status`、`/help`、`/cd`）在两处都会被自动丢弃——daemon 命令始终保留自身语义，无法被透传覆盖或禁用。也可以在 Dashboard「Bot 配置 → Slash 命令 → 额外透传命令 / 禁用透传命令」或 `/botconfig set disabledPassthroughCommands ...` 里改：上方列出当前 CLI 已默认透传的命令，下方逐个增删额外命令或禁用命令（Enter、逗号或 Tab 生成一项，也可一次粘贴多个）。这里只填命令名，参数在会话里随命令一起发；额外命令只在 CLI 正在运行的会话里透传，不会像 `/goal` 那样在新话题里冷启动会话。
 
 **一条消息里级联多条透传命令**（会话内，CLI 已在跑）：每行一条透传命令，最后可以接正文，botmux 会按书写顺序逐条送出，每条之间等 CLI 空闲——
 
