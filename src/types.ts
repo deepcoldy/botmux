@@ -1411,8 +1411,16 @@ export interface Session {
   suspendedColdResume?: boolean;
   /** CLI used to spawn this session, frozen at creation so bot-level CLI edits only affect new sessions. */
   cliId?: import('./adapters/cli/types.js').CliId;
-  /** Frozen at creation; absent on historical/adopted sessions means default. */
+  /** Set at creation or by an explicit bulk update; historical absence means default. */
   promptInjection?: 'default' | 'none';
+  /** Explicit bulk update; the current mode stays in force until a cold boundary. */
+  promptInjectionUpdate?: {
+    id: string;
+    mode: 'default' | 'none';
+    state: 'pending' | 'retiring' | 'restarting' | 'applied' | 'failed';
+    resume: boolean;
+    error?: string;
+  };
   /** Migration-only fallback for a persistent pane launched before
    * BOTMUX_REPLY_DELIVERY existed. The first post-upgrade fork resolves and
    * persists this value once; later forks MUST NOT recompute it from live bot

@@ -15127,6 +15127,23 @@ botConfigPutRoute('/api/bot-topic-unavailable-policy', 'topicUnavailablePolicy',
 //   • ''/其它 → 删 key，回到该 CLI 的缺省（doubao 缺省 transcript，其余缺省 send）
 // 走 applyConfigField（与 /botconfig 同一写盘 + 热更新路径）：逐轮信封下一轮生效，
 // 系统提示部分要 /restart 才换新值。响应里的 replyDelivery 是写入后的**生效值**。
+ipcRoute('POST', '/api/session-prompt-injection', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{ mode?: unknown }>(req, res);
+  if (body === BAD_JSON) return;
+  if (body?.mode !== 'none' && body?.mode !== 'default') return jsonRes(res, 400, { ok: false, error: 'invalid_prompt_injection' });
+  try {
+    const { updateExistingSessionPromptInjection } = await import('./worker-pool.js');
+    jsonRes(res, 200, await updateExistingSessionPromptInjection(cachedLarkAppId, body.mode));
+  } catch (error) { jsonRes(res, 503, { ok: false, error: ipcErrorText(error) }); }
+}));
+
+ipcRoute('GET', '/api/session-prompt-injection', requireBoundBot(async (_req, res) => {
+  try {
+    const { existingSessionPromptInjectionStatus } = await import('./worker-pool.js');
+    jsonRes(res, 200, existingSessionPromptInjectionStatus(cachedLarkAppId));
+  } catch (error) { jsonRes(res, 503, { ok: false, error: ipcErrorText(error) }); }
+}));
+
 botConfigPutRoute<{ promptInjection?: unknown }>('/api/bot-prompt-injection', 'promptInjection', {
   normalize: body => body.promptInjection === 'none' || body.promptInjection === 'default'
     ? fieldOk(body.promptInjection)

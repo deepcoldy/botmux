@@ -37474,6 +37474,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     groupDefaultModels: chatId => getBot(cfg.larkAppId).config.groupDefaultModels?.[chatId],
     occupancy: { bootId: getDaemonBootId(), pid: process.pid },
   });
+  const { resumeSessionPromptInjectionUpdates } = await import('./core/worker-pool.js');
+  resumeSessionPromptInjectionUpdates(cfg.larkAppId);
   chatFirstSeenStore.init(cfg.larkAppId);
   initSessionGroups(cfg.larkAppId);
   subscribeSessionGroupTitles();

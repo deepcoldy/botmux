@@ -2180,7 +2180,7 @@ export function persistActiveRemoteLineagesExactBatch(
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
  *  state, …) and many of them change nothing. */
-function persistRow(session: Session, modelPinWrite = false, sharedThreadOpeningWrite = false, sessionTagWrite = false): void {
+function persistRow(session: Session, modelPinWrite = false, sharedThreadOpeningWrite = false, sessionTagWrite = false, promptInjectionWrite = false): void {
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2223,8 +2223,10 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       nativeStatusRelayWitness: durable.nativeStatusRelayWitness,
     };
     // Pre-migration whole-row writers must not erase the frozen input policy.
-    if (session.promptInjection === undefined && durable.promptInjection !== undefined) {
-      session = { ...session, promptInjection: durable.promptInjection };
+    if (!promptInjectionWrite) {
+      session = { ...session,
+        promptInjection: durable.promptInjectionUpdate ? durable.promptInjection : session.promptInjection ?? durable.promptInjection,
+        promptInjectionUpdate: durable.promptInjectionUpdate };
     }
     if (durable.codexProfile !== undefined) {
       session = { ...session, codexProfile: durable.codexProfile, codexProfileHome: durable.codexProfileHome };
@@ -3228,6 +3230,8 @@ export function mutateOwnedSessionsAtomically<T>(
     sharedThreadOpeningWrite?: true;
     /** Dedicated sessionTag writer; ordinary atomic mutations stay read-only for it. */
     sessionTagWrite?: true;
+    /** Dedicated injection-mode update; ordinary metadata cannot rewind it. */
+    promptInjectionWrite?: true;
   } = {},
 ): { result: T; rows: Map<string, Session> } {
   loadForWrite();
@@ -3248,7 +3252,7 @@ export function mutateOwnedSessionsAtomically<T>(
       fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
     }
     result = mutate(fresh);
-    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, options.sharedThreadOpeningWrite, options.sessionTagWrite);
+    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, options.sharedThreadOpeningWrite, options.sessionTagWrite, options.promptInjectionWrite);
   });
   for (const [sessionId, row] of fresh) {
     const cached = sessions.get(sessionId);
