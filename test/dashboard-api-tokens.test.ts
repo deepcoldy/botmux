@@ -1,5 +1,6 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createNetServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -174,6 +175,84 @@ describe('dashboard scoped API tokens', () => {
     });
   });
 
+  it('revokes beyond 64 KiB and frees an active slot while retaining the audit tombstone', () => {
+    const created: Array<ReturnType<typeof createApiToken>> = [];
+    for (let i = 0; i < 200; i++) {
+      created.push(createApiToken({
+        name: `capacity-${i}`.padEnd(64, 'x'),
+        scopes: ['status:read', 'sessions:read', 'trigger', 'trigger:host'],
+        ttl: 'never',
+        tokensPath,
+        now: () => nowMs,
+      }));
+    }
+    expect(statSync(tokensPath).size).toBeGreaterThan(64 * 1024);
+
+    const target = created[0]!;
+    expect(verifyApiToken(target.token, { tokensPath, now: () => nowMs }).ok).toBe(true);
+    expect(revokeApiToken({ id: target.record.id, tokensPath, now: () => nowMs + 1 })).toMatchObject({
+      found: true, revoked: true, alreadyRevoked: false,
+    });
+    expect(verifyApiToken(target.token, { tokensPath, now: () => nowMs + 1 })).toEqual({
+      ok: false, reason: 'revoked',
+    });
+
+    const replacement = createApiToken({
+      name: 'replacement'.padEnd(64, 'r'),
+      scopes: ['status:read', 'sessions:read', 'trigger', 'trigger:host'],
+      ttl: 'never',
+      tokensPath,
+      now: () => nowMs + 2,
+    });
+    expect(verifyApiToken(replacement.token, { tokensPath, now: () => nowMs + 2 }).ok).toBe(true);
+    const listed = listApiTokens({ tokensPath, now: () => nowMs + 2 });
+    expect(listed.filter(record => record.status === 'active')).toHaveLength(200);
+    expect(listed.find(record => record.id === target.record.id)?.status).toBe('revoked');
+  });
+
+  it('sheds oldest inactive audit records under byte pressure without dropping active tokens', () => {
+    const maxBytes = 512 * 1024;
+    const makeRecord = (index: number, revokedAt: number | null) => ({
+      id: `tok_${index.toString(16).padStart(16, '0')}`,
+      name: `pressure-${index}`.padEnd(64, 'p'),
+      tokenHash: '0'.repeat(64),
+      tokenHint: 'abcdef',
+      scopes: ['status:read', 'sessions:read', 'trigger', 'trigger:host'],
+      createdAt: nowMs - 10_000 + index,
+      expiresAt: null,
+      revokedAt,
+    });
+    const records: Array<ReturnType<typeof makeRecord>> = [];
+    for (let i = 0; i < 200; i++) records.push(makeRecord(i, null));
+    const encoded = (tokens: typeof records): string => `${JSON.stringify({ version: 1, tokens }, null, 2)}\n`;
+    for (let i = 200; ; i++) {
+      const candidate = makeRecord(i, nowMs - 1000);
+      if (Buffer.byteLength(encoded([...records, candidate]), 'utf8') > maxBytes) break;
+      records.push(candidate);
+    }
+    const beforeCount = records.length;
+    writeFileSync(tokensPath, encoded(records), { mode: 0o600 });
+    expect(statSync(tokensPath).size).toBeLessThanOrEqual(maxBytes);
+
+    const targetId = records[0]!.id;
+    expect(revokeApiToken({ id: targetId, tokensPath, now: () => nowMs + 1 })).toMatchObject({
+      found: true, revoked: true, alreadyRevoked: false,
+    });
+    expect(statSync(tokensPath).size).toBeLessThanOrEqual(maxBytes);
+    expect(listApiTokens({ tokensPath, now: () => nowMs + 1 }).find(record => record.id === targetId)?.status).toBe('revoked');
+
+    const replacement = createApiToken({
+      name: 'pressure-replacement'.padEnd(64, 'r'),
+      scopes: ['status:read', 'sessions:read', 'trigger', 'trigger:host'],
+      ttl: 'never', tokensPath, now: () => nowMs + 2,
+    });
+    expect(verifyApiToken(replacement.token, { tokensPath, now: () => nowMs + 2 }).ok).toBe(true);
+    expect(statSync(tokensPath).size).toBeLessThanOrEqual(maxBytes);
+    const after = JSON.parse(readFileSync(tokensPath, 'utf8')) as { tokens: typeof records };
+    expect(after.tokens.length).toBeLessThanOrEqual(beforeCount);
+    expect(after.tokens.filter(record => record.revokedAt === null)).toHaveLength(200);
+  });
+
   it('fails closed on symlinked token store and rejects invalid scopes/TTL', () => {
     const decoy = join(root, 'decoy.json');
     writeFileSync(decoy, '{"version":1,"tokens":[]}', { mode: 0o600 });
@@ -214,6 +293,20 @@ describe('dashboard scoped API tokens', () => {
       tokensPath,
       now: () => nowMs,
     })).toEqual({ kind: 'deny401', error: 'api_token_invalid' });
+
+    for (const authorizationHeader of ['Bearer', 'Bearer   ', '']) {
+      expect(resolveApiTokenRequestGate({
+        method: 'GET', pathname: '/api/bots', authorizationHeader, tokensPath, now: () => nowMs,
+      })).toEqual({ kind: 'deny401', error: 'api_token_invalid' });
+    }
+    // A genuinely non-Bearer scheme keeps the legacy Dashboard identity path.
+    expect(resolveApiTokenRequestGate({
+      method: 'GET', pathname: '/api/bots', authorizationHeader: 'Basic fixture', tokensPath, now: () => nowMs,
+    }).kind).toBe('none');
+    // The corresponding handlers are GET-only; do not authorize a HEAD that 404s later.
+    expect(resolveApiTokenRequestGate({
+      method: 'HEAD', pathname: '/api/bots', authorizationHeader: `Bearer ${statusOnly.token}`, tokensPath, now: () => nowMs,
+    }).kind).toBe('deny403');
 
     // status:read allows bots/summary/groups, denies sessions/trigger/settings/tokens.
     for (const path of ['/api/bots', '/api/dashboard/v1/summary', '/api/groups']) {
@@ -453,6 +546,14 @@ describe('dashboard scoped API tokens', () => {
       expect(listed.tokens).toHaveLength(1);
       expect(listed.tokens[0].id).toBe(created.record.id);
 
+      const nonExpiringRes = await fetch(`${srv.baseUrl}/api/tokens`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'never-null', scopes: ['status:read'], ttl: null }),
+      });
+      expect(nonExpiringRes.status).toBe(201);
+      expect((await nonExpiringRes.json() as any).record.expiresAt).toBeNull();
+
       const delRes = await fetch(`${srv.baseUrl}/api/tokens/${created.record.id}`, { method: 'DELETE' });
       expect(delRes.status).toBe(200);
       expect(revokedIds).toEqual([created.record.id]);
@@ -503,5 +604,50 @@ describe('dashboard scoped API tokens', () => {
     errs.length = 0;
     expect(await runApiTokenCommand(['create'], deps)).toBe(2);
     expect(errs.length).toBeGreaterThan(0);
+  });
+
+  it('returns a successful durable revoke when the recorded Dashboard accepts TCP but stalls', async () => {
+    const botmuxDir = join(root, 'stalled-dashboard');
+    mkdirSync(botmuxDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(botmuxDir, '.dashboard-secret'), 'stalled-dashboard-fixture', { mode: 0o600 });
+    const stalledTokensPath = join(botmuxDir, '.api-tokens.json');
+    const created = createApiToken({ name: 'stalled-notify', scopes: ['status:read'], tokensPath: stalledTokensPath });
+    const sockets = new Set<Socket>();
+    const stalled = createNetServer(socket => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      // Deliberately never answer the authenticated HTTP request.
+    });
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await new Promise<void>(resolve => stalled.listen(0, '127.0.0.1', resolve));
+      const address = stalled.address();
+      if (!address || typeof address === 'string') throw new Error('missing stalled port');
+      writeFileSync(join(botmuxDir, '.dashboard-port'), String(address.port), { mode: 0o600 });
+      const out: string[] = [];
+      const command = runApiTokenCommand(['revoke', created.record.id, '--json'], {
+        botmuxDir,
+        stdout: line => out.push(line),
+      });
+      const completed = await Promise.race([
+        command.then(() => true),
+        new Promise<false>(resolve => {
+          watchdog = setTimeout(() => resolve(false), 5_000);
+        }),
+      ]);
+      if (!completed) {
+        // Let the unfixed command finish so the assertion below fails cleanly
+        // instead of leaving a pending fetch or hitting the test-file timeout.
+        for (const socket of sockets) socket.destroy();
+        await command;
+      }
+      expect(completed).toBe(true);
+      expect(JSON.parse(out.join('\n'))).toMatchObject({ ok: true, revoked: true, id: created.record.id });
+      expect(verifyApiToken(created.token, { tokensPath: stalledTokensPath })).toEqual({ ok: false, reason: 'revoked' });
+    } finally {
+      if (watchdog) clearTimeout(watchdog);
+      for (const socket of sockets) socket.destroy();
+      if (stalled.listening) await new Promise<void>(resolve => stalled.close(() => resolve()));
+    }
   });
 });

@@ -42,6 +42,10 @@ async function defaultNotifyRevoked(botmuxDir: string): Promise<void> {
       configDir: botmuxDir,
       defaultPort: config.dashboard.port,
       path: '/__cli/sync-api-tokens',
+      // Bound the FIRST recorded-port exchange explicitly: probeTimeoutMs below
+      // covers rediscovery probes, while a peer that stalls headers/body must not
+      // hang revoke after the durable write has already succeeded.
+      requestTimeoutMs: 2000,
       probeTimeoutMs: 1500,
     });
   } catch {

@@ -2,7 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as confirmModal from '../src/dashboard/web/confirm-modal.js';
-import { ApiTokensSection, type UiApiTokenRecord } from '../src/dashboard/web/api-tokens-section.js';
+import { ApiTokensSection, apiTokenCurlExample, type UiApiTokenRecord } from '../src/dashboard/web/api-tokens-section.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -45,6 +45,20 @@ describe('ApiTokensSection UI', () => {
 
     expect(renderer.root.findAllByProps({ 'data-api-tokens-owner-only': '' })).toHaveLength(1);
     expect(renderer.root.findAllByProps({ 'data-action': 'create-api-token' })).toHaveLength(0);
+  });
+
+  it('chooses a curl example allowed by the new token scopes', () => {
+    const token = 'bmx_tok_fixture_secret';
+    expect(apiTokenCurlExample('https://dash.example', token, ['trigger', 'status:read']))
+      .toContain('"https://dash.example/api/bots"');
+    expect(apiTokenCurlExample('https://dash.example', token, ['sessions:read']))
+      .toContain('"https://dash.example/api/sessions"');
+    for (const scope of ['trigger', 'trigger:host'] as const) {
+      const example = apiTokenCurlExample('https://dash.example', token, [scope]);
+      expect(example).toContain('"https://dash.example/api/sessions/SESSION_ID/trigger-result"');
+      expect(example).toContain(`Authorization: Bearer ${token}`);
+    }
+    expect(apiTokenCurlExample('https://dash.example', token, [])).toBeNull();
   });
 
   it('creates a scoped token with CSRF header, reveals secret once, and revokes via confirm', async () => {

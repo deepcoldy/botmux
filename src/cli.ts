@@ -9584,6 +9584,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               获取当前 Web Dashboard 登录 URL（裸 \`dashboard\` 同义；没有则创建）
   dashboard rotate
               显式轮换 token，并打印新的登录 URL
+  token create|list|revoke
+              管理可吊销的细粒度 API Bearer Token（仅宿主终端；AI CLI 会话/沙箱内拒绝）
   device enroll|status|logout
               在宿主终端注册、查看或清除 desktop device 凭证（AI CLI 会话内拒绝）
   agy-accounts list|save|login|use|next|enable|disable|remove|clear-cooldown|auto-rotate|sync

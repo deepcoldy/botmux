@@ -33,7 +33,7 @@ export const API_TOKEN_MAX_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 
 const STORE_VERSION = 1;
 const MAX_STORE_BYTES = 512 * 1024;
-const MAX_STORED_RECORDS = 200;
+const MAX_ACTIVE_RECORDS = 200;
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_BEARER_LEN = 512;
 const MAX_BODY_BYTES = 16 * 1024;
@@ -234,6 +234,10 @@ function toPublicRecord(rec: StoredApiTokenRecord, now: number): ApiTokenPublicR
   };
 }
 
+function isInactiveRecord(rec: StoredApiTokenRecord, now: number): boolean {
+  return rec.revokedAt !== null || (rec.expiresAt !== null && rec.expiresAt <= now);
+}
+
 function pruneInactiveRecords(records: StoredApiTokenRecord[], now: number): StoredApiTokenRecord[] {
   const cutoff = now - RETENTION_MS;
   return records.filter((rec) => {
@@ -241,6 +245,33 @@ function pruneInactiveRecords(records: StoredApiTokenRecord[], now: number): Sto
     if (rec.expiresAt !== null && rec.expiresAt < cutoff) return false;
     return true;
   });
+}
+
+/**
+ * Keep the serialized store inside the same ceiling used by reads and writes.
+ * Normal retention is 30 days; exceptional create/revoke churn may shorten the
+ * audit tail by dropping the OLDEST inactive records first. Active credentials
+ * are never pruned, and revocation therefore always has a writable path.
+ */
+function serializeStoreForWrite(records: StoredApiTokenRecord[], now: number): string {
+  let retained = pruneInactiveRecords(records, now);
+  for (;;) {
+    const serialized = serializeStore(retained);
+    if (Buffer.byteLength(serialized, 'utf8') <= MAX_STORE_BYTES) return serialized;
+    let oldestInactiveIndex = -1;
+    let oldestInactiveAt = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < retained.length; i++) {
+      const rec = retained[i];
+      if (!isInactiveRecord(rec, now)) continue;
+      const inactiveAt = rec.revokedAt ?? rec.expiresAt ?? rec.createdAt;
+      if (inactiveAt < oldestInactiveAt) {
+        oldestInactiveAt = inactiveAt;
+        oldestInactiveIndex = i;
+      }
+    }
+    if (oldestInactiveIndex < 0) throw new Error('API token store size limit reached by active tokens');
+    retained = retained.filter((_, index) => index !== oldestInactiveIndex);
+  }
 }
 
 export function createApiToken(opts: {
@@ -273,11 +304,12 @@ export function createApiToken(opts: {
   withSecureHostParentSync(tokensPath, (parent) => {
     parent.withLeafLock(() => {
       const existing = pruneInactiveRecords(parseStoreContent(parent.readLeaf(MAX_STORE_BYTES)), now);
-      if (existing.length >= MAX_STORED_RECORDS) {
-        throw new Error(`API token limit reached (${MAX_STORED_RECORDS}); revoke unused tokens first`);
+      const activeCount = existing.filter(rec => !isInactiveRecord(rec, now)).length;
+      if (activeCount >= MAX_ACTIVE_RECORDS) {
+        throw new Error(`Active API token limit reached (${MAX_ACTIVE_RECORDS}); revoke an active token first`);
       }
       existing.push(record);
-      parent.writeLeaf(serializeStore(existing));
+      parent.writeLeaf(serializeStoreForWrite(existing, now), MAX_STORE_BYTES);
     });
   });
   return { token, record: toPublicRecord(record, now) };
@@ -318,7 +350,7 @@ export function revokeApiToken(opts: {
         return { found: true, revoked: true, alreadyRevoked: true, id };
       }
       target.revokedAt = now;
-      parent.writeLeaf(serializeStore(records));
+      parent.writeLeaf(serializeStoreForWrite(records, now), MAX_STORE_BYTES);
       return { found: true, revoked: true, alreadyRevoked: false, id };
     }),
   );
@@ -333,9 +365,12 @@ export function extractBearerToken(header: string | string[] | undefined): strin
   if (header === undefined) return undefined;
   if (Array.isArray(header)) return '';
   const trimmed = header.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.length < 7 || trimmed.slice(0, 7).toLowerCase() !== 'bearer ') return undefined;
-  return trimmed.slice(7).trim();
+  // A present but empty header, a bare `Bearer`, or a Bearer scheme followed by
+  // only whitespace is a MALFORMED credential, not an absent Authorization
+  // header. Never let it fall through to an ambient owner cookie.
+  if (!trimmed) return '';
+  if (!/^bearer(?:\s|$)/i.test(trimmed)) return undefined;
+  return trimmed.replace(/^bearer(?:\s+|$)/i, '').trim();
 }
 
 function parseTokenIdFromBearer(token: string): string | null {
@@ -416,7 +451,10 @@ export function apiTokenRequiredScopes(
   pathname: string,
 ): readonly ApiTokenScope[] | null {
   const m = method.toUpperCase();
-  if (m === 'GET' || m === 'HEAD') {
+  // Dashboard's corresponding handlers currently implement GET, not HEAD.
+  // Do not advertise an authenticated HEAD capability that would fall through
+  // to the catch-all 404 after passing this gate.
+  if (m === 'GET') {
     if (pathname === '/api/dashboard/v1/summary'
       || pathname === '/api/bots'
       || pathname === '/api/groups') {
@@ -575,7 +613,7 @@ export async function handleDashboardApiTokensRoute(
       const created = createApiToken({
         name: String(body.name ?? ''),
         scopes: body.scopes,
-        ttl: body.ttl ?? body.ttlMs,
+        ttl: Object.hasOwn(body, 'ttl') ? body.ttl : body.ttlMs,
         tokensPath: deps.tokensPath,
         now: deps.now,
       });

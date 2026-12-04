@@ -410,7 +410,7 @@ import type { BotSkillPolicy, SkillPack, SkillPackage, SkillSelector } from './c
 import { discoverNativeCliSkillGroups } from './core/skills/discovery.js';
 import { analyzeSkillReferences, packsContainingSkill, type SkillReferenceBot, type SkillReferenceSummary } from './core/skills/references.js';
 import { discoverDashboardSkills, installDashboardSkill, parseDashboardSkillInstallRequest, parseInstallLocalLinksMode, parseInstallLocalLinksSources, MAX_LOCAL_LINK_SOURCES } from './dashboard/skill-install-request.js';
-import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig, withConfiguredCliId, type ConfiguredBotAgentFields } from './dashboard/bot-payload.js';
+import { botDefaultsPayload, botStatusPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig, withConfiguredCliId, type ConfiguredBotAgentFields } from './dashboard/bot-payload.js';
 import {
   handleVcMeetingConsumerProfilesGet,
   handleVcMeetingConsumerProfilesPut,
@@ -5399,7 +5399,7 @@ const server = createServer(async (req, res) => {
     // ─── Public API (cookie/token already validated above) ──────────────────
 
     if (req.method === 'GET' && url.pathname === '/api/dashboard/v1/summary') {
-      const result = await dashboardSummaryEndpoint.get({ authenticated: authed });
+      const result = await dashboardSummaryEndpoint.get({ authenticated: authed || isApiTokenRequest });
       for (const [name, value] of Object.entries(result.headers)) res.setHeader(name, value);
       return jsonRes(res, result.status, result.body);
     }
@@ -8784,7 +8784,10 @@ const server = createServer(async (req, res) => {
       );
       const out = [...onlineOut, ...recoveryRows]
         .sort((a, b) => Number(a.botIndex ?? Number.MAX_SAFE_INTEGER) - Number(b.botIndex ?? Number.MAX_SAFE_INTEGER));
-      return jsonRes(res, 200, { bots: out });
+      // A scoped status token gets a positive-allow-list projection of the FINAL
+      // aggregate, covering both online daemon rows and offline recovery rows.
+      // Every legacy/platform identity keeps the pre-existing full payload.
+      return jsonRes(res, 200, { bots: isApiTokenRequest ? out.map(botStatusPayload) : out });
     }
 
     let mBotQuotaFallback: RegExpMatchArray | null;

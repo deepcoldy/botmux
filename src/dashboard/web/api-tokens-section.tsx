@@ -41,6 +41,24 @@ function formatTimestamp(ms: number | null, neverLabel: string): string {
   }
 }
 
+/** Choose a read example the NEW token can actually call. Every trigger scope
+ * can poll trigger-result; SESSION_ID is a literal placeholder to replace. */
+export function apiTokenCurlExample(
+  origin: string,
+  token: string,
+  scopes: readonly UiApiTokenScope[],
+): string | null {
+  const path = scopes.includes('status:read')
+    ? '/api/bots'
+    : scopes.includes('sessions:read')
+      ? '/api/sessions'
+      : scopes.includes('trigger') || scopes.includes('trigger:host')
+        ? '/api/sessions/SESSION_ID/trigger-result'
+        : null;
+  if (!path) return null;
+  return `curl -sS "${origin}${path}" \\\n  -H "Authorization: Bearer ${token}"`;
+}
+
 interface CreatedTokenBannerState {
   token: string;
   record: UiApiTokenRecord;
@@ -282,6 +300,9 @@ export function ApiTokensSection(): React.JSX.Element {
   const origin = typeof window !== 'undefined' && window.location?.origin
     ? window.location.origin
     : 'http://127.0.0.1:7891';
+  const curlExample = createdBanner
+    ? apiTokenCurlExample(origin, createdBanner.token, createdBanner.record.scopes)
+    : null;
 
   return (
     <div className="at-root" data-api-tokens-section="">
@@ -323,7 +344,7 @@ export function ApiTokensSection(): React.JSX.Element {
               {copied ? tr('apiTokens.copied') : tr('apiTokens.copy')}
             </button>
           </div>
-          <pre className="at-curl-example"><code>{`curl -sS ${origin}/api/bots \\\n  -H "Authorization: Bearer ${createdBanner.token}"`}</code></pre>
+          {curlExample && <pre className="at-curl-example"><code>{curlExample}</code></pre>}
         </div>
       )}
 

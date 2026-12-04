@@ -119,6 +119,36 @@ export function botSummaryPayload(bot: DashboardBotDescriptor) {
   };
 }
 
+/**
+ * Positive allow-list for the scoped `status:read` `/api/bots` projection.
+ * Applied to the ALREADY-AGGREGATED online + offline rows so neither path can
+ * leak Bot Defaults. Keep this to identity/roster and runtime counts: working
+ * directories, prompts, startup commands, sandbox/network rules and env key
+ * names all remain in the legacy management payload below.
+ */
+export function botStatusPayload(bot: DashboardBotDescriptor & {
+  botIndex?: number;
+  online?: boolean;
+  logicalSessionCount?: number;
+  residentSessionCount?: number;
+  dormantSessionCount?: number;
+}) {
+  const count = (value: number | undefined): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const logicalSessionCount = count(bot.logicalSessionCount);
+  const residentSessionCount = count(bot.residentSessionCount);
+  const dormantSessionCount = count(bot.dormantSessionCount);
+  return {
+    ...botSummaryPayload(bot),
+    apiOnly: bot.apiOnly === true,
+    online: bot.online === true,
+    ...(typeof bot.botIndex === 'number' && Number.isFinite(bot.botIndex) ? { botIndex: bot.botIndex } : {}),
+    ...(logicalSessionCount !== undefined ? { logicalSessionCount } : {}),
+    ...(residentSessionCount !== undefined ? { residentSessionCount } : {}),
+    ...(dormantSessionCount !== undefined ? { dormantSessionCount } : {}),
+  };
+}
+
 export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?: string) {
   const rpcOverride = typeof j?.codexRpcInput === 'boolean' ? j.codexRpcInput
     : j && Object.prototype.hasOwnProperty.call(j, 'codexRpcInput') ? undefined : bot.codexRpcInput;
