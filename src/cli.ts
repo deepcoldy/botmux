@@ -9556,8 +9556,9 @@ const SEND_HELP_BODY = [
   '    @ 硬门：每条回复须三选一 --mention/--mention-back/--no-mention，否则报错不发。',
   '    按内容价值选：有实质结论要对方看/确认/决策→--mention-back(或--mention点名)；',
   '    纯记录/低优先级进度/简短确认→--no-mention；没信息量的"收到"不如不发。',
-  '    Bot→Bot 默认进入 Queue；要显式调整对方活跃的 Codex App turn，把 @steer 写成',
-  '    正文首个语义行（可放在收件人 @ 行之后）。接收端会消费该指令，不交给模型。',
+  '    Bot→Bot 默认进入 Queue：对方正在跑一轮时，消息等这一轮结束再输入，不插进去。',
+  '    要让它进入对方正在跑的这一轮，把 @steer 写成正文首个语义行（可跟在收件人 @',
+  '    之后，同一行或下一行都行）。接收端会消费该指令，不交给模型。',
   '    （可设 BOTMUX_REQUIRE_MENTION_DECISION=false 关闭硬门）',
 ].join('\n');
 
@@ -19099,10 +19100,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
                         派单前按双方 receiver 视角建立并回读 talk-only exact chatGrant，
                         发送后等待目标 session 接单确认；已有话题可用 --repo 启动首轮任务，选仓权限由目标端验证
   --bot <spec>          兼容外部/旧链路；spec = open_id[:名字[:角色]]，不保证本机双向授权
-  --brief <text>        子项目简报 / 追加内容；首个语义行写 @steer 可显式调整活跃 Codex App turn
+  --brief <text>        子项目简报 / 追加内容；首个语义行写 @steer 可让它进入对方正在跑的这一轮
   --brief-file <path|-> 从文件读取简报；- 读标准输入（正文含反引号、路径、多行时配单引号 heredoc）
   --result-delivery <mode>  结果投递：relay（默认）|publish|publish-and-relay|reply（原话题直回）
-  --steer               在简报前注入通用 @steer 指令；普通 dispatch 默认仍进入 Queue
+  --steer               在简报前注入通用 @steer 指令；不带时对方正忙就排队，等当前这一轮结束再输入
   --session-mode <m>    resume|fresh，仅配合 --into，见上方说明
   --delegate schedule:create
                         请求把当前真人回合的 schedule 创建权限委托给目标 Bot 当前派发 turn（需宿主策略开启）
