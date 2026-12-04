@@ -1,3 +1,4 @@
+import { authenticationHealthText } from './auth-health.js';
 /**
  * `/dashboard <module>` command-group entry.
  *
@@ -98,6 +99,11 @@ export async function handleDashboardCommand(
   };
 
   // ─── Dispatch (admin-only zone) ───
+  if (sub === 'auth-health') {
+    if (subArgs) { await reply(buildHelpText(loc)); return; }
+    await reply(await authenticationHealthText(larkAppId!, gate.adminOpenId));
+    return;
+  }
   if (sub === 'trae-login') {
     await handleTraeLoginCommand(message, subArgs, rootId, deps, larkAppId!, gate.adminOpenId, {
       ...testDeps.traeLogin,

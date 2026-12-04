@@ -1,6 +1,6 @@
 import { bytedcliClassifyCommandPath, bytedcliContentOffset, type BytedcliFlagArity,
   bytedcliPolicyArray, parseBytedcliCommandPath,
-  isBytedcliForbiddenParameterFlag, isBytedcliControlWord } from './bytedcli-command-path.js';
+  isBytedcliForbiddenParameterFlag, isBytedcliCommandLocalValueFlag, isBytedcliControlWord } from './bytedcli-command-path.js';
 
 export interface BytedcliCommandParameter {
   readonly name: string;
@@ -44,10 +44,12 @@ export function bytedcliParameterAccepts(spec: BytedcliCommandParameter, value: 
   if (spec.max !== undefined && compareBytedcliDecimal(value, String(spec.max)) > 0) return false;
   return true;
 }
-function parameter(raw: unknown, flag: boolean): BytedcliCommandParameter {
+function parameter(raw: unknown, flag: boolean, path: readonly string[]): BytedcliCommandParameter {
   const row = record(raw, ['name', 'type', 'required', 'choices', 'min', 'max']);
   if (typeof row.name !== 'string' || !(flag ? /^--[a-z][a-z0-9-]{0,63}$/ : /^[a-z][a-z0-9-]{0,63}$/).test(row.name)
-    || flag && (isBytedcliForbiddenParameterFlag(row.name) || ['--site', '--json', '--no-auto-upgrade'].includes(row.name))
+    || flag && (isBytedcliForbiddenParameterFlag(row.name)
+      && !(isBytedcliCommandLocalValueFlag(path, row.name) && row.type !== 'boolean')
+      || ['--site', '--json', '--no-auto-upgrade'].includes(row.name))
     || !['string', 'integer', 'number', ...(flag ? ['boolean'] : [])].includes(row.type as string)
     || Object.hasOwn(row, 'required') && typeof row.required !== 'boolean') invalid();
   if ((Object.hasOwn(row, 'min') || Object.hasOwn(row, 'max')) && !['integer','number'].includes(row.type as string)) invalid();
@@ -75,8 +77,8 @@ export function parseBytedcliCommandDeclaration(raw: unknown): BytedcliCustomCom
   let parameters: BytedcliCustomCommandRule['parameters'];
   if (Object.hasOwn(row, 'parameters')) {
     const rec = record(row.parameters, ['flags', 'positionals']);
-    const flags = bytedcliPolicyArray(rec.flags, 64).map(raw => parameter(raw, true));
-    const positionals = bytedcliPolicyArray(rec.positionals, 16).map(raw => parameter(raw, false));
+    const flags = bytedcliPolicyArray(rec.flags, 64).map(raw => parameter(raw, true, path));
+    const positionals = bytedcliPolicyArray(rec.positionals, 16).map(raw => parameter(raw, false, path));
     if (new Set([...flags,...positionals].map(p => p.name)).size !== flags.length + positionals.length
       || positionals.some((p,i) => p.required && positionals.slice(0,i).some(prior => !prior.required))) invalid();
     parameters = Object.freeze({flags:Object.freeze(flags), positionals:Object.freeze(positionals)});

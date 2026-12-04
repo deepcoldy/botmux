@@ -36,12 +36,10 @@ import type { DaemonSession } from '../src/core/types.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
-const fixtureConfig = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return fixtureConfig.dataDir; } } } }));
-
 const directories: string[] = [];
 const handles: Array<{ close(): void }> = [];
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const handle of handles.splice(0)) try { handle.close(); } catch { /* already closed */ }
   for (const data of directories.splice(0)) rmSync(data, { recursive: true, force: true });
 });
@@ -53,7 +51,7 @@ const decision = { type: 'session_identity_decision', sessionId: 'session-1', mo
  *  (with the turn it spawns for, as the real report does), then — once the
  *  process exists — publish the runtime identity. */
 function world() {
-  const data = mkdtempSync(join(tmpdir(), 'identity-decision-contract-')); directories.push(data); fixtureConfig.dataDir = data;
+  const data = mkdtempSync(join(tmpdir(), 'identity-decision-contract-')); directories.push(data); vi.stubEnv('SESSION_DATA_DIR', data);
   const store = new SessionContractStore(data, 'cli_decision_test'); handles.push(store);
   const ref = { appId: 'cli_decision_test', sessionId: 'session-1' };
   const ds = { larkAppId: ref.appId, chatId: 'oc_test', session: { sessionId: ref.sessionId, larkAppId: ref.appId, status: 'active' }, cliReadyGeneration: 0 } as DaemonSession;

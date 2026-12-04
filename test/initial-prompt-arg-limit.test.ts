@@ -437,7 +437,6 @@ describe('argv-baked providers share a retained initial-prompt budget', () => {
   // Pi is intentionally absent: long prompts become a short @file path, so
   // maxInitialPromptArgBytes stays unset (see the Pi cases above).
   const cases: Array<[string, CliAdapter, number]> = [
-    ['cursor', createCursorAdapter('/usr/bin/cursor-agent'), 8192],
     ['mtr', createMtrAdapter('/usr/bin/mtr'), 8192],
     ['grok', createGrokAdapter('/usr/bin/grok'), 4096],
   ];
@@ -474,5 +473,45 @@ describe('argv-baked providers share a retained initial-prompt budget', () => {
       initialPrompt: undefined,
     });
     expect(args).not.toContain(over);
+  });
+});
+
+describe('cursor bakes Lark-sized opening prompts into argv', () => {
+  // Production 2026-11-28..30: every one of 170 typed cursor opening prompts
+  // was 9.9–19 KB of UTF-8 (CJK envelope + skill catalog), all past the old
+  // 8 KB budget, so each was typed for 26–31 s before Cursor opened its chat.
+  const cursor = createCursorAdapter('/usr/bin/cursor-agent');
+  const budget = cursor.maxInitialPromptArgBytes!;
+
+  it('keeps a ~19 KB alert-triage opening prompt on argv as one element', () => {
+    const card = '报警规则：sync_forum_es binlog 消费堆积，当前值 12345，阈值 1000。\n'.repeat(200);
+    const envelope = buildNewTopicPrompt(card, 'sess-cursor-argv', 'cursor');
+    expect(Buffer.byteLength(envelope, 'utf8')).toBeGreaterThan(19_000);
+
+    const defer = shouldDeferInitialPromptForArgLimit({
+      passesInitialPromptViaArgs: cursor.passesInitialPromptViaArgs === true,
+      prompt: envelope,
+      maxInitialPromptArgBytes: budget,
+    });
+    expect(defer).toBe(false);
+    const args = cursor.buildArgs({ sessionId: 'sess-cursor-argv', resume: false, initialPrompt: envelope });
+    expect(args.at(-1)).toBe(envelope);
+    expect(args.filter(arg => arg === envelope)).toHaveLength(1);
+  });
+
+  it('still types a prompt past its budget after startup', () => {
+    const over = '中'.repeat(Math.floor(budget / 3) + 1);
+    expect(shouldDeferInitialPromptForArgLimit({
+      passesInitialPromptViaArgs: true,
+      prompt: over,
+      maxInitialPromptArgBytes: budget,
+    })).toBe(true);
+  });
+
+  // Every launch layer passes the prompt on as its own argv element; Linux
+  // rejects the whole execve (E2BIG) once one element reaches MAX_ARG_STRLEN.
+  it('stays well below the per-argument kernel limit', () => {
+    const MAX_ARG_STRLEN = 32 * 4096;
+    expect(budget).toBeLessThanOrEqual(MAX_ARG_STRLEN / 2);
   });
 });

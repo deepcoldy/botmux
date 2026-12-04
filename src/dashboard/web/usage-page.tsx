@@ -4,7 +4,7 @@ import { useT } from './react-hooks.js';
 import { DashboardRequestError, requestJson } from './dashboard-api.js';
 import { usageAnalyticsQuery, usageDateRange, type UsagePageFilters, type UsagePreset } from './usage-filters.js';
 import { usageMetricNumber, usageMetricShare } from './usage-format.js';
-import type { UsageBreakdown, UsageReport } from '../usage-types.js';
+import type { UsageAgentProviderBreakdown, UsageBreakdown, UsageReport } from '../usage-types.js';
 
 type Bot = { larkAppId: string; botName?: string; name?: string };
 const buckets = ['inputTokens', 'cacheReadTokens', 'cacheCreateTokens', 'outputTokens'] as const;
@@ -27,9 +27,31 @@ function GroupTable({ rows, label }: { rows: UsageBreakdown[]; label: (id: strin
   </table>{!rows.length && <p className="usage-empty">{t('usage.empty')}</p>}</div>;
 }
 
+function AgentProviderTable({
+  rows,
+  botName,
+}: {
+  rows: UsageAgentProviderBreakdown[];
+  botName: (id: string) => string;
+}): React.JSX.Element {
+  const t = useT();
+  return <div className="usage-table-scroll"><table className="usage-table">
+    <thead><tr><th>{t('usage.bot')}</th><th>{t('usage.cli')}</th><th>{t('usage.provider')}</th><th>{t('usage.prompt')}</th><th>{t('usage.output')}</th><th>{t('usage.cacheRead')}</th><th>{t('usage.total')}</th><th>{t('usage.averageTpm')}</th><th>{t('usage.cacheShare')}</th><th>{t('usage.cost')}</th></tr></thead>
+    <tbody>{rows.map(row => <tr key={row.id}>
+      <th scope="row" title={row.bot}>{botName(row.bot)}</th>
+      <td title={row.cliId}>{row.cliId || t('usage.unknownCli')}</td>
+      <td title={row.provider}>{row.provider || t('usage.unknownProvider')}</td>
+      <td title={exact(row.inputTokens + row.cacheReadTokens + row.cacheCreateTokens)}>{count(row.inputTokens + row.cacheReadTokens + row.cacheCreateTokens)}</td>
+      <td title={exact(row.outputTokens)}>{count(row.outputTokens)}</td><td title={exact(row.cacheReadTokens)}>{count(row.cacheReadTokens)}</td>
+      <td title={exact(row.totalTokens)}><strong>{count(row.totalTokens)}</strong></td>
+      <td>{usageMetricNumber(row.averageTpm)}</td><td>{usageMetricShare(row.cacheReadShare)}</td><td>{money(row.costCny)}</td>
+    </tr>)}</tbody>
+  </table>{!rows.length && <p className="usage-empty">{t('usage.empty')}</p>}</div>;
+}
+
 export function UsagePage({ initialData, initialBots = [] }: { initialData?: UsageReport; initialBots?: Bot[] } = {}): React.JSX.Element {
   const t = useT();
-  const [draft, setDraft] = useState<UsagePageFilters>(() => ({ ...usageDateRange('7d'), bot: '', model: '' }));
+  const [draft, setDraft] = useState<UsagePageFilters>(() => ({ ...usageDateRange('7d'), bot: '', cliId: '', provider: '', model: '' }));
   const [query, setQuery] = useState(() => usageAnalyticsQuery(draft).toString());
   const [bots, setBots] = useState(initialBots);
   const [confirmed, setConfirmed] = useState(() => initialData ? { query, report: initialData } : undefined);
@@ -109,6 +131,8 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
   const summary = data?.summary;
   const stats = data?.coverage.ledgerMissing ? undefined : data?.metrics;
   const allBots = [...new Set([...bots.map(bot => bot.larkAppId), ...(data?.options.bots ?? []), ...(draft.bot ? [draft.bot] : [])])];
+  const allClis = [...new Set([...(data?.options.clis ?? []), ...(draft.cliId ? [draft.cliId] : [])])];
+  const allProviders = [...new Set([...(data?.options.providers ?? []), ...(draft.provider ? [draft.provider] : [])])];
   const allModels = [...new Set([...(data?.options.models ?? []), ...(draft.model ? [draft.model] : [])])];
   const max = Math.max(1, ...(data?.trend.map(row => row.totalTokens) ?? []));
   const metrics = [
@@ -139,6 +163,10 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
         <label htmlFor="usage-to">{t('usage.to')}<input id="usage-to" type="date" required value={draft.toDate} onChange={e => setDraft(old => ({ ...old, toDate: e.target.value }))} /></label>
         <label htmlFor="usage-bot">{t('usage.bot')}<select id="usage-bot" value={draft.bot} onChange={e => setDraft(old => ({ ...old, bot: e.target.value }))}>
           <option value="">{t('usage.allBots')}</option>{allBots.map(id => <option key={id} value={id}>{botName(id)}</option>)}</select></label>
+        <label htmlFor="usage-cli">{t('usage.cli')}<select id="usage-cli" value={draft.cliId ?? ''} onChange={e => setDraft(old => ({ ...old, cliId: e.target.value }))}>
+          <option value="">{t('usage.allClis')}</option>{allClis.map(id => <option key={id} value={id}>{id}</option>)}</select></label>
+        <label htmlFor="usage-provider">{t('usage.provider')}<select id="usage-provider" value={draft.provider ?? ''} onChange={e => setDraft(old => ({ ...old, provider: e.target.value }))}>
+          <option value="">{t('usage.allProviders')}</option>{allProviders.map(id => <option key={id} value={id}>{id}</option>)}</select></label>
         <label htmlFor="usage-model">{t('usage.model')}<select id="usage-model" value={draft.model} onChange={e => setDraft(old => ({ ...old, model: e.target.value }))}>
           <option value="">{t('usage.allModels')}</option>{allModels.map(id => <option key={id}>{id}</option>)}</select></label>
         <button type="submit" className="primary">{t('usage.apply')}</button>
@@ -192,7 +220,10 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
       </div></div> : <p className="usage-empty" data-usage-empty={loading ? 'loading' : error && !data ? 'error' : 'empty'}>{loading ? t('usage.loading') : error && !data ? t('usage.loadError') : t('usage.empty')}</p>}
     </section>
     {data && <><div className="usage-breakdowns"><section className="panel"><h2>{t('usage.byBot')}</h2><GroupTable rows={data.bots} label={botName} /></section>
+      <section className="panel"><h2>{t('usage.byProvider')}</h2><GroupTable rows={data.providers ?? []} label={id => id || t('usage.unknownProvider')} /></section></div>
+      <div className="usage-breakdowns"><section className="panel"><h2>{t('usage.byCli')}</h2><GroupTable rows={data.clis ?? []} label={id => id || t('usage.unknownCli')} /></section>
       <section className="panel"><h2>{t('usage.byModel')}</h2><GroupTable rows={data.models} label={id => id || t('usage.unknownModel')} /></section></div>
+      <section className="panel" data-usage-breakdown="agent-provider"><h2>{t('usage.byBotProvider')}</h2><AgentProviderTable rows={data.botProviders ?? []} botName={botName} /></section>
       <section className="panel"><h2>{t('usage.sessions')}</h2><p className="usage-hint">{t('usage.sessionHint', { shown: data.sessions.length, count: data.sessionCount })}</p>
         <div className="usage-table-scroll"><table className="usage-table"><thead><tr><th>{t('usage.session')}</th><th>{t('usage.bot')}</th><th>{t('usage.total')}</th><th>{t('usage.records')}</th></tr></thead>
           <tbody>{data.sessions.map(row => <tr key={`${row.bot}:${row.id}`}><th scope="row" title={row.id}>{row.title || row.id}</th><td>{botName(row.bot)}</td><td title={exact(row.totalTokens)}>{count(row.totalTokens)}</td><td>{row.records}</td></tr>)}</tbody></table>

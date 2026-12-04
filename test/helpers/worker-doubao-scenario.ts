@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path';
 import { afterEach } from 'vitest';
 import { spawnTsScript } from './ts-runner.js';
 import { privateTmuxEnv } from './private-tmux-env.js';
+import { cleanupPrivateTmuxRoot } from './private-tmux-cleanup.js';
 import { killWorkerTmuxSession } from './worker-tmux-session.js';
 import { writeFakeDoubaoTui } from './fake-doubao-tui.js';
 import { TmuxBackend } from '../../src/adapters/backend/tmux-backend.js';
@@ -37,14 +38,19 @@ afterEach(async () => {
   }
   child = undefined;
   if (sessionName) killWorkerTmuxSession(sessionName, tmuxEnv);
-  if (tmuxEnv) {
-    try { execFileSync('tmux', ['-L', 'botmux', 'kill-server'], { env: tmuxEnv, timeout: 3_000, stdio: 'ignore' }); }
-    catch { /* This test may not have started its private server. */ }
-  }
   sessionName = undefined;
-  tmuxEnv = undefined;
-  if (tmuxRoot) rmSync(tmuxRoot, { recursive: true, force: true });
+  // Route the private tmux root through the PR's fail-closed settled cleanup
+  // (pending-intent settle, three-state death probe, identity-checked reaping).
+  // It proves every server on the `botmux`/`default` sockets is dead before
+  // removing tmuxRoot; on any unproven state it keeps the root and returns
+  // errors, which we surface as a failing teardown instead of swallowing them
+  // with an empty catch and deleting a live server's socket directory.
+  if (tmuxRoot && tmuxEnv) {
+    const tmuxErrors = cleanupPrivateTmuxRoot(tmuxRoot, tmuxEnv, ['botmux', 'default']);
+    if (tmuxErrors.length) throw new Error(tmuxErrors.join('\n'));
+  }
   tmuxRoot = undefined;
+  tmuxEnv = undefined;
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
 });

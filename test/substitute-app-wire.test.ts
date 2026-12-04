@@ -1,17 +1,36 @@
 import { expect, it, vi } from 'vitest';
-const { request, message } = vi.hoisted(() => {
-  const message = { message_id: 'om_probe', chat_id: 'oc_probe', message_type: 'text', content: '{"text":"@_user_1 hi"}', mentions: [{ key: '@_user_1', id: { open_id: 'ou_scoped' } }] };
-  const request = vi.fn(async ({ params }: any) => ({ code: 0, data: { items: [{
-    message_id: message.message_id, chat_id: message.chat_id, msg_type: 'text', body: { content: message.content },
-    mentions: [{ key: '@_user_1', name: 'External bot', id: params?.user_id_type ? 'cli_external' : 'ou_scoped', id_type: params?.user_id_type ? 'app_id' : 'open_id' }],
-  }] } }));
-  return { request, message };
-});
+
+const message = {
+  message_id: 'om_probe',
+  chat_id: 'oc_probe',
+  message_type: 'text',
+  content: '{"text":"@_user_1 hi"}',
+  mentions: [{ key: '@_user_1', id: { open_id: 'ou_scoped' } }],
+};
+const request = vi.fn(async ({ params }: any) => ({
+  code: 0,
+  data: {
+    items: [{
+      message_id: message.message_id,
+      chat_id: message.chat_id,
+      msg_type: 'text',
+      body: { content: message.content },
+      mentions: [{
+        key: '@_user_1',
+        name: 'External bot',
+        id: params?.user_id_type ? 'cli_external' : 'ou_scoped',
+        id_type: params?.user_id_type ? 'app_id' : 'open_id',
+      }],
+    }],
+  },
+}));
+
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '/tmp/botmux-app-wire-test' } } }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock('../src/utils/user-token.js', () => ({ resolveUserToken: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ loadBotConfigs: () => [], getBotClient: () => ({ request }) }));
+vi.mock('../src/bot-registry.js', () => ({ loadBotConfigs: () => [], getBotClient: () => ({ request: (args: any) => request(args) }) }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {}, LoggerLevel: { error: 4 } }));
+
 import { getMessageDetail } from '../src/im/lark/client.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from '../src/im/lark/substitute-app-mentions.js';
 
