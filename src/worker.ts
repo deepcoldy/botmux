@@ -620,7 +620,7 @@ import {
   isStructuredBridgeLifecycleBlockingCli,
 } from './services/structured-bridge-clis.js';
 import { hasAppRunnerOscControlChannel, hasStructuredBridgeTurnTerminal } from './services/turn-terminal-capability.js';
-import { baselineCursorTranscript, drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid } from './services/cursor-transcript.js';
+import { baselineCursorTranscript, cursorChatIdFromTranscriptPath, drainCursorTranscript, findCursorChatBySessionMarker, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid } from './services/cursor-transcript.js';
 import { startCursorCot, stopAllCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
 import { KimiActivityObserver } from './services/kimi-cot.js';
@@ -22044,6 +22044,13 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     rolloutPath = antigravityRecoveryAttachPath(rolloutPath);
   }
   codexBridgeRolloutPath = rolloutPath;
+  // The transcript path already names the chat. Start the thinking reader
+  // here: a reattached Cursor session otherwise waits for the next write,
+  // and a denied fd table may never have produced a pid→store.db hit.
+  if (structuredBridgeIs('cursor')) {
+    const chatId = cursorChatIdFromTranscriptPath(rolloutPath);
+    if (chatId) ensureCursorCotReader(chatId);
+  }
   codexBridgeUnprovenSession = undefined;
   codexSubagentLimitTracker.clear();
   if (typeof clearCodexCapacityMonitor === 'function') clearCodexCapacityMonitor();
@@ -22504,6 +22511,10 @@ function armCursorCotForTurn(): void {
     const pid = (backend as { cliPid?: number } | null)?.cliPid ?? backend?.getChildPid?.();
     if (pid) chatId = findCursorChatIdByPid(findLaunchedCliPid(pid, 'cursor') ?? pid);
   }
+  if (!chatId && codexBridgeRolloutPath && typeof cursorChatIdFromTranscriptPath === 'function') {
+    chatId = cursorChatIdFromTranscriptPath(codexBridgeRolloutPath);
+  }
+  if (!chatId && typeof cursorChatFromSessionMarker === 'function') chatId = cursorChatFromSessionMarker()?.chatId;
   if (!chatId) return;
   ensureCursorCotReader(chatId);
 }
@@ -34115,6 +34126,26 @@ function observeZcodeCliSessionId(): void {
 /** The spawn whose Cursor process names this session's chat: set when that
  *  spawn arms its chat id observer. */
 let cursorChatSpawn: { generation: number; backend: SessionBackend } | undefined;
+let cursorFdDenialLogged = false;
+let cursorMarkerMissLogged = false;
+
+/** Cursor inside a user namespace hides store.db from /proc. The opening
+ *  prompt still names this botmux session in the project transcript. */
+function cursorChatFromSessionMarker(): { chatId: string; path: string } | undefined {
+  const pid = currentCursorObservedPid();
+  const denial = pid && typeof processOpenFilesDenial === 'function' ? processOpenFilesDenial(pid) : undefined;
+  if (!denial || !sessionId || !lastInitConfig?.workingDir) return undefined;
+  if (!cursorFdDenialLogged) {
+    cursorFdDenialLogged = true;
+    log(`Cursor chat discovery: pid ${pid} fd table ${denial.code} at ${denial.stage}; trying the session marker`);
+  }
+  const found = findCursorChatBySessionMarker(sessionId, lastInitConfig.workingDir);
+  if (!found && !cursorMarkerMissLogged) {
+    cursorMarkerMissLogged = true;
+    log(`Cursor chat discovery: session marker did not identify a unique chat for ${sessionId}`);
+  }
+  return found;
+}
 
 /** The chat this spawn generation's Cursor process was seen holding, by the
  *  spawn observer or by the bridge ticker's late attach, whichever came first. */
@@ -34178,10 +34209,20 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
     // store.db. Probe the pid the transcript bridge uses: launch-layer
     // resolution rewires backend.cliPid to the payload.
     const realPid = currentCursorObservedPid() ?? pid;
-    const chatId = findCursorChatIdByPid(realPid);
+    let chatId = findCursorChatIdByPid(realPid);
+    // A denied fd table never opens store.db to us. Retry the transcript
+    // marker on the fast cadence, then on the same backoff as an empty probe.
+    let viaMarker = false;
+    if (!chatId && emptyProbes % 10 === 0 && typeof cursorChatFromSessionMarker === 'function') {
+      chatId = cursorChatFromSessionMarker()?.chatId;
+      viaMarker = Boolean(chatId);
+    }
     if (chatId) {
-      if (!recordObservedCursorChatId(chatId, `via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label})`)) return;
-      // The chat's store exists now: start the session-long thinking reader,
+      const source = viaMarker
+        ? `via session marker (${label})`
+        : `via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label})`;
+      if (!recordObservedCursorChatId(chatId, source)) return;
+      // The chat id is known: start the session-long thinking reader,
       // covering the argv-baked first turn (which never enters flushPending).
       ensureCursorCotReader(chatId);
       // Bind the transcript bridge the moment the chat is known, so a

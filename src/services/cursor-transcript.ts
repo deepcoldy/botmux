@@ -62,9 +62,9 @@
  *
  * Pure I/O. Attribution belongs in CodexBridgeQueue.
  */
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { JsonlCursor } from './jsonl-cursor.js';
 import {
@@ -76,6 +76,9 @@ import { listProcessOpenFiles } from '../utils/process-open-files.js';
 
 const CHAT_ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const CURSOR_STORE_DB_PATH_RE = new RegExp(`/\\.cursor/chats/[^/]+/(${CHAT_ID_RE})/store\\.db(-wal|-shm)?$`, 'i');
+const CURSOR_TRANSCRIPT_PATH_RE = new RegExp(`/agent-transcripts/(${CHAT_ID_RE})/\\1\\.jsonl$`, 'i');
+const SESSION_ID_MARKER_RE = /<session_id>([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})<\/session_id>/i;
+const MARKER_HEAD_BYTES = 256 * 1024;
 
 /** Default `~/.cursor/projects` root. Overridable by callers (tests) so the
  *  scan doesn't depend on a real home directory. */
@@ -145,6 +148,61 @@ export function findCursorTranscriptByPid(
   if (!chatId) return undefined;
   const path = findCursorTranscriptByChatId(chatId, projectsRoot);
   return path ? { path, chatId } : undefined;
+}
+
+/** Chat id encoded in `.../agent-transcripts/<chatId>/<chatId>.jsonl`. */
+export function cursorChatIdFromTranscriptPath(path: string): string | undefined {
+  return CURSOR_TRANSCRIPT_PATH_RE.exec(path)?.[1];
+}
+
+/** Cursor names the project directory from the real cwd: drop the leading
+ *  slash and turn the remaining slashes into dashes. */
+export function cursorProjectSlug(cwd: string): string {
+  let abs = resolve(cwd);
+  try { abs = realpathSync(abs); } catch { /* the path may not exist yet */ }
+  return abs.replace(/^\/+/, '').replaceAll('/', '-');
+}
+
+function transcriptHead(path: string): string | undefined {
+  let fd: number;
+  try { fd = openSync(path, 'r'); } catch { return undefined; }
+  try {
+    const buf = Buffer.alloc(MARKER_HEAD_BYTES);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    try { closeSync(fd); } catch { /* already closed */ }
+  }
+}
+
+/** Locate this botmux session's Cursor chat when the process fd table cannot
+ *  be read. The opening prompt carries `<session_id>`, and Cursor writes that
+ *  into the project transcript before it is visible through store.db. More
+ *  than one match is not a safe identity, so it returns nothing. */
+export function findCursorChatBySessionMarker(
+  sessionId: string,
+  cwd: string,
+  projectsRoot: string = cursorProjectsRoot(),
+): { chatId: string; path: string } | undefined {
+  if (!new RegExp(`^${CHAT_ID_RE}$`, 'i').test(sessionId)) return undefined;
+  const dir = join(projectsRoot, cursorProjectSlug(cwd), 'agent-transcripts');
+  if (!existsSync(dir)) return undefined;
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return undefined; }
+  const wanted = sessionId.toLowerCase();
+  const chatName = new RegExp(`^${CHAT_ID_RE}$`, 'i');
+  let found: { chatId: string; path: string } | undefined;
+  for (const name of names) {
+    if (!chatName.test(name)) continue;
+    const path = join(dir, name, `${name}.jsonl`);
+    const marker = SESSION_ID_MARKER_RE.exec(transcriptHead(path) ?? '')?.[1]?.toLowerCase();
+    if (marker !== wanted) continue;
+    if (found) return undefined;
+    found = { chatId: name, path };
+  }
+  return found;
 }
 
 export interface CursorDrainResult {

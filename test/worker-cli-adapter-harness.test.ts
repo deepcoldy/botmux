@@ -377,6 +377,18 @@ describe('Cursor CoT wiring', () => {
 
     const otherCli = run({ lastInitConfig: { cliId: 'codex' }, lastSpawnEffectiveCliSessionId: 'chat-x' });
     expect(otherCli.ensureCursorCotReader).not.toHaveBeenCalled();
+
+    const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+    const fromPath = run({
+      codexBridgeRolloutPath: `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`,
+      cursorChatIdFromTranscriptPath: (transcript: string) => transcript.match(/agent-transcripts\/([0-9a-f-]{36})\//)?.[1],
+    });
+    expect(fromPath.ensureCursorCotReader).toHaveBeenCalledWith(chatId);
+
+    const fromMarker = run({
+      cursorChatFromSessionMarker: () => ({ chatId: 'chat-marker', path: '/tmp/chat.jsonl' }),
+    });
+    expect(fromMarker.ensureCursorCotReader).toHaveBeenCalledWith('chat-marker');
   });
 });
 

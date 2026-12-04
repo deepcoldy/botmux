@@ -31,9 +31,12 @@ function makeScheduler() {
 function harness(opts: {
   procs: Record<number, Proc>;
   backend: { getChildPid: () => number | null; cliPid?: number };
+  /** When set, the fd table is denied and the session-marker lookup is live. */
+  marker?: { chatId: string; path: string } | null;
 }) {
   const scheduler = makeScheduler();
   const persistCliSessionId = vi.fn();
+  const findCursorChatBySessionMarker = vi.fn(() => opts.marker ?? undefined);
   const scope: Record<string, unknown> = {
     lastInitConfig: { cliId: 'cursor' },
     lastSpawnEffectiveResume: false,
@@ -60,10 +63,21 @@ function harness(opts: {
     log: vi.fn(),
     setTimeout: scheduler.setTimeout,
   };
+  if (opts.marker !== undefined) {
+    scope.processOpenFilesDenial = () => ({ code: 'EACCES', stage: 'readlink' });
+    scope.sessionId = '0abd9031-96ef-4cda-8095-1ea4e27df20e';
+    scope.lastInitConfig = { cliId: 'cursor', workingDir: '/data00/home/boming.zhang/botmux-cursor' };
+    scope.findCursorChatBySessionMarker = findCursorChatBySessionMarker;
+    scope.cursorFdDenialLogged = false;
+    scope.cursorMarkerMissLogged = false;
+  }
   scope.currentCursorObservedPid = loadWorkerFunction('currentCursorObservedPid', scope);
   scope.recordObservedCursorChatId = loadWorkerFunction('recordObservedCursorChatId', scope);
+  if (opts.marker !== undefined) {
+    scope.cursorChatFromSessionMarker = loadWorkerFunction('cursorChatFromSessionMarker', scope);
+  }
   const observe = loadWorkerFunction<(pid: number, label?: string) => void>('observeCursorCliSessionId', scope);
-  return { observe, scheduler, persistCliSessionId, scope };
+  return { observe, scheduler, persistCliSessionId, findCursorChatBySessionMarker, scope };
 }
 
 const scopedCursorTree = (): Record<number, Proc> => ({
@@ -239,6 +253,47 @@ describe('observeCursorCliSessionId after its first 30 s', () => {
     expect(persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
     expect(scope.ensureCursorCotReader).not.toHaveBeenCalled();
     expect(scheduler.pending()).toBe(0);
+  });
+
+  it('persists the session-marker chat when the fd table is denied', () => {
+    const procs = scopedCursorTree();
+    delete procs[CURSOR]!.chatId;
+    const backend = { getChildPid: () => PANE, cliPid: CURSOR };
+    const markerPath = `/home/u/.cursor/projects/slug/agent-transcripts/${CHAT}/${CHAT}.jsonl`;
+    const { observe, scheduler, persistCliSessionId, findCursorChatBySessionMarker, scope } = harness({
+      procs,
+      backend,
+      marker: { chatId: CHAT, path: markerPath },
+    });
+
+    observe(PANE);
+    scheduler.runNext();
+
+    expect(findCursorChatBySessionMarker).toHaveBeenCalledWith(
+      '0abd9031-96ef-4cda-8095-1ea4e27df20e',
+      '/data00/home/boming.zhang/botmux-cursor',
+    );
+    expect(persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(scope.ensureCursorCotReader).toHaveBeenCalledWith(CHAT);
+    expect(scope.log).toHaveBeenCalledWith(expect.stringContaining('via session marker'));
+    expect(scheduler.pending()).toBe(0);
+  });
+
+  it('keeps polling when the denied fd table has no unique session marker', () => {
+    const procs = scopedCursorTree();
+    delete procs[CURSOR]!.chatId;
+    const backend = { getChildPid: () => PANE, cliPid: CURSOR };
+    const { observe, scheduler, persistCliSessionId, findCursorChatBySessionMarker } = harness({
+      procs,
+      backend,
+      marker: null,
+    });
+
+    observe(PANE);
+    scheduler.runNext();
+    expect(persistCliSessionId).not.toHaveBeenCalled();
+    expect(findCursorChatBySessionMarker).toHaveBeenCalledOnce();
+    expect(scheduler.pending()).toBe(1);
   });
 });
 

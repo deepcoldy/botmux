@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
-import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
+import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync, symlinkSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -10,6 +10,9 @@ import {
   baselineCursorTranscript,
   drainCursorTranscript,
   cursorChatIdFromStoreDbPath,
+  cursorChatIdFromTranscriptPath,
+  cursorProjectSlug,
+  findCursorChatBySessionMarker,
   findCursorChatIdByPid,
   findCursorTranscriptByChatId,
   findCursorTranscriptByPid,
@@ -76,6 +79,73 @@ describe('cursorChatIdFromStoreDbPath', () => {
     expect(cursorChatIdFromStoreDbPath('/home/u/.cursor/projects/foo/repo.json')).toBeUndefined();
     // Right shape but not under .cursor/chats — reject to avoid false positives.
     expect(cursorChatIdFromStoreDbPath(`/tmp/chats/h/${chatId}/store.db`)).toBeUndefined();
+  });
+});
+
+describe('cursor chat discovery without a readable fd table', () => {
+  const sessionId = '0abd9031-96ef-4cda-8095-1ea4e27df20e';
+  const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+  const otherChatId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+
+  it('reads the chat id from an agent-transcript path', () => {
+    const transcript = `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`;
+    expect(cursorChatIdFromTranscriptPath(transcript)).toBe(chatId);
+    expect(cursorChatIdFromTranscriptPath(`/tmp/${chatId}.jsonl`)).toBeUndefined();
+    expect(cursorChatIdFromTranscriptPath(
+      `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/other.jsonl`,
+    )).toBeUndefined();
+  });
+
+  it('names the project slug from the real cwd', () => {
+    const root = mkdtempSync(join(dir, 'slug-'));
+    const real = join(root, 'real-cwd');
+    mkdirSync(real);
+    const link = join(root, 'link-cwd');
+    symlinkSync(real, link);
+    expect(cursorProjectSlug(link)).toBe(cursorProjectSlug(real));
+    expect(cursorProjectSlug(real)).toBe(resolve(real).replace(/^\/+/, '').replaceAll('/', '-'));
+  });
+
+  function writeTranscript(projects: string, cwd: string, id: string, body: string): string {
+    const folder = join(projects, cursorProjectSlug(cwd), 'agent-transcripts', id);
+    mkdirSync(folder, { recursive: true });
+    const transcript = join(folder, `${id}.jsonl`);
+    writeFileSync(transcript, body);
+    return transcript;
+  }
+
+  it('matches the unique session marker in the transcript head', () => {
+    const projects = join(dir, 'projects');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd);
+    const transcript = writeTranscript(
+      projects,
+      cwd,
+      chatId,
+      line(userMsg(`hello <session_id>${sessionId}</session_id>`)),
+    );
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects)).toEqual({ chatId, path: transcript });
+    expect(findCursorChatBySessionMarker(sessionId.toUpperCase(), cwd, projects)?.chatId).toBe(chatId);
+    expect(findCursorChatBySessionMarker('not-a-uuid', cwd, projects)).toBeUndefined();
+    expect(findCursorChatBySessionMarker('ffffffff-1111-4222-8333-444455556666', cwd, projects)).toBeUndefined();
+  });
+
+  it('refuses two transcripts that carry the same session marker', () => {
+    const projects = join(dir, 'projects');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd);
+    const body = line(userMsg(`<session_id>${sessionId}</session_id>`));
+    writeTranscript(projects, cwd, chatId, body);
+    writeTranscript(projects, cwd, otherChatId, body);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects)).toBeUndefined();
+  });
+
+  it('ignores a session marker past the first 256KB', () => {
+    const projects = join(dir, 'projects');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd);
+    writeTranscript(projects, cwd, chatId, `${'x'.repeat(256 * 1024)}<session_id>${sessionId}</session_id>`);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects)).toBeUndefined();
   });
 });
 
