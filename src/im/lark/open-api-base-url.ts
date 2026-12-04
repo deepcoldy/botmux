@@ -72,3 +72,43 @@ export interface OpenApiBaseUrlLayers {
 export function resolveOpenApiBaseUrl(brand: OpenApiBaseUrlBrand, layers: OpenApiBaseUrlLayers = {}): string {
   return layers.bot ?? layers.env ?? layers.user ?? layers.platform ?? DEFAULT_OPEN_API_BASE_URLS[brand];
 }
+
+export function isOfficialOpenApiOrigin(origin: string): boolean {
+  return origin === DEFAULT_OPEN_API_BASE_URLS.feishu || origin === DEFAULT_OPEN_API_BASE_URLS.lark;
+}
+
+/**
+ * Actionable error for the currently-unsupported `clientAssertion` + custom
+ * OpenAPI base combination. The Lark SDK maps the official domains to separate
+ * accounts.* OAuth bases and derives the assertion aud from them; a private
+ * gateway needs an explicit `oauthBaseUrl` plus matching aud/provider, which
+ * the config model does not provide yet. Fail at the config/startup boundary
+ * instead of reaching the SDK's runtime "oauthBaseUrl is not configured" or a
+ * token-domain/scope-domain mismatch.
+ */
+export const CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE =
+  'clientAssertion（无密钥客户端断言）暂不支持与自定义 OpenAPI 基址组合：' +
+  '断言令牌的 OAuth 基址（oauthBaseUrl）与 audience 链路目前仅适配官方域名（open.feishu.cn / open.larksuite.com），' +
+  '私有网关需另行适配。请改用 larkAppId/larkAppSecret 凭证，或移除该 Bot 的自定义 OpenAPI 基址。';
+
+/**
+ * Whether a bot using an active clientAssertion credential is pointed at a
+ * non-official OpenAPI origin (private gateway / loopback proxy). Invalid
+ * base strings are left to the strict OpenAPI base validation to reject.
+ */
+export function isUnsupportedClientAssertionBaseCombo(clientAssertionActive: boolean, openApiBaseUrl?: unknown): boolean {
+  if (!clientAssertionActive) return false;
+  if (typeof openApiBaseUrl !== 'string' || !openApiBaseUrl.trim()) return false;
+  try {
+    return !isOfficialOpenApiOrigin(normalizeOpenApiBaseUrl(openApiBaseUrl));
+  } catch {
+    return false;
+  }
+}
+
+/** Throws {@link CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE} for the unsupported combo. */
+export function assertClientAssertionCustomBaseSupported(input: { clientAssertionActive: boolean; openApiBaseUrl?: unknown }): void {
+  if (isUnsupportedClientAssertionBaseCombo(input.clientAssertionActive, input.openApiBaseUrl)) {
+    throw new Error(CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE);
+  }
+}

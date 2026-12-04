@@ -1,6 +1,8 @@
 import './helpers/require-fenced-data-dir.js';
 import { describe, expect, it } from 'vitest';
 import {
+  assertClientAssertionCustomBaseSupported,
+  isUnsupportedClientAssertionBaseCombo,
   normalizeOpenApiBaseUrl,
   resolveOpenApiBaseUrl,
 } from '../src/im/lark/open-api-base-url.js';
@@ -59,5 +61,39 @@ describe('resolveOpenApiBaseUrl', () => {
     expect(resolveOpenApiBaseUrl('lark', { user: 'https://open-api.example.com' })).toBe('https://open-api.example.com');
     expect(resolveOpenApiBaseUrl('feishu')).toBe('https://open.feishu.cn');
     expect(resolveOpenApiBaseUrl('lark')).toBe('https://open.larksuite.com');
+  });
+});
+
+describe('clientAssertion + custom OpenAPI base combo guard', () => {
+  it('allows when no assertion credential is active', () => {
+    expect(isUnsupportedClientAssertionBaseCombo(false, 'https://open-api.example.com')).toBe(false);
+    expect(() => assertClientAssertionCustomBaseSupported({
+      clientAssertionActive: false,
+      openApiBaseUrl: 'https://open-api.example.com',
+    })).not.toThrow();
+  });
+
+  it('allows an active assertion with no base or an official origin', () => {
+    expect(isUnsupportedClientAssertionBaseCombo(true, undefined)).toBe(false);
+    expect(isUnsupportedClientAssertionBaseCombo(true, '')).toBe(false);
+    expect(isUnsupportedClientAssertionBaseCombo(true, 'https://open.feishu.cn')).toBe(false);
+    expect(isUnsupportedClientAssertionBaseCombo(true, 'https://open.larksuite.com')).toBe(false);
+    expect(() => assertClientAssertionCustomBaseSupported({
+      clientAssertionActive: true,
+      openApiBaseUrl: 'https://open.feishu.cn',
+    })).not.toThrow();
+  });
+
+  it('rejects an active assertion pointed at a private gateway or loopback origin', () => {
+    expect(isUnsupportedClientAssertionBaseCombo(true, 'https://open-api.example.com')).toBe(true);
+    expect(isUnsupportedClientAssertionBaseCombo(true, 'http://127.0.0.1:37009')).toBe(true);
+    expect(() => assertClientAssertionCustomBaseSupported({
+      clientAssertionActive: true,
+      openApiBaseUrl: 'https://open-api.example.com',
+    })).toThrow(/clientAssertion.*自定义 OpenAPI 基址/);
+  });
+
+  it('leaves malformed base strings to the strict OpenAPI URL validation', () => {
+    expect(isUnsupportedClientAssertionBaseCombo(true, 'not a url')).toBe(false);
   });
 });

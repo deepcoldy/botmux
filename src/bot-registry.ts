@@ -74,7 +74,8 @@ import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/m
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-runtime-hosts.js';
-import { assertLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { assertClientAssertionCustomBaseSupported } from './im/lark/open-api-base-url.js';
+import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS } from './core/passthrough-commands.js';
@@ -3088,6 +3089,12 @@ export function registerBot(cfg: BotConfig): BotState {
   }
   registerCodexInstanceBot(cfg);
   const nativeSubagentRuntimeState = settleNativeSubagentRuntimeState(cfg);
+  // clientAssertion 的 SDK OAuth/aud 链仅适配官方域名；自定义基址组合在配置
+  // 边界明确拒绝（见 open-api-base-url.ts），避免运行时 oauthBaseUrl 缺失。
+  assertClientAssertionCustomBaseSupported({
+    clientAssertionActive: !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    openApiBaseUrl: cfg.openApiBaseUrl,
+  });
   const openApiBaseUrl = sdkDomain(normalizeBrand(cfg.brand), cfg.openApiBaseUrl);
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
   const state: BotState = {
@@ -3363,6 +3370,10 @@ const detachedLarkLogger = {
 };
 
 export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl'>): LarkClient {
+  assertClientAssertionCustomBaseSupported({
+    clientAssertionActive: !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    openApiBaseUrl: cfg.openApiBaseUrl,
+  });
   const { Client } = larkSdk();
   const client = new Client({
     appId: cfg.larkAppId,

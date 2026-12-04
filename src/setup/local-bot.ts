@@ -2,6 +2,7 @@ import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
+import { CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE, isUnsupportedClientAssertionBaseCombo } from '../im/lark/open-api-base-url.js';
 
 /**
  * Persisted local bots: a fleet entry with no Feishu app.
@@ -169,6 +170,12 @@ export async function findInvalidFleetCredentials(
         appId: rawAppId.trim(),
         reason: 'clientAssertion 配置非法：必须是 { command: string, args?: string[] } 或 { tsp: { psm: string, ... } }',
       });
+      continue;
+    }
+    // clientAssertion 的 OAuth/aud 链仅适配官方域名；自定义 OpenAPI 基址组合
+    // 尚未适配 oauthBaseUrl，启动预检直接拒绝并给出可操作原因（R13）。
+    if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, bot.openApiBaseUrl)) {
+      invalid.push({ appId: rawAppId.trim(), reason: CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE });
       continue;
     }
     if (botSkipsFeishuCredentialCheck(bot)) continue;
