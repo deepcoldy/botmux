@@ -3826,6 +3826,12 @@ describe('Bridge final_output delivery (P2 retry)', () => {
   describe('automatic reply footer recipients across delivery sources', () => {
     const target = { mode: 'thread', rootMessageId: 'om_root' } as const;
 
+    // bindReportRoot stubs BOTMUX_CORE_ONLY so the dispatch binding secret lives
+    // inside the fenced data dir (the non-core-only path anchors at
+    // dirname(dataDir), whose parent can be owned by another user on shared
+    // self-hosted runners and trip the secure-host ownership check).
+    afterEach(() => { vi.unstubAllEnvs(); });
+
     it.each([
       { source: 'bot handoff actor', isBot: true },
       { source: 'human handoff actor', isBot: false },
@@ -4255,6 +4261,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     });
 
     async function bindReportRoot() {
+      vi.stubEnv('BOTMUX_CORE_ONLY', '1');
       const { createDispatchReportBinding, loadOrCreateDispatchReportBindingSecret } = await import('../src/core/dispatch-report-binding.js');
       const reportBinding = createDispatchReportBinding(loadOrCreateDispatchReportBindingSecret(config.session.dataDir), {
         dispatchRoot: 'om_root', targetLarkAppId: 'cli_orchestrator', targetSessionId: 'session-orchestrator',
