@@ -123,10 +123,9 @@ import { config } from '../src/config.js';
 import { buildExternalEventApplicationContext, buildExternalEventCodexAppContexts, buildExternalEventDataContext, buildExternalEventVisibleText, buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
 import { setBotLookup, setDefaultLocale, t } from '../src/i18n/index.js';
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { BOTMUX_SHELL_HINTS, buildBotmuxShellHints, buildBotmuxSystemPromptText, feishuReplyPresentationGuidance, needsFollowUpSessionIdMarker } from '../src/adapters/cli/shared-hints.js';
 import { defaultReplyDeliveryFor } from '../src/core/reply-delivery.js';
-import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
-import { escapeXmlTagLikeTokens } from '../src/utils/xml.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { rmSync } from 'node:fs';
 import { writeManagerClaim } from '../src/services/chat-manager-state.js';
@@ -165,16 +164,36 @@ describe('buildNewTopicPrompt', () => {
     expect(prompt).not.toContain('botmux send');
   });
 
-  it('should include heredoc guidance for non-Claude CLIs', () => {
-    const prompt = buildNewTopicPrompt('hello', SESSION_ID, 'codex');
-    expect(prompt).toContain("botmux send <<'EOF'");
-    expect(prompt).not.toContain("botmux send &lt;&lt;'EOF'");
-    expect(prompt).toContain('第一行');
-    expect(prompt).toContain('第二行');
-    expect(prompt).toContain('botmux send "第一行\\n第二行"');
-    expect(prompt).toContain('字面量');
-    expect(prompt).toContain('JSON.stringify');
-    expect(prompt).toContain('--content-file');
+  it('should include heredoc and shell-quoting guidance for non-Claude CLIs', () => {
+    for (const cliId of ['codex', 'antigravity'] as const) {
+      const prompt = buildNewTopicPrompt('hello', SESSION_ID, cliId);
+      expect(prompt).toContain("botmux send '消息内容'");
+      expect(prompt).not.toContain('botmux send "消息内容"');
+      expect(prompt).toContain("botmux send <<'EOF'");
+      expect(prompt).not.toContain("botmux send &lt;&lt;'EOF'");
+      expect(prompt).toContain('第一行');
+      expect(prompt).toContain('第二行');
+      expect(prompt).toContain('反引号');
+      expect(prompt).toContain('botmux send "..."');
+      expect(prompt).toContain('botmux send "第一行\\n第二行"');
+      expect(prompt).toContain('字面量');
+      expect(prompt).toContain('JSON.stringify');
+      expect(prompt).toContain('--content-file');
+    }
+
+    const traexZh = buildNewTopicPrompt(
+      'hello', SESSION_ID, 'traex', undefined, undefined, undefined, undefined, undefined, undefined, 'zh', undefined,
+      { traexRpcContextEnabled: true },
+    );
+    expect(traexZh).toContain('反引号/`$`');
+    expect(traexZh).toContain('禁止把反引号/`$` 放进双引号参数');
+
+    const traexEn = buildNewTopicPrompt(
+      'hello', SESSION_ID, 'traex', undefined, undefined, undefined, undefined, undefined, undefined, 'en', undefined,
+      { traexRpcContextEnabled: true },
+    );
+    expect(traexEn).toContain('backticks/`$`');
+    expect(traexEn).toContain('never put backticks/`$` inside double quotes');
   });
 
   it('tells non-injecting CLIs to silently obey hidden launch context and answer only user_message', () => {
@@ -500,44 +519,35 @@ describe('botmux routing prose XML boundaries', () => {
   });
 });
 
-describe('local-address rule placement', () => {
-  // The rules ride only for a bot that turned on BotConfig.hideLocalAddresses.
-  it.each(['zh', 'en'] as const)('states the full rule once per session and a one-line reminder per turn (%s)', locale => {
+describe('local-address prompt rule removed', () => {
+  // The prompt-based "never put host paths / local addresses in replies" rule
+  // was removed by maintainer decision: address handling is enforced by the
+  // deterministic output policy (local-address-policy) instead of prompt text.
+  // Pin that the old copy no longer reaches any prompt surface, even for a bot
+  // whose hideLocalAddresses resolver reports enabled.
+  const OLD_RULE_FRAGMENTS: Record<string, string[]> = {
+    zh: ['无法访问开发机文件或本机服务', '回复里不要放开发机路径'],
+    en: ['cannot access files or services on the development host', 'Keep host paths, file URIs and local service addresses out of replies'],
+  };
+  it.each(['zh', 'en'] as const)('injects no local-address rule anywhere (%s)', locale => {
     const restore = setHideLocalAddressesResolver(app => app === 'app_hides');
     try {
-      const rule = t('ai.routing.no_local_addresses', undefined, locale);
-      const reminder = t('ai.followup.no_local_addresses', undefined, locale);
-      expect(buildBotmuxSystemPromptText({ locale, hideLocalAddresses: true, cliId: 'claude-code' })).toContain(rule);
+      const fragments = OLD_RULE_FRAGMENTS[locale];
+      const systemPrompt = buildBotmuxSystemPromptText({ locale, cliId: 'claude-code' });
+      const shellHints = buildBotmuxShellHints(locale).join('\n');
       const opening = buildNewTopicPrompt('hello', 'sid-rule', 'codex', undefined, undefined, undefined, undefined, undefined,
         undefined, locale, undefined, { larkAppId: 'app_hides' });
-      expect(opening).toContain(escapeXmlTagLikeTokens(rule));
       const followUp = buildFollowUpContent('hello', 'sid-rule', { locale, larkAppId: 'app_hides' });
-      expect(followUp).toContain(reminder);
-      expect(followUp).not.toContain(rule);
-      expect(reminder.length * 2).toBeLessThan(rule.length);
-    } finally { restore(); }
-  });
-
-  it.each(['zh', 'en'] as const)('injects neither rule for a bot that has not turned it on (%s)', locale => {
-    const restore = setHideLocalAddressesResolver(app => app === 'app_hides');
-    try {
-      const rule = t('ai.routing.no_local_addresses', undefined, locale);
-      const reminder = t('ai.followup.no_local_addresses', undefined, locale);
-      expect(buildBotmuxSystemPromptText({ locale, hideLocalAddresses: undefined, cliId: 'claude-code' })).not.toContain(rule);
-      expect(buildBotmuxShellHints(locale).join('\n')).not.toContain(escapeXmlTagLikeTokens(rule));
-      const opening = buildNewTopicPrompt('hello', 'sid-rule', 'codex', undefined, undefined, undefined, undefined, undefined,
-        undefined, locale, undefined, { larkAppId: 'app_default' });
-      expect(opening).not.toContain(escapeXmlTagLikeTokens(rule));
-      expect(opening).toContain(t('ai.followup.feishu_safe_emphasis', undefined, locale));
-      expect(buildBotmuxSystemPromptText({ locale, hideLocalAddresses: undefined, cliId: 'claude-code' }))
-        .toContain(t('ai.followup.feishu_safe_emphasis', undefined, locale));
-      for (const larkAppId of ['app_default', undefined]) {
-        const followUp = buildFollowUpContent('hello', 'sid-rule', { locale, larkAppId });
-        expect(followUp).not.toContain('<botmux_formatting>');
-        expect(followUp).not.toContain(t('ai.followup.feishu_safe_emphasis', undefined, locale));
-        expect(followUp).not.toContain(reminder);
+      const guidance = feishuReplyPresentationGuidance(locale);
+      for (const fragment of fragments) {
+        expect(systemPrompt).not.toContain(fragment);
+        expect(shellHints).not.toContain(fragment);
+        expect(opening).not.toContain(fragment);
+        expect(followUp).not.toContain(fragment);
+        expect(guidance).not.toContain(fragment);
       }
-      expect(feishuReplyPresentationGuidance(locale)).toBe(t('ai.followup.feishu_safe_emphasis', undefined, locale));
+      // The per-turn formatting guidance keeps its remaining safe-emphasis line.
+      expect(guidance).toBe(t('ai.followup.feishu_safe_emphasis', undefined, locale));
     } finally { restore(); }
   });
 });
@@ -1379,7 +1389,7 @@ describe('replyDelivery=transcript envelope', () => {
     expect(codexFollowSend).toContain('<botmux_reminder>');
     expect(codexFollowSend).toContain('<message_location message_id="om_msg_1"');
 
-    const claudeSysSend = buildBotmuxSystemPromptText({ locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', hideLocalAddresses: false, cliId: 'claude-code' });
+    const claudeSysSend = buildBotmuxSystemPromptText({ locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', cliId: 'claude-code' });
     expect(claudeSysSend).toContain(emphasis);
     const claudeOpenSend = buildNewTopicPrompt('开场', 'sid-m2', 'claude-code', undefined, undefined, undefined, undefined, undefined,
       { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
@@ -1394,11 +1404,11 @@ describe('replyDelivery=transcript envelope', () => {
     // 2. transcript 模式：同群续轮四类噪音标签全清（非 solo 仅留 <user_message> + <sender>，solo 裸文本）。
     mockBotConfig.replyDelivery = 'transcript';
     const claudeSysTranscript = buildBotmuxSystemPromptText({
-      locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', replyDelivery: 'transcript', hideLocalAddresses: false, cliId: 'claude-code',
+      locale: 'zh', botName: 'Bot', botOpenId: 'ou_bot', replyDelivery: 'transcript', cliId: 'claude-code',
     });
     expect(claudeSysTranscript).toContain(emphasis);
-    expect(buildBotmuxSystemPromptText({ locale: 'zh', noTransport: true, hideLocalAddresses: false, cliId: 'claude-code' })).not.toContain(emphasis);
-    expect(buildBotmuxSystemPromptText({ locale: 'zh', hideLocalAddresses: false, cliId: 'mira' })).not.toContain(emphasis);
+    expect(buildBotmuxSystemPromptText({ locale: 'zh', noTransport: true, cliId: 'claude-code' })).not.toContain(emphasis);
+    expect(buildBotmuxSystemPromptText({ locale: 'zh', cliId: 'mira' })).not.toContain(emphasis);
 
     const codexOpenTranscript = buildNewTopicPrompt('开场', 'sid-m3', 'codex', undefined, undefined, undefined, undefined, undefined,
       { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });
@@ -1531,13 +1541,20 @@ describe('replyDelivery=transcript envelope', () => {
     expect(ds.session.lastCliInputIsFollowUp).toBeUndefined();
   });
 
-  it('cold-fork 将 live 的 hideLocalAddresses 短提醒升级为完整格式声明', () => {
+  it('cold-fork re-declares the safe-emphasis formatting header for non-inject CLIs; the removed local-address rule stays absent', () => {
     mockBotConfig.replyDelivery = 'send';
     const restore = setHideLocalAddressesResolver(app => app === 'app_test');
     try {
       const live = buildFollowUpCliInput('继续', 'sid-hide-refork', { ...base, cliId: 'codex' });
-      expect(live.content).toContain(t('ai.followup.no_local_addresses', undefined, 'zh'));
+      // #4068: the opt-in hideLocalAddresses prompt reminder was removed by
+      // maintainer decision. Even with the resolver enabled, a live ordinary
+      // follow-up carries no <botmux_formatting> header (the emphasis line is
+      // declared once at session start), and the old local-address copy never
+      // reaches the prompt.
+      expect(live.content).not.toContain('<botmux_formatting>');
       expect(live.content).not.toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
+      expect(live.content).not.toContain('无法访问开发机文件或本机服务');
+      expect(live.content).not.toContain('回复里不要放开发机路径');
       const ds = {
         larkAppId: 'app_test', chatId: 'oc_1',
         session: { sessionId: 'sid-hide-refork', chatId: 'oc_1', status: 'active', cliId: 'codex' },
@@ -1545,7 +1562,8 @@ describe('replyDelivery=transcript envelope', () => {
       const cold = prepareFollowUpReforkInput(ds, live);
       expect(cold.content.match(/<botmux_formatting>/g)).toHaveLength(1);
       expect(cold.content).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
-      expect(cold.content).toContain(t('ai.followup.no_local_addresses', undefined, 'zh'));
+      expect(cold.content).not.toContain('无法访问开发机文件或本机服务');
+      expect(cold.content).not.toContain('回复里不要放开发机路径');
     } finally {
       restore();
     }
@@ -1654,7 +1672,7 @@ describe('replyDelivery=transcript envelope', () => {
     // 这些不是反进度劝说，而是缺少 skill catalog 时必须自足的协议规则。
     for (const token of [
       'botmux send', 'botmux skill show botmux-send', '--images', '--files', '--videos',
-      'heredoc', '--content-file', '--mention-back', '--no-mention', '--response-kind final',
+      'heredoc', '反引号/`$`', '--content-file', '--mention-back', '--no-mention', '--response-kind final',
       'BOTMUX_NOTHING_TO_SEND', '最后一次工具调用之后',
     ]) expect(hermes).toContain(token);
 

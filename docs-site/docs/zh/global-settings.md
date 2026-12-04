@@ -162,6 +162,8 @@ botmux worker-budget unset                           # 清掉自定义，回到�
 - **仓库选择卡模式**（通用设置 → 仓库选择，`repoPickerMode`）：`all`（默认，仓库和它的 worktree 都列出来）或 `repos`（只列主仓库）。选了 `repos` 后，直接写 `/repo <worktree 路径>` 仍然能进 worktree。
 - **worktree 存放目录**（通用设置 → Worktree，`worktreeRoot`）：botmux 新建的 worktree 放到这个目录下，例如 `/data00/worktrees`，适合系统盘小、另有大数据盘的机器。目录下按主仓库所在路径分层：`/root/iserver/botmux` 的 worktree 会建成 `/data00/worktrees/root/iserver/botmux-wt-…`，所以不同位置的同名仓库不会冲突。填一个已存在、可写的目录的绝对路径（可以 `~/` 开头）。只影响之后新建的 worktree，已有的留在原处照常使用，之后再换目录也不影响。这个目录之后若不存在或不可写（比如数据盘没挂上、被重新挂成只读），新 worktree 会临时建回主仓库旁边，并在日志里告警。清空保存就恢复为建在主仓库旁边，最多约 2 秒生效。
 
+已记录路径的 `/tw`、`/repo wt` 和已删除工作树的恢复会保留原位置。如果路径位于当前配置的 `worktreeRoot` 下，而该目录已消失或不可写，请先恢复磁盘，再重试。Botmux 用目录是否存在且可写判断可用性。若直接把挂载点设为根目录，卸载后留下的可写空目录也会通过检查。将 `worktreeRoot` 设为数据盘上的子目录，例如 `/data00/worktrees`，并确保卸载后这个子目录消失。
+
 ## 暂态故障自动续跑 {#provider-recovery}
 
 Claude Code 的回合遇到模型服务临时出错（5xx、连接中途断开、网关暂时没有可用账号等）时，Botmux 要不要自动让 CLI 从断点接着做。对应 `config.json` 的 `providerRecovery`，某个 Bot 在「Bot 配置 → 会话 → 暂态故障自动续跑」里的设置（bots.json 的 `providerRecovery`）逐字段优先。只对 Claude Code 生效；Codex 的容量续跑另用 `codexCapacityRecovery`。

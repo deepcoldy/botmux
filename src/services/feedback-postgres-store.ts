@@ -3,7 +3,7 @@ import type { Pool, PoolClient, QueryResultRow } from 'pg';
 import { feedbackPostgresPool, ensurePostgresFeedbackSchema } from './feedback-postgres-schema.js';
 import type { PostgresCredential } from './feedback-doas-token.js';
 import type { FeedbackStore, PostgresTarget } from './feedback-storage-types.js';
-import type { RecordTurnDeliveryInput, RecordTurnTerminalInput, TurnCompletionEventPayload } from './skill-feedback-store.js';
+import { resolveTurnTerminalWrite, type ResolveTurnTerminalStatus, type RecordTurnDeliveryInput, type RecordTurnTerminalInput, type TurnCompletionEventPayload } from './skill-feedback-store.js';
 import { normalizeFeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination } from './feedback-outbox.js';
 import { validateFeedbackEventCursor, type FeedbackEventCursor, type SequencedFeedbackEvent } from './feedback-event-stream.js';
@@ -151,11 +151,14 @@ class PostgresFeedbackStore implements FeedbackStore {
       return this.delivery(client, (await client.query('SELECT * FROM deliveries WHERE delivery_id=$1', [deliveryId])).rows[0]);
     });
   }
-  async recordTurnTerminal(input: RecordTurnTerminalInput): Promise<TurnCompletionEventPayload | undefined> {
+  async recordTurnTerminal(input: RecordTurnTerminalInput, resolveStatus?: ResolveTurnTerminalStatus): Promise<TurnCompletionEventPayload | undefined> {
     return this.transaction(async client => {
       const identity = [input.botAppId, input.sessionId, input.turnId, input.dispatchAttempt ?? 0];
       await this.lock(client, JSON.stringify(['turn', ...identity]));
       const previous = (await client.query('SELECT status FROM turn_terminals WHERE bot_app_id=$1 AND session_id=$2 AND turn_id=$3 AND dispatch_attempt=$4', identity)).rows[0];
+      const write = resolveTurnTerminalWrite(input, resolveStatus);
+      if (!write) return undefined;
+      input = write;
       if (previous && previous.status !== input.status) throw new Error('turn_terminal_status_conflict');
       await this.insert(client, 'turn_terminals', { bot_app_id: input.botAppId, session_id: input.sessionId, turn_id: input.turnId, dispatch_attempt: input.dispatchAttempt ?? 0, status: input.status, completed_at: input.completedAt ?? new Date().toISOString(), completed_at_estimated: input.completedAt === undefined ? 1 : 0, duration_ms: input.durationMs ?? null, usage_json: json(input.usage) });
       const rows = (await client.query('SELECT delivery_id FROM deliveries WHERE bot_app_id=$1 AND session_id=$2 AND turn_id=$3 AND COALESCE(dispatch_attempt,0)=$4 ORDER BY created_at,delivery_id', identity)).rows;
@@ -164,8 +167,8 @@ class PostgresFeedbackStore implements FeedbackStore {
       return payload;
     });
   }
-  async tryRecordTurnTerminal(input: RecordTurnTerminalInput): Promise<Output<'tryRecordTurnTerminal'>> {
-    return { done: true, payload: await this.recordTurnTerminal(input) };
+  async tryRecordTurnTerminal(input: RecordTurnTerminalInput, resolveStatus?: ResolveTurnTerminalStatus): Promise<Output<'tryRecordTurnTerminal'>> {
+    return { done: true, payload: await this.recordTurnTerminal(input, resolveStatus) };
   }
   private async event(client: PoolClient, event: FeedbackEventEnvelope | TurnCompletionEventPayload, aggregate: string, destinations: FeedbackWebhookDestination[]): Promise<void> {
     const envelope: FeedbackEventEnvelope = 'data' in event ? event : {

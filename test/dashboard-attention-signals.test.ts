@@ -275,6 +275,8 @@ describe('attention signals', () => {
           queuedActivationTailCount: null,
           // #4053 waiting projection is cleared explicitly on close.
           waiting: null,
+          // PR #4131 follow-up: the boot-local restore-failure marker is cleared too.
+          restoreFailed: null,
         },
       },
     }]);

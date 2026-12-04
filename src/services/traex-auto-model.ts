@@ -3,6 +3,7 @@ import {
   reasoningEffortsForCliModel,
   type CodexReasoningEffort,
 } from './codex-reasoning-effort.js';
+import { parseTestMsEnv } from '../utils/timing.js';
 
 export const TRAEX_AUTO_MODEL_ID = 'auto';
 export const TRAEX_AUTO_MODEL_DEFAULT_QUEUE_TIMEOUT_MS = 30_000;
@@ -984,12 +985,16 @@ export class TraexAutoModelController {
       this.queueSinceMs = input.nowMs;
       return { kind: 'none' };
     }
-    const confirmationMs = this.searchingBackups ? 1_000 : this.config.queueTimeoutMs;
+    const confirmationMs = this.searchingBackups
+      ? (parseTestMsEnv('BOTMUX_TEST_TRAEX_BACKUP_CONFIRM_MS') ?? 1_000)
+      : (parseTestMsEnv('BOTMUX_TEST_TRAEX_QUEUE_TIMEOUT_MS') ?? this.config.queueTimeoutMs);
     if (input.nowMs - this.queueSinceMs < confirmationMs) {
       return { kind: 'none' };
     }
+    const switchCooldownMs = parseTestMsEnv('BOTMUX_TEST_TRAEX_SWITCH_COOLDOWN_MS')
+      ?? (this.config.switchCooldownMs ?? TRAEX_AUTO_MODEL_DEFAULT_SWITCH_COOLDOWN_MS);
     if (!this.searchingBackups && this.lastSwitchAtMs !== undefined && input.nowMs - this.lastSwitchAtMs
-      < (this.config.switchCooldownMs ?? TRAEX_AUTO_MODEL_DEFAULT_SWITCH_COOLDOWN_MS)) {
+      < switchCooldownMs) {
       return { kind: 'none' };
     }
     if (!this.loadCheckDone) {
