@@ -2073,7 +2073,7 @@ describe('/botconfig set allowedUsers surfaces owner-identity verdicts', () => {
 
   it('rejects a foreign-app open_id with a localized reason that lists the entry', async () => {
     const { replies, stored, bot } = await runAllow('/botconfig set allowedUsers ou_sender, ou_foreign 确认', ['ou_foreign']);
-    expect(vi.mocked(detectUnusableOwnerEntries)).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['ou_foreign']);
+    expect(vi.mocked(detectUnusableOwnerEntries)).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['ou_foreign'], undefined);
     expect(replies).toEqual([t('cmd.config.allow_unusable_owner', { items: 'ou_foreign' }, 'zh')]);
     expect(replies[0]).not.toContain('unusable_owner_entries');
     expect(stored).toEqual(['ou_sender']);
@@ -3923,6 +3923,7 @@ describe('handleCommand', () => {
         'feishu',
         DOC_COMMENT_OAUTH_SCOPES,
         'ou_sender',
+        undefined,
       );
       expect(subscribeDocFile).not.toHaveBeenCalled();
       expect(putDocSubscription).not.toHaveBeenCalled();
@@ -4005,6 +4006,7 @@ describe('handleCommand', () => {
         'feishu',
         DOC_COMMENT_OAUTH_SCOPES,
         'ou_sender',
+        undefined,
       );
     });
 
@@ -8551,7 +8553,7 @@ describe('handleCommand', () => {
         (deps as any).activeSessions.get(sessionKey(ROOT_ID, LARK_APP_ID)).worker = null;
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), deps, LARK_APP_ID);
         expect(beginLarkCliLogin).not.toHaveBeenCalled();
-        expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [], 'ou_sender');
+        expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [], 'ou_sender', undefined);
         expect(reply(deps)).toContain('https://open.feishu.cn/auth/v1/test');
       });
 
@@ -8964,7 +8966,7 @@ describe('handleCommand', () => {
       // brand 第三参：测试 bot 未配 brand → normalizeBrand → 'feishu'。
       // 第五参是发起人 open_id：token 代表一个人而不是一个 bot，不带它的话同一个
       // bot 里第二个人 /login 会覆盖第一个人，之后所有人都在用最后那个人的权限。
-      expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [], 'ou_sender');
+      expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [], 'ou_sender', undefined);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('飞书用户授权');
       expect(replyContent).toContain('https://open.feishu.cn/auth/v1/test');
@@ -9025,7 +9027,7 @@ describe('handleCommand', () => {
 
           await handleCommand('/login', ROOT_ID, makeLarkMessage(`/login --scope ${scope}`), deps, LARK_APP_ID);
 
-          expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [scope], 'ou_sender');
+          expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', [scope], 'ou_sender', undefined);
         } finally {
           vi.mocked(getBot).mockImplementation(previous);
           rmSync(dir, { recursive: true, force: true });
@@ -9036,7 +9038,7 @@ describe('handleCommand', () => {
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login --scope docx:document:readonly'), deps, LARK_APP_ID);
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['docx:document:readonly'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['docx:document:readonly'], 'ou_sender', undefined,
         );
       });
 
@@ -9045,7 +9047,7 @@ describe('handleCommand', () => {
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login --scope docx:document:write_only'), deps, LARK_APP_ID);
 
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['docx:document:write_only'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['docx:document:write_only'], 'ou_sender', undefined,
         );
         expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('docx:document:write_only');
       });
@@ -9057,7 +9059,7 @@ describe('handleCommand', () => {
           makeLarkMessage('/login --scope docx:document:write_only drive:file:upload'), deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['docx:document:write_only', 'drive:file:upload'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['docx:document:write_only', 'drive:file:upload'], 'ou_sender', undefined,
         );
       });
 
@@ -9066,7 +9068,7 @@ describe('handleCommand', () => {
       it('accepts the on-demand attachment download scope', async () => {
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login --scope im:resource'), deps, LARK_APP_ID);
-        expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['im:resource'], 'ou_sender');
+        expect(generateAuthUrl).toHaveBeenCalledWith('app-1', 'secret-1', 'feishu', ['im:resource'], 'ou_sender', undefined);
       });
 
       // A typo does not degrade — Feishu rejects the whole authorize URL with
@@ -9102,7 +9104,7 @@ describe('handleCommand', () => {
           '/login', ROOT_ID, makeLarkMessage('/login --force --scope uncataloged:custom:scope'), deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['uncataloged:custom:scope'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['uncataloged:custom:scope'], 'ou_sender', undefined,
         );
       });
 
@@ -9112,7 +9114,7 @@ describe('handleCommand', () => {
           '/login', ROOT_ID, makeLarkMessage('/login --force --force --scope uncataloged:custom:scope'), deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['uncataloged:custom:scope'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['uncataloged:custom:scope'], 'ou_sender', undefined,
         );
       });
 
@@ -9124,7 +9126,7 @@ describe('handleCommand', () => {
           deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['docx:document:readonly', 'uncataloged:custom:scope'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['docx:document:readonly', 'uncataloged:custom:scope'], 'ou_sender', undefined,
         );
       });
 
@@ -9141,7 +9143,7 @@ describe('handleCommand', () => {
           '/login', ROOT_ID, makeLarkMessage('/login --scope base:appmode:read base:block:read'), deps, LARK_APP_ID,
         );
         expect(generateAuthUrl).toHaveBeenCalledWith(
-          'app-1', 'secret-1', 'feishu', ['base:appmode:read', 'base:block:read'], 'ou_sender',
+          'app-1', 'secret-1', 'feishu', ['base:appmode:read', 'base:block:read'], 'ou_sender', undefined,
         );
       });
     });

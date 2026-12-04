@@ -3,12 +3,15 @@ import {
   writeGlobalLarkOpenApiBaseUrls,
 } from '../global-config.js';
 import { larkHosts, type Brand } from '../im/lark/lark-runtime-hosts.js';
+import { isManagedAgentHostCommandContext } from '../platform/host-command-context.js';
 
 export interface LarkOpenApiCommandDeps {
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
   /** Best-effort local IPC broadcast; returns acknowledged/failed counts. */
   notifyDaemons?: () => Promise<{ notified: number; failed: number }>;
+  /** Authority gate override for tests; defaults to the host-context detector. */
+  isManagedAgentContext?: () => boolean;
 }
 
 const USAGE = '用法：botmux lark-openapi [show [feishu|lark]] | set <feishu|lark> <https-origin> | clear <feishu|lark>';
@@ -42,6 +45,15 @@ export async function runLarkOpenApiCommand(args: string[], deps: LarkOpenApiCom
     stderr(USAGE);
     return 2;
   }
+
+  // 与 `botmux bind|unbind` 同一道宿主终端边界：set/clear 会改写「应用凭证发往
+  // 哪个网关」并广播热切，托管 AI 会话不得修改宿主机全网关；show 只读，保持可用。
+  const managedContext = deps.isManagedAgentContext ?? isManagedAgentHostCommandContext;
+  if (managedContext()) {
+    stderr('❌ botmux lark-openapi set|clear 只能在宿主终端执行；托管 AI 会话不能修改宿主机 OpenAPI 基址。');
+    return 2;
+  }
+
   try {
     writeGlobalLarkOpenApiBaseUrls({ [brand]: action === 'clear' ? null : args[2] });
     const configured = readGlobalOpenApiBaseUrls()[brand] ?? null;

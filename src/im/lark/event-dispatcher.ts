@@ -727,6 +727,7 @@ async function tryAutoFixScopes(
     const currentBot = getBot(larkAppId);
     const readback = await readRegistrationScopes({
       appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand,
+      openApiBaseUrl: currentBot.config.openApiBaseUrl,
     }, missing);
     const nextCheck = options.startupSelfCheckBlocked
       ? '此 Bot 下次启动时会重新核验跨 Bot @ 所需权限。如需提前复核，可在维护时运行 `botmux restart`，该命令会重启本机整组 Bot。'

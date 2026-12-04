@@ -1018,6 +1018,8 @@ async function finishOpenPlatformSetup(
     initialApprovalDisabledRefreshToken?: boolean;
     /** 上一步（1.0.0 创建应用）最初命中的真人审批人名单。 */
     initialApprovalApprovers?: string[];
+    /** 当前配置 Bot 的单 Bot OpenAPI 基址；权限回读/注册完成走同一网关。 */
+    openApiBaseUrl?: string;
   } = {},
 ): Promise<SetupOpenPlatformOutcome> {
   const say = (...args: unknown[]) => { if (!options.quiet) console.log(...args); };
@@ -1202,10 +1204,14 @@ async function finishRegisteredAppSetup(
     scopeManifest?: import('./setup/open-platform-automation.js').ScopeManifest;
     excludeScopes?: import('./setup/approval-scope-resolver.js').ApprovalDeferredScopeBuckets;
     autoAvoidApproval?: boolean;
+    /** 存量自定义网关 Bot 的基址；新建官方平台应用时不传（走官方默认）。 */
+    openApiBaseUrl?: string;
   },
 ) {
   const { completeRegisteredApp, createRegistrationOptions } = await import('./setup/registration-manifest.js');
-  return completeRegisteredApp({ appId, appSecret, brand }, createRegistrationOptions(undefined, options.scopeManifest).addons!, web, {
+  return completeRegisteredApp(
+    { appId, appSecret, brand, ...(options.openApiBaseUrl ? { openApiBaseUrl: options.openApiBaseUrl } : {}) },
+    createRegistrationOptions(undefined, options.scopeManifest).addons!, web, {
     disableQrLogin: options.quiet,
     ...(options.excludeScopes ? { excludeScopes: options.excludeScopes } : {}),
     autoAvoidApproval: options.autoAvoidApproval ?? true,
@@ -1895,6 +1901,7 @@ function finishInteractiveOpenPlatformSetup(bot: Record<string | symbol, any>): 
     initialApprovalDeferredScopes: initialCompat?.deferredScopes,
     initialApprovalDisabledRefreshToken: initialCompat?.disabledRefreshToken,
     initialApprovalApprovers: initialCompat?.initialApprovers,
+    openApiBaseUrl: bot.openApiBaseUrl,
   });
 }
 
@@ -2379,6 +2386,7 @@ export async function cmdSetupScripted(
       quiet: cmd.json,
       scopeManifest: extraScopes.manifest,
       autoAvoidApproval: bot.autoAvoidApproval !== false,
+      openApiBaseUrl: bot.openApiBaseUrl,
     });
     if (openPlatform.status === 'ready' || openPlatform.status === 'ready_with_warnings') {
       const onDisk = loadBotsJson().find(b => b?.larkAppId === bot.larkAppId);
@@ -2922,6 +2930,7 @@ export async function cmdSetupScripted(
         scopeManifest: extraScopes.manifest,
         excludeScopes: bot.approvalDeferredScopes,
         autoAvoidApproval: bot.autoAvoidApproval !== false,
+        openApiBaseUrl: bot.openApiBaseUrl,
         initialApprovalDeferredScopes: createdApprovalDeferredScopes,
         initialApprovalDisabledRefreshToken: createdApprovalDisabledRefreshToken,
         initialApprovalApprovers: createdApprovalInitialApprovers,
@@ -3385,6 +3394,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         if (appIdChanged) {
           await finishOpenPlatformSetup(edited.larkAppId, botBrand(edited), {
             autoAvoidApproval: edited.autoAvoidApproval !== false,
+            openApiBaseUrl: edited.openApiBaseUrl,
           });
         }
         console.log(`${t('setup.common.next_restart')}\n`);
@@ -3682,7 +3692,8 @@ async function preflightConfiguredBotCredentials() {
     const { validateCredentials } = await import('./setup/verify-permissions.js');
     const invalid = await findInvalidFleetCredentials(botsForCheck, {
       blockedBotIds,
-      validate: (appId, secret, brand) => validateCredentials(appId, secret, brand),
+      validate: (appId, secret, brand, openApiBaseUrl) =>
+        validateCredentials(appId, secret, brand, { openApiBaseUrl }),
       brandOf: botBrand,
       warn: line => console.warn(line),
     });

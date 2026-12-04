@@ -433,6 +433,19 @@ describe('checkRequiredScopes — 官方增量确认', () => {
     expect(requested()).toEqual(['application:application:self_manage']);
   });
 
+  it('权限修复确认后的 scopes 回读沿用单 Bot 自定义 OpenAPI 基址', async () => {
+    h.bot = makeBot({ openApiBaseUrl: 'https://open-api.example.com' });
+    stubLark({ code: 99991672, approveRepair: true });
+    await checkRequiredScopes(APP);
+    const scopesCalls = vi.mocked(fetch).mock.calls
+      .map(([url]) => String(url))
+      .filter(url => url.endsWith('/v6/scopes'));
+    expect(scopesCalls.length).toBeGreaterThan(0);
+    // 修复确认后的回读是最后一次 /v6/scopes 调用；R2 发现该 identity 漏传
+    // openApiBaseUrl，回读落到官方域，私有网关 Bot 会得到错误的权限结论。
+    expect(scopesCalls.at(-1)).toBe('https://open-api.example.com/open-apis/application/v6/scopes');
+  });
+
   it.each([true, false, 'unavailable'] as const)('notifies the owner about restarting only after self_manage is confirmed (readback=%s)', async readbackState => {
     stubLark({ code: 99991672, approveRepair: readbackState });
     await checkRequiredScopes(APP);

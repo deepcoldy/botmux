@@ -310,10 +310,12 @@ export function createFeishuH5CodeExchanger(
 ): FeishuH5CodeExchanger {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_EXCHANGE_TIMEOUT_MS;
-  const base = larkHosts(config.brand).openApi;
   return {
     async exchange(code: string, outerSignal?: AbortSignal): Promise<{ openId: string; unionId?: string }> {
       if (!config.appId || !config.appSecret) throw new Error('auth_not_configured');
+      // 每次交换都重新解析 effective origin：全局/config/平台基址热切后，
+      // 下一次 H5 登录的授权码交换必须走新域，而不是控制器创建时冻结的旧域。
+      const base = larkHosts(config.brand).openApi;
       const controller = new AbortController();
       const onAbort = () => controller.abort();
       outerSignal?.addEventListener('abort', onAbort, { once: true });

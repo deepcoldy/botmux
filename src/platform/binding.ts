@@ -57,7 +57,17 @@ export function readPlatformBinding(): PlatformBinding | null {
 }
 
 export function writePlatformBinding(b: PlatformBinding): void {
+  // 平台下发的 clientDefaults 属于旧绑定的信任域。直接重绑到另一个平台/机器
+  // （或绑定文件此前缺失、只剩孤儿缓存）时，先清掉旧默认基址：新平台的
+  // registered 控制帧会重新下发；新平台是旧服务端、省略 clientDefaults 时，
+  // 也必须回退到用户配置/官方默认，而不是继续走 A 平台的网关。同身份重写
+  // （团队信息同步、token 刷新）保留缓存。
+  const previous = readPlatformBinding();
+  const identityChanged = !previous
+    || previous.platformUrl !== b.platformUrl
+    || previous.machineId !== b.machineId;
   writeSecureHostFileSync(PLATFORM_BINDING_PATH, `${JSON.stringify(b, null, 2)}\n`);
+  if (identityChanged) clearPlatformClientDefaults();
 }
 
 /**

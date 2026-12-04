@@ -35,6 +35,8 @@ function run(args: string[]): Promise<number> {
     stdout: line => stdout.push(line),
     stderr: line => stderr.push(line),
     notifyDaemons,
+    // 单测显式固定宿主终端上下文；managed 门禁另有专测。
+    isManagedAgentContext: () => false,
   });
 }
 
@@ -80,5 +82,33 @@ describe('botmux lark-openapi', () => {
     expect(await run(['set', 'feishu'])).toBe(2);
     expect(await run(['clear', 'other'])).toBe(2);
     expect(stderr.join('\n')).toContain('botmux lark-openapi');
+  });
+
+  it('refuses set/clear in a managed-agent context without writing or broadcasting, while show stays read-only', async () => {
+    const managedStdout: string[] = [];
+    const managedStderr: string[] = [];
+    const managedNotify = vi.fn(async () => ({ notified: 2, failed: 0 }));
+    const managedDeps = {
+      stdout: (line: string) => managedStdout.push(line),
+      stderr: (line: string) => managedStderr.push(line),
+      notifyDaemons: managedNotify,
+      isManagedAgentContext: () => true,
+    };
+
+    expect(await runLarkOpenApiCommand(['set', 'feishu', 'https://open-api.example.com'], managedDeps)).toBe(2);
+    expect(managedStderr.join('\n')).toContain('宿主终端');
+    expect(existsSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!)).toBe(false);
+    expect(managedNotify).not.toHaveBeenCalled();
+
+    managedStderr.length = 0;
+    expect(await runLarkOpenApiCommand(['clear', 'feishu'], managedDeps)).toBe(2);
+    expect(managedStderr.join('\n')).toContain('宿主终端');
+    expect(managedNotify).not.toHaveBeenCalled();
+    expect(existsSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!)).toBe(false);
+
+    managedStdout.length = 0;
+    expect(await runLarkOpenApiCommand(['show', 'feishu'], managedDeps)).toBe(0);
+    expect(JSON.parse(managedStdout.join('\n'))).toEqual({ configured: null, effective: 'https://open.feishu.cn' });
+    expect(managedNotify).not.toHaveBeenCalled();
   });
 });

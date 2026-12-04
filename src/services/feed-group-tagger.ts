@@ -308,22 +308,23 @@ async function tenantApi(
 }
 
 /** Console one-click enable link for a missing tenant scope (the same URL
- *  Feishu embeds in its 99991672 error message). */
-function scopeEnableLink(host: string, appId: string, scope: string): string {
-  const consoleHost = host.replace('open-apis', '').replace(/\/$/, '');
-  return `${consoleHost}/app/${appId}/auth?q=${encodeURIComponent(scope)}&op_from=openapi&token_type=tenant`;
+ *  Feishu embeds in its 99991672 error message). `consoleHost` must be the
+ * 恒官方控制台域（LarkHosts.console），不能用可被自定义网关覆盖的 .openApi：
+ * 自定义 OpenAPI 基址是 API/WS 网关，通常不提供 /app/<id>/auth 控制台页面。 */
+function scopeEnableLink(consoleHost: string, appId: string, scope: string): string {
+  return `${consoleHost.replace(/\/$/, '')}/app/${appId}/auth?q=${encodeURIComponent(scope)}&op_from=openapi&token_type=tenant`;
 }
 
-async function maybeNudgeScope(larkAppId: string, ownerOpenId: string, scope: string): Promise<void> {
+export async function maybeNudgeScope(larkAppId: string, ownerOpenId: string, scope: string): Promise<void> {
   if (nudgeThrottled(larkAppId)) return;
   try {
     const cfg = getBot(larkAppId).config;
-    const host = larkHosts(normalizeBrand(cfg.brand), cfg.openApiBaseUrl).openApi;
+    const hosts = larkHosts(normalizeBrand(cfg.brand), cfg.openApiBaseUrl);
     const loc = localeForBot(larkAppId);
     await sendUserMessage(
       larkAppId,
       ownerOpenId,
-      t('sg.tag_scope_nudge', { scope, url: scopeEnableLink(host, cfg.larkAppId, scope) }, loc),
+      t('sg.tag_scope_nudge', { scope, url: scopeEnableLink(hosts.console, cfg.larkAppId, scope) }, loc),
       'text',
     );
     logger.info(`[session-tag] sent scope nudge (${scope}) to owner ${ownerOpenId.substring(0, 12)}`);

@@ -108,6 +108,9 @@ export interface FleetCredentialBot {
   larkAppId?: string;
   larkAppSecret?: string;
   apiOnly?: boolean;
+  /** 单 Bot 自定义 OpenAPI 基址；启动预检必须与运行时走同一域，否则私有网关
+   *  独有的应用会被官方域误判为凭证无效而中止 fleet 启动。 */
+  openApiBaseUrl?: string;
 }
 
 /**
@@ -124,6 +127,7 @@ export async function findInvalidFleetCredentials(
       appId: string,
       secret: string,
       brand: 'feishu' | 'lark',
+      openApiBaseUrl?: string,
     ) => Promise<{ ok: true } | { ok: false; error: string; message: string }>;
     brandOf: (bot: FleetCredentialBot) => 'feishu' | 'lark';
     warn?: (line: string) => void;
@@ -149,7 +153,12 @@ export async function findInvalidFleetCredentials(
       invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId/larkAppSecret 包含首尾空白字符' });
       continue;
     }
-    const verdict = await opts.validate(rawAppId, rawAppSecret, opts.brandOf(bot));
+    const verdict = await opts.validate(
+      rawAppId,
+      rawAppSecret,
+      opts.brandOf(bot),
+      typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
+    );
     if (verdict.ok) continue;
     if (verdict.error === 'invalid_credentials') {
       invalid.push({ appId: rawAppId, reason: verdict.message });

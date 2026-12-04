@@ -96,6 +96,27 @@ describe('lark-runtime-hosts', () => {
     expect(larkHosts('feishu').openApi).toBe('https://open.feishu.cn');
   });
 
+  it('clears the old platform defaults when rebinding to a different platform identity', () => {
+    writePlatformBinding({ platformUrl: 'https://platform-a.example.com', machineId: 'machine-a', machineToken: 'token-a' });
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: 'https://open-api-a.example.com' } });
+    expect(larkHosts('feishu').openApi).toBe('https://open-api-a.example.com');
+
+    // 平台 A → B 直接重绑（CLI `botmux bind` 复用/更换 machineId 都走
+    // writePlatformBinding）；B 的 registered 帧尚未下发 clientDefaults。
+    writePlatformBinding({ platformUrl: 'https://platform-b.example.com', machineId: 'machine-b', machineToken: 'token-b' });
+    expect(existsSync(platformClientDefaultsPath())).toBe(false);
+    expect(larkHosts('feishu').openApi).toBe('https://open.feishu.cn');
+
+    // 同身份重写（团队信息同步 setPlatformTeams）不得清掉 B 刚下发的默认值。
+    writePlatformBinding({ platformUrl: 'https://platform-b.example.com', machineId: 'machine-b', machineToken: 'token-b' });
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: 'https://open-api-b.example.com' } });
+    writePlatformBinding({
+      platformUrl: 'https://platform-b.example.com', machineId: 'machine-b', machineToken: 'token-b',
+      teams: [{ teamId: 'team-1', teamName: 'Team One' }],
+    });
+    expect(larkHosts('feishu').openApi).toBe('https://open-api-b.example.com');
+  });
+
   it('falls back after empty platform defaults without touching user config', () => {
     writeGlobalLarkOpenApiBaseUrls({ feishu: FEISHU_CUSTOM });
     writePlatformBinding({ platformUrl: 'https://platform.example.com', machineId: 'machine', machineToken: 'token' });
