@@ -32,6 +32,20 @@ export function verifyAntigravityTransport(opts: {
   atomicWriteFileSync(path, opts.transport + '\n', { mode: 0o600 });
 }
 
+function antigravityCliVersionFile(dataDir: string, sessionId: string): string {
+  return join(dataDir, 'sessions', `${sessionId}.antigravity-cli-version`);
+}
+
+/** Delete the launch-version record of a generation being replaced. The worker
+ *  calls this before a fresh spawn and again before committing the new
+ *  version, so a crash or a failed write in the transition leaves NO record:
+ *  the next reattach then fails closed to the legacy input path instead of
+ *  trusting the previous generation's version for a replaced pane. */
+export function invalidateAntigravityPersistentCliVersion(dataDir: string, sessionId: string): void {
+  if (!SESSION_UUID_RE.test(sessionId)) return;
+  rmSync(antigravityCliVersionFile(dataDir, sessionId), { force: true });
+}
+
 /** Persist the probed Antigravity CLI version that actually launched this
  *  session's persistent pane so warm reattaches can retain verified capabilities
  *  (such as bracketed paste on agy >= 1.5.4) without assuming a newer on-disk
@@ -44,7 +58,7 @@ export function antigravityPersistentCliVersion(
   reattach: boolean,
 ): string | undefined {
   if (!SESSION_UUID_RE.test(sessionId)) return reattach ? undefined : cliVersion?.trim() || undefined;
-  const file = join(dataDir, 'sessions', `${sessionId}.antigravity-cli-version`);
+  const file = antigravityCliVersionFile(dataDir, sessionId);
   if (reattach) {
     try {
       const saved: unknown = JSON.parse(readFileSync(file, 'utf8'));

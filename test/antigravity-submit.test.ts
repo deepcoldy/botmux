@@ -813,7 +813,7 @@ describe('antigravity writeInput — single-Enter submit', () => {
     });
   });
 
-describe('PR #4523 R2 review fixes — attribution, I/O fence, spawn outcome', () => {
+describe('unconfirmed-submit grace hardening — attribution, I/O fence, screen generation, spawn outcome', () => {
   const idleComposerScreen = [
     '────────────────────────',
     '>',
@@ -844,7 +844,7 @@ describe('PR #4523 R2 review fixes — attribution, I/O fence, spawn outcome', (
   const plannerDone = JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: 'done' });
   const taskNotification = JSON.stringify({ type: 'TASK_NOTIFICATION', status: 'DONE', content: 'background task update' });
 
-  it('R2-2: isSessionBusy does not throw when history.jsonl is replaced by a directory and keeps the grace busy', async () => {
+  it('isSessionBusy does not throw when history.jsonl is replaced by a directory and keeps the grace busy', async () => {
     resetHistory();
     const selected = createAntigravityAdapter('/usr/local/bin/agy');
     selected.buildArgs({ sessionId: 'r3-io-fence', resume: false, reattach: false, cliVersion: '1.5.23' });
@@ -861,7 +861,7 @@ describe('PR #4523 R2 review fixes — attribution, I/O fence, spawn outcome', (
     resetHistory();
   });
 
-  it('R2-3a: an unrelated TASK_NOTIFICATION growth must not release the unconfirmed grace', async () => {
+  it('an unrelated TASK_NOTIFICATION growth must not release the unconfirmed grace', async () => {
     resetHistory();
     const cid = 'cccccccc-0000-4000-8000-000000000001';
     // A previous turn already completed in the compact transcript.
@@ -882,7 +882,7 @@ describe('PR #4523 R2 review fixes — attribution, I/O fence, spawn outcome', (
     expect(result!.recheck!()).toBe(false);
   });
 
-  it('R2-3b: this submit own USER_INPUT plus terminal record releases promptly and late recheck does not re-arm', async () => {
+  it('this submit own USER_INPUT plus terminal record releases promptly and late recheck does not re-arm', async () => {
     resetHistory();
     const cid = 'cccccccc-0000-4000-8000-000000000002';
     writeTranscript(cid, 'transcript.jsonl', [plannerDone]);
@@ -903,7 +903,7 @@ describe('PR #4523 R2 review fixes — attribution, I/O fence, spawn outcome', (
     expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
   });
 
-  it('R2-4: full-only baseline pinned across a late compact that already holds the finished new turn', async () => {
+  it('full-only baseline pinned across a late compact that already holds the finished new turn', async () => {
     resetHistory();
     const cid = 'cccccccc-0000-4000-8000-000000000004';
     const logs = logsDir(cid);
@@ -928,7 +928,7 @@ describe('PR #4523 R2 review fixes — attribution, I/O fence, spawn outcome', (
     expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
   });
 
-  it('R2-1a: predicted modern reattach downgraded to a fresh older process disables bracketed paste', async () => {
+  it('predicted modern reattach downgraded to a fresh older process disables bracketed paste', async () => {
     resetHistory();
     const selected = createAntigravityAdapter('/usr/local/bin/agy');
     selected.buildArgs({
@@ -946,7 +946,7 @@ describe('PR #4523 R2 review fixes — attribution, I/O fence, spawn outcome', (
     expect(fake.specialKeys).toEqual([['M-Enter'], ['Enter']]);
   });
 
-  it('R2-1b: a true reattach backed by the persisted modern version keeps bracketed paste', async () => {
+  it('a true reattach backed by the persisted modern version keeps bracketed paste', async () => {
     resetHistory();
     const selected = createAntigravityAdapter('/usr/local/bin/agy');
     selected.buildArgs({
@@ -961,6 +961,98 @@ describe('PR #4523 R2 review fixes — attribution, I/O fence, spawn outcome', (
     await selected.writeInput(fake.pty, content);
     expect(pasted).toEqual([content]);
     expect(fake.specialKeys).toEqual([]);
+  });
+
+  // ---- Additional overlap regressions for the grace state machine ----
+  const staleErrorScreenFor = (id: string): string =>
+    `⚠ Request failed. Please try again.\nError ID: ${id}\n────────────────────────\n>\n────────────────────────\n`;
+
+  it('late history match plus only background-notification growth keeps busy', async () => {
+    resetHistory();
+    const cid = 'dddddddd-0000-4000-8000-000000000001';
+    writeTranscript(cid, 'transcript.jsonl', [
+      JSON.stringify({ type: 'USER_INPUT', status: 'DONE', content: 'previous turn' }),
+      plannerDone,
+    ]);
+    const selected = createAntigravityAdapter('/usr/local/bin/agy');
+    selected.buildArgs({ sessionId: 'r4-late-hist-notif', resume: true, resumeSessionId: cid, reattach: true, cliVersion: '1.5.23' });
+    const fake = makePty();
+    const content = 'r4 late history background only';
+    const result = await selected.writeInput(fake.pty, content);
+    expect(result?.submitted).toBe(false);
+    expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+    // Late history lands (Enter recorded) but this submit's own USER_INPUT is
+    // still absent; only a background notification grows the transcript.
+    appendHistory(content);
+    appendTranscript(cid, 'transcript.jsonl', taskNotification);
+    expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+  });
+
+  it('late history followed by own USER_INPUT + terminal releases and recheck does not re-arm', async () => {
+    resetHistory();
+    const cid = 'dddddddd-0000-4000-8000-000000000002';
+    writeTranscript(cid, 'transcript.jsonl', [plannerDone]);
+    const selected = createAntigravityAdapter('/usr/local/bin/agy');
+    selected.buildArgs({ sessionId: 'r4-late-hist-owned', resume: true, resumeSessionId: cid, reattach: true, cliVersion: '1.5.23' });
+    const fake = makePty();
+    const content = 'r4 late history owned final';
+    const result = await selected.writeInput(fake.pty, content);
+    expect(result?.submitted).toBe(false);
+    appendHistory(content);
+    appendTranscript(cid, 'transcript.jsonl', userInputRecord(content));
+    appendTranscript(cid, 'transcript.jsonl', plannerDone);
+    expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+    expect(result!.recheck!()).toBeTruthy();
+    expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+  });
+
+  it('short input proven by transcript ledger makes recheck succeed without history', async () => {
+    resetHistory();
+    const cid = 'dddddddd-0000-4000-8000-000000000003';
+    writeTranscript(cid, 'transcript.jsonl', [plannerDone]);
+    const selected = createAntigravityAdapter('/usr/local/bin/agy');
+    selected.buildArgs({ sessionId: 'r4-short-proof', resume: true, resumeSessionId: cid, reattach: true, cliVersion: '1.5.23' });
+    const fake = makePty();
+    const content = 'r4 short owned proof';
+    const result = await selected.writeInput(fake.pty, content);
+    expect(result?.submitted).toBe(false);
+    // The own USER_INPUT + terminal land in the transcript while history stays empty.
+    appendTranscript(cid, 'transcript.jsonl', userInputRecord(content));
+    appendTranscript(cid, 'transcript.jsonl', plannerDone);
+    expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+    // The deferred recheck must reuse the ledger ownership proof for short input too.
+    const rc = result!.recheck!();
+    expect(rc).toMatchObject({ submitted: true, ownershipProven: true });
+    expect(result!.recheck!()).toMatchObject({ submitted: true, ownershipProven: true });
+    expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+  });
+
+  it('a stale pre-write Error ID screen does not release the new submit', async () => {
+    resetHistory();
+    const stale = staleErrorScreenFor('stale-gen-err-0001');
+    const selected = createAntigravityAdapter('/usr/local/bin/agy');
+    selected.buildArgs({ sessionId: 'r4-stale-screen', resume: false, reattach: false, cliVersion: '1.5.23' });
+    const fake = makePty();
+    fake.pty.captureCurrentScreen = () => stale;
+    const content = 'r4 stale error screen submit';
+    const result = await selected.writeInput(fake.pty, content);
+    expect(result?.submitted).toBe(false);
+    // The same error viewport was already on screen before the write and never changed.
+    expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => stale })).toBe(true);
+    expect(result!.recheck!()).toBe(false);
+  });
+
+  it('a NEW error screen appearing after the write releases the grace (positive control)', async () => {
+    resetHistory();
+    const freshError = staleErrorScreenFor('fresh-gen-err-0002');
+    const selected = createAntigravityAdapter('/usr/local/bin/agy');
+    selected.buildArgs({ sessionId: 'r4-fresh-screen', resume: false, reattach: false, cliVersion: '1.5.23' });
+    const fake = makePty();
+    fake.pty.captureCurrentScreen = () => idleComposerScreen;
+    const content = 'r4 fresh error screen submit';
+    const result = await selected.writeInput(fake.pty, content);
+    expect(result?.submitted).toBe(false);
+    expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => freshError })).toBe(false);
   });
 });
 

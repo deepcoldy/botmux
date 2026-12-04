@@ -628,7 +628,7 @@ import { findAntigravityConversationIdByPid, findAttestedAntigravityConversation
 import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota, type AntigravityNativeQuotaRefusal } from './services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from './services/antigravity-quota-state.js';
-import { antigravityPersistentCliVersion, antigravityTransport, verifyAntigravityTransport } from './services/antigravity-transport.js';
+import { antigravityPersistentCliVersion, antigravityTransport, invalidateAntigravityPersistentCliVersion, verifyAntigravityTransport } from './services/antigravity-transport.js';
 import {
   inspectAntigravityAccounts,
   reconcileActiveAntigravityToken,
@@ -43745,6 +43745,23 @@ async function spawnCliBody(
     && typeof antigravityPersistentCliVersion === 'function'
     ? antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, undefined, true)
     : undefined;
+  // A predicted fresh launch starts a new generation: invalidate the previous
+  // generation's version record BEFORE spawn. If the worker crashes before the
+  // new version is committed (post-spawn write), the next reattach reads no
+  // record and fails closed to the legacy input path instead of trusting the
+  // old version for the replaced pane.
+  if (cfg.cliId === 'antigravity'
+    && !cliAdapter.runnerFramedInput
+    && !cfg.adoptMode
+    && !willReattachPersistent
+    && !isRemoteBackendType(effectiveBackendType)
+    && typeof invalidateAntigravityPersistentCliVersion === 'function') {
+    try {
+      invalidateAntigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId);
+    } catch (err) {
+      log(`WARN Antigravity CLI version record not invalidated before fresh launch: ${String(err)}`);
+    }
+  }
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -46710,6 +46727,13 @@ async function spawnCliBody(
     && !isRemoteBackendType(effectiveBackendType) && !actuallyReattachedPersistent
     && typeof antigravityPersistentCliVersion === 'function') {
     try {
+      // Drop any stale predecessor record first (covers a predicted-reattach
+      // that the backend downgraded to fresh, e.g. a missing Zellij session),
+      // then atomically commit this generation's version. A failure leaves no
+      // record, so the next reattach fails closed.
+      if (typeof invalidateAntigravityPersistentCliVersion === 'function') {
+        invalidateAntigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId);
+      }
       antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, cfg.cliVersion, false);
     } catch (err) {
       log(`WARN Antigravity CLI version not saved for reattach: ${String(err)}`);

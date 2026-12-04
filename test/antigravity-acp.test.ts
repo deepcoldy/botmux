@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { runAntigravityAcp, type AntigravityAcpOptions } from '../src/services/antigravity-acp.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
-import { antigravityPersistentCliVersion, antigravityTransport, verifyAntigravityTransport } from '../src/services/antigravity-transport.js';
+import { antigravityPersistentCliVersion, antigravityTransport, invalidateAntigravityPersistentCliVersion, verifyAntigravityTransport } from '../src/services/antigravity-transport.js';
 import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { antigravityAcpStateDir } from '../src/services/antigravity-acp-state.js';
@@ -290,5 +290,24 @@ describe('Antigravity ACP opt-in', () => {
     writeFileSync(join(root, 'sessions', `${sid}.antigravity-cli-version`), '{not-json');
     expect(antigravityPersistentCliVersion(root, sid, undefined, true)).toBeUndefined();
     expect(antigravityPersistentCliVersion(root, '../escape', '1.5.23', true)).toBeUndefined();
+  });
+
+  it('invalidates the previous generation version record before a fresh commit so a crash leaves fail-closed state', () => {
+    const { root } = fixture();
+    const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    // Previous generation committed 1.5.18 and a reattach reads it.
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.18', false)).toBe('1.5.18');
+    expect(antigravityPersistentCliVersion(root, sid, undefined, true)).toBe('1.5.18');
+    // Fresh generation transition: the worker invalidates the old record
+    // before spawn and again before committing the new version. A crash in
+    // that window (or a failed write) leaves NO record for the next reattach.
+    invalidateAntigravityPersistentCliVersion(root, sid);
+    expect(antigravityPersistentCliVersion(root, sid, undefined, true)).toBeUndefined();
+    // The new generation commits its actual version; reattach trusts it even
+    // when the on-disk installation reports a different version.
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.3', false)).toBe('1.5.3');
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.23', true)).toBe('1.5.3');
+    // Invalidation respects the UUID session-id guard (no path traversal).
+    expect(() => invalidateAntigravityPersistentCliVersion(root, '../escape')).not.toThrow();
   });
 });
