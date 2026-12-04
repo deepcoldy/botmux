@@ -41,7 +41,7 @@ import {
 } from './type-ahead-prompt-queue.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
-import { observeTraexInstall } from '../services/traex-install-watch.js';
+import { observeTraexInstall, observeReattachedTraexSnapshot } from '../services/traex-install-watch.js';
 import { traexReleaseSignature } from '../services/traex-runtime-snapshot.js';
 import { handleResumeFallbackReport } from '../services/resume-fallback-notice.js';
 import {
@@ -15935,6 +15935,13 @@ function revalidateInstallChangeClaim(
     if (!actual) return 'unknown';
     if (!sameExecutableObject(actual, claim.running)) return 'replaced';
   }
+  if (claim.snapshotContentKey !== undefined) {
+    if (!sameExecutableObject(att.cliExe, claim.running)) return 'replaced';
+    const observation = observeReattachedTraexSnapshot(claim.running, claim.entry);
+    if (!observation || (observation.state !== 'current' && observation.state !== 'stale')
+      || observation.snapshotContentKey !== claim.snapshotContentKey) return 'unknown';
+    return observation.state === 'current' ? 'reverted' : 'stale';
+  }
   // Legacy snapshot attestation names the snapshot as its install entry, but
   // "changed" means the SOURCE release changed. Comparing the snapshot with
   // itself would falsely revert every upgrade claim.
@@ -16219,6 +16226,7 @@ export function requestInstallChangeSuspend(
     launchTargetIdentity?: ExecutableIdentity;
     sourceReleaseDir?: string;
     sourceSignature?: string;
+    snapshotContentKey?: string;
     install: ExecutableIdentity;
   },
   opts: { tryNow?: boolean } = {},
@@ -16242,6 +16250,7 @@ export function requestInstallChangeSuspend(
       ...(detail.launchTargetIdentity ? { launchTargetIdentity: detail.launchTargetIdentity } : {}),
       ...(detail.sourceReleaseDir ? { sourceReleaseDir: detail.sourceReleaseDir } : {}),
       ...(detail.sourceSignature ? { sourceSignature: detail.sourceSignature } : {}),
+      ...(detail.snapshotContentKey ? { snapshotContentKey: detail.snapshotContentKey } : {}),
       workerGeneration: ds.workerGeneration ?? 0,
       ...(att?.cliSpawnGeneration !== undefined ? { cliSpawnGeneration: att.cliSpawnGeneration } : {}),
       ...(att?.cliPid !== undefined ? { cliPid: att.cliPid } : {}),

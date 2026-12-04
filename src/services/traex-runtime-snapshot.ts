@@ -70,7 +70,9 @@ export interface TraexSnapshotManifest {
    *  prove whether the mutable install entry still names the content this
    *  snapshot was built from without re-hashing the large binaries. */
   sourceSignature?: string;
-  traex: { sha256: string; size: number; devIno: string };
+  /** Older v1 manifests may lack the published copy's mtime. Such snapshots
+   *  remain usable, but cannot prove a reattached install-change reclaim. */
+  traex: { sha256: string; size: number; devIno: string; mtimeNs?: string };
   helper?: { sha256: string; size: number; devIno: string };
   installation?: { sha256: string; size: number; devIno: string };
   createdAt: string;
@@ -269,8 +271,8 @@ function statSignature(files: Array<string | undefined>): string | undefined {
  * optional siblings are represented as `-`, so the value can be recomputed
  * after an upgrade and compared with a snapshot's recorded source signature.
  */
-export function traexReleaseSignature(releaseDir: string): string | undefined {
-  const traex = join(releaseDir, 'traex');
+export function traexReleaseSignature(releaseDir: string, executablePath?: string): string | undefined {
+  const traex = executablePath ?? join(releaseDir, 'traex');
   if (!existsSync(traex)) return undefined;
   const helperCandidate = join(releaseDir, 'traex-code-mode-host');
   const installationCandidate = join(releaseDir, 'trae-installation.json');

@@ -13,7 +13,9 @@ import {
   chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { promises as fsPromises } from 'node:fs';
+import * as snapshotModule from '../src/services/traex-runtime-snapshot.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ts from 'typescript';
 
@@ -876,6 +878,246 @@ describe('launch provenance', () => {
     };
   }
 
+  // A daemon/worker restart attaches to the still-running A snapshot. Its
+  // observation of the mutable entry is already B, and it has no launch-target
+  // attestation for the original spawn.
+  function reattachedSnapshotAttestation(fixture: Awaited<ReturnType<typeof snapshotUpgrade>>) {
+    const { cliLaunchTargetIdentity: _launchTarget, ...attestation } = snapshotAttestation(fixture);
+    return { ...attestation, cliInstallAtSpawn: fixture.install };
+  }
+
+  async function finishSnapshotContentCheck(ds: DaemonSession) {
+    await vi.waitFor(() => expect(observeTraexInstall(ds, 'traex').state).not.toBe('unknown'));
+  }
+
+  it('reclaims an idle reattached snapshot after the selected install advances', async () => {
+    const fixture = await snapshotUpgrade();
+    const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const worker = ds.worker as any;
+
+    // Content verification is async: an unverified first sweep cannot retire
+    // the process, and the following tick uses the completed shared check.
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+    expect(ds.worker).toBe(worker);
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.worker).toBeNull();
+    expect(ds.session.suspendedColdResume).toBe(true);
+    expect(ds.session.status).toBe('active');
+  });
+
+  it('keeps a reattached snapshot working until its turn and background work settle', async () => {
+    const fixture = await snapshotUpgrade();
+    const ds = makeDs({
+      lastScreenStatus: 'working', backgroundTaskCount: 1,
+      localProcessAttestation: reattachedSnapshotAttestation(fixture),
+    });
+    const worker = ds.worker as any;
+
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    ds.backgroundTaskCount = 0;
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+  });
+
+  it('cancels the reattached reclaim if the operator rolls back before idle', async () => {
+    const fixture = await snapshotUpgrade();
+    const ds = makeDs({
+      lastScreenStatus: 'working',
+      localProcessAttestation: reattachedSnapshotAttestation(fixture),
+    });
+    const worker = ds.worker as any;
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+
+    fixture.select(join(fixture.releaseA, 'traex'));
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect(ds.pendingSuspendReason).toBe('cli_install_changed');
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    await finishSnapshotContentCheck(ds);
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.pendingSuspendReason).toBeUndefined();
+  });
+
+  it('can retire the reattached snapshot even when the updater removed its old source release', async () => {
+    const fixture = await snapshotUpgrade();
+    rmSync(fixture.releaseA, { recursive: true });
+    const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const worker = ds.worker as any;
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+  });
+
+  it('leaves a reattached snapshot alone when the configured entry is pinned to its original release', async () => {
+    const fixture = await snapshotUpgrade();
+    const ds = makeDs({ localProcessAttestation: {
+      ...reattachedSnapshotAttestation(fixture),
+      cliInstallEntry: join(fixture.releaseA, 'traex'),
+      cliInstallAtSpawn: fixture.installAtSpawn,
+    } });
+    await finishSnapshotContentCheck(ds);
+    expect(observeTraexInstall(ds, 'traex').state).toBe('current');
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+    expect((ds.worker as any).send).not.toHaveBeenCalledWith({ type: 'suspend' });
+  });
+
+  it.each(['incomplete', 'wrong-inode', 'missing-mtime', 'rewritten-copy'])(
+    'never retires a reattached snapshot with unproven provenance: %s', async corruption => {
+      const fixture = await snapshotUpgrade();
+      const manifestPath = join(dirname(fixture.snapshotPath), 'manifest.json');
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      if (corruption === 'incomplete') unlinkSync(join(dirname(fixture.snapshotPath), '.complete'));
+      if (corruption === 'wrong-inode') manifest.traex.devIno = '0:0';
+      if (corruption === 'missing-mtime') delete manifest.traex.mtimeNs;
+      if (corruption === 'rewritten-copy') writeFileSync(fixture.snapshotPath, 'different runtime bytes');
+      writeFileSync(manifestPath, JSON.stringify(manifest));
+      const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+
+      expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+      expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+      expect(ds.pendingSuspendReason).toBeUndefined();
+      expect((ds.worker as any).send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    },
+  );
+
+  it('defers a reattached reclaim until its final answer is delivered', async () => {
+    const fixture = await snapshotUpgrade();
+    const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const worker = ds.worker as any;
+    const finish = beginFinalOutputDelivery(ds, 'reattached-turn');
+
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    finish();
+    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.worker).toBeNull();
+  });
+
+  it('does not repeatedly reclaim a snapshot reused by a byte-identical reinstall', async () => {
+    const fixture = await snapshotUpgrade();
+    const releaseB = dirname(fixture.install.path);
+    for (const name of ['traex', 'traex-code-mode-host', 'trae-installation.json']) {
+      copyFileSync(join(fixture.releaseA, name), join(releaseB, name));
+    }
+    const reused = await materializeTraexSnapshot({
+      releaseDir: releaseB, executablePath: join(releaseB, 'traex'),
+      snapshotsRoot: dirname(dirname(fixture.snapshotPath)),
+    });
+    expect(reused.reused).toBe(true);
+    expect(reused.traexPath).toBe(fixture.snapshotPath);
+    const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    await finishSnapshotContentCheck(ds);
+
+    for (let tick = 0; tick < 3; tick++) {
+      expect(observeTraexInstall(ds, 'traex').state).toBe('current');
+      expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+    }
+    expect((ds.worker as any).send).not.toHaveBeenCalledWith({ type: 'suspend' });
+  });
+
+  it('obsolete async capture cannot overwrite a newer content check on the same selected path', async () => {
+    const f = await snapshotUpgrade();
+    const ds = makeDs({ lastScreenStatus: 'working', localProcessAttestation: reattachedSnapshotAttestation(f) });
+    const worker = ds.worker as any;
+    let releaseOld!: () => void;
+    let capturedOld!: () => void;
+    const gate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const captured = new Promise<void>(resolve => { capturedOld = resolve; });
+    const capture = snapshotModule.captureTraexReleaseIdentity;
+    let first = true;
+    const spy = vi.spyOn(snapshotModule, 'captureTraexReleaseIdentity').mockImplementation(async (...args) => {
+      const content = await capture(...args);
+      if (first) { first = false; capturedOld(); await gate; }
+      return content;
+    });
+    try {
+      expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+      await captured;
+      for (let n = 0; n < 5; n++) expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+      expect(spy).toHaveBeenCalledTimes(1);
+      const releaseB = join(f.entry, '..', 'release-b');
+      for (const leaf of ['traex', 'traex-code-mode-host', 'trae-installation.json']) copyFileSync(join(f.releaseA, leaf), join(releaseB, leaf));
+      expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+      await finishSnapshotContentCheck(ds);
+      expect(observeTraexInstall(ds, 'traex').state).toBe('current');
+      expect(spy).toHaveBeenCalledTimes(2);
+      releaseOld();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      for (let n = 0; n < 4; n++) {
+        expect(observeTraexInstall(ds, 'traex').state).toBe('current');
+        expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, Date.now() + n * 60000)).toBe(0);
+      }
+      expect(ds.pendingSuspendReason).toBeUndefined();
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    } finally { releaseOld(); spy.mockRestore(); }
+  });
+
+  it('transient real filesystem read failure is conservative and retries on later periodic tick', async () => {
+    const f = await snapshotUpgrade();
+    const ds = makeDs({ lastScreenStatus: 'working', localProcessAttestation: reattachedSnapshotAttestation(f) });
+    const worker = ds.worker as any;
+    const selectedPath = resolveInstallIdentity(f.entry)!.path;
+    const open = fsPromises.open;
+    let denied = true;
+    let failures = 0;
+    const spy = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args: any[]) => {
+      if (denied && args[0] === selectedPath) { failures++; throw new Error('EACCES controlled read failure'); }
+      return (open as any)(...args);
+    });
+    try {
+      const initial = Date.now();
+      expect(observeTraexInstall(ds, 'traex', initial).state).toBe('unknown');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(failures).toBe(1);
+      denied = false;
+      for (let n = 0; n < 4; n++) expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, initial + n)).toBe(0);
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+      expect(observeTraexInstall(ds, 'traex', initial + 60000).state).toBe('unknown');
+      await vi.waitFor(() => expect(observeTraexInstall(ds, 'traex', initial + 60000).state).toBe('stale'));
+      expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, initial + 60000)).toBe(1);
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+      ds.lastScreenStatus = 'idle';
+      __testOnly_runPendingSuspendIfSettled(ds);
+      expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    } finally { spy.mockRestore(); }
+  });
+
+  it('selected symlink rollback during a pending capture cannot retire the running version', async () => {
+    const f = await snapshotUpgrade();
+    const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(f) });
+    const worker = ds.worker as any;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const capture = snapshotModule.captureTraexReleaseIdentity;
+    let first = true;
+    const spy = vi.spyOn(snapshotModule, 'captureTraexReleaseIdentity').mockImplementation(async (...args) => {
+      if (first) { first = false; await gate; }
+      return capture(...args);
+    });
+    try {
+      expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+      f.select(join(f.releaseA, 'traex'));
+      await finishSnapshotContentCheck(ds);
+      release();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(observeTraexInstall(ds, 'traex').state).toBe('current');
+      for (let n = 0; n < 3; n++) expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    } finally { release(); spy.mockRestore(); }
+  });
+
   it('queues a real snapshot runtime for reclaim when the source install changes', async () => {
     const fixture = await snapshotUpgrade();
     expect(fixture.running.ino).not.toBe(fixture.installAtSpawn.ino);
@@ -1553,6 +1795,28 @@ describe.skipIf(process.platform !== 'linux' || !sleepBin.path)('launch provenan
 
     flip(root, '1.1.0');
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    expect(ds.worker).toBeNull();
+  });
+
+  it('reclaims a real reattached snapshot only after proving its selected content changed', async () => {
+    const root = tempRoot();
+    const original = release(root, '1.0.0');
+    release(root, '1.1.0', '/bin/sh');
+    const entry = versionedEntry(root, '1.0.0');
+    const snapshot = await materializeTraexSnapshot({
+      releaseDir: dirname(original), executablePath: original,
+      snapshotsRoot: join(root, 'snapshots'),
+    });
+    const { attestation } = await launch(snapshot.traexPath, ['60']);
+    flip(root, '1.1.0');
+    const ds = makeDs({ localProcessAttestation: {
+      ...attestation, cliInstallEntry: entry, cliInstallAtSpawn: resolveInstallIdentity(entry),
+    } });
+    const worker = ds.worker as any;
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+    await vi.waitFor(() => expect(observeTraexInstall(ds, 'traex').state).toBe('stale'));
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
     expect(ds.worker).toBeNull();
   });
 

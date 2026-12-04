@@ -6,7 +6,9 @@ import {
   type ExecutableIdentity,
 } from './cli-install-identity.js';
 import {
+  captureTraexReleaseIdentity,
   readTraexSnapshotProvenance,
+  releaseDirForExecutable,
   traexReleaseSignature,
 } from './traex-runtime-snapshot.js';
 
@@ -39,6 +41,7 @@ export type TraexInstallUnknownReason =
    *  launch-target identity was recorded). */
   | 'launch-unproven'
   | 'install-entry-missing'
+  | 'content-identity-pending'
   /** The two stats are not provably the same physical object (different
    *  device / unproven bind or overlay mapping). Never auto-reclaim. */
   | 'identity-unprovable';
@@ -54,6 +57,8 @@ export type TraexInstallObservation =
       launchTargetIdentity?: ExecutableIdentity;
       sourceReleaseDir?: string;
       sourceSignature?: string;
+      /** Reattached snapshot: compare selected content again before retiring. */
+      snapshotContentKey?: string;
       install: ExecutableIdentity;
     };
 
@@ -63,6 +68,60 @@ function cachedInstallIdentity(entry: string, now: number): ExecutableIdentity |
   const identity = resolveInstallIdentity(entry);
   installIdentityCache.set(entry, { identity, checkedAt: now });
   return identity;
+}
+
+interface InstallContentCheck {
+  signature: string;
+  checkedAt: number;
+  comboKey?: string;
+  pending?: Promise<void>;
+}
+
+const installContentChecks = new Map<string, InstallContentCheck>();
+
+/** Reattach did not launch the CLI, so its source-at-spawn observation cannot
+ * prove which source built the running snapshot. The manifest's original
+ * source inode cannot either: byte-identical releases reuse the same snapshot.
+ * Verify the selected CONTENT asynchronously and share the result per install;
+ * the daemon stays responsive while hashing large binaries. Until it completes
+ * the periodic sweep leaves the runtime alone and retries on its next tick. */
+export function observeReattachedTraexSnapshot(
+  running: ExecutableIdentity,
+  entry: string,
+  now = Date.now(),
+): TraexInstallObservation | undefined {
+  const provenance = readTraexSnapshotProvenance(running.path);
+  if (!provenance) return undefined;
+  const published = provenance.manifest.traex;
+  if (!published || published.devIno !== `${running.dev}:${running.ino}`
+    || String(published.size) !== running.size || published.mtimeNs !== running.mtimeNs
+    || !sameExecutableObject(running, resolveInstallIdentity(running.path))) return undefined;
+  const install = resolveInstallIdentity(entry);
+  if (!install) return { state: 'unknown', reason: 'install-entry-missing', entry };
+  const releaseDir = releaseDirForExecutable(install.path);
+  const signature = traexReleaseSignature(releaseDir, install.path);
+  if (!signature) return { state: 'unknown', reason: 'identity-unprovable', entry };
+  let check = installContentChecks.get(install.path);
+  if (!check || check.signature !== signature
+    || (!check.pending && !check.comboKey && now - check.checkedAt >= INSTALL_IDENTITY_TTL_MS)) {
+    const next: InstallContentCheck = { signature, checkedAt: now };
+    installContentChecks.set(install.path, next);
+    next.pending = captureTraexReleaseIdentity(releaseDir, install.path).then(content => {
+      // A changed source/alias cannot finish a check for the previous install.
+      if (installContentChecks.get(install.path) !== next
+        || content.sourceSignature !== signature
+        || traexReleaseSignature(releaseDir, install.path) !== signature) return;
+      next.comboKey = content.comboKey;
+    }).catch(() => { /* Unknown identities never authorize a reclaim. */ })
+      .finally(() => { next.pending = undefined; });
+    check = next;
+  }
+  if (!check.comboKey) return { state: 'unknown', reason: 'content-identity-pending', entry };
+  return {
+    state: check.comboKey === provenance.manifest.comboKey ? 'current' : 'stale',
+    entry, running, installAtSpawn: running, launchTargetIdentity: running,
+    snapshotContentKey: provenance.manifest.comboKey, install,
+  };
 }
 
 /**
@@ -145,6 +204,14 @@ export function observeTraexInstall(
     };
   }
 
+  // Persistent reattach has no launch-target attestation: its "install at
+  // spawn" was read while attaching, possibly AFTER the upgrade. Recover the
+  // actual running content from the verified snapshot instead. Keep
+  // following this worker's configured entry, so explicit old-release pins
+  // stay current and a rollback cancels a queued reclaim normally.
+  const snapshotObservation = observeReattachedTraexSnapshot(running, entry, now);
+  if (snapshotObservation) return snapshotObservation;
+
   // Direct (non-snapshot) launch: the process must run the very object the
   // configured entry named at spawn, and the entry must still name it.
   if (!installAtSpawn) return { state: 'unknown', reason: 'install-at-spawn-unknown', entry };
@@ -160,4 +227,5 @@ export function observeTraexInstall(
  *  fixture install entry need a deterministic reset. */
 export function __testOnly_resetTraexInstallWatch(): void {
   installIdentityCache.clear();
+  installContentChecks.clear();
 }
