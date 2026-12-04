@@ -87,12 +87,19 @@ const session = new AtomcodeAcpSession({
     if (closing || !nativeSessionId) return;
     output.marker('reasoning_observed', { nativeSessionId, reasoningEffort });
   },
+  onWarning(warning) {
+    if (closing) return;
+    finishDisplay();
+    displayText(`[mcp-gateway] WARN ${warning.slice(0, 2048)}`);
+    finishDisplay();
+  },
 });
 
 let active: AbortController | undefined;
 let closing = false;
 let shutdownExiting = false;
 let processing = false;
+let inFlightConfigUpdates = 0;
 let buffer = '';
 const queue: Array<{ content: string; turnId?: string; dispatchAttempt?: number }> = [];
 const prompt = () => output.line('›');
@@ -100,7 +107,7 @@ let displayLineStart = true;
 
 // Prefix every displayed line and strip control bytes so model text can neither clear readyPattern nor forge OSC frames.
 function displayText(text: string): void {
-  for (const piece of text.replace(/\r/g, '').split(/(\n)/)) {
+  for (const piece of text.replace(/\r/g, '').replace(/[\u2028\u2029]/g, '\n').split(/(\n)/)) {
     if (!piece) continue;
     if (displayLineStart) output.display('│ ');
     output.display(piece.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ch => ch === '\x1b' ? '␛' : ''));
@@ -228,18 +235,77 @@ async function drain(): Promise<void> {
     }
   } finally {
     processing = false;
-    if (closing) finalizeShutdown();
+    if (closing && inFlightConfigUpdates === 0) finalizeShutdown();
   }
 }
 
+function emitControlMarkerIfWritable(kind: 'effort_result' | 'config_result', payload: Record<string, unknown>): void {
+  if (process.stdout.destroyed || process.stdout.writableEnded) return;
+  output.marker(kind, payload);
+}
+
 function receiveLine(line: string): void {
-  if (!line.trim() || closing) return;
+  if (!line.trim()) return;
   if (!line.startsWith(FRAME_PREFIX)) {
-    output.line('[AtomCode] ignoring non-frame input');
+    if (!closing) output.line('[AtomCode] ignoring non-frame input');
     return;
   }
   try {
     const value = JSON.parse(Buffer.from(line.slice(FRAME_PREFIX.length), 'base64').toString('utf8'));
+    if (value?.type === 'effort' && typeof value.requestId === 'string' && typeof value.effort === 'string') {
+      const requestId = value.requestId;
+      if (closing) {
+        emitControlMarkerIfWritable('effort_result', { requestId, status: 'unavailable' });
+        return;
+      }
+      inFlightConfigUpdates += 1;
+      void session.updateRuntimeConfig({ effort: value.effort }).then(
+        result => {
+          emitControlMarkerIfWritable('effort_result', closing
+            ? { requestId, status: 'unavailable' }
+            : { requestId, ...result });
+        },
+        () => {
+          emitControlMarkerIfWritable('effort_result', { requestId, status: closing ? 'unavailable' : 'error' });
+        },
+      ).finally(() => {
+        inFlightConfigUpdates -= 1;
+        if (closing && !processing && inFlightConfigUpdates === 0) finalizeShutdown();
+      });
+      return;
+    }
+    if (value?.type === 'config' && typeof value.requestId === 'string') {
+      const requestId = value.requestId;
+      const model = typeof value.model === 'string' && value.model.trim() ? value.model.trim() : undefined;
+      const effort = typeof value.effort === 'string' && value.effort.trim() ? value.effort.trim() : undefined;
+      if (!model && !effort) {
+        if (!closing) emitControlMarkerIfWritable('config_result', { requestId, status: 'invalid' });
+        return;
+      }
+      if (closing) {
+        emitControlMarkerIfWritable('config_result', { requestId, status: 'unavailable' });
+        return;
+      }
+      inFlightConfigUpdates += 1;
+      void session.updateRuntimeConfig({
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+      }).then(
+        result => {
+          emitControlMarkerIfWritable('config_result', closing
+            ? { requestId, status: 'unavailable' }
+            : { requestId, ...result });
+        },
+        () => {
+          emitControlMarkerIfWritable('config_result', { requestId, status: closing ? 'unavailable' : 'error' });
+        },
+      ).finally(() => {
+        inFlightConfigUpdates -= 1;
+        if (closing && !processing && inFlightConfigUpdates === 0) finalizeShutdown();
+      });
+      return;
+    }
+    if (closing) return;
     if (value?.type !== 'message' || typeof value.content !== 'string') throw new Error('invalid frame');
     queue.push({
       content: value.content,
@@ -248,17 +314,17 @@ function receiveLine(line: string): void {
     });
     void drain();
   } catch {
-    output.line('[AtomCode] invalid input frame');
+    if (!closing) output.line('[AtomCode] invalid input frame');
   }
 }
 
 /** Initiate runner shutdown: drop queued turns, abort any active turn, and
- *  gracefully close the idle ACP connection once drain() unwinds. */
+ *  gracefully close the idle ACP connection once drain() and in-flight config RPCs unwind. */
 function close(): void {
   closing = true;
   queue.length = 0;
   active?.abort();
-  if (!processing) finalizeShutdown();
+  if (!processing && inFlightConfigUpdates === 0) finalizeShutdown();
 }
 
 // Swallow broken-pipe / closed-PTY writes (EPIPE/EIO) and enter graceful shutdown

@@ -10,11 +10,12 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/chat-reply-mode-store.js';
+import * as events from '../src/core/dashboard-events.js';
+
 async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/chat-reply-mode-store.js');
-  const events = await import('../src/core/dashboard-events.js');
+  registry.__testOnly_resetBotRegistry();
   return { registry, store, events };
 }
 
@@ -23,13 +24,15 @@ describe('chat reply mode store', () => {
   let configPath: string;
 
   beforeEach(() => {
+    registry.__testOnly_resetBotRegistry();
     dir = mkdtempSync(join(tmpdir(), 'botmux-chat-reply-mode-'));
     configPath = join(dir, 'bots.json');
-    process.env.BOTS_CONFIG = configPath;
+    vi.stubEnv('BOTS_CONFIG', configPath);
   });
 
   afterEach(() => {
-    delete process.env.BOTS_CONFIG;
+    registry.__testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     rmSync(dir, { recursive: true, force: true });
   });

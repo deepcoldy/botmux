@@ -83,6 +83,7 @@ export interface DispatchLaunchEffectiveOverride {
 export interface DispatchLaunchKickoffPayloadV1 {
   schemaVersion: typeof DISPATCH_LAUNCH_SCHEMA_VERSION;
   protocol: typeof DISPATCH_LAUNCH_PROTOCOL;
+  topicStart?: { rootMessageId: string; workingDir: string };
   title: string;
   brief: string;
   role?: string;
@@ -204,6 +205,8 @@ interface DispatchLaunchOperationBaseV1 {
   sourceTurnId: string;
   /** Frozen source testimony; never a target-verified bot identity. */
   callerUnionId?: string;
+  /** Target-side proof that this operation's source app credential verified. */
+  sourceProofVerified?: true;
   targetLarkAppId: string;
   chatId: string;
   kickoff: CanonicalDispatchLaunchKickoff;
@@ -323,9 +326,15 @@ export const effectiveOverrideSchema = z.object({
   reasoningEffort: reasoningEffortSchema.optional(),
 }).strict();
 
+const topicStartSchema = z.object({
+  rootMessageId: z.string().regex(/^om_[A-Za-z0-9_-]{1,128}$/),
+  workingDir: controlledString(DISPATCH_LAUNCH_CONTROL_LIMITS.workingDirChars),
+}).strict();
+
 const kickoffPayloadSchema = z.object({
   schemaVersion: z.literal(DISPATCH_LAUNCH_SCHEMA_VERSION),
   protocol: z.literal(DISPATCH_LAUNCH_PROTOCOL),
+  topicStart: topicStartSchema.optional(),
   title: z.string(),
   brief: z.string(),
   role: z.string().optional(),
@@ -406,6 +415,7 @@ const dispatchLaunchOperationBaseShape = {
     .max(DISPATCH_LAUNCH_CONTROL_LIMITS.callerUnionIdChars)
     .regex(/^on_[A-Za-z0-9]+$/, 'must be a Lark union_id')
     .optional(),
+  sourceProofVerified: z.literal(true).optional(),
   targetLarkAppId: larkAppIdSchema,
   chatId: identifierSchema,
   kickoff: canonicalKickoffSchema,
@@ -597,6 +607,7 @@ export function canonicalizeDispatchLaunchKickoff(
   const payload: DispatchLaunchKickoffPayloadV1 = {
     schemaVersion: DISPATCH_LAUNCH_SCHEMA_VERSION,
     protocol: DISPATCH_LAUNCH_PROTOCOL,
+    ...(input.topicStart ? { topicStart: topicStartSchema.parse(input.topicStart) } : {}),
     title: requiredText(input.title, 'title', DISPATCH_LAUNCH_KICKOFF_LIMITS.titleBytes),
     brief: requiredText(input.brief, 'brief', DISPATCH_LAUNCH_KICKOFF_LIMITS.briefBytes),
     ...(role ? { role } : {}),
@@ -728,6 +739,7 @@ function parsedOrThrow<T>(schema: z.ZodType<T>, raw: unknown, label: string): T 
 export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperationV1 {
   const parsed = parsedOrThrow(DispatchLaunchOperationSchema, raw, 'dispatch launch operation');
   const recomputed = canonicalizeDispatchLaunchKickoff({
+    topicStart: parsed.kickoff.payload.topicStart,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,
@@ -755,6 +767,7 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
 export function parseDispatchLaunchPrepareRequest(raw: unknown): DispatchLaunchPrepareRequestV1 {
   const parsed = parsedOrThrow(DispatchLaunchPrepareRequestSchema, raw, 'dispatch launch prepare request');
   const recomputed = canonicalizeDispatchLaunchKickoff({
+    topicStart: parsed.kickoff.payload.topicStart,
     title: parsed.kickoff.payload.title,
     brief: parsed.kickoff.payload.brief,
     role: parsed.kickoff.payload.role,

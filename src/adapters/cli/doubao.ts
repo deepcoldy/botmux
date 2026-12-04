@@ -4,6 +4,7 @@ import { closeSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, statSy
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
+import type { DebugModelCapabilities } from './model-catalog-json.js';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
@@ -28,7 +29,7 @@ import {
 
 export { DOUBAO_BUSY_FOOTER };
 
-import { delay } from '../../utils/timing.js';
+import { delay, parseTestMsEnv } from '../../utils/timing.js';
 import { DOUBAO_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
 
 /** Doubao session ids are decimal snowflakes (`38450922917357570`). `--resume`
@@ -323,12 +324,13 @@ export async function awaitDoubaoSubmitReceipt(
     const result = receipt();
     return result && typeof result === 'object' && result.submitted ? result : undefined;
   };
+  const composerSettleMs = parseTestMsEnv('BOTMUX_TEST_DOUBAO_COMPOSER_SETTLE_MS') ?? DOUBAO_COMPOSER_SETTLE_MS;
   let lastLook = Number.NEGATIVE_INFINITY;
   for (;;) {
     const hit = confirmed();
     if (hit) return hit;
     if (now() >= deadline) break;
-    if (now() - enterAt >= DOUBAO_COMPOSER_SETTLE_MS && now() - lastLook >= DOUBAO_COMPOSER_SETTLE_MS) {
+    if (now() - enterAt >= composerSettleMs && now() - lastLook >= composerSettleMs) {
       lastLook = now();
       const screen = await captureDoubaoScreen(pty);
       if (screen && doubaoComposerState(screen) === 'empty'
@@ -441,6 +443,37 @@ export function parseDoubaoModelListJson(stdout: string): string[] | null {
     values.push(candidate);
   }
   return values.length > 0 ? values : null;
+}
+
+/** Preserve names separately from the ID-only launch contract. Conflicting
+ * labels for one ID remain unlabeled rather than guessing its identity. */
+export function parseDoubaoModelCapabilitiesJson(stdout: string): DebugModelCapabilities[] | null {
+  const values = parseDoubaoModelListJson(stdout);
+  if (!values) return null;
+  const entries = JSON.parse(stdout).result.models as unknown[];
+  // Rejected name-only rows still carry ambiguity evidence. Do not migrate
+  // display names from an incomplete ID catalog; exact launch values remain.
+  const nameAliasesComplete = entries.every(entry => {
+    if (!entry || typeof entry !== 'object') return true;
+    const { id, name } = entry as { id?: unknown; name?: unknown };
+    return typeof name !== 'string' || !name.trim() || typeof id === 'string' && !!id.trim();
+  });
+  const namesByValue = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const { id, name } = entry as { id?: unknown; name?: unknown };
+    if (typeof name !== 'string' || !name.trim()) continue;
+    const value = typeof id === 'string' && id.trim() ? id.trim() : name.trim();
+    const names = namesByValue.get(value) ?? new Set<string>();
+    names.add(name.trim());
+    namesByValue.set(value, names);
+  }
+  return values.map(slug => {
+    const names = [...(namesByValue.get(slug) ?? [])];
+    return { slug, serviceTiers: [],
+      ...(!nameAliasesComplete ? { nameAliasesComplete: false } : {}),
+      ...(names.length === 1 ? { displayName: names[0]! } : names.length > 1 ? { aliases: names } : {}) };
+  });
 }
 
 function execDoubaoProbe(
@@ -749,8 +782,11 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       // service start, see DOUBAO_SUBMIT_CAPTURE_BUDGET_MS). A capture miss
       // stays armed for the next input instead of costing the session its
       // resume id; a miss is "unverified" unless the draft is visibly stuck.
+      const budgetMs = launchCapture
+        ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS
+        : (parseTestMsEnv('BOTMUX_TEST_DOUBAO_SUBMIT_RECEIPT_BUDGET_MS') ?? DOUBAO_SUBMIT_RECEIPT_BUDGET_MS);
       return awaitDoubaoSubmitReceipt(pty, receipt, {
-        budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
+        budgetMs,
         ...deps.submitClock,
       });
     },
@@ -779,6 +815,12 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
     modelChoices: CLI_MODEL_CHOICES['doubao'],
 
     async detectModels(options) {
+      return (await detectModelCapabilities(options))?.map(entry => entry.slug) ?? null;
+    },
+    detectModelCapabilities,
+  };
+
+  async function detectModelCapabilities(options?: { env?: NodeJS.ProcessEnv }): Promise<DebugModelCapabilities[] | null> {
       // Doubao CLI 2.37.1+ adds read-only `doubao model list --json`
       // (`result.models[].id` / `.name`) and localizes its invalid `--model`
       // diagnostic into Chinese, so the legacy English error probe resolves
@@ -809,13 +851,13 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
         if (isDoubaoVersionAtLeast(version, DOUBAO_MODEL_LIST_MIN_VERSION)) {
           const listRes = await execDoubaoProbe(bin, ['model', 'list', '--json'], env, probeTimeout, 1024 * 1024);
           if (listRes.err) return null;
-          return parseDoubaoModelListJson(listRes.stdout);
+          return parseDoubaoModelCapabilitiesJson(listRes.stdout);
         }
         const probeRes = await execDoubaoProbe(bin, ['--model', '__botmux_model_probe__', '-p', 'probe'], env, probeTimeout);
-        return parseDoubaoAvailableModels(`${probeRes.stdout}\n${probeRes.stderr}`);
+        return parseDoubaoAvailableModels(`${probeRes.stdout}\n${probeRes.stderr}`)
+          ?.map(slug => ({ slug, serviceTiers: [] })) ?? null;
       } catch {
         return null;
       }
-    },
-  };
+  }
 }

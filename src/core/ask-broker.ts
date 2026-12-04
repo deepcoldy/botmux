@@ -32,7 +32,7 @@ import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types
 import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
-import { isHookPermissionAsk } from './ask-hook/types.js';
+import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
 import { allowsTaskOwnerAnswer, type AskOwnerBinding } from './ask-owner-answer.js';
 
 /** Origins for which restart-resume + durable handoff are enabled. Only a
@@ -260,6 +260,13 @@ export function answerNativeGatewayAsk(input: {
   if (!isNativeGatewayResponder(input.by)) return 'unauthorized';
   const authority: AnswerAuthority = { kind: 'native_gateway' };
   const { askId, nonce, by } = input;
+  const target = pending.get(askId);
+  // Native gateways do not carry Lark bot-admin identity and do not persist
+  // bots.json autoApprovePermissionRequests; never let them toggle/submit allow_always.
+  if (target && isHookPermissionAsk(target)) {
+    if (input.action === 'toggle' && input.key === PERMISSION_ALLOW_ALWAYS_KEY) return 'unauthorized';
+    if (input.action === 'submit' && target.selections.get(0)?.has(PERMISSION_ALLOW_ALWAYS_KEY)) return 'unauthorized';
+  }
   if (input.action === 'toggle') {
     return toggleAskWith({ askId, nonce, by, questionIndex: input.questionIndex ?? -1, key: input.key ?? '' }, authority);
   }
