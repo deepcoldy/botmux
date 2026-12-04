@@ -36,6 +36,11 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   // The extracted assembly's pre-buildArgs re-check reads the spawn-local
   // AtomCode isolation pin (worker.ts `isolatedAtomcodeHome`).
   'isolatedAtomcodeHome',
+  // The slice now also spans the Antigravity terminal launch-prep block
+  // (PR #4543), which reads spawn-local transport/cli identity. These shell-env
+  // contract scenarios never launch Antigravity; inert values make every
+  // Antigravity branch short-circuit before its other free variables.
+  'agyTransport', 'effectiveCliId',
   `${assembly}\nreturn identityShellEnv;`);
 
 function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string } = {}): Record<string, string> {
@@ -47,6 +52,8 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     // These shell-env contract scenarios never launch AtomCode read isolation;
     // the `isolatedAtomcodeHome && ...` guard short-circuits on undefined.
     undefined,
+    // Inert Antigravity spawn locals (see the Function parameter list).
+    undefined, undefined,
   );
 }
 

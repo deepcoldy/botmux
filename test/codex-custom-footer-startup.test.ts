@@ -90,11 +90,20 @@ describe('Codex 恢复后的自定义状态栏', () => {
     } finally { detector.dispose(); }
   });
 
-  it('Codex 0.174+ 带底部边框线的单行和双行底栏均识别为就绪', () => {
+  it('Codex 0.174+ 带底部边框线的单行、双行及 Context 状态栏均识别为就绪', () => {
     const rule = '─'.repeat(60);
-    const borderedOneRow = `Conversation interrupted\n\n${rule}\n› Ask Codex to do anything\n${rule}\n  custom-model medium · ${threadId}`;
-    const borderedTwoRow = `${borderedOneRow}\n  ← for agents · ? for shortcuts   ⚠ 4 warnings · f2 to view`;
-    for (const value of [borderedOneRow, borderedTwoRow]) {
+    const borderedThreadOneRow = `Conversation interrupted\n\n${rule}\n› Ask Codex to do anything\n${rule}\n  custom-model medium · ${threadId}`;
+    const borderedThreadTwoRow = `${borderedThreadOneRow}\n  ← for agents · ? for shortcuts   ⚠ 4 warnings · f2 to view`;
+    const borderedContextTwoRow = [
+      'Conversation interrupted',
+      '',
+      rule,
+      '› Ask Codex to do anything',
+      rule,
+      '  GPT-6.2-Sol xhigh · Context 100% left · weekly 97% left',
+      '  ← for agents · ? for shortcuts   ⚠ 3 warnings · f2 to view',
+    ].join('\n');
+    for (const value of [borderedThreadOneRow, borderedThreadTwoRow, borderedContextTwoRow]) {
       const adapter = createCodexAdapter('/bin/codex');
       const detector = new IdleDetector(adapter);
       try {

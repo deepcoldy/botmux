@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { tsRunnerPrefix, tsEvalArgs } from './helpers/ts-runner.js';
-import { recordDispatchRegistryEntry } from '../src/core/dispatch-registry.js';
+import { recordDispatchRegistryEntry, updateDispatchRegistrySync } from '../src/core/dispatch-registry.js';
 import { createDispatchReportBinding } from '../src/core/dispatch-report-binding.js';
 
 const registryModuleUrl = pathToFileURL(fileURLToPath(new URL('../src/core/dispatch-registry.ts', import.meta.url))).href;
@@ -67,6 +67,33 @@ describe('dispatch registry persistence', () => {
       seed_old: { orchSessionId: 'session-old' },
       seed_new: { orchSessionId: 'session-new' },
     });
+  });
+
+  it('writes in the same synchronous block as a synchronous mutation, so no queued work slips in between', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-dispatch-registry-'));
+    roots.push(root);
+    const registryPath = join(root, 'orchestrate-dispatch.json');
+    let seenByWorkQueuedDuringTheMutation: string | undefined;
+    const result = await updateDispatchRegistrySync(registryPath, registry => {
+      registry.om_seed = { orchSessionId: 'session-owner' };
+      queueMicrotask(() => { seenByWorkQueuedDuringTheMutation = readFileSync(registryPath, 'utf-8'); });
+      return 'decided';
+    });
+    expect(result).toBe('decided');
+    // The microtask queued while the mutation ran only gets its turn after the
+    // write: a decision made in the mutation cannot be overtaken before it lands.
+    expect(JSON.parse(seenByWorkQueuedDuringTheMutation!)).toEqual({ om_seed: { orchSessionId: 'session-owner' } });
+  });
+
+  it('leaves the registry untouched when a synchronous mutation throws', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-dispatch-registry-'));
+    roots.push(root);
+    const registryPath = join(root, 'orchestrate-dispatch.json');
+    writeFileSync(registryPath, JSON.stringify({ om_seed: { orchSessionId: 'session-owner' } }));
+    await expect(updateDispatchRegistrySync(registryPath, () => { throw new Error('backed off'); }))
+      .rejects.toThrow('backed off');
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toEqual({ om_seed: { orchSessionId: 'session-owner' } });
+    expect(existsSync(`${registryPath}.lock`)).toBe(false);
   });
 
   it('rejects replacing an existing dispatch report binding with another target', async () => {

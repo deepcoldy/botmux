@@ -151,7 +151,10 @@ describe('quota fallback chain switch', () => {
   });
 
   it('moves a Claude session to a fresh TraeX conversation with a handoff of the interrupted request', async () => {
-    const ds = makeDs();
+    const ds = makeDs({}, {
+      pendingSharedResumeImport: 'claude-native-1',
+      pendingSharedResumeImportGeneration: 7,
+    });
     activeDs = ds;
     const { reply, fallThrough, args } = trigger(ds);
     expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
@@ -172,6 +175,8 @@ describe('quota fallback chain switch', () => {
     expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
     expect(ds.session.cliLaunchSnapshot).toMatchObject({ state: 'pending', cliId: 'traex', model: 'GPT-6.1-Sol' });
     expect(ds.session.cliSessionId).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
     expect(ds.hasHistory).toBe(false);
     expect(ds.session.replyTargets[opts.turnId]).toMatchObject({ rootMessageId: 'om_root', senderOpenId: HUMAN });
     expect(ds.session.failedTurnRecovery).toMatchObject({ originalTurnId: TURN, turnId: opts.turnId });
