@@ -2346,7 +2346,7 @@ export function startOutboxWatcher(
     /** Host-side authorization for a relay's claimed origin capability. When
      *  absent the relay still runs, but carries NO durable origin — a missing
      *  hook must never let the sandbox promote its own origin fields. */
-    authorize?: (claim: { capability?: string }) =>
+    authorize?: (claim: { capability?: string; command?: string }) =>
       | {
           ok: true;
           origin: {
@@ -2493,7 +2493,7 @@ export function startOutboxWatcher(
       }
       const v = validateRelayRequest(req, { allowRouting: opts.allowRouting === true });
       if (!v.ok) { finish(id, reqPath, name, staged, 1, '', `relay rejected: ${v.error}`); continue; }
-      const authorization = authorize?.({ capability: v.value.originCapability });
+      const authorization = authorize?.({ capability: v.value.originCapability, command: v.value.command });
       if (authorization && !authorization.ok) {
         finish(id, reqPath, name, staged, 2, '', `relay rejected: ${authorization.error}`);
         continue;

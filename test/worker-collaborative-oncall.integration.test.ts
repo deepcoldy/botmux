@@ -11,6 +11,33 @@ import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const backendType = process.env.BOTMUX_TEST_WORKER_BINARY ? 'tmux' : 'pty';
+
+// Timing budgets for the real-worker chain exercised here: the test spawns
+// `node --import tsx` against src/worker.ts (a large module graph with the
+// native node-pty binding), then the worker initializes and spawns the fake
+// Codex under a PTY; the first signal is the fake CLI's `loading` marker.
+//
+// The old shared 12s window was measured against an idle host and was too
+// tight for the Bun full shard: with 4 file processes sharing a 4-vCPU
+// runner under saturation, a stage probe (bun 1.4.4, 4 concurrent runs plus
+// CPU burners pinned to 4 cores) measured the worker cold boot at 11.3-11.8s
+// versus ~1.3s idle, and the loading marker landed at +11.9..+12.4s — the
+// 12s deadline expired before the signal in 3 of 4 sampled runs, and the
+// unmodified file reproduced the CI signature 4/4 in the same driver
+// (issue #4433; the identical stack recurred in a dozen shard runs). The
+// caps only bound slow CI: every wait returns as soon as its deterministic
+// signal is observed. Values follow the repo's real-worker integration
+// convention (the shared claude-worker-harness waitFor defaults to 45s;
+// #4423 raised its chain window to 60s and its case timeout to 90s).
+const STARTUP_READY_TIMEOUT_MS = 60_000;
+const EVENT_TIMEOUT_MS = 30_000;
+// Whole parametrized case: cold start plus the two deliberate 3.2s
+// threshold crossings and the queue completion chain. Kept below the Bun
+// shard runner's `--timeout=180000` per-test default and used as the
+// per-test timeout override under Vitest (unit project default is 30s).
+const CASE_TIMEOUT_MS = 120_000;
+const POLL_INTERVAL_MS = 25;
+
 for (const xpiEnabled of ['false', 'true']) {
 it.skipIf(backendType === 'tmux' && !probeTmuxFunctional().ok)(
   `queues collaborative inputs until real Codex completion with XPI=${xpiEnabled}`,
@@ -73,11 +100,26 @@ setInterval(() => {}, 1000);
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
   let child: ChildProcess | undefined;
-  const waitFor = async (condition: () => boolean, timeoutMs = 12_000) => {
-    const deadline = Date.now() + timeoutMs;
+  const waitFor = async (label: string, condition: () => boolean, timeoutMs: number = EVENT_TIMEOUT_MS) => {
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
     while (!condition()) {
-      if (Date.now() >= deadline || child?.exitCode != null) throw new Error(logs.join(''));
-      await new Promise(r => setTimeout(r, 25));
+      if (Date.now() >= deadline || child?.exitCode != null) {
+        const elapsedMs = Date.now() - startedAt;
+        const childState = child
+          ? `pid=${child.pid} exitCode=${child.exitCode ?? 'running'} signal=${child.signalCode ?? '-'}`
+          : 'child not spawned';
+        // Keep the collected worker logs in the message (Bun/Vitest print the
+        // thrown error verbatim) and prefix the stage state so a saturated-CI
+        // timeout names the exact chain step instead of dumping opaque logs.
+        throw new Error(
+          `waitFor(${label}) failed after ${elapsedMs}ms (budget ${timeoutMs}ms; ${childState})\n`
+          + `signals: loading=${existsSync(loadingFile)} release=${existsSync(releaseFile)} `
+          + `input=${existsSync(inputFile)} cliPid=${existsSync(cliPidFile)} finish=${existsSync(finishFile)}\n`
+          + `--- worker output ---\n${logs.join('')}`,
+        );
+      }
+      await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
     }
   };
   try {
@@ -100,29 +142,29 @@ setInterval(() => {}, 1000);
       prompt: 'first-task', turnId: 'om_first', trustedCaller: owner,
       larkAppId: 'app_test', larkAppSecret: 'secret',
     } satisfies DaemonToWorker);
-    await waitFor(() => existsSync(loadingFile));
+    await waitFor('fake Codex loading marker after worker cold start', () => existsSync(loadingFile), STARTUP_READY_TIMEOUT_MS);
     writeFileSync(releaseFile, 'loaded');
     // Observe CLI input directly: enqueue ACKs do not prove the task was submitted.
-    await waitFor(() => existsSync(inputFile) && readFileSync(inputFile, 'utf8').includes('first-task'));
+    await waitFor('first-task delivered into the fake Codex input', () => existsSync(inputFile) && readFileSync(inputFile, 'utf8').includes('first-task'));
     // Opting into XPI still rejects unmarked cross-principal steering.
     if (xpiEnabled === 'true') {
       child.send({ type: 'message', content: 'must-not-run', turnId: 'om_reject', trustedCaller: other } satisfies DaemonToWorker);
-      await waitFor(() => messages.some(m => m.type === 'turn_input_rejected' && m.turnId === 'om_reject'));
+      await waitFor('cross-principal steering rejection for om_reject', () => messages.some(m => m.type === 'turn_input_rejected' && m.turnId === 'om_reject'));
     }
     for (const [turnId, content] of [['om_second', 'second-task'], ['om_third', 'third-task']]) {
       child.send({ type: 'message', turnId, content, trustedCaller: other, queueAfterActiveTurn: true } satisfies DaemonToWorker);
     }
-    await waitFor(() => messages.some(m => m.type === 'turn_input_received' && m.turnId === 'om_third'));
+    await waitFor('third queued input acknowledged (om_third)', () => messages.some(m => m.type === 'turn_input_received' && m.turnId === 'om_third'));
     // Cross the prompt-idle threshold: an unfinished transcript still owns the CLI.
     await new Promise(r => setTimeout(r, 3_200));
     expect(readFileSync(inputFile, 'utf8')).not.toContain('second-task');
     expect(messages.some(m => m.type === 'turn_input_rejected' && m.turnId === 'om_second')).toBe(false);
     writeFileSync(finishFile, '1');
-    await waitFor(() => existsSync(inputFile) && readFileSync(inputFile, 'utf8').includes('second-task'));
+    await waitFor('second-task flushed after the first real completion', () => existsSync(inputFile) && readFileSync(inputFile, 'utf8').includes('second-task'));
     await new Promise(r => setTimeout(r, 3_200));
     expect(readFileSync(inputFile, 'utf8')).not.toContain('third-task');
     writeFileSync(finishFile, '2');
-    await waitFor(() => existsSync(inputFile) && readFileSync(inputFile, 'utf8').includes('third-task'));
+    await waitFor('third-task flushed after the second real completion', () => existsSync(inputFile) && readFileSync(inputFile, 'utf8').includes('third-task'));
     const submitted = readFileSync(inputFile, 'utf8');
     expect(submitted.match(/(?:first|second|third)-task/g)).toEqual(['first-task', 'second-task', 'third-task']);
     expect(submitted).not.toContain('must-not-run');
@@ -137,5 +179,5 @@ setInterval(() => {}, 1000);
     }
     rmSync(root, { recursive: true, force: true });
   }
-}, 60_000);
+}, CASE_TIMEOUT_MS);
 }

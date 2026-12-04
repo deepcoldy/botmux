@@ -6,6 +6,7 @@ import { normalizeCodexProfile, scanCodexProfiles, validateCodexProfile, resolve
 import { parseBotConfigsFromText } from '../src/bot-registry.js';
 
 const dirs: string[] = [];
+const rootIgnoresWritePermissionBits = process.geteuid?.() === 0;
 afterEach(() => { vi.unstubAllEnvs(); dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: true })); });
 function fixture(version = '0.134.0', help = '--profile <PROFILE>') {
   const home = mkdtempSync(join(tmpdir(), 'codex-profiles-')); dirs.push(home);
@@ -55,7 +56,7 @@ describe('Codex profiles: bounded, target-local and non-executing scan', () => {
   it.each(['../secret', '/secret', 'a/b', 'a b', '-p x', 'x.config.toml', 'x\n', 'x'.repeat(129)])('rejects invalid name %j', name => {
     expect(() => normalizeCodexProfile(name)).toThrow('invalid_name');
   });
-  it('distinguishes empty, missing directory and denied access', async () => {
+  it.skipIf(rootIgnoresWritePermissionBits)('distinguishes empty, missing directory and denied access', async () => {
     const { home, cfg } = fixture();
     expect((await scanCodexProfiles(cfg)).status).toBe('empty');
     expect(await scanCodexProfiles(cfg, join(home, 'missing'))).toMatchObject({ status: 'scan_failed', error: 'not_found' });

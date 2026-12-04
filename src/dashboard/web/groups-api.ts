@@ -105,6 +105,7 @@ export interface GroupCollaborationModeResponse {
 export interface GroupsSnapshot {
   chats: GroupChat[];
   bots: GroupBot[];
+  unavailableBotIds?: string[];
 }
 
 export interface GroupFilters {
@@ -131,6 +132,7 @@ function normalizeGroupsSnapshot(body: any): GroupsSnapshot {
   return {
     chats: Array.isArray(body?.chats) ? body.chats as GroupChat[] : [],
     bots: Array.isArray(body?.bots) ? body.bots as GroupBot[] : [],
+    ...(Array.isArray(body?.unavailableBotIds) ? { unavailableBotIds: body.unavailableBotIds } : {}),
   };
 }
 

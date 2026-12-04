@@ -1,3 +1,5 @@
+import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
 import { parseTestMsEnv } from '../../src/utils/timing.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt } from '../../src/services/traex-prompt-checkpoint.js';
@@ -43,6 +45,7 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
@@ -472,6 +475,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const dependencies = new Map<string, unknown>();
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
+    if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
     if (key === 'ClaudePermissionNoticeTracker') return ClaudePermissionNoticeTracker;
     if (key === 'captureClaudePermissionNoticeScreen') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
@@ -544,6 +548,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (keepaliveDefault !== undefined) return keepaliveDefault;
     if (key === 'stripTrailingBridgeSentinelLine') return stripTrailingBridgeSentinelLine;
     if (key === 'isFinalBridgeSendMarker') return isFinalBridgeSendMarker;
+    if (key === 'isDutyTurn') return isDutyTurn;
+    if (key === 'hasDutyPublishPermission') return hasDutyPublishPermission;
+    if (key === 'privateTurnBlocksSuccessor') {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     if (key === 'finalBridgeSendMarkerCoversOwnThread') return finalBridgeSendMarkerCoversOwnThread;
     if (key === 'isStructuredNoticeProtocolMessage') return isStructuredNoticeProtocolMessage;
     if (key === 'decideFirstPromptTimeoutProgramStatus') return decideFirstPromptTimeoutProgramStatus;
@@ -657,6 +667,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'isAuthoritativeStructuredTranscriptTurn') return isAuthoritativeStructuredTranscriptTurn;
     if (key === 'isAuthoritativeSubmitSendMarker') return isAuthoritativeSubmitSendMarker;
     if (key === 'randomBytes') return randomBytes;
+    if (key === 'prepareCursorManagedWrite') return prepareCursorManagedWrite;
+    if (key === 'cursorOpeningBridgeMarkInput') return cursorOpeningBridgeMarkInput;
+    if (key === 'createCursorOpeningPromptMarker') return createCursorOpeningPromptMarker;
+    if (key === 'applyCursorOpeningPromptMarker') return applyCursorOpeningPromptMarker;
     if (key === 'sanitizeClaudeInput') return sanitizeClaudeInput;
     if (key === 'rekeyPromptContextWithFallback') return rekeyPromptContextWithFallback;
     if (key === 'removePromptContextForTurn') return removePromptContextForTurn;
@@ -701,6 +715,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => {
       if (key in target) return target[key as string];
+      if (key === 'activeTurnAuthority') return target.activeTurnAuthority ??= new ActiveTurnAuthority();
       // Same lazy module-state defaults as loadWorkerFunction so extracted IPC
       // cases (e.g. prompt_submitted reading the keep-alive map) resolve even
       // when the harness scope does not stub them.
@@ -710,6 +725,8 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'recoverSessionRenameAfterPersistentReattach') return () => false;
     if (key === 'recoverUnconfirmedSessionRename') return () => false;
     if (key === 'traexQuestionDeliveryOwnsInput') return () => false;
+      if (key === 'isDutyTurn') return isDutyTurn;
+      if (key === 'privateTurnBlocksSuccessor') return loadWorkerFunction('privateTurnBlocksSuccessor', scope);
       if (key === 'updateSessionTurnNativeAnchor') return () => {};
       if (key === 'revokePromptReadiness') return loadWorkerFunction('revokePromptReadiness', scope);
       if (key === 'replayDeferredSessionReady') return loadWorkerFunction('replayDeferredSessionReady', scope);
@@ -717,6 +734,13 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (typeof key === 'string' && FAILED_TURN_REWIND_FUNCTIONS.includes(key)) return loadWorkerFunction(key, scope);
       if (key === 'resetFoldBackgroundUpdatesStateForInit') return loadWorkerFunction('resetFoldBackgroundUpdatesStateForInit', scope);
       if (key === 'setFoldBackgroundUpdatesLive') return loadWorkerFunction('setFoldBackgroundUpdatesLive', scope);
+      // R4 cursor spawn-credential wiring is referenced by extracted IPC cases
+      // (e.g. the argv bridge mark in handleContractDaemonMessage); resolve the
+      // real adapter helpers here too, not only in loadWorkerFunction.
+      if (key === 'cursorOpeningBridgeMarkInput') return cursorOpeningBridgeMarkInput;
+      if (key === 'prepareCursorManagedWrite') return prepareCursorManagedWrite;
+      if (key === 'createCursorOpeningPromptMarker') return createCursorOpeningPromptMarker;
+      if (key === 'applyCursorOpeningPromptMarker') return applyCursorOpeningPromptMarker;
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },
