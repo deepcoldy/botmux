@@ -8,6 +8,7 @@ import {
   compareScopeGrants,
   completeRegisteredApp,
   createRegistrationOptions,
+  readRegistrationScopes,
 } from '../src/setup/registration-manifest.js';
 import {
   BOT_BASELINE_APP_EVENTS,
@@ -249,4 +250,51 @@ describe('注册后补配', () => {
     expect(result).toMatchObject({ ok: false, reason: 'unsupported_brand' });
     expect(web).not.toHaveBeenCalled();
   });
+});
+
+describe('readRegistrationScopes clientAssertion paths', () => {
+  const MARKER = 'MARKER_ASSERTION_4586_SECRET';
+
+  it('token 交换失败时不把 client_assertion 写进控制台日志', async () => {
+    const consoleSpies = (['log', 'warn', 'error', 'info', 'debug'] as const).map(level =>
+      vi.spyOn(console as unknown as Record<string, unknown>, level).mockImplementation(() => {}),
+    );
+    const { inspect } = await import('node:util');
+    // 走真实 detached client 与真实 SDK 交换：printf provider 输出 MARKER 作为
+    // assertion，token 端点必然拒绝（假断言）；SDK 默认 logger 会把含请求体的
+    // AxiosError 打到 console，而 detached client 的脱敏 logger 必须挡住 MARKER。
+    const result = await readRegistrationScopes(
+      {
+        appId: 'cli_keyless',
+        appSecret: 'stale-secret',
+        brand: 'feishu',
+        clientAssertion: { command: 'printf', args: [MARKER] },
+      },
+      { tenant: [], user: [] },
+    );
+
+    expect(result).toBeUndefined();
+    const captured = consoleSpies.map(spy => inspect(spy.mock.calls, { depth: 12 })).join('\n');
+    expect(captured).not.toContain(MARKER);
+  }, 30_000);
+
+  it('assertion token 获取受 8s 期限约束，停滞 provider 时回读返回 undefined', async () => {
+    // 真实停滞 provider：sleep 30 不输出；provider 自身 timeoutMs=15000 会回收
+    // 子进程，而调用方 raceDeadline 的 8s 先到（与复审探针同形，且不依赖
+    // vi.mock/importOriginal，保持本文件在 Bun 腿运行）。
+    const started = Date.now();
+    const pending = readRegistrationScopes(
+      {
+        appId: 'cli_keyless_deadline',
+        appSecret: '',
+        brand: 'feishu',
+        clientAssertion: { command: 'sleep', args: ['30'], timeoutMs: 15_000 },
+      },
+      { tenant: [], user: [] },
+    );
+    await expect(pending).resolves.toBeUndefined();
+    // 8s deadline 竞速生效（留 4s 调度余量）；race 被摘掉时会等到 provider 的
+    // 15s 自身超时，本断言随之变红。
+    expect(Date.now() - started).toBeLessThan(12_000);
+  }, 20_000);
 });

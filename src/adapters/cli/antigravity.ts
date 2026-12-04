@@ -32,6 +32,10 @@ import {
   snapshotAntigravityConversations,
   type AntigravitySubmitBaseline,
 } from '../../services/antigravity-submit-ledger.js';
+import {
+  antigravityTerminalStateDir,
+  antigravityTerminalStateName,
+} from '../../services/antigravity-acp-state.js';
 
 /**
  * Adapter for Google Antigravity CLI (`agy`).
@@ -120,8 +124,8 @@ function measuredFileSize(path: string): number | undefined {
 /** `existsSync` collapses EACCES/EIO/replace races into false. When the path
  * resolver found no transcript, only two confirmed ENOENT results prove that
  * a known conversation has no log yet; anything else is an unknown baseline. */
-function antigravityTranscriptExistenceUnknown(conversationId: string): boolean {
-  for (const path of [antigravityFullTranscriptPath(conversationId), antigravityTranscriptPath(conversationId)]) {
+function antigravityTranscriptExistenceUnknown(conversationId: string, brainDir?: string): boolean {
+  for (const path of [antigravityFullTranscriptPath(conversationId, brainDir), antigravityTranscriptPath(conversationId, brainDir)]) {
     if (!path) continue;
     try {
       statSync(path);
@@ -551,10 +555,10 @@ export function isAntigravityIdleComposerScreen(screen: string): boolean {
 /** Lifecycle readers need the freshest record, not the richest content. Agy
  * writes compact first and full 0–3ms later, so compact is authoritative for
  * turn progress; full is only a fallback for builds/files without compact. */
-function resolveAntigravityBusyTranscriptPath(conversationId: string): string | null {
-  const compact = antigravityTranscriptPath(conversationId);
+function resolveAntigravityBusyTranscriptPath(conversationId: string, brainDir?: string): string | null {
+  const compact = antigravityTranscriptPath(conversationId, brainDir);
   if (compact && existsSync(compact)) return compact;
-  const full = antigravityFullTranscriptPath(conversationId);
+  const full = antigravityFullTranscriptPath(conversationId, brainDir);
   return full && existsSync(full) ? full : null;
 }
 
@@ -698,8 +702,8 @@ function antigravityReadBusyStep(transcriptPath: string): AntigravityBusyObserva
  * Empty/no-lifecycle files never outrank evidence from their sibling. Equal-
  * freshness disagreement with any busy side stays busy and cannot be released
  * by a composer until the two views agree again. */
-function antigravityConversationBusyStep(conversationId: string): { step?: string; ambiguous: boolean } {
-  const observations = [antigravityTranscriptPath(conversationId), antigravityFullTranscriptPath(conversationId)]
+function antigravityConversationBusyStep(conversationId: string, brainDir?: string): { step?: string; ambiguous: boolean } {
+  const observations = [antigravityTranscriptPath(conversationId, brainDir), antigravityFullTranscriptPath(conversationId, brainDir)]
     .map(path => path ? antigravityReadBusyStep(path) : undefined)
     .filter((observation): observation is AntigravityBusyObservation => observation !== undefined);
   let latest: AntigravityBusyObservation | undefined;
@@ -816,10 +820,14 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
   ),
   stateCommit: 'ingest',
   locate: {
-    bySessionId: sessionId => resolveAntigravityTranscriptPath(sessionId) ?? undefined,
-    byPid: pid => {
-      const conversationId = findAntigravityConversationIdByPid(pid);
-      return conversationId ? resolveAntigravityTranscriptPath(conversationId) ?? undefined : undefined;
+    bySessionId: (sessionId, _cwd, nativeSessionDir) =>
+      resolveAntigravityTranscriptPath(sessionId, nativeSessionDir ? { brainDir: join(nativeSessionDir, 'brain') } : {}) ?? undefined,
+    byPid: (pid, nativeSessionDir) => {
+      const conversationsDir = nativeSessionDir ? join(nativeSessionDir, 'conversations') : undefined;
+      const conversationId = findAntigravityConversationIdByPid(pid, conversationsDir);
+      return conversationId
+        ? resolveAntigravityTranscriptPath(conversationId, nativeSessionDir ? { brainDir: join(nativeSessionDir, 'brain') } : {}) ?? undefined
+        : undefined;
     },
   },
   spawn: { sessionId: 'cli', baseline: 'birth-aware' },
@@ -906,6 +914,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride ?? 'agy';
   let cachedBin: string | undefined;
   let sessionLog: AntigravitySessionLog | undefined;
+  let stateDir: string | undefined;
   let awaitNativeStreamLog = false;
   let bracketedPasteSupported = false;
   let knownCliSessionId: string | undefined;
@@ -942,7 +951,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // from a dead predecessor. A reattached process can still be doing that work.
   let coldResumeTail: { conversationId: string; step: string } | undefined;
   // Claims each USER_INPUT for at most one submit (see antigravity-submit-ledger).
-  const submitLedger = new AntigravitySubmitLedger();
+  let submitLedger = new AntigravitySubmitLedger();
+  const stateBrainDir = (): string | undefined => (stateDir ? join(stateDir, 'brain') : undefined);
+  const stateHistoryPath = (): string => (stateDir ? join(stateDir, 'history.jsonl') : HISTORY_PATH);
   const activeSessionIdObservation = (pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): {
     sessionId: string;
     source: 'native-log' | 'process-discovery';
@@ -961,7 +972,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     // historical conversation sharing the same working directory.
     const cwd = sessionLog ? undefined : pty.cliCwd;
     if (!pty.cliPid && !cwd) return undefined;
-    const discovered = findAntigravityConversationId({ pid: pty.cliPid, cwd }) ?? undefined;
+    const discovered = findAntigravityConversationId({
+      pid: pty.cliPid,
+      cwd,
+      ...(stateDir ? {
+        conversationsDir: join(stateDir, 'conversations'),
+        summariesDbPath: join(stateDir, 'conversation_summaries.db'),
+      } : {}),
+    }) ?? undefined;
     return discovered ? { sessionId: discovered.toLowerCase(), source: 'process-discovery' } : undefined;
   };
   const activeSessionId = (pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): string | undefined =>
@@ -1002,7 +1020,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach, reattachCliVersion }) {
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir }) {
       submitSeq += 1;
       pendingUnconfirmedSubmit = undefined;
       lastConfirmedSubmitAtMs = 0;
@@ -1013,7 +1031,12 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
+      stateDir = antigravityStateDir;
+      submitLedger = new AntigravitySubmitLedger(stateBrainDir());
       const args = disableCliBypass ? [] : ['--dangerously-skip-permissions'];
+      if (antigravityStateName && !reattach) {
+        args.push('--app_data_dir', antigravityStateName);
+      }
       sessionLog = new AntigravitySessionLog(sessionId, undefined, { startAtEnd: !reattach });
       args.push('--log-file', sessionLog.path);
       // Resume: only when we have agy's own conversation UUID. We never
@@ -1024,7 +1047,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // racy when multiple botmux sessions run in parallel.
       coldResumeTail = undefined;
       if (resume && resumeSessionId) {
-        const observation = !reattach ? antigravityConversationBusyStep(resumeSessionId) : undefined;
+        const observation = !reattach ? antigravityConversationBusyStep(resumeSessionId, stateBrainDir()) : undefined;
         if (observation?.step !== undefined && !observation.ambiguous) {
           coldResumeTail = { conversationId: resumeSessionId, step: observation.step };
         }
@@ -1093,7 +1116,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       });
     },
 
-    buildResumeCommand({ cliSessionId }) {
+    buildResumeCommand({ sessionId, cliSessionId }) {
       // Antigravity's conversation id is opaque and not derivable from
       // botmux's sessionId. Without a captured cliSessionId we can't print
       // a precise one-liner, so let the closed-session card fall back to
@@ -1101,6 +1124,13 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // later iteration once we wire conversation-id discovery against
       // ~/.gemini/antigravity-cli/conversations/.
       if (!cliSessionId) return null;
+      if (sessionId) {
+        try {
+          if (existsSync(join(antigravityTerminalStateDir(sessionId), '.store-ready'))) {
+            return `agy --app_data_dir ${antigravityTerminalStateName(sessionId)} --conversation ${cliSessionId}`;
+          }
+        } catch { /* Unsafe sessionId falls back to the shared store form. */ }
+      }
       return `agy --conversation ${cliSessionId}`;
     },
 
@@ -1133,7 +1163,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // versions retain the original M-Enter soft-newline contract. A write
       // acknowledgement is not submission evidence: both paths still use the
       // post-write history delta and never replay an unconfirmed input.
-      const baseByte = currentFileSize(HISTORY_PATH);
+      const historyPath = stateHistoryPath();
+      const brainDir = stateBrainDir();
+      const baseByte = currentFileSize(historyPath);
       const marker = historyMarker(content);
       // Snapshot the pre-write viewport so a stale cancel/error screen from
       // the previous generation cannot cancel this submit's grace.
@@ -1147,11 +1179,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         }
       } catch { /* no baseline: probe-side cancel evidence still applies */ }
       const initialCid = activeSessionId(pty) ?? knownCliSessionId;
-      const initialTranscriptPath = initialCid ? resolveAntigravityTranscriptPath(initialCid) : null;
+      const initialTranscriptPath = initialCid ? resolveAntigravityTranscriptPath(initialCid, brainDir ? { brainDir } : {}) : null;
       const baselineSize = initialTranscriptPath ? measuredFileSize(initialTranscriptPath) : undefined;
       // Measure the same transcript file that isSessionBusy() inspects so
       // compact-vs-full size differences never mask post-submit transcript growth.
-      const initialBusyTranscriptPath = initialCid ? resolveAntigravityBusyTranscriptPath(initialCid) : null;
+      const initialBusyTranscriptPath = initialCid ? resolveAntigravityBusyTranscriptPath(initialCid, brainDir) : null;
       const preSize = initialBusyTranscriptPath ? measuredFileSize(initialBusyTranscriptPath) ?? 0 : null;
       // No transcript exists yet for the conversation this input lands in: a
       // known id whose brain file agy creates lazily (e.g. right after /new),
@@ -1164,10 +1196,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // time-window guards cannot close it and also reject legitimate late own
       // streams.
       const transcriptCreatedAfterSubmit = !initialTranscriptPath
-        && !(initialCid && antigravityTranscriptExistenceUnknown(initialCid))
+        && !(initialCid && antigravityTranscriptExistenceUnknown(initialCid, brainDir))
         && (!!initialCid || (awaitNativeStreamLog && !!sessionLog?.hasLogFile()));
       const preexistingConversations = transcriptCreatedAfterSubmit && !initialCid
-        ? snapshotAntigravityConversations(join(homedir(), '.gemini', 'antigravity-cli', 'brain'))
+        ? snapshotAntigravityConversations(brainDir ?? join(homedir(), '.gemini', 'antigravity-cli', 'brain'))
         : undefined;
       const submitBaseline: AntigravitySubmitBaseline = {
         ...(initialCid ? { conversationId: initialCid } : {}),
@@ -1273,7 +1305,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // multiple times. Poll history once for the full in-band budget; a
       // genuinely dropped Enter is recovered by the worker's deferred
       // recheck, not by a second Enter (same pattern as the grok adapter).
-      if (await waitForHistoryAppend(HISTORY_PATH, baseByte, marker, 3_200)) {
+      if (await waitForHistoryAppend(historyPath, baseByte, marker, 3_200)) {
         const cliSessionId = mySeq === submitSeq
           ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, undefined, initialBusyTranscriptPath))
           : activeSessionId(pty);
@@ -1328,7 +1360,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         }
         let historyMatched = false;
         try {
-          historyMatched = historyDeltaContains(HISTORY_PATH, baseByte, marker);
+          historyMatched = historyDeltaContains(historyPath, baseByte, marker);
         } catch {
           // An unreadable/replaced history file is not positive confirmation
           // evidence; the bounded busy grace keeps turn authority until a
@@ -1371,6 +1403,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       if (isCliProcessAlive?.() === false) return false;
       if (cliSessionId) knownCliSessionId = cliSessionId;
       let effectiveCid = cliSessionId ?? knownCliSessionId;
+      const brainDir = stateBrainDir();
       const graceScreenCancelled = (): boolean => {
         try {
           const screen = getCurrentScreen?.();
@@ -1394,7 +1427,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       };
       if (pendingUnconfirmedSubmit) {
         const pending = pendingUnconfirmedSubmit;
-        if (historyDeltaContains(HISTORY_PATH, pending.baseByte, pending.marker)) {
+        if (historyDeltaContains(stateHistoryPath(), pending.baseByte, pending.marker)) {
           pendingUnconfirmedSubmit = undefined;
           if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
             confirmedSubmitSeq = pending.seq;
@@ -1402,7 +1435,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             effectiveCid = cliSessionId ?? knownCliSessionId;
           }
         } else {
-          const graceTranscriptPath = effectiveCid ? resolveAntigravityBusyTranscriptPath(effectiveCid) : null;
+          const graceTranscriptPath = effectiveCid ? resolveAntigravityBusyTranscriptPath(effectiveCid, brainDir) : null;
           // Byte growth alone is not evidence for THIS submit: lifecycle reads
           // skip CHECKPOINT/TASK_NOTIFICATION records, and a type-ahead submit
           // can be preceded by the previous turn's terminal record. Attribute
@@ -1450,7 +1483,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       }
       if (lastConfirmedSubmitAtMs > 0) {
         const elapsed = Date.now() - lastConfirmedSubmitAtMs;
-        const graceTranscriptPath = effectiveCid ? resolveAntigravityBusyTranscriptPath(effectiveCid) : null;
+        const graceTranscriptPath = effectiveCid ? resolveAntigravityBusyTranscriptPath(effectiveCid, brainDir) : null;
         // Compare growth against the exact file the baseline was measured on;
         // the compact-preferred resolver can switch files once compact appears.
         const baselinePath = preSubmitTranscriptPath ?? graceTranscriptPath;
@@ -1490,7 +1523,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         }
       }
       if (!effectiveCid) return false;
-      const observation = antigravityConversationBusyStep(effectiveCid);
+      const observation = antigravityConversationBusyStep(effectiveCid, brainDir);
       if (observation.ambiguous) return true;
       const step = observation.step;
       if (step === undefined) return false;

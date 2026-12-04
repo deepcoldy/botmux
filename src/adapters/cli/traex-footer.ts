@@ -291,6 +291,21 @@ function alignedCellIndex(
   return undefined;
 }
 
+/** A non-empty, ordinary composer draft is the only surface whose meaning
+ * depends on dim-style evidence. Dialogs, pickers, question pages, paste chips
+ * and static hints remain hard input owners even when cells are unavailable. */
+function traexDimSuggestionDraft(screen: string): TraexComposerDraft | undefined {
+  if (traexModelPickerPage(screen) || traexRenameDialogVisible(screen) || traexQuestionFlowVisible(screen)
+    || detectCodexChoiceModal(screen)) return undefined;
+  const draft = traexComposerDraft(screen, { allowBusy: true, requireThreadReady: false });
+  if (!draft || draft.collapsedChars !== undefined || !draft.body || TRAEX_EMPTY_COMPOSER_HINTS.has(draft.body)) return undefined;
+  return draft;
+}
+
+export function traexDimSuggestionMayExist(screen: string): boolean {
+  return traexDimSuggestionDraft(screen) !== undefined;
+}
+
 /**
  * True when plain text calls this composer a draft, but every glyph in it is
  * SGR 2. TRAE draws both its static placeholder and the post-turn prompt
@@ -300,10 +315,8 @@ function alignedCellIndex(
  * Missing or mismatched cells fail closed.
  */
 export function traexDimSuggestionMasksDraft(screen: string, cells: readonly ScreenRow[]): boolean {
-  if (traexModelPickerPage(screen) || traexRenameDialogVisible(screen) || traexQuestionFlowVisible(screen)
-    || detectCodexChoiceModal(screen)) return false;
-  const draft = traexComposerDraft(screen, { allowBusy: true, requireThreadReady: false });
-  if (!draft || draft.collapsedChars !== undefined || !draft.body || TRAEX_EMPTY_COMPOSER_HINTS.has(draft.body)) return false;
+  const draft = traexDimSuggestionDraft(screen);
+  if (!draft) return false;
   const plain = stripAnsiScreenText(screen).trimEnd().split(/\r?\n/);
   const offset = alignedCellIndex(plain, draft.composer, draft.end, cells);
   if (offset === undefined) return false;

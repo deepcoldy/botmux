@@ -345,31 +345,42 @@ describe('Codex native rename surface (0.167.0)', () => {
   it('accepts Codex 0.174+ bordered composer footers and keeps malformed borders fail-closed', () => {
     const rule = '─'.repeat(80);
     const twoRow = [
-      '  Worked for 25s • 11:16 AM',
+      '  >_ OpenAI Codex (v0.174.0)',
+      '     ~/orca/workspaces',
+      '  permissions: YOLO mode',
       '',
       rule,
       '› Ask Codex to do anything',
       rule,
-      '  GPT-6.2-Astra high fast · Context 92% left · ~/project/desk-agent/home · Fast',
-      '  ← for agents · ? for shortcuts                                    ⚠ 4 warnings · f2 to view',
+      '  GPT-6.2-Sol xhigh · Context 100% left · weekly 97% left',
+      '  ← for agents · ? for shortcuts                                    ⚠ 3 warnings · f2 to view',
     ].join('\n');
     const oneRow = [
       rule,
       '› Ask Codex to do anything',
       rule,
-      '  GPT-6.2-Astra high fast · Context 92% left · ~/project/desk-agent/home · Fast',
+      '  GPT-6.2-Sol xhigh · Context 100% left · weekly 97% left',
     ].join('\n');
     const adapter = createCodexAdapter();
-    expect(adapter.inputBoxReady!({ viewport: twoRow, cursor: { x: 2, y: 3 } })).toBe(true);
+    expect(adapter.inputBoxReady!({ viewport: twoRow, cursor: { x: 2, y: 5 } })).toBe(true);
     expect(adapter.inputBoxReady!({ viewport: oneRow, cursor: { x: 2, y: 1 } })).toBe(true);
-    expect(codexSessionRenameSurface({ viewport: twoRow, cursor: { x: 2, y: 3 } }, COMMAND)).toBe('settled');
+    expect(codexSessionRenameSurface({ viewport: twoRow, cursor: { x: 2, y: 5 } }, COMMAND)).toBe('settled');
 
     const unsubmittedBordered = twoRow.replace('› Ask Codex to do anything', `› ${COMMAND}`);
-    expect(codexSessionRenameSurface({ viewport: unsubmittedBordered, cursor: { x: 2 + COMMAND.length, y: 3 } }, COMMAND)).toBe('unsubmitted');
+    expect(codexSessionRenameSurface({ viewport: unsubmittedBordered, cursor: { x: 2 + COMMAND.length, y: 5 } }, COMMAND)).toBe('unsubmitted');
+
+    const wrappedUnsubmitted = [
+      rule,
+      '› /rename [BotMux·Lark]',
+      '  修复登录页报错',
+      rule,
+      '  GPT-6.2-Sol xhigh · Context 100% left · weekly 97% left',
+    ].join('\n');
+    expect(codexSessionRenameSurface({ viewport: wrappedUnsubmitted, cursor: { x: 10, y: 2 } }, COMMAND)).toBe('unsubmitted');
 
     const borderOnly = [rule, '› Ask Codex to do anything', rule].join('\n');
-    const doubleBorder = [rule, '› Ask Codex to do anything', rule, rule, '  GPT-6.2-Astra · ~/data'].join('\n');
-    const trailingBorder = [rule, '› Ask Codex to do anything', '  GPT-6.2-Astra · ~/data', rule].join('\n');
+    const doubleBorder = [rule, '› Ask Codex to do anything', rule, rule, '  GPT-6.2-Sol · ~/data'].join('\n');
+    const trailingBorder = [rule, '› Ask Codex to do anything', '  GPT-6.2-Sol · ~/data', rule].join('\n');
     for (const bad of [borderOnly, doubleBorder, trailingBorder]) {
       expect(adapter.inputBoxReady!({ viewport: bad, cursor: { x: 2, y: 1 } })).toBe(false);
     }
