@@ -40,6 +40,7 @@ import { peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './co
 import { stewardTaskHintsOn } from './core/decision-board/model.js';
 import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
+import { resolveSessionGroupSettings } from './core/session-model.js';
 import { validateProjectAttachmentReport, getProjectAttachmentSource, projectWorkstreamAttachments, setProjectWorkstreamPool } from './services/project-workstream-runtime.js';
 import { setProjectAssociationConsumer } from './core/project-session-association-events.js';
 import { installProjectImportRuntime } from './services/project-import-runtime.js';
@@ -4379,6 +4380,10 @@ async function promoteMaterializedTaskPositionSession(
       ds.session.deferredScheduleRun = undefined;
       ds.session.scope = 'thread';
       ds.scope = 'thread';
+      // Re-arm the scope-gated group tier after the transient chat-scope first
+      // launch of a task-position run promotes to a real thread (P2-1).
+      const promotedTier = resolveSessionGroupSettings(ds, ds.session.cliId ?? 'codex').serviceTier;
+      if (promotedTier) ds.session.serviceTier = promotedTier;
       sessionStore.updateSession(ds.session);
       sessions.delete(virtualKey);
       sessions.set(realKey, ds);

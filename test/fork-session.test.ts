@@ -120,6 +120,7 @@ import {
 import { getBot } from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { sessionKey } from '../src/core/types.js';
+import { resolveSessionGroupSettings } from '../src/core/session-model.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
 
@@ -977,6 +978,26 @@ describe('sessionAgentConfig — group defaults', () => {
     const appCfg = sessionAgentConfig(codexApp, { cliId: 'codex-app', model: 'gpt-bot' });
     expect(appCfg.model).toBe('gpt-bot');
     expect(appCfg.serviceTier).toBe('priority');
+  });
+
+  it('R1 follow-up P2-1: promotion re-arm resolves the thread group tier after a transient chat first launch', () => {
+    // The schedule task-position path first forks under a transient chat scope
+    // and promotes the same session to thread when the topic root materializes
+    // (session-manager/daemon promotion sites re-arm serviceTier from the frozen
+    // group snapshot). This locks the resolver contract that re-arm relies on.
+    const ds = topic({
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const botWithTier = { cliId: 'codex', model: 'gpt-bot', serviceTier: 'priority' };
+    ds.session.scope = 'chat';
+    expect(sessionAgentConfig(ds, botWithTier as any).serviceTier).toBe('priority');
+    // Promotion boundary action (mirrors the two promotion sites).
+    ds.session.scope = 'thread';
+    const promotedTier = resolveSessionGroupSettings(ds, 'codex').serviceTier;
+    expect(promotedTier).toBe('ultrafast');
+    ds.session.serviceTier = promotedTier;
+    expect(sessionAgentConfig(ds, botWithTier as any).serviceTier).toBe('ultrafast');
   });
 });
 
