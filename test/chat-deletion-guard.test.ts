@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
   acquireChatDeletionGuardSync,
   ChatDeletionInProgressError,
+  withChatSessionCreationFenceSync,
 } from '../src/services/chat-deletion-guard.js';
 import { spawnSyncTsEvalWithRepoImports, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
@@ -47,6 +48,19 @@ describe('chat deletion creation fence', () => {
     expect(aborted).toBeDefined();
     aborted!.abort();
     expect(store.createSession('chat-abort', 'root-after-abort', 'allowed').status).toBe('active');
+  });
+
+  it('passes chat-less rows through the fence (CI regression: undefined chatId)', () => {
+    // The fence coordinates a real Lark chat; rows without a chat id (terminal
+    // and process-cleanup fixtures) have no deletion target and must write through.
+    expect(withChatSessionCreationFenceSync(dataDir, undefined as unknown as string, false, () => 'written')).toBe('written');
+    expect(withChatSessionCreationFenceSync(dataDir, '', false, () => 'written')).toBe('written');
+    const seeded = store.createSession('chat-with-id', 'root-seed', 'seed');
+    const chatless = structuredClone(seeded);
+    chatless.sessionId = 'chatless-row-1';
+    delete (chatless as { chatId?: string }).chatId;
+    expect(() => store.updateSession(chatless)).not.toThrow();
+    expect(store.getOwnedSession('chatless-row-1')?.status).toBe('active');
   });
 
   it('fences a closed-to-active resume as well as new-row creation', () => {

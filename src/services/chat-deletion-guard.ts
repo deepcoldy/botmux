@@ -132,6 +132,10 @@ export function withChatSessionCreationFenceSync<T>(
   action: () => T,
   lockOptions?: FileLockOptions,
 ): T {
+  // The fence coordinates deletion of a real Lark chat. Rows without a chat id
+  // (terminal/process-cleanup fixtures and chat-less sessions) have no deletion
+  // target and must write through exactly as before the fence existed.
+  if (typeof chatId !== 'string' || chatId.length === 0) return action();
   const paths = pathsFor(dataDir, chatId);
   // The explicit context also covers compatibility fakes that do not expose the
   // SQLite transaction flag; holding through its finally is still correct after COMMIT.
