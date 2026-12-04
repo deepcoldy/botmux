@@ -5,6 +5,8 @@ import * as nodeFs from 'node:fs';
 import { join } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
+import { tmuxSocketPathIn } from '../src/adapters/backend/tmux-socket-root.js';
 import { config } from '../src/config.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as workerBudget from '../src/core/worker-budget.js';
@@ -26,6 +28,9 @@ import {
   reconcileIdempotencyLeasesOnBoot,
 } from '../src/core/trigger-session.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import * as processIdentity from '../src/utils/process-identity.js';
+import type { NativeStatusRelayWitness } from '../src/types.js';
 
 const app = 'local_admission_test';
 const gib = 1024 ** 3;
@@ -38,6 +43,7 @@ afterEach(async () => {
   resetDeviceIsolationActivationForTest();
   await handle?.close();
   workerPool.__testOnly_setWorkerSpawner();
+  workerPool.__testOnly_setSuspendBackingVerifier();
   workerPool.setActiveSessionsRegistry(undefined);
   setLarkAppId('');
   sessionStore.init(app);
@@ -399,6 +405,70 @@ it('the previous refused lease does not retire a session that completed a later 
   expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
   expect(await poll(sessionId, rejected.body.triggerId)).toMatchObject({ status: 200, body: { state: 'failed', terminalErrorCode: 'host_memory_admission_rejected' } });
   expect(await poll(sessionId, laterId)).toMatchObject({ status: 200, body: { state: 'completed' } });
+});
+
+it('passes an automatically suspended native relay checkpoint to the exact HTTP cold continuation', async () => {
+  const { post, poll } = await startFixture();
+  botRegistry.getBot(app).config.backendType = 'tmux';
+  const previous = fakeWorker();
+  const successor = fakeWorker();
+  const spawn = vi.fn().mockReturnValueOnce(previous).mockReturnValueOnce(successor);
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+  const opening = await post('before-native-suspend');
+  const { sessionId } = opening.body.target;
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  const oldGeneration = ds.workerGeneration!;
+  const oldContract = ds.initConfig!.sessionContract!;
+  const oldScope = new WorkerSessionEventScope(oldContract.session, oldContract.worker);
+  const sessionName = TmuxBackend.sessionName(sessionId);
+  const target = { backendType: 'tmux' as const, sessionName, socketName: 'native-suspend-fixture', socketRoot: root! };
+  const witness: NativeStatusRelayWitness = {
+    version: 1, larkAppId: app, sessionId, bootId: '27fc0520-8d35-4d22-ad52-daeb76cbb9ad',
+    route: { sessionName, sessionId: '$1', paneId: '%1', serverPid: 123, serverStartTicks: '100',
+      socketPath: tmuxSocketPathIn(target.socketRoot, process.getuid!(), target.socketName) },
+    relay: { pid: 456, startTicks: '200', device: '1', inode: '2', sha256: 'a'.repeat(64),
+      launchPlanDigest: 'b'.repeat(64), launchNonceDigest: 'c'.repeat(64) },
+  };
+  Object.assign(ds.session, { cliSessionId: sessionId, persistentBackendTarget: target });
+  sessionStore.updateSession(ds.session);
+  expect(sessionStore.recordNativeStatusRelayWitness(ds.session, oldGeneration, witness)).toBe(true);
+  workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'BEFORE',
+    lastUuid: opening.body.triggerId, turnId: opening.body.triggerId }, 'test', 0);
+  expect(await poll(sessionId, opening.body.triggerId)).toMatchObject({ body: { state: 'completed' } });
+  workerPool.__testOnly_setSuspendBackingVerifier(() => true);
+  expect(workerPool.suspendWorker(ds, 'live_worker_cap')).toBe(true);
+  expect(sessionStore.getSessionFresh(sessionId)).toMatchObject({ suspendedColdResume: true, nativeStatusRelayWitness: witness });
+
+  const followUp = await post('after-native-suspend', sessionId);
+  const turnId = followUp.body.triggerId;
+  expect(followUp).toMatchObject({ status: 200, body: { action: 'queued', target: { sessionId } } });
+  expect(spawn).toHaveBeenCalledTimes(2);
+  expect(ds.worker).toBe(successor);
+  expect(ds.initConfig).toMatchObject({ resume: true, cliSessionId: sessionId, turnId, nativeStatusRelayWitness: witness });
+  const newContract = ds.initConfig!.sessionContract!;
+  const newScope = new WorkerSessionEventScope(newContract.session, newContract.worker);
+
+  const nextTarget = { ...target, socketName: 'native-successor-fixture' };
+  const routeChange = { type: 'persistent_backend_target', target: nextTarget, retiredNativeStatusRelayNonce: witness.relay.launchNonceDigest };
+  const reportRoute = async (child: ChildProcess, scope: WorkerSessionEventScope) => {
+    const frame = { ...routeChange, sessionContract: scope.envelope({}) };
+    await Promise.all(child.listeners('message').map(listener => listener(frame)));
+  };
+  vi.spyOn(processIdentity, 'readLinuxBootIdentity').mockReturnValue(witness.bootId);
+  const birth = vi.spyOn(processIdentity, 'readProcessStartIdentity').mockReturnValue(witness.relay.startTicks);
+  vi.spyOn(processIdentity, 'isLinuxZombie').mockReturnValue(false);
+  await reportRoute(successor, newScope);
+  expect(birth).toHaveBeenCalledWith(witness.relay.pid);
+  expect(sessionStore.getSessionFresh(sessionId)?.nativeStatusRelayWitness).toEqual(witness);
+  birth.mockReturnValue('201');
+  await reportRoute(previous, oldScope);
+  expect(sessionStore.getSessionFresh(sessionId)?.nativeStatusRelayWitness).toEqual(witness);
+  await reportRoute(successor, newScope);
+  expect(sessionStore.getSessionFresh(sessionId)?.persistentBackendTarget).toEqual(nextTarget);
+  expect(sessionStore.getSessionFresh(sessionId)?.nativeStatusRelayWitness).toBeUndefined();
+  workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'AFTER', lastUuid: turnId, turnId }, 'test', 0);
+  expect(await poll(sessionId, turnId)).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'AFTER' } } });
 });
 
 it('a sibling turn that wins a live worker during the marginal defer window does not swallow the fresh rejection', async () => {

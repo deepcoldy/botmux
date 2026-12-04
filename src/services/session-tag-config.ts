@@ -40,6 +40,7 @@ export function normalizeSessionTagConfig(raw: unknown, botLabel = ''): SessionT
   if (typeof rec.timeoutMs === 'number' && Number.isFinite(rec.timeoutMs) && rec.timeoutMs > 0) {
     out.timeoutMs = Math.min(Math.round(rec.timeoutMs), SESSION_TAG_MAX_TIMEOUT_MS);
   }
+  if (rec.relatedTopicsHint === true) out.relatedTopicsHint = true;
   return out;
 }
 
