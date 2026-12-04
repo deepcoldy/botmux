@@ -21,5 +21,7 @@ export function normalizeSessionTagConfig(raw: unknown, botLabel = ''): SessionT
   if (typeof rec.timeoutMs === 'number' && Number.isFinite(rec.timeoutMs) && rec.timeoutMs > 0) {
     out.timeoutMs = Math.min(Math.round(rec.timeoutMs), SESSION_TAG_MAX_TIMEOUT_MS);
   }
+  // #4485：关联话题目录提示是独立于归属卡片的紧凑开关，仅显式 true 时启用。
+  if (rec.relatedTopicsHint === true) out.relatedTopicsHint = true;
   return out;
 }
