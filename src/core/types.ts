@@ -1290,6 +1290,9 @@ export interface DaemonSession {
     awaitingWorkerAdmission?: true;
     /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
     hostMemoryRejectedAt?: number;
+    /** A deferred worker launch failure (marginal re-entry throw or refusal)
+     *  awaiting its durable `dispatch_unknown` terminal write. */
+    deferredLaunchFailedAt?: number;
     /** In memory only (never in the durable async store): the provider's raw
      *  error text and the screen tail the worker's failed terminal carried,
      *  masked and clipped (services/turn-failure-diagnostics). */

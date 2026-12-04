@@ -522,7 +522,11 @@ import {
   readRoleProfileEntry,
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
-import { settleFreshAsyncMemoryRejection, triggerSessionTurn } from './trigger-session.js';
+import {
+  settleAsyncDeferredLaunchFailure,
+  settleFreshAsyncMemoryRejection,
+  triggerSessionTurn,
+} from './trigger-session.js';
 import { validateTriggerRequest, type TriggerResponse } from '../services/trigger-types.js';
 import {
   listHeadlessSessions,
@@ -8352,10 +8356,15 @@ function buildAsyncTriggerLookupResponse(
   }
 
   const exactTriggerId = triggerId || ds?.latestAsyncTriggerId;
-  if (ds && ds.larkAppId === cachedLarkAppId && exactTriggerId
-    && ds.asyncTriggerResults?.get(exactTriggerId)?.hostMemoryRejectedAt !== undefined) {
-    const admission = settleFreshAsyncMemoryRejection(ds, exactTriggerId);
-    if (admission) return admission;
+  if (ds && ds.larkAppId === cachedLarkAppId && exactTriggerId) {
+    const pendingEntry = ds.asyncTriggerResults?.get(exactTriggerId);
+    if (pendingEntry?.hostMemoryRejectedAt !== undefined) {
+      const admission = settleFreshAsyncMemoryRejection(ds, exactTriggerId);
+      if (admission) return admission;
+    } else if (pendingEntry?.deferredLaunchFailedAt !== undefined) {
+      const failed = settleAsyncDeferredLaunchFailure(ds, exactTriggerId);
+      if (failed) return failed;
+    }
   }
 
   // HTTP steer-group restart insurance (options.steer; codex-app turn/steer): a
