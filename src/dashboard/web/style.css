@@ -23553,6 +23553,24 @@ dialog select[multiple]:hover:not(:disabled) {
 .bot-defaults-page .bd-command-rule-editor {
   margin-bottom: 16px;
 }
+.bot-defaults-page .bd-command-policy-search {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.bot-defaults-page .bd-command-policy-search input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.bot-defaults-page .bd-command-policy-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
 .bot-defaults-page .bd-command-declaration-editor {
   display: grid;
   gap: 12px;

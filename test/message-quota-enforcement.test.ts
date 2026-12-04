@@ -242,10 +242,11 @@ describe('message quota enforcement', () => {
       oc_oncall: ['ou_oncall'],
     };
 
-    // 含 `/foo:bar`（冒号）与 `/1cmd`（首位数字）—— 它们是合法的 custom passthrough
-    // 形状，受限闸的 shape 正则必须与 passthrough 同口径才拦得住，否则 grant-only
-    // 用户能借已配置的此类命令绕过 restrictGrantCommands 直达 raw passthrough。
-    for (const content of ['/clear', '/btw note', '/somecliskill arg', '/foo:bar x', '/1cmd y']) {
+    // 含 `/foo:bar`（冒号）、`/1cmd`（首位数字）以及被禁用/排除的 `/usage` —— 与
+    // customPassthroughCommands / disabledPassthroughCommands 共用 SLASH_COMMAND_SHAPE，
+    // 受限成员发这些命令仍先命中 grant 限制闸，不能借禁用/自定义形状绕过。
+    bot.config.disabledPassthroughCommands = ['/usage', '/foo:bar', '/1cmd'];
+    for (const content of ['/clear', '/usage', '/btw note', '/somecliskill arg', '/foo:bar x', '/1cmd y']) {
       const invocation = parseSlashCommandInvocation(content);
       expect(invocation).not.toBeNull();
       expect(grantRestrictedSlashCommandText('quota_slash_restrict', 'oc_1', 'ou_chat', invocation!.cmd)).toContain(invocation!.cmd);

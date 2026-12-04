@@ -164,8 +164,15 @@ function deliverPassthrough(h: ReturnType<typeof harness>, messageId: string, tu
     invalidateIdleAutoCompactRetryForTurn: () => ({ changed: false }),
     sendWorkerSessionInput: () => true, trustedSessionController: () => undefined,
     mojoLivePatchForSession: () => undefined, beginNewTurn: () => {}, markPassthroughActivity: () => {},
+    // PR #4426 added the modal/disable guards at the top of the extracted
+    // delivery function; this harness exercises delivery mechanics with the
+    // guards neutralized (guard behavior is covered via the real exported
+    // seam in test/antigravity-passthrough-guard.test.ts).
+    blockedPassthroughCommandReply: () => undefined,
+    passthroughRequiresArgsReply: () => undefined,
     // The accepted passthrough fences its raw input (card command queue).
     rawInputFenceFor: loadWorkerPoolFunction('rawInputFenceFor', {}),
+
     logger: { info: vi.fn(), warn: vi.fn() },
   });
   expect(deliver(h.ds, '/compact', '/compact', 'om_root', 'cli_source', {

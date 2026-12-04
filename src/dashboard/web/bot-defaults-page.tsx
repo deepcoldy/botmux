@@ -6704,6 +6704,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
  */
 const CLI_IDENTITY_MODES = ['machine', 'actor', 'mixed'] as const;
 const BYTEDCLI_POLICY_FILTERS = ['all', 'actor', 'machine'] as const;
+const BYTEDCLI_POLICY_PAGE_SIZE = 20;
 
 export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
@@ -6753,11 +6754,18 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
 
   const [policyRefresh, setPolicyRefresh] = useState(0);
   const [operationFilter, setOperationFilter] = useState<typeof BYTEDCLI_POLICY_FILTERS[number]>('all');
+  const [operationQuery, setOperationQuery] = useState('');
+  const [operationLimit, setOperationLimit] = useState(BYTEDCLI_POLICY_PAGE_SIZE);
   const operationFilterRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  useEffect(() => { setOperationFilter('all'); }, [bot.larkAppId]);
+  useEffect(() => {
+    setOperationFilter('all'); setOperationQuery(''); setOperationLimit(BYTEDCLI_POLICY_PAGE_SIZE);
+  }, [bot.larkAppId]);
+  function changeOperationFilter(filter: typeof operationFilter): void {
+    setOperationFilter(filter); setOperationLimit(BYTEDCLI_POLICY_PAGE_SIZE);
+  }
   function selectOperationFilter(index: number): void {
     const nextIndex = (index + BYTEDCLI_POLICY_FILTERS.length) % BYTEDCLI_POLICY_FILTERS.length;
-    setOperationFilter(BYTEDCLI_POLICY_FILTERS[nextIndex]!);
+    changeOperationFilter(BYTEDCLI_POLICY_FILTERS[nextIndex]!);
     operationFilterRefs.current[nextIndex]?.focus();
   }
   // Machine mode does not fetch personal auth or dormant command previews.
@@ -6801,7 +6809,13 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const botRuleFor = (row: typeof operationRows[number]) => row.kind === 'custom'
     ? customCommands.find(command => command.path.join(' ') === row.path.join(' '))?.rule
     : policy?.bytedcliOperationPolicy?.rules[row.id];
-  const filteredOperations = operationRows.filter(row => operationFilter === 'all' || botRuleFor(row) === operationFilter);
+  const operationSearchTerms = operationQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const filteredOperations = operationRows.filter(row => {
+    if (operationFilter !== 'all' && botRuleFor(row) !== operationFilter) return false;
+    const text = `${row.id} bytedcli ${row.path.join(' ')} ${row.condition ?? ''}`.toLowerCase();
+    return operationSearchTerms.every(term => text.includes(term));
+  });
+  const visibleOperations = filteredOperations.slice(0, operationLimit);
   async function saveOperationRule(operationId: string, value: string): Promise<boolean> {
     if (busy || !strict || policyState !== 'ready') return false;
     const rules = { ...policy?.bytedcliOperationPolicy?.rules };
@@ -7041,6 +7055,12 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           }}
           errorText={status?.text} onSave={saveCustomCommand}>
           {customActions => <>
+        <label className="bd-command-policy-search">
+          <span>{tr('botDefaults.bytedcliPolicySearch')}</span>
+          <input type="search" data-action="bytedcli-policy-search" value={operationQuery}
+            placeholder={tr('botDefaults.bytedcliPolicySearchPlaceholder')} aria-controls={`${policyTableId}-commands`}
+            onChange={event => { setOperationQuery(event.currentTarget.value); setOperationLimit(BYTEDCLI_POLICY_PAGE_SIZE); }} />
+        </label>
         <div className="segmented" role="tablist" aria-label={tr('botDefaults.bytedcliPolicyOverride')}
           style={{ flexWrap: 'wrap', maxWidth: '100%', marginBottom: '8px' }}>
           {BYTEDCLI_POLICY_FILTERS.map((filter, index) => (
@@ -7049,7 +7069,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
               className={operationFilter === filter ? 'active' : ''}
               data-action={`bytedcli-policy-filter-${filter}`} aria-selected={operationFilter === filter}
               aria-controls={`${policyTableId}-commands`} tabIndex={operationFilter === filter ? 0 : -1}
-              onClick={() => setOperationFilter(filter)} onKeyDown={event => {
+              onClick={() => changeOperationFilter(filter)} onKeyDown={event => {
                 if (event.key === 'ArrowRight') { event.preventDefault(); selectOperationFilter(index + 1); }
                 else if (event.key === 'ArrowLeft') { event.preventDefault(); selectOperationFilter(index - 1); }
                 else if (event.key === 'Home') { event.preventDefault(); selectOperationFilter(0); }
@@ -7065,7 +7085,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           <table style={{ width: '100%', minWidth: '720px', fontSize: '0.9em', textAlign: 'left', borderCollapse: 'collapse' }}>
             <thead><tr>{['Command', 'Effect', 'Global', 'Override', 'Effective'].map(column =>
               <th key={column} style={{ padding: '8px' }}>{tr(`botDefaults.bytedcliPolicy${column}`)}</th>)}</tr></thead>
-            <tbody>{filteredOperations.map(row => {
+            <tbody>{visibleOperations.map(row => {
               const custom = row.kind === 'custom', argv = ['--site', 'cn', ...row.path];
               const effective = policyState === 'ready' ? custom
                 ? resolveBytedcliCustomCommandRule(argv, globalPolicy, policy?.bytedcliOperationPolicy ?? undefined)
@@ -7128,9 +7148,19 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
               </tr>;
             })}
               {filteredOperations.length === 0 ? <tr><td colSpan={5} data-action="bytedcli-policy-empty"
-                style={{ padding: '16px 8px', color: 'var(--muted)' }}>{tr('botDefaults.bytedcliPolicyFilterEmpty')}</td></tr> : null}
+                style={{ padding: '16px 8px', color: 'var(--muted)' }}>{tr(operationSearchTerms.length
+                  ? 'botDefaults.bytedcliPolicySearchEmpty' : 'botDefaults.bytedcliPolicyFilterEmpty')}</td></tr> : null}
             </tbody>
           </table>
+        </div>
+        <div className="bd-command-policy-pagination">
+          <span className="muted" role="status" data-action="bytedcli-policy-count">
+            {tr('botDefaults.bytedcliPolicyCount', { shown: visibleOperations.length, total: filteredOperations.length })}
+          </span>
+          {visibleOperations.length < filteredOperations.length ? <button type="button" data-action="bytedcli-policy-show-more"
+            aria-controls={`${policyTableId}-commands`} onClick={() => setOperationLimit(limit => limit + BYTEDCLI_POLICY_PAGE_SIZE)}>
+            {tr('botDefaults.bytedcliPolicyShowMore', { count: Math.min(BYTEDCLI_POLICY_PAGE_SIZE, filteredOperations.length - visibleOperations.length) })}
+          </button> : null}
         </div>
           </>}
         </BytedcliCommandRuleEditor>
@@ -12509,7 +12539,7 @@ export function NativeSlashCommandRegistration(props: { bot: BotDefaultsRow }) {
   );
 }
 
-export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;supportsTalkOnly?:boolean;supportsBareRename?:boolean; bot: BotDefaultsRow; patchBot: PatchBot }) {
+export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;supportsDisabledPassthrough?:boolean;supportsTalkOnly?:boolean;supportsBareRename?:boolean; bot: BotDefaultsRow; patchBot: PatchBot }) {
   const sendJson=useContext(BotProfileRequestContext);
   const tr = useT();
   const [passthrough, setPassthrough] = useState(typeof props.bot.customPassthroughCommands === 'string' ? props.bot.customPassthroughCommands : '');
@@ -12517,6 +12547,12 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
   const [commandError, setCommandError] = useState('');
   const commandHelpId = useId();
   const commandTags = parseCustomPassthroughInput(passthrough);
+  const [disabledPassthrough, setDisabledPassthrough] = useState(typeof props.bot.disabledPassthroughCommands === 'string' ? props.bot.disabledPassthroughCommands : '');
+  const [disabledDraft, setDisabledDraft] = useState('');
+  const [disabledError, setDisabledError] = useState('');
+  const disabledHelpId = useId();
+  const disabledTags = parseCustomPassthroughInput(disabledPassthrough);
+  const disabledTagSet = new Set(disabledTags);
   const [canTalk, setCanTalk] = useState(typeof props.bot.canTalkDaemonCommands === 'string' ? props.bot.canTalkDaemonCommands : '');
   const [bareRename, setBareRename] = useState(props.bot.bareRenamePassthrough === true);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -12527,26 +12563,46 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
     setCommandDraft('');
     setCommandError('');
   }, [props.bot.customPassthroughCommands]);
-  // 分开两个 effect：只让「被保存的那个字段」的 prop 变化重置对应输入框，否则保存
+  useEffect(() => {
+    setDisabledPassthrough(typeof props.bot.disabledPassthroughCommands === 'string' ? props.bot.disabledPassthroughCommands : '');
+    setDisabledDraft('');
+    setDisabledError('');
+  }, [props.bot.disabledPassthroughCommands]);
+  // 分开各 effect：只让「被保存的那个字段」的 prop 变化重置对应输入框，否则保存
   // 一个字段触发 patchBot 重渲染会连带把另一个字段的未保存草稿一并清空。
   useEffect(() => {
     setCanTalk(typeof props.bot.canTalkDaemonCommands === 'string' ? props.bot.canTalkDaemonCommands : '');
   }, [props.bot.canTalkDaemonCommands]);
   useEffect(() => setBareRename(props.bot.bareRenamePassthrough === true), [props.bot.bareRenamePassthrough]);
 
-  function commitCommandDraft(text = commandDraft): string | null {
-    if (!text.trim()) return passthrough;
+  function commitTagDraft(
+    text: string,
+    currentRaw: string,
+    currentTags: string[],
+    setValue: (next: string) => void,
+    setDraft: (next: string) => void,
+    setError: (next: string) => void,
+  ): string | null {
+    if (!text.trim()) return currentRaw;
     const entries = text.trim().split(/[,;\r\n]+|\s+(?=\/)/).map(entry => entry.trim()).filter(Boolean);
     const normalized = entries.map(entry => normalizePassthroughCommand(entry.startsWith('/') ? entry : `/${entry}`));
     if (!entries.length || normalized.some(command => !command)) {
-      setCommandError(tr('botDefaults.commandTagInvalid'));
+      setError(tr('botDefaults.commandTagInvalid'));
       return null;
     }
-    const next = [...new Set([...commandTags, ...normalized as string[]])].join(' ');
-    setPassthrough(next);
-    setCommandDraft('');
-    setCommandError('');
+    const next = [...new Set([...currentTags, ...normalized as string[]])].join(' ');
+    setValue(next);
+    setDraft('');
+    setError('');
     return next;
+  }
+
+  function commitCommandDraft(text = commandDraft): string | null {
+    return commitTagDraft(text, passthrough, commandTags, setPassthrough, setCommandDraft, setCommandError);
+  }
+
+  function commitDisabledDraft(text = disabledDraft): string | null {
+    return commitTagDraft(text, disabledPassthrough, disabledTags, setDisabledPassthrough, setDisabledDraft, setDisabledError);
   }
 
   async function savePassthrough(): Promise<void> {
@@ -12561,6 +12617,22 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
         const next = typeof body.customPassthroughCommands === 'string' ? body.customPassthroughCommands : '';
         setPassthrough(next);
         props.patchBot(props.bot.larkAppId, { customPassthroughCommands: next });
+      },
+    });
+  }
+
+  async function saveDisabledPassthrough(): Promise<void> {
+    const commands = commitDisabledDraft();
+    if (commands === null) return;
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/disabled-passthrough`, { disabledPassthroughCommands: commands }),
+      setStatus,
+      setBusy: on => setBusy(on ? 'disabled-passthrough' : null),
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => {
+        const next = typeof body.disabledPassthroughCommands === 'string' ? body.disabledPassthroughCommands : '';
+        setDisabledPassthrough(next);
+        props.patchBot(props.bot.larkAppId, { disabledPassthroughCommands: next });
       },
     });
   }
@@ -12606,7 +12678,13 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
           <div data-default-passthrough-commands="">
             <p>{tr('botDefaults.defaultPassthrough')}</p>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
-              {props.bot.defaultPassthroughCommands.map(command => <code key={command}>{command}</code>)}
+              {props.bot.defaultPassthroughCommands.map(command => (
+                <code
+                  key={command}
+                  data-disabled-default={disabledTagSet.has(command) ? 'true' : undefined}
+                  style={disabledTagSet.has(command) ? { textDecoration: 'line-through', opacity: 0.55 } : undefined}
+                >{command}</code>
+              ))}
             </div>
           </div>
         ) : null}
@@ -12652,6 +12730,50 @@ export function SlashCommandPermissionsSection(props: { supportsNative?:boolean;
           <button type="button" className="primary" data-action="save-custom-passthrough" disabled={busy === 'passthrough'} onClick={() => void savePassthrough()}>{tr('botDefaults.customPassthroughSave')}</button>
         </div>
       </div>
+      {props.supportsDisabledPassthrough!==false?<div className="bd-subsection">
+        <h4 className="bd-subsection-title"><FieldTitle help={tr('botDefaults.disabledPassthroughHelp')}>{tr('botDefaults.disabledPassthrough')}</FieldTitle></h4>
+        <p>{tr('botDefaults.disabledPassthroughInputHelp')}</p>
+        <div className={`bd-command-tags${busy === 'disabled-passthrough' ? ' is-disabled' : ''}`}>
+          {disabledTags.map(command => (
+            <span className="bd-command-tag" key={command} data-disabled-command-tag={command}>
+              <code>{command}</code>
+              <button type="button" disabled={busy === 'disabled-passthrough'} data-remove-disabled-command={command}
+                aria-label={tr('botDefaults.commandTagRemove', { command })}
+                onClick={() => setDisabledPassthrough(disabledTags.filter(value => value !== command).join(' '))}>×</button>
+            </span>
+          ))}
+          <input data-input="disabledPassthroughCommands" type="text" value={disabledDraft}
+            aria-label={tr('botDefaults.disabledPassthrough')} aria-describedby={disabledHelpId} aria-invalid={!!disabledError}
+            placeholder={tr('botDefaults.disabledPassthroughPlaceholder')} disabled={busy === 'disabled-passthrough'}
+            onChange={event => { setDisabledDraft(event.currentTarget.value); setDisabledError(''); }}
+            onBlur={() => { if (busy !== 'disabled-passthrough') commitDisabledDraft(); }}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
+                event.preventDefault(); commitDisabledDraft();
+              } else if (event.key === 'Tab' && disabledDraft.trim()) {
+                commitDisabledDraft();
+              } else if (event.key === 'Backspace' && !disabledDraft && disabledTags.length) {
+                event.preventDefault(); setDisabledPassthrough(disabledTags.slice(0, -1).join(' '));
+              }
+            }}
+            onPaste={event => {
+              const text = event.clipboardData.getData('text');
+              if (/[,;\r\n]|\s+\//.test(text)) {
+                event.preventDefault();
+                const start = event.currentTarget.selectionStart ?? disabledDraft.length;
+                const end = event.currentTarget.selectionEnd ?? start;
+                const next = disabledDraft.slice(0, start) + text + disabledDraft.slice(end);
+                if (commitDisabledDraft(next) === null) setDisabledDraft(next);
+              }
+            }} />
+        </div>
+        <p className="bd-section-note" id={disabledHelpId}>{tr('botDefaults.commandTagHelp')}</p>
+        {disabledError ? <p role="alert" className="bd-command-error">{disabledError}</p> : null}
+        <div className="actions">
+          <button type="button" className="primary" data-action="save-disabled-passthrough" disabled={busy === 'disabled-passthrough'} onClick={() => void saveDisabledPassthrough()}>{tr('botDefaults.disabledPassthroughSave')}</button>
+        </div>
+      </div>:null}
       {props.supportsTalkOnly!==false?<div className="bd-subsection">
         <h4 className="bd-subsection-title"><FieldTitle help={tr('botDefaults.canTalkDaemonHelp')}>{tr('botDefaults.canTalkDaemon')}</FieldTitle></h4>
         <textarea
@@ -13317,6 +13439,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       grantRequestToOwnerDm?: boolean;
       restrictGrantCommands?: boolean;
       p2pOpen?: boolean;
+      allowArbitraryMention?: boolean;
       scheduleCreateByTalkers?: boolean;
       workflowAutoApproveHumanGates?: boolean;
       autoApprovePermissionRequests?: boolean;
@@ -13363,6 +13486,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           grantRequestToOwnerDm: body.grantRequestToOwnerDm === true,
           restrictGrantCommands: body.restrictGrantCommands === true,
           p2pOpen: body.p2pOpen === true,
+          allowArbitraryMention: body.allowArbitraryMention === true,
           scheduleCreateByTalkers: body.scheduleCreateByTalkers === true,
           workflowAutoApproveHumanGates: body.workflowAutoApproveHumanGates === true,
           autoApprovePermissionRequests: body.autoApprovePermissionRequests === true,
@@ -13554,6 +13678,14 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             setAutoApprovePermission(checked);
             void savePatch({ autoApprovePermissionRequests: checked }, 'autoApprovePermission', () => setAutoApprovePermission(previous));
           }}
+        />
+        <ToggleRow
+          checked={props.bot.allowArbitraryMention === true}
+          disabled={busy !== null}
+          dataAction="toggle-allow-arbitrary-mention"
+          title={tr('botDefaults.allowArbitraryMention')}
+          help={tr('botDefaults.allowArbitraryMentionHelp')}
+          onChange={checked => void savePatch({ allowArbitraryMention: checked }, 'allowArbitraryMention')}
         />
         <ToggleRow
           checked={trustSameOwner}

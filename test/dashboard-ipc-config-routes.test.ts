@@ -27,6 +27,7 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-skill-injection', LEGACY],
   ['/api/bot-startup-commands', LEGACY],
   ['/api/bot-custom-passthrough', LEGACY],
+  ['/api/bot-disabled-passthrough', LEGACY],
   ['/api/bot-cantalk-daemon-commands', LEGACY],
   ['/api/bot-launch-shell', LEGACY],
   ['/api/bot-oncall-group', LEGACY],
@@ -86,6 +87,9 @@ const CASES: readonly Case[] = [
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":"/Ultra Goal"}', 200, { ok: true, customPassthroughCommands: '/ultra-goal' }, { customPassthroughCommands: ['/ultra-goal'] }],
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":"/goal ; /export"}', 200, { ok: true, customPassthroughCommands: '/goal /export' }, { customPassthroughCommands: ['/goal', '/export'] }],
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":""}', 200, { ok: true, customPassthroughCommands: '' }, { customPassthroughCommands: undefined }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":"/usage /diff"}', 200, { ok: true, disabledPassthroughCommands: '/usage /diff' }, { disabledPassthroughCommands: ['/usage', '/diff'] }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":"/Status, /Usage /Ultra Goal"}', 200, { ok: true, disabledPassthroughCommands: '/usage /ultra-goal' }, { disabledPassthroughCommands: ['/usage', '/ultra-goal'] }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":""}', 200, { ok: true, disabledPassthroughCommands: '' }, { disabledPassthroughCommands: undefined }],
   ['/api/bot-cantalk-daemon-commands', '{"canTalkDaemonCommands":"/status /clear"}', 200, { ok: true, canTalkDaemonCommands: '/status' }, { canTalkDaemonCommands: ['/status'] }],
   ['/api/bot-cantalk-daemon-commands', '{"canTalkDaemonCommands":"nonsense"}', 400, { ok: false, error: 'empty' }],
   ['/api/bot-launch-shell', '{"launchShell":"bash"}', 200, { ok: true, launchShell: 'bash' }, { launchShell: 'bash' }],
@@ -236,6 +240,21 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     if (previousGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobalConfig;
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('applies mention permission changes to the running bot and persists them for the next start', async () => {
+    const live = getBot(APP_ID).config;
+    const route = '/api/bot-grant-prefs';
+    expect(live.allowArbitraryMention).toBeUndefined();
+    for (const enabled of [true, false]) {
+      const response = await put(route, JSON.stringify({ allowArbitraryMention: enabled }));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, allowArbitraryMention: enabled });
+      expect(live.allowArbitraryMention === true).toBe(enabled);
+      expect(persistedBot().allowArbitraryMention).toBe(enabled || undefined);
+    }
+    expect((await put(route, '{"allowArbitraryMention":"true"}')).status).toBe(400);
+    expect(live.allowArbitraryMention).toBeUndefined();
   });
 
   it.each(ROUTES)('%s answers 503 before the daemon is bound, without touching bots.json', async (path, notBound) => {

@@ -255,4 +255,17 @@ describe('claim-botmux-bin --binary — global botmux points at the compiled bin
     expect(r.status).toBe(0);
     expect(existsSync(join(home, '.botmux', 'bin', 'botmux'))).toBe(false);
   });
+
+  it('keeps the existing global wrapper when a required business suite is blocked', () => {
+    const home=scratchHome(),suite=join(home,'business.mjs');
+    writeFileSync(suite,`let s='';for await(const b of process.stdin)s+=b;const c=JSON.parse(s);
+console.log(JSON.stringify({schemaVersion:1,runId:c.runId,candidateBuildId:c.candidate.buildId,status:'blocked',cases:[{id:'permission',status:'blocked'}]}));`);
+    writeFileSync(join(home,'.botmux','config.json'),JSON.stringify({deploymentValidation:{providers:[{
+      id:'business',suiteFile:suite,runner:[process.execPath],cwd:home,required:true,
+    }]}}));
+    const wrapper=join(home,'.botmux','bin','botmux');writeFileSync(wrapper,'existing launcher');
+    const r=runClaim([],home);
+    expect(r.status).toBe(1);expect(r.stderr).toContain('deployment_validation_checks_failed');
+    expect(readFileSync(wrapper,'utf8')).toBe('existing launcher');
+  });
 });
