@@ -2308,7 +2308,7 @@ function buildNewSession(
     codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' ? null : bot?.codexProfile ?? null,
     codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
     promptInjection: intent.inherit ? intent.inherit.promptInjection ?? 'default'
-      : source === 'external' ? 'default' : bot?.promptInjection ?? 'default',
+      : bot?.promptInjection ?? 'default',
     ...initial,
   };
   if (!intent.inherit && source === 'ordinary-feishu' && bot?.cliId === 'codex'

@@ -1120,6 +1120,7 @@ export const messages: Record<string, string> = {
   'cmd.codex_app_adopt.thread_not_found': '未找到 Codex App 对话 {threadId}',
   'cmd.codex_app_adopt.list_failed': '读取 Codex App 对话失败：{error}',
   'cmd.codex_app_adopt.success': '📱 已继续 Codex App 对话：{title}',
+  'cmd.codex_app_adopt.zero_injection_unsupported': '该 Codex App 接入方式不支持零提示词注入（需要能自动回传最终回复的 CLI），接管未执行，原会话与待发送输入均未改动。请把该 Bot 的提示词注入改回默认，或配置共享 App Server endpoint 后重试；已冻结为零注入的会话请先关闭再发起接管。',
   'cmd.codex_existing_app_server_adopt.success': '🔗 已共享接入现有 Codex App 对话：{title}。飞书与 Codex App 连接同一条 thread；BotMux 不会新建或停止开发机 App Server。\n\n若远程终端首次显示 “Hooks need review”，请在 Web Terminal 中选择 “Continue without trusting”；BotMux 不会自动信任全部 Hook。',
   'cmd.codex_existing_app_server_adopt.already_attached': '本话题已共享接入一条 Codex App 对话。请先 `/detach` 断开 BotMux 侧客户端，再选择另一条 thread；请避免两端同时提交不同任务。',
   'cmd.oncall.need_group': '/oncall 需要在群聊中、以新话题方式使用。',
