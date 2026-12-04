@@ -37449,6 +37449,52 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
 .substitute-route-message h4 { margin: 0 0 4px; }
 .substitute-route-message p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
+.wb-private-guidance {
+  width: min(42rem, 94vw); max-height: 86vh; overflow: auto; box-sizing: border-box;
+  padding: 1.4rem; border: 1px solid var(--border); border-radius: 14px;
+  color: var(--text); background: var(--bg);
+}
+.wb-private-guidance header, .wb-private-guidance .wg-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+}
+.wb-private-guidance h2, .wb-private-guidance h3 { margin: .25rem 0 .6rem; }
+.wb-private-guidance h2 { font-size: 1.28rem; }
+.wb-private-guidance h3 { font-size: 1rem; }
+.wb-private-guidance section, .wb-private-guidance details { margin-block: .85rem; }
+.wb-private-guidance summary, .wb-private-guidance button { cursor: pointer; }
+.wb-private-guidance button:disabled { cursor: default; opacity: .55; }
+.wb-private-guidance small { color: var(--muted); }
+.wb-private-guidance b { display: block; font-size: .8rem; }
+.wb-private-guidance p { white-space: pre-wrap; overflow-wrap: anywhere; margin: .5rem 0; }
+.wb-private-guidance .wg-history { max-height: 13rem; overflow-y: auto; }
+.wb-private-guidance textarea {
+  font: inherit; color: inherit; background: var(--bg); box-sizing: border-box;
+  width: 100%; min-height: 5rem; padding: .6rem; margin-block: .4rem;
+  border: 1px solid var(--border); border-radius: 6px; resize: vertical;
+}
+.wb-private-guidance button { padding: .35rem .65rem; }
+.wb-private-guidance .wg-draft, .wb-private-guidance .wg-question {
+  padding: .8rem 1rem; border: 1px solid var(--border); border-radius: 8px;
+}
+.wb-private-guidance .wg-draft a { margin-inline-start: .8rem; }
+
+.wg-entry { display: inline-block; padding: .45rem 1rem; font-weight: 600; }
+.wg-inbox { max-width: 52rem; margin: auto; padding: clamp(1rem, 4vw, 2.5rem); color: var(--text); }
+.wg-inbox > header { display: flex; justify-content: space-between; align-items: center; }
+.wg-inbox h1 { font-size: 1.7rem; }
+.wg-inbox h2 { margin: 1.8rem 0 .5rem; font-size: 1rem; }
+.wg-inbox > input { box-sizing: border-box; width: 100%; padding: .75rem; border: 1px solid var(--border); border-radius: 8px; font: inherit; }
+.wg-inbox ul { padding: 0; list-style: none; }
+.wg-inbox li button { display: flex; width: 100%; justify-content: space-between; align-items: center; gap: 1rem;
+  text-align: left; color: inherit; font: inherit; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; padding: .8rem 1rem; margin: .4rem 0; cursor: pointer; }
+.wg-inbox li button:hover { border-color: var(--accent); }
+.wg-inbox li strong { display: block; margin-top: .3rem; }
+.wg-inbox time, .wg-inbox small { color: var(--muted); }
+
+.wb-private-guidance .wg-pinned { position: sticky; top: -1.4rem; z-index: 1; background: var(--bg); padding-block: .3rem; }
+.wb-private-guidance .wg-pinned .wg-question p { max-height: 5rem; overflow: auto; }
+
 .oncall-improve-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
