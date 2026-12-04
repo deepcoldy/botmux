@@ -160,13 +160,14 @@ export function findAttestedAntigravityConversationId(
   deps?: {
     readProcessStartIdentity?: (pid: number) => string | undefined;
     inspectByPid?: (pid: number) => AntigravityConversationIdInspection;
+    conversationsDir?: string;
   },
 ): string | null {
   const pid = attestation?.cliPid;
   const expectedBirth = attestation?.cliProcStart;
   if (!pid || !Number.isFinite(pid) || pid <= 0 || !expectedBirth) return null;
   const readBirth = deps?.readProcessStartIdentity ?? readAttestedProcessStartIdentity;
-  const inspect = deps?.inspectByPid ?? ((p: number) => inspectAntigravityConversationIdByPid(p));
+  const inspect = deps?.inspectByPid ?? ((p: number) => inspectAntigravityConversationIdByPid(p, deps?.conversationsDir));
   if (readBirth(pid) !== expectedBirth) return null;
   const inspected = inspect(pid);
   if (inspected.kind !== 'unique') return null;

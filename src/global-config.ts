@@ -1,4 +1,5 @@
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
+import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from './core/deployment-validation-config.js';
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 /**
@@ -336,6 +337,8 @@ export function parseBytedcliBrokerConfig(raw: unknown): BytedcliBrokerConfig | 
 }
 
 export interface GlobalConfig {
+  /** Host deployment gate; strict reads happen before wrapper/fleet mutation. */
+  deploymentValidation?: DeploymentValidationConfig;
   /** Host only. Credential/runtime selection freezes per daemon; MCP grants freeze per cold worker. */
   bytedcliBroker?: BytedcliBrokerConfig;
   lang?: Locale;
@@ -486,6 +489,8 @@ export interface MaintenanceConfig {
   notifyOnRestart?: boolean;
   /** Opt-in owner DMs when a newer botmux release is discovered; no installation. */
   notifyOnNewVersion?: boolean;
+  /** Release source for the host’s shared, built-in Codex executable. */
+  builtinCodexUpdateSource?: 'internal' | 'none';
 }
 
 export interface MaintenanceTask {
@@ -710,6 +715,12 @@ export function parseMaintenancePatch(
     if (typeof b.notifyOnRestart !== 'boolean') return { ok: false, error: 'invalid_notify_on_restart' };
     patch.notifyOnRestart = b.notifyOnRestart;
   }
+  if ('builtinCodexUpdateSource' in b) {
+    if (b.builtinCodexUpdateSource !== 'internal' && b.builtinCodexUpdateSource !== 'none') {
+      return { ok: false, error: 'invalid_builtin_codex_update_source' };
+    }
+    patch.builtinCodexUpdateSource = b.builtinCodexUpdateSource;
+  }
   if ('notifyOnNewVersion' in b) {
     if (typeof b.notifyOnNewVersion !== 'boolean') return { ok: false, error: 'invalid_notify_on_new_version' };
     patch.notifyOnNewVersion = b.notifyOnNewVersion;
@@ -727,6 +738,9 @@ function readMaintenance(raw: unknown): MaintenanceConfig | undefined {
   const ar = readMaintenanceToggle(m.autoRestart);
   if (ar) out.autoRestart = ar;
   if (typeof m.notifyOnRestart === 'boolean') out.notifyOnRestart = m.notifyOnRestart;
+  if (m.builtinCodexUpdateSource === 'internal' || m.builtinCodexUpdateSource === 'none') {
+    out.builtinCodexUpdateSource = m.builtinCodexUpdateSource;
+  }
   if (typeof m.notifyOnNewVersion === 'boolean') out.notifyOnNewVersion = m.notifyOnNewVersion;
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -1168,6 +1182,10 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
     ? rawInput as Record<string, unknown>
     : {};
   const out: GlobalConfig = {};
+  try {
+    const deploymentValidation = parseDeploymentValidationConfig(raw.deploymentValidation);
+    if (deploymentValidation) out.deploymentValidation = deploymentValidation;
+  } catch { /* The deployment gate reads raw config strictly and rejects this. */ }
   const bytedcliBroker = parseBytedcliBrokerConfig(raw.bytedcliBroker);
   if (bytedcliBroker) out.bytedcliBroker = bytedcliBroker;
   if (isLocale(raw.lang)) out.lang = raw.lang;
@@ -1734,6 +1752,31 @@ export function writeScheduleBotGrantConfig(patch: {
     scheduleDelegation: Object.keys(next).length > 0 ? next as ScheduleDelegationGlobalConfig : null,
   });
   return readGlobalConfig().scheduleDelegation;
+}
+
+// The Dashboard may save this in another process while the daemon awaits a version probe.
+// Read the authoritative document directly: in durable-coordination mode readGlobalConfig
+// intentionally returns the process snapshot, whose watcher may not have applied the save yet.
+// Async file I/O keeps shared-storage reads off the daemon's event loop. The bounded
+// budget lets the hourly monitor release its in-flight guard and retry after a stall.
+export async function readBuiltinCodexUpdateSource(
+  readDocument: typeof readGlobalConfigDocument = readGlobalConfigDocument,
+): Promise<MaintenanceConfig['builtinCodexUpdateSource']> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { config } = await Promise.race([
+      readDocument(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('builtin_codex_update_source_read_timeout'));
+        }, 5_000);
+        timer.unref?.();
+      }),
+    ]);
+    return config.maintenance?.builtinCodexUpdateSource;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** Merge only the maintenance sub-config, preserving unknown sibling keys.

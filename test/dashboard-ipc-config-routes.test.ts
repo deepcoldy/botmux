@@ -27,6 +27,7 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-skill-injection', LEGACY],
   ['/api/bot-startup-commands', LEGACY],
   ['/api/bot-custom-passthrough', LEGACY],
+  ['/api/bot-disabled-passthrough', LEGACY],
   ['/api/bot-cantalk-daemon-commands', LEGACY],
   ['/api/bot-launch-shell', LEGACY],
   ['/api/bot-oncall-group', LEGACY],
@@ -86,6 +87,9 @@ const CASES: readonly Case[] = [
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":"/Ultra Goal"}', 200, { ok: true, customPassthroughCommands: '/ultra-goal' }, { customPassthroughCommands: ['/ultra-goal'] }],
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":"/goal ; /export"}', 200, { ok: true, customPassthroughCommands: '/goal /export' }, { customPassthroughCommands: ['/goal', '/export'] }],
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":""}', 200, { ok: true, customPassthroughCommands: '' }, { customPassthroughCommands: undefined }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":"/usage /diff"}', 200, { ok: true, disabledPassthroughCommands: '/usage /diff' }, { disabledPassthroughCommands: ['/usage', '/diff'] }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":"/Status, /Usage /Ultra Goal"}', 200, { ok: true, disabledPassthroughCommands: '/usage /ultra-goal' }, { disabledPassthroughCommands: ['/usage', '/ultra-goal'] }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":""}', 200, { ok: true, disabledPassthroughCommands: '' }, { disabledPassthroughCommands: undefined }],
   ['/api/bot-cantalk-daemon-commands', '{"canTalkDaemonCommands":"/status /clear"}', 200, { ok: true, canTalkDaemonCommands: '/status' }, { canTalkDaemonCommands: ['/status'] }],
   ['/api/bot-cantalk-daemon-commands', '{"canTalkDaemonCommands":"nonsense"}', 400, { ok: false, error: 'empty' }],
   ['/api/bot-launch-shell', '{"launchShell":"bash"}', 200, { ok: true, launchShell: 'bash' }, { launchShell: 'bash' }],
@@ -238,6 +242,21 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('applies mention permission changes to the running bot and persists them for the next start', async () => {
+    const live = getBot(APP_ID).config;
+    const route = '/api/bot-grant-prefs';
+    expect(live.allowArbitraryMention).toBeUndefined();
+    for (const enabled of [true, false]) {
+      const response = await put(route, JSON.stringify({ allowArbitraryMention: enabled }));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, allowArbitraryMention: enabled });
+      expect(live.allowArbitraryMention === true).toBe(enabled);
+      expect(persistedBot().allowArbitraryMention).toBe(enabled || undefined);
+    }
+    expect((await put(route, '{"allowArbitraryMention":"true"}')).status).toBe(400);
+    expect(live.allowArbitraryMention).toBeUndefined();
+  });
+
   it.each(ROUTES)('%s answers 503 before the daemon is bound, without touching bots.json', async (path, notBound) => {
     setLarkAppId('');
     const before = readFileSync(configPath, 'utf8');
@@ -271,6 +290,104 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     if (status !== 200) {
       expect(persistedBot()).toEqual({ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' });
     }
+  });
+
+  describe('saving a zero-injection CLI or backend', () => {
+    const setBot = (cliId: string, backendType: string, promptInjection = 'none') => {
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId, backendType, promptInjection }]));
+      __testOnly_resetBotRegistry();
+      loadBotConfigs().forEach(registerBot);
+    };
+
+    let oldPath: string | undefined;
+    let oldDefault: typeof config.daemon.backendType;
+    beforeEach(() => {
+      oldPath = process.env.PATH;
+      oldDefault = config.daemon.backendType;
+      config.daemon.backendType = 'pty';
+      // Exercise the real backend HTTP preflight without requiring ZMX on the host.
+      writeFileSync(join(dir, 'zmx'), '#!/bin/sh\ncase "$1" in version) echo "zmx 0.7.0";; list) exit 0;; *) exit 1;; esac\n', { mode: 0o700 });
+      process.env.PATH = [dir, oldPath].filter(Boolean).join(':');
+    });
+    afterEach(() => {
+      config.daemon.backendType = oldDefault;
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    });
+
+    it.each([
+      ['antigravity', 'pty', '/api/bot-backend-type', { backendType: 'zmx' }],
+      ['claude-code', 'zmx', '/api/bot-agent', { cliId: 'antigravity' }],
+    ] as const)('rejects introducing the unsupported combination from %s/%s', async (cli, backend, route, body) => {
+      setBot(cli, backend);
+      const before = readFileSync(configPath, 'utf8');
+      const response = await put(route, JSON.stringify(body));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ ok: false, error: 'zero_prompt_zmx_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(getBot(APP_ID).config).toMatchObject({ cliId: cli, backendType: backend, promptInjection: 'none' });
+    });
+
+    it('allows editing or repairing an already persisted bad pair', async () => {
+      setBot('antigravity', 'zmx');
+      expect((await put('/api/bot-backend-type', '{"backendType":"zmx"}')).status).toBe(200);
+      expect((await put('/api/bot-agent', '{"cliId":"antigravity","model":"custom-model"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'antigravity', backendType: 'zmx', model: 'custom-model' });
+      expect((await put('/api/bot-backend-type', '{"backendType":null}')).status).toBe(200);
+      expect(persistedBot()).not.toHaveProperty('backendType');
+      expect(getBot(APP_ID).config.backendType).toBeUndefined();
+
+      setBot('antigravity', 'zmx');
+      expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none', backendType: 'zmx' });
+    });
+
+    it('validates the inherited backend when removing a working override', async () => {
+      config.daemon.backendType = 'zmx';
+      setBot('antigravity', 'pty');
+      const before = readFileSync(configPath, 'utf8');
+      const response = await put('/api/bot-backend-type', '{"backendType":null}');
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'zero_prompt_zmx_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(getBot(APP_ID).config.backendType).toBe('pty');
+    });
+
+    it('honors remote CLI pairing when entering or leaving a remote backend', async () => {
+      setBot('claude-code', 'pty');
+      const before = readFileSync(configPath, 'utf8');
+      const response = await put('/api/bot-agent', '{"cliId":"riff"}');
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'zero_prompt_remote_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      setBot('riff', 'riff');
+      expect((await put('/api/bot-agent', '{"cliId":"antigravity"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'antigravity', promptInjection: 'none' });
+      expect(persistedBot()).not.toHaveProperty('backendType');
+      expect(getBot(APP_ID).config.backendType).toBeUndefined();
+    });
+
+    it('clears the stale remote override before validating the next local CLI against the daemon default', async () => {
+      config.daemon.backendType = 'zmx';
+      setBot('riff', 'riff');
+      const before = readFileSync(configPath, 'utf8');
+      const rejected = await put('/api/bot-agent', '{"cliId":"antigravity"}');
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ error: 'zero_prompt_zmx_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none' });
+      expect(persistedBot()).not.toHaveProperty('backendType');
+    });
+
+    it('retains ordinary injection and the automatic remote pairing it supports', async () => {
+      setBot('antigravity', 'pty', 'default');
+      expect((await put('/api/bot-backend-type', '{"backendType":"zmx"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'antigravity', backendType: 'zmx' });
+      expect((await put('/api/bot-agent', '{"cliId":"riff"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'riff', backendType: 'riff' });
+    });
   });
 
   it('/api/bot-owner-group-follow rejects new apiOnly config and permits clearing it', async () => {

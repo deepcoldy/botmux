@@ -11,6 +11,14 @@ export type EntryAgentChoice =
   | { kind: 'cli'; selectionKey: string }
   | { kind: 'template'; agentId: string };
 
+/**
+ * A configured entry rule that cannot produce a launchable session (missing
+ * template, unknown CLI, unsupported effort/config dir, or backend mismatch).
+ * The ingress failure notice maps this class to the concrete reason instead of
+ * the generic "please resend" text.
+ */
+export class EntryAgentConfigError extends Error {}
+
 export interface WeightedEntryCandidate {
   agent: EntryAgentChoice;
   weight: number;

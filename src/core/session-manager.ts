@@ -4,6 +4,7 @@ import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
+import { resolveSessionGroupSettings } from './session-model.js';
 import { isLeadOnlySession } from './lead-only.js';
 import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymentContinuationClaimCurrent, setDeploymentContinuation } from '../services/deployment-continuation.js';
 import { canTalk } from '../im/lark/event-dispatcher.js';
@@ -104,7 +105,7 @@ import {
   type SpawnRole,
   type Coworker,
 } from './session-create.js';
-import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
+import { resolveZellijAdoptTargetForRestore } from './zellij-adopt-discovery.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import { backendSupportsWebTerminal } from '../adapters/backend/capabilities.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
@@ -3854,15 +3855,45 @@ export async function restoreActiveSessions(
         const frozenRuntimeExecutable = session.cliRuntime?.source === 'configured'
           ? session.cliRuntime.executable
           : undefined;
-        const validation = adopted.zellijPaneId
-          ? (typeof adopted.originalCliPid === 'number' && validateZellijAdoptTarget(
-            adopted.zellijSession ?? '',
-            adopted.zellijPaneId,
-            adopted.originalCliPid,
-            adopted.cliId,
-            frozenRuntimeExecutable,
-          ) ? 'alive' : 'missing')
-          : validateAdoptTargetState(adopted, frozenRuntimeExecutable);
+        let validation: 'alive' | 'missing' | 'unknown';
+        if (adopted.zellijPaneId) {
+          if (typeof adopted.originalCliPid !== 'number') {
+            validation = 'missing';
+          } else {
+            const previousPid = adopted.originalCliPid;
+            const resolved = resolveZellijAdoptTargetForRestore(
+              adopted.zellijSession ?? '',
+              adopted.zellijPaneId,
+              previousPid,
+              adopted.cliId,
+              frozenRuntimeExecutable,
+            );
+            if (resolved.status === 'migrated') {
+              const target = resolved.target;
+              adopted.originalCliPid = target.cliPid;
+              adopted.cliId = target.cliId;
+              adopted.sessionId = target.sessionId;
+              if (target.cwd) {
+                adopted.cwd = target.cwd;
+                session.workingDir = target.cwd;
+              }
+              adopted.paneCols = target.paneCols;
+              adopted.paneRows = target.paneRows;
+              session.adoptedFrom = adopted;
+              try {
+                sessionStore.updateSession(session);
+              } catch (err) {
+                // The live worker can still use the migrated in-memory target;
+                // a later restart safely repeats the same resolution if needed.
+                logger.warn(`[${session.sessionId.substring(0, 8)}] Could not persist migrated Zellij adopt target: ${err instanceof Error ? err.message : String(err)}`);
+              }
+              logger.info(`Migrated Zellij adopt session ${session.sessionId} from live legacy pid ${previousPid} to current root ${target.cliPid}`);
+            }
+            validation = resolved.status === 'migrated' ? 'alive' : resolved.status;
+          }
+        } else {
+          validation = validateAdoptTargetState(adopted, frozenRuntimeExecutable);
+        }
         if (validation === 'missing') {
           logger.info(`Closing adopt session ${session.sessionId} (adopted target exited: ${adoptTargetLabel(adopted)})`);
           sessionStore.closeSession(session.sessionId);
@@ -4218,6 +4249,15 @@ export async function restoreActiveSessions(
         session.scope = 'thread';
         ds.scope = 'thread';
         session.deferredScheduleRun = undefined;
+        // The first fork of a deferred task-position run happened under the
+        // transient chat scope, so the scope-gated group tier was not frozen.
+        // Re-arm it now that the session is a real thread; the next launch
+        // resolves and persists the group tier (adversarial review P2-1).
+        const promotedTier = resolveSessionGroupSettings({ session }, session.cliId ?? 'codex').serviceTier;
+        if (promotedTier) {
+          session.serviceTier = promotedTier;
+          if (ds.session !== session) ds.session.serviceTier = promotedTier;
+        }
       }
       sessionStore.updateSession(session);
     }

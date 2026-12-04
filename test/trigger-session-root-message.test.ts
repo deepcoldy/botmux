@@ -2718,7 +2718,12 @@ describe('triggerSessionTurn rootMessageId target', () => {
 
     expect(res).toMatchObject({ ok: true, action: 'queued', async: { status: 'pending', sessionId: 'sess_existing' } });
     expect(mockCreateSession).not.toHaveBeenCalled();
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('follow:') }, { resume: true, turnId: expect.stringMatching(/^trg_/) });
+    expect(mockForkWorker).toHaveBeenCalledWith(
+      ds,
+      { content: expect.stringContaining('follow:') },
+      { resume: true, turnId: expect.stringMatching(/^trg_/) },
+      expect.objectContaining({ onAdmission: expect.any(Function), onDeferredLaunchFailed: expect.any(Function) }),
+    );
     expect(ds.latestAsyncTriggerId).toMatch(/^trg_/);
   });
 

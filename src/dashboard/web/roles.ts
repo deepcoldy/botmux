@@ -18,6 +18,7 @@ export interface BotInfo {
   agentCliId?: string;
   agentModel?: string;
   agentReasoningEffort?: string;
+  agentServiceTier?: string;
   defaultModels?: GroupDefaultModels;
   oncallChat: unknown;
 }
@@ -282,6 +283,7 @@ export async function loadGroups(): Promise<{ groups: GroupInfo[]; bots: Dashboa
         agentCliId: member.agentCliId ?? member.cliId,
         agentModel: member.agentModel,
         agentReasoningEffort: member.agentReasoningEffort,
+        agentServiceTier: member.agentServiceTier,
         defaultModels: member.defaultModels,
         oncallChat: member.oncallChat ?? null,
       })),

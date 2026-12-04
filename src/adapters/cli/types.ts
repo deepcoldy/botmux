@@ -410,6 +410,11 @@ export interface CliAdapter {
     cliVersion?: string;
     /** True when attaching to an existing process; its version may differ from the installation. */
     reattach?: boolean;
+    /** CLI version recorded when the surviving persistent pane was originally launched.
+     *  Distinct from `cliVersion` (the currently installed binary on disk), so adapters
+     *  can safely keep capabilities proven for the running process across worker reattaches
+     *  without assuming an upgraded installation applies to an older surviving pane. */
+    reattachCliVersion?: string;
     /** Codex App only: restricted local browser extension bridge. */
     codexBrowser?: import('../../core/codex-browser-config.js').CodexBrowserConfig;
     /** Codex-family only: when true (default from the global `bypassCodexHookTrust`
@@ -478,7 +483,29 @@ export interface CliAdapter {
     trustOverride?: boolean;
     /** Project trust state from session context if resolved. */
     projectTrusted?: boolean;
+    /** Antigravity terminal only: relative `--app_data_dir` name under `~/.gemini`
+     *  for per-topic state isolation on fresh/cold spawns. */
+    antigravityStateName?: string;
+    /** Antigravity terminal only: resolved host path to the topic's authoritative
+     *  state root (isolated topic dir when prepared, else shared `~/.gemini/antigravity-cli`). */
+    antigravityStateDir?: string;
   }): string[];
+
+  /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
+   *  outcome is known. buildArgs() runs before the backend spawn and decides
+   *  from the predicted reattach flag; a backend may downgrade a predicted
+   *  reattach to a fresh spawn (e.g. a missing Zellij session), in which case
+   *  the live process runs the on-disk CLI version rather than the persisted
+   *  launch version. The worker calls this with the real `isReattach` result
+   *  before any input is written. Adapters without launch-capability caching
+   *  omit it. */
+  applySpawnOutcome?(outcome: {
+    reattach: boolean;
+    /** Currently installed/probed CLI version of the freshly spawned process. */
+    cliVersion?: string;
+    /** Persisted version of the originally launched surviving pane (reattach). */
+    reattachCliVersion?: string;
+  }): void;
 
   /** Adapter-specific chance to rewrite the first prompt before buildArgs sees
    *  it. Used for CLIs that support file positional args for long prompts: the
@@ -976,10 +1003,15 @@ export interface CliAdapter {
   readonly injectsSessionContext?: boolean;
 
   /** When true, the CLI accepts input while busy (type-ahead). Worker writes
-   *  queued messages immediately instead of waiting for idle detection.
+   *  queued messages immediately instead of waiting for idle detection, so a
+   *  type-ahead write can JOIN the running turn. Inputs that must start a turn
+   *  of their own (`queueAfterActiveTurn`: group serial input, schedules,
+   *  bot→bot messages without `@steer`) are never typed ahead
+   *  (`pendingInputAllowsTypeAhead`).
    *  Only set for CLIs whose input handling is known to tolerate this —
-   *  Claude Code buffers input internally and processes it after the current
-   *  turn; CoCo (0.120.32+) parks it in its TUI queue and writes the transcript
+   *  Claude Code (2.1+) either runs it as the next turn or absorbs it into the
+   *  running turn ("The user sent a new message while you were working"; see
+   *  `isMidTurnAbsorbedQueuedCommand`); CoCo (0.120.32+) parks it in its TUI queue and writes the transcript
    *  user event only at dequeue time (transcript stays interleaved); Codex
    *  (0.134.0+) parks it too but STEERS it into the active turn — a tool-running
    *  turn can merge the queued input into one final (rollout: user1 → user2 →
@@ -1395,6 +1427,23 @@ export interface CliAdapter {
    *  adapters. */
   readonly defaultPassthroughCommands?: readonly string[];
 
+  /** Global passthrough commands excluded by default for this adapter because
+   *  they unconditionally open a blocking interactive TUI modal (requiring `Esc`
+   *  to close and never returning output to IM). Excluded commands are removed
+   *  from the effective default passthrough set and intercepted with a friendly
+   *  IM notice instead of reaching the CLI. A bot may still explicitly re-allow
+   *  an entry via `customPassthroughCommands` unless it is also listed in
+   *  `disabledPassthroughCommands`. */
+  readonly excludedPassthroughCommands?: readonly string[];
+
+  /** Passthrough commands that open a blocking interactive TUI modal when sent
+   *  WITHOUT arguments, while executing safely inline when given arguments (e.g.
+   *  Antigravity's `/model`, `/effort`, `/plugin`). They stay in the effective
+   *  passthrough set so parameterized invocations keep working, while bare
+   *  invocations are intercepted with a friendly IM notice before reaching the
+   *  CLI. */
+  readonly passthroughCommandsRequiringArgs?: readonly string[];
+
   /** Build the CLI-native command that renames the current interactive session.
    *  The title has already been normalized to one control-character-free line
    *  by the daemon. Undefined means this adapter has no proven native rename
@@ -1484,6 +1533,7 @@ export interface StructuredBridgeDrainContext {
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */
   cursorInputMarkers?: boolean;
+  cursorTranscriptIdentity?: import('../../services/cursor-transcript.js').CursorTranscriptIdentity;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */
@@ -1548,7 +1598,7 @@ export interface StructuredBridgeSpec {
   readonly locate: {
     bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
-    byPid?(pid: number): string | undefined;
+    byPid?(pid: number, nativeSessionDir?: string): string | undefined;
   };
   /** Spawn-time attach policy (botmux-spawned session). Absent = this CLI keeps
    *  a dedicated spawn branch in the worker (coco: deterministic path + stale-dir

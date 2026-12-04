@@ -19,7 +19,10 @@ describe('waiting reasons in the real table', () => {
     const phases = [
       { title: '等待资源的请求', reason: 'host_memory', status: 'dormant' },
       { title: '正在准备运行环境', reason: 'cli_start', status: 'starting' },
-      { title: '已提交的后续请求', reason: 'previous_turn' },
+      { title: '待发送的后续请求', reason: 'previous_turn', dispatch: { state: 'pending', cliId: 'traex' } },
+      { title: 'Steer 送达的后续请求', reason: 'previous_turn', dispatch: { state: 'steer', cliId: 'codex' } },
+      { title: 'CLI 队列中的后续请求', reason: 'previous_turn', dispatch: { state: 'queued', cliId: 'doubao' } },
+      { title: '旧版投影的后续请求', reason: 'previous_turn' },
       { title: '等待交互选择', reason: 'user_input', status: 'idle', tuiPromptActive: true },
       { title: '等待查询完成', reason: 'tool' },
       { title: '等待模型服务容量', reason: 'model_capacity' },
@@ -27,7 +30,8 @@ describe('waiting reasons in the real table', () => {
     const rows = phases.map((value, index) => ({ sessionId: `fixture-${index}`, title: value.title, status: value.status ?? 'working', tuiPromptActive: value.tuiPromptActive ?? false,
       larkAppId: 'cli_fixture', botName: 'Support bot', cliId: 'traex', chatId: `oc_fixture_${index}`, chatType: 'group',
       chatDisplayName: '服务支持群', spawnedAt: now - 300000, lastMessageAt: now - 10000,
-      waiting: { reason: value.reason, sinceMs: now - 12000, observedAtMs: now, elapsedSeconds: 12 } }));
+      waiting: { reason: value.reason, sinceMs: now - 12000, observedAtMs: now, elapsedSeconds: 12,
+        ...('dispatch' in value && value.dispatch ? { dispatch: value.dispatch } : {}) } }));
     const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'],
       ...(process.env.BOTMUX_TEST_BROWSER_EXECUTABLE ? { executablePath: process.env.BOTMUX_TEST_BROWSER_EXECUTABLE } : {}) });
     try {
@@ -45,18 +49,18 @@ describe('waiting reasons in the real table', () => {
       await page.goto('http://support.test/#/sessions');
       await page.locator('#sessions-table tbody tr').first().waitFor();
       const statuses = await page.locator('#sessions-table tbody tr').allTextContents();
-      for (const expected of ['等待主机资源', '等待 CLI 启动', '等待上一轮结束', '等待你的选择', '等待工具执行完成', '等待模型容量']) {
+      for (const expected of ['等待主机资源', '等待 CLI 启动', '待发送（Pending）', '已送达 CLI（Steer）', '已送达 CLI（Queued）', '等待上一轮结束', '等待你的选择', '等待工具执行完成', '等待模型容量']) {
         expect(statuses.some(text => text.includes(expected))).toBe(true);
       }
-      expect(statuses.every(text => text.includes('已等待至少'))).toBe(true);
+      expect(statuses.every(text => text.includes('已等待 '))).toBe(true);
       if (process.env.BOTMUX_SCREENSHOT_OUTPUT) await page.screenshot({ path: process.env.BOTMUX_SCREENSHOT_OUTPUT, fullPage: true });
 
       // No session event follows this snapshot: the mounted view itself must tick.
       const hostRow = page.locator('#sessions-table tbody tr').filter({ hasText: '等待主机资源' });
       const initialText = await hostRow.textContent();
-      const initialSeconds = Number(initialText?.match(/已等待至少 (\d+) 秒/)?.[1]);
+      const initialSeconds = Number(initialText?.match(/已等待 (\d+) 秒/)?.[1]);
       expect(Number.isFinite(initialSeconds)).toBe(true);
-      await expect.poll(async () => Number((await hostRow.textContent())?.match(/已等待至少 (\d+) 秒/)?.[1]),
+      await expect.poll(async () => Number((await hostRow.textContent())?.match(/已等待 (\d+) 秒/)?.[1]),
         { timeout: 6000 }).toBeGreaterThan(initialSeconds);
 
       // Table → kanban replaces every subscribed row without stopping the clock.
@@ -64,9 +68,9 @@ describe('waiting reasons in the real table', () => {
       const toolCard = page.locator('.kanban-card').filter({ hasText: '等待工具执行完成' }).first();
       await toolCard.waitFor();
       const cardText = await toolCard.textContent();
-      const cardSeconds = Number(cardText?.match(/已等待至少 (\d+) 秒/)?.[1]);
+      const cardSeconds = Number(cardText?.match(/已等待 (\d+) 秒/)?.[1]);
       expect(Number.isFinite(cardSeconds)).toBe(true);
-      await expect.poll(async () => Number((await toolCard.textContent())?.match(/已等待至少 (\d+) 秒/)?.[1]),
+      await expect.poll(async () => Number((await toolCard.textContent())?.match(/已等待 (\d+) 秒/)?.[1]),
         { timeout: 6000 }).toBeGreaterThan(cardSeconds);
       await context.close();
     } finally { await browser.close(); }

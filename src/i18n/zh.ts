@@ -268,6 +268,13 @@ export const messages: Record<string, string> = {
   'card.wait.hint.activation': '此任务尚未开始，请在会话列表中激活。',
   'card.wait.previous_turn': '等待上一轮结束',
   'card.wait.hint.previous_turn': '当前请求已排在前一轮之后。',
+  // PR #4053 后续：按 typeAheadPromptTurnIds 与 CLI 忙时输入能力拆分的精确投递状态。
+  'card.wait.dispatch.pending': '待发送（Pending）',
+  'card.wait.dispatch.steer': '已送达 CLI（Steer）',
+  'card.wait.dispatch.queued': '已送达 CLI（Queued）',
+  'card.wait.hint.dispatch.pending': '当前 Turn 执行中，就绪后自动发送至 {cliName}。',
+  'card.wait.hint.dispatch.steer': '已发送至 {cliName}，将在当前 Turn 间隙 Steer 介入或顺序执行。',
+  'card.wait.hint.dispatch.queued': '已发送至 {cliName}，将在当前 Turn 结束后执行。',
   'card.wait.cli_start': '等待 CLI 启动',
   'card.wait.hint.cli_start': '正在准备执行环境。',
   'card.wait.workspace': '等待工作区准备',
@@ -282,7 +289,7 @@ export const messages: Record<string, string> = {
   'card.wait.hint.tool': '工具仍在执行，完成后继续。',
   'card.wait.user_input': '等待你的选择',
   'card.wait.hint.user_input': '请完成当前交互卡片中的选择。',
-  'card.wait.elapsed': '已等待至少 {seconds} 秒',
+  'card.wait.elapsed': '已等待 {seconds} 秒',
   'card.status.model_queue': '模型排队中',
   'card.status.tool_running': '工具执行中',
   'card.status.activity_elapsed': '本轮已运行 {seconds} 秒',
@@ -500,6 +507,9 @@ export const messages: Record<string, string> = {
 
   // 被授权人命令限制（restrictGrantCommands 开启时）
   'cmd.grant_restricted': '⚠️ 当前授权仅允许普通对话，不能使用 {cmd} 等命令。如需放开请联系 owner。',
+
+  // Bot↔Bot 熔断丢弃消息时的话题内提示（每个窗口一次）
+  'bot_loop.dropped_notice': '⚠️ 这个话题 {minutes} 分钟内点名我的机器人消息已超过 {limit} 条，为防止机器人互相循环，后面的机器人消息暂不处理。真人在话题里发一条消息即可恢复。',
 
   // /grant、/revoke 命令回执
   'cmd.grant.owner_only': '仅 Bot 管理员可使用 /grant。',
@@ -1694,6 +1704,8 @@ export const messages: Record<string, string> = {
   'slashlist.part_adapter': '② 当前 CLI 默认放行：',
   'slashlist.part_custom': '③ 用户自定义配置（bots.json · customPassthroughCommands）：',
   'slashlist.part_custom_empty': '（未配置 —— 在 bots.json 给本 bot 加 customPassthroughCommands: ["/xxx"] 即可额外放行）',
+  'slashlist.part_disabled': '🚫 当前机器人已禁用透传（disabledPassthroughCommands）：',
+  'slashlist.part_excluded': '🛡️ 当前 CLI 已默认排除（会打开交互式 TUI 弹窗）：',
   'slashlist.part_discovered': '④ 自动发现（CLI 文件系统自定义命令 / skill / 插件）：',
   'slashlist.part_discovered_empty': '（未发现 —— 当前 CLI 目录暂无 commands/skills/plugins；工作区：{dir}）',
   'slashlist.part_discovered_unsupported': '（{cliName} 暂未声明可枚举的文件系统命令目录）',
@@ -1998,6 +2010,7 @@ export const messages: Record<string, string> = {
   'card.reply_actions.model_failed': '模型切换命令未被接纳，请稍后重试',
   'card.reply_actions.model_busy': '⚠️ 会话正在执行任务，待任务结束后再切换模型',
   'card.reply_actions.model_unsupported': '⚠️ 当前 CLI 不支持指令切换模型，请在终端内使用 /model',
+  'card.reply_actions.model_disabled_passthrough': '⚠️ 当前机器人已在「禁用透传命令」中禁用 /model，回复卡模型选择不会生效（不会发送 /model，也不会通过重启应用该模型）；请先在 Bot 配置中移除 /model',
   'card.reply_actions.model_not_in_custom_picker': '⚠️ 该模型不在当前自定义候选列表中，请重新打开模型菜单选择有效候选',
   'card.reply_actions.close_confirm_title': '确认关闭当前会话？',
   'card.reply_actions.disconnect_confirm_title': '确认断开与该共享会话的连接？',
@@ -2493,6 +2506,9 @@ export const messages: Record<string, string> = {
   'daemon.topic_header_effort_unsupported_model': '模型 {model} 不支持推理档位 {effort}',
   'daemon.topic_header_effort_pin_unsupported_cli': '当前 CLI（{cli}）恢复会话时会沿用会话内的思考档位，`/model` 与 `/effort` 不能一起固定；请只固定模型，或单独用 `/effort` 设置新话题的默认档位',
   'daemon.fast_unsupported_backend': '⚠️ 这个会话的后端下 /fast 切不了 Codex 档位。只有通过本地 Codex 终端输入命令时才支持切换；远端任务和 RPC 输入都不支持。',
+  'daemon.passthrough_excluded_interactive': '⚠️ {cmd} 在 {cliName} 中会打开交互式 TUI 弹窗，无法在飞书内操作，已拦截以避免会话卡住。可使用 /term 打开 Web 终端操作，或发送 /status 查看会话状态。',
+  'daemon.passthrough_requires_args': '⚠️ {cmd} 不带参数会在 {cliName} 中打开交互式弹窗导致会话卡住，已拦截。请附带参数使用（例如 `{example}`），或使用 /term 在 Web 终端操作。',
+  'daemon.passthrough_disabled_by_bot': '⚠️ {cmd} 已被当前机器人禁用透传（disabledPassthroughCommands），未发送到 CLI。',
   'daemon.codex_app_btw_usage': '请在 /btw 后加一条简短的纯文本问题。',
   'daemon.codex_app_btw_unavailable': '/btw 需要当前聊天中已有正在运行的本机 Codex App 会话。',
   'daemon.codex_app_btw_busy': '已有一个旁问在运行，请等它结束后重试。',
@@ -3067,6 +3083,8 @@ export const messages: Record<string, string> = {
   'worker.opening_input_held': '⏳ 消息暂未写入 {cliName}。\n原因：{reason}\n消息保留在队列中，输入框空出来后会自动发送，无需重发。',
   'worker.native_input_surface_held': '⏳ {cliName} 当前有对话框或未提交的草稿，消息仍保留在队列中。处理后会自动继续投递，无需重发。',
   'worker.session_rename_recovering': '会话改名一直未确认。已确认 {cliName} 输入框空闲，正在重新加载会话；排队消息会保留并在就绪后发送，无需重发。',
+  'worker.session_rename_recovering_blocked': '会话改名恢复时发现 {cliName} 的输入框仍被改名对话框、选择框或草稿占用。为避免排队消息被写进弹窗或草稿，正在重启原会话；排队消息会保留并在就绪后发送，无需重发。',
+  'worker.session_rename_recovery_cancelled': '检测到重连后的输入框有新的操作或界面变化，已取消本次自动重启；排队消息继续保留，不会写入当前弹窗或草稿。请打开 Web 终端处理，无需重发；如需重新加载会话，可发送 /restart。',
   'worker.session_rename_recovery_held': '⚠️ {cliName} 的会话改名超过 {seconds} 秒仍未确认。输入框看起来空闲，但暂时无法核实并安全恢复原会话；排队消息继续保留，不会自动粘贴到当前终端。请打开 Web 终端检查，无需重发消息。',
   'worker.session_rename_input_held': '⏳ {cliName} 的会话改名还没确认完成，排队的消息暂未写入，以免被并进会话标题。\n确认后会自动发送，无需重发。若长时间没有恢复，请打开 Web 终端查看输入框：留着完整的 /rename 命令就按回车执行，只有半截就清空输入框；输入框已经是空的仍没有恢复时，发送 /restart 重启会话，排队的消息会保留并在重启后发送。',
   'worker.session_rename_release_timeout': '⚠️ {cliName} 的会话改名超过 {seconds} 秒仍未留下可核实的执行记录。排队消息现在按正常投递规则继续发送；原生会话标题可能没有更新，请打开 Web 终端检查。',
@@ -3098,6 +3116,7 @@ export const messages: Record<string, string> = {
   'worker.traex_resume_target_in_default_home': '⚠️ 这个话题上次的 TRAE 会话（{sessionId}）记在默认目录 {defaultHome} 里，但这个 bot 现在的 TRAE_HOME 是 {traeHome}，TRAE 在新目录里找不到这个会话，这次可能接不上之前的上下文。botmux 不会去读旧目录（在那里找到的会话，TRAE 也恢复不了）。要继续旧会话，可以把那条会话的记录迁到新目录，或者去掉这个 bot 的 TRAE_HOME；不需要的话直接继续用即可。',
   'worker.doubao_reply_not_collected': '⚠️ Doubao 已回到空闲状态，但 botmux 未能在等待窗口内安全回收这一轮的最终回答。请在 Web 终端查看结果；不要仅因未收到正文就重复执行任务。',
   'worker.structured_turn_not_collected': '⚠️ 这条消息已经发给 {cliName}，但它的会话记录（transcript）里一直没出现这一轮，botmux 采集不到本轮回复，结论不会自动转发到群里。{cliName} 若已在终端里作答，请打开 Web 终端查看；确认没被处理再重发。',
+  'worker.cursor_hc_transcript_unproven': '⚠️ BotMux 无法确认哪条 Cursor 回复属于本轮，因此没有自动转发。请先打开 Web 终端查看；如果后续仍无法转发，请在新会话中发送后续消息。已被 Cursor 处理的消息请勿重发。',
   'worker.structured_final_not_collected': '⚠️ 这一轮已在 {cliName} 的会话记录中开始，但持续等待后仍没拿到最终回答，botmux 已结束本轮等待，不会自动转发其它内容。请在 Web 终端查看本轮最终回答；确认没被处理再重发。',
   'worker.structured_turn_not_collected_fd_denied': '⚠️ 这条消息已经发给 {cliName}，但系统拒绝 botmux 读取 {cliName} 进程（pid {pid}）打开的文件（权限被拒，{code}），定位不到它的会话记录（transcript），采集不到本轮回复，结论不会自动转发到群里。{hint}{cliName} 若已在终端里作答，请打开 Web 终端查看；确认没被处理再重发。',
   'worker.fd_denied_setuid_bwrap_hint': '原因：沙盒用的 {path} 带 setuid root，它建出的沙盒归 root 所有，以普通用户运行的 botmux 无权读取其中进程的 /proc/<pid>/fd。',

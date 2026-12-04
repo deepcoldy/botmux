@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { feishuMentionLaunchSnapshot } from '../src/im/lark/mention-entry-agent.js';
 import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
+import { EntryAgentConfigError } from '../src/core/entry-agent.js';
 import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../src/core/session-model.js';
 import { applyTopicModelSpec } from '../src/core/topic-spec.js';
 import type { Session } from '../src/types.js';
@@ -53,5 +54,23 @@ describe('Feishu explicit human mention entry Agent', () => {
     expect(feishuMentionLaunchSnapshot(ctx, event, true, bot)).toBeUndefined();
     expect(feishuMentionLaunchSnapshot({ ...ctx, sessionGroupBirth: true }, event, false, bot)).toBeUndefined();
     expect(feishuMentionLaunchSnapshot(ctx, event, false, { config: {} })).toBeUndefined();
+  });
+  it('normalizes a backend incompatibility to EntryAgentConfigError so the route notice keeps the reason', () => {
+    const incompatible = {
+      config: {
+        cliId: 'mojo',
+        backendType: 'mojo',
+        feishuMentionAgent: { kind: 'cli', selectionKey: 'codex' } as const,
+      },
+      botOpenId: 'ou_bot',
+    };
+    expect(() => feishuMentionLaunchSnapshot(ctx, event, false, incompatible as any)).toThrow(EntryAgentConfigError);
+    try {
+      feishuMentionLaunchSnapshot(ctx, event, false, incompatible as any);
+      throw new Error('expected the backend mismatch to reject');
+    } catch (error) {
+      expect(error).toBeInstanceOf(EntryAgentConfigError);
+      expect((error as Error).message).toContain('requires backend');
+    }
   });
 });

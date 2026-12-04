@@ -540,6 +540,9 @@ describeBatched('report CLI recipient root and authenticated relay', 2, it => {
         ok: true,
         triggerId: 'trigger-report',
         reportTarget: { sessionId: 'orchestrator', larkAppId: 'cli_reviewer' },
+        // Current daemon contract echoes the admitted provenance so the CLI
+        // can credit the exact source turn's bridge marker.
+        reportOrigin: { turnId: 'turn-report', dispatchAttempt: 2 },
       },
     });
     expect(result.status, result.stderr).toBe(0);
@@ -769,7 +772,8 @@ describeBatched('report CLI relay fallback (#2262)', 2, it => {
       args: ['--dispatch-root', 'om_relay_seed'],
       relayStatus: 200,
       relayBody: { ok: true, delivery: 'publish', publishedMessageId: 'om_fallback', deliveryKey: 'f'.repeat(64),
-        projectSynced: false, publicationTarget, relayFallback },
+        projectSynced: false, publicationTarget, relayFallback,
+        reportOrigin: { turnId: 'turn-report', dispatchAttempt: 2 } },
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.output).toMatchObject({

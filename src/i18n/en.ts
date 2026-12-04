@@ -265,6 +265,13 @@ export const messages: Record<string, string> = {
   'card.wait.hint.activation': 'Start this task from the session list.',
   'card.wait.previous_turn': 'Waiting for the previous turn',
   'card.wait.hint.previous_turn': 'This request is queued behind the previous turn.',
+  // Precise previous_turn delivery projection (typeAheadPromptTurnIds + CLI busy-input capability).
+  'card.wait.dispatch.pending': 'Pending dispatch',
+  'card.wait.dispatch.steer': 'Sent to CLI (Steer)',
+  'card.wait.dispatch.queued': 'Queued in CLI',
+  'card.wait.hint.dispatch.pending': 'Active turn in progress; will dispatch to {cliName} when ready.',
+  'card.wait.hint.dispatch.steer': 'Sent to {cliName}; will steer into the active turn or run next.',
+  'card.wait.hint.dispatch.queued': 'Sent to {cliName}; will run after the active turn finishes.',
   'card.wait.cli_start': 'Waiting for CLI startup',
   'card.wait.hint.cli_start': 'Preparing the execution environment.',
   'card.wait.workspace': 'Waiting for workspace setup',
@@ -279,7 +286,7 @@ export const messages: Record<string, string> = {
   'card.wait.hint.tool': 'Tools are still running. Work continues when they finish.',
   'card.wait.user_input': 'Waiting for your choice',
   'card.wait.hint.user_input': 'Complete the choice in the current interaction card.',
-  'card.wait.elapsed': 'Waiting for at least {seconds}s',
+  'card.wait.elapsed': 'Waiting {seconds}s',
   'card.status.model_queue': 'Waiting for model capacity',
   'card.status.tool_running': 'Running tools',
   'card.status.activity_elapsed': 'Turn running for {seconds}s',
@@ -498,6 +505,9 @@ export const messages: Record<string, string> = {
 
   // Granted-user command restriction (when restrictGrantCommands is on)
   'cmd.grant_restricted': '⚠️ This grant only allows plain conversation — commands like {cmd} are not permitted. Ask the owner to lift the restriction.',
+
+  // In-topic notice when the bot-loop breaker drops a message (once per window)
+  'bot_loop.dropped_notice': '⚠️ More than {limit} bot messages mentioned me in this topic within {minutes} minutes. To stop bots from looping, further bot messages are ignored for now. A message from a human in this topic resumes handling.',
 
   // /grant, /revoke command replies
   'cmd.grant.owner_only': 'Only a bot admin can use /grant.',
@@ -1697,6 +1707,8 @@ export const messages: Record<string, string> = {
   'slashlist.part_adapter': '② Current CLI defaults:',
   'slashlist.part_custom': '③ User-configured (bots.json · customPassthroughCommands):',
   'slashlist.part_custom_empty': '(none configured — add customPassthroughCommands: ["/xxx"] to this bot in bots.json to allow more)',
+  'slashlist.part_disabled': '🚫 Disabled on this bot (disabledPassthroughCommands):',
+  'slashlist.part_excluded': '🛡️ Excluded by default for this CLI (opens an interactive TUI modal):',
   'slashlist.part_discovered': '④ Auto-discovered (CLI filesystem commands / skills / plugins):',
   'slashlist.part_discovered_empty': '(none found — no commands/skills/plugins in this CLI directory; working dir: {dir})',
   'slashlist.part_discovered_unsupported': '({cliName} has not declared an enumerable filesystem command directory)',
@@ -2000,6 +2012,7 @@ export const messages: Record<string, string> = {
   'card.reply_actions.model_failed': 'The model command was not accepted. Retry later.',
   'card.reply_actions.model_busy': '⚠️ The session is running a task; switch the model after it finishes',
   'card.reply_actions.model_unsupported': '⚠️ This CLI cannot switch models by command; use /model inside the terminal',
+  'card.reply_actions.model_disabled_passthrough': '⚠️ /model is in this bot’s disabled passthrough list, so the reply-card model picker cannot apply it (no /model is sent and no restart applies the model); remove /model from the disabled passthrough commands in Bot settings first',
   'card.reply_actions.model_not_in_custom_picker': '⚠️ That model is not in the current custom model list. Reopen the model menu and choose a valid option',
   'card.reply_actions.close_confirm_title': 'Close this session?',
   'card.reply_actions.disconnect_confirm_title': 'Disconnect from this shared session?',
@@ -2489,6 +2502,9 @@ export const messages: Record<string, string> = {
   'daemon.topic_header_effort_unsupported_model': 'Model {model} does not support reasoning effort {effort}',
   'daemon.topic_header_effort_pin_unsupported_cli': 'This CLI ({cli}) restores the in-session thinking level on resume, so `/model` and `/effort` cannot be pinned together; pin the model alone, or use `/effort` by itself for the new-topic default',
   'daemon.fast_unsupported_backend': "⚠️ /fast can't toggle Codex's tier on this session's backend. Use a local Codex terminal that accepts typed commands to switch tiers. Remote tasks and RPC input do not support this command.",
+  'daemon.passthrough_excluded_interactive': '⚠️ {cmd} opens an interactive TUI modal in {cliName} that cannot be operated from Lark, so it was blocked to keep the session from getting stuck. Use /term to run it in the Web terminal, or send /status to check session state.',
+  'daemon.passthrough_requires_args': '⚠️ {cmd} without arguments opens an interactive modal in {cliName} and would freeze the session, so it was blocked. Pass an argument (e.g. `{example}`), or use /term in the Web terminal.',
+  'daemon.passthrough_disabled_by_bot': '⚠️ Passthrough for {cmd} is disabled on this bot (disabledPassthroughCommands) and was not sent to the CLI.',
   'daemon.codex_app_btw_usage': 'Send /btw followed by a short text question.',
   'daemon.codex_app_btw_unavailable': '/btw needs a running local Codex App session in this chat.',
   'daemon.codex_app_btw_busy': 'A side question is already running. Please try again when it finishes.',
@@ -3063,6 +3079,8 @@ export const messages: Record<string, string> = {
   'worker.opening_input_held': '⏳ The message has not been written to {cliName} yet.\nReason: {reason}\nIt stays queued and is sent automatically once the input box is clear; no need to resend.',
   'worker.native_input_surface_held': '⏳ {cliName} has a dialog or an unsubmitted draft. Your message stays queued and delivery resumes automatically once it is resolved; no need to resend.',
   'worker.session_rename_recovering': 'The session rename is still unconfirmed. The {cliName} input box is idle, so the session is being restarted. Queued messages are kept and will be sent once it is ready; no need to resend.',
+  'worker.session_rename_recovering_blocked': 'The {cliName} session rename left the input box blocked by a rename dialog, picker or draft. The session is being restarted to clear it without writing queued messages into that surface. Queued messages are kept and will be sent once it is ready; no need to resend.',
+  'worker.session_rename_recovery_cancelled': 'The input surface changed or received new input after reattach, so the automatic restart has been cancelled. Queued messages remain held and will not be written into the current dialog or draft. Check the Web terminal; no need to resend. Send /restart if you want to reload the session.',
   'worker.session_rename_recovery_held': '⚠️ The {cliName} session rename has not been confirmed for over {seconds}s. The input box looks idle, but the original session cannot yet be verified and safely recovered. Queued messages remain held and will not be pasted into the current terminal. Check the Web terminal; no need to resend.',
   'worker.session_rename_input_held': '⏳ The {cliName} session rename has not been confirmed yet, so queued messages are held to keep them out of the session title.\nThey are sent automatically once it is confirmed; no need to resend. If this does not recover, open the Web terminal: if the full /rename command is still in the input box, press Enter; if only part of it is, clear the input box. If the input box is already empty and nothing recovers, send /restart; queued messages are kept and sent after the restart.',
   'worker.session_rename_release_timeout': '⚠️ The {cliName} session rename has left no verifiable execution record for over {seconds}s. Queued messages now continue through the normal delivery rules. The native session title may not have updated; check the Web terminal.',
@@ -3094,6 +3112,7 @@ export const messages: Record<string, string> = {
   'worker.traex_resume_target_in_default_home': '⚠️ This topic\'s previous TRAE session ({sessionId}) is recorded under the default {defaultHome}, but this bot now runs with TRAE_HOME={traeHome}, where TRAE cannot find it, so this resume may not pick up the earlier context. botmux does not read the old directory (TRAE could not resume a session found there either). To continue it, move that session\'s records into the new directory or remove the bot\'s TRAE_HOME; otherwise just carry on.',
   'worker.doubao_reply_not_collected': '⚠️ Doubao is idle, but botmux could not safely collect this turn\'s final answer within the waiting window. Check the Web terminal; do not repeat the task solely because no reply was received.',
   'worker.structured_turn_not_collected': '⚠️ This message was sent to {cliName}, but the turn never showed up in its session transcript, so botmux cannot collect the reply and it will not be forwarded here automatically. If {cliName} answered in the terminal, open the Web terminal to read it; resend only if it was not processed.',
+  'worker.cursor_hc_transcript_unproven': '⚠️ BotMux could not verify which Cursor reply belongs to this message, so it did not forward a reply. Check the Web terminal first. If forwarding still does not recover, start a new session for future messages. Do not resend a message Cursor already processed.',
   'worker.structured_final_not_collected': '⚠️ This turn started in {cliName}\'s session transcript, but no final answer was collected after the bounded wait, so botmux has stopped waiting and will not forward unrelated content. Open the Web terminal to read this turn\'s final answer; resend only if it was not processed.',
   'worker.structured_turn_not_collected_fd_denied': '⚠️ This message was sent to {cliName}, but the system denied botmux access to the files the {cliName} process (pid {pid}) has open (permission denied, {code}), so its session transcript could not be located, the reply cannot be collected, and it will not be forwarded here automatically. {hint}If {cliName} answered in the terminal, open the Web terminal to read it; resend only if it was not processed.',
   'worker.fd_denied_setuid_bwrap_hint': 'Cause: the sandbox uses {path}, which is setuid root; the sandboxes it creates belong to root, and botmux running as an ordinary user cannot read /proc/<pid>/fd of the processes inside. ',

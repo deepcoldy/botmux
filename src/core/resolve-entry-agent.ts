@@ -4,9 +4,9 @@ import { cliModelSupportsReasoningEffort, isCodexReasoningEffort } from '../serv
 import type { SessionCliLaunchSnapshotV1 } from '../types.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { cliSelectionSnapshot } from './cli-selection-snapshot.js';
-import type { EntryAgent, EntryAgentChoice } from './entry-agent.js';
+import { EntryAgentConfigError, type EntryAgent, type EntryAgentChoice } from './entry-agent.js';
 
-export class EntryAgentConfigError extends Error {}
+export { EntryAgentConfigError };
 
 function readTemplates(agentId: string, path?: string) {
   try {

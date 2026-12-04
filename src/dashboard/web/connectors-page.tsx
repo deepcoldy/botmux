@@ -4,7 +4,7 @@ import { CreateActionButton, DropdownMenu, FieldTitle, LoadingState, dropdownLab
 import { jget, jsend } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { WebhookLogsContent } from './webhook-logs-page.js';
 import { copyText } from './clipboard.js';
 import { confirm } from './confirm-modal.js';
@@ -297,6 +297,10 @@ function ConnectorsSubNav(props: { active: ConnectorsTab }): React.JSX.Element {
 
 export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const tr = useT();
+  // useT returns the stable module-level t; subscribe to the locale so the
+  // translated synthetic group names built inside allowlistGroups recompute
+  // after a dashboard language switch instead of keeping the old language.
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [bots, setBots] = useState<BotOpt[]>([]);
@@ -313,6 +317,16 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const groupsForBot = useMemo(() => botGroups(groups, form.botId), [groups, form.botId]);
+  const allowlistGroups = useMemo(() => {
+    const savedTarget = editingConnector?.target;
+    if (savedTarget?.mode !== 'dynamic' || savedTarget.botId !== form.botId) return groupsForBot;
+    const listed = new Set(groupsForBot.map(group => group.chatId));
+    const storedOnly = [...new Set(savedTarget.allowChats ?? [])].filter(chatId => !listed.has(chatId));
+    return [...groupsForBot, ...storedOnly.map(chatId => ({
+      chatId,
+      name: tr('connectors.allowSavedGroupUnavailable', { id: chatId }),
+    }))];
+  }, [editingConnector, form.botId, groupsForBot, tr, locale]);
   const additionalBotOptions = useMemo(() => bots.filter(bot => bot.larkAppId !== form.botId), [bots, form.botId]);
   const additionalBotGroups = useMemo(
     () => additionalBotOptions.map(bot => ({ chatId: bot.larkAppId, name: bot.botName || bot.larkAppId, bots: [] })),
@@ -365,14 +379,12 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       const chatId = cur.chatId && availableGroups.some(g => g.chatId === cur.chatId)
         ? cur.chatId
         : (availableGroups[0]?.chatId ?? '');
-      const allowSet = new Set(availableGroups.map(g => g.chatId));
       const botSet = new Set(nextBots.map(b => b.larkAppId));
       return {
         ...cur,
         botId,
         additionalBotIds: cur.additionalBotIds.filter(id => id !== botId && botSet.has(id)),
         chatId,
-        allowChats: cur.allowChats.filter(id => allowSet.has(id)),
       };
     });
   }, []);
@@ -411,13 +423,14 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
 
   useEffect(() => {
     const valid = new Set(groupsForBot.map(g => g.chatId));
+    const allowlistIds = new Set(allowlistGroups.map(group => group.chatId));
     setForm(cur => ({
       ...cur,
       additionalBotIds: cur.additionalBotIds.filter(id => id !== cur.botId),
       chatId: cur.chatId && valid.has(cur.chatId) ? cur.chatId : (groupsForBot[0]?.chatId ?? ''),
-      allowChats: cur.allowChats.filter(id => valid.has(id)),
+      allowChats: cur.allowChats.filter(id => allowlistIds.has(id)),
     }));
-  }, [groupsForBot]);
+  }, [allowlistGroups, groupsForBot]);
 
   function modeLabel(m: string): string {
     return m === 'fixed'
@@ -746,11 +759,18 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               label={tr('connectors.fBot')}
               value={form.botId}
               options={botOptions}
-              onChange={botId => setForm(cur => ({
-                ...cur,
-                botId,
-                additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
-              }))}
+              onChange={botId => setForm(cur => {
+                if (botId === cur.botId) return cur;
+                // Stored-only selections belong to the original bot. When a
+                // user changes bots, keep only groups seen in both rosters.
+                const visible = new Set(botGroups(groups, cur.botId).map(group => group.chatId));
+                return {
+                  ...cur,
+                  botId,
+                  allowChats: cur.allowChats.filter(id => visible.has(id)),
+                  additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
+                };
+              })}
             />
           </div>
 
@@ -832,7 +852,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               <SearchableGroupPicker
                 id="cn-allow-chats"
                 label={tr('connectors.fAllow')}
-                groups={groupsForBot}
+                groups={allowlistGroups}
                 value={form.allowChats}
                 multiple
                 allLabel={tr('connectors.allowAll')}

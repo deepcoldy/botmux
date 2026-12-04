@@ -23,7 +23,7 @@ export const CORE_ONLY_BOT_PROFILE_KEYS = [
   'archiveCodex', 'sandbox', 'scratchStorage', 'scratchTmpfsSizeMb',
   'scratchDenyPaths', 'sandboxPaths', 'sandboxNetwork', 'sandboxNetworkPolicy',
   'readIsolation', 'readDenyExtraPaths', 'maxLiveWorkers', 'idleSuspendMinutes',
-  'idleSpinSuspend', 'startupCommands', 'customPassthroughCommands',
+  'idleSpinSuspend', 'startupCommands', 'customPassthroughCommands', 'disabledPassthroughCommands',
   'canTalkDaemonCommands', 'env', 'envUnset', 'envPolicy', 'skillInjection',
   'skills', 'plugins', 'pluginRuntime', 'promptCache', 'promptInjection',
   'envelopeInjection', 'senderTag', 'senderTagHideEmail', 'hideLocalAddresses',
@@ -33,7 +33,7 @@ export type CoreOnlyBotProfile = Partial<Record<typeof CORE_ONLY_BOT_PROFILE_KEY
 const keys = new Set<string>(CORE_ONLY_BOT_PROFILE_KEYS);
 const booleans = new Set(['goalStatusCard','disableCliBypass','codexAppCleanInput','codexCapacityRecovery','codexTransientRecovery','codexRpcInput','archiveCodex','sandboxNetwork','readIsolation','senderTag','senderTagHideEmail','hideLocalAddresses','defaultWorkingDirAutoWorktree']);
 const strings = new Set(['credentialsSourceDir','cliPathOverride','cliConfigDir','wrapperCli','launchShell','dshProfile','codexProfile','defaultWorkingDir']);
-const arrays = new Set(['scratchDenyPaths','readDenyExtraPaths','startupCommands','customPassthroughCommands','canTalkDaemonCommands','plugins','envUnset']);
+const arrays = new Set(['scratchDenyPaths','readDenyExtraPaths','startupCommands','customPassthroughCommands','disabledPassthroughCommands','canTalkDaemonCommands','plugins','envUnset']);
 const enums: Record<string, readonly unknown[]> = {
   sandbox:[true,false,'oncall','scratch','off'], scratchStorage:['disk','tmpfs'],
   cliLaunchMode:['forge-traex'], modelBackendVariant:['standard','max'],

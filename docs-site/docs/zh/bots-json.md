@@ -91,7 +91,9 @@
 | 字段 | 说明 |
 |------|------|
 | `larkAppId` | 飞书应用的 App ID |
-| `larkAppSecret` | 飞书应用的 App Secret |
+| `larkAppSecret` | 飞书应用的 App Secret；如果配置了 `clientAssertion`，可以省略 |
+
+也可以使用 TSP / clientAssertion 替代 App Secret。详见 [Lark 机器人使用 TSP / clientAssertion 接入](/lark-tsp-client-assertion)。
 
 可选的 `brand` 说明这个应用属于哪个平台：`feishu`（默认，中国版飞书）或 `lark`（国际版 Lark）。接口地址、授权链接都按它来。`botmux setup` 会自动识别并写入；一个 bot 绑定一个租户，要换平台就重新配一个 bot。
 
@@ -120,6 +122,7 @@
 | `providerRecovery` | 仅 Claude Code：模型服务暂时出错时自动续跑，例如 `{"enabled":true,"maxWaitMinutes":30}`。没写的字段沿用全局设置，默认关闭。说明见[全局设置：暂态故障自动续跑](/global-settings#provider-recovery) |
 | `skillInjection` | botmux 自带 skill 怎么交给 CLI：`prompt`（按会话注入）、`global`（装进 CLI 全局 skill 目录）、`off`。不填时跟随全局设置，全局默认是 `prompt`。见 [Skill](/skill-cli) |
 | `customPassthroughCommands` | 额外允许透传给 CLI 的斜杠命令，例如 `["/export"]`。会和 botmux 自己命令重名的项会被丢掉。用 `/list-slash-command` 看完整放行清单。见[斜杠命令](/slash-commands) |
+| `disabledPassthroughCommands` | 按 bot 禁用透传给 CLI 的斜杠命令，例如 `["/usage", "/diff"]`。命中后会在飞书直接拦截并提示，不再发给 CLI；与 `customPassthroughCommands` 同名时禁用优先（deny-wins），daemon 命令不可禁用。见[斜杠命令](/slash-commands) |
 | `bareRenamePassthrough` | 默认关闭。设 `true` 后，不带标题的 `/rename` 会原样交给 CLI，由 CLI 根据对话给会话起名（目前只有 Claude Code 支持，接管的会话也算）。见[斜杠命令](/slash-commands#rename-cli) |
 | `startupCommands` | 会话启动后、第一条消息之前自动发给 CLI 的命令，例如 `["/effort ultracode"]`。每次新启动或恢复都会重发 |
 | `quotaFallbackChain` | CLI 额度用完后，同一个 bot 换到下一个 CLI / 模型继续当前会话。默认关闭。见下方[额度用完切换 CLI / 模型](#quota-fallback-chain) |

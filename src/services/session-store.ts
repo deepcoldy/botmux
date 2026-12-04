@@ -6016,6 +6016,16 @@ export function listSessionsStrict(): Session[] {
   return [...sessions.values()];
 }
 
+/**
+ * Rows of the store this process already holds in memory, and nothing more.
+ * Unlike the list/get readers this never loads, bootstraps, recovers or
+ * migrates. Undefined when nothing was loaded here or that load failed, so a
+ * caller that must not write host state fails closed instead of reading.
+ */
+export function peekLoadedSessions(): Session[] | undefined {
+  return loaded && !loadFailure ? [...sessions.values()] : undefined;
+}
+
 /** One first-routing receipt per durable session primary key, including closed sessions. */
 export function readEntryAgentStats(appId: string): EntryAgentStatsRow[] {
   if (currentAppId !== appId) throw new Error('session store is not bound to the requested bot');
@@ -6031,7 +6041,6 @@ export function readEntryAgentStats(appId: string): EntryAgentStatsRow[] {
   `).all() as { hit: string; count: number }[];
   return rows.map(({ hit, count }) => ({ ...JSON.parse(hit), count }));
 }
-
 /** Read-only configuration-change guard; unlike display snapshots, malformed rows fail closed. */
 export function readBotSessionsStrict(appId: string, dataDir = config.session.dataDir): Session[] {
   if (classifyStorePresence(appId, dataDir) === 'unmigrated') {

@@ -3,7 +3,7 @@ import type { EntryAgent } from '../core/entry-agent.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
-import { hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
+import { hasTriggerHostOption, hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
 import {
   appendTriggerLog,
   type TriggerLogRequest,
@@ -226,8 +226,8 @@ export async function handleDashboardTriggerApi(
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error });
   }
 
-  if (!allowOwnerActor && hasTriggerIdentityClaim(raw)) {
-    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor and runAs require the local Dashboard administrator token' });
+  if (!allowOwnerActor && (hasTriggerIdentityClaim(raw) || hasTriggerHostOption(raw))) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor, runAs, and options.workingDir require the local Dashboard administrator token or trigger:host scope' });
   }
   const valid = validateTriggerRequest(raw);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);

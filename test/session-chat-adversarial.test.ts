@@ -119,7 +119,9 @@ describe('session chat authorization and receipt recovery', () => {
   it('treats a provider success without a usable chat id as an unknown creation outcome', async () => {
     const f = fixture();
     f.deps.create = vi.fn(async () => ({ chatId: '', invalidUserIds: [] }));
-    await expect(handleSessionChatTool(f.create, f.ctx, f.deps)).rejects.toThrow('chat_creation_outcome_unknown');
+    expect(await handleSessionChatTool(f.create, f.ctx, f.deps)).toEqual({
+      status: 502, body: { ok: false, error: 'chat_creation_outcome_unknown' },
+    });
     expect(f.deps.create).toHaveBeenCalledTimes(1);
   });
 

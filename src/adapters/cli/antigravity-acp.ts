@@ -1,7 +1,7 @@
 /** Opt-in Antigravity ACP adapter; native terminal sessions keep their existing adapter. */
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { parseAntigravityModels } from './antigravity-models.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { writeRunnerInput } from './runner-input.js';
@@ -13,7 +13,7 @@ import type { CliAdapter } from './types.js';
 /** Create a framed-input adapter with no history polling or native TUI injection. */
 export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
   let nativeBin: string | undefined;
-  const executable = (): string => (nativeBin ??= resolveCommandReal(pathOverride ?? 'agy'));
+  const executable = (): string => (nativeBin ??= resolveCommandEntry(pathOverride ?? 'agy'));
   return {
     id: 'antigravity',
     mcpGateway: {

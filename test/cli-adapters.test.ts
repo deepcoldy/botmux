@@ -1397,7 +1397,7 @@ describe('codex-app buildArgs', () => {
     expect(quiet).toEqual([...normal, '--strict-resume']);
   });
 
-  it('canonicalizes a symlinked codex so --codex-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked codex entry so --codex-bin and sandbox exec paths stay identical', () => {
     // Regression, same class as the dsh case below: `codex` on PATH is commonly a
     // symlink CHAIN — measured on the dev box, ~/.local/bin/codex →
     // …/standalone/current/bin/codex → …/releases/<version>/bin/codex, where the
@@ -1431,10 +1431,13 @@ describe('codex-app buildArgs', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const binIdx = args.indexOf('--codex-bin');
       expect(binIdx).toBeGreaterThanOrEqual(0);
-      expect(args[binIdx + 1]).toBe(canonicalReal);
-      // Must equal the argv exactly — the sandbox authorizes from THIS list while
-      // the runner spawns the argv; any divergence is the bug.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
+      // and handed to executableLinks for topology reconstruction; the worker
+      // canonicalizes this same list for the sandbox grants.
+      expect(args[binIdx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      // The argv and the declared exec entry stay identical.
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1635,12 +1638,13 @@ describe('dsh buildArgs (runner model)', () => {
     expect(adapter.modelChoices).toEqual(['deepseek-v4-flash', 'deepseek-v4-pro']);
   });
 
-  it('canonicalizes a symlinked bin so --dsh-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked dsh entry so --dsh-bin and sandbox exec paths stay identical', () => {
     // Regression: a symlink-installed dsh (e.g. ~/.local/bin →
     // SDK package dir) plus a symlinked HOME made the runner spawn the raw
     // symlink path, which the file sandbox never exposes (it authorizes only
     // dirname(realpath(bin))) → `spawn ... ENOENT` crash-loop under sandbox=true.
-    // Both --dsh-bin and sandboxExtraExecPaths() must resolve to the real target.
+    // PR #4544 keeps the named entry for spawn + link topology; the worker
+    // canonicalizes the same list for the sandbox grants.
     const root = mkdtempSync(join(tmpdir(), 'dsh-symlink-'));
     try {
       const realDir = join(root, 'opt', 'runtime');
@@ -1658,8 +1662,11 @@ describe('dsh buildArgs (runner model)', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const binIdx = args.indexOf('--dsh-bin');
       expect(binIdx).toBeGreaterThanOrEqual(0);
-      expect(args[binIdx + 1]).toBe(canonicalReal);
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): keep the named symlink entry for
+      // spawn + link reconstruction; the worker canonicalizes for sandbox grants.
+      expect(args[binIdx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -2030,14 +2037,12 @@ describe('mir buildArgs (runner model)', () => {
     expect(args).not.toContain('--mircli-bin');
   });
 
-  it('canonicalizes a symlinked mircli so --mircli-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked mircli entry so --mircli-bin and sandbox exec paths stay identical', () => {
     // Same defect class as codex-app above and dsh below: mir-runner.ts spawns
     // `this.mircliBin || MIRCLI_BIN || 'mircli'` verbatim, while the file sandbox
     // authorizes only dirname(realpath(bin)) (worker.ts `execDirs`) → a raw
-    // symlink path ENOENTs inside the sandbox.
-    //
-    // mir's gap used to be the WIDEST of the three: before this it declared no
-    // sandboxExtraExecPaths at all, so the second-stage binary was never exposed.
+    // symlink path ENOENTs inside the sandbox. PR #4544 keeps the named entry
+    // for spawn + executableLinks topology; grants canonicalize downstream.
     const root = mkdtempSync(join(tmpdir(), 'mircli-symlink-'));
     try {
       const realDir = join(root, 'releases', '2.0.0', 'bin');
@@ -2061,10 +2066,12 @@ describe('mir buildArgs (runner model)', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const idx = args.indexOf('--mircli-bin');
       expect(idx).toBeGreaterThanOrEqual(0);
-      expect(args[idx + 1]).toBe(canonicalReal);
-      // The sandbox authorizes from this list while the runner spawns the argv —
-      // any divergence between the two IS the bug.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
+      // and used for link topology; the worker canonicalizes for sandbox grants.
+      expect(args[idx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      // The argv and the declared exec entry stay identical.
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

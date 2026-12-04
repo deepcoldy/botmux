@@ -47,16 +47,12 @@ export interface GatewayEntry {
 }
 
 export function defaultGatewayEntry(): GatewayEntry {
-  // Canonicalize $HOME and explicit BOTMUX_BIN_PATH: on a symlinked-home host
-  // (/home/u → /data00/home/u) a lexical path written into the CLI's MCP config
-  // misses bwrap's canonical exec mounts, causing `botmux mcp serve` ENOENT.
+  // Data roots may be canonical; executable entries retain their command name.
   let home = homedir();
   try { home = realpathSync(home); } catch { /* keep lexical if unresolvable */ }
   const envBin = process.env.BOTMUX_BIN_PATH?.trim();
-  let command = envBin || join(home, '.botmux', 'bin', 'botmux');
-  if (envBin) {
-    try { command = realpathSync(envBin); } catch { /* keep lexical if unresolvable */ }
-  }
+  const command = envBin ? (envBin.includes('/') || envBin.includes('\\') ? resolve(envBin) : envBin)
+    : join(home, '.botmux', 'bin', 'botmux');
   return {
     command,
     args: ['mcp', 'serve'],
