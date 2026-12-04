@@ -32,7 +32,11 @@ const assembly = ts.transpileModule(worker.slice(start, end), {
 const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join', 'GIT_ASKPASS_BASENAME',
   'perBotInjectEnv', 'sandboxRequested', 'effectiveResume',
   'effectiveAdapterSessionId', 'boundLark', 'larkToolBindingPath', 'identityDataDir',
-  'isMessageListenerTaskAnchor', 'capabilityOn', `${assembly}\nreturn identityShellEnv;`);
+  'isMessageListenerTaskAnchor', 'capabilityOn',
+  // The extracted assembly's pre-buildArgs re-check reads the spawn-local
+  // AtomCode isolation pin (worker.ts `isolatedAtomcodeHome`).
+  'isolatedAtomcodeHome',
+  `${assembly}\nreturn identityShellEnv;`);
 
 function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string } = {}): Record<string, string> {
   return assemble(
@@ -40,6 +44,9 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     { env: { PATH: path, ...(sessionDataDir === undefined ? {} : { SESSION_DATA_DIR: sessionDataDir, BOTMUX_DAEMON_IPC_PORT: '12345' }) } },
     sessionIdentityBinDir, join, GIT_ASKPASS_BASENAME, { PATH: launch.path }, sandboxRequested, false, 'native-session', boundLark, larkToolBindingPath, sessionDataDir,
     isMessageListenerTaskAnchor, capabilityOn,
+    // These shell-env contract scenarios never launch AtomCode read isolation;
+    // the `isolatedAtomcodeHome && ...` guard short-circuits on undefined.
+    undefined,
   );
 }
 

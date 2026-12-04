@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
@@ -56,11 +57,13 @@ import { AwaySummaryFocus, awaySummaryFocusRefusal } from './services/away-summa
 import { WrittenInputLedger, type WrittenInputIdentity } from './services/prompt-submission-match.js';
 import { GOAL_ENV } from './workflows/v3/contract.js';
 import { CODEX_CONFIG_FILE, seedIsolatedCodexHome } from './services/codex-isolated-config.js';
+import { secureAtomcodeHome, seedIsolatedAtomcodeHome } from './services/atomcode-isolated-home.js';
+import { atomcodeDataDir } from './services/atomcode-models.js';
 import { supportsZeroPromptInjection } from './core/prompt-injection.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
 import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
-import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
+import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexDimSuggestionMasksDraft, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
 import { clearBotmuxPromptEnv } from './skills/zero-injection.js';
 import { applySessionTagPathEnv } from './core/session-tag-env.js';
 import {
@@ -153,7 +156,7 @@ import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
 import { pluginsHome } from './core/plugins/paths.js';
 import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmission, interpretAbortOutcome, classifyRestartTeardown, type RestartTeardownOutcome } from './adapters/backend/destroy-result.js';
-import { isRemoteBackendType, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
+import { isRemoteBackendType, killOwnedPersistentBackendTarget, killPersistentBackendTarget, killPersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
 import { isLocalCliCommand } from './core/passthrough-commands.js';
@@ -231,7 +234,7 @@ import { WorkerOutputJournal } from './services/worker-output-journal.js';
 import { WorkerFinalOutputHandoff, canHandoffFinalOutput, FINAL_OUTPUT_HANDOFF_MAX_PENDING } from './services/final-output-handoff.js';
 import { stageBridgeFinalOutput, acknowledgeBridgeFinalOutput, stageBridgeTurnNotice, acknowledgeBridgeTurnNotice, type BridgeTurnJournalEntry } from './services/bridge-turn-journal.js';
 import { RECOVERY_NOTICE_MAX_AGE_MS } from './services/ordinary-recovery-notice.js';
-import { isStructuredNoticeProtocolMessage } from './services/structured-notice-protocol.js';
+import { isWorkerScopedNoticeProtocolMessage as isStructuredNoticeProtocolMessage } from './services/structured-notice-protocol.js';
 import { TurnSendLedger } from './services/turn-send-ledger.js';
 import { restartSpendsFreshBudget, exitMarksServerReplaced } from './core/restart-fresh-budget.js';
 import { createTranscriptTerminalSettle, type TranscriptTerminalSettle } from './services/transcript-terminal-settle.js';
@@ -482,7 +485,7 @@ import {
   sessionScopePayloadPid,
   isZombieProcess,
 } from './core/session-scope.js';
-import { unwrapBotmuxLaunchLayers, type UnwrappedLaunchLayers } from './core/launch-layers.js';
+import { canBindDeferredRelayPayload, unwrapBotmuxLaunchLayers, type UnwrappedLaunchLayers } from './core/launch-layers.js';
 import { decideQueuedReadyTransition } from './core/queued-ready-transition.js';
 import {
   deriveTerminalCardViewToken,
@@ -620,16 +623,16 @@ import {
   isStructuredBridgeLifecycleBlockingCli,
 } from './services/structured-bridge-clis.js';
 import { hasAppRunnerOscControlChannel, hasStructuredBridgeTurnTerminal } from './services/turn-terminal-capability.js';
-import { baselineCursorTranscript, confirmCursorAllocatedTranscript, drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, recoverCursorAllocatedFollowUps, type CursorAllocatedTranscript, type CursorDrainResult } from './services/cursor-transcript.js';
+import { baselineCursorTranscript, confirmCursorAllocatedTranscript, cursorChatIdFromTranscriptPath, drainCursorTranscript, findCursorChatBySessionMarker, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, recoverCursorAllocatedFollowUps, type CursorAllocatedTranscript, type CursorDrainResult } from './services/cursor-transcript.js';
 import { prepareCursorHcLaunch } from './services/cursor-hc-launch.js';
-import { startCursorCot, stopAllCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
+import { startCursorCot, stopAllCursorCot, stopCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
 import { KimiActivityObserver } from './services/kimi-cot.js';
 import { findAntigravityConversationIdByPid, findAttestedAntigravityConversationId } from './services/antigravity-discovery.js';
 import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota, type AntigravityNativeQuotaRefusal } from './services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from './services/antigravity-quota-state.js';
-import { antigravityTransport, verifyAntigravityTransport } from './services/antigravity-transport.js';
+import { antigravityPersistentCliVersion, antigravityTransport, invalidateAntigravityPersistentCliVersion, verifyAntigravityTransport } from './services/antigravity-transport.js';
 import {
   inspectAntigravityAccounts,
   reconcileActiveAntigravityToken,
@@ -710,7 +713,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveCommandReal, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
-import { appendCursorInputMarker, createCursorInputMarker, CURSOR_FOLLOW_UPS_PANEL, cursorStopLeftParkedFollowUp } from './adapters/cli/cursor.js';
+import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
 import {
@@ -787,7 +790,7 @@ import {
 } from './core/failed-turn-rewind.js';
 import { pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './core/rewind-backup-retention.js';
 import { isCodexAppCliId, isCodexFamilyCliId, type StructuredBridgeDrainResult, type StructuredBridgeSpec } from './adapters/cli/types.js';
-import type { CliAdapter, CliLaunchNotice, PtyHandle, SessionRenameSurface, SubmitGuard, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
+import type { CliAdapter, CliLaunchNotice, CliLaunchResolution, PtyHandle, SessionRenameSurface, SubmitGuard, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
 import { decideSessionRenameSettlement, sessionRenameWriteFailureAction, shouldRecoverUnconfirmedSessionRename } from './core/session-rename-settlement.js';
 import { detectCliStartupBlocker, screenMayShowCredential, startupBlockerKey, type CliStartupBlocker } from './core/cli-startup-blocker.js';
 import { lookupCliDisplayName } from './adapters/cli/display-names.js';
@@ -909,7 +912,11 @@ import type {
   SessionProbe,
   SessionShutdownDetachResult,
 } from './adapters/backend/types.js';
-import { tmuxEnv, probeLiveTmuxServerVersion, probeTmuxFunctionalWithRetry, resolveTmuxVersionAtSessionBoundary, serverTmuxVersion, tmuxSupportsRemainOnExitFailed, type TmuxVersion } from './setup/ensure-tmux.js';
+import {
+  tmuxEnv, probeLiveTmuxServerVersion, probeTmuxFunctionalWithRetry, resolveTmuxStartupServerVersion,
+  resolveTmuxVersionAtSessionBoundary, tmuxSupportsRemainOnExitFailed, tmuxVersionAtLeast,
+  type LiveTmuxServerVersion,
+} from './setup/ensure-tmux.js';
 import { probeZmxRuntime, zmxEnv } from './setup/ensure-zmx.js';
 import type { PersistentBackendTarget } from './adapters/backend/types.js';
 import { herdrConfigForSession } from './adapters/backend/types.js';
@@ -920,7 +927,19 @@ import {
   type IdleEvidenceSource,
 } from './utils/idle-detector.js';
 import { ProgramStatusFramingStream } from './utils/program-status-parser.js';
-import { programStatusRelayLaunch } from './core/program-status-relay-launch.js';
+import { programStatusRelayLaunch, type ProgramStatusRelayLaunchReceipt } from './core/program-status-relay-launch.js';
+import { nativeStatusRelayAvailable } from './core/native-program-status-relay.js';
+import {
+  captureNativeStatusRelayWitness,
+  nativeStatusRelayProcessRetired,
+  nativeStatusRelayWitnessMatchesTarget,
+  nativeStatusRelayWitnessSocket,
+  nativeStatusRelayWitnessStillLive,
+  verifyNativeStatusRelayWitness,
+  verifyRetiredNativeStatusRelayWitness,
+} from './core/native-status-relay-witness.js';
+import { resolveTmuxSocketRoot } from './adapters/backend/tmux-socket-root.js';
+import type { NativeStatusRelayWitness } from './types.js';
 import {
   ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS,
   applyAdapterSpawnEnv,
@@ -1215,6 +1234,7 @@ import {
   encodeCodexAppControlAck,
   encodeCodexAppControlAccepted,
   encodeCodexAppControlChallenge,
+  encodeCodexAppControlGuide,
   encodeCodexAppControlInterrupt,
   encodeCodexAppControlSideQuestion,
   ensureCodexAppControlDirectory,
@@ -2842,7 +2862,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // The PTY log also belongs to the worker and can fill while its CLI is closing.
   // Side-question results also belong to the worker, without a main-session execution.
   if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'failed_turn_rewind'
-    || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_turn_dropped'
+    || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded') {
     delete context.scope.execution;
@@ -2874,8 +2894,9 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     delete context.bindingId;
   }
   if (isStructuredNoticeProtocolMessage(msg)) {
-    // A durable notice belongs to its worker recovery channel, not the runtime
-    // that happened to execute the turn. Keep execution for ownership checks.
+    // These notices belong to their worker recovery/launch channel, not the
+    // runtime that happened to execute (or has yet to execute) the turn. Keep
+    // execution for admission/ownership checks while stripping runtime scopes.
     delete context.scope.runtime;
     delete context.scope.operationId;
     delete context.bindingId;
@@ -2888,11 +2909,15 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
   const owned = () => backend === observedBackend && workerSessionEventScope === observedScope
     && observedScope?.currentBinding() === observedBinding;
   const opaque = (): RuntimeIdentity => ({ backend: backendType, physicalId: binding.physicalId, proof: 'opaque' });
+  const relayOwnership = typeof deferredNativeRelayOwnership !== 'undefined'
+    && deferredNativeRelayOwnership.generation === cliSpawnGeneration ? deferredNativeRelayOwnership : undefined;
+  if (relayOwnership && relayOwnership.payloadPid === undefined) return opaque();
   const nativeIdentity = observedBackend?.getRuntimeIdentity?.();
   if (nativeIdentity) return owned() ? nativeIdentity : opaque();
   const remote = (observedBackend as { getBackendState?(): { provider?: string; generation?: number; remoteSessionId?: string; agentThreadId?: string } } | null)?.getBackendState?.();
   if (remote?.generation !== undefined) return owned() ? { backend: backendType, physicalId: `${remote.provider ?? 'remote'}:${remote.remoteSessionId ?? binding.physicalId}`, nativeSessionId: remote.agentThreadId, nativeGeneration: String(remote.generation), proof: remote.remoteSessionId ? 'native_generation' : 'opaque' } : opaque();
   const childPid = (observedBackend as { cliPid?: number } | null)?.cliPid ?? observedBackend?.getChildPid?.() ?? codexRpcEngine?.appServerPid;
+  if (relayOwnership && childPid === relayOwnership.panePid) return opaque();
   const start = childPid ? readProcessStartIdentity(childPid) : undefined;
   if (childPid && start) {
     let nativeSessionId = binding.identity?.nativeSessionId;
@@ -3024,6 +3049,9 @@ function refreshActiveRuntimeContract(): void {
   void publishRuntimeContract(active);
 }
 let cliSpawnGeneration = 0;
+/** The pane is a launch layer. Keep it out of CLI lineage even after a
+ * same-generation payload becomes available. */
+let deferredNativeRelayOwnership: { generation: number; panePid?: number; payloadPid?: number } | undefined;
 /** The operator-configured TRAE entry (never the snapshot) of the current
  *  spawn. Kept apart from the actual exec target so the install watcher can
  *  tell "the configured install changed" from "we exec a frozen copy". */
@@ -3859,6 +3887,8 @@ function provisionIsolatedBotHome(
   claudeProfileDir?: string,
   /** 个人助理模式：副本里的 refreshToken 换成垃圾串，只给 AT（见 assistant-mode.ts）。 */
   stripRefreshTokenInCopy = false,
+  /** Host AtomCode data dir captured before redirect (seeds `<BOT_HOME>/atomcode`). */
+  atomcodeSourceDir?: string,
 ): void {
   try {
     if (isClaude) {
@@ -3914,6 +3944,13 @@ function provisionIsolatedBotHome(
         log,
         claudeProfileDir ? join(claudeProfileDir, '.claude.json') : undefined,
       );
+    } else if (cliId === 'atomcode') {
+      seedIsolatedAtomcodeHome({
+        botHome,
+        sourceDir: atomcodeSourceDir,
+        stripRefreshTokenInCopy,
+        log,
+      });
     } else {
       // config.toml / AGENTS.md: seed ONCE (they may carry per-bot customizations
       // afterwards). The Dashboard's "re-sync from host" is the explicit way to
@@ -3921,6 +3958,7 @@ function provisionIsolatedBotHome(
       seedIsolatedCodexHome({ botHome, mode: codexAuthSync, log });
     }
   } catch (e) {
+    if (cliId === 'atomcode') throw e;
     log(`[read-isolation] WARN provisioning bot home failed: ${(e as Error).message}`);
   }
 }
@@ -5878,22 +5916,96 @@ function expireHeldInputBeforeReceivedTurn(turnId: string, dispatchAttempt?: num
  *  CLI upgrade says so. */
 // One notice per distinct launch adaptation / rejected flag per worker: a
 // crash-looping respawn must not repeat it on every attempt.
+interface CliLaunchNoticeAttribution {
+  turnId?: string;
+  dispatchAttempt?: number;
+}
+let lastCliExitAttribution: CliLaunchNoticeAttribution | undefined;
+function captureLaunchNoticeAttribution(): CliLaunchNoticeAttribution | undefined {
+  if (currentBotmuxTurnId !== undefined || currentBotmuxDispatchAttempt !== undefined) {
+    return {
+      ...(currentBotmuxTurnId !== undefined ? { turnId: currentBotmuxTurnId } : {}),
+      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+    };
+  }
+  // The exit handler clears live capture identity before daemon crash recovery
+  // calls restartCliProcess. Preserve its last explicit exit attribution instead.
+  return lastCliExitAttribution;
+}
 const cliLaunchNoticesSent = new Set<string>();
+// OpenCode's notice is different: only the daemon can tell whether a turn has
+// a visible Lark surface. Keep each rendered report until the daemon confirms
+// visible delivery; a silent scheduled launch must not spend the latch.
+const cliLaunchNoticesPending = new Map<string, CliLaunchNotice>();
 
 /** `reattaching` is a persistent-pane hot reattach: it starts no process, so a
  *  buildArgs() adaptation there describes no launch that happened. */
-function postCliLaunchNotice(notice: CliLaunchNotice | undefined, reattaching = false): void {
+function postCliLaunchNotice(
+  notice: CliLaunchNotice | undefined,
+  reattaching = false,
+  attribution?: CliLaunchNoticeAttribution,
+  launchEpoch?: number,
+): void {
   if (!notice || reattaching) return;
   const key = `${notice.kind}\0${notice.flag}\0${notice.version}`;
   if (cliLaunchNoticesSent.has(key)) return;
-  cliLaunchNoticesSent.add(key);
+  const daemonSettled = notice.kind === 'opencode_auto_needs_newer_cli';
+  const noticeAttribution = daemonSettled
+    ? attribution ?? captureLaunchNoticeAttribution()
+    // Keep the legacy TraeX path on its original live-turn attribution.
+    : { turnId: currentBotmuxTurnId };
+  if (daemonSettled) {
+    // A newer report for the same option supersedes an older, still-unseen one.
+    for (const [pendingKey, pending] of cliLaunchNoticesPending) {
+      if (pending.kind === notice.kind && pending.flag === notice.flag) cliLaunchNoticesPending.delete(pendingKey);
+    }
+    cliLaunchNoticesPending.set(key, notice);
+  } else {
+    cliLaunchNoticesSent.add(key);
+  }
   log(`${cliName()} ${notice.version} predates ${notice.flag} (needs ${notice.minVersion}); launched without it`);
   send({
     type: 'user_notify',
-    message: t('worker.cli_flag_needs_upgrade', {
+    message: t(notice.kind === 'opencode_auto_needs_newer_cli' ? 'worker.opencode_auto_needs_upgrade' : 'worker.cli_flag_needs_upgrade', {
       cliName: cliName(), version: notice.version, minVersion: notice.minVersion, flag: notice.flag,
     }),
-    turnId: currentBotmuxTurnId,
+    ...(daemonSettled ? {
+      cliLaunchNotice: { key, kind: 'opencode_auto_needs_newer_cli' as const, flag: notice.flag, version: notice.version },
+      // The daemon's attempt-scoped suppression (suppressedFinalOutputTurns /
+      // meeting-driven replay) classifies on turnId + dispatchAttempt; without
+      // the attempt a suppressed replay launch could be delivered as visible.
+      ...(noticeAttribution?.dispatchAttempt !== undefined ? { dispatchAttempt: noticeAttribution.dispatchAttempt } : {}),
+    } : {}),
+    turnId: noticeAttribution?.turnId,
+    ...(launchEpoch !== undefined ? { launchEpoch } : {}),
+  });
+}
+
+/** A supported launch is an explicit resolution, not just absence of a notice:
+ * the daemon supersedes all unseen reports for the option and ACKs their raw keys. */
+function postCliLaunchResolution(
+  resolution: CliLaunchResolution | undefined,
+  reattaching = false,
+  attribution?: CliLaunchNoticeAttribution,
+  launchEpoch?: number,
+): void {
+  if (!resolution || reattaching) return;
+  const noticeAttribution = attribution ?? captureLaunchNoticeAttribution();
+  const pendingKeys = [...cliLaunchNoticesPending]
+    .filter(([, pending]) => pending.kind === resolution.kind && pending.flag === resolution.flag)
+    .map(([key]) => key);
+  send({
+    type: 'cli_launch_notice_resolved',
+    cliLaunchNotice: {
+      key: `${resolution.kind}\0${resolution.flag}\0${resolution.version}`,
+      kind: resolution.kind,
+      flag: resolution.flag,
+      version: resolution.version,
+      pendingKeys,
+    },
+    turnId: noticeAttribution?.turnId,
+    ...(launchEpoch !== undefined ? { launchEpoch } : {}),
+    ...(noticeAttribution?.dispatchAttempt !== undefined ? { dispatchAttempt: noticeAttribution.dispatchAttempt } : {}),
   });
 }
 
@@ -8183,19 +8295,57 @@ function sessionInputSurfaceNow(command: string): SessionRenameSurface | undefin
 }
 
 function sessionRenameSurfaceNow(): SessionRenameSurface | undefined {
-  return sessionRenameCommand ? sessionInputSurfaceNow(sessionRenameCommand) : undefined;
+  const surface = sessionRenameCommand ? sessionInputSurfaceNow(sessionRenameCommand) : undefined;
+  // The TRAE dim-ghost exemption also has to reach the rename lifecycle:
+  // settleSessionRename() and recoverSessionRenameAfterPersistentReattach()
+  // consume this verdict directly, while the plain-text classifier still
+  // reads a version-specific dynamic suggestion as a blocked draft (and the
+  // settlement table holds `blocked` even with a durable receipt). Reuse the
+  // same style-aware, snapshot-order-safe predicate as the delivery gate so a
+  // dim-only ghost is judged `settled` here too. Real typed drafts, mixed
+  // intensity text and paste chips fail the predicate and stay blocked.
+  if ((surface === 'blocked' || surface === 'unsubmitted')
+    && lastInitConfig?.cliId === 'traex' && traexDimComposerAllowsDelivery()) {
+    return 'settled';
+  }
+  return surface;
 }
 
 /** Hard input-focus evidence shared by ordinary, adopt, raw and injection
  * writes. Busy/unknown surfaces are NOT blocked here: their real readiness and
  * approval gates decide. Only a dialog, draft, paste chip or visible rename
- * command can prevent every input class from being pasted into the wrong owner. */
+ * command can prevent every input class from being pasted into the wrong owner.
+ * A TRAE composer whose glyphs are entirely SGR 2 ghost text is not a draft. */
 function sessionInputBlocksDeliveryNow(): boolean {
   const adapter = cliAdapter;
   if (!adapter?.sessionRenameSurface) return false;
   const command = adapter.buildSessionRenameCommand?.(lastInitConfig?.nativeSessionTitle ?? '') ?? '/rename ';
   const surface = sessionInputSurfaceNow(command);
-  return surface === 'blocked' || surface === 'unsubmitted';
+  if (surface !== 'blocked' && surface !== 'unsubmitted') return false;
+  // TRAE's placeholder and post-turn prompt suggestion are SGR 2 ghost text.
+  // Stripped, any suggestion outside the static hint list looks like a typed
+  // draft and queues every later message. Dim-only composer text is not input
+  // the user typed. Dialogs, paste chips and normal-intensity glyphs still hold.
+  if (lastInitConfig?.cliId === 'traex' && traexDimComposerAllowsDelivery()) return false;
+  return true;
+}
+
+function traexDimComposerAllowsDelivery(): boolean {
+  const target = backend;
+  if (!target?.captureViewportCells || !target.captureInputState) return false;
+  try {
+    // Read the plain text first and the style-bearing cells last. Accepting a
+    // ghost suggestion with Tab leaves the text identical but changes its
+    // style from dim to normal; if the cells were captured first, a Tab landing
+    // in the gap would pair stale dim cells with the current plain text and
+    // mask a real draft. The fresher style snapshot must carry the decision.
+    const plain = target.captureInputState()?.viewport;
+    const cells = target.captureViewportCells();
+    if (!cells || !plain?.trim()) return false;
+    return traexDimSuggestionMasksDraft(plain, cells);
+  } catch {
+    return false;
+  }
 }
 
 /** TRAE's native question card owns its dedicated hold/notify/bridge path.
@@ -10584,6 +10734,13 @@ function crossPrincipalIsolationOn(): boolean {
   return isCrossPrincipalInterruptionEnabled();
 }
 
+function privateTurnBlocksSuccessor(turnId?: string): boolean {
+  // Text CLIs can absorb a successor before the private final is attributed.
+  // Codex App controls steering in its native runner.
+  const activeTurnId = activeTurnAuthority.identity().turnId;
+  return activeTurnId !== turnId && isDutyTurn(activeTurnId) && !isCodexAppCliId(lastInitConfig?.cliId);
+}
+
 function activeTurnBlocks(input: {
   turnId?: string;
   queueAfterActiveTurn?: true;
@@ -10591,6 +10748,7 @@ function activeTurnBlocks(input: {
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): boolean {
+  if (privateTurnBlocksSuccessor(input.turnId)) return true;
   // Group FIFO is independent of the experimental cross-principal question gate.
   if (!input.queueAfterActiveTurn && !crossPrincipalIsolationOn()) return false;
   return activeTurnAuthority.blocks(turnAuthorityIdentity(input));
@@ -10681,6 +10839,7 @@ function markActiveTurnStarted(input: {
   const identity = turnAuthorityIdentity(input);
   if (!identity.turnId) return;
   const syncHold = (): void => {
+    if (isDutyTurn(identity.turnId)) send({ type: 'duty_turn_started', turnId: identity.turnId! });
     baselineAntigravityFooterTasksForActiveTurn();
     if (typeof backgroundAuthorityHold === 'undefined' || typeof applyBackgroundAuthorityTransition !== 'function') return;
     const snap = activeTurnAuthority.snapshot();
@@ -11053,7 +11212,7 @@ async function authorizeProtectedSessionToolRead(origin: {
 }
 
 function authorizeManagedSend(
-  claim: { capability?: string },
+  claim: { capability?: string; command?: string },
 ): {
   ok: true;
   origin: {
@@ -11075,6 +11234,9 @@ function authorizeManagedSend(
   if (!capability || !claim.capability || claim.capability !== capability.token) {
     return { ok: false, error: 'origin_mismatch: relay capability is stale or missing' };
   }
+  if (isDutyTurn(capability.turnId) && (claim.command !== 'send' || !hasDutyPublishPermission(capability.turnId))) {
+    return { ok: false, error: 'private_dashboard_turn' };
+  }
   // The daemon owns and rotates this ledger in another process. Never consult
   // SessionStore's worker-local cache here: it was loaded at init and would
   // stale-authorize turn N or reject turn N+1 after daemon settlement.
@@ -11088,6 +11250,7 @@ function authorizeManagedSend(
     ledger,
     capability,
     codexAppManagedOrigin,
+    claim.command === 'send',
   );
   if (!codexLedgerDecision.ok) {
     return { ok: false, error: `origin_mismatch: ${codexLedgerDecision.error}` };
@@ -11310,6 +11473,8 @@ function withPidMarkerLock<T>(markerPath: string, fn: () => T): T {
 }
 
 function writeCliPidMarker(): void {
+  if (typeof deferredNativeRelayOwnership !== 'undefined' && deferredNativeRelayOwnership.generation === cliSpawnGeneration
+    && deferredNativeRelayOwnership.payloadPid === undefined) return;
   if (!sessionId) return;
   // The active turn for the trigger-user identity wrapper is published at the
   // END of this function: the read-adopt-rewrite below runs inside the
@@ -18232,16 +18397,26 @@ function noteClaudeBridgeTurnStarted(): void {
 }
 
 /** 压缩 hook 只标记维护状态，不能打开 ready gate 或宣告模型回复结束。 */
+// A per-client tmux/zellij attach writes to its own PTY. Keep its evidence local
+// to compaction; relay submit counters also fence scheduled and recovery writes.
+let lastClaudeAttachSubmit: { generation: number; atMs: number } | undefined;
+function claudeAttachSubmittedSince(startedAtMs: number): boolean {
+  return !!lastClaudeAttachSubmit && lastClaudeAttachSubmit.generation === cliSpawnGeneration
+    && lastClaudeAttachSubmit.atMs >= startedAtMs;
+}
+
 let claudeCompactionInputSnapshot: {
+  startedAtMs: number;
   webSubmitGeneration: number;
   writtenInput: typeof lastWrittenCliInput;
 } | undefined;
 
 function handleClaudeCompactionSignal(startedAtMs: number): void {
   if (lastInitConfig?.cliId !== 'claude-code') return;
-  if (lastWebTerminalSubmitAtMs >= startedAtMs) return;
+  if (lastWebTerminalSubmitAtMs >= startedAtMs || claudeAttachSubmittedSince(startedAtMs)) return;
   if (bridgeBlindTurnWatch.noteCompactionStarted(bridgeQueue.peek().length > 0, startedAtMs)) {
     claudeCompactionInputSnapshot = {
+      startedAtMs,
       webSubmitGeneration: webTerminalSubmitGeneration,
       writtenInput: lastWrittenCliInput,
     };
@@ -18260,13 +18435,14 @@ function judgeClaudeBridgeTurn(): void {
   // Judge what is on disk now, not what the last poll happened to drain.
   try { bridgeIngest(); } catch (err: any) { log(`Bridge ingest before the turn check failed: ${err.message}`); }
   const inputDuringCompaction = claudeCompactionInputSnapshot !== undefined
-    && (webTerminalSubmitGeneration !== claudeCompactionInputSnapshot.webSubmitGeneration
+    && (claudeAttachSubmittedSince(claudeCompactionInputSnapshot.startedAtMs)
+      || webTerminalSubmitGeneration !== claudeCompactionInputSnapshot.webSubmitGeneration
       || lastWrittenCliInput !== claudeCompactionInputSnapshot.writtenInput);
   const verdict = bridgeBlindTurnWatch.noteTurnEnded(bridgeReadPosition(), Date.now(),
     bridgeQueue.peek().length > 0 || inputDuringCompaction);
   claudeCompactionInputSnapshot = undefined;
   if (verdict.kind === 'maintenance') {
-    // Input typed into a client attached straight to the pane reaches neither
+    // Input typed into a native client attached straight to the pane reaches neither
     // the queue nor the web counters, so a turn may have run inside this span.
     // Recover it if Claude demonstrably writes another transcript; never report.
     log(`Bridge read nothing during a ${Math.round((Date.now() - verdict.turnStartedAtMs) / 1000)}s ${cliName()} compaction span; not reporting it as an unread turn`);
@@ -18311,6 +18487,9 @@ function judgeClaudeBridgeTurn(): void {
     promptReadyEdge: promptReadyEdges,
     writtenInput: lastWrittenCliInput,
     webSubmitGeneration: webTerminalSubmitGeneration,
+    // 判定之后若再有附着终端提交，记录对象会被整体替换；身份比较即可在重查时
+    // 认出扰动（与 webTerminalSubmitGeneration 的代次比较同口径）。
+    attachSubmit: lastClaudeAttachSubmit,
   };
   if (located !== 'mid-rewrite') {
     notifyUnreadClaudeTurn(run);
@@ -18335,6 +18514,10 @@ interface UnreadClaudeTurnRun {
   promptReadyEdge: number;
   writtenInput: typeof lastWrittenCliInput;
   webSubmitGeneration: number;
+  /** The per-client attach submit evidence captured at judgement; a replaced
+   *  record object in `lastClaudeAttachSubmit` means a later attach submit
+   *  disturbed the run during the relocate-retry window. */
+  attachSubmit: typeof lastClaudeAttachSubmit;
 }
 
 function scheduleUnreadClaudeTurnLook(run: UnreadClaudeTurnRun, attempt: number): void {
@@ -18353,7 +18536,8 @@ function unreadClaudeTurnUndisturbed(run: UnreadClaudeTurnRun): boolean {
     && promptReadyEdges === run.promptReadyEdge
     && !bridgeBlindTurnWatch.turnInProgress()
     && lastWrittenCliInput === run.writtenInput
-    && webTerminalSubmitGeneration === run.webSubmitGeneration;
+    && webTerminalSubmitGeneration === run.webSubmitGeneration
+    && lastClaudeAttachSubmit === run.attachSubmit;
 }
 
 /** A reply the switch's ingest actually attributed to a turn. Raw transcript
@@ -22160,6 +22344,19 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     rolloutPath = antigravityRecoveryAttachPath(rolloutPath);
   }
   codexBridgeRolloutPath = rolloutPath;
+  // The transcript path already names the chat. Start the thinking reader
+  // here: a reattached Cursor session otherwise waits for the next write,
+  // and a denied fd table may never have produced a pid→store.db hit. This
+  // is a cosmetic side channel sitting BEFORE baseline/watcher/timer setup,
+  // so any reader startup failure must be contained and never abort attach.
+  if (structuredBridgeIs('cursor')) {
+    try {
+      const chatId = cursorChatIdFromTranscriptPath(rolloutPath);
+      if (chatId) ensureCursorCotReader(chatId);
+    } catch (err) {
+      log(`Cursor CoT arm at bridge attach failed; transcript bridge continues: ${(err as Error)?.message ?? err}`);
+    }
+  }
   codexBridgeUnprovenSession = undefined;
   codexSubagentLimitTracker.clear();
   if (typeof clearCodexCapacityMonitor === 'function') clearCodexCapacityMonitor();
@@ -22590,24 +22787,42 @@ function cursorLateAttachMode(path: string): CursorAttachMode {
  *  the transcript is created after /adopt, attach fresh so the first
  *  post-adopt Lark/user turn can still be attributed. */
 let cursorCotReaderChatId: string | undefined;
+let cursorCotAuthorizedChatId: string | undefined;
+let cursorCotReaderEpoch: object = {};
 
-/** Start the session-long CoT reader once the Cursor chat's store is known.
- *  Entries arriving with no active botmux turn are dropped by the callback
- *  (cosmetic channel, never buffered). One session-long reader — instead of
- *  per-turn arm hooks — covers every delivery mode: ordinary queued turns,
- *  argv-baked first prompts, adopted sessions and autonomous Goal turns.
- *  The reader chat is marked only on success so an unresolved store cannot
- *  make later attempts short-circuit. */
+/** Authorize the requested chat BEFORE attempting reader startup. Switching
+ * authorization immediately retires the previous reader and invalidates every
+ * older callback. If the new store is not ready, the correct state is no bubble
+ * until a later retry — never continued writes from the old chat. The epoch
+ * also distinguishes A→B→A incarnations of the same chat id. */
 function ensureCursorCotReader(chatId: string): void {
-  if (!chatId || cursorCotReaderChatId === chatId) return;
-  const ok = startCursorCot(chatId, (entries: readonly CursorCotEntry[]) => {
-    if (!currentBotmuxTurnId) return;
-    observeCotEntries(entries, { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt });
-  });
-  if (ok) {
-    cursorCotReaderChatId = chatId;
-    log(`Cursor CoT reader started for chat ${chatId}`);
+  if (!chatId || (cursorCotReaderChatId === chatId && cursorCotAuthorizedChatId === chatId)) return;
+  if (cursorCotAuthorizedChatId !== chatId) {
+    cursorCotAuthorizedChatId = chatId;
+    const previous = cursorCotReaderChatId;
+    cursorCotReaderChatId = undefined;
+    cursorCotReaderEpoch = {};
+    if (previous && previous !== chatId) {
+      try { stopCursorCot(previous); } catch { /* cosmetic channel */ }
+    }
   }
+  const epoch = {};
+  cursorCotReaderEpoch = epoch;
+  let ok = false;
+  try {
+    ok = startCursorCot(chatId, (entries: readonly CursorCotEntry[]) => {
+      if (cursorCotReaderEpoch !== epoch || cursorCotAuthorizedChatId !== chatId
+        || cursorCotReaderChatId !== chatId) return;
+      if (!currentBotmuxTurnId) return;
+      observeCotEntries(entries, { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt });
+    });
+  } catch (err) {
+    log(`Cursor CoT reader startup failed for chat ${chatId}: ${(err as Error)?.message ?? err}`);
+    return;
+  }
+  if (!ok) return;
+  cursorCotReaderChatId = chatId;
+  log(`Cursor CoT reader started for chat ${chatId}`);
 }
 
 /** Start the Cursor thinking bubble as soon as the chatId is resolvable —
@@ -22620,11 +22835,20 @@ function armCursorCotForTurn(): void {
       && cursorHcLaunch.identity.path === codexBridgeRolloutPath) ensureCursorCotReader(cursorHcLaunch.chatId);
     return;
   }
-  let chatId = lastSpawnEffectiveCliSessionId;
+  // The bridge-bound transcript path is the authoritative live chat (resolved
+  // from the running process / its transcript). It wins over the spawn-time
+  // persisted id, which a restart or chat rebind may have left stale — otherwise
+  // this arm could re-start the old chat's reader after attach already bound B.
+  let chatId: string | undefined;
+  if (codexBridgeRolloutPath && typeof cursorChatIdFromTranscriptPath === 'function') {
+    chatId = cursorChatIdFromTranscriptPath(codexBridgeRolloutPath);
+  }
+  if (!chatId) chatId = lastSpawnEffectiveCliSessionId;
   if (!chatId) {
     const pid = (backend as { cliPid?: number } | null)?.cliPid ?? backend?.getChildPid?.();
     if (pid) chatId = findCursorChatIdByPid(findLaunchedCliPid(pid, 'cursor') ?? pid);
   }
+  if (!chatId && typeof cursorChatFromSessionMarker === 'function') chatId = cursorChatFromSessionMarker()?.chatId;
   if (!chatId) return;
   ensureCursorCotReader(chatId);
 }
@@ -25856,6 +26080,8 @@ function stopCodexBridge(): void {
   resetThinkingChannel();
   stopAllCursorCot();
   cursorCotReaderChatId = undefined;
+  cursorCotAuthorizedChatId = undefined;
+  cursorCotReaderEpoch = {};
   stopAllAntigravityCot();
   antigravityCotReaderSessionId = undefined;
   stopKimiActivityObserver();
@@ -31238,6 +31464,8 @@ async function handleTrustedCodexAppMarker(
     codexAppInterruptTarget = {
       generation: control.generation,
       turnEpoch: payload.turnEpoch,
+      ...(typeof payload.queueTail === 'string' && typeof payload.queueCount === 'number' && payload.queueCount > 0
+        ? { guide: { count: payload.queueCount, tailId: payload.queueTail } } : {}),
       replyTurnId: reservation.turnId,
       dispatchAttempt: reservation.dispatchAttempt,
     };
@@ -34287,9 +34515,47 @@ function observeZcodeCliSessionId(): void {
   expiry.unref();
 }
 
+interface CursorSpawnDiscovery {
+  generation: number;
+  sessionId: string;
+  marker: string;
+}
+
+/** Credential embedded in the current physical Cursor launch's opening prompt.
+ * Reset on every spawn; observer and per-turn arm share exactly this value. */
+let cursorSpawnDiscovery: CursorSpawnDiscovery | undefined;
+
 /** The spawn whose Cursor process names this session's chat: set when that
  *  spawn arms its chat id observer. */
 let cursorChatSpawn: { generation: number; backend: SessionBackend } | undefined;
+let cursorFdDenialLogged = false;
+let cursorMarkerMissLogged = false;
+
+/** Cursor inside a user namespace hides store.db from /proc. The opening
+ * prompt carries this physical spawn's nonce. Without a current-generation
+ * credential there is no safe marker fallback, including the per-turn arm. */
+function cursorChatFromSessionMarker(discovery?: CursorSpawnDiscovery): { chatId: string; path: string } | undefined {
+  const pid = currentCursorObservedPid();
+  const denial = pid && typeof processOpenFilesDenial === 'function' ? processOpenFilesDenial(pid) : undefined;
+  const credential = discovery ?? cursorSpawnDiscovery;
+  if (!denial || !credential || credential.generation !== cliSpawnGeneration
+    || credential.sessionId !== sessionId || !lastInitConfig?.workingDir) return undefined;
+  if (!cursorFdDenialLogged) {
+    cursorFdDenialLogged = true;
+    log(`Cursor chat discovery: pid ${pid} fd table ${denial.code} at ${denial.stage}; trying the spawn marker`);
+  }
+  const found = findCursorChatBySessionMarker(
+    credential.sessionId,
+    lastInitConfig.workingDir,
+    undefined,
+    { spawnMarker: credential.marker },
+  );
+  if (!found && !cursorMarkerMissLogged) {
+    cursorMarkerMissLogged = true;
+    log(`Cursor chat discovery: spawn marker did not identify a unique chat for ${credential.sessionId}`);
+  }
+  return found;
+}
 
 /** The chat this spawn generation's Cursor process was seen holding, by the
  *  spawn observer or by the bridge ticker's late attach, whichever came first. */
@@ -34333,6 +34599,11 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
   // cliPid that launch-layer resolution rewires to Cursor itself mid-poll.
   const backendAtSpawn = backend;
   const generationAtSpawn = cliSpawnGeneration;
+  // Capture this physical spawn's content credential. A late async arm uses
+  // exactly the same nonce as argv/queued opening delivery; no clock is read.
+  const markerDiscoveryAtSpawn = cursorSpawnDiscovery?.generation === generationAtSpawn
+    ? cursorSpawnDiscovery
+    : undefined;
   if (backendAtSpawn) cursorChatSpawn = { generation: generationAtSpawn, backend: backendAtSpawn };
   // No attempt cap: Cursor opens store.db only once the opening prompt is
   // submitted (30 s+ after spawn when it is typed). The loop ends when the
@@ -34354,10 +34625,20 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
     // store.db. Probe the pid the transcript bridge uses: launch-layer
     // resolution rewires backend.cliPid to the payload.
     const realPid = currentCursorObservedPid() ?? pid;
-    const chatId = findCursorChatIdByPid(realPid);
+    let chatId = findCursorChatIdByPid(realPid);
+    // A denied fd table never opens store.db to us. Retry the transcript
+    // marker on the fast cadence, then on the same backoff as an empty probe.
+    let viaMarker = false;
+    if (!chatId && markerDiscoveryAtSpawn && emptyProbes % 10 === 0 && typeof cursorChatFromSessionMarker === 'function') {
+      chatId = cursorChatFromSessionMarker(markerDiscoveryAtSpawn)?.chatId;
+      viaMarker = Boolean(chatId);
+    }
     if (chatId) {
-      if (!recordObservedCursorChatId(chatId, `via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label})`)) return;
-      // The chat's store exists now: start the session-long thinking reader,
+      const source = viaMarker
+        ? `via session marker (${label})`
+        : `via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label})`;
+      if (!recordObservedCursorChatId(chatId, source)) return;
+      // The chat id is known: start the session-long thinking reader,
       // covering the argv-baked first turn (which never enters flushPending).
       ensureCursorCotReader(chatId);
       // Bind the transcript bridge the moment the chat is known, so a
@@ -36800,12 +37081,17 @@ async function flushPending(): Promise<void> {
       // The raw Cursor PTY can rewrite soft newlines and share the same
       // prompt prefix across messages. Give each managed write its own
       // transcript marker, leaving zero-injection and native commands alone.
-      const cursorInputMarker = writeAdapter.id === 'cursor' && effectiveBackendType === 'pty' && codexBridgeActive
-        && !!item.turnId && lastInitConfig?.adoptMode !== true && lastInitConfig?.promptInjection !== 'none'
-        && !/^\s*[/]/.test(item.content) && !/^\s*[/]/.test(logicalMsg)
-        ? createCursorInputMarker()
-        : undefined;
-      const msg = cursorInputMarker ? appendCursorInputMarker(item.content, cursorInputMarker) : item.content;
+      const currentSpawnMarker = cursorSpawnDiscovery?.generation === cliSpawnGeneration
+        && cursorSpawnDiscovery.sessionId === sessionId ? cursorSpawnDiscovery.marker : undefined;
+      const cursorWrite = prepareCursorManagedWrite({
+        content: item.content,
+        currentSpawnMarker,
+        eligible: writeAdapter.id === 'cursor' && effectiveBackendType === 'pty' && codexBridgeActive
+          && !!item.turnId && lastInitConfig?.adoptMode !== true && lastInitConfig?.promptInjection !== 'none'
+          && !/^\s*[/]/.test(item.content) && !/^\s*[/]/.test(logicalMsg),
+      });
+      const cursorInputMarker = cursorWrite.marker;
+      const msg = cursorWrite.content;
       let submittedText = item.codexAppInput?.text ?? msg;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
@@ -36815,6 +37101,11 @@ async function flushPending(): Promise<void> {
       const scheduledWriteIsCurrent = () => writeContinuationIsCurrent()
         && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty();
       let normalWritePrepared = false;
+      // Opaque identity allocated by each established type-ahead preparation.
+      // It separates physical writes of the same turnId across retries and
+      // replacement workers; the special activeTurnSteer direct branch has no
+      // pre-write queue observation and therefore no delivery projection.
+      let typeAheadWriteId: string | undefined;
       // Deferred preparation parks this exact item in pendingMessages until
       // beforeSubmit: the queue, not this write, owns it until then.
       let deferredQueueOwned = false;
@@ -36973,8 +37264,9 @@ async function flushPending(): Promise<void> {
           ? rememberSubmittedTurnText(item.turnId, item.content, item.dispatchAttempt, { isTypeAhead })
           : undefined;
         if (isTypeAhead && item.turnId) {
+          typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
-          send({ type: 'type_ahead_queued', turnId: item.turnId });
+          send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
           if (!queuedTypeAheadTurns.some(t => t.turnId === item.turnId)) {
             queuedTypeAheadTurns.push({
               turnId: item.turnId,
@@ -37624,6 +37916,20 @@ async function flushPending(): Promise<void> {
         if (!writeContinuationIsCurrent()) {
           handleStaleWriteContinuation('write_generation_changed');
           break;
+        }
+        if (typeAheadWriteId && item.turnId && result?.submitted !== false) {
+          // Presentation evidence only. The earlier type_ahead_queued event is
+          // intentionally pre-write for prompt-context claims; this receipt is
+          // emitted only after the actual write finished without an explicit
+          // failure. Adapter success may be void; RPC reaches here only after
+          // its ACK. Record the channel used by THIS write, not codexRpcInput.
+          const delivery: Extract<WorkerToDaemon, { type: 'type_ahead_delivered' }>['delivery'] =
+            rpcTurnIdentity && writeRpcEngine
+              ? { channel: 'rpc', steer: rpcSteering }
+              : writeBackend.submitTurn
+                ? { channel: 'runner', steer: item.activeTurnSteer === true }
+                : { channel: 'adapter-write' };
+          send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
         }
         // Transcript-backed CLIs (Grok/Codex/… reliableTurnTerminal) own idle via
         // assistant_final → fireIdle. Their busyPattern is often missing for
@@ -40364,6 +40670,9 @@ async function spawnCli(
     pluginGenerationPrepared?: boolean;
     exactResumeSessionId?: string;
     restartCause?: CliRestartCause;
+    /** Frozen before teardown for this specific respawn; launch notices must
+     * not read capture identity after the old CLI has cleared it. */
+    launchNoticeAttribution?: CliLaunchNoticeAttribution;
     /** First CLI start only; see SpawnOpts.retryPaneAgentStart. */
     retryPaneAgentStart?: boolean;
     /** Linux scratch only: re-prepare around the existing COW view that killCli
@@ -40633,6 +40942,7 @@ async function spawnCliBody(
   });
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
   const spawnGeneration = ++cliSpawnGeneration;
+  cursorSpawnDiscovery = undefined;
   bytedcliColdSandboxGeneration = undefined;
   localProtectedMcpContainmentActiveCapabilityIds = [];
   const spawnStartedAtMs = Date.now();
@@ -41117,6 +41427,8 @@ async function spawnCliBody(
   // pre-isolation session leaves the shared default server at its next spawn.
   let resolvedTmuxSocketName: string | undefined;
   const preferredTmuxSocket = preferredManagedTmuxSocket();
+  const nativeRelayOwner = { larkAppId: cfg.larkAppId, sessionId: cfg.sessionId, target: cfg.persistentBackendTarget };
+  let verifiedNativeRelayReattach: NativeStatusRelayWitness | undefined;
   // Frozen hc existence decision on the terminal resolveHcBackendGate froze
   // into cfg.persistentBackendTarget; same reattach bias and teardown refresh
   // as tmux.
@@ -41132,7 +41444,49 @@ async function spawnCliBody(
       // load-starved) functional probe gate a live pane with the misleading
       // "tmux 不可用 / install tmux" card. Retry only the indeterminate answer.
       const tmuxSessionName = TmuxBackend.sessionName(cfg.sessionId);
-      const placement = resolveManagedTmuxPlacement({
+      const savedRelay = effectiveCliId === 'claude-code' ? cfg.nativeStatusRelayWitness : undefined;
+      if (savedRelay && (!nativeStatusRelayWitnessMatchesTarget(savedRelay, nativeRelayOwner)
+        || savedRelay.route.sessionName !== tmuxSessionName)) {
+        throw new Error('Native tmux relay checkpoint no longer matches the recorded session route');
+      }
+      const savedRelaySocket = savedRelay?.route.socketPath;
+      if (savedRelay && verifyNativeStatusRelayWitness(savedRelay, nativeRelayOwner)) {
+        const clientVersion = resolveTmuxVersionAtSessionBoundary();
+        if (!tmuxVersionAtLeast(clientVersion, 3, 2)) {
+          throw new Error('The recorded native tmux pane requires tmux 3.2 or newer for exact recovery');
+        }
+        verifiedNativeRelayReattach = savedRelay;
+        deferredNativeRelayOwnership = { generation: spawnGeneration, panePid: savedRelay.relay.pid };
+      } else if (savedRelaySocket) {
+        // A relay that died while no backend was watching leaves a retained
+        // corpse. Retire only that exact corpse before the ordinary absence
+        // gate; a live respawn replacement never passes this proof.
+        if (savedRelay && verifyRetiredNativeStatusRelayWitness(savedRelay, nativeRelayOwner)) {
+          killOwnedPersistentBackendTarget(cfg.persistentBackendTarget!, {
+            sessionId: cfg.sessionId, larkAppId: cfg.larkAppId, nativeStatusRelayWitness: savedRelay,
+          });
+        }
+        // Only absence on the recorded socket permits a new launch. Looking
+        // for this name on other servers could select an unrelated pane. The
+        // exact probe retries one inconclusive answer while the old socket is
+        // shutting down, and never treats a live session as safe to replace.
+        const preferredSocketPath = nativeStatusRelayWitnessSocket({
+          backendType: 'tmux', sessionName: tmuxSessionName, socketName: preferredTmuxSocket,
+          socketRoot: resolveTmuxSocketRoot(process.env, cfg.workingDir),
+        });
+        const probe = (socketPath: string) => TmuxBackend.probeSessionWithRetry(tmuxSessionName, {
+          attempts: 2,
+          probe: name => TmuxBackend.probeSessionAtSocket(name, socketPath),
+        });
+        if (!preferredSocketPath || probe(savedRelaySocket) !== 'missing'
+          || (preferredSocketPath !== savedRelaySocket && probe(preferredSocketPath) !== 'missing')) {
+          throw new Error('Could not revalidate the recorded native tmux pane; leaving the session in place');
+        }
+      }
+      const placement = savedRelay ? {
+        socketName: verifiedNativeRelayReattach ? recordedTmuxSocket(cfg.persistentBackendTarget) : preferredTmuxSocket,
+        probe: verifiedNativeRelayReattach ? 'exists' as const : 'missing' as const,
+      } : resolveManagedTmuxPlacement({
         recordedSocketName: recordedTmuxSocket(cfg.persistentBackendTarget),
         preferred: preferredTmuxSocket,
         probe: socketName => {
@@ -41151,7 +41505,7 @@ async function spawnCliBody(
       if (placement.probe !== 'missing' && placement.socketName !== preferredTmuxSocket) {
         log(`tmux session ${tmuxSessionName} stays on ${tmuxServerLabel(placement.socketName)} (probe=${placement.probe}); new sessions use ${tmuxServerLabel(preferredTmuxSocket)}`);
       }
-      let liveServerVersion: TmuxVersion | null = null;
+      let liveServerVersion: LiveTmuxServerVersion | null = null;
       const resolved = resolveTmuxBackendGate({
         probeSession: () => placement.probe,
         binaryOnPath: () => locateExecutable('tmux', tmuxEnv()) !== null,
@@ -41192,7 +41546,12 @@ async function spawnCliBody(
       // (77/127) are reported there as well. The notice gates nothing.
       if (!hasLoggedTmuxVersionSelfCheck) {
         const clientVersion = resolveTmuxVersionAtSessionBoundary();
-        const tmuxVersion = liveServerVersion ?? serverTmuxVersion(tmuxSocketArgs(resolvedTmuxSocketName), clientVersion);
+        const tmuxVersion = resolveTmuxStartupServerVersion({
+          socketName: resolvedTmuxSocketName,
+          exactSocketPath: verifiedNativeRelayReattach?.route.socketPath,
+          observed: liveServerVersion,
+          clientVersion,
+        });
         const vlabel = tmuxVersion ? `${tmuxVersion.major}.${tmuxVersion.minor}` : 'unknown';
         // Surface the upgrade window explicitly: old server still answering
         // the socket while a newer binary sits on PATH.
@@ -41941,10 +42300,15 @@ async function spawnCliBody(
             ? persistentReattachBias(resolvedHcSessionProbe)
             : undefined,
     tmuxSocketName: persistentReattachBias(resolvedTmuxSessionProbe) ? resolvedTmuxSocketName : preferredTmuxSocket,
-    // Only strict workers pin an absolute root. Persist it with the existing
-    // target so daemon workerless probe/kill uses explicit -S on the SAME server.
-    tmuxSocketRoot: cfg.envPolicy?.mode === 'strict' && process.env.TMUX_TMPDIR && isAbsolute(process.env.TMUX_TMPDIR)
-      ? process.env.TMUX_TMPDIR : undefined,
+    nativeStatusRelayWitness: resolvedTmuxSessionProbe === 'exists' ? verifiedNativeRelayReattach : undefined,
+    // Strict workers and fresh native relays persist their absolute root for
+    // daemon-side probes. A verified reattach keeps its whole recorded target.
+    tmuxSocketRoot: effectiveBackend === 'tmux' && cfg.cliId === 'claude-code'
+      && !cfg.adoptMode && !persistentReattachBias(resolvedTmuxSessionProbe)
+      && nativeStatusRelayAvailable() && process.env.BOTMUX_PROGRAM_STATUS_RELAY !== '0'
+      ? resolveTmuxSocketRoot(process.env, cfg.workingDir)
+      : cfg.envPolicy?.mode === 'strict' && process.env.TMUX_TMPDIR && isAbsolute(process.env.TMUX_TMPDIR)
+        ? process.env.TMUX_TMPDIR : undefined,
     zmxRecoveryStateDir: isolationRuntimeDataDir,
   });
   // Settle a reattach that rests on an indeterminate existence probe with one
@@ -41976,6 +42340,16 @@ async function spawnCliBody(
   isTmuxMode = selectedBackend.isTmuxMode;
   isPipeMode = selectedBackend.isPipeMode;
   backend = selectedBackend.backend;
+  const retireVerifiedNativeRelay = (): boolean => {
+    if (!verifiedNativeRelayReattach || !selectedBackend.isReattach
+      || selectedBackend.persistentBackendTarget !== nativeRelayOwner.target) return false;
+    if (!(selectedBackend.backend instanceof TmuxPipeBackend)
+      || !verifyNativeStatusRelayWitness(verifiedNativeRelayReattach, nativeRelayOwner)) {
+      throw new Error('Could not verify the native tmux pane for retirement');
+    }
+    selectedBackend.backend.destroySession();
+    return true;
+  };
   /**
    * Liveness of a persistent pane this spawn has just killed (or is about to
    * re-check after a kill) — the one entry every kill-then-confirm site below
@@ -41989,7 +42363,9 @@ async function spawnCliBody(
   const probePaneAfterKill = (name: string, target: PersistentBackendTarget | undefined): SessionProbe => (
     effectiveBackendType === 'zmx'
       ? probeOwnedZmxSession(name, cfg.sessionId, undefined, resolvedZmxSocketDir).probe
-      : (target
+      : (verifiedNativeRelayReattach && target === nativeRelayOwner.target
+        ? TmuxBackend.probeSessionAtSocket(name, verifiedNativeRelayReattach.route.socketPath)
+        : target
         ? probePersistentBackendTargetAfterKill(target)
         : probePersistentSession(effectiveBackendType as PersistentBackendType, name))
   );
@@ -42115,8 +42491,8 @@ async function spawnCliBody(
       for (const p of [ownBotHome!, assistantUserHomeDir, expectedWork]) {
         if (lstatSync(p).isSymbolicLink()) refuse(`${p} is a symlink`);
       }
-      // provisioning 往 claude/ codex/ 写凭证与配置，先清掉 owner 预埋的顶层链接（见 removeTopLevelSymlinks）。
-      for (const sub of ['claude', 'codex']) {
+      // provisioning 往 claude/ codex/ atomcode/ 写凭证与配置，先清掉 owner 预埋的顶层链接（见 removeTopLevelSymlinks）。
+      for (const sub of ['claude', 'codex', 'atomcode']) {
         const removed = removeTopLevelSymlinks(join(assistantUserHomeDir, sub));
         if (removed.length) log(`[assistant-mode] removed planted symlinks in ${sub}/: ${removed.join(', ')}`);
       }
@@ -42136,16 +42512,41 @@ async function spawnCliBody(
   }
   let isolationBotHome: string | undefined;
   let isolatedCodexHome: string | undefined;
+  let isolatedAtomcodeHome: string | undefined;
+  let atomcodeHostSourceDir: string | undefined;
   if (willRedirectCliData) {
     isolationBotHome = assistantUserHomeDir ?? ownBotHome!;
     const isClaudeFam = !!claudeDataDir;
+    const isAtomcode = cfg.cliId === 'atomcode';
+    if (isAtomcode) {
+      // Captured before the redirect below: if the bot/environment points
+      // ATOMCODE_HOME at a custom host dir, seed BOT_HOME/atomcode from it
+      // (instead of always defaulting to ~/.atomcode). Never seed from any
+      // agent-writable `<botmuxHome>/bots/...` directory (prevents cross-bot
+      // symlink/FIFO exfiltration if ATOMCODE_HOME leaked from another bot).
+      const candidateSource = atomcodeDataDir({
+        ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+        ...botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
+      });
+      const botsRoot = ownBotHome ? canonicalPathNearest(dirname(ownBotHome)) : undefined;
+      const canonicalCandidate = canonicalPathNearest(candidateSource);
+      const insideBotsRoot = botsRoot !== undefined && (
+        canonicalCandidate === botsRoot || canonicalCandidate.startsWith(`${botsRoot}/`)
+      );
+      if (insideBotsRoot) {
+        log(`[atomcode-home] WARN refusing to seed from agent-writable bot home ${candidateSource}; falling back to ~/.atomcode`);
+        atomcodeHostSourceDir = join(homedir(), '.atomcode');
+      } else {
+        atomcodeHostSourceDir = candidateSource;
+      }
+    }
     // Captured before the redirect below: with a config profile the adapter's
     // data root IS the (resolved) profile dir, and it becomes the provisioning
     // source for BOT_HOME instead of the global ~/.claude.
     const claudeProfileDir = isClaudeFam && cfg.cliConfigDir ? claudeDataDir : undefined;
     if (isClaudeFam) claudeDataDir = join(isolationBotHome, 'claude');
     // Provision the per-bot config dir (auth + onboarding/trust seed + hooks for claude;
-    // auth/config copy for codex) so the CLI starts fully set up under the Seatbelt wrapper.
+    // auth/config copy for codex/atomcode) so the CLI starts fully set up under the sandbox.
     // Every writer of the per-bot data root runs inside one closure: in
     // credential-source mode it is serialized per bot (sibling sessions share
     // <BOT_HOME>/claude), so a concurrent spawn cannot re-install a stale
@@ -42165,6 +42566,7 @@ async function spawnCliBody(
         credentialSourceFiles !== undefined,
         claudeProfileDir,
         assistantUserHomeDir !== undefined,
+        atomcodeHostSourceDir,
       );
       if (credentialSourceFiles && claudeDataDir) {
         // Outside provisionIsolatedBotHome's best-effort catch on purpose: a
@@ -42188,7 +42590,9 @@ async function spawnCliBody(
       if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
         const isolatedConfigPath = isClaudeFam
           ? join(claudeDataDir!, '.claude.json')
-          : join(botHome, 'codex', 'config.toml');
+          : isAtomcode
+            ? join(botHome, 'atomcode', 'mcp.json')
+            : join(botHome, 'codex', 'config.toml');
         const report = ensureGatewayEntry({
           id: adapter.id,
           mcpGateway: { ...adapter.mcpGateway, configPath: isolatedConfigPath },
@@ -42215,15 +42619,29 @@ async function spawnCliBody(
         log(`[credentials-source] copied ${Object.keys(credentialSourceFiles).join(', ')} from ${credentialSourceDir}`);
       }
     };
-    if (credentialSourceFiles) {
-      // Lock lives in the worker data dir, outside the sandbox's reach.
-      const provisionLock = join(config.session.dataDir, 'credentials-source', `${cfg.larkAppId}.provision`);
+    if (credentialSourceFiles || isAtomcode) {
+      // Locks live in the worker data dir, outside the sandbox's reach. AtomCode
+      // serializes the complete host-read -> isolated-write section per actual
+      // bot/assistant home, so an older cold spawn cannot overwrite a newer
+      // credential merely because it finishes later.
+      const provisionLock = credentialSourceFiles
+        ? join(config.session.dataDir, 'credentials-source', `${cfg.larkAppId}.provision`)
+        : join(
+            config.session.dataDir,
+            'atomcode-provision',
+            `${createHash('sha256').update(canonicalPathNearest(botHome)).digest('hex')}.provision`,
+          );
       mkdirSync(dirname(provisionLock), { recursive: true, mode: 0o700 });
       withFileLockSync(provisionLock, provisionBotHome);
     } else {
       provisionBotHome();
     }
-    if (!isClaudeFam) {
+    if (isAtomcode) {
+      // Fail closed outside provisionIsolatedBotHome's best-effort catch: a
+      // sandboxed agent can write inside BOT_HOME and could replace `atomcode`
+      // with a symlink to host ~/.atomcode; never resolve or launch against it.
+      isolatedAtomcodeHome = secureAtomcodeHome(isolationBotHome);
+    } else if (!isClaudeFam) {
       isolatedCodexHome = join(isolationBotHome, 'codex');
       // The CLI child and its dedicated worker must resolve the same Codex data
       // root. Adapter submit confirmation, resume fallback, and transcript bridge
@@ -42453,10 +42871,9 @@ async function spawnCliBody(
           // ownership check stricter than the name+label check.
           if (effectiveBackendType === 'zmx') {
             ZmxBackend.killManagedSession(staleSessionName, cfg.sessionId, resolvedZmxSessionPid, zmxEnv(process.env, resolvedZmxSocketDir));
-          } else if (stalePersistentTarget) {
-            killPersistentBackendTarget(stalePersistentTarget, cfg.sessionId);
-          } else {
-            killPersistentSession(effectiveBackendType as PersistentBackendType, staleSessionName, cfg.sessionId);
+          } else if (!retireVerifiedNativeRelay()) {
+            if (stalePersistentTarget) killPersistentBackendTarget(stalePersistentTarget, cfg.sessionId);
+            else killPersistentSession(effectiveBackendType as PersistentBackendType, staleSessionName, cfg.sessionId);
           }
         } catch (e) {
           throw new Error(`[read-isolation] refusing to start session ${cfg.sessionId}: could not kill stale persistent pane (${(e as Error).message})`);
@@ -42658,10 +43075,9 @@ async function spawnCliBody(
           resolvedZmxSessionPid,
           zmxEnv(process.env, resolvedZmxSocketDir),
         );
-      } else if (persistentTarget) {
-        killPersistentBackendTarget(persistentTarget, cfg.sessionId);
-      } else {
-        killPersistentSession(persistentBackendType, persistentSessionName, cfg.sessionId);
+      } else if (!retireVerifiedNativeRelay()) {
+        if (persistentTarget) killPersistentBackendTarget(persistentTarget, cfg.sessionId);
+        else killPersistentSession(persistentBackendType, persistentSessionName, cfg.sessionId);
       }
       // Confirm the stale pane is really gone before re-selecting. Re-selection
       // below decides reattach-vs-fresh from this probe, so an unconfirmed kill
@@ -42672,10 +43088,13 @@ async function spawnCliBody(
       // mid-exit 'unknown' already reads as gone here — nothing to re-ask.
       const postKillProbe = effectiveBackendType === 'zmx'
         ? probeOwnedZmxSession(persistentSessionName, cfg.sessionId, undefined, resolvedZmxSocketDir).probe
-        : (persistentTarget
+        : (verifiedNativeRelayReattach && persistentTarget === nativeRelayOwner.target
+          ? TmuxBackend.probeSessionAtSocket(persistentSessionName, verifiedNativeRelayReattach.route.socketPath)
+          : persistentTarget
           ? probePersistentBackendTarget(persistentTarget)
           : probePersistentSession(persistentBackendType, persistentSessionName));
-      if (shouldRejectPersistentPostKillProbe(persistentBackendType, postKillProbe)) {
+      if ((verifiedNativeRelayReattach && persistentTarget === nativeRelayOwner.target && postKillProbe !== 'missing')
+        || shouldRejectPersistentPostKillProbe(persistentBackendType, postKillProbe)) {
         throw new Error(
           `[mcp-gateway] refusing to start session ${cfg.sessionId}: ` +
           `could not confirm stale ${effectiveBackendType} pane termination`,
@@ -42720,10 +43139,9 @@ async function spawnCliBody(
           resolvedZmxSessionPid,
           zmxEnv(process.env, resolvedZmxSocketDir),
         );
-      } else if (persistentTarget) {
-        killPersistentBackendTarget(persistentTarget, cfg.sessionId);
-      } else {
-        killPersistentSession(persistentBackendType, staleName, cfg.sessionId);
+      } else if (!retireVerifiedNativeRelay()) {
+        if (persistentTarget) killPersistentBackendTarget(persistentTarget, cfg.sessionId);
+        else killPersistentSession(persistentBackendType, staleName, cfg.sessionId);
       }
     } catch (err: any) {
       throw new Error(`${refusal}: could not kill stale pane (${err?.message ?? err})`);
@@ -43381,7 +43799,7 @@ async function spawnCliBody(
       sessionId: effectiveAdapterSessionId,
       cliSessionId: effectiveCliSessionId,
       workingDir: cfg.workingDir,
-      dataDir: claudeDataDir,
+      dataDir: isolatedAtomcodeHome ?? claudeDataDir,
       stateDbPath: zcodeResumeDbPath ?? hermesResumeStateDbPath,
       env: {
         ...buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
@@ -43589,6 +44007,22 @@ async function spawnCliBody(
     : cfg.deferredScheduleRun && cliAdapter.findInitialPromptArgSubmission
       ? cliAdapter.captureInitialPromptArgSubmission?.() ?? null
       : null;
+  const cursorOpeningMarker = createCursorOpeningPromptMarker({
+    cliId: cfg.cliId,
+    prompt: cfg.prompt,
+    promptInjection: cfg.promptInjection,
+    adoptMode: cfg.adoptMode,
+    resume: effectiveResume,
+    reattach: willReattachPersistent,
+  });
+  if (cursorOpeningMarker) {
+    cursorSpawnDiscovery = { generation: spawnGeneration, sessionId: cfg.sessionId, marker: cursorOpeningMarker };
+  }
+  // The nonce counts toward Cursor's argv budget even when it tips an exactly-
+  // sized prompt into the queued transport; both transports are marked below.
+  const openingPromptForArgLimit = cursorOpeningMarker && cfg.prompt
+    ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
+    : cfg.prompt;
   const deferInitialPrompt = shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
     hasStartupCommands: spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename),
     adoptMode: cfg.adoptMode === true,
@@ -43607,17 +44041,17 @@ async function spawnCliBody(
   }) || (effectiveResume && cliAdapter.initialPromptArgsIgnoredOnResume === true)
     || (!promptArgPreparationChanged && shouldDeferInitialPromptForArgLimit({
       passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
-      prompt: cfg.prompt,
+      prompt: openingPromptForArgLimit,
       maxInitialPromptArgBytes: cliAdapter.maxInitialPromptArgBytes,
     }));
-  const initialPromptDelivery = resolveInitialPromptDelivery({
+  const initialPromptDelivery = applyCursorOpeningPromptMarker(resolveInitialPromptDelivery({
     originalPrompt: cfg.prompt,
     preparedArg: preparedInitialPrompt,
     preparedDeferredContent: preparedDeferredInput?.content,
     defer: deferInitialPrompt,
     willReattachPersistent,
     passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
-  });
+  }), cursorOpeningMarker);
   preparedInitialPrompt = initialPromptDelivery.argvPrompt;
   lastSpawnStructuredArgvPrompt = preparedInitialPrompt;
   lastSpawnQueuedInitialPrompt = initialPromptDelivery.queuedContent;
@@ -43739,6 +44173,7 @@ async function spawnCliBody(
     }
   }
   const perBotInjectEnv = botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy);
+  if (isolatedAtomcodeHome) delete perBotInjectEnv.ATOMCODE_HOME;
   delete perBotInjectEnv[CLAUDE_NATIVE_WAKE_MARKER];
   if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(perBotInjectEnv);
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, isWorkflowWorker());
@@ -43870,15 +44305,49 @@ async function spawnCliBody(
   if (cfg.cliId === 'traex' && !cfg.adoptMode && effectiveResume && effectiveCliSessionId) {
     noteTraexResumeTargetLeftInDefaultHome(effectiveCliSessionId);
   }
+  if (isolatedAtomcodeHome && secureAtomcodeHome(isolationBotHome!) !== isolatedAtomcodeHome) {
+    throw new Error('[read-isolation] per-bot AtomCode home changed during launch');
+  }
+  const antigravityVersionFenceEnabled = cfg.cliId === 'antigravity'
+    && !cliAdapter.runnerFramedInput
+    && !cfg.adoptMode
+    && !isRemoteBackendType(effectiveBackendType)
+    && typeof antigravityPersistentCliVersion === 'function';
+  // Read the committed version of the predicted surviving pane BEFORE the
+  // fence invalidates the record; buildArgs needs it to retain the proven
+  // paste contract for a true reattach.
+  const antigravityReattachCliVersion = antigravityVersionFenceEnabled && willReattachPersistent
+    ? antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, undefined, true)
+    : undefined;
+  // Generation fence: remove the committed version record before EVERY local
+  // Antigravity spawn, predicted reattach included. The record is
+  // re-committed only after the actual spawn outcome is known — restored
+  // with the read version on a true reattach, committed with the launched
+  // version on a fresh process (including a predicted-reattach downgrade).
+  // A deletion failure must abort the launch fail-closed: continuing would
+  // let a replaced pane be reattached under the previous generation's
+  // version (e.g. EACCES on the record directory).
+  if (antigravityVersionFenceEnabled && typeof invalidateAntigravityPersistentCliVersion === 'function') {
+    try {
+      invalidateAntigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId);
+    } catch (err) {
+      throw new Error(`Antigravity CLI version generation fence failed: cannot invalidate the previous version record: ${String(err)}`);
+    }
+  }
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
     reattach: willReattachPersistent,
+    ...(antigravityReattachCliVersion ? { reattachCliVersion: antigravityReattachCliVersion } : {}),
     workingDir: buildArgsWorkingDir,
     resumeSessionId: effectiveCliSessionId,
     quietResume: codexAutoUpgrade?.stage === 'restoring',
-    env: perBotInjectEnv,
-    envUnset: cfg.envUnset,
+    env: isolatedAtomcodeHome
+      ? { ...perBotInjectEnv, ATOMCODE_HOME: isolatedAtomcodeHome }
+      : perBotInjectEnv,
+    envUnset: isolatedAtomcodeHome
+      ? cfg.envUnset?.filter(key => key !== 'ATOMCODE_HOME')
+      : cfg.envUnset,
     extraArgs: cliExtraArgs,
     // Native session fork (Claude --fork-session / codex fork): resume the
     // source transcript but branch into a fresh CLI-minted id. Only on the
@@ -43964,6 +44433,12 @@ async function spawnCliBody(
       ? nativeSubagentRuntimeHookCommand()
       : undefined,
   });
+  if (isolatedAtomcodeHome) {
+    const dataDirIdx = args.indexOf('--data-dir');
+    if (dataDirIdx === -1 || args[dataDirIdx + 1] !== isolatedAtomcodeHome) {
+      throw new Error('[read-isolation] per-bot AtomCode --data-dir diverged from isolated home');
+    }
+  }
   if (agyTransport) verifyAntigravityTransport({
     dataDir: config.session.dataDir, sessionId: cfg.sessionId,
     transport: agyTransport, reattach: willReattachPersistent,
@@ -43975,7 +44450,8 @@ async function spawnCliBody(
   if (piInitialPromptAdditionalArgs.length > 0) {
     args.unshift(...piInitialPromptAdditionalArgs);
   }
-  postCliLaunchNotice(cliAdapter.launchNotice?.(), willReattachPersistent);
+  postCliLaunchNotice(cliAdapter.launchNotice?.(), willReattachPersistent, opts.launchNoticeAttribution, spawnGeneration);
+  postCliLaunchResolution(cliAdapter.launchResolution?.(), willReattachPersistent, opts.launchNoticeAttribution, spawnGeneration);
 
   // Extra args from env (CLI_DISABLE_DEFAULT_ARGS is removed — adapters own their defaults)
   if (cliAdapter.allowExtraArgs === false && (process.env.CLI_EXTRA_ARGS ?? '').trim()) {
@@ -44420,6 +44896,7 @@ async function spawnCliBody(
       try { return realpathSync(p); } catch { return p; }
     };
     if (claudeDataDir) childEnv.CLAUDE_CONFIG_DIR = canonicalizeForSandbox(claudeDataDir); // = <BOT_HOME>/claude
+    else if (isolatedAtomcodeHome) childEnv.ATOMCODE_HOME = isolatedAtomcodeHome;
     else childEnv.CODEX_HOME = canonicalizeForSandbox(isolatedCodexHome!);
   }
   applyCodexInstanceEnv(childEnv, cfg.cliInstanceBinding);
@@ -44914,10 +45391,24 @@ async function spawnCliBody(
     // capabilities contract forbids creating runtime state on import). File-
     // shaped authPaths (oauth token files, identified by an extension) are
     // skipped: mkdir on them would create a directory in the token's place.
-    for (const authPath of cliAdapter.authPaths ?? []) {
-      const expanded = expandTildeLexical(authPath);
-      if (extname(expanded) !== '') continue;
-      try { mkdirSync(canonical(expanded), { recursive: true }); } catch { /* best effort */ }
+    if (isolatedAtomcodeHome && secureAtomcodeHome(isolationBotHome!) !== isolatedAtomcodeHome) {
+      throw new Error('[read-isolation] per-bot AtomCode home changed before sandbox setup');
+    }
+    const atomcodeRehomedRoots = isolatedAtomcodeHome
+      ? [
+          atomcodeHostSourceDir,
+          atomcodeHostSourceDir ? canonical(atomcodeHostSourceDir) : undefined,
+          `${lexicalHome}/.atomcode`,
+          `${sandboxHome}/.atomcode`,
+          isolatedAtomcodeHome,
+        ].filter((r): r is string => !!r)
+      : [];
+    if (!isolatedAtomcodeHome) {
+      for (const authPath of cliAdapter.authPaths ?? []) {
+        const expanded = expandTildeLexical(authPath);
+        if (extname(expanded) !== '') continue;
+        try { mkdirSync(canonical(expanded), { recursive: true }); } catch { /* best effort */ }
+      }
     }
     // Adapter-declared single FILES the CLI opens read-write although their
     // parent stays hidden/read-only (TRAE's <TRAE_HOME>/installation_id: the
@@ -45291,9 +45782,13 @@ async function spawnCliBody(
       // itself regresses under a symlinked home. Filter lexically first, THEN
       // keepExisting (realpath + existence-filter) only the survivors for bwrap.
       authPaths: keepExisting(resolveRedirectedAdapterAuthPaths({
-        declaredAuthPaths: [...(cliAdapter.authPaths ?? [])].map(expandTildeLexical),
+        declaredAuthPaths: (isolatedAtomcodeHome ? [] : [...(cliAdapter.authPaths ?? [])]).map(expandTildeLexical),
         willRedirectCliData,
-        rehomedHostRoots: [cliAdapter.claudeDataDir, isolatedCodexHome ? `${lexicalHome}/.codex` : undefined]
+        rehomedHostRoots: [
+          cliAdapter.claudeDataDir,
+          isolatedCodexHome ? `${lexicalHome}/.codex` : undefined,
+          ...atomcodeRehomedRoots,
+        ]
           .filter((r): r is string => !!r)
           .map(expandTildeLexical),
       })).concat(keepExisting(adapterWritableFiles)),
@@ -46129,6 +46624,30 @@ async function spawnCliBody(
   // shared Herdr agent could be created but the daemon still knew only bmx-*.
   // A failed spawn leaving an intent stamp is safe: lifecycle probes see the
   // missing agent and close/cold-resume instead of leaking an untracked pane.
+  const pinnedNativeRelay = willReattachPersistent && selectedBackend.persistentBackendTarget === nativeRelayOwner.target
+    ? verifiedNativeRelayReattach : undefined;
+  let retiredNativeStatusRelayNonce: string | undefined;
+  if (pinnedNativeRelay) {
+    if (!verifyNativeStatusRelayWitness(pinnedNativeRelay, nativeRelayOwner)) {
+      throw new Error('The recorded native tmux pane changed before reattachment');
+    }
+  } else if (!willReattachPersistent && effectiveBackendType === 'tmux' && cfg.cliId === 'claude-code') {
+    const prior = cfg.nativeStatusRelayWitness;
+    if (prior && nativeStatusRelayWitnessMatchesTarget(prior, nativeRelayOwner)) {
+      if (TmuxBackend.probeSessionAtSocket(prior.route.sessionName, prior.route.socketPath) !== 'missing'
+        || !nativeStatusRelayProcessRetired(prior)) {
+        throw new Error('Could not confirm retirement of the previous native tmux pane');
+      }
+      retiredNativeStatusRelayNonce = prior.relay.launchNonceDigest;
+      delete cfg.nativeStatusRelayWitness;
+      if (lastInitConfig?.nativeStatusRelayWitness?.relay.launchNonceDigest === retiredNativeStatusRelayNonce) {
+        delete lastInitConfig.nativeStatusRelayWitness;
+      }
+    }
+    if (verifiedNativeRelayReattach && deferredNativeRelayOwnership?.generation === spawnGeneration) {
+      deferredNativeRelayOwnership = undefined;
+    }
+  }
   cfg.persistentBackendTarget = selectedBackend.persistentBackendTarget;
   if (lastInitConfig) {
     lastInitConfig.persistentBackendTarget = selectedBackend.persistentBackendTarget;
@@ -46136,6 +46655,7 @@ async function spawnCliBody(
   send({
     type: 'persistent_backend_target',
     target: selectedBackend.persistentBackendTarget,
+    ...(retiredNativeStatusRelayNonce ? { retiredNativeStatusRelayNonce } : {}),
   });
 
   // Mandatory credential-only confinement is the OUTERMOST launch wrapper so
@@ -46464,6 +46984,7 @@ async function spawnCliBody(
   // the candidate and proves the new key. The worker trusts cryptographic
   // proof, not a backend's prediction flag.
   let programStatusRelayPlanCleanup: (() => void) | undefined;
+  let programStatusRelayReceipt: ProgramStatusRelayLaunchReceipt | undefined;
   let programStatusRelayLaunched = false;
   let scopePayloadLauncherActive = false;
   try {
@@ -46527,7 +47048,9 @@ async function spawnCliBody(
         spawnBin = relayed.bin;
         spawnArgs = relayed.args;
         programStatusRelayPlanCleanup = relayed.cleanup;
+        programStatusRelayReceipt = relayed.receipt;
         programStatusRelayLaunched = true;
+        if (nativeStatusRelayAvailable()) deferredNativeRelayOwnership = { generation: spawnGeneration };
         log('[program-status] launching CLI behind in-pane OSC 7501 relay');
       } else {
         log('[program-status] relay entry not runnable from this install; launching CLI directly (no OSC 7501 handshake under tmux)');
@@ -46568,7 +47091,10 @@ async function spawnCliBody(
     const spawnEnvPlan = planChildSpawnEnv({
       baseEnv: childEnv,
       botEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
-      envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, appliedAdapterSpawnEnvKeys),
+      envUnset: filterAppliedAdapterEnvUnset(
+        cfg.envUnset,
+        isolatedAtomcodeHome ? [...appliedAdapterSpawnEnvKeys, 'ATOMCODE_HOME'] : appliedAdapterSpawnEnvKeys,
+      ),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
         cliId: cliAdapter.id,
@@ -46817,6 +47343,16 @@ async function spawnCliBody(
   cliOutlivesWorker = cliSurvivesWorkerExit({ backendType: effectiveBackendType, persistentSessionName });
   const actuallyReattachedPersistent = 'isReattach' in backend
     && backend.isReattach === true;
+  // buildArgs() chose launch capabilities from the PREDICTED reattach intent
+  // and the persisted launch version. A backend can downgrade that prediction
+  // to a fresh spawn (Zellij re-probes its session at spawn and starts a new
+  // one when missing); let the adapter re-derive capabilities (Antigravity
+  // bracketed paste) from the actual outcome before any input is written.
+  cliAdapter.applySpawnOutcome?.({
+    reattach: actuallyReattachedPersistent,
+    cliVersion: cfg.cliVersion,
+    reattachCliVersion: antigravityReattachCliVersion,
+  });
   cursorHcLaunch = cursorHcCandidate && cursorHcOpeningInput && !actuallyReattachedPersistent && spawnGeneration === cliSpawnGeneration
     ? { phase: 'pending', generation: spawnGeneration, backend, chatId: cursorHcCandidate.chatId,
       workingDir: spawnCwd, openingInput: cursorHcOpeningInput, turnId: cfg.turnId, dispatchAttempt: cfg.dispatchAttempt }
@@ -46838,6 +47374,30 @@ async function spawnCliBody(
     }
   }
   lastSpawnPersistentReattach = actuallyReattachedPersistent;
+  if (cfg.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput && !cfg.adoptMode
+    && !isRemoteBackendType(effectiveBackendType)
+    && typeof antigravityPersistentCliVersion === 'function') {
+    try {
+      if (actuallyReattachedPersistent) {
+        // True reattach to the same surviving pane: restore the version read
+        // before the pre-spawn fence invalidation. A missing prior record
+        // stays absent, so the next reattach fails closed to legacy input.
+        if (antigravityReattachCliVersion) {
+          antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, antigravityReattachCliVersion, false);
+        }
+      } else {
+        // Actual fresh process (also covers a predicted-reattach downgrade
+        // such as a missing Zellij session): commit the version that launched
+        // this generation. The pre-spawn fence already removed the old record.
+        antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, cfg.cliVersion, false);
+      }
+    } catch (err) {
+      // The pane is up and applySpawnOutcome already corrected the in-memory
+      // capability; a commit failure leaves the record absent, so the next
+      // reattach fails closed instead of trusting a stale version.
+      log(`WARN Antigravity CLI version record not recommitted after spawn: ${String(err)}`);
+    }
+  }
   prepareDeploymentContinuationForSpawn(cfg, actuallyReattachedPersistent);
   // A NEW process resuming the same conversation — not a re-attach, whose CLI
   // never stopped: the transcript bridge's baseline reads what the previous
@@ -47012,25 +47572,59 @@ async function spawnCliBody(
   if (traexAutoModelRuntimeEligible()) {
     publishActiveRuntime({ model: cfg.model, reasoningEffort: cfg.reasoningEffort });
   }
-  // Write CLI PID marker so agent-facing subcommands (`botmux send`, etc.)
-  // can verify they were spawned inside a botmux session by walking the
-  // process tree and looking for a matching pid file in this directory.
-  const cliPid = backend.getChildPid?.();
+  const relayMayFrontPane = effectiveBackendType === 'tmux'
+    || (programStatusRelayLaunched && !actuallyReattachedPersistent);
+  const reattachedNativeRelay = actuallyReattachedPersistent ? pinnedNativeRelay : undefined;
+  const launchedLayerCount = (reattachedNativeRelay || (programStatusRelayLaunched && !actuallyReattachedPersistent) ? 1 : 0)
+    + (scopePayloadLauncherActive ? 1 : 0);
+  const unwrapLaunchLayers = (pid: number): UnwrappedLaunchLayers =>
+    unwrapBotmuxLaunchLayers(pid, {
+      relay: relayMayFrontPane,
+      ...(reattachedNativeRelay ? { probes: { isNativeStatusRelay: candidate => candidate === reattachedNativeRelay.relay.pid
+        && nativeStatusRelayWitnessStillLive(reattachedNativeRelay) } } : {}),
+    });
+  const launchPanePid = backend.getChildPid?.();
+  const initialLaunchLayers = launchPanePid && relayMayFrontPane ? unwrapLaunchLayers(launchPanePid) : undefined;
+  const expectsNativeRelay = !!reattachedNativeRelay || (programStatusRelayLaunched && !actuallyReattachedPersistent && nativeStatusRelayAvailable());
+  let sawNativeRelay = false;
+  const deferInitialRelayOwnership = (panePid: number | null | undefined, resolved?: UnwrappedLaunchLayers): boolean => {
+    sawNativeRelay ||= resolved?.nativeRelay !== undefined;
+    if (!sawNativeRelay && !expectsNativeRelay) return false;
+    deferredNativeRelayOwnership = { generation: spawnGeneration, panePid: panePid ?? undefined };
+    return true;
+  };
+  const needsRelayPayload = deferInitialRelayOwnership(launchPanePid, initialLaunchLayers);
+  if (!needsRelayPayload && deferredNativeRelayOwnership?.generation === spawnGeneration) deferredNativeRelayOwnership = undefined;
+  const cliPid = needsRelayPayload ? undefined : launchPanePid;
+  // Agent-facing subcommands use the marker to prove their process ancestry.
+  // A deferred relay's pane PID must never become that marker.
+  const writeStartupPidMarker = (pid: number): void => {
+    if (!process.env.SESSION_DATA_DIR) return;
+    const markersDir = join(process.env.SESSION_DATA_DIR, '.botmux-cli-pids');
+    try {
+      mkdirSync(markersDir, { recursive: true });
+      bindCliPidMarker(join(markersDir, String(pid)), pid);
+      log(`CLI PID marker written: ${pid}`);
+    } catch (err: any) {
+      log(`Failed to write CLI PID marker: ${err.message}`);
+    }
+  };
   // The gate reservation became a real runtime the moment the backend child
   // exists; attach it before any other post-spawn bookkeeping so a crash in
   // between still leaves a `running` record (never a silent `starting` leak).
   if (cliPid) attachTraexLeaseCli(cliPid);
   // A re-attached pane keeps the prompt it was launched with; follow it rather
   // than this init's delivery (a daemon upgrade or config edit since then).
-  if (actuallyReattachedPersistent && !cfg.adoptMode) {
-    const pane = paneReplyDeliveryFromProcessTree(cliPid, cfg.replyDeliveryLegacy ?? (cfg.replyDelivery === 'transcript' ? 'transcript' : 'send'));
+  const followReattachedPaneReplyDelivery = (pid: number | null | undefined): void => {
+    if (!actuallyReattachedPersistent || cfg.adoptMode) return;
+    const pane = paneReplyDeliveryFromProcessTree(pid, cfg.replyDeliveryLegacy ?? (cfg.replyDelivery === 'transcript' ? 'transcript' : 'send'));
     reattachedPaneReplyDelivery = pane;
     if (pane && pane !== (cfg.replyDelivery === 'transcript' ? 'transcript' : 'send')) {
       log(`[reply-delivery] re-attached pane was launched with replyDelivery=${pane} (init says ${cfg.replyDelivery ?? 'send'}); following the pane until the CLI is respawned`);
     }
-  } else {
-    reattachedPaneReplyDelivery = undefined;
-  }
+  };
+  reattachedPaneReplyDelivery = undefined;
+  if (!needsRelayPayload) followReattachedPaneReplyDelivery(cliPid);
   if (cfg.existingAppServerEndpoint !== undefined) {
     // The local `codex --remote` client does not own the selected rollout fd;
     // writeInput must accept only the explicitly bound remote thread in the
@@ -47038,20 +47632,13 @@ async function spawnCliBody(
     // filter (which would reject the correct App Server submission).
     (backend as PtyHandle).expectedCodexSessionId = cfg.cliSessionId;
   }
-  publishLocalProcessAttestation(
-    cliPid ?? undefined,
-    undefined,
-    { statuslineReattach: actuallyReattachedPersistent || cfg.adoptMode === true },
-  );
-  if (cliPid && process.env.SESSION_DATA_DIR) {
-    const markersDir = join(process.env.SESSION_DATA_DIR, '.botmux-cli-pids');
-    try {
-      mkdirSync(markersDir, { recursive: true });
-      bindCliPidMarker(join(markersDir, String(cliPid)), cliPid);
-      log(`CLI PID marker written: ${cliPid}`);
-    } catch (err: any) {
-      log(`Failed to write CLI PID marker: ${err.message}`);
-    }
+  if (!needsRelayPayload) {
+    publishLocalProcessAttestation(
+      cliPid ?? undefined,
+      undefined,
+      { statuslineReattach: actuallyReattachedPersistent || cfg.adoptMode === true },
+    );
+    if (cliPid) writeStartupPidMarker(cliPid);
   }
 
   // wrapperCli launcher (e.g. `aiden x claude`): the pid wired above is the
@@ -47073,7 +47660,8 @@ async function spawnCliBody(
   // BFS-descends through the wrapper by comm). session-id
   // MARKER inference is unaffected (the launcher-pid marker is still a valid
   // ancestor of an in-CLI `botmux send`, and the env fallback covers it too).
-  const applyResolvedCliPid = (realPid: number, label: string, launcherPid: number, expectedProcStart?: string): boolean => {
+  const applyResolvedCliPid = (realPid: number, label: string, launcherPid: number, expectedProcStart?: string,
+    statuslineReattach?: boolean, nativeStatusRelayWitness?: NativeStatusRelayWitness): boolean => {
     if (expectedProcStart && readProcessStartIdentity(realPid) !== expectedProcStart) return false;
     const observed = backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend;
     const previousCliPid = observed.cliPid;
@@ -47084,8 +47672,8 @@ async function spawnCliBody(
     // module-level bridgeCliPid and re-points to the real CLI's jsonl.
     bridgeCliPid = realPid;
     if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
-    const published = expectedProcStart
-      ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart })
+    const published = expectedProcStart || statuslineReattach || nativeStatusRelayWitness
+      ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach, nativeStatusRelayWitness })
       : publishLocalProcessAttestation(realPid);
     if (expectedProcStart && readProcessStartIdentity(realPid) !== expectedProcStart) {
       // The publisher refuses to substitute a replacement's birth. Roll back
@@ -47140,21 +47728,12 @@ async function spawnCliBody(
   };
   // The layers botmux puts in front of the CLI, outermost first: the OSC 7501
   // relay, then the owned session scope's sh supervisor (see the spawn block
-  // above). Neither identifies the CLI's open transcript or Claude's PID-keyed
-  // metadata, so both are unwrapped to the payload — the CLI itself, a sandbox
-  // wrapper or a wrapperCli launcher, whatever its comm. A fresh spawn knows
-  // which layers it launched and waits for each of them (the pane may still be
-  // the launch shell, the scope's systemd-run may not have forked yet); a pane
-  // re-attached after a daemon restart is recognised from its live argv alone.
+  // above). Neither owns the CLI's transcript or Claude's PID-keyed metadata.
+  // A fresh spawn waits for the layers it launched. A reattached native
+  // relay also needs mapped-image proof before its payload can be published.
   // Unwrapping only the relay of a relay → scope pane left every re-attached
   // Claude bound to the scope sh: no pid-state record, so the bridge could not
   // follow a /clear made before the restart and read the old transcript.
-  const relayMayFrontPane = effectiveBackendType === 'tmux'
-    || (programStatusRelayLaunched && !actuallyReattachedPersistent);
-  const launchedLayerCount = (programStatusRelayLaunched && !actuallyReattachedPersistent ? 1 : 0)
-    + (scopePayloadLauncherActive ? 1 : 0);
-  const unwrapLaunchLayers = (pid: number): UnwrappedLaunchLayers =>
-    unwrapBotmuxLaunchLayers(pid, { relay: relayMayFrontPane });
   // Under bwrap the payload is the sandbox supervisor and stays the pid for
   // session discovery. Tool processes descend from the CLI inside it, which
   // predates every turn, so the lineage proof needs the CLI leaf attested too.
@@ -47462,9 +48041,68 @@ async function spawnCliBody(
     resolveBehindWrapper(resolved.pid, panePid);
     attestSandboxedCliLeaf(resolved.pid, panePid);
   };
-  const startWrapperRealPidResolve = (panePid: number): void => {
-    let resolved = unwrapLaunchLayers(panePid);
-    if (resolved.layers.length >= launchedLayerCount) { bindLaunchPayload(resolved, panePid); return; }
+  const startWrapperRealPidResolve = (panePid: number, initial?: UnwrappedLaunchLayers): void => {
+    const relayOwnership = deferredNativeRelayOwnership?.generation === spawnGeneration ? deferredNativeRelayOwnership : undefined;
+    const backendAtStart = backend;
+    const paneBirth = relayOwnership && readProcessStartIdentity(panePid);
+    const paneStillCurrent = (): boolean => !!paneBirth && backend === backendAtStart
+      && cliSpawnGeneration === spawnGeneration && readProcessStartIdentity(panePid) === paneBirth
+      && (!reattachedNativeRelay || nativeStatusRelayWitnessStillLive(reattachedNativeRelay));
+    let loggedUnknown = false;
+    let resolved = relayOwnership || !initial ? unwrapLaunchLayers(panePid) : initial;
+    const canBind = (): boolean => {
+      if (!relayOwnership) return resolved.nativeRelay !== 'unverified' && resolved.layers.length >= launchedLayerCount;
+      sawNativeRelay ||= resolved.nativeRelay !== undefined;
+      if (resolved.nativeRelay === 'unverified' && !loggedUnknown) {
+        loggedUnknown = true;
+        log('[program-status] native relay image unverified; keeping the pane alive without CLI PID ownership. Drain it with the launch build before switching.');
+      }
+      return paneStillCurrent() && canBindDeferredRelayPayload(resolved, sawNativeRelay || !!reattachedNativeRelay, launchedLayerCount);
+    };
+    const bind = (): boolean => {
+      if (!canBind()) return false;
+      if (!relayOwnership) { bindLaunchPayload(resolved, panePid); return true; }
+      if (reattachedNativeRelay) {
+        if (!verifyNativeStatusRelayWitness(reattachedNativeRelay, nativeRelayOwner)) return false;
+        // The full route and mapped-image check can take time. Re-walk the
+        // chain before attesting the payload selected before that check.
+        const live = unwrapLaunchLayers(panePid);
+        if (live.pid !== resolved.pid || !canBindDeferredRelayPayload(live, true, launchedLayerCount)) return false;
+      }
+      const payloadBirth = readProcessStartIdentity(resolved.pid);
+      if (!payloadBirth || !paneStillCurrent() || deferredNativeRelayOwnership !== relayOwnership) return false;
+      // Only the receipt of this fresh managed creation can mint a durable
+      // witness. Existing or ambiguous panes keep the ordinary proof path.
+      const created = resolved.nativeRelay === 'verified' && !actuallyReattachedPersistent && !cfg.adoptMode
+        && programStatusRelayReceipt && backend instanceof TmuxPipeBackend
+        ? backend.getCreatedPaneIdentity() : undefined;
+      const witness = created?.panePid === panePid && programStatusRelayReceipt
+        && tmuxVersionAtLeast(resolveTmuxVersionAtSessionBoundary(), 3, 2)
+        ? captureNativeStatusRelayWitness(
+            { larkAppId: cfg.larkAppId, sessionId: cfg.sessionId, target: selectedBackend.persistentBackendTarget },
+            created, programStatusRelayReceipt,
+          )
+        : undefined;
+      if (!paneStillCurrent() || deferredNativeRelayOwnership !== relayOwnership) return false;
+      relayOwnership.payloadPid = resolved.pid;
+      applyResolvedCliPid(resolved.pid, resolved.layers.join(' → '), panePid, payloadBirth,
+        actuallyReattachedPersistent || cfg.adoptMode === true, witness);
+      if (readProcessStartIdentity(resolved.pid) !== payloadBirth) {
+        relayOwnership.payloadPid = undefined;
+        return false;
+      }
+      if (witness) {
+        cfg.nativeStatusRelayWitness = witness;
+        if (lastInitConfig?.sessionId === cfg.sessionId) lastInitConfig.nativeStatusRelayWitness = witness;
+      }
+      (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
+      writeStartupPidMarker(resolved.pid);
+      followReattachedPaneReplyDelivery(resolved.pid);
+      resolveBehindWrapper(resolved.pid, panePid);
+      attestSandboxedCliLeaf(resolved.pid, panePid);
+      return true;
+    };
+    if (bind()) return;
     // A launched layer is not observable yet. Keep discovering until it is;
     // the shared stale-backend fence (backend identity + the pane staying the
     // backend child) stops the loop on close or replacement. A scope payload
@@ -47473,15 +48111,15 @@ async function spawnCliBody(
       ...(scopePayloadLauncherActive ? { maxAttempts: Number.POSITIVE_INFINITY } : {}),
       findRealPid: (lp) => {
         resolved = unwrapLaunchLayers(lp);
-        return resolved.layers.length >= launchedLayerCount ? resolved.pid : null;
+        return canBind() ? resolved.pid : null;
       },
       getBackend: () => backend,
-      getChildPid: () => backend?.getChildPid?.(),
-      applyRealPid: () => bindLaunchPayload(resolved, panePid),
+      getChildPid: () => relayOwnership && !paneStillCurrent() ? null : backend?.getChildPid?.(),
+      applyRealPid: bind,
       schedule: (fn, ms) => { setTimeout(fn, ms); },
     });
   };
-  if (cliPid) startWrapperRealPidResolve(cliPid);
+  if (launchPanePid) startWrapperRealPidResolve(launchPanePid, initialLaunchLayers);
   if (cliPid) observeCursorCliSessionId(cliPid);
   if (cliPid) observeAntigravityCliSessionId(cliPid);
   observeZcodeCliSessionId();
@@ -47647,7 +48285,7 @@ async function spawnCliBody(
   // and reports "无法推断 session-id". Retry briefly (non-blocking — a sync wait
   // would lose zellij's initial render since node-pty doesn't buffer pre-listener
   // output) until the pid appears, then write the marker + wire claude-family pid.
-  if (!cliPid) {
+  if (!launchPanePid) {
     let attempts = 0;
     const latePidBackend = backend;
     const latePidGeneration = cliSpawnGeneration;
@@ -47661,20 +48299,18 @@ async function spawnCliBody(
       // publish markers, rewire ownership, or arm another timer past the fence.
       if (latePidExpired()) return;
       if (pid) {
+        const resolved = relayMayFrontPane ? unwrapLaunchLayers(pid) : undefined;
+        if ((resolved?.nativeRelay || expectsNativeRelay)
+          && (backend !== latePidBackend || cliSpawnGeneration !== latePidGeneration)) return;
+        if (deferInitialRelayOwnership(pid, resolved)) {
+          startWrapperRealPidResolve(pid, resolved);
+          return;
+        }
         publishLocalProcessAttestation(pid);
         // Backends that fork their pane asynchronously only expose the CLI pid
         // here; the gate reservation must not stay `starting` once it exists.
         if (cfg.cliId === 'traex') attachTraexLeaseCli(pid);
-        if (process.env.SESSION_DATA_DIR && !cliPidMarker) {
-          try {
-            const markersDir = join(process.env.SESSION_DATA_DIR, '.botmux-cli-pids');
-            mkdirSync(markersDir, { recursive: true });
-            bindCliPidMarker(join(markersDir, String(pid)), pid);
-            log(`CLI PID marker written (async): ${pid}`);
-          } catch (err: any) {
-            log(`Failed to write CLI PID marker (async): ${err.message}`);
-          }
-        }
+        if (!cliPidMarker) writeStartupPidMarker(pid);
         if (cliAdapterBindsOwnershipPid(cfg.cliId, claudeDataDir)) {
           const ownershipPid = unwrapLaunchLayers(pid).pid;
           const wiredPid = cfg.cliId === 'traex'
@@ -47697,7 +48333,7 @@ async function spawnCliBody(
         // wrapperCli under a late-pid backend (zellij): `pid` here is still the
         // LAUNCHER. Kick the descendant resolver so the bridge gets the real CLI
         // pid too (mirrors the synchronous path above). No-op for non-wrapperCli.
-        startWrapperRealPidResolve(pid);
+        startWrapperRealPidResolve(pid, resolved);
         observeCursorCliSessionId(pid, 'async');
         observeAntigravityCliSessionId(pid, 'async');
         return;
@@ -47745,13 +48381,15 @@ async function spawnCliBody(
     claimRetiredGenerationJournalEntries();
     // The pane's outermost process started with the CLI generation the
     // previous worker drove, before any of that generation's marks.
-    const liveCliStartedAtMs = actuallyReattachedPersistent && cliPid ? readProcessStartTime(cliPid) : undefined;
+    const liveCliStartedAtMs = actuallyReattachedPersistent && launchPanePid ? readProcessStartTime(launchPanePid) : undefined;
+    const verifiedRelayPayloadPid = deferredNativeRelayOwnership?.generation === spawnGeneration
+      ? deferredNativeRelayOwnership.payloadPid : undefined;
     startBridgeWatcher(claudeJsonl, {
       // A re-attached pane already has every launch layer, so the bridge reads
       // Claude's pid-state record BEFORE its baseline and starts on the
       // transcript Claude writes now, not the one the session id names (they
       // differ after a /clear or in-pane /resume made before the restart).
-      cliPid: cliPid ? unwrapLaunchLayers(cliPid).pid : undefined,
+      cliPid: needsRelayPayload ? verifiedRelayPayloadPid : cliPid ? unwrapLaunchLayers(cliPid).pid : undefined,
       cliCwd: bridgeCwd,
       mode: effectiveResume ? 'baseline-existing' : 'fresh-empty',
       dataDir: bridgeClaudeDataDir,
@@ -48757,6 +49395,12 @@ async function spawnCliBody(
     stopSessionMcpGatewayHost();
     const exitedTurnId = currentBotmuxTurnId;
     const exitedDispatchAttempt = currentBotmuxDispatchAttempt;
+    if (exitedTurnId !== undefined || exitedDispatchAttempt !== undefined) {
+      lastCliExitAttribution = {
+        ...(exitedTurnId !== undefined ? { turnId: exitedTurnId } : {}),
+        ...(exitedDispatchAttempt !== undefined ? { dispatchAttempt: exitedDispatchAttempt } : {}),
+      };
+    }
     // Fail closed for the ended backend generation's live-send authority. The
     // Node worker may stay alive for daemon-driven crash recovery, so its
     // generation-scoped policy authority remains valid until killCli() performs
@@ -49642,6 +50286,9 @@ async function restartCliProcess(
     onRespawnSettled?: (result: 'spawned' | 'failed' | 'superseded') => void;
   } = {},
 ): Promise<void> {
+  // Keep this attribution in the invocation closure, not in a shared mutable
+  // slot: overlapping/folded restart generations must never overwrite one another.
+  const launchNoticeAttribution = captureLaunchNoticeAttribution();
   let restartEpoch: number | undefined;
   let respawnSettled = false;
   const settleRespawn = (result: 'spawned' | 'failed' | 'superseded'): void => {
@@ -49877,6 +50524,7 @@ async function restartCliProcess(
               exactResumeSessionId: opts.exactResumeSessionId,
               restartCause: opts.restartCause,
               reuseExistingScratchTree: opts.preserveScratchTreeForRespawn,
+              launchNoticeAttribution,
             });
             if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
             if (traexAutoModelRuntimeEligible()) publishActiveRuntime({ model: restartCfg.model, reasoningEffort: restartCfg.reasoningEffort });
@@ -50094,6 +50742,9 @@ function replayWebTerminalAttachInput(ws: WebSocket, queue: WebAttachInput[], cp
       if (input.submits) invalidateHeldForLiteralWrite();
       try {
         cp.write(input.data);
+        if (input.submits && lastInitConfig?.cliId === 'claude-code') {
+          lastClaudeAttachSubmit = { generation: input.target.generation, atMs: Date.now() };
+        }
         wire.written(input.data, input.owner ?? Symbol('attach-writer'));
       } catch {
         if (wire.physicalPastePending || /\x1b\[20[01]~|\x9b20[01]~|(?:\x1b\[|\x9b)2(?:0[01]?)?$/.test(input.data)) {
@@ -50136,7 +50787,12 @@ function makeWebTerminalInputController(ws: WebSocket, auditUser: string | undef
         if (maySubmit) invalidateHeldForLiteralWrite();
         throw err;
       }
-      if (maySubmit && written !== false && written !== 'queued') invalidateHeldForLiteralWrite();
+      if (maySubmit && written !== false && written !== 'queued') {
+        invalidateHeldForLiteralWrite();
+        if (!countHuman && lastInitConfig?.cliId === 'claude-code') {
+          lastClaudeAttachSubmit = { generation: target.generation, atMs: Date.now() };
+        }
+      }
       return written;
     },
     audit: (_target, classified) => auditTerminalInput(auditUser, classified.data),
@@ -54775,8 +55431,11 @@ function publishLocalProcessAttestation(
     publishRelayCapability?: boolean;
     republishTurnOrigin?: boolean;
     expectedCliProcStart?: string;
+    nativeStatusRelayWitness?: NativeStatusRelayWitness;
   } = {},
 ): boolean {
+  if (typeof deferredNativeRelayOwnership !== 'undefined' && deferredNativeRelayOwnership.generation === cliSpawnGeneration
+    && (deferredNativeRelayOwnership.payloadPid === undefined || cliPid === deferredNativeRelayOwnership.panePid)) return false;
   const scope = workerSessionEventScope;
   const live = scope?.currentBinding(); const observer = scope?.contextBinding();
   if (lastInitConfig?.cliId === 'codex' && lastInitConfig.cliRuntime?.source === 'configured'
@@ -54889,6 +55548,7 @@ function publishLocalProcessAttestation(
     cliSpawnGeneration,
     ...(statuslineLaunchGen ? { statuslineLaunchGen } : {}),
     ...(opts.statuslineReattach ? { statuslineReattach: true } : {}),
+    ...(cliPid && cliProcStart && opts.nativeStatusRelayWitness ? { nativeStatusRelayWitness: opts.nativeStatusRelayWitness } : {}),
     ...(enginePid ? { enginePid } : {}),
     ...(engineProcStart ? { engineProcStart } : {}),
   });
@@ -55640,7 +56300,23 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // Mark it here before the CLI starts processing; late-attach is fine
           // because CodexBridgeQueue is path-agnostic until ingest discovers the
           // transcript file.
-          argvBridgeTurnId = codexBridgeMarkPendingTurn(effectiveInitialPrompt, preArgvTurnId, msg.dispatchAttempt);
+          const currentSpawnMarker = cursorSpawnDiscovery?.generation === cliSpawnGeneration
+            && cursorSpawnDiscovery.sessionId === sessionId ? cursorSpawnDiscovery.marker : undefined;
+          const argvMarkInput = cursorOpeningBridgeMarkInput({
+            logicalPrompt: effectiveInitialPrompt,
+            physicalPrompt: lastSpawnStructuredArgvPrompt ?? effectiveInitialPrompt,
+            spawnMarker: currentSpawnMarker,
+            backendType: effectiveBackendType,
+          });
+          argvBridgeTurnId = codexBridgeMarkPendingTurn(
+            effectiveInitialPrompt,
+            preArgvTurnId,
+            msg.dispatchAttempt,
+            argvEvidenceStartedAtMs,
+            undefined,
+            argvMarkInput.submittedMessage,
+            argvMarkInput.cursorInputMarker,
+          );
           if (argvBridgeTurnId) codexBridgeQueue.confirmPendingTurn(argvBridgeTurnId, undefined, msg.dispatchAttempt);
         }
         // Queue the initial prompt for flushPending (pure decision, unit-tested):
@@ -56275,6 +56951,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'cli_launch_notice_ack': {
+      // The daemon, not the send call, proves visible delivery. If the ACK was
+      // duplicated or arrived after this pending entry was replaced, ignoring
+      // it is safe: a later launch will report again and the daemon will ACK
+      // its already-delivered key without another user-visible post.
+      if (cliLaunchNoticesPending.delete(msg.key)) cliLaunchNoticesSent.add(msg.key);
+      break;
+    }
+
     case 'message': {
       if (fatalWorkerErrorPending) {
         // Preserve prior admission facts: a retry of an already accepted
@@ -56413,17 +57098,18 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         trustedController: msg.trustedController,
       });
       const activeTurnSnapshotForMessage = activeTurnAuthority.snapshot();
+      const queueAfterActiveTurn = msg.queueAfterActiveTurn === true || privateTurnBlocksSuccessor(msg.turnId);
       const promotedActivationDecision = typeof decidePromotedActivationMessageHandling === 'function'
         ? decidePromotedActivationMessageHandling({
             hasQueuedActivationToken: !!msg.queuedActivationToken,
-            explicitQueueAfterActiveTurn: msg.queueAfterActiveTurn === true,
+            explicitQueueAfterActiveTurn: queueAfterActiveTurn,
             reattachOpenTurnGate: typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate,
             remoteRunnerRecoveredTurnInFlight: typeof remoteRunnerRecoveredTurnInFlight === 'boolean' && remoteRunnerRecoveredTurnInFlight,
             activeTurnBlocks: messageActiveTurnBlocked,
             activeTurnStartedOnDifferentTurn: activeTurnSnapshotForMessage?.started === true
               && activeTurnSnapshotForMessage.turnId !== msg.turnId,
           })
-        : { queueAfterActiveTurn: msg.queueAfterActiveTurn === true, reason: 'none' as const };
+        : { queueAfterActiveTurn, reason: 'none' as const };
       const effectiveQueueAfterActiveTurn = promotedActivationDecision.queueAfterActiveTurn;
       if (!effectiveQueueAfterActiveTurn && messageActiveTurnBlocked) {
         if (ordinaryImTurnId) {
@@ -56784,6 +57470,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'codex_app_guide_queue':
     case 'codex_app_interrupt': {
       const socket = codexAppControlActiveSocket;
       const connection = socket && codexAppControlConnections.get(socket);
@@ -56792,7 +57479,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           || codexAppControlFatal || codexAppControlStopping || cliRestartInProgress || closeRequested
           || !lastInitConfig || !isCodexAppCliId(lastInitConfig.cliId) || lastInitConfig.adoptMode
           || connection.identity?.generation !== msg.generation
-          || !target || target.generation !== msg.generation || target.turnEpoch !== msg.turnEpoch) {
+          || !target || target.generation !== msg.generation || target.turnEpoch !== msg.turnEpoch
+          || (msg.type === 'codex_app_guide_queue' && target.guide?.tailId !== msg.tailId)) {
         send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         break;
       }
@@ -56805,10 +57493,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       const timer = setTimeout(fail, 9_000);
       timer.unref();
       codexAppInterruptRequests.set(msg.requestId, { socket, timer });
-      socket.write(`${encodeCodexAppControlInterrupt({
-        sessionId: lastInitConfig.sessionId, generation: msg.generation, challenge: connection.challenge,
-        requestId: msg.requestId, turnEpoch: msg.turnEpoch,
-      })}\n`, error => {
+      const command = { sessionId: lastInitConfig.sessionId, generation: msg.generation, challenge: connection.challenge,
+        requestId: msg.requestId, turnEpoch: msg.turnEpoch };
+      const wire = msg.type === 'codex_app_guide_queue'
+        ? encodeCodexAppControlGuide({ ...command, tailId: msg.tailId }) : encodeCodexAppControlInterrupt(command);
+      socket.write(wire + '\n', error => {
         if (error) fail();
       });
       break;
@@ -58353,9 +59042,9 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
       const reject = () => {
         if (msg.type === 'cancel_queued_turn') send({ type: 'queued_turn_cancel_result', requestId: msg.requestId, turnId: msg.turnId, status: 'restart_required' });
         if (msg.type === 'interrupt_turn') send({ type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn' });
-        if (msg.type === 'codex_app_interrupt') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         if (msg.type === 'atomcode_effort') send({ type: 'atomcode_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'atomcode_config') send({ type: 'atomcode_config_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'codex_app_interrupt' || msg.type === 'codex_app_guide_queue') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         if (msg.type === 'restart' && msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
         // codex_app_btw is rejected here, before handleContractDaemonMessage
         // creates its pending/timeout, so the feature's own failure path never

@@ -121,7 +121,9 @@ describe('readComm', () => {
     expect(comm).not.toContain('/');
     // The child is `process.execPath`: Node on vitest, bun on `bun test`.
     // Linux `/proc/<pid>/comm` is the short name of whichever runtime we spawned.
-    expect(comm).toMatch(/^(node|bun)/i);
+    // Node 24+ names its main thread MainThread; Bun and older Node use the
+    // executable's short name.
+    expect(comm).toMatch(/^(node|bun|MainThread)/i);
   });
 
   it('对不存在的 PID 返回 undefined', () => {

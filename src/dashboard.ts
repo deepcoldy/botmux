@@ -1,5 +1,7 @@
 import { parseByteRange } from './core/decision-board/files.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
+import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
+import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
@@ -224,7 +226,7 @@ import { modelCatalogProbeContext } from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { hostLocalTimeZone, scheduleTimeZone } from './utils/timezone.js';
 import {
   buildDashboardUrls,
@@ -439,7 +441,7 @@ import { repairOpenPlatformRedirects } from './setup/open-platform-redirect-repa
 import { VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES } from './setup/verify-permissions.js';
 import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAEX_RECOMMENDED_REF } from './setup/ensure-herdr-integrations.js';
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
-import { parseDashboardImageUploads } from './core/dashboard-images.js';
+import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
@@ -601,6 +603,7 @@ const wecom = new WecomDashboard({
   isAuthSessionLive: terminalAuthSessionLive,
   dashboardPort: () => boundDashboardPort,
 });
+const dingtalk = new DingtalkDashboard();
 const terminalControl = new TerminalControlManager({
   secret: SECRET,
   audit: dashboardControlAudit,
@@ -2365,7 +2368,10 @@ const daemonInternalApi = createDaemonInternalApi({
   getSessions: () => aggregator.getSessions(),
   getSchedules: () => aggregator.getSchedules(),
   resolveDashboardSettings,
-  buildGroupsMatrix: () => groupsMatrixSnapshot.get(),
+  buildGroupsMatrix: async () => {
+    const { chats, bots } = await groupsMatrixSnapshot.get();
+    return { chats, bots };
+  },
   settingsApplierDeps: settingsWriteApplierDeps,
   groupsActionDeps,
   proxyToDaemon,
@@ -3880,6 +3886,7 @@ async function createLifecycleGroupForWebhook(
  */
 async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   const out = new Map<string, any>();
+  const unread = new Set<string>();
   const cliIds = configuredCliIds();
   const onlineBots = [...registry.list()]
     .map(b => withConfiguredCliId(b, cliIds))
@@ -3887,9 +3894,20 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   await Promise.all(onlineBots.map(async d => {
     try {
       const r = await fetchDaemonIpc(d.ipcPort, '/api/groups');
-      if (!r.ok) return;
-      const j = await r.json() as { chats?: any[] };
-      for (const c of j.chats ?? []) {
+      if (!r.ok) {
+        unread.add(d.larkAppId);
+        return;
+      }
+      const j = await r.json() as { chats?: any[] } | null;
+      if (!Array.isArray(j?.chats)) {
+        unread.add(d.larkAppId);
+        return;
+      }
+      for (const c of j.chats) {
+        if (typeof c?.chatId !== 'string' || !c.chatId.trim()) {
+          unread.add(d.larkAppId);
+          continue;
+        }
         const {
           oncallChat,
           defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort,
@@ -3944,7 +3962,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
         }
         out.set(c.chatId, cur);
       }
-    } catch { /* skip offline daemons silently — best-effort */ }
+    } catch { unread.add(d.larkAppId); }
   }));
   for (const c of out.values()) {
     const present = new Set<string>(c.memberBots.map((mb: any) => mb.larkAppId));
@@ -3975,7 +3993,8 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   // 派生飞书后台深链 host；冷缓存 / 缺配置时前端 normalizeBrand 兜底 feishu。
   const brandByAppId = configuredBrands();
   const bots = onlineBots.map(d => botSummaryPayload({ ...d, brand: brandByAppId.get(d.larkAppId) }));
-  return { chats, bots };
+  const unavailableBotIds = onlineBots.filter(bot => unread.has(bot.larkAppId)).map(bot => bot.larkAppId);
+  return { chats, bots, ...(unavailableBotIds.length ? { unavailableBotIds } : {}) };
 }
 
 /**
@@ -4201,6 +4220,12 @@ function loadBotConfigsAllowMissingDefault(): BotConfig[] {
 
 function loadBotConfigsSafe(): BotConfig[] {
   try { return loadBotConfigs(); } catch { return []; }
+}
+
+function dashboardProbeBotConfig(appId: string | undefined): BotConfig | undefined {
+  if (!appId) return undefined;
+  try { return getBot(appId).config; }
+  catch { return loadBotConfigsSafe().find(bot => bot.larkAppId === appId); }
 }
 
 function botsReferencingPack(packId: string, bots: BotConfig[]): Array<{ larkAppId: string; botName: string }> {
@@ -4498,6 +4523,7 @@ const server = createServer(async (req, res) => {
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    if (url.pathname.startsWith('/api/dingtalk/')) res.setHeader('Cache-Control', 'no-store');
 
     // Loopback self-identification (no auth): echoes this process's nonce so the
     // post-bind shadow check (listen-with-probe verifyBound) can distinguish our
@@ -4810,6 +4836,12 @@ const server = createServer(async (req, res) => {
       activeToken,
       publicReadOnly,
     });
+    // Private platform diagnostics have a JSON 403 gate even when the generic
+    // Dashboard would redirect/401 a public or Workbench-only viewer.
+    if (url.pathname.startsWith('/api/dingtalk/')
+      && !(legacyAuthed && requestIdentity?.kind === 'legacy-dashboard')) {
+      return jsonRes(res, 403, { error: 'dingtalk_host_admin_required' });
+    }
     // `authed` is the HOST MANAGEMENT capability: the local management cookie, or
     // a platform co-manager the platform granted `dashboard:manage`. It is still
     // NOT "any valid Workbench/platform identity" — H5 authentication cannot widen
@@ -4939,7 +4971,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/workbench/capabilities') {
       return jsonRes(res, 200, {
         ok: true,
-        capabilities: projectWorkbenchOperationCapabilities(requestIdentity),
+        capabilities: { ...projectWorkbenchOperationCapabilities(requestIdentity),
+          ...(requestIdentity?.kind === 'feishu-h5' && requestIdentity.principalUnionId ? { canRequestGuidance: true } : {}),
+        },
       });
     }
 
@@ -5063,6 +5097,25 @@ const server = createServer(async (req, res) => {
         csrfValid: () => true,
       });
       if (handled) return;
+    }
+    if (url.pathname.startsWith('/api/dingtalk/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      const csrfValid = req.method === 'GET'
+        || Boolean(hostAdmin && requestIdentity && enforceControlCsrf(req, res, requestIdentity));
+      if (!csrfValid) return; // enforceControlCsrf already wrote the no-store denial.
+      await dingtalk.handleConnectionsApi(req, res, url, {
+        hostAdmin, csrfValid,
+        readBody: async () => {
+          try { return await readJsonBody(req, 64 * 1024); }
+          catch (error) {
+            throw new DingtalkDashboardError(
+              error instanceof DashboardJsonBodyTooLargeError ? 413 : 400,
+              error instanceof DashboardJsonBodyTooLargeError ? 'dingtalk_body_too_large' : 'dingtalk_invalid_json',
+            );
+          }
+        },
+      });
+      return;
     }
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
@@ -5372,11 +5425,13 @@ const server = createServer(async (req, res) => {
       // WeCom sessions to read and both provider fields are omitted: a Feishu-only deployment
       // gets exactly the pre-WeCom body.
       const wecomConnections = hostAdmin ? wecom.connectionCount() : 0;
+      const dingtalkConnections = hostAdmin ? dingtalk.connectionCount() : 0;
       const privateSnapshot = wecomConnections > 0 ? await wecom.sessionSnapshot() : { sessions: [], complete: false };
       const merged = wecom.mergeSessionSnapshot<Record<string, unknown> & { sessionId: string }>(aggregator.getSessions(), hostAdmin, privateSnapshot);
       const providerFields = {
         ...(merged.wecomSessionIds ? { wecomSessionIds: merged.wecomSessionIds } : {}),
         ...(wecomConnections > 0 ? { wecomConnectionCount: wecomConnections } : {}),
+        ...(dingtalkConnections > 0 ? { dingtalkConnectionCount: dingtalkConnections } : {}),
       };
       const rows=merged.sessions;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
@@ -5648,7 +5703,9 @@ const server = createServer(async (req, res) => {
       const latest = latestResult.value;
       let configuredUpdateTargets: ReturnType<typeof selectCodexRuntimeUpdateTargets> = [];
       try {
-        configuredUpdateTargets = await resolveDashboardRuntimeUpdateTargets(loadBotConfigsAllowMissingDefault());
+        configuredUpdateTargets = await resolveDashboardRuntimeUpdateTargets(
+          loadBotConfigsAllowMissingDefault(), undefined, readBuiltinCodexUpdateSource,
+        );
       } catch {
         // Config unreadable or an adapter unavailable: fail closed and hide
         // persisted badges whose continued relevance cannot be established.
@@ -6799,12 +6856,8 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
       const appId = url.searchParams.get('bot')?.trim();
-      let botConfig: BotConfig | undefined;
-      try {
-        botConfig = appId ? getBot(appId).config ?? loadBotConfigs().find(bot => bot.larkAppId === appId) : undefined;
-      } catch {
-        botConfig = undefined;
-      }
+      const botConfig = dashboardProbeBotConfig(appId);
+      if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
       const refresh = url.searchParams.get('refresh') === '1';
       const response = await cliAvailabilityResponse(key, botConfig, process.env, undefined, undefined, { refresh });
       return jsonRes(res, response.statusCode, response.body);
@@ -6820,14 +6873,8 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
       const appId = url.searchParams.get('bot')?.trim() || undefined;
-      let botConfig: BotConfig | undefined;
-      try {
-        botConfig = appId
-          ? getBot(appId).config ?? loadBotConfigs().find(bot => bot.larkAppId === appId)
-          : undefined;
-      } catch {
-        botConfig = undefined;
-      }
+      const botConfig = dashboardProbeBotConfig(appId);
+      if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
       const probeContext = modelCatalogProbeContext(key, botConfig, process.env);
       const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
       const body = await buildModelChoicesResponse(key, {
@@ -7351,6 +7398,23 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/private-guidance$/))) {
+      const operatorUnionId = requestIdentity?.kind === 'feishu-h5' ? requestIdentity.principalUnionId : undefined;
+      if (!requestIdentity || (!authed && !operatorUnionId)) return jsonRes(res, 403, { error: '值班管理身份才能访问' });
+      if (!enforceControlCsrf(req, res, requestIdentity)) return;
+      const sid = decodeURIComponent(m[1]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { error: 'unknown_session' });
+      const { op, text, images, attachments, revision, turnId, target, allowPublish } = (await readJsonBody(req, allowOwnerActor ? DASHBOARD_IMAGE_JSON_LIMIT : 48_000) ?? {}) as Record<string, unknown>;
+      if ((op === 'append' || op === 'guide' || op === 'publish-answer') && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/private-guidance`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, text, images, attachments, revision, turnId, target, allowPublish, ...(authed ? {} : { operatorUnionId }) }),
+      });
+      res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(await upstream.text());
+      return;
+    }
+
     // 会话历史（飞书消息实时拉取）。不在公开读白名单 → 只读访客 401。
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history$/))) {
       const sid = decodeURIComponent(m[1]);
@@ -7390,6 +7454,7 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const mid = decodeURIComponent(m[2]);
       const rkey = decodeURIComponent(m[3]);
+      if (mid.startsWith('duty-image-') && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
       const upstream = await proxyToDaemon(
@@ -7894,6 +7959,7 @@ const server = createServer(async (req, res) => {
       return jsonRes(res, 200, {
         chats: authed ? authenticatedChats : redactGroupsForPublic(matrix.chats),
         bots: matrix.bots,
+        ...(authed && matrix.unavailableBotIds ? { unavailableBotIds: matrix.unavailableBotIds } : {}),
       });
     }
 

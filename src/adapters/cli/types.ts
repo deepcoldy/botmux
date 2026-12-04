@@ -211,13 +211,21 @@ export interface WorkspaceTrustOutcome {
 /** How the most recent buildArgs() adapted to the installed CLI, worth telling
  *  the user once (they can fix it by upgrading). */
 export interface CliLaunchNotice {
-  kind: 'flag_needs_newer_cli';
+  kind: 'flag_needs_newer_cli' | 'opencode_auto_needs_newer_cli';
   /** The option left out of the launch. */
   flag: string;
   /** Installed version. */
   version: string;
   /** First version that accepts `flag`. */
   minVersion: string;
+}
+
+/** A launch that actually used a previously gated option and can therefore
+ * settle older, still-unseen launch notices for that same option. */
+export interface CliLaunchResolution {
+  kind: 'opencode_auto_needs_newer_cli';
+  flag: string;
+  version: string;
 }
 
 /** Options for {@link CliAdapter.detectModels}. */
@@ -252,6 +260,10 @@ export interface CliAdapter {
   /** Notice for the launch the latest buildArgs() produced; undefined when the
    *  launch is the adapter's normal one. */
   launchNotice?(): CliLaunchNotice | undefined;
+
+  /** Latest buildArgs actually injected a previously gated option. Undefined
+   * for unknown versions, disabled bypass and every non-OpenCode adapter. */
+  launchResolution?(): CliLaunchResolution | undefined;
 
   /** Controls whether BotMux uses its routing/session XML envelope or the
    *  non-command service-user envelope. The latter preserves the original
@@ -398,6 +410,11 @@ export interface CliAdapter {
     cliVersion?: string;
     /** True when attaching to an existing process; its version may differ from the installation. */
     reattach?: boolean;
+    /** CLI version recorded when the surviving persistent pane was originally launched.
+     *  Distinct from `cliVersion` (the currently installed binary on disk), so adapters
+     *  can safely keep capabilities proven for the running process across worker reattaches
+     *  without assuming an upgraded installation applies to an older surviving pane. */
+    reattachCliVersion?: string;
     /** Codex App only: restricted local browser extension bridge. */
     codexBrowser?: import('../../core/codex-browser-config.js').CodexBrowserConfig;
     /** Codex-family only: when true (default from the global `bypassCodexHookTrust`
@@ -467,6 +484,22 @@ export interface CliAdapter {
     /** Project trust state from session context if resolved. */
     projectTrusted?: boolean;
   }): string[];
+
+  /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
+   *  outcome is known. buildArgs() runs before the backend spawn and decides
+   *  from the predicted reattach flag; a backend may downgrade a predicted
+   *  reattach to a fresh spawn (e.g. a missing Zellij session), in which case
+   *  the live process runs the on-disk CLI version rather than the persisted
+   *  launch version. The worker calls this with the real `isReattach` result
+   *  before any input is written. Adapters without launch-capability caching
+   *  omit it. */
+  applySpawnOutcome?(outcome: {
+    reattach: boolean;
+    /** Currently installed/probed CLI version of the freshly spawned process. */
+    cliVersion?: string;
+    /** Persisted version of the originally launched surviving pane (reattach). */
+    reattachCliVersion?: string;
+  }): void;
 
   /** Adapter-specific chance to rewrite the first prompt before buildArgs sees
    *  it. Used for CLIs that support file positional args for long prompts: the
