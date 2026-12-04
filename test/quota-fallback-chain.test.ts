@@ -36,7 +36,7 @@ describe('quotaFallbackChain config', () => {
 
   it('keeps a non-default switch notice destination and drops the default one', () => {
     const steps = [{ cliId: 'traex', model: 'GPT-6.1-Sol' }];
-    for (const notice of ['owner_dm', 'off'] as const) {
+    for (const notice of ['owner-dm', 'off'] as const) {
       expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice }, CLAUDE_BOT))
         .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps, notice } });
     }
@@ -73,7 +73,7 @@ describe('quotaFallbackChain config', () => {
       process.env.BOTS_CONFIG = path;
       writeFileSync(path, JSON.stringify([
         { larkAppId: 'cli_chainnotice', larkAppSecret: 'fixture', cliId: 'claude-code',
-          quotaFallbackChain: { enabled: true, steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }], notice: 'owner-dm' } },
+          quotaFallbackChain: { enabled: true, steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }], notice: 'owner_dm' } },
       ]));
       expect(loadBotConfigs().map(bot => bot.quotaFallbackChain)).toEqual([
         { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }] },

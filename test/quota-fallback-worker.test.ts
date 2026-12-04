@@ -573,7 +573,7 @@ describe('same-bot quota fallback chain wiring', () => {
 
   it('marks a rate limit without a provider reset time as transient', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
-    const chain = vi.fn(() => true);
+    const chain = vi.fn((..._args: any[]) => true);
     setupChain(sessionReply, chain);
     const worker = fakeWorker();
     const ds = makeDs({ worker, workerPort: 9999 });
@@ -586,6 +586,26 @@ describe('same-bot quota fallback chain wiring', () => {
     await flush();
 
     expect(chain.mock.calls[0]![1]).toMatchObject({ kind: 'rate', transient: true });
+    // No owner DM wired: the switch must see that and keep its own fallback.
+    expect(chain.mock.calls[0]![1].notifyOwner).toBeUndefined();
+  });
+
+  it('passes no owner DM on a TraeX quota terminal when the daemon wired none', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    const chain = vi.fn((..._args: any[]) => true);
+    setupChain(sessionReply, chain);
+    const worker = fakeWorker();
+    const ds = makeDs({ worker, workerPort: 9999 });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: TURN,
+      status: 'failed', errorCode: 'traex_usage_limit_exceeded',
+    });
+    await flush();
+
+    expect(chain).toHaveBeenCalledTimes(1);
+    expect(chain.mock.calls[0]![1].notifyOwner).toBeUndefined();
   });
 
   it('keeps the existing notice and handoff when the chain declines', async () => {

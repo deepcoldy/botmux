@@ -669,8 +669,8 @@ describe('quota fallback chain switch', () => {
       expect(notifyOwner).not.toHaveBeenCalled();
     });
 
-    it('sends the switch notice only to the owner by DM with owner_dm', async () => {
-      registerWithNotice('owner_dm');
+    it('sends the switch notice only to the owner by DM with owner-dm', async () => {
+      registerWithNotice('owner-dm');
       const ds = makeDs({}, { title: '登录页报错' });
       activeDs = ds;
       const { reply, notifyOwner, args } = withOwnerDm(ds);
@@ -684,9 +684,9 @@ describe('quota fallback chain switch', () => {
       expect(notifyOwner.mock.calls[0]![0]).toContain('登录页报错');
     });
 
-    it('sends the same-CLI retry notice only to the owner with owner_dm', () => {
+    it('sends the same-CLI retry notice only to the owner with owner-dm', () => {
       vi.useFakeTimers();
-      registerWithNotice('owner_dm');
+      registerWithNotice('owner-dm');
       const ds = makeDs();
       activeDs = ds;
       ds.session.lastFailedTurn = { turnId: TURN, failedAt: '2026-11-24T00:00:00.000Z', limitedSnapshot: true };
@@ -710,8 +710,42 @@ describe('quota fallback chain switch', () => {
       expect(notifyOwner).not.toHaveBeenCalled();
     });
 
-    it('keeps the topic quiet with owner_dm when no owner channel is wired', async () => {
-      registerWithNotice('owner_dm');
+    it('names the session by its id in the owner DM when it has no title', async () => {
+      registerWithNotice('owner-dm');
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner.mock.calls[0]![0]).toMatch(/^会话「sess-cha」\n🔄 /);
+    });
+
+    it('keeps notices in the topic when the session is the owner\'s own 1:1 chat', async () => {
+      registerWithNotice('owner-dm');
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: 'ou_owner' });
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(notifyOwner).not.toHaveBeenCalled();
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
+    });
+
+    it('still DMs the owner from another person\'s 1:1 chat', async () => {
+      registerWithNotice('owner-dm');
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: HUMAN });
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the topic quiet with owner-dm when no owner channel is wired', async () => {
+      registerWithNotice('owner-dm');
       const ds = makeDs();
       activeDs = ds;
       const { reply, args } = trigger(ds);
@@ -721,7 +755,7 @@ describe('quota fallback chain switch', () => {
       expect(reply).not.toHaveBeenCalled();
     });
 
-    it.each(['owner_dm', 'off'])('still asks in the topic for a resend when the switch fails (%s)', async notice => {
+    it.each(['owner-dm', 'off'])('still asks in the topic for a resend when the switch fails (%s)', async notice => {
       registerWithNotice(notice);
       forkWorkerMock.mockImplementation(() => false);
       const ds = makeDs();

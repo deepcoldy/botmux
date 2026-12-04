@@ -23,11 +23,11 @@ export interface QuotaFallbackChainStep {
 
 /**
  * Where the chain's progress notices (same-CLI retry, switched) go.
- * `thread` (default): the session's topic; `owner_dm`: a DM to the bot owner
+ * `thread` (default): the session's topic; `owner-dm`: a DM to the bot owner
  * only; `off`: log only. A failed switch still asks the topic for a resend.
  */
-export type QuotaFallbackNotice = 'thread' | 'owner_dm' | 'off';
-export const QUOTA_FALLBACK_NOTICES: readonly QuotaFallbackNotice[] = ['thread', 'owner_dm', 'off'];
+export type QuotaFallbackNotice = 'thread' | 'owner-dm' | 'off';
+export const QUOTA_FALLBACK_NOTICES: readonly QuotaFallbackNotice[] = ['thread', 'owner-dm', 'off'];
 
 export interface QuotaFallbackChainConfig {
   enabled: true;
@@ -88,7 +88,7 @@ export function normalizeQuotaFallbackChainConfig(
     && !QUOTA_FALLBACK_NOTICES.includes(value.notice as QuotaFallbackNotice)
     ? `quotaFallbackChain.notice must be one of ${QUOTA_FALLBACK_NOTICES.join(', ')}; using thread`
     : undefined;
-  const notice = value.notice === 'owner_dm' || value.notice === 'off' ? value.notice : undefined;
+  const notice = value.notice === 'owner-dm' || value.notice === 'off' ? value.notice : undefined;
 
   if (!Array.isArray(value.steps) || value.steps.length === 0) {
     return { error: 'quotaFallbackChain.steps must contain at least one step' };

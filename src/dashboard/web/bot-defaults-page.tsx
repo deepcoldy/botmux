@@ -3092,7 +3092,7 @@ function QuotaFallbackSection(props: { bot: BotDefaultsRow; bots: BotDefaultsRow
 }
 
 type QuotaFallbackChainStepDraft = { cliId: string; model: string };
-type QuotaFallbackChainNotice = 'thread' | 'owner_dm' | 'off';
+type QuotaFallbackChainNotice = 'thread' | 'owner-dm' | 'off';
 
 function quotaFallbackChainDraft(config: BotDefaultsRow['quotaFallbackChain']): QuotaFallbackChainStepDraft[] {
   const steps = config?.steps.map(step => ({ cliId: step.cliId, model: step.model ?? '' })) ?? [];
@@ -3281,7 +3281,7 @@ export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState
           disabled={busy || !enabled}
           options={[
             { value: 'thread', label: tr('botDefaults.quotaFallbackChainNoticeThread') },
-            { value: 'owner_dm', label: tr('botDefaults.quotaFallbackChainNoticeOwnerDm') },
+            { value: 'owner-dm', label: tr('botDefaults.quotaFallbackChainNoticeOwnerDm') },
             { value: 'off', label: tr('botDefaults.quotaFallbackChainNoticeOff') },
           ]}
           onChange={setNotice}

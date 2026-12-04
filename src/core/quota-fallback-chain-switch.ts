@@ -23,7 +23,7 @@ import type { CliId } from '../adapters/cli/types.js';
 import type { CliTurnPayload, LarkAttachment, Session, SessionCliLaunchSnapshotV1, TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
-import { getBot } from '../bot-registry.js';
+import { getBot, getOwnerOpenId } from '../bot-registry.js';
 import * as sessionStore from '../services/session-store.js';
 import { resolveSessionTranscriptPath, type TranscriptKind } from '../services/transcript-resolver.js';
 import { cancelOrdinaryTurnRecoveryForUserInput } from '../services/ordinary-turn-recovery.js';
@@ -83,7 +83,7 @@ export interface QuotaFallbackChainTrigger {
   worker: ChildProcess;
   /** Topic reply routed to the interrupted turn. */
   reply: (text: string) => Promise<unknown>;
-  /** DM to the bot's current owner, used when the chain's `notice` is `owner_dm`. */
+  /** DM to the bot's current owner, used when the chain's `notice` is `owner-dm`. */
   notifyOwner?: (text: string) => Promise<unknown>;
   /** The limit's usual handling, run when the switch does not start. */
   fallThrough?: () => void;
@@ -453,6 +453,13 @@ function scheduleSameCliRetry(ds: DaemonSession, trigger: QuotaFallbackChainTrig
   ds.quotaFallbackChainRetries = retry;
 }
 
+/** The session is the bot owner's own 1:1 chat, so its topic already is the owner DM. */
+function isOwnerDirectChat(ds: DaemonSession, callerOpenId: string | undefined): boolean {
+  if ((ds.chatType ?? ds.session.chatType) !== 'p2p') return false;
+  const owner = getOwnerOpenId(ds.larkAppId);
+  return Boolean(owner) && (ds.session.ownerOpenId === owner || callerOpenId === owner);
+}
+
 /**
  * Synchronous gate for a limit edge. Returns true when the chain owns this
  * limit, so the caller must not post the pause notice or hand the topic to a
@@ -478,14 +485,16 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
   // Progress notices follow the bot's `notice` setting; the switch itself is unchanged.
   const notice = getBot(ds.larkAppId).config.quotaFallbackChain?.notice ?? 'thread';
   const progress = (text: string): void => {
-    if (notice === 'thread') return reply(text);
+    if (notice === 'thread' || isOwnerDirectChat(ds, plan.caller.requestUserOpenId)) return reply(text);
     if (notice === 'off' || !trigger.notifyOwner) {
       logger.info(`${tagged}: notice not posted (notice=${notice}): ${text}`);
       return;
     }
-    const title = ds.session.title?.trim();
-    const dm = title ? `${t('worker.quota_chain.owner_dm_context', { title }, locale)}\n${text}` : text;
-    trigger.notifyOwner(dm).catch(error => {
+    const label = ds.session.title?.trim() || ds.session.sessionId.slice(0, 8);
+    const dm = `${t('worker.quota_chain.owner_dm_context', { title: label }, locale)}\n${text}`;
+    trigger.notifyOwner(dm).then(sent => {
+      if (sent === false) logger.warn(`${tagged}: no owner to DM, notice dropped (${text.slice(0, 60)})`);
+    }, error => {
       logger.warn(`${tagged}: owner notice failed (${text.slice(0, 60)}): ${error instanceof Error ? error.message : String(error)}`);
     });
   };

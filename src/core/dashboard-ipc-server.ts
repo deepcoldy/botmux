@@ -13630,6 +13630,10 @@ ipcRoute('PUT', '/api/bot-quota-fallback-chain', requireBoundBot(async (req, res
   if (body.enabled === true && !normalized.config) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_quota_fallback_chain', reason: normalized.error });
   }
+  // bots.json tolerates an unknown notice at load; a dashboard write must not store a typo silently.
+  if ('warning' in normalized && normalized.warning) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_quota_fallback_chain', reason: normalized.warning });
+  }
   const config = normalized.config ?? null;
   try {
     const result = await rmwBotEntry(cachedLarkAppId, entry => {

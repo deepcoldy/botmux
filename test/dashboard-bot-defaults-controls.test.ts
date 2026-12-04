@@ -89,14 +89,14 @@ describe('QuotaFallbackChainSection', () => {
 
   it('keeps the switch notice destination on save and lets it be changed', async () => {
     const h = renderSection({
-      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }], notice: 'owner_dm' },
+      quotaFallbackChain: { enabled: true, kinds: ['usage', 'rate'], steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }], notice: 'owner-dm' },
     });
     const notice = () => h.root.findAll(node => node.props.dataInput === 'quotaFallbackChainNotice')[0]!;
-    expect(notice().props.value).toBe('owner_dm');
-    expect(notice().props.options.map((o: any) => o.value)).toEqual(['thread', 'owner_dm', 'off']);
+    expect(notice().props.value).toBe('owner-dm');
+    expect(notice().props.options.map((o: any) => o.value)).toEqual(['thread', 'owner-dm', 'off']);
 
     await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
-    expect(h.saves().at(-1)!.body).toMatchObject({ notice: 'owner_dm' });
+    expect(h.saves().at(-1)!.body).toMatchObject({ notice: 'owner-dm' });
 
     await act(async () => { notice().props.onChange('off'); });
     await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });

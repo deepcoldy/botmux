@@ -720,7 +720,7 @@ export type BotDefaultsRow = {
     enabled: true;
     kinds: Array<'usage' | 'rate'>;
     steps: Array<{ cliId: string; model?: string }>;
-    notice?: 'owner_dm' | 'off';
+    notice?: 'owner-dm' | 'off';
   } | null;
   online?: boolean;
   startupBlocked?: {
