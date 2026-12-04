@@ -176,6 +176,32 @@ let providerFileUploadSequence = 0;
   }
   return { data, status: 200, statusText: 'OK', headers: {}, config };
 };
+if (process.env.BOTMUX_TEST_DUTY_PUBLICATION_IPC === '1') {
+  __setLoopbackTransportForTests(async (url, init) => {
+    const target = new URL(url);
+    if (!target.pathname.endsWith('/duty-publication')) throw new Error(`Unexpected duty IPC route: ${target.pathname}`);
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : {};
+    console.log('CAPTURE_DUTY_IPC=' + JSON.stringify({ path: target.pathname, body }));
+    const session = {
+      larkAppId: process.env.BOTMUX_LARK_APP_ID!, sessionId: process.env.BOTMUX_SESSION_ID!,
+      cliId: 'claude-code', chatId: 'oc_test',
+    } as any;
+    const {
+      recordAgentGuidancePublication,
+      recordAgentGuidancePublicationAttempt,
+    } = await import('../../src/services/private-guidance.js');
+    if (body.op === 'begin') {
+      const result = recordAgentGuidancePublicationAttempt(process.env.SESSION_DATA_DIR!, session, body.expectedTurnId, {
+        uuid: body.uuid, textHash: body.textHash, source: 'agent',
+      });
+      return new Response(JSON.stringify(result.found ? { ok: true, published: result.published } : { ok: false, error: 'not_found' }), {
+        status: result.found ? 200 : 404, headers: { 'content-type': 'application/json' },
+      });
+    }
+    const recorded = recordAgentGuidancePublication(process.env.SESSION_DATA_DIR!, session, body.expectedTurnId, body.messageId, body.uuid);
+    return new Response(JSON.stringify({ ok: recorded }), { status: recorded ? 200 : 404, headers: { 'content-type': 'application/json' } });
+  });
+}
 if (process.env.BOTMUX_TEST_DURABLE_SEND === '1' || process.env.BOTMUX_TEST_LINK_REF_URL) {
   __setLoopbackTransportForTests(async (url, init) => {
     const target = new URL(url);

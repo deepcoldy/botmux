@@ -268,6 +268,13 @@ export const messages: Record<string, string> = {
   'card.wait.hint.activation': '此任务尚未开始，请在会话列表中激活。',
   'card.wait.previous_turn': '等待上一轮结束',
   'card.wait.hint.previous_turn': '当前请求已排在前一轮之后。',
+  // PR #4053 后续：按 typeAheadPromptTurnIds 与 CLI 忙时输入能力拆分的精确投递状态。
+  'card.wait.dispatch.pending': '待发送（Pending）',
+  'card.wait.dispatch.steer': '已送达 CLI（Steer）',
+  'card.wait.dispatch.queued': '已送达 CLI（Queued）',
+  'card.wait.hint.dispatch.pending': '当前 Turn 执行中，就绪后自动发送至 {cliName}。',
+  'card.wait.hint.dispatch.steer': '已发送至 {cliName}，将在当前 Turn 间隙 Steer 介入或顺序执行。',
+  'card.wait.hint.dispatch.queued': '已发送至 {cliName}，将在当前 Turn 结束后执行。',
   'card.wait.cli_start': '等待 CLI 启动',
   'card.wait.hint.cli_start': '正在准备执行环境。',
   'card.wait.workspace': '等待工作区准备',
@@ -282,7 +289,7 @@ export const messages: Record<string, string> = {
   'card.wait.hint.tool': '工具仍在执行，完成后继续。',
   'card.wait.user_input': '等待你的选择',
   'card.wait.hint.user_input': '请完成当前交互卡片中的选择。',
-  'card.wait.elapsed': '已等待至少 {seconds} 秒',
+  'card.wait.elapsed': '已等待 {seconds} 秒',
   'card.status.model_queue': '模型排队中',
   'card.status.tool_running': '工具执行中',
   'card.status.activity_elapsed': '本轮已运行 {seconds} 秒',
@@ -500,6 +507,9 @@ export const messages: Record<string, string> = {
 
   // 被授权人命令限制（restrictGrantCommands 开启时）
   'cmd.grant_restricted': '⚠️ 当前授权仅允许普通对话，不能使用 {cmd} 等命令。如需放开请联系 owner。',
+
+  // Bot↔Bot 熔断丢弃消息时的话题内提示（每个窗口一次）
+  'bot_loop.dropped_notice': '⚠️ 这个话题 {minutes} 分钟内点名我的机器人消息已超过 {limit} 条，为防止机器人互相循环，后面的机器人消息暂不处理。真人在话题里发一条消息即可恢复。',
 
   // /grant、/revoke 命令回执
   'cmd.grant.owner_only': '仅 Bot 管理员可使用 /grant。',
@@ -3092,6 +3102,7 @@ export const messages: Record<string, string> = {
   'worker.final_output_undelivered_archived': '回复原文已保存在 bot 所在机器的 {dir} 下，文件名以拦下的时间 {stamp} 开头（`find {dir} -name "{stamp}*"` 可找到）；也可以在网页终端查看完整输出，需要时请重新发送消息。',
   'worker.final_output_undelivered_unarchived': '请在网页终端查看完整输出，需要时请重新发送消息。',
   'worker.coco_session_dir_gone': '⚠️ 当前 CoCo 进程的会话目录已被删除（可能是 e2e 测试清理或手动 rm），写到 events.jsonl 的内容会落到一个失效 inode 上，桥接读不到。请重启 CoCo 后重新 /adopt。',
+  'worker.opencode_auto_needs_upgrade': '本次使用 {cliName} {version}，该版本不支持 {flag}。如果工具操作等待确认，请在此会话的可写终端中处理，或请有操作权限的同事协助。升级到 {minVersion} 或更高版本即可使用这个启动选项。',
   'worker.cli_flag_needs_upgrade': '⚠️ 本机 {cliName} 是 {version}，低于 {minVersion}，不支持启动参数 {flag}，这次启动已经去掉了它（旧版本没有 hooks 信任确认这一步，启动不受影响）。建议升级到 {minVersion} 或更新的版本；PATH 上装了多份时，请确认 bot 实际用的是哪一份（`which -a traex traecli`）。',
   'worker.cli_rejected_argument': '⚠️ {cliName} 启动失败：它不认识启动参数 {flag}（unexpected argument），一般是 CLI 版本太旧。请把 {cliName} 升级到最新版；PATH 上装了多份时，请确认 bot 用的是新版（`which -a traex traecli`）。',
   'worker.traex_resume_target_in_default_home': '⚠️ 这个话题上次的 TRAE 会话（{sessionId}）记在默认目录 {defaultHome} 里，但这个 bot 现在的 TRAE_HOME 是 {traeHome}，TRAE 在新目录里找不到这个会话，这次可能接不上之前的上下文。botmux 不会去读旧目录（在那里找到的会话，TRAE 也恢复不了）。要继续旧会话，可以把那条会话的记录迁到新目录，或者去掉这个 bot 的 TRAE_HOME；不需要的话直接继续用即可。',

@@ -1,3 +1,4 @@
+import { dutyPublishTurnPrefix } from '../src/utils/duty-turn.js';
 import { describe, expect, it } from 'vitest';
 import {
   appendAcceptedCodexAppDispatch,
@@ -12,6 +13,21 @@ import {
 } from '../src/utils/codex-app-dispatch-ledger.js';
 
 describe('Codex App durable dispatch ledger', () => {
+  it('permits managed publication only for the exact authorized and unexpired private turn', () => {
+    const turnId = dutyPublishTurnPrefix + (Date.now() + 60_000) + '_allowed';
+    const dispatch = { dispatchId: 'dispatch', turnId, dispatchAttempt: 1, deliverySink: 'http_wait', content: 'private' } as const;
+    const ledger = appendAcceptedCodexAppDispatch([], dispatch);
+    expect(validateCodexAppManagedSendOrigin(ledger, dispatch, true, true))
+      .toEqual({ ok: true, requiresLedger: true });
+    expect(validateCodexAppManagedSendOrigin(ledger, dispatch, true)).toMatchObject({ ok: false });
+    expect(validateCodexAppManagedSendOrigin(ledger, { turnId, dispatchAttempt: 2 }, true, true))
+      .toMatchObject({ ok: false });
+    const expired = { ...dispatch, turnId: dutyPublishTurnPrefix + '1_expired' };
+    expect(validateCodexAppManagedSendOrigin(appendAcceptedCodexAppDispatch([], expired), expired, true, true))
+      .toMatchObject({ ok: false });
+  });
+
+
   it('preserves frozen payload and settles only the exact prepared FIFO head', () => {
     let ledger = appendAcceptedCodexAppDispatch([], {
       dispatchId: 'dispatch-1',

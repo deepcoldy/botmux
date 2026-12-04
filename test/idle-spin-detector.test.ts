@@ -118,6 +118,39 @@ afterEach(() => {
 });
 
 describe('idle-spin detector', () => {
+  it('reads shared PID markers only when a reclaim candidate needs marker attribution', async () => {
+    const attested = makeDs('attested');
+    const sessions = new Map([['attested', attested]]);
+    const markers = new Map([[6000, { sessionId: 'fallback', procStart: '456' }]]);
+    const readMarkers = vi.fn(() => markers);
+    const sampler = fakeSampler(() => ({ attested: 60, fallback: 60 }), () => ({ attested: 1, fallback: 1 }));
+    const sample = vi.spyOn(sampler, 'sample');
+    const children = vi.spyOn(sampler, 'liveCliChildren');
+    const detector = createIdleSpinDetector({
+      larkAppId: 'cli_test',
+      activeSessions: sessions,
+      sampler,
+      readMarkers,
+      observeInstall: () => ({ state: 'current' }),
+      now: () => now,
+    });
+    const settings = config({ consecutiveSamples: 1 });
+
+    expect((await detector.tick(settings)).busyChildren).toBe(1);
+    expect(await detector.reclaimHostPressure(settings)).toBe(0);
+    expect(readMarkers).not.toHaveBeenCalled();
+    expect(sample.mock.lastCall?.[1]).toBeUndefined();
+    expect(children.mock.calls.map(([, value]) => value)).toEqual([undefined, undefined]);
+
+    sessions.set('fallback', makeDs('fallback', { localProcessAttestation: undefined }));
+    children.mockClear();
+    expect((await detector.tick(settings)).busyChildren).toBe(2);
+    expect(await detector.reclaimHostPressure(settings)).toBe(0);
+    expect(readMarkers).toHaveBeenCalledTimes(2);
+    expect(sample.mock.lastCall?.[1]).toBe(markers);
+    expect(children.mock.calls.map(([, value]) => value)).toEqual([markers, markers]);
+  });
+
   it('suspends a traex session after consecutive over-threshold idle samples', async () => {
     const ds = makeDs('spin');
     const sessions = new Map([['spin', ds]]);

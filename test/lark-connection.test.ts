@@ -58,6 +58,15 @@ describe('startLarkConnection', () => {
     handle.close();
   });
 
+  it('passes clientAssertionProvider to the resilient WS client when configured', () => {
+    const handle = startLarkConnection('app-test', '', eventDispatcher, 'feishu', {
+      clientAssertion: { command: 'printf', args: ['assertion-token'] },
+    });
+    expect(clients[0].options.appSecret).toBeUndefined();
+    expect(clients[0].options.clientAssertionProvider).toBeDefined();
+    handle.close();
+  });
+
   it('replaces a stalled reconnect, fences retired callbacks, and closes the current generation on leadership loss', () => {
     vi.stubEnv('BOTMUX_LARK_WS_RECONNECT_STALE_MS', '500');
     const onRestarting = vi.fn();
