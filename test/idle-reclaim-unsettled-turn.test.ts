@@ -283,6 +283,35 @@ describe('automatic reclaim of a session whose last answer may still be on its w
     expect(replacement.send).toHaveBeenCalledWith({ type: 'suspend' });
   });
 
+  it.each(['process', 'generation'])('does not register a hold after the worker %s changed', changed => {
+    const { worker, answering } = overCapWithOneSessionAnswering();
+    answering.session.protectedResults = true;
+    // A callback may retain the old process view, but a retired producer must
+    // not add a new observation to that process's registry entry.
+    const retiredView = { ...answering };
+    if (changed === 'process') answering.worker = makeFakeWorker();
+    // A generation can advance before the old child is detached. The general
+    // process-pointer gate alone cannot reject that late observation.
+    answering.workerGeneration = answering.session.workerGeneration = 2;
+    worker.emit('message', { type: 'protected_mcp_call_hold', deadlineMs: Date.now() + 30 * 60_000 });
+    expect(protectedMcpCallHoldUntil(retiredView, Date.now())).toBeUndefined();
+    expect(protectedMcpCallHoldUntil(answering, Date.now())).toBeUndefined();
+  });
+
+  it('stops using a previously admitted hold when protected mode is disabled', () => {
+    const { worker, answering, sessions } = overCapWithOneSessionAnswering();
+    answering.session.protectedResults = true;
+    screenIdle(worker);
+    const deadlineMs = Date.now() + 30 * 60_000;
+    worker.emit('message', { type: 'protected_mcp_call_hold', deadlineMs });
+    expect(protectedMcpCallHoldUntil(answering, Date.now())).toBe(deadlineMs);
+    answering.session.protectedResults = false;
+    const afterGrace = Date.now() + 20 * 60_000;
+    expect(protectedMcpCallHoldUntil(answering, afterGrace)).toBeUndefined();
+    expect(sweepIdleWorkers(sessions, { idleTtlMs: 1, now: afterGrace }))
+      .toEqual([{ sessionId: 'answering', reason: 'idle_ttl' }]);
+  });
+
   it('ignores hold reports for ordinary sessions and other CLIs keep their reclaim behavior', () => {
     const { worker, answering, sessions } = overCapWithOneSessionAnswering('antigravity');
     screenIdle(worker);
