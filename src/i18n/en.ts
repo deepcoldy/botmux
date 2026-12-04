@@ -265,6 +265,13 @@ export const messages: Record<string, string> = {
   'card.wait.hint.activation': 'Start this task from the session list.',
   'card.wait.previous_turn': 'Waiting for the previous turn',
   'card.wait.hint.previous_turn': 'This request is queued behind the previous turn.',
+  // Precise previous_turn delivery projection (typeAheadPromptTurnIds + CLI busy-input capability).
+  'card.wait.dispatch.pending': 'Pending dispatch',
+  'card.wait.dispatch.steer': 'Sent to CLI (Steer)',
+  'card.wait.dispatch.queued': 'Queued in CLI',
+  'card.wait.hint.dispatch.pending': 'Active turn in progress; will dispatch to {cliName} when ready.',
+  'card.wait.hint.dispatch.steer': 'Sent to {cliName}; will steer into the active turn or run next.',
+  'card.wait.hint.dispatch.queued': 'Sent to {cliName}; will run after the active turn finishes.',
   'card.wait.cli_start': 'Waiting for CLI startup',
   'card.wait.hint.cli_start': 'Preparing the execution environment.',
   'card.wait.workspace': 'Waiting for workspace setup',
@@ -279,7 +286,7 @@ export const messages: Record<string, string> = {
   'card.wait.hint.tool': 'Tools are still running. Work continues when they finish.',
   'card.wait.user_input': 'Waiting for your choice',
   'card.wait.hint.user_input': 'Complete the choice in the current interaction card.',
-  'card.wait.elapsed': 'Waiting for at least {seconds}s',
+  'card.wait.elapsed': 'Waiting {seconds}s',
   'card.status.model_queue': 'Waiting for model capacity',
   'card.status.tool_running': 'Running tools',
   'card.status.activity_elapsed': 'Turn running for {seconds}s',
@@ -498,6 +505,9 @@ export const messages: Record<string, string> = {
 
   // Granted-user command restriction (when restrictGrantCommands is on)
   'cmd.grant_restricted': '⚠️ This grant only allows plain conversation — commands like {cmd} are not permitted. Ask the owner to lift the restriction.',
+
+  // In-topic notice when the bot-loop breaker drops a message (once per window)
+  'bot_loop.dropped_notice': '⚠️ More than {limit} bot messages mentioned me in this topic within {minutes} minutes. To stop bots from looping, further bot messages are ignored for now. A message from a human in this topic resumes handling.',
 
   // /grant, /revoke command replies
   'cmd.grant.owner_only': 'Only a bot admin can use /grant.',
@@ -3094,6 +3104,7 @@ export const messages: Record<string, string> = {
   'worker.traex_resume_target_in_default_home': '⚠️ This topic\'s previous TRAE session ({sessionId}) is recorded under the default {defaultHome}, but this bot now runs with TRAE_HOME={traeHome}, where TRAE cannot find it, so this resume may not pick up the earlier context. botmux does not read the old directory (TRAE could not resume a session found there either). To continue it, move that session\'s records into the new directory or remove the bot\'s TRAE_HOME; otherwise just carry on.',
   'worker.doubao_reply_not_collected': '⚠️ Doubao is idle, but botmux could not safely collect this turn\'s final answer within the waiting window. Check the Web terminal; do not repeat the task solely because no reply was received.',
   'worker.structured_turn_not_collected': '⚠️ This message was sent to {cliName}, but the turn never showed up in its session transcript, so botmux cannot collect the reply and it will not be forwarded here automatically. If {cliName} answered in the terminal, open the Web terminal to read it; resend only if it was not processed.',
+  'worker.cursor_hc_transcript_unproven': '⚠️ BotMux could not verify which Cursor reply belongs to this message, so it did not forward a reply. Check the Web terminal first. If forwarding still does not recover, start a new session for future messages. Do not resend a message Cursor already processed.',
   'worker.structured_final_not_collected': '⚠️ This turn started in {cliName}\'s session transcript, but no final answer was collected after the bounded wait, so botmux has stopped waiting and will not forward unrelated content. Open the Web terminal to read this turn\'s final answer; resend only if it was not processed.',
   'worker.structured_turn_not_collected_fd_denied': '⚠️ This message was sent to {cliName}, but the system denied botmux access to the files the {cliName} process (pid {pid}) has open (permission denied, {code}), so its session transcript could not be located, the reply cannot be collected, and it will not be forwarded here automatically. {hint}If {cliName} answered in the terminal, open the Web terminal to read it; resend only if it was not processed.',
   'worker.fd_denied_setuid_bwrap_hint': 'Cause: the sandbox uses {path}, which is setuid root; the sandboxes it creates belong to root, and botmux running as an ordinary user cannot read /proc/<pid>/fd of the processes inside. ',

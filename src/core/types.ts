@@ -1,4 +1,5 @@
 import type { TurnSpeaker } from './turn-speakers.js';
+import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
   CodexAppTurnInput,
@@ -1289,6 +1290,9 @@ export interface DaemonSession {
     awaitingWorkerAdmission?: true;
     /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
     hostMemoryRejectedAt?: number;
+    /** A deferred worker launch failure (marginal re-entry throw or refusal)
+     *  awaiting its durable `dispatch_unknown` terminal write. */
+    deferredLaunchFailedAt?: number;
     /** In memory only (never in the durable async store): the provider's raw
      *  error text and the screen tail the worker's failed terminal carried,
      *  masked and clipped (services/turn-failure-diagnostics). */
@@ -1376,6 +1380,12 @@ export interface DaemonSession {
    *  first. Prompt-context claims evaluate them together with the managed
    *  origin and only consume a globally unique match. */
   typeAheadPromptTurnIds?: string[];
+  /** Current physical write identity per queued turn. A new pre-write token
+   * invalidates the previous token's delivery receipt, even for the same turn. */
+  typeAheadWriteIdByTurnId?: Map<string, string>;
+  /** Actual completed-write evidence for the queued turns above. In-memory only;
+   * absence means Pending even when a pre-write queue observation exists. */
+  typeAheadDeliveryByTurnId?: Map<string, TypeAheadDeliveryReceipt>;
   /** Worker-reported identity storage decision for the CURRENT worker
    *  generation. Only the worker knows the effective spawn shape (the
    *  BOTMUX_SANDBOX override, remote-backend bypass, whether bwrap/Seatbelt
