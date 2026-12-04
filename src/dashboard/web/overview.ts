@@ -1,5 +1,7 @@
+import { dingtalkStore } from './dingtalk-store.js';
 import { publishProviderRoster } from './provider-roster.js';
 import { isWecomSource, providerBotKey } from './providers/registry.js';
+import type { DingtalkConnectionDto } from '../../im/dingtalk/contract/dashboard-dto.js';
 import type { WecomConnectionDto } from '../../im/wecom/contract/dashboard-dto.js';
 import { botNameForAppId } from './ui.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
@@ -59,7 +61,8 @@ export async function loadWecomConnectionsSnapshot(): Promise<boolean> {
 
 export type BotCard = {
   botName: string;
-  provider?: 'wecom';
+  provider?: 'wecom' | 'dingtalk';
+  dingtalk?: DingtalkConnectionDto;
   providerBotId?: string;
   providerConnection?: WecomConnectionDto['connection'];
   larkAppId?: string;
@@ -112,9 +115,18 @@ export function buildBotCards(sessions: any[]): BotCard[] {
     card.online = connection.connection === 'connected' && !connection.stateWriteFailure;
     card.providerConnection = connection.connection;
   }
+  for (const connection of dingtalkStore.snapshot().connections) {
+    const key = providerBotKey({ provider: 'dingtalk', providerBotId: connection.id });
+    byKey.set(key, {
+      botName: connection.label, provider: 'dingtalk', providerBotId: connection.id, dingtalk: connection,
+      cliId: '', online: connection.connection === 'connected',
+      sessions: [], active: [], busy: [], attention: [], lastActiveAt: 0,
+    });
+  }
   // 两遍：先 active 建卡，再让 closed 会话只补充已有卡（不为其单独出卡）
   const ordered = [...sessions].sort((a, b) => Number(a.status === 'closed') - Number(b.status === 'closed'));
   for (const s of ordered) {
+    if (s.provider === 'dingtalk') continue;
     const wecom = isWecomSource(s);
     const key = wecom ? providerBotKey(s) : s.larkAppId ?? s.botName ?? '-';
     if (s.status === 'closed' && !byKey.has(key)) continue;

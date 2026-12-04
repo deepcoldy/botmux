@@ -43,7 +43,7 @@ describe('dashboard connector payload logging controls', () => {
       verify: { type: 'token' as const },
       target: { mode: 'dynamic' as const, kind: 'turn' as const, botId: 'cli_alerts' },
       promptEnvelope: { sourceName: 'alerts' },
-      loggingPolicy: { storePayload: true, storeHeaders: true, retentionDays: 14 },
+      loggingPolicy: { storePayload: true, storeHeaders: false, retentionDays: 3 },
     };
     const puts: Array<{ url: string; body: any }> = [];
     vi.stubGlobal('location', { origin: 'https://dashboard.example' });
@@ -78,15 +78,17 @@ describe('dashboard connector payload logging controls', () => {
     await act(async () => { await action('日志停存请求体').props.onClick(); });
     expect(puts[0]).toEqual({
       url: '/api/connectors/conn_logging',
-      body: { loggingPolicy: { storePayload: false, storeHeaders: true, retentionDays: 14 } },
+      body: { loggingPolicy: { storePayload: false } },
     });
+    expect(connector.loggingPolicy).toEqual({ storePayload: false, storeHeaders: false, retentionDays: 3 });
     expect(metadata()).toContain('日志不存请求体');
     expect(action('日志记录请求体')).toBeDefined();
 
     await act(async () => { await action('日志记录请求体').props.onClick(); });
+    expect(connector.loggingPolicy).toEqual({ storePayload: true, storeHeaders: false, retentionDays: 3 });
     expect(puts[1]).toEqual({
       url: '/api/connectors/conn_logging',
-      body: { loggingPolicy: { storePayload: true, storeHeaders: true, retentionDays: 14 } },
+      body: { loggingPolicy: { storePayload: true } },
     });
     expect(metadata()).not.toMatch(/参数留存|请求体/);
     expect(action('日志停存请求体')).toBeDefined();
