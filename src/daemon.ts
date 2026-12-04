@@ -121,6 +121,7 @@ import {
   installGlobalConfigReadSnapshot,
   invalidateGlobalConfigCache,
   readGlobalConfig,
+  readBuiltinCodexUpdateSource,
   readGlobalConfigDocument,
   repoPickerScanOptions,
   isMultiTopicOrchestrationEnabled,
@@ -757,8 +758,11 @@ import {
   loadOrCreateDispatchReportBindingSecret,
   DISPATCH_REPORT_REGISTER_MAX_BYTES,
   DISPATCH_REPORT_REGISTER_ROUTE,
+  DISPATCH_REPORT_CONTINUE_ROUTE,
+  readDispatchReportBindingSecret,
+  resolveDispatchReportContinuation,
 } from './core/dispatch-report-binding.js';
-import { recordDispatchRegistryEntry, updateDispatchRegistry } from './core/dispatch-registry.js';
+import { recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
 import { recordDispatchLastReport } from './core/dispatch-task-tree.js';
 import { initialDispatchLifecycle } from './core/dispatch-lifecycle.js';
 import { applyDispatchLaunchBinding, registerDispatchLaunchBinding } from './core/dispatch-launch-binding.js';
@@ -10660,6 +10664,121 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   return jsonRes(res, 201, { ok: true, dispatchRoot, projectSynced });
 });
 
+/** A refusal from the locked section of the continuation route; the registry is left as it was. */
+class DispatchReportContinuationBackedOff extends Error {}
+
+// A thread-scoped report binding names one source session. Once that session is
+// closed and exactly one live session continues the same thread, the host
+// re-issues the binding to it. The CLI names only the dispatch root: the new
+// target is the live caller this daemon authenticates, and nothing else in the
+// registry entry — lifecycle, acceptance, report history — is rewritten.
+ipcRoute('POST', DISPATCH_REPORT_CONTINUE_ROUTE, async (req, res) => {
+  let body: any;
+  try { body = await readJsonBody(req, DISPATCH_REPORT_REGISTER_MAX_BYTES); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  const dispatchRoot = typeof body?.dispatchRoot === 'string' ? body.dispatchRoot.trim() : '';
+  if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(dispatchRoot)) {
+    return jsonRes(res, 400, { ok: false, error: 'bad_dispatch_root' });
+  }
+  const ds = typeof body?.sessionId === 'string' ? findActiveBySessionId(body.sessionId) : undefined;
+  const verified = authorizeSessionScopedIpc({
+    trustedHost: isTrustedHostIpcRequest(req),
+    sessionExists: !!ds && ds.session.sessionId === body.sessionId,
+    receiverSession: !!ds?.session.vcMeetingReceiver,
+    allowReceiver: false,
+    sessionId: typeof body?.sessionId === 'string' ? body.sessionId : '',
+    ...(ds?.managedTurnOrigin ? { liveOrigin: ds.managedTurnOrigin } : {}),
+    ...(typeof body?.originCapability === 'string'
+      ? { claimedCapability: body.originCapability }
+      : {}),
+    ...(typeof body?.originTurnId === 'string' ? { claimedTurnId: body.originTurnId } : {}),
+    ...(typeof body?.originDispatchAttempt === 'number'
+      ? { claimedDispatchAttempt: body.originDispatchAttempt }
+      : {}),
+  });
+  if (!verified.ok) return jsonRes(res, 403, { ok: false, error: verified.error });
+  if (!ds || !ds.larkAppId || ds.larkAppId !== selfDaemonLarkAppId) {
+    return jsonRes(res, 403, { ok: false, error: 'session_identity_incomplete' });
+  }
+  const registryPath = join(config.session.dataDir, 'orchestrate-dispatch.json');
+  // Read-only sources throughout: neither a precheck nor the re-check below may
+  // create or migrate host state. The secret is only read, never minted, and the
+  // session rows are the ones this daemon already loaded.
+  const secret = readDispatchReportBindingSecret(config.session.dataDir);
+  if (!secret) return jsonRes(res, 409, { ok: false, error: 'continuation_secret_unavailable' });
+  const decide = (registry: Record<string, unknown>, caller: DaemonSession) => {
+    const rows = sessionStore.peekLoadedSessions();
+    if (!rows) return undefined;
+    return resolveDispatchReportContinuation({
+      registry,
+      secret,
+      dispatchRoot,
+      caller: {
+        sessionId: caller.session.sessionId, larkAppId: caller.larkAppId!, chatId: caller.chatId,
+        scope: caller.scope ?? caller.session.scope, rootMessageId: caller.session.rootMessageId,
+      },
+      // This store holds only this daemon's app, so a historical row that lost
+      // its app id still belongs to the signed target app.
+      sessions: rows.map(session => ({
+        sessionId: session.sessionId, larkAppId: session.larkAppId || caller.larkAppId!,
+        chatId: session.chatId, scope: session.scope, status: session.status, rootMessageId: session.rootMessageId,
+      })),
+    });
+  };
+  let registry: Record<string, unknown>;
+  let decision: ReturnType<typeof decide>;
+  try {
+    registry = JSON.parse(readFileSync(registryPath, 'utf8')) as Record<string, unknown>;
+    decision = decide(registry, ds);
+  } catch {
+    return jsonRes(res, 409, { ok: false, error: 'continuation_state_unavailable' });
+  }
+  if (!decision) return jsonRes(res, 409, { ok: false, error: 'continuation_state_unavailable' });
+  if (!decision.ok) return jsonRes(res, 409, { ok: false, error: decision.error });
+  const previousTargetSessionId = decision.binding.targetSessionId;
+  const targetSessionId = decision.next?.payload.targetSessionId ?? previousTargetSessionId;
+  if (!decision.next || body?.apply !== true) {
+    return jsonRes(res, 200, { ok: true, applied: false, dispatchRoot, previousTargetSessionId, targetSessionId });
+  }
+  const expectedBinding = (registry[dispatchRoot] as Record<string, unknown> | undefined)?.reportBinding;
+  let applied: { previousTargetSessionId: string; targetSessionId: string };
+  try {
+    applied = await updateDispatchRegistrySync(registryPath, latest => {
+      const entry = latest[dispatchRoot] as Record<string, unknown> | undefined;
+      // Compare-and-set on the binding the decision above was made on: another
+      // writer that re-issued it meanwhile keeps its result.
+      if (!entry || JSON.stringify(entry.reportBinding) !== JSON.stringify(expectedBinding)) {
+        throw new DispatchReportContinuationBackedOff('dispatch_binding_changed');
+      }
+      // Session state belongs to this process. Deciding again here, in the same
+      // synchronous block as the write, is what keeps that state from going
+      // stale between the first decision and the write.
+      const live = findActiveBySessionId(ds.session.sessionId);
+      if (!live || live.larkAppId !== ds.larkAppId || live.session.status === 'closed') {
+        throw new DispatchReportContinuationBackedOff('continuation_caller_closed');
+      }
+      const fresh = decide(latest, live);
+      if (!fresh) throw new DispatchReportContinuationBackedOff('continuation_state_unavailable');
+      if (!fresh.ok) throw new DispatchReportContinuationBackedOff(fresh.error);
+      if (!fresh.next) throw new DispatchReportContinuationBackedOff('already_bound');
+      entry.reportBinding = fresh.next;
+      return { previousTargetSessionId: fresh.binding.targetSessionId, targetSessionId: fresh.next.payload.targetSessionId };
+    });
+  } catch (error) {
+    if (error instanceof DispatchReportContinuationBackedOff) {
+      if (error.message === 'already_bound') {
+        return jsonRes(res, 200, { ok: true, applied: false, dispatchRoot, previousTargetSessionId, targetSessionId });
+      }
+      return jsonRes(res, 409, { ok: false, error: error.message });
+    }
+    return jsonRes(res, 500, { ok: false, error: 'dispatch_registry_write_failed',
+      detail: error instanceof Error ? error.message : String(error) });
+  }
+  logger.info(`[dispatch-report:continue] root=${dispatchRoot} app=${ds.larkAppId} `
+    + `from=${applied.previousTargetSessionId} to=${applied.targetSessionId}`);
+  return jsonRes(res, 200, { ok: true, applied: true, dispatchRoot, ...applied });
+});
+
 // All new dispatch kickoffs (including --into) go through the source daemon.
 // It observes the live caller itself and signs only the message it actually sends.
 // Secretary v2：`botmux secretary ...`。只认当前活体回合（会话能力或宿主 IPC），
@@ -12062,7 +12181,7 @@ ipcRoute('POST', SESSION_CHAT_TOOLS_ROUTE, async (req, res) => {
     ? sessionChatAuthority(appId, { chatId: ds.chatId, chatType: ds.chatType }, caller?.requestUserUnionId)
     : undefined;
   const { listChatUserMembers, resolveAllowedUsersWithMap } = await import('./im/lark/client.js');
-  const { createChat } = await import('./services/groups-store.js');
+  const { createChatWithUuid } = await import('./services/groups-store.js');
   try {
     const result = await handleSessionChatTool(body, ctx, {
       route: {
@@ -12076,7 +12195,7 @@ ipcRoute('POST', SESSION_CHAT_TOOLS_ROUTE, async (req, res) => {
       canTalkInNewChat: openId => authority!.canTalkInNewChat(openId),
       resolveMembers: async ids => (await resolveAllowedUsersWithMap(appId!, ids)).map,
       listMembers: id => listChatUserMembers(appId!, id),
-      create: input => createChat(appId!, { ...input, botIds: [] }),
+      create: input => createChatWithUuid(appId!, { ...input, botIds: [] }),
       audit: line => logger.info(`[session-chat] ${line}`),
     });
     return jsonRes(res, result.status, result.body);
@@ -41667,6 +41786,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ownerOpenId: () => resolvePrimaryOwnerOpenId(cfg.larkAppId),
       dashboardUrl: () => dashboardUrlForReport().url,
       targets: configuredCodexUpdateTargets,
+      builtinCodexUpdateSource: readBuiltinCodexUpdateSource,
       sendCard: (openId, card) => sendUserMessage(cfg.larkAppId, openId, card, 'interactive').then(() => undefined),
       log: (m) => logger.info(`[cli-update] ${m}`),
     });

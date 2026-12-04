@@ -344,6 +344,7 @@ export function readCursorInputMarker(text: string): string | undefined {
 }
 
 export interface CodexBridgeEvent {
+  verifiedCursorHcInput?: true;
   /** Synthetic uuid for dedup: `<absPath>:<byteOffset>` of the line start.
    *  Stable across re-drains because rollout files are append-only. The
    *  cross-generation bridge rewrites this to a content id (see

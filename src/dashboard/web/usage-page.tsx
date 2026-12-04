@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
-import { requestJson } from './dashboard-api.js';
+import { DashboardRequestError, requestJson } from './dashboard-api.js';
 import { usageAnalyticsQuery, usageDateRange, type UsagePageFilters, type UsagePreset } from './usage-filters.js';
 import { usageMetricNumber, usageMetricShare } from './usage-format.js';
 import type { UsageAgentProviderBreakdown, UsageBreakdown, UsageReport } from '../usage-types.js';
@@ -54,45 +54,78 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
   const [draft, setDraft] = useState<UsagePageFilters>(() => ({ ...usageDateRange('7d'), bot: '', cliId: '', provider: '', model: '' }));
   const [query, setQuery] = useState(() => usageAnalyticsQuery(draft).toString());
   const [bots, setBots] = useState(initialBots);
-  const [data, setData] = useState(initialData);
+  const [confirmed, setConfirmed] = useState(() => initialData ? { query, report: initialData } : undefined);
+  const data = confirmed?.query === query ? confirmed.report : undefined;
   const [loading, setLoading] = useState(!initialData);
   const [error, setError] = useState('');
   const [validation, setValidation] = useState('');
   const request = useRef<AbortController | null>(null);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const botName = (id: string) => bots.find(bot => bot.larkAppId === id)?.botName || bots.find(bot => bot.larkAppId === id)?.name || id || t('usage.unknownBot');
+  const botName = (id: string) => {
+    const bot = bots.find(row => row.larkAppId === id);
+    const displayName = typeof bot?.botName === 'string' ? bot.botName : '';
+    const name = typeof bot?.name === 'string' ? bot.name : '';
+    return displayName || name || id || t('usage.unknownBot');
+  };
 
   useEffect(() => {
     if (initialData) return;
     const controller = new AbortController();
     void requestJson<{ bots: Bot[] }>('/api/bots', { signal: controller.signal })
-      .then(body => { if (!controller.signal.aborted) setBots(body.bots); }).catch(() => {});
+      .then(body => {
+        if (!controller.signal.aborted && Array.isArray(body?.bots)) {
+          setBots(body.bots.filter(bot => typeof bot?.larkAppId === 'string'));
+        }
+      }).catch(() => {});
     return () => controller.abort();
   }, [initialData]);
 
   const load = useCallback(async (snapshot: string) => {
     request.current?.abort();
     const controller = new AbortController(); request.current = controller;
-    setLoading(true); setError(''); setData(undefined);
+    setLoading(true); setError('');
     try {
       const report = await requestJson<UsageReport>(`/api/usage/summary?${snapshot}`, { signal: controller.signal });
-      if (!controller.signal.aborted) setData(report);
+      if (controller.signal.aborted) return;
+      if (!report?.summary || !report.query || !report.coverage
+        || !Array.isArray(report.options?.bots) || !report.options.bots.every(id => typeof id === 'string')
+        || !Array.isArray(report.options?.models) || !report.options.models.every(id => typeof id === 'string')
+        || !Array.isArray(report.trend) || !Array.isArray(report.bots)
+        || !Array.isArray(report.models) || !Array.isArray(report.sessions)) {
+        throw new Error('usage_ledger_unavailable');
+      }
+      if (typeof report.query.timeZone !== 'string' || !report.query.timeZone.trim()) {
+        throw new Error('usage_ledger_unavailable');
+      }
+      // Validate the time zone before it reaches the report's date formatters.
+      new Intl.DateTimeFormat(undefined, { timeZone: report.query.timeZone });
+      setConfirmed({ query: snapshot, report });
     } catch (e) {
-      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : 'usage_ledger_unavailable');
+      if (controller.signal.aborted) return;
+      if (e instanceof DashboardRequestError && (e.status === 401 || e.status === 403)) {
+        setConfirmed(undefined);
+      }
+      setError(e instanceof Error ? e.message : 'usage_ledger_unavailable');
     } finally { if (!controller.signal.aborted) setLoading(false); }
   }, []);
 
+  // 挂载时（无服务端种子）按当前查询加载；query 变化后由本 effect 用新快照加载。
+  // 不在此 effect 的 cleanup 里 abort：initialData 种子路径下 apply() 会在同一事件里
+  // 直接 load(snapshot) 并 setQuery，随后的 cleanup 会 abort request.current，误杀这次
+  // 刚启动的新范围请求。旧请求的取消由 load() 开头的 request.current?.abort() 完成。
   useEffect(() => {
     if (!initialData) void load(query);
-    return () => request.current?.abort();
   }, [load, query, initialData]);
+
+  // 仅卸载时中止在途请求；query 切换的取消归 load() 自身。
+  useEffect(() => () => { request.current?.abort(); }, []);
 
   const apply = (next: UsagePageFilters) => {
     setDraft(next);
     try {
       const snapshot = usageAnalyticsQuery(next).toString(); setValidation('');
+      if (snapshot !== query) setQuery(snapshot);
       if (snapshot === query || initialData) void load(snapshot);
-      else setQuery(snapshot);
     } catch (e) { setValidation(e instanceof Error ? e.message : 'usage.invalidRange'); }
   };
   const summary = data?.summary;
@@ -142,7 +175,22 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
       <p className="usage-hint">{t('usage.timeHint', { timeZone })}</p>
       {validation && <p className="error-banner" role="alert">{t(validation)}</p>}
     </form>
-    {error && <p className="error-banner" role="alert">{t(errorKey)}</p>}
+    {error && (
+      <p
+        className="error-banner"
+        role="alert"
+        data-stale-report={data ? 'true' : undefined}
+        data-error-code={error || undefined}
+      >
+        {data ? t('usage.showingPrevious') : t(errorKey)}
+        {/* 保留旧报表时，若错误带可操作指引（如 usage_ledger_too_large → 指引键 usage.tooLarge），
+            以带 data-error-key（i18n 键，非文案）的语义元素追加；泛化 unavailable 不追加，
+            避免「没有统计」与仍展示的旧报表矛盾。 */}
+        {data && errorKey !== 'usage.loadError' && (
+          <span className="usage-error-guidance" data-error-key={errorKey}>{` ${t(errorKey)}`}</span>
+        )}
+      </p>
+    )}
     {loading && <p role="status">{t('usage.loading')}</p>}
     {data?.coverage.ledgerMissing && <p role="status" className="usage-notice">{t('usage.noLedger')}</p>}
     {data && data.coverage.invalidRecords > 0 && <p role="status" className="usage-notice">{t('usage.skipped', { count: data.coverage.invalidRecords })}</p>}
@@ -169,7 +217,7 @@ export function UsagePage({ initialData, initialBots = [] }: { initialData?: Usa
           <div className="usage-chart-stack">{buckets.map(bucket => <i key={bucket} className={`usage-color-${bucket}`} style={{ height: `${row[bucket] / max * 100}%` }} />)}</div>
           <small>{i % Math.max(1, Math.ceil(data.trend.length / 15)) === 0 ? row.id.slice(5) : '\u00a0'}</small>
         </div>)}
-      </div></div> : <p className="usage-empty">{loading ? t('usage.loading') : error ? t('usage.loadError') : t('usage.empty')}</p>}
+      </div></div> : <p className="usage-empty" data-usage-empty={loading ? 'loading' : error && !data ? 'error' : 'empty'}>{loading ? t('usage.loading') : error && !data ? t('usage.loadError') : t('usage.empty')}</p>}
     </section>
     {data && <><div className="usage-breakdowns"><section className="panel"><h2>{t('usage.byBot')}</h2><GroupTable rows={data.bots} label={botName} /></section>
       <section className="panel"><h2>{t('usage.byProvider')}</h2><GroupTable rows={data.providers ?? []} label={id => id || t('usage.unknownProvider')} /></section></div>

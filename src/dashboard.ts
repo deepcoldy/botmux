@@ -226,7 +226,7 @@ import { modelCatalogProbeContext } from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { hostLocalTimeZone, scheduleTimeZone } from './utils/timezone.js';
 import {
   buildDashboardUrls,
@@ -342,7 +342,7 @@ import { listProjectGroups, type ProjectGroupState } from './services/project-gr
 import { resolveProjectProgressCardConfig } from './services/project-progress-card-config.js';
 import { listTeamReports, readTeamBoard, setTeamBoardEntry } from './services/team-board-store.js';
 import type { CliId } from './adapters/cli/types.js';
-import { ALL_CLI_IDS, CLI_ALIASES, cliAdapterHasReliableTurnTerminal, createCliAdapterSync, rawCliExecutable, resolveCommandReal } from './adapters/cli/registry.js';
+import { ALL_CLI_IDS, CLI_ALIASES, cliAdapterHasReliableTurnTerminal, createCliAdapterSync, rawCliExecutable, resolveCommandEntry } from './adapters/cli/registry.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 import { createDashboardExecutableResolver, resolveDashboardRuntimeUpdateTargets } from './dashboard/cli-executable-resolver.js';
 import type { ConnectorDefinition } from './services/connector-store.js';
@@ -1333,7 +1333,7 @@ function createDshProfile(name: string): string {
   // dashboard POST handler can surface it to the caller.
   const nodeModules = join(profileDir, 'node_modules');
   if (!existsSync(nodeModules)) {
-    const dshBin = resolveCommandReal('dsh');
+    const dshBin = resolveCommandEntry('dsh');
     installDshProfileDeps(name, dshBin);
   }
 
@@ -2368,7 +2368,10 @@ const daemonInternalApi = createDaemonInternalApi({
   getSessions: () => aggregator.getSessions(),
   getSchedules: () => aggregator.getSchedules(),
   resolveDashboardSettings,
-  buildGroupsMatrix: () => groupsMatrixSnapshot.get(),
+  buildGroupsMatrix: async () => {
+    const { chats, bots } = await groupsMatrixSnapshot.get();
+    return { chats, bots };
+  },
   settingsApplierDeps: settingsWriteApplierDeps,
   groupsActionDeps,
   proxyToDaemon,
@@ -3883,6 +3886,7 @@ async function createLifecycleGroupForWebhook(
  */
 async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   const out = new Map<string, any>();
+  const unread = new Set<string>();
   const cliIds = configuredCliIds();
   const onlineBots = [...registry.list()]
     .map(b => withConfiguredCliId(b, cliIds))
@@ -3890,9 +3894,20 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   await Promise.all(onlineBots.map(async d => {
     try {
       const r = await fetchDaemonIpc(d.ipcPort, '/api/groups');
-      if (!r.ok) return;
-      const j = await r.json() as { chats?: any[] };
-      for (const c of j.chats ?? []) {
+      if (!r.ok) {
+        unread.add(d.larkAppId);
+        return;
+      }
+      const j = await r.json() as { chats?: any[] } | null;
+      if (!Array.isArray(j?.chats)) {
+        unread.add(d.larkAppId);
+        return;
+      }
+      for (const c of j.chats) {
+        if (typeof c?.chatId !== 'string' || !c.chatId.trim()) {
+          unread.add(d.larkAppId);
+          continue;
+        }
         const {
           oncallChat,
           defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort,
@@ -3947,7 +3962,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
         }
         out.set(c.chatId, cur);
       }
-    } catch { /* skip offline daemons silently — best-effort */ }
+    } catch { unread.add(d.larkAppId); }
   }));
   for (const c of out.values()) {
     const present = new Set<string>(c.memberBots.map((mb: any) => mb.larkAppId));
@@ -3978,7 +3993,8 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   // 派生飞书后台深链 host；冷缓存 / 缺配置时前端 normalizeBrand 兜底 feishu。
   const brandByAppId = configuredBrands();
   const bots = onlineBots.map(d => botSummaryPayload({ ...d, brand: brandByAppId.get(d.larkAppId) }));
-  return { chats, bots };
+  const unavailableBotIds = onlineBots.filter(bot => unread.has(bot.larkAppId)).map(bot => bot.larkAppId);
+  return { chats, bots, ...(unavailableBotIds.length ? { unavailableBotIds } : {}) };
 }
 
 /**
@@ -5163,6 +5179,10 @@ const server = createServer(async (req, res) => {
         const authorityDigest = createHash('sha256').update(currentDashboardToken() || '').digest('hex');
         if (url.pathname === '/api/plugins/market/refresh') return jsonRes(res, 200, await pluginMarket.catalog(true));
         if (url.pathname === '/api/plugins/market/prepare') {
+          if (body.checkInstalled === true) {
+            const result = await pluginMarket.prepare(body.id, requestIdentity.authSessionId, true);
+            return jsonRes(res, 200, 'currentVersion' in result ? result : { plan: result });
+          }
           return jsonRes(res, 200, { plan: await pluginMarket.prepare(body.id, requestIdentity.authSessionId) });
         }
         if (url.pathname === '/api/plugins/market/install') {
@@ -5687,7 +5707,9 @@ const server = createServer(async (req, res) => {
       const latest = latestResult.value;
       let configuredUpdateTargets: ReturnType<typeof selectCodexRuntimeUpdateTargets> = [];
       try {
-        configuredUpdateTargets = await resolveDashboardRuntimeUpdateTargets(loadBotConfigsAllowMissingDefault());
+        configuredUpdateTargets = await resolveDashboardRuntimeUpdateTargets(
+          loadBotConfigsAllowMissingDefault(), undefined, readBuiltinCodexUpdateSource,
+        );
       } catch {
         // Config unreadable or an adapter unavailable: fail closed and hide
         // persisted badges whose continued relevance cannot be established.
@@ -7941,6 +7963,7 @@ const server = createServer(async (req, res) => {
       return jsonRes(res, 200, {
         chats: authed ? authenticatedChats : redactGroupsForPublic(matrix.chats),
         bots: matrix.bots,
+        ...(authed && matrix.unavailableBotIds ? { unavailableBotIds: matrix.unavailableBotIds } : {}),
       });
     }
 

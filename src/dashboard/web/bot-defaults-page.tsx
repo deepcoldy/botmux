@@ -2315,11 +2315,22 @@ function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; suppor
   const [busy, setBusy] = useState(false);
   const [chatId, setChatId] = useState('');
   const chats = useBotChats(providerBotKey(props.bot), props.active&&props.supportsChatOverrides!==false);
-  const [preview, setPreview] = useState<any>(null);
+  const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [chatStatus, setChatStatus] = useState<StatusMessage>(null);
+  const previewVersion = useRef(0);
+  useEffect(() => () => { previewVersion.current += 1; }, []);
+  const resetChatPreview = useCallback(() => {
+    previewVersion.current += 1;
+    setPreview(null);
+    setPreviewFailed(false);
+    setChatStatus(null);
+  }, []);
   useEffect(() => {
     setOn(props.bot.feedback?.enabled === true);
     setJson(JSON.stringify(props.bot.feedback ?? { enabled: true }, null, 2));
-  }, [props.bot.feedback]);
+    resetChatPreview();
+  }, [props.bot.feedback, resetChatPreview]);
   async function save(nextOn = on): Promise<void> {
     setBusy(true); setStatus(null);
     try {
@@ -2337,21 +2348,39 @@ function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; suppor
     finally { setBusy(false); }
   }
   async function loadPreview(): Promise<void> {
-    const q = chatId.trim() ? `?chatId=${encodeURIComponent(chatId.trim())}` : '';
-    const res = await fetch(`/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/feedback/effective${q}`);
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
-    setPreview(body.trace);
+    const version = ++previewVersion.current;
+    setPreview(null);
+    setPreviewFailed(false);
+    try {
+      const query = new URLSearchParams({ chatId: chatId.trim() });
+      const response = await fetch(`/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/feedback/effective?${query}`);
+      if (!response.ok) throw new Error();
+      const body = await response.json();
+      if (body?.ok !== true || !body.trace || typeof body.trace !== 'object' || Array.isArray(body.trace)
+        || typeof body.trace.reason !== 'string' || !Object.hasOwn(body.trace, 'effective')) throw new Error();
+      if (version === previewVersion.current) setPreview(body.trace);
+    } catch {
+      if (version === previewVersion.current) setPreviewFailed(true);
+    }
   }
   async function saveChat(): Promise<void> {
-    if (!chatId.trim()) return setStatus({ text: '✗ 请输入聊天 ID' });
-    setBusy(true); setStatus(null);
+    if (!chatId.trim()) return;
+    const version = previewVersion.current;
+    setBusy(true); setChatStatus(null);
     try {
       const feedback = JSON.parse(json);
       const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/chats/${encodeURIComponent(chatId.trim())}/feedback`, { feedback });
       if (!res.ok) throw new Error(responseErrorText(res));
-      await loadPreview(); setStatus({ text: '✓ 聊天覆盖已保存', ok: true });
-    } catch (e: any) { setStatus({ text: `✗ ${caughtErrorText(e)}` }); } finally { setBusy(false); }
+      if (res.body?.ok !== true) throw new Error(tr('botDefaults.feedbackSaveUnconfirmed'));
+      if (version === previewVersion.current) {
+        setChatStatus({ text: '✓ 聊天覆盖已保存', ok: true });
+        void loadPreview();
+      }
+    } catch (e) {
+      if (version === previewVersion.current) setChatStatus({ text: `✗ ${caughtErrorText(e)}` });
+    } finally {
+      setBusy(false);
+    }
   }
   return (
     <>
@@ -2360,7 +2389,7 @@ function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; suppor
         <FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.sectionFeedback')}</FieldTitle>
       </h3>
       <div>
-        <ToggleRow checked={on} disabled={busy} title={tr('botDefaults.sectionFeedback')} help={null} description={tr('botDefaults.sectionFeedbackDesc')} onChange={checked => { setOn(checked); void save(checked); }} />
+        <ToggleRow checked={on} disabled={busy} title={tr('botDefaults.sectionFeedback')} help={null} description={tr('botDefaults.sectionFeedbackDesc')} onChange={checked => { resetChatPreview(); setOn(checked); void save(checked); }} />
         {props.active&&props.supportsExtensions!==false && <FeedbackExtensionPanel appId={providerBotKey(props.bot)} />}
       </div>
       <StatusSpan status={status} />
@@ -2374,10 +2403,12 @@ function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; suppor
             {props.supportsChatOverrides!==false?<div className="bd-feedback-chat-override">
               <h4><FieldTitle help="让同一个 bot 在不同飞书聊天中使用不同反馈规则；聊天配置优先于 bot 默认配置。只有各群规则不同时才需要设置。">每聊天覆盖</FieldTitle></h4>
               <p className="hint">仅当这个 bot 在不同聊天中需要不同反馈规则时设置。</p>
-              <label className="bd-row"><span>聊天</span><select value={chatId} onChange={e => { setChatId(e.target.value); setPreview(null); }}><option value="">选择聊天</option>{chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}</select></label>
+              <label className="bd-row"><span>聊天</span><select value={chatId} onChange={e => { resetChatPreview(); setChatId(e.target.value); }}><option value="">选择聊天</option>{chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}</select></label>
               {chatId.trim() ? (
                 <>
                   <div className="actions"><button type="button" disabled={busy} onClick={() => void saveChat()}>保存聊天覆盖</button><button type="button" disabled={busy} onClick={() => void loadPreview()}>生效预览</button></div>
+                  <StatusSpan status={chatStatus} />
+                  {previewFailed ? <p className="hint-warn" role="alert">{tr('botDefaults.feedbackPreviewFailed')}</p> : null}
                   {preview ? <pre className="code-block">{JSON.stringify(preview, null, 2)}</pre> : null}
                 </>
               ) : null}
