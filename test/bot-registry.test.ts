@@ -253,6 +253,55 @@ describe('registerBot', () => {
     expect(client.opts.domain).toBe('https://open.larksuite.com');
   });
 
+  it('uses clientAssertionProvider instead of appSecret when clientAssertion is configured', () => {
+    const cfg = makeCfg({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-token'] },
+    });
+    const state = mod.registerBot(cfg);
+    const client = state.client as unknown as { opts: Record<string, unknown> };
+    expect(client.opts.appSecret).toBeUndefined();
+    expect(client.opts.clientAssertionProvider).toBeDefined();
+    expect(state.config.clientAssertion?.command).toBe('printf');
+  });
+
+  it('allows bots.json entries to omit larkAppSecret when clientAssertion is configured', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'app_keyless', clientAssertion: { command: 'printf', args: ['assertion-token'] } },
+    ]));
+    expect(cfg.larkAppSecret).toBe('');
+    expect(cfg.clientAssertion?.command).toBe('printf');
+  });
+
+  it('supports the built-in TSP Lark clientAssertion provider config', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'app_tsp', clientAssertion: { tsp: { psm: 'test.service.psm' } } },
+    ]));
+    const state = mod.registerBot(cfg);
+    const client = state.client as unknown as { opts: Record<string, unknown> };
+    expect(client.opts.appSecret).toBeUndefined();
+    expect(client.opts.clientAssertionProvider).toBeDefined();
+    expect(state.config.clientAssertion?.tsp?.psm).toBe('test.service.psm');
+  });
+
+  it('rejects hot reload transport identity changes when clientAssertion changes and keeps the old client', () => {
+    const state = mod.registerBot(makeCfg({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-one'] },
+    }));
+    const originalClient = mod.getBotClient('app_test_001');
+
+    expect(() => mod.hotReloadBotConfigSnapshot('app_test_001', {
+      ...state.config,
+      displayName: 'New display name',
+      clientAssertion: { command: 'printf', args: ['assertion-two'] },
+    })).toThrow('bot_config_reload_identity_changed');
+
+    expect(mod.getBotClient('app_test_001')).toBe(originalClient);
+    expect(mod.getBot('app_test_001').config.clientAssertion?.command).toBe('printf');
+    expect(mod.getBot('app_test_001').config.displayName).toBeUndefined();
+  });
+
   it('should set resolvedAllowedUsers from config.allowedUsers', () => {
     const cfg = makeCfg({ allowedUsers: ['u1', 'u2'] });
     const state = mod.registerBot(cfg);
@@ -1661,7 +1710,7 @@ describe('parseBotConfigsFromText — apiOnly', () => {
     // Feishu bot with no secret is a misconfig, not a headless bot.
     expect(() => mod.parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'app_normal' },
-    ]))).toThrow(/larkAppSecret is required/);
+    ]))).toThrow(/larkAppSecret or clientAssertion is required/);
   });
 
   it('still throws for an apiOnly bot missing larkAppId', () => {
@@ -2546,7 +2595,7 @@ describe('loadBotConfigs', () => {
       { larkAppId: 'app1' },
     ]));
 
-    expect(() => mod.loadBotConfigs()).toThrow('Bot config [0]: larkAppSecret is required');
+    expect(() => mod.loadBotConfigs()).toThrow('Bot config [0]: larkAppSecret or clientAssertion is required');
   });
 
   it('should throw when larkAppId is not a string', () => {
@@ -2567,7 +2616,7 @@ describe('loadBotConfigs', () => {
       { larkAppId: 'also_ok' }, // missing secret
     ]));
 
-    expect(() => mod.loadBotConfigs()).toThrow('Bot config [1]: larkAppSecret is required');
+    expect(() => mod.loadBotConfigs()).toThrow('Bot config [1]: larkAppSecret or clientAssertion is required');
   });
 
   it('should parse all optional fields', () => {

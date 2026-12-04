@@ -2,6 +2,7 @@ import * as Lark from '@larksuiteoapi/node-sdk';
 import { describeLarkWsProxy, describeWsRuntime, larkWsAgentFor, resolveLarkWsProxy } from '../ws-proxy-agent.js';
 import { logger } from '../../../utils/logger.js';
 import { type Brand, sdkDomain } from '../lark-hosts.js';
+import { larkCredentialParams, type LarkClientAssertionConfig } from '../client-assertion.js';
 import { registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
 import { createResilientWsClient } from './resilient-ws-client.js';
 
@@ -19,6 +20,7 @@ export function startLarkConnection(
   eventDispatcher: Lark.EventDispatcher,
   brand: Brand = 'feishu',
   lifecycle: {
+    clientAssertion?: LarkClientAssertionConfig;
     onReady?: () => void;
     onReconnecting?: () => void;
     onReconnected?: () => void;
@@ -67,7 +69,7 @@ export function startLarkConnection(
     };
     active = createResilientWsClient({
       appId: larkAppId,
-      appSecret: larkAppSecret,
+      ...larkCredentialParams({ larkAppSecret, clientAssertion: lifecycle.clientAssertion }),
       domain,
       agent: larkWsAgentFor(wsProxy),
       loggerLevel: process.env.DEBUG ? Lark.LoggerLevel.info : Lark.LoggerLevel.warn,
