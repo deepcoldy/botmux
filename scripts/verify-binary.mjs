@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 /**
  * `bun run verify:binary` — compile the host-arch single-file binary and smoke it.
+ * Pass `--experimental-code-splitting` to smoke the opt-in chunked bundle.
  *
  * WHY THIS EXISTS: local development runs `node dist/*.js` (source form) 100% of
  * the time, while users run a `bun build --compile` executable where `__dirname`
@@ -55,6 +56,7 @@ if (typeof Bun === 'undefined') {
 
 const argv = process.argv.slice(2);
 const keep = argv.includes('--keep');
+const splitting = argv.includes('--experimental-code-splitting');
 
 /** The only target this machine can both compile correctly and execute. */
 const hostPlatform = process.platform === 'darwin' ? 'darwin' : 'linux';
@@ -93,7 +95,7 @@ if (!existsSync(join(DIST, 'cli.js'))) {
   process.exit(2);
 }
 
-const outDir = join(REPO_ROOT, 'dist-bin');
+const outDir = join(REPO_ROOT, 'dist-bin', splitting ? 'split' : '');
 mkdirSync(outDir, { recursive: true });
 const out = join(outDir, `botmux-${hostPlatform}-${hostArch}`);
 
@@ -101,9 +103,11 @@ const version = localVersion();
 console.log(`▶ compiling ${hostTarget} (version=${version}) …`);
 
 const compileStart = Date.now();
+const buildArgs = [join(REPO_ROOT, 'scripts', 'build-bun-binary.mjs'), '--target', hostTarget, '--out', out];
+if (splitting) buildArgs.push('--experimental-code-splitting');
 const compile = spawnSync(
   process.execPath,
-  [join(REPO_ROOT, 'scripts', 'build-bun-binary.mjs'), '--target', hostTarget, '--out', out],
+  buildArgs,
   { cwd: REPO_ROOT, stdio: 'inherit', env: { ...process.env, BOTMUX_VERIFY_BAKED_VERSION: version } },
 );
 if (compile.status !== 0) {

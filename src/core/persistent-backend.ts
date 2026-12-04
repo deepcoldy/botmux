@@ -11,9 +11,11 @@
  * worker-pool and session-manager import it, and those two already form an
  * import cycle with each other.
  */
+import { execFileSync } from 'node:child_process';
 import { getBot } from '../bot-registry.js';
 import { isRemoteBackendId, reconcilePairedBackendId } from './remote-cli-ids.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
+import { guardedRetiredTmuxPaneKillArgs, guardedTmuxPaneArgs, readGuardedTmuxPaneOutput } from '../adapters/backend/tmux-exact-pane-guard.js';
 import { HerdrBackend } from '../adapters/backend/herdr-backend.js';
 import { ZellijBackend } from '../adapters/backend/zellij-backend.js';
 import { ZmxBackend } from '../adapters/backend/zmx-backend.js';
@@ -25,6 +27,9 @@ import {
   type HcTarget,
 } from '../adapters/backend/hc/cli-ops.js';
 import { HC_CORE_SESSION, hcCoreAddress, hcCorePaths, type HcCoreAddress } from '../adapters/backend/hc/core.js';
+import { tmuxEnv } from '../setup/ensure-tmux.js';
+import type { Session } from '../types.js';
+import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessMatchesTarget, nativeStatusRelayWitnessServerStillLive, nativeStatusRelayWitnessStillLive, verifyNativeStatusRelayWitness, verifyRetiredNativeStatusRelayWitness } from './native-status-relay-witness.js';
 import { zmxEnv } from '../setup/ensure-zmx.js';
 import type { BackendType, PersistentBackendTarget, SessionProbe } from '../adapters/backend/types.js';
 import type { DaemonSession } from './types.js';
@@ -356,6 +361,50 @@ export function killPersistentBackendTarget(
     return;
   }
   killPersistentSession(target.backendType, target.sessionName, sessionId);
+}
+
+/** Daemon-side teardown for a specific owning row. A saved witness makes a
+ * name-only kill unsafe, including when the running pane has disappeared. */
+export function killOwnedPersistentBackendTarget(
+  target: PersistentBackendTarget,
+  session: Pick<Session, 'sessionId' | 'larkAppId' | 'nativeStatusRelayWitness'>,
+): void {
+  const witness = session.nativeStatusRelayWitness;
+  if (target.backendType !== 'tmux' || witness === undefined) {
+    killPersistentBackendTarget(target, session.sessionId);
+    return;
+  }
+  const owner = { larkAppId: session.larkAppId ?? '', sessionId: session.sessionId, target };
+  if (!nativeStatusRelayWitnessMatchesTarget(witness, owner)) {
+    throw new Error('Native tmux relay checkpoint does not match the owning session');
+  }
+  const exactSessionProbe = () => TmuxBackend.probeSessionAtSocket(witness.route.sessionName, witness.route.socketPath);
+  const live = verifyNativeStatusRelayWitness(witness, owner);
+  const retiredCorpse = !live && verifyRetiredNativeStatusRelayWitness(witness, owner);
+  if (!live && !retiredCorpse) {
+    if (nativeStatusRelayProcessRetired(witness) && exactSessionProbe() === 'missing') return;
+    throw new Error('Could not verify the recorded native tmux pane for teardown');
+  }
+  const args = retiredCorpse
+    ? guardedRetiredTmuxPaneKillArgs(witness)
+    : guardedTmuxPaneArgs(witness, [['kill-session', '-t', witness.route.sessionId]]);
+  const birthStillOwned = retiredCorpse
+    ? nativeStatusRelayWitnessServerStillLive(witness) && nativeStatusRelayProcessRetired(witness)
+    : nativeStatusRelayWitnessStillLive(witness);
+  if (!args || !birthStillOwned) {
+    throw new Error('The recorded native tmux pane changed before teardown');
+  }
+  try {
+    const output = execFileSync('tmux', args, {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv(),
+    });
+    readGuardedTmuxPaneOutput(output);
+  } catch {
+    throw new Error('Could not confirm guarded native tmux teardown');
+  }
+  if (probePersistentBackendTargetAfterKill(target, { attempts: 2, probe: exactSessionProbe }) !== 'missing') {
+    throw new Error('The recorded native tmux session is not confirmed absent after teardown');
+  }
 }
 
 /** By name on the backend's default namespace (for hc: this process's botmux core). */

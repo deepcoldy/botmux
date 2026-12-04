@@ -25,11 +25,11 @@ Run it, and the bot opens a topic in the group you chose, reads that JSON and re
 
 > The token is shown **only once**, at creation (or when you change it). Save it right away. Afterwards the list only shows a `…/<token>` placeholder.
 
-A created webhook looks like this in the list. The tags show the bot, trigger type, delivery mode, verification and log retention:
+A created webhook looks like this in the list. The tags show the bot, trigger type, delivery mode and verification; when request body logging is off, an additional "Log body off" tag appears:
 
 ![Webhook list](/img/webhook-connector-list.png)
 
-The buttons: "Copy" copies the URL (without the token; in token mode append `/<token>` yourself); "Edit" changes the config; "Stop retaining parameters / Retain request parameters" toggles whether the request body is kept in the logs; "Disable / Enable" switches it off or back on; "Delete" invalidates the URL immediately.
+The buttons: "Copy" copies the URL (without the token; in token mode append `/<token>` yourself); "Edit" changes the config; "Stop logging body / Log request body" toggles whether invocation logs keep the request body; "Disable / Enable" switches it off or back on; "Delete" invalidates the URL immediately.
 
 ## The caller must be able to reach the URL
 
@@ -133,6 +133,12 @@ By default the bot posts a "done / summary" message when it finishes. If your in
 New webhooks can only use "**Single turn**": the bot responds to the event once.
 
 The old "Workflow" type (Legacy v2) is retired: it can't be created, existing ones can only have their config maintained, and calls return `410 legacy_workflow_retired`. Its type can't be changed; create a new Single turn webhook to replace it. For the current workflows, see [Workflow](/en/workflow).
+
+## Delivering a webhook as a user
+
+A platform that supports user authentication can verify the caller and sign a single-use assertion for the bound machine. The connector verifies its token or HMAC, and the machine applies the bot's `runAs` rules to check the caller's access to the target chat or session. The event payload is treated as external data.
+
+With the bot's `triggerUserAuth` ByteCloud capability enabled in `trigger-user` execution mode, managed `bytedcli`, Bits and Codebase commands can use the caller's credential for that turn. Codebase exchanges it at the bot's configured `gitTokenExchangeUrl`. A caller whose JWT expires can trigger a new turn with a valid JWT.
 
 ## Verification
 
@@ -321,7 +327,7 @@ Some callers, though, send a body that **is the task**, e.g. another agent platf
 
 - **Invocation logs**: Dashboard → "Webhook" → "Invocation logs". Filter and search by webhook, success / failure and time range (24 hours / 7 days / 30 days / all time); the top shows total calls, success rate and P95 latency. Open a record to see HTTP status, duration, query parameters, headers, body, routing parameters and the actual delivery target.
 - **Redaction**: the token in the URL, `Authorization` / `Cookie` / signature headers, and body fields named password, secret, token, api key and the like are replaced with `[REDACTED]` before being written. Log files are `0600`, and read-only Dashboard visitors can't see invocation logs.
-- **Retention**: new webhooks keep redacted headers and bodies for 14 days; a body over 128 KB isn't stored. Click "Stop retaining parameters" in the list to stop storing the body; redacted headers and metadata such as status and duration are still logged.
+- **Retention**: new webhooks keep redacted headers and bodies in invocation logs for 14 days; a body over 128 KB isn't stored. Click "Stop logging body" in the list to stop storing the body; redacted headers and metadata such as status and duration are still logged. This switch only affects invocation logs and does not affect webhook expiry or delivery.
 - **Body size**: up to 256 KB by default; larger requests get `413`.
 
 ## Advanced settings (via the API)

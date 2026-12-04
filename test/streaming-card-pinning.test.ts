@@ -31,7 +31,10 @@ vi.mock('../src/bot-registry.js', () => ({
   resolveUsageDisplay: vi.fn(() => 'streaming'),
 }));
 vi.mock('../src/services/frozen-card-store.js', () => ({ loadFrozenCards: vi.fn(() => new Map()), saveFrozenCards: vi.fn() }));
-vi.mock('../src/core/session-manager.js', () => ({ persistStreamCardState: vi.fn() }));
+vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
+  persistStreamCardState: vi.fn(),
+}));
 const loggerDebugMock = vi.fn();
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), debug: (...args: any[]) => loggerDebugMock(...args), error: vi.fn() } }));
 vi.mock('../src/config.js', () => ({ config: { web: { externalHost: 'localhost' }, session: { dataDir: '/tmp' } } }));

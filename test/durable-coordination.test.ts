@@ -1283,4 +1283,83 @@ describe('SQLite durable coordination contract', () => {
     expect(takeover.epoch).toBe(2);
     await reopened.close();
   });
+
+  it('supports readSessionLease, listAuxiliaryStates, outbox larkAppId scoping, and ambiguous outbox reconciliation', async () => {
+    let now = 100;
+    const store = makeStore(() => now);
+    const lease = acquired(await store.acquireSessionLease({
+      sessionKey: 'sess-1', ownerId: 'owner-a', leaseDurationMs: 50,
+    }));
+    expect(await store.readSessionLease('sess-1')).toEqual(lease);
+    now = 150;
+    expect(await store.readSessionLease('sess-1')).toBeUndefined();
+
+    // listAuxiliaryStates pages by prefix
+    now = 200;
+    for (const suffix of ['a', 'b', 'c']) {
+      const key = `auxiliary::pref::${suffix}`;
+      const auxLease = acquired(await store.acquireSessionLease({
+        sessionKey: key, ownerId: 'owner-a', leaseDurationMs: 50,
+      }));
+      await store.writeAuxiliaryState({ lease: auxLease, expectedRevision: null, value: { suffix } });
+    }
+    const page1 = await store.listAuxiliaryStates({ prefix: 'auxiliary::pref::', limit: 2 });
+    expect(page1.records.map(r => r.stateKey)).toEqual(['auxiliary::pref::a', 'auxiliary::pref::b']);
+    expect(page1.nextStateKey).toBe('auxiliary::pref::b');
+    const page2 = await store.listAuxiliaryStates({
+      prefix: 'auxiliary::pref::', afterStateKey: page1.nextStateKey, limit: 2,
+    });
+    expect(page2.records.map(r => r.stateKey)).toEqual(['auxiliary::pref::c']);
+    expect(page2.nextStateKey).toBeUndefined();
+
+    // outbox larkAppId scoping + ambiguous reserve/requeue/abandon
+    const outLease = acquired(await store.acquireSessionLease({
+      sessionKey: 'sess-out', ownerId: 'owner-a', leaseDurationMs: 500,
+    }));
+    await store.enqueueOutbox({
+      lease: outLease,
+      message: {
+        messageId: 'out-1',
+        sessionKey: 'sess-out',
+        payload: { larkAppId: 'cli_a', text: 'first' },
+        visibleAt: now,
+        createdAt: now,
+      },
+    });
+    expect(await store.reserveNextOutbox({ workerId: 'w-b', leaseDurationMs: 50, larkAppId: 'cli_b' })).toBeUndefined();
+    const reserved = await store.reserveNextOutbox({ workerId: 'w-a', leaseDurationMs: 50, larkAppId: 'cli_a' });
+    const begun = await store.beginOutboxAttempt({ reservation: reserved! });
+    if (begun.kind !== 'applied') throw new Error('expected applied');
+    await store.markOutboxAmbiguous({ attempt: begun.attempt, error: 'timeout' });
+
+    // Too fresh to reserve as ambiguous
+    expect(await store.reserveAmbiguousOutbox({
+      workerId: 'reconciler', leaseDurationMs: 50, minAmbiguousAgeMs: 100, larkAppId: 'cli_a',
+    })).toBeUndefined();
+
+    now = 350;
+    const amb1 = await store.reserveAmbiguousOutbox({
+      workerId: 'reconciler', leaseDurationMs: 50, minAmbiguousAgeMs: 100, larkAppId: 'cli_a',
+    });
+    expect(amb1?.record.messageId).toBe('out-1');
+    const requeued = await store.requeueAmbiguousOutbox({ reservation: amb1!, error: 'safe retry' });
+    expect(requeued).toMatchObject({ kind: 'applied', record: { state: 'pending' } });
+
+    // Re-attempt, mark ambiguous again, then abandon
+    const reserved2 = await store.reserveNextOutbox({ workerId: 'w-a', leaseDurationMs: 50, larkAppId: 'cli_a' });
+    const begun2 = await store.beginOutboxAttempt({ reservation: reserved2! });
+    if (begun2.kind !== 'applied') throw new Error('expected applied');
+    await store.markOutboxAmbiguous({ attempt: begun2.attempt, error: 'timeout-2' });
+    now = 500;
+    const amb2 = await store.reserveAmbiguousOutbox({
+      workerId: 'reconciler', leaseDurationMs: 50, minAmbiguousAgeMs: 100, larkAppId: 'cli_a',
+    });
+    const abandoned = await store.abandonAmbiguousOutbox({
+      reservation: amb2!,
+      receipt: { kind: 'abandoned', reason: 'expired' },
+      error: 'expired',
+    });
+    expect(abandoned).toMatchObject({ kind: 'applied', record: { state: 'delivered' } });
+    await store.close();
+  });
 });

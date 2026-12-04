@@ -25,6 +25,7 @@ const mockAddUsersByOpenId = vi.fn();
 const mockAddUsersByUnionId = vi.fn();
 const mockAddBotToChat = vi.fn();
 const mockAddChatManagers = vi.fn();
+const mockGetChatBotCount = vi.fn();
 vi.mock('../src/services/groups-store.js', () => ({
   createChat: (...args: any[]) => mockCreateChat(...args),
   transferChatOwner: (...args: any[]) => mockTransferChatOwner(...args),
@@ -34,6 +35,7 @@ vi.mock('../src/services/groups-store.js', () => ({
   addUsersToChatByUnionId: (...args: any[]) => mockAddUsersByUnionId(...args),
   addBotToChat: (...args: any[]) => mockAddBotToChat(...args),
   addChatManagers: (...args: any[]) => mockAddChatManagers(...args),
+  getChatBotCount: (...args: any[]) => mockGetChatBotCount(...args),
 }));
 
 const SHARE_LINK = 'https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=tok';
@@ -99,6 +101,8 @@ describe('createGroupWithBots', () => {
     mockAddUsersByUnionId.mockReset();
     mockAddBotToChat.mockReset();
     mockAddChatManagers.mockReset();
+    mockGetChatBotCount.mockReset();
+    mockGetChatBotCount.mockResolvedValue(undefined);
     mockReadRoleProfileEntry.mockReset();
     mockWriteRoleFile.mockReset();
     // Default: share-link fetch succeeds. group-creator always calls this after
@@ -111,6 +115,46 @@ describe('createGroupWithBots', () => {
     mockAddBotToChat.mockImplementation(async (_app: string, _chatId: string, ids: string[]) =>
       ids.map(id => ({ id, ok: true })),
     );
+  });
+
+  describe('post-invite membership read-back', () => {
+    it('reports a shortfall when invites were accepted but the bots never joined', async () => {
+      mockCreateChat.mockResolvedValue({ chatId: 'oc_readback', invalidBotIds: [], invalidUserIds: [] });
+      mockGetChatBotCount.mockResolvedValue(1);
+      const result = await createGroupWithBots({ creatorLarkAppId: CREATOR, larkAppIds: [CREATOR, OTHER_BOT] });
+      expect(mockGetChatBotCount).toHaveBeenCalledWith(CREATOR, 'oc_readback');
+      expect(result.botCountMismatch).toEqual({ expected: 2, actual: 1 });
+    });
+
+    it('stays quiet when the chat has every accepted bot', async () => {
+      mockCreateChat.mockResolvedValue({ chatId: 'oc_readback', invalidBotIds: [], invalidUserIds: [] });
+      mockGetChatBotCount.mockResolvedValue(2);
+      const result = await createGroupWithBots({ creatorLarkAppId: CREATOR, larkAppIds: [CREATOR, OTHER_BOT] });
+      expect(result.botCountMismatch).toBeUndefined();
+    });
+
+    it('does not count bots Feishu already rejected', async () => {
+      mockCreateChat.mockResolvedValue({ chatId: 'oc_readback', invalidBotIds: [], invalidUserIds: [] });
+      mockAddBotToChat.mockResolvedValue([{ id: OTHER_BOT, ok: false, error: 'invalid_id' }]);
+      mockGetChatBotCount.mockResolvedValue(1);
+      const result = await createGroupWithBots({ creatorLarkAppId: CREATOR, larkAppIds: [CREATOR, OTHER_BOT] });
+      expect(result.invalidBotIds).toEqual([OTHER_BOT]);
+      expect(result.botCountMismatch).toBeUndefined();
+    });
+
+    it('treats a failed read-back as unknown, not as a shortfall', async () => {
+      mockCreateChat.mockResolvedValue({ chatId: 'oc_readback', invalidBotIds: [], invalidUserIds: [] });
+      mockGetChatBotCount.mockRejectedValue(new Error('network'));
+      const result = await createGroupWithBots({ creatorLarkAppId: CREATOR, larkAppIds: [CREATOR, OTHER_BOT] });
+      expect(result.chatId).toBe('oc_readback');
+      expect(result.botCountMismatch).toBeUndefined();
+    });
+
+    it('skips the read-back for a creator-only group', async () => {
+      mockCreateChat.mockResolvedValue({ chatId: 'oc_solo', invalidBotIds: [], invalidUserIds: [] });
+      await createGroupWithBots({ creatorLarkAppId: CREATOR, larkAppIds: [CREATOR] });
+      expect(mockGetChatBotCount).not.toHaveBeenCalled();
+    });
   });
 
   it('invites teammates before waiting for optional personal tagging', async () => {
@@ -778,6 +822,48 @@ describe('createGroupWithBots', () => {
     // The kickoff target itself was rejected: reported, not attempted.
     expect(result.kickoffError).toBe('invitee_rejected');
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('invites bots of other deployments by app_id but keeps them out of local-only setup', async () => {
+    const REMOTE_BOT = 'cli_remote_bot';
+    mockCreateChat.mockResolvedValue({ chatId: 'oc_remote', invalidBotIds: [], invalidUserIds: [] });
+    mockAddBotToChat.mockImplementation(async (_app: string, _chatId: string, ids: string[]) =>
+      ids.map(id => ({ id, ok: true })));
+    mockBindOncall.mockResolvedValue({ ok: true, created: true });
+    const ensureBotCollaboration = vi.fn(async () => {});
+
+    const result = await createGroupWithBots({
+      creatorLarkAppId: CREATOR,
+      larkAppIds: [CREATOR, OTHER_BOT],
+      remoteLarkAppIds: [REMOTE_BOT],
+      bindWorkingDir: '/repo',
+      ensureBotCollaboration,
+    });
+
+    const invited = mockAddBotToChat.mock.calls.flatMap(call => call[2] as string[]);
+    expect(invited).toEqual(expect.arrayContaining([OTHER_BOT, REMOTE_BOT]));
+    expect(result.invalidBotIds).toEqual([]);
+    expect(mockBindOncall.mock.calls.map(call => call[0])).toEqual([CREATOR, OTHER_BOT]);
+    expect(ensureBotCollaboration).toHaveBeenCalledWith('oc_remote', [CREATOR, OTHER_BOT]);
+  });
+
+  it('keeps explicit local selections in local-only setup when remote ids overlap', async () => {
+    const REMOTE_BOT = 'cli_remote_bot';
+    mockCreateChat.mockResolvedValue({ chatId: 'oc_overlap', invalidBotIds: [], invalidUserIds: [] });
+    mockBindOncall.mockResolvedValue({ ok: true, created: true });
+    const ensureBotCollaboration = vi.fn(async () => {});
+    await createGroupWithBots({
+      creatorLarkAppId: CREATOR,
+      larkAppIds: [CREATOR, OTHER_BOT],
+      remoteLarkAppIds: [OTHER_BOT, REMOTE_BOT],
+      bindWorkingDir: '/repo',
+      ensureBotCollaboration,
+    });
+
+    expect(mockBindOncall.mock.calls.map(call => call[0])).toEqual([CREATOR, OTHER_BOT]);
+    expect(ensureBotCollaboration).toHaveBeenCalledWith('oc_overlap', [CREATOR, OTHER_BOT]);
+    const invited = mockAddBotToChat.mock.calls.flatMap(call => call[2] as string[]);
+    expect(invited).toEqual(expect.arrayContaining([OTHER_BOT, REMOTE_BOT]));
   });
 
   it('does not send kickoff when Lark rejected the target bot invite', async () => {

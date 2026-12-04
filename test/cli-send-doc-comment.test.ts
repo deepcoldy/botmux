@@ -111,6 +111,14 @@ const legacyTargetWithoutReactionId = {
 };
 
 describe('real CLI document-comment reply routing', () => {
+  it('rejects a malformed explicit mention before the document-comment route can write', () => {
+    const result = runSend({ mentionBack: false, args: ['--mention', 'ou_truncated:Reviewer'] });
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain('botmux bots list');
+    expect(result.requests).toEqual([]);
+    expect(result.sends).toEqual([]);
+  });
+
   it.each(['codex', 'claude-code'])('recovers %s comment replies after a worker reattach loses the marker turn', cliId => {
     const result = runSend({ cliId });
     expect(result.status, result.stderr).toBe(0);

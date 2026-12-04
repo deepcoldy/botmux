@@ -1,0 +1,12 @@
+{
+  "name": "botmux-plugin-feishu-kb-example",
+  "version": "0.1.0",
+  "type": "module",
+  "keywords": ["botmux-plugin"],
+  "botmux": {
+    "schemaVersion": 1,
+    "id": "feishu-kb",
+    "displayName": "Feishu Knowledge Packs",
+    "description": "Sync allowlisted Feishu/Lark Wiki documents into immutable read-only Knowledge Packs (with optional multimodal image understanding) and mount per-profile subsets."
+  }
+}

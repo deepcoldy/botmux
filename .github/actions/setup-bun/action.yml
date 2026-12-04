@@ -23,6 +23,13 @@ runs:
       run: |
         set -euo pipefail
         bin_dir="$HOME/.bun/bin"
+        tmp=""
+        stage=""
+        cleanup() {
+          if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+          if [ -n "$stage" ]; then rm -f "$stage"; fi
+        }
+        trap cleanup EXIT
         if [ "$("$bin_dir/bun" --version 2>/dev/null || true)" != "$BUN_VERSION" ]; then
           case "$RUNNER_OS-$RUNNER_ARCH" in
             # 与 oven-sh/setup-bun 一致：CPU 没有 AVX2 时用 baseline 构建
@@ -32,17 +39,25 @@ runs:
             macOS-ARM64) pkg=bun-darwin-aarch64 ;;
             *) echo "::error::setup-bun: unsupported runner $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
           esac
-          tmp="$(mktemp -d)"
-          node "$GITHUB_ACTION_PATH/../../../scripts/ci-net-retry.mjs" npm pack "@oven/$pkg@$BUN_VERSION" \
+          tmp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+          tmp_root="${tmp_root%/}"
+          mkdir -p "$tmp_root"
+          tmp="$(mktemp -d "$tmp_root/setup-bun.XXXXXX")"
+          npm_config_cache="$tmp/npm-cache" node "$GITHUB_ACTION_PATH/../../../scripts/ci-net-retry.mjs" npm pack "@oven/$pkg@$BUN_VERSION" \
             --pack-destination "$tmp" --loglevel=error
           tar -xzf "$tmp/oven-$pkg-$BUN_VERSION.tgz" -C "$tmp"
           mkdir -p "$bin_dir"
-          mv -f "$tmp/package/bin/bun" "$bin_dir/bun"
-          chmod +x "$bin_dir/bun"
+          stage="$bin_dir/.bun.tmp.$$"
+          cp "$tmp/package/bin/bun" "$stage"
+          chmod 0755 "$stage"
+          mv -f "$stage" "$bin_dir/bun"
+          stage=""
           rm -rf "$tmp"
+          tmp=""
         fi
         actual="$("$bin_dir/bun" --version)"
         [ "$actual" = "$BUN_VERSION" ] || { echo "::error::setup-bun: expected bun $BUN_VERSION, got $actual"; exit 1; }
-        ln -sf bun "$bin_dir/bunx"
+        mkdir -p "$bin_dir"
+        ln -sfn bun "$bin_dir/bunx"
         echo "$bin_dir" >> "$GITHUB_PATH"
         echo "bun $("$bin_dir/bun" --revision) at $bin_dir/bun"
