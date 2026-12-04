@@ -40283,6 +40283,28 @@ function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): b
   // A stuck busy hint may recover through the bounded fallback, but a native
   // Cursor queue is still holding input even when the screen stops repainting.
   if (cliAdapter.id === 'cursor' && CURSOR_FOLLOW_UPS_PANEL.test(busyProbeRegion(content, 'cursor'))) return false;
+  // The bounded stale-marker force must obey the same Cursor activity /
+  // pending-input vetoes as the revision-checked confirm probe. A direct Web
+  // Terminal write updates lastWebTerminalInputAtMs / webTerminalInputGeneration
+  // before its PTY echo moves backendScreenRevision, so a frozen revision alone
+  // is not proof of a settled idle boundary; otherwise the accumulated fallback
+  // episode would bypass the Web/quiet fences the PR adds.
+  if (cliAdapter.id === 'cursor') {
+    const cursorQuietMs = typeof CURSOR_IDLE_PROBE_QUIET_MS === 'number' ? CURSOR_IDLE_PROBE_QUIET_MS : 1_000;
+    const cursorNowMs = Date.now();
+    const ptyActivityFresh = typeof lastPtyOutputAtMs === 'number' && lastPtyOutputAtMs > 0
+      && cursorNowMs - lastPtyOutputAtMs < cursorQuietMs;
+    const webActivityFresh = typeof lastWebTerminalInputAtMs === 'number' && lastWebTerminalInputAtMs > 0
+      && cursorNowMs - lastWebTerminalInputAtMs < cursorQuietMs;
+    if (ptyActivityFresh || webActivityFresh || pendingWebTerminalInput()) {
+      log(`${source}: bounded busy fallback deferred while Cursor PTY/Web activity or pending web input is fresh`);
+      return false;
+    }
+    // The stale-marker bound releases a busy glyph that is still on screen.
+    // Once the busy marker is gone, the quiet + revision-checked confirm probe
+    // owns the readiness decision instead of the fallback force.
+    if (!cliAdapter.busyPattern.test(busyProbeRegion(content, cliAdapter.id))) return false;
+  }
   const readyPatternVisible = !!cliAdapter.readyPattern
     && cliAdapter.readyPattern.test(stripAnsiScreenText(content));
   const observation = {

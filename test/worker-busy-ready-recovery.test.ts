@@ -330,6 +330,44 @@ describe('terminal prompt-ready recovery', () => {
     expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
   });
 
+  it('keeps the bounded fallback force vetoed by fresh Cursor Web activity and pending input', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    // Frozen busy marker establishes the fallback episode (interval 500ms,
+    // fallback 2000ms / stable 1000ms from the harness gate).
+    scope.screen = '→ Add a follow-up   ctrl+c to stop';
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit');
+    await vi.advanceTimersByTimeAsync(1_500); // ticks @500/1000/1500 accumulate the episode
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // Web-only activity: idle-looking composer, fresh Web timestamp/generation
+    // and pending=true, but no PTY echo so backendScreenRevision stays frozen.
+    scope.screen = '→ Add a follow-up';
+    scope.webTerminalInputGeneration = 1;
+    scope.lastWebTerminalInputAtMs = Date.now();
+    scope.pendingWebTerminalInput = () => true;
+    await vi.advanceTimersByTimeAsync(500); // first quiet tick @2000
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // Refresh Web activity; keep pending and revision frozen. The R6 code let
+    // maybeForce fire here once the accumulated episode crossed the bound.
+    scope.webTerminalInputGeneration = 2;
+    scope.lastWebTerminalInputAtMs = Date.now();
+    await vi.advanceTimersByTimeAsync(500); // second quiet tick @2500
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // Once Web activity/pending clear, the normal quiet + confirm path (not
+    // the fallback force) publishes exactly once.
+    scope.pendingWebTerminalInput = () => false;
+    scope.lastWebTerminalInputAtMs = 0;
+    await vi.advanceTimersByTimeAsync(500); // tick @3000 -> confirm armed @3300
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300); // confirm expires -> ready
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
   it('contains a publication throw inside the Cursor confirm timer and re-arms', async () => {
     const { scope } = harness();
     scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
