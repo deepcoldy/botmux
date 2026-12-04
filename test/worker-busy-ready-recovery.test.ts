@@ -33,6 +33,7 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
     settleBackendScreenBeforeIdle: vi.fn(async () => ({ proceed: true })),
     shouldRearmBusyProbeAfterSettleAbort,
     warnPromptReadySkipped: vi.fn(), log: vi.fn(), cliName: () => 'test-cli',
+    flushPending: vi.fn(),
     markPromptReady: vi.fn(() => {
       scope.isPromptReady = true;
       scope.busyReadyDeferral.clear('prompt-ready');
@@ -192,7 +193,7 @@ describe('terminal prompt-ready recovery', () => {
     expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
   });
 
-  it('keeps the one-shot reattach idle probe retrying through a Cursor quiet defer', async () => {
+  it('hands a Cursor quiet defer from the reattach probe to the persistent retry chain', async () => {
     const { scope } = harness();
     scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
     scope.awaitingFirstPrompt = true;
@@ -201,9 +202,12 @@ describe('terminal prompt-ready recovery', () => {
     scope.backend.captureCurrentScreen = () => scope.screen;
     scope.scheduleReattachIdleProbe('pipe reattach', scope.backend);
 
-    await vi.advanceTimersByTimeAsync(500); // first tick hits the quiet gate
+    await vi.advanceTimersByTimeAsync(500); // first reattach tick hits the quiet gate
     expect(scope.markPromptReady).not.toHaveBeenCalled();
-    expect(scope.reattachIdleProbeTimer).not.toBeNull(); // recovery chain re-armed
+    // The quiet defer reports takeover and arms the persistent busy chain; the
+    // one-shot reattach timer has fired and is not re-armed.
+    expect(scope.reattachIdleProbeTimer).toBeNull();
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
 
     await vi.advanceTimersByTimeAsync(500); // quiet elapsed -> confirm window
     expect(scope.markPromptReady).not.toHaveBeenCalled();
@@ -247,6 +251,38 @@ describe('terminal prompt-ready recovery', () => {
     expect(scope.markPromptReady).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(300); // confirm expires -> ready
     expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('makes a fresh-activity quiet defer take over the first-prompt timeout instead of flushing', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    // releaseFirstPromptTimeout clears awaitingFirstPrompt before consulting
+    // the probe; the explicit requireReadyPattern:true argument is what the
+    // timeout call site passes.
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.lastPtyOutputAtMs = Date.now(); // output still inside the quiet window
+    scope.deferPromptReadyWhileBusy = () => false;
+
+    // Mirror the timeout's guard block: `deferPromptReadyWhileBusy(...) ||
+    // probeBusyPatternIdle(..., { requireReadyPattern: true })`; the timeout
+    // only reaches flushPending when this expression is falsy.
+    const timeoutGuardTookOver = scope.deferPromptReadyWhileBusy('cursor first-prompt-timeout', scope.backend)
+      || scope.probeBusyPatternIdle('cursor first-prompt-timeout', scope.backend, { requireReadyPattern: true });
+
+    expect(timeoutGuardTookOver).toBe(true); // quiet defer must be a takeover, not a fall-through
+    expect(scope.flushPending).not.toHaveBeenCalled(); // the modeled timeout returns before its flush branch
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull(); // retry chain armed by the quiet defer
+
+    // Activity ages past the quiet window; the chain then runs quiet + confirm
+    // and publishes exactly once, without any timeout flush.
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(scope.flushPending).not.toHaveBeenCalled();
   });
 
   it('contains a publication throw inside the Cursor confirm timer and re-arms', async () => {

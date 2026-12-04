@@ -39992,7 +39992,15 @@ function probeBusyPatternIdle(
             return ptyFresh || webFresh;
           };
           if (cursorActivityFresh(Date.now())) {
-            return false;
+            // A fresh-activity snapshot cannot be an idle boundary. The bare
+            // false return is enough for the periodic tick wrappers (they
+            // re-arm), but one-shot callers such as releaseFirstPromptTimeout
+            // interpret false as "the probe did not take over" and proceed to
+            // flush queued input. Arm the persistent retry chain here and
+            // report takeover so every caller keeps the input withheld until
+            // the quiet + revision-checked confirm window succeeds.
+            scheduleBusyPatternIdleProbe(source);
+            return true;
           }
           const confirmMs = typeof CURSOR_IDLE_PROBE_CONFIRM_MS === 'number' ? CURSOR_IDLE_PROBE_CONFIRM_MS : 300;
           if (confirmMs > 0) {
