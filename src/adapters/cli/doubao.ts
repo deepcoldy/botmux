@@ -26,7 +26,6 @@ import {
   doubaoComposerSendMode,
   doubaoScreenHoldsSubmittedInput,
   doubaoScreenShowsNoPendingInput,
-  type DoubaoDraftEvidence,
 } from './doubao-screen.js';
 
 export { DOUBAO_BUSY_FOOTER };
@@ -350,29 +349,32 @@ export async function awaitDoubaoSubmitReceipt(
 
 /** Outcome of waiting for the composer to prove the just-written draft. */
 type DoubaoDraftReadyResult =
-  | { status: 'ready'; evidence: DoubaoDraftEvidence }
+  | { status: 'ready' }
   | { status: 'receipt'; result: Exclude<SubmitRecheckResult, boolean> }
   | { status: 'stale' }
   | { status: 'parked' }
   | { status: 'timeout' };
 
 /**
- * Poll the composer after a body write or bracketed paste until the screen
- * proves the adapter's own draft is ready for the submit key. The caller owns
- * the key write and the post-key receipt wait.
+ * Poll the composer after a bracketed paste until the screen proves the
+ * adapter's own draft is ready for the submit key. The caller owns the key
+ * write and the post-key receipt wait.
  *
- *  - `ready` with `full`: the exact content is visible; press the key at once.
- *  - `ready` with `collapsed`: the long paste is folded to `[Pasted text #N
- *    +M lines]` with a matching line count; the SAME chip must be observed on
- *    two consecutive polls, so a replacement that redraws the chip cannot ride
- *    the first render.
- *  - `parked`: a non-matching draft is visibly in the box (a human replaced
- *    the draft, or a partial write landed); the key must not be sent.
+ *  - `ready`: the reconstructed composer draft equals the delivered content
+ *    exactly (`full` evidence, valid at any line count that stays fully
+ *    visible). This is content proof, not a shape heuristic; press the key.
+ *  - `parked`: the box holds a draft we cannot prove is ours — a non-matching
+ *    visible draft, or a folded `[Pasted text #N +M lines]` chip. The chip
+ *    hides the text; its line count and paste number do not bind ownership,
+ *    and a settled same-line-count human replacement renders an equally
+ *    stable chip with another number (R2 review on #4562; issue #4550
+ *    acceptance forbids keying off suffix/line count alone). The key must not
+ *    be sent; the receipt recheck stays armed for a manual submit.
  *  - `stale`: the launch generation or the worker submit guard vetoed the write.
  *  - `receipt`: the native record already exists (defensive; normally only
  *    possible after a key was sent).
- *  - `timeout`: no reliable evidence within the paste-ready budget; withhold
- *    the key and leave the receipt recheck armed.
+ *  - `timeout`: no usable evidence within the paste-ready budget; withhold the
+ *    key and leave the receipt recheck armed.
  */
 async function awaitDoubaoComposerDraft(
   pty: Pick<PtyHandle, 'captureViewportAsync' | 'captureCurrentScreen'>,
@@ -390,7 +392,6 @@ async function awaitDoubaoComposerDraft(
   const sleep = opts.sleep ?? delay;
   const intervalMs = opts.intervalMs ?? DOUBAO_SUBMIT_CAPTURE_INTERVAL_MS;
   const deadline = now() + (opts.budgetMs ?? DOUBAO_PASTE_READY_BUDGET_MS);
-  let stableChip: string | undefined;
   for (;;) {
     if (opts.isCurrent?.() === false) return { status: 'stale' };
     const hit = opts.receipt?.();
@@ -399,15 +400,13 @@ async function awaitDoubaoComposerDraft(
     if (opts.isCurrent?.() === false) return { status: 'stale' };
     if (screen) {
       const evidence = doubaoComposerDraftEvidence(screen, content);
-      if (evidence.kind === 'full') return { status: 'ready', evidence };
-      if (evidence.kind === 'collapsed') {
-        const signature = `${evidence.pasteNumber}:${evidence.hiddenLines}`;
-        if (stableChip === signature) return { status: 'ready', evidence };
-        // First sight of the chip: require one unchanged re-observation.
-        stableChip = signature;
-      } else {
-        stableChip = undefined;
-        if (doubaoComposerState(screen) === 'draft') return { status: 'parked' };
+      if (evidence.kind === 'full') return { status: 'ready' };
+      // A collapsed chip is opaque: count/number/stability cannot prove the
+      // chip is our paste (a settled same-size replacement looks identical),
+      // so it is a parked, unprovable draft — never authorize the key.
+      // A non-matching visible draft is parked for the same reason.
+      if (evidence.kind === 'collapsed' || doubaoComposerState(screen) === 'draft') {
+        return { status: 'parked' };
       }
     }
     if (now() >= deadline) return { status: 'timeout' };
@@ -860,10 +859,11 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
           ? { submitted: false, failureReason: DOUBAO_PASTE_NOT_DELIVERED }
           : { submitted: false, recheck: receipt };
       }
-      // 2.37 probes clipboard images asynchronously even for text; the draft
-      // render (full rows or the collapsed chip) is the readiness receipt. A
-      // submit key while the paste is still pending is dropped, so wait for
-      // evidence instead of retrying the key after an ambiguous send.
+      // 2.37 probes clipboard images asynchronously even for text. Only a
+      // fully visible draft reconstructed to the exact content authorizes the
+      // key; an opaque collapsed chip or any other unprovable draft parks the
+      // write (see awaitDoubaoComposerDraft). A submit key while the paste is
+      // still pending is dropped, so wait for evidence instead of retrying.
       const draft = await awaitDoubaoComposerDraft(pty, submittedContent, {
         budgetMs: DOUBAO_PASTE_READY_BUDGET_MS,
         ...deps.submitClock,

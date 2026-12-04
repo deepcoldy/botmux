@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   doubaoComposerDraftEvidence,
-  doubaoComposerMatchesPaste,
   doubaoComposerSendMode,
   doubaoComposerState,
 } from '../src/adapters/cli/doubao-screen.js';
@@ -102,7 +101,6 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
     const screen = screenWith({ composerRows: fullDraftRows(threeLinesWithTab), hint: enterHint });
     expect(doubaoComposerState(screen)).toBe('draft');
     expect(doubaoComposerDraftEvidence(screen, threeLinesWithTab)).toEqual({ kind: 'full' });
-    expect(doubaoComposerMatchesPaste(screen, threeLinesWithTab)).toBe(true);
   });
 
   it('accepts a fully visible 4+ line draft instead of bailing on the line count', () => {
@@ -111,7 +109,6 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
     for (const content of [fourLines, fourLinesWithTab]) {
       const screen = screenWith({ composerRows: fullDraftRows(content), hint: enterHint });
       expect(doubaoComposerDraftEvidence(screen, content)).toEqual({ kind: 'full' });
-      expect(doubaoComposerMatchesPaste(screen, content)).toBe(true);
     }
     const five = `${fourLines}\n第五行`;
     expect(doubaoComposerDraftEvidence(
@@ -124,7 +121,6 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
     expect(doubaoComposerDraftEvidence(chip4, fourLines)).toEqual({
       kind: 'collapsed', pasteNumber: 1, hiddenLines: 3,
     });
-    expect(doubaoComposerMatchesPaste(chip4, fourLines)).toBe(true);
 
     // CRLF content counts lines the same way.
     const crlf = fourLines.replace(/\n/g, '\r\n');
@@ -142,7 +138,6 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
     // A same-shaped chip for a different-length replacement is not proof.
     const wrongCount = screenWith({ composerRows: ['❯ [Pasted text #1 +2 lines]'], hint: enterHint });
     expect(doubaoComposerDraftEvidence(wrongCount, fourLines)).toEqual({ kind: 'none' });
-    expect(doubaoComposerMatchesPaste(wrongCount, fourLines)).toBe(false);
 
     const tooMany = screenWith({ composerRows: ['❯ [Pasted text #9 +99 lines]'], hint: enterHint });
     expect(doubaoComposerDraftEvidence(tooMany, fourLines)).toEqual({ kind: 'none' });
@@ -156,7 +151,6 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
       hint: enterHint,
     });
     expect(doubaoComposerDraftEvidence(suffixRow, fourLines)).toEqual({ kind: 'none' });
-    expect(doubaoComposerMatchesPaste(suffixRow, fourLines)).toBe(false);
   });
 
   it('rejects a draft the user replaced with different visible text', () => {
@@ -165,7 +159,6 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
       hint: enterHint,
     });
     expect(doubaoComposerDraftEvidence(replaced, fourLines)).toEqual({ kind: 'none' });
-    expect(doubaoComposerMatchesPaste(replaced, fourLines)).toBe(false);
     // The state reader still reports a parked draft so diagnosis/quarantine work.
     expect(doubaoComposerState(replaced)).toBe('draft');
   });
@@ -182,6 +175,6 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
       composerRows: ['❯  第一行内容  ', '  第二行内容', '  第三行\t行内 Tab', '  第四行内容'],
       hint: enterHint,
     });
-    expect(doubaoComposerMatchesPaste(messy, fourLinesWithTab)).toBe(true);
+    expect(doubaoComposerDraftEvidence(messy, fourLinesWithTab)).toEqual({ kind: 'full' });
   });
 });

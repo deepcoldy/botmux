@@ -108,13 +108,14 @@ function fullPasteDraftComposer(content: string): ComposerFor {
 }
 
 /** Collapsed chip once the bracketed frame was written; the chip number can
- *  vary per capture to model a redrawing / replaced chip. */
-function chipComposer(content: string, options: { varyingNumber?: boolean; hiddenLines?: number } = {}): ComposerFor {
+ *  vary per capture to model a redrawing / replaced chip, or be pinned to a
+ *  fixed number to model a settled replacement paste. */
+function chipComposer(content: string, options: { varyingNumber?: boolean; fixedNumber?: number; hiddenLines?: number } = {}): ComposerFor {
   const hidden = options.hiddenLines ?? content.split('\n').length - 1;
   return (log, captureNo) => {
     if (keyAlreadySent(log)) return EMPTY_ROWS;
     if (!log.includes(pasteFrameFor(content))) return EMPTY_ROWS;
-    const number = options.varyingNumber ? captureNo : 1;
+    const number = options.varyingNumber ? captureNo : (options.fixedNumber ?? 1);
     return [`❯ [Pasted text #${number} +${hidden} lines]`];
   };
 }
@@ -157,18 +158,40 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     expect(harness.captureCount()).toBeGreaterThanOrEqual(2);
   });
 
-  it('uses Enter for a >=4-line Tab-bearing paste after the collapsed chip is stable', async () => {
+  it('withholds the key for a stable line-count-consistent collapsed chip (the chip is opaque)', async () => {
+    // Our own 4-line Tab paste folds to a stable `[Pasted text #1 +3 lines]`
+    // with the matching count. The chip hides the text and exposes no ownership
+    // proof, so count + stability must not authorize the submit key (#4550
+    // acceptance: never key off suffix/line count alone).
     const harness = rawHarness(chipComposer(FOUR_LINES_TAB), HINT_ENTER);
     const adapter = createBoundAdapter();
 
     const result = await adapter.writeInput(harness.pty, FOUR_LINES_TAB);
 
-    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_TAB), '\r']);
+    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_TAB)]);
     expect(harness.log[0]).toContain('\t');
+    expect(result).toMatchObject({ submitted: false });
+    expect(typeof recheckOf(result)).toBe('function');
+  });
+
+  it('withholds the key for a settled same-size replacement chip with another paste number', async () => {
+    // R2 adversarial regression (review #4562): after our paste A, a human
+    // clears the box and pastes a different 4-line draft B before the adapter's
+    // readiness polls settle. B renders a stable `[Pasted text #2 +3 lines]`
+    // — same line count, same stable signature across polls, different content
+    // and paste number. Count + two-observation stability would otherwise
+    // authorize Enter and submit B. The opaque chip must never send the key.
+    const harness = rawHarness(chipComposer(FOUR_LINES_TAB, { fixedNumber: 2 }), HINT_ENTER);
+    const adapter = createBoundAdapter();
+
+    const result = await adapter.writeInput(harness.pty, FOUR_LINES_TAB);
+
+    expect(harness.log).toEqual([pasteFrameFor(FOUR_LINES_TAB)]);
+    expect(harness.log[0]).toContain('\t');
+    expect(harness.log.join('')).not.toContain('\r');
     expect(harness.log.join('')).not.toContain('\x13');
-    expect(result).toBeUndefined();
-    // Initial empty screen + first chip sight + confirming re-observation.
-    expect(harness.captureCount()).toBeGreaterThanOrEqual(3);
+    expect(result).toMatchObject({ submitted: false });
+    expect(typeof recheckOf(result)).toBe('function');
   });
 
   it('sends Enter for a 3-line Tab paste once the full draft is visible (control case)', async () => {

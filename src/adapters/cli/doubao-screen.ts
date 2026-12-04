@@ -143,13 +143,14 @@ function doubaoComposerPasteChip(screen: string): { pasteNumber: number; hiddenL
  *    and the whitespace-normalized reconstructed draft equals the content.
  *    Exact content proof; valid at any line count, including 4+ line drafts
  *    that stay fully rendered.
- *  - `collapsed`: a long paste is folded to Doubao's own chip. The chip hides
- *    the text, so acceptance requires the anchored ❯ row to be EXACTLY the
- *    chip shape and its hidden-line count to agree with the delivered line
- *    count. A bare suffix (`[Pasted text …]` anywhere), an unrelated chip, or
- *    a disagreeing count is `none` — a human-replaced draft or a partial
- *    write must never be submitted on a guess. The write loop additionally
- *    requires the same chip on two consecutive polls before pressing Enter.
+ *  - `collapsed`: a long paste is folded to Doubao's own chip. The anchored ❯
+ *    row is EXACTLY the chip shape and its hidden-line count agrees with the
+ *    delivered line count. This is a shape/count grade only: the chip hides
+ *    the text and its paste number does not bind ownership, so a settled
+ *    same-line-count human replacement renders the same grade. The write loop
+ *    therefore never authorizes the submit key on `collapsed`; only `full`
+ *    is content proof. A bare suffix (`[Pasted text …]` anywhere), an
+ *    unrelated chip, or a disagreeing count is `none`.
  *  - `none`: empty, unknown, or a different/unprovable draft.
  */
 export function doubaoComposerDraftEvidence(screen: string, content: string): DoubaoDraftEvidence {
@@ -164,14 +165,6 @@ export function doubaoComposerDraftEvidence(screen: string, content: string): Do
     }
   }
   return { kind: 'none' };
-}
-
-/** Only a fully visible draft or a line-count-consistent collapse chip can
- *  prove paste readiness. A collapsed label exposes a line count, not the
- *  text: a same-sized human replacement is ambiguous, so the write loop
- *  re-confirms a stable chip and otherwise withholds the submit key. */
-export function doubaoComposerMatchesPaste(screen: string, content: string): boolean {
-  return doubaoComposerDraftEvidence(screen, content).kind !== 'none';
 }
 
 /** Doubao is visibly still holding input it already took: a turn is running
