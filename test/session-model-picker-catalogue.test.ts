@@ -3,7 +3,9 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as registry from '../src/bot-registry.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, authorizeSessionPinModel, readSessionStrictModels, resolveConsistentDefaultPickerData, sessionModelChoices, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import * as catalogue from '../src/services/model-catalog.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, defaultModelChoices, defaultModelPickerData, authorizeSessionPinModel, readSessionStrictModels, resolveConsistentDefaultPickerData, sessionModelChoices, sessionModelPickerData, showDefaultModelPicker } from '../src/im/lark/session-model-picker.js';
+import { deferred } from './helpers/feedback-deferred.js';
 
 const detectModelsMock = vi.fn();
 const staticModelChoicesMock = vi.fn();
@@ -21,7 +23,8 @@ vi.mock('../src/services/model-catalog.js', () => ({
   detectModels: (...args: any[]) => detectModelsMock(...args),
   // 真实服务的 detectModelCatalog 返回与 models 同源的目录元数据；这里委托
   // detectModelsMock 的列表，并按测试开关附加 replace 严格标记。
-  detectModelCatalog: (...args: any[]) => detectModelsMock(...args).then((models: any) => ({
+  // Promise.resolve 兼容用例把 detectModelsMock 实现成同步返回数组的写法。
+  detectModelCatalog: (...args: any[]) => Promise.resolve(detectModelsMock(...args)).then((models: any) => ({
     models: Array.isArray(models) ? models : [],
     ...(liveReplaceBuiltIn ? { claudePickerReplace: true } : {}),
   })),
@@ -33,21 +36,24 @@ vi.mock('../src/services/model-catalog.js', () => ({
 }));
 
 vi.mock('../src/dashboard/model-catalog-request.js', () => ({
-  modelCatalogProbeContext: (key: string, botConfig?: { cliConfigDir?: string }) => {
+  modelCatalogProbeContext: (key: string, botConfig?: any) => {
     if (probeThrowKey && key === probeThrowKey) throw new Error('未知 CLI 选择项');
     return {
       cliId: key,
       runtimeExecutable: undefined,
       runtimeContext: 'probe-context',
-      probeEnv: {},
+      // 与真实 probe 同源：Bot env 叠进 probeEnv，env 内容参与 fingerprint，
+      // 使 TRAE_HOME/网关等环境切换能被快照键捕获。
+      probeEnv: { ...(botConfig?.env ?? {}) },
       probeSettingsEnv: {},
       configDir: botConfig?.cliConfigDir,
-      fingerprint: 'probe-fingerprint',
+      // 与真实 probe 的 runtimeExecutable 同源：启动器覆盖变化要能被快照键捕获。
+      runtimeExecutable: botConfig?.cliRuntime?.executable ?? botConfig?.cliPathOverride,
+      fingerprint: JSON.stringify(botConfig?.env ?? {}),
       canProbe: sharedProbeCanRun,
     };
   },
 }));
-
 const app = 'session-model-catalogue-test';
 let bot: any;
 
@@ -68,6 +74,8 @@ beforeEach(() => {
   staticModelChoicesMock.mockReturnValue(['static-model']);
   readTraexModelLoadsMock.mockReset();
   readTraexModelLoadsMock.mockResolvedValue(null);
+  vi.spyOn(catalogue, 'detectModels').mockImplementation(detectModelsMock);
+  vi.spyOn(catalogue, 'staticModelChoices').mockImplementation(staticModelChoicesMock);
   vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot, resolvedAllowedUsers: ['ou_owner'] }) as any);
 });
 
@@ -106,7 +114,7 @@ it.each(['claude-code', 'cursor'])('offers only configured model IDs in both men
   session.session.modelPin = { model: 'previous-pin' };
 
   expect(await sessionModelChoices(session)).toEqual(['gateway/second', 'gateway/first']);
-  expect(await defaultModelChoices(app)).toEqual(['gateway/second', 'gateway/first']);
+  expect((await defaultModelPickerData(app)).models).toEqual(['gateway/second', 'gateway/first']);
   expect(detectModelsMock).not.toHaveBeenCalled();
 });
 
@@ -147,27 +155,177 @@ it.each(['runtime', 'persisted', 'init-config'] as const)('adopt sessions keep t
   expect(detectModelsMock).not.toHaveBeenCalled();
 });
 
-it('recomputes the default catalogue when strict mode changes during the load query', async () => {
+const pickerScopes = ['session', 'default'] as const;
+
+function pickerData(scope: typeof pickerScopes[number]) {
+  const ds = sessionFixture();
+  ds.session.cliId = bot.cliId;
+  return scope === 'session' ? sessionModelPickerData(ds) : defaultModelPickerData(app);
+}
+
+it.each(pickerScopes)('restores live choices in the %s menu when custom-only mode ends during a load query', async scope => {
   bot.cliId = 'traex';
   bot.customModelsOnly = true;
-  bot.customModels = ['gateway/custom'];
-  let finish!: (loads: Map<string, number>) => void;
-  readTraexModelLoadsMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  readTraexModelLoadsMock.mockResolvedValueOnce(new Map());
+  const load = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(load.promise);
+
+  const pending = pickerData(scope);
+  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
+  bot.customModelsOnly = false;
+  load.resolve(new Map());
+
+  const { models } = await pending;
+  expect(models).toContain('live-model');
+  expect(models[0]).toBe('gateway/custom');
+});
+
+it.each(pickerScopes)('uses the latest custom list in the %s menu when only the list changes', async scope => {
+  bot.cliId = 'traex';
+  bot.customModelsOnly = true;
+  const load = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(load.promise);
+
+  const pending = pickerData(scope);
+  bot.customModels = ['gateway/new'];
+  load.resolve(new Map());
+
+  expect((await pending).models).toEqual(['gateway/new']);
+  expect(detectModelsMock).not.toHaveBeenCalled();
+});
+
+it.each(pickerScopes)('discards old %s choices and load when TRAE_HOME changes behind the same CLI', async scope => {
+  bot.cliId = 'traex';
+  bot.env = { TRAE_HOME: '/profiles/first' };
+  const oldLoad = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(oldLoad.promise).mockResolvedValue(new Map([['shared', 7]]));
+  detectModelsMock.mockImplementation((_key, opts) => [opts.probeEnv.TRAE_HOME.split('/').pop(), 'shared']);
+
+  const pending = pickerData(scope);
+  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
+  bot.env = { TRAE_HOME: '/profiles/second' };
+  oldLoad.resolve(new Map([['shared', 82]]));
+
+  const { models, load } = await pending;
+  expect(models).toContain('second');
+  expect(models).not.toContain('first');
+  expect(load.loads?.get('shared')).toBe(7);
+});
+
+it.each([
+  { cliId: 'claude-code', before: { cliPathOverride: '/launchers/first' }, after: { cliPathOverride: '/launchers/second' } },
+  // A command literally named "default" shares the runtimeContext suffix of the built-in executable.
+  { cliId: 'codex', before: {}, after: { cliRuntime: { id: 'alternate', executable: 'default' } } },
+])('rechecks the $cliId launcher during selection without starting a load query', async ({ cliId, before, after }) => {
+  const ds = sessionFixture();
+  bot.cliId = ds.session.cliId = cliId;
+  ds.session.agentFrozen = false;
+  Object.assign(bot, before);
+  const catalogue = deferred<string[]>();
+  detectModelsMock.mockReturnValueOnce(catalogue.promise).mockResolvedValueOnce(['replacement-model']);
+
+  const pending = sessionModelChoices(ds);
+  expect(detectModelsMock).toHaveBeenCalledTimes(1);
+  Object.assign(bot, after);
+  catalogue.resolve(['retired-model']);
+
+  const models = await pending;
+  expect(models).toContain('replacement-model');
+  expect(models).not.toContain('retired-model');
+  expect(readTraexModelLoadsMock).not.toHaveBeenCalled();
+});
+
+// Kimi R2（review 6190984956 P1）：默认菜单路径的快照必须包含启动器可执行
+// 身份；查询在途切换 cliPathOverride 时要重查，不能发出旧 executable 的候选。
+it('default menu rechecks the launcher executable during selection (P1 regression)', async () => {
+  bot.cliId = 'codex';
+  Object.assign(bot, { cliPathOverride: '/launchers/first' });
+  const catalogue = deferred<string[]>();
+  detectModelsMock.mockReturnValueOnce(catalogue.promise).mockResolvedValueOnce(['second-only']);
+
+  const pending = defaultModelPickerData(app);
+  expect(detectModelsMock).toHaveBeenCalledTimes(1);
+  Object.assign(bot, { cliPathOverride: '/launchers/second' });
+  catalogue.resolve(['first-only']);
+
+  const result = await pending;
+  expect(result).not.toBeNull();
+  expect(result!.models).toContain('second-only');
+  expect(result!.models).not.toContain('first-only');
+});
+
+// Kimi R2（review 6190984956 P2）：默认模型值参与装配代际；负载查询窗口内
+// 切换 config.model 后，不得把旧默认模型留在候选里。
+it('default menu does not keep the old default model when config.model changes in the load window (P2 regression)', async () => {
+  bot.cliId = 'traex';
+  bot.model = 'old-default';
+  const catalogueGate = deferred<string[]>();
+  detectModelsMock.mockReturnValueOnce(catalogueGate.promise).mockResolvedValue(['live-only']);
+  const load = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(load.promise);
 
   const pending = defaultModelPickerData(app);
   expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
-  bot.customModelsOnly = false;
-  finish(new Map());
+  // 先让目录分支完成探测与装配（此刻 config.model 仍是 old-default），
+  // 负载查询继续挂起，再切换默认模型并释放旧负载。
+  catalogueGate.resolve(['live-only']);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  bot.model = 'new-default';
+  load.resolve(new Map());
 
   const result = await pending;
-  expect(result.customModelsOnly).toBe(false);
-  expect(result.models).toEqual(['gateway/custom', 'configured-model', 'live-model']);
-  expect(detectModelsMock).toHaveBeenCalledTimes(1);
-  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(2);
+  expect(result).not.toBeNull();
+  expect(result!.models).toContain('new-default');
+  expect(result!.models).not.toContain('old-default');
+});
+
+// Kimi R3（review 6191149907）：默认代际签名必须包含负载探针的实际启用条件。
+// TraeX 本地 tmux 后端的负载查询在途时切到 remote-runner（远程后端不跑本地
+// TraeX 负载探针），旧负载（含百分比/快照时间）不得被采用，应显示负载未知。
+it('default menu drops stale TraeX load when backend switches to remote during the load window (R3 load-enable regression)', async () => {
+  bot.cliId = 'traex';
+  bot.backendType = 'tmux';
+  detectModelsMock.mockResolvedValue(['live-only']);
+  const oldLoad = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(oldLoad.promise).mockResolvedValue(new Map([['shared', 7]]));
+
+  const pending = defaultModelPickerData(app);
+  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
+  bot.backendType = 'remote-runner';
+  oldLoad.resolve(new Map([['live-only', 42]]));
+
+  const result = await pending;
+  expect(result).not.toBeNull();
+  expect(result!.load.loads).toBeNull();
+  expect(result!.load.checkedAt).toBeNull();
+  expect(result!.load.loads?.get('live-only')).toBeUndefined();
+});
+
+it('discards both obsolete session replies when the retry also overlaps a runtime change', async () => {
+  bot.cliId = 'traex';
+  let revision = 0;
+  detectModelsMock.mockImplementation(() => {
+    const old = revision++;
+    if (old >= 2) return ['third-probe'];
+    bot.env = { TRAE_HOME: `/profiles/${revision}` };
+    bot.customModels = [`configured-${revision}`];
+    return [`live-${old}`];
+  });
+  readTraexModelLoadsMock.mockResolvedValue(new Map([['shared', 75]]));
+
+  const ds = sessionFixture();
+  ds.session.cliId = 'traex';
+  const result = await sessionModelPickerData(ds);
+  // 两轮查询的输入代际都在变：稳定收敛失败，全部旧 live 回复丢弃，只保留
+  // 最新配置列表/当前模型/会话观测模型与静态目录；负载置未知且 canApply 为假。
+  expect(result.models).toEqual(['configured-2', 'configured-model', 'observed-model', 'static-model']);
+  expect(result.load).toEqual({ loads: null, checkedAt: null });
+  expect(result.canApply()).toBe(false);
 });
 
 it('共享上下文判定数据根已重定向时，会话选择器不调用 live 目录', async () => {
+  // 合并后 model-catalog-request 在本文件由 mock 提供：用 sharedProbeCanRun=false
+  // 模拟 probe 上下文因数据根重定向/隔离而判定不可探（真实 redirect 边界由
+  // model-catalog-request 自身的测试覆盖）。
   sharedProbeCanRun = false;
   const models = await sessionModelChoices(sessionFixture());
 
