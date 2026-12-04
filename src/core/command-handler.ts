@@ -64,7 +64,7 @@ import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../services/git-worktree.js';
 import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
-import { getSessionPersistentBackendType, isRemoteBackendSession, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
+import { getSessionPersistentBackendType, isRemoteBackendSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteCliId } from './remote-cli-ids.js';
 import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
 import { TABLE_AUTO_ROW_STYLE } from '../im/lark/table-style.js';
@@ -4989,10 +4989,14 @@ export async function handleCommand(
                 const backingTarget = persistentBackendTargetForSession(current);
                 if (backingTarget) {
                   try {
-                    killPersistentBackendTarget(backingTarget, current.session.sessionId);
-                    const probe = probePersistentBackendTargetAfterKill(backingTarget);
-                    if (probe !== 'missing') {
-                      return { ok: false as const, code: 'error' as const, error: `backing ${backingType} session still present after stop (${probe}); refusing to rewind` };
+                    if (backingTarget.backendType === 'tmux' && current.session.nativeStatusRelayWitness) {
+                      killOwnedPersistentBackendTarget(backingTarget, current.session);
+                    } else {
+                      killPersistentBackendTarget(backingTarget, current.session.sessionId);
+                      const probe = probePersistentBackendTargetAfterKill(backingTarget);
+                      if (probe !== 'missing') {
+                        return { ok: false as const, code: 'error' as const, error: `backing ${backingType} session still present after stop (${probe}); refusing to rewind` };
+                      }
                     }
                   } catch (err) {
                     return asError(err, 'could not verify backing session is stopped');

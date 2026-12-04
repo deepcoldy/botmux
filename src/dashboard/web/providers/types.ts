@@ -5,7 +5,7 @@
 // descriptor 声明，页面与 ⌘K 命令面板读同一份。
 import type { StreamingCardButtonId } from '../../../im/lark/streaming-card-buttons.js';
 
-export type ProviderId = 'lark' | 'wecom';
+export type ProviderId = 'lark' | 'wecom' | 'dingtalk';
 
 /**
  * `providerOf()` 的结果：认得的平台，或显式的「未知」。未知平台不授予任何可选能力；
