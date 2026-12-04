@@ -11,6 +11,7 @@ import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { watchNativeSessionIndex } from '../src/services/native-session-index.js';
 import { composerTextKey } from '../src/utils/composer-text-key.js';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
+import { screenRowText, type ScreenRow } from '../src/utils/terminal-cells.js';
 
 // Real viewports captured from traecli 0.216.0 and codex-cli 0.167.0 in a
 // private tmux pane (paths and the binary location sanitized).
@@ -23,6 +24,22 @@ const cursorOf = (name: string): { x: number; y: number } => {
 const TITLE = '[BotMux·Lark] 修复登录页报错';
 const COMMAND = `/rename ${TITLE}`;
 const NATIVE_ID = '01a2';
+
+/** Build styled cells for a plain-text fixture. Real captures keep these
+ * attributes; the fixture path lets the test vary only the composer style. */
+function cellsFromScreen(screen: string): ScreenRow[] {
+  return screen.split('\n').map(line => Array.from(line).map(ch => ({ ch, dim: false, inverse: false })));
+}
+
+function dimComposerSuggestion(screen: string): ScreenRow[] {
+  const cells = cellsFromScreen(screen);
+  const composer = cells.findIndex(row => screenRowText(row).startsWith('❯'));
+  if (composer < 0) throw new Error('fixture has no TRAE composer');
+  for (const cell of cells[composer]!.slice(1)) {
+    if (cell.ch.trim()) cell.dim = true;
+  }
+  return cells;
+}
 
 type RecordedTerminalItem = [number, 'out' | 'write' | 'key', string];
 interface RecordedTerminalSession {
@@ -122,6 +139,39 @@ describe('TRAE native rename surface (0.216.0)', () => {
   it('reads a finished rename as settled', () => {
     expect(traexSessionRenameSurface(fixture('traex-0.216.0-renamed.txt'), '/rename 修复登录页报错')).toBe('settled');
     expect(traexSessionRenameSurface(fixture('traex-0.216.0-rename-resubmitted.txt'), COMMAND)).toBe('settled');
+  });
+
+  it('recognises a dim native suggestion without matching its version-specific text', () => {
+    const suggestion = '修完后继续送独立评审';
+    const screen = fixture('traex-0.216.0-renamed.txt').replace('❯ Find and fix a bug in @filename', `❯ ${suggestion}`);
+    expect(traexSessionRenameSurface(screen, COMMAND)).toBe('blocked');
+    expect(traexSessionRenameSurface(screen, COMMAND, dimComposerSuggestion(screen))).toBe('settled');
+  });
+
+  it('wires the styled-cell path through the TRAE adapter', () => {
+    const adapter = createTraexAdapter();
+    const screen = fixture('traex-0.216.0-renamed.txt').replace('❯ Find and fix a bug in @filename', '❯ 修完后继续送独立评审');
+    expect(adapter.sessionRenameSurfaceNeedsCells).toBe(true);
+    expect(adapter.sessionRenameSurface?.({ viewport: screen, cells: dimComposerSuggestion(screen) }, COMMAND)).toBe('settled');
+  });
+
+  it('keeps a normal-intensity draft blocked even when the same cells are supplied', () => {
+    const screen = fixture('traex-0.216.0-renamed.txt').replace('❯ Find and fix a bug in @filename', '❯ 修完后继续送独立评审');
+    expect(traexSessionRenameSurface(screen, COMMAND, cellsFromScreen(screen))).toBe('blocked');
+  });
+
+  it('allows the native cursor cell on a dim suggestion', () => {
+    const screen = fixture('traex-0.216.0-renamed.txt').replace('❯ Find and fix a bug in @filename', '❯ 修完后继续送独立评审');
+    const cells = dimComposerSuggestion(screen);
+    const composer = cells.find(row => screenRowText(row).startsWith('❯'))!;
+    const cursor = composer.find(cell => cell.dim && cell.ch.trim())!;
+    cursor.inverse = true;
+    expect(traexSessionRenameSurface(screen, COMMAND, cells)).toBe('settled');
+  });
+
+  it('keeps a dim paste chip blocked before the ghost-suggestion check', () => {
+    const screen = fixture('traex-0.216.0-renamed.txt').replace('❯ Find and fix a bug in @filename', '❯ [Pasted Content 12 chars]');
+    expect(traexSessionRenameSurface(screen, COMMAND, dimComposerSuggestion(screen))).toBe('blocked');
   });
 
   it('recognises only its own command left in the composer as unsubmitted', () => {

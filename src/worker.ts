@@ -4,6 +4,7 @@ import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from '
 import { approvedReadOnlyTools, assertHostReadOnlyMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
+import { screenRowText, type ScreenRow } from './utils/terminal-cells.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
 import { fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback } from './services/prompt-context-store.js';
 import { readLatestNativeGoal, readNativeGoalForRollout } from './services/native-goal-state.js';
@@ -7474,10 +7475,18 @@ function sessionInputSurfaceNow(command: string): SessionRenameSurface | undefin
   const target = backend;
   if (!adapter?.sessionRenameSurface || !command || !target
     || !backendScreenEvidenceIsAuthoritativeForMutation()) return undefined;
-  let evidence: { viewport: string; cursor?: { x: number; y: number } } | undefined;
+  let evidence: { viewport: string; cursor?: { x: number; y: number }; cells?: ScreenRow[] } | undefined;
   try {
     evidence = target.captureInputState?.() ?? { viewport: captureBackendScreen(target) };
   } catch { evidence = undefined; }
+  try {
+    const cells = adapter.sessionRenameSurfaceNeedsCells ? target.captureViewportCells?.() : undefined;
+    if (cells?.length) {
+      evidence = evidence?.viewport.trim()
+        ? { ...evidence, cells }
+        : { viewport: cells.map(screenRowText).join('\n'), cells };
+    }
+  } catch { /* keep the plain viewport when styled cells are unavailable */ }
   if (!evidence?.viewport.trim()) return 'unknown';
   try { return adapter.sessionRenameSurface(evidence, command); } catch { return 'unknown'; }
 }

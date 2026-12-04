@@ -821,7 +821,8 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // message is appended to the still-open rename command. Preserve the title
     // text with a full-width at sign so the command remains a single submit.
     buildSessionRenameCommand: (title) => `/rename ${title.replaceAll('@', '＠')}`,
-    sessionRenameSurface: ({ viewport }, command) => traexSessionRenameSurface(viewport, command),
+    sessionRenameSurface: ({ viewport, cells }, command) => traexSessionRenameSurface(viewport, command, cells),
+    sessionRenameSurfaceNeedsCells: true,
     watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(
       join(traeHome(), 'cli', 'session_index.jsonl'), command.replace(/^\/rename /, ''), getCliSessionId, fromByte,
     ),

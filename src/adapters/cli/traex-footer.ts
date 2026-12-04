@@ -2,6 +2,7 @@ import { stripAnsiScreenText } from '../../utils/idle-detector.js';
 import { composerTextKey } from '../../utils/composer-text-key.js';
 import { traexQuestionFlowVisible } from '../../utils/traex-question-page.js';
 import { detectCodexChoiceModal } from '../../utils/codex-choice-modal.js';
+import type { ScreenRow } from '../../utils/terminal-cells.js';
 import type { SessionRenameSurface } from './types.js';
 
 /**
@@ -144,6 +145,9 @@ export function traexActiveEmptyComposerReady(screen: string): boolean {
 
 interface TraexComposerDraft {
   body: string;
+  /** Rows occupied by the composer body in the source viewport. */
+  startRow: number;
+  endRow: number;
   collapsedChars?: number;
 }
 
@@ -167,7 +171,7 @@ function traexComposerDraft(
     const body = [rows[composer]!.slice(1), ...rows.slice(composer + 1, end)]
       .join('\n').trim();
     const chip = /^\[Pasted Content (\d+) chars?\]$/i.exec(body);
-    return { body, ...(chip ? { collapsedChars: Number(chip[1]) } : {}) };
+    return { body, startRow: composer, endRow: end, ...(chip ? { collapsedChars: Number(chip[1]) } : {}) };
   }
   return undefined;
 }
@@ -205,14 +209,62 @@ function traexRenameDialogVisible(screen: string): boolean {
 }
 
 /**
- * Where a native `/rename <title>` stands after its Enter (0.216.0, recorded).
- * `settled` only describes an empty composer; the worker still requires this
- * thread's durable rename receipt. `occupied` means an ordinary busy turn.
- * `blocked` means a dialog, picker, non-empty draft or paste chip explicitly
- * owns the input focus and must never time out into delivery. `unknown` preserves
- * the receipt-based fallback for future native footer layouts.
+ * A suggestion painted by the native composer is not a user draft. TRAE
+ * renders prompt suggestions with dim cells (sometimes italic too), while a
+ * real typed draft keeps normal intensity. Judge the cell attributes instead
+ * of maintaining a catalogue of TRAE's version-specific suggestion strings:
+ * every non-space body cell must be dim, with at most the cursor inverted.
+ * A paste chip is deliberately rejected before this check, and any normal
+ * intensity character keeps the surface blocked as a real draft.
  */
-export function traexSessionRenameSurface(screen: string, command: string): SessionRenameSurface {
+function traexComposerBodyIsGhostSuggestion(
+  draft: TraexComposerDraft,
+  cells: readonly ScreenRow[] | undefined,
+): boolean {
+  if (!cells || draft.startRow >= cells.length) return false;
+  const rows = cells.slice(draft.startRow, draft.endRow);
+  if (rows.length === 0) return false;
+  let hasVisible = false;
+  let hasDim = false;
+  let hasPlain = false;
+  let inverse = 0;
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index]!;
+    let start = 0;
+    if (index === 0) {
+      while (start < row.length && !row[start]!.ch.trim()) start++;
+      if (row[start]?.ch === '›' || row[start]?.ch === '❯') start++;
+    }
+    for (const cell of row.slice(start)) {
+      if (!cell.ch.trim()) continue;
+      hasVisible = true;
+      if (cell.dim) {
+        hasDim = true;
+        if (cell.inverse) inverse++;
+      } else if (cell.inverse) {
+        inverse++;
+      } else {
+        hasPlain = true;
+      }
+    }
+  }
+  return hasVisible && hasDim && !hasPlain && inverse <= 1;
+}
+
+/**
+ * Where a native `/rename <title>` stands after its Enter (0.216.0, recorded).
+ * `settled` only describes an empty composer or a dim prompt suggestion; the
+ * worker still requires this thread's durable rename receipt. `occupied` means
+ * an ordinary busy turn. `blocked` means a dialog, picker, non-empty draft or
+ * paste chip explicitly owns the input focus and must never time out into
+ * delivery. `unknown` preserves the receipt-based fallback for future native
+ * footer layouts.
+ */
+export function traexSessionRenameSurface(
+  screen: string,
+  command: string,
+  cells?: readonly ScreenRow[],
+): SessionRenameSurface {
   if (traexModelPickerPage(screen) || traexRenameDialogVisible(screen) || traexQuestionFlowVisible(screen)
     || detectCodexChoiceModal(screen)) {
     return 'blocked';
@@ -221,9 +273,12 @@ export function traexSessionRenameSurface(screen: string, command: string): Sess
   // Dialogs and actual composer content outrank busy chrome: a running turn
   // can coexist with a draft, paste chip or half-typed /rename.
   const draft = traexComposerDraft(screen, { allowBusy: true, requireThreadReady: false });
-  if (draft && !TRAEX_EMPTY_COMPOSER_HINTS.has(draft.body)) {
+  if (draft) {
     if (draft.collapsedChars !== undefined) return 'blocked';
-    return composerTextKey(draft.body) === composerTextKey(command) ? 'unsubmitted' : 'blocked';
+    if (traexComposerBodyIsGhostSuggestion(draft, cells)) return 'settled';
+    if (!TRAEX_EMPTY_COMPOSER_HINTS.has(draft.body)) {
+      return composerTextKey(draft.body) === composerTextKey(command) ? 'unsubmitted' : 'blocked';
+    }
   }
   if (traexViewportFooterBusy(screen)) return 'occupied';
   return 'unknown';

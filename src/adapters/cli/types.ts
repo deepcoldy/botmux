@@ -1366,9 +1366,22 @@ export interface CliAdapter {
    *  classified. Undefined keeps the historical bounded fail-open for
    *  CLIs/backends without this capability. */
   sessionRenameSurface?(
-    evidence: { viewport: string; cursor?: { x: number; y: number } },
+    evidence: {
+      viewport: string;
+      cursor?: { x: number; y: number };
+      /** Authenticated viewport cells when the backend can provide them. They
+       *  preserve dim/inverse attributes so adapters can distinguish a dim
+       *  native prompt suggestion from a normal-intensity user draft without
+       *  matching version-specific suggestion text. */
+      cells?: readonly import('../../utils/terminal-cells.js').ScreenRow[];
+    },
     command: string,
   ): SessionRenameSurface;
+
+  /** True when the surface classifier needs the styled cell viewport. The
+   *  worker then asks the backend for `captureViewportCells`; plain-text-only
+   *  classifiers keep the cheaper single viewport read. */
+  sessionRenameSurfaceNeedsCells?: boolean;
 
   /** Armed right before `command` is typed; the probe turns true once the CLI
    *  durably recorded that exact title for `cliSessionId` (Codex/TRAE
