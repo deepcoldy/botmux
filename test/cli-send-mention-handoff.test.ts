@@ -113,6 +113,27 @@ describe('botmux send --mention handoff', () => {
     expect(footer?.content ?? '').not.toContain(peer);
   });
 
+  it('moves a known bot --mention into a custom schema-2 card body and leaves the footer without it', async () => {
+    const peer = 'ou_69e9ce5ba90525d3f70e5b318403bd18';
+    const customCard = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '自定义卡片正文' }] },
+    });
+    const result = await send(['send', '--mention', `${peer}:Peer`, '--card-json', customCard]);
+    expect(result.code, result.err + result.out).toBe(0);
+    const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+    expect(raw).toBeDefined();
+    const envelope = JSON.parse(raw!);
+    const card = JSON.parse(envelope.content);
+    const elements = card.body.elements as Array<any>;
+    // The executable bot mention is prepended as its own body element; the
+    // caller's original card elements are preserved after it.
+    expect(elements[0]).toMatchObject({ tag: 'markdown', content: `<at id=${peer}></at>` });
+    expect(elements.some(element => element.content === '自定义卡片正文')).toBe(true);
+    const footer = elements.find(element => element.element_id === 'botmux_reply_footer');
+    expect(footer?.content ?? '').not.toContain(peer);
+  });
+
   it('a bot woken by an @ written in the text is a handoff target too', async () => {
     const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '请 @Peer 接手这一步']);
     expect(result.code, result.err + result.out).toBe(0);
