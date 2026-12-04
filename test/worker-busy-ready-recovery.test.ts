@@ -65,7 +65,84 @@ describe('terminal prompt-ready recovery', () => {
 
     scope.screen = '> Add a follow-up';
     await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300);
     expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not publish Cursor post-submit ready while PTY output is still active', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.lastPtyOutputAtMs = Date.now();
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit');
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    scope.lastPtyOutputAtMs = Date.now();
+    scope.backendScreenRevision += 1;
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // Once PTY output has stayed quiet past the 1s quiet gate, the next tick
+    // enters the 300ms confirm window and then publishes prompt-ready.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts Cursor post-submit confirm window on a torn frame or busy marker return and re-arms the probe', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit');
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // Simulate Ink completing the composer row (`ctrl+c to stop` arrives mid-confirm).
+    await vi.advanceTimersByTimeAsync(100);
+    scope.backendScreenRevision += 1;
+    scope.screen = '→ Add a follow-up   ctrl+c to stop';
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // Probe must stay re-armed even when busyReadyDeferral is inactive.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    scope.screen = '→ Add a follow-up';
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a pending Cursor confirm window on turn change or explicit stop', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit');
+
+    await vi.advanceTimersByTimeAsync(500);
+    scope.currentBotmuxDispatchAttempt = 2;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit');
+    await vi.advanceTimersByTimeAsync(500);
+    scope.stopBusyPatternIdleProbe();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
   });
 
   it('vetoes screen-driven Cursor idle while a follow-up is visible without a busy hint', () => {
