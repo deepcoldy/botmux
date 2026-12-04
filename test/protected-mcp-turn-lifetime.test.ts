@@ -52,6 +52,22 @@ describe('host-observed protected MCP turn work', () => {
     expect(work.holds(current.turnId)).toBe(false);
   });
 
+  it('publishes the latest outstanding deadline and clears it only when all calls end', () => {
+    vi.useFakeTimers();
+    const current = identity(), onChange = vi.fn();
+    const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current, onChange });
+    const firstDeadline = Date.now() + 1000, lastDeadline = Date.now() + 2000;
+    const first = work.begin({ identity: current, deadlineMs: firstDeadline, signal: new AbortController().signal });
+    const second = work.begin({ identity: current, deadlineMs: lastDeadline, signal: new AbortController().signal });
+    expect(onChange).toHaveBeenLastCalledWith(lastDeadline);
+    second();
+    expect(onChange).toHaveBeenLastCalledWith(firstDeadline);
+    first();
+    expect(onChange).toHaveBeenLastCalledWith(undefined);
+    first(); second();
+    expect(onChange).toHaveBeenCalledTimes(4);
+  });
+
   it('checks the absolute deadline before the timeout callback runs', () => {
     vi.useFakeTimers();
     const current = identity(), now = vi.fn(() => 0);

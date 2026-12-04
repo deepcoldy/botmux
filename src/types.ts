@@ -3032,6 +3032,8 @@ export type WorkerToDaemonBase =
   | { type: 'link_ref_restore_mode'; requestId: string; sessionId: string; turnId: string; dispatchAttempt?: number }
   /** An interruption adopted an executing turn; retain its output visibility. */
   | { type: 'active_turn_envelope_changed'; previousTurnId: string; turnId: string }
+  /** Current worker's admitted protected calls; only postpones idle reclaim. */
+  | { type: 'protected_mcp_call_hold'; deadlineMs?: number }
   | { type: 'plugin_result_delivery_check_result'; requestId: string; current: boolean }
   | {
       type: 'plugin_result_delivery';
