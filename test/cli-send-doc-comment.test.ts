@@ -339,13 +339,22 @@ describe('real CLI document-comment reply routing', () => {
       args: noQuote ? ['--no-quote'] : [],
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.requests).toHaveLength(1);
+    // #4584 added a pre-send live bot-membership probe for ordinary chats:
+    // one GET /im/v1/chats/<chat>/members/bots is captured before the message
+    // POST. Assert the order and the send contract; the single recorded send
+    // (result.sends) is unchanged.
+    expect(result.requests).toHaveLength(2);
+    expect(result.requests[0]?.method).toBe('GET');
+    expect(String(result.requests[0]?.path)).toContain(
+      '/open-apis/im/v1/chats/oc_chat/members/bots',
+    );
+    const sendRequest = result.requests[1];
     if (noQuote) {
-      expect(result.requests[0]?.path).toBe('/open-apis/im/v1/messages');
-      expect(result.requests[0]?.body.receive_id).toBe('oc_chat');
+      expect(sendRequest?.path).toBe('/open-apis/im/v1/messages');
+      expect(sendRequest?.body.receive_id).toBe('oc_chat');
     } else {
-      expect(result.requests[0]?.path).toBe('/open-apis/im/v1/messages/om_chat_turn/reply');
-      expect(result.requests[0]?.body.reply_in_thread).not.toBe(true);
+      expect(sendRequest?.path).toBe('/open-apis/im/v1/messages/om_chat_turn/reply');
+      expect(sendRequest?.body.reply_in_thread).not.toBe(true);
     }
     expect(result.sends).toEqual([expect.objectContaining({
       messageId: 'om_sent', turnId: 'om_chat_turn',
