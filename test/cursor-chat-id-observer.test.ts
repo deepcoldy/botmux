@@ -1,4 +1,13 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import * as cursorHooks from '../src/services/cursor-usage-hook.js';
+import { findCursorChatIdByPid } from '../src/services/cursor-transcript.js';
+import { processOpenFilesDenial } from '../src/utils/process-open-files.js';
 import { findLaunchedCliPid } from '../src/core/session-discovery.js';
 import { cursorChatIdObserveDelayMs, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from '../src/services/cursor-resume-policy.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -42,6 +51,7 @@ function harness(opts: {
     cliSpawnGeneration: 1,
     cursorChatSpawn: undefined,
     cursorObservedChat: undefined,
+    statuslineLaunchGenAtSpawn: undefined,
     backend: opts.backend,
     shouldObserveCursorChatId,
     shouldPersistObservedCursorChatId,
@@ -53,6 +63,8 @@ function harness(opts: {
       isZombie: () => false,
     }),
     findCursorChatIdByPid: (pid: number) => opts.procs[pid]?.chatId,
+    processOpenFilesDenial: () => undefined,
+    readCursorSessionChatId: (...args: Parameters<typeof cursorHooks.readCursorSessionChatId>) => cursorHooks.readCursorSessionChatId(...args),
     persistCliSessionId,
     ensureCursorCotReader: vi.fn(),
     codexBridgeFallbackActive: () => false,
@@ -288,6 +300,119 @@ function lateAttachHarness(opts: {
 }
 
 const TRANSCRIPT = `/home/u/.cursor/projects/slug/agent-transcripts/${CHAT}/${CHAT}.jsonl`;
+
+describe('Cursor native launch receipts without readable descriptors', () => {
+  const launch = 'aaaaaaaa-1111-4222-8333-444455556666';
+  const oldLaunch = 'bbbbbbbb-1111-4222-8333-444455556666';
+  const sessionId = 'managed-cursor-session';
+  const roots: string[] = [];
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+  function setup() {
+    const dataDir = mkdtempSync(join(tmpdir(), 'cursor-receipt-observer-'));
+    roots.push(dataDir);
+    const procs = scopedCursorTree();
+    delete procs[CURSOR].chatId;
+    const state = harness({ procs, backend: { getChildPid: () => PANE, cliPid: CURSOR } });
+    state.scope.lastInitConfig = { cliId: 'cursor', sessionId };
+    state.scope.config = { session: { dataDir } };
+    state.scope.statuslineLaunchGenAtSpawn = { generation: 1, token: launch };
+    state.scope.codexBridgeFallbackActive = () => true;
+    state.scope.processOpenFilesDenial = () => ({ code: 'EACCES', stage: 'readdir' });
+    const receipt = (token = launch, owner = sessionId) => cursorHooks.runCursorUsageHook(
+      Readable.from([JSON.stringify({ hook_event_name: 'sessionStart', conversation_id: CHAT })]),
+      { SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: owner, BOTMUX_STATUSLINE_GEN: token },
+    );
+    return { ...state, receipt };
+  }
+
+  it('persists and attaches the exact current launch after the native hook arrives', async () => {
+    const state = setup();
+    state.observe(PANE);
+    state.scheduler.runNext();
+    expect(state.persistCliSessionId).not.toHaveBeenCalled();
+    await state.receipt();
+    state.scheduler.runAll();
+    expect(state.persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(state.scope.codexBridgeNotifyCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(state.scope.ensureCursorCotReader).toHaveBeenCalledWith(CHAT);
+    expect(state.scheduler.pending()).toBe(0);
+  });
+
+  it.skipIf(process.platform !== 'linux' || process.getuid?.() === 0)('attaches despite a real non-dumpable process fd denial', async () => {
+    expect(spawnSync('python3', ['--version']).status).toBe(0);
+    const child = spawn('python3', ['-u', '-c',
+      'import ctypes, sys\nassert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0\nprint("ready", flush=True)\nsys.stdin.read()'],
+    { stdio: ['pipe', 'pipe', 'pipe'] });
+    try {
+      await once(child.stdout, 'data');
+      const pid = child.pid!;
+      const state = setup();
+      state.scope.currentCursorObservedPid = () => pid;
+      state.scope.findCursorChatIdByPid = findCursorChatIdByPid;
+      state.scope.processOpenFilesDenial = processOpenFilesDenial;
+      expect(findCursorChatIdByPid(pid)).toBeUndefined();
+      expect(processOpenFilesDenial(pid)).toMatchObject({ code: 'EACCES', stage: 'readdir' });
+      state.observe(pid);
+      state.scheduler.runNext();
+      expect(state.persistCliSessionId).not.toHaveBeenCalled();
+      await state.receipt();
+      state.scheduler.runAll();
+      expect(state.persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+      expect(state.scope.codexBridgeNotifyCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+      expect(processOpenFilesDenial(pid)).toMatchObject({ code: 'EACCES' });
+    } finally {
+      const exited = once(child, 'exit');
+      child.stdin.end();
+      child.kill();
+      await exited;
+    }
+  });
+
+  it('ignores a prior launch and a sibling session even when they wrote later', async () => {
+    const state = setup();
+    await state.receipt(oldLaunch);
+    await state.receipt(launch, 'sibling-session');
+    state.observe(PANE);
+    state.scheduler.runNext();
+    expect(state.persistCliSessionId).not.toHaveBeenCalled();
+    await state.receipt();
+    state.scheduler.runAll();
+    expect(state.persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+  });
+
+  it('does not override an ambiguous or empty readable fd table with a receipt', async () => {
+    const state = setup();
+    state.scope.processOpenFilesDenial = () => undefined;
+    await state.receipt();
+    state.observe(PANE);
+    state.scheduler.runNext();
+    expect(state.persistCliSessionId).not.toHaveBeenCalled();
+  });
+
+  it('keeps old persistent panes without a known launch token unresolved', async () => {
+    const state = setup();
+    state.scope.statuslineLaunchGenAtSpawn = undefined;
+    await state.receipt();
+    state.observe(PANE);
+    state.scheduler.runNext();
+    expect(state.persistCliSessionId).not.toHaveBeenCalled();
+  });
+
+  it.each(['close', 'generation', 'backend', 'receipt-generation'])('rejects a late hook after %s changes', async change => {
+    const state = setup();
+    state.observe(PANE);
+    state.scheduler.runNext();
+    if (change === 'close') state.scope.backend = null;
+    if (change === 'generation') state.scope.cliSpawnGeneration = 2;
+    if (change === 'backend') state.scope.backend = { getChildPid: () => PANE };
+    if (change === 'receipt-generation') state.scope.statuslineLaunchGenAtSpawn = { generation: 0, token: launch };
+    await state.receipt();
+    state.scheduler.runNext();
+    expect(state.persistCliSessionId).not.toHaveBeenCalled();
+    expect(state.scope.codexBridgeNotifyCliSessionId).not.toHaveBeenCalled();
+  });
+});
 
 describe('cursorBridgeLateAttach (bridge ticker)', () => {
   it('persists the chat id its pid probe found, then binds the transcript and the CoT reader', () => {

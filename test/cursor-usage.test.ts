@@ -175,6 +175,16 @@ describe('Cursor observed usage', () => {
     expect(snapshot().tokens?.inputTokens).toBe(4); expect(snapshot().model).toBeUndefined();
   });
 
+  it('preserves cumulative usage when the same hook also records native session receipts', async () => {
+    const env = { SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sid, BOTMUX_STATUSLINE_GEN: generation };
+    await runCursorUsageHook(Readable.from([JSON.stringify({ hook_event_name: 'sessionStart', conversation_id: chat })]), env);
+    expect(snapshot().tokens).toBeNull();
+    await runCursorUsageHook(Readable.from([JSON.stringify(payload())]), env);
+    expect(snapshot().tokens?.in).toBe(14144);
+    expect(snapshot().tokens?.turns).toBe(1);
+    expect(readFileSync(journal, 'utf8')).not.toContain('"kind":"session"');
+  });
+
   it.each(['aborted', 'error'])('accepts real counters on %s but never invents missing usage', status => {
     expect(parseCursorUsageHook(payload({ status }))?.inputTokens).toBe(4);
     expect(parseCursorUsageHook(payload({ status, input_tokens: undefined }))).toBeNull();
@@ -243,17 +253,18 @@ describe('Cursor hook installation', () => {
   it('preserves user hooks and settings, upgrades its own command and remains idempotent', () => {
     const path = join(root, 'hooks.json');
     const user = { command: 'my-user-hook', timeout: 9 };
-    writeFileSync(path, JSON.stringify({ version: 1, custom: 'keep', hooks: { stop: [user], beforeSubmitPrompt: [user] } }));
+    writeFileSync(path, JSON.stringify({ version: 1, custom: 'keep', hooks: { stop: [user], sessionStart: [user], beforeSubmitPrompt: [user] } }));
     installCursorUsageHook(path, 'old __cursor-usage-v1');
     installCursorUsageHook(path, 'new __cursor-usage-v1');
     const saved = JSON.parse(readFileSync(path, 'utf8'));
     expect(saved.custom).toBe('keep'); expect(saved.hooks.beforeSubmitPrompt).toEqual([user]);
     expect(saved.hooks.stop).toEqual([user, { command: 'new __cursor-usage-v1', timeout: 5, loop_limit: null }]);
+    expect(saved.hooks.sessionStart).toEqual([user, { command: 'new __cursor-usage-v1', timeout: 5, loop_limit: null }]);
     const mtime = statSync(path).mtimeMs;
     installCursorUsageHook(path, 'new __cursor-usage-v1'); expect(statSync(path).mtimeMs).toBe(mtime);
   });
 
-  it.each(['bad json', '[]', '{"version":2}', '{"hooks":[]}', '{"hooks":{"stop":{}}}'])('preserves unsupported user configuration %s', content => {
+  it.each(['bad json', '[]', '{"version":2}', '{"hooks":[]}', '{"hooks":{"stop":{}}}', '{"hooks":{"sessionStart":{}}}'])('preserves unsupported user configuration %s', content => {
     const path = join(root, 'hooks.json'); writeFileSync(path, content);
     expect(() => installCursorUsageHook(path, 'cmd __cursor-usage-v1')).toThrow();
     expect(readFileSync(path, 'utf8')).toBe(content);

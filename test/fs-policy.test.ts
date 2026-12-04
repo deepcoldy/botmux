@@ -534,6 +534,9 @@ describe('buildFsPolicy', () => {
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-usage/s.jsonl').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-usage/other.jsonl').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-usage').access).toBe('deny');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-session/s.jsonl').access).toBe('readWrite');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-session/other.jsonl').access).toBe('deny');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-session').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/ready-signal/other.log').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/ready-signal').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/dsh-tui-ready-signal.log').access).toBe('deny');
@@ -1378,6 +1381,9 @@ describe('no-Lark-transport credential profile (larkTransportEnabled=false)', ()
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/turn-sends/s.jsonl').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-usage/s.jsonl').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-usage/other.jsonl').access).not.toBe('readWrite');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-session/s.jsonl').access).toBe('readWrite');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-session/other.jsonl').access).not.toBe('readWrite');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/cursor-session').access).not.toBe('readWrite');
   });
 
   it('grants the OWN turn-send-ledger session dir readWrite under no-transport too (root and siblings stay closed)', () => {
