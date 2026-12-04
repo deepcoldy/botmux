@@ -8,6 +8,7 @@ import {
   hasUnsettledAcceptedInput,
   isSessionTransferring,
   latestUnsettledAcceptedInput,
+  protectedMcpCallHoldUntil,
   suspendWorker,
   suspendWorkerAsync,
 } from './worker-pool.js';
@@ -589,14 +590,16 @@ export function suspendSelectedIdleCandidatesAfterTurnDrain(
 
 interface UnsettledTurnHold {
   /** What is still outstanding. */
-  waitingOn: 'final_delivery' | 'turn_terminal';
-  /** When the wait began; the hold ends at `since + graceMs`. */
-  since: number;
-  graceMs: number;
+  waitingOn: 'final_delivery' | 'turn_terminal' | 'protected_mcp_call';
+  /** Existing waits have a start; protected calls already carry an absolute bound. */
+  since?: number;
+  until: number;
 }
 
 /**
  * Why reclaiming this session now could lose the reply to its last turn:
+ *  - an admitted protected MCP call is still running, up to its original
+ *    absolute deadline; or
  *  - the daemon is still delivering a final answer: a suspend makes the
  *    delivery's ownership re-check fail before its next Lark write, and the
  *    answer is dropped; or
@@ -609,20 +612,22 @@ interface UnsettledTurnHold {
  * e.g. after an explicit `botmux send`). Each wait is bounded, so a stuck
  * delivery or bridge cannot keep the session live.
  */
-function unsettledTurnHold(ds: DaemonSession): UnsettledTurnHold | undefined {
+function unsettledTurnHold(ds: DaemonSession, now: number): UnsettledTurnHold | undefined {
+  const deadlineMs = protectedMcpCallHoldUntil(ds, now);
+  if (deadlineMs !== undefined) {
+    // Use the admitted call's absolute deadline, never a renewed grace period.
+    return { waitingOn: 'protected_mcp_call', until: deadlineMs };
+  }
   const deliverySince = oldestFinalOutputDeliveryStartedAt(ds);
   if (deliverySince !== undefined) {
-    return { waitingOn: 'final_delivery', since: deliverySince, graceMs: FINAL_DELIVERY_RECLAIM_GRACE_MS };
+    return { waitingOn: 'final_delivery', since: deliverySince, until: deliverySince + FINAL_DELIVERY_RECLAIM_GRACE_MS };
   }
   if (!cliReportsTurnTerminals(ds)) return undefined;
   const latest = latestUnsettledAcceptedInput(ds);
   if (!latest) return undefined;
   // A turn that never showed as working keeps an old idle edge.
-  return {
-    waitingOn: 'turn_terminal',
-    since: Math.max(ds.idleSinceAt ?? 0, latest.at),
-    graceMs: UNSETTLED_TURN_RECLAIM_GRACE_MS,
-  };
+  const since = Math.max(ds.idleSinceAt ?? 0, latest.at);
+  return { waitingOn: 'turn_terminal', since, until: since + UNSETTLED_TURN_RECLAIM_GRACE_MS };
 }
 
 /** Holds already logged, so repeated sweeps log a hold and its expiry once. */
@@ -635,23 +640,22 @@ const loggedUnsettledHold = new WeakMap<DaemonSession, string>();
  * reply settles).
  */
 export function unsettledReplyHoldUntil(ds: DaemonSession, now: number = Date.now()): number | undefined {
-  const hold = unsettledTurnHold(ds);
+  const hold = unsettledTurnHold(ds, now);
   if (!hold) return undefined;
-  const until = hold.since + hold.graceMs;
-  return now < until ? until : undefined;
+  return now < hold.until ? hold.until : undefined;
 }
 
 function holdsReclaimForUnsettledTurn(ds: DaemonSession, now: number): boolean {
-  const hold = unsettledTurnHold(ds);
+  const hold = unsettledTurnHold(ds, now);
   if (!hold) return false;
-  const expired = now - hold.since >= hold.graceMs;
-  const logKey = `${hold.waitingOn}:${hold.since}:${expired}`;
+  const expired = now >= hold.until;
+  const logKey = `${hold.waitingOn}:${hold.until}:${expired}`;
   if (loggedUnsettledHold.get(ds) !== logKey) {
     loggedUnsettledHold.set(ds, logKey);
     if (expired) {
       logger.warn(
         `[idle-worker-sweeper] session=${ds.session.sessionId} still waiting on ${hold.waitingOn} `
-        + `after ${Math.round((now - hold.since) / 1000)}s; no longer holding reclaim`,
+        + `after ${Math.round((now - (hold.since ?? hold.until)) / 1000)}s; no longer holding reclaim`,
       );
     } else {
       logger.info(`[idle-worker-sweeper] holding reclaim of session=${ds.session.sessionId}: waiting on ${hold.waitingOn}`);

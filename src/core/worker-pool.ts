@@ -17939,6 +17939,18 @@ export function hasPendingOrdinaryImDelivery(ds: DaemonSession): boolean {
   return false;
 }
 
+/** In-memory, process-scoped observation, not an authorization lease. A new
+ * worker never inherits its predecessor's wait, including after daemon restart. */
+const protectedMcpCallHolds = new WeakMap<ChildProcess, number>();
+
+export function protectedMcpCallHoldUntil(ds: DaemonSession, now: number): number | undefined {
+  const worker = ds.worker;
+  if (ds.session.protectedResults !== true || !worker || worker.killed
+    || worker.exitCode != null || worker.signalCode != null || worker.connected === false) return undefined;
+  const deadline = protectedMcpCallHolds.get(worker);
+  return deadline !== undefined && deadline > now ? deadline : undefined;
+}
+
 type WorkerCliInputBacklog = Omit<Extract<WorkerToDaemon, { type: 'cli_input_backlog' }>, 'type'>;
 
 /** Latest `cli_input_backlog` each worker reported while it was the live
@@ -28441,6 +28453,16 @@ function setupWorkerHandlers(
         }
         ds.session.persistentBackendTarget = msg.target;
         sessionStore.updateSession(ds.session);
+        break;
+      }
+      case 'protected_mcp_call_hold': {
+        if (!ownsWorkerSession() || ds.session.protectedResults !== true) break;
+        if (Number.isFinite(msg.deadlineMs) && msg.deadlineMs! > Date.now()) {
+          protectedMcpCallHolds.set(worker, msg.deadlineMs!);
+        } else {
+          protectedMcpCallHolds.delete(worker);
+          queueMicrotask(() => runPendingSuspendIfSettled(ds, ownsWorkerSession));
+        }
         break;
       }
       case 'cli_input_backlog': {

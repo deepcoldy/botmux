@@ -96,6 +96,20 @@ afterEach(() => {
 });
 
 describe('contract gateway and real worker boundaries', () => {
+  it('admits reclaim-only deadline changes from the current worker across turn/runtime changes', () => {
+    const s = fixture();
+    const scope = new WorkerSessionEventScope(s.ref, s.worker);
+    const binding = scope.beginRuntime();
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: scope });
+    const message = scope.run(binding, () => metadata({ type: 'protected_mcp_call_hold', deadlineMs: Date.now() + 1000 }));
+    expect(message.sessionContract.scope.runtime).toBeUndefined();
+    expect(message.sessionContract.scope.execution).toBeUndefined();
+    expect(s.controller.ingest(message, s.worker)).toMatchObject({ kind: 'worker' });
+    const nextWorker = s.controller.bindWorker(2).worker;
+    expect(s.controller.ingest(metadata({ type: 'protected_mcp_call_hold' }), nextWorker))
+      .toMatchObject({ kind: 'reject' });
+  });
+
   it.each([false, true])('admits runtime-handoff wait before a runtime exists (reserved binding: %s)', reserved => {
     const s = fixture();
     const execution = s.controller.admitInput('om_handoff');
