@@ -1398,6 +1398,10 @@ export interface Session {
    *  topic store. Cleared once the imported worker is ready or confirms the id
    *  so ordinary isolated DB loss still fails closed. */
   pendingSharedResumeImport?: string;
+  /** Replacement worker generation authorized to consume the shared import.
+   *  Undefined while the fork is deferred, so the previous worker cannot clear
+   *  or overwrite the newly selected native target with a late receipt. */
+  pendingSharedResumeImportGeneration?: number;
   /**
    * Set true when the idle-worker sweeper suspends this session over the per-bot
    * live cap: the worker AND the backing tmux/herdr/zellij/zmx session (+ CLI) were
