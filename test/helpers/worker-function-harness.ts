@@ -43,7 +43,7 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
-import { cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
+import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
@@ -660,6 +660,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'randomBytes') return randomBytes;
     if (key === 'prepareCursorManagedWrite') return prepareCursorManagedWrite;
     if (key === 'cursorOpeningBridgeMarkInput') return cursorOpeningBridgeMarkInput;
+    if (key === 'createCursorOpeningPromptMarker') return createCursorOpeningPromptMarker;
+    if (key === 'applyCursorOpeningPromptMarker') return applyCursorOpeningPromptMarker;
     if (key === 'sanitizeClaudeInput') return sanitizeClaudeInput;
     if (key === 'rekeyPromptContextWithFallback') return rekeyPromptContextWithFallback;
     if (key === 'removePromptContextForTurn') return removePromptContextForTurn;
@@ -720,6 +722,13 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (typeof key === 'string' && FAILED_TURN_REWIND_FUNCTIONS.includes(key)) return loadWorkerFunction(key, scope);
       if (key === 'resetFoldBackgroundUpdatesStateForInit') return loadWorkerFunction('resetFoldBackgroundUpdatesStateForInit', scope);
       if (key === 'setFoldBackgroundUpdatesLive') return loadWorkerFunction('setFoldBackgroundUpdatesLive', scope);
+      // R4 cursor spawn-credential wiring is referenced by extracted IPC cases
+      // (e.g. the argv bridge mark in handleContractDaemonMessage); resolve the
+      // real adapter helpers here too, not only in loadWorkerFunction.
+      if (key === 'cursorOpeningBridgeMarkInput') return cursorOpeningBridgeMarkInput;
+      if (key === 'prepareCursorManagedWrite') return prepareCursorManagedWrite;
+      if (key === 'createCursorOpeningPromptMarker') return createCursorOpeningPromptMarker;
+      if (key === 'applyCursorOpeningPromptMarker') return applyCursorOpeningPromptMarker;
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },
