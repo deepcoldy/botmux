@@ -1244,18 +1244,39 @@ export class BackgroundTaskTracker {
   /** Launches stamped earlier than this belong to a CLI process that is gone. */
   private liveSinceMs = 0;
   private mainTurnOpen = false;
+  /** Authoritative turn boundary (turn_duration / interrupt / worker final)
+   *  seen for the current segment. The provisional assistant end_turn does
+   *  not set it, so the empty-output nudge can still reopen the main turn in
+   *  the nudge-only window; a late nudge after a duration must not. */
+  private mainTurnAuthoritativelyClosed = false;
 
   observe(ev: TranscriptEvent): void {
     if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       this.mainTurnOpen = false;
+      this.mainTurnAuthoritativelyClosed = true;
       return;
     }
-    if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)
-      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+    if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)) {
       this.mainTurnOpen = true;
+      this.mainTurnAuthoritativelyClosed = false;
+    } else if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      this.mainTurnOpen = true;
+    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
+      // Reopen only from a provisional end_turn. After an authoritative
+      // turn_duration with no intervening provisional end a late nudge is
+      // replayed/late and must not clear backgroundWait; a tail orphan with
+      // no boundary in window keeps the flag false and stays open.
+      if (!this.mainTurnAuthoritativelyClosed) this.mainTurnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       this.mainTurnOpen = false;
+      if (isClaudeTurnDurationEvent(ev)) {
+        this.mainTurnAuthoritativelyClosed = true;
+      } else {
+        // Provisional assistant end_turn: the nudge's reopen anchor, and a
+        // fresh segment after an older duration in a multi-turn / tail scan.
+        this.mainTurnAuthoritativelyClosed = false;
+      }
     } else if (hasTranscriptRole(ev, 'assistant')) {
       this.mainTurnOpen = true;
     }
@@ -1379,6 +1400,7 @@ export class BackgroundTaskTracker {
    *  transcript: input the worker is submitting, or another CLI's turn records. */
   noteMainTurn(open: boolean): void {
     this.mainTurnOpen = open;
+    this.mainTurnAuthoritativelyClosed = !open;
   }
 
   /** Background tasks still running after the main turn has ended; 0 while
@@ -1407,6 +1429,7 @@ export class BackgroundTaskTracker {
     this.promptSeq = 0;
     this.liveSinceMs = liveSinceMs;
     this.mainTurnOpen = false;
+    this.mainTurnAuthoritativelyClosed = false;
   }
 }
 
@@ -2114,6 +2137,27 @@ export function isClaudeUserInterruptEvent(ev: TranscriptEvent | null | undefine
   return false;
 }
 
+/** Exact standalone nudge Claude Code (>= 2.1.212) injects when an assistant
+ *  turn ends with no user-visible text (thinking-only / empty content plus
+ *  `stop_reason: "end_turn"`): the CLI appends this user record and immediately
+ *  continues the same model turn so a visible response is produced. Some builds
+ *  persist the record with `isMeta: true`; others write it as a plain user
+ *  record, so the predicate deliberately does not gate on the flag.
+ *
+ *  Matching is anchored to the WHOLE trimmed text: a human message that quotes,
+ *  translates, or discusses this sentence inside longer prose must never match. */
+const CLAUDE_EMPTY_OUTPUT_CONTINUATION_TEXT_RE =
+  /^\[Your previous response had no visible output\. Please continue and produce a user-visible response\.]$/;
+
+export function isClaudeEmptyOutputContinuationEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) return false;
+  if (!hasTranscriptRole(ev, 'user') || (ev as any).isSidechain === true) return false;
+  if ((ev as any).isCompactSummary === true) return false;
+  const content = ev!.message?.content;
+  if (isPureToolResultUserEvent(content)) return false;
+  return CLAUDE_EMPTY_OUTPUT_CONTINUATION_TEXT_RE.test(stringifyUserContent(content).trim());
+}
+
 /** True when a user-role event carries a Claude synthetic/command prefix
  *  (`<command-name>`, `<local-command-*>`, `<task-notification>`, …). */
 export function isSyntheticUserPrefixEvent(ev: TranscriptEvent | null | undefined): boolean {
@@ -2297,6 +2341,11 @@ export function isMeaningfulUserEvent(ev: TranscriptEvent | null | undefined): b
   const content = ev!.message?.content;
   if (isPureToolResultUserEvent(content)) return false;
   if (isClaudeUserInterruptEvent(ev)) return false;
+  // Claude Code's built-in empty-output auto-continuation nudge is intra-turn
+  // machinery (exact standalone sentence, see
+  // isClaudeEmptyOutputContinuationEvent), not a human prompt — including on
+  // builds that persist it without `isMeta`.
+  if (isClaudeEmptyOutputContinuationEvent(ev)) return false;
   const text = normaliseForFingerprint(stringifyUserContent(content));
   if (text.length === 0) return false;
   if (SYNTHETIC_USER_PREFIXES.some(p => text.startsWith(p))) return false;

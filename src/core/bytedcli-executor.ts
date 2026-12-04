@@ -13,6 +13,7 @@ import { bytedcliSafeFingerprint, type BytedcliAuthorityRecheck, type BytedcliVe
 import { BytedcliBrokerError, bytedcliMinimalEnv, runBoundedBytedcliChild,
   type BytedcliChildRunner, type BytedcliTrustedCli, type BytedcliTrustedDbRuntime } from './bytedcli-broker-process.js';
 import { maskCredentialShapes } from './stuck-page-catalog.js';
+import { logger } from '../utils/logger.js';
 import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
 import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
@@ -59,7 +60,26 @@ export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly str
     }
   }
   text = maskCredentialShapes(text)
-    .replace(/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '[REDACTED]')
+    .replace(/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*){2,}/g, run => {
+      // Dotted Duty names, PSMs and account names are also base64url-shaped.
+      // Scan every segment so a dotted prefix cannot hide a token. JWS uses
+      // three segments; encrypted JWTs use five (possibly an empty key).
+      const parts = run.split('.'), output: string[] = [];
+      const object = (part: string | undefined): Record<string, unknown> | undefined => {
+        try {
+          const value = JSON.parse(Buffer.from(part ?? '', 'base64url').toString('utf8'));
+          return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+        } catch { return undefined; }
+      };
+      for (let i = 0; i < parts.length;) {
+        const header = object(parts[i]);
+        const size = header && typeof header.alg === 'string' ? (typeof header.enc === 'string' ? 5 : 3)
+          : header && object(parts[i + 1]) ? 3 : 0;
+        if (size && i + size <= parts.length) { output.push('[REDACTED]'); i += size; }
+        else output.push(parts[i++]!);
+      }
+      return output.join('.');
+    })
     .replace(/((?:"|\b)(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|jwt|authorization|cookie|client[_-]?secret|secret[_-]?access[_-]?key|device[_-]?code|authorize[_-]?url)(?:"\s*:|\s*[:=])\s*)(?:"(?:\\.|[^"\\])*"|[^\s,;}]+)/gi, '$1"[REDACTED]"')
     .replace(/\bBearer\s+[^\s"',;}]+/gi, 'Bearer [REDACTED]');
   return Buffer.from(text, 'utf8');
@@ -371,6 +391,8 @@ export class BytedcliExecutor {
     let release: (() => void) | undefined; let root: string | undefined; let lease: BytedcliCredentialLease | undefined;
     let identity: BytedcliEffectiveIdentity = { kind: 'none' }; let auditBase: Omit<BytedcliAuditRecord, 'phase'> | undefined;
     let heldOutput = 0; const started = Date.now();
+    let stage = 'admission', stageStarted = started;
+    const enterStage = (next: string) => { stage = next; stageStarted = Date.now(); };
     const bounded = <T>(promise: Promise<T>) => this.abortable(owner.track(promise), controller.signal);
     try {
       if (request.signal?.aborted) controller.abort();
@@ -399,6 +421,7 @@ export class BytedcliExecutor {
       if (git && !this.deps.hostGit) throw new BytedcliBrokerError('executor_unavailable');
       if (request.operation.execution === 'host-api' && (!api || !this.deps.hostApi)) throw new BytedcliBrokerError('executor_unavailable');
       const kind = executionIdentityOf(request);
+      enterStage('credentials');
       if (api?.realm === 'gdpr') {
         if (!this.deps.leases.realm) throw new BytedcliBrokerError('region_auth_required');
         lease = await bounded(this.deps.leases.realm('gdpr', kind, leaseRequest));
@@ -410,10 +433,12 @@ export class BytedcliExecutor {
       entry.identity = identity;
       if (lease.region !== request.operation.region || !lease.jwt || lease.expiresAt <= Date.now()) throw new BytedcliBrokerError('region_auth_required');
       await bounded(this.check(active));
+      enterStage('cli_discovery');
       const trustedCli = api ? undefined : await bounded(this.deps.trustedCli(controller.signal));
       if (trustedCli) assertBytedcliAuditedRelease(trustedCli.version);
       const cli = dbRuntime || pythonRuntime ? Object.freeze({ ...trustedCli, dbRuntime, pythonRuntime,
         stillCurrent: () => trustedCli!.stillCurrent() && (!dbRuntime || dbRuntime.stillCurrent()) && (!pythonRuntime || pythonRuntime.stillCurrent()) }) : trustedCli;
+      enterStage('staging');
       ensureBytedcliPrivateDirectory(this.deps.privateRoot, this.deps.sync); root = mkdtempSync(join(this.deps.privateRoot, 'request-'));
       const home = join(root, 'home'); const cwd = join(root, 'cwd'); mkdirSync(home, { mode: 0o700 }); mkdirSync(cwd, { mode: 0o700 });
       const stage = (name: string, bytes: Buffer) => {
@@ -439,9 +464,11 @@ export class BytedcliExecutor {
         accountFingerprint: lease.accountFingerprint, source: lease.source, resources: request.operation.resources,
         inputDigest: digest, timestamp: new Date().toISOString() };
       if (isBytedcliWriteLike(request.operation.effect)) {
+        enterStage('intent_audit');
         try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'intent' })); }
         catch { throw new BytedcliBrokerError('audit_unavailable'); }
       }
+      enterStage('pre_dispatch_validation');
       await bounded(this.check(active)); const leaseCode = await bounded(lease.stillCurrent()); if (leaseCode) throw new BytedcliBrokerError(leaseCode);
       await bounded(this.check(active)); if (cli && !cli.stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
       const onDispatch = () => { dispatched = true; entry.dispatched = true; };
@@ -449,6 +476,7 @@ export class BytedcliExecutor {
         if (this.outputBytes + bytes > GLOBAL_OUTPUT_LIMIT) return false;
         this.outputBytes += bytes; heldOutput += bytes; return true;
       };
+      enterStage('execution');
       let childWork;
       if (git) {
         childWork = this.deps.hostGit!({ requestRoot: root, home, cwd, operation: request.operation, argv, cli: trustedCli!, lease, gitHost: request.authority.gitHost,
@@ -469,6 +497,7 @@ export class BytedcliExecutor {
         childWork = (this.deps.run ?? runBoundedBytedcliChild)(prepared);
       }
       const result = await bounded(childWork);
+      enterStage('output_validation');
       if (isBytedcliWriteLike(request.operation.effect) && result.exitCode !== 0
         && !(git && (result as GitPushHostResult).writeRejected)) throw new BytedcliBrokerError('upstream_failed');
       if (result.stdout.length + result.stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');
@@ -486,9 +515,11 @@ export class BytedcliExecutor {
         operationEffect: request.operation.effect,
         stdoutBase64: stdout.toString('base64'), stderrBase64: stderr.toString('base64'), exitCode: Math.max(0, Math.min(255, result.exitCode)),
         ...(result.exitCode !== 0 ? { errorCode: 'upstream_failed' as const } : {}) });
+      enterStage('result_audit');
       try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'result', outcome: response.outcome,
         durationMs: Date.now() - started, exitCode: response.exitCode, ...(response.errorCode ? { errorCode: response.errorCode } : {}) })); }
       catch { throw new BytedcliBrokerError('audit_unavailable'); }
+      enterStage('final_validation');
       await bounded(this.check(active)); const finalCode = await bounded(lease.stillCurrent()); if (finalCode) throw new BytedcliBrokerError(finalCode);
       const cachedBytes = Buffer.byteLength(response.stdoutBase64) + Buffer.byteLength(response.stderrBase64);
       if (this.outputBytes - heldOutput + cachedBytes > GLOBAL_OUTPUT_LIMIT) throw new BytedcliBrokerError('output_limit');
@@ -496,6 +527,12 @@ export class BytedcliExecutor {
       return response;
     } catch (error) {
       const code = timeout ? 'timeout' : errorCode(error);
+      if (code === 'timeout' || code === 'binding_changed') {
+        // Closed metadata only: never argv, provider output or account fields.
+        logger.warn('[bytedcli-executor] request failed', { requestFingerprint: bytedcliSafeFingerprint(request.requestId),
+          operationId: request.operation.id, code, stage, durationMs: Date.now() - started,
+          stageDurationMs: Date.now() - stageStarted, dispatched });
+      }
       const unknown = dispatched && isBytedcliWriteLike(request.operation.effect);
       const response = rejectResponse(request, code, identity, unknown);
       if (auditBase) {

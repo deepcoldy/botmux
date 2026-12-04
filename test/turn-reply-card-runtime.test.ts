@@ -102,6 +102,20 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(record?.finalText).toBe(raw);
   });
 
+  it('binds the bot modelDisplayNames map into unified reply-card runtime segments', async () => {
+    bot.config.modelDisplayNames = { 'gpt-5.6-sol': 'Readable Model' };
+    const ds = session({ activeModel: 'gpt-5.6-sol' });
+    const send = vi.fn(async (_body: string) => 'om_mapped');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'final', text: 'done', source: 'bridge' }, send);
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'terminal', phase: 'completed' }, send);
+    const cards = [...send.mock.calls.map(call => call[0]), ...vi.mocked(updateMessage).mock.calls.map(call => call[2])];
+    const normalized = cards.map(body => body.replace(/ /g, ' '));
+    expect(normalized.some(body => body.includes('**Readable Model**'))).toBe(true);
+    // The raw runtime ID must not survive inside the runtime identity segment.
+    expect(normalized.some(body => body.includes('**gpt-5.6-sol**'))).toBe(false);
+  });
+
   it.each(['bridge', 'explicit'] as const)('removes local addresses from a %s reply that fits in the card', async source => {
     const ds = session({ workingDir: '/custom/project' });
     const send = vi.fn(async (_body: string) => 'om_inline');
@@ -698,7 +712,12 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(updateMessage).not.toHaveBeenCalled();
   });
 
-  it('shows the selected runtime on unified cards even with usage off', async () => {
+  it.each([
+    { preferences: {}, visible: true },
+    { preferences: { replyFooterModel: false }, visible: false },
+    { preferences: { replyFooterEnabled: false }, visible: false },
+  ])('applies model visibility $visible to unified cards with usage off', async ({ preferences, visible }) => {
+    Object.assign(bot.config, preferences);
     const ds = session();
     ds.session.cliId = 'codex';
     ds.session.model = 'gpt-5.6-sol';
@@ -713,6 +732,10 @@ describe('reply-card runtime eligibility and recovery', () => {
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
     const card = JSON.parse(send.mock.calls[0]![0]);
     const line = card.body.elements.find((e: any) => e.element_id === 'botmux_turn_usage');
+    if (!visible) {
+      expect(line).toBeUndefined();
+      return;
+    }
     expect(line?.content).toContain('gpt-5.6-sol');
     expect(line?.content).toMatch(/\bhigh\b/);
     // The native selection must be labelled, even when token usage is off.

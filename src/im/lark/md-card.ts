@@ -124,7 +124,7 @@ export const REPLY_CARD_CONFIG = {
 
 export interface ReplyCardV2 {
   schema: '2.0';
-  config: { update_multi: true; width_mode: 'fill' };
+  config: { update_multi: true; width_mode: 'default' | 'fill' };
   header?: ReplyCardHeader;
   body: { direction: 'vertical'; padding?: string; vertical_spacing?: string; elements: any[] };
 }
@@ -422,6 +422,9 @@ export interface CardUsageSnapshot {
   } | null;
   /** Observed runtime model, or the configured launch model when unavailable. */
   model?: string;
+  /** Optional presentation label, bound to its exact runtime ID below. */
+  modelDisplayName?: string;
+  modelDisplayNameModel?: string;
   /** Observed reasoning effort. Non-Claude CLIs may fall back to session configuration. */
   reasoningEffort?: string;
   /** Native settings can change before the running turn adopts them. */
@@ -433,8 +436,9 @@ export interface CardUsageSnapshot {
     choices: readonly import('../../services/codex-reasoning-effort.js').CodexReasoningEffort[];
     selected?: string;
     pending: boolean;
-    /** Claude's session-only setting is applied by the next CLI launch. */
-    claude?: { model: string; disabledBy?: 'env' | 'startup' };
+    /** Claude's session-only setting is applied by the next CLI launch;
+     *  `applyNow` reloads the idle session in place right after a pick. */
+    claude?: { model: string; disabledBy?: 'env' | 'startup'; applyNow?: true };
   };
   /** Frozen TraeX backend variant selected for this session. */
   modelBackendVariant?: string;
@@ -455,9 +459,19 @@ export interface CardUsageSnapshot {
   /** Per-session 缓存过期自动压缩 toggle (core/kimi-cache-expiry.ts), Kimi
    *  Code only. Absent ⇒ unsupported here, toggle not rendered. */
   kimiCacheExpiryAutoCompact?: { enabled: boolean };
+  /** bots.json `streamingCardCommandButtons` this session can run (a Claude
+   *  Code session botmux launched). Rides the snapshot like the toggles above
+   *  so every live-card call site gets it. Index = position in the bot config. */
+  commandButtons?: { label: string; digest: string }[];
+  /** Latest `/advisor` result in this conversation (bots.json `claudeAdvisorButton`
+   *  on): advisor on with its display name, or the CLI's own words when it
+   *  set but will not use it. Absent ⇒ no note line. */
+  advisorNote?: { kind: 'on'; name: string } | { kind: 'text'; text: string };
   /** bots.json `cardFooterExtension` 命令给出的自定义段（已收成短单行纯文本），
    *  渲染时转义并接在用量段末尾。缺省 ⇒ 与未配置时逐字节相同。 */
   extensionSegments?: string[];
+  /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
+  credits?: number;
 }
 
 export interface ReplyCardFooter {
@@ -825,23 +839,34 @@ export function cardUsageFooterSegment(
       + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
     );
   } else if (usage.context && isNonNegativeFinite(usage.context.usedTokens)) {
-    const used = compactTokenCount(usage.context.usedTokens);
     const window = usage.context.windowTokens;
-    const windowSuffix = isNonNegativeFinite(window) && window > 0
-      ? `/${compactTokenCount(window)}`
-      : '';
+    const hasWindow = isNonNegativeFinite(window) && window > 0;
     const pct = contextPercentUsed(usage);
-    const percentSuffix = pct !== undefined ? ` (${pct}%)` : '';
-    const suffix = `${windowSuffix}${percentSuffix}`;
     // 「建议压缩」提示（streaming 卡片）。曾经它是**独立一行** `📊 上下文 N%`，
     // 与本 footer 同源（都读 percentUsed）⟹ 同一个百分比在一张卡上出现两次，
     // 且那一行还比这里少了绝对值。现在只在这一行的上下文段尾追加提示，不再多占一行。
     // 无百分比（Claude Code 的 transcript 没有上下文窗口字段）时天然不触发。
     const overThreshold = contextOverCompactThreshold(usage, opts?.compactHintThreshold);
-    parts.push(
-      `${t('card.usage.context', undefined, locale)} ${used}${suffix}`
-      + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
-    );
+    if (usage.context.usedTokens === 0 && !hasWindow && pct !== undefined) {
+      // Ratio-only context measurement (e.g. Qoder hosted models that report
+      // context_usage_ratio without exposing token counts): render `ctx 11%`
+      // instead of a misleading `上下文 0 (11%)`.
+      parts.push(
+        `${t('card.usage.ctx', undefined, locale)} ${pct}%`
+        + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
+      );
+    } else {
+      const used = compactTokenCount(usage.context.usedTokens);
+      const windowSuffix = hasWindow
+        ? `/${compactTokenCount(window)}`
+        : '';
+      const percentSuffix = pct !== undefined ? ` (${pct}%)` : '';
+      const suffix = `${windowSuffix}${percentSuffix}`;
+      parts.push(
+        `${t('card.usage.context', undefined, locale)} ${used}${suffix}`
+        + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
+      );
+    }
   }
   // 账号级配额（statusline 独有）：5h / 7d 滚动窗口用量，footer 与 streaming 都渲染——
   // 它比 Token 累计更值得占 footer 的位置（用户关心的是「还能跑多久」）。
@@ -851,6 +876,12 @@ export function cardUsageFooterSegment(
     if (fiveHour !== undefined) parts.push(`${t('card.usage.quota_5h', undefined, locale)} ${fiveHour}%`);
     const sevenDay = quotaPercent(quota.sevenDayPercent);
     if (sevenDay !== undefined) parts.push(`${t('card.usage.quota_7d', undefined, locale)} ${sevenDay}%`);
+  }
+  if (isNonNegativeFinite(usage.credits) && usage.credits > 0) {
+    const formattedCredits = usage.credits.toFixed(2);
+    if (Number(formattedCredits) > 0) {
+      parts.push(`${formattedCredits} credits`);
+    }
   }
   // 自定义扩展段（cardFooterExtension）：footer 与 streaming 都渲染，排在账号配额之后。
   for (const segment of usage.extensionSegments ?? []) {
@@ -911,6 +942,26 @@ export function cardUsageFooterSegment(
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
+/** Format the effort token for the runtime identity segment and apply the
+ *  provenance wording (`selected` vs `last-execution`) shared by the mapped and
+ *  unmapped model-label branches. The mapped `Name (Effort)` form capitalizes
+ *  the token (xhigh → XHigh); the raw branch keeps the executor's casing. */
+function runtimeEffortLabel(
+  reasoningEffort: string | undefined,
+  source: CardUsageSnapshot['reasoningEffortSource'],
+  locale: Locale | undefined,
+  capitalize: boolean,
+): string {
+  const compact = compactRuntimeLabel(reasoningEffort, 10);
+  if (!compact) return '';
+  const effort = capitalize
+    ? (compact === 'xhigh' ? 'XHigh' : compact.charAt(0).toUpperCase() + compact.slice(1))
+    : compact;
+  if (source === 'selected') return t('card.usage.effort_selected', { effort }, locale);
+  if (source === 'last-execution') return t('card.usage.effort_last_execution', { effort }, locale);
+  return effort;
+}
+
 /** Runtime identity shared by status and reply cards, independent of metrics.
  * Missing model/effort is never guessed. Keep the selected model ID intact
  * within the label budget: CLIs such as Cursor encode effort in that ID. */
@@ -922,18 +973,22 @@ export function cardUsageRuntimeSegment(
   // \u2192 `es1_orange_o48`) so the card shows the bare model name, not the relay's
   // internal namespace. A value with no slash (e.g. `gpt-5.6-sol`) is untouched.
   // Keep the tail compact so the continuous usage paragraph wraps predictably.
-  const model = compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
+  const mappedName = usage.model && usage.modelDisplayNameModel === usage.model
+    ? compactRuntimeLabel(usage.modelDisplayName, 64) : null;
+  const model = mappedName || compactRuntimeLabel(stripModelProviderPrefix(usage.model), 64);
   if (!model) return null;
+  if (mappedName) {
+    // Explicit labels own variant naming; the raw variant remains in the snapshot.
+    // The effort-source qualifier is preserved exactly as on the raw-ID path.
+    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true);
+    return `**${model}**${label ? ` (${label})` : ''}`;
+  }
   const variant = usage.modelBackendVariant === 'standard'
     ? 'Standard'
     : usage.modelBackendVariant === 'max'
       ? 'Max'
       : '';
-  const reasoningEffort = compactRuntimeLabel(usage.reasoningEffort, 10);
-  const effortLabel = reasoningEffort && usage.reasoningEffortSource === 'selected'
-    ? t('card.usage.effort_selected', { effort: reasoningEffort }, locale)
-    : reasoningEffort && usage.reasoningEffortSource === 'last-execution'
-      ? t('card.usage.effort_last_execution', { effort: reasoningEffort }, locale) : reasoningEffort;
+  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false);
   const tail = [variant, effortLabel].filter(Boolean);
   return `**${model}**${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }
@@ -1421,6 +1476,11 @@ export interface ExtractedReplyCardHeading {
   heading?: string;
 }
 
+function stripCodexCitationMarkers(input: string): string {
+  // Feishu displays Codex's private citation markers as literal text.
+  return input.replace(/\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201/g, '');
+}
+
 function inlineTokenPlainText(token: Token | undefined): string {
   if (!token) return '';
   if (!Array.isArray(token.children)) return token.content.trim();
@@ -1443,7 +1503,7 @@ function inlineTokenPlainText(token: Token | undefined): string {
  */
 export function extractFirstReplyCardHeading(input: string): ExtractedReplyCardHeading {
   if (!input) return { markdown: input };
-  const parseInput = unescapeFenceLines(input);
+  const parseInput = unescapeFenceLines(stripCodexCitationMarkers(input));
   const tokens = md.parse(parseInput, {});
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
@@ -1488,6 +1548,16 @@ export function buildCardBodyElements(
   diagnostics?: CardRenderDiagnostic[],
 ): any[] {
   if (!input) return [];
+  // JSON is data, including its quotes and URL delimiters. Feishu's Markdown
+  // autolinker can absorb following JSON fields into a URL; plain text keeps
+  // the complete serialized package intact in both display and API readback.
+  if (/^\s*[\[{]/.test(input)) {
+    try {
+      JSON.parse(input);
+      return [{ tag: 'div', text: { tag: 'plain_text', content: input } }];
+    } catch { /* A JSON fragment inside prose continues through Markdown. */ }
+  }
+  input = stripCodexCitationMarkers(input);
   // Recover model-escaped fences first so markdown-it can classify their
   // contents as code before local-link normalization inspects link tokens.
   input = prepareCardMarkdown(input, cwd, localHomeLinkMode);
@@ -1738,7 +1808,7 @@ export function fitChartsToCardBudget(
 /** Budget pass for cards built inside this module and delivered by the
  * daemon. Reserves room for late chrome (on-call button) and makes chart
  * degradation or an unfixable overflow observable in the daemon log. */
-function fitBuiltCard(card: { body?: { elements?: any[] } }, label: string): void {
+function fitBuiltCard(card: { body?: { elements?: any[] } }, label: string): boolean {
   const diagnostics: CardRenderDiagnostic[] = [];
   const result = fitChartsToCardBudget(card, { reserveBytes: CARD_LATE_CHROME_RESERVE_BYTES, diagnostics });
   if (!result.fits) {
@@ -1747,6 +1817,7 @@ function fitBuiltCard(card: { body?: { elements?: any[] } }, label: string): voi
   if (diagnostics.length > 0) {
     logger.warn(`[card] ${label}: degraded charts: ${diagnostics.map(item => item.reason).join(', ')}`);
   }
+  return result.fits;
 }
 
 // Existing multi-image rows retain their legacy payload for compatibility.
@@ -1997,6 +2068,8 @@ export function buildMarkdownCard(
  * must keep using their existing builders and never call this helper. */
 export function buildCanonicalFinalReplyCard(opts: {
   markdown: string;
+  /** Uploaded images use the same placement/append rules as `send --images`. */
+  imageKeys?: string[];
   feedback?: { policy: FeedbackPolicy };
   completionProposal?: CompletionProposalRecord;
   recipientOpenId?: string;
@@ -2011,9 +2084,11 @@ export function buildCanonicalFinalReplyCard(opts: {
   /** Per-bot opt-in reply-card action menu binding. */
   cardActions?: ReplyCardActionBinding;
 }): string {
-  const elements = opts.markdown
-    ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
-    : [];
+  const elements = opts.imageKeys?.length
+    ? buildImageCardElements(opts.markdown, opts.imageKeys, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
+    : opts.markdown
+      ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
+      : [];
   const footerElements = buildReplyCardFooterElements({
     brand: opts.brand,
     recipientOpenIds: opts.recipientOpenId ? [opts.recipientOpenId] : [],
@@ -2035,6 +2110,78 @@ export function buildCanonicalFinalReplyCard(opts: {
     ...(opts.feedback ? { feedback: buildFeedbackElement(opts.feedback.policy) } : {}),
   });
   fitBuiltCard(card, 'final_reply');
+  return JSON.stringify(card);
+}
+
+export function buildBtwReplyCard(opts: {
+  question: string;
+  answer: string;
+  recipientOpenId?: string;
+  brand?: string;
+  locale?: Locale;
+  workingDir?: string;
+  localHomeLinkMode?: LocalHomeLinkMode;
+}): string {
+  const question = opts.question.trim() || t('common.empty_paren', undefined, opts.locale);
+  const firstLine = question.split(/\r\n?|\n/, 1)[0];
+  const preview = Array.from(firstLine).slice(0, 22).join('').trimEnd();
+  const expandable = preview !== question;
+  const title = {
+    tag: 'plain_text',
+    content: `${t('card.btw_answer', undefined, opts.locale)} · ${preview}${expandable ? '…' : ''}`,
+  };
+  const titleRow = {
+    tag: 'column_set',
+    background_style: 'turquoise-50',
+    columns: [{
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      padding: '4px 10px',
+      elements: [{
+        tag: 'div',
+        text: { ...title, lines: 1 },
+      }],
+    }],
+  };
+  const questionPanel = {
+    tag: 'collapsible_panel',
+    expanded: false,
+    padding: '0px 0px 8px 0px',
+    header: {
+      title,
+      background_color: 'turquoise-50',
+      padding: '4px 10px',
+      width: 'fill',
+      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', color: 'turquoise-700', size: '16px 16px' },
+      icon_position: 'right',
+      icon_expanded_angle: -180,
+    },
+    elements: [{
+      tag: 'div',
+      margin: '8px 10px 0px 10px',
+      text: { tag: 'plain_text', content: question },
+    }],
+  };
+  const elements = [
+    expandable ? questionPanel : titleRow,
+    ...buildCardBodyElements(opts.answer, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem'),
+  ];
+  elements.push(...buildReplyCardFooterElements({
+    brand: opts.brand,
+    recipientOpenIds: opts.recipientOpenId ? [opts.recipientOpenId] : [],
+    locale: opts.locale,
+  }));
+
+  const card = createReplyCard(elements);
+  card.config.width_mode = 'default';
+  card.body.padding = '14px 16px';
+  card.body.vertical_spacing = '8px';
+  if (!fitBuiltCard(card, 'btw_reply') && expandable) {
+    // If the question would exceed the card budget, it is still available
+    // in the original message that this card replies to.
+    card.body.elements[0] = titleRow;
+  }
   return JSON.stringify(card);
 }
 

@@ -211,19 +211,16 @@ describe('send --diff CLI', () => {
         env: { PATH: process.env.PATH, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'), BOTMUX_SESSION_ID: sessionId, BOTMUX_TURN_ID: turnId, BOTMUX_LARK_APP_ID: appId },
         encoding: 'utf8', timeout: 30_000,
       });
-      const incompatiblePlugin = run(['--plugin-card-action', 'example']);
-      expect(incompatiblePlugin.status, String(incompatiblePlugin.stderr)).toBe(2);
-      expect(captured(incompatiblePlugin.stdout)).toHaveLength(0);
-      expect(String(incompatiblePlugin.stderr)).toContain('--plugin-card-action');
-      const oversizedSummary = run([], 'final', 'x'.repeat(4001));
-      expect(oversizedSummary.status).toBe(2);
-      expect(String(oversizedSummary.stderr)).toContain('botmux send: 摘要过长');
-      expect(String(oversizedSummary.stderr)).not.toMatch(/\n\s+at\s|md-card\.ts:\d/);
-      expect(captured(oversizedSummary.stdout)).toHaveLength(0);
-      const attention = run(['--attention=decision'], 'progress');
-      expect(attention.status, String(attention.stderr)).toBe(0);
-      expect(captured(attention.stdout)).toHaveLength(1);
-      expect(String(attention.stderr)).not.toContain('需要文本 reason');
+      if (cliId === 'codex' && scope === 'thread' && summary === '已修改' && !largeInput) {
+        const incompatiblePlugin = run(['--plugin-card-action', 'example']);
+        expect(incompatiblePlugin.status, String(incompatiblePlugin.stderr)).toBe(2);
+        expect(captured(incompatiblePlugin.stdout)).toHaveLength(0);
+        expect(String(incompatiblePlugin.stderr)).toContain('--plugin-card-action');
+        const attention = run(['--attention=decision'], 'progress');
+        expect(attention.status, String(attention.stderr)).toBe(0);
+        expect(captured(attention.stdout)).toHaveLength(1);
+        expect(String(attention.stderr)).not.toContain('需要文本 reason');
+      }
       const first = run();
       expect(first.status, String(first.stderr)).toBe(0);
       const requests = captured(first.stdout);

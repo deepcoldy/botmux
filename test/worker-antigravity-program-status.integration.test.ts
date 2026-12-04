@@ -93,9 +93,13 @@ const READY = ${JSON.stringify(READY_SCREEN)};
 const APPROVAL = ${JSON.stringify(APPROVAL_SCREEN)};
 const mode = ${JSON.stringify(opts.mode)};
 const delayedTranscriptMs = ${JSON.stringify(opts.delayedTranscriptMs ?? 0)};
-const historyPath = ${JSON.stringify(historyPath)};
-const transcriptDir = ${JSON.stringify(transcriptDir)};
-const transcriptPath = ${JSON.stringify(transcriptPath)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const resolvedHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const historyPath = path.join(resolvedHome, 'history.jsonl');
+const transcriptDir = path.join(resolvedHome, 'brain', ${JSON.stringify(CONVERSATION_ID)}, '.system_generated', 'logs');
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const signalFile = ${JSON.stringify(signalFile)};
 const cid = ${JSON.stringify(CONVERSATION_ID)};
 let input = '';

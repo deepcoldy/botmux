@@ -46,9 +46,12 @@ import { resolveEntrySpawn } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isUsableOpenId } from '../utils/user-token.js';
+import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import { logger } from '../utils/logger.js';
 import { ensureSessionTempLayout, sessionTempDir, sessionTempDirWithoutAlias } from './session-temp.js';
 import { ensureBackgroundJobHome, ensureMeegoStore, MEEGO_ENV_CREDENTIALS, MEEGO_STORE_DIR } from '../services/bytedcli-home.js';
+import { sharedLoginConsented } from '../services/shared-login-consent.js';
 import { isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn, WEBHOOK_CREDENTIAL_TURN_PREFIX } from './workflow-event-turn.js';
 import { NOT_AUTHORIZED_REASONS, PLATFORM_NOT_AUTHORIZED_REASONS, reasonTag } from './refusal-reasons.js';
 import { resolveBotmuxWrapperBinDir } from './botmux-wrapper.js';
@@ -70,7 +73,15 @@ export function sessionIdentityDir(sessionDataDir: string): string {
  * store for one session.
  */
 /** A new object for every publication, even if the credentials are identical. */
-export interface ProvenIdentitySnapshot { readonly body: string }
+export interface ProvenIdentitySnapshot {
+  readonly body: string;
+  /** Local revocation fence captured at publication; checked again on every recall. */
+  readonly openId?: string;
+  readonly authEpoch?: number;
+  /** Known person-wide revocation fence, for /logout all's first atomic step. */
+  readonly personKey?: string;
+  readonly personEpoch?: number;
+}
 
 const provenIdentityContents = new Map<
   string,
@@ -105,7 +116,16 @@ export function rememberProvenIdentityContent(
   const key = provenSessionKey(sessionDataDir, sessionId);
   const turns = provenSessionMap(key, true)!;
   const tools = turns.get(turnId) ?? {};
-  tools[tool] = { body };
+  const openId = stampedOpenId(body);
+  const denied = body.split('\n').includes(`${MODE_VAR}='denied'`);
+  const person = openId && !denied ? personOf(openId) : undefined;
+  tools[tool] = {
+    body,
+    // Denials carry no credential and must remain readable after a revocation;
+    // only granted snapshots are fenced by the shared auth epoch.
+    ...(openId && !denied ? { openId, authEpoch: readCliAuthEpoch(openId) } : {}),
+    ...(person ? { personKey: person.unionId, personEpoch: readCliAuthEpoch(person.unionId) } : {}),
+  };
   turns.set(turnId, tools);
 }
 
@@ -124,7 +144,24 @@ export function recallProvenIdentitySnapshot(
   sessionDataDir: string, sessionId: string, turnId: string, tool: IdentityTool,
 ): ProvenIdentitySnapshot | undefined {
   if (tool !== 'lark-cli' && bytecloudExportBlocked(sessionDataDir, sessionId)) return undefined;
-  return provenSessionMap(provenSessionKey(sessionDataDir, sessionId), false)?.get(turnId)?.[tool];
+  const key = provenSessionKey(sessionDataDir, sessionId);
+  const turns = provenSessionMap(key, false);
+  const tools = turns?.get(turnId);
+  const snapshot = tools?.[tool];
+  if (!snapshot) return undefined;
+  const openIdRevoked = snapshot.openId && snapshot.authEpoch !== undefined
+    && readCliAuthEpoch(snapshot.openId) !== snapshot.authEpoch;
+  const personRevoked = snapshot.personKey && snapshot.personEpoch !== undefined
+    && readCliAuthEpoch(snapshot.personKey) !== snapshot.personEpoch;
+  if (openIdRevoked || personRevoked) {
+    // Another daemon may have performed /logout all. Its disk epoch is shared
+    // even though its in-memory identity map is not, so serving must fail closed.
+    delete tools![tool];
+    if (tools && Object.keys(tools).length === 0) turns?.delete(turnId);
+    if (turns?.size === 0) provenIdentityContents.delete(key);
+    return undefined;
+  }
+  return snapshot;
 }
 
 /** Forget one turn/tool, one whole turn, or everything the session holds. */
@@ -252,6 +289,62 @@ export function dropPublishedIdentitiesForOpenId(sessionDataDir: string, openId:
   }
   dropped += dropMatchingEnvFiles(sessionIdentityDir(sessionDataDir), openId);
   return dropped;
+}
+
+function bodyWithRequiredMeegoConsent(body: string, openId: string): string | undefined {
+  if (!identityMatchesOpenId(body, openId) || !body.split('\n').some(line => line.startsWith(`${MEEGO_HOME_VAR}=`))) return undefined;
+  if (body.split('\n').some(line => line === `${MEEGO_CONSENT_VAR}=required`)) return undefined;
+  return `${body}${body.endsWith('\n') ? '' : '\n'}${MEEGO_CONSENT_VAR}=required`;
+}
+
+/** A card denial does not revoke ByteCloud/Lark credentials, but an already
+ * published bytedcli snapshot must stop bypassing the Meego consent IPC. */
+export function requireMeegoConsentForPublishedIdentities(sessionDataDir: string, openId: string): number {
+  if (!isUsableOpenId(openId)) return 0;
+  const wanted = new Set<string>();
+  try { wanted.add(realpathSync(sessionDataDir)); } catch { /* dir may be missing */ }
+  wanted.add(resolve(sessionDataDir));
+  let changed = 0;
+  for (const key of [...provenIdentityContents.keys()]) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(key); } catch { continue; }
+    if (!Array.isArray(parsed) || typeof parsed[0] !== 'string' || !wanted.has(parsed[0])) continue;
+    const turns = provenIdentityContents.get(key);
+    if (!turns) continue;
+    for (const tools of turns.values()) {
+      for (const tool of Object.keys(tools) as IdentityTool[]) {
+        const snapshot = tools[tool];
+        if (!snapshot) continue;
+        const body = bodyWithRequiredMeegoConsent(snapshot.body, openId);
+        if (!body) continue;
+        tools[tool] = { ...snapshot, body };
+        changed += 1;
+      }
+    }
+  }
+  const updateFiles = (dir: string): void => {
+    let entries: Dirent[];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const path = join(dir, ent.name);
+      if (ent.isDirectory()) { updateFiles(path); continue; }
+      if (!ent.isFile() || !ent.name.endsWith('.env')) continue;
+      let before: string;
+      try { before = readFileSync(path, 'utf8'); } catch { continue; }
+      const after = bodyWithRequiredMeegoConsent(before, openId);
+      if (!after) continue;
+      try {
+        atomicWriteFileSync(path, after, { mode: 0o600 });
+        changed += 1;
+      } catch {
+        // If the old snapshot cannot be fenced, it must not remain executable.
+        try { rmSync(path, { force: true }); } catch { /* absence is retried on the next denial/logout */ }
+      }
+    }
+  };
+  updateFiles(sessionIdentityDir(sessionDataDir));
+  return changed;
 }
 
 /**
@@ -616,6 +709,9 @@ export interface BytedCliIdentity extends TurnBound {
    * {@link writeSessionIdentity} for an identity with an open_id.
    */
   meegoHome?: string;
+  /** The person has not let this bot use their Meego login yet
+   *  (services/shared-login-consent.ts): a Meego call asks botmux first. */
+  meegoConsentRequired?: true;
   /** ByteCloud is native for this bot and only Meego is the person's: `cloudJwt`
    *  is empty and no companion identity is published. */
   meegoOnly?: true;
@@ -707,6 +803,8 @@ const UNATTENDED_VAR = 'BOTMUX_IDENTITY_UNATTENDED';
 const HOME_VAR = 'BOTMUX_IDENTITY_HOME';
 /** See {@link BytedCliIdentity.meegoHome}. */
 const MEEGO_HOME_VAR = 'BOTMUX_MEEGO_HOME';
+/** See {@link BytedCliIdentity.meegoConsentRequired}. */
+const MEEGO_CONSENT_VAR = 'BOTMUX_MEEGO_CONSENT';
 
 /**
  * ByteCloud JWTs are partition-scoped. The daemon mints one per region and
@@ -1019,6 +1117,7 @@ export function renderIdentityEnv(identity: CliIdentity): string {
     // HOME to this exec only (see renderIdentityWrapper).
     if (identity.home) pairs.push([HOME_VAR, identity.home]);
     if (identity.meegoHome) pairs.push([MEEGO_HOME_VAR, identity.meegoHome]);
+    if (identity.meegoHome && identity.meegoConsentRequired) pairs.push([MEEGO_CONSENT_VAR, 'required']);
   }
   if (identity.turnId) pairs.push([TURN_VAR, identity.turnId]);
   if (isUnattendedIdentityTurnId(identity.turnId)) pairs.push([UNATTENDED_VAR, '1']);
@@ -1159,10 +1258,11 @@ export function publishedIdentityShape(sessionDataDir: string, sessionId: string
 /** Created here, on the host, so a session that can see the directory can use
  *  it and one that cannot (a sandbox masks it) is told so by its absence. A
  *  failure only costs this turn the shared Meego login, never the identity. */
-export function meegoStoreShape(openId: string | undefined): Pick<BytedCliIdentity, 'meegoHome'> {
+export function meegoStoreShape(openId: string | undefined, appId: string): Pick<BytedCliIdentity, 'meegoHome' | 'meegoConsentRequired'> {
   if (!isUsableOpenId(openId)) return {};
   try {
-    return { meegoHome: ensureMeegoStore(openId) };
+    const meegoHome = ensureMeegoStore(openId);
+    return sharedLoginConsented(appId, openId) ? { meegoHome } : { meegoHome, meegoConsentRequired: true };
   } catch (error) {
     logger.warn(`[cli-identity] Meego store unavailable, publishing without it: ${
       error instanceof Error ? error.message : String(error)}`);
@@ -1531,6 +1631,17 @@ const BYTEDCLI_MEEGO_FN: readonly string[] = [
   '  case "$__botmux_sc_w2" in ""|status|logout|config|help) return 1 ;; esac',
   `  printf '%s' "$__botmux_sc_w2"`,
   '}',
+  // Consent also covers operations that read or mutate an existing shared
+  // store without needing a login first (status/logout/config). Keep this
+  // separate from the missing-login classifier so e.g. logout with no store
+  // does not mint a device link.
+  '__botmux_meego_access() {',
+  '  [ -z "$__botmux_sc_help" ] || return 1',
+  '  [ "$__botmux_sc_w1" = meego ] || return 1',
+  '  [ -z "$__botmux_sc_login" ] || return 1',
+  '  case "$__botmux_sc_w2" in ""|help) return 1 ;; esac',
+  `  printf '%s' "$__botmux_sc_w2"`,
+  '}',
   // The Meego tenant this call runs under, in bytedcli's order: the
   // `--tenant` flag, BYTEDCLI_MEEGO_TENANT, the tenant saved in this HOME ($1).
   // Sets __botmux_mg_tenant (`dcar`, or empty for the default) and
@@ -1590,6 +1701,9 @@ const BYTECLOUD_LOGIN_UNREACHABLE_MSG = 'botmux: ByteCloud 登录由 botmux 发�
 const MEEGO_LOGIN_UNREACHABLE_MSG = 'botmux: Meego 登录由 botmux 发起，授权链接只私下发给你本人；但现在联系不上 botmux，命令未执行。请稍后重试。';
 const MEEGO_SANDBOX_LOGIN_MSG = 'botmux: 这个会话在沙盒里，看不到你在本机器人里的 Meego 登录，也不能在这里登录（授权链接不会经过会话转发）。请在和我的私聊里完成 Meego 操作。';
 
+const MEEGO_CONSENT_UNREACHABLE_MSG = 'botmux: 本轮发起人还没同意这个机器人使用其 Meego 登录，同意卡片由 botmux 私下发给本人；但现在联系不上 botmux，命令未执行。请稍后重试。';
+const UNATTENDED_MEEGO_CONSENT_MSG = 'botmux: 任务执行人还没同意这个机器人使用其 Meego 登录（或还没登录 Meego），命令未执行；已私下通知本人，处理后任务下次触发时会正常运行。';
+
 const MEEGO_TENANT_INVALID_MSG = 'botmux: Meego 的 --tenant 只能是 dcar（不写即默认租户），命令未执行。';
 
 /** Runs inside the `[ -n HOME_VAR ]` block, after `__botmux_home` exists. */
@@ -1601,12 +1715,60 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `    unset ${MEEGO_ENV_CREDENTIALS.join(' ')}`,
     `    __botmux_mg_store="$${MEEGO_HOME_VAR}/${MEEGO_STORE_DIR}"`,
     '    __botmux_mg_sub=$(__botmux_meego_sub) || __botmux_mg_sub=',
+    '    __botmux_mg_access=$(__botmux_meego_access) || __botmux_mg_access=',
+    // The login is the person's, shared by their bots; this bot may use it only
+    // with their consent. botmux checks it (and asks them privately) before any
+    // command that would read or mutate an existing shared login. Without one,
+    // the missing-login request below sends this bot's link only for commands
+    // that actually need authentication; `meego login` asks botmux below.
+    '    __botmux_mg_shared=',
+    '    __botmux_mg_detached=',
+    `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_access" ]; then`,
+    '      for __botmux_mg_f in "$__botmux_mg_store"/credentials*.enc; do',
+    '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_shared=1; fi',
+    '      done',
+    '    fi',
+    `    if [ -n "$${MEEGO_CONSENT_VAR}" ] && [ -n "$__botmux_mg_access" ] && [ -z "$__botmux_mg_shared" ]; then`,
+    // A login arriving after this scan is outside this exec's authority. Keep
+    // status/logout/config and the missing-login path on an empty scratch store
+    // instead of exposing a shared store that was empty a moment ago.
+    '      __botmux_mg_detached=1',
+    '    fi',
+    '    if [ -n "$__botmux_mg_shared" ]; then',
+    '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tenant=',
+    `      if [ -n "$${UNATTENDED_VAR}" ]; then`,
+    '        __botmux_auth_request --provider meego --unattended ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    `        if [ $? -ne 0 ]; then printf '%s\\n' ${shellSingleQuote(UNATTENDED_MEEGO_CONSENT_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '      else',
+    '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    '        case $? in',
+    '          0) ;;',
+    `          3|4) printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+    `          *) printf '%s\\n' ${shellSingleQuote(MEEGO_CONSENT_UNREACHABLE_MSG)} >&2; exit ${IDENTITY_DENIED_EXIT_CODE} ;;`,
+    '        esac',
+    '      fi',
+    '    fi',
     // A sandbox masks the store, so `-d` is also the "can this session use
     // it" check. Linking replaces a session-local store (a login made here
     // before this existed) and a link into a revoked epoch. `-n` matters when
     // two calls race here: without it, `ln` onto the other's fresh link to a
     // directory would create a link inside the person's store instead.
-    '    if [ -d "$__botmux_mg_store" ]; then',
+    '    if [ -n "$__botmux_mg_detached" ]; then',
+    '      __botmux_mg_link="$__botmux_home/.meegle"',
+    '      rm -rf "$__botmux_mg_link"',
+    '      mkdir -p "$__botmux_mg_link"',
+    '      __botmux_mg_tok=1',
+    '      __botmux_meego_tenant "$__botmux_home" "$@" || __botmux_mg_tok=',
+    '      __botmux_mg_has=',
+    '      for __botmux_mg_f in "$__botmux_home/.meegle"/credentials*.enc; do',
+    '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_has=1; fi',
+    '      done',
+    '      if [ -n "$__botmux_mg_sub" ] && [ -n "$__botmux_mg_tok" ] && [ -z "$__botmux_mg_has" ]; then',
+    `        if [ -n "$${UNATTENDED_VAR}" ]; then __botmux_unattended_refuse meego ${shellSingleQuote(UNATTENDED_MEEGO_MSG)} "$__botmux_mg_tenant"; fi`,
+    '        __botmux_auth_request --provider meego ${__botmux_mg_tenant:+--tenant "$__botmux_mg_tenant"}',
+    `        if [ $? -eq 3 ]; then printf '%s\\n' "$__botmux_ar_out" >&2; exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
+    '      fi',
+    '    elif [ -d "$__botmux_mg_store" ]; then',
     '      __botmux_mg_link="$__botmux_home/.meegle"',
     '      if [ "$(readlink "$__botmux_mg_link" 2>/dev/null)" != "$__botmux_mg_store" ]; then',
     '        [ -L "$__botmux_mg_link" ] || rm -rf "$__botmux_mg_link"',
@@ -1639,7 +1801,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     // `meego login` above then asks for this one. botmux unreachable or the
     // provider down (4): the command runs and fails as it would have.
     '      __botmux_mg_has=',
-    '      for __botmux_mg_f in "$__botmux_mg_store"/credentials*.enc; do',
+    '      for __botmux_mg_f in "$__botmux_home/.meegle"/credentials*.enc; do',
     '        if [ -s "$__botmux_mg_f" ]; then __botmux_mg_has=1; fi',
     '      done',
     '      if [ -n "$__botmux_mg_sub" ] && [ -n "$__botmux_mg_tok" ] && [ -z "$__botmux_mg_has" ]; then',
@@ -1653,7 +1815,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `      printf '%s\\n' ${shellSingleQuote(MEEGO_SANDBOX_LOGIN_MSG)} >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_f __botmux_ar_out',
+    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_access __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_detached __botmux_mg_f __botmux_ar_out',
     '  fi',
   ];
 }
@@ -1811,7 +1973,7 @@ export function renderIdentityWrapper(
     // Same for the per-exec HOME: an inherited value must not redirect an
     // identity that does not carry one.
     `  ${HOME_VAR}=`,
-    ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`] : []),
+    ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`, `  ${MEEGO_CONSENT_VAR}=`] : []),
     ...(isBytecloudFamily ? [`  unset ${exportKeys}`] : []),
     '  __botmux_live=',
     '  __botmux_live_caller=',
@@ -2053,13 +2215,13 @@ export function renderIdentityWrapper(
       `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
       '  esac',
     ] : []),
-    `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR}` : ''}`,
+    `  unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     tool === BITSCLI_COMPANION_TOOL
       ? `  __botmux_run_clean "$__botmux_home" ${shellSingleQuote(IDENTITY_ENV_KEYS.bitscli.join(' '))} exec ${shellSingleQuote(realBinaryPath)} "$@"`
       : `  HOME="$__botmux_home" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     'fi',
     ...(tool === BITSCLI_COMPANION_TOOL ? [`printf '%s\\n' 'botmux: bitscli 的按人目录缺失，命令未执行。' >&2`, `exit ${IDENTITY_DENIED_EXIT_CODE}`] : []),
-    `unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR}` : ''}`,
+    `unset ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
     `exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '',
   ].join('\n');
@@ -2297,15 +2459,86 @@ export function installLoginShellPathShim(binDir: string): { zdotdir: string; ba
   return { zdotdir, bashEnv };
 }
 
+/** Reason tag emitted on stderr by a fail-closed missing-tool placeholder wrapper. */
+export const MISSING_TOOL_WRAPPER_REASON = 'managed_tool_not_on_daemon_path';
+
+/**
+ * Render a fail-closed placeholder wrapper for a governed tool that was NOT
+ * found on the host daemon PATH when the session spawned.
+ *
+ * Skipping wrapper installation on a narrow daemon PATH (e.g. after a
+ * non-interactive `ssh host 'botmux restart'`) leaves the session without PATH
+ * interception or login-shell shims — an agent that sources `.zshrc` or
+ * extends PATH then silently executes the real binary with host owner
+ * credentials. Installing this placeholder keeps the wrapper dir first on PATH
+ * (and re-prepended by ZDOTDIR/BASH_ENV) and refuses execution with exit 77.
+ *
+ * Keeps `IDENTITY_WRAPPER_MARKER` on line 2 so `removeUngovernedIdentityWrappers`
+ * removes it cleanly whenever the policy or capability is later turned off.
+ */
+export function renderMissingToolIdentityWrapper(commandName: string): string {
+  const msg = [
+    `botmux: 宿主 daemon 的 PATH 未找到被管工具 ${commandName}，已拒绝执行以避免退回宿主凭证（fail-closed）。请联系维护者检查 ${commandName} 安装，或在完整 PATH 下重启 daemon（botmux restart）。`,
+    `botmux: managed tool "${commandName}" was not found on the host daemon PATH; execution refused (fail-closed) to avoid falling back to host credentials. Ask the maintainer to verify installation or restart the daemon with a complete PATH (botmux restart).`,
+    `[reason=${MISSING_TOOL_WRAPPER_REASON}]`,
+  ].join('\n');
+  return [
+    '#!/bin/sh',
+    IDENTITY_WRAPPER_MARKER,
+    '# Fail-closed placeholder: governed tool missing on host daemon PATH.',
+    `printf '%s\\n' ${shellSingleQuoteMultiline(msg)} >&2`,
+    `exit ${IDENTITY_DENIED_EXIT_CODE}`,
+    '',
+  ].join('\n');
+}
+
+/** Install a fail-closed exit-77 placeholder wrapper for a missing governed tool. */
+export function installMissingToolIdentityWrapper(
+  binDir: string,
+  commandName: string,
+): string {
+  mkdirSync(binDir, { recursive: true });
+  const path = join(binDir, commandName);
+  atomicWriteFileSync(path, renderMissingToolIdentityWrapper(commandName), { mode: 0o755 });
+  return path;
+}
+
+/**
+ * Report primary governed tools (`policy.tools`: `lark-cli`, `bytedcli`) that
+ * are absent from the daemon PATH while `triggerUserAuth` is enabled.
+ *
+ * Checks only the primary policy tools (not optional companions like `codebase`
+ * or `bitscli`) so hosts that only install `bytedcli` do not see false-alarm
+ * warnings while still surfacing a broken/narrow daemon PATH clearly.
+ */
+export function missingManagedToolsAdvisory(
+  policy: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null | undefined,
+  pathValue: string | undefined = process.env.PATH,
+  extraPresentTools: ReadonlySet<TriggerUserAuthTool> = new Set(),
+): { missingTools: TriggerUserAuthTool[]; advisory?: string } {
+  if (!policy?.enabled || !policy.tools.length) return { missingTools: [] };
+  const missingTools = policy.tools.filter(
+    tool => !extraPresentTools.has(tool) && !findRealToolBinary(tool, pathValue),
+  );
+  if (!missingTools.length) return { missingTools: [] };
+  return {
+    missingTools,
+    advisory:
+      `宿主 daemon 的 PATH 未找到受管工具（${missingTools.join('、')}）：`
+      + `会话内将安装 fail-closed 占位包装（退出码 ${IDENTITY_DENIED_EXIT_CODE}）以防止退回宿主凭证。`
+      + '请确认工具已安装，并在完整 PATH 下执行 `botmux restart` 重启 daemon。',
+  };
+}
+
 /**
  * Install the wrapper for `tool` into `binDir`.
  *
  * `binDir` must be prepended to the session PATH by the caller, so the wrapper
  * shadows the tool for that session only.
  *
- * Returns the wrapper path, or null when the real tool is not installed (nothing
- * to wrap, and a wrapper pointing at a missing binary would turn "tool not
- * installed" into a confusing wrapper error).
+ * Returns the wrapper path, or null when the real tool is not installed (callers
+ * enforcing trigger-user auth install {@link installMissingToolIdentityWrapper}
+ * instead so missing tools fail closed).
  */
 export function installIdentityWrapper(
   binDir: string,
@@ -2694,6 +2927,8 @@ export interface TriggerUserCliEnvOptions {
    *  False means the engaged sandbox cuts the daemon loopback (--unshare-net or
    *  slirp); undefined preserves the legacy callers that have no network fact. */
   loopbackShared?: boolean;
+  /** Effective PATH to search for real governed binaries (defaults to `childEnv.PATH`). */
+  effectivePath?: string;
 }
 
 /**
@@ -2737,10 +2972,10 @@ export function findRealToolBinary(
   pathValue: string | undefined,
   excludeDirs: readonly string[] = [],
 ): string | null {
-  const excluded = new Set(excludeDirs.filter(Boolean));
+  const excluded = new Set(excludeDirs.filter(Boolean).map(dir => resolve(dir)));
   for (const dir of (pathValue ?? '').split(delimiter)) {
-    if (!dir || excluded.has(dir) || isCliIdentityPath(dir)) continue;
-    const candidate = join(dir, tool);
+    if (!dir || excluded.has(resolve(dir)) || isCliIdentityPath(dir)) continue;
+    const candidate = resolve(dir, tool);
     try {
       accessSync(candidate, constants.X_OK);
       return candidate;
@@ -2885,7 +3120,9 @@ export function prepareTriggerUserCliEnv(
     ? resolveEntrySpawn('bytedcli-exec-runner', resolve(dirname(fileURLToPath(import.meta.url)), '..')) : undefined;
   const brokerClient = brokerRunner ? [brokerRunner.command, ...brokerRunner.args,
     '--session-id', sessionId, '--ipc-port', String(execution!.ipcPort), '--'].map(value => sessionVisiblePath(value, canonicalPaths)) : undefined;
+  const toolSearchPath = options?.effectivePath ?? childEnv.PATH;
   let installedAny = false;
+  const missingTools: string[] = [];
   if (gitResolver || webhookGitHost || strictBroker) {
     if (gitResolver && process.platform !== 'linux') {
       // The resolver proves lineage through /proc and the daemon's loopback
@@ -2895,18 +3132,19 @@ export function prepareTriggerUserCliEnv(
       log('[trigger-user-auth] WARN gitCommitIdentity is supported only on Linux; '
         + 'on this platform git commit-family commands will be refused until it is turned off');
     }
-    const realGit = findRealToolBinary('git', childEnv.PATH, [wrapperDir]);
-    if (gitResolver && !realGit) throw new Error('gitCommitIdentity requires git on PATH');
+    const realGit = findRealToolBinary('git', toolSearchPath, [wrapperDir]);
+    if (!realGit && gitResolver) throw new Error('gitCommitIdentity requires git on PATH');
     mkdirSync(wrapperDir, { recursive: true });
     const helperPath = join(wrapperDir, 'botmux-webhook-git-credential');
     if (webhookGitHost) {
       atomicWriteFileSync(helperPath, renderWebhookGitCredentialHelper(join(wrapperDir, 'bytedcli'), webhookGitHost), { mode: 0o755 });
     }
-    // Install the git wrapper only when a real git is visible on the initial
-    // PATH, or in webhook mode where run_git re-searches PATH at invocation
-    // time (so a git added by a later login shell is still found). In strict
-    // mode without an initial git (#4040 behavior), writing a real_git=''
-    // wrapper would intercept that later PATH git and fail with 126.
+    // Install the git wrapper when a real git is visible on the effective
+    // daemon PATH (aligned with the login-shell probe via effectivePath), or
+    // in webhook mode where run_git re-searches PATH at invocation time (so a
+    // git added by a later login shell is still found). In strict mode without
+    // an initial git (#4040 behavior), writing a real_git='' wrapper would
+    // intercept that later PATH git and fail with 126.
     if (realGit || webhookGitHost) {
       // #4040 mixed-mode push authorization client (strict broker mode). The
       // webhook per-turn path (#4055) is mutually exclusive with strictBroker.
@@ -2924,9 +3162,12 @@ export function prepareTriggerUserCliEnv(
   for (const [tool, commandName] of identityTools.flatMap(tool =>
     [tool, ...(IDENTITY_WRAPPER_ALIASES[tool] ?? [])].map(name => [tool, name] as const))) {
     try {
-      const real = strictBroker && tool !== 'lark-cli' ? '/bin/false' : findRealToolBinary(commandName, childEnv.PATH, [wrapperDir]);
+      const real = strictBroker && tool !== 'lark-cli' ? '/bin/false' : findRealToolBinary(commandName, toolSearchPath, [wrapperDir]);
       if (!real) {
-        log(`[trigger-user-auth] ${commandName} is not installed; no wrapper written`);
+        installMissingToolIdentityWrapper(wrapperDir, commandName);
+        installedAny = true;
+        missingTools.push(commandName);
+        log(`[trigger-user-auth] WARN ${commandName} not found on host daemon PATH; installed fail-closed placeholder wrapper (exit ${IDENTITY_DENIED_EXIT_CODE})`);
         continue;
       }
       const realInSession = sessionVisiblePath(real, canonicalPaths);
@@ -2940,6 +3181,11 @@ export function prepareTriggerUserCliEnv(
       if (strictBroker) throw e;
       log(`[trigger-user-auth] WARN could not wrap ${tool}: ${(e as Error).message}`);
     }
+  }
+  if (missingTools.length) {
+    log(`[trigger-user-auth] WARN governed tool(s) missing from host daemon PATH (${missingTools.join(', ')}); `
+      + `calls will exit ${IDENTITY_DENIED_EXIT_CODE} instead of falling back to host credentials — `
+      + 'verify installation or restart daemon under a complete PATH (`botmux restart`)');
   }
   // Every governed tool failed to wrap, yet the policy is on. The session
   // then runs completely unprotected while the operator believes otherwise —

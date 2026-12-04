@@ -12,6 +12,10 @@
  * 顺序约束：表按「先匹配先处理」逐条检查；调用点必须放在原来那批手写块所在的位置。
  * 表内各条的 path 两两互斥（同路径不同方法才会共享正则），所以表内顺序不影响结果。
  */
+import { createHash } from 'node:crypto';
+import { guardControlRequest, type ControlCsrfTokens } from './control-csrf.js';
+import type { DashboardRequestIdentity } from './request-identity.js';
+import { jsonRes } from './http.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ASK_OPTION_LAYOUT_REQUEST_MAX_BYTES } from '../im/lark/ask-option-layout.js';
 import { REPLY_STYLE_REQUEST_MAX_BYTES } from './reply-style.js';
@@ -89,6 +93,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('startup-commands'),
   // custom-passthrough：`{ customPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，名字内空格归一为连字符，'' = 清除）。
   putBotConfig('custom-passthrough'),
+  // disabled-passthrough：`{ disabledPassthroughCommands: string }`（逗号/换行或“空格+/”分隔，'' = 清除）。
+  putBotConfig('disabled-passthrough'),
   // cantalk-daemon-commands：`{ canTalkDaemonCommands: string }`（逗号/空格分隔，'' = 清除）。
   putBotConfig('cantalk-daemon-commands'),
   // bare-rename-passthrough：`{ bareRenamePassthrough: boolean }`（裸 /rename 交给 CLI 自己起名）。
@@ -99,7 +105,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   { method: 'GET', path: botPath('oncall-target'), upstream: '/api/bot-oncall-target', body: NO_BODY },
   putBotConfig('oncall-target', { kind: 'json', maxBytes: 16 * 1024 }),
   { method: 'POST', path: botPath('oncall-target/choices'), upstream: '/api/bot-oncall-target/choices', body: { kind: 'json', maxBytes: 1024 } },
-  { method: 'POST', path: botPath('oncall-target/check'), upstream: '/api/bot-oncall-target/check', body: NO_BODY },
+  { method: 'POST', path: botPath('oncall-target/check'), upstream: '/api/bot-oncall-target/check', body: { kind: 'json', maxBytes: 1024 } },
   // steward：`{ steward: {...} | null }`（管家开关、管家群、提示词追加/替换）。
   putBotConfig('steward', { kind: 'json', maxBytes: 64 * 1024 }),
   // task-routing：`{ taskRouting: {...} | null }`（参与开关及画像配置）。
@@ -254,6 +260,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('session-owner-reminder'),
   // Long-running native turns: independent first-reminder and repeat intervals.
   putBotConfig('long-task-reminder'),
+  // sessionTag is deliberately Dashboard-only; the daemon validates commands.
+  putBotConfig('session-tag'),
   // 成员授权 / 黑名单 / 整群授权：管理写路径，不在 PUBLIC_READ_PATHS，非 manager 已在
   // resolveDashboardRequestGate 被 deny401。
   {
@@ -376,4 +384,61 @@ export async function handleDaemonProxyRoute(
     return true;
   }
   return false;
+}
+
+/** Owner-only surface. Construct trusted identity headers from authenticated Dashboard state. */
+export async function handleOncallImprovementProxy(
+  req: IncomingMessage, res: ServerResponse, url: URL, deps: DaemonProxyDeps,
+  identity: DashboardRequestIdentity | null, csrfTokens: ControlCsrfTokens,
+): Promise<boolean> {
+  const match = /^\/api\/bots\/([^/]+)\/oncall-self-improvement(?:\/(check|authorize|run|approve|reject|rollback|pair))?$/.exec(url.pathname);
+  if (!match) return false;
+  const action = match[2];
+  const method = req.method ?? 'GET';
+  if ((action && method !== 'POST') || (!action && method !== 'GET' && method !== 'PUT')) {
+    jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
+    return true;
+  }
+  if (!identity?.canManageHost) {
+    jsonRes(res, 403, { ok: false, error: 'owner_required' });
+    return true;
+  }
+  if (method !== 'GET') {
+    const guard = guardControlRequest({ headers: req.headers, authSessionId: identity.authSessionId, tokens: csrfTokens });
+    if (!guard.ok) {
+      jsonRes(res, guard.status, { ok: false, error: guard.error });
+      return true;
+    }
+  }
+  const browserId = req.headers['x-botmux-oncall-browser'];
+  const proof = identity.kind === 'legacy-dashboard' && typeof browserId === 'string' && /^[a-f0-9]{32}$/i.test(browserId)
+    ? createHash('sha256').update(JSON.stringify([identity.authSessionId, browserId])).digest('hex') : undefined;
+  const principal = identity.principalUnionId;
+  if (!principal && !proof) {
+    jsonRes(res, 403, { ok: false, error: 'owner_required' });
+    return true;
+  }
+  let appId: string;
+  try { appId = decodeURIComponent(match[1]!); }
+  catch {
+    jsonRes(res, 400, { ok: false, error: 'invalid_app_id' });
+    return true;
+  }
+  let body: string | undefined;
+  if (method !== 'GET') {
+    try { body = JSON.stringify(await deps.readJsonBody(req, 24 * 1024)); }
+    catch (error) {
+      jsonRes(res, deps.isBodyTooLarge(error) ? 413 : 400, { ok: false, error: deps.isBodyTooLarge(error) ? 'body_too_large' : 'bad_json' });
+      return true;
+    }
+  }
+  const before = method === 'GET' ? url.searchParams.get('before') : null;
+  const query = before && /^[0-9a-f-]{36}$/i.test(before) ? `?before=${encodeURIComponent(before)}` : '';
+  const response = await deps.proxyToDaemon(appId, '/api/oncall-self-improvement' + (action ? `/${action}` : '') + query, {
+    method, body, headers: { 'content-type': 'application/json', ...(principal ? { 'x-botmux-oncall-owner-union': principal } : {}),
+      ...(proof ? { 'x-botmux-oncall-browser-proof': proof } : {}) },
+  });
+  res.writeHead(response.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(await response.text());
+  return true;
 }

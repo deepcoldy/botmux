@@ -2,7 +2,9 @@ import {
   __testOnly_durablePrimaryWorkerAdmission,
   __testOnly_handleDocComment,
   __testOnly_recordDurablePrimaryInputCommit,
+  __testOnly_durablePrimaryActiveTurnSteerCaller,
 } from '../src/daemon.js';
+import { restoreRemoteActiveTurnOwner } from '../src/services/durable-primary-turn-admission.js';
 import { putDocSubscription, type DocSubscription } from '../src/services/doc-subs-store.js';
 /**
  * 普通消息处理链终态失败的可行动提示（ingress failure notice）。
@@ -201,7 +203,12 @@ import {
   __testOnly_resolveXpiHumanOpenId as resolveXpiHumanOpenId,
   __testOnly_restoreSessionsAndScheduleStartupRecovery as restoreSessionsAndScheduleStartupRecovery,
 } from '../src/daemon.js';
-import { getActiveSessionsRegistry, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import {
+  getActiveSessionsRegistry,
+  setActiveSessionsRegistry,
+  initWorkerPool,
+  __testOnly_setupWorkerHandlers,
+} from '../src/core/worker-pool.js';
 import { XpiSharedCwdQueueFullError } from '../src/core/xpi-shared-cwd-admission.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
 import {
@@ -541,6 +548,67 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     expect(mocks.sendWorkerInput).toHaveBeenCalledOnce();
   });
 
+  it('restores exact recovered-turn steering authority with provider ownership proof', () => {
+    const caller = { requestUserOpenId: 'ou_owner', requestLarkAppId: APP, senderType: 'user' as const };
+    const worker = { killed: false };
+    const ds: any = {
+      larkAppId: APP,
+      session: {
+        backendType: 'remote-runner', workerGeneration: 2,
+        activeTurnOwners: [{ turnId: 'om_recovered', caller, userPrompt: 'work', recordedAtMs: 1 }],
+      },
+      initConfig: { backendType: 'remote-runner' },
+      worker,
+      activeTurnControls: { worker, steer: true },
+      activeInteractiveTurn: undefined,
+    };
+    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, caller)).toBeUndefined();
+
+    __testOnly_recordDurablePrimaryInputCommit(ds, {
+      type: 'turn_input_committed', turnId: 'om_recovered', recoveredTurn: true,
+    } as any, 2);
+    expect(ds.session.durablePrimaryInputCommits).toEqual([
+      expect.objectContaining({ turnId: 'om_recovered', workerGeneration: 2 }),
+    ]);
+    expect(restoreRemoteActiveTurnOwner(ds, 'om_recovered')).toBe(true);
+    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, caller)).toBe(caller);
+    // Preserve the existing same-app interactive collaboration rule.
+    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, {
+      ...caller, requestUserOpenId: 'ou_collaborator',
+    })).toEqual(caller);
+    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, {
+      ...caller, requestLarkAppId: 'cli_foreign',
+    })).toBeUndefined();
+    const commits = ds.session.durablePrimaryInputCommits;
+    delete ds.session.durablePrimaryInputCommits;
+    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, caller)).toBeUndefined();
+    ds.session.durablePrimaryInputCommits = commits;
+    expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, caller)).toBe(caller);
+  });
+
+  it('clears recovered orphan evidence only after a different provider-committed turn', () => {
+    const ds: any = {
+      larkAppId: APP,
+      session: {
+        backendType: 'remote-runner',
+        lastFailedTurn: {
+          turnId: 'om_recovered', failedAt: '2026-10-16T00:00:00.000Z', status: 'ambiguous',
+          userPrompt: 'old', cliInput: 'old', retryCount: 0, recoveredRemoteTurn: true,
+        },
+      },
+      initConfig: { backendType: 'remote-runner' },
+    };
+    __testOnly_recordDurablePrimaryInputCommit(ds, {
+      type: 'turn_input_committed', turnId: 'om_recovered', recoveredTurn: true,
+    } as any, 2);
+    expect(ds.session.lastFailedTurn.recoveredRemoteTurn).toBe(true);
+    __testOnly_recordDurablePrimaryInputCommit(ds, {
+      type: 'turn_input_committed', turnId: 'om_next', durablePrimaryInbox: true,
+    } as any, 2);
+    expect(ds.session.lastFailedTurn.recoveredRemoteTurn).toBeUndefined();
+    expect(ds.session.lastFailedTurn.turnId).toBe('om_recovered');
+  });
+
   it('persists confirmed settings through real SQLite Inbox retries and commits the task once', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'effort-primary-'));
     const store = new SqliteDurableCoordinationStore(join(directory, 'coordination.db'));
@@ -713,5 +781,57 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     });
     bot.resolvedAllowedUsers = [OWNER];
   });
+
+describe('remote recovered-owner joint IPC', () => {
+  it('records an ordinary opening owner and restores it on the successor recovered IPC', async () => {
+    const caller = { requestUserOpenId: OWNER, requestLarkAppId: APP, senderType: 'user' as const };
+    const makeWorker = () => Object.assign(new EventEmitter(), {
+      killed: false, connected: true, send: vi.fn(), kill: vi.fn(), pid: 12345,
+      stdout: new EventEmitter(), stderr: new EventEmitter(),
+    });
+    const makeDs = (worker: any, workerGeneration: number) => ({
+      session: {
+        sessionId: `sess-remote-ipc-${workerGeneration}`, rootMessageId: 'om_remote_ipc', chatId: CHAT,
+        larkAppId: APP, status: 'active', backendType: 'remote-runner', cliId: 'remote-runner', workerGeneration,
+      },
+      larkAppId: APP, chatId: CHAT, worker, workerGeneration, workerReady: true,
+      initConfig: { backendType: 'remote-runner' },
+      activeTurnControls: { worker, steer: true },
+      activeInteractiveTurn: workerGeneration === 1 ? { turnId: 'om_opening', caller, userPrompt: 'work' } : undefined,
+    } as unknown as DaemonSession);
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onTurnInputCommitted: (ds: DaemonSession, msg: any, context: { workerGeneration: number }) =>
+        __testOnly_recordDurablePrimaryInputCommit(ds, msg, context.workerGeneration),
+      onRecoveredTurnAcknowledged: (ds: DaemonSession, msg: any) => restoreRemoteActiveTurnOwner(ds, msg.turnId),
+    } as any);
+    try {
+      const originalWorker = makeWorker();
+      const original = makeDs(originalWorker, 1);
+      setActiveSessionsRegistry(new Map([[sessionKey('om_remote_ipc', APP), original]]));
+      __testOnly_setupWorkerHandlers(original, originalWorker, { ready: true, failureNotified: false }, 1);
+      originalWorker.emit('message', { type: 'turn_input_committed', turnId: 'om_opening' });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(original.session.activeTurnOwners).toEqual([
+        expect.objectContaining({ turnId: 'om_opening', caller }),
+      ]);
+
+      const successorWorker = makeWorker();
+      const successor = makeDs(successorWorker, 2);
+      successor.session = structuredClone(original.session);
+      successor.session.sessionId = 'sess-remote-ipc-1';
+      successor.session.workerGeneration = 2;
+      setActiveSessionsRegistry(new Map([[sessionKey('om_remote_ipc', APP), successor]]));
+      __testOnly_setupWorkerHandlers(successor, successorWorker, { ready: true, failureNotified: false }, 2);
+      successorWorker.emit('message', { type: 'turn_input_committed', turnId: 'om_opening', recoveredTurn: true });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(successor.activeInteractiveTurn).toMatchObject({ turnId: 'om_opening', caller });
+      expect(__testOnly_durablePrimaryActiveTurnSteerCaller(successor, caller)).toBe(caller);
+    } finally {
+      setActiveSessionsRegistry(new Map());
+    }
+  });
+});
 
 });
