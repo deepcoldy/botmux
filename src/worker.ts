@@ -39961,7 +39961,16 @@ function probeBusyPatternIdle(
       if (reattachedTurnStillOpen(source)) return false;
       if (typeof openClaudeLifecycleTurn === 'function' && openClaudeLifecycleTurn() !== undefined) return false;
       if (!be.settleCurrentScreen) {
-        if (cliAdapter.id === 'cursor' && !opts.requireReadyPattern) {
+        // The quiet/confirm fences guard the torn-frame false-ready class for
+        // EVERY Cursor probe, including ticks that pass requireReadyPattern:
+        // a pipe reattach calls this probe without the flag and, when its
+        // confirm aborts, hands the retry to the persistent busy chain whose
+        // tick passes requireReadyPattern=awaitingFirstPrompt. Letting that
+        // flag disable the fences would downgrade the retry to the unfenced
+        // synchronous publication while a Web submit is still in flight.
+        // requireReadyPattern only enforces the readyPattern composer
+        // precondition checked above.
+        if (cliAdapter.id === 'cursor') {
           // Cursor's Ink TUI repaints active chat frames without DEC synchronized
           // output, placing `→ Add a follow-up` and `ctrl+c to stop` ~125 cols
           // apart on the same row. On backends without settleCurrentScreen (tmux

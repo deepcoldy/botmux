@@ -211,6 +211,44 @@ describe('terminal prompt-ready recovery', () => {
     expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps Cursor fences across a reattach confirm abort into the first-prompt busy retry', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    // A pipe reattach is a live session whose first ready edge this worker has
+    // not published yet, so awaitingFirstPrompt stays true through the handoff.
+    scope.awaitingFirstPrompt = true;
+    scope.screen = '→ Add a follow-up';
+    scope.backend.captureCurrentScreen = () => scope.screen;
+    let webWritePending = false;
+    scope.pendingWebTerminalInput = () => webWritePending;
+    scope.scheduleReattachIdleProbe('pipe reattach', scope.backend);
+
+    await vi.advanceTimersByTimeAsync(500); // reattach tick -> confirm window
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // A Web submit lands inside the confirm window; the write stays pending.
+    scope.webTerminalInputGeneration = 1;
+    scope.lastWebTerminalInputAtMs = Date.now();
+    webWritePending = true;
+    await vi.advanceTimersByTimeAsync(300); // confirm aborts -> busy chain armed
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    // The next busy tick passes requireReadyPattern=true; the Cursor quiet /
+    // Web / confirm fences must still apply instead of the direct publish.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    // Pending clears and web activity ages past the quiet window; the retry
+    // must go through quiet + a fresh confirm before publishing exactly once.
+    webWritePending = false;
+    await vi.advanceTimersByTimeAsync(500); // next busy tick -> confirm armed
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300); // confirm expires -> ready
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
   it('contains a publication throw inside the Cursor confirm timer and re-arms', async () => {
     const { scope } = harness();
     scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
@@ -260,7 +298,9 @@ describe('terminal prompt-ready recovery', () => {
     expect(scope.markPromptReady).not.toHaveBeenCalled();
 
     scope.screen = '> Add a follow-up';
-    await vi.advanceTimersByTimeAsync(500);
+    // The busy tick fires at 500ms; first-prompt Cursor ticks now also pass the
+    // quiet + 300ms confirm window, so advance through the confirm expiry.
+    await vi.advanceTimersByTimeAsync(800);
     expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
   });
 
