@@ -7089,6 +7089,7 @@ describe('POST /api/sessions/:sessionId/suspend', () => {
 
   it('is idempotent when the worker is already gone (idle-suspended earlier)', async () => {
     const suspendSpy = vi.spyOn(workerPool, 'suspendWorkerAsync').mockResolvedValue(true);
+    const clearResumeSpy = vi.spyOn(workerPool, 'clearPromptInjectionResumeForExternalSuspend').mockReturnValue(true);
     const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
       session: { sessionId: 's-gone', cliId: 'codex' },
       worker: null,
@@ -7101,8 +7102,10 @@ describe('POST /api/sessions/:sessionId/suspend', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, suspended: false, reason: 'no_live_worker' });
     expect(suspendSpy).not.toHaveBeenCalled();
+    expect(clearResumeSpy).toHaveBeenCalledWith('s-gone');
     findSpy.mockRestore();
     suspendSpy.mockRestore();
+    clearResumeSpy.mockRestore();
   });
 
   it('409s when the backend is not suspendable (suspendWorker returns false)', async () => {
