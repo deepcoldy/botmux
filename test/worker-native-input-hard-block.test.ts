@@ -906,6 +906,16 @@ describe('TRAE dim ghost suggestion opens the hard delivery gate', () => {
     expect(mixed.scope.sessionRenameSurfaceNow()).toBe('blocked');
   });
 
+  it('limits the rename-surface dim upgrade to the traex cli id', () => {
+    // Same boundary as sessionInputBlocksDeliveryNow: the style predicate is
+    // TRAE-composer-specific, so another cli id keeps the plain classifier
+    // verdict even when the cell buffer carries all-dim glyphs.
+    const h = gateHarness(dimAnsi);
+    h.scope.sessionRenameCommand = COMMAND;
+    h.scope.lastInitConfig.cliId = 'codex';
+    expect(h.scope.sessionRenameSurfaceNow()).toBe('blocked');
+  });
+
   it('keeps a dim paste chip blocked at the rename surface even when cells are dim', () => {
     const chip = '[Pasted Content 12 chars]';
     const chipScreen = fixture('traex-0.216.0-rename-left-in-composer.txt')
