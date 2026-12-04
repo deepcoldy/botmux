@@ -350,12 +350,19 @@ function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
   const legacyOccupants = legacy.registry.occupants.filter(occupant => !isLegacyMirror(occupant));
   const relocated = readRegistry(domain);
   if (relocated.kind !== 'ok') return relocated;
-  const relocatedIds = new Set(relocated.registry.occupants.map(occupant => occupant.occupantId));
   const recoveredMirrors: TraexRuntimeOccupant[] = [];
+  // Primary rows an older release already seeded from these mirrors without the
+  // `mirrorOnly` marker; they are tagged in the merge write below so the new
+  // bounded reclamation can converge the existing #4576现场 after upgrade.
+  const migratedMarkerIds = new Set<string>();
   for (const mirror of mirrorOccupants) {
     const occupantId = mirror.occupantId.slice(TRAEX_LEGACY_MIRROR_PREFIX.length);
     if (!occupantId) return { kind: 'corrupt', detail: 'legacy mirror has an empty occupant identity' };
-    if (relocatedIds.has(occupantId)) continue;
+    const existing = relocated.registry.occupants.find(occupant => occupant.occupantId === occupantId);
+    if (existing) {
+      if (isLegacyMirrorResidueRow(existing, mirror)) migratedMarkerIds.add(occupantId);
+      continue;
+    }
     // Mirror-first acquisition can crash before the relocated write. Recover
     // the possible already-live writer as UNKNOWN rather than silently dropping
     // the only surviving blocker. The row is tagged `mirrorOnly`: it carries
@@ -381,7 +388,13 @@ function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
     writeRegistry(domain, {
       version: TRAEX_RUNTIME_REGISTRY_VERSION,
       occupants: [
-        ...relocated.registry.occupants.filter(occupant => !legacyIds.has(occupant.occupantId)),
+        ...relocated.registry.occupants
+          .filter(occupant => !legacyIds.has(occupant.occupantId))
+          .map(occupant => (
+            migratedMarkerIds.has(occupant.occupantId)
+              ? { ...occupant, mirrorOnly: true as const }
+              : occupant
+          )),
         ...legacyOccupants,
         ...recoveredMirrors,
       ],
@@ -651,6 +664,56 @@ export function reconcileTraexStartingOrphans(
   now: number,
 ): { occupants: TraexRuntimeOccupant[]; changed: boolean } {
   return reconcileStartingOrphans(occupants, now);
+}
+
+/**
+ * Shape of the conservative recovery row an older release synthesized from a
+ * `.botmux-relocated:` legacy mirror and persisted into the relocated registry
+ * BEFORE the `mirrorOnly` marker existed: unknown content, running,
+ * occupancy-only, and no CLI/snapshot/release identity. Ordinary occupants
+ * (proven combo, attached CLI, snapshot path, or a non-running phase) never
+ * match, so upgrading the marker cannot relabel a real runtime.
+ */
+function isLegacyMirrorResidueShape(row: TraexRuntimeOccupant): boolean {
+  return row.mirrorOnly !== true
+    && row.cliPid === undefined
+    && row.snapshotDir === undefined
+    && row.traexPath === undefined
+    && row.phase === 'running'
+    && row.comboKey === ''
+    && row.occupancyOnly === true;
+}
+
+/**
+ * Persistent upgrade predicate for `seedRegistryFromLegacy`: the existing
+ * primary row must have the old synthesized shape AND agree with the surviving
+ * synthetic mirror on the stable worker/birth/timestamp fields, so a reused id
+ * or a later registration is never retagged.
+ */
+function isLegacyMirrorResidueRow(
+  row: TraexRuntimeOccupant,
+  mirror: TraexRuntimeOccupant,
+): boolean {
+  if (!isLegacyMirrorResidueShape(row)) return false;
+  if (row.workerPid !== mirror.workerPid || row.createdAt !== mirror.createdAt) return false;
+  if (mirror.workerStart !== undefined && row.workerStart !== mirror.workerStart) return false;
+  return true;
+}
+
+/**
+ * In-memory upgrade tag for marker-less old-release residue rows, used by the
+ * read-only scheduler precheck (which does not run the seed merge). The
+ * authoritative seed path applies the stricter mirror-field cross-check and
+ * persists the tag before the acquire reconcile reclaims the row.
+ */
+export function tagLegacyMirrorResidueRows(
+  occupants: readonly TraexRuntimeOccupant[],
+): TraexRuntimeOccupant[] {
+  return occupants.map(occupant => (
+    isLegacyMirrorResidueShape(occupant)
+      ? { ...occupant, mirrorOnly: true as const }
+      : occupant
+  ));
 }
 
 /**

@@ -49,6 +49,7 @@ import {
   reconcileMirrorOnlyResidues,
   reconcileTraexStartingOrphans,
   releaseTraexRuntime,
+  tagLegacyMirrorResidueRows,
   type TraexRuntimeBlocker,
   type TraexReleaseFence,
   type TraexStartRequest,
@@ -402,6 +403,11 @@ function errorText(err: unknown): string {
  */
 export function traexMirrorResidueScanPaths(input: {
   snapshotDir?: string;
+  /** Shared content-addressed snapshot root (the parent of per-combo dirs).
+   *  Required by call paths that do not materialise a snapshot themselves
+   *  (occupancy/precheck); production passes the worker/daemon environment's
+   *  `defaultTraexSnapshotRoot()`, tests pass private temp roots. */
+  snapshotsRoot?: string;
   releaseDir: string;
 }): string[] {
   const roots: string[] = [];
@@ -409,6 +415,7 @@ export function traexMirrorResidueScanPaths(input: {
     if (!root) return;
     if (!roots.includes(root)) roots.push(root);
   };
+  add(input.snapshotsRoot);
   if (input.snapshotDir) add(dirname(input.snapshotDir));
   add(input.releaseDir);
   add(dirname(input.releaseDir));
@@ -749,6 +756,10 @@ export interface TraexRuntimeOccupancyInput {
   /** `false` for a session-private cache (scratch COW): freeze nothing and take
    *  no cross-process domain lease. */
   coordinate?: boolean;
+  /** Shared content-addressed snapshot root scanned for mirror-only residues.
+   *  Occupancy does not materialise a snapshot, so production omits this and
+   *  the gate uses the worker environment's `defaultTraexSnapshotRoot()`. */
+  snapshotsRoot?: string;
   /** How long a new exec may wait for incompatible occupants to exit. 0 means a
    *  single attempt; the caller then keeps its input and retries later. */
   waitMs?: number;
@@ -910,7 +921,14 @@ export async function acquireTraexRuntimeOccupancy(
       force: input.existingRuntime === true,
       occupancyOnly: input.existingRuntime === true,
       ...(input.releaseDir ? { traexPath: input.releaseDir } : {}),
-      mirrorResidueScanPaths: traexMirrorResidueScanPaths({ releaseDir: input.releaseDir }),
+      mirrorResidueScanPaths: traexMirrorResidueScanPaths({
+        releaseDir: input.releaseDir,
+        // The adopted runtime may itself exec from a content-addressed snapshot;
+        // the residue scan must cover the same shared snapshot root as the main
+        // lease, otherwise a live snapshot writer can be missed and the barrier
+        // reclaimed in its presence (issue #4576 review P1).
+        snapshotsRoot: input.snapshotsRoot ?? defaultTraexSnapshotRoot(),
+      }),
       ...(input.cliPid !== undefined ? { cliPid: input.cliPid } : {}),
       ...(input.cliStart ? { cliStart: input.cliStart } : {}),
       workerPid: input.workerPid,
@@ -979,6 +997,9 @@ export function precheckTraexRuntime(input: {
   releaseDir: string;
   executablePath?: string;
   now?: number;
+  /** Private snapshot root for deterministic tests; production uses the
+   *  daemon environment's shared `defaultTraexSnapshotRoot()`. */
+  snapshotsRoot?: string;
 }): TraexRuntimePrecheck {
   const traeHome = input.traeHome ?? traexHomeForDomain();
   const resolution = resolveTraexRuntimeDomain(traeHome);
@@ -995,7 +1016,11 @@ export function precheckTraexRuntime(input: {
   const releaseDir = input.executablePath
     ? releaseDirForExecutable(input.executablePath)
     : input.releaseDir;
-  const reconciled = reconcileTraexStartingOrphans(occupants, now);
+  // Rows an older release seeded without `mirrorOnly` are tagged in memory only
+  // so the scheduler does not park a domain on an already-stuck upgrade residue;
+  // the persistent seed migration and reclaim happen in the spawned worker.
+  const upgradedOccupants = tagLegacyMirrorResidueRows(occupants);
+  const reconciled = reconcileTraexStartingOrphans(upgradedOccupants, now);
   // Advisory only: the authoritative reclaim + persistence happens inside
   // acquireTraexRuntimeStart. Running the same mirror-residue policy here lets
   // the scheduler stop parking a scheduled run on a residue that is already
@@ -1003,7 +1028,10 @@ export function precheckTraexRuntime(input: {
   const mirrorReconciled = reconcileMirrorOnlyResidues(
     reconciled.occupants,
     now,
-    traexMirrorResidueScanPaths({ releaseDir }),
+    traexMirrorResidueScanPaths({
+      releaseDir,
+      snapshotsRoot: input.snapshotsRoot ?? defaultTraexSnapshotRoot(),
+    }),
   );
   const alive = mirrorReconciled.occupants.filter((occupant) => occupantLiveness(occupant, now) !== 'dead');
   if (alive.length === 0) return { state: 'free' };

@@ -135,6 +135,28 @@ async function publishRootWithWriter(): Promise<{ root: string; pid: number }> {
   throw new Error(`writer fixture not visible to the scanner: ${JSON.stringify(findProcessesRunningUnder(root))}`);
 }
 
+/** A real writer running from `<snapshotsRoot>/<combo>/traex`, the layout a
+ *  materialised TRAE exec actually runs. Waits for the production scanner to
+ *  see the pid under the shared snapshot root as a positive control. */
+async function publishSnapshotWriter(snapshotsRoot: string, combo: string): Promise<{ pid: number }> {
+  if (!sleepProbe.path) throw new Error('standalone sleep binary unavailable');
+  const comboDir = join(snapshotsRoot, combo);
+  mkdirSync(comboDir, { recursive: true });
+  const exe = join(comboDir, 'traex');
+  copyFileSync(sleepProbe.path, exe);
+  chmodSync(exe, 0o755);
+  const child = spawn(exe, ['30'], { stdio: 'ignore' });
+  children.push(child);
+  if (!child.pid) throw new Error('failed to spawn snapshot writer');
+  const pid = child.pid;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    if (findProcessesRunningUnder(snapshotsRoot)?.includes(pid)) return { pid };
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new Error(`snapshot writer fixture not visible: ${JSON.stringify(findProcessesRunningUnder(snapshotsRoot))}`);
+}
+
 interface ResidueSpec {
   id?: string;
   workerPid: number;
@@ -158,6 +180,35 @@ function plantMirrorResidue(domain: TraexRuntimeDomain, spec: ResidueSpec): stri
     leaseUntil: spec.createdAt + 60_000,
   };
   writeFileSync(domain.legacyRegistryPath, JSON.stringify({ version: 1, occupants: [row] }));
+  return id;
+}
+
+/**
+ * Simulate the persistence shape an OLDER release leaves for a #4576 residue:
+ * the old `seedRegistryFromLegacy` already wrote the marker-less synthesized
+ * row into the relocated primary registry, while the legacy mirror still holds
+ * the `.botmux-relocated:<id>` row. The new `mirrorOnly` field does not exist
+ * in that on-disk state.
+ */
+function writeOldVersionResidue(
+  domain: TraexRuntimeDomain,
+  spec: ResidueSpec,
+): string {
+  const id = spec.id ?? 'orphan-runtime';
+  const primaryRow = {
+    occupantId: id,
+    comboKey: '',
+    phase: 'running' as const,
+    occupancyOnly: true,
+    workerPid: spec.workerPid,
+    ...(spec.workerStart ? { workerStart: spec.workerStart } : {}),
+    daemonPid: process.pid,
+    createdAt: spec.createdAt,
+    heartbeatAt: spec.createdAt,
+    leaseUntil: spec.createdAt + 60_000,
+  };
+  writeFileSync(domain.registryPath, JSON.stringify({ version: 1, occupants: [primaryRow] }));
+  plantMirrorResidue(domain, spec);
   return id;
 }
 
@@ -462,11 +513,158 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
   );
 
   it.skipIf(!sleepProbe.path)(
+    'P1: occupancy reclaim scans the shared snapshot root and keeps a residue with a live snapshot writer; a later lease stays blocked',
+    async () => {
+      const home = tempDir('botmux-4588-p1-home-');
+      const snapshotsRoot = tempDir('botmux-4588-p1-snapshots-');
+      const publishBase = tempDir('botmux-4588-p1-publish-');
+      const oldReleaseDir = join(publishBase, 'releases', '0.218.0-old');
+      const newReleaseDir = join(publishBase, 'releases', '0.219.0-new');
+      for (const releaseDir of [oldReleaseDir, newReleaseDir]) {
+        mkdirSync(releaseDir, { recursive: true });
+        writeFileSync(join(releaseDir, 'traex'), `traex-fixture-${releaseDir.endsWith('old') ? 'old' : 'new'}`);
+        writeFileSync(join(releaseDir, 'traex-code-mode-host'), 'helper-fixture');
+        writeFileSync(join(releaseDir, 'trae-installation.json'), JSON.stringify({ version: releaseDir.endsWith('old') ? '0.218.0' : '0.219.0' }));
+      }
+      const domain = domainForHome(home);
+      const dead = await spawnDeadWorker();
+      const now = Date.now();
+      const id = 'residue-p1-snapshot-writer';
+      plantMirrorResidue(domain, {
+        id,
+        workerPid: dead.pid,
+        workerStart: dead.workerStart,
+        createdAt: now - 60 * 60_000,
+      });
+      // A real writer running from the shared content-addressed snapshot root.
+      const writer = await publishSnapshotWriter(snapshotsRoot, 'old-combo-hash');
+      expect(findProcessesRunningUnder(snapshotsRoot)).toContain(writer.pid);
+
+      // The adopted-runtime occupancy registration may grant via `force` (it
+      // registers an already-live CLI), but the mirror-only residue must survive:
+      // the snapshot-root scan proves a possible writer.
+      const occupancy = await acquireTraexRuntimeOccupancy({
+        traeHome: home,
+        releaseDir: oldReleaseDir,
+        snapshotsRoot,
+        existingRuntime: true,
+        workerPid: process.pid,
+        workerStart: readProcessStartIdentity(process.pid),
+        daemonPid: process.ppid,
+        now: () => now,
+        waitMs: 0,
+        pollMs: 50,
+      });
+      expect(occupancy.kind).toBe('granted');
+      const residueRow = (readTraexRuntimeOccupants(domain) ?? []).find(o => o.occupantId === id);
+      expect(residueRow).toBeDefined();
+      expect(residueRow?.mirrorOnly).toBe(true);
+      expect(findProcessesRunningUnder(snapshotsRoot)).toContain(writer.pid);
+      if (occupancy.kind === 'granted') await occupancy.lease.abandon();
+
+      // After the adopted lease is gone, the main new-exec lease must still be
+      // blocked by the retained residue (no parallel-writer放行).
+      const lease = await acquireTraexRuntimeLease({
+        traeHome: home,
+        releaseDir: newReleaseDir,
+        workerPid: process.pid,
+        workerStart: readProcessStartIdentity(process.pid),
+        daemonPid: process.ppid,
+        snapshotsRoot,
+        waitMs: 0,
+        pollMs: 50,
+        now: () => now,
+      });
+      expect(lease.kind).toBe('blocked');
+      if (lease.kind === 'blocked') {
+        expect(lease.blockers.map(blocker => blocker.occupantId)).toContain(id);
+      }
+      expect(readTraexRuntimeOccupants(domain)?.some(occupant => occupant.occupantId === id)).toBe(true);
+    },
+  );
+
+  it.skipIf(!sleepProbe.path)(
+    'P2: migrates marker-less residues seeded by older releases and reclaims them on the next acquire',
+    async () => {
+      const domain = domainForHome(tempDir('botmux-4588-p2-upgrade-home-'));
+      const dead = await spawnDeadWorker();
+      const now = Date.now();
+      const id = 'orphan-old-version';
+      // The exact dual-store shape an older release leaves after its first seed:
+      // marker-less synthesized row in the relocated primary AND the synthetic
+      // `.botmux-relocated:` mirror row in the legacy file.
+      writeOldVersionResidue(domain, {
+        id,
+        workerPid: dead.pid,
+        workerStart: dead.workerStart,
+        createdAt: now - 60 * 60_000,
+      });
+      const emptyRoot = tempDir('botmux-4588-p2-upgrade-empty-');
+
+      const decision = await acquireTraexRuntimeStart(domain, {
+        occupantId: 'next-start',
+        comboKey: 'new-content',
+        workerPid: process.pid,
+        daemonPid: process.pid,
+        now,
+        mirrorResidueScanPaths: [emptyRoot],
+      });
+
+      expect(decision.decision).toBe('start');
+      if (decision.decision === 'start') {
+        expect(decision.pruned).toContain(id);
+      }
+      const occupants = readTraexRuntimeOccupants(domain) ?? [];
+      expect(occupants.map(occupant => occupant.occupantId)).toEqual(['next-start']);
+      expect(occupants[0]?.mirrorOnly).toBeUndefined();
+      const legacyIds = readLegacyIds(domain);
+      expect(legacyIds).not.toContain(`.botmux-relocated:${id}`);
+      expect(legacyIds).toContain('.botmux-relocated:next-start');
+    },
+  );
+
+  it.skipIf(!sleepProbe.path)(
+    'P2: seed migration tags old-shape primary rows even while the residue stays blocked',
+    async () => {
+      const domain = domainForHome(tempDir('botmux-4588-p2-tag-home-'));
+      const live = spawnLiveWorker();
+      const now = Date.now();
+      const id = 'orphan-old-live-worker';
+      writeOldVersionResidue(domain, {
+        id,
+        workerPid: live.pid,
+        workerStart: live.workerStart,
+        createdAt: now - 60 * 60_000,
+      });
+
+      const decision = await acquireTraexRuntimeStart(domain, {
+        occupantId: 'next',
+        comboKey: 'new-content',
+        workerPid: process.pid,
+        daemonPid: process.pid,
+        now,
+        mirrorResidueScanPaths: [tempDir('botmux-4588-p2-tag-empty-')],
+      });
+
+      expect(decision.decision).toBe('blocked');
+      const row = readTraexRuntimeOccupants(domain)?.find(occupant => occupant.occupantId === id);
+      expect(row).toMatchObject({
+        mirrorOnly: true,
+        phase: 'running',
+        comboKey: '',
+        occupancyOnly: true,
+      });
+      expect(readLegacyIds(domain)).toContain(`.botmux-relocated:${id}`);
+    },
+  );
+
+  it.skipIf(!sleepProbe.path)(
     'makes the read-only scheduler precheck apply the same residue policy',
     async () => {
       const homeFree = tempDir('botmux-4576-precheck-free-');
       const publishFree = tempDir('botmux-4576-precheck-publish-free-');
       const releaseFree = join(publishFree, 'releases', '1.0.0-test');
+      const snapshotsFree = tempDir('botmux-4576-precheck-snap-free-');
       mkdirSync(releaseFree, { recursive: true });
       const freeDomain = domainForHome(homeFree);
       const dead = await spawnDeadWorker();
@@ -480,7 +678,12 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         })] }),
       );
 
-      const free = precheckTraexRuntime({ traeHome: homeFree, releaseDir: releaseFree, now });
+      const free = precheckTraexRuntime({
+        traeHome: homeFree,
+        releaseDir: releaseFree,
+        snapshotsRoot: snapshotsFree,
+        now,
+      });
       expect(free.state).toBe('free');
       // Precheck is advisory and never persists: the marker row remains until
       // the spawned worker's acquire commits the reclaim.
@@ -488,6 +691,7 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
 
       const homeBlocked = tempDir('botmux-4576-precheck-blocked-');
       const releaseBlocked = join(tempDir('botmux-4576-precheck-publish-blocked-'), 'releases', '1.0.0-test');
+      const snapshotsBlocked = tempDir('botmux-4576-precheck-snap-blocked-');
       mkdirSync(releaseBlocked, { recursive: true });
       const blockedDomain = domainForHome(homeBlocked);
       const live = spawnLiveWorker();
@@ -500,8 +704,48 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         })] }),
       );
 
-      const blocked = precheckTraexRuntime({ traeHome: homeBlocked, releaseDir: releaseBlocked, now });
+      const blocked = precheckTraexRuntime({
+        traeHome: homeBlocked,
+        releaseDir: releaseBlocked,
+        snapshotsRoot: snapshotsBlocked,
+        now,
+      });
       expect(blocked.state).toBe('blocked');
+
+      // Upgrade shape: a marker-less row an older release already seeded into
+      // the primary registry. The read-only precheck tags it in memory with the
+      // same conservative policy so the scheduler stops parking the domain; it
+      // must not persist the tag or the removal.
+      const homeUpgrade = tempDir('botmux-4576-precheck-upgrade-');
+      const releaseUpgrade = join(tempDir('botmux-4576-precheck-publish-upgrade-'), 'releases', '1.0.0-test');
+      const snapshotsUpgrade = tempDir('botmux-4576-precheck-snap-upgrade-');
+      mkdirSync(releaseUpgrade, { recursive: true });
+      const upgradeDomain = domainForHome(homeUpgrade);
+      const deadUpgrade = await spawnDeadWorker();
+      writeFileSync(
+        upgradeDomain.registryPath,
+        JSON.stringify({ version: 1, occupants: [{
+          occupantId: 'orphan-old-version',
+          comboKey: '',
+          phase: 'running',
+          occupancyOnly: true,
+          workerPid: deadUpgrade.pid,
+          ...(deadUpgrade.workerStart ? { workerStart: deadUpgrade.workerStart } : {}),
+          daemonPid: process.pid,
+          createdAt: now - 60 * 60_000,
+          heartbeatAt: now - 60 * 60_000,
+          leaseUntil: now - 59 * 60_000,
+        }] }),
+      );
+      const upgrade = precheckTraexRuntime({
+        traeHome: homeUpgrade,
+        releaseDir: releaseUpgrade,
+        snapshotsRoot: snapshotsUpgrade,
+        now,
+      });
+      expect(upgrade.state).toBe('free');
+      const persistedUpgradeRow = readTraexRuntimeOccupants(upgradeDomain)?.find(o => o.occupantId === 'orphan-old-version');
+      expect(persistedUpgradeRow?.mirrorOnly).toBeUndefined();
     },
   );
 });
