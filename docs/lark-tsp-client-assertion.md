@@ -104,6 +104,7 @@ Bun standalone binary 直接加载 TSP/ZTI helper 时，可能触发原生 NAPI 
 4. `doas.env` 与服务运行环境匹配。
 5. `env` / `runtimeEnv` 与 TSP 平台环境匹配。
 6. 如果使用 `external-node`，机器上有可用的 Node，并且 `helperCwd` 下能解析到 `@byted/tsp-creds-provider`。
+7. botmux 公共包不会内置 `@byted/tsp-creds-provider`；使用 TSP 的内部部署方需要在 botmux 运行目录或 `helperCwd` 目录自行安装该 SDK 及其内部依赖。
 
 可以先验证 doas：
 
@@ -117,6 +118,17 @@ doas \
 ```
 
 如果这个命令拿不到 token，botmux 也无法通过 TSP 鉴权。
+
+## 安装 TSP SDK
+
+`@byted/tsp-creds-provider` 是内部 TSP SDK，不属于 botmux 公共 npm 依赖。使用 TSP 的部署环境需要自行安装，例如在 botmux 运行目录或 `helperCwd` 指向的目录安装：
+
+```bash
+bun add @byted/tsp-creds-provider@1.2.3 --registry <internal-registry>
+# 或使用 npm/pnpm/yarn，在内部 registry 下安装同一 SDK
+```
+
+不使用 TSP、仍走 App Secret 的 bot 不需要安装这个 SDK。
 
 ## 验证方式
 

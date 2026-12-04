@@ -1,7 +1,7 @@
 {
   "name": "botmux",
   "version": "0.0.0",
-  "description": "Bridge between IM platforms and AI coding CLIs — one topic, one CLI session with live streaming",
+  "description": "Bridge between IM platforms and AI coding CLIs \u2014 one topic, one CLI session with live streaming",
   "type": "module",
   "bin": {
     "botmux": "scripts/botmux-launcher.sh"
@@ -70,18 +70,17 @@
     "prepare": "git config core.hooksPath scripts/git-hooks 2>/dev/null || true"
   },
   "dependencies": {
+    "@supabase/supabase-js": "2.119.0",
+    "pg": "8.23.1",
     "@base-ui/react": "1.9.0",
-    "@byted/tsp-creds-provider": "1.2.3",
     "@larksuiteoapi/node-sdk": "1.73.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "@supabase/supabase-js": "2.119.0",
     "@xterm/addon-unicode11": "^0.9.0",
     "@xterm/headless": "^6.0.0",
     "croner": "^10.0.1",
     "dotenv": "^17.3.1",
-    "https-proxy-agent": "^7.0.6",
     "markdown-it": "^14.1.1",
-    "pg": "8.23.1",
+    "https-proxy-agent": "^7.0.6",
     "proxy-agent": "^6.5.0",
     "proxy-from-env": "^1.1.0",
     "qrcode-terminal": "^0.12.0",
