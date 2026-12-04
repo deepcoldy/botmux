@@ -55,6 +55,7 @@
   "test/cli-setup-existing-app-session-expired.test.ts",
   "test/cli-setup-extra-scopes.test.ts",
   "test/cli-startup-circuit.integration.test.ts",
+  "test/client-assertion.test.ts",
   "test/close-command-card-delivery.test.ts",
   "test/close-stream-card-untouched.test.ts",
   "test/codex-app-clean-prompt.test.ts",

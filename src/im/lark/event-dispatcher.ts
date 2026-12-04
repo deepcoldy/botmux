@@ -11,7 +11,7 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
-import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, getBotClient, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
@@ -231,6 +231,28 @@ export async function probeBotOpenId(larkAppId: string): Promise<void> {
 
 const BOT_PROFILE_FETCH_TIMEOUT_MS = 20_000;
 
+async function getTenantAccessTokenForBot(larkAppId: string, openApi: string, timeoutMs = 10_000): Promise<string | undefined> {
+  const bot = getBot(larkAppId);
+  if (bot.config.clientAssertion) {
+    try {
+      return await (getBotClient(larkAppId) as any).tokenManager.getTenantAccessToken();
+    } catch (error) {
+      logger.debug(`[${larkAppId}] tenant_access_token via clientAssertion failed: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  }
+  const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
+  });
+  const tokenData = await tokenRes.json() as any;
+  return tokenData.code === 0 && typeof tokenData.tenant_access_token === 'string'
+    ? tokenData.tenant_access_token
+    : undefined;
+}
+
 /**
  * One read-only `/bot/v3/info` call with the bot's tenant_access_token: the
  * authoritative Feishu name / avatar / open_id of this app. Throws on any
@@ -243,19 +265,13 @@ export async function fetchBotProfileFromLark(larkAppId: string): Promise<Fetche
 
   // Bounded: a stalled connection must fail (old name kept, next period
   // retries) instead of wedging the refresher / the open_id gate forever.
-  const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
-    signal: AbortSignal.timeout(BOT_PROFILE_FETCH_TIMEOUT_MS),
-  });
-  const tokenData = await tokenRes.json() as any;
-  if (tokenData.code !== 0) {
-    throw new Error(`Failed to get tenant_access_token: ${tokenData.msg}`);
+  const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, BOT_PROFILE_FETCH_TIMEOUT_MS);
+  if (!tenantAccessToken) {
+    throw new Error('Failed to get tenant_access_token');
   }
 
   const botRes = await fetch(`${openApi}/open-apis/bot/v3/info/`, {
-    headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` },
+    headers: { Authorization: `Bearer ${tenantAccessToken}` },
     signal: AbortSignal.timeout(BOT_PROFILE_FETCH_TIMEOUT_MS),
   });
   const botData = await botRes.json() as any;
@@ -813,20 +829,14 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
   const brand = normalizeBrand(bot.config.brand);
   const openApi = larkHosts(brand).openApi;
   try {
-    const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(10_000),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
-    });
-    const tokenData = await tokenRes.json() as any;
-    if (tokenData.code !== 0) {
-      logger.debug(`[${larkAppId}] scope check skipped: tenant_access_token failed (${tokenData.msg})`);
+    const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, 10_000);
+    if (!tenantAccessToken) {
+      logger.debug(`[${larkAppId}] scope check skipped: tenant_access_token failed`);
       return;
     }
     const infoRes = await fetch(
       `${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` }, signal: AbortSignal.timeout(10_000) },
+      { headers: { Authorization: `Bearer ${tenantAccessToken}` }, signal: AbortSignal.timeout(10_000) },
     );
     const infoData = await infoRes.json() as any;
     if (!isCurrent()) return;
@@ -1169,16 +1179,10 @@ async function readVcDeferredGrantState(
   if (!hasDeferredVc) return { required: false };
   try {
     const openApi = larkHosts(brand).openApi;
-    const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(10_000),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
-    });
-    const tokenData = await tokenRes.json() as any;
-    if (tokenData.code !== 0) return { required: true, ok: false, reason: `tenant_access_token failed (${tokenData.msg ?? tokenData.code})` };
+    const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, 10_000);
+    if (!tenantAccessToken) return { required: true, ok: false, reason: 'tenant_access_token failed' };
     const infoRes = await fetch(`${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`, {
-      headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` },
+      headers: { Authorization: `Bearer ${tenantAccessToken}` },
       signal: AbortSignal.timeout(10_000),
     });
     const infoData = await infoRes.json() as any;
@@ -9902,7 +9906,9 @@ export function createLarkEventDispatcherRuntime(
 
   const connect = (): LarkConnection => {
     if (wsClient) return wsClient;
+    const connectionBot = getBot(larkAppId) as BotState | undefined;
     wsClient = startLarkConnection(larkAppId, larkAppSecret, eventDispatcher, brand, {
+      clientAssertion: connectionBot?.config.clientAssertion,
       onReady: settlePrimaryTransportReady,
       onReconnecting: restartPrimaryTransportRecovery,
       onReconnected: settlePrimaryTransportReady,
