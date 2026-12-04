@@ -43,6 +43,7 @@ import {
   isClaudeTurnTerminalEvent,
   isClaudeTurnDurationEvent,
   isClaudeUserInterruptEvent,
+  isClaudeEmptyOutputContinuationEvent,
   isSyntheticUserPrefixEvent,
   assistantToolUseIds,
   userToolResultIds,
@@ -1522,7 +1523,30 @@ export class BridgeTurnQueue {
               }
             }
           } else {
-            if (isClaudeStopHookFeedbackEvent(ev)) {
+            if (isClaudeEmptyOutputContinuationEvent(ev)) {
+              // Claude Code (>= 2.1.212) injects this exact standalone nudge
+              // after a text-less provisional `end_turn` (thinking-only / empty
+              // content) and immediately continues the SAME turn. Lifecycle
+              // parity with a blocking Stop-hook feedback: reopen the
+              // provisional terminal so the IM turn keeps its authority and
+              // liveTurnId; the following tool calls and final reply stay
+              // attributed to it. Without this the record (on builds that omit
+              // `isMeta` it is a meaningful user event) reaches handleTurnStart,
+              // synthesises a `local-<uuid>` turn, and the IM head is drained
+              // terminal early — releasing turn authority and making managed
+              // session tools fail with 409 turn_changed.
+              if (this.collecting && !this.collecting.closedByDurationMarker) {
+                if (this.canReopenProvisionalTerminal(this.collecting)) {
+                  this.reopenProvisionalTerminal(this.collecting);
+                }
+                if (!this.collecting.terminalObserved) {
+                  const live = this.recordChainUuid(this.collecting, uuid, ev);
+                  live.awaitingPostToolAssistant = true;
+                  live.manualCompactPending = false;
+                  live.activitySeq++;
+                }
+              }
+            } else if (isClaudeStopHookFeedbackEvent(ev)) {
               // Stop hook returned `{"decision":"block"}` (or blocking exit 2):
               // Claude injects an `isMeta:true` user record ("Stop hook feedback:...")
               // and continues the SAME turn instead of closing it at the draft's
