@@ -25,6 +25,8 @@ import {
 } from '../services/claude-transcript.js';
 import { __resetCodexCompactionCountForTest, readCodexCompactionCount } from '../services/codex-compaction-count.js';
 import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
+import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
+import { persistedScratchMappings, scratchViewPath } from '../services/scratch-host-view.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsage } from '../services/minimax-usage.js';
@@ -81,6 +83,8 @@ export interface SessionUsageSnapshot {
   model?: string;
   reasoningEffort?: string;
   costCny?: number;
+  /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
+  credits?: number;
   /**
    * Claude Code only: true when the latest `system/compact_boundary` marker is
    * later in the transcript than the last main-chain context usage. In the
@@ -1276,7 +1280,13 @@ function readCodexTokenAggregateCached(
   return { agg: previewAgg, result };
 }
 
-function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }): UsageReadResult | null {
+function sameFileGrew(before: Stats, after: Stats | null): boolean {
+  return !!after && after.isFile() && before.dev === after.dev && before.ino === after.ino && after.size > before.size;
+}
+
+function readSessionTokenAggregateCached(
+  path: string, kind: CachedUsageKind, opts?: { fresh?: boolean }, retryAfter?: Stats,
+): UsageReadResult | null {
   const key = `${kind}:${path}`;
   let st: Stats | null = null;
   try {
@@ -1284,6 +1294,7 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
   } catch {
     st = null;
   }
+  if (retryAfter && !sameFileGrew(retryAfter, st)) return null;
 
   if (!st) {
     usageFileCache.delete(key);
@@ -1313,17 +1324,21 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
     return readCodexTokenAggregateCached(key, path, st, cached, now);
   }
 
-  if (st.size > MAX_USAGE_TRANSCRIPT_BYTES) {
+  const incremental = cached && cached.offset > 0 && canReuseUsageCache(cached, st) ? cached : undefined;
+  const oversizedClaude = kind === 'claude' && st.size > MAX_USAGE_TRANSCRIPT_BYTES;
+  const scanBytes = st.size - (oversizedClaude ? incremental?.offset ?? 0 : 0);
+  if (scanBytes > MAX_USAGE_TRANSCRIPT_BYTES) {
     // Warn once per transcript, not per observed size: an actively-growing
     // oversized file would otherwise re-warn and leak a Set entry every reparse.
     if (!warnedOversizedUsageFiles.has(key)) {
       warnedOversizedUsageFiles.add(key);
       logger.warn(
         `Skipping token usage scan for oversized transcript ${path} ` +
-        `(${st.size} bytes > ${MAX_USAGE_TRANSCRIPT_BYTES} bytes)`,
+        `(${scanBytes} bytes > ${MAX_USAGE_TRANSCRIPT_BYTES} bytes)`,
       );
     }
-    if (cached) return { agg: cached.previewAgg, result: cached.result };
+    if (cached && (!oversizedClaude || incremental)) return { agg: cached.previewAgg, result: cached.result };
+    if (oversizedClaude) usageFileCache.delete(key);
     return { agg: newTokenUsageAggregate(), result: null };
   }
 
@@ -1346,11 +1361,11 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
   let state: TokenUsageAggregate;
   let seenMessageIds: Set<string>;
   let baseOffset: number;
-  if (cached && cached.offset > 0 && canReuseUsageCache(cached, st)) {
+  if (incremental) {
     // Append-only growth: continue folding from the durable frontier.
-    state = cached.state;
-    seenMessageIds = cached.seenMessageIds;
-    baseOffset = cached.offset;
+    state = oversizedClaude ? cloneAggregate(incremental.state) : incremental.state;
+    seenMessageIds = oversizedClaude ? new Set(incremental.seenMessageIds) : incremental.seenMessageIds;
+    baseOffset = incremental.offset;
   } else {
     state = newTokenUsageAggregate();
     seenMessageIds = new Set();
@@ -1360,12 +1375,19 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
   let scanError: unknown = null;
   const scanned = scanJsonlFromOffset(path, baseOffset, {
     endOffset: st.size,
+    ...(oversizedClaude ? { expectedStat: st } : {}),
     onLine: (line, lineStart) => foldUsageJsonLine(kind, state, seenMessageIds, line, lineStart),
     onError: (error) => { scanError = error; },
   });
   if (!scanned) {
-    logger.error(`Failed to read transcript slice ${path}: ${scanError instanceof Error ? scanError.message : String(scanError)}`);
-    usageFileCache.delete(key);
+    if (scanError) logger.error(`Failed to read transcript slice ${path}: ${scanError instanceof Error ? scanError.message : String(scanError)}`);
+    if (!oversizedClaude) usageFileCache.delete(key);
+    if (oversizedClaude && !scanError && incremental) {
+      if (!retryAfter) return readSessionTokenAggregateCached(path, kind, { fresh: true }, st);
+      try {
+        if (sameFileGrew(st, statSync(path))) return { agg: incremental.previewAgg, result: incremental.result };
+      } catch { return null; }
+    }
     return null;
   }
   const completeBytes = scanned.newOffset - baseOffset;
@@ -1531,7 +1553,11 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
   }
   if (q.cliId === 'antigravity') {
     if (!q.cliSessionId) return null;
-    return readAntigravityTokenUsage(q.cliSessionId) as UsageReadResult | null;
+    const mappings = persistedScratchMappings(config.session.dataDir, q.sessionId);
+    const view = (path: string) => scratchViewPath(mappings, path);
+    return readAntigravityTokenUsage(q.cliSessionId, {
+      conversationsDir: view(join(antigravitySessionStateDir(q.sessionId, undefined, view), 'conversations')),
+    }) as UsageReadResult | null;
   }
   const resolved = resolveSessionTranscriptPath(q);
   if (!resolved || !existsSync(resolved.path)) return null;

@@ -10,7 +10,7 @@ import {
   unlinkSync,
   utimesSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 
 // Regression: sandboxed (CLI-data-redirected) bots run Claude with
@@ -52,6 +52,7 @@ import {
   cliSupportsNativeUsage,
 } from '../src/services/transcript-resolver.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { readClaudeAutoTitleFromTranscript } from '../src/core/cli-auto-title.js';
 
 const APP_ID = 'cli_testbot0001';
 
@@ -153,6 +154,36 @@ describe('resolveSessionTranscriptPath — sandboxed-bot BOT_HOME fallback', () 
     // The bots dir holding BOT_HOME: readers re-check everything below it.
     expect(resolved).toEqual({ path: expected, kind: 'claude', writableTreeRoot: join(base, '.botmux', 'bots') });
   });
+
+  it.each(['leaf', 'parent-directory'] as const)(
+    'refuses a %s replaced with an outside symlink after resolver validation',
+    async replacement => {
+      const sid = `sb-title-${replacement}`;
+      const transcript = writeBotHomeTranscript(sid);
+      const resolved = resolveSessionTranscriptPath({
+        cliId: 'claude-code', sessionId: sid, cliSessionId: sid, cwd, larkAppId: APP_ID, fresh: true,
+      });
+      expect(resolved?.writableTreeRoot).toBe(join(base, '.botmux', 'bots'));
+      const outsideTitle = `outside-${replacement}`;
+      if (replacement === 'leaf') {
+        const outside = join(base, 'outside-title.jsonl');
+        writeFileSync(outside, JSON.stringify({ type: 'ai-title', aiTitle: outsideTitle }) + '\n');
+        unlinkSync(transcript);
+        symlinkSync(outside, transcript);
+      } else {
+        const projectDir = dirname(transcript);
+        renameSync(projectDir, `${projectDir}.aside`);
+        const outsideDir = join(base, 'outside-title-dir');
+        mkdirSync(outsideDir, { recursive: true });
+        writeFileSync(join(outsideDir, `${sid}.jsonl`), JSON.stringify({ type: 'ai-title', aiTitle: outsideTitle }) + '\n');
+        symlinkSync(outsideDir, projectDir, 'dir');
+      }
+
+      // O_NOFOLLOW alone stops the leaf case; the parent-directory case proves
+      // that the opened descriptor is also checked against writableTreeRoot.
+      expect(await readClaudeAutoTitleFromTranscript(resolved ?? undefined)).toBeUndefined();
+    },
+  );
 
   it('keeps the tree root for a BOT_HOME path even when BOT_HOME/claude has become a link', () => {
     const path = writeBotHomeTranscript('sb-swap');

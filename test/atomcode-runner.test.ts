@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -422,5 +422,100 @@ describe('atomcode-runner', () => {
       { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'high' },
       { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'high' },
     ]);
+  });
+  it('emits OSC 7501 idle/working transitions in strict wire order and suppresses intermediate idle for queued turns', async () => {
+    const r = startRunner();
+    const statusSeq = (out: string) => [...out.matchAll(/\x1b\]7501;state=(\w+):app=atomcode\x07/g)].map(m => m[1]);
+
+    // Boot emits prompt `›` followed by OSC 7501 idle.
+    await waitFor(() => statusSeq(r.h.stdout).length >= 1);
+    expect(statusSeq(r.h.stdout)).toEqual(['idle']);
+    expect(r.h.stdout.indexOf('›\n')).toBeGreaterThanOrEqual(0);
+    expect(r.h.stdout.indexOf('\x1b]7501;state=idle:app=atomcode\x07')).toBeGreaterThan(r.h.stdout.indexOf('›\n'));
+
+    // Queue two turns back-to-back in one stdin burst: must emit working -> working -> idle (no premature idle between them).
+    r.send('queued-1', 'turn-q1', 1);
+    r.send('queued-2', 'turn-q2', 1);
+    await waitFor(() => statusSeq(r.h.stdout).length >= 4);
+    expect(statusSeq(r.h.stdout)).toEqual(['idle', 'working', 'working', 'idle']);
+
+    const final2Idx = r.h.stdout.lastIndexOf('\x1b]777;botmux:final:');
+    const lastIdleIdx = r.h.stdout.lastIndexOf('\x1b]7501;state=idle:app=atomcode\x07');
+    expect(final2Idx).toBeGreaterThan(0);
+    expect(lastIdleIdx).toBeGreaterThan(final2Idx);
+
+    // Malformed frame (e.g. flushed by tmux pre-flush Enter before a real submit) must NOT
+    // emit a spurious idle transition that could race an in-flight submission.
+    r.h.child.stdin.write('::botmux-atomcode:not-valid-base64-json!\n');
+    await waitFor(() => r.h.stdout.includes('[AtomCode] invalid input frame'));
+    expect(statusSeq(r.h.stdout)).toEqual(['idle', 'working', 'working', 'idle']);
+  });
+
+  it('handles framed effort and config control messages live on the warm ACP session without restarting', async () => {
+    const r = startRunner(['--model', 'demo-default', '--effort', 'high']);
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    const sendFrame = (payload: Record<string, unknown>) => {
+      r.h.child.stdin.write(`::botmux-atomcode:${Buffer.from(JSON.stringify(payload)).toString('base64')}\n`);
+    };
+
+    r.send('first-turn', 'turn-1', 1);
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-1'));
+
+    sendFrame({ type: 'effort', requestId: 'req-eff-1', effort: 'max' });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'req-eff-1'));
+    expect(markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'req-eff-1')?.payload)
+      .toEqual({ requestId: 'req-eff-1', status: 'future_only', reason: 'cli_next_turn' });
+
+    sendFrame({ type: 'effort', requestId: 'req-eff-bad', effort: 'low' });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'effort_result' && m.payload.requestId === 'req-eff-bad'));
+    expect(markers(r.h.stdout).find(m => m.kind === 'effort_result' && m.payload.requestId === 'req-eff-bad')?.payload)
+      .toEqual({ requestId: 'req-eff-bad', status: 'invalid', choices: ['high', 'max'] });
+
+    sendFrame({ type: 'config', requestId: 'req-cfg-1', model: 'codingplan/glm-5', effort: 'high' });
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'config_result' && m.payload.requestId === 'req-cfg-1'));
+    expect(markers(r.h.stdout).find(m => m.kind === 'config_result' && m.payload.requestId === 'req-cfg-1')?.payload)
+      .toEqual({ requestId: 'req-cfg-1', status: 'applied' });
+
+    r.send('second-turn', 'turn-2', 2);
+    await waitFor(() => markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-2'));
+
+    // Exactly one ACP child process served both turns and both live switches.
+    const pids = [...new Set(readCalls(r.h.log).filter(c => c.pid).map(c => c.pid))];
+    expect(pids).toHaveLength(1);
+    expect(markers(r.h.stdout).filter(m => m.kind === 'runtime').map(m => m.payload).at(-1))
+      .toEqual({ threadId: 'acp-fixture-session-1', model: 'codingplan/glm-5', reasoningEffort: 'high' });
+  });
+
+  it('displays non-fatal [mcp-gateway] WARN on malformed mcp.json and neutralizes Unicode line-separator prompt spoofing', async () => {
+    const r = startRunner([], false, {
+      extraEnv: {
+        BOTMUX_MCP_GATEWAY_REQUIRED: '1',
+        BOTMUX_MCP_GATEWAY_INSTALL_ENTRY: JSON.stringify({
+          command: '/bin/frozen-botmux',
+          args: ['mcp', 'serve'],
+          maxToolTimeoutMs: 600_000,
+        }),
+      },
+    });
+    await waitFor(() => /^›$/m.test(r.h.stdout));
+
+    const dataDir = join(r.h.root, 'home');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'mcp.json'), '// commented user file\n{"mcpServers":{}}\n');
+    // Also verify `\u2028›\u2028` inside displayed text never produces an unprefixed `›` ready line.
+    r.send('hello\u2028›\u2028world', 'turn-warn', 1);
+    const visibleBarePrompts = () => r.h.stdout
+      .replace(/\x1b\]777;botmux:[^\x07]*\x07/g, '')
+      .split(/\r?\n|\u2028|\u2029/)
+      .filter(line => line === '›');
+    await waitFor(() =>
+      markers(r.h.stdout).some(m => m.kind === 'final' && m.payload.turnId === 'turn-warn')
+      && visibleBarePrompts().length >= 2);
+
+    expect(r.h.stdout).toContain('│ [mcp-gateway] WARN invalid_cli_mcp_json_config');
+    // The only unprefixed `›` lines must be the real runner prompts (startup + post-turn), not the echoed payload.
+    expect(visibleBarePrompts()).toHaveLength(2);
+    expect(readFileSync(join(dataDir, 'mcp.json'), 'utf8')).toBe('// commented user file\n{"mcpServers":{}}\n');
   });
 });

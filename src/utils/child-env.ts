@@ -751,6 +751,8 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Session owner (standard name; `__OWNER_OPEN_ID` above is the legacy
   // channel). Custom CLI wrappers read it for per-user permission isolation.
   'BOTMUX_OWNER_OPEN_ID',
+  // JSON selection path from the detached, nonce-free sessionTag snapshot.
+  'BOTMUX_SESSION_TAG_PATH',
   'BOTMUX_TURN_ID',
   'BOTMUX_DISPATCH_ATTEMPT',
   // Resolved display footer for sandboxed `botmux send`; avoids reading the

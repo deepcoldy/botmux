@@ -18,6 +18,7 @@ import {
   __testOnly_vcMeetingPersistentScope as persistentScope,
 } from '../src/daemon.js';
 import * as sessionStore from '../src/services/session-store.js';
+import * as persistentBackend from '../src/core/persistent-backend.js';
 import { resetHcAvailabilityCache } from '../src/setup/ensure-hc.js';
 
 type FakeSession = DaemonSession & { testPersistentScope?: PersistentBackendType | 'none' | 'unknown' };
@@ -104,6 +105,8 @@ function harness(input: {
   /** Worker processes still dying for a session id after its registry entry
    *  is gone (process-only retirements). */
   resolveRetiringWorkers?: (sessionId: string) => readonly unknown[];
+  /** Model an identity-verified teardown refusing a changed backing route. */
+  backingKillError?: Error;
 } = {}) {
   const sessions = new Map((input.sessions ?? []).map(ds => [ds.session.sessionId, ds]));
   const sent: Array<{ sessionId: string; turnId: string; dispatchAttempt: number }> = [];
@@ -138,6 +141,7 @@ function harness(input: {
       backingKills.push(`${backend}:${sessionName}`);
       backingKillCalls.push({ backend, sessionName, sessionId });
       backingTargets.push(target);
+      if (input.backingKillError) throw input.backingKillError;
     },
     probePersistent: (backend: PersistentBackendType, sessionName: string) => {
       probes.push(`${backend}:${sessionName}`);
@@ -438,6 +442,22 @@ describe('VC meeting runtime lease recovery', () => {
     expect(h.recovery.snapshot()).toEqual([]);
   });
 
+  it('keeps the receiver gated across retries when owned backing teardown refuses', async () => {
+    const h = harness({
+      sessions: [fakeSession({ worker: false, persistentScope: 'tmux' })],
+      probe: () => 'exists',
+      backingKillError: new Error('native witness changed'),
+    });
+    h.recovery.arm(ref(), 'agent_test');
+    expect(h.recovery.isBlocked(delivery())).toBe(true);
+    expect(h.retired).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.backingKills).toEqual(['tmux:bmx-session_', 'tmux:bmx-session_']);
+    expect(h.recovery.isBlocked(delivery())).toBe(true);
+    expect(h.retired).toEqual([]);
+  });
+
   it('never sends expiry to or accepts proof from a non-exact live worker generation', () => {
     const h = harness({ sessions: [fakeSession({ workerGeneration: 9 })] });
     h.recovery.arm(ref({ workerGeneration: 8 }), 'agent_test');
@@ -504,5 +524,36 @@ describe('VC meeting persistent scope of a receiver without a live ds', () => {
       vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('VC persistent teardown ownership wiring', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('uses only the owning-row teardown and never falls back after a refusal', () => {
+    const ds = fakeSession({ worker: false });
+    ds.session.larkAppId = 'agent_test';
+    ds.session.nativeStatusRelayWitness = { version: 1 } as DaemonSession['session']['nativeStatusRelayWitness'];
+    const target: PersistentBackendTarget = {
+      backendType: 'tmux', sessionName: 'bmx-session_', socketName: 'botmux', socketRoot: '/tmp/fixture',
+    };
+    const refusal = new Error('native witness changed');
+    const owned = vi.spyOn(persistentBackend, 'killOwnedPersistentBackendTarget').mockImplementation(() => { throw refusal; });
+    const legacy = vi.spyOn(persistentBackend, 'killPersistentBackendTarget').mockImplementation(() => {});
+
+    expect(() => persistentScope.killPersistent(
+      'tmux', target.sessionName, ds.session.sessionId, target, ds.session,
+    )).toThrow(refusal);
+    expect(owned).toHaveBeenCalledExactlyOnceWith(target, ds.session);
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
+  it('retains the legacy target primitive only when no owning row is available', () => {
+    const target: PersistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-session_' };
+    const owned = vi.spyOn(persistentBackend, 'killOwnedPersistentBackendTarget');
+    const legacy = vi.spyOn(persistentBackend, 'killPersistentBackendTarget').mockImplementation(() => {});
+    persistentScope.killPersistent('tmux', target.sessionName, 'session_a', target);
+    expect(legacy).toHaveBeenCalledExactlyOnceWith(target, 'session_a');
+    expect(owned).not.toHaveBeenCalled();
   });
 });

@@ -1025,3 +1025,132 @@ describe('sync gate hooks', () => {
     expect(ignored.stdout ?? '').toBe('');
   });
 });
+
+describe('timed-out hooks that ignore SIGTERM', () => {
+  let dir = '';
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'botmux-hook-sigterm-')); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  /** 忽略 SIGTERM（`trap ''` 会被 sleep 继承）、睡 1.5s 后写文件的 hook；pid 先落盘。 */
+  function stubbornHook(): { command: string; pidFile: string; doneFile: string } {
+    const script = join(dir, 'stubborn.sh');
+    const pidFile = join(dir, 'pid');
+    const doneFile = join(dir, 'done');
+    writeFileSync(script, `echo $$ > '${pidFile}'\ntrap '' TERM\nsleep 1.5\necho late > '${doneFile}'\n`);
+    return { command: `sh ${script}`, pidFile, doneFile };
+  }
+
+  function alive(pid: number): boolean {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+
+  it('SIGKILLs the process group after the grace period, so it never finishes its work', async () => {
+    const hook = stubbornHook();
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: hook.command, timeoutMs: 200 },
+      { event: 'schedule.fired' },
+    );
+    expect(result.timedOut).toBe(true);
+    await new Promise(r => setTimeout(r, 2_000));
+    expect(existsSync(hook.doneFile)).toBe(false);
+  });
+
+  /** 外层 sh 不 trap（SIGTERM 即死），里层 sh `trap '' TERM` 后睡 1.5s 再写文件；里层 stdio 全部重定向，
+   *  不占着外层的管道，所以外层一死 'close' 就会来。 */
+  function wrappedHook(): { command: string; innerPidFile: string; doneFile: string } {
+    const inner = join(dir, 'inner.sh');
+    const outer = join(dir, 'outer.sh');
+    const innerPidFile = join(dir, 'inner-pid');
+    const doneFile = join(dir, 'inner-done');
+    writeFileSync(inner, `echo $$ > '${innerPidFile}'\ntrap '' TERM\nsleep 1.5\necho late > '${doneFile}'\n`);
+    writeFileSync(outer, `sh '${inner}' </dev/null >/dev/null 2>&1 &\nwait\n`);
+    return { command: `sh ${outer}`, innerPidFile, doneFile };
+  }
+
+  it('SIGKILLs a SIGTERM-trapping child even when the wrapper shell already died', async () => {
+    const hook = wrappedHook();
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: hook.command, timeoutMs: 300 },
+      { event: 'schedule.fired' },
+    );
+    expect(result.timedOut).toBe(true);
+    await new Promise(r => setTimeout(r, 2_000));
+    expect(existsSync(hook.innerPidFile)).toBe(true);
+    expect(existsSync(hook.doneFile)).toBe(false);
+  });
+
+  it('settleAfterExit waits for the whole process group, not just the wrapper', async () => {
+    const hook = wrappedHook();
+    const started = Date.now();
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: hook.command, timeoutMs: 300 },
+      { event: 'schedule.fired' },
+      { settleAfterExit: true },
+    );
+    expect(result.timedOut).toBe(true);
+    expect(alive(Number(readFileSync(hook.innerPidFile, 'utf8').trim()))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1_400);
+  });
+
+  it('settleAfterExit resolves only once the timed-out process is gone', async () => {
+    const hook = stubbornHook();
+    const started = Date.now();
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: hook.command, timeoutMs: 200 },
+      { event: 'schedule.fired' },
+      { settleAfterExit: true },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.timedOut).toBe(true);
+    expect(alive(Number(readFileSync(hook.pidFile, 'utf8').trim()))).toBe(false);
+    // 超时 + SIGKILL 宽限，远早于 hook 自己睡醒的 1.5s。
+    expect(Date.now() - started).toBeLessThan(1_400);
+  });
+});
+
+describe('timed-out hook whose group is already gone', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('sends no later SIGKILL once SIGTERM emptied the process group (pgid may be reused)', async () => {
+    const kill = vi.spyOn(process, 'kill');
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: '/bin/sleep 5', timeoutMs: 100 },
+      { event: 'schedule.fired' },
+      { settleAfterExit: true },
+    );
+    expect(result.timedOut).toBe(true);
+    await new Promise(r => setTimeout(r, 600));
+    const sigkills = kill.mock.calls.filter(([, sig]) => sig === 'SIGKILL');
+    expect(kill.mock.calls.some(([, sig]) => sig === 'SIGTERM')).toBe(true);
+    expect(sigkills).toEqual([]);
+  });
+});
+
+describe('group-gone latch against pgid reuse', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('once the group was seen empty at exit, a later "alive" probe (reused pgid) gets no SIGKILL', async () => {
+    const realKill = process.kill.bind(process);
+    let pgid: number | undefined;
+    let reused = false;
+    const sigkills: number[] = [];
+    vi.spyOn(process, 'kill').mockImplementation(((pid: number, sig?: string | number) => {
+      if (sig === 'SIGTERM' && pid < 0 && pgid === undefined) pgid = -pid;
+      if (pgid !== undefined && pid === -pgid && reused) {
+        if (sig === 'SIGKILL') sigkills.push(pid);
+        return true; // 模拟：这个 pgid 已被别的进程组复用，探测会显示「还活着」
+      }
+      return realKill(pid, sig as any);
+    }) as typeof process.kill);
+    const result = await runHookCommandForTest(
+      { event: 'schedule.fired', command: '/bin/sleep 5', timeoutMs: 100 },
+      { event: 'schedule.fired' },
+    );
+    expect(result.timedOut).toBe(true);
+    await new Promise(r => setTimeout(r, 120)); // SIGTERM 已杀掉 sleep、'exit' 已到
+    reused = true;
+    await new Promise(r => setTimeout(r, 400)); // 越过 250ms 的 SIGKILL 宽限
+    expect(pgid).toBeDefined();
+    expect(sigkills).toEqual([]);
+  });
+});

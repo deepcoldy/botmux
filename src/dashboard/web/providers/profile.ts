@@ -39,6 +39,7 @@ export function botProfileSectionSupported(
   if (section.provider) return section.provider === caps.provider && caps.platformSections;
   if (section.id === 'agent') return caps.agent;
   if (section.id === 'working-dir') return caps.workingDirectory;
+  if (section.id === 'oncall-self-improve') return caps.provider === 'lark' && caps.workingDirectory;
   if (section.id === 'role') return caps.role;
   if (section.id === 'backend') return caps.backend;
   if (section.tab === 'sessions') return caps.sessions;
@@ -69,6 +70,7 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   replyCardMode: ['botDefaults.replyCardMode'],
   disableStreamingCard: ['botDefaults.autoStreaming'],
   silentTurnReactions: ['botDefaults.silentTurnReactions'],
+  suppressResumeSuccessNotice: ['botDefaults.suppressResumeSuccessNotice'],
   goalStatusCard: ['botDefaults.goalStatusCard'],
   cotEnabled: ['botDefaults.cotEnabled', 'botDefaults.replyCardTools'],
   replyCardShowTools: ['botDefaults.replyCardShowTools'],

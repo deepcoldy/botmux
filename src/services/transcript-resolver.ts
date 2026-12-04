@@ -14,6 +14,7 @@ import { scratchViewPath, persistedScratchMappings, type ScratchPathMapping } fr
 import { cocoEventsPathForSession } from './coco-transcript.js';
 import { findCursorTranscriptByChatId } from './cursor-transcript.js';
 import { resolveAntigravityTranscriptPath } from './antigravity-transcript.js';
+import { antigravitySessionStateDir } from './antigravity-acp-state.js';
 import { findTraexRolloutBySessionId, findTraexSessionIdByBotmuxSessionId } from './traex-transcript.js';
 import { findPiTranscriptBySessionId } from './pi-transcript.js';
 import { findGrokUpdatesBySessionId } from './grok-transcript.js';
@@ -751,7 +752,9 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       // per-session scratch overlay like every other host-derived root; the
       // untruncated transcript_full.jsonl wins over the compact log, and the
       // existence check keeps the null-when-absent contract every branch honors.
-      const p = resolveAntigravityTranscriptPath(q.cliSessionId, { mapPath: v });
+      const p = resolveAntigravityTranscriptPath(q.cliSessionId, {
+        brainDir: join(antigravitySessionStateDir(q.sessionId, undefined, v), 'brain'), mapPath: v,
+      });
       return p ? { path: p, kind: 'antigravity' } : null;
     }
     default:

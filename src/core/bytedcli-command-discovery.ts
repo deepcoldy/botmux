@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseBytedcliCustomCommandPath } from './bytedcli-custom-commands.js';
-import { isBytedcliForbiddenParameterFlag } from './bytedcli-command-path.js';
+import { isBytedcliForbiddenParameterFlag, isBytedcliCommandLocalValueFlag } from './bytedcli-command-path.js';
 import { parseBytedcliCommandDeclaration, type BytedcliCommandParameter } from './bytedcli-command-declaration.js';
 import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
 import { bytedcliMinimalEnv, runBoundedBytedcliChild, type BytedcliChildRunner, type BytedcliTrustedCli } from './bytedcli-broker-process.js';
@@ -32,7 +32,7 @@ export function parseBytedcliCommandHelp(rawPath: unknown, raw: unknown, cliVers
   const warnings: {code: BytedcliDiscoveryWarningCode; parameter?: string}[] = [];
   const warn = (code: BytedcliDiscoveryWarningCode, parameter?: string) => warnings.push({code, ...(parameter ? {parameter} : {})});
   const positionalNames = new Set<string>();
-  const parameter = (raw: unknown, flag: boolean, index = 0): BytedcliCommandParameter | undefined => {
+  const parameter = (raw: unknown, flag: boolean, index = 0, local = false): BytedcliCommandParameter | undefined => {
     const row = object(raw);
     let name = flag ? row.long : row.name;
     if (!flag && typeof name === 'string') {
@@ -43,6 +43,7 @@ export function parseBytedcliCommandHelp(rawPath: unknown, raw: unknown, cliVers
       positionalNames.add(name);
     }
     if (flag && (typeof name !== 'string' || isBytedcliForbiddenParameterFlag(name)
+      && !(local && isBytedcliCommandLocalValueFlag(path, name) && row.value_required === true && row.value_optional === false)
       || ['--site', '--json', '--no-auto-upgrade'].includes(name))) {
       if (typeof name === 'string' && /^--[a-z][a-z0-9-]{0,63}$/.test(name)) warn('excluded_parameter', name);
       else warn('short_alias');
@@ -71,6 +72,7 @@ export function parseBytedcliCommandHelp(rawPath: unknown, raw: unknown, cliVers
       ...(['number', 'integer'].includes(type) && schema?.maximum !== undefined ? {max: schema.maximum} : {})};
   };
   const options = [...list(help.options)];
+  const localOptionCount = options.length;
   const names = new Set(options.map(row => object(row).long));
   for (const inherited of list(help.global_options ?? [])) {
     const row = object(inherited);
@@ -78,7 +80,7 @@ export function parseBytedcliCommandHelp(rawPath: unknown, raw: unknown, cliVers
       || ['--site', '--json', '--no-auto-upgrade'].includes(row.long)) continue;
     names.add(row.long); options.push(row);
   }
-  const flags = options.map(row => parameter(row, true)).filter((row): row is BytedcliCommandParameter => !!row);
+  const flags = options.map((row, index) => parameter(row, true, index, index < localOptionCount)).filter((row): row is BytedcliCommandParameter => !!row);
   const positionals = list(help.arguments, 16).map((row, index) => parameter(row, false, index)!);
   // Inherited business options are imported; identity/network options remain host-owned.
   if (help.requirements !== undefined && list(help.requirements).length) warn('requirements');

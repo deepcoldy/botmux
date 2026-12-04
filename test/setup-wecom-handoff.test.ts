@@ -149,6 +149,11 @@ const LOCAL_BOT_SOURCE_LABEL = '仅本地机器人';
 const SOURCE_COUNT = 4;
 const WECOM_KEYS = ['setup.platform.source_wecom_section', 'setup.platform.source_wecom_qr', 'setup.platform.source_wecom_manual'];
 
+/** Other native platforms may append options; the legacy WeCom prefix must not move. */
+function wecomPrefix(menu: (typeof menus)[number]): (typeof menus)[number] {
+  return { ...menu, labels: menu.labels.slice(0, 7), separators: menu.separators.filter(index => index < 7) };
+}
+
 function sourceLabels(locale: Locale = 'zh'): string[] {
   return [
     shippedText('setup.credentials.one_scan', locale),
@@ -214,7 +219,7 @@ describe('新增机器人的入口：企业微信分区的两种方式各自交�
 
     await cmdSetup({ handOffToWecom: wizard.handOffToWecom });
 
-    expect(menus).toEqual([{ title: sourceTitle(), labels: sourceLabels(), separators: [WECOM_SECTION_INDEX] }]);
+    expect(menus.map(wecomPrefix)).toEqual([{ title: sourceTitle(), labels: sourceLabels(), separators: [WECOM_SECTION_INDEX] }]);
     expectCleanHandoff(wizard, {});
     expect(wizard.handOffToWecom).toHaveBeenCalledWith(mode);
     expect(process.exitCode).toBe(7);
@@ -229,7 +234,7 @@ describe('新增机器人的入口：企业微信分区的两种方式各自交�
     await cmdSetup({ handOffToWecom: wizard.handOffToWecom });
 
     expect(menus.map(menu => menu.title)).toEqual([actionTitle(), sourceTitle()]);
-    expect(menus[1]).toMatchObject({ labels: sourceLabels(), separators: [WECOM_SECTION_INDEX] });
+    expect(wecomPrefix(menus[1])).toMatchObject({ labels: sourceLabels(), separators: [WECOM_SECTION_INDEX] });
     expectCleanHandoff(wizard, before);
     expect(wizard.handOffToWecom).toHaveBeenCalledWith(mode);
     expect(process.exitCode).toBe(0);
@@ -243,7 +248,7 @@ describe('新增机器人的入口：企业微信分区的两种方式各自交�
 
     await cmdSetup({ handOffToWecom: wizard.handOffToWecom });
 
-    expect(menus[1]).toMatchObject({ labels: sourceLabels(), separators: [WECOM_SECTION_INDEX] });
+    expect(wecomPrefix(menus[1])).toMatchObject({ labels: sourceLabels(), separators: [WECOM_SECTION_INDEX] });
     expectCleanHandoff(wizard, before);
     expect(wizard.handOffToWecom).toHaveBeenCalledWith(mode);
     expect(process.exitCode).toBe(2);
@@ -259,7 +264,7 @@ describe('新增机器人的入口：企业微信分区的两种方式各自交�
 
     await cmdSetup({ handOffToWecom: wizard.handOffToWecom });
 
-    expect(menus[1]).toMatchObject({ title: sourceTitle('en'), labels: sourceLabels('en') });
+    expect(wecomPrefix(menus[1])).toMatchObject({ title: sourceTitle('en'), labels: sourceLabels('en') });
     expect(wizard.handOffToWecom).toHaveBeenCalledWith('manual');
     expect(wizard.seen.locale).toBe('en');
   });
@@ -279,7 +284,7 @@ describe('其余场合来源菜单仍只有四项', () => {
     await cmdSetup({ handOffToWecom: wizard.handOffToWecom });
 
     expect(menus.map(menu => menu.title)).toEqual([actionTitle(), sourceTitle()]);
-    expect(menus[1]).toMatchObject({ labels: sourceLabels().slice(0, SOURCE_COUNT), separators: [] });
+    expect(wecomPrefix(menus[1])).toMatchObject({ labels: sourceLabels().slice(0, SOURCE_COUNT), separators: [] });
     expect(wizard.handOffToWecom).not.toHaveBeenCalled();
     expect(configFiles()).toEqual(before);
   });
@@ -291,7 +296,7 @@ describe('其余场合来源菜单仍只有四项', () => {
 
     await cmdSetup({ handOffToWecom: wizard.handOffToWecom });
 
-    expect(menus).toEqual([{ title: sourceTitle(), labels: sourceLabels().slice(0, SOURCE_COUNT), separators: [] }]);
+    expect(menus.map(wecomPrefix)).toEqual([{ title: sourceTitle(), labels: sourceLabels().slice(0, SOURCE_COUNT), separators: [] }]);
     expect(wizard.handOffToWecom).not.toHaveBeenCalled();
   });
 });

@@ -197,6 +197,38 @@ Claude Code 有些操作要在终端里弹确认框，比如内置安全检查�
 
 可选值：`output`（显示输出、导出文字、刷新）、`terminal`、`writeLink`、`compact`（含闲置自动压缩）、`stop`、`close`。`/botconfig unset hiddenStreamingCardButtons` 恢复全部。
 
+### 命令按钮
+
+Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点一下，就等于在会话里输入一条固定的斜杠命令。在 `bots.json` 里配置，或用 `/botconfig set streamingCardCommandButtons <JSON>`：
+
+```json
+"streamingCardCommandButtons": [
+  { "label": "📊 上下文", "command": "/context" }
+]
+```
+
+- 按钮排在「关闭会话」前面。卡片上只带按钮的序号和指纹，点击时从当前配置里读出命令；配置改过以后，旧卡片上的按钮会提示去最新的卡片上操作。
+- 会话空闲时点击立即发送。会话正在跑一轮、或刚输入的斜杠命令还没执行完时，点击会排队，等会话空闲再发。每个会话只排一条，后点的替换先点的；连点两下会执行两次，第二次等第一次执行完才发。排队只存在内存里，daemon 重启后丢失。
+- 一条命令要等 CLI 报告开始执行它、之后又回到输入框，或者它以失败结束，才算执行完。有两种情况，排队的点击可能在前一条命令执行完之前发出：一是这一轮还在跑时又输入了一条斜杠命令，CLI 先收下、等这一轮结束才执行；二是 CLI 把一条命令压了几秒以上才开始执行，比如前一条本地命令还没跑完。这时 CLI 里仍按顺序执行，只是前一条命令的输出会归到这次点击的回复里。
+- 排队期间会话换了对话、按钮配置变了、点击的人失去操作权限、或 CLI 没接收这条命令，就不再发送，并在会话里发一条说明。对话不变的原地重载（比如 `/restart`）不影响，重载完照常发送。
+- 命令会原样输入给 CLI：botmux 自己的命令（如 `/close`、`/restart`）不会被执行；会弹出选择框的命令（比如不带参数的 `/model`）会停在选择框里，请写上参数。
+- 只对 botmux 自己启动的本地 Claude Code 会话显示，接管的终端、远程后端和无头会话不显示。按钮和关闭会话一样需要操作权限。
+- 不配置就没有按钮，卡片和以前一样。
+- Advisor 有单独的开关，不用在这里配置，见下面的「Advisor 按钮」。
+
+### Advisor 按钮
+
+`claudeAdvisorButton` 打开后（Dashboard「实时卡片按钮」里的「Advisor 按钮」，或 `/botconfig set claudeAdvisorButton on`），Claude Code 会话的实时卡上多一个「🧠 Advisor」按钮，点一下等于在会话里输入 `/advisor <模型>`。模型用 `claudeAdvisorButtonModel` 设置，比如 `/botconfig set claudeAdvisorButtonModel fable`，默认 `opus`。默认关闭，不打开就没有这个按钮。
+
+- 按钮的发送、排队和权限规则和上面的命令按钮一样，不占 4 个名额。
+- Claude Code 回报 `Advisor set to <模型>` 后，按钮下面显示一行「🧠 Advisor 已开启：<模型>」。Claude Code 保存了选择但暂时不会用（比如当前主模型不支持 Advisor，或选的模型比主模型弱）时，这一行显示 Claude Code 自己的说明；命令被拒绝时（比如模型名写错）也显示 Claude Code 的原话，直到下一次 `/advisor`，Advisor 本身的设置不变；`/advisor off` 之后这一行消失。在飞书里手动发送的 `/advisor` 也会更新这一行；直接在终端里执行的（包括选择框）等卡片下次刷新时显示。
+- 这一行只反映本会话记录里执行过的 `/advisor`。Claude Code 会把 `/advisor` 的选择存成默认值，之后的新会话一开始就开着 Advisor，但卡片上没有这一行，在新会话里点一次按钮就会显示；会话里执行 `/clear` 之后这一行也会消失，Advisor 本身仍然开着。daemon 重启后等情况下，卡片从会话记录末尾往前找最近一次 `/advisor`，最多找 64 MB；对话很长、那之后又写了更多内容时，这一行会消失，再点一次按钮即可恢复。
+- 因为 `/advisor` 会改 Claude Code 的默认值，卡片上不提供「关闭 Advisor」按钮，需要时在会话里输入 `/advisor off`。
+
+### 改思考强度立即生效
+
+默认情况下，在实时卡上改 Claude Code 的思考强度只保存到本会话，下次重启或冷恢复时生效。打开 `claudeEffortApplyNow`（Dashboard「实时卡片按钮」里的「改思考强度立即生效」，或 `/botconfig set claudeEffortApplyNow on`）后，空闲会话选完就原地重载（`--resume`，对话保留），新强度马上用上。会话还有后台任务、已挂起、刚输入的命令还没执行完、或本来就是这个强度时，只保存不重载。会话正在跑一轮时和以前一样不接受修改，等这一轮结束再选。
+
 ### 其它卡片相关开关
 
 | 配置 | 作用 | 默认 |
