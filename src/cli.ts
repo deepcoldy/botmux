@@ -25018,6 +25018,14 @@ switch (command) {
     break;
   }
   case 'dashboard': await cmdDashboard(process.argv.slice(3)); break;
+  case 'token': {
+    if (isolatedCliProcess() || isSessionScopedCliProcess()) {
+      throw new Error('沙箱/会话内禁止管理宿主 API Token');
+    }
+    const { runApiTokenCommand } = await import('./cli/api-token-command.js');
+    process.exitCode = await runApiTokenCommand(process.argv.slice(3));
+    break;
+  }
   case 'bind': {
     // `botmux bind <code>` — 把本机绑定到中心化平台
     const { cmdBind } = await import('./platform/bind.js');
