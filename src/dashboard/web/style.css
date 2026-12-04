@@ -37533,3 +37533,48 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
 .dingtalk-facts dt { color: var(--muted); }
 .dingtalk-facts dd { margin: 0; overflow-wrap: anywhere; }
 .dingtalk-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; font: 12px/1.6 var(--mono); }
+
+/* Workspace AGENTS.md editor: native modal, shared controls and theme tokens. */
+.workspace-agents-entry { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+dialog.workspace-agents-dialog {
+  box-sizing: border-box;
+  width: min(900px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 20px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--modal-shadow);
+}
+dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; gap: 12px; }
+.workspace-agents-dialog::backdrop { background: var(--modal-backdrop); }
+.workspace-agents-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.workspace-agents-header h3 { margin: 0; display: flex; align-items: center; gap: 8px; }
+.workspace-agents-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: var(--mut); font-size: 12px; }
+.workspace-agents-path { font-family: var(--mono); }
+.workspace-agents-tabs { display: flex; gap: 8px; }
+.workspace-agents-tabs button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.workspace-agents-body { min-height: 180px; min-width: 0; overflow: auto; }
+.workspace-agents-body textarea {
+  display: block; box-sizing: border-box; width: 100%; height: min(48dvh, 440px); min-height: 180px;
+  resize: vertical; padding: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-lg);
+  background: var(--bg); color: var(--fg); font: 13px/1.65 var(--mono); tab-size: 2;
+}
+.workspace-agents-preview { min-height: min(48dvh, 440px); overflow-wrap: anywhere; line-height: 1.65; }
+.workspace-agents-preview pre { overflow: auto; padding: 12px; background: var(--bg); border-radius: var(--radius-lg); }
+.workspace-agents-preview table { max-width: 100%; border-collapse: collapse; }
+.workspace-agents-preview td, .workspace-agents-preview th { padding: 6px; border: 1px solid var(--border-soft); }
+.workspace-agents-status { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 12px; }
+.workspace-agents-count { margin-left: auto; color: var(--mut); }
+.workspace-agents-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.workspace-agents-tabs button, .workspace-agents-actions button {
+  height: var(--button-height); padding: 0 var(--button-padding-x); border-radius: var(--radius-full);
+}
+.workspace-agents-header .ui-refresh-button { width: 34px; min-width: 34px; height: 34px; padding: 0; border-radius: var(--radius-full); }
+.workspace-agents-actions button.primary { background: transparent; border: 1px solid var(--accent); color: var(--accent); }
+.workspace-agents-actions button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+@media (max-width: 600px) {
+  dialog.workspace-agents-dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); padding: 12px; }
+  .workspace-agents-body textarea { font-size: 16px; }
+}

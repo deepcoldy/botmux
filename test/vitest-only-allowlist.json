@@ -375,6 +375,8 @@
   "test/workflow-node-skills.test.ts",
   "test/workflow-v3-ephemeral-pool.test.ts",
   "test/working-dir-recovery.test.ts",
+  "test/workspace-agents-adversarial.test.ts",
+  "test/workspace-agents-followup-adversarial.test.ts",
   "test/workspace-recycle-session-group.test.ts",
   "test/zellij-server-pid-compiled.test.ts",
   "test/zero-prompt-relay-integration.test.ts",
