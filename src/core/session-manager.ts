@@ -1,3 +1,4 @@
+import { isDutyTurn } from '../utils/duty-turn.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
@@ -1738,7 +1739,18 @@ function buildNewTopicBlocks(
     }).filter(entry => entry.name === 'botmux-schedule');
     skillBlock = buildBuiltinSkillCatalogBlock(scheduleEntries, locale, { remoteRunner: true });
   } else if (!adapter.injectsSessionContext && adapter.skillsDir && !adapter.pluginDir) {
-    const mode = resolveSkillInjectionModeForApp(opts?.larkAppId);
+    const launchWrapperCli = (() => {
+      try {
+        const snapshot = sessionStore.getSession(sessionId)?.cliLaunchSnapshot;
+        // null is meaningful: /cli explicitly clears the bot's default wrapper.
+        return snapshot ? snapshot.wrapperCli : undefined;
+      } catch { return undefined; }
+    })();
+    const mode = resolveSkillInjectionModeForApp(opts?.larkAppId, {
+      cliId: effectiveCliId,
+      backendType: opts?.sessionBackendType,
+      wrapperCli: launchWrapperCli,
+    });
     if (mode === 'prompt') {
       // history/quoted/bots are fully covered by <botmux_routing>; send stays in
       // the catalog as a compact trigger for complex delivery and safety rules.
@@ -2284,7 +2296,7 @@ function buildFollowUpBlocks(
     // A native gateway's core: still no transport of its own, but the gateway
     // posts the reply into a chat people read, and the turn's <botmux_task> may
     // hand the model a delivery command — so not the program-only reminder.
-    const reminderKey = noTransport
+    const reminderKey = isDutyTurn(opts?.turnId) ? 'ai.followup.reminder_no_transport' : noTransport
       ? (isNativeGatewayCoreProcess() ? 'ai.followup.reminder_native_gateway' : 'ai.followup.reminder_no_transport')
       : hookMode
         ? 'ai.followup.reminder_hook'

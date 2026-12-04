@@ -287,6 +287,37 @@ describe('connector-api write routes', () => {
     expect(persisted.hideThinking).toBeUndefined();
   });
 
+  it('preserves server-side logging fields omitted by a connector editor', async () => {
+    const loggingPolicy = { storePayload: false, storeHeaders: false, retentionDays: 3 };
+    const send = (method: string, route: string, body: unknown) => fetch(`${baseUrl}${route}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const creation = await send('POST', '/api/connectors', {
+      name: 'Release reports',
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      loggingPolicy,
+    });
+    expect(creation.status).toBe(201);
+    const { connector } = await json(creation);
+    const path = `/api/connectors/${encodeURIComponent(connector.id)}`;
+    const renamed = await send('PUT', path, { name: 'Release alerts' });
+    expect(await json(renamed)).toMatchObject({ ok: true, connector: { name: 'Release alerts', loggingPolicy } });
+    const updated = await send('PUT', path, { loggingPolicy: { storePayload: true } });
+    expect(await json(updated)).toMatchObject({ ok: true, connector: { loggingPolicy: { ...loggingPolicy, storePayload: true } } });
+    const defaultCreation = await send('POST', '/api/connectors', {
+      name: 'Body logging disabled',
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      loggingPolicy: { storePayload: false },
+    });
+    expect(defaultCreation.status).toBe(201);
+    const defaults = await json(defaultCreation);
+    const inventory = await json(await fetch(`${baseUrl}/api/connectors`));
+    expect(inventory.connectors.find((row: { id: string }) => row.id === defaults.connector.id)?.loggingPolicy)
+      .toEqual({ storePayload: false, storeHeaders: true, retentionDays: 14 });
+  });
+
   it('creates a connector with a generated one-time secret, then lists it without plaintext', async () => {
     const res = await fetch(`${baseUrl}/api/connectors`, {
       method: 'POST',
