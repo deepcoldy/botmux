@@ -62,7 +62,7 @@
  *
  * Pure I/O. Attribution belongs in CodexBridgeQueue.
  */
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { CodexBridgeEvent } from './codex-transcript.js';
@@ -75,12 +75,57 @@ import { listProcessOpenFiles } from '../utils/process-open-files.js';
 
 
 const CHAT_ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const ALLOCATED_CHAT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const CURSOR_OPENING_ROW_MAX_BYTES = 512 * 1024;
 const CURSOR_STORE_DB_PATH_RE = new RegExp(`/\\.cursor/chats/[^/]+/(${CHAT_ID_RE})/store\\.db(-wal|-shm)?$`, 'i');
 
 /** Default `~/.cursor/projects` root. Overridable by callers (tests) so the
  *  scan doesn't depend on a real home directory. */
 export function cursorProjectsRoot(): string {
   return join(homedir(), '.cursor', 'projects');
+}
+
+export interface CursorTranscriptIdentity {
+  path: string;
+  device: number;
+  inode: number;
+}
+
+export function confirmCursorAllocatedTranscript(input: {
+  chatId: string;
+  workingDir: string;
+  openingInput: string;
+  projectsRoot?: string;
+}): CursorTranscriptIdentity | undefined {
+  if (!ALLOCATED_CHAT_ID_RE.test(input.chatId)) return undefined;
+  const expected = input.openingInput.replace(/\n{3,}/g, '\n\n').trim();
+  if (!expected) return undefined;
+  try {
+    const slug = realpathSync(input.workingDir).replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '');
+    const root = realpathSync(input.projectsRoot ?? cursorProjectsRoot());
+    const path = join(root, slug, 'agent-transcripts', input.chatId, `${input.chatId}.jsonl`);
+    if (!slug || realpathSync(path) !== path) return undefined;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return undefined;
+      const buffer = Buffer.alloc(Math.min(stat.size, CURSOR_OPENING_ROW_MAX_BYTES));
+      const data = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0));
+      const newline = data.indexOf(0x0a);
+      if (newline < 0) return undefined;
+      const first = eventFromLine(path, 0, parseJsonBytes(data.subarray(0, newline)), Date.now());
+      if (first?.kind !== 'user' || first.text !== expected) return undefined;
+      const current = lstatSync(path);
+      if (current.dev === stat.dev && current.ino === stat.ino && realpathSync(path) === path) {
+        return { path, device: stat.dev, inode: stat.ino };
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 /** Extract the chatId encoded in a Cursor store.db path of the shape
@@ -518,11 +563,15 @@ function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolea
  *  and drain run synchronously on the worker's event loop. The type check uses
  *  the OPENED fd, so there is no stat→open replacement window. Returns null
  *  (fd closed) for a FIFO / directory / device; open errors propagate. */
-function openRegularFile(path: string): { fd: number; size: number } | null {
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+function openRegularFile(path: string, identity?: CursorTranscriptIdentity): { fd: number; size: number } | null {
+  if (identity && identity.path !== path) return null;
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (identity ? constants.O_NOFOLLOW : 0));
   let st;
   try { st = fstatSync(fd); } catch (err) { closeSync(fd); throw err; }
-  if (!st.isFile()) { closeSync(fd); return null; }
+  if (!st.isFile() || (identity && (st.dev !== identity.device || st.ino !== identity.inode))) {
+    closeSync(fd);
+    return null;
+  }
   return { fd, size: st.size };
 }
 
@@ -539,7 +588,7 @@ function openRegularFile(path: string): { fd: number; size: number } | null {
 export function drainCursorTranscript(
   path: string,
   fromOffset: number,
-  opts: { adoptMode?: boolean } = {},
+  opts: { adoptMode?: boolean; identity?: CursorTranscriptIdentity } = {},
 ): CursorDrainResult {
   // Adopt sessions preserve the sentinel as ordinary content (see
   // stripCursorReasoningLeak); the adapter spec and the adopt attach preamble
@@ -554,7 +603,7 @@ export function drainCursorTranscript(
   // idle tick.)
   const unchanged: CursorDrainResult = { events: [], newOffset: fromOffset, pendingTail: '' };
   let file: { fd: number; size: number } | null;
-  try { file = openRegularFile(path); } catch { return unchanged; }
+  try { file = openRegularFile(path, opts.identity); } catch { return unchanged; }
   if (!file) return unchanged;
   let data: Buffer;
   try {
