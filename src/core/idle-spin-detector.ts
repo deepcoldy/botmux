@@ -169,6 +169,16 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     }
   }
 
+  function recheckChildlessCli(ds: DaemonSession): boolean {
+    const target = targetFor(ds.session.sessionId, ds);
+    // An out-of-band child can appear while the mutation waits or between
+    // candidates without changing the daemon's idle state.
+    const counts = deps.sampler.liveCliChildren([target], target.attestation ? undefined : readMarkers());
+    if (counts.get(target.sessionId) === 0) return true;
+    streaks.delete(target.sessionId);
+    return false;
+  }
+
   async function tick(config: ResolvedIdleSpinSuspendConfig): Promise<IdleSpinTickResult> {
     if (!config.enabled) {
       streaks.clear();
@@ -283,6 +293,11 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
         now: at,
         reason: 'idle_spin',
         maxCandidates: config.maxSuspendsPerSample,
+        recheckBeforeSuspend: ds => {
+          const childless = recheckChildlessCli(ds);
+          if (!childless) busyChildren += 1;
+          return childless;
+        },
         ...(deps.mutationAcquireTimeoutMs !== undefined
           ? { mutationAcquireTimeoutMs: deps.mutationAcquireTimeoutMs }
           : {}),
@@ -352,6 +367,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
         now: now(),
         reason: 'host_pressure',
         maxCandidates: config.hostPressure.maxSuspendsPerPass,
+        recheckBeforeSuspend: recheckChildlessCli,
         ...(deps.mutationAcquireTimeoutMs !== undefined
           ? { mutationAcquireTimeoutMs: deps.mutationAcquireTimeoutMs }
           : {}),
