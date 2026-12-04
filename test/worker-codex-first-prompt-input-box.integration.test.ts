@@ -239,6 +239,20 @@ const activationAcked = (messages: WorkerToDaemon[], token: string) =>
 const tmuxVersions = [['modern tmux', false], ['legacy tmux', true]] as const;
 
 describe('Codex first-prompt input-box readiness', () => {
+  it.skipIf(!tmuxAvailable)('delivers the opening and follow-up once with the Codex 0.174 composer divider', async () => {
+    const divider = '─'.repeat(160);
+    const header = HEADER.replace('v0.166.0', 'v0.174.0');
+    const ready = `${header}  permissions: YOLO mode\r\n\r\n${divider}\r\n› Ask Codex to do anything\r\n${divider}\r\n  custom-model · /tmp/work\r\n  ← for agents · ? for shortcuts\x1b[7;3H`;
+    await withWorker({ steps: [0, 200, 500].map(atMs => ({ atMs, frame: ready })) }, async h => {
+      await h.waitFor(() => committed(h.messages, 'om_first'), 15_000);
+      expect(pasted(h.input(), 'first-prompt')).toBe(1);
+      h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
+      await h.waitFor(() => committed(h.messages, 'om_second'), 15_000);
+      expect(pasted(h.input(), 'follow-up')).toBe(1);
+      expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+    });
+  }, 45_000);
+
   concurrentBatch('batch 1: soft timeout delivers pre-pipe box', () => {
     for (const [label, legacyTmux] of tmuxVersions) {
       it.skipIf(!tmuxAvailable).concurrent(`${label}: delivers at the soft timeout when the input box was drawn before the output pipe attached`, async () => {

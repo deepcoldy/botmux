@@ -8,6 +8,8 @@ import {
   refreshCodexTerminalSession,
   codexTerminalSessionIsBound,
   bindCodexSessionFromCorrelatedInput,
+  codexNativeComposerState,
+  codexNativeFooterRows,
 } from '../src/services/codex-terminal-session.js';
 
 vi.mock('../src/services/codex-transcript.js', () => ({ findCodexRolloutSetByPid: vi.fn() }));
@@ -33,6 +35,30 @@ function terminal(id = sid) {
 afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); });
 
 describe('Codex terminal session identity', () => {
+  it.each([30, 160])('accepts the Codex 0.174 composer divider at width %s', (width) => {
+    const divider = '─'.repeat(width);
+    for (const footer of ['  gpt-6.2-astra xhigh · ~', '  gpt-6.2-astra xhigh · ~\n  ← for agents · ? for shortcuts  ⚠ 3 warnings · f2 to view']) {
+      const state = {
+        viewport: `${divider}\n› Ask Codex to do anything\n${divider}\n${footer}\n`,
+        cursor: { x: 2, y: 1 },
+      };
+      expect(codexNativeComposerState(state)).toBe('empty');
+      expect(codexNativeFooterRows([divider, ...footer.split('\n')])).toBe(footer.split('\n').map(row => row.trim()).join('\n'));
+      expect(codexNativeComposerState({ ...state, viewport: state.viewport.replace('Ask Codex to do anything', 'unsubmitted draft') })).toBe('unknown');
+      expect(codexNativeComposerState({ ...state, cursor: { x: 7, y: 1 } })).toBe('draft');
+    }
+  });
+
+  it.each(['─'.repeat(160), 'unexpected continuation'])('refuses extra content after the Codex composer divider: %s', (extra) => {
+    const divider = '─'.repeat(160);
+    const state = {
+      viewport: `› Ask Codex to do anything\n${divider}\n${extra}\n  gpt-6.2-astra xhigh · ~\n  ← for agents · ? for shortcuts`,
+      cursor: { x: 2, y: 0 },
+    };
+    expect(codexNativeComposerState(state)).toBe('unknown');
+    expect(codexNativeFooterRows([divider, extra, '  gpt-6.2-astra xhigh · ~', '  ← for agents · ? for shortcuts'])).toBeUndefined();
+  });
+
   it('uses the submitted ZMX handle when the worker checks correlated ownership without readable fds', () => {
     // Execute both real worker functions, rather than reimplementing their
     // handle selection here. Replacing the worker's wrapped lookup with the

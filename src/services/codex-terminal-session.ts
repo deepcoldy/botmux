@@ -81,6 +81,8 @@ export function codexEmptyComposerFooter(
   if (!nativeGhostText || state.cursor.x !== (prompt[1]?.length ?? 0) + 2) return undefined;
   // Match native state rows, not words inside transcript prose or tool output.
   const below = lines.slice(state.cursor.y + 1);
+  // Codex 0.174 draws a divider immediately below the composer.
+  if (/^\s*─+\s*$/.test(below[0] ?? '')) below.shift();
   // Both layouts are native: an inline status/hints row, or a separate status
   // row followed by hints. Stay in the adjacent footer band, never scrollback.
   const footer = below.slice(0, 4).filter(row => row.trim());
@@ -118,6 +120,7 @@ function emptyComposerFooter(terminal: PtyHandle): string | undefined {
 
 /** Validate the native one/two-row footer after the caller bounds its location. */
 export function codexNativeFooterRows(footer: string[]): string | undefined {
+  if (/^\s*─+\s*$/.test(footer[0] ?? '')) footer = footer.slice(1);
   if (footer.length < 1 || footer.length > 2) return undefined;
   if (footer.some(row => /^\s*(?:press\s+)?enter\b[^\r\n]*\besc\b/i.test(row)
     || /^\s*enter\s+submit\s*\|\s*esc\s+back\s*$/i.test(row))) return undefined;
