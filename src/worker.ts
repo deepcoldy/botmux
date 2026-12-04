@@ -8206,8 +8206,13 @@ function traexDimComposerAllowsDelivery(): boolean {
   const target = backend;
   if (!target?.captureViewportCells || !target.captureInputState) return false;
   try {
-    const cells = target.captureViewportCells();
+    // Read the plain text first and the style-bearing cells last. Accepting a
+    // ghost suggestion with Tab leaves the text identical but changes its
+    // style from dim to normal; if the cells were captured first, a Tab landing
+    // in the gap would pair stale dim cells with the current plain text and
+    // mask a real draft. The fresher style snapshot must carry the decision.
     const plain = target.captureInputState()?.viewport;
+    const cells = target.captureViewportCells();
     if (!cells || !plain?.trim()) return false;
     return traexDimSuggestionMasksDraft(plain, cells);
   } catch {

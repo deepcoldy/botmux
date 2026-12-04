@@ -856,4 +856,30 @@ describe('TRAE dim ghost suggestion opens the hard delivery gate', () => {
     expect(h.scope.pendingMessages).toHaveLength(0);
     expect(h.backend.write).not.toHaveBeenCalled();
   });
+
+  it('fails closed when Tab accepts the ghost between the two helper captures (same text, dim to normal)', () => {
+    // Accepting a ghost suggestion with Tab keeps the exact text and only
+    // changes the cell style dim -> normal. The helper takes two separate
+    // backend snapshots; model the Tab landing in the gap by serving the
+    // FIRST helper capture as stale dim cells and the SECOND as fresh normal
+    // cells (the plain text is identical on both reads). Reading cells first
+    // lets the stale dim snapshot decide and wrongly opens the gate; reading
+    // plain first and cells last makes the fresh normal cells decide and hold.
+    const h = inputHarness('traex', plainComposer);
+    let captureOrder = 0;
+    const raceBackend = {
+      write: vi.fn(),
+      captureInputState: vi.fn(() => {
+        captureOrder += 1;
+        return { viewport: plainComposer, cursor: undefined };
+      }),
+      captureViewportCells: vi.fn(() => {
+        const n = captureOrder;
+        captureOrder += 1;
+        return parseCapturedScreenRows(n === 0 ? dimAnsi : plainComposer);
+      }),
+    };
+    Object.assign(h.scope, { backend: raceBackend });
+    expect(h.scope.traexDimComposerAllowsDelivery()).toBe(false);
+  });
 });
