@@ -24979,6 +24979,18 @@ switch (command) {
     }
     break;
   }
+  case 'replicas': {
+    try {
+      const { runDurableReplicasCommand } = await import('./cli/durable-replicas.js');
+      process.exitCode = await runDurableReplicasCommand(process.argv.slice(3), {
+        isBlockedInSession: isolatedCliProcess() || isSessionScopedCliProcess(),
+      });
+    } catch (error) {
+      console.error(`botmux replicas: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 2;
+    }
+    break;
+  }
   case 'codex-instances': {
     const { runCodexInstancesCommand } = await import('./cli/codex-instances.js');
     await runCodexInstancesCommand(process.argv.slice(3));
