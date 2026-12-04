@@ -82,7 +82,7 @@ function harness(cliId = 'pi', backendType = 'pty') {
     applyWorkerLaunchModel: vi.fn(), respawnConfigPatchFromMessage: vi.fn(() => ({})),
     applyRespawnConfigPatch: vi.fn(), isOrdinaryImTurnId,
     activeTurnBlocks: () => false,
-    activeTurnAuthority: { snapshot: () => undefined, beginTurn: vi.fn() },
+    activeTurnAuthority: { snapshot: () => undefined, beginTurn: vi.fn(), identity: () => ({}) },
     usageLimitTracker: { beginTurn: () => 0 },
     currentUsageLimitSnapshot: () => ({}),
     rememberTurnLinkRefMode: vi.fn(),
@@ -432,7 +432,7 @@ function exitHarness(cliId = 'pi') {
     codexAppTurnLiveness: { clear: vi.fn() }, codexAppReadyAuthority: { reset: vi.fn() },
     recentTerminalLogTail: () => '', postRejectedArgumentHint: vi.fn(), canParkCrashDiagnostic: () => false,
     revokePromptReadiness: () => { h.scope.isPromptReady = false; },
-    setCaptureIdentity: vi.fn(), retiredTurnIds: new Set(), activeTurnAuthority: { clear: vi.fn() },
+    setCaptureIdentity: vi.fn(), retiredTurnIds: new Set(), activeTurnAuthority: { clear: vi.fn(), identity: () => ({}) },
     // The locally-built exit-callback proxy (loadBackendExit) resolves only
     // explicit scope keys; spawnCliBody's exit path now resets the tracker.
     traexNativeContinuation: new TraexNativeContinuationTracker(),

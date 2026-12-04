@@ -1,4 +1,5 @@
 import type { TurnSpeaker } from './turn-speakers.js';
+import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
   CodexAppTurnInput,
@@ -1253,7 +1254,18 @@ export interface DaemonSession {
   frozenCards?: Map<string, FrozenCard>;  // nonce → FrozenCard (historical cards' cached state for toggle)
   /** Wait Mode / HTTP Sync integration: pending Promise handlers for synchronous
    *  webhook triggers waiting for a response in this session. Key is turnId. */
-  pendingWaitPromises?: Map<string, { resolve: (text: string) => void; reject?: (err: Error) => void; createdAt?: number }>;
+  pendingWaitPromises?: Map<string, {
+    resolve: (text: string) => void;
+    reject?: (err: Error) => void;
+    createdAt?: number;
+    /** Duty turns arm their response budget when the worker actually starts
+     *  them, not while they sit behind another turn in the queue. */
+    start?: () => void;
+    started?: boolean;
+    /** The synchronous caller timed out, but the exact duty turn is still live;
+     *  resolve/reject now persist its late outcome instead of answering HTTP. */
+    expired?: boolean;
+  }>;
   /** Bounded HTTP terminal tombstones: late outputs cannot fall through to IM. */
   settledHttpTerminalTurns?: Set<string>;
   /** Codex recovery (runtime only): failure codes the current logical turn's
@@ -1365,6 +1377,12 @@ export interface DaemonSession {
    *  first. Prompt-context claims evaluate them together with the managed
    *  origin and only consume a globally unique match. */
   typeAheadPromptTurnIds?: string[];
+  /** Current physical write identity per queued turn. A new pre-write token
+   * invalidates the previous token's delivery receipt, even for the same turn. */
+  typeAheadWriteIdByTurnId?: Map<string, string>;
+  /** Actual completed-write evidence for the queued turns above. In-memory only;
+   * absence means Pending even when a pre-write queue observation exists. */
+  typeAheadDeliveryByTurnId?: Map<string, TypeAheadDeliveryReceipt>;
   /** Worker-reported identity storage decision for the CURRENT worker
    *  generation. Only the worker knows the effective spawn shape (the
    *  BOTMUX_SANDBOX override, remote-backend bypass, whether bwrap/Seatbelt

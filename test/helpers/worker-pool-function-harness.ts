@@ -26,6 +26,8 @@ import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSe
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
 import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
+import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -75,6 +77,13 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     return scope[key] ??= WORKER_POOL_WEAK_CONTAINERS[key]();
   }
   if (key === 'randomUUID') return randomUUID;
+  if (key === 'isDutyTurn') return isDutyTurn;
+  if (key === 'dutyStreamingCardSuppressed') return dutyStreamingCardSuppressed;
+  if (key === 'recordLateGuidanceFinal') return recordLateGuidanceFinal;
+  if (key === 'recordLateGuidanceFailure') return recordLateGuidanceFailure;
+  if (key === 'recordGuidanceSteerSuccessor') return recordGuidanceSteerSuccessor;
+  if (key === 'recordSteeredGuidanceFinal') return recordSteeredGuidanceFinal;
+  if (key === 'recordSteeredGuidanceFailure') return recordSteeredGuidanceFailure;
   if (key === 'traexRuntimeDeferredNotice') return scope[key] ??= new Map();
   if (key === 'getDaemonBootId') return scope[key] ??= () => 'worker-pool-test-boot';
   if (key === 'controllerForSession') return controllerForSession;
@@ -129,6 +138,12 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   if (key === 'collectSessionTurnGarbage') return () => {};
+  // The sliced legacy message handler fans presentation-only waiting updates
+  // (Dashboard patch + card repaint) through this module-local function. Slice
+  // harnesses exercise contract/admission boundaries; the fan-out itself is
+  // covered by test/background-wait-card.test.ts against the real handler.
+  if (key === 'publishWaitingStateChange') return () => {};
+  // #4450 auto-title poller / title-patch seams for sliced worker-pool handlers.
   if (key === 'cliAutoTitlePoller') return scope[key] ??= { trigger: () => {}, dispose: () => {} };
   if (key === 'scheduleStreamingCardTitlePatch') return scope[key] ??= () => false;
   if (typeof key === 'string' && ['canForkRegisteredSession', 'ownsCodexAppFinalDelivery', 'completeWorkerOrdinaryImDelivery',
@@ -136,10 +151,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',
     'recordLaunchModel', 'assistantLiveInputAdmission', 'assistantTransferInputDeliveryAllowed',
     'releaseHeldCotMessage', 'isReplayOfHeldCotTerminal', 'isSynthesizedBackgroundTurnId', 'finalizeOrHoldCotMessage',
-    'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage',
+    'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
-    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding'].includes(key)) {
+    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'rejectDutyWaiter'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];

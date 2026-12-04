@@ -35,8 +35,13 @@ const defaultDeps: DashboardLarkClientDeps = {
   hotReloadConfig: hotReloadBotConfigSnapshot,
 };
 
+function clientAssertionIdentity(config: Pick<BotConfig, 'clientAssertion'>): string {
+  return JSON.stringify(config.clientAssertion ?? null);
+}
+
 function sameTransportIdentity(current: BotConfig, next: BotConfig): boolean {
   return current.larkAppSecret === next.larkAppSecret
+    && clientAssertionIdentity(current) === clientAssertionIdentity(next)
     && normalizeBrand(current.brand) === normalizeBrand(next.brand)
     && (current.apiOnly === true) === (next.apiOnly === true);
 }
@@ -62,8 +67,8 @@ export function ensureDashboardLarkClient(
     const config = JSON.parse(JSON.stringify(configured)) as BotConfig;
     // loadBotConfigs validates this too. Keep the local guard so alternate config
     // sources cannot make the SDK constructor fail after a stale client was used.
-    if (config.apiOnly !== true && !config.larkAppSecret) {
-      throw new Error(`Bot ${larkAppId} has no Feishu app secret`);
+    if (config.apiOnly !== true && !config.larkAppSecret && !config.clientAssertion) {
+      throw new Error(`Bot ${larkAppId} has no Feishu app secret or clientAssertion`);
     }
 
     let current: ReturnType<typeof getBot> | undefined;

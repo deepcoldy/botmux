@@ -165,3 +165,27 @@ describe('resolveSessionTranscriptPath — scratch view', () => {
       .toEqual({ path: transcript, kind: 'claude', writableTreeRoot: merged });
   });
 });
+
+
+it('finds a Pi transcript in the profile directory saved by its worker', () => {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-pi-saved-profile-'));
+  const previous = config.session.dataDir;
+  try {
+    config.session.dataDir = root;
+    const sessionId = '11111111-1111-4111-8111-111111111111';
+    const cliSessionId = '22222222-2222-4222-8222-222222222222';
+    const profile = join(root, 'pi-profile');
+    mkdirSync(join(root, 'sessions'), { recursive: true });
+    mkdirSync(profile);
+    writeFileSync(join(root, 'sessions', sessionId + '.pi-transcript-dir'), JSON.stringify(profile));
+    const path = join(profile, `2026-12-03T01-00-00-000Z_${cliSessionId}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: 'session', id: cliSessionId, cwd: root }) + '\n');
+
+    expect(resolveSessionTranscriptPath({ cliId: 'pi', sessionId, cliSessionId, cwd: root }))
+      .toEqual({ kind: 'pi', path });
+  } finally {
+    config.session.dataDir = previous;
+    __resetTranscriptResolverCacheForTest();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

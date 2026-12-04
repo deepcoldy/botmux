@@ -16,13 +16,17 @@ import { findCursorTranscriptByChatId } from './cursor-transcript.js';
 import { resolveAntigravityTranscriptPath } from './antigravity-transcript.js';
 import { antigravitySessionStateDir } from './antigravity-acp-state.js';
 import { findTraexRolloutBySessionId, findTraexSessionIdByBotmuxSessionId } from './traex-transcript.js';
-import { findPiTranscriptBySessionId } from './pi-transcript.js';
+import { findPiTranscriptBySessionId, piPreviousTranscriptDir } from './pi-transcript.js';
 import { findGrokUpdatesBySessionId } from './grok-transcript.js';
 import { findKimiWireBySessionId, findKimiWireForBotmuxSession, kimiSessionIndexStamp } from './kimi-transcript.js';
 import { isKimiSessionId } from '../adapters/cli/kimi-session.js';
 import { minimaxDataDirForBot } from './minimax-paths.js';
 import { atomcodeDataDir } from './atomcode-models.js';
-import { findAtomcodeSessionIndexPath, normalizeAtomcodeNativeSessionId } from './atomcode-usage.js';
+import {
+  __resetAtomcodeUsageCacheForTest,
+  findAtomcodeSessionIndexPath,
+  normalizeAtomcodeNativeSessionId,
+} from './atomcode-usage.js';
 import { getBot } from '../bot-registry.js';
 import { botOneShotEnv, resolveSessionEnv } from '../core/session-env-resolve.js';
 import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
@@ -67,6 +71,8 @@ export interface TranscriptPathQuery {
   sessionId: string;
   cliSessionId?: string;
   cwd?: string;
+  /** Host-side TraeX profile for the selected worker, when it differs from the daemon. */
+  traeHome?: string;
   /** Owning bot's Lark app id. Enables the BOT_HOME fallback for sandboxed
    *  (CLI-data-redirected) bots whose transcripts live under
    *  `<botmuxHome>/bots/<appId>/claude` instead of the global data dir. */
@@ -132,6 +138,7 @@ const CODEX_PATH_HIT_TTL_MS = 5_000;
 
 export function __resetTranscriptResolverCacheForTest(): void {
   sessionPathCache.clear();
+  __resetAtomcodeUsageCacheForTest();
 }
 
 /** Memoize a transcript-path lookup. `hitTtlMs === null` means a found path
@@ -327,10 +334,12 @@ function atomcodeIndexInRoot(
   const lookup = () => findAtomcodeSessionIndexPath(dataDir, nativeId, cwd);
   const validMtime = (candidate: string | null) => noFollowRegularFileMtime(root, candidate);
   let path = cachedTranscriptPathLookup(key, null, lookup, { retryMiss: fresh, refreshHit: fresh });
-  if (path && validMtime(path) === null) {
+  let mtime = validMtime(path);
+  if (path && mtime === null) {
     path = cachedTranscriptPathLookup(key, null, lookup, { refreshHit: true, retryMiss: true });
+    mtime = validMtime(path);
   }
-  return validMtime(path) === null ? null : path;
+  return mtime === null ? null : path;
 }
 
 /** The root of the CLI-writable tree `path` runs through, if any: for a
@@ -698,12 +707,13 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return path ? { path, kind: 'cursor' } : null;
     }
     case 'traex': {
-      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}`, null, () => {
+      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${q.traeHome ?? ''}`, null, () => {
         const mappedSid = q.cliSessionId
           ? undefined
           : findTraexSessionIdByBotmuxSessionId(q.sessionId);
         const traexSid = q.cliSessionId || mappedSid || q.sessionId;
-        return foundWrap(findTraexRolloutBySessionId(traexSid), v);
+        const rollout = findTraexRolloutBySessionId(traexSid, q.traeHome && v(q.traeHome));
+        return q.traeHome ? rollout ?? null : foundWrap(rollout, v);
       }, { retryMiss: q.fresh, refreshHit: q.fresh });
       return path ? { path, kind: 'traex' } : null;
     }
@@ -743,7 +753,9 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return path ? { path, kind: 'kimi' } : null;
     }
     case 'pi': {
-      const path = cachedTranscriptPathLookup(`pi:${sid}:${q.cwd ?? ''}`, null, () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd), v), { retryMiss: q.fresh });
+      const nativeDir = piPreviousTranscriptDir(config.session.dataDir, q.sessionId);
+      const path = cachedTranscriptPathLookup(`pi:${sid}:${q.cwd ?? ''}:${nativeDir ?? ''}`, null,
+        () => foundWrap(findPiTranscriptBySessionId(sid, q.cwd, undefined, nativeDir), v), { retryMiss: q.fresh });
       return path ? { path, kind: 'pi' } : null;
     }
     case 'antigravity': {
