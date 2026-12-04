@@ -209,6 +209,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.cliIdentityMode.actor',
     'botDefaults.cliIdentityMode.mixed',
     'botDefaults.bytedcliPolicyTitle',
+    'botDefaults.bytedcliPolicySearch',
     'botDefaults.triggerUserAuthSource',
     'botDefaults.triggerUserAuthSourceDefault',
     'botDefaults.triggerUserAuthDelegateOnMention',
