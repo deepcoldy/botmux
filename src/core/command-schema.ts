@@ -82,6 +82,8 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: '/status', sessionPolicy: 'default', help: ['help.status'] },
   { name: '/models', sessionPolicy: 'sessionless', help: ['help.models'] },
   { name: '/modelpin', sessionPolicy: 'existingOnly', help: ['help.modelpin'] },
+  { name: '/tag', sessionPolicy: 'existingOnly', help: ['help.tag'],
+    notes: '查询、重发或清空当前会话的归属卡；绝不预建 worker:null 会话' },
   { name: '/retry', sessionPolicy: 'default', help: ['help.retry'] },
   {
     name: '/rewind', sessionPolicy: 'existingOnly', help: ['help.rewind'],

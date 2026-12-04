@@ -21,7 +21,7 @@ import { localeForBot, t, type Locale } from '../i18n/index.js';
 import { buildSessionTagCard } from '../im/lark/card-builder.js';
 import { MessageUpdateExpiredError, MessageWithdrawnError, updateMessage } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
-import { runJsonStdinCommand } from './hook-runner.js';
+import { runJsonStdinCommand, waitForProcessGroupGone } from './hook-runner.js';
 import * as sessionStore from './session-store.js';
 import {
   SESSION_TAG_CHILD_ACTION,
@@ -34,6 +34,7 @@ import {
   type SessionTagConfig,
   type SessionTagOption,
   type SessionTagOptions,
+  type SessionTagReadSnapshot,
   type SessionTagSelection,
   type SessionTagState,
   type SessionTagToggle,
@@ -238,6 +239,9 @@ export interface SessionTagSubmitEnv {
   /** 原地更新卡片（显示 同步中 / 已同步 / 同步失败）。 */
   patchCard: (larkAppId: string, messageId: string, cardJson: string) => Promise<unknown>;
   sleep: (ms: number) => Promise<void>;
+  /** Test seam: wait for a quarantined process group to exit. Production uses
+   *  the hook-runner group-gone poller. */
+  waitGroupGone?: (pgid: number) => Promise<boolean>;
 }
 
 const defaultSubmitEnv: SessionTagSubmitEnv = {
@@ -258,6 +262,9 @@ interface SubmitJob {
   payload: Record<string, unknown> & { event: string };
   timeoutMs: number;
   env: SessionTagSubmitEnv;
+  /** Invoked once after this job's settlement (delivery conclusion is durable).
+   *  Used by command-driven clears that must only report success after delivery. */
+  onSettled?: (outcome: 'ok' | 'failed' | 'superseded') => void;
   /** Set while this job is queued for a global submit slot. */
   slotWaiter?: SubmitSlotWaiter;
   /** A superseded job handed its already-acquired slot to this one. */
@@ -344,12 +351,23 @@ function cancelSubmitSlotWaiter(waiter: SubmitSlotWaiter | undefined): void {
  */
 const submitLanes = new Map<string, SubmitLane>();
 
+/**
+ * Session-level quarantine: sessionId → pgid of a submit command's process
+ * group that survived SIGKILL+cap. After the degraded lane is torn down, a
+ * later click creates a fresh lane; its run waits here until the group is
+ * observed gone, so the new provider write cannot race the still-writing old
+ * group. This is best-effort isolation for manual re-clicks within a single
+ * daemon lifetime: a daemon restart clears the map, so it is not a cross-restart
+ * guarantee (payload seq dedupe is the backstop). The entry is removed once the
+ * group exits.
+ */
+const groupQuarantine = new Map<string, number>();
+
 /** Read the pending job through a call so TypeScript does not narrow it to
  *  `never` across an `await` that can enqueue a newer job. */
 function pendingSubmitJob(lane: SubmitLane): SubmitJob | undefined {
   return lane.pending;
 }
-
 function enqueueSubmit(job: SubmitJob): void {
   const lane = submitLanes.get(job.sessionId);
   if (lane) {
@@ -377,6 +395,45 @@ function enqueueSubmit(job: SubmitJob): void {
   void drainSubmitLane(fresh);
 }
 
+/**
+ * A submit's process group survived SIGKILL, so this lane must not start any
+ * later provider run. Settle the newest selection as failed (never delivered),
+ * draining clicks that land while persisting, then let the caller tear the lane
+ * down. The session quarantine entry is intentionally left in place.
+ */
+async function failDrainQuarantinedLane(lane: SubmitLane, job: SubmitJob, sessionId: string): Promise<void> {
+  // When the helper drains a queued newer job instead of the lane's running job
+  // (e.g. a command-driven `/tag clear` whose group survived), the running job's
+  // own onSettled would otherwise never fire and the command would wait out its
+  // full timeout (P3 review 6174337617). Notify it once with the failure outcome.
+  let runningNotified = false;
+  const notifyRunning = (): void => {
+    if (!runningNotified) {
+      runningNotified = true;
+      job.onSettled?.('failed');
+    }
+  };
+  for (;;) {
+    const queued = lane.pending;
+    lane.pending = undefined;
+    const isRunningJob = !queued;
+    const settleJob = { ...(queued ?? job), env: queued?.env ?? job.env };
+    // A slot handed over by a superseded run is never going to be used by this
+    // lane; return it before settling so the global concurrency budget does not
+    // leak (the pending job may have inherited it just before the degradation).
+    if (settleJob.slotHeld) {
+      settleJob.slotHeld = false;
+      releaseSubmitSlot();
+    }
+    const latestSeq = settleJob.env.resolve(sessionId)?.sessionTag?.seq ?? queued?.seq ?? job.seq;
+    await settleSubmit({ ...settleJob, seq: latestSeq }, 'failed');
+    settleJob.onSettled?.('failed');
+    if (isRunningJob) runningNotified = true;
+    else notifyRunning();
+    if (!lane.pending) return;
+  }
+}
+
 async function drainSubmitLane(lane: SubmitLane): Promise<void> {
   const sessionId = lane.running.sessionId;
   const tag = `[session-tag:${sessionId.slice(0, 8)}]`;
@@ -384,7 +441,26 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
   try {
     for (;;) {
       const job = lane.running;
+      // Session quarantine gate: a previous submit's group survived SIGKILL.
+      // Wait for exit evidence before any new provider run for this session.
+      const quarantinedPgid = groupQuarantine.get(sessionId);
+      if (quarantinedPgid !== undefined) {
+        const waitGone = job.env.waitGroupGone ?? waitForProcessGroupGone;
+        const gone = await waitGone(quarantinedPgid);
+        if (gone) {
+          groupQuarantine.delete(sessionId);
+        } else {
+          // The group is still unkillable after the bounded wait: do not race
+          // it. Fail-drain the newest selection (including clicks that landed
+          // during the wait) and tear the lane down; the quarantine entry stays
+          // so the next click retries the exit wait.
+          logger.warn(`${tag} quarantined group ${quarantinedPgid} still alive; failing queued selection without starting`);
+          await failDrainQuarantinedLane(lane, job, sessionId);
+          break;
+        }
+      }
       let ok = false;
+      let groupStillAlive = false;
       if (job.slotHeld) {
         job.slotHeld = false;
         holdingSlot = true;
@@ -415,6 +491,15 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
             settleAfterExit: true,
           });
           ok = result.ok;
+          if (result.processGroupStillAlive) {
+            // The timed-out command survived SIGKILL and may still be writing.
+            // Retrying would race that write; mark the degraded guarantee and
+            // stop the lane below so a queued newer job never starts against it.
+            groupStillAlive = true;
+            if (result.processGroupId !== undefined) groupQuarantine.set(sessionId, result.processGroupId);
+            logger.warn(`${tag} submit #${job.seq} left its process group alive after SIGKILL; lane stops without advancing`);
+            break;
+          }
           if (!ok) logger.warn(`${tag} submit #${job.seq} attempt ${attempt} failed: ${result.error ?? `code=${result.code}`}`);
         } catch (err) {
           logger.warn(`${tag} submit #${job.seq} attempt ${attempt} crashed: ${err instanceof Error ? err.message : String(err)}`);
@@ -442,8 +527,18 @@ async function drainSubmitLane(lane: SubmitLane): Promise<void> {
         else releaseSubmitSlot();
         holdingSlot = false;
       }
+      if (groupStillAlive) {
+        // The old group may still be writing, so this lane must not start any
+        // queued job. Fail-drain the newest selection instead (never mark it
+        // delivered) and stop this lane.
+        await failDrainQuarantinedLane(lane, job, sessionId);
+        break;
+      }
       // 被更新的改动取代时不算失败：接着跑的那条会给出结论。
-      await settleSubmit(job, ok ? 'ok' : pendingSubmitJob(lane) ? 'superseded' : 'failed');
+      const pendingBeforeSettle = pendingSubmitJob(lane);
+      const outcome: 'ok' | 'failed' | 'superseded' = ok ? 'ok' : pendingBeforeSettle ? 'superseded' : 'failed';
+      await settleSubmit(job, outcome);
+      job.onSettled?.(outcome);
       const pending = pendingSubmitJob(lane);
       if (!pending) break;
       lane.running = pending;
@@ -687,7 +782,7 @@ async function settleSubmit(job: SubmitJob, outcome: 'ok' | 'failed' | 'supersed
 
 function submitJobFor(
   session: Session, state: SessionTagState, cfg: SessionTagConfig, env: SessionTagSubmitEnv,
-  priority: SubmitJob['priority'], workingDir: string,
+  priority: SubmitJob['priority'], workingDirOverride?: string,
 ): SubmitJob {
   return {
     priority,
@@ -695,10 +790,11 @@ function submitJobFor(
     nonce: state.nonce,
     seq: state.seq,
     command: cfg.submitCommand,
-    payload: buildSessionTagPayload('submit', session, workingDir, {
-      selection: state.selection,
-      seq: state.seq,
-    }),
+    payload: buildSessionTagPayload('submit', session,
+      state.workingDir || session.workingDir || workingDirOverride || '', {
+        selection: state.selection,
+        seq: state.seq,
+      }),
     timeoutMs: cfg.timeoutMs ?? SESSION_TAG_DEFAULT_TIMEOUT_MS,
     env,
   };
@@ -736,7 +832,9 @@ export function resubmitPendingSessionTag(
     if (state.cardSyncPending) requestCardPatch(session.sessionId, env);
     return false;
   }
-  const resolvedWorkingDir = (workingDir ?? (s => s.workingDir ?? ''))(session);
+  // Snapshot (new cards) > pinned raw workingDir > daemon/bot default ladder
+  // resolver (restore of pre-snapshot states) > empty.
+  const resolvedWorkingDir = state.workingDir || session.workingDir || workingDir?.(session) || '';
   logger.info(`[session-tag:${session.sessionId.slice(0, 8)}] resubmitting #${state.seq} (last delivered #${state.submittedSeq ?? 0})`);
   enqueueSubmit(submitJobFor(session, state, cfg, env, 'backlog', resolvedWorkingDir));
   return true;
@@ -800,9 +898,20 @@ export async function offerSessionTagOnSpawn(
   try {
     const cfg = deps.getConfig(ds.larkAppId);
     if (!cfg) return;
+    // Resolve the effective working dir once per spawn; options payload and the
+    // persisted tag snapshot (used by every submit/restore payload) share it.
+    const resolvedWorkingDir = opts.workingDir();
     const existing = session.sessionTag;
     const staleDraft = !!existing && existing.messageId === '' && !inFlight.has(sessionId);
     if (existing && !staleDraft) {
+      // Backfill the snapshot for states created before workingDir was stored so
+      // restore/backlog submits use the same resolved source as options.
+      if (!existing.workingDir && resolvedWorkingDir) {
+        existing.workingDir = resolvedWorkingDir;
+        try { deps.persist(session); } catch (err) {
+          logger.warn(`${tag} workingDir snapshot backfill persist failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       resubmitPendingSessionTag(session, {
         getConfig: () => cfg,
         persist: deps.persist,
@@ -861,7 +970,7 @@ export async function offerSessionTagOnSpawn(
         messageId: session.sessionTag.messageId,
       }
       : undefined;
-    const payload = buildSessionTagPayload('options', session, opts.workingDir());
+    const payload = buildSessionTagPayload('options', session, resolvedWorkingDir);
     const result = await deps.run(cfg.optionsCommand, payload, {
       timeoutMs: cfg.timeoutMs ?? SESSION_TAG_DEFAULT_TIMEOUT_MS,
       captureStdout: true,
@@ -909,11 +1018,20 @@ export async function offerSessionTagOnSpawn(
       options,
       selection: { path: [], toggles },
       seq: 0,
+      workingDir: resolvedWorkingDir,
       sentAt: new Date().toISOString(),
     };
     // 先落草稿（带 nonce、messageId 为空）再发卡：卡片一出现就可能被点，回调要能认出它。
+    const previousTagBeforeDraft = session.sessionTag;
     session.sessionTag = draft;
-    deps.persist(session);
+    try {
+      deps.persist(session);
+    } catch (err) {
+      // 草稿未落盘：回滚内存到写入前状态（首次发卡时为 undefined），不发孤儿卡。
+      session.sessionTag = previousTagBeforeDraft;
+      logger.warn(`${tag} draft persist failed before card send: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
 
     // 发卡期间 ds.session 可能被换成从库里重新读出的新对象（principal-lane hydrate 会
     // JSON.parse 一份新行）：写回时找「当前持有这份草稿」的那个对象，而不是开头拿到的。
@@ -1000,7 +1118,127 @@ export function resubmitPendingSessionTagsAfterRestore(
   }
 }
 
+// ─── 查询、重发与清空（/tag 和只读 IPC） ────────────────────────────────────
+
+export function sessionTagSnapshot(session: Session): SessionTagReadSnapshot | null {
+  const state = session.sessionTag;
+  if (!state) return null;
+  return {
+    selection: { path: [...state.selection.path], toggles: { ...state.selection.toggles } },
+    seq: state.seq,
+    submittedSeq: state.submittedSeq ?? 0,
+    sync: sessionTagSyncStatus(state),
+    cardExpired: state.cardExpired === true,
+    sentAt: state.sentAt,
+  };
+}
+
+export type SessionTagClearResult = 'cleared' | 'missing' | 'busy';
+
+export function clearSessionTag(
+  session: Session,
+  persist: (session: Session) => void = persistSessionTagAtomically,
+): SessionTagClearResult {
+  if (submitLanes.has(session.sessionId) || inFlight.has(session.sessionId)) return 'busy';
+  if (!session.sessionTag) return 'missing';
+  const previousTag = session.sessionTag;
+  delete session.sessionTag;
+  try {
+    persist(session);
+  } catch (err) {
+    // 原子删除未落盘：恢复内存标签，使活会话与 durable row 一致，避免重启后旧标签复活；
+    // 错误继续上抛，由命令层向用户提示失败。
+    session.sessionTag = previousTag;
+    throw err;
+  }
+  return 'cleared';
+}
+
 // ─── 重发卡片（/tag resend） ────────────────────────────────────────────────
+
+/** Max time the `/tag clear` command waits for the durable empty-path submit to
+ *  settle (3 attempts × command timeout + backoff + card patch). The lane keeps
+ *  running past this cap; the command just reports the pending/failed state. */
+const CLEAR_COMMAND_WAIT_MS = 240_000;
+
+export type SessionTagClearViaSubmitResult = SessionTagClearResult | 'failed';
+
+/**
+ * `/tag clear` slash command path (P2 fix for the stack protocol): deliver an
+ * empty selection (`path: []` means clear to the Provider) through the durable
+ * submit lane — the same path the card's 清空 button uses — and only remove the
+ * local tag projection after delivery succeeds. The bumped seq + empty selection
+ * is persisted first, so a crash/restart still resubmits the clear via the
+ * backlog path. On delivery failure the tombstone stays (card shows 同步失败)
+ * and the command reports failure instead of falsely claiming cleared.
+ * When no submit config exists there is no Provider command to notify; fall back
+ * to the local-only delete.
+ */
+export async function clearSessionTagViaSubmit(
+  session: Session,
+  appId?: string,
+  overrides: {
+    getConfig?: (larkAppId: string) => SessionTagConfig | undefined;
+    submitEnv?: Partial<SessionTagSubmitEnv>;
+    /** Persistence seam for the clear-seq write (tests inject a failure). */
+    persist?: (session: Session) => void;
+    /** 与 options 共用的实时目录解析器；旧状态没有快照时使用。 */
+    workingDir?: (session: Session) => string;
+  } = {},
+): Promise<SessionTagClearViaSubmitResult> {
+  if (submitLanes.has(session.sessionId) || inFlight.has(session.sessionId)) return 'busy';
+  const state = session.sessionTag;
+  if (!state) return 'missing';
+  const cfg = (overrides.getConfig ?? configFor)(appId ?? session.larkAppId ?? '');
+  if (!cfg) return clearSessionTag(session);
+
+  const updated: SessionTagState = {
+    ...state,
+    selection: { path: [], toggles: state.selection.toggles },
+    seq: state.seq + 1,
+    failedSeq: undefined,
+  };
+  session.sessionTag = updated;
+  try {
+    (overrides.persist ?? persistSessionTagAtomically)(session);
+  } catch (err) {
+    // Durable row did not accept the clear seq: roll the live object back so the
+    // command layer can report failure and no untracked clear is submitted.
+    session.sessionTag = state;
+    logger.warn(`[session-tag:${session.sessionId.slice(0, 8)}] clear persist failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 'failed';
+  }
+
+  const env: SessionTagSubmitEnv = {
+    ...defaultSubmitEnv,
+    resolve: id => (id === session.sessionId ? session : sessionStore.getSession(id)),
+    ...overrides.submitEnv,
+  };
+  const clearWorkingDir = updated.workingDir || session.workingDir || overrides.workingDir?.(session) || '';
+  const job = submitJobFor(session, updated, cfg, env, 'click', clearWorkingDir);
+  const settled = new Promise<'ok' | 'failed' | 'superseded'>(resolve => {
+    job.onSettled = resolve;
+  });
+  enqueueSubmit(job);
+
+  const outcome = await Promise.race([
+    settled,
+    new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), CLEAR_COMMAND_WAIT_MS)),
+  ]);
+
+  if (outcome === 'ok') {
+    // Empty path delivered to the Provider. Remove the local projection via the
+    // guarded delete (its busy check also covers a newer click that advanced the
+    // lane during settlement); the Provider-side clear is already confirmed.
+    try { clearSessionTag(session); } catch (err) {
+      logger.warn(`[session-tag:${session.sessionId.slice(0, 8)}] post-clear local delete failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return 'cleared';
+  }
+  // failed / superseded / timeout: keep the persisted empty tombstone; the lane's
+  // settlement recorded failedSeq (or is still running for the timeout case).
+  return 'failed';
+}
 
 export async function resendSessionTagCard(
   ds: SessionTagSpawnTarget,
@@ -1021,6 +1259,7 @@ export async function resendSessionTagCard(
     if (sessionGone(ds, session) || opts.sessionGone?.() === true) return { ok: false, reason: 'gone' };
     // Keep the provider snapshot and delivery counters, but rotate both the card
     // identity and callback nonce so every control on the old card is stale.
+    const previousTag = session.sessionTag;
     const draft: SessionTagState = {
       ...structuredClone(existing),
       nonce: randomBytes(8).toString('hex'),
@@ -1032,7 +1271,14 @@ export async function resendSessionTagCard(
     // from the old message id is no longer needed.
     delete draft.cardSyncPending;
     session.sessionTag = draft;
-    deps.persist(session);
+    try {
+      deps.persist(session);
+    } catch (err) {
+      // 轮换草稿未落盘：durable row 仍是旧代际，回滚内存，避免旧卡点击被拒且新卡未发。
+      session.sessionTag = previousTag;
+      logger.warn(`[session-tag:${sessionId.slice(0, 8)}] replacement draft persist failed: ${err instanceof Error ? err.message : String(err)}`);
+      return { ok: false, reason: 'publish_failed' };
+    }
 
     let messageId: string;
     try {

@@ -33,7 +33,7 @@ export const STRICT_ENV_BASELINE = [
 // (session-scope.ts userSystemdBusEnv). BOTMUX* names cannot be granted via inherit.
 const FENCE_MARKER_KEYS = ['BOTMUX_FENCED_RUN'] as const;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const PROCESS_HOME_KEYS = new Set(['GROK_HOME', 'DSH_HOME', 'LARKSUITE_CLI_DATA_DIR']);
+const PROCESS_HOME_KEYS = new Set(['GROK_HOME', 'DSH_HOME', 'LARKSUITE_CLI_DATA_DIR', 'CODEBUDDY_CONFIG_DIR']);
 
 export function normalizeEnvPolicy(raw: unknown): EnvPolicy | undefined {
   if (raw === undefined) return undefined;
