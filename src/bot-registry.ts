@@ -67,12 +67,14 @@ import type { PricingOverrides } from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
 import { normalizePricingOverrides } from './services/model-pricing.js';
 import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
-import { normalizeSessionTagConfig, type SessionTagConfig } from './services/session-tag-config.js';
+import type { SessionTagConfig } from './services/session-tag-config.js';
+import { normalizeSessionTagConfig } from './services/session-tag-config-validation.js';
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
 import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-hosts.js';
+import { assertLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS } from './core/passthrough-commands.js';
@@ -1512,6 +1514,8 @@ export interface SessionGroupConfig {
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   larkAppId: string;
   larkAppSecret: string;
+  /** Keyless Lark credential provider. When configured, it takes precedence over larkAppSecret. */
+  clientAssertion?: LarkClientAssertionConfig;
   /**
    * Receiver-owned, deployment-audited credential bindings for peer Bot turns.
    * Both source Bot ids must match the Lark event and the Owner union/email are
@@ -3070,7 +3074,7 @@ export function registerBot(cfg: BotConfig): BotState {
     const { Client } = larkSdk();
     const clientParams = {
       appId: cfg.larkAppId,
-      appSecret: cfg.larkAppSecret,
+      ...larkCredentialParams(cfg),
       // brand → SDK domain。缺省走 feishu，国际版租户走 larksuite.com。
       // 这一行同时修好了所有经由 SDK 的调用（发消息 / 文件 / contact 等）。
       domain: sdkDomain(normalizeBrand(cfg.brand)),
@@ -3195,9 +3199,14 @@ export function getBot(larkAppId: string): BotState {
   return state;
 }
 
+function clientAssertionIdentity(config: Pick<BotConfig, 'clientAssertion'>): string {
+  return JSON.stringify(config.clientAssertion ?? null);
+}
+
 function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
   return current.larkAppId === next.larkAppId
     && current.larkAppSecret === next.larkAppSecret
+    && clientAssertionIdentity(current) === clientAssertionIdentity(next)
     && normalizeBrand(current.brand) === normalizeBrand(next.brand)
     && (current.apiOnly === true) === (next.apiOnly === true);
 }
@@ -3292,11 +3301,11 @@ const detachedLarkLogger = {
   trace: (..._msg: any[]) => { /* dropped */ },
 };
 
-export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand'>): LarkClient {
+export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion'>): LarkClient {
   const { Client } = larkSdk();
   const client = new Client({
     appId: cfg.larkAppId,
-    appSecret: cfg.larkAppSecret,
+    ...larkCredentialParams(cfg),
     domain: sdkDomain(normalizeBrand(cfg.brand)),
     logger: detachedLarkLogger,
   });
@@ -4388,12 +4397,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         throw new Error(`Bot config [${i}]: localIdentity larkAppId must be a local_<slug> identity, not a Feishu app id`);
       }
     }
+    const clientAssertion = assertLarkClientAssertionConfig(entry.clientAssertion, `Bot config [${i}].clientAssertion`);
     if (entry.apiOnly === true) {
       if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
         throw new Error(`Bot config [${i}]: larkAppSecret must be a string when provided (apiOnly bots may omit it)`);
       }
-    } else if (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string') {
-      throw new Error(`Bot config [${i}]: larkAppSecret is required and must be a string`);
+    } else if (!clientAssertion && (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string')) {
+      throw new Error(`Bot config [${i}]: larkAppSecret or clientAssertion is required`);
     }
     // MOSA-managed onboarding persists the exact App/secret/owner binding so
     // the same App can resume permission recovery, but a daemon must not load
@@ -4942,6 +4952,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // fall back to '' so downstream env plumbing stays a string. Feishu image
       // upload etc. already degrade gracefully on an empty secret.
       larkAppSecret: entry.larkAppSecret ?? '',
+      clientAssertion,
       botActorOwnerBindings,
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,
