@@ -49,6 +49,11 @@ type Step = { atMs: number; frame: string };
 interface Scenario {
   /** Frames by time since the fake CLI started. */
   steps: Step[];
+  /** Frame redrawn 300ms after each paste-submit's turn events, returning to
+   *  an empty composer. Defaults to the classic 0.166 READY frame; a test for
+   *  a newer layout passes that layout's ready frame so the follow-up write is
+   *  gated against the same layout instead of silently falling back. */
+  postSubmitFrame?: string;
   /** Frame drawn when a bare (non-paste) Enter arrives, then onCommandClear
    *  (default READY) after commandClearDelayMs (when set) or DRAFT_HOLD_MS. */
   onCommandEnter?: string;
@@ -115,7 +120,7 @@ process.stdin.on('data', b => {
     setTimeout(() => {
       fs.writeSync(rolloutFd, event('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: m[1] }] })
         + event('event_msg', { type: 'task_complete', turn_id: 'native-' + turn, last_agent_message: 'reply ' + turn }));
-      process.stdout.write(${JSON.stringify(READY)});
+      process.stdout.write(${JSON.stringify(scenario.postSubmitFrame ?? READY)});
     }, 300);
   }
   const onEnter = ${JSON.stringify(scenario.onCommandEnter ?? null)};
@@ -243,7 +248,7 @@ describe('Codex first-prompt input-box readiness', () => {
     const divider = '─'.repeat(160);
     const header = HEADER.replace('v0.166.0', 'v0.174.0');
     const ready = `${header}  permissions: YOLO mode\r\n\r\n${divider}\r\n› Ask Codex to do anything\r\n${divider}\r\n  custom-model · /tmp/work\r\n  ← for agents · ? for shortcuts\x1b[7;3H`;
-    await withWorker({ steps: [0, 200, 500].map(atMs => ({ atMs, frame: ready })) }, async h => {
+    await withWorker({ steps: [0, 200, 500].map(atMs => ({ atMs, frame: ready })), postSubmitFrame: ready }, async h => {
       await h.waitFor(() => committed(h.messages, 'om_first'), 15_000);
       expect(pasted(h.input(), 'first-prompt')).toBe(1);
       h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
