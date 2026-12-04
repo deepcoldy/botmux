@@ -473,6 +473,22 @@ export interface CliAdapter {
     projectTrusted?: boolean;
   }): string[];
 
+  /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
+   *  outcome is known. buildArgs() runs before the backend spawn and decides
+   *  from the predicted reattach flag; a backend may downgrade a predicted
+   *  reattach to a fresh spawn (e.g. a missing Zellij session), in which case
+   *  the live process runs the on-disk CLI version rather than the persisted
+   *  launch version. The worker calls this with the real `isReattach` result
+   *  before any input is written. Adapters without launch-capability caching
+   *  omit it. */
+  applySpawnOutcome?(outcome: {
+    reattach: boolean;
+    /** Currently installed/probed CLI version of the freshly spawned process. */
+    cliVersion?: string;
+    /** Persisted version of the originally launched surviving pane (reattach). */
+    reattachCliVersion?: string;
+  }): void;
+
   /** Adapter-specific chance to rewrite the first prompt before buildArgs sees
    *  it. Used for CLIs that support file positional args for long prompts: the
    *  worker can still treat the prompt as args-baked and skip stdin fallback. */
