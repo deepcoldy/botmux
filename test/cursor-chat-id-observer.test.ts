@@ -13,6 +13,8 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 const PANE = 100;
 const CURSOR = 101;
 const CHAT = 'c0ffee00-1111-4222-8333-444455556666';
+const SESSION = '0abd9031-96ef-4cda-8095-1ea4e27df20e';
+const SPAWN_MARKER = '<botmux_routing>botmux_input_id: 00000000000000000000000000000001</botmux_routing>';
 
 interface Proc { comm: string; cmdline: string[]; children: number[]; chatId?: string }
 
@@ -31,15 +33,19 @@ function makeScheduler() {
 function harness(opts: {
   procs: Record<number, Proc>;
   backend: { getChildPid: () => number | null; cliPid?: number };
+  /** When set, the fd table is denied and the session-marker lookup is live. */
+  marker?: { chatId: string; path: string } | null;
 }) {
   const scheduler = makeScheduler();
   const persistCliSessionId = vi.fn();
+  const findCursorChatBySessionMarker = vi.fn(() => opts.marker ?? undefined);
   const scope: Record<string, unknown> = {
     lastInitConfig: { cliId: 'cursor' },
     lastSpawnEffectiveResume: false,
     lastSpawnEffectiveCliSessionId: undefined,
     codexAdoptPendingPid: undefined,
     cliSpawnGeneration: 1,
+    cursorSpawnDiscovery: undefined,
     cursorChatSpawn: undefined,
     cursorObservedChat: undefined,
     backend: opts.backend,
@@ -60,10 +66,22 @@ function harness(opts: {
     log: vi.fn(),
     setTimeout: scheduler.setTimeout,
   };
+  if (opts.marker !== undefined) {
+    scope.processOpenFilesDenial = () => ({ code: 'EACCES', stage: 'readlink' });
+    scope.sessionId = SESSION;
+    scope.cursorSpawnDiscovery = { generation: 1, sessionId: SESSION, marker: SPAWN_MARKER };
+    scope.lastInitConfig = { cliId: 'cursor', workingDir: '/data00/home/boming.zhang/botmux-cursor' };
+    scope.findCursorChatBySessionMarker = findCursorChatBySessionMarker;
+    scope.cursorFdDenialLogged = false;
+    scope.cursorMarkerMissLogged = false;
+  }
   scope.currentCursorObservedPid = loadWorkerFunction('currentCursorObservedPid', scope);
   scope.recordObservedCursorChatId = loadWorkerFunction('recordObservedCursorChatId', scope);
+  if (opts.marker !== undefined) {
+    scope.cursorChatFromSessionMarker = loadWorkerFunction('cursorChatFromSessionMarker', scope);
+  }
   const observe = loadWorkerFunction<(pid: number, label?: string) => void>('observeCursorCliSessionId', scope);
-  return { observe, scheduler, persistCliSessionId, scope };
+  return { observe, scheduler, persistCliSessionId, findCursorChatBySessionMarker, scope };
 }
 
 const scopedCursorTree = (): Record<number, Proc> => ({
@@ -239,6 +257,96 @@ describe('observeCursorCliSessionId after its first 30 s', () => {
     expect(persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
     expect(scope.ensureCursorCotReader).not.toHaveBeenCalled();
     expect(scheduler.pending()).toBe(0);
+  });
+
+  it('persists the session-marker chat when the fd table is denied', () => {
+    const procs = scopedCursorTree();
+    delete procs[CURSOR]!.chatId;
+    const backend = { getChildPid: () => PANE, cliPid: CURSOR };
+    const markerPath = `/home/u/.cursor/projects/slug/agent-transcripts/${CHAT}/${CHAT}.jsonl`;
+    const { observe, scheduler, persistCliSessionId, findCursorChatBySessionMarker, scope } = harness({
+      procs,
+      backend,
+      marker: { chatId: CHAT, path: markerPath },
+    });
+
+    observe(PANE);
+    scheduler.runNext();
+
+    expect(findCursorChatBySessionMarker).toHaveBeenCalledWith(
+      '0abd9031-96ef-4cda-8095-1ea4e27df20e',
+      '/data00/home/boming.zhang/botmux-cursor',
+      undefined,
+      { spawnMarker: SPAWN_MARKER },
+    );
+    expect(persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(scope.ensureCursorCotReader).toHaveBeenCalledWith(CHAT);
+    expect(scope.log).toHaveBeenCalledWith(expect.stringContaining('via session marker'));
+    expect(scheduler.pending()).toBe(0);
+  });
+
+  it('keeps polling when the denied fd table has no unique session marker', () => {
+    const procs = scopedCursorTree();
+    delete procs[CURSOR]!.chatId;
+    const backend = { getChildPid: () => PANE, cliPid: CURSOR };
+    const { observe, scheduler, persistCliSessionId, findCursorChatBySessionMarker } = harness({
+      procs,
+      backend,
+      marker: null,
+    });
+
+    observe(PANE);
+    scheduler.runNext();
+    expect(persistCliSessionId).not.toHaveBeenCalled();
+    expect(findCursorChatBySessionMarker).toHaveBeenCalledOnce();
+    expect(scheduler.pending()).toBe(1);
+  });
+
+  it('does not run the session-marker scan when the fd probe recorded no denial', () => {
+    const findCursorChatBySessionMarker = vi.fn(() => undefined);
+    const log = vi.fn();
+    const scope: Record<string, unknown> = {
+      currentCursorObservedPid: () => CURSOR,
+      // Readable fd table (or no probe record): the pid path owns discovery.
+      processOpenFilesDenial: () => undefined,
+      sessionId: SESSION,
+      cliSpawnGeneration: 1,
+      cursorSpawnDiscovery: { generation: 1, sessionId: SESSION, marker: SPAWN_MARKER },
+      lastInitConfig: { cliId: 'cursor', workingDir: '/data00/home/boming.zhang/botmux-cursor' },
+      findCursorChatBySessionMarker,
+      log,
+      cursorFdDenialLogged: false,
+      cursorMarkerMissLogged: false,
+    };
+    const cursorChatFromSessionMarker = loadWorkerFunction<() => { chatId: string; path: string } | undefined>(
+      'cursorChatFromSessionMarker',
+      scope,
+    );
+
+    expect(cursorChatFromSessionMarker()).toBeUndefined();
+    expect(findCursorChatBySessionMarker).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it('refuses marker discovery without a credential for the current spawn generation', () => {
+    const findCursorChatBySessionMarker = vi.fn(() => undefined);
+    const scope: Record<string, unknown> = {
+      currentCursorObservedPid: () => CURSOR,
+      processOpenFilesDenial: () => ({ code: 'EACCES', stage: 'readlink' }),
+      sessionId: SESSION,
+      cliSpawnGeneration: 2,
+      cursorSpawnDiscovery: { generation: 1, sessionId: SESSION, marker: SPAWN_MARKER },
+      lastInitConfig: { cliId: 'cursor', workingDir: '/data00/home/boming.zhang/botmux-cursor' },
+      findCursorChatBySessionMarker,
+      log: vi.fn(),
+      cursorFdDenialLogged: false,
+      cursorMarkerMissLogged: false,
+    };
+    const cursorChatFromSessionMarker = loadWorkerFunction<() => { chatId: string; path: string } | undefined>(
+      'cursorChatFromSessionMarker', scope,
+    );
+    expect(cursorChatFromSessionMarker()).toBeUndefined();
+    expect(findCursorChatBySessionMarker).not.toHaveBeenCalled();
   });
 });
 

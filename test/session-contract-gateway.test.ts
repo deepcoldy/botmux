@@ -2719,6 +2719,42 @@ describe('session_ready across a worker-local rebind', () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
+  it.each(['allow', 'retain', 'reject'] as const)('settles a scheduled input %s receipt after the runtime rebinds', async decision => {
+    vi.useFakeTimers();
+    try {
+      const scope = new WorkerSessionEventScope({ appId: 'app', sessionId: 'session' }, { workerId: 'worker', generation: 1 });
+      const old = scope.beginRuntime(undefined, 'same-process');
+      const oldRuntime = { runtimeId: 'launcher', epoch: 1 };
+      scope.assign(old.bindingId, oldRuntime);
+      const state: Record<string, any> = {
+        workerSessionEventScope: scope,
+        scheduledInputReceipts: new Map(),
+        admitSessionCommand,
+        restoreFocusForDaemonMessage: () => {},
+        log: vi.fn(),
+        send: vi.fn(),
+      };
+      state.handleContractDaemonMessage = loadWorkerFunction('handleContractDaemonMessage', state);
+      const dispatch = loadWorkerFunction<(msg: any) => void>('dispatchDaemonMessage', state);
+      const request = loadWorkerFunction<(item: any) => Promise<string>>('requestScheduledInputAdmission', state);
+      const result = request({ turnId: 'schedule:1234abcd:11111111-1111-4111-8111-111111111111', content: 'first prompt' });
+      const requestId = state.send.mock.calls[0][0].requestId;
+      const next = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(next.bindingId, { runtimeId: 'leaf', epoch: 2 });
+
+      dispatch({ type: 'scheduled_input_admitted', requestId, decision,
+        sessionCommand: { version: 2, runtime: oldRuntime } });
+      expect(state.scheduledInputReceipts.size).toBe(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(await result).toBe(decision);
+      expect(state.log).not.toHaveBeenCalled();
+      expect(state.scheduledInputReceipts.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   function readyHarness(providedScope?: WorkerSessionEventScope, providedRuntime?: { runtimeId: string; epoch: number }) {
     const scope = providedScope ?? new WorkerSessionEventScope({ appId: 'app', sessionId: 'session' }, { workerId: 'worker', generation: 1 });
     const oldRuntime = providedRuntime ?? { runtimeId: 'runtime-old', epoch: 1 };
