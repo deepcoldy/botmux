@@ -157,10 +157,10 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
       expect(result.sandboxModels.body.models).not.toContain('host-official-only');
       expect(result.sandboxModels.body.models).not.toContain('gateway-global/gemini-4-argon');
 
-      expect(result.unknownModels.status).toBe(200);
-      expect(result.unknownModels.body.source).toBe('static');
-      expect(result.unknownModels.body.models).not.toContain('host-official-only');
-      expect(result.unknownModels.body.models).not.toContain('gateway-global/gemini-4-argon');
+      // #4518 契约：显式 ?bot= 解析不到时路由直接 404 bot_not_found（不再回退
+      // 宿主静态目录）；隔离守卫由「解析器 + 404」在 HTTP 层闭环。
+      expect(result.unknownModels.status).toBe(404);
+      expect(result.unknownModels.body).toEqual({ ok: false, error: 'bot_not_found' });
 
       expect(result.globalModels.status).toBe(200);
       expect(result.globalModels.body.source).toBe('live');

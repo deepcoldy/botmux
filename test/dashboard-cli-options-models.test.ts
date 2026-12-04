@@ -19,7 +19,7 @@ import {
   isKnownSelectionKey,
 } from '../src/services/model-catalog.js';
 import {
-  dashboardModelCatalogProbeContext,
+  dashboardHostProbeBaseEnv,
   modelCatalogProbeContext,
   resolveDashboardProbeBotConfig,
 } from '../src/dashboard/model-catalog-request.js';
@@ -233,7 +233,7 @@ describe('GET /api/cli-options/models — Bot runtime 上下文', () => {
     expect(ctx.probeSettingsEnv).toEqual({ ANTHROPIC_BASE_URL: 'https://from-bot' });
   });
 
-  it('没有 Bot 时合并宿主环境与全局 sessionEnv，并过滤内部变量；不匹配的 Bot 仍不泄漏 env', () => {
+  it('无 Bot 宿主探测：纯函数保持 R27 baseEnv 引用契约；路由边界 helper 叠入全局 sessionEnv 并过滤内部变量；不匹配的 Bot 仍不泄漏 env', () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-global-probe-'));
     const prevConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     try {
@@ -247,23 +247,29 @@ describe('GET /api/cli-options/models — Bot runtime 上下文', () => {
       process.env.BOTMUX_GLOBAL_CONFIG_FILE = configPath;
       invalidateGlobalConfigCache();
 
-      const ctx = modelCatalogProbeContext('claude-code', undefined, {
+      const baseEnv = {
         PATH: '/host/bin',
         DROP_FROM_HOST: 'stale',
         LARK_APP_SECRET: 'internal-secret',
-      });
+      };
+
+      // R27/R28 契约（test/model-catalog-settings-boundary.test.ts 钉死）：纯函数
+      // 对无 Bot 探测原样带出调用方 baseEnv 引用，且不伪造 settings overlay。
+      const ctx = modelCatalogProbeContext('claude-code', undefined, baseEnv);
       expect(ctx.canProbe).toBe(true);
-      expect(ctx.probeEnv).toMatchObject({
+      expect(ctx.probeEnv).toBe(baseEnv);
+      expect(ctx.probeSettingsEnv).toBeUndefined();
+
+      // #4242 的全局 sessionEnv 叠层在 Dashboard 路由边界完成：组合 env 继承
+      // 宿主变量、合并全局 set、应用全局 unset，并过滤内部凭据变量。
+      const hostEnv = dashboardHostProbeBaseEnv(baseEnv);
+      expect(hostEnv).toMatchObject({
         PATH: '/host/bin',
         ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080',
         ANTHROPIC_AUTH_TOKEN: 'global-tok',
       });
-      expect(ctx.probeEnv).not.toHaveProperty('DROP_FROM_HOST');
-      expect(ctx.probeEnv).not.toHaveProperty('LARK_APP_SECRET');
-      expect(ctx.probeSettingsEnv).toEqual({
-        ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080',
-        ANTHROPIC_AUTH_TOKEN: 'global-tok',
-      });
+      expect(hostEnv).not.toHaveProperty('DROP_FROM_HOST');
+      expect(hostEnv).not.toHaveProperty('LARK_APP_SECRET');
 
       const mismatched = modelCatalogProbeContext('claude-code', {
         larkAppId: 'cli_traex',
@@ -336,43 +342,5 @@ describe('GET /api/cli-options/* — 独立 Dashboard 进程解析 Bot 配置', 
     const getSpy = vi.fn();
     expect(resolveDashboardProbeBotConfig('   ', { getRegisteredBot: getSpy, loadConfigs })).toBeUndefined();
     expect(getSpy).not.toHaveBeenCalled();
-  });
-
-  it('显式传 ?bot= 在独立 Dashboard 中正确透传 env/隔离守卫，解析不到时 fail closed', () => {
-    const throwingRegistry = () => { throw new Error('Bot not registered'); };
-    const gatewayBot = {
-      larkAppId: 'cli_gw',
-      larkAppSecret: 'test-secret',
-      cliId: 'claude-code',
-      cliConfigDir: '/profiles/gw',
-      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 'tok' },
-    } as BotConfig;
-    const sandboxBot = {
-      larkAppId: 'cli_sb',
-      larkAppSecret: 'test-secret',
-      cliId: 'claude-code',
-      sandbox: true,
-    } as BotConfig;
-
-    const gwCtx = dashboardModelCatalogProbeContext('claude-code', 'cli_gw', {}, {
-      getRegisteredBot: throwingRegistry,
-      loadConfigs: () => [gatewayBot, sandboxBot],
-    });
-    expect(gwCtx.canProbe).toBe(true);
-    expect(gwCtx.configDir).toBe('/profiles/gw');
-    expect(gwCtx.probeSettingsEnv).toEqual(gatewayBot.env);
-
-    const sbCtx = dashboardModelCatalogProbeContext('claude-code', 'cli_sb', {}, {
-      getRegisteredBot: throwingRegistry,
-      loadConfigs: () => [gatewayBot, sandboxBot],
-    });
-    expect(sbCtx.canProbe).toBe(false);
-
-    const missingCtx = dashboardModelCatalogProbeContext('claude-code', 'cli_missing', {}, {
-      getRegisteredBot: throwingRegistry,
-      loadConfigs: () => [gatewayBot],
-    });
-    expect(missingCtx.canProbe).toBe(false);
-    expect(missingCtx.probeEnv).toBeUndefined();
   });
 });

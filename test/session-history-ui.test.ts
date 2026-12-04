@@ -9,7 +9,11 @@ import { FeishuQuoteBar } from '../src/dashboard/web/session-history/FeishuQuote
 import { FeishuReactionBar } from '../src/dashboard/web/session-history/FeishuReactionBar.js';
 import { renderFeishuMarkdownHtml } from '../src/dashboard/web/session-history/markdown.js';
 import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
+import { t } from '../src/dashboard/web/ui.js';
 import { HistoryModal } from '../src/dashboard/web/sessions-page.js';
+import { buildGrantCard } from '../src/im/lark/card-builder.js';
+import { buildFailedPromptEditCard } from '../src/im/lark/failed-prompt-card.js';
+import { buildStructuredHistoryMessage } from '../src/dashboard/session-history-structured.js';
 import { store } from '../src/dashboard/web/store.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -32,6 +36,118 @@ function stubBrowserWindow(): void {
 }
 
 describe('FeishuHistoryView & message renderers', () => {
+  it.each(['calendar', 'share_calendar_event', 'general_calendar', 'todo'])('renders the title and dates from the Feishu GET %s message', async msgType => {
+    const { buildStructuredHistoryMessage } = await import('../src/dashboard/session-history-structured.js');
+    const task = msgType === 'todo';
+    const title = task ? 'Review rollout plan' : 'Release review';
+    const start = '1751360400000';
+    const end = '1751364000000';
+    const body = task
+      ? { task_id: 'internal-task-key', summary: { title: '', content: [[{ tag: 'text', text: title }]] }, due_time: end }
+      : { summary: title, start_time: start, end_time: end };
+    const message = buildStructuredHistoryMessage({
+      message_id: 'om_agenda', msg_type: msgType, body: {content: JSON.stringify(body)},
+      sender: { sender_type: 'user', id: 'ou_fixture' },
+    });
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'fixture', messages: [message] }));
+    expect(message.content).toBe(title);
+    expect(html).toContain(title);
+    expect(html).not.toContain('internal-task-key');
+    expect(html).not.toContain('fh-unsupported-inline');
+    const startIso = new Date(Number(start)).toISOString();
+    const endIso = new Date(Number(end)).toISOString();
+    expect(html).toContain(endIso);
+    // 每行联合断言：标签 + 绑定的 dateTime + 非空且含数字的可见时间文本，
+    // 防止只验证机器可读属性而标签互换、可见时间被清空时测试仍绿。
+    const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const timeLine = (label: string, iso: string) => new RegExp(
+      `${escapeRe(label)}\\s*<time[^>]*\\b(?:dateTime|datetime)="${escapeRe(iso)}"[^>]*>[^<]*\\d[^<]*</time>`,
+    );
+    if (task) {
+      expect(html).toMatch(timeLine(t('sessions.history.taskDue'), endIso));
+    } else {
+      expect(html).toContain(startIso);
+      // 开始/结束必须分别绑定 start_time/end_time：卡片里开始时间的 dateTime 先于结束时间。
+      // 互换两个字段会反转该顺序（变异复验：swap start/end 必须咬红）。
+      expect(html.indexOf(startIso)).toBeLessThan(html.indexOf(endIso));
+      expect(html).toMatch(timeLine(t('sessions.history.eventStart'), startIso));
+      expect(html).toMatch(timeLine(t('sessions.history.eventEnd'), endIso));
+    }
+  });
+
+  it('restores empty-user_name at mentions in task titles from the message mention list', async () => {
+    const { buildStructuredHistoryMessage } = await import('../src/dashboard/session-history-structured.js');
+    const message = buildStructuredHistoryMessage({
+      message_id: 'om_at_task',
+      msg_type: 'todo',
+      body: { content: JSON.stringify({
+        task_id: 'internal-task-key',
+        summary: { title: '', content: [[
+          { tag: 'text', text: '请 ' },
+          { tag: 'at', user_id: '@_user_1', user_name: '' },
+          { tag: 'text', text: ' 审核' },
+        ]] },
+        due_time: '1751364000000',
+      }) },
+      sender: { sender_type: 'user', id: 'ou_fixture' },
+      mentions: [
+        { key: '@_user_1', name: 'Alice', id: { open_id: 'ou_alice_secret' } },
+        { key: '@_user_2', name: 'Bob', id: { open_id: 'ou_bob_secret' } },
+      ],
+    });
+    expect(message.mentions?.map(m => m.name)).toContain('Alice');
+    expect(message.content).toBe('请 @Alice 审核');
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'fixture', messages: [message] }));
+    expect(html).toContain('@Alice');
+    expect(html).not.toContain('@_user_1');
+    expect(html).not.toContain('ou_alice_secret');
+    expect(html).not.toContain('internal-task-key');
+
+    // 无法解析的 at 节点继续省略：占位 key 与他人 open_id 不得进入标题或 HTML。
+    const unresolved = buildStructuredHistoryMessage({
+      message_id: 'om_at_unresolved',
+      msg_type: 'todo',
+      body: { content: JSON.stringify({
+        summary: { title: '', content: [[
+          { tag: 'text', text: 'ping ' },
+          { tag: 'at', user_id: '@_user_9', user_name: '' },
+          { tag: 'text', text: ' now' },
+        ]] },
+      }) },
+      sender: { sender_type: 'user', id: 'ou_fixture' },
+      mentions: [{ key: '@_user_1', name: 'Alice', id: { open_id: 'ou_alice_secret' } }],
+    });
+    expect(unresolved.content).toBe('ping  now');
+    const html2 = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'fixture', messages: [unresolved] }));
+    expect(html2).not.toContain('@_user_9');
+    expect(html2).not.toContain('ou_alice_secret');
+  });
+
+  it('keeps readable parts of an incomplete task and never renders identifiers or unavailable dates', async () => {
+    const { buildStructuredHistoryMessage } = await import('../src/dashboard/session-history-structured.js');
+    const task = buildStructuredHistoryMessage({
+      message_id: 'om_partial', msg_type: 'todo', body: { content: JSON.stringify({
+        task_id: 'private-task-key', due_time: '0', summary: { content: [[null,
+          { tag: 'img', image_key: 'private-image-key' }, { tag: 'unknown', value: 'opaque-metadata' },
+          { tag: 'a', text: '验收', href: 'https://example.com/internal' }, { tag: 'text', text: '记录' }]] },
+      }) },
+    });
+    const event = buildStructuredHistoryMessage({
+      message_id: 'om_partial_event', msg_type: 'calendar', body: { content: JSON.stringify({
+        summary: 'Next meeting', start_time: 'later', end_time: '999999999999999999',
+      }) },
+    });
+    const onlyMedia = buildStructuredHistoryMessage({
+      message_id: 'om_media', msg_type: 'todo', body: { content: JSON.stringify({ task_id: 'private-task-key',
+        summary: { title: '', content: [[{ tag: 'img', image_key: 'private-image-key' }]] } }) },
+    });
+    expect(task.content).toBe('验收记录');
+    expect(onlyMedia.content).toBe('');
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'fixture', messages: [task, event, onlyMedia] }));
+    expect(html).toContain('Next meeting');
+    expect(html).not.toMatch(/<time|private-task-key|private-image-key|opaque-metadata|example\.com/);
+  });
+
   it('renders right-aligned owner bubbles, bot badges, rich post parts, media, quotes, reactions, edited & recalled states', () => {
     const messages: HistoryMessageItem[] = [
       {
@@ -473,6 +589,42 @@ describe('FeishuHistoryView & message renderers', () => {
     const toggleBtn = renderer!.root.findByProps({ className: 'fh-card-panel-head' });
     await act(async () => { toggleBtn.props.onClick(); });
     expect(JSON.stringify(renderer!.toJSON())).toContain('隐藏的思考细节');
+  });
+
+  it('shows the prefilled multiline prompt in the read-only history of a real failed-prompt editor', () => {
+    const original = 'Compare both release runs.\n    Keep <candidate> & notes.';
+    const card = buildFailedPromptEditCard({ turnId: 'turn_fixture', userPrompt: original, cliInput: original,
+      failedAt: '2026-11-25T00:00:00Z', retryCount: 0, status: 'failed' },
+      { rootId: 'om_root', sessionId: 'session' }, 'en');
+    const message = buildStructuredHistoryMessage({ msg_type: 'interactive', message_id: 'om_card',
+      body: { content: card } });
+    const html = renderToStaticMarkup(React.createElement(FeishuHistoryView, { sessionId: 'session', messages: [message] }));
+    expect(html).toContain('Compare both release runs.\n    Keep &lt;candidate&gt; &amp; notes.');
+    expect(html).not.toContain('Edit your original prompt');
+    expect(html).not.toContain('<textarea');
+  });
+  it('shows the actual preset quota from a native grant form and keeps empty or unfamiliar input types read-only', () => {
+    const native = JSON.parse(buildGrantCard({ ownerOpenId: 'ou_test', targets: [{openId:'ou_user', name:'A'}],
+      chatId:'oc_test', nonce:'test', mode:'owner', quota:7 }, 'en'));
+    const asMessage = (card: unknown) => buildStructuredHistoryMessage({ msg_type:'interactive', message_id:'om_card',
+      body: {content:JSON.stringify(card)} });
+    const view = (card: unknown) => renderToStaticMarkup(React.createElement(FeishuHistoryView,
+      { sessionId: 'session', messages: [asMessage(card)] }));
+    expect(view(native)).toMatch(/class="fh-card-input-box has-value">7<\/span>/);
+    const fields = {schema:'2.0',body:{elements:[
+      {tag:'input',default_value:'',placeholder:{tag:'plain_text',content:'Empty field hint'}},
+      {tag:'input',input_type:'number',default_value:'private number'},
+      {tag:'input',input_type:'password',default_value:'orphaned secret'},
+      {tag:'input',default_value:{content:'invalid object'}},
+      {tag:'input',input_type:'text',default_value:'0'},
+      {tag:'input',input_type:'password',default_value:'hidden sample',placeholder:{tag:'plain_text',content:'Masked field'}},
+    ]}};
+    const rendered = view(fields);
+    expect(rendered).toContain('Empty field hint');
+    expect(rendered).toContain('Masked field');
+    expect(rendered).not.toMatch(/hidden sample|orphaned secret|private number|invalid object/);
+    expect(rendered).toMatch(/class="fh-card-input-box has-value">0<\/span>/);
+    expect(rendered).not.toMatch(/<(input|textarea)\b/);
   });
 
   it('mounts optional footer slot on HistoryModal without breaking callers that omit it', async () => {

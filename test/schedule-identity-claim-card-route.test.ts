@@ -8,26 +8,25 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-let tempDir = '';
-let handler: typeof import('../src/im/lark/card-handler.js');
+import * as registry from '../src/bot-registry.js';
+import * as handler from '../src/im/lark/card-handler.js';
 
-// One import for all cases: the module graph behind card-handler is large (it
-// takes seconds on a loaded machine), and every case uses the same bot config.
-beforeAll(async () => {
+let tempDir = '';
+
+beforeAll(() => {
+  registry.__testOnly_resetBotRegistry();
   tempDir = mkdtempSync(join(tmpdir(), 'botmux-schedule-claim-route-'));
   const configPath = join(tempDir, 'bots.json');
   writeFileSync(configPath, JSON.stringify([{
     larkAppId: 'h1', larkAppSecret: 'secret', cliId: 'codex', allowedUsers: ['ou_owner'],
   }]));
-  process.env.BOTS_CONFIG = configPath;
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  handler = await import('../src/im/lark/card-handler.js');
+  vi.stubEnv('BOTS_CONFIG', configPath);
   registry.loadBotConfigs().forEach(config => registry.registerBot(config));
-}, 180_000);
+});
 
 afterAll(() => {
-  delete process.env.BOTS_CONFIG;
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 

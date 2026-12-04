@@ -563,6 +563,8 @@ describe('解析', () => {
     expect(parseBoardArgs(['list', '--dismiss-hint'])).toMatchObject({ ok: false });
     // Riff 沙箱里的管家走宿主工具网关：新参数（通知里叫它跑的 --dismiss-hint）要放行。
     expect(() => riffHostFileArguments(['board', 'set', '5', '--dismiss-hint', '--close-when', 'manual', '--depends-on', '1,2', '--next-check', '+2d'])).not.toThrow();
+    // PR #4113 的 --receipt 同理：内置指南改让巡检用它记上报回执，Riff 白名单必须同步。
+    expect(() => riffHostFileArguments(['board', 'history', '5', '已报 owner', '--receipt'])).not.toThrow();
   });
 
   it('evaluateHints：已结束的项不给提示；依赖里有不存在的编号不下结论', () => {

@@ -811,6 +811,27 @@ describe('buildSlashListCard', () => {
     expect(table.header_style.lines).toBeGreaterThanOrEqual(2);
     expect(table.rows).toEqual([{ cmd: '`review`', desc: 'review the current diff' }]);
   });
+
+  it('renders excluded and disabled passthrough sections only when non-empty', () => {
+    const card = parse(buildSlashListCard({
+      cliName: 'Antigravity',
+      builtin: ['/clear'],
+      custom: ['/export'],
+      excluded: ['/usage', '/mcp'],
+      disabled: ['/compact'],
+      discovered: [],
+      workingDir: '/workspace',
+      mcpServers: [],
+      discoverySupported: false,
+    }, 'en'));
+    const md = card.body.elements
+      .filter((element: any) => element.tag === 'markdown')
+      .map((element: any) => element.content)
+      .join('\n');
+    expect(md).toContain('`/usage`  `/mcp`');
+    expect(md).toContain('`/compact`');
+    expect(md).toContain('disabledPassthroughCommands');
+  });
 });
 
 describe('buildConfigCard', () => {
@@ -1548,6 +1569,37 @@ describe('buildStreamingCard', () => {
         const zero = build('working', { backgroundTasks: 0 });
         expect(zero.header.title.content).toContain('工作中');
         expect(zero.header.template).toBe('blue');
+      });
+
+      it('sanitizes untrusted Remote Runner todo text so no tag-like markup reaches the card', () => {
+        const card = build('working', {
+          todos: {
+            total: 3, done: 0, remaining: 3, hasInProgress: true,
+            items: [
+              { status: 'in_progress', text: '<script>alert(1)</script> <script' },
+              { status: 'pending', text: '<at user_id="ou_x">Mention</at> <img src=x onerror=alert(2)' },
+              { status: 'pending', text: 'plain todo with <b>bold-ish' },
+            ],
+          },
+        });
+        const todoLine = card.elements.find(
+          (element: any) => element.tag === 'markdown' && String(element.content).includes('alert(1)'),
+        );
+        expect(todoLine).toBeTruthy();
+        const content = String((todoLine as any).content);
+        // Every angle bracket from provider text is removed (complete
+        // sanitization, CodeQL js/incomplete-multi-character-sanitization),
+        // including malformed/unterminated tags the old regex strip missed.
+        expect(content).not.toContain('<script');
+        expect(content).not.toContain('</script>');
+        expect(content).not.toContain('<img');
+        expect(content).not.toContain('<at');
+        expect(content).not.toContain('<b>');
+        // The at-tag opening is converted to a literal '@'; inner text survives.
+        expect(content).toContain('@');
+        expect(content).toContain('Mention');
+        expect(content).toContain('alert(1)');
+        expect(content).toContain('plain todo with');
       });
     });
 

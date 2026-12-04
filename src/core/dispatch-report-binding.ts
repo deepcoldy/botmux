@@ -8,6 +8,7 @@ const DOMAIN = 'botmux.dispatch-report-binding.v1';
 
 export const DISPATCH_REPORT_REGISTER_ROUTE = '/api/report-relay/register';
 export const DISPATCH_REPORT_REGISTER_MAX_BYTES = 64 * 1024;
+export const DISPATCH_REPORT_CONTINUE_ROUTE = '/api/report-relay/continue';
 
 /** Imported workstreams bind reporting authority to one observed source
  * lifetime. These fields must be signed, never taken from the mutable registry
@@ -329,6 +330,79 @@ export function hasVerifiedDispatchReportBindingForCaller(input: {
     && input.callerScope === 'chat'
     && !!binding.targetChatId
     && binding.targetChatId === input.callerChatId;
+}
+
+export interface DispatchReportContinuationParty {
+  sessionId: string;
+  larkAppId: string;
+  chatId?: string;
+  scope?: 'thread' | 'chat';
+  status?: string;
+  rootMessageId?: string;
+}
+
+export type DispatchReportContinuationDecision =
+  | { ok: true; binding: DispatchReportBindingPayload; next: SignedDispatchReportBinding | null }
+  | { ok: false; error: 'dispatch_target_unavailable' | 'dispatch_binding_unproven' | 'dispatch_attachment_inactive'
+      | 'continuation_authority_unsupported' | 'continuation_scope_unsupported' | 'continuation_app_mismatch'
+      | 'continuation_chat_mismatch' | 'continuation_thread_unproven' | 'original_session_not_closed'
+      | 'continuation_ambiguous' };
+
+/** Decide whether a thread-scoped binding whose signed source session closed may be
+ * re-issued to the caller. Pure: returns the re-signed binding, writes nothing.
+ *
+ * The signed payload carries app, chat and scope but not the thread root, so the
+ * thread is proven through the daemon's own session rows: the original session's
+ * root must be the caller's root, the original must be closed, and no other live
+ * session may share that thread. Bindings with their own authority model
+ * (attachment, taskOwner, reply) and chat-scope bindings keep their existing paths. */
+export function resolveDispatchReportContinuation(input: {
+  registry: Record<string, unknown>;
+  secret: string;
+  dispatchRoot: string;
+  caller: DispatchReportContinuationParty;
+  sessions: readonly DispatchReportContinuationParty[];
+}): DispatchReportContinuationDecision {
+  const resolved = resolveVerifiedDispatchReportTarget({
+    registry: input.registry,
+    dispatchRoot: input.dispatchRoot,
+    secret: input.secret,
+  });
+  if (!resolved.ok) return resolved;
+  const { binding } = resolved;
+  if (binding.attachment || binding.taskOwner || binding.reply) {
+    return { ok: false, error: 'continuation_authority_unsupported' };
+  }
+  if (binding.targetScope !== 'thread' || input.caller.scope !== 'thread') {
+    return { ok: false, error: 'continuation_scope_unsupported' };
+  }
+  if (binding.targetLarkAppId !== input.caller.larkAppId) {
+    return { ok: false, error: 'continuation_app_mismatch' };
+  }
+  if (binding.targetSessionId === input.caller.sessionId) return { ok: true, binding, next: null };
+  if (!binding.targetChatId || binding.targetChatId !== input.caller.chatId) {
+    return { ok: false, error: 'continuation_chat_mismatch' };
+  }
+  const original = input.sessions.find(session => session.sessionId === binding.targetSessionId
+    && session.larkAppId === binding.targetLarkAppId);
+  if (original && original.status !== 'closed') return { ok: false, error: 'original_session_not_closed' };
+  const threadRoot = original?.rootMessageId;
+  if (!threadRoot || !validDispatchRoot(threadRoot) || threadRoot !== input.caller.rootMessageId) {
+    return { ok: false, error: 'continuation_thread_unproven' };
+  }
+  const rivals = input.sessions.filter(session => session.sessionId !== binding.targetSessionId
+    && session.sessionId !== input.caller.sessionId
+    && session.larkAppId === binding.targetLarkAppId
+    && session.chatId === binding.targetChatId
+    // Legacy persisted thread rows omit scope and the restore path treats them
+    // as 'thread'; a missing scope must count as a thread rival, not be ignored.
+    && (session.scope ?? 'thread') === 'thread'
+    && session.rootMessageId === threadRoot
+    && session.status !== 'closed' && session.status !== 'dormant' && session.status !== undefined);
+  if (rivals.length > 0) return { ok: false, error: 'continuation_ambiguous' };
+  const { domain: _domain, ...payload } = binding;
+  return { ok: true, binding, next: createDispatchReportBinding(input.secret,
+    { ...payload, targetSessionId: input.caller.sessionId }) };
 }
 
 /**

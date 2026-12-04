@@ -90,11 +90,7 @@ export function modelCatalogProbeContext(
   const runtimeExecutable = runtimeApplies
     ? runtimeExecutableForBotSelection(key, botConfig)
     : undefined;
-  const probe = runtimeApplies
-    ? botOneShotProbeEnv(baseEnv, botConfig)
-    : botConfig === undefined
-      ? botOneShotProbeEnv(baseEnv, {})
-      : undefined;
+  const probe = runtimeApplies ? botOneShotProbeEnv(baseEnv, botConfig) : undefined;
   const configDir = runtimeApplies ? botConfig.cliConfigDir : undefined;
   return {
     cliId,
@@ -103,11 +99,25 @@ export function modelCatalogProbeContext(
     runtimeContext: runtimeApplies
       ? `${botConfig.larkAppId}:${cliId}:${runtimeExecutable ?? 'default'}${configDir ? `:${configDir}` : ''}`
       : undefined,
-    probeEnv: probe?.env,
+    probeEnv: probe?.env ?? (botConfig === undefined ? baseEnv : undefined),
+    // R28：probeSettingsEnv 只承载真实 Botmux --settings overlay（Bot 路径的
+    // botOneShotProbeEnv.settingsEnv）；无 Bot 宿主探测没有 overlay，不能把
+    // baseEnv 同时塞进最高优先级 settingsEnv 层——合并序为 继承 env <
+    // settings.json env < overlay，双重提升会让继承网关反向覆盖 settings.json
+    // 自己的网关（Kimi R27 review 6163919405 阻断）。
     probeSettingsEnv: probe?.settingsEnv,
     fingerprint: probe?.fingerprint,
     configDir,
-    // Without a Bot we probe the host default CLI with the global sessionEnv layer.
+    // Without a Bot we probe the host default CLI (the pre-bot behaviour).
+    // R27：宿主默认探测必须把调用方 baseEnv 原样作为 probeEnv 带出——读侧
+    // 服务层 settings 快照/替换标志、adapter 探测、网关 override 判断与写侧
+    // readClaudeReplaceCatalogue 共用同一环境；此前这里返回 undefined，
+    // 读侧 catalogRoots 回退 homedir()/.claude 而写侧 helper 默认
+    // process.env，显式 CLAUDE_CONFIG_DIR 下读写两个根、replace 被当成
+    // append（Kimi R26 review 6163696342 阻断 1）。
+    // #4242：Dashboard 路由在无 ?bot= 时传入的 baseEnv 已由
+    // dashboardHostProbeBaseEnv 叠入全局 sessionEnv 层；本纯函数仍按 R27
+    // 契约把收到的 baseEnv 引用原样作为 probeEnv 返回。
     // With a Bot, only an exactly matching launch shape may be probed: an
     // unknown wrapper must not borrow the host's native catalogue. A native
     // Claude data root redirected by the worker is not visible to this probe.
@@ -155,35 +165,18 @@ export function resolveDashboardProbeBotConfig(
 }
 
 /**
- * Resolve the model-catalogue probe context for a Dashboard HTTP request.
+ * Build the base env for the Dashboard's host-default probe (no `?bot=`).
  *
- * When `appId` is explicitly supplied but cannot be resolved (deleted bot or
- * unreadable `bots.json`), fail closed (`canProbe: false`) instead of falling
- * back to the host default catalogue, which would otherwise bypass per-bot
- * sandbox/read-isolation guards.
+ * #4242: the standalone Dashboard process must still apply the operator
+ * configured global sessionEnv (`~/.botmux/config.json` set/unset layers), the
+ * same overlay worker sessions compose. The composition lives at the HTTP
+ * boundary rather than inside `modelCatalogProbeContext`, whose no-Bot R27
+ * contract returns the caller's baseEnv by reference so the Claude settings
+ * read/write catalogue roots share one environment (explicit CLAUDE_CONFIG_DIR,
+ * replace-vs-append; pinned by test/model-catalog-settings-boundary.test.ts).
+ * `botOneShotProbeEnv(...).env` already merges the composed overlay values into
+ * the spawn env and applies the global unset/policy filtering.
  */
-export function dashboardModelCatalogProbeContext(
-  key: string,
-  appId: string | undefined,
-  baseEnv: NodeJS.ProcessEnv,
-  deps: DashboardBotConfigLookupDeps = {},
-): ModelCatalogProbeContext {
-  const trimmed = appId?.trim();
-  if (!trimmed) {
-    return modelCatalogProbeContext(key, undefined, baseEnv);
-  }
-  const botConfig = resolveDashboardProbeBotConfig(trimmed, deps);
-  if (!botConfig) {
-    return {
-      cliId: resolveCliSelection(key).cliId,
-      runtimeExecutable: undefined,
-      runtimeContext: undefined,
-      probeEnv: undefined,
-      probeSettingsEnv: undefined,
-      fingerprint: undefined,
-      configDir: undefined,
-      canProbe: false,
-    };
-  }
-  return modelCatalogProbeContext(key, botConfig, baseEnv);
+export function dashboardHostProbeBaseEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return botOneShotProbeEnv(baseEnv, {}).env;
 }
