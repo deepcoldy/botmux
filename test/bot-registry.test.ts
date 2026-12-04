@@ -275,13 +275,13 @@ describe('registerBot', () => {
 
   it('supports the built-in TSP Lark clientAssertion provider config', () => {
     const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
-      { larkAppId: 'app_tsp', clientAssertion: { tsp: { psm: 'oec.wms_smart.strategy_inspection_faas' } } },
+      { larkAppId: 'app_tsp', clientAssertion: { tsp: { psm: 'test.service.psm' } } },
     ]));
     const state = mod.registerBot(cfg);
     const client = state.client as unknown as { opts: Record<string, unknown> };
     expect(client.opts.appSecret).toBeUndefined();
     expect(client.opts.clientAssertionProvider).toBeDefined();
-    expect(state.config.clientAssertion?.tsp?.psm).toBe('oec.wms_smart.strategy_inspection_faas');
+    expect(state.config.clientAssertion?.tsp?.psm).toBe('test.service.psm');
   });
 
   it('should set resolvedAllowedUsers from config.allowedUsers', () => {
