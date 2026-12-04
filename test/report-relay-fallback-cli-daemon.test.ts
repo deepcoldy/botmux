@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => {
   return {
     reply: vi.fn(async (..._args: unknown[]) => 'om_fallback'),
     send: vi.fn(async (..._args: unknown[]) => 'om_top'),
+    lookup: vi.fn<() => Promise<string | undefined>>(),
     online: vi.fn(), fetch: vi.fn(),
   };
 });
@@ -21,6 +22,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
 vi.mock('../src/im/lark/client.js', async () => ({
   ...await vi.importActual<any>('../src/im/lark/client.js'),
   replyMessage: mocks.reply, sendMessage: mocks.send,
+  lookupMessageChatId: mocks.lookup,
 }));
 vi.mock('../src/utils/daemon-discovery.js', async () => ({
   ...await vi.importActual<any>('../src/utils/daemon-discovery.js'), findOnlineDaemon: mocks.online,
@@ -34,7 +36,8 @@ import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { registerBot, getBot } from '../src/bot-registry.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { config } from '../src/config.js';
-import { createDispatchReportBinding, dispatchReportBindingSecretPath } from '../src/core/dispatch-report-binding.js';
+import { createDispatchReportBinding, dispatchReportBindingSecretPath, DISPATCH_REPORT_REGISTER_ROUTE,
+  resolveVerifiedDispatchReportTarget } from '../src/core/dispatch-report-binding.js';
 import { loadOrCreateDashboardSecret } from '../src/dashboard/auth.js';
 import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
 import { UNDELIVERED_REPORT_RELAY_REASON_TEXT } from '../src/core/report-session-relay.js';
@@ -43,6 +46,8 @@ import { loadOrCreateDispatchReportBindingSecret } from '../src/core/dispatch-re
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 
 const APP = 'cli_report_fallback';
 const CHAT = 'oc_report_fallback';
@@ -91,13 +96,13 @@ afterEach(async () => {
 });
 
 /** Run the real CLI as the dispatched sub-bot would, inside its capability relay. */
-async function runReport(args: string[]) {
+async function runCli(command: 'report' | 'dispatch', args: string[], turnId = 'turn-report') {
   const home = join(sandbox, 'home');
   const relay = join(sandbox, 'relay');
   mkdirSync(home, { recursive: true });
   mkdirSync(relay, { recursive: true });
   writeFileSync(join(relay, RELAY_ORIGIN_CAPABILITY_BASENAME), JSON.stringify({
-    token: CAP, turnId: 'turn-report', dispatchAttempt: 2,
+    token: CAP, turnId, dispatchAttempt: 2,
   }), { mode: 0o600 });
   const botsConfig = join(sandbox, 'bots.json');
   writeFileSync(botsConfig, '[]');
@@ -115,7 +120,7 @@ async function runReport(args: string[]) {
         return { code: 0, data: { message_id: 'om_cli_copy' } };
       };
     }
-    process.argv = ['node', 'botmux', 'report', ...${JSON.stringify(['--session-id', 'source', ...args])}];
+    process.argv = ['node', 'botmux', ${JSON.stringify(command)}, ...${JSON.stringify(args)}];
     await import(${JSON.stringify(pathToFileURL(resolve('src/cli.ts')).href)});
   `;
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -123,6 +128,7 @@ async function runReport(args: string[]) {
   const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done, reject) => {
     const child = spawnTsEvalWithRepoImports(script, {
       env: { ...env, HOME: home, USERPROFILE: home, SESSION_DATA_DIR: data, BOTS_CONFIG: botsConfig,
+        BOTMUX_SESSION_ID: 'source', BOTMUX_LARK_APP_ID: APP,
         BOTMUX_SEND_RELAY: relay, BOTMUX_DAEMON_IPC_PORT: String(server.port) },
       stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
     });
@@ -141,6 +147,10 @@ async function runReport(args: string[]) {
   try { cliWrites = JSON.parse((await import('node:fs')).readFileSync(cliSends, 'utf8')); } catch { /* none */ }
   return { ...result, output: line(result.stdout, '{"success":true'),
     failure: line(result.stderr, '{"success":false'), cliWrites };
+}
+
+async function runReport(args: string[]) {
+  return runCli('report', ['--session-id', 'source', ...args]);
 }
 
 describe('botmux report relay fallback, CLI to daemon (#2262)', () => {
@@ -271,5 +281,81 @@ describe('botmux report relay fallback, CLI to daemon (#2262)', () => {
     expect(result.failure.notice).toContain(UNDELIVERED_REPORT_RELAY_REASON_TEXT.orchestrator_offline);
     expect(mocks.reply).not.toHaveBeenCalled(); expect(mocks.send).not.toHaveBeenCalled();
     expect(result.cliWrites).toEqual([]);
+  });
+});
+
+describe('the daemon continues only an authenticated existing private-topic dispatch', () => {
+  it.each(['eligible', 'wrong-target', 'stale-attempt', 'wrong-attempt', 'callerless', 'hmac-only'] as const)('handles %s without sending anything', async variant => {
+    const privateChatId = 'oc_private';
+    const sourceRoot = 'om_original';
+    const ownerOpenId = 'ou_owner';
+    const turnId = 'om_repair';
+    sessions.clear();
+    ds.chatId = privateChatId;
+    ds.chatType = 'p2p';
+    Object.assign(ds.session, { chatId: privateChatId, chatType: 'p2p', rootMessageId: sourceRoot, ownerOpenId });
+    const caller = { senderType: 'user', requestLarkAppId: APP, requestUserOpenId: ownerOpenId } as const;
+    ds.managedTurnOrigin = { capability: CAP, turnId, dispatchAttempt: 2,
+      trustedCaller: variant === 'callerless' ? null : caller };
+    ds.activeInteractiveTurn = { turnId, caller } as DaemonSession['activeInteractiveTurn'];
+    sessions.set(activeSessionKey(ds), ds);
+
+    const old = { ...ds.session, sessionId: 'closed-source', status: 'closed' as const };
+    const original = vi.spyOn(sessionStore, 'getOwnedSession').mockImplementation(id => id === old.sessionId ? old : undefined);
+    const secret = loadOrCreateDispatchReportBindingSecret(data);
+    const path = join(data, 'orchestrate-dispatch.json');
+    const targetAppId = 'cli_executor';
+    const lastReport = { at: '2026-12-04T00:00:00.000Z', line: 'First review' };
+    const before = JSON.stringify({ [ROOT]: {
+      orchAppId: APP, orchSessionId: old.sessionId, orchChatId: privateChatId, orchRoot: sourceRoot, orchScope: 'thread',
+      targetChatId: CHAT, targetAppIds: [targetAppId], lastReport,
+      reportBinding: createDispatchReportBinding(secret, {
+        dispatchRoot: ROOT, targetLarkAppId: APP, targetSessionId: old.sessionId,
+        targetChatId: privateChatId, targetScope: 'thread',
+      }),
+    } });
+    writeFileSync(path, before);
+    mocks.lookup.mockImplementation(async () => {
+      if (variant === 'stale-attempt') ds.managedTurnOrigin = { capability: 'f'.repeat(64), turnId, dispatchAttempt: 3 };
+      return CHAT;
+    });
+    const requestBody = { sessionId: ds.session.sessionId, continueDispatchRoot: ROOT, targetChatId: CHAT,
+      continuationTargetAppId: variant === 'wrong-target' ? 'cli_other' : targetAppId };
+    const headers = { 'content-type': 'application/json' };
+    const request = () => fetch(`http://127.0.0.1:${server.port}${DISPATCH_REPORT_REGISTER_ROUTE}`, {
+      method: 'POST',
+      headers: variant === 'hmac-only'
+        ? daemonIpcAuthHeaders({ secret: 'test-ipc-secret', port: server.port, method: 'POST',
+          path: DISPATCH_REPORT_REGISTER_ROUTE, headers })
+        : headers,
+      body: JSON.stringify(variant === 'hmac-only' ? requestBody : {
+        ...requestBody, originCapability: CAP, originTurnId: turnId, originDispatchAttempt: variant === 'wrong-attempt' ? 1 : 2,
+      }),
+    });
+    try {
+      if (variant === 'eligible') {
+        const result = await runCli('dispatch', ['repair-binding', ROOT, CHAT, targetAppId], turnId);
+        expect(result.status, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout.trim().split('\n').at(-1)!)).toEqual({
+          ok: true, dispatchRoot: ROOT, bindingStatus: 'rebound', taskSent: false,
+        });
+        expect(result.cliWrites).toEqual([]);
+        const registry = JSON.parse(readFileSync(path, 'utf8'));
+        expect(registry[ROOT]).toMatchObject({ orchSessionId: ds.session.sessionId, lastReport });
+        expect(resolveVerifiedDispatchReportTarget({ registry, secret, dispatchRoot: ROOT })).toMatchObject({
+          ok: true, binding: { targetSessionId: ds.session.sessionId },
+        });
+        expect(await (await request()).json()).toMatchObject({ bindingStatus: 'current' });
+      } else {
+        const response = await request();
+        expect(response.status).toBe(variant === 'wrong-target' ? 409 : 403);
+        expect(readFileSync(path, 'utf8')).toBe(before);
+      }
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+    } finally {
+      original.mockRestore();
+      mocks.lookup.mockReset();
+    }
   });
 });

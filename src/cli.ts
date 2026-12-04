@@ -18495,7 +18495,9 @@ async function postCurrentSessionDaemonRoute(input: {
   if (!port) throw new Error('当前 Bot daemon 不在线');
   if (hostSecret) {
     const hostClaim = input.requireOriginClaim
-      ? readManagedOriginCapability(resolveDataDir(), input.sessionId, relayDir, process.env.BOTMUX_ORIGIN_CHANNEL_ID)
+      ? input.originClaim === undefined
+        ? readManagedOriginCapability(resolveDataDir(), input.sessionId, relayDir, process.env.BOTMUX_ORIGIN_CHANNEL_ID)
+        : input.originClaim
       : undefined;
     return fetchDaemonIpc(port, input.path, {
       method: 'POST',
@@ -18865,8 +18867,39 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   console.log(result.messageId ? `\n卡片: ${result.messageId}` : '\n还没有派发记录，没有发卡片。');
 }
 
+async function cmdDispatchRepairBinding(rest: string[]): Promise<void> {
+  const usage = 'botmux dispatch repair-binding <派单根消息ID> <执行群ID> <执行Bot应用ID>';
+  if (rest.length === 1 && (rest[0] === '--help' || rest[0] === '-h')) {
+    console.log(usage);
+    return;
+  }
+  const [dispatchRoot, targetChatId, targetAppId] = rest;
+  if (rest.length !== 3 || !/^om_[A-Za-z0-9_-]{1,128}$/.test(dispatchRoot ?? '')
+    || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(targetChatId ?? '')
+    || !/^cli_[A-Za-z0-9_-]{1,128}$/.test(targetAppId ?? '')) throw new Error(usage);
+  assertTurnTransportOrExit('dispatch');
+  const context = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+  if (!context?.sessionId) throw new Error('请从原私聊话题的当前真人回合接续绑定。');
+  const sessionId = context.sessionId;
+  const originClaim = freezeDispatchOriginClaim(sessionId);
+  const source = await requireSessionById(sessionId);
+  if (!source.larkAppId) throw new Error('当前会话缺少应用身份。');
+  assertSessionTransportOrExit({ chatId: source.chatId, larkAppId: source.larkAppId }, 'dispatch');
+  const response = await postCurrentSessionDaemonRoute({
+    path: DISPATCH_REPORT_REGISTER_ROUTE,
+    sessionId, larkAppId: source.larkAppId, originClaim, requireOriginClaim: true,
+    body: { continueDispatchRoot: dispatchRoot, targetChatId, continuationTargetAppId: targetAppId },
+  });
+  const result = await response.json().catch(() => null) as { ok?: boolean; dispatchRoot?: string; error?: string } | null;
+  if (!response.ok || result?.ok !== true || result.dispatchRoot !== dispatchRoot) {
+    throw new Error(`原派单绑定未接续：${result?.error ?? `HTTP ${response.status}`}`);
+  }
+  console.log(JSON.stringify({ ...result, taskSent: false }));
+}
+
 async function cmdDispatch(rest: string[]): Promise<void> {
   if (rest[0] === 'tree') return cmdDispatchTree(rest.slice(1));
+  if (rest[0] === 'repair-binding') return cmdDispatchRepairBinding(rest.slice(1));
   const parsedArgs = parseDispatchArgs(rest);
   if (!parsedArgs.ok) {
     console.error(JSON.stringify({
@@ -18891,6 +18924,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     botmux dispatch --into <话题根消息id> --bot-app <app_id> [--bot-app <app_id> ...] --repo <绝对目录> --brief "任务"
   在已有话题、指定目录里换一个全新会话（关掉该话题正在跑的会话，不派简报）:
     botmux dispatch --into <话题根消息id> --bot <open_id> --repo <工作目录> --standby
+  同一私聊话题的旧主控已关闭时，接续原派单回传绑定（不启动会话、不发任务）:
+    botmux dispatch repair-binding <派单根消息ID> <执行群ID> <执行Bot应用ID>
 
 说明:
   新开话题: 发一条顶层「子项目」种子消息，在它线程里把 bot @ 进来各起独立会话。
