@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   invalidateGlobalConfigCache,
@@ -9,7 +9,9 @@ import {
 } from '../src/global-config.js';
 import {
   clearPlatformBinding,
+  readPlatformBinding,
   writePlatformBinding,
+  PLATFORM_BINDING_PATH,
 } from '../src/platform/binding.js';
 import {
   applyPlatformClientDefaults,
@@ -77,6 +79,21 @@ describe('lark-runtime-hosts', () => {
     expect(readPlatformClientDefaults()).toEqual({});
     expect(changed).toHaveBeenCalledTimes(2);
     stopObserving();
+  });
+
+  it('ignores orphaned platform defaults when the binding record is absent', () => {
+    // The binding gate is the fail-closed boundary for platform-provided origins:
+    // every supported unbind path also deletes the defaults cache, but a binding
+    // file removed out-of-band (or rejected as unsafe) must not leave the cached
+    // platform origin in effect.
+    writePlatformBinding({ platformUrl: 'https://platform.example.com', machineId: 'machine', machineToken: 'token' });
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: FEISHU_CUSTOM } });
+    expect(larkHosts('feishu').openApi).toBe(FEISHU_CUSTOM);
+
+    unlinkSync(PLATFORM_BINDING_PATH);
+    expect(readPlatformBinding()).toBeNull();
+    expect(existsSync(platformClientDefaultsPath())).toBe(true);
+    expect(larkHosts('feishu').openApi).toBe('https://open.feishu.cn');
   });
 
   it('falls back after empty platform defaults without touching user config', () => {
