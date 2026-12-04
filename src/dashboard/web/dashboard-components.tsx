@@ -2,6 +2,7 @@ import type React from 'react';
 import {
   lazy,
   Suspense,
+  useId,
   type ButtonHTMLAttributes,
   type ComponentType,
   type HTMLAttributes,
@@ -248,11 +249,19 @@ export function ToggleRow(props: {
   TitleComponent?: (p: { children: ReactNode; help?: ReactNode }) => React.JSX.Element;
   onChange(checked: boolean): void;
 }): React.JSX.Element {
+  // An implicit label also includes the help button's accessible name. Give
+  // the checkbox just its visible title, even when a custom title renders it.
+  const id = useId();
+  const titleId = props.help ? `${id}-title` : undefined;
+  const descriptionId = titleId && props.description ? `${id}-description` : undefined;
+  const title = titleId ? <span id={titleId}>{props.title}</span> : props.title;
   return (
     <label className={props.className ? `toggle-row ${props.className}` : 'toggle-row'}>
       <input
         type="checkbox"
         data-action={props.dataAction}
+        aria-labelledby={titleId}
+        aria-describedby={descriptionId}
         checked={props.checked}
         disabled={props.disabled}
         onChange={event => props.onChange(event.currentTarget.checked)}
@@ -261,10 +270,10 @@ export function ToggleRow(props: {
       <span className="toggle-tx">
         <strong>
           {props.TitleComponent
-            ? <props.TitleComponent help={props.help}>{props.title}</props.TitleComponent>
-            : <FieldTitle className={props.titleClassName} help={props.help}>{props.title}</FieldTitle>}
+            ? <props.TitleComponent help={props.help}>{title}</props.TitleComponent>
+            : <FieldTitle className={props.titleClassName} help={props.help} helpLabel={plainText(props.title)}>{title}</FieldTitle>}
         </strong>
-        {props.description ? <small>{props.description}</small> : null}
+        {props.description ? <small id={descriptionId}>{props.description}</small> : null}
       </span>
     </label>
   );
