@@ -19,7 +19,7 @@ import type { NativeSubagentRuntimePolicy } from '../services/native-subagent-ru
 import type { CodexServiceTier } from '../services/codex-service-tier.js';
 import { normalizeQuotaFallbackBotConfig } from '../services/quota-fallback.js';
 import { normalizeLongTaskReminderConfig } from '../services/long-task-reminder-policy.js';
-import { normalizeSessionTagConfig } from '../services/session-tag-config.js';
+import { normalizeSessionTagConfig } from '../services/session-tag-config-validation.js';
 import { normalizeEnvPolicy, type EnvPolicy } from '../core/env-policy.js';
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';

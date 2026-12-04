@@ -1,7 +1,8 @@
 import { getBot } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { parseHookCommand } from './hook-runner.js';
-import { normalizeSessionTagConfig, type SessionTagConfig } from './session-tag-config.js';
+import type { SessionTagConfig } from './session-tag-config.js';
+import { normalizeSessionTagConfig } from './session-tag-config-validation.js';
 
 /** Dashboard-only sessionTag writer. Deliberately outside bot-config-store's
  * CONFIG_FIELDS: chat commands cannot edit executable paths or this switch. */
@@ -26,6 +27,14 @@ export async function updateSessionTagConfig(
   let bot: ReturnType<typeof getBot>;
   try { bot = getBot(larkAppId); }
   catch { return { ok: false, reason: 'bot_not_registered' }; }
+
+  // The Dashboard form (and older clients) may omit relatedTopicsHint; preserve
+  // an existing explicit value instead of resetting it to the default off.
+  const omittedRelatedTopicsHint = typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+    && !Object.prototype.hasOwnProperty.call(raw, 'relatedTopicsHint');
+  if (omittedRelatedTopicsHint && bot.config.sessionTag?.relatedTopicsHint !== undefined) {
+    normalized.relatedTopicsHint = bot.config.sessionTag.relatedTopicsHint;
+  }
 
   const result = await rmwBotEntry(larkAppId, entry => {
     entry.sessionTag = normalized;

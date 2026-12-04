@@ -31,6 +31,8 @@ const immutableFacts = new Set(['turn_terminal', 'final_output', 'final_output_o
 // A TRAE shared-cache wait is also pre-runtime: it reports why exec has NOT
 // happened. Accept only the current worker (and validate any queued execution);
 // the notice itself must never bind a runtime or commit an input.
+// The final boolean carries the two narrowly validated worker-scoped notices
+// (structured recovery and OpenCode launch adaptation), never arbitrary user_notify.
 const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_input_superseded', 'turn_interrupt_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'session_identity_decision', 'codex_app_btw_result', 'cli_input_backlog', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_delivered', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted', 'traex_runtime_deferred']);
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */
@@ -40,7 +42,7 @@ export class SessionEventGateway {
     readonly session: ContractSessionRef,
     private readonly admitContinuedPromptReady = false,
   ) {}
-  admit(type: string, context: SessionEventContext | undefined, channel: WorkerRef, recoveredOrigin?: SessionEventContext, structuredNotice = false): SessionEventAdmission {
+  admit(type: string, context: SessionEventContext | undefined, channel: WorkerRef, recoveredOrigin?: SessionEventContext, workerScopedNotice = false): SessionEventAdmission {
     if (!context || context.version !== 2) return { kind: 'reject', reason: 'session_event_context_missing' };
     if (context.session.appId !== this.session.appId || context.session.sessionId !== this.session.sessionId || !sameWorker(context.producer, channel)) return { kind: 'reject', reason: 'session_event_channel_mismatch' };
     if (!Number.isSafeInteger(context.sequence) || context.sequence < 1 || context.eventId !== `${channel.workerId}:${context.sequence}`) return { kind: 'reject', reason: 'invalid_session_event_sequence' };
@@ -57,7 +59,7 @@ export class SessionEventGateway {
         const execution = this.store.execution(this.session, context.scope.execution.executionId);
         if (!execution || execution.ref.turnId !== context.scope.execution.turnId || execution.ref.dispatchAttempt !== context.scope.execution.dispatchAttempt) return { kind: 'reject', reason: 'execution_scope_unproven' };
       }
-      return (workerEvents.has(type) || structuredNotice) && sameWorker(state.worker, channel) ? { kind: 'worker', context } : { kind: 'reject', reason: 'runtime_scope_missing' };
+      return (workerEvents.has(type) || workerScopedNotice) && sameWorker(state.worker, channel) ? { kind: 'worker', context } : { kind: 'reject', reason: 'runtime_scope_missing' };
     }
     const recovery = type === 'final_output' && recoveredOrigin
       && recoveredOrigin.session.appId === this.session.appId && recoveredOrigin.session.sessionId === this.session.sessionId

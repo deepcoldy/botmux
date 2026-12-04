@@ -48,4 +48,23 @@ describe('updateSessionTagConfig', () => {
     })).toEqual({ ok: false, reason: 'invalid_session_tag_command' });
     expect(rmwBotEntryMock).not.toHaveBeenCalled();
   });
+
+  it('preserves an existing relatedTopicsHint when a save omits that field', async () => {
+    bot.config.sessionTag = {
+      enabled: true, optionsCommand: 'old-options', submitCommand: 'old-submit', timeoutMs: 4000, relatedTopicsHint: true,
+    };
+    const result = await updateSessionTagConfig('app_1', {
+      enabled: true, optionsCommand: 'new-options', submitCommand: 'new-submit', timeoutMs: 5000,
+    });
+    expect(result).toMatchObject({ ok: true, config: {
+      optionsCommand: 'new-options', submitCommand: 'new-submit', timeoutMs: 5000, relatedTopicsHint: true,
+    } });
+    expect(bot.config.sessionTag).toMatchObject({ relatedTopicsHint: true });
+
+    const disabled = await updateSessionTagConfig('app_1', {
+      enabled: true, optionsCommand: 'new-options', submitCommand: 'new-submit', relatedTopicsHint: false,
+    });
+    expect(disabled).toMatchObject({ ok: true });
+    expect(bot.config.sessionTag).not.toHaveProperty('relatedTopicsHint');
+  });
 });

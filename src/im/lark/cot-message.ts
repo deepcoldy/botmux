@@ -502,8 +502,10 @@ function checkpointCotTerminal(ds: DaemonSession, state: CotState): boolean {
       if (!checkpointCotTerminal(ds, state)) return;
       state.pausedForRestore = false;
       if (state.disabled) {
-        state.settled = true;
-        void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+        // The retry can fire a second after the checkpoint failure; the
+        // publisher may have retired in that window, so the shared disabled
+        // closer re-runs the ownership guard instead of trusting finishStatus.
+        closeDisabledCot(ds, state);
       } else void pump(ds, state);
     }, 1000);
     state.terminalCheckpointRetry.unref?.();
@@ -854,7 +856,7 @@ async function apiAppend(ds: DaemonSession, state: CotState, events: CotEvent[])
   }
 }
 
-/** Best-effort error-path completion (normal completion rides RUN_FINISHED). */
+/** Explicit completion when the normal event stream cannot close the bubble. */
 async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<void> {
   if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
     await assertCotWriteAllowed(ds, state, state.messageId);
@@ -868,6 +870,10 @@ async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 
   } as any);
   if (cotAlreadyTerminal(response)) return;
   assertCotResponse(ds.larkAppId, response, state);
+  // Keep a successful terminal pending until Feishu accepts it, including in legacy mode.
+  if (reason === 'done' && response?.code != null && response.code !== 0) {
+    throw new Error(`CoT completion rejected: ${response.code}`);
+  }
 }
 
 /** Remove a recovery marker only after a confirmed completion response. */
@@ -1078,6 +1084,25 @@ function stopUnownedCot(ds: DaemonSession, state: CotState): Promise<true> | und
   return Promise.resolve(true);
 }
 
+/**
+ * Settle a turn whose pump already exited after a mid-turn write failure
+ * (`state.disabled`). Both `finalizeCotMessage` and the terminal-checkpoint
+ * retry reach this branch without the pump's catch-time ownership recheck, so
+ * the retirement guard must run here too: a publisher that lost authority while
+ * the checkpoint retry was pending must close its stale bubble as interrupted
+ * rather than inherit the turn's recorded success outcome.
+ */
+function closeDisabledCot(ds: DaemonSession, state: CotState): void {
+  if (!state.cotId || state.settled) return;
+  const abandoned = stopUnownedCot(ds, state);
+  if (abandoned) {
+    void abandoned;
+    return;
+  }
+  state.settled = true;
+  void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+}
+
 /** Single publisher for creation, ordered process events and terminal cleanup. */
 async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   if (state.pumping) return;
@@ -1172,11 +1197,13 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   } catch (err) {
     state.disabled = true;
     logger.warn(`[cot] disabled for turn ${state.turnId.substring(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
-    // If the entity exists but the terminal batch failed, the bubble would
-    // spin forever — close it out via the explicit complete endpoint.
+    const abandoned = stopUnownedCot(ds, state);
+    if (abandoned) { await abandoned; return; }
+    // If the terminal batch fails, close the existing bubble explicitly.
+    // The recorded turn outcome also applies to bubbles without recovery bindings.
     if (state.cotId && state.finishStatus && !state.settled) {
       state.settled = true;
-      void completeAndClear(ds, state, state.recovery && state.finishStatus === 'done' ? 'done' : 'error');
+      void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
     }
   } finally {
     state.releasePublication?.();
@@ -1470,11 +1497,9 @@ export function finalizeCotMessage(
   if (state.disabled) {
     // A mid-turn push failure left the bubble unfinished (disabled before
     // finishStatus was set). Close it here rather than letting it spin until
-    // the next daemon restart's orphan sweep.
-    if (state.cotId && !state.settled) {
-      state.settled = true;
-      void completeAndClear(ds, state, state.recovery && state.finishStatus === 'done' ? 'done' : 'error');
-    }
+    // the next daemon restart's orphan sweep. The shared helper also runs the
+    // publisher-retirement guard that the pump's catch path would have run.
+    closeDisabledCot(ds, state);
     return false;
   }
   if (!state.settled) void pump(ds, state);

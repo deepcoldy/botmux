@@ -47,6 +47,7 @@ import {
 } from './effective-builtins.js';
 import { renderBotmuxSendSkill } from './reply-style-guide.js';
 import { isNativeGatewayCoreProcess } from '../core/runtime-mode.js';
+import { atomcodeCliDataRedirectedForLaunch } from '../services/atomcode-launch-home.js';
 
 /**
  * Whether this process offers botmux's built-in skills at all — through any
@@ -146,12 +147,32 @@ export function resolveSkillInjectionMode(botOverride?: string): SkillInjectionM
   return isSkillInjectionMode(botOverride) ? botOverride : globalBuiltinSkillInjectionDefault();
 }
 
-/** Prompt-side resolution: the daemon knows the bot only by its larkAppId. */
-export function resolveSkillInjectionModeForApp(larkAppId?: string): SkillInjectionMode {
+/** Prompt-side resolution for the effective session launch. */
+export function resolveSkillInjectionModeForApp(
+  larkAppId?: string,
+  launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null },
+): SkillInjectionMode {
   if (larkAppId) {
     try {
       const bot = loadBotConfigs().find((b) => b.larkAppId === larkAppId);
-      if (bot) return resolveSkillInjectionMode(bot.skillInjection);
+      if (bot) {
+        const mode = resolveSkillInjectionMode(bot.skillInjection);
+        // A redirected AtomCode reads only BOT_HOME/atomcode. Its global host
+        // skills directory is neither visible nor a valid delivery target, so
+        // preserve skill availability through the session-scoped prompt instead.
+        // Explicit off stays off; non-redirected/other-CLI launches are unchanged.
+        if (mode === 'global' && atomcodeCliDataRedirectedForLaunch({
+          cliId: launch?.cliId ?? bot.cliId,
+          backendType: launch?.backendType ?? bot.backendType ?? 'pty',
+          mojoConfig: bot.mojo,
+          sandbox: bot.sandbox,
+          readIsolation: bot.readIsolation,
+          assistantMode: bot.assistantMode,
+          wrapperCli: launch?.wrapperCli === null ? undefined : launch?.wrapperCli ?? bot.wrapperCli,
+          sessionDataDir: process.env.SESSION_DATA_DIR,
+        })) return 'prompt';
+        return mode;
+      }
     } catch { /* fall through to machine default */ }
   }
   return globalBuiltinSkillInjectionDefault();

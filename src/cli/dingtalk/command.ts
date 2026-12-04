@@ -1,8 +1,7 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { canonicalDingtalkPath, dingtalkConfigId, dingtalkConfigPath, dingtalkPrivateDirectoryExists, dingtalkRoot } from '../../im/dingtalk/config/discovery.js';
-import { dingtalkFleetMemberName } from '../../im/dingtalk/contract/fleet-member.js';
+import { canonicalDingtalkPath, dingtalkConfigPath, dingtalkRoot } from '../../im/dingtalk/config/discovery.js';
+import { readDingtalkLogStreams, resolveDingtalkLogFiles } from '../../im/dingtalk/config/logs.js';
 import { fleetLogDir } from '../../core/fleet-runtime.js';
 import { detectSandboxContext, type SandboxContext } from '../sandbox-host-hint.js';
 import { readDingtalkConfiguration } from '../../im/dingtalk/config/store.js';
@@ -23,17 +22,6 @@ export const DINGTALK_USAGE = `用法：
   botmux dingtalk identify --config <配置文件> --output <新文件>
   botmux dingtalk identify --client-id <ID> --secret-file <私有文件> --output <新文件>
 首次接入请运行 botmux setup，在交互来源菜单选择钉钉。凭据不接受明文命令行参数。`;
-
-function tailLog(file: string, lines: number): string {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) throw new Error();
-    const size = Math.min(stat.size, 256 * 1024), buffer = Buffer.alloc(size);
-    const length = readSync(fd, buffer, 0, size, stat.size - size);
-    return buffer.subarray(0, length).toString('utf8').split('\n').slice(-lines).join('\n');
-  } finally { closeSync(fd); }
-}
 
 export async function runDingtalkCli(args: string[], options: {
   signal?: AbortSignal;
@@ -128,26 +116,18 @@ export async function runDingtalkCli(args: string[], options: {
       if (!values.config || target) throw new Error('usage');
       const lines = values.lines ? Number(values.lines) : 100;
       if (!Number.isInteger(lines) || lines < 1 || lines > 2000) throw new Error('usage');
-      // Check the raw path before canonicalization so private-tree symlinks
-      // cannot disappear from the validation walk.
-      dingtalkPrivateDirectoryExists(dirname(resolve(values.config)), root);
-      const file = canonicalDingtalkPath(values.config);
-      const parts = relative(resolve(root), file).split(sep);
-      if (parts.length !== 3 || parts[0] !== 'connections' || !/^[a-f0-9]{64}$/.test(parts[1]!)
-        || parts[2] !== 'config.json') throw new Error('dingtalk_log_target_invalid');
-      // Diagnose broken/missing config and desired-state files too: do not
-      // parse either just to find logs. Still reject user symlink ancestors.
-      dingtalkPrivateDirectoryExists(dirname(file), root);
-      const base = values.core ? join(dirname(file), 'core')
-        : join(options.logDir ?? fleetLogDir(), dingtalkFleetMemberName(dingtalkConfigId(file)));
+      const input = {
+        file: values.config, root, logDir: options.logDir ?? fleetLogDir(),
+        source: values.core ? 'core' as const : 'gateway' as const, lines,
+      };
+      const files = resolveDingtalkLogFiles(input), streams = readDingtalkLogStreams(input);
+      const base = files.out.slice(0, -'-out.log'.length);
       let found = false, failed = false;
-      for (const kind of ['out', 'err']) {
-        const log = `${base}-${kind}.log`;
-        try { const text = tailLog(log, lines); found = true; print(`--- ${log} ---\n${text}`); }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            failed = true; print(`无法安全读取日志：${log}，请检查文件类型和权限。`);
-          }
+      for (const kind of ['out', 'err'] as const) {
+        const log = files[kind], stream = streams[kind];
+        if (stream.status === 'ok') { found = true; print(`--- ${log} ---\n${stream.text}`); }
+        else if (stream.status === 'unreadable') {
+          failed = true; print(`无法安全读取日志：${log}，请检查文件类型和权限。`);
         }
       }
       if (!found && !failed) print(`尚无日志文件：${base}-{out,err}.log。前台网关输出在启动终端。`);
