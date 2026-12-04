@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
 import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
@@ -1232,6 +1233,7 @@ import {
   encodeCodexAppControlAck,
   encodeCodexAppControlAccepted,
   encodeCodexAppControlChallenge,
+  encodeCodexAppControlGuide,
   encodeCodexAppControlInterrupt,
   encodeCodexAppControlSideQuestion,
   ensureCodexAppControlDirectory,
@@ -10716,6 +10718,13 @@ function crossPrincipalIsolationOn(): boolean {
   return isCrossPrincipalInterruptionEnabled();
 }
 
+function privateTurnBlocksSuccessor(turnId?: string): boolean {
+  // Text CLIs can absorb a successor before the private final is attributed.
+  // Codex App controls steering in its native runner.
+  const activeTurnId = activeTurnAuthority.identity().turnId;
+  return activeTurnId !== turnId && isDutyTurn(activeTurnId) && !isCodexAppCliId(lastInitConfig?.cliId);
+}
+
 function activeTurnBlocks(input: {
   turnId?: string;
   queueAfterActiveTurn?: true;
@@ -10723,6 +10732,7 @@ function activeTurnBlocks(input: {
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): boolean {
+  if (privateTurnBlocksSuccessor(input.turnId)) return true;
   // Group FIFO is independent of the experimental cross-principal question gate.
   if (!input.queueAfterActiveTurn && !crossPrincipalIsolationOn()) return false;
   return activeTurnAuthority.blocks(turnAuthorityIdentity(input));
@@ -10813,6 +10823,7 @@ function markActiveTurnStarted(input: {
   const identity = turnAuthorityIdentity(input);
   if (!identity.turnId) return;
   const syncHold = (): void => {
+    if (isDutyTurn(identity.turnId)) send({ type: 'duty_turn_started', turnId: identity.turnId! });
     baselineAntigravityFooterTasksForActiveTurn();
     if (typeof backgroundAuthorityHold === 'undefined' || typeof applyBackgroundAuthorityTransition !== 'function') return;
     const snap = activeTurnAuthority.snapshot();
@@ -11185,7 +11196,7 @@ async function authorizeProtectedSessionToolRead(origin: {
 }
 
 function authorizeManagedSend(
-  claim: { capability?: string },
+  claim: { capability?: string; command?: string },
 ): {
   ok: true;
   origin: {
@@ -11207,6 +11218,9 @@ function authorizeManagedSend(
   if (!capability || !claim.capability || claim.capability !== capability.token) {
     return { ok: false, error: 'origin_mismatch: relay capability is stale or missing' };
   }
+  if (isDutyTurn(capability.turnId) && (claim.command !== 'send' || !hasDutyPublishPermission(capability.turnId))) {
+    return { ok: false, error: 'private_dashboard_turn' };
+  }
   // The daemon owns and rotates this ledger in another process. Never consult
   // SessionStore's worker-local cache here: it was loaded at init and would
   // stale-authorize turn N or reject turn N+1 after daemon settlement.
@@ -11220,6 +11234,7 @@ function authorizeManagedSend(
     ledger,
     capability,
     codexAppManagedOrigin,
+    claim.command === 'send',
   );
   if (!codexLedgerDecision.ok) {
     return { ok: false, error: `origin_mismatch: ${codexLedgerDecision.error}` };
@@ -31246,6 +31261,8 @@ async function handleTrustedCodexAppMarker(
     codexAppInterruptTarget = {
       generation: control.generation,
       turnEpoch: payload.turnEpoch,
+      ...(typeof payload.queueTail === 'string' && typeof payload.queueCount === 'number' && payload.queueCount > 0
+        ? { guide: { count: payload.queueCount, tailId: payload.queueTail } } : {}),
       replyTurnId: reservation.turnId,
       dispatchAttempt: reservation.dispatchAttempt,
     };
@@ -56672,17 +56689,18 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         trustedController: msg.trustedController,
       });
       const activeTurnSnapshotForMessage = activeTurnAuthority.snapshot();
+      const queueAfterActiveTurn = msg.queueAfterActiveTurn === true || privateTurnBlocksSuccessor(msg.turnId);
       const promotedActivationDecision = typeof decidePromotedActivationMessageHandling === 'function'
         ? decidePromotedActivationMessageHandling({
             hasQueuedActivationToken: !!msg.queuedActivationToken,
-            explicitQueueAfterActiveTurn: msg.queueAfterActiveTurn === true,
+            explicitQueueAfterActiveTurn: queueAfterActiveTurn,
             reattachOpenTurnGate: typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate,
             remoteRunnerRecoveredTurnInFlight: typeof remoteRunnerRecoveredTurnInFlight === 'boolean' && remoteRunnerRecoveredTurnInFlight,
             activeTurnBlocks: messageActiveTurnBlocked,
             activeTurnStartedOnDifferentTurn: activeTurnSnapshotForMessage?.started === true
               && activeTurnSnapshotForMessage.turnId !== msg.turnId,
           })
-        : { queueAfterActiveTurn: msg.queueAfterActiveTurn === true, reason: 'none' as const };
+        : { queueAfterActiveTurn, reason: 'none' as const };
       const effectiveQueueAfterActiveTurn = promotedActivationDecision.queueAfterActiveTurn;
       if (!effectiveQueueAfterActiveTurn && messageActiveTurnBlocked) {
         if (ordinaryImTurnId) {
@@ -57043,6 +57061,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
+    case 'codex_app_guide_queue':
     case 'codex_app_interrupt': {
       const socket = codexAppControlActiveSocket;
       const connection = socket && codexAppControlConnections.get(socket);
@@ -57051,7 +57070,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           || codexAppControlFatal || codexAppControlStopping || cliRestartInProgress || closeRequested
           || !lastInitConfig || !isCodexAppCliId(lastInitConfig.cliId) || lastInitConfig.adoptMode
           || connection.identity?.generation !== msg.generation
-          || !target || target.generation !== msg.generation || target.turnEpoch !== msg.turnEpoch) {
+          || !target || target.generation !== msg.generation || target.turnEpoch !== msg.turnEpoch
+          || (msg.type === 'codex_app_guide_queue' && target.guide?.tailId !== msg.tailId)) {
         send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         break;
       }
@@ -57064,10 +57084,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       const timer = setTimeout(fail, 9_000);
       timer.unref();
       codexAppInterruptRequests.set(msg.requestId, { socket, timer });
-      socket.write(`${encodeCodexAppControlInterrupt({
-        sessionId: lastInitConfig.sessionId, generation: msg.generation, challenge: connection.challenge,
-        requestId: msg.requestId, turnEpoch: msg.turnEpoch,
-      })}\n`, error => {
+      const command = { sessionId: lastInitConfig.sessionId, generation: msg.generation, challenge: connection.challenge,
+        requestId: msg.requestId, turnEpoch: msg.turnEpoch };
+      const wire = msg.type === 'codex_app_guide_queue'
+        ? encodeCodexAppControlGuide({ ...command, tailId: msg.tailId }) : encodeCodexAppControlInterrupt(command);
+      socket.write(wire + '\n', error => {
         if (error) fail();
       });
       break;
@@ -58612,9 +58633,9 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
       const reject = () => {
         if (msg.type === 'cancel_queued_turn') send({ type: 'queued_turn_cancel_result', requestId: msg.requestId, turnId: msg.turnId, status: 'restart_required' });
         if (msg.type === 'interrupt_turn') send({ type: 'turn_interrupt_result', requestId: msg.requestId, turnId: msg.turnId, delivered: false, reason: 'stale_turn' });
-        if (msg.type === 'codex_app_interrupt') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         if (msg.type === 'atomcode_effort') send({ type: 'atomcode_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'atomcode_config') send({ type: 'atomcode_config_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'codex_app_interrupt' || msg.type === 'codex_app_guide_queue') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         if (msg.type === 'restart' && msg.attemptId) send({ type: 'restart_result', attemptId: msg.attemptId, status: 'failed', category: 'spawn_failed', untouched: true });
         // codex_app_btw is rejected here, before handleContractDaemonMessage
         // creates its pending/timeout, so the feature's own failure path never

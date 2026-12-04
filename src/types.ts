@@ -639,6 +639,8 @@ export interface NativeStatusRelayWitness {
 }
 
 export interface Session {
+  /** Terminal screenshots may retain operator input after a private turn finishes. */
+  dutyPrivateTranscript?: boolean;
   /** Host-sticky strict launch fence; a policy edit never reopens credential exports. */
   bytecloudBrokerStrict?: true;
   /** Persisted only before the first, credential-free managed generation. */
@@ -2609,6 +2611,7 @@ type DaemonToWorkerBase =
   | { type: 'codex_app_effort'; requestId: string; effort: string }
   | { type: 'atomcode_effort'; requestId: string; effort: string }
   | { type: 'atomcode_config'; requestId: string; model?: string; effort?: string }
+  | { type: 'codex_app_guide_queue'; requestId: string; generation: string; turnEpoch: number; tailId: string }
   | { type: 'codex_app_interrupt'; requestId: string; generation: string; turnEpoch: number }
   | { type: 'worker_ipc_probe' }
   | { type: 'observe_terminal_tail'; requestId: string; sessionId: string; lines: number }
@@ -3004,7 +3007,7 @@ export type WorkerToDaemonBase =
   | ({ type: 'codex_app_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'atomcode_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
-  | { type: 'codex_app_interrupt_target'; target?: { generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
+  | { type: 'codex_app_interrupt_target'; target?: { guide?: { count: number; tailId: string }; generation: string; turnEpoch: number; replyTurnId: string; dispatchAttempt?: number } }
   | { type: 'codex_app_interrupt_result'; requestId: string; status: 'delivered' | 'stale_turn' | 'delivery_failed' }
   | ({ type: 'codex_cli_effort_result'; requestId: string } & CodexAppEffortResult)
   | { type: 'runtime_binding_started'; bindingId: string; operationId?: string; continuation?: import('./services/session-contract.js').RuntimeExecutionContinuation }
@@ -3124,6 +3127,9 @@ export type WorkerToDaemonBase =
    * before slow startup work; input-queue ownership is acknowledged separately
    * by turn_input_committed. */
   | { type: 'turn_input_received'; turnId: string }
+  /** A private duty input has left the worker queue and become the active CLI
+   * turn. Unlike queue-commit this starts its dashboard response budget. */
+  | { type: 'duty_turn_started'; turnId: string }
   /** The worker received an ordinary turn but could not place it into its CLI
    * input queue. This is safe to retry within the same worker generation. */
   | { type: 'turn_input_rejected'; turnId: string; dispatchAttempt?: number; reason: string; rejectedBeforeAdmission?: true; activeTurnId?: string; activeCaller?: TrustedCaller; activeController?: TrustedCaller }

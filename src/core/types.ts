@@ -1253,7 +1253,18 @@ export interface DaemonSession {
   frozenCards?: Map<string, FrozenCard>;  // nonce → FrozenCard (historical cards' cached state for toggle)
   /** Wait Mode / HTTP Sync integration: pending Promise handlers for synchronous
    *  webhook triggers waiting for a response in this session. Key is turnId. */
-  pendingWaitPromises?: Map<string, { resolve: (text: string) => void; reject?: (err: Error) => void; createdAt?: number }>;
+  pendingWaitPromises?: Map<string, {
+    resolve: (text: string) => void;
+    reject?: (err: Error) => void;
+    createdAt?: number;
+    /** Duty turns arm their response budget when the worker actually starts
+     *  them, not while they sit behind another turn in the queue. */
+    start?: () => void;
+    started?: boolean;
+    /** The synchronous caller timed out, but the exact duty turn is still live;
+     *  resolve/reject now persist its late outcome instead of answering HTTP. */
+    expired?: boolean;
+  }>;
   /** Bounded HTTP terminal tombstones: late outputs cannot fall through to IM. */
   settledHttpTerminalTurns?: Set<string>;
   /** Codex recovery (runtime only): failure codes the current logical turn's

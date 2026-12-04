@@ -5,6 +5,8 @@ import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.j
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
 import { loadWorkerPoolFunction } from './worker-pool-function-harness.js';
 import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
+import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<string, unknown>, asynchronous = false) {
@@ -44,6 +46,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // would load the full daemon graph and conflict with isolated test mocks.
   if (!('INTERNAL_BRIDGE_FINAL_REJECTION' in scope)) scope.INTERNAL_BRIDGE_FINAL_REJECTION = 'output_internal_bridge_text';
   if (!('readHistoricalSink' in scope)) scope.readHistoricalSink = readHistoricalSink;
+  if (!('isDutyTurn' in scope)) scope.isDutyTurn = isDutyTurn;
+  if (!('dutyStreamingCardSuppressed' in scope)) scope.dutyStreamingCardSuppressed = dutyStreamingCardSuppressed;
+  if (!('recordLateGuidanceFinal' in scope)) scope.recordLateGuidanceFinal = recordLateGuidanceFinal;
+  if (!('recordLateGuidanceFailure' in scope)) scope.recordLateGuidanceFailure = recordLateGuidanceFailure;
+  if (!('rejectDutyWaiter' in scope)) scope.rejectDutyWaiter = loadWorkerPoolFunction('rejectDutyWaiter', scope);
   if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);
