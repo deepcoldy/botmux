@@ -22,7 +22,7 @@ import {
 type Call = { url: string; method: string; body?: any };
 
 function jsonResponse(body: unknown, ok = true, status = ok ? 200 : 500): Response {
-  return { ok, status, json: async () => body } as unknown as Response;
+  return Response.json(body, { status });
 }
 
 let calls: Call[];
@@ -105,6 +105,23 @@ describe('useFeedGroups — 读取', () => {
     await flush();
     expect(h2.feed.error).toBe('HTTP 502');
     h2.unmount();
+  });
+
+  it('区分 Dashboard 管理登录与飞书标签 OAuth', async () => {
+    handler = () => new Response('Token expired', {
+      status: 401,
+      headers: { 'x-botmux-auth-scope': 'dashboard' },
+    });
+    const h = mountHook({ onAuthError: vi.fn() });
+    await flush();
+    expect(h.feed.error).toContain('botmux dashboard current');
+    expect(h.feed.needsUserAuth).toBe(false);
+
+    handler = () => jsonResponse({ ok: false, error: 'user_login_required' }, false, 401);
+    h.rerender({ reloadKey: 1, onAuthError: vi.fn() });
+    await flush();
+    expect(h.feed.needsUserAuth).toBe(true);
+    h.unmount();
   });
 
   it('enabled=false 不发请求；变为 true 才读取；reloadKey 变化重读', async () => {
@@ -260,7 +277,7 @@ describe('FeedGroupAuthPrompt / FeedGroupAuthOverlay', () => {
   }
   function stateOf(over: Partial<FeedGroupsState>): FeedGroupsState {
     return {
-      groups: [], appId: '', loading: false, error: '', selectedId: '', newName: '',
+      groups: [], appId: '', loading: false, error: '', needsUserAuth: false, selectedId: '', newName: '',
       select: () => {}, authUrl: '', callbackUrl: '', authSubmitting: false,
       setCallbackUrl: () => {}, cancelAuth: () => {}, openLogin: async () => {}, completeLogin: async () => {},
       reset: () => {}, ...over,
@@ -276,12 +293,20 @@ describe('FeedGroupAuthPrompt / FeedGroupAuthOverlay', () => {
 
   it('Prompt 使用调用方传入的 class；授权中按钮置灰并改文案', () => {
     const r = render(React.createElement(FeedGroupAuthPrompt, {
-      feed: stateOf({ error: '尚未授权', authSubmitting: true }), className: 'cs-warn',
+      feed: stateOf({ error: '尚未授权', needsUserAuth: true, authSubmitting: true }), className: 'cs-warn',
     }));
     const root = r.root.findByProps({ className: 'cs-warn' });
     const button = root.findByType('button');
     expect(button.props.disabled).toBe(true);
     expect(JSON.stringify(r.toJSON())).toContain('正在完成授权…');
+  });
+
+  it('读取失败时只有确实需要飞书用户授权才显示授权按钮', () => {
+    const prompt = render(React.createElement(FeedGroupAuthPrompt, {
+      feed: stateOf({ error: 'Dashboard 管理登录已失效' }), className: 'x',
+    }));
+    expect(prompt.toJSON()).not.toBeNull();
+    expect(prompt.root.findAllByType('button')).toHaveLength(0);
   });
 
   it('Overlay 的 aria-labelledby 与标题 id 一致；回调为空时「完成授权」置灰', () => {

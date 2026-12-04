@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
@@ -210,5 +210,28 @@ describe('Dashboard feed groups with per-person OAuth tokens', () => {
     expect({ status: response.status, body }).toMatchObject({
       status: 409, body: { ok: false, error: 'feed_group_owner_unresolved' },
     });
+  });
+
+  it('distinguishes a blocked management write from a label list that needs Feishu OAuth', async () => {
+    const denied = await fetch(`${base}/api/groups/create`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(5_000),
+    });
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get('x-botmux-auth-scope')).toBe('dashboard');
+
+    const tokens = readdirSync(dataDir).filter(name => name.startsWith('user-token-'));
+    expect(tokens.length).toBeGreaterThan(0);
+    const backup = join(dataDir, 'test-no-label-tokens');
+    mkdirSync(backup);
+    for (const name of tokens) renameSync(join(dataDir, name), join(backup, name));
+    try {
+      const response = await request('/api/feed-groups');
+      expect(response.status).toBe(401);
+      expect(response.headers.get('x-botmux-auth-scope')).toBe('feishu-user');
+      expect(await response.json()).toMatchObject({ ok: false, error: 'user_login_required' });
+    } finally {
+      for (const name of tokens) renameSync(join(backup, name), join(dataDir, name));
+    }
   });
 });
