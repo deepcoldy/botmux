@@ -1038,7 +1038,8 @@ describe('codex buildArgs', () => {
     expect(args).toEqual([
       ...(flag ? ['--dangerously-bypass-hook-trust'] : []),
       '--remote', 'ws://127.0.0.1:9932', 'resume', '--no-alt-screen',
-      '-c', 'check_for_update_on_startup=false', 'thread-xyz',
+      '-c', 'check_for_update_on_startup=false',
+      '-c', 'tui.prompt_suggestions=false', 'thread-xyz',
     ]);
   });
 
@@ -2457,6 +2458,34 @@ describe('opencode buildArgs', () => {
   it('omits --auto when disableCliBypass is set even on a new version', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '1.19.1', disableCliBypass: true });
     expect(args).toEqual([]);
+  });
+
+  it('only reports a known unsupported version on the current launch', () => {
+    const launch = { sessionId: 'sess-6', resume: false };
+    for (const opts of [{ cliVersion: 'unknown' }, {}, { cliVersion: '1.17.11', disableCliBypass: true }, { cliVersion: '1.17.12' }]) {
+      adapter.buildArgs({ ...launch, cliVersion: '1.17.11' });
+      expect(adapter.launchNotice?.()).toEqual({
+        kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11', minVersion: '1.17.12',
+      });
+      adapter.buildArgs({ ...launch, ...opts });
+      expect(adapter.launchNotice?.()).toBeUndefined();
+    }
+  });
+
+  it('resolves a gated option only on a launch that actually injects it', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '1.17.12' });
+    expect(args).toContain('--auto');
+    expect(adapter.launchResolution?.()).toEqual({
+      kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.12',
+    });
+    for (const opts of [
+      { cliVersion: 'unknown' }, {},
+      { cliVersion: '1.17.11' },
+      { cliVersion: '1.17.12', disableCliBypass: true },
+    ]) {
+      adapter.buildArgs({ sessionId: 'sess-6', resume: false, ...opts });
+      expect(adapter.launchResolution?.()).toBeUndefined();
+    }
   });
 
   it('mimo (same adapter family) never gets --auto: it has no such flag', () => {
@@ -4294,6 +4323,23 @@ describe('traex automation trust flags', () => {
   it('omits the reasoning effort launch config when none is configured', () => {
     const args = createTraexAdapter('/bin/traex').buildArgs({ sessionId: 'traex-effort', resume: false });
     expect(args.join(' ')).not.toContain('model_reasoning_effort');
+  });
+
+  it('disables TRAE prompt suggestions for every botmux-owned launch', () => {
+    for (const args of [
+      createTraexAdapter('/bin/traex').buildArgs({ sessionId: 'traex-suggest', resume: false }),
+      createTraexAdapter('/bin/traex').buildArgs({
+        sessionId: 'traex-suggest', resume: true, resumeSessionId: 'native-session',
+      }),
+      createTraexAdapter('/bin/traex').buildArgs({
+        sessionId: 'traex-suggest', resume: true,
+        remoteWsUrl: 'ws://127.0.0.1:9932', remoteThreadId: 'thread-xyz',
+      }),
+    ]) {
+      const idx = args.indexOf('tui.prompt_suggestions=false');
+      expect(idx).toBeGreaterThan(0);
+      expect(args[idx - 1]).toBe('-c');
+    }
   });
 
   it('bypasses both permission and hook-review gates for automation when the hook-trust toggle is on', () => {

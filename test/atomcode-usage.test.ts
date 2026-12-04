@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import {
+  __setAtomcodeUsageMonotonicClockForTest,
   findAtomcodeSessionIndexPath,
   normalizeAtomcodeNativeSessionId,
   readAtomcodeUsage,
+  readAtomcodeUsageWithMtime,
 } from '../src/services/atomcode-usage.js';
 import {
   getSessionTokenUsage,
@@ -87,6 +89,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  __setAtomcodeUsageMonotonicClockForTest(null);
   if (prevAtomcodeHome === undefined) delete process.env.ATOMCODE_HOME;
   else process.env.ATOMCODE_HOME = prevAtomcodeHome;
   __resetTranscriptResolverCacheForTest();
@@ -1059,5 +1062,134 @@ describe('AtomCode native session usage and context accounting', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('isolates assistant-mode AtomCode transcripts strictly under USER_HOME/atomcode without probing host ATOMCODE_HOME', () => {
+    const appId = 'asst-atom-bot';
+    const ownerId = 'ou_0123456789abcdef0123456789abcdef';
+    const botmuxRoot = join(root, 'botmux-asst');
+    const sessionDataDir = join(botmuxRoot, 'data');
+    mkdirSync(sessionDataDir, { recursive: true });
+    // Host ATOMCODE_HOME (process.env.ATOMCODE_HOME = root) has a session with the same wire ID
+    writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 999, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'host-secret', tokens: { input: 999, output: 99, cached_input: 0 } }] },
+      ],
+    });
+    registerAtomcodeBot(appId);
+
+    const prevEnvDataDir = process.env.SESSION_DATA_DIR;
+    const prevConfigDataDir = config.session.dataDir;
+    process.env.SESSION_DATA_DIR = sessionDataDir;
+    config.session.dataDir = sessionDataDir;
+    initSessionStore(appId, { owner: true });
+    try {
+      const session = createSession('oc_asst_atom', 'om_asst_atom', 'Assistant AtomCode', 'p2p', 'thread');
+      Object.assign(session, {
+        larkAppId: appId,
+        cliId: 'atomcode',
+        cliSessionId: WIRE_ID,
+        workingDir: '/tmp/atomcode-proj',
+        assistantOwnerOpenId: ownerId,
+      });
+
+      // Before owner's USER_HOME/atomcode has the index, host ATOMCODE_HOME MUST NOT be read!
+      expect(resolveSessionTranscriptPath({
+        cliId: 'atomcode',
+        sessionId: session.sessionId,
+        cliSessionId: WIRE_ID,
+        cwd: '/tmp/atomcode-proj',
+        larkAppId: appId,
+        fresh: true,
+      })).toBeNull();
+
+      // Once written under <BOT_HOME>/users/<owner>/atomcode, it resolves strictly there with writableTreeRoot
+      const ownerAtomcodeHome = join(botmuxRoot, 'bots', appId, 'users', ownerId, 'atomcode');
+      const ownerIndex = writeIndex({
+        v: 1,
+        id: NATIVE_ID,
+        working_dir: '/tmp/atomcode-proj',
+        turn_stats: [
+          { turn_id: 1, used_tokens: 123, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'owner-model', tokens: { input: 123, output: 12, cached_input: 0 } }] },
+        ],
+      }, { home: ownerAtomcodeHome, bucket: 'eeeeeeeeeeeeeeee' });
+
+      const resolved = resolveSessionTranscriptPath({
+        cliId: 'atomcode',
+        sessionId: session.sessionId,
+        cliSessionId: WIRE_ID,
+        cwd: '/tmp/atomcode-proj',
+        larkAppId: appId,
+        fresh: true,
+      });
+      expect(resolved).toEqual({
+        path: ownerIndex,
+        kind: 'atomcode',
+        writableTreeRoot: join(botmuxRoot, 'bots'),
+      });
+      expect(getSessionUsageSnapshot({
+        cliId: 'atomcode',
+        sessionId: session.sessionId,
+        cliSessionId: WIRE_ID,
+        cwd: '/tmp/atomcode-proj',
+        larkAppId: appId,
+        fresh: true,
+      }).tokens?.in).toBe(123);
+    } finally {
+      config.session.dataDir = prevConfigDataDir;
+      if (prevEnvDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevEnvDataDir;
+      initSessionStore('atomcode-usage-cleanup', { owner: true });
+    }
+  });
+
+  it('re-validates writableTreeRoot ancestors even on sealed stat-cache hits after a post-seal symlink swap', () => {
+    const botsRoot = join(root, 'bots');
+    const botHome = join(botsRoot, 'cli_isolated');
+    const atomcodeHome = join(botHome, 'atomcode');
+    const siblingAtomcode = join(botsRoot, 'cli_sibling', 'atomcode');
+    const indexPath = writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 150, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'm1', tokens: { input: 150, output: 15, cached_input: 0 } }] },
+      ],
+    }, { home: atomcodeHome, bucket: BUCKET });
+    writeIndex({
+      v: 1,
+      id: NATIVE_ID,
+      working_dir: '/tmp/atomcode-proj',
+      turn_stats: [
+        { turn_id: 1, used_tokens: 999, ctx_window: 10000, model_usage: [{ provider_id: 'p', model_id: 'stolen', tokens: { input: 999, output: 99, cached_input: 0 } }] },
+      ],
+    }, { home: siblingAtomcode, bucket: BUCKET });
+
+    let mono = 1_000;
+    __setAtomcodeUsageMonotonicClockForTest(() => mono);
+
+    const parseSpy = vi.spyOn(JSON, 'parse');
+    const indexParseCount = () => parseSpy.mock.calls.filter(
+      ([arg]) => typeof arg === 'string' && arg.includes(NATIVE_ID),
+    ).length;
+
+    // Cold read + post-horizon seal + sealed stat-only hit all reuse cache cleanly.
+    expect(readAtomcodeUsageWithMtime(indexPath, WIRE_ID, true, botsRoot).snapshot?.tokens?.in).toBe(150);
+    expect(indexParseCount()).toBe(1);
+    mono = 4_000;
+    expect(readAtomcodeUsageWithMtime(indexPath, WIRE_ID, true, botsRoot).snapshot?.tokens?.in).toBe(150);
+    expect(readAtomcodeUsageWithMtime(indexPath, WIRE_ID, true, botsRoot).snapshot?.tokens?.in).toBe(150);
+    expect(indexParseCount()).toBe(1);
+    parseSpy.mockRestore();
+
+    // Swap <BOT_HOME>/atomcode to a symlink pointing at a sibling bot's atomcode dir:
+    // even though the cache entry is sealed, fresh reads MUST reject the symlinked ancestor!
+    rmSync(atomcodeHome, { recursive: true, force: true });
+    symlinkSync(siblingAtomcode, atomcodeHome);
+    expect(readAtomcodeUsageWithMtime(indexPath, WIRE_ID, true, botsRoot))
+      .toEqual({ snapshot: null, mtimeMs: null });
   });
 });

@@ -10,7 +10,7 @@ import {
   realpathSync,
   type BigIntStats,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { SessionContextUsage, SessionTokenUsage, SessionUsageSnapshot } from '../core/cost-calculator.js';
 import type { ModelTokenUsage } from './model-token-usage.js';
 
@@ -289,12 +289,36 @@ function finalizeBoundedRead(
   };
 }
 
+function validateNoFollowUnderRoot(root: string, candidate: string): boolean {
+  const resolvedRoot = resolve(root);
+  const resolvedCandidate = resolve(candidate);
+  const suffix = relative(resolvedRoot, resolvedCandidate);
+  if (!suffix || suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) return false;
+  if (!isRealDirectory(resolvedRoot)) return false;
+  const components = suffix.split(sep).filter(Boolean);
+  let current = resolvedRoot;
+  for (let i = 0; i < components.length - 1; i++) {
+    current = join(current, components[i]!);
+    if (!isRealDirectory(current)) return false;
+  }
+  return true;
+}
+
 /** Open and read a regular file into a single bounded buffer without following
  *  a leaf symlink (closing TOCTOU swaps) or reading past `maxBytes` under
- *  concurrent writes. Also validates `sessions/` and `<bucket>/` parents. */
-function readRegularFileBounded(path: string, maxBytes: number): BoundedFileRead | null {
+ *  concurrent writes. When `writableTreeRoot` is set (agent-writable BOT_HOME
+ *  or scratch view), every intermediate directory below it is lstat-checked
+ *  without following symlinks. Also validates `sessions/` and `<bucket>/` parents. */
+function readRegularFileBounded(
+  path: string,
+  maxBytes: number,
+  writableTreeRoot?: string,
+): BoundedFileRead | null {
   let fd: number | undefined;
   try {
+    if (writableTreeRoot && !validateNoFollowUnderRoot(writableTreeRoot, path)) {
+      return null;
+    }
     // Reject symlinked bucket/sessions parents under ATOMCODE_HOME while still
     // permitting a symlinked $HOME above ATOMCODE_HOME.
     const bucketDir = dirname(path);
@@ -765,12 +789,12 @@ function parseAtomcodeIndexSnapshot(
  *  disambiguation in `findAtomcodeSessionIndexPath`. Cache layers:
  *   1. Short 1s TTL fast path for `fresh === false` (zero syscalls; bounded
  *      staleness by design for Dashboard polling).
- *   2. Parent no-follow + leaf `lstat` stamp check (`dev/ino/size/mtimeNs/
- *      ctimeNs`) for `fresh === true` and TTL-expired reads. A stamp-equal
- *      hit is served stat-only (ZERO file reads/parse) only when
- *      `canReuseStampOnly` holds: fine local timestamp quantum, no wall-clock
- *      backward jump, and the last content verification is at least
- *      STABILITY_HORIZON_MS old on the LOCAL monotonic clock.
+ *   2. Writable-tree ancestor no-follow (when `writableTreeRoot` is set) +
+ *      sessions/bucket parent no-follow + leaf `lstat` stamp check
+ *      (`dev/ino/size/mtimeNs/ctimeNs`) for `fresh === true` and TTL-expired
+ *      reads. A stamp-equal hit is served stat-only (ZERO file reads/parse)
+ *      only when the entry is sealed on a fine local timestamp quantum with no
+ *      observed wall-clock rollback.
  *   3. Every other stamp-equal hit reads bounded bytes and compares SHA-256:
  *      a matching digest returns the cached snapshot without JSON.parse or
  *      turn-folding; a mismatch (same-stamp overwrite) re-parses. Every
@@ -779,8 +803,9 @@ function readAtomcodeIndexEntry(
   indexPath: string,
   nativeId: string,
   fresh: boolean,
+  writableTreeRoot?: string,
 ): AtomcodeCachedUsage | null {
-  const key = `${indexPath}\0${nativeId}`;
+  const key = `${indexPath}\0${nativeId}\0${writableTreeRoot ?? ''}`;
   const now = Date.now();
   const nowMono = monotonicNowMs();
   const previous = usageCache.get(key);
@@ -793,10 +818,15 @@ function readAtomcodeIndexEntry(
     return previous;
   }
 
-  // Validate parents and stat leaf without following symlinks before opening.
+  // Validate writable-tree ancestors (when set) and sessions/bucket parents
+  // without following symlinks before stating or opening the leaf.
   const bucketDir = dirname(indexPath);
   const sessionsDir = dirname(bucketDir);
-  if (!isRealDirectory(sessionsDir) || !isRealDirectory(bucketDir)) {
+  if (
+    (writableTreeRoot && !validateNoFollowUnderRoot(writableTreeRoot, indexPath))
+    || !isRealDirectory(sessionsDir)
+    || !isRealDirectory(bucketDir)
+  ) {
     setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, {
       at: now,
       snapshot: null,
@@ -843,7 +873,7 @@ function readAtomcodeIndexEntry(
     // Content verification (digest) for unsealed/young/coarse/skew/rollback
     // hits. A matching digest proves unchanged content and skips parse/folding;
     // a mismatch is a same-stamp overwrite and starts a fresh period.
-    const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES);
+    const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES, writableTreeRoot);
     if (!read) {
       const negative: AtomcodeCachedUsage = {
         at: now,
@@ -897,7 +927,7 @@ function readAtomcodeIndexEntry(
     return entry;
   }
 
-  const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES);
+  const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES, writableTreeRoot);
   if (!read) {
     setBoundedMap(usageCache, CACHE_MAX_ENTRIES, key, {
       at: now,
@@ -938,11 +968,12 @@ export function readAtomcodeUsageWithMtime(
   indexPath: string,
   cliSessionId: string | undefined,
   fresh = false,
+  writableTreeRoot?: string,
 ): { snapshot: SessionUsageSnapshot | null; mtimeMs: number | null } {
   const nativeId = normalizeAtomcodeNativeSessionId(cliSessionId);
   if (!indexPath || !nativeId) return { snapshot: null, mtimeMs: null };
   try {
-    const entry = readAtomcodeIndexEntry(indexPath, nativeId, fresh);
+    const entry = readAtomcodeIndexEntry(indexPath, nativeId, fresh, writableTreeRoot);
     if (!entry || !entry.snapshot) return { snapshot: null, mtimeMs: null };
     return {
       snapshot: cloneSnapshot(entry.snapshot),
@@ -958,6 +989,7 @@ export function readAtomcodeUsage(
   indexPath: string,
   cliSessionId: string | undefined,
   fresh = false,
+  writableTreeRoot?: string,
 ): SessionUsageSnapshot | null {
-  return readAtomcodeUsageWithMtime(indexPath, cliSessionId, fresh).snapshot;
+  return readAtomcodeUsageWithMtime(indexPath, cliSessionId, fresh, writableTreeRoot).snapshot;
 }

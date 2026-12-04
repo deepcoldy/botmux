@@ -1787,7 +1787,7 @@ function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
 } {
   const resolved = resolveSessionTranscriptPath(q);
   const result = resolved && q.cliSessionId
-    ? readAtomcodeUsageWithMtime(resolved.path, q.cliSessionId, q.fresh)
+    ? readAtomcodeUsageWithMtime(resolved.path, q.cliSessionId, q.fresh, resolved.writableTreeRoot)
     : null;
   const snapshot = result?.snapshot ?? null;
   const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
