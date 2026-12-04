@@ -1300,7 +1300,10 @@ describe('startLarkEventDispatcher — connection wiring', () => {
   });
 
   it('passes clientAssertion to WS and omits appSecret for keyless bots', () => {
-    setupBotState({ clientAssertion: { command: 'printf', args: ['assertion-token'] } });
+    // 故意不给 mock registry 播种 clientAssertion：WS 选项里的 assertion 只能
+    // 来自 startLarkEventDispatcher 的第 6 个参数，否则 fallback 同源会让接线
+    // 变异（删掉显式透传）存活。
+    setupBotState();
     const client = startLarkEventDispatcher(
       MY_APP_ID,
       'stale-secret',

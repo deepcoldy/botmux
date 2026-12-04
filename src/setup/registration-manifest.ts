@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client, type AppAddons } from '@larksuiteoapi/node-sdk';
-import { larkHosts, sdkDomain } from '../im/lark/lark-hosts.js';
+import type { AppAddons } from '@larksuiteoapi/node-sdk';
+import { larkHosts } from '../im/lark/lark-hosts.js';
+import { createDetachedLarkClient } from '../bot-registry.js';
+import { raceDeadline, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import {
   BOT_BASELINE_APP_EVENTS,
   BOT_BASELINE_CALLBACKS,
@@ -14,12 +16,15 @@ import {
   type OpenPlatformAutomationResult,
   type ScopeManifest,
 } from './open-platform-automation.js';
-import { larkCredentialParams, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import type { RegisterAppOk, RegisterAppOptions } from './register-app.js';
 
 type ScopeBuckets = { tenant: string[]; user: string[] };
 type ScopeGrant = { scope_name?: string; scope_type?: string; grant_status?: number };
 type RegistrationIdentity = Pick<RegisterAppOk, 'appId' | 'appSecret' | 'brand'> & { clientAssertion?: LarkClientAssertionConfig };
+
+// 与 requestJson 的裸 fetch 期限一致：assertion token 获取（provider 子进程 +
+// SDK 交换）也必须被同一个调用方 deadline 包住，不能只靠 provider 自身超时。
+const REGISTRATION_TOKEN_TIMEOUT_MS = 8_000;
 
 // 已在 PersonalAgent 确认页验证无法授予。清单已有细分 base:*；旧总权限仅保留给手动导入。
 const WEB_ONLY_SCOPES = new Set(['bitable:app']);
@@ -71,7 +76,7 @@ export function compareScopeGrants(wanted: ScopeBuckets, rows: ScopeGrant[]) {
 
 async function requestJson<T>(url: string, init: RequestInit): Promise<T | undefined> {
   try {
-    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(8_000), redirect: 'error' });
+    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(REGISTRATION_TOKEN_TIMEOUT_MS), redirect: 'error' });
     return await res.json() as T;
   } catch {
     return undefined;
@@ -82,11 +87,14 @@ async function registrationToken(identity: RegistrationIdentity): Promise<string
   const { appId, appSecret, brand, clientAssertion } = identity;
   if (clientAssertion) {
     try {
-      return await new Client({
-        appId,
-        ...larkCredentialParams({ larkAppSecret: appSecret, clientAssertion }),
-        domain: sdkDomain(brand),
-      }).tokenManager.getTenantAccessToken();
+      // 复用 detached client：自带脱敏错误 logger（token 交换失败时 SDK 不会把
+      // 含 client_assertion 的请求体/配置写进日志）与 SDK HTTP 超时。
+      const client = createDetachedLarkClient({ larkAppId: appId, larkAppSecret: appSecret, brand, clientAssertion });
+      return await raceDeadline(
+        (client as unknown as { tokenManager: { getTenantAccessToken(): Promise<string> } }).tokenManager.getTenantAccessToken(),
+        REGISTRATION_TOKEN_TIMEOUT_MS,
+        'client assertion token',
+      );
     } catch { return undefined; }
   }
   const body = await requestJson<{ code?: number; tenant_access_token?: string }>(

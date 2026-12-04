@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { getBotClient, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
 import { LarkTransportDisabledError } from '../src/bot-registry.js';
@@ -81,6 +81,38 @@ describe('fleet credential preflight', () => {
     expect(invalid).toEqual([]);
     expect(warnings.join('\n')).toContain('cli_net');
     expect(warnings.join('\n')).toContain('network');
+  });
+
+  it('keyless assertion bots still pass appId/structure gates; malformed keyless entries fail closed', async () => {
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    const invalid = await findInvalidFleetCredentials([
+      // 合法 assertion：跳过 App Secret 网络校验，但 appId 必须存在且无空白。
+      { larkAppId: 'cli_keyless_ok', larkAppSecret: 'stale-secret', clientAssertion: { command: 'printf', args: ['a'] } },
+      // 空 appId + 合法 assertion：不能因 keyless 身份跳过整条记录。
+      { larkAppId: '', clientAssertion: { command: 'printf', args: ['a'] } },
+      // appId 带首尾空白：预检必须拒绝，而不是拿 trim 后的值继续。
+      { larkAppId: ' cli_ws ', clientAssertion: { command: 'printf' } },
+      // 结构非法的 assertion（{} 既无 command 也无 tsp.psm）：fail closed。
+      { larkAppId: 'cli_bad_assert', clientAssertion: {} as never },
+      // tsp 缺 psm：归一化失败。
+      { larkAppId: 'cli_bad_tsp', clientAssertion: { tsp: { mode: 'external-node' } } as never },
+      // clientAssertion: null 等同未配置，仍走普通 secret 校验路径。
+      { larkAppId: 'cli_null_assert', larkAppSecret: 'secret-ok', clientAssertion: null },
+    ], {
+      validate,
+      brandOf: () => 'feishu',
+    });
+    expect(validate).toHaveBeenCalledTimes(1);
+    expect(validate.mock.calls[0]?.[0]).toBe('cli_null_assert');
+    expect(invalid.map(e => e.appId)).toEqual([
+      '(空 appId)',
+      'cli_ws',
+      'cli_bad_assert',
+      'cli_bad_tsp',
+    ]);
+    expect(invalid.find(e => e.appId === 'cli_bad_assert')?.reason).toContain('clientAssertion');
+    expect(invalid.find(e => e.appId === 'cli_bad_tsp')?.reason).toContain('clientAssertion');
+    expect(invalid.find(e => e.appId === 'cli_ws')?.reason).toContain('首尾空白');
   });
 });
 

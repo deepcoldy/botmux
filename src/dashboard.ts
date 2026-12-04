@@ -444,6 +444,7 @@ import { deriveCreateGroupName, selectCreateSessionTargets } from './core/sessio
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
+import { raceDeadline } from './im/lark/client-assertion.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
 import {
@@ -1844,7 +1845,14 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
   try {
     let tenantAccessToken: string | undefined;
     if (bot.clientAssertion) {
-      tenantAccessToken = await (createDetachedLarkClient(bot) as any).tokenManager.getTenantAccessToken();
+      // The SDK token call takes no AbortSignal; bound it with the same 10s
+      // budget as the raw fetches below so a stalled assertion provider cannot
+      // outlive the scope-check deadline.
+      tenantAccessToken = await raceDeadline(
+        (createDetachedLarkClient(bot) as any).tokenManager.getTenantAccessToken() as Promise<string>,
+        10_000,
+        'client assertion token',
+      );
     } else {
       const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
         method: 'POST',

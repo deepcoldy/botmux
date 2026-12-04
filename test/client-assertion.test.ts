@@ -172,3 +172,36 @@ describe('lark clientAssertion provider', () => {
     expect(stuck.kill).toHaveBeenCalledWith('SIGTERM');
   });
 });
+
+describe('raceDeadline', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('returns the work value when it settles before the deadline', async () => {
+    const { raceDeadline } = await import('../src/im/lark/client-assertion.js');
+    await expect(raceDeadline(Promise.resolve('token-value'), 1_000, 'token')).resolves.toBe('token-value');
+  });
+
+  it('rejects with a deadline error when the work never settles', async () => {
+    vi.useFakeTimers();
+    const { raceDeadline } = await import('../src/im/lark/client-assertion.js');
+    const work = new Promise<string>(() => {});
+    // 先挂 rejection 期望，再推进定时器，避免拒绝在处理器挂载前变成 unhandled。
+    const rejection = expect(raceDeadline(work, 8_000, 'client assertion token')).rejects.toThrow(
+      'client assertion token 超过 8000ms 未返回',
+    );
+    await vi.advanceTimersByTimeAsync(8_000);
+    await rejection;
+  });
+
+  it('clears the deadline timer once the work rejects first', async () => {
+    vi.useFakeTimers();
+    const { raceDeadline } = await import('../src/im/lark/client-assertion.js');
+    await expect(raceDeadline(Promise.reject(new Error('upstream failure')), 8_000, 'token'))
+      .rejects.toThrow('upstream failure');
+    // 工作先结算后 deadline 定时器必须被清掉：再推进超过 deadline 也没有残留定时器。
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
