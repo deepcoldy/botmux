@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isStandaloneBinary, resolveEntrySpawn } from './self-spawn.js';
 
@@ -35,6 +35,29 @@ const RELAY_SCRIPT = 'program-status-relay.js';
 const RELAY_SOURCE = 'program-status-relay.ts';
 const PLAN_FILE = 'plan.json';
 const PLAN_DIR_PREFIX = 'botmux-psr-';
+const NATIVE_RELAY_ARGV0_PREFIX = 'botmux-program-status-relay-native-v';
+export const NATIVE_RELAY_ARGV0 = `${NATIVE_RELAY_ARGV0_PREFIX}1`;
+
+/** A reserved name is a witness, even for a malformed or future-version
+ * invocation. It must never inherit the legacy argv-only relay proof. */
+export function isNativeRelayWitnessArgv(argv: readonly string[]): boolean {
+  return basename(argv[0] ?? '').startsWith(NATIVE_RELAY_ARGV0_PREFIX);
+}
+
+/** Keep the old relay tuple so a pre-native worker can still unwrap an
+ * existing pane on rollback. The plan file has already been consumed. */
+export function nativeRelayArgv(digest: string | undefined, planPath: string | undefined): string[] | undefined {
+  if (!digest || !planPath || !isAbsolute(planPath) || planPath.includes('\0')
+    || !/^[0-9a-f]{64}$/.test(digest) || basename(planPath) !== PLAN_FILE
+    || !basename(dirname(planPath)).startsWith(PLAN_DIR_PREFIX)) return undefined;
+  const argv = [NATIVE_RELAY_ARGV0, RELAY_TOKEN, digest, planPath];
+  return isProgramStatusRelayArgv(argv) ? argv : undefined;
+}
+
+export function isCurrentNativeRelayArgv(argv: readonly string[]): boolean {
+  return argv.length === 4 && argv[0] === NATIVE_RELAY_ARGV0 && argv[1] === RELAY_TOKEN
+    && nativeRelayArgv(argv[2], argv[3]) !== undefined;
+}
 
 /** The relay runs OUTSIDE any sandbox/credential wrapper, so nothing the bot
  *  or its working directory configures may execute code in it:
@@ -94,27 +117,38 @@ function resolveRelayEntry(): { command: string; args: string[] } | null {
  * launch that never reached the relay (spawn failure, reattach instead of a
  * fresh pane); it is a no-op once the relay has consumed it.
  */
+export interface ProgramStatusRelayLaunchReceipt {
+  launchPlanDigest: string;
+  launchNonceDigest: string;
+}
+
 export function programStatusRelayLaunch(
   bin: string,
   args: string[],
   planRoot: string = tmpdir(),
-): { bin: string; args: string[]; cleanup: () => void } | null {
+): { bin: string; args: string[]; cleanup: () => void; receipt: ProgramStatusRelayLaunchReceipt } | null {
   const entry = resolveRelayEntry();
   if (!entry) return null;
   const dir = mkdtempSync(join(planRoot, PLAN_DIR_PREFIX));
   const planPath = join(dir, PLAN_FILE);
   const plan: ProgramStatusRelayPlan = { bin, args };
   const raw = JSON.stringify(plan);
+  const launchPlanDigest = planDigest(raw);
   writeFileSync(planPath, raw, { mode: 0o600 });
   return {
     bin: '/bin/sh',
-    args: ['-c', PARK_LOADER_ENV_SCRIPT, 'botmux-program-status-relay', entry.command, ...entry.args, planDigest(raw), planPath],
+    args: ['-c', PARK_LOADER_ENV_SCRIPT, 'botmux-program-status-relay', entry.command, ...entry.args, launchPlanDigest, planPath],
     cleanup: () => { rmSync(dir, { recursive: true, force: true }); },
+    receipt: { launchPlanDigest, launchNonceDigest: programStatusRelayLaunchNonceDigest(planPath) },
   };
 }
 
 function planDigest(raw: string): string {
   return createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+export function programStatusRelayLaunchNonceDigest(planPath: string): string {
+  return planDigest(planPath);
 }
 
 /** Read and delete the plan file written by {@link programStatusRelayLaunch},

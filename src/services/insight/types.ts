@@ -369,6 +369,7 @@ export interface TurnTimelineEvent {
 export type InsightConversationRole = 'user' | 'a2a_agent' | 'system' | 'agent';
 
 export interface InsightConversationMessage {
+  turnAtMs?: number;
   id: string;
   turnIndex: number;
   role: InsightConversationRole;
@@ -454,6 +455,7 @@ export interface InsightParseResult {
   partial: boolean;
   asOf?: string;
   firstEventMs?: number;
+  turnActivityMs?: Array<number | undefined>;
   turnPrompts?: TurnPromptPreview[];
   turnContext?: TurnContextPoint[];
   /** Per-turn agent narration (assistant text / codex agent_message), scrubbed +

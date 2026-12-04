@@ -12,15 +12,26 @@ target="${1:-}"
 out="${2:-}"
 version="${3:-}"
 usage() {
-  echo "usage: $0 bun-linux-{x64|arm64} <output> <version> [--experimental-code-splitting]" >&2
+  echo "usage: $0 bun-linux-{x64|arm64} <output> <version> [--experimental-code-splitting] [--experimental-native-status-relay]" >&2
   exit 2
 }
 [ -n "$target" ] && [ -n "$out" ] && [ -n "$version" ] || usage
-case "$#:${4:-}" in
-  3:) code_splitting=0 ;;
-  4:--experimental-code-splitting) code_splitting=1 ;;
-  *) usage ;;
-esac
+shift 3
+code_splitting=0
+relay=
+for option in "$@"; do
+  case "$option" in
+    --experimental-code-splitting)
+      [ "$code_splitting" = 0 ] || usage
+      code_splitting=1
+      ;;
+    --experimental-native-status-relay)
+      [ -z "$relay" ] || usage
+      relay="$option"
+      ;;
+    *) usage ;;
+  esac
+done
 
 case "$target" in
   bun-linux-x64)
@@ -60,6 +71,7 @@ docker run --rm \
   -e BUILD_VERSION="$version" \
   -e CODE_SPLITTING="$code_splitting" \
   -e OUTPUT_NAME="$out_name" \
+  -e EXPERIMENTAL_NATIVE_RELAY="$relay" \
   -e NODE_ARCH="$node_arch" \
   -e EXPECTED_UNAME="$expected_uname" \
   -e HOST_UID="$(id -u)" \
@@ -116,23 +128,50 @@ docker run --rm \
     npm version "$BUILD_VERSION" --no-git-tag-version --allow-same-version
     bun run build
 
+    check_glibc_floor() {
+      local native=$1 highest
+      highest="$(readelf --version-info "$native" | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1)"
+      [ -n "$highest" ] || { echo "no GLIBC symbol version found in $native" >&2; exit 1; }
+      [ "$(printf "%s\n" "$highest" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] || {
+        echo "REFUSING: $native requires $highest (maximum supported is GLIBC_2.28)" >&2
+        exit 1
+      }
+      echo "$native glibc floor OK: highest required symbol is $highest"
+    }
+
     native=node_modules/node-pty/build/Release/pty.node
     test -f "$native" || { echo "node-pty native missing: $native" >&2; exit 1; }
-    highest="$(readelf --version-info "$native" | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1)"
-    [ -n "$highest" ] || { echo "no GLIBC symbol version found in $native" >&2; exit 1; }
-    [ "$(printf "%s\n" "$highest" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] || {
-      echo "REFUSING: $native requires $highest (maximum supported is GLIBC_2.28)" >&2
-      exit 1
-    }
-    echo "node-pty glibc floor OK: highest required symbol is $highest"
+    check_glibc_floor "$native"
 
     mkdir -p dist-bin
-    set -- --target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME"
+    build_args=(--target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME")
     if [ "$CODE_SPLITTING" = 1 ]; then
-      set -- "$@" --experimental-code-splitting
+      build_args+=(--experimental-code-splitting)
     fi
-    bun scripts/build-bun-binary.mjs "$@"
+    if [ "$EXPERIMENTAL_NATIVE_RELAY" = --experimental-native-status-relay ]; then
+      helper="$work/dist-bin/botmux-program-status-relay"
+      cc -std=c11 -O2 -Wall -Wextra -Werror native/program-status-relay.c -o "$helper" -lutil
+      check_glibc_floor "$helper"
+      # The standard builder checks ELF class/architecture. Verify the dynamic
+      # interpreter as well because execve can succeed before ld.so fails.
+      case "$EXPECTED_UNAME" in
+        x86_64) interpreter=/lib64/ld-linux-x86-64.so.2 ;;
+        aarch64) interpreter=/lib/ld-linux-aarch64.so.1 ;;
+      esac
+      readelf --program-headers --wide "$helper" | grep -F "[Requesting program interpreter: $interpreter]"
+      readelf --dynamic "$helper" | grep NEEDED
+      relay_sha="$(sha256sum "$helper" | cut -d" " -f1)"
+      build_args+=(--experimental-native-status-relay "$helper")
+    fi
+    bun scripts/build-bun-binary.mjs "${build_args[@]}"
     node scripts/smoke-bun-binary.mjs "dist-bin/$OUTPUT_NAME"
+    if [ "$EXPERIMENTAL_NATIVE_RELAY" = --experimental-native-status-relay ]; then
+      # Prove the binary can execute the embedded image after removing the
+      # loose helper in the build directory.
+      rm "$helper"
+      bun scripts/fenced-run.ts -- node scripts/smoke-native-status-relay.mjs "dist-bin/$OUTPUT_NAME" "$relay_sha"
+      bun scripts/fenced-run.ts -- python3 scripts/smoke-native-status-relay-late-hup.py "dist-bin/$OUTPUT_NAME"
+    fi
     cp "dist-bin/$OUTPUT_NAME" "/out/$OUTPUT_NAME"
     chown "$HOST_UID:$HOST_GID" "/out/$OUTPUT_NAME" 2>/dev/null || true
   '

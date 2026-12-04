@@ -13,6 +13,8 @@ import type {
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
 import type { ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
+import { snapshotResultEgressPolicy, type GatewayResultEgressPolicy } from './result-egress-policy.js';
+import type { ProtectedMcpCallLifetimeHandler } from './protected-turn-lifetime.js';
 
 export interface SessionMcpGatewayHost {
   socketPath: string;
@@ -65,7 +67,9 @@ export async function startSessionMcpGatewayHost(opts: {
   trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
   trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
   trustedResultStatus?: GatewayTrustedResultStatusHandler;
+  protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
   protectedResultDeliveryAvailable?: () => boolean;
+  resultEgressPolicy?: GatewayResultEgressPolicy;
   linkRefRegistration?: GatewayLinkRefRegistrationHandler;
   requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
@@ -79,6 +83,7 @@ export async function startSessionMcpGatewayHost(opts: {
     import('@modelcontextprotocol/sdk/server/stdio.js'),
     import('./gateway.js'),
   ]);
+  const resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
   const socketDir = sessionMcpGatewaySocketDir(opts.sessionId, opts.dataDir);
   const socketPath = join(socketDir, 'g.sock');
   ensurePrivateGatewayDir(socketDir);
@@ -111,7 +116,9 @@ export async function startSessionMcpGatewayHost(opts: {
         trustedTurnIdentity: opts.trustedTurnIdentity,
         trustedResultDelivery: opts.trustedResultDelivery,
         trustedResultStatus: opts.trustedResultStatus,
+        protectedCallLifetime: opts.protectedCallLifetime,
         protectedResultDeliveryAvailable: opts.protectedResultDeliveryAvailable,
+        resultEgressPolicy,
         linkRefRegistration: opts.linkRefRegistration,
         requestProtectedSecretChannel: opts.requestProtectedSecretChannel,
         protectedMcpPolicy: opts.protectedMcpPolicy,

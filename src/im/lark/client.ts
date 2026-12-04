@@ -22,6 +22,7 @@ import { botsInfoObjectEntries, isBotsInfoRouteEntry } from '../../services/bots
 import type { GroupContextDeliveryBinding } from '../../services/group-context-delivery-store.js';
 import { resolveTeamRoleFile } from '../../core/role-resolver.js';
 import { type Brand, larkHosts, normalizeBrand, sdkDomain } from './lark-hosts.js';
+import { larkCredentialParams, type LarkClientAssertionConfig } from './client-assertion.js';
 import { canonicalMobileKey, isMobileEntry, normalizeMobileEntry } from '../../setup/bot-config-editor.js';
 import { stampBotmuxCallbackMarkers } from './callback-button-marker.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-address-policy.js';
@@ -65,7 +66,7 @@ import {
 // larkGet lives in a dependency-free module so setup/owner-identity.ts (shared
 // by every onboarding / allowedUsers write path) can use the same no-body GET
 // without importing this whole client graph. Re-exported for existing callers.
-import { larkGet, larkRequestDeadline, type LarkRequestOptions } from './lark-get.js';
+import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
 export { larkGet, type LarkRequestOptions };
 
 // Cached lightweight Lark clients for all configured bots (for isInChat checks).
@@ -92,7 +93,7 @@ const probeLarkLogger = {
 let allBotClients: Array<{ appId: string; cliId: string; client: InstanceType<typeof Client> }> | null = null;
 let allBotClientsFingerprint: string | null = null;
 
-function loadAllBotClientConfigs(): Array<{ larkAppId: string; larkAppSecret: string; cliId: string; brand?: string }> {
+function loadAllBotClientConfigs(): Array<{ larkAppId: string; larkAppSecret: string; cliId: string; brand?: string; clientAssertion?: LarkClientAssertionConfig }> {
   // Exclude apiOnly (core-only) bots from every Lark-client consumer: they have
   // a synthetic appId + (possibly empty) secret and never connect to Feishu, so
   // instantiating a Client for them is useless AND actively harmful — a NORMAL
@@ -121,7 +122,7 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
     const fingerprint = JSON.stringify(cfgs.map(cfg => [
       cfg.larkAppId,
       cfg.cliId,
-      cfg.larkAppSecret,
+      cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret,
       normalizeBrand(cfg.brand as any),
     ]));
     if (!allBotClients || allBotClientsFingerprint !== fingerprint) {
@@ -129,7 +130,7 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
       allBotClients = cfgs.map((cfg) => ({
         appId: cfg.larkAppId,
         cliId: cfg.cliId,
-        client: new Client({ appId: cfg.larkAppId, appSecret: cfg.larkAppSecret, domain: sdkDomain(normalizeBrand(cfg.brand as any)), logger: probeLarkLogger }),
+        client: new Client({ appId: cfg.larkAppId, ...larkCredentialParams(cfg), domain: sdkDomain(normalizeBrand(cfg.brand as any)), logger: probeLarkLogger }),
       }));
       allBotClientsFingerprint = fingerprint;
     }
@@ -386,8 +387,11 @@ function dedupeUuid(uuid?: string): string {
 function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, unknown>): string | undefined {
   if (hookContext?.protectedFinal !== true || typeof hookContext.sessionId !== 'string'
     || typeof hookContext.turnId !== 'string') return undefined;
-  return new ProtectedResultStore(config.session.dataDir)
-    .completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
+  const store = new ProtectedResultStore(config.session.dataDir);
+  if (store.hasUncertainFinal(larkAppId, hookContext.sessionId, hookContext.turnId)) {
+    throw new Error('protected_final_delivery_uncertain');
+  }
+  return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
 
 export async function sendMessage(
@@ -2512,7 +2516,7 @@ const EXT_TO_FILE_TYPE: Record<string, string> = {
   '.ppt': 'ppt', '.pptx': 'ppt',
 };
 
-export async function uploadImage(larkAppId: string, imagePath: string | Buffer): Promise<string> {
+export async function uploadImage(larkAppId: string, imagePath: string | Buffer, opts?: { sensitive?: boolean }): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadImage');
   return executeWithLarkGate(larkAppId, 'uploadImage', async () => {
     const c = getBotUploadClient(larkAppId);
@@ -2522,8 +2526,10 @@ export async function uploadImage(larkAppId: string, imagePath: string | Buffer)
       data: { image_type: 'message', image: buf },
     });
     const imageKey = res?.image_key;
-    if (!imageKey) throw new Error(`Failed to upload image: no image_key in response (${JSON.stringify(res)})`);
-    logger.info(`Uploaded image ${Buffer.isBuffer(imagePath) ? '(buffer)' : imagePath} → ${imageKey}`);
+    if (!imageKey) throw new Error(opts?.sensitive
+      ? 'Protected result image upload failed'
+      : `Failed to upload image: no image_key in response (${JSON.stringify(res)})`);
+    if (!opts?.sensitive) logger.info(`Uploaded image ${Buffer.isBuffer(imagePath) ? '(buffer)' : imagePath} → ${imageKey}`);
     return imageKey;
   });
 }
@@ -3739,24 +3745,6 @@ export type CurrentChatBotAppResolution =
       timeoutMs?: number;
     };
 
-class LarkCallTimeoutError extends Error {
-  constructor(label: string, readonly timeoutMs: number) {
-    super(`${label} timed out after ${timeoutMs}ms`);
-    this.name = 'LarkCallTimeoutError';
-  }
-}
-
-function promiseWithTimeout<T>(p: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return p;
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new LarkCallTimeoutError(label, timeoutMs)), timeoutMs);
-  });
-  return Promise.race([p, timeout]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
 async function listChatBotsViaMembersBots(
   larkAppId: string,
   chatId: string,
@@ -3764,7 +3752,7 @@ async function listChatBotsViaMembersBots(
 ): Promise<ChatBotListApiResult> {
   try {
     const c = getBotClient(larkAppId);
-    const res = await promiseWithTimeout(
+    const res = await withLarkCallTimeout(
       larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/bots`),
       timeoutMs,
       'list chat bot members',
@@ -3899,7 +3887,7 @@ export async function resolveCurrentChatBotOpenIdsByLarkAppIds(
   for (const appId of candidateAppIds) {
     const entry = configuredByAppId.get(appId)!;
     try {
-      const res = await promiseWithTimeout(
+      const res = await withLarkCallTimeout(
         larkGet(entry.client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`),
         timeoutMs,
         `is_in_chat for ${appId}`,

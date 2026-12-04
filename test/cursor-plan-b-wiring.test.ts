@@ -67,7 +67,11 @@ describe('cursor plan B worker wiring (on #2009)', () => {
   // 源码结构护栏(K3)：兜底链路埋在 worker.ts 闭包无行为入口，钉住源码不变量（理由见 describe 上方总注）。
   it('a re-reported DIFFERENT cursor chat while bound drains and re-attaches (rotation / observer correction)', () => {
     const start = source.indexOf('function codexBridgeNotifyCliSessionId');
-    const body = source.slice(start, start + 10000);
+    // 按函数边界切到下一个顶层 function，不用定长 10000 窗口：本函数前段的
+    // CodeBuddy /clear 轮换分支等随功能增长，定长窗口会把 cursor 分支挤出切片。
+    const nextTopLevel = source.slice(start + 1).search(/\n(?:export )?(?:async )?function /);
+    expect(nextTopLevel).toBeGreaterThan(0);
+    const body = source.slice(start, start + 1 + nextTopLevel);
     const cursorBound = body.slice(body.indexOf("if (structuredBridgeIs('cursor')) {", body.indexOf('if (codexBridgeRolloutPath)')));
     // Same chat → no-op; different chat → drain retired, detach, re-attach.
     expect(cursorBound).toContain('currentChat.toLowerCase() === cliSessionId.toLowerCase()');

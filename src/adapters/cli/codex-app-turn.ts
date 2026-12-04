@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { isDutyTurn, privateHistoryDeliveryContext } from '../../utils/duty-turn.js';
 import type { CodexAppTurnInput } from '../../types.js';
 
 export interface CodexVersion {
@@ -106,6 +107,7 @@ export function buildCodexAppTurnStartParams(opts: {
   threadId: string;
   cwd: string;
   legacyContent: string;
+  replyTurnId?: string;
   codexAppInput?: CodexAppTurnInput;
   codexVersion?: CodexVersion;
   structuredDisabled?: boolean;
@@ -117,7 +119,11 @@ export function buildCodexAppTurnStartParams(opts: {
     approvalPolicy: 'never' as const,
     sandboxPolicy: { type: 'dangerFullAccess' as const },
   };
-  if (!opts.codexAppInput || opts.structuredDisabled || !supportsCodexAppCleanInput(opts.codexVersion)) {
+  // Older dashboard sessions can carry a persistent public-delivery instruction.
+  // Bind the private override to the host turn ID even with clean input switched off.
+  const privateContext = isDutyTurn(opts.replyTurnId);
+  const input = opts.codexAppInput ?? (privateContext ? { text: opts.legacyContent } : undefined);
+  if (!input || opts.structuredDisabled || !supportsCodexAppCleanInput(opts.codexVersion)) {
     return {
       params: {
         ...base,
@@ -130,7 +136,7 @@ export function buildCodexAppTurnStartParams(opts: {
 
   const pathExists = opts.pathExists ?? existsSync;
   const skippedImages: string[] = [];
-  const images = (opts.codexAppInput.localImages ?? []).filter(image => {
+  const images = (input.localImages ?? []).filter(image => {
     const usable = isAbsolute(image.path) && pathExists(image.path);
     if (!usable) skippedImages.push(image.path);
     return usable;
@@ -138,15 +144,19 @@ export function buildCodexAppTurnStartParams(opts: {
   const params: CodexAppTurnStartParams = {
     ...base,
     input: [
-      { type: 'text', text: opts.codexAppInput.text, text_elements: [] },
+      { type: 'text', text: input.text, text_elements: [] },
       ...images.map(image => ({ type: 'localImage', path: image.path, ...(image.detail ? { detail: image.detail } : {}) })),
     ],
   };
-  if (opts.codexAppInput.additionalContext && Object.keys(opts.codexAppInput.additionalContext).length > 0) {
-    params.additionalContext = opts.codexAppInput.additionalContext;
+  if (input.additionalContext && Object.keys(input.additionalContext).length > 0) {
+    params.additionalContext = input.additionalContext;
   }
-  if (opts.codexAppInput.clientUserMessageId && supportsClientUserMessageId(opts.codexVersion)) {
-    params.clientUserMessageId = opts.codexAppInput.clientUserMessageId;
+  if (privateContext) {
+    params.additionalContext = { ...params.additionalContext,
+      botmux_delivery: { kind: 'application', value: `Current Botmux turn: ${opts.replyTurnId}. ${privateHistoryDeliveryContext(opts.replyTurnId)}` } };
+  }
+  if (input.clientUserMessageId && supportsClientUserMessageId(opts.codexVersion)) {
+    params.clientUserMessageId = input.clientUserMessageId;
   }
   return { params, structured: true, skippedImages };
 }

@@ -1344,7 +1344,7 @@ function EventRow(props: { appId: string; event: BoardEvent; files: ReadonlyMap<
       <div className="dboard-event-head">
         <time dateTime={new Date(event.at).toISOString()}>{boardClock(event.at)}</time>
         <b>{tr(BOARD_ACTOR_LABEL_KEYS[event.actor] ?? BOARD_ACTOR_LABEL_KEYS.system)}</b>
-        <span className="dboard-event-kind">
+        <span className="dboard-event-kind" data-event-kind={event.kind}>
           {tr(BOARD_EVENT_KIND_KEYS[event.kind] ?? BOARD_EVENT_KIND_KEYS.note)}
           {event.batchId ? ` · ${tr('decisionBoard.batchTitle', { id: event.batchId })}` : ''}
         </span>

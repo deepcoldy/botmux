@@ -502,8 +502,10 @@ function checkpointCotTerminal(ds: DaemonSession, state: CotState): boolean {
       if (!checkpointCotTerminal(ds, state)) return;
       state.pausedForRestore = false;
       if (state.disabled) {
-        state.settled = true;
-        void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+        // The retry can fire a second after the checkpoint failure; the
+        // publisher may have retired in that window, so the shared disabled
+        // closer re-runs the ownership guard instead of trusting finishStatus.
+        closeDisabledCot(ds, state);
       } else void pump(ds, state);
     }, 1000);
     state.terminalCheckpointRetry.unref?.();
@@ -618,6 +620,45 @@ export async function sweepOrphanCotMessages(
 
 function turnKeyOf(msg: { turnId: string; dispatchAttempt?: number }): string {
   return `${msg.turnId}|${msg.dispatchAttempt ?? ''}`;
+}
+
+/** Numeric dispatch attempt encoded in a CoT turn key (`<turnId>|<attempt>`).
+ *  A key with the empty suffix (an update without dispatchAttempt) is the
+ *  legacy first-dispatch identity and yields undefined. */
+function dispatchAttemptFromTurnKey(turnId: string, turnKey: string): number | undefined {
+  const prefix = `${turnId}|`;
+  if (!turnKey.startsWith(prefix)) return undefined;
+  const suffix = turnKey.slice(prefix.length);
+  return /^\d+$/.test(suffix) && Number.isSafeInteger(Number(suffix)) ? Number(suffix) : undefined;
+}
+
+/**
+ * Whether an early-terminal late `msg` is an OLDER timeline than the live CoT
+ * `state` it would replace. The unified-mode guard uses this to swallow stale
+ * events while letting the current turn's / a newer attempt's terminal-injected
+ * 补建 path run:
+ * - Different turnId: direction follows the daemon's current-turn authority
+ *   (`ds.currentTurnId`). A non-current incoming turn is stale; when
+ *   currentTurnId is unknown the predicate stays conservative (block).
+ * - Same turnId: direction follows dispatchAttempt ordering. An unmarked
+ *   update is the legacy first dispatch (older than a numeric retry); a
+ *   numeric attempt is newer than an unmarked live state. Equal attempts
+ *   produce equal keys and never reach this predicate (outer key mismatch).
+ */
+function isStaleEarlyTerminalKey(
+  ds: DaemonSession,
+  msg: { turnId: string; dispatchAttempt?: number },
+  state: CotState,
+): boolean {
+  if (msg.turnId !== state.turnId) {
+    return !ds.currentTurnId || ds.currentTurnId !== msg.turnId;
+  }
+  const incomingAttempt = msg.dispatchAttempt;
+  const liveAttempt = dispatchAttemptFromTurnKey(state.turnId, state.turnKey);
+  if (incomingAttempt === undefined || liveAttempt === undefined) {
+    return incomingAttempt === undefined && liveAttempt !== undefined;
+  }
+  return incomingAttempt < liveAttempt;
 }
 
 /** Effective per-session gate: the native switch for the accepted display mode
@@ -815,7 +856,7 @@ async function apiAppend(ds: DaemonSession, state: CotState, events: CotEvent[])
   }
 }
 
-/** Best-effort error-path completion (normal completion rides RUN_FINISHED). */
+/** Explicit completion when the normal event stream cannot close the bubble. */
 async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<void> {
   if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
     await assertCotWriteAllowed(ds, state, state.messageId);
@@ -829,6 +870,10 @@ async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 
   } as any);
   if (cotAlreadyTerminal(response)) return;
   assertCotResponse(ds.larkAppId, response, state);
+  // Keep a successful terminal pending until Feishu accepts it, including in legacy mode.
+  if (reason === 'done' && response?.code != null && response.code !== 0) {
+    throw new Error(`CoT completion rejected: ${response.code}`);
+  }
 }
 
 /** Remove a recovery marker only after a confirmed completion response. */
@@ -1039,6 +1084,25 @@ function stopUnownedCot(ds: DaemonSession, state: CotState): Promise<true> | und
   return Promise.resolve(true);
 }
 
+/**
+ * Settle a turn whose pump already exited after a mid-turn write failure
+ * (`state.disabled`). Both `finalizeCotMessage` and the terminal-checkpoint
+ * retry reach this branch without the pump's catch-time ownership recheck, so
+ * the retirement guard must run here too: a publisher that lost authority while
+ * the checkpoint retry was pending must close its stale bubble as interrupted
+ * rather than inherit the turn's recorded success outcome.
+ */
+function closeDisabledCot(ds: DaemonSession, state: CotState): void {
+  if (!state.cotId || state.settled) return;
+  const abandoned = stopUnownedCot(ds, state);
+  if (abandoned) {
+    void abandoned;
+    return;
+  }
+  state.settled = true;
+  void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+}
+
 /** Single publisher for creation, ordered process events and terminal cleanup. */
 async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   if (state.pumping) return;
@@ -1133,11 +1197,13 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   } catch (err) {
     state.disabled = true;
     logger.warn(`[cot] disabled for turn ${state.turnId.substring(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
-    // If the entity exists but the terminal batch failed, the bubble would
-    // spin forever — close it out via the explicit complete endpoint.
+    const abandoned = stopUnownedCot(ds, state);
+    if (abandoned) { await abandoned; return; }
+    // If the terminal batch fails, close the existing bubble explicitly.
+    // The recorded turn outcome also applies to bubbles without recovery bindings.
     if (state.cotId && state.finishStatus && !state.settled) {
       state.settled = true;
-      void completeAndClear(ds, state, state.recovery && state.finishStatus === 'done' ? 'done' : 'error');
+      void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
     }
   } finally {
     state.releasePublication?.();
@@ -1173,6 +1239,17 @@ export function handleCotThinkingUpdate(
   const key = turnKeyOf(msg);
   let state = states.get(ds);
   if (state?.turnKey !== key && (retiredKeys.get(ds)?.includes(key) || recentStates.get(ds)?.has(key))) return true;
+  // A turn/attempt that already finalized before ever emitting thinking must
+  // not spawn an uncloseable zombie bubble in legacy mode, nor replace a live
+  // newer timeline. Legacy never injects a terminal status into a freshly
+  // created state, so every early-terminal late update is suppressed there.
+  // In unified mode the terminal-injected create path can safely 补建-and-close
+  // the current turn's / a newer attempt's late update; the guard only swallows
+  // updates that are older than the live state (cross-turn authority via
+  // ds.currentTurnId, same-turn ordering via dispatchAttempt).
+  if (state?.turnKey !== key && earlyTerminals.get(ds)?.has(key)
+    && (mode === 'legacy'
+      || (state && !state.settled && !state.finishStatus && isStaleEarlyTerminalKey(ds, msg, state)))) return false;
   if (canResumeCotMessage(ds) && ds.currentTurnId && ds.currentTurnId !== msg.turnId) return false;
   if (!state || state.pausedForRestore || (state.disabled && !state.cotId)) {
     resumeCotMessage(ds);
@@ -1272,6 +1349,7 @@ export function handleCotThinkingSuperseded(
 ): boolean {
   if (msg.sessionId !== ds.session.sessionId) return false;
   const key = turnKeyOf(msg);
+  retireKey(ds, key);
   if (ds.lastThinkingUpdate && turnKeyOf(ds.lastThinkingUpdate) === key) {
     ds.lastThinkingUpdate = undefined;
   }
@@ -1419,11 +1497,9 @@ export function finalizeCotMessage(
   if (state.disabled) {
     // A mid-turn push failure left the bubble unfinished (disabled before
     // finishStatus was set). Close it here rather than letting it spin until
-    // the next daemon restart's orphan sweep.
-    if (state.cotId && !state.settled) {
-      state.settled = true;
-      void completeAndClear(ds, state, state.recovery && state.finishStatus === 'done' ? 'done' : 'error');
-    }
+    // the next daemon restart's orphan sweep. The shared helper also runs the
+    // publisher-retirement guard that the pump's catch path would have run.
+    closeDisabledCot(ds, state);
     return false;
   }
   if (!state.settled) void pump(ds, state);

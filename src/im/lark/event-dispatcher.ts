@@ -11,10 +11,10 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
-import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, getBotClient, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
 import * as larkClient from './client.js';
 import type { SubtopicMentionlessHandoff } from '../../services/subtopic-mentionless-handoff.js';
 import { listChats, type ChatBrief } from '../../services/groups-store.js';
@@ -231,6 +231,28 @@ export async function probeBotOpenId(larkAppId: string): Promise<void> {
 
 const BOT_PROFILE_FETCH_TIMEOUT_MS = 20_000;
 
+async function getTenantAccessTokenForBot(larkAppId: string, openApi: string, timeoutMs = 10_000): Promise<string | undefined> {
+  const bot = getBot(larkAppId);
+  if (bot.config.clientAssertion) {
+    try {
+      return await (getBotClient(larkAppId) as any).tokenManager.getTenantAccessToken();
+    } catch (error) {
+      logger.debug(`[${larkAppId}] tenant_access_token via clientAssertion failed: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  }
+  const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
+  });
+  const tokenData = await tokenRes.json() as any;
+  return tokenData.code === 0 && typeof tokenData.tenant_access_token === 'string'
+    ? tokenData.tenant_access_token
+    : undefined;
+}
+
 /**
  * One read-only `/bot/v3/info` call with the bot's tenant_access_token: the
  * authoritative Feishu name / avatar / open_id of this app. Throws on any
@@ -243,19 +265,13 @@ export async function fetchBotProfileFromLark(larkAppId: string): Promise<Fetche
 
   // Bounded: a stalled connection must fail (old name kept, next period
   // retries) instead of wedging the refresher / the open_id gate forever.
-  const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
-    signal: AbortSignal.timeout(BOT_PROFILE_FETCH_TIMEOUT_MS),
-  });
-  const tokenData = await tokenRes.json() as any;
-  if (tokenData.code !== 0) {
-    throw new Error(`Failed to get tenant_access_token: ${tokenData.msg}`);
+  const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, BOT_PROFILE_FETCH_TIMEOUT_MS);
+  if (!tenantAccessToken) {
+    throw new Error('Failed to get tenant_access_token');
   }
 
   const botRes = await fetch(`${openApi}/open-apis/bot/v3/info/`, {
-    headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` },
+    headers: { Authorization: `Bearer ${tenantAccessToken}` },
     signal: AbortSignal.timeout(BOT_PROFILE_FETCH_TIMEOUT_MS),
   });
   const botData = await botRes.json() as any;
@@ -813,20 +829,14 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
   const brand = normalizeBrand(bot.config.brand);
   const openApi = larkHosts(brand).openApi;
   try {
-    const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(10_000),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
-    });
-    const tokenData = await tokenRes.json() as any;
-    if (tokenData.code !== 0) {
-      logger.debug(`[${larkAppId}] scope check skipped: tenant_access_token failed (${tokenData.msg})`);
+    const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, 10_000);
+    if (!tenantAccessToken) {
+      logger.debug(`[${larkAppId}] scope check skipped: tenant_access_token failed`);
       return;
     }
     const infoRes = await fetch(
       `${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` }, signal: AbortSignal.timeout(10_000) },
+      { headers: { Authorization: `Bearer ${tenantAccessToken}` }, signal: AbortSignal.timeout(10_000) },
     );
     const infoData = await infoRes.json() as any;
     if (!isCurrent()) return;
@@ -1169,16 +1179,10 @@ async function readVcDeferredGrantState(
   if (!hasDeferredVc) return { required: false };
   try {
     const openApi = larkHosts(brand).openApi;
-    const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(10_000),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: bot.config.larkAppId, app_secret: bot.config.larkAppSecret }),
-    });
-    const tokenData = await tokenRes.json() as any;
-    if (tokenData.code !== 0) return { required: true, ok: false, reason: `tenant_access_token failed (${tokenData.msg ?? tokenData.code})` };
+    const tenantAccessToken = await getTenantAccessTokenForBot(larkAppId, openApi, 10_000);
+    if (!tenantAccessToken) return { required: true, ok: false, reason: 'tenant_access_token failed' };
     const infoRes = await fetch(`${openApi}/open-apis/application/v6/applications/${bot.config.larkAppId}?lang=zh_cn`, {
-      headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` },
+      headers: { Authorization: `Bearer ${tenantAccessToken}` },
       signal: AbortSignal.timeout(10_000),
     });
     const infoData = await infoRes.json() as any;
@@ -2631,6 +2635,59 @@ function substituteTargetMatchesMention(target: {
 // @ 了替身对象（用户实测：卡片里灰色的「发送给:@某某」被当成了真 @，凭空触发替身
 // 在话题外回复）。这类消息一律不触发替身，避免转发误触发。
 const SUBSTITUTE_TRIGGER_MESSAGE_TYPES = new Set(['text', 'post']);
+
+function shouldSilenceSubstituteMention(larkAppId: string, data: any): boolean {
+  const bot = getBot(larkAppId);
+  const cfg = bot.config.substituteMode;
+  if (!cfg?.enabled || (!cfg.ignoreMentionsBetweenTargets && !cfg.ignoredSenderOpenIds?.length)) return false;
+  const { sender, message } = data;
+  if (message.chat_type !== 'group' || sender?.sender_type !== 'user'
+      || !SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
+      || !isSubstituteAllowedChat(cfg, message.chat_id)
+      || messageMentionsBot(message, larkAppId, bot.botOpenId)) return false;
+
+  const id = sender.sender_id;
+  const author = { openId: id?.open_id, userId: id?.user_id, unionId: id?.union_id };
+  const isListedSender = author.openId && cfg.ignoredSenderOpenIds?.includes(author.openId);
+  const matchesAuthor = (target: SubstituteModeConfig['targets'][number]) =>
+    !target.appId && substituteTargetMatchesMention(target, author);
+  const isMutualSender = cfg.ignoreMentionsBetweenTargets && cfg.targets.some(matchesAuthor);
+  if (!isListedSender && !isMutualSender) return false;
+
+  const text = extractMessageTextForRouting(message);
+  if (text && stripLeadingMentions(text.trim(), message.mentions ?? []).trim().startsWith('/')) return false;
+  const mentions = substituteMentionIdentities(message);
+  if (isListedSender && mentions.some(mention => cfg.targets.some(target => substituteTargetMatchesMention(target, mention)))) {
+    return true;
+  }
+  if (!isMutualSender || !mentions.length) return false;
+  const peers = cfg.targets.filter(target => !target.appId && !matchesAuthor(target));
+  return mentions.every(mention => peers.some(peer => substituteTargetMatchesMention(peer, mention)));
+}
+
+export async function shouldSilenceSubstituteHistoryMessage(larkAppId: string, chatId: string, message: any): Promise<boolean> {
+  const bot = getBot(larkAppId);
+  const cfg = bot.config.substituteMode;
+  if (!cfg?.enabled || (!cfg.ignoreMentionsBetweenTargets && !cfg.ignoredSenderOpenIds?.length)) return false;
+  const data = larkReceiveEventFromHistoryMessage(message, chatId);
+  if (data.sender.sender_type !== 'user' || !isSubstituteAllowedChat(cfg, chatId)
+      || !SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(data.message.message_type)
+      || messageMentionsBot(data.message, larkAppId, bot.botOpenId)) return false;
+  const mentions = substituteMentionIdentities(data.message);
+  if (!mentions.length) return false;
+  // History normally supplies only the sender's Open ID. Hand-written targets
+  // may have only a Union ID; read the sender of this exact message in that case.
+  if (cfg.ignoreMentionsBetweenTargets && cfg.targets.some(t => !t.openId && t.unionId)
+      && !cfg.targets.some(t => t.openId && t.openId === data.sender.sender_id.open_id)
+      && mentions.some(m => cfg.targets.some(t => !t.appId && substituteTargetMatchesMention(t, m)))) {
+    data.sender.sender_id.union_id = await resolveMessageSenderUnionId(larkAppId, data.message.message_id);
+  }
+  // A listed sender may mention an app target by its observer-scoped Open ID in history.
+  if (cfg.ignoredSenderOpenIds?.includes(data.sender.sender_id.open_id) && cfg.targets.some(target => target.appId)) {
+    data.message = await resolveSubstituteAppMentions(larkAppId, data.message);
+  }
+  return shouldSilenceSubstituteMention(larkAppId, data);
+}
 
 export function resolveSubstituteTrigger(
   larkAppId: string,
@@ -4960,6 +5017,13 @@ async function pollMessageListenersOnce(
       const createdAt = messageCreateTimeMs(message);
       if (Number.isFinite(createdAt) && (createdAt as number) < cutoff) continue;
 
+      // 静默判定内部可能等待 union-id / App mention 的只读补查；轮询看门狗
+      // 超时 abort 后必须立即结束本轮，不能让已放弃的旧轮次继续处理后续消息
+      // （否则会与下一轮重叠并放大飞书 API 请求）。abort 检查放在 await 之后、
+      // 消费静默结论之前。
+      const silenceSubstitute = await shouldSilenceSubstituteHistoryMessage(larkAppId, chatId, message);
+      if (signal?.aborted) return;
+      if (silenceSubstitute) continue;
       const data = larkReceiveEventFromHistoryMessage(message, chatId);
       const rawSender = historyMessageSender(message);
       const resolved = resolveListenerSenderIdentity(rawSender, appIdToOpenId);
@@ -6969,6 +7033,7 @@ export function createLarkEventDispatcherRuntime(
         message = await resolveSubstituteAppMentions(larkAppId, message);
         data = { ...data, message };
       }
+
       if (isBotSenderType) {
         const senderOpenId = sender.sender_id?.open_id ?? sender.sender_id?.app_id;
         // When Feishu gave us only an app_id (no open_id), this bot sender's
@@ -7551,7 +7616,13 @@ export function createLarkEventDispatcherRuntime(
       }
 
       // Secretary v2：主人本人回复即消警（在 @ 闸之前，不 @ 秘书的回复也算；不改路由）。
+      // 位置必须在 durable recovery 的 sender union-id 补全（本函数前段 lark-history
+      // 腿）之后：secretary-v2 在 union 缺失时不清警，提前观察会空跑且不会再补观察。
       observeSecretaryV2OwnerMessage(larkAppId, data, config.session.dataDir);
+
+      // 替身静默（互@/免触发）放在消警观察之后、秘书命令之前：被静默的主人回复
+      // 仍完成秘书消警，但不进入会话路由与后续命令。/ 开头的斜杠命令已在静默谓词放行。
+      if (shouldSilenceSubstituteMention(larkAppId, data)) return;
 
       if (await tryHandleSecretaryV2Command(larkAppId, message, sender, config.session.dataDir)) {
         return commandConsumed();
@@ -9835,7 +9906,9 @@ export function createLarkEventDispatcherRuntime(
 
   const connect = (): LarkConnection => {
     if (wsClient) return wsClient;
+    const connectionBot = getBot(larkAppId) as BotState | undefined;
     wsClient = startLarkConnection(larkAppId, larkAppSecret, eventDispatcher, brand, {
+      clientAssertion: connectionBot?.config.clientAssertion,
       onReady: settlePrimaryTransportReady,
       onReconnecting: restartPrimaryTransportRecovery,
       onReconnected: settlePrimaryTransportReady,

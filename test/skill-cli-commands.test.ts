@@ -5,11 +5,46 @@ import { tmpdir } from 'node:os';
 
 import { resolveSessionId, runSkillSessionCommand } from '../src/core/skills/cli-session-command.js';
 import { writeSessionSkillManifest } from '../src/core/skills/manifest-store.js';
+import {
+  filterAvailableSessionSkills,
+  formatUnavailableSkillDiagnostic,
+  repairGuidanceForSkill,
+} from '../src/core/skills/source-health.js';
+import { resolveSessionSkillManifest } from '../src/core/skills/session-resolver.js';
+import { snapshotSessionSkills } from '../src/core/skills/snapshot.js';
+import type { SessionSkillManifest } from '../src/core/skills/types.js';
+import { installLocalPlugin } from '../src/core/plugins/install.js';
+import { resolvePluginSkillPackages } from '../src/core/plugins/skills.js';
+import { builtinSkillEntries } from '../src/skills/injection-mode.js';
+import { whiteboardEnabled } from '../src/services/whiteboard-store.js';
+import { workflowSessionKind } from '../src/workflows/session-kind.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 
 function write(file: string, content: string): void {
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, content);
+}
+
+interface JsonSkill {
+  name: string;
+  description: string;
+  source: Record<string, string>;
+  tags: string[];
+  version: string | null;
+  priorityReason: string;
+  snapshot: boolean;
+}
+
+interface JsonSkillList {
+  sessionId: string | null;
+  delivery: string | null;
+  generatedAt: string | null;
+  skills: JsonSkill[];
+  diagnostics: Array<{ level: string; code: string; skillName?: string; message: string }>;
+}
+
+function parseListJson(stdout: string): JsonSkillList {
+  return JSON.parse(stdout) as JsonSkillList;
 }
 
 describe('botmux skill session command', () => {
@@ -188,6 +223,754 @@ describe('botmux skill session command', () => {
     const res = runSkillSessionCommand(['show', 'deploy'], { BOTMUX_SESSION_ID: 'absent' });
     expect(res.code).toBe(2);
     expect(res.stderr).toContain('manifest not found');
+  });
+});
+
+describe('botmux skill list --json', () => {
+  let dataDir: string;
+  let skillDir: string;
+  const ENV = { BOTMUX_SESSION_ID: 's1' };
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-skill-json-data-'));
+    skillDir = mkdtempSync(join(tmpdir(), 'botmux-skill-json-dir-'));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    write(join(skillDir, 'SKILL.md'), '# Deploy');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(skillDir, { recursive: true, force: true });
+  });
+
+  function seedManifest(overrides: Partial<SessionSkillManifest> = {}): void {
+    writeSessionSkillManifest({
+      sessionId: 's1',
+      cliId: 'codex',
+      workingDir: '/repo',
+      policyMode: 'priority',
+      delivery: 'prompt',
+      prioritySkills: [{
+        id: 'deploy',
+        name: 'deploy',
+        description: 'Deploy services',
+        tags: ['ops', 'release'],
+        version: '1.2.3',
+        rootDir: skillDir,
+        entrypoint: 'SKILL.md',
+        source: { type: 'user', root: skillDir },
+        priorityReason: 'bot:include',
+      }],
+      diagnostics: [],
+      generatedAt: '2026-06-14T00:00:00.000Z',
+      ...overrides,
+    });
+  }
+
+  it('emits one parseable JSON object with safe metadata and built-ins', () => {
+    seedManifest();
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed).toMatchObject({
+      sessionId: 's1',
+      delivery: 'prompt',
+      generatedAt: '2026-06-14T00:00:00.000Z',
+      diagnostics: [],
+    });
+    expect(parsed.skills.find((skill) => skill.name === 'deploy')).toEqual({
+      name: 'deploy',
+      description: 'Deploy services',
+      source: { type: 'user' },
+      tags: ['ops', 'release'],
+      version: '1.2.3',
+      priorityReason: 'bot:include',
+      snapshot: false,
+    });
+    const builtin = parsed.skills.find((skill) => skill.name === 'botmux-send');
+    expect(builtin?.source).toEqual({ type: 'builtin' });
+    expect(builtin?.priorityReason).toBe('builtin');
+  });
+
+  it('handles an empty user skill list, keeping built-ins and empty diagnostics', () => {
+    seedManifest({ prioritySkills: [], diagnostics: [] });
+    const parsed = parseListJson(runSkillSessionCommand(['list', '--json'], ENV).stdout);
+    expect(parsed.skills.length).toBeGreaterThan(0);
+    expect(parsed.skills.every((skill) => skill.source.type === 'builtin')).toBe(true);
+    expect(parsed.diagnostics).toEqual([]);
+  });
+
+  it('lists built-ins as JSON when the session has no user manifest', () => {
+    const parsed = parseListJson(runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'absent' }).stdout);
+    expect(parsed.delivery).toBeNull();
+    expect(parsed.generatedAt).toBeNull();
+    expect(parsed.skills.some((skill) => skill.name === 'botmux-send')).toBe(true);
+    expect(parsed.skills.every((skill) => skill.source.type === 'builtin')).toBe(true);
+  });
+
+  it('includes diagnostics with host paths redacted', () => {
+    const storePath = join(dataDir, 'skills', 'store', 'deploy');
+    seedManifest({
+      diagnostics: [
+        { level: 'warn', code: 'skill_source_missing', skillName: 'deploy', message: `skill "deploy" skipped: source unavailable at ${skillDir}.` },
+        { level: 'error', code: 'skill_snapshot_untrusted_source', message: `skill "deploy" was not snapshotted: ${storePath} is not trusted` },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics[0]).toMatchObject({ level: 'warn', code: 'skill_source_missing', skillName: 'deploy' });
+    expect(parsed.diagnostics[0].message).toBe('skill "deploy" skipped: source unavailable at <path>.');
+    expect(parsed.diagnostics[1]).toMatchObject({ level: 'error', code: 'skill_snapshot_untrusted_source' });
+    expect(parsed.diagnostics[1].message).toBe('skill "deploy" was not snapshotted: <path> is not trusted');
+    expect(res.stdout).not.toContain(skillDir);
+    expect(res.stdout).not.toContain(dataDir);
+    expect(res.stdout).not.toContain(storePath);
+  });
+
+  it('prevents short workingDir prefixes from shadowing longer rootDir paths and absorbs subpaths', () => {
+    const aliceHome = '/home/alice';
+    const deployRoot = '/home/alice/.botmux/skills/store/deploy';
+    seedManifest({
+      workingDir: aliceHome,
+      prioritySkills: [{
+        id: 'deploy',
+        name: 'deploy',
+        description: 'Deploy services',
+        tags: [],
+        rootDir: deployRoot,
+        entrypoint: 'SKILL.md',
+        source: { type: 'user', root: deployRoot },
+        priorityReason: 'bot:include',
+      }],
+      diagnostics: [
+        {
+          level: 'error',
+          code: 'skill_snapshot_untrusted_source',
+          skillName: 'deploy',
+          message: `copy failed for ${deployRoot}, ${deployRoot}/secret/key.pem, and ${aliceHome}/secret/key.pem inside ${aliceHome}.`,
+        },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics[0].message).toBe('copy failed for <path>, <path>, and <path> inside <path>.');
+    expect(res.stdout).not.toContain('/home/alice');
+    expect(res.stdout).not.toContain('.botmux');
+    expect(res.stdout).not.toContain('secret/key.pem');
+    expect(res.stdout).not.toContain('<path>/');
+  });
+
+  it('does not corrupt prose from git/github relative paths and preserves URLs and slash commands', () => {
+    seedManifest({
+      workingDir: '/repo',
+      prioritySkills: [
+        {
+          id: 'git-skill',
+          name: 'git-skill',
+          description: 'Git skill',
+          tags: [],
+          rootDir: '/home/alice/.botmux/skills/store/git-skill',
+          entrypoint: 'SKILL.md',
+          source: { type: 'git', url: 'https://git.example.com/acme/private.git', path: 'skills', ref: 'main' },
+          priorityReason: 'bot:include',
+        },
+        {
+          id: 'gh-skill',
+          name: 'gh-skill',
+          description: 'GitHub skill',
+          tags: [],
+          rootDir: '/home/alice/.botmux/skills/store/gh-skill',
+          entrypoint: 'SKILL.md',
+          source: { type: 'github', owner: 'acme', repo: 'skills', path: 'deploy', ref: 'v1' },
+          priorityReason: 'bot:include',
+        },
+      ],
+      diagnostics: [
+        {
+          level: 'warn',
+          code: 'empty_priority_skill_set',
+          message: 'No skills matched bot skill policy for deploy; see https://github.com/acme/skills or http://example.org/repo and run /workflow or /compact (or "/workflow").',
+        },
+        {
+          level: 'error',
+          code: 'git_fetch_failed',
+          message: 'clone failed for https://git.example.com/acme/private.git while checking https://github.com/acme/skills',
+        },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics[0].message).toBe(
+      'No skills matched bot skill policy for deploy; see https://github.com/acme/skills or http://example.org/repo and run /workflow or /compact (or "/workflow").',
+    );
+    expect(parsed.diagnostics[1].message).toBe(
+      'clone failed for <path> while checking https://github.com/acme/skills',
+    );
+    expect(res.stdout).not.toContain('git.example.com');
+    expect(res.stdout).not.toContain('https:<path>');
+  });
+
+  it('redacts file URIs, home paths, Windows drives, UNC, upward relative paths, and quoted paths with spaces', () => {
+    seedManifest({
+      workingDir: '/Users/alice',
+      diagnostics: [
+        { level: 'warn', code: 'd1', message: 'uri file:///Users/alice/skills/deploy.md failed.' },
+        { level: 'warn', code: 'd2', message: 'home ~/.botmux/skills/deploy and ~/Users/alice/secret denied' },
+        { level: 'warn', code: 'd3', message: 'win C:/Users/alice/skills/deploy and D:\\repo\\secret\\key.pem denied' },
+        { level: 'warn', code: 'd4', message: 'unc \\\\host\\share\\skills\\deploy denied' },
+        { level: 'warn', code: 'd5', message: 'rel ../secret/key.pem and ..\\..\\private\\token denied' },
+        { level: 'warn', code: 'd6', message: 'quoted "/Users/alice/Library/Application Support/lark-cli" and \'C:\\Program Files\\Acme Tool\\SKILL.md\' denied' },
+        { level: 'warn', code: 'd7', message: 'posix /var/lib/botmux/token.json and /etc denied; keep /workflow and /compact' },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics.map((d) => d.message)).toEqual([
+      'uri <path> failed.',
+      'home <path> and <path> denied',
+      'win <path> and <path> denied',
+      'unc <path> denied',
+      'rel <path> and <path> denied',
+      'quoted "<path>" and \'<path>\' denied',
+      'posix <path> and <path> denied; keep /workflow and /compact',
+    ]);
+    for (const leaked of ['file://', '/Users/alice', 'C:', 'D:', '\\\\host', '../', '..\\', 'Application Support', 'lark-cli', 'Program Files', '/var/lib', '/etc', '~<path>']) {
+      expect(res.stdout).not.toContain(leaked);
+    }
+  });
+
+  it('redacts unquoted space-bearing paths and SCP/non-HTTP git URLs in real diagnostic shapes', () => {
+    // The real skill_source_missing formatter embeds sourcePath UNQUOTED
+    // (`at ${sourcePath}.`); spaced home / Program Files paths and SCP or
+    // ssh:// source addresses must still be fully redacted. The generic token
+    // rules stop at whitespace and only cover http(s) URL preservation.
+    seedManifest({
+      workingDir: '/repo',
+      diagnostics: [
+        {
+          level: 'warn', code: 'skill_source_missing', skillName: 'spaced-mac',
+          message: 'skill "spaced-mac" (local-link) skipped: source unavailable (missing_root: ENOENT) at /Users/Alice/Library/Application Support/Some Skill/foo. Reinstall or run doctor.',
+        },
+        {
+          level: 'warn', code: 'skill_source_missing', skillName: 'spaced-linux',
+          message: 'skipped at /home/alice/My Skills/deploy/SKILL.md because missing',
+        },
+        {
+          level: 'warn', code: 'skill_source_missing', skillName: 'spaced-win',
+          message: 'skill "spaced-win" (local-link) skipped: source unavailable (missing_root: ENOENT) at D:\\Program Files\\Acme Tool\\SKILL.md. Repair it.',
+        },
+        {
+          level: 'error', code: 'git_fetch_failed',
+          message: 'git fetch failed: fatal: unable to access git@git.internal.example:team/secret-skill.git/ : Could not read from remote repository.',
+        },
+        {
+          level: 'error', code: 'git_fetch_failed',
+          message: 'clone failed for ssh://git@git.internal.example/team/secret-skill.git while fetching',
+        },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics.map((d) => d.message)).toEqual([
+      'skill "spaced-mac" (local-link) skipped: source unavailable (missing_root: ENOENT) at <path>. Reinstall or run doctor.',
+      'skipped at <path> because missing',
+      'skill "spaced-win" (local-link) skipped: source unavailable (missing_root: ENOENT) at <path>. Repair it.',
+      'git fetch failed: fatal: unable to access <path> : Could not read from remote repository.',
+      'clone failed for <path> while fetching',
+    ]);
+    for (const leaked of [
+      '/Users/Alice', 'Alice', 'Application Support', 'Some Skill',
+      '/home/alice', 'My Skills', 'deploy/SKILL.md',
+      'D:', 'Program Files', 'Acme Tool',
+      'git.internal.example', 'git@', 'ssh://',
+    ]) {
+      expect(res.stdout).not.toContain(leaked);
+    }
+  });
+
+  it('fully redacts final path components that contain spaces through the real preflight → manifest → skill list chain', () => {
+    const cases = [
+      { name: 'spaced-final-posix-skills', path: '/home/alice/My Skills', leaks: ['/home/alice', 'My Skills', 'Skills'] },
+      { name: 'spaced-final-posix-support', path: '/Users/Alice/Library/Application Support', leaks: ['/Users/Alice', 'Application Support', 'Support'] },
+      { name: 'spaced-final-win-program', path: 'D:\\Program Files', leaks: ['D:', 'Program Files', 'Files'] },
+      { name: 'spaced-final-posix-confidential', path: '/home/alice/Acme Confidential Plans', leaks: ['/home/alice', 'Acme', 'Confidential', 'Plans'] },
+      { name: 'spaced-final-win-confidential', path: 'D:\\Acme Confidential Plans', leaks: ['D:', 'Acme', 'Confidential', 'Plans'] },
+      { name: 'spaced-final-file-uri', path: 'file:///home/alice/Acme Confidential Plans', leaks: ['file://', '/home/alice', 'Acme', 'Confidential', 'Plans'] },
+    ];
+    const preflight = filterAvailableSessionSkills({
+      sessionId: 'spaced-final-e2e',
+      cliId: 'codex',
+      workingDir: '/repo',
+      policyMode: 'priority',
+      prioritySkills: cases.map(({ name, path }) => ({
+        id: name,
+        name,
+        description: name,
+        tags: [],
+        rootDir: path,
+        entrypoint: 'SKILL.md',
+        source: { type: 'local-link' as const, path },
+        priorityReason: 'bot:include',
+      })),
+      diagnostics: [],
+      generatedAt: '2026-12-04T00:00:00.000Z',
+    });
+    expect(preflight.availableSkills).toHaveLength(0);
+    expect(preflight.unavailableSkills).toHaveLength(cases.length);
+    writeSessionSkillManifest(preflight.manifest);
+    const res = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'spaced-final-e2e' });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics).toHaveLength(cases.length);
+    const diagnosticText = parsed.diagnostics.map((d) => d.message).join('\n');
+    preflight.unavailableSkills.forEach((entry, i) => {
+      const expected = formatUnavailableSkillDiagnostic({ ...entry, sourcePath: '<path>' });
+      expect(parsed.diagnostics[i].message).toBe(expected);
+      expect(parsed.diagnostics[i].message).toContain('at <path>. ');
+      expect(parsed.diagnostics[i].message.endsWith(repairGuidanceForSkill(entry))).toBe(true);
+    });
+    for (const { leaks } of cases) {
+      for (const leak of leaks) {
+        expect(diagnosticText).not.toContain(leak);
+        expect(res.stdout).not.toContain(leak);
+      }
+    }
+  });
+
+  it('keeps redaction complete when several components contain spaces and preserves guidance', () => {
+    // R4 hardening on top of the author's R3 fix: a path with spaces in MORE
+    // than one component (`/data00/work trees/my project/Acme Plans`) must be
+    // claimed whole by the context-anchored final rule before the unanchored
+    // intermediate rule can grab a strict inner word and leave the final tail
+    // (`Plans`); and the user-source guidance containing a `package/source`
+    // slash must survive the greedy spaced-component matching.
+    const multiSpacePath = '/data00/work trees/my project/Acme Plans';
+    const multiSpaceMessage = formatUnavailableSkillDiagnostic({
+      name: 'proj-skill',
+      sourceType: 'project',
+      reason: 'missing_root',
+      detail: 'ENOENT',
+      sourcePath: multiSpacePath,
+    } as never);
+    const userGuidancePath = '/Users/Alice/Library/Application Support';
+    const userMessage = formatUnavailableSkillDiagnostic({
+      name: 'user-skill',
+      sourceType: 'user',
+      reason: 'missing_root',
+      detail: 'ENOENT',
+      sourcePath: userGuidancePath,
+    } as never);
+    seedManifest({
+      prioritySkills: [],
+      diagnostics: [
+        { level: 'warn', code: 'skill_source_missing', skillName: 'proj', message: multiSpaceMessage },
+        { level: 'warn', code: 'skill_source_missing', skillName: 'user', message: userMessage },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    const [projOut, userOut] = parsed.diagnostics.map((d) => d.message);
+    expect(projOut).toContain('at <path>.');
+    expect(projOut).not.toContain('Plans');
+    expect(projOut).not.toContain('Acme');
+    expect(projOut).not.toContain('work trees');
+    expect(projOut).toContain('Restore the project Skill directory');
+    expect(userOut).toContain('at <path>.');
+    expect(userOut).not.toContain('Support');
+    expect(userOut).toContain('Repair or reinstall the package/source directory that provides "user-skill"');
+    expect(userOut).toContain('then restart the session.');
+    expect(res.stdout).not.toContain('Acme Plans');
+  });
+
+  it('redacts multi-spaced source paths and dot/word-boundary tails through the real preflight → manifest chain', () => {
+    const cases = [
+      { name: 'spaced-multi-win', path: 'D:\\Program Files\\Acme Tool\\Confidential Plans' },
+      { name: 'spaced-multi-posix', path: '/work trees/my project/Confidential Plans' },
+      { name: 'spaced-multi-uri', path: 'file:///D:/Program Files/Acme Tool/Confidential Plans' },
+      { name: 'spaced-multi-dot', path: '/home/alice/Acme Corp. Confidential Plans' },
+      { name: 'spaced-multi-words', path: '/home/alice/one two three four five six seven eight' },
+    ];
+    const preflight = filterAvailableSessionSkills({
+      sessionId: 'spaced-multi-e2e',
+      cliId: 'codex',
+      workingDir: '/repo',
+      policyMode: 'priority',
+      prioritySkills: cases.map(({ name, path }) => ({
+        id: name,
+        name,
+        description: name,
+        tags: [],
+        rootDir: path,
+        entrypoint: 'SKILL.md',
+        source: { type: 'local-link' as const, path },
+        priorityReason: 'bot:include',
+      })),
+      diagnostics: [],
+      generatedAt: '2026-12-04T00:00:00.000Z',
+    });
+    expect(preflight.availableSkills).toHaveLength(0);
+    expect(preflight.unavailableSkills).toHaveLength(cases.length);
+    expect(preflight.manifest.redactionCandidates).toEqual(expect.arrayContaining(cases.map(({ path }) => path)));
+    writeSessionSkillManifest(preflight.manifest);
+    const res = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'spaced-multi-e2e' });
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics).toHaveLength(cases.length);
+    preflight.unavailableSkills.forEach((entry, i) => {
+      const expected = formatUnavailableSkillDiagnostic({ ...entry, sourcePath: '<path>' });
+      expect(parsed.diagnostics[i].message).toBe(expected);
+      expect(parsed.diagnostics[i].message).toContain('at <path>. ');
+      expect(parsed.diagnostics[i].message.endsWith(repairGuidanceForSkill(entry))).toBe(true);
+    });
+    const serialized = JSON.stringify(parsed);
+    for (const { path } of cases) expect(serialized).not.toContain(path);
+    for (const leak of ['Acme', 'Confidential', 'Plans', 'Program Files', 'work trees', 'my project', 'seven eight', 'Corp.', 'file://', 'D:']) {
+      expect(serialized).not.toContain(leak);
+    }
+    expect(parsed).not.toHaveProperty('redactionCandidates');
+    expect(serialized).not.toContain('redactionCandidates');
+    const textRes = runSkillSessionCommand(['list'], { BOTMUX_SESSION_ID: 'spaced-multi-e2e' });
+    expect(textRes.code).toBe(0);
+    expect(textRes.stdout).not.toContain('redactionCandidates');
+    expect(textRes.stdout).not.toContain('Acme');
+  });
+
+  it('falls back to generic multi-spaced path rules for an old manifest without redaction candidates', () => {
+    const paths = [
+      'D:\\Program Files\\Acme Tool\\Confidential Plans',
+      '/work trees/my project/Confidential Plans',
+      'file:///D:/Program Files/Acme Tool/Confidential Plans',
+      // Legacy manifests predate redactionCandidates; dotted and over-long
+      // directory names must be recovered as exact candidates from the
+      // formatter diagnostics instead of being truncated by the capped regex.
+      '/home/alice/Acme Corp. Confidential Plans',
+      '/home/alice/one two three four five six seven eight',
+    ];
+    const diagnostics = paths.map((path, i) => ({
+      level: 'warn' as const,
+      code: 'skill_source_missing',
+      skillName: `legacy-spaced-${i}`,
+      message: formatUnavailableSkillDiagnostic({
+        name: `legacy-spaced-${i}`,
+        sourceType: 'local-link',
+        reason: 'missing_root',
+        detail: 'ENOENT',
+        sourcePath: path,
+      } as never),
+    }));
+    seedManifest({ prioritySkills: [], diagnostics });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toBe('');
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.diagnostics).toHaveLength(paths.length);
+    paths.forEach((_path, i) => {
+      expect(parsed.diagnostics[i].message).toBe(formatUnavailableSkillDiagnostic({
+        name: `legacy-spaced-${i}`,
+        sourceType: 'local-link',
+        reason: 'missing_root',
+        detail: 'ENOENT',
+        sourcePath: '<path>',
+      } as never));
+    });
+    const serialized = JSON.stringify(parsed);
+    for (const leak of [
+      'Acme', 'Confidential', 'Plans', 'Program Files', 'work trees', 'my project',
+      'file://', 'D:', 'Corp.', 'seven eight', 'one two three',
+    ]) {
+      expect(serialized).not.toContain(leak);
+    }
+    expect(serialized).not.toContain('redactionCandidates');
+  });
+
+  it('preserves user-source repair guidance while redacting a dotted multi-spaced path', () => {
+    const path = '/home/alice/Acme Corp. Confidential Plans';
+    const preflight = filterAvailableSessionSkills({
+      sessionId: 'spaced-user-guidance',
+      cliId: 'codex',
+      workingDir: '/repo',
+      policyMode: 'priority',
+      prioritySkills: [{
+        id: 'user-spaced',
+        name: 'user-spaced',
+        description: 'user-spaced',
+        tags: [],
+        rootDir: path,
+        entrypoint: 'SKILL.md',
+        source: { type: 'user', root: path },
+        priorityReason: 'bot:include',
+      }],
+      diagnostics: [],
+      generatedAt: '2026-12-04T00:00:00.000Z',
+    });
+    expect(preflight.unavailableSkills).toHaveLength(1);
+    expect(preflight.unavailableSkills[0].sourceType).toBe('user');
+    writeSessionSkillManifest(preflight.manifest);
+    const res = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'spaced-user-guidance' });
+    expect(res.code).toBe(0);
+    const parsed = parseListJson(res.stdout);
+    const message = parsed.diagnostics[0].message;
+    expect(message).toBe(formatUnavailableSkillDiagnostic({
+      ...preflight.unavailableSkills[0],
+      sourcePath: '<path>',
+    }));
+    expect(message).toContain('at <path>.');
+    expect(message).toContain('Repair or reinstall the package/source directory that provides "user-spaced"');
+    expect(message).toContain('then restart the session.');
+    expect(message).not.toContain('Confidential');
+    expect(message).not.toContain('Plans');
+    expect(JSON.stringify(parsed)).not.toContain('redactionCandidates');
+  });
+
+  it('includes plugin skills resolved through the real plugin resolution and snapshot pipeline', () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'botmux-skill-plugin-home-'));
+    try {
+      const pluginSource = join(fakeHome, 'plugin-src');
+      const pluginDist = join(pluginSource, 'dist');
+      const workspaceDir = join(fakeHome, 'workspace');
+      const pluginSessionDataDir = join(fakeHome, '.botmux', 'data');
+      mkdirSync(workspaceDir, { recursive: true });
+      write(join(pluginSource, 'package.json'), JSON.stringify({
+        name: '@botmux-ai/plugin-demo-release',
+        version: '1.0.0',
+        type: 'module',
+        keywords: ['botmux-plugin'],
+        botmux: {
+          schemaVersion: 1,
+          id: 'demo-release',
+        },
+      }));
+      write(join(pluginDist, 'package.json'), JSON.stringify({ type: 'module' }));
+      write(
+        join(pluginDist, 'skills', 'release', 'SKILL.md'),
+        [
+          '---',
+          'name: release',
+          'description: Plugin release flow',
+          'version: 2.0.0',
+          'tags: [plugin, ops]',
+          '---',
+          '# Release',
+        ].join('\n'),
+      );
+
+      vi.stubEnv('HOME', fakeHome);
+      vi.stubEnv('SESSION_DATA_DIR', pluginSessionDataDir);
+
+      installLocalPlugin(pluginSource);
+      const resolvedPlugins = resolvePluginSkillPackages(['demo-release']);
+      expect(resolvedPlugins.diagnostics).toEqual([]);
+      expect(resolvedPlugins.skills).toHaveLength(1);
+
+      const resolvedManifest = resolveSessionSkillManifest({
+        sessionId: 's-plugin',
+        cliId: 'codex',
+        workingDir: workspaceDir,
+        botPolicy: undefined,
+        pluginSkills: resolvedPlugins.skills,
+        registrySkills: [],
+        projectSkills: [],
+        now: () => '2026-06-14T00:00:00.000Z',
+      });
+      expect(resolvedManifest).not.toBeNull();
+
+      const snapshotted = snapshotSessionSkills(resolvedManifest!, { dataDir: pluginSessionDataDir });
+      expect(snapshotted.diagnostics).toEqual([]);
+      writeSessionSkillManifest(snapshotted.manifest);
+
+      const res = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 's-plugin' });
+      expect(res.code).toBe(0);
+      expect(res.stderr).toBe('');
+      const parsed = parseListJson(res.stdout);
+      expect(parsed.skills.find((skill) => skill.name === 'release')).toEqual({
+        name: 'release',
+        description: 'Plugin release flow',
+        source: { type: 'plugin', pluginId: 'demo-release' },
+        tags: ['plugin', 'ops'],
+        version: '2.0.0',
+        priorityReason: 'plugin:demo-release',
+        snapshot: true,
+      });
+      expect(res.stdout).not.toContain(fakeHome);
+      expect(res.stdout).not.toContain('.botmux/plugins');
+      expect(res.stdout).not.toContain('runtime-skills');
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('tolerates missing source or unknown future source kinds without crashing or leaking paths', () => {
+    write(join(dataDir, 'skill-manifests', 'legacy.json'), JSON.stringify({
+      sessionId: 'legacy',
+      cliId: 'codex',
+      workingDir: '/home/alice/repo',
+      policyMode: 'priority',
+      delivery: 'prompt',
+      prioritySkills: [
+        {
+          id: 'no-source',
+          name: 'no-source',
+          description: 'Legacy entry without source',
+          tags: [],
+          rootDir: '/home/alice/legacy-skill',
+          entrypoint: 'SKILL.md',
+          priorityReason: 'bot:include',
+        },
+        {
+          id: 'future',
+          name: 'future',
+          description: 'Future source entry',
+          tags: ['next'],
+          rootDir: '/home/alice/future-skill',
+          entrypoint: 'SKILL.md',
+          source: { type: 'registry-v2', root: '/home/alice/future-store' },
+          priorityReason: 'bot:include',
+        },
+      ],
+      diagnostics: [
+        { level: 'warn', code: 'legacy_warn', message: 'checked /home/alice/legacy-skill/SKILL.md' },
+      ],
+      generatedAt: '2026-06-14T00:00:00.000Z',
+    }));
+    const res = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'legacy' });
+    expect(res.code).toBe(0);
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.skills.find((skill) => skill.name === 'no-source')?.source).toEqual({ type: 'unknown' });
+    expect(parsed.skills.find((skill) => skill.name === 'future')?.source).toEqual({ type: 'registry-v2' });
+    expect(parsed.diagnostics[0].message).toBe('checked <path>');
+    expect(res.stdout).not.toContain('/home/alice');
+    expect(res.stdout).not.toContain('future-store');
+
+    write(join(dataDir, 'skill-manifests', 'minimal.json'), JSON.stringify({
+      sessionId: 'minimal',
+      workingDir: '/home/alice/minimal',
+    }));
+    const minimal = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'minimal' });
+    expect(minimal.code).toBe(0);
+    const parsedMinimal = parseListJson(minimal.stdout);
+    expect(parsedMinimal.skills.every((skill) => skill.source.type === 'builtin')).toBe(true);
+    expect(parsedMinimal.diagnostics).toEqual([]);
+  });
+
+  it('never emits host roots, absolute file paths, or snapshot origins', () => {
+    seedManifest({
+      workingDir: '/home/alice/work/project',
+      prioritySkills: [
+        {
+          id: 'linked', name: 'linked', description: 'Linked skill', tags: [],
+          rootDir: '/home/alice/skills/linked', entrypoint: 'SKILL.md',
+          source: { type: 'local-link', path: '/home/alice/skills/linked' },
+          priorityReason: 'bot:include', snapshotOf: '/home/alice/originals/linked',
+        },
+        {
+          id: 'git-skill', name: 'git-skill', description: 'Git skill', tags: [],
+          rootDir: '/home/alice/.botmux/skills/store/git-skill', entrypoint: 'SKILL.md',
+          source: { type: 'git', url: 'https://example.com/acme/skills.git', path: 'packages/git-skill', ref: 'main', commit: 'abc123' },
+          priorityReason: 'bot:include',
+        },
+        {
+          id: 'gh-skill', name: 'gh-skill', description: 'GitHub skill', tags: [],
+          rootDir: '/home/alice/.botmux/skills/store/gh-skill', entrypoint: 'SKILL.md',
+          source: { type: 'github', owner: 'acme', repo: 'skills', path: 'packages/gh-skill', ref: 'v1', commit: 'def456' },
+          priorityReason: 'bot:include',
+        },
+      ],
+    });
+    const res = runSkillSessionCommand(['list', '--json'], ENV);
+    expect(res.stdout).not.toContain('/home/alice');
+    expect(res.stdout).not.toContain('example.com/acme');
+    expect(res.stdout).not.toContain('packages/git-skill');
+    expect(res.stdout).not.toMatch(/"(?:rootDir|filePath|originalPath|snapshotOf)"/);
+    const parsed = parseListJson(res.stdout);
+    expect(parsed.skills.find((skill) => skill.name === 'linked')).toMatchObject({
+      source: { type: 'local-link' },
+      snapshot: true,
+    });
+    expect(parsed.skills.find((skill) => skill.name === 'git-skill')?.source).toEqual({ type: 'git', ref: 'main', commit: 'abc123' });
+    expect(parsed.skills.find((skill) => skill.name === 'gh-skill')?.source).toEqual({
+      type: 'github', owner: 'acme', repo: 'skills', ref: 'v1', commit: 'def456',
+    });
+  });
+
+  it('keeps the default text output byte-identical to the pre-JSON listing', () => {
+    seedManifest();
+    const res = runSkillSessionCommand(['list'], ENV);
+    const builtinLines = builtinSkillEntries({
+      asksViaHook: false,
+      whiteboardEnabled: whiteboardEnabled(),
+      sessionKind: workflowSessionKind(ENV),
+    }).map((entry) => `${entry.name}\t${entry.description}`.trimEnd());
+    expect(res).toEqual({
+      code: 0,
+      stdout: ['deploy\tDeploy services', ...builtinLines].join('\n') + '\n',
+      stderr: '',
+    });
+  });
+
+  it('strictly validates skill list arguments and rejects unknown flags or extra positionals with exit 2', () => {
+    seedManifest();
+    for (const args of [
+      ['list', '--session-id', 's2'],
+      ['list', '--json', '--session-id', 's2'],
+      ['list', '--json=1'],
+      ['list', '--JSON'],
+      ['list', '--verbose'],
+      ['list', 'extra'],
+      ['list', '--json', 'extra'],
+    ]) {
+      const res = runSkillSessionCommand(args, ENV);
+      expect(res.code).toBe(2);
+      expect(res.stdout).toBe('');
+      expect(res.stderr).toContain('unknown argument for skill list:');
+      expect(res.stderr).toContain('usage: botmux skill list [--json]');
+    }
+    // Invalid arguments fail fast before session/manifest lookup.
+    const noSessionBadArg = runSkillSessionCommand(['list', '--unknown'], {});
+    expect(noSessionBadArg.code).toBe(2);
+    expect(noSessionBadArg.stdout).toBe('');
+    expect(noSessionBadArg.stderr).toContain('--unknown');
+
+    // Repeated --json is idempotent and yields the same structured JSON payload.
+    const repeated = runSkillSessionCommand(['list', '--json', '--json'], ENV);
+    expect(repeated.code).toBe(0);
+    expect(repeated.stderr).toBe('');
+    expect(parseListJson(repeated.stdout).sessionId).toBe('s1');
+  });
+
+  it('leaves non-list subcommands untouched by a stray --json flag', () => {
+    seedManifest();
+    const res = runSkillSessionCommand(['show', 'deploy', '--json'], ENV);
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain('# Deploy');
+    expect(res.stdout).not.toContain('"skills"');
+  });
+
+  it('keeps error paths as text, never partial JSON', () => {
+    const missing = runSkillSessionCommand(['list', '--json'], {});
+    expect(missing).toEqual({ code: 2, stdout: '', stderr: 'missing BOTMUX_SESSION_ID\n' });
+
+    write(join(dataDir, 'skill-manifests', 'broken.json'), '{ nope');
+    const corrupt = runSkillSessionCommand(['list', '--json'], { BOTMUX_SESSION_ID: 'broken' });
+    expect(corrupt.code).toBe(1);
+    expect(corrupt.stdout).toBe('');
+    expect(corrupt.stderr).toContain('corrupt');
+  });
+
+  it('documents --json in the skill usage', () => {
+    const res = runSkillSessionCommand(['list', '--help'], {});
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain('botmux skill list [--json]');
   });
 });
 
