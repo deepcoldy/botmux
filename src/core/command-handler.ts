@@ -189,7 +189,7 @@ import { updateSessionTitle } from './session-title.js';
 import { markProjectImportPending, noteProjectAssociationChanged } from './project-session-association-events.js';
 import { requestAgentSessionRename, resolveAgentSessionAutoRename } from './session-rename.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
-import { withBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
+import { withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints, waitForTranscriptQuiet, withOpenTranscript, type RewindCheckpoint, type RewindResult } from './context-rewind.js';
 import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './rewind-backup-retention.js';
 import { trackProcessExited, waitAllWithin } from './producer-quiescence.js';
@@ -2124,12 +2124,17 @@ function enqueueFork(ds: DaemonSession, request: QueuedFork): boolean {
   return true;
 }
 
+/** Only covers in-flight admissions finishing session registration and fast routing.
+ * A stuck turn must not hold this best-effort cleanup — and every newer admission
+ * for the same bot — hostage; acquisition failure preserves the group instead. */
+const FORK_GROUP_CLEANUP_ACQUIRE_TIMEOUT_MS = 5_000;
+
 async function cleanupFailedForkGroup(
   appId: string, chatId: string, pinned: boolean, activeSessions: Map<string, DaemonSession>,
 ): Promise<'disbanded' | 'empty' | 'unverified'> {
   // As in /dismiss, drain admissions before checking both the local runtime
   // and the durable inventory. A fork may throw after minting its child row.
-  return withBotTurnMutation(appId, async () => {
+  const outcome = await tryWithBotTurnMutation(appId, FORK_GROUP_CLEANUP_ACQUIRE_TIMEOUT_MS, async () => {
     const { disbandChat } = await import('../services/groups-store.js');
     try {
       if ([...activeSessions.values()].some(ds => ds.chatId === chatId)
@@ -2146,7 +2151,9 @@ async function cleanupFailedForkGroup(
     } catch (error) {
       logger.warn(`[fork] Cannot disband group ${chatId}: ${String(error)}`);
     }
-    if (pinned) {
+    // A retained group keeps its reply policy: even an expected-mode value
+    // cannot distinguish our pin from an administrator's later ABA rewrite.
+    if (disbanded && pinned) {
       try {
         const result = await clearChatReplyMode(appId, chatId, 'chat-topic');
         if (!result.ok) logger.warn(`[fork] Cannot unpin group ${chatId}: ${result.reason}`);
@@ -2156,6 +2163,11 @@ async function cleanupFailedForkGroup(
     }
     return disbanded ? 'disbanded' : 'empty';
   });
+  if (!outcome.acquired) {
+    logger.warn(`[fork] Cannot quiesce admissions for new group ${chatId}: ${outcome.reason}`);
+    return 'unverified';
+  }
+  return outcome.value;
 }
 
 async function checkForkSourceMessage(appId: string, messageId: string): Promise<'source_withdrawn' | 'source_check_failed' | undefined> {
