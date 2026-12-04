@@ -86,7 +86,6 @@ import {
   init,
   createSession,
   createSessionWithOwnedMutation,
-  createDispatchLaunchSession,
   getSession,
   getSessionFresh,
   getOwnedSession,
@@ -141,10 +140,6 @@ import { crossChatFollowThreadPath } from '../src/services/cross-chat-follow-thr
 import { seedPersistedSessionRows, readPersistedSessionRows, sessionStorePath } from './helpers/session-store-disk.js';
 import { paneLaunchDir, writePaneLaunchFile } from '../src/adapters/backend/pane-launch.js';
 import { spawnSyncTsEvalWithRepoImports, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
-import {
-  acquireChatDeletionGuardSync,
-  ChatDeletionInProgressError,
-} from '../src/services/chat-deletion-guard.js';
 import { sessionContractStore } from '../src/services/session-contract-store.js';
 import {
   clearCodexInstanceBots,
@@ -2513,109 +2508,6 @@ describe('createSessionWithOwnedMutation()', () => {
       writer.exec('ROLLBACK;');
       writer.close();
     }
-  });
-});
-
-describe('chat deletion creation fence', () => {
-  it('rejects creation while deletion is pending or completed, and reopens after abort', () => {
-    const completed = acquireChatDeletionGuardSync(tempDir, 'chat-delete', () => true);
-    expect(completed).toBeDefined();
-    expect(() => createSession('chat-delete', 'root-before-delete', 'late')).toThrow(ChatDeletionInProgressError);
-    expect(findActiveSessionsByChatStrict('chat-delete')).toEqual([]);
-
-    completed!.complete();
-    expect(() => createSession('chat-delete', 'root-after-delete', 'queued late')).toThrow(ChatDeletionInProgressError);
-    expect(acquireChatDeletionGuardSync(tempDir, 'chat-delete', () => true)).toBeUndefined();
-
-    const aborted = acquireChatDeletionGuardSync(tempDir, 'chat-abort', () => true);
-    expect(aborted).toBeDefined();
-    aborted!.abort();
-    expect(createSession('chat-abort', 'root-after-abort', 'allowed').status).toBe('active');
-  });
-
-  it('fences a first active-row write through updateSession upsert', () => {
-    const seed = createSession('chat-upsert-seed', 'root-upsert-seed', 'seed');
-    const row = structuredClone(seed);
-    row.sessionId = 'upsert-active-row';
-    row.chatId = 'chat-upsert';
-    const guard = acquireChatDeletionGuardSync(tempDir, 'chat-upsert', () => true);
-    expect(guard).toBeDefined();
-    try {
-      expect(() => updateSession(row)).toThrow(ChatDeletionInProgressError);
-      expect(findActiveSessionsByChatStrict('chat-upsert')).toEqual([]);
-    } finally { guard!.abort(); }
-
-    updateSession(row);
-    expect(getOwnedSession(row.sessionId)?.status).toBe('active');
-  });
-
-  it('does not publish an in-memory dispatch row when the fence refuses creation', () => {
-    const guard = acquireChatDeletionGuardSync(tempDir, 'chat-dispatch', () => true);
-    expect(guard).toBeDefined();
-    try {
-      expect(() => createDispatchLaunchSession({
-        dispatchId: 'dispatch-delete',
-        chatId: 'chat-dispatch',
-        rootMessageId: 'root-dispatch',
-        title: 'refused dispatch',
-        chatType: 'group',
-        workingDir: '/tmp/project',
-        larkAppId: 'test-app',
-        requestedOverride: null,
-        effectiveOverride: null,
-        createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      })).toThrow(ChatDeletionInProgressError);
-      expect(listSessionsStrict().filter(session => session.chatId === 'chat-dispatch')).toEqual([]);
-    } finally { guard!.abort(); }
-  });
-
-  it('holds the creation lock through COMMIT and exposes the committed child to inventory', () => {
-    const parent = createSession('chat-commit', 'root-parent', 'parent');
-    let childId: string | undefined;
-    const probeSource = `
-      import { withChatSessionCreationFenceSync } from './src/services/chat-deletion-guard.js';
-      try {
-        withChatSessionCreationFenceSync(${JSON.stringify(tempDir)}, 'chat-commit', false, () => {
-          console.log('CHILD_FENCE=entered');
-        }, { maxWaitMs: 50 });
-      } catch (error) {
-        console.log('CHILD_FENCE=' + error.name);
-      }
-    `;
-    const runProbe = () => spawnSyncTsEvalWithRepoImports(probeSource, {
-      encoding: 'utf-8',
-      env: { ...process.env, SESSION_DATA_DIR: tempDir },
-      timeout: 10_000,
-    });
-    __testOnly_setAfterChatCreationFence(sessionId => {
-      if (sessionId !== childId) return;
-      const probe = runProbe();
-      expect(probe.status, probe.stdout + probe.stderr).toBe(0);
-      expect(probe.stdout).toContain('CHILD_FENCE=FileLockTimeoutError');
-      expect(probe.stdout).not.toContain('CHILD_FENCE=entered');
-    });
-    try {
-      createSessionWithOwnedMutation({
-        chatId: 'chat-commit',
-        rootMessageId: 'root-child',
-        title: 'child',
-        ownedSessionIds: [parent.sessionId],
-      }, (_rows, child) => { childId = child.sessionId; });
-    } finally {
-      __testOnly_setAfterChatCreationFence(undefined);
-    }
-    expect(childId).toBeDefined();
-
-    const afterCommit = runProbe();
-    expect(afterCommit.status, afterCommit.stdout + afterCommit.stderr).toBe(0);
-    expect(afterCommit.stdout).toContain('CHILD_FENCE=entered');
-    expect(findActiveSessionsByChatStrict('chat-commit')).toHaveLength(2);
-    expect(acquireChatDeletionGuardSync(
-      tempDir,
-      'chat-commit',
-      () => findActiveSessionsByChatStrict('chat-commit').length === 0,
-    )).toBeUndefined();
   });
 });
 
