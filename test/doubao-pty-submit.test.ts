@@ -233,6 +233,26 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     expect(typeof recheckOf(result)).toBe('function');
   });
 
+  it('withholds the key when the chip label wraps inside the word lines', async () => {
+    // R5 end-to-end: the marker splits mid-token (`... +3 li` / `  nes]`);
+    // the whitespace-tolerant marker check misses the broken `lines`, but the
+    // compact-marker veto must still park the draft and withhold the key.
+    const splitToken = '[Pasted\ntext\n#2 +3 li\nnes]\t';
+    const splitWrapComposer: ComposerFor = (log) => {
+      if (keyAlreadySent(log)) return EMPTY_ROWS;
+      if (!log.includes(pasteFrameFor(splitToken))) return EMPTY_ROWS;
+      return ['❯ [Pasted text #2 +3 li', '  nes]'];
+    };
+    const harness = rawHarness(splitWrapComposer, HINT_ENTER);
+    const adapter = createBoundAdapter();
+
+    const result = await adapter.writeInput(harness.pty, splitToken);
+
+    expect(harness.log).toEqual([pasteFrameFor(splitToken)]);
+    expect(result).toMatchObject({ submitted: false });
+    expect(typeof recheckOf(result)).toBe('function');
+  });
+
   it('sends Enter for a 3-line Tab paste once the full draft is visible (control case)', async () => {
     const harness = rawHarness(fullPasteDraftComposer(THREE_LINES_TAB), HINT_ENTER);
     const adapter = createBoundAdapter();

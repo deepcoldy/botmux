@@ -51,14 +51,16 @@ const DOUBAO_CTRL_SEND_HINT = /Enter\s+newline\s*[·•]\s*Ctrl\+S\s+send/;
  *  `+ (L - 1) lines` (modeled on the 2.37 composer source). */
 const DOUBAO_PASTE_CHIP_RE = /^\s*❯\s*\[Pasted text #(\d+)\s*\+\s*(\d+)\s*lines\]\s*$/i;
 /**
- * Chip marker anywhere in the reconstructed composer text. Unlike the
- * anchored exact-row chip regex, this also matches a label wrapped across
- * visual rows (the continuation join + whitespace normalization rejoins it)
- * or a chip embedded with visible prefix/suffix text. Any such marker
- * denotes opaque/folded content, so the `full` text-equality path must never
- * authorize the submit key (#4562 R4).
+ * Chip marker skeleton matched against the reconstructed composer text with
+ * ALL whitespace removed. Terminal wrapping can split the label at arbitrary
+ * points — between tokens, around digits/punctuation, or inside a word
+ * (`li` / `nes`) — and whitespace normalization alone leaves the intra-word
+ * break as a space. Compacting every whitespace run rejoins all such breaks,
+ * so any chip form (exact row, wrapped rows, embedded prefix/suffix) matches.
+ * A match means the row contains opaque chip placeholder content and must
+ * never be `full` evidence (#4562 R4/R5).
  */
-const DOUBAO_PASTE_CHIP_MARKER_RE = /\[Pasted\s+text\s+#\s*\d+\s*\+\s*\d+\s*lines\]/i;
+const DOUBAO_PASTE_CHIP_COMPACT_RE = /\[Pastedtext#\d+\+\d+lines\]/i;
 
 export type DoubaoComposerState = 'empty' | 'draft' | 'unknown';
 
@@ -181,11 +183,12 @@ export function doubaoComposerDraftEvidence(screen: string, content: string): Do
   const text = doubaoComposerText(screen);
   if (text !== undefined) {
     const normalizedText = normalizeDraftText(text);
-    // A chip marker in the reconstructed text (a label wrapped across rows
-    // or a chip embedded with prefix/suffix) is opaque placeholder content:
-    // never treat the row as exact draft evidence, even when the delivered
-    // content normalizes to the same string.
-    if (DOUBAO_PASTE_CHIP_MARKER_RE.test(normalizedText)) return { kind: 'none' };
+    // Compact all whitespace before the marker test so a chip label wrapped at
+    // any point (including inside `lines`) is still recognized and vetoes the
+    // full-text equality.
+    if (DOUBAO_PASTE_CHIP_COMPACT_RE.test(normalizedText.replace(/\s+/g, ''))) {
+      return { kind: 'none' };
+    }
     if (normalizedText === wanted) return { kind: 'full' };
   }
   return { kind: 'none' };

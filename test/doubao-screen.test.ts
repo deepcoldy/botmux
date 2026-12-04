@@ -180,6 +180,19 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
     expect(doubaoComposerDraftEvidence(screen, embedded)).toEqual({ kind: 'none' });
   });
 
+  it('fails closed when the chip label wraps inside the word "lines"', () => {
+    // R5: a narrow viewport can split a marker token mid-word (`li` on the
+    // anchor row, `nes` on the indented continuation). Whitespace-tolerant
+    // marker matching still sees `li nes` and misses `lines`; compacting ALL
+    // whitespace before matching the marker skeleton rejoins every wrap point.
+    const splitToken = '[Pasted\ntext\n#2 +3 li\nnes]\t';
+    const screen = screenWith({
+      composerRows: ['❯ [Pasted text #2 +3 li', '  nes]'],
+      hint: enterHint,
+    });
+    expect(doubaoComposerDraftEvidence(screen, splitToken)).toEqual({ kind: 'none' });
+  });
+
   it('does not treat the chip text as a suffix match inside a real draft row', () => {
     // The chip must be the ENTIRE composer row; a draft that merely mentions
     // the label shape is a different draft and must not authorize the key.
