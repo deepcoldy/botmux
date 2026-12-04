@@ -233,7 +233,7 @@ import { WorkerOutputJournal } from './services/worker-output-journal.js';
 import { WorkerFinalOutputHandoff, canHandoffFinalOutput, FINAL_OUTPUT_HANDOFF_MAX_PENDING } from './services/final-output-handoff.js';
 import { stageBridgeFinalOutput, acknowledgeBridgeFinalOutput, stageBridgeTurnNotice, acknowledgeBridgeTurnNotice, type BridgeTurnJournalEntry } from './services/bridge-turn-journal.js';
 import { RECOVERY_NOTICE_MAX_AGE_MS } from './services/ordinary-recovery-notice.js';
-import { isStructuredNoticeProtocolMessage } from './services/structured-notice-protocol.js';
+import { isWorkerScopedNoticeProtocolMessage as isStructuredNoticeProtocolMessage } from './services/structured-notice-protocol.js';
 import { TurnSendLedger } from './services/turn-send-ledger.js';
 import { restartSpendsFreshBudget, exitMarksServerReplaced } from './core/restart-fresh-budget.js';
 import { createTranscriptTerminalSettle, type TranscriptTerminalSettle } from './services/transcript-terminal-settle.js';
@@ -788,7 +788,7 @@ import {
 } from './core/failed-turn-rewind.js';
 import { pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './core/rewind-backup-retention.js';
 import { isCodexAppCliId, isCodexFamilyCliId, type StructuredBridgeDrainResult, type StructuredBridgeSpec } from './adapters/cli/types.js';
-import type { CliAdapter, CliLaunchNotice, PtyHandle, SessionRenameSurface, SubmitGuard, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
+import type { CliAdapter, CliLaunchNotice, CliLaunchResolution, PtyHandle, SessionRenameSurface, SubmitGuard, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
 import { decideSessionRenameSettlement, sessionRenameWriteFailureAction, shouldRecoverUnconfirmedSessionRename } from './core/session-rename-settlement.js';
 import { detectCliStartupBlocker, screenMayShowCredential, startupBlockerKey, type CliStartupBlocker } from './core/cli-startup-blocker.js';
 import { lookupCliDisplayName } from './adapters/cli/display-names.js';
@@ -2891,8 +2891,9 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     delete context.bindingId;
   }
   if (isStructuredNoticeProtocolMessage(msg)) {
-    // A durable notice belongs to its worker recovery channel, not the runtime
-    // that happened to execute the turn. Keep execution for ownership checks.
+    // These notices belong to their worker recovery/launch channel, not the
+    // runtime that happened to execute (or has yet to execute) the turn. Keep
+    // execution for admission/ownership checks while stripping runtime scopes.
     delete context.scope.runtime;
     delete context.scope.operationId;
     delete context.bindingId;
@@ -5912,22 +5913,96 @@ function expireHeldInputBeforeReceivedTurn(turnId: string, dispatchAttempt?: num
  *  CLI upgrade says so. */
 // One notice per distinct launch adaptation / rejected flag per worker: a
 // crash-looping respawn must not repeat it on every attempt.
+interface CliLaunchNoticeAttribution {
+  turnId?: string;
+  dispatchAttempt?: number;
+}
+let lastCliExitAttribution: CliLaunchNoticeAttribution | undefined;
+function captureLaunchNoticeAttribution(): CliLaunchNoticeAttribution | undefined {
+  if (currentBotmuxTurnId !== undefined || currentBotmuxDispatchAttempt !== undefined) {
+    return {
+      ...(currentBotmuxTurnId !== undefined ? { turnId: currentBotmuxTurnId } : {}),
+      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+    };
+  }
+  // The exit handler clears live capture identity before daemon crash recovery
+  // calls restartCliProcess. Preserve its last explicit exit attribution instead.
+  return lastCliExitAttribution;
+}
 const cliLaunchNoticesSent = new Set<string>();
+// OpenCode's notice is different: only the daemon can tell whether a turn has
+// a visible Lark surface. Keep each rendered report until the daemon confirms
+// visible delivery; a silent scheduled launch must not spend the latch.
+const cliLaunchNoticesPending = new Map<string, CliLaunchNotice>();
 
 /** `reattaching` is a persistent-pane hot reattach: it starts no process, so a
  *  buildArgs() adaptation there describes no launch that happened. */
-function postCliLaunchNotice(notice: CliLaunchNotice | undefined, reattaching = false): void {
+function postCliLaunchNotice(
+  notice: CliLaunchNotice | undefined,
+  reattaching = false,
+  attribution?: CliLaunchNoticeAttribution,
+  launchEpoch?: number,
+): void {
   if (!notice || reattaching) return;
   const key = `${notice.kind}\0${notice.flag}\0${notice.version}`;
   if (cliLaunchNoticesSent.has(key)) return;
-  cliLaunchNoticesSent.add(key);
+  const daemonSettled = notice.kind === 'opencode_auto_needs_newer_cli';
+  const noticeAttribution = daemonSettled
+    ? attribution ?? captureLaunchNoticeAttribution()
+    // Keep the legacy TraeX path on its original live-turn attribution.
+    : { turnId: currentBotmuxTurnId };
+  if (daemonSettled) {
+    // A newer report for the same option supersedes an older, still-unseen one.
+    for (const [pendingKey, pending] of cliLaunchNoticesPending) {
+      if (pending.kind === notice.kind && pending.flag === notice.flag) cliLaunchNoticesPending.delete(pendingKey);
+    }
+    cliLaunchNoticesPending.set(key, notice);
+  } else {
+    cliLaunchNoticesSent.add(key);
+  }
   log(`${cliName()} ${notice.version} predates ${notice.flag} (needs ${notice.minVersion}); launched without it`);
   send({
     type: 'user_notify',
-    message: t('worker.cli_flag_needs_upgrade', {
+    message: t(notice.kind === 'opencode_auto_needs_newer_cli' ? 'worker.opencode_auto_needs_upgrade' : 'worker.cli_flag_needs_upgrade', {
       cliName: cliName(), version: notice.version, minVersion: notice.minVersion, flag: notice.flag,
     }),
-    turnId: currentBotmuxTurnId,
+    ...(daemonSettled ? {
+      cliLaunchNotice: { key, kind: 'opencode_auto_needs_newer_cli' as const, flag: notice.flag, version: notice.version },
+      // The daemon's attempt-scoped suppression (suppressedFinalOutputTurns /
+      // meeting-driven replay) classifies on turnId + dispatchAttempt; without
+      // the attempt a suppressed replay launch could be delivered as visible.
+      ...(noticeAttribution?.dispatchAttempt !== undefined ? { dispatchAttempt: noticeAttribution.dispatchAttempt } : {}),
+    } : {}),
+    turnId: noticeAttribution?.turnId,
+    ...(launchEpoch !== undefined ? { launchEpoch } : {}),
+  });
+}
+
+/** A supported launch is an explicit resolution, not just absence of a notice:
+ * the daemon supersedes all unseen reports for the option and ACKs their raw keys. */
+function postCliLaunchResolution(
+  resolution: CliLaunchResolution | undefined,
+  reattaching = false,
+  attribution?: CliLaunchNoticeAttribution,
+  launchEpoch?: number,
+): void {
+  if (!resolution || reattaching) return;
+  const noticeAttribution = attribution ?? captureLaunchNoticeAttribution();
+  const pendingKeys = [...cliLaunchNoticesPending]
+    .filter(([, pending]) => pending.kind === resolution.kind && pending.flag === resolution.flag)
+    .map(([key]) => key);
+  send({
+    type: 'cli_launch_notice_resolved',
+    cliLaunchNotice: {
+      key: `${resolution.kind}\0${resolution.flag}\0${resolution.version}`,
+      kind: resolution.kind,
+      flag: resolution.flag,
+      version: resolution.version,
+      pendingKeys,
+    },
+    turnId: noticeAttribution?.turnId,
+    ...(launchEpoch !== undefined ? { launchEpoch } : {}),
+    ...(noticeAttribution?.dispatchAttempt !== undefined ? { dispatchAttempt: noticeAttribution.dispatchAttempt } : {}),
   });
 }
 
@@ -40293,6 +40368,9 @@ async function spawnCli(
     pluginGenerationPrepared?: boolean;
     exactResumeSessionId?: string;
     restartCause?: CliRestartCause;
+    /** Frozen before teardown for this specific respawn; launch notices must
+     * not read capture identity after the old CLI has cleared it. */
+    launchNoticeAttribution?: CliLaunchNoticeAttribution;
     /** First CLI start only; see SpawnOpts.retryPaneAgentStart. */
     retryPaneAgentStart?: boolean;
     /** Linux scratch only: re-prepare around the existing COW view that killCli
@@ -44026,7 +44104,8 @@ async function spawnCliBody(
   if (piInitialPromptAdditionalArgs.length > 0) {
     args.unshift(...piInitialPromptAdditionalArgs);
   }
-  postCliLaunchNotice(cliAdapter.launchNotice?.(), willReattachPersistent);
+  postCliLaunchNotice(cliAdapter.launchNotice?.(), willReattachPersistent, opts.launchNoticeAttribution, spawnGeneration);
+  postCliLaunchResolution(cliAdapter.launchResolution?.(), willReattachPersistent, opts.launchNoticeAttribution, spawnGeneration);
 
   // Extra args from env (CLI_DISABLE_DEFAULT_ARGS is removed — adapters own their defaults)
   if (cliAdapter.allowExtraArgs === false && (process.env.CLI_EXTRA_ARGS ?? '').trim()) {
@@ -48918,6 +48997,12 @@ async function spawnCliBody(
     stopSessionMcpGatewayHost();
     const exitedTurnId = currentBotmuxTurnId;
     const exitedDispatchAttempt = currentBotmuxDispatchAttempt;
+    if (exitedTurnId !== undefined || exitedDispatchAttempt !== undefined) {
+      lastCliExitAttribution = {
+        ...(exitedTurnId !== undefined ? { turnId: exitedTurnId } : {}),
+        ...(exitedDispatchAttempt !== undefined ? { dispatchAttempt: exitedDispatchAttempt } : {}),
+      };
+    }
     // Fail closed for the ended backend generation's live-send authority. The
     // Node worker may stay alive for daemon-driven crash recovery, so its
     // generation-scoped policy authority remains valid until killCli() performs
@@ -49803,6 +49888,9 @@ async function restartCliProcess(
     onRespawnSettled?: (result: 'spawned' | 'failed' | 'superseded') => void;
   } = {},
 ): Promise<void> {
+  // Keep this attribution in the invocation closure, not in a shared mutable
+  // slot: overlapping/folded restart generations must never overwrite one another.
+  const launchNoticeAttribution = captureLaunchNoticeAttribution();
   let restartEpoch: number | undefined;
   let respawnSettled = false;
   const settleRespawn = (result: 'spawned' | 'failed' | 'superseded'): void => {
@@ -50038,6 +50126,7 @@ async function restartCliProcess(
               exactResumeSessionId: opts.exactResumeSessionId,
               restartCause: opts.restartCause,
               reuseExistingScratchTree: opts.preserveScratchTreeForRespawn,
+              launchNoticeAttribution,
             });
             if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
             if (traexAutoModelRuntimeEligible()) publishActiveRuntime({ model: restartCfg.model, reasoningEffort: restartCfg.reasoningEffort });
@@ -56433,6 +56522,15 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'structured_turn_not_collected_ack': {
       acknowledgeMissingFinalNotice(msg.turnId, msg.noticeId);
+      break;
+    }
+
+    case 'cli_launch_notice_ack': {
+      // The daemon, not the send call, proves visible delivery. If the ACK was
+      // duplicated or arrived after this pending entry was replaced, ignoring
+      // it is safe: a later launch will report again and the daemon will ACK
+      // its already-delivered key without another user-visible post.
+      if (cliLaunchNoticesPending.delete(msg.key)) cliLaunchNoticesSent.add(msg.key);
       break;
     }
 
