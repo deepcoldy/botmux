@@ -125,6 +125,52 @@ describe('bot workspace AGENTS.md', () => {
     expect(readFileSync(file, 'utf8')).toBe('\ufefforiginal\r\n');
   });
 
+  it('R2: preserves a second leading U+FEFF as content while restoring the encoding BOM', () => {
+    // A double-BOM file is the shape the earlier strip + startsWith-guess
+    // contract collapsed. The editor strips exactly the encoding BOM; the
+    // remaining leading U+FEFF is draft content and must survive the save.
+    const { file, config } = workspace();
+    writeFileSync(file, '\ufeff\ufeff# rules\n');
+    const snap = readWorkspaceAgents(config);
+    const draft = snap.content.replace(/^\ufeff/, '').replace(/\r\n/g, '\n') + 'X';
+    expect(draft.charCodeAt(0)).toBe(0xfeff);
+    const saved = saveWorkspaceAgents(() => config, { ...snap, content: draft });
+    expect(readFileSync(file, 'utf8')).toBe('\ufeff\ufeff# rules\nX');
+    expect(saved.content).toBe('\ufeff\ufeff# rules\nX');
+  });
+
+  it('R2: keeps a U+FEFF typed at the draft start as content on a single-BOM file', () => {
+    const { file, config } = workspace();
+    writeFileSync(file, '\ufeff# rules\n');
+    const snap = readWorkspaceAgents(config);
+    const draft = '\ufeff' + snap.content.replace(/^\ufeff/, '');
+    saveWorkspaceAgents(() => config, { ...snap, content: draft });
+    expect(readFileSync(file, 'utf8')).toBe('\ufeff\ufeff# rules\n');
+  });
+
+  it('R2: lost-response retry keeps BOM-content bytes and does not rewrite the inode', () => {
+    const { file, config } = workspace();
+    writeFileSync(file, '\ufeff\ufeff# rules\n');
+    const snap = readWorkspaceAgents(config);
+    const draft = snap.content.replace(/^\ufeff/, '').replace(/\r\n/g, '\n') + 'X';
+    const edit = { ...snap, content: draft };
+    const first = saveWorkspaceAgents(() => config, edit);
+    const inodeAfterFirst = statSync(file).ino;
+    const retry = saveWorkspaceAgents(() => config, edit);
+    expect(retry.content).toBe(first.content);
+    expect(statSync(file).ino).toBe(inodeAfterFirst);
+    expect(readFileSync(file, 'utf8')).toBe('\ufeff\ufeff# rules\nX');
+  });
+
+  it('R2: combines a leading content U+FEFF with the original CRLF convention', () => {
+    const { file, config } = workspace();
+    writeFileSync(file, '\ufeff# rules\r\n- a\r\n');
+    const snap = readWorkspaceAgents(config);
+    const draft = '\ufeff# rules\n- a\n';
+    saveWorkspaceAgents(() => config, { ...snap, content: draft });
+    expect(readFileSync(file)).toEqual(Buffer.from('\ufeff\ufeff# rules\r\n- a\r\n', 'utf8'));
+  });
+
   it('does not confirm another editor\'s post-write replacement as the submitted content', async () => {
     vi.useFakeTimers();
     try {

@@ -122,4 +122,37 @@ describe('workspace editor refresh and response boundaries', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('R2: a U+FEFF typed at the draft start survives save and stays in the editor', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'botmux-agents-bom-type-')));
+    try {
+      const file = join(root, 'AGENTS.md');
+      writeFileSync(file, '﻿# rules\n'); // one encoding BOM, LF convention
+      const config = { defaultWorkingDir: root };
+      vi.stubGlobal('fetch', vi.fn(async (_path: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') {
+          const saved = saveWorkspaceAgents(() => config, JSON.parse(String(init.body)));
+          return Response.json({ ok: true, ...saved });
+        }
+        return Response.json({ ok: true, ...readWorkspaceAgents(config) });
+      }));
+      const renderer = await mount(createElement(WorkspaceAgentsDialog, { appId: 'cli_test', onClose: vi.fn() }));
+      await act(async () => renderer.root.findAllByType('button').find(button => button.props['aria-pressed'] === false)!.props.onClick());
+      const textarea = renderer.root.findByProps({ 'data-workspace-agents-source': true });
+      expect(textarea.props.value).toBe('# rules\n'); // encoding BOM stripped for editing
+      // Operator explicitly types U+FEFF at the very start of the draft.
+      await act(async () => textarea.props.onChange({ currentTarget: { value: '﻿' + textarea.props.value } }));
+      await act(async () => renderer.root.findByProps({ 'data-action': 'save-workspace-agents' }).props.onClick());
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      const raw = readFileSync(file);
+      expect([...raw.subarray(0, 6)].map(byte => byte.toString(16))).toEqual(['ef', 'bb', 'bf', 'ef', 'bb', 'bf']);
+      expect(readFileSync(file, 'utf8')).toBe('﻿﻿# rules\n');
+      // Receipt reconciliation strips only the restored encoding BOM; the
+      // typed content U+FEFF must remain visible in the draft.
+      expect(renderer.root.findByProps({ 'data-workspace-agents-source': true }).props.value).toBe('﻿# rules\n');
+      expect(renderer.root.findAllByProps({ role: 'status' })).toHaveLength(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
