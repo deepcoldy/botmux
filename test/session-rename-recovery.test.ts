@@ -22,8 +22,14 @@ describe('unconfirmed rename recovery admission', () => {
     expect(shouldRecoverUnconfirmedSessionRename({ ...state, mayRestart: false })).toBe(false);
   });
 
-  it.each([undefined, 'unknown', 'occupied', 'unsubmitted'] as const)('does not restart a %s surface', surface => {
+  it.each([undefined, 'unknown', 'occupied', 'unsubmitted', 'blocked'] as const)('does not restart a %s surface by default', surface => {
     expect(shouldRecoverUnconfirmedSessionRename({ ...state, surface, elapsedMs: 10_000 })).toBe(false);
+  });
+
+  it('restarts a blocked surface only when the caller marks it as reattach recovery', () => {
+    expect(shouldRecoverUnconfirmedSessionRename({ ...state, surface: 'blocked', allowBlocked: true })).toBe(true);
+    expect(shouldRecoverUnconfirmedSessionRename({ ...state, surface: 'blocked', allowBlocked: false })).toBe(false);
+    expect(shouldRecoverUnconfirmedSessionRename({ ...state, surface: 'blocked', allowBlocked: true, mayRestart: false })).toBe(false);
   });
 });
 
@@ -46,11 +52,33 @@ function recoveryHarness(extra: Record<string, unknown> = {}) {
   };
   scope.sessionRenameRecoveryRuntimeAllowed = loadWorkerFunction('sessionRenameRecoveryRuntimeAllowed', scope);
   scope.sessionRenameOwnedRecoverySessionId = loadWorkerFunction('sessionRenameOwnedRecoverySessionId', scope);
-  const recover = loadWorkerFunction<(surface: string) => boolean>('recoverUnconfirmedSessionRename', scope);
+  const recover = loadWorkerFunction<(surface: string, opts?: { allowBlocked?: boolean; timeoutMs?: number }) => boolean>('recoverUnconfirmedSessionRename', scope);
   return { scope, followUp, recover };
 }
 
 describe('worker rename receipt timeout', () => {
+  it('replaces a blocked surface inherited from reattach, with a dedicated notice and once', () => {
+    const h = recoveryHarness();
+    expect(h.recover('blocked', { allowBlocked: true, timeoutMs: 1_000 })).toBe(true);
+    expect(h.scope.pendingMessages).toEqual([h.followUp]);
+    expect(h.scope.restartCliProcess).toHaveBeenCalledWith('native session rename receipt timeout', {
+      immediate: true, preservePending: true, skipRestartBudget: true, exactResumeSessionId: 'live-native-thread',
+    });
+    expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'worker.session_rename_recovering_blocked',
+    }));
+    expect(h.scope.abandonedAutomaticRenameCommand).toBe('/rename expected-title');
+    expect(h.recover('blocked', { allowBlocked: true, timeoutMs: 1_000 })).toBe(false);
+    expect(h.scope.restartCliProcess).toHaveBeenCalledOnce();
+  });
+
+  it('does not replace a blocked surface without explicit reattach recovery', () => {
+    const h = recoveryHarness();
+    expect(h.recover('blocked', { timeoutMs: 1_000 })).toBe(false);
+    expect(h.scope.restartCliProcess).not.toHaveBeenCalled();
+    expect(h.scope.send).not.toHaveBeenCalled();
+  });
+
   it.each(['pty', 'tmux', 'hc'])('preserves queued input and the exact native thread on %s, once', effectiveBackendType => {
     const h = recoveryHarness({ effectiveBackendType });
     expect(h.recover('settled')).toBe(true);
