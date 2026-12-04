@@ -16,12 +16,14 @@ import type { AntigravityTranscriptWriteBoundary, CliUsageLimitState } from './u
 import type { VcMeetingActivityType } from './vc-agent/types.js';
 import type { CodexServiceTier, CodexServiceTierPreference, CodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import type { CliId } from './adapters/cli/types.js';
+import type { SessionTagState } from './services/session-tag-config.js';
 import type { CliRuntimeSnapshot } from './adapters/cli/runtime.js';
 import type { CliLaunchMode } from './core/cli-launch-mode.js';
 import type { TurnTerminalCarrierKind } from './core/types.js';
 import type { LinkRefTurnEnvelope } from './services/link-ref-types.js';
 import type { TurnSendKind } from './services/turn-send-ledger.js';
 import type { IdentityStorageModel } from './core/lark-tool-binding.js';
+import type { NativeStatusRelayImageIdentity } from './core/native-program-status-relay.js';
 
 /** Managed meeting sinks supported by the first multi-consumer slice. */
 export type VcMeetingConsumerManagedSink = 'meeting_text' | 'meeting_voice';
@@ -618,6 +620,24 @@ export interface WorkflowNodeSessionMarker {
   lastTurn?: { turnId: string; settledAt?: string };
 }
 
+/** Checkpoint for one managed Linux tmux pane. A worker has to revalidate the
+ * exact route and image before using this observation to unwrap a live relay. */
+export interface NativeStatusRelayWitness {
+  version: 1;
+  larkAppId: string;
+  sessionId: string;
+  bootId: string;
+  route: {
+    socketPath: string;
+    sessionName: string;
+    sessionId: string;
+    paneId: string;
+    serverPid: number;
+    serverStartTicks: string;
+  };
+  relay: NativeStatusRelayImageIdentity;
+}
+
 export interface Session {
   /** Host-sticky strict launch fence; a policy edit never reopens credential exports. */
   bytecloudBrokerStrict?: true;
@@ -746,6 +766,12 @@ export interface Session {
   title: string;
   /** 同步给 CLI 原生会话列表的标题；与 Dashboard 展示标题分开持久化。 */
   nativeSessionTitle?: string;
+  /** Latest AI-summarized title observed from the underlying CLI (e.g. Antigravity, Claude Code, Codex). */
+  cliAutoTitle?: string;
+  /** Native conversation that produced cliAutoTitle and/or titleSource='cli'.
+   *  Card rendering must not promote those titles after /clear, /resume or a
+   *  native fork; the canonical session.title itself remains untouched. */
+  cliTitleNativeSessionId?: string;
   /** 用户显式改名后，不再用首次话题内容覆盖原生标题。 */
   nativeSessionTitleUserDefined?: boolean;
   /** 首轮只有机器人 mention 时，等待第一条有效正文生成原生标题。 */
@@ -1103,6 +1129,9 @@ export interface Session {
    *  resolveAssistantOwnerOpenId 定死，worker 生命周期内不变；非助理模式恒 undefined。
    *  与 ownerOpenId 分开：后者是「谁收 owner-only 回复」，群里可能被 @ 自动建会话时清空。 */
   assistantOwnerOpenId?: string;
+  /** Optional session attribution card snapshot. Only the dedicated atomic
+   * session-tag writer may create, advance, replace, or clear this field. */
+  sessionTag?: SessionTagState;
   /** Best-effort human-readable chat name. Group sessions use the Lark group
    *  name when available; p2p sessions fall back to the initiating user name. */
   chatDisplayName?: string;
@@ -1335,6 +1364,8 @@ export interface Session {
   /** Frozen at ordinary-topic creation; input stays in the activation journal. */
   sharedThreadOpening?: {
     endpoint: string;
+    sourceThreadId?: string;
+    sourceLastTurnId?: string;
     cwd?: string;
     title?: string;
     projectRouteRevision?: number;
@@ -1545,6 +1576,8 @@ export interface Session {
   backendType?: BackendType;
   /** Exact persistent host/agent selected by the worker for restore and cleanup. */
   persistentBackendTarget?: PersistentBackendTarget;
+  /** Private checkpoint from the daemon's worker attestation channel. */
+  nativeStatusRelayWitness?: NativeStatusRelayWitness;
   /**
    * Sandbox decision RECORDED AT SESSION CREATION. `true`/`"oncall"` = the
    * fs-policy whitelist sandbox; `"scratch"` = full-root COW throwaway sandbox
@@ -2566,6 +2599,9 @@ type DaemonToWorkerBase =
   | import('./services/universal-output-handoff.js').OutputHandoffReceipt
   | import('./services/final-output-handoff.js').FinalOutputAccepted
   | { type: 'structured_turn_not_collected_ack'; turnId: string; noticeId: string }
+  /** A version-gated launch notice was visibly delivered, accepted by the
+   * outbox, or superseded by a newer report; the worker may stop reporting it. */
+  | { type: 'cli_launch_notice_ack'; key: string }
   | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
@@ -2583,7 +2619,7 @@ type DaemonToWorkerBase =
   | { type: 'link_ref_register_result'; requestId: string; ok: boolean; companion?: string; stats?: Partial<import('./services/link-ref-types.js').LinkRefExtractionStats>; error?: string }
   | { type: 'link_ref_resolve_result'; requestId: string; ok: boolean; payload?: import('./services/link-ref-resolver.js').ResolvedOutboundLinkRefs; error?: string }
   | { type: 'link_ref_restore_mode_result'; requestId: string; mode?: 'enabled'; error?: string }
-  | { type: 'init'; bytedcliContainment?: import('./core/bytedcli-broker-containment.js').BytedcliWorkerContainment; scheduledRun?: Session['scheduledRun']; scheduledRuns?: Session['scheduledRuns']; deploymentContinuation?: import('./services/deployment-continuation.js').DeploymentContinuation; sessionId: string; chatId: string; chatType?: 'group' | 'p2p'; rootMessageId: string; workingDir: string; cliId: string; cliRuntime?: import('./adapters/cli/runtime.js').CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; codexProfile?: string; codexProfileHome?: string; cliUpgrade?: import('./core/cli-version-history.js').CliUpgrade; cliVersion?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; launchShell?: string; model?: string; modelBackendVariant?: 'standard' | 'max'; turnTimeoutMs?: number; dshProfile?: string; dshRuntime?: 'official' | 'tui'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; serviceTier?: CodexServiceTier; disableCliBypass?: boolean; noProgressNotify?: import('./services/no-progress-notify-policy.js').NoProgressNotifyPolicy; codexBrowser?: import('./core/codex-browser-config.js').CodexBrowserConfig; codexRpcInput?: boolean; codexAuthSync?: import('./services/codex-auth-sync.js').CodexAuthSyncMode; credentialsSourceDir?: string; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolBinding?: boolean; existingAppServerEndpoint?: string; startupCommands?: string[]; initialNativeRename?: string; envPolicy?: import('./core/env-policy.js').EnvPolicy; env?: Record<string, string>; envUnset?: string[]; envFingerprint?: string; replyStyle?: import('./im/lark/reply-card-style.js').ReplyStyleConfig; sandbox?: boolean | 'off' | 'oncall' | 'scratch'; scratchStorage?: 'tmpfs' | 'disk'; scratchTmpfsSizeMb?: number; scratchDenyPaths?: string[]; sandboxPaths?: { readWrite?: string[]; readOnly?: string[]; deny?: string[] }; sandboxHidePaths?: string[]; sandboxReadonlyPaths?: string[]; sandboxNetwork?: boolean; sandboxNetworkPolicy?: import('./core/sandbox-network-policy.js').SandboxNetworkPolicy; sandboxWithholdBotSecret?: boolean; protectedResults?: boolean; protectedResultTools?: Record<string, string[]>; assistantTemplateDir?: string; assistantOwnerOpenId?: string; readIsolation?: boolean; readDenyExtraPaths?: string[]; autoWorktreeFallbackDir?: string; daemonBootId?: string; backendType: BackendType; hcHerdrTabTitle?: string; persistentBackendTarget?: PersistentBackendTarget; backendConfig?: RiffBackendConfig | MojoConfig | RemoteRunnerConfig | HerdrBackendConfig; remoteBackendState?: RemoteRunnerBackendState; remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile'; riffParentTaskId?: string; riffRepoDirs?: string[]; deferredScheduleRun?: Session['deferredScheduleRun']; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; prompt: string; promptCodexAppInput?: CodexAppTurnInput; linkRefMode?: 'observe' | 'enabled'; queuedActivationToken?: string; resume?: boolean; forkSession?: boolean; cliSessionId?: string; originalSessionId?: string; ownerOpenId?: string; webPort?: number; larkAppId: string; larkAppSecret: string; apiOnly?: boolean; replyDelivery?: 'send' | 'transcript'; replyDeliveryLegacy?: 'send' | 'transcript'; promptInjection?: 'default' | 'none'; promptCacheTtl?: import('./services/prompt-cache-policy.js').PromptCacheTtl; solo?: boolean; leadOnly?: boolean; hideLocalAddresses?: true; goalStatusCard?: true; followUpReply?: true; foldBackgroundUpdates?: true; kimiCacheExpiryAutoCompact?: true; workflowNodeSession?: true; captureTurnFailureDiagnostics?: true; loadedBotsConfigPath?: string; loadedBotsConfigProvenance?: import('./core/config-dir.js').BotsConfigProvenance; brand?: 'feishu' | 'lark'; botName?: string; groupJoinPrompt?: string; groupJoinTitleBootstrap?: { digest: string; length: number }; botOpenId?: string; locale?: 'zh' | 'en'; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; queueAfterActiveTurn?: true; atMostOnce?: boolean; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppRecoveredDispatches?: CodexAppDispatchLedgerEntry[]; codexAppGenerationCommits?: CodexAppGenerationCommit[]; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; pluginBindings?: string[]; protectedMcpPolicy?: import('./core/protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy; protectedHttpEgressPolicy?: import('./core/protected-http-egress.js').ProtectedHttpEgressWorkerPolicy; protectedLoopbackProxyAttestation?: { secret: string; workerGeneration: number }; skillPolicy?: BotSkillPolicy; skillPluginDir?: string; skillReadonlyRoots?: string[]; adoptMode?: boolean; adoptSource?: 'tmux' | 'herdr' | 'zellij'; adoptTmuxTarget?: string; adoptZellijSession?: string; adoptZellijPaneId?: string; adoptHerdrSessionName?: string; adoptHerdrTarget?: string; adoptHerdrPaneId?: string; adoptPaneCols?: number; adoptPaneRows?: number; bridgeJsonlPath?: string; adoptCliPid?: number; adoptCwd?: string; adoptRestoredFromMetadata?: boolean; runnerBuildId?: string; persistedRunnerBuildId?: string; restartAttemptId?: string; statuslineLaunchGen?: string; turnCallerOpenId?: string }
+  | { type: 'init'; bytedcliContainment?: import('./core/bytedcli-broker-containment.js').BytedcliWorkerContainment; scheduledRun?: Session['scheduledRun']; scheduledRuns?: Session['scheduledRuns']; deploymentContinuation?: import('./services/deployment-continuation.js').DeploymentContinuation; sessionId: string; chatId: string; chatType?: 'group' | 'p2p'; rootMessageId: string; workingDir: string; cliId: string; cliRuntime?: import('./adapters/cli/runtime.js').CliRuntimeSnapshot; cliPathOverride?: string; cliConfigDir?: string; codexProfile?: string; codexProfileHome?: string; cliUpgrade?: import('./core/cli-version-history.js').CliUpgrade; cliVersion?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode; launchShell?: string; model?: string; modelBackendVariant?: 'standard' | 'max'; turnTimeoutMs?: number; dshProfile?: string; dshRuntime?: 'official' | 'tui'; reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'; serviceTier?: CodexServiceTier; disableCliBypass?: boolean; noProgressNotify?: import('./services/no-progress-notify-policy.js').NoProgressNotifyPolicy; codexBrowser?: import('./core/codex-browser-config.js').CodexBrowserConfig; codexRpcInput?: boolean; codexAuthSync?: import('./services/codex-auth-sync.js').CodexAuthSyncMode; credentialsSourceDir?: string; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig; larkToolBinding?: boolean; existingAppServerEndpoint?: string; startupCommands?: string[]; initialNativeRename?: string; envPolicy?: import('./core/env-policy.js').EnvPolicy; env?: Record<string, string>; envUnset?: string[]; envFingerprint?: string; replyStyle?: import('./im/lark/reply-card-style.js').ReplyStyleConfig; sandbox?: boolean | 'off' | 'oncall' | 'scratch'; scratchStorage?: 'tmpfs' | 'disk'; scratchTmpfsSizeMb?: number; scratchDenyPaths?: string[]; sandboxPaths?: { readWrite?: string[]; readOnly?: string[]; deny?: string[] }; sandboxHidePaths?: string[]; sandboxReadonlyPaths?: string[]; sandboxNetwork?: boolean; sandboxNetworkPolicy?: import('./core/sandbox-network-policy.js').SandboxNetworkPolicy; sandboxWithholdBotSecret?: boolean; protectedResults?: boolean; protectedResultTools?: Record<string, string[]>; assistantTemplateDir?: string; assistantOwnerOpenId?: string; readIsolation?: boolean; readDenyExtraPaths?: string[]; autoWorktreeFallbackDir?: string; daemonBootId?: string; backendType: BackendType; hcHerdrTabTitle?: string; persistentBackendTarget?: PersistentBackendTarget; nativeStatusRelayWitness?: NativeStatusRelayWitness; backendConfig?: RiffBackendConfig | MojoConfig | RemoteRunnerConfig | HerdrBackendConfig; remoteBackendState?: RemoteRunnerBackendState; remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile'; riffParentTaskId?: string; riffRepoDirs?: string[]; deferredScheduleRun?: Session['deferredScheduleRun']; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; prompt: string; promptCodexAppInput?: CodexAppTurnInput; linkRefMode?: 'observe' | 'enabled'; queuedActivationToken?: string; resume?: boolean; forkSession?: boolean; cliSessionId?: string; originalSessionId?: string; ownerOpenId?: string; webPort?: number; larkAppId: string; larkAppSecret: string; apiOnly?: boolean; replyDelivery?: 'send' | 'transcript'; replyDeliveryLegacy?: 'send' | 'transcript'; promptInjection?: 'default' | 'none'; promptCacheTtl?: import('./services/prompt-cache-policy.js').PromptCacheTtl; solo?: boolean; leadOnly?: boolean; hideLocalAddresses?: true; goalStatusCard?: true; followUpReply?: true; foldBackgroundUpdates?: true; kimiCacheExpiryAutoCompact?: true; workflowNodeSession?: true; captureTurnFailureDiagnostics?: true; loadedBotsConfigPath?: string; loadedBotsConfigProvenance?: import('./core/config-dir.js').BotsConfigProvenance; brand?: 'feishu' | 'lark'; botName?: string; groupJoinPrompt?: string; groupJoinTitleBootstrap?: { digest: string; length: number }; botOpenId?: string; locale?: 'zh' | 'en'; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; queueAfterActiveTurn?: true; atMostOnce?: boolean; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppRecoveredDispatches?: CodexAppDispatchLedgerEntry[]; codexAppGenerationCommits?: CodexAppGenerationCommit[]; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; pluginBindings?: string[]; protectedMcpPolicy?: import('./core/protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy; protectedHttpEgressPolicy?: import('./core/protected-http-egress.js').ProtectedHttpEgressWorkerPolicy; protectedLoopbackProxyAttestation?: { secret: string; workerGeneration: number }; skillPolicy?: BotSkillPolicy; skillPluginDir?: string; skillReadonlyRoots?: string[]; adoptMode?: boolean; adoptSource?: 'tmux' | 'herdr' | 'zellij'; adoptTmuxTarget?: string; adoptZellijSession?: string; adoptZellijPaneId?: string; adoptHerdrSessionName?: string; adoptHerdrTarget?: string; adoptHerdrPaneId?: string; adoptPaneCols?: number; adoptPaneRows?: number; bridgeJsonlPath?: string; adoptCliPid?: number; adoptCwd?: string; adoptRestoredFromMetadata?: boolean; runnerBuildId?: string; persistedRunnerBuildId?: string; restartAttemptId?: string; statuslineLaunchGen?: string; turnCallerOpenId?: string }
 
     & { traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig;
       codexModelPinApply?: import('./services/codex-model-selection.js').CodexModelPinApply }
@@ -2613,6 +2649,7 @@ type DaemonToWorkerBase =
   | { type: 'terminal_effort_writeback_ack'; nonce: string; preference: string }
   | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true }
   | { type: 'antigravity_btw'; question: string; messageId: string; nativeSessionId: string }
+  | { type: 'codex_app_btw'; question: string; messageId: string; nativeSessionId: string }
   /** Rename the current CLI-native interactive session. The worker queues this
    *  administrative slash command until the TUI is idle and does not treat it
    *  as a model turn. Only adapters declaring buildSessionRenameCommand handle
@@ -2766,6 +2803,7 @@ export type DaemonToWorker = DaemonToWorkerTransport & {
 type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
   ? Message extends { type: 'init' }
     ? Omit<Message, 'loadedBotsConfigPath' | 'adoptSource'> & {
+        sessionTag?: SessionTagState;
         adoptSource?: 'tmux' | 'herdr' | 'zellij' | 'orca';
         adoptOrcaIdentity?: import('./services/orca-cli.js').OrcaExpectedTerminalIdentity;
         adoptOrcaSizeVerified?: boolean;
@@ -3018,7 +3056,7 @@ export type WorkerToDaemonBase =
       turnId?: string;
       dispatchAttempt?: number;
     }
-  | { type: 'persistent_backend_target'; target?: PersistentBackendTarget }
+  | { type: 'persistent_backend_target'; target?: PersistentBackendTarget; retiredNativeStatusRelayNonce?: string }
   /** The exact inbound turn is now durably owned by this worker generation's
    * CLI input queue. The daemon persists a root-bound receipt only after this
    * acknowledgement; IPC arrival alone is not acceptance. */
@@ -3148,6 +3186,8 @@ export type WorkerToDaemonBase =
       /** Monotonic per-worker CLI spawn counter. Late attestations from an
        * older spawn are rejected by the daemon handler. */
       cliSpawnGeneration?: number;
+      /** Positive local evidence for the relay created by this exact spawn. */
+      nativeStatusRelayWitness?: NativeStatusRelayWitness;
       /** Per-spawn statusline generation token injected as BOTMUX_STATUSLINE_GEN
        *  for this CLI process generation (omitted on warm reattach / adopt). */
       statuslineLaunchGen?: string;
@@ -3439,7 +3479,18 @@ export type WorkerToDaemonBase =
    *  re-queued to this one. The daemon shows it only on a backend-outage
    *  status card (the outcome of the turn the outage cut). */
   | { type: 'inflight_requeued'; count: number; message: string }
-  | { type: 'user_notify'; message: string; turnId?: string; dispatchAttempt?: number; /** Identifies the Codex App no-progress nudge so the daemon can apply the
+  /** A launch actually injected the previously gated option. It resolves older
+   * pending notices without producing a user-visible notification of its own. */
+  | { type: 'cli_launch_notice_resolved'; turnId?: string; dispatchAttempt?: number; launchEpoch?: number;
+      cliLaunchNotice: {
+        key: string;
+        kind: 'opencode_auto_needs_newer_cli';
+        flag: string;
+        version: string;
+        /** Worker-side reports awaiting daemon settlement for this option. */
+        pendingKeys: string[];
+      } }
+  | { type: 'user_notify'; message: string; turnId?: string; dispatchAttempt?: number; launchEpoch?: number; /** Identifies the Codex App no-progress nudge so the daemon can apply the
       * per-bot `noProgressNotify.enabled` mute against the LIVE registry (an
       * already-stalled turn is silenced immediately, no worker round-trip). */
       kind?: 'codex_app_no_progress'
@@ -3473,6 +3524,17 @@ export type WorkerToDaemonBase =
       noticeId?: string
       /** Permission prompt persisted across fresh worker captures; no daemon-side grace needed. */
       permissionPromptStable?: boolean;
+      /** Structured only for daemon-settled launch notices. The identity fields
+       * let the daemon supersede stale versions and the contract gateway prove
+       * this is the narrow worker-scoped report, not arbitrary user_notify. */
+      cliLaunchNotice?: {
+        key: string;
+        kind: 'opencode_auto_needs_newer_cli';
+        flag: string;
+        version: string;
+        /** Resolution only: worker-side pending reports to settle by ACK. */
+        pendingKeys?: string[];
+      };
       /** Bounded plain-text bottom of the screen for an input_not_submitted
        *  notice (core/stuck-page-catalog stuckScreenTail). The daemon renders
        *  the notice as a card with this text; absent = plain text as before. */
@@ -3508,6 +3570,10 @@ export type WorkerToDaemonBase =
   }
   | { type: 'antigravity_btw_result'; messageId: string; question: string } & (
     | { answer: string }
+    | { reason: 'busy' | 'unavailable' | 'unconfirmed' }
+  )
+  | { type: 'codex_app_btw_result'; messageId: string; nativeSessionId: string; question: string } & (
+    | { answer: string; truncated?: true }
     | { reason: 'busy' | 'unavailable' | 'unconfirmed' }
   )
   /** Adopt: the reply to a Lark message Claude Code folded into the running

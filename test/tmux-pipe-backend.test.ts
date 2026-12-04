@@ -1084,6 +1084,72 @@ describe('TmuxPipeBackend input addressing', () => {
     expect(getExecFileCalls().some(call => (call[1] as string[]).includes('\r'))).toBe(false);
   });
 
+  it('keeps Ctrl+S out of the unbracketed paste buffer and sends it as a key', () => {
+    const be = new TmuxPipeBackend('0:5.0');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+
+    expect(be.submitUnbracketedText('line one\nline two', 'C-s')).toBe(true);
+    const calls = getExecFileCalls();
+    expect(calls).toHaveLength(3);
+    expect((calls[0][2] as any).input).toBe('line one\nline two');
+    expect(String((calls[0][2] as any).input)).not.toContain('\x13');
+    expect(pasteBufferArgv(calls[1][1] as string[])).toContain('-r');
+    expect((calls[2][1] as string[]).slice(-4)).toEqual(['send-keys', '-t', '0:5.0', 'C-s']);
+  });
+
+  it('skips the empty unbracketed buffer and sends only the submit key', () => {
+    const be = new TmuxPipeBackend('0:5.0');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+
+    expect(be.submitUnbracketedText('', 'C-s')).toBe(true);
+    const calls = getExecFileCalls();
+    expect(calls).toHaveLength(1);
+    expect((calls[0][1] as string[]).slice(-4)).toEqual(['send-keys', '-t', '0:5.0', 'C-s']);
+  });
+
+  it('does not send Ctrl+S when the unbracketed paste was dropped', () => {
+    const be = new TmuxPipeBackend('0:5.0');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    mockedExecFileSync.mockImplementation(((_file: string, args: string[]) => {
+      if (pasteBufferArgv(args)) throw new Error('server busy');
+      return '';
+    }) as typeof execFileSync);
+
+    expect(be.submitUnbracketedText('message', 'C-s')).toBe(false);
+    expect(getExecFileCalls().some(call => (call[1] as string[]).includes('C-s'))).toBe(false);
+  });
+
+  it('never sends the submit key after a paste failure while the pane stays alive', () => {
+    const be = new TmuxPipeBackend('0:5.0');
+    be.spawn('', [], spawnOpts());
+    mockedExecFileSync.mockClear();
+    // The paste command fails with a transient error, but every liveness probe
+    // answers a healthy pane (pane id present, pane_dead=0). A corpse/missing
+    // classification would latch `exited` and make the later key send refuse at
+    // its own guard, masking a missing caller-side guard; here the
+    // submitUnbracketedText false-return guard is the only thing that must stop
+    // the submit key from following a rejected paste.
+    mockedExecFileSync.mockImplementation(((_file: string, args: string[]) => {
+      if (Array.isArray(args) && args.includes('display-message')) {
+        return '%0:0:0:0:0:0:0';
+      }
+      if (pasteBufferArgv(args)) throw new Error('transient tmux paste failure');
+      return '';
+    }) as typeof execFileSync);
+
+    expect(be.submitUnbracketedText('message', 'C-s')).toBe(false);
+    const callsAfterSubmit = getExecFileCalls();
+    expect(callsAfterSubmit.some(call => (call[1] as string[]).includes('C-s'))).toBe(false);
+    // Positive control: with the same healthy probe the named-key transport
+    // still delivers, so the negative assertion above is not vacuous.
+    expect(be.sendSpecialKeys('C-s')).toBe(true);
+    expect(getExecFileCalls().some(call => (call[1] as string[]).slice(-1)[0] === 'C-s')).toBe(true);
+    mockedExecFileSync.mockReset();
+  });
+
   it('uses a fresh named tmux buffer for each paste', () => {
     const be = new TmuxPipeBackend('0:5.0');
     be.spawn('', [], spawnOpts());
@@ -2668,6 +2734,7 @@ describe('TmuxPipeBackend send failure handling', () => {
     ['sendLines', (be: TmuxPipeBackend) => be.sendLines(['a', 'b'], 'S-Enter')],
     ['pasteText', (be: TmuxPipeBackend) => be.pasteText('hello')],
     ['submitBracketedPaste', (be: TmuxPipeBackend) => be.submitBracketedPaste('hello')],
+    ['submitUnbracketedText', (be: TmuxPipeBackend) => be.submitUnbracketedText('hello', 'C-s')],
   ])('%s refuses a corpse before anything reaches the pane and reports its real exit code', (_label, write) => {
     const world = createTmuxWorld();
     const { be, exits } = writeWorld('bmx-corpse', world);
@@ -2689,6 +2756,8 @@ describe('TmuxPipeBackend send failure handling', () => {
     ['pasteText', 'the pane dies between that read and the paste', 'dies-after-read'],
     ['submitBracketedPaste', 'the read before the write times out', 'timeout'],
     ['submitBracketedPaste', 'the pane dies between that read and the paste', 'dies-after-read'],
+    ['submitUnbracketedText', 'the read before the write times out', 'timeout'],
+    ['submitUnbracketedText', 'the pane dies between that read and the paste', 'dies-after-read'],
   ])('%s never pastes into a corpse when %s', (method, _label, mode) => {
     const world = createTmuxWorld();
     const { be, exits } = writeWorld('bmx-paste-race', world);
@@ -2703,10 +2772,13 @@ describe('TmuxPipeBackend send failure handling', () => {
         return '%1:0::4242:111:0\n'; // read while still alive
       };
     }
-    const paste = method === 'pasteText' ? be.pasteText('hello') : be.submitBracketedPaste('hello');
+    const paste = method === 'pasteText' ? be.pasteText('hello')
+      : method === 'submitBracketedPaste' ? be.submitBracketedPaste('hello')
+        : be.submitUnbracketedText('hello', 'C-s');
     expect(paste).toBe(false);
     expect(world.serverCrashed).toBe(false);
     expect(world.pastes).toEqual([]);
+    expect(world.syncCalls.some(a => a.includes('C-s'))).toBe(false);
     expect(exits).toEqual([[77, null]]);
     // The loaded buffer is not left behind.
     expect(world.syncCalls.some(a => a[0] === 'delete-buffer')).toBe(true);

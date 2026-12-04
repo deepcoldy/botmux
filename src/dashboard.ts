@@ -1,5 +1,7 @@
 import { parseByteRange } from './core/decision-board/files.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
+import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
+import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
@@ -601,6 +603,7 @@ const wecom = new WecomDashboard({
   isAuthSessionLive: terminalAuthSessionLive,
   dashboardPort: () => boundDashboardPort,
 });
+const dingtalk = new DingtalkDashboard();
 const terminalControl = new TerminalControlManager({
   secret: SECRET,
   audit: dashboardControlAudit,
@@ -4203,6 +4206,12 @@ function loadBotConfigsSafe(): BotConfig[] {
   try { return loadBotConfigs(); } catch { return []; }
 }
 
+function dashboardProbeBotConfig(appId: string | undefined): BotConfig | undefined {
+  if (!appId) return undefined;
+  try { return getBot(appId).config; }
+  catch { return loadBotConfigsSafe().find(bot => bot.larkAppId === appId); }
+}
+
 function botsReferencingPack(packId: string, bots: BotConfig[]): Array<{ larkAppId: string; botName: string }> {
   const selector = `pack:${packId}`;
   return bots
@@ -4498,6 +4507,7 @@ const server = createServer(async (req, res) => {
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    if (url.pathname.startsWith('/api/dingtalk/')) res.setHeader('Cache-Control', 'no-store');
 
     // Loopback self-identification (no auth): echoes this process's nonce so the
     // post-bind shadow check (listen-with-probe verifyBound) can distinguish our
@@ -4810,6 +4820,12 @@ const server = createServer(async (req, res) => {
       activeToken,
       publicReadOnly,
     });
+    // Private platform diagnostics have a JSON 403 gate even when the generic
+    // Dashboard would redirect/401 a public or Workbench-only viewer.
+    if (url.pathname.startsWith('/api/dingtalk/')
+      && !(legacyAuthed && requestIdentity?.kind === 'legacy-dashboard')) {
+      return jsonRes(res, 403, { error: 'dingtalk_host_admin_required' });
+    }
     // `authed` is the HOST MANAGEMENT capability: the local management cookie, or
     // a platform co-manager the platform granted `dashboard:manage`. It is still
     // NOT "any valid Workbench/platform identity" — H5 authentication cannot widen
@@ -5063,6 +5079,25 @@ const server = createServer(async (req, res) => {
         csrfValid: () => true,
       });
       if (handled) return;
+    }
+    if (url.pathname.startsWith('/api/dingtalk/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      const csrfValid = req.method === 'GET'
+        || Boolean(hostAdmin && requestIdentity && enforceControlCsrf(req, res, requestIdentity));
+      if (!csrfValid) return; // enforceControlCsrf already wrote the no-store denial.
+      await dingtalk.handleConnectionsApi(req, res, url, {
+        hostAdmin, csrfValid,
+        readBody: async () => {
+          try { return await readJsonBody(req, 64 * 1024); }
+          catch (error) {
+            throw new DingtalkDashboardError(
+              error instanceof DashboardJsonBodyTooLargeError ? 413 : 400,
+              error instanceof DashboardJsonBodyTooLargeError ? 'dingtalk_body_too_large' : 'dingtalk_invalid_json',
+            );
+          }
+        },
+      });
+      return;
     }
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
@@ -5372,11 +5407,13 @@ const server = createServer(async (req, res) => {
       // WeCom sessions to read and both provider fields are omitted: a Feishu-only deployment
       // gets exactly the pre-WeCom body.
       const wecomConnections = hostAdmin ? wecom.connectionCount() : 0;
+      const dingtalkConnections = hostAdmin ? dingtalk.connectionCount() : 0;
       const privateSnapshot = wecomConnections > 0 ? await wecom.sessionSnapshot() : { sessions: [], complete: false };
       const merged = wecom.mergeSessionSnapshot<Record<string, unknown> & { sessionId: string }>(aggregator.getSessions(), hostAdmin, privateSnapshot);
       const providerFields = {
         ...(merged.wecomSessionIds ? { wecomSessionIds: merged.wecomSessionIds } : {}),
         ...(wecomConnections > 0 ? { wecomConnectionCount: wecomConnections } : {}),
+        ...(dingtalkConnections > 0 ? { dingtalkConnectionCount: dingtalkConnections } : {}),
       };
       const rows=merged.sessions;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
@@ -6799,12 +6836,8 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
       const appId = url.searchParams.get('bot')?.trim();
-      let botConfig: BotConfig | undefined;
-      try {
-        botConfig = appId ? getBot(appId).config ?? loadBotConfigs().find(bot => bot.larkAppId === appId) : undefined;
-      } catch {
-        botConfig = undefined;
-      }
+      const botConfig = dashboardProbeBotConfig(appId);
+      if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
       const refresh = url.searchParams.get('refresh') === '1';
       const response = await cliAvailabilityResponse(key, botConfig, process.env, undefined, undefined, { refresh });
       return jsonRes(res, response.statusCode, response.body);
@@ -6820,14 +6853,8 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
       const appId = url.searchParams.get('bot')?.trim() || undefined;
-      let botConfig: BotConfig | undefined;
-      try {
-        botConfig = appId
-          ? getBot(appId).config ?? loadBotConfigs().find(bot => bot.larkAppId === appId)
-          : undefined;
-      } catch {
-        botConfig = undefined;
-      }
+      const botConfig = dashboardProbeBotConfig(appId);
+      if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
       const probeContext = modelCatalogProbeContext(key, botConfig, process.env);
       const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
       const body = await buildModelChoicesResponse(key, {

@@ -707,8 +707,8 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
    * run in the same topic handing a main-topic node to the same bot while its
    * node is in progress would overwrite that marker — the first node could
    * then neither be stopped nor tell its turns apart. The later handoff is
-   * refused, visibly (the node blocks; its main bot is woken and may reassign
-   * it or move it to a node topic). An earlier node whose handoff was revoked
+   * refused, visibly (the node blocks and its main bot is woken).
+   * An earlier node whose handoff was revoked
    * (its stop may not have reached this daemon) no longer counts.
    */
   function mainTopicBusyReason(
@@ -720,7 +720,7 @@ export function createWorkflowNodeDaemon(deps: WorkflowNodeDaemonDeps): Workflow
     if (placement !== 'main' || !existing || existing.placement !== 'main' || existing.nonce === nonce) return undefined;
     if (closeMainMarkerIfOver(existing)) return undefined;
     return `${deps.botName(executingLarkAppId)} 在主话题里正在执行另一个工作流节点（run ${existing.runId} 的 ${existing.nodeId}），`
-      + '同一个会话不能同时执行两个节点；等它结束后重试，或改派，或把这个节点改成节点话题';
+      + '同一个会话不能同时执行两个节点。请等正在执行的节点结束后，再重试本节点。';
   }
 
   /** Slack on top of a main-topic attempt's latest possible deadline. */

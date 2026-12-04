@@ -64,6 +64,7 @@ import {
 } from './pin-streaming-card-change.js';
 import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
+import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
   normalizeHiddenStreamingCardButtons,
   resolveStreamingCardFoldedLayout,
@@ -88,6 +89,13 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   hiddenStreamingCardButtons: StreamingCardButtonId[];
   /** Default true; only false is persisted to restore the classic live-card layout. */
   streamingCardFoldedLayout: boolean;
+  /** Claude Code: a live-card effort pick reloads the idle session in place.
+   *  Default false; only true persists. */
+  claudeEffortApplyNow: boolean;
+  /** Claude Code: live-card Advisor button. Default false; only true persists. */
+  claudeAdvisorButton: boolean;
+  /** Prefer manual or CLI auto-summarized session title in streaming card headers. Default false; only true persists. */
+  streamingCardAutoTitle: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
   /** Suppress the ordinary Feishu "session resumed" success receipt.
@@ -194,6 +202,9 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
       streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(c),
+      claudeEffortApplyNow: c.claudeEffortApplyNow === true,
+      claudeAdvisorButton: c.claudeAdvisorButton === true,
+      streamingCardAutoTitle: c.streamingCardAutoTitle === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
       suppressResumeSuccessNotice: c.suppressResumeSuccessNotice === true,
@@ -244,6 +255,9 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardMode: 'legacy',
       hiddenStreamingCardButtons: [],
       streamingCardFoldedLayout: true,
+      claudeEffortApplyNow: false,
+      claudeAdvisorButton: false,
+      streamingCardAutoTitle: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
       suppressResumeSuccessNotice: false,
@@ -382,6 +396,9 @@ async function updateBotCardPrefsInternal(
     }
     applyHiddenButtons(entry, patch.hiddenStreamingCardButtons);
     applyDefaultTrue(entry, 'streamingCardFoldedLayout', patch.streamingCardFoldedLayout);
+    apply(entry, 'claudeEffortApplyNow', patch.claudeEffortApplyNow);
+    apply(entry, 'claudeAdvisorButton', patch.claudeAdvisorButton);
+    apply(entry, 'streamingCardAutoTitle', patch.streamingCardAutoTitle);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
     apply(entry, 'suppressResumeSuccessNotice', patch.suppressResumeSuccessNotice);
@@ -445,6 +462,9 @@ async function updateBotCardPrefsInternal(
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
         streamingCardFoldedLayout: entry.streamingCardFoldedLayout !== false,
+        claudeEffortApplyNow: entry.claudeEffortApplyNow === true,
+        claudeAdvisorButton: entry.claudeAdvisorButton === true,
+        streamingCardAutoTitle: entry.streamingCardAutoTitle === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
         suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true,
@@ -522,6 +542,15 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.streamingCardFoldedLayout !== undefined) {
     bot.config.streamingCardFoldedLayout = patch.streamingCardFoldedLayout ? undefined : false;
+  }
+  if (patch.claudeEffortApplyNow !== undefined) {
+    bot.config.claudeEffortApplyNow = patch.claudeEffortApplyNow || undefined;
+  }
+  if (patch.claudeAdvisorButton !== undefined) {
+    bot.config.claudeAdvisorButton = patch.claudeAdvisorButton || undefined;
+  }
+  if (patch.streamingCardAutoTitle !== undefined) {
+    bot.config.streamingCardAutoTitle = patch.streamingCardAutoTitle || undefined;
   }
   if (patch.pinStreamingCard !== undefined) {
     bot.config.pinStreamingCard = patch.pinStreamingCard || undefined;
@@ -654,11 +683,15 @@ async function updateBotCardPrefsInternal(
   if (patch.foldBackgroundUpdates !== undefined) {
     notifyFoldBackgroundUpdatesChanged(larkAppId, r.result.foldBackgroundUpdates);
   }
+  if (patch.streamingCardAutoTitle !== undefined) {
+    notifyStreamingCardAutoTitleChanged(larkAppId, r.result.streamingCardAutoTitle);
+  }
   logger.info(
     `[card-prefs:${larkAppId}] usageDisplay=${r.result.usageDisplay} ` +
     `showUsageQuota=${r.result.showUsageQuota} ` +
     `disableStreamingCard=${r.result.disableStreamingCard} ` +
     `hiddenStreamingCardButtons=${r.result.hiddenStreamingCardButtons.join(',') || '-'} ` +
+    `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +
     `pinStreamingCard=${r.result.pinStreamingCard} ` +
     `silentTurnReactions=${r.result.silentTurnReactions} ` +
     `codexAppCleanInput=${r.result.codexAppCleanInput} ` +

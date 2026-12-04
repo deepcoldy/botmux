@@ -19,6 +19,7 @@ import type { NativeSubagentRuntimePolicy } from '../services/native-subagent-ru
 import type { CodexServiceTier } from '../services/codex-service-tier.js';
 import { normalizeQuotaFallbackBotConfig } from '../services/quota-fallback.js';
 import { normalizeLongTaskReminderConfig } from '../services/long-task-reminder-policy.js';
+import { normalizeSessionTagConfig } from '../services/session-tag-config-validation.js';
 import { normalizeEnvPolicy, type EnvPolicy } from '../core/env-policy.js';
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -251,6 +252,9 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
+    claudeEffortApplyNow: j?.claudeEffortApplyNow === true,
+    claudeAdvisorButton: j?.claudeAdvisorButton === true,
+    streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
     suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
@@ -366,6 +370,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       ? j.sessionOwnerReminder
       : null,
     longTaskReminder: normalizeLongTaskReminderConfig(j?.longTaskReminder) ?? null,
+    sessionTag: normalizeSessionTagConfig(j?.sessionTag) ?? null,
     startupCommands: typeof j?.startupCommands === 'string' ? j.startupCommands : '',
     customPassthroughCommands: typeof j?.customPassthroughCommands === 'string' ? j.customPassthroughCommands : '',
     defaultPassthroughCommands: Array.isArray(j?.defaultPassthroughCommands)
@@ -406,6 +411,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   autoAvoidApproval: boolean | undefined;
   autoApprovePermissionRequests: boolean | undefined;
   streamingCardFoldedLayout: boolean | undefined;
+  streamingCardAutoTitle: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
   askOptionLayout: any;
@@ -415,6 +421,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
+  sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
 } {
   return {
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
@@ -428,6 +435,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.autoApprovePermissionRequests : undefined,
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
+    streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
+      ? rawEntry.streamingCardAutoTitle : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
     // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true
@@ -448,6 +457,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
+    sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
   };
 }
 

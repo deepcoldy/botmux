@@ -5,6 +5,7 @@ import {
 } from '../src/features/codex-notifier/card-action.js';
 import type { CardActionData } from '../src/im/lark/card-handler.js';
 import type { CodexNotifierEventRecord } from '../src/features/codex-notifier/types.js';
+import { CodexAppAdoptZeroInjectionError } from '../src/core/prompt-injection.js';
 
 const APP_ID = 'cli_notifier';
 const EVENT_ID = 'a'.repeat(64);
@@ -205,6 +206,22 @@ describe('Codex notifier card action', () => {
         content: '接管失败，请再次点击按钮重试。原因：worker unavailable',
       },
     });
+  });
+
+  it('renders localized actionable copy for the zero-injection capability rejection', async () => {
+    const adoptEvent = vi.fn(async () => {
+      throw new CodexAppAdoptZeroInjectionError();
+    });
+    const { handler } = makeHandler({ adoptEvent });
+
+    const result = await handler(action('codex_notifier_continue'), APP_ID);
+    expect(result).toEqual({ toast: { type: 'error', content: expect.stringContaining('零提示词注入') } });
+    const content = (result as { toast: { content: string } }).toast.content;
+    // The raw internal English reason and the generic retry guidance must not
+    // leak into the capability-rejection toast.
+    expect(content).not.toContain('Adopt rejected');
+    expect(content).not.toContain('请再次点击按钮重试');
+    expect(adoptEvent).toHaveBeenCalledTimes(1);
   });
 
   it('deduplicates concurrent adoption and releases the event afterwards', async () => {

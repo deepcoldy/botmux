@@ -15,12 +15,18 @@ export interface PtyHandle {
    *  occurred, so callers must treat false as ambiguous rather than proof that
    *  zero bytes landed. `void`/`true` means the write was issued. */
   sendText?(text: string): void | boolean;
-  /** Unframed bytes in one operation, without argv size limits. Only for CLIs
-   * with synchronous native text/key parsing; control bytes are caller-owned. */
+  /** Unframed text in one operation, without argv size limits. Only for CLIs
+   * with synchronous native text/key parsing. Terminal control keys must be
+   * sent separately: newer tmux versions escape control bytes in paste buffers. */
   sendUnbracketedText?(text: string): void | boolean;
   /** Send special keys via tmux send-keys, e.g. 'Enter', 'Escape', 'C-c' (tmux mode only).
    *  Returns `false` on an unconfirmed write (see sendText). */
   sendSpecialKeys?(...keys: string[]): void | boolean;
+  /** Paste unframed literal text, then synchronously send one named submit key.
+   * Keeps terminal control bytes out of tmux paste buffers. Empty text skips the
+   * buffer. `false` means the paste or key was not confirmed; a rejected paste
+   * must never be followed by the key. */
+  submitUnbracketedText?(text: string, submitKey: string): void | boolean;
   /** Deliver one explicit bracketed-paste frame, preserving embedded newlines.
    * Unlike pasteText, this capability guarantees the boundary markers. */
   sendBracketedPaste?(text: string): void | boolean;
@@ -205,13 +211,21 @@ export interface WorkspaceTrustOutcome {
 /** How the most recent buildArgs() adapted to the installed CLI, worth telling
  *  the user once (they can fix it by upgrading). */
 export interface CliLaunchNotice {
-  kind: 'flag_needs_newer_cli';
+  kind: 'flag_needs_newer_cli' | 'opencode_auto_needs_newer_cli';
   /** The option left out of the launch. */
   flag: string;
   /** Installed version. */
   version: string;
   /** First version that accepts `flag`. */
   minVersion: string;
+}
+
+/** A launch that actually used a previously gated option and can therefore
+ * settle older, still-unseen launch notices for that same option. */
+export interface CliLaunchResolution {
+  kind: 'opencode_auto_needs_newer_cli';
+  flag: string;
+  version: string;
 }
 
 /** Options for {@link CliAdapter.detectModels}. */
@@ -238,12 +252,18 @@ export interface CliModelDetectionOptions {
 }
 
 export interface CliAdapter {
+  /** A local launcher can delegate execution to an off-host workspace without sharing its cwd. */
+  readonly remoteWorkspace?: boolean;
   /** Unique identifier */
   readonly id: string;
 
   /** Notice for the launch the latest buildArgs() produced; undefined when the
    *  launch is the adapter's normal one. */
   launchNotice?(): CliLaunchNotice | undefined;
+
+  /** Latest buildArgs actually injected a previously gated option. Undefined
+   * for unknown versions, disabled bypass and every non-OpenCode adapter. */
+  launchResolution?(): CliLaunchResolution | undefined;
 
   /** Controls whether BotMux uses its routing/session XML envelope or the
    *  non-command service-user envelope. The latter preserves the original
@@ -602,8 +622,10 @@ export interface CliAdapter {
     isCurrent: () => boolean;
   }): Promise<string>;
 
-  /** Exact active identity for a CLI which retains retired conversation DB
-   * handles (Antigravity after /fork). Prefer over the generic first-FD probe. */
+  /** Exact active identity for a CLI which can rotate its native session in one
+   * process (Antigravity /fork; CodeBuddy /clear and /new). Prefer over the
+   * generic first-FD probe. Implementations must apply their own ownership /
+   * ambiguity gates rather than guessing the newest transcript. */
   resolveActiveSessionId?(pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): string | undefined;
 
   /** Atomic identity + provenance when the adapter has both an authoritative
@@ -668,6 +690,12 @@ export interface CliAdapter {
      *  it can no longer claim a record. */
     settleConsumed?: () => void;
   }>;
+
+  /** Prepare a literal native command line before raw passthrough. The returned
+   *  line is what the backend writes. Adapters can attach process-unique proof
+   *  to native session resets (CodeBuddy /clear and /new) so the replacement
+   *  transcript can be identified without guessing from a shared cwd. */
+  prepareRawCommand?(command: string): string;
 
   /** Press the composer's SUBMIT key once for a draft already parked in the
    *  input box (the cold-start late-SessionStart re-submit path). Must use the
@@ -1559,7 +1587,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

@@ -1,4 +1,4 @@
-import { useProviderRoster } from './provider-roster.js';
+import { deploymentSupports, useProviderRoster } from './provider-roster.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
 import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
@@ -2494,7 +2494,8 @@ export function useSessionCreateEntry(openCreateSession: () => Promise<void>, bl
 
 export function SessionsPage(): React.JSX.Element {
   useT();
-  const { onlyWecom, hasWecomBots } = useProviderRoster();
+  const providerRoster = useProviderRoster();
+  const { onlyWecom, hasWecomBots } = providerRoster;
   const storeRows = useStoreSelector(snapshot => [...snapshot.sessions.values()] as SessionRow[]);
   const showProviderSources = useMemo(
     () => hasWecomBots || storeRows.some(row => isWecomSource(row)),
@@ -3275,6 +3276,7 @@ export function SessionsPage(): React.JSX.Element {
   const kanbanOnOpenTerminal = dashboardShellAllowsWebTerminal() ? takeoverSession : undefined;
 
   const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
+  const createBlocked = wecomSelected || !deploymentSupports('createSession', providerRoster);
   const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
@@ -3283,7 +3285,7 @@ export function SessionsPage(): React.JSX.Element {
   }, []);
 
   const openCreateSession = useCallback(async (): Promise<void> => {
-    if (wecomSelected) return;
+    if (createBlocked) return;
     const requestId = createRequestRef.current + 1;
     createRequestRef.current = requestId;
     setCreateState({ bots: [], loading: true });
@@ -3295,9 +3297,9 @@ export function SessionsPage(): React.JSX.Element {
     } finally {
       if (createRequestRef.current === requestId) setCreateLoading(false);
     }
-  }, [wecomSelected]);
+  }, [createBlocked]);
 
-  useSessionCreateEntry(openCreateSession, wecomSelected);
+  useSessionCreateEntry(openCreateSession, createBlocked);
 
   return (
     <section className="page sessions-page">
@@ -3331,7 +3333,7 @@ export function SessionsPage(): React.JSX.Element {
               {t('sessions.monitorRoom')}
             </button>
           ) : null}
-          {ui.authed && !wecomSelected ? (
+          {ui.authed && !createBlocked ? (
             <CreateActionButton
               className="page-primary-action create-session-btn"
               disabled={createLoading}

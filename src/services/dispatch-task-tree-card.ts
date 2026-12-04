@@ -89,13 +89,25 @@ export interface TaskTreeRefreshResult {
   posted: boolean;
 }
 
-/** Missing file reads as empty; an unreadable one throws, so a refresh never
- *  posts a card it could not remember (that would repeat on every refresh). */
-function readJsonObject(path: string): Record<string, unknown> {
+export interface TaskTreeReadResult {
+  tree: TaskTree;
+  text: string;
+}
+
+/** Missing file reads as empty. An unreadable one throws by default, so a
+ *  refresh never posts a card it could not remember (that would repeat on every
+ *  refresh); a read-only view tolerates it and shows the tree it can still
+ *  build. */
+function readJsonObject(path: string, tolerateErrors = false): Record<string, unknown> {
   if (!existsSync(path)) return {};
-  const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${path} is not a JSON object`);
-  return parsed as Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${path} is not a JSON object`);
+    return parsed as Record<string, unknown>;
+  } catch (error) {
+    if (tolerateErrors) return {};
+    throw error;
+  }
 }
 
 /** A topic whose thread id could not be resolved is retried after this long. */
@@ -113,6 +125,18 @@ export function isTaskTreeCardGone(error: unknown): boolean {
     || (error instanceof TopicSendError && error.code === 'TOPIC_SEND_BLOCKED');
 }
 
+interface LoadedTaskTree {
+  tree: TaskTree;
+  text: string;
+  digest: string;
+  record: CardRecord;
+  requirement?: TaskTreeRequirement;
+  requirementChanged: boolean;
+  threadIds: Record<string, string>;
+  threadsChanged: boolean;
+  nowMs: number;
+}
+
 export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
   const resolveDataDir = () => (typeof deps.dataDir === 'function' ? deps.dataDir() : deps.dataDir);
   const chains = new Map<string, Promise<unknown>>();
@@ -125,15 +149,18 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
       store[sessionId] = { ...current, ...patch };
     });
 
-  async function refreshNow(orch: TaskTreeOrchestrator, opts: {
-    requirement?: TaskTreeRequirement;
-    /** Post a card when none exists yet. Off for a report that arrives with no card. */
-    allowPost?: boolean;
-  }): Promise<TaskTreeRefreshResult> {
+  /** The one read path shared by refresh and the read-only JSON view: registry,
+   *  cached card record, thread ids, then the tree. It performs no card write;
+   *  `refreshNow` layers posting/patching on top. */
+  async function loadTree(
+    orch: TaskTreeOrchestrator,
+    opts: { requirement?: TaskTreeRequirement },
+    tolerateCardStoreErrors = false,
+  ): Promise<LoadedTaskTree> {
     const dataDir = resolveDataDir();
     const cardsPath = join(dataDir, DISPATCH_TASK_TREE_CARDS_FILE);
     const registryPath = join(dataDir, 'orchestrate-dispatch.json');
-    const record = (readJsonObject(cardsPath)[orch.sessionId] ?? {}) as CardRecord;
+    const record = (readJsonObject(cardsPath, tolerateCardStoreErrors)[orch.sessionId] ?? {}) as CardRecord;
     const requirement = opts.requirement && (opts.requirement.id || opts.requirement.url)
       ? opts.requirement : record.requirement;
     // Value comparison: the IPC/CLI layer rebuilds the requirement object on
@@ -172,8 +199,25 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
       deriveStatus: deriveSessionTaskStatus,
       now: nowMs,
     });
-    const text = renderDispatchTaskTreeText(tree);
-    const digest = dispatchTaskTreeDigest(tree);
+    return {
+      tree,
+      text: renderDispatchTaskTreeText(tree),
+      digest: dispatchTaskTreeDigest(tree),
+      record,
+      ...(requirement ? { requirement } : {}),
+      requirementChanged,
+      threadIds,
+      threadsChanged,
+      nowMs,
+    };
+  }
+
+  async function refreshNow(orch: TaskTreeOrchestrator, opts: {
+    requirement?: TaskTreeRequirement;
+    /** Post a card when none exists yet. Off for a report that arrives with no card. */
+    allowPost?: boolean;
+  }): Promise<TaskTreeRefreshResult> {
+    const { tree, text, digest, record, requirement, requirementChanged, threadIds, threadsChanged, nowMs } = await loadTree(orch, opts);
     const cardJson = JSON.stringify(renderDispatchTaskTreeCard(tree, {
       brand: deps.brand(orch.larkAppId), now: new Date(nowMs),
     }));
@@ -243,6 +287,17 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
     return { tree, text, ...(messageId ? { messageId } : {}), posted };
   }
 
+  /** Read-only view for `botmux dispatch tree --json`: the same tree a refresh
+   *  would build, but it never posts/patches a card or writes the card record,
+   *  and a missing/corrupt card store degrades to an empty record instead of
+   *  failing the view. */
+  async function readNow(orch: TaskTreeOrchestrator, opts: {
+    requirement?: TaskTreeRequirement;
+  }): Promise<TaskTreeReadResult> {
+    const { tree, text } = await loadTree(orch, opts, true);
+    return { tree, text };
+  }
+
   return {
     refresh(orch: TaskTreeOrchestrator, opts: { requirement?: TaskTreeRequirement; allowPost?: boolean } = {}) {
       const previous = chains.get(orch.sessionId) ?? Promise.resolve();
@@ -250,6 +305,9 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
       chains.set(orch.sessionId, next);
       void next.finally(() => { if (chains.get(orch.sessionId) === next) chains.delete(orch.sessionId); }).catch(() => undefined);
       return next;
+    },
+    read(orch: TaskTreeOrchestrator, opts: { requirement?: TaskTreeRequirement } = {}) {
+      return readNow(orch, opts);
     },
   };
 }

@@ -11,6 +11,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('config' in scope)) scope.config = { terminalEffortWriteback: false };
   if (!('collectSessionTurnGarbage' in scope)) scope.collectSessionTurnGarbage = () => {};
   if (!('cb' in scope)) scope.cb = {};
+  // setupWorkerHandlers owns this per-worker controller. Unrelated sliced IPC
+  // cases need a no-op default; tests asserting trigger timing inject a spy.
+  if (!('cliAutoTitlePoller' in scope)) scope.cliAutoTitlePoller = { trigger: () => {}, dispose: () => {} };
+  if (!('scheduleStreamingCardTitlePatch' in scope)) scope.scheduleStreamingCardTitlePatch = () => false;
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
   // worker-pool.ts are not in scope, so every free binding the branch references
@@ -22,6 +26,13 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // the sliced branch's scope and must be injected like the other free bindings.
   if (!('clearWebhookToolCredential' in scope)) scope.clearWebhookToolCredential = clearWebhookToolCredential;
   if (!('forgetWebhookGitPreDispatchProcesses' in scope)) scope.forgetWebhookGitPreDispatchProcesses = forgetWebhookGitPreDispatchProcesses;
+  // The turn_input_received/committed branches call setupWorkerHandlers'
+  // closure-local flushVisibleCliLaunchNotices (PR #4171 launch-notice
+  // delivery). Sliced clauses run outside that closure; reply-card fixtures
+  // do not model launch notices, so an inert no-op keeps the receipt/commit
+  // paths executable. The real flush is covered by the PR's lifecycle/integration
+  // tests against the full handler.
+  if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
   if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
   if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
   // PR #4050's turn_terminal branch clears Remote Runner timing via this local
@@ -36,6 +47,9 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);
+  // The turn_terminal branch ends the card-command raw-input fence through this
+  // worker-pool function; wire the real implementation like the bindings above.
+  if (!('releaseRawInputFenceOnTerminal' in scope)) scope.releaseRawInputFenceOnTerminal = loadWorkerPoolFunction('releaseRawInputFenceOnTerminal', scope);
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
   const clauses: string[] = [];
   function visit(node: ts.Node) {

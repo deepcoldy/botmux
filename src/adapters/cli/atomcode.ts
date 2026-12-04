@@ -32,6 +32,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       format: 'atomcode-json',
     },
     resolvedBin: process.execPath,
+    supportsReadIsolation: true,
     get authPaths() {
       return [currentDataDir()];
     },
@@ -131,6 +132,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     runnerFramedInput: true,
     reliableTurnTerminal: true,
     supportsTypeAhead: false,
+    supportsProgramStatus: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[AtomCode\] running…/,
     staticBusyClearPattern: /^›\r?$/m,
