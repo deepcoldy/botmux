@@ -34,8 +34,8 @@ describe('structured-bridge-clis', () => {
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('hermes');
     expect(isStructuredBridgeAdoptCli('hermes')).toBe(false);
     for (const id of STRUCTURED_BRIDGE_ALWAYS_CLI_IDS) {
-      // Doubao and NCA have no /adopt transcript branch (like hermes/omp/ebsd).
-      if (id === 'hermes' || id === 'oh-my-pi' || id === 'ebsd' || id === 'doubao' || id === 'nca') continue;
+      // Doubao, NCA and CodeBuddy have no /adopt transcript branch (like hermes/omp/ebsd).
+      if (id === 'hermes' || id === 'oh-my-pi' || id === 'ebsd' || id === 'doubao' || id === 'nca' || id === 'codebuddy') continue;
       expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).toContain(id);
     }
     expect(STRUCTURED_BRIDGE_ADOPT_CLI_IDS).not.toContain('doubao');

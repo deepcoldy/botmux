@@ -162,7 +162,7 @@ const NEVER = /(?!)/;
  *  (rewind, /model, /resume, AskUserQuestion, …); the input box's own footer
  *  never says this. Read from the last few rows only. */
 const SELECTOR_FOOTER = /\b(?:Enter|Esc|Space|Tab) to (?:select|continue|confirm|cancel|exit|go back|toggle|submit|navigate|save|use)\b|↑\s*\/\s*↓ to (?:navigate|select)/i;
-function screenShowsSelectorFooter(text: string): boolean {
+export function screenShowsSelectorFooter(text: string): boolean {
   return text.split('\n').filter(line => line.trim()).slice(-4).some(line => SELECTOR_FOOTER.test(line));
 }
 

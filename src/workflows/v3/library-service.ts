@@ -10,6 +10,8 @@
  */
 
 import type { BotConfig } from '../../bot-registry.js';
+import { parseScheduledTurnId } from '../../core/scheduled-turn-provenance.js';
+import { workflowGateApproval } from './human-gate-policy.js';
 import { createHash } from 'node:crypto';
 import { existsSync, promises as fs, readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -84,9 +86,11 @@ export interface SavedWorkflowActorContext {
   rootMessageId?: string;
   sessionId?: string;
   /** The current turn was opened by `actor`'s own message (not a scheduled
-   *  task or another synthetic turn). Only such a turn may freeze the actor
-   *  as a run initiator for 交接带发起人身份 (design §10.2). */
+   *  task or another synthetic turn). Human turns follow the existing initiator
+   *  handoff path; authenticated scheduled turns require the bot gate opt-in. */
   humanTurn?: boolean;
+  /** From authenticated turn provenance, never an environment identity hint. */
+  scheduledTurnId?: string;
 }
 
 export type SavedWorkflowServiceErrorCode =
@@ -783,11 +787,19 @@ export async function instantiatePublishedSavedWorkflow(
     ...(context.sessionId ? { sessionId: context.sessionId } : {}),
     ownerOpenId: context.actor.openId,
   };
+  const taskId = context.scheduledTurnId && parseScheduledTurnId(context.scheduledTurnId);
+  const scheduledApproval = taskId && context.sessionId ? workflowGateApproval(
+    input.bots.find(bot => bot.larkAppId === context.actor.larkAppId),
+    { kind: 'scheduled', taskId, turnId: context.scheduledTurnId!, ownerOpenId: context.actor.openId,
+      larkAppId: context.actor.larkAppId, chatId: context.chatId!, sessionId: context.sessionId },
+    chatBinding,
+  ) : undefined;
   const executor: V3NodeExecutorResolution = input.nodeExecutorPolicy
     ? await resolveV3NodeExecutor({
         policy: input.nodeExecutorPolicy,
         binding: chatBinding,
         humanTurn: context.humanTurn === true,
+        ...(scheduledApproval ? { scheduledOwnerOpenId: scheduledApproval.ownerOpenId } : {}),
         targetsFor: (binding) => {
           // Same freeze the materializer applies for a bot run.
           const templateDag = { runId: 'executor-plan', nodes: current.revision.payload.dagTemplate.nodes } as V3Dag;
@@ -801,6 +813,13 @@ export async function instantiatePublishedSavedWorkflow(
     throw new SavedWorkflowServiceError('executor_ineligible', executor.message);
   }
 
+  // Scheduled automation must not silently lose the authenticated owner on
+  // the identity-carrying path; the existing handoff/credential gates remain.
+  if (scheduledApproval && executor.kind === 'bot' && input.nodeExecutorPolicy?.handoffIdentity
+    && (!executor.handoffIdentity || 'unavailable' in executor.handoffIdentity)) {
+    throw new SavedWorkflowServiceError('executor_ineligible',
+      '定时工作流无法确认 owner 的交接身份，请修复原有身份/工具授权后重试');
+  }
   const materialized = materializeSavedWorkflowRun({
     metadata: current.metadata,
     revision: current.revision,

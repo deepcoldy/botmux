@@ -105,7 +105,7 @@ export function createGitPushHostRunner(options: { readonly git: BytedcliTrusted
     const env = bytedcliMinimalEnv(input.home, input.cwd, git!.path, options.networkEnv);
     const jwt = stage('git-actor.jwt', input.lease.jwt);
     const exchanged = await run(isolateBytedcliInvocation({ executable: input.cli.executable,
-      argv: [...input.cli.prefixArgs ?? [], '--json', '--bytecloud-user-jwt-file', jwt, 'auth', 'get-codebase-jwt-token'], cwd: input.cwd,
+      argv: [...input.cli.prefixArgs ?? [], '--site', input.lease.region, '--json', '--bytecloud-user-jwt-file', jwt, 'auth', 'get-codebase-jwt-token'], cwd: input.cwd,
       env: bytedcliMinimalEnv(input.home, input.cwd, input.cli.path, options.networkEnv), signal: input.signal,
       timeoutMs: Math.min(input.timeoutMs, 30000), outputLimitBytes: 65536 }, input.cli, input.requestRoot));
     let token: string;

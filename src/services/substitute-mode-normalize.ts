@@ -73,6 +73,12 @@ export function normalizeSubstituteMode(
     topicGroups: rec.topicGroups !== false,
     topicActiveSessionTrigger: rec.topicActiveSessionTrigger !== false,
   };
+  if (rec.ignoreMentionsBetweenTargets === true) out.ignoreMentionsBetweenTargets = true;
+  if (Array.isArray(rec.ignoredSenderOpenIds)) {
+    const ids = rec.ignoredSenderOpenIds.filter((id): id is string => typeof id === 'string')
+      .map(id => id.trim()).filter(id => id.startsWith('ou_'));
+    if (ids.length) out.ignoredSenderOpenIds = [...new Set(ids)];
+  }
   if (chats.length) out.chats = chats;
   if (excludedChats.length) out.excludedChats = excludedChats;
   const keywords = Array.isArray(rec.keywords)
