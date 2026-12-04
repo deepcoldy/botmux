@@ -155,6 +155,27 @@ describe('Dashboard lazy Lark client registration', () => {
     expect(getBotClient(APP)).toBe(rotated);
   });
 
+  it('supports keyless clientAssertion bots and rotates dashboard clients when assertion identity changes', () => {
+    let configs = [botConfig({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-one'] },
+    })];
+    const loadConfigs = () => configs;
+    const first = ensureDashboardLarkClient(APP, { loadConfigs });
+    expect(getBot(APP).config.larkAppSecret).toBe('');
+    expect(getBot(APP).config.clientAssertion?.command).toBe('printf');
+
+    configs = [botConfig({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-two'] },
+    })];
+    const rotated = ensureDashboardLarkClient(APP, { loadConfigs });
+    expect(rotated).not.toBe(first);
+    expect(getBotClient(APP)).toBe(rotated);
+    expect(getBot(APP).config.clientAssertion?.command).toBe('printf');
+    expect(getBot(APP).config.clientAssertion?.args).toEqual(['assertion-two']);
+  });
+
   it('pins secret-only, brand-only and apiOnly-only transport identity changes independently', () => {
     let configs: BotConfig[] = [botConfig()];
     const loadConfigs = () => configs;

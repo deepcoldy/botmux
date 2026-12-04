@@ -1,4 +1,6 @@
 import { installCredentialRecovery } from './core/credential-recovery.js';
+import { computeCodexAppSteerable } from './utils/codex-app-steerable.js';
+import { dutyStreamingCardSuppressed, isDutyTurn } from './utils/duty-turn.js';
 import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
 import { resolveAskDeliveryRoute } from './core/native-gateway-ask-dispatch.js';
@@ -4841,7 +4843,8 @@ function startMemoryDiagnostics(): ReturnType<typeof setInterval> | undefined {
  * Lark message ids start with `om_` and chat ids with `oc_`, so the two
  * address spaces never collide; the lookup just tries both.
  */
-function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): boolean {
+export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): boolean {
+  if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session)) return true;
   if (ds.streamingCardForced) return false;
@@ -6004,6 +6007,7 @@ async function sessionReply(
       }
     }
   }
+  if (isDutyTurn(turnId)) return '';
   const appId = larkAppId ?? ds?.larkAppId ?? getAllBots()[0]?.config.larkAppId;
   if (!appId) throw new Error('No bot configured');
   if (ds?.chatType !== 'p2p' && oncallPrivateIntakeEnabled(getBot(appId).config.oncallGroup, ds?.chatId ?? anchor)) return '';
@@ -13109,6 +13113,10 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
         error: verified.error,
       });
     }
+  }
+  if (isDutyTurn(askSession?.managedTurnOrigin?.turnId ?? askSession?.currentTurnId)
+    || (typeof body.originTurnId === 'string' && isDutyTurn(body.originTurnId))) {
+    return jsonRes(res, 403, { ok: false, error: 'private_dashboard_turn' });
   }
   // Authentication and routing are separate: host HMAC callers must also use
   // the live session route, never a stale/manually supplied project-card root.
@@ -29434,47 +29442,6 @@ async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
 }
 
 /**
- * Codex App steer authorization (Blocking 1, decision A) from INBOUND SOURCE
- * FACTS only — the single source of truth shared by both admission twins
- * (handleNewTopicAdmitted + handleThreadReplyAdmitted), so a plain-human turn is
- * authorized identically whether it opens a new topic or continues one (R6/R7-B1).
- *
- * FAIL-CLOSED by construction (R7-B1): authorization requires either a POSITIVE
- * `humanSender` (senderType === 'user' AND not a known peer bot), or a known peer
- * bot carrying the explicit `@steer` directive. Both lanes must also have no
- * control-rewrite / dedicated-receiver signal. Anything not positively matched
- * by one of those lanes stays forced-serial.
- */
-function computeCodexAppSteerable(facts: {
-  humanSender: boolean;
-  adopted: boolean;
-  isForeignBot: boolean;
-  isBotSenderType: boolean;
-  explicitBotSteer: boolean;
-  substituteTrigger: boolean;
-  controlRewrite: boolean;
-  messageListener: boolean;
-  vcMeetingReceiver: boolean;
-  vcMeetingImTurnOrigin: boolean;
-  crossChatFollowUp: boolean;
-}): boolean {
-  const plainHuman = facts.humanSender
-    && !facts.isForeignBot
-    && !facts.isBotSenderType;
-  const explicitBotSteer = facts.explicitBotSteer
-    && facts.isForeignBot;
-
-  return (plainHuman || explicitBotSteer)
-    && !facts.adopted
-    && !facts.substituteTrigger
-    && !facts.controlRewrite
-    && !facts.messageListener
-    && !facts.vcMeetingReceiver
-    && !facts.vcMeetingImTurnOrigin
-    && !facts.crossChatFollowUp;
-}
-
-/**
  * 会话群 AI 命名的共用种子闸：出生侧与自愈侧两个调用点必须同口径。
  *
  * 拒绝三类种子：空文本、斜杠命令（那是指令不是内容），以及**纯占位符**
@@ -38585,7 +38552,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // FIFO empty no real-final settle can still fan them out. The success
       // path already consumed the entry, so this only fires on failure/retire
       // drain shapes.
-      pruneSteerFanoutState(ds.session.sessionId);
+      pruneSteerFanoutState(ds.session.sessionId, ds);
       await withBotTurnMutation(ds.larkAppId, async () => {
         await closeCliMismatchedSessionsForBot(ds.larkAppId);
       });

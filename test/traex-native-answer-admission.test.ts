@@ -87,7 +87,7 @@ function harness() {
     backend: {}, crashDiagnosticStopped: false,
     applyWorkerLaunchModel: () => {}, applyRespawnConfigPatch: () => {}, respawnConfigPatchFromMessage: () => ({}),
     isOrdinaryImTurnId, finalHandoffAdmissionEnabled: false, activeTurnBlocks: () => false,
-    activeTurnAuthority: { snapshot: () => undefined },
+    activeTurnAuthority: { snapshot: () => undefined, identity: () => ({}) },
     ordinaryImTurnDedupe: new InputTurnDeduper(256), universalOutputHandoff: undefined,
     send: (event: Record<string, unknown>) => events.push(event),
     traexNativeAnswerAdmissions: admissions,

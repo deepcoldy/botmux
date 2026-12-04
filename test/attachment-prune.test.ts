@@ -86,6 +86,18 @@ describe('pruneBotAttachments', () => {
     expect(existsSync(bucketStray)).toBe(true);
   });
 
+  it('prunes owner-scoped message folders by their own age and preserves referenced images', () => {
+    const owner = 'u/ou_' + '1'.repeat(32);
+    const active = msgDir('cli_a', owner + '/recent', DAY);
+    const referenced = msgDir('cli_a', owner + '/held', 30 * DAY);
+    const old = msgDir('cli_a', owner + '/expired', 30 * DAY);
+    const oldTime = new Date(Date.now() - 30 * DAY);
+    utimesSync(join(root, 'cli_a', 'u'), oldTime, oldTime);
+    expect(prune('cli_a', () => [{ dashboardAttachments: [{ path: join(referenced, 'image.png') }] }])).toEqual(
+      { status: 'pruned', removedDirs: 1 });
+    expect([active, referenced, old].map(path => existsSync(path))).toEqual([true, true, false]);
+  });
+
   it('keeps expired dirs referenced by any persisted attachment holder', () => {
     // 三类持久化持有者是同一机制：pendingRepoSetup（选仓卡）、
     // queuedAttachments（Dashboard backlog 待办）、dashboardAttachments

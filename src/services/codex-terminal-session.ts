@@ -61,7 +61,7 @@ function isCodexNativeComposerHint(body: string): boolean {
  * Strip at most one leading bottom-border row before validating the native
  * 1-2 row footer; never strip rules inside or after the footer so bordered
  * dialogs/cards still fail closed. */
-export const CODEX_COMPOSER_BORDER_ROW = /^\s*─{8,}\s*$/;
+const CODEX_COMPOSER_BORDER_ROW = /^\s*─{8,}\s*$/;
 
 export function codexComposerFooterRows(below: string[]): string[] {
   const nonEmpty = below.filter(row => row.trim());
