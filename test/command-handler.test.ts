@@ -856,6 +856,7 @@ import { registerGroupAutoTitle, scheduleGroupAutoTitle } from '../src/services/
 import { recordCreatedGroup } from '../src/services/created-groups-store.js';
 import { getAllBots, getBot, loadBotConfigs, findOncallChat, effectiveDefaultWorkingDir, type ChatReplyMode } from '../src/bot-registry.js';
 import { getChatReplyModeState, resolveRegularGroupMode } from '../src/services/chat-reply-mode-store.js';
+import { config } from '../src/config.js';
 import { t } from '../src/i18n/index.js';
 import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { hasBytedcliHome, startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge } from '../src/services/bytedcli-auth.js';
@@ -3767,9 +3768,11 @@ describe('handleCommand', () => {
     const NEW_CHAT = 'oc_new_group';
     let dir: string | undefined;
     let configPath: string;
+    let previousDataDir: string;
 
     function useBotDefault(mode: ChatReplyMode): void {
       dir = mkdtempSync(join(tmpdir(), 'botmux-fork-create-reply-mode-'));
+      config.session.dataDir = dir;
       configPath = join(dir, 'bots.json');
       process.env.BOTS_CONFIG = configPath;
       writeFileSync(configPath, JSON.stringify([{
@@ -3797,14 +3800,21 @@ describe('handleCommand', () => {
     }
 
     beforeEach(async () => {
+      previousDataDir = config.session.dataDir;
       // 外层 beforeEach 把 existsSync 钉成恒 true；临时配置目录里的旁路文件必须按真实存在判断，
-      // 否则配置写入会去 lstat 一个不存在的文件。
+      // 否则配置写入会去 lstat 一个不存在的文件。删除 fence 也在这个真实临时目录里创建。
       const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
       vi.mocked(existsSync).mockImplementation((p: any) =>
         dir && typeof p === 'string' && p.startsWith(dir + '/') ? realFs.existsSync(p) : true);
+      vi.mocked(mkdirSync).mockImplementation(((p: any, options: any) =>
+        dir && typeof p === 'string' && p.startsWith(dir + '/')
+          ? realFs.mkdirSync(p, options)
+          : undefined) as any);
     });
 
     afterEach(() => {
+      config.session.dataDir = previousDataDir;
+      vi.mocked(mkdirSync).mockImplementation(() => undefined);
       delete process.env.BOTS_CONFIG;
       if (dir) rmSync(dir, { recursive: true, force: true });
       dir = undefined;
@@ -4008,6 +4018,46 @@ describe('handleCommand', () => {
       }
     });
 
+    it('returns unverified when a competing mutation owns the admission gate', async () => {
+      useBotDefault('new-topic');
+      const { withBotTurnAdmission, withBotTurnMutation } = await import('../src/core/bot-turn-mutation-gate.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      const forkStarted = Promise.withResolvers<void>();
+      const releaseFork = Promise.withResolvers<void>();
+      const releaseMutation = Promise.withResolvers<void>();
+      const mutationEntered = Promise.withResolvers<void>();
+      const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+      const deps = makeDeps(ds);
+      vi.mocked(forkSession).mockImplementationOnce(async () => {
+        forkStarted.resolve();
+        await releaseFork.promise;
+        throw new Error('fork interrupted');
+      });
+      const command = withBotTurnAdmission(LARK_APP_ID, () =>
+        handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID));
+      let competing: Promise<void> | undefined;
+      try {
+        await forkStarted.promise;
+        competing = withBotTurnMutation(LARK_APP_ID, async () => {
+          mutationEntered.resolve();
+          await releaseMutation.promise;
+        });
+        releaseFork.resolve();
+        await command;
+        expect(disband).not.toHaveBeenCalled();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+        await mutationEntered.promise;
+      } finally {
+        releaseFork.resolve();
+        releaseMutation.resolve();
+        await Promise.all([command, competing]);
+        disband.mockRestore();
+      }
+    });
+
     it('preserves a concurrently changed group override after disband fails', async () => {
       useBotDefault('new-topic');
       const groups = await import('../src/services/groups-store.js');
@@ -4021,6 +4071,72 @@ describe('handleCommand', () => {
         await forkCreate();
         expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'shared' });
       } finally { disband.mockRestore(); }
+    });
+
+    it('fences peer creation during disband and leaves a tombstone after success', async () => {
+      useBotDefault('new-topic');
+      const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
+        await import('../src/services/chat-deletion-guard.js');
+      const groups = await import('../src/services/groups-store.js');
+      let peerCreated = false;
+      const disband = vi.spyOn(groups, 'disbandChat').mockImplementationOnce(async () => {
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => {
+          peerCreated = true;
+        })).toThrow(ChatDeletionInProgressError);
+        return { ok: true };
+      });
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(disband).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, NEW_CHAT);
+        expect(peerCreated).toBe(false);
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => {
+          peerCreated = true;
+        })).toThrow(ChatDeletionInProgressError);
+        expect(peerCreated).toBe(false);
+      } finally { disband.mockRestore(); }
+    });
+
+    it('reopens peer creation only after a definite disband failure', async () => {
+      useBotDefault('new-topic');
+      const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
+        await import('../src/services/chat-deletion-guard.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockImplementationOnce(async () => {
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
+          .toThrow(ChatDeletionInProgressError);
+        return { ok: false, error: 'new owner' };
+      });
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(disband).toHaveBeenCalledOnce();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
+          .not.toThrow();
+      } finally { disband.mockRestore(); }
+    });
+
+    it('refuses automatic disband when durable primary is outside the local fence', async () => {
+      useBotDefault('new-topic');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      vi.mocked(forkSession).mockImplementationOnce(async () => {
+        process.env.BOTMUX_COORDINATION_MODE = 'primary';
+        throw new Error('fork interrupted');
+      });
+      const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+      const deps = makeDeps(ds);
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+        expect(disband).not.toHaveBeenCalled();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+      } finally {
+        delete process.env.BOTMUX_COORDINATION_MODE;
+        disband.mockRestore();
+      }
     });
 
     it('preserves an administrator ABA rewrite when disband fails', async () => {

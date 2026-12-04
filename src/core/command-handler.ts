@@ -198,6 +198,7 @@ import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js
 import { atomcodeResumeTargetExists } from '../services/atomcode-sessions.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
+import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import {
@@ -2135,14 +2136,23 @@ async function cleanupFailedForkGroup(
   // As in /dismiss, drain admissions before checking both the local runtime
   // and the durable inventory. A fork may throw after minting its child row.
   const outcome = await tryWithBotTurnMutation(appId, FORK_GROUP_CLEANUP_ACQUIRE_TIMEOUT_MS, async () => {
+    if (coordinationModeIsPrimary()) {
+      logger.warn(`[fork] Durable-primary inventory is outside the local deletion fence for ${chatId}`);
+      return 'unverified';
+    }
     const { disbandChat } = await import('../services/groups-store.js');
+    let guard: ReturnType<typeof acquireChatDeletionGuardSync>;
     try {
-      if ([...activeSessions.values()].some(ds => ds.chatId === chatId)
-        || sessionStore.findActiveSessionsByChatStrict(chatId).length > 0) return 'unverified';
+      guard = acquireChatDeletionGuardSync(config.session.dataDir, chatId, () => {
+        if ([...activeSessions.values()].some(ds => ds.chatId === chatId)) return false;
+        return sessionStore.findActiveSessionsByChatStrict(chatId).length === 0;
+      });
     } catch (error) {
       logger.warn(`[fork] Cannot verify sessions in new group ${chatId}: ${String(error)}`);
       return 'unverified';
     }
+    if (!guard) return 'unverified';
+
     let disbanded = false;
     try {
       const result = await disbandChat(appId, chatId);
@@ -2150,6 +2160,21 @@ async function cleanupFailedForkGroup(
       if (!result.ok) logger.warn(`[fork] Cannot disband group ${chatId}: ${result.error}`);
     } catch (error) {
       logger.warn(`[fork] Cannot disband group ${chatId}: ${String(error)}`);
+    }
+    if (disbanded) {
+      // Keep a tombstone so a creator queued behind the fence cannot recreate a
+      // row after Lark confirms deletion. Completion is bookkeeping only: the
+      // pending marker already fails closed if this write fails.
+      try { guard.complete(); }
+      catch (error) { logger.warn(`[fork] Cannot finalize deletion marker for ${chatId}: ${String(error)}`); }
+    } else {
+      // Reopen creation only after a definite disband failure. If ownership of
+      // the marker cannot be proven, keep the fence and report unverified.
+      try { guard.abort(); }
+      catch (error) {
+        logger.warn(`[fork] Cannot release deletion marker for ${chatId}: ${String(error)}`);
+        return 'unverified';
+      }
     }
     // A retained group keeps its reply policy: even an expected-mode value
     // cannot distinguish our pin from an administrator's later ABA rewrite.

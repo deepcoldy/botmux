@@ -10,6 +10,10 @@ import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import {
+  withChatSessionCreationFenceSync,
+  withChatSessionCreationTransactionSync,
+} from './chat-deletion-guard.js';
 import { DAEMON_HEARTBEAT_STALE_MS } from '../utils/daemon-heartbeat.js';
 import { cleanupMaterializedDashboardImages } from '../core/dashboard-images.js';
 import { getSessionTokenUsage } from '../core/cost-calculator.js';
@@ -605,6 +609,10 @@ function isTransientStoreContentionError(err: unknown): boolean {
   return /database is locked|SQLITE_BUSY|SQLITE_LOCKED|file-lock timeout/i.test(message);
 }
 
+function sqliteTransactionOpen(db: SqliteDatabaseLike): boolean {
+  return db.isTransaction === true || db.inTransaction === true;
+}
+
 /** Run one owned-row write transaction, optionally borrowing busy_timeout=0.
  *
  * BEGIN intentionally sits outside the transaction-body try/finally: when
@@ -616,28 +624,30 @@ function runOwnedWriteTransaction<T>(
   nonblocking: boolean,
   operation: () => T,
 ): T {
-  if (nonblocking) store.db.exec('PRAGMA busy_timeout = 0;');
-  try {
-    let committed = false;
-    store.db.exec('BEGIN IMMEDIATE');
+  return withChatSessionCreationTransactionSync(() => {
+    if (nonblocking) store.db.exec('PRAGMA busy_timeout = 0;');
     try {
-      const result = operation();
-      store.db.exec('COMMIT');
-      committed = true;
-      return result;
-    } finally {
-      if (!committed) {
-        try { store.db.exec('ROLLBACK'); } catch { /* transaction already ended */ }
+      let committed = false;
+      store.db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = operation();
+        store.db.exec('COMMIT');
+        committed = true;
+        return result;
+      } finally {
+        if (!committed) {
+          try { store.db.exec('ROLLBACK'); } catch { /* transaction already ended */ }
+        }
       }
+    } catch (error) {
+      if (nonblocking && isTransientStoreContentionError(error)) {
+        throw new SessionStoreBusyError(error);
+      }
+      throw error;
+    } finally {
+      if (nonblocking) store.db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
     }
-  } catch (error) {
-    if (nonblocking && isTransientStoreContentionError(error)) {
-      throw new SessionStoreBusyError(error);
-    }
-    throw error;
-  } finally {
-    if (nonblocking) store.db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
-  }
+  });
 }
 
 function attachOwnStore(path: string): OwnSqliteStore {
@@ -803,6 +813,7 @@ function sessionStatusText(value: unknown): string {
 }
 
 let testOnlyBeforeRowPersist: ((sessionId: string) => void) | undefined;
+let testOnlyAfterChatCreationFence: ((sessionId: string) => void) | undefined;
 let testOnlyBeforePrincipalLaneCreateTransaction: (() => void) | undefined;
 let testOnlyBeforePrincipalLaneWorktreeCommit: (() => void) | undefined;
 let testOnlyAfterPrincipalLaneWorktreeCommit: (() => void) | undefined;
@@ -810,6 +821,11 @@ let testOnlyAfterPrincipalLaneWorktreeCommit: (() => void) | undefined;
  *  through a node:fs mock; the sqlite-compat handle bypasses node:fs). */
 export function __testOnly_setBeforeRowPersist(hook: ((sessionId: string) => void) | undefined): void {
   testOnlyBeforeRowPersist = hook;
+}
+
+/** Runs after the cross-process creation fence is held, before the row write. */
+export function __testOnly_setAfterChatCreationFence(hook: ((sessionId: string) => void) | undefined): void {
+  testOnlyAfterChatCreationFence = hook;
 }
 
 /** Failure/race injection between the authority snapshot and the write
@@ -2279,14 +2295,30 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       session = { ...session, sessionLifecycle: canonical.lifecycle, sessionContractRevision: hit.revision };
     }
   }
-  const json = JSON.stringify(session);
-  if (existing?.row === json) return;
-  // Compare-and-set across the read/merge/write boundary. An offline writer
-  // must not install a binding between our SELECT and an unconditional UPSERT.
-  const result = existing
-    ? ownStore.updateExact.run(sessionStatusText(session), json, session.sessionId, existing.row)
-    : ownStore.insertNew.run(session.sessionId, sessionStatusText(session), json);
-  if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
+  const store = ownStore;
+  const writeRow = (): void => {
+    const json = JSON.stringify(session);
+    if (existing?.row === json) return;
+    // Compare-and-set across the read/merge/write boundary. An offline writer
+    // must not install a binding between our SELECT and an unconditional UPSERT.
+    const result = existing
+      ? store.updateExact.run(sessionStatusText(session), json, session.sessionId, existing.row)
+      : store.insertNew.run(session.sessionId, sessionStatusText(session), json);
+    if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
+  };
+  if (!existing && session.status === 'active') {
+    withChatSessionCreationFenceSync(
+      config.session.dataDir,
+      session.chatId,
+      sqliteTransactionOpen(ownStore.db),
+      () => {
+        testOnlyAfterChatCreationFence?.(session.sessionId);
+        writeRow();
+      },
+    );
+    return;
+  }
+  writeRow();
 }
 
 function buildNewSession(
@@ -2450,8 +2482,8 @@ export function createDispatchLaunchSession(input: {
       effective: input.effectiveOverride, createdAt: input.createdAt, expiresAt: input.expiresAt,
     };
   }
-  sessions.set(session.sessionId, session);
   persistRow(session);
+  sessions.set(session.sessionId, session);
   logger.info(`Created dispatch launch session ${session.sessionId} (thread: ${input.rootMessageId})`);
   return session;
 }
@@ -4989,7 +5021,8 @@ export function ensureShadowPrincipalLane(args: {
       return { status: 'ready', created: true, lane: binding, session: child, worktree };
     };
     result = args.worktree
-      ? runPrincipalLaneWorktreePublicationTransaction(store, args.worktree, operation)
+      ? withChatSessionCreationTransactionSync(() =>
+        runPrincipalLaneWorktreePublicationTransaction(store, args.worktree!, operation))
       : runOwnedWriteTransaction(store, false, operation);
   } catch (error) {
     if (error instanceof PrincipalLaneAuthorityChangedError) {
