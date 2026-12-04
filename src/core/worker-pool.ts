@@ -15753,6 +15753,28 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
     logger.warn(`[${tag(ds)}] Refused worker suspend (${reason}) while Codex App dispatch ownership is non-empty`);
     return false;
   }
+  // A non-batch suspend is an external cold boundary (manual pause, idle
+  // sweep, install reclaim, a workerless no-op after a failed launch, …).
+  // Release the bulk prompt-injection update's resume obligation BEFORE any
+  // retirement or early-return path: if this durable clear fails, abort the
+  // suspend with the worker untouched and return false, so the reconciler
+  // cannot read the half-written row (parked marker + resume=true + no live
+  // worker) as its own in-flight cold update and re-fork a session the caller
+  // just suspended. The batch's own cold update suspends with reason
+  // 'prompt_injection_update' and keeps the obligation until its commit and
+  // restart settle. The clear is a single owned-row transaction; the
+  // post-commit cache refresh updates ds.session in place.
+  if (reason !== 'prompt_injection_update' && ds.session.promptInjectionUpdate?.resume) {
+    try {
+      sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], rows => {
+        const update = rows.get(ds.session.sessionId)!.promptInjectionUpdate;
+        if (update) update.resume = false;
+      }, { promptInjectionWrite: true });
+    } catch (error) {
+      logger.warn(`[${tag(ds)}] suspend refused before retirement: failed to clear prompt-injection resume obligation: ${String(error)}`);
+      return false;
+    }
+  }
   if (isSessionTransferring(ds)) {
     logger.warn(`[${tag(ds)}] Suspend refused while routing transfer is in progress`);
     return false;
@@ -15886,12 +15908,6 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   const suspendedPreviewTarget = takeSessionPreviewTarget(ds.session);
   sessionStore.updateSessionPid(ds.session.sessionId, null);
   sessionStore.updateSession(ds.session);
-  if (reason !== 'prompt_injection_update' && ds.session.promptInjectionUpdate?.resume) {
-    sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], rows => {
-      const update = rows.get(ds.session.sessionId)!.promptInjectionUpdate;
-      if (update) update.resume = false;
-    }, { promptInjectionWrite: true });
-  }
   if (suspendedPreviewTarget !== undefined) publishSessionPreviewCleared(ds.session.sessionId);
 
   if (!ds.exitEventEmitted) {
@@ -16326,9 +16342,23 @@ function promptInjectionUpdater(appId: string): SessionPromptInjectionUpdater {
       if (worker && !worker.killed) {
         if (!canSafelyReplaceIdleWorker(ds, undefined, true)) return false;
         if (observed || !isSuspendableBackendType(ds.initConfig?.backendType)) {
+          const retiringWorker = worker;
           killWorker(ds);
           ds.session.suspendedColdResume = true;
           sessionStore.updateSession(ds.session);
+          // killWorker sends {type:'close'} and arms the SIGTERM/SIGKILL
+          // backstop but detaches ds.worker immediately. For a local PTY
+          // generation the old worker owns the terminal/CLI process: wait for
+          // its exit before forking the replacement so two CLI generations
+          // never overlap on the same terminal. The wait is bounded just past
+          // the SIGTERM backstop; on timeout we proceed anyway because the
+          // armed backstop still reaps the old generation.
+          if (retiringWorker && !retiringWorker.killed) {
+            await waitForWorkerExit(
+              retiringWorker as unknown as ChildProcess,
+              WORKER_SIGTERM_BACKSTOP_MS + 1000,
+            );
+          }
         } else if (!await suspendWorkerAsync(ds, 'prompt_injection_update', () =>
           owns() && ds.workerGeneration === generation && (ds.worker === worker || !ds.worker))) return false;
       }

@@ -147,6 +147,7 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       vi.useFakeTimers();
     });
     afterEach(() => {
+      store.__testOnly_setBeforeRowPersist(undefined);
       pool.__testOnly_stopPromptInjectionUpdates();
       pool.__testOnly_setSuspendBackingVerifier();
       pool.__testOnly_setWorkerSpawner();
@@ -178,6 +179,95 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       const saved = store.getSessionFresh(f.row.sessionId)!;
       expect(saved.promptInjection).toBe('none');
       expect(saved.promptInjectionUpdate).toMatchObject({ state: 'applied', resume: false });
+    });
+
+    it('refuses the manual suspend before retirement when the resume-clear write fails and never reopens', async () => {
+      const f = fixture();
+      await pool.updateExistingSessionPromptInjection(appId, 'none');
+      await tick();
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
+      expect(store.getSessionFresh(f.row.sessionId)?.promptInjectionUpdate?.state).toBe('restarting');
+
+      // The resume clear is the first owned-row write of the reordered suspend.
+      let writes = 0;
+      store.__testOnly_setBeforeRowPersist(() => {
+        writes++;
+        if (writes === 1) throw new Error('controlled resume-clear write failure');
+      });
+
+      const result = pool.suspendWorker(f.ds, 'manual');
+      store.__testOnly_setBeforeRowPersist(undefined);
+
+      // Fail-fast before any destructive retirement: the forked worker is alive.
+      expect(result).toBe(false);
+      expect(f.ds.worker).not.toBeNull();
+      expect((f.ds.worker as { killed: boolean }).killed).toBe(false);
+      // The clear transaction rolled back, so the recovery obligation persists.
+      expect(store.getSessionFresh(f.row.sessionId)?.promptInjectionUpdate).toMatchObject({
+        state: 'restarting', resume: true,
+      });
+
+      await tick();
+      await tick();
+      // The reconciler must not re-fork a session whose manual suspend was refused.
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it('converges without re-fork when the clear commits but the retirement row write fails', async () => {
+      const f = fixture();
+      await pool.updateExistingSessionPromptInjection(appId, 'none');
+      await tick();
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
+
+      // Fixed ordering of the manual suspend writes:
+      // #1 resume-clear transaction, #2 pid clear, #3 full retirement row write.
+      let writes = 0;
+      store.__testOnly_setBeforeRowPersist(() => {
+        writes++;
+        if (writes === 3) throw new Error('controlled retirement write failure');
+      });
+
+      let threw: unknown;
+      try {
+        pool.suspendWorker(f.ds, 'manual');
+      } catch (error) {
+        threw = error;
+      }
+      store.__testOnly_setBeforeRowPersist(undefined);
+      // The tail write failure still propagates to the suspend caller.
+      expect(threw).toBeDefined();
+
+      await tick();
+      await tick();
+      // The durably cleared resume obligation makes the reconciler finish the
+      // mode update instead of treating the parked session as its own in-flight
+      // cold update and forking again.
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
+      const saved = store.getSessionFresh(f.row.sessionId)!;
+      expect(saved.promptInjection).toBe('none');
+      expect(saved.promptInjectionUpdate).toMatchObject({ state: 'applied', resume: false });
+    });
+
+    it('does not fork a replacement PTY worker before the old worker exits', async () => {
+      const f = fixture();
+      f.ds.initConfig = { ...f.ds.initConfig!, backendType: 'pty' };
+      f.row.backendType = 'pty';
+      store.updateSession(f.row);
+      const old = f.ds.worker!;
+      let oldExited = false;
+      old.once('exit', () => { oldExited = true; });
+
+      await pool.updateExistingSessionPromptInjection(appId, 'none');
+      await tick();
+
+      expect(old.send).toHaveBeenCalledWith({ type: 'close' });
+      expect(oldExited).toBe(false);
+      expect(old.killed).toBe(false);
+      expect(transport.spawn).toHaveBeenCalledTimes(0);
+
+      old.emit('exit', 0);
+      await tick();
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
     });
   });
 });
