@@ -19,6 +19,7 @@ export interface GroupMemberBot extends GroupBot {
   agentCliId?: string;
   agentModel?: string;
   agentReasoningEffort?: string;
+  agentServiceTier?: string;
   serialInput?: boolean;
   idleClose?: import('../../core/group-idle-close.js').GroupIdleCloseSettings;
   replyMode?: import('./group-reply-mode.js').GroupReplyModeState;

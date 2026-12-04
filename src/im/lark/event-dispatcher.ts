@@ -11,6 +11,7 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
+import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, getBotClient, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
@@ -32,7 +33,7 @@ import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
@@ -726,7 +727,7 @@ async function tryAutoFixScopes(
     if (signal.aborted || !isCurrentOwner()) return true;
     const currentBot = getBot(larkAppId);
     const readback = await readRegistrationScopes({
-      appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand,
+      appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand, clientAssertion: currentBot.config.clientAssertion,
     }, missing);
     const nextCheck = options.startupSelfCheckBlocked
       ? '此 Bot 下次启动时会重新核验跨 Bot @ 所需权限。如需提前复核，可在维护时运行 `botmux restart`，该命令会重启本机整组 Bot。'
@@ -6436,6 +6437,8 @@ export interface LarkEventDispatcherRuntimeOptions {
   ) => Promise<Session | { kind: 'retry'; reason: string } | undefined>;
   /** Test seam; production defaults to a 2s post-ready REST quiet period. */
   primaryRecoverySettleMs?: number;
+  /** Keyless credential for WS. Production passes this from BotConfig; fallback reads registry. */
+  clientAssertion?: LarkClientAssertionConfig;
 }
 
 interface PrimaryProcessContext {
@@ -7076,10 +7079,20 @@ export function createLarkEventDispatcherRuntime(
         // tenant-stable union_id — we then honour it as a teammate in ANY chat
         // (see team-bots-store). Platform team groups are excluded: platform bot
         // identity comes from the roster (see learnTeamBotFromGroupMessage).
-        // Done BEFORE the @mention gate so even a non-@ message teaches us the
-        // teammate. Cheap + idempotent.
+        // Done BEFORE every routing early-return — including the footer-only
+        // card suppression below — so a card that is not routed still teaches
+        // the teammate. Cheap + idempotent (review R2 #3).
         const senderUnionId = sender.sender_id?.union_id as string | undefined;
         learnTeamBotFromGroupMessage(config.session.dataDir, chatId, senderUnionId);
+        // A reply card's signed footer is informational chrome, not an explicit
+        // dispatch. Lark nevertheless turns its <at> into message.mentions[].
+        // Drop it before listeners, schedules and topic auto-start can turn that
+        // synthetic mention into a new session. Human senders never enter this
+        // branch, and a native body mention fails open in the detector.
+        if (isBotMentioned(larkAppId, message, senderOpenId) && isFooterOnlyBotCardMention(message)) {
+          logger.info(`[${larkAppId}] Ignoring bot card with only a signed reply-footer mention msg=${messageId.substring(0, 12)}`);
+          return primary ? { kind: 'ignored', reason: 'bot card contains only a reply-footer mention' } : undefined;
+        }
         // 机器人大厅：bot 消息只用于身份登记（上面已学 sender union / mentions
         // 自学），绝不当任务路由——平台 bot 会 @ 新 bot 教它 union，不吞掉的话
         // 接收 bot 会把这类消息当任务拉起会话在大厅里回话（实测）。只吞 bot 发送方：
@@ -9919,7 +9932,7 @@ export function createLarkEventDispatcherRuntime(
     if (wsClient) return wsClient;
     const connectionBot = getBot(larkAppId) as BotState | undefined;
     wsClient = startLarkConnection(larkAppId, larkAppSecret, eventDispatcher, brand, {
-      clientAssertion: connectionBot?.config.clientAssertion,
+      clientAssertion: runtimeOptions.clientAssertion ?? connectionBot?.config.clientAssertion,
       onReady: settlePrimaryTransportReady,
       onReconnecting: restartPrimaryTransportRecovery,
       onReconnected: settlePrimaryTransportReady,
@@ -10077,6 +10090,7 @@ export function startLarkEventDispatcher(
   handlers: EventHandlers,
   brand: Brand = 'feishu',
   durableInboxShadow?: DurableInboxStore,
+  clientAssertion?: LarkClientAssertionConfig,
 ): LarkConnection {
   return createLarkEventDispatcherRuntime(
     larkAppId,
@@ -10084,5 +10098,6 @@ export function startLarkEventDispatcher(
     handlers,
     brand,
     durableInboxShadow,
+    { clientAssertion },
   ).connect();
 }

@@ -81,6 +81,7 @@ import {
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
 } from './core/session-marker.js';
+import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
 import {
   CurrentTurnProvenanceError,
@@ -3620,6 +3621,9 @@ async function cmdStart(): Promise<void> {
       process.exit(1);
     }
   }
+  const deploymentPermit = !watchdogStart && !bootHookStart
+    ? await (await import('./cli/deployment-command.js')).verifyCurrentDeployment('start', join(PKG_ROOT, 'dist', 'cli.js'))
+    : undefined;
   ensureConfigDir();
   await (await import('./setup/feedback-storage.js')).configureFeedbackStorage(resolveDataDir());
   if (watchdogStart) {
@@ -3654,7 +3658,8 @@ async function cmdStart(): Promise<void> {
   const botsForCheck = await preflightConfiguredBotCredentials();
   // The boot hook marks itself so purely presentational waiting can be skipped
   // there (see startConfiguredFleet).
-  await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty });
+  await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
+    assertDeploymentCurrent: deploymentPermit?.assertCurrent });
 }
 
 async function cmdWatchdog(): Promise<void> {
@@ -3695,7 +3700,7 @@ async function preflightConfiguredBotCredentials() {
 
 async function startConfiguredFleet(
   botsForCheck: ReturnType<typeof loadBotsJson>,
-  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean } = {},
+  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void } = {},
 ): Promise<void> {
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
@@ -3708,6 +3713,7 @@ async function startConfiguredFleet(
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
+      options.assertDeploymentCurrent?.();
       // Re-check under the fleet mutation lock. This closes the race where an
       // operator runs `botmux stop` after the watchdog's initial cheap check but
       // before it reaches the actual spawn.
@@ -4105,6 +4111,8 @@ async function cmdRestart(): Promise<void> {
     console.error(`❌ ${initialValidation.message}`);
     process.exit(1);
   }
+  const deploymentPermit = await (await import('./cli/deployment-command.js'))
+    .verifyCurrentDeployment('restart', join(PKG_ROOT, 'dist', 'cli.js'));
   ensureConfigDir();
   clearWatchdogStopped(CONFIG_DIR);
   // Resolved BEFORE taking the fleet mutation lock so probing never stalls a
@@ -4116,6 +4124,7 @@ async function cmdRestart(): Promise<void> {
   const restartLoginShellPath = resolveFleetLoginShellPath();
   let restartedEmptyOnboarding = false;
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
+    deploymentPermit.assertCurrent();
     // Report recovery guidance before any live-fleet mutation. The locked
     // check below repeats against the exact generation used for restart.
     const botsBeforeRestart = loadBotsJson();
@@ -4143,6 +4152,7 @@ async function cmdRestart(): Promise<void> {
     cleanupStaleDaemonDescriptors();
 
     await withFileLock(BOTS_JSON_FILE, async () => {
+      deploymentPermit.assertCurrent();
       const restartBots = loadBotsJson();
       const lockedValidation = validateBotConfigEntries(restartBots);
       if (!lockedValidation.ok) {
@@ -9566,6 +9576,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               可用 --companion-secret-file <绝对路径> --companion-bot <appId> 开启封闭本机 Companion API
   stop        停止 daemon（默认不停止插件 service；--with-plugin 显式停止 mode=auto 的插件 service）
   restart     重启 daemon（同样接受 --companion-secret-file / --companion-bot；--with-plugin 显式先停再启动 auto service）
+  deployment identity|verify --json
+              查询构建身份或执行本机配置的部署前验证；必选测试失败时拒绝启动、重启或切换全局命令
   logs        查看/跟随 daemon 日志（--lines N, --bot <0-based-index|name|appId>, --no-follow 只打印不跟随）
   sandbox-network-policy check <JSON文件> | set <appId> <JSON文件> | clear <appId>
               配置 Linux 本地 PTY oncall 公网/内网目标 IP 策略，下个新会话生效
@@ -9584,6 +9596,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               获取当前 Web Dashboard 登录 URL（裸 \`dashboard\` 同义；没有则创建）
   dashboard rotate
               显式轮换 token，并打印新的登录 URL
+  token create|list|revoke
+              管理可吊销的细粒度 API Bearer Token（仅宿主终端；AI CLI 会话/沙箱内拒绝）
   device enroll|status|logout
               在宿主终端注册、查看或清除 desktop device 凭证（AI CLI 会话内拒绝）
   agy-accounts list|save|login|use|next|enable|disable|remove|clear-cooldown|auto-rotate|sync
@@ -17058,6 +17072,10 @@ async function cmdSend(
     // "获取群组中其他机器人和用户@当前机器人的消息"权限），不再走任何本地
     // 转发——botmux 历史上为绕过 Lark 不投递跨 bot 事件搞过 signal-file，
     // 那套已经在该权限上线后整体下线。
+    // Capture explicit --mention/--mention-back targets before prose expansion.
+    // If live bot membership is unavailable, these are the ids for which a
+    // footer-only fallback would otherwise report success without waking anyone.
+    const explicitMentionOpenIds = new Set(mentions.map(mention => mention.open_id));
     try {
       // --no-mention 显式不 @ 任何人：跳过正文 @BotName 的自动注入，否则正文里
       // 出现的 @名字 仍会被注入成 <at>，破坏 --no-mention 语义、还可能误触发对方
@@ -17096,8 +17114,54 @@ async function cmdSend(
     } catch { /* best-effort */ }
 
     const knownBotOpenIds = knownBotOpenIdsFromCrossRef(crossRef, botEntries, appId);
+    // Explicit --mention targets are executable dispatches and must render in
+    // the body even when the local cross-ref is incomplete. Read the live group
+    // bot membership exactly once: the same snapshot drives body placement and
+    // coordinator-topic filtering, so two disagreeing reads cannot drop a target.
+    const bodyBotOpenIds = new Set(knownBotOpenIds);
+    let liveBotOpenIds: string[] | undefined;
+    let liveBotMembershipError: unknown;
+    let liveBotMembershipFailed = false;
+    try {
+      const { listCurrentChatBotMembers } = await import('./im/lark/client.js');
+      liveBotOpenIds = (await listCurrentChatBotMembers(appId, targetChatId))
+        .map(bot => bot.openId).filter((id): id is string => Boolean(id));
+      for (const openId of liveBotOpenIds) bodyBotOpenIds.add(openId);
+    } catch (error) {
+      liveBotMembershipFailed = true;
+      liveBotMembershipError = error;
+    }
     const topicRoot = threadRootForReachability(reachabilityTarget);
     const coordinator = !!topicRoot && dispatchReg[topicRoot]?.orchAppId === appId && dispatchReg[topicRoot]?.targetChatId === targetChatId;
+    const dispatchTopicRoot = sendTarget.mode === 'thread' ? sendTarget.rootMessageId : undefined;
+    const dispatchDispatcherAppId = dispatchTopicRoot
+      && !sendInto && !sendTopLevel && !overrideChatId
+      ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
+      : undefined;
+    const unprovenExplicit = [...explicitMentionOpenIds].filter(openId =>
+      !knownBotOpenIds.has(openId)
+      && !(openId === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
+    if (unprovenExplicit.length > 0 && (dispatchDispatcherAppId || (coordinator && liveBotMembershipFailed))) {
+      // Live membership proves only that the target is SOME bot, never that it is
+      // NOT the dispatcher named by the signed binding. In a verified dispatch
+      // topic an unproven explicit target therefore fails before sending. The
+      // same rule protects coordinator topics when their live snapshot is absent.
+      const reason = liveBotMembershipFailed
+        ? ` 实时成员名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
+        : '';
+      console.error(
+        `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
+        + `（${unprovenExplicit.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
+        + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
+      );
+      process.exit(1);
+    }
+    if (liveBotMembershipFailed) {
+      // Outside coordinator/verified-dispatch topics an explicit target is
+      // intentional even when bot-ness is unknown. Keep it executable in the
+      // body rather than emitting a footer-only card the receiver suppresses.
+      for (const openId of unprovenExplicit) bodyBotOpenIds.add(openId);
+    }
     const allowedHumanOpenIds = new Set<string>();
     if (topicRoot && coordinator && !noMention) {
       try {
@@ -17109,12 +17173,11 @@ async function cmdSend(
       } catch { /* no readable active binding → keep the original scrub */ }
     }
     const topicMentions = await resolveCoordinatorTopicMentions({ silent: !!topicRoot && coordinator,
-      knownBotOpenIds, allowedHumanOpenIds, mentions, text, card: customCard,
-      listChatBotOpenIds: async () => {
-        // 只认飞书实时的群 Bot 成员接口：/introduce、/grant 记下的"观察到的 Bot"可能其实是真人。
-        const { listCurrentChatBotMembers } = await import('./im/lark/client.js');
-        return (await listCurrentChatBotMembers(appId, targetChatId)).map(bot => bot.openId).filter(Boolean);
-      } });
+      knownBotOpenIds: bodyBotOpenIds, allowedHumanOpenIds, mentions, text, card: customCard,
+      // Reuse the one snapshot above. If it failed, unresolved explicit targets
+      // already failed closed; raw card/text mentions still retain the original
+      // conservative coordinator filtering rather than issuing a second request.
+      listChatBotOpenIds: async () => liveBotOpenIds ?? [] });
     const droppedNotice = droppedTopicMentionsNotice(topicMentions.dropped, mentions);
     if (droppedNotice) console.error(droppedNotice);
 
@@ -17138,17 +17201,16 @@ async function cmdSend(
     //    this CLI never mints signing authority.
     // The binding is signed per root, so a root that verifies IS this topic: look
     // it up with the root the message actually lands on, never the session's.
-    const dispatchTopicRoot = sendTarget.mode === 'thread' ? sendTarget.rootMessageId : undefined;
-    const dispatchDispatcherAppId = dispatchTopicRoot
-      && !sendInto && !sendTopLevel && !overrideChatId
-      ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
-      : undefined;
     if (dispatchDispatcherAppId && dispatchTopicRoot) {
       const addressedMentions = withoutDispatchDispatcherAddressing({
         dispatcherAppId: dispatchDispatcherAppId,
         entries: botEntries, crossRef, selfAppId: appId,
         mentionIds: mentions.map(mention => mention.open_id),
-      });
+      }).filter(openId =>
+        // The current reply target is per-turn identity evidence independent of
+        // the learned cross-ref. Unless explicitly human, do not promote that
+        // possible dispatcher into a body @ inside the verified dispatch topic.
+        openId !== replyTargetSenderOpenId || replyTargetSenderIsBot === false);
       // 派单 Bot 在本话题里已有会话时照常寻址：@ 落到这个现有会话，不会另起无上下文会话。
       // 只在这条消息确实 @ 了派单 Bot 时才读会话，且读此刻的状态而不是前段的 allSessions
       // （那份快照读在图片上传等等待之前）
@@ -17199,6 +17261,24 @@ async function cmdSend(
       const inlineResult = applyInlineMentionsToCard(customCard, mentions);
       customCardUsedIds = inlineResult.usedIds;
       customCard = inlineResult.card;
+      // A known bot's explicit --mention is an executable dispatch, not footer
+      // chrome. Put any not already named in the prose at the start of the body;
+      // receivers can then distinguish it from an automatic reply's implicit
+      // footer recipient. Invalid custom-card shapes keep the old footer path,
+      // whose validation below still reports the schema error. Repeated
+      // --mention args for the same open_id render exactly one body @.
+      const bodyBotMentions = [...new Map(mentions
+        .filter(mention =>
+          bodyBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id))
+        .map(mention => [mention.open_id, mention] as const))
+        .values()];
+      const customBody = customCard.body as { elements?: unknown } | undefined;
+      if (bodyBotMentions.length > 0 && customCard.schema === '2.0' && Array.isArray(customBody?.elements)) {
+        const content = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
+        customCard = { ...customCard, body: { ...customBody,
+          elements: [{ tag: 'markdown', content }, ...customBody.elements as unknown[]] } };
+        for (const mention of bodyBotMentions) customCardUsedIds.add(mention.open_id);
+      }
       const mentionFooter = orderedFooterRecipients({
         sendTo: footerAddressing.sendTo,
         mentionIds: mentions.map(m => m.open_id),
@@ -17368,12 +17448,27 @@ async function cmdSend(
       const layoutHeader = replyLayout
         ? buildReplyLayoutHeader(replyLayout, layoutBody.heading, replyStyle)
         : undefined;
-      const { text: md, usedIds } = customCard
+      const inlineLayoutMentions = customCard
         ? { text: '', usedIds: customCardUsedIds }
         : applyInlineMentions(layoutBody.markdown, mentions);
-      // Non-inlined mentions are no longer dangled as a trailing @ block at the
-      // body bottom — they're consolidated onto the footer `发送给：` line below
-      // (human addressee first, then explicit targets). See orderedFooterRecipients.
+      // Dedupe by open_id (first occurrence wins) so repeated --mention args
+      // do not render the same bot @ twice in the body prefix.
+      const bodyBotMentions = customCard ? [] : [...new Map(mentions
+        .filter(mention =>
+          bodyBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
+        .map(mention => [mention.open_id, mention] as const))
+        .values()];
+      const bodyBotPrefix = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
+      const md = bodyBotPrefix
+        ? `${bodyBotPrefix}${inlineLayoutMentions.text ? ` ${inlineLayoutMentions.text}` : ''}`
+        : inlineLayoutMentions.text;
+      const usedIds = new Set(inlineLayoutMentions.usedIds);
+      for (const mention of bodyBotMentions) usedIds.add(mention.open_id);
+      // Explicit bot targets stay in the body; `usedIds` removes them from the
+      // footer whether they were named in prose or prefixed above. Human
+      // addressees retain the existing footer rendering.
+      // Non-inlined human mentions remain consolidated on the footer `发送给：`
+      // line below. See orderedFooterRecipients.
 
       // Resolve image placeholders into card elements. A single-index
       // `![alt](img:N)` inlines a full-width image; a grouped `![](img:0,1[,2…])`
@@ -17406,9 +17501,9 @@ async function cmdSend(
       // default botmux, '' → suppressed, else custom). Only attached to final
       // replies (or top-level broadcasts); interim sends (progress / auxiliary)
       // omit brand to avoid noisy repeated signatures across turns.
-      // All real mentions land on one footer line: human addressee first, then
-      // explicit @ targets (incl. handoff bots), then cc. Ids already inlined in
-      // the body prose are skipped. Top-level publish keeps sendTo empty.
+      // All remaining real mentions land on one footer line. Explicit bot
+      // targets were already rendered in the body above; human addressees and
+      // other non-inlined recipients keep the existing footer presentation.
       const footerRecipients = orderedFooterRecipients({
         sendTo: footerAddressing.sendTo,
         mentionIds: mentions.map(m => m.open_id),
@@ -19766,7 +19861,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       : full;
     const response = await dispatchRoute(DISPATCH_USER_DELIVERY_ROUTE,
       { rootId, chatId: targetChatId, content: delivery.content, visibleContent: delivery.visibleContent,
-        ...(delivery.completionProtocol ? { completionProtocol: delivery.completionProtocol } : {}),
+        ...(delivery.completionProtocol ? { completionProtocol: {
+          ...delivery.completionProtocol,
+          ...(rootId === intoRoot ? { reportRequiresExact: true } : {}),
+        } } : {}),
         targetAppIds: parsedBotApps.map(item => item.appId), hasLegacyBots: legacyBots.length > 0,
         ...(delegateScheduleCreate ? { delegateScheduleCreate: true } : {}),
         ...(suppressScheduleCreate ? { suppressScheduleCreate: true } : {}) });
@@ -20208,6 +20306,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   --into <root_id>       显式发进指定话题（覆盖默认落点）
   --top-level            显式发到当前群顶层（覆盖默认落点）
   --dispatch-root <id>   dispatch 注入的精确 seed；优先且不命中时 fail closed
+  --dispatch-kickoff <id>  派单约定中给出的本次派单消息 id；同话题再次派单后用于区分旧任务
   --recipient-root <id>  仅指定历史收件人来源根消息；校验失败不降级，不代替 --dispatch-root
   --delivery <mode>      relay（默认，仅回传来源会话；主编排不在线、会话已关闭或还没启动好、
                          派单目标已不在时，改为在当前派单话题可见发布并注明未送达原因）|
@@ -20249,6 +20348,13 @@ async function cmdReport(rest: string[]): Promise<void> {
   const explicitDispatchRoot = argValue(rest, '--dispatch-root')?.trim();
   if (explicitDispatchRoot && !/^om_[A-Za-z0-9_-]{1,128}$/.test(explicitDispatchRoot)) {
     console.error('--dispatch-root 必须是有效的 om_ 消息 id。');
+    process.exit(1);
+  }
+  const dispatchKickoffId = argValue(rest, '--dispatch-kickoff')?.trim();
+  if (flagPresentButValueMissing(rest, '--dispatch-kickoff') || (dispatchKickoffId !== undefined
+    && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(dispatchKickoffId) || !explicitDispatchRoot
+      || explicitInto || explicitTopLevel || legacyDispatch))) {
+    console.error('--dispatch-kickoff 需要有效的 om_ 派单消息 id，且必须与 --dispatch-root 一起使用。');
     process.exit(1);
   }
   if (rest.filter(arg => arg === '--recipient-root' || arg.startsWith('--recipient-root=')).length > 1) {
@@ -20579,7 +20685,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   // Resolve the registry and its target only inside the source daemon. Full fs
   // isolation may hide the registry entirely, while credential-only bwrap used
   // to let the CLI rewrite it. The daemon verifies the host-signed binding and
-  // exact live-turn route before forwarding. A 404 for an implicit candidate
+  // the exact live or accepted kickoff route before forwarding. A 404 for an implicit candidate
   // means this is an ordinary report and falls through to normal placement;
   // an explicit root, invalid signature, or any other failure stays fail-closed.
   if (!hasExplicitPlacement && dispatchRootCandidate) {
@@ -20592,6 +20698,7 @@ async function cmdReport(rest: string[]): Promise<void> {
         larkAppId: s.larkAppId,
         body: {
           ...reportRelayBase.body,
+          ...(dispatchKickoffId ? { dispatchKickoffId } : {}),
           ...(projectStatusRaw ? { status: projectStatusRaw } : {}),
           ...(projectProgressRaw !== undefined ? { progress: Number(projectProgressRaw) } : {}),
           ...(projectRemaining ? { remaining: projectRemaining } : {}),
@@ -20613,6 +20720,30 @@ async function cmdReport(rest: string[]): Promise<void> {
       process.exit(1);
     }
     const triggerBody: any = await response.json().catch(() => ({}));
+    const recordRelayedReportMarker = (receipt: Parameters<typeof recordSuccessfulReportMarker>[0]): void => {
+      // The marker suppresses the empty-final fallback for the turn that ran
+      // this report command. Two credit cases:
+      //  1. exact origin: the daemon's attributed report origin is the
+      //     executing turn itself (the live kickoff, a real cct_ card-click
+      //     turn, ...) — the original behavior, preserved for every turn shape;
+      //  2. inbound message follow-up: the report is attributed to an earlier
+      //     signed kickoff after a human om_/join_ follow-up or a resume, so
+      //     the executing follow-up turn still earns its own marker.
+      // Daemon-minted synthetic wakes (schedule:*, mlrp_turn_*, trg_*,
+      // workflow-event:*, background:*) whose historical origin differs from
+      // the executing turn satisfy neither branch and keep their own
+      // empty-final behavior.
+      const executingTurnId = reportContext?.turnId;
+      const origin = triggerBody?.reportOrigin;
+      const exactOrigin = reportContext?.sessionId === sid
+        && !!origin && origin.turnId === executingTurnId
+        && origin.dispatchAttempt === reportContext.dispatchAttempt;
+      const inboundFollowup = reportContext?.sessionId === sid
+        && !!executingTurnId && isInboundMessageTurnId(executingTurnId);
+      if (exactOrigin || inboundFollowup) {
+        recordSuccessfulReportMarker(receipt);
+      }
+    };
     if (response.status === 409 && triggerBody?.error === 'workflow_handoff_root') {
       // A workflow node's handoff: status / summary go to the run instead.
       await postWorkflowNodeReport({
@@ -20654,7 +20785,7 @@ async function cmdReport(rest: string[]): Promise<void> {
         process.exit(1);
       }
       const notice = describeReportRelayFallback(relayFallback);
-      recordSuccessfulReportMarker({
+      recordRelayedReportMarker({
         messageId: triggerBody.publishedMessageId,
         targetChatId: s.chatId,
         ...(typeof publicationTarget?.rootMessageId === 'string'
@@ -20696,7 +20827,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           console.error(JSON.stringify({ success: false, error: 'report_reply_receipt_incomplete' }));
           process.exit(1);
         }
-        recordSuccessfulReportMarker({ messageId: triggerBody.publishedMessageId,
+        recordRelayedReportMarker({ messageId: triggerBody.publishedMessageId,
           targetChatId: triggerBody.publicationTarget.chatId,
           targetRootMessageId: triggerBody.publicationTarget.rootMessageId,
           dispatchRootId: dispatchRootCandidate });
@@ -20706,7 +20837,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           messageTarget: triggerBody.publicationTarget, relayDelivered: false }));
         return;
       }
-      recordSuccessfulReportMarker({
+      recordRelayedReportMarker({
         ...(typeof triggerBody.publishedMessageId === 'string'
           ? { messageId: triggerBody.publishedMessageId }
           : {}),
@@ -24794,6 +24925,11 @@ switch (command) {
     process.stdout.write(`${JSON.stringify(botmuxCapabilities())}\n`);
     break;
   }
+  case 'deployment': {
+    const { cmdDeployment } = await import('./cli/deployment-command.js');
+    process.exitCode = await cmdDeployment(process.argv.slice(3), join(PKG_ROOT, 'dist', 'cli.js'));
+    break;
+  }
   case 'execution': {
     const { parseBackgroundExecutionArgs, launchBackgroundExecution, revokeBackgroundExecution } = await import('./cli/background-execution.js');
     const background = parseBackgroundExecutionArgs(process.argv.slice(3));
@@ -24977,6 +25113,18 @@ switch (command) {
     }
     break;
   }
+  case 'replicas': {
+    try {
+      const { runDurableReplicasCommand } = await import('./cli/durable-replicas.js');
+      process.exitCode = await runDurableReplicasCommand(process.argv.slice(3), {
+        isBlockedInSession: isolatedCliProcess() || isSessionScopedCliProcess(),
+      });
+    } catch (error) {
+      console.error(`botmux replicas: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 2;
+    }
+    break;
+  }
   case 'codex-instances': {
     const { runCodexInstancesCommand } = await import('./cli/codex-instances.js');
     await runCodexInstancesCommand(process.argv.slice(3));
@@ -25018,6 +25166,14 @@ switch (command) {
     break;
   }
   case 'dashboard': await cmdDashboard(process.argv.slice(3)); break;
+  case 'token': {
+    if (isolatedCliProcess() || isSessionScopedCliProcess()) {
+      throw new Error('沙箱/会话内禁止管理宿主 API Token');
+    }
+    const { runApiTokenCommand } = await import('./cli/api-token-command.js');
+    process.exitCode = await runApiTokenCommand(process.argv.slice(3));
+    break;
+  }
   case 'bind': {
     // `botmux bind <code>` — 把本机绑定到中心化平台
     const { cmdBind } = await import('./platform/bind.js');

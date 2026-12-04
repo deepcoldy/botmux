@@ -36,9 +36,13 @@ import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { config } from '../src/config.js';
 import { createDispatchReportBinding, dispatchReportBindingSecretPath } from '../src/core/dispatch-report-binding.js';
 import { loadOrCreateDashboardSecret } from '../src/dashboard/auth.js';
-import { RELAY_ORIGIN_CAPABILITY_BASENAME } from '../src/core/managed-origin-capability.js';
+import {
+  managedOriginCapabilityPath, RELAY_ORIGIN_CAPABILITY_BASENAME, replaceManagedOriginCapabilityFile,
+} from '../src/core/managed-origin-capability.js';
+import { hasBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
 import { UNDELIVERED_REPORT_RELAY_REASON_TEXT } from '../src/core/report-session-relay.js';
 import { deliverWithDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
+import { recordDispatchInputCommit } from '../src/core/dispatch.js';
 import { loadOrCreateDispatchReportBindingSecret } from '../src/core/dispatch-report-binding.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
@@ -91,14 +95,18 @@ afterEach(async () => {
 });
 
 /** Run the real CLI as the dispatched sub-bot would, inside its capability relay. */
-async function runReport(args: string[]) {
+async function runReport(args: string[], withTurnContext = false) {
   const home = join(sandbox, 'home');
   const relay = join(sandbox, 'relay');
   mkdirSync(home, { recursive: true });
   mkdirSync(relay, { recursive: true });
-  writeFileSync(join(relay, RELAY_ORIGIN_CAPABILITY_BASENAME), JSON.stringify({
-    token: CAP, turnId: 'turn-report', dispatchAttempt: 2,
-  }), { mode: 0o600 });
+  const origin = ds.managedTurnOrigin!;
+  const channelId = 'a'.repeat(64);
+  const capability = JSON.stringify({ sessionId: 'source', token: origin.capability,
+    turnId: origin.turnId, dispatchAttempt: origin.dispatchAttempt,
+    ...(withTurnContext ? { channelId } : {}) });
+  writeFileSync(join(relay, RELAY_ORIGIN_CAPABILITY_BASENAME), capability, { mode: 0o600 });
+  if (withTurnContext) replaceManagedOriginCapabilityFile(managedOriginCapabilityPath(data, 'source', channelId), capability);
   const botsConfig = join(sandbox, 'bots.json');
   writeFileSync(botsConfig, '[]');
   const cliSends = join(sandbox, 'cli-sends.json');
@@ -123,7 +131,8 @@ async function runReport(args: string[]) {
   const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done, reject) => {
     const child = spawnTsEvalWithRepoImports(script, {
       env: { ...env, HOME: home, USERPROFILE: home, SESSION_DATA_DIR: data, BOTS_CONFIG: botsConfig,
-        BOTMUX_SEND_RELAY: relay, BOTMUX_DAEMON_IPC_PORT: String(server.port) },
+        BOTMUX_SEND_RELAY: relay, BOTMUX_DAEMON_IPC_PORT: String(server.port),
+        ...(withTurnContext ? { BOTMUX_SESSION_ID: 'source', BOTMUX_ORIGIN_CHANNEL_ID: channelId } : {}) },
       stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
     });
     let stdout = '';
@@ -214,12 +223,64 @@ describe('botmux report relay fallback, CLI to daemon (#2262)', () => {
 
   // A dispatch kickoff into ROOT that this daemon posted and bound (the hidden
   // completion protocol record) — daemon-side proof that ROOT is a dispatch topic.
-  const bindKickoff = () => deliverWithDispatchTurnProtocol({
-    dataDir: data, secret: loadOrCreateDispatchReportBindingSecret(data),
-    sourceAppId: 'cli_lead', chatId: CHAT, rootId: ROOT, targetAppIds: [APP],
-    protocol: { dispatchRoot: ROOT, resultDelivery: 'relay', sameTopicSendEnabled: false },
-    send: async () => 'om_kickoff',
+  const bindKickoff = async (attempt?: number) => {
+    await deliverWithDispatchTurnProtocol({
+      dataDir: data, secret: loadOrCreateDispatchReportBindingSecret(data),
+      sourceAppId: 'cli_lead', chatId: CHAT, rootId: ROOT, targetAppIds: [APP],
+      protocol: { dispatchRoot: ROOT, resultDelivery: 'relay', sameTopicSendEnabled: false },
+      send: async () => 'om_kickoff',
+    });
+    ds.session.workerGeneration = 1;
+    expect(recordDispatchInputCommit(ds.session, 'om_kickoff', 1, undefined, attempt)).toBe(true);
+  };
+
+  it('credits the live kickoff for its publication but never credits an unrelated wake', async () => {
+    await bindKickoff(2);
+    ds.managedTurnOrigin = { capability: CAP, turnId: 'om_kickoff', dispatchAttempt: 2 };
+    const args = ['--dispatch-root', ROOT, '--dispatch-kickoff', 'om_kickoff', '--delivery', 'publish', 'Done'];
+    const live = await runReport(args, true);
+    expect(live.status, live.stderr).toBe(0);
+    const marker = { dataDir: data, sessionId: 'source', messageId: 'om_fallback' };
+    expect(hasBridgeReplyMarker({ ...marker, turnId: 'om_kickoff' })).toBe(true);
+
+    ds.managedTurnOrigin = { capability: 'b'.repeat(64), turnId: 'schedule:wake', dispatchAttempt: 1 };
+    const wake = await runReport(args, true);
+    expect(wake.status, wake.stderr).toBe(0);
+    expect(wake.output).toMatchObject({ publishedMessageId: 'om_fallback' });
+    expect(hasBridgeReplyMarker({ ...marker, turnId: 'schedule:wake' })).toBe(false);
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    expect(wake.cliWrites).toEqual([]);
   });
+
+  it('credits a human follow-up turn marker when its report is attributed to the original kickoff', async () => {
+    await bindKickoff(2);
+    // A real inbound human message opened follow-up turn F: the daemon's live
+    // origin is F, while signed dispatch attribution still names kickoff K.
+    ds.managedTurnOrigin = { capability: CAP, turnId: 'om_followup', dispatchAttempt: 1 };
+    const args = ['--dispatch-root', ROOT, '--dispatch-kickoff', 'om_kickoff', '--delivery', 'publish', 'Done'];
+    const followup = await runReport(args, true);
+    expect(followup.status, followup.stderr).toBe(0);
+    expect(followup.output).toMatchObject({ success: true, publishedMessageId: 'om_fallback' });
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    // The delivery marker must be credited to the executing follow-up turn F;
+    // otherwise the empty-final gate emits a spurious empty_completed notice.
+    expect(hasBridgeReplyMarker({ dataDir: data, sessionId: 'source', messageId: 'om_fallback', turnId: 'om_followup' })).toBe(true);
+    expect(hasBridgeReplyMarker({ dataDir: data, sessionId: 'source', messageId: 'om_fallback', turnId: 'om_kickoff' })).toBe(false);
+    expect(followup.cliWrites).toEqual([]);
+  }, 90_000);
+
+  it('keeps exact-origin marker credit for a real cct_ card-click turn', async () => {
+    // No signed kickoff record in this topic: the cct_ card-click turn is the
+    // live turn (a human click validated by the daemon) and the daemon
+    // attributes the report to that exact turn/attempt.
+    ds.managedTurnOrigin = { capability: CAP, turnId: 'cct_human_click', dispatchAttempt: 3 };
+    const args = ['--dispatch-root', ROOT, '--delivery', 'publish', 'Done'];
+    const click = await runReport(args, true);
+    expect(click.status, click.stderr).toBe(0);
+    expect(click.output).toMatchObject({ success: true, publishedMessageId: 'om_fallback' });
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    expect(hasBridgeReplyMarker({ dataDir: data, sessionId: 'source', messageId: 'om_fallback', turnId: 'cct_human_click' })).toBe(true);
+  }, 90_000);
 
   it('treats an auto-inferred root exactly like a named one: marked card in the dispatch topic', async () => {
     writeFileSync(join(data, 'orchestrate-dispatch.json'), '{}');

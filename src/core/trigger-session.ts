@@ -17,7 +17,7 @@ import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
 import { rememberExternalTriggerTurn, rememberTriggerTurn } from './turn-origin.js';
 import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-injection.js';
-import { plannedOpeningBackendType } from './opening-backend.js';
+import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
 import { withLarkTurnIdempotency } from './lark-turn-idempotency.js';
 import * as sessionStore from '../services/session-store.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
@@ -66,6 +66,10 @@ import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
+import { selectEntryAgent, type EntryAgent } from './entry-agent.js';
+import { resolveEntryAgent } from './resolve-entry-agent.js';
+import { sessionCliPathOverride } from './cli-selection-snapshot.js';
+import { entryCreationKey } from './thread-delivery-key.js';
 import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updateHeadlessSession } from '../services/headless-session-store.js';
 
 export interface TriggerSessionDeps {
@@ -78,6 +82,8 @@ export interface TriggerSessionDeps {
   /** Set by the signed webhook's dedicated host IPC route. */
   verifiedUserWebhook?: boolean;
   webhookCredentialProof?: string;
+  /** Supplied by the host-only connector dispatch route; read only when opening a session. */
+  connectorAgent?: EntryAgent;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -1175,7 +1181,7 @@ function buildExistingSessionContent(
   return buildFollowUpCliInput(prompt, ds.session.sessionId, {
     isAdoptMode: !!owner && !!ds.adoptedFrom,
     cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId,
-    cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? botCfg.cliPathOverride,
+    cliPathOverride: sessionCliPathOverride(ds.session, botCfg),
     locale: localeForBot(larkAppId),
     larkAppId,
     chatId,
@@ -1260,6 +1266,42 @@ async function triggerSessionTurnAdmitted(
     clearWebhookToolCredential(id);
     throw err;
   }
+}
+
+function resolveTriggerOpeningAgent(
+  rule: EntryAgent | undefined, chatId: string | undefined,
+  bot: ReturnType<typeof getBot>['config'], options: TriggerRequest['options'],
+) {
+  let cliLaunchSnapshot;
+  try {
+    const agent = rule && selectEntryAgent(rule, chatId);
+    if (agent) {
+      cliLaunchSnapshot = resolveEntryAgent(agent);
+      assertEntryAgentBackend(bot, cliLaunchSnapshot.cliId);
+    }
+  } catch (error) {
+    return { kind: 'invalid' as const, error: error instanceof Error ? error.message : String(error) };
+  }
+  const openingCliId = cliLaunchSnapshot?.cliId ?? bot.cliId;
+  const acceptsTaskOverride = allowsTaskModelOverride(openingCliId);
+  const defaultModel = cliLaunchSnapshot ? cliLaunchSnapshot.model ?? undefined : bot.model;
+  const defaultEffort = cliLaunchSnapshot ? cliLaunchSnapshot.reasoningEffort ?? undefined : bot.reasoningEffort;
+  const effectiveModel = typeof options?.model === 'string' && options.model.trim()
+    ? options.model.trim()
+    : defaultModel;
+  const effectiveReasoningEffort = options?.reasoningEffort ?? defaultEffort;
+  // The saved default pair passed config load; judge it by the same keep-rule
+  // (a Codex level on a model the table does not know is the launch check's).
+  const inheritedPair = effectiveModel === defaultModel && !options?.reasoningEffort;
+  if (acceptsTaskOverride && effectiveReasoningEffort
+      && openingCliId !== 'traex'
+      && !cliLaunchAcceptsReasoningEffort(openingCliId, effectiveModel, effectiveReasoningEffort, inheritedPair)) {
+    return {
+      kind: 'invalid' as const,
+      error: `模型 ${effectiveModel || '（Agent 默认模型）'} 不支持思考强度 ${effectiveReasoningEffort}`,
+    };
+  }
+  return { kind: 'ready' as const, openingCliId, cliLaunchSnapshot, acceptsTaskOverride };
 }
 
 async function dispatchSessionTurn(
@@ -2520,23 +2562,6 @@ async function dispatchSessionTurn(
     : resolvedWd;
 
   const bot = getBot(larkAppId);
-  const acceptsTaskOverride = allowsTaskModelOverride(bot.config.cliId);
-  const effectiveModel = typeof req.options?.model === 'string' && req.options.model.trim()
-    ? req.options.model.trim()
-    : bot.config.model;
-  const effectiveReasoningEffort = req.options?.reasoningEffort ?? bot.config.reasoningEffort;
-  // The bot's own saved pair passed config load; judge it by the same keep-rule
-  // (a Codex level on a model the table does not know is the launch check's).
-  const inheritedPair = effectiveModel === bot.config.model && !req.options?.reasoningEffort;
-  if (acceptsTaskOverride && effectiveReasoningEffort
-      && bot.config.cliId !== 'traex'
-      && !cliLaunchAcceptsReasoningEffort(bot.config.cliId, effectiveModel, effectiveReasoningEffort, inheritedPair)) {
-    return {
-      ok: false,
-      errorCode: 'bad_request',
-      error: `模型 ${effectiveModel || '（Agent 默认模型）'} 不支持思考强度 ${effectiveReasoningEffort}`,
-    };
-  }
   const chatMode: ChatMode = explicitChatMode ?? (httpVirtual
     ? 'group'
     : await getChatMode(larkAppId, chatId, { forceRefresh: true }));
@@ -2550,7 +2575,15 @@ async function dispatchSessionTurn(
     && !internal?.messageListenerRun
     && !httpVirtual
     && (opensExplicitTopic || externalEventOpensOwnTopic(chatMode, regularGroupMode));
+  const routingChatId = httpVirtual || chatMode === 'p2p' ? undefined : chatId;
+  // Single selections can be validated before posting a seed. Weighted rules must
+  // wait for ownership: a reply to that seed can open the topic first.
+  let seededOpening: ReturnType<typeof resolveTriggerOpeningAgent> | undefined;
   if (shouldOpenOwnTopic && topicMessage !== null) {
+    if (deps.connectorAgent?.kind !== 'weighted') {
+      seededOpening = resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
+      if (seededOpening.kind === 'invalid') return { ok: false, errorCode: 'bad_request', error: seededOpening.error };
+    }
     anchor = await sendMessage(larkAppId, chatId, topicMessage);
     scope = 'thread';
   }
@@ -2581,12 +2614,24 @@ async function dispatchSessionTurn(
   // before any post-registration await so resume can never pass its final
   // check and then have this trigger overwrite it.
   const key = sessionKey(anchor, larkAppId);
-  const claim = await withActiveSessionKeyLock(deps.activeSessions, key, () => {
+  const claimOwner = () => withActiveSessionKeyLock(deps.activeSessions, key, () => {
     const current = deps.activeSessions.get(key);
     if (current) return { kind: 'existing' as const, ds: current };
 
+    const opening = seededOpening ?? resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
+    if (opening.kind === 'invalid') return opening;
+    const { cliLaunchSnapshot, openingCliId, acceptsTaskOverride } = opening;
+    const triggerModelOverride = acceptsTaskOverride
+      && typeof req.options?.model === 'string'
+      && req.options.model.trim()
+      ? req.options.model.trim()
+      : undefined;
     const session = sessionStore.createSession(chatId, anchor, triggerTitle(req), 'group', undefined, {
       source: 'http', messageListenerRun: internal?.messageListenerRun,
+      cliLaunchSnapshot, entryAgentModel: triggerModelOverride,
+      webhookEntry: cliLaunchSnapshot && req.source.type === 'webhook' && req.source.connectorId
+        ? { connectorId: req.source.connectorId, groupChatId: routingChatId }
+        : undefined,
     });
     if (internal?.messageListenerAutoClose) session.messageListenerAutoClose = true;
     const now = Date.now();
@@ -2606,7 +2651,7 @@ async function dispatchSessionTurn(
     session.lastMessageAt = nowIso;
     session.workingDir = wd.workingDir;
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
-    session.cliId = bot.config.cliId;
+    session.cliId = openingCliId;
     // Per-turn model / reasoning-effort overrides follow the same explicit CLI
     // policy as schedules, independently of bot-level effort configuration.
     // A fold-in to an existing worker never reaches here.
@@ -2616,11 +2661,6 @@ async function dispatchSessionTurn(
     // persisted copy used to survive every later resume and outrank the bot's
     // configured model forever (see sessionAgentConfig). reasoningEffort stays
     // persisted with the session (unchanged by that PR).
-    const triggerModelOverride = acceptsTaskOverride
-      && typeof req.options?.model === 'string'
-      && req.options.model.trim()
-      ? req.options.model.trim()
-      : undefined;
     if (acceptsTaskOverride && req.options?.reasoningEffort) {
       session.reasoningEffort = req.options.reasoningEffort;
     }
@@ -2697,7 +2737,18 @@ async function dispatchSessionTurn(
     return { kind: 'created' as const, ds: newDs };
   });
 
+  // Human opening turns may be preparing their first session under this lock.
+  // Release both locks before dispatch or wait-for-output on the same topic.
+  const sharedWebhookAnchor = req.source.type === 'webhook' && !httpVirtual
+    && (deps.connectorAgent || bot.config.feishuMentionAgent);
+  const claim = sharedWebhookAnchor
+    ? await withActiveSessionKeyLock(deps.activeSessions, entryCreationKey(larkAppId, anchor), claimOwner)
+    : await claimOwner();
   if (claim.kind === 'existing') return deliverToExisting(claim.ds);
+  if (claim.kind === 'invalid') {
+    if (shouldOpenOwnTopic && topicMessage !== null) withdrawMessageBestEffort(anchor);
+    return { ok: false, errorCode: 'bad_request', error: claim.error };
+  }
   if (claim.kind === 'refused') {
     return {
       ok: false,
@@ -2875,7 +2926,7 @@ async function dispatchSessionTurn(
     promptInput = buildNewTopicCliInput(prompt,
       session.sessionId,
       triggerOpeningCliId,
-      session.cliLaunchSnapshot?.cliPathOverride ?? session.cliPathOverride ?? bot.config.cliPathOverride,
+      sessionCliPathOverride(session, bot.config),
       undefined,
       undefined,
       availableBots,
@@ -3267,7 +3318,7 @@ export async function triggerSessionTurn(
   deps: TriggerSessionDeps,
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
-  const result = await withBotTurnAdmission(
+  const admit = () => withBotTurnAdmission(
     deps.larkAppId,
     () => {
       if (req.runAs !== undefined && req.options?.turnIdempotencyKey && !req.options.asyncReturnSessionId) {
@@ -3293,6 +3344,13 @@ export async function triggerSessionTurn(
         }));
     },
   );
+  // Fresh async retries have different virtual chat IDs. Serialize by the
+  // durable lease key so a concurrent retry observes the winner before it
+  // chooses an Agent or creates a provisional session of its own.
+  const freshKey = req.options?.idempotencyKey?.trim();
+  const result = freshKey
+    ? await withActiveSessionKeyLock(deps.activeSessions, `\u0000fresh-trigger:${deps.larkAppId}:${freshKey}`, admit)
+    : await admit();
   // Echo the steer AUTHORIZATION at the single response chokepoint (the many
   // buildAsyncQueuedResponse sites stay untouched). Skip an idempotent REUSE:
   // nothing was dispatched on this call, so the echo must not claim it was.

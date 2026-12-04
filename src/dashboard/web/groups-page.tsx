@@ -1555,6 +1555,7 @@ function BotSettingsPane(props: {
         <GroupDefaultModelsRow
           chatId={chat.chatId} appId={member.larkAppId} botName={botName}
           cliId={member.agentCliId} botModel={member.agentModel} botEffort={member.agentReasoningEffort}
+          botServiceTier={member.agentServiceTier}
           models={member.defaultModels} disabled={props.disabled}
           onSaved={props.onSaved}
         />
