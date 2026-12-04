@@ -39916,7 +39916,7 @@ function handleBusyProbeSettleAbort(
 function probeBusyPatternIdle(
   source: string,
   be: SessionBackend,
-  opts: { requireReadyPattern?: boolean } = {},
+  opts: { requireReadyPattern?: boolean; quietDeferTakeover?: boolean } = {},
 ): boolean {
   if (traexQuestionHoldsIdle(source, be)) return false;
   if (idleDetector?.programStatusActive?.() && (idleDetector?.programStatusBlock?.() ?? null) !== null) {
@@ -39992,15 +39992,21 @@ function probeBusyPatternIdle(
             return ptyFresh || webFresh;
           };
           if (cursorActivityFresh(Date.now())) {
-            // A fresh-activity snapshot cannot be an idle boundary. The bare
-            // false return is enough for the periodic tick wrappers (they
-            // re-arm), but one-shot callers such as releaseFirstPromptTimeout
-            // interpret false as "the probe did not take over" and proceed to
-            // flush queued input. Arm the persistent retry chain here and
-            // report takeover so every caller keeps the input withheld until
-            // the quiet + revision-checked confirm window succeeds.
-            scheduleBusyPatternIdleProbe(source);
-            return true;
+            if (opts.quietDeferTakeover) {
+              // One-shot callers (the first-prompt timeout) have no tick
+              // wrapper to re-arm: start the persistent chain and report
+              // takeover so the caller's flush branch is skipped. This is a
+              // genuinely fresh chain, so schedule() resets the bounded
+              // fallback episode (correct for a new recovery context).
+              scheduleBusyPatternIdleProbe(source);
+              return true;
+            }
+            // Periodic/reattach tick callers re-arm their own loop on false
+            // via a direct setTimeout that does not re-enter schedule(), so
+            // the bounded fallback episode accumulates across quiet
+            // interludes instead of being reset by a handle-inferred
+            // "fresh schedule".
+            return false;
           }
           const confirmMs = typeof CURSOR_IDLE_PROBE_CONFIRM_MS === 'number' ? CURSOR_IDLE_PROBE_CONFIRM_MS : 300;
           if (confirmMs > 0) {
@@ -40182,12 +40188,11 @@ function scheduleReattachIdleProbe(source: string, be: SessionBackend): void {
   const tick = () => {
     reattachIdleProbeTimer = null;
     if (backend !== be || !awaitingFirstPrompt || isPromptReady) return;
-    // This reattach probe owns no retry loop of its own. probeBusyPatternIdle
-    // may defer without arming the persistent busy-pattern chain from this
-    // caller (e.g. the Cursor quiet gate on a fresh reattach redraw); re-arm
-    // until readiness or teardown so the reattach recovery edge is not lost to
-    // a single fresh-output snapshot.
-    const takenOver = probeBusyPatternIdle(source, be);
+    // This reattach probe owns no retry loop of its own. Busy-marker defers
+    // (probe returns false before the Cursor branch) re-arm this one-shot tick
+    // below; a Cursor quiet defer opts into takeover so the persistent busy
+    // chain owns the retry (and its fallback episode) from that point.
+    const takenOver = probeBusyPatternIdle(source, be, { quietDeferTakeover: true });
     if (!takenOver && !isPromptReady && backend === be && awaitingFirstPrompt) {
       reattachIdleProbeTimer = setTimeout(tick, IDLE_PROBE_INTERVAL_MS);
       reattachIdleProbeTimer.unref?.();
@@ -49229,7 +49234,7 @@ async function spawnCliBody(
         : 'First prompt timeout — enabling screen updates and flushing queued messages');
     if (backend && cliAdapter?.busyPattern) {
       if (deferPromptReadyWhileBusy(`${cliName()} first-prompt-timeout`, backend)
-        || probeBusyPatternIdle(`${cliName()} first-prompt-timeout`, backend, { requireReadyPattern: true })) return;
+        || probeBusyPatternIdle(`${cliName()} first-prompt-timeout`, backend, { requireReadyPattern: true, quietDeferTakeover: true })) return;
     }
     // For type-ahead adapters (Codex/CoCo/Claude/TraeX) the TUI is usually booted
     // enough to park input even if the idle detector hasn't fired yet. Directly

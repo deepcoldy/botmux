@@ -266,10 +266,14 @@ describe('terminal prompt-ready recovery', () => {
     scope.deferPromptReadyWhileBusy = () => false;
 
     // Mirror the timeout's guard block: `deferPromptReadyWhileBusy(...) ||
-    // probeBusyPatternIdle(..., { requireReadyPattern: true })`; the timeout
-    // only reaches flushPending when this expression is falsy.
+    // probeBusyPatternIdle(..., { requireReadyPattern: true,
+    // quietDeferTakeover: true })`; the timeout only reaches flushPending when
+    // this expression is falsy.
     const timeoutGuardTookOver = scope.deferPromptReadyWhileBusy('cursor first-prompt-timeout', scope.backend)
-      || scope.probeBusyPatternIdle('cursor first-prompt-timeout', scope.backend, { requireReadyPattern: true });
+      || scope.probeBusyPatternIdle('cursor first-prompt-timeout', scope.backend, {
+        requireReadyPattern: true,
+        quietDeferTakeover: true,
+      });
 
     expect(timeoutGuardTookOver).toBe(true); // quiet defer must be a takeover, not a fall-through
     expect(scope.flushPending).not.toHaveBeenCalled(); // the modeled timeout returns before its flush branch
@@ -283,6 +287,47 @@ describe('terminal prompt-ready recovery', () => {
     await vi.advanceTimersByTimeAsync(300);
     expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
     expect(scope.flushPending).not.toHaveBeenCalled();
+  });
+
+  it('does not reset the bounded fallback episode when a periodic tick quiet-defers', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.lastPtyOutputAtMs = Date.now(); // fresh activity -> quiet gate on the first tick
+    const resetSpy = vi.spyOn(scope.busyReadyFallbackGate, 'reset');
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit'); // the initial fresh schedule resets once
+    resetSpy.mockClear();
+
+    await vi.advanceTimersByTimeAsync(500); // periodic tick -> quiet defer -> false -> tick self-rearm
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    // R5 regression: the quiet handoff re-entered schedule() and reset the
+    // fallback episode via handle-inferred "continuing=false". The periodic
+    // tick's own re-arm must preserve episode continuity.
+    expect(resetSpy).not.toHaveBeenCalled();
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
+  });
+
+  it('resets the bounded fallback episode when a one-shot caller opts into quiet takeover', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.lastPtyOutputAtMs = Date.now();
+    const resetSpy = vi.spyOn(scope.busyReadyFallbackGate, 'reset');
+
+    const tookOver = scope.probeBusyPatternIdle('cursor first-prompt-timeout', scope.backend, {
+      requireReadyPattern: true,
+      quietDeferTakeover: true,
+    });
+
+    expect(tookOver).toBe(true);
+    // The takeover starts a genuinely fresh persistent chain; its schedule
+    // resets the bounded episode (the complementary fresh-episode semantics).
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
   });
 
   it('contains a publication throw inside the Cursor confirm timer and re-arms', async () => {
