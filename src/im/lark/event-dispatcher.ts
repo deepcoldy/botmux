@@ -163,7 +163,7 @@ import {
   isLarkFrequencyLimited,
   PrimaryRecoveryPacer,
 } from './primary-recovery-pacer.js';
-import { BotLoopBreaker, botLoopKey } from '../../services/bot-loop-breaker.js';
+import { BOT_LOOP_WINDOW_MS, BotLoopBreaker, botLoopKey, resolveBotLoopLimit } from '../../services/bot-loop-breaker.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -7443,10 +7443,21 @@ export function createLarkEventDispatcherRuntime(
         // 接收端熔断（放在授权闸门之后：只有真正会唤醒本 Bot 的消息计数，未授权/黑名单 Bot 耗不掉额度）：同一话题自上次真人发言以来，30 分钟内点名本 Bot 的 Bot 消息超过上限就丢弃。
         if (!substituteTrigger && !data.__durableRecovery && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)) {
           let admitted = true;
-          try { admitted = BotLoopBreaker.open(config.session.dataDir, larkAppId).admitBotMessage(botLoopKey(chatId, message.root_id), messageId); }
+          let notify = false;
+          try {
+            const breaker = BotLoopBreaker.open(config.session.dataDir, larkAppId);
+            const key = botLoopKey(chatId, message.root_id);
+            admitted = breaker.admitBotMessage(key, messageId);
+            // 先落盘再发提示：发送失败宁可这个窗口少一次提示，也不重复刷屏。多副本 primary 不发提示。
+            notify = !admitted && !primary && breaker.claimDropNotice(key);
+          }
           catch (err) { logger.warn(`[bot-loop:${larkAppId}] breaker unavailable: ${err}`); }
           if (!admitted) {
             logger.warn(`[bot-loop:${larkAppId}] dropped bot message ${messageId.substring(0, 12)} in ${chatId.substring(0, 12)}/${String(message.root_id ?? '-').substring(0, 12)}: too many bot-to-bot turns since the last human message`);
+            if (notify) {
+              const notice = t('bot_loop.dropped_notice', { limit: resolveBotLoopLimit(), minutes: BOT_LOOP_WINDOW_MS / 60_000 }, localeForBot(larkAppId));
+              void replyMessage(larkAppId, messageId, notice).catch(err => logger.warn(`[bot-loop:${larkAppId}] drop notice failed: ${err}`));
+            }
             return;
           }
         }
