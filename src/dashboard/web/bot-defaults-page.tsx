@@ -166,7 +166,7 @@ import {
   MAX_GRANT_QUOTA,
 } from '../../services/grant-policy.js';
 import { BOT_DESCRIPTION_MAX_CHARS, normalizeBotDescriptions } from '../../services/bot-description-schema.js';
-import { CODEX_REASONING_EFFORTS, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
+import { CODEX_COMMON_REASONING_EFFORTS, CODEX_REASONING_EFFORTS, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
 import { lookupCliSelection } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
@@ -4390,7 +4390,22 @@ export function BotAgentSection(props: {
   // draft may have come from a pinned-model round trip and still need clearing.
   const preserveSavedDefaultEffort = !modelName && (bot.model ?? '').trim() === ''
     && reasoningEffort === (bot.reasoningEffort ?? '');
-  const effectiveReasoningEffort = !modelName && !preserveSavedDefaultEffort
+  // Sync follow-up (#4518 × #4092): a custom launcher moving from a pinned model
+  // back to the CLI default (empty model) has reasoningEffortOptions=[] by
+  // construction — the per-model catalogue has no entry for the empty model and
+  // an unconfirmed probe adds no evidence. The #4092 empty-options clear must not
+  // erase an unchanged saved common level here: the server keep-rule
+  // (cliModelMayKeepReasoningEffort for an empty Codex model = the common four)
+  // retains it and the worker launch gate makes the final call. Above-common
+  // model-specific levels and newly drafted efforts still take the #4092 clear.
+  const preserveSavedCustomLauncherDefaultEffort = !modelName
+    && customLauncherMode
+    && isCodexReasoningEffort(reasoningEffort)
+    && reasoningEffort === (bot.reasoningEffort ?? '')
+    && CODEX_COMMON_REASONING_EFFORTS.includes(reasoningEffort);
+  const preserveUnchangedSavedEffort = preserveSavedDefaultEffort
+    || preserveSavedCustomLauncherDefaultEffort;
+  const effectiveReasoningEffort = !modelName && !preserveUnchangedSavedEffort
     && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
     ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(

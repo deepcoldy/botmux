@@ -476,6 +476,88 @@ describe('BotAgentSection 主模型选择器', () => {
       storedEffort: stored().reasoningEffort,
     }).toEqual({ displayedEffort: '', requestedEffort: '', saveStatus: 200, storedEffort: undefined });
   });
+
+  it('自定义启动器从固定模型切回 CLI 默认并编辑命令时，保留未修改的已存 common 思考强度', async () => {
+    // Sync 回归（#4518 × #4092 语义交界）：固定模型 old-model + 已存 high，
+    // 用户切到「跟随 CLI 默认」(model='') 并编辑自定义启动命令，effort 未改动；
+    // 新启动器目录未确认时自定义启动器 options 为空，#4092 的 effective 清空
+    // 不得把这个已保存且服务端 keep-rule 会保留的 common 档位当成不支持证据。
+    dir = mkdtempSync(join(tmpdir(), 'dashboard-model-default-'));
+    configPath = join(dir, 'bots.json');
+    const oldLauncher = join(dir, 'old-codex-launcher');
+    const newLauncher = join(dir, 'new-codex-launcher');
+    writeFileSync(oldLauncher, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(newLauncher, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    vi.stubEnv('BOTS_CONFIG', configPath);
+    writeFileSync(configPath, JSON.stringify([
+      {
+        larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex',
+        wrapperCli: JSON.stringify(oldLauncher),
+        model: PINNED_MODEL, reasoningEffort: 'high',
+      },
+    ]));
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId(appId);
+    server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+    let finishSave: ((result: { status: number; body: unknown }) => void) | undefined;
+    vi.stubGlobal('fetch', (async (url, init) => {
+      const path = String(url);
+      if (path === `/api/bots/${appId}/agent` && init?.method === 'PUT') {
+        agentSaveBodies.push(JSON.parse(String(init.body)));
+        const response = await originalFetch(`${base}/api/bot-agent`, init);
+        finishSave?.({ status: response.status, body: await response.clone().json() });
+        return response;
+      }
+      if (path.startsWith('/api/cli-options/models?')) {
+        return new Response(JSON.stringify({ models: [], source: 'static', capabilityStatus: 'unconfirmed' }));
+      }
+      if (path.startsWith('/api/cli-options/availability?')) {
+        return new Response(JSON.stringify({ status: 'available' }));
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    }) as typeof fetch);
+    await renderStored({ localLauncherConfigSupported: true });
+
+    expect(modelMenu().props.label).toBe(PINNED_MODEL);
+    const effortField = () => renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' });
+    expect(effortField().props.value).toBe('high');
+
+    act(() => {
+      renderer!.root.findByProps({ 'data-input': 'agentLauncherCommand' }).props.onChange({
+        currentTarget: { value: `"${newLauncher}"` },
+      });
+    });
+    act(() => modelMenu().props.onChange(''));
+    const displayedEffort = effortField().props.value;
+    expect(modelMenu().props.label).toBe(FOLLOW_CLI_DEFAULT);
+
+    const completed = new Promise<{ status: number; body: unknown }>(resolve => { finishSave = resolve; });
+    let saveStatus = 0;
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+      saveStatus = (await completed).status;
+    });
+    expect(agentSaveBodies).toHaveLength(1);
+    expect(agentSaveBodies[0]!.wrapperCli).toContain('new-codex-launcher');
+    expect({
+      displayedEffort,
+      requestedModel: agentSaveBodies[0]!.model,
+      requestedEffort: agentSaveBodies[0]!.reasoningEffort,
+      saveStatus,
+      storedEffort: stored().reasoningEffort,
+      storedModel: stored().model,
+      storedWrapper: String(stored().wrapperCli),
+    }).toEqual({
+      displayedEffort: 'high',
+      requestedModel: '',
+      requestedEffort: 'high',
+      saveStatus: 200,
+      storedEffort: 'high',
+      storedModel: undefined,
+      storedWrapper: expect.stringContaining('new-codex-launcher'),
+    });
+  });
 });
 
 describe('BotOnboardingDialog 模型选择器', () => {
