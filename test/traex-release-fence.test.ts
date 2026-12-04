@@ -277,38 +277,39 @@ describe.skipIf(process.platform === 'win32')('TRAE release settlement fence', (
     expect(onReleased).not.toHaveBeenCalled();
   });
 
-  it('repairs a missing legacy barrier after a double-fault release and converges', async () => {
-    // P2 regression: mirror-first delete succeeds, primary removal fails, and the
-    // rollback mirror restore also fails. The next release must detect the
-    // primary-only drift, republish the legacy blocker, and only then remove.
+  it('restores the legacy barrier inside the same locked call after a transient rollback fault', async () => {
+    // R4 regression for the first-failure window: mirror-first delete succeeds,
+    // primary removal fails, and the first rollback mirror write fails too. The
+    // SAME release call must keep retrying the rollback inside its dual-lock
+    // critical section, restore the complete legacy barrier, and only then
+    // surface the original primary error and unlock.
+    vi.useRealTimers(); // the in-lock rollback backoff uses real timers on both runners
     const domain = await fixture(true);
     const actual = atomicWrite.atomicWriteFileSync;
     let primaryRemovalFaults = 1;
-    let rollbackMirrorFaults = 1;
+    let rollbackFaults = 1;
     const fault = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
       const rows = JSON.parse(String(data)).occupants as Array<{ occupantId: string }>;
       if (path === domain.registryPath && !rows.some(row => row.occupantId === 'subject') && primaryRemovalFaults > 0) {
         primaryRemovalFaults -= 1;
         throw Error('injected primary removal failure');
       }
-      if (path === domain.legacyRegistryPath && rows.some(row => row.occupantId === '.botmux-relocated:subject') && rollbackMirrorFaults > 0) {
-        rollbackMirrorFaults -= 1;
+      if (path === domain.legacyRegistryPath && rows.some(row => row.occupantId === '.botmux-relocated:subject') && rollbackFaults > 0) {
+        rollbackFaults -= 1;
         throw Error('injected mirror rollback failure');
       }
       return actual(path, data, options);
     });
     const onReleased = vi.fn();
     const options = { requireCliGone: true, isCurrent: () => true, onReleased };
-    await expect(releaseTraexRuntime(domain, 'subject', options)).rejects.toThrow('rollback could not restore');
+    await expect(releaseTraexRuntime(domain, 'subject', options)).rejects.toThrow('injected primary removal failure');
     expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'subject')).toBe(true);
-    expect(mirrorIds(domain)).not.toContain('.botmux-relocated:subject');
+    // The barrier was restored before the call unlocked.
+    expect(mirrorIds(domain)).toContain('.botmux-relocated:subject');
     expect(onReleased).not.toHaveBeenCalled();
     fault.mockRestore();
 
-    // The retry repairs the drifted legacy mirror and reports "not removed yet"
-    // so the caller re-enters and performs the actual removal.
-    expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(false);
-    expect(mirrorIds(domain)).toContain('.botmux-relocated:subject');
+    // With the barrier present, the next call performs the actual removal.
     expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(true);
     expect(onReleased).toHaveBeenCalledTimes(1);
     expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'subject')).toBe(false);
@@ -317,27 +318,48 @@ describe.skipIf(process.platform === 'win32')('TRAE release settlement fence', (
     expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'peer')).toBe(true);
   });
 
-  it('stays fail-closed on retries while the legacy barrier cannot be repaired', async () => {
+  it('holds the legacy lock and stays fail-closed while rollback cannot restore the barrier', async () => {
+    // Persistent rollback fault: the in-call retry loop keeps the dual locks
+    // held for its whole repair window, so an old-protocol lock taker cannot
+    // enter the legacy registry mid-call. The call eventually rejects (never
+    // reports success); after it unlocks, a fresh legacy lock is acquirable and
+    // subsequent drift-repair retries stay non-success while the fault persists.
+    vi.useRealTimers();
     const domain = await fixture(true);
     const actual = atomicWrite.atomicWriteFileSync;
+    const rollbackAttempted = deferred();
+    let rollbackAttempts = 0;
     const fault = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
       const rows = JSON.parse(String(data)).occupants as Array<{ occupantId: string }>;
       if (path === domain.registryPath && !rows.some(row => row.occupantId === 'subject')) {
         throw Error('injected primary removal failure');
       }
       if (path === domain.legacyRegistryPath && rows.some(row => row.occupantId === '.botmux-relocated:subject')) {
+        rollbackAttempts += 1;
+        if (rollbackAttempts === 1) rollbackAttempted.resolve();
         throw Error('injected persistent mirror rollback failure');
       }
       return actual(path, data, options);
     });
     const onReleased = vi.fn();
     const options = { requireCliGone: true, isCurrent: () => true, onReleased };
-    await expect(releaseTraexRuntime(domain, 'subject', options)).rejects.toThrow('rollback could not restore');
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      // Drift repair cannot publish the barrier: every retry stays non-success.
-      expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(false);
-    }
+    const releasePromise = releaseTraexRuntime(domain, 'subject', options);
+    await rollbackAttempted.promise;
+    // The release call is still inside its locked rollback-retry window.
+    const lockProbe = await fileLock.withExclusiveFileLockAsync(domain.legacyLockPath, 500, async () => true);
+    expect(lockProbe.acquired).toBe(false);
+
+    await expect(releasePromise).rejects.toThrow('rollback could not restore');
     expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'subject')).toBe(true);
+    expect(onReleased).not.toHaveBeenCalled();
+
+    // Locks are released after the call: a fresh legacy lock acquisition succeeds.
+    const afterLock = await fileLock.withExclusiveFileLockAsync(domain.legacyLockPath, 1000, async () => true);
+    expect(afterLock.acquired).toBe(true);
+
+    // Subsequent unlocked calls hit drift repair and stay non-success while the
+    // rollback write fault persists.
+    expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(false);
     expect(onReleased).not.toHaveBeenCalled();
     fault.mockRestore();
   });
