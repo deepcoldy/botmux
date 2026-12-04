@@ -2738,6 +2738,7 @@ export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchB
   const tr = useT();
   const initial = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
   const [enabled, setEnabled] = useState(initial.enabled === true);
+  const [relatedTopicsHint, setRelatedTopicsHint] = useState(initial.relatedTopicsHint === true);
   const [optionsCommand, setOptionsCommand] = useState(initial.optionsCommand);
   const [submitCommand, setSubmitCommand] = useState(initial.submitCommand);
   const [timeoutMs, setTimeoutMs] = useState(String(initial.timeoutMs ?? 5000));
@@ -2747,6 +2748,7 @@ export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchB
   useEffect(() => {
     const next = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
     setEnabled(next.enabled === true);
+    setRelatedTopicsHint(next.relatedTopicsHint === true);
     setOptionsCommand(next.optionsCommand);
     setSubmitCommand(next.submitCommand);
     setTimeoutMs(String(next.timeoutMs ?? 5000));
@@ -2759,7 +2761,7 @@ export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchB
       setStatus({ text: `✗ ${tr('botDefaults.sessionTagInvalid')}` });
       return;
     }
-    const payload = { enabled, optionsCommand: optionsCommand.trim(), submitCommand: submitCommand.trim(), timeoutMs: timeout };
+    const payload = { enabled, relatedTopicsHint, optionsCommand: optionsCommand.trim(), submitCommand: submitCommand.trim(), timeoutMs: timeout };
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/session-tag`, payload),
       setStatus,
@@ -2776,6 +2778,7 @@ export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchB
       <div className="bd-row"><label><span>{tr('botDefaults.sessionTagOptionsCommand')}</span><input type="text" data-input="sessionTagOptionsCommand" value={optionsCommand} disabled={busy} onChange={event => setOptionsCommand(event.currentTarget.value)} /></label></div>
       <div className="bd-row"><label><span>{tr('botDefaults.sessionTagSubmitCommand')}</span><input type="text" data-input="sessionTagSubmitCommand" value={submitCommand} disabled={busy} onChange={event => setSubmitCommand(event.currentTarget.value)} /></label></div>
       <div className="bd-row"><label><span>{tr('botDefaults.sessionTagTimeout')}</span><input type="number" min={1} max={60000} step={1} data-input="sessionTagTimeout" value={timeoutMs} disabled={busy} onChange={event => setTimeoutMs(event.currentTarget.value)} /></label></div>
+      <ToggleRow checked={relatedTopicsHint} disabled={busy || !enabled} dataAction="toggle-session-related-topics" title={tr('botDefaults.sessionTagRelatedTopics')} help={tr('botDefaults.sessionTagRelatedTopicsHelp')} onChange={setRelatedTopicsHint} />
       <div className="actions">
         <button type="button" className="primary" data-action="save-session-tag" disabled={busy} onClick={() => void save()}>{tr('botDefaults.sessionTagSave')}</button>
         <StatusSpan status={status} attr={{ 'data-session-tag-status': '' }} />
