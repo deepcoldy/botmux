@@ -122,7 +122,7 @@ import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drai
 import type { DaemonSession } from '../src/core/types.js';
 import type { ExecutableIdentity } from '../src/services/cli-install-identity.js';
 import { readRunningExeIdentity, resolveInstallIdentity } from '../src/services/cli-install-identity.js';
-import { observeTraexInstall, __testOnly_resetTraexInstallWatch } from '../src/services/traex-install-watch.js';
+import { observeTraexInstall, verifyReattachedTraexSnapshotFresh, __testOnly_resetTraexInstallWatch } from '../src/services/traex-install-watch.js';
 import { isTraexProcess } from '../src/core/traex-leaf-pid.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
@@ -1122,6 +1122,214 @@ describe('launch provenance', () => {
     writeFileSync(manifestPath, validManifest);
     __testOnly_runPendingSuspendIfSettled(ds);
     await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
+  });
+
+  it('rejects malformed optional manifest hashes even when the combo is recomputed without them', async () => {
+    const fixture = await snapshotUpgrade();
+    fixture.select(join(fixture.releaseA, 'traex'));
+    const manifestPath = join(dirname(fixture.snapshotPath), 'manifest.json');
+    const base = JSON.parse(readFileSync(manifestPath, 'utf8')) as any;
+
+    // Strict shape guard at the unit seam.
+    expect(snapshotModule.traexManifestComboIsConsistent(base)).toBe(true);
+    expect(snapshotModule.traexManifestComboIsConsistent({
+      ...base, helper: { ...base.helper, sha256: '' },
+    })).toBe(false);
+    expect(snapshotModule.traexManifestComboIsConsistent({ ...base, helper: null })).toBe(false);
+    expect(snapshotModule.traexManifestComboIsConsistent({
+      ...base, installation: { ...base.installation, sha256: 'not-a-hash' },
+    })).toBe(false);
+    expect(snapshotModule.traexManifestComboIsConsistent({
+      ...base, traex: { ...base.traex, sha256: '0'.repeat(63) },
+    })).toBe(false);
+
+    // End-to-end bypass attempt: empty helper hash + combo recomputed under the
+    // omitted-helper layout must still be rejected as unknown.
+    const tampered = JSON.parse(JSON.stringify(base));
+    tampered.helper.sha256 = '';
+    tampered.comboKey = snapshotModule.comboKeyFromHashes({
+      traex: tampered.traex.sha256,
+      installation: tampered.installation.sha256,
+    });
+    writeFileSync(manifestPath, JSON.stringify(tampered));
+    const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const worker = ds.worker as any;
+    expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+    expect(ds.pendingSuspendReason).toBeUndefined();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+
+    // Restoring the valid manifest makes the same observer accept the A content.
+    writeFileSync(manifestPath, JSON.stringify(base));
+    await finishSnapshotContentCheck(ds);
+    expect(observeTraexInstall(ds, 'traex').state).toBe('current');
+  });
+
+  it('does not let an older out-of-order fresh proof overwrite a newer rollback proof', async () => {
+    const fixture = await snapshotUpgrade();
+    const fixed = new Date('2026-01-02T03:04:05.000Z');
+    const selected = [
+      ['traex', 'traex-a'],
+      ['traex-code-mode-host', 'helper-a'],
+      ['trae-installation.json', JSON.stringify({ version: 'a' })],
+    ] as const;
+    const releaseB = dirname(fixture.install.path);
+    for (const [name] of selected) utimesSync(join(releaseB, name), fixed, fixed);
+    const signatureBefore = snapshotModule.traexReleaseSignature(releaseB, join(releaseB, 'traex'));
+    const first = makeDs({ lastScreenStatus: 'working', localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const second = makeDs({ lastScreenStatus: 'working', localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const firstWorker = first.worker as any;
+    const secondWorker = second.worker as any;
+    await finishSnapshotContentCheck(first);
+    expect(sweepTraexInstallChanges([first, second], { cliId: 'traex' })).toBe(2);
+
+    const capture = snapshotModule.captureTraexReleaseIdentity;
+    let releaseOld!: () => void;
+    let capturedOld!: () => void;
+    let freshCalls = 0;
+    const gate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const captured = new Promise<void>(resolve => { capturedOld = resolve; });
+    const spy = vi.spyOn(snapshotModule, 'captureTraexReleaseIdentity').mockImplementation(async (...args: any[]) => {
+      const content = await capture(...args);
+      if (args[2]?.skipCache && ++freshCalls === 1) {
+        capturedOld();
+        await gate;
+      }
+      return content;
+    });
+    try {
+      first.lastScreenStatus = 'idle';
+      __testOnly_runPendingSuspendIfSettled(first);
+      await captured;
+      // Stat-preserving rollback B -> A while the first fresh capture is held.
+      for (const [name, bytes] of selected) {
+        const path = join(releaseB, name);
+        writeFileSync(path, bytes);
+        utimesSync(path, fixed, fixed);
+      }
+      expect(snapshotModule.traexReleaseSignature(releaseB, join(releaseB, 'traex'))).toBe(signatureBefore);
+
+      second.lastScreenStatus = 'idle';
+      __testOnly_runPendingSuspendIfSettled(second);
+      await vi.waitFor(() => expect(second.pendingSuspendReason).toBeUndefined(), { timeout: 15_000 });
+      expect(secondWorker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+      expect(freshCalls).toBe(2);
+
+      releaseOld();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      // The stale first proof must not suspend its worker and its claim survives.
+      expect(firstWorker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+      expect(first.worker).toBe(firstWorker);
+      expect(first.pendingSuspendReason).toBe('cli_install_changed');
+
+      // Recovery: a fresh proof after the rewrite settled reads A and cancels.
+      spy.mockRestore();
+      __testOnly_runPendingSuspendIfSettled(first);
+      await vi.waitFor(() => expect(first.pendingSuspendReason).toBeUndefined(), { timeout: 15_000 });
+      expect(firstWorker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    } finally {
+      releaseOld();
+      spy.mockRestore();
+    }
+  });
+
+  it('fails closed when the selected install is rewritten during the fresh capture window', async () => {
+    const fixture = await snapshotUpgrade();
+    const fixed = new Date('2026-01-02T03:04:05.000Z');
+    const selected = [
+      ['traex', 'traex-a'],
+      ['traex-code-mode-host', 'helper-a'],
+      ['trae-installation.json', JSON.stringify({ version: 'a' })],
+    ] as const;
+    const releaseB = dirname(fixture.install.path);
+    for (const [name] of selected) utimesSync(join(releaseB, name), fixed, fixed);
+    const signatureBefore = snapshotModule.traexReleaseSignature(releaseB, join(releaseB, 'traex'));
+    const stampBefore = snapshotModule.traexReleaseStabilityStamp(releaseB, join(releaseB, 'traex'));
+    const ds = makeDs({ lastScreenStatus: 'working', localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const worker = ds.worker as any;
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+
+    const capture = snapshotModule.captureTraexReleaseIdentity;
+    let releaseFresh!: () => void;
+    let capturedFresh!: () => void;
+    const gate = new Promise<void>(resolve => { releaseFresh = resolve; });
+    const captured = new Promise<void>(resolve => { capturedFresh = resolve; });
+    let gated = false;
+    const spy = vi.spyOn(snapshotModule, 'captureTraexReleaseIdentity').mockImplementation(async (...args: any[]) => {
+      const content = await capture(...args);
+      if (args[2]?.skipCache && !gated) {
+        gated = true;
+        capturedFresh();
+        await gate;
+      }
+      return content;
+    });
+    try {
+      ds.lastScreenStatus = 'idle';
+      __testOnly_runPendingSuspendIfSettled(ds);
+      await captured;
+      // Rewrite during the held capture; mtime-only signature stays equal but
+      // the ctime-bearing stability stamp must move.
+      for (const [name, bytes] of selected) {
+        const path = join(releaseB, name);
+        writeFileSync(path, bytes);
+        utimesSync(path, fixed, fixed);
+      }
+      expect(snapshotModule.traexReleaseSignature(releaseB, join(releaseB, 'traex'))).toBe(signatureBefore);
+      expect(snapshotModule.traexReleaseStabilityStamp(releaseB, join(releaseB, 'traex'))).not.toBe(stampBefore);
+
+      releaseFresh();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+      expect(ds.worker).toBe(worker);
+      expect(ds.pendingSuspendReason).toBe('cli_install_changed');
+
+      // Recovery once the rewrite is stable: the next fresh proof reads A and
+      // cancels the claim instead of stranding it.
+      spy.mockRestore();
+      __testOnly_runPendingSuspendIfSettled(ds);
+      await vi.waitFor(() => expect(ds.pendingSuspendReason).toBeUndefined(), { timeout: 15_000 });
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    } finally {
+      releaseFresh();
+      spy.mockRestore();
+    }
+  });
+
+  it('binds concurrent fresh proofs to per-install generations: a stale completion returns unknown', async () => {
+    const fixture = await snapshotUpgrade();
+    fixture.select(join(fixture.releaseA, 'traex'));
+    const capture = snapshotModule.captureTraexReleaseIdentity;
+    let releaseOld!: () => void;
+    let enteredOld!: () => void;
+    const gate = new Promise<void>(resolve => { releaseOld = resolve; });
+    const entered = new Promise<void>(resolve => { enteredOld = resolve; });
+    let first = true;
+    const spy = vi.spyOn(snapshotModule, 'captureTraexReleaseIdentity').mockImplementation(async (...args: any[]) => {
+      const content = await capture(...args);
+      if (args[2]?.skipCache && first) {
+        first = false;
+        enteredOld();
+        await gate;
+      }
+      return content;
+    });
+    try {
+      const staleProof = verifyReattachedTraexSnapshotFresh(fixture.running, fixture.entry);
+      await entered;
+      // A newer proof for the same install completes while the old one is held.
+      const newer = await verifyReattachedTraexSnapshotFresh(fixture.running, fixture.entry);
+      expect(newer?.state).toBe('current');
+      releaseOld();
+      const stale = await staleProof;
+      expect(stale?.state).toBe('unknown');
+    } finally {
+      releaseOld();
+      spy.mockRestore();
+    }
   });
 
   it('can retire the reattached snapshot even when the updater removed its old source release', async () => {

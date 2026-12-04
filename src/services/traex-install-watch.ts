@@ -11,6 +11,7 @@ import {
   releaseDirForExecutable,
   traexManifestComboIsConsistent,
   traexReleaseSignature,
+  traexReleaseStabilityStamp,
 } from './traex-runtime-snapshot.js';
 
 /**
@@ -79,6 +80,17 @@ interface InstallContentCheck {
 }
 
 const installContentChecks = new Map<string, InstallContentCheck>();
+
+/**
+ * Generation counter per resolved install path for last-moment fresh proofs.
+ * Concurrent fresh verifications of the same install (for example two sessions
+ * reattached to snapshots of the same release) can complete out of order. Only
+ * the newest generation may publish its combo into the shared cache or return
+ * a decisive verdict; a stale completion returns `unknown` and must not
+ * overwrite the newer proof.
+ */
+const freshProofEpochs = new Map<string, number>();
+let freshProofEpochSeq = 0;
 
 /** Reattach did not launch the CLI, so its source-at-spawn observation cannot
  * prove which source built the running snapshot. The manifest's original
@@ -163,15 +175,32 @@ export async function verifyReattachedTraexSnapshotFresh(
   const releaseDir = releaseDirForExecutable(install.path);
   const signature = traexReleaseSignature(releaseDir, install.path);
   if (!signature) return { state: 'unknown', reason: 'identity-unprovable', entry };
+  // Register this proof as the newest generation for the install path BEFORE
+  // the async capture; a concurrent newer proof will advance the epoch.
+  const epoch = ++freshProofEpochSeq;
+  freshProofEpochs.set(install.path, epoch);
+  // Strong before-stamp (includes ctimeNs) so a stat-preserving rewrite during
+  // the capture window is visible even though the mtime-only signature is not.
+  const stampBefore = traexReleaseStabilityStamp(releaseDir, install.path);
+  if (!stampBefore) return { state: 'unknown', reason: 'identity-unprovable', entry };
   let content: Awaited<ReturnType<typeof captureTraexReleaseIdentity>>;
   try {
     content = await captureTraexReleaseIdentity(releaseDir, install.path, { skipCache: true });
   } catch {
     return { state: 'unknown', reason: 'identity-unprovable', entry };
   }
-  // The source must not have switched while the hashes were being taken.
+  // The source must not have switched while the hashes were being taken:
+  // compare the capture's own mtime signature and the ctime-bearing stamp.
+  const stampAfter = traexReleaseStabilityStamp(releaseDir, install.path);
   if (content.sourceSignature !== signature
-    || traexReleaseSignature(releaseDir, install.path) !== signature) {
+    || traexReleaseSignature(releaseDir, install.path) !== signature
+    || stampAfter !== stampBefore) {
+    return { state: 'unknown', reason: 'content-identity-pending', entry };
+  }
+  // Out-of-order completion: a newer fresh proof for this install path has
+  // started. This stale result must neither overwrite the shared cache nor
+  // return a decisive verdict; the caller keeps the claim and retries.
+  if (freshProofEpochs.get(install.path) !== epoch) {
     return { state: 'unknown', reason: 'content-identity-pending', entry };
   }
   installContentChecks.set(install.path, {
@@ -290,4 +319,6 @@ export function observeTraexInstall(
 export function __testOnly_resetTraexInstallWatch(): void {
   installIdentityCache.clear();
   installContentChecks.clear();
+  freshProofEpochs.clear();
+  freshProofEpochSeq = 0;
 }

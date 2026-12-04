@@ -318,24 +318,75 @@ function resolveOptionalReleaseFile(file: string): string | undefined {
   }
 }
 
+/** SHA-256 digests are lowercase hex (node createHash). A strict shape check
+ *  prevents malformed manifest entries (empty string, null, wrong type) from
+ *  being silently treated as "sibling absent" by truthiness tests. */
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function isSha256Digest(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX_RE.test(value);
+}
+
 /**
  * A manifest's `comboKey` must equal the combination derived from the three
  * SHA-256 values the manifest itself records. The runtime-object stat fields
- * only bind the running copy's inode; a parseable manifest with a tampered
- * or corrupted comboKey but matching stat fields would otherwise forge a
- * `stale` proof. Any inconsistency means the manifest cannot authorize a
- * reclaim.
+ * only bind the running copy's inode; a parseable manifest with a tampered or
+ * malformed combo/optional entry must never authorize a reclaim.
+ *
+ * Presence is structural: if `helper`/`installation` keys exist they must be
+ * well-formed records carrying a valid digest; only an absent property is the
+ * legitimate "this release had no such sibling" layout. Recomputation uses the
+ * validated digests, never truthiness of the hash strings.
  */
 export function traexManifestComboIsConsistent(manifest: TraexSnapshotManifest): boolean {
-  if (!manifest.traex || typeof manifest.traex.sha256 !== 'string' || manifest.traex.sha256.length === 0) {
+  if (!manifest.traex || !isSha256Digest(manifest.traex.sha256)) return false;
+  if (manifest.helper !== undefined
+    && (!manifest.helper || !isSha256Digest(manifest.helper.sha256))) {
+    return false;
+  }
+  if (manifest.installation !== undefined
+    && (!manifest.installation || !isSha256Digest(manifest.installation.sha256))) {
     return false;
   }
   const expected = comboKeyFromHashes({
     traex: manifest.traex.sha256,
-    ...(manifest.helper?.sha256 ? { helper: manifest.helper.sha256 } : {}),
-    ...(manifest.installation?.sha256 ? { installation: manifest.installation.sha256 } : {}),
+    ...(manifest.helper ? { helper: manifest.helper.sha256 } : {}),
+    ...(manifest.installation ? { installation: manifest.installation.sha256 } : {}),
   });
-  return manifest.comboKey === expected;
+  return typeof manifest.comboKey === 'string' && manifest.comboKey === expected;
+}
+
+/**
+ * Stronger change witness for the last-moment content proof: the
+ * `dev:ino:size:mtimeNs` signature can miss a same-size rewrite whose mtime is
+ * restored with utimes. `ctimeNs` changes on every content/metadata write and
+ * cannot be reset to an arbitrary value by userspace, so including it makes a
+ * rewrite inside the fresh-capture window visible. Optional siblings follow
+ * the same strict ENOENT/ENOTDIR classification as `traexReleaseSignature`.
+ */
+export function traexReleaseStabilityStamp(releaseDir: string, executablePath?: string): string | undefined {
+  const traex = executablePath ?? join(releaseDir, 'traex');
+  const helperCandidate = join(releaseDir, 'traex-code-mode-host');
+  const installationCandidate = join(releaseDir, 'trae-installation.json');
+  const parts: string[] = [];
+  for (const [file, optional] of [
+    [traex, false],
+    [helperCandidate, true],
+    [installationCandidate, true],
+  ] as const) {
+    try {
+      const st = statSync(file, { bigint: true });
+      parts.push(`${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (optional && (code === 'ENOENT' || code === 'ENOTDIR')) {
+        parts.push('-');
+        continue;
+      }
+      return undefined;
+    }
+  }
+  return parts.join('|');
 }
 
 /**
