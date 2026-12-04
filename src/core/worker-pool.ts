@@ -34,6 +34,7 @@ import {
 } from '../services/queued-activation-reconcile.js';
 import {
   dropTypeAheadPromptTurn,
+  noteTypeAheadDelivery,
   noteTypeAheadPromptTurn,
   promoteTypeAheadPromptTurn,
   reconcileTypeAheadPromptTurns,
@@ -28356,6 +28357,7 @@ function setupWorkerHandlers(
         break;
       }
       case 'type_ahead_queued':
+      case 'type_ahead_delivered':
       case 'type_ahead_turn_dropped':
       case 'type_ahead_queue_snapshot': {
         if (
@@ -28366,7 +28368,8 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored ${msg.type} from stale worker generation`);
           break;
         }
-        if (msg.type === 'type_ahead_queued') noteTypeAheadPromptTurn(ds, msg.turnId);
+        if (msg.type === 'type_ahead_queued') noteTypeAheadPromptTurn(ds, msg.turnId, msg.writeId);
+        else if (msg.type === 'type_ahead_delivered') noteTypeAheadDelivery(ds, msg.turnId, msg.writeId, msg.delivery);
         else if (msg.type === 'type_ahead_turn_dropped') dropTypeAheadPromptTurn(ds, msg.turnId);
         else reconcileTypeAheadPromptTurns(ds, msg.turnIds);
         // Presentation-only edge: the previous_turn projection moves

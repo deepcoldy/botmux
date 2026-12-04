@@ -22,34 +22,40 @@ TRAE 模型容量排队的卡片展示仍受 `dashboard.modelQueueNotify` 开关
 
 ## `previous_turn` 的三种精确投递状态
 
-`previous_turn` 不再用一句笼统的「排在前一轮之后」暗示 Botmux 另设阻塞队列。投影只读取 daemon 已有信号
-`ds.typeAheadPromptTurnIds`（worker 上报 `type_ahead_queued` 的轮次集合，见 `src/core/type-ahead-prompt-queue.ts`）
-与该会话冻结的 CLI 启动模式，是纯展示层投影，不改变调度、写入、重试或持久化。
+`previous_turn` 不再用一句笼统的「排在前一轮之后」暗示 Botmux 另设阻塞队列。投影同时读取两类、且只有展示用途的信号：
+`ds.typeAheadPromptTurnIds`（worker 在**实际写入前**上报 `type_ahead_queued` 的轮次集合，继续服务 prompt-context sidecar）与
+`ds.typeAheadDeliveryByTurnId`（实际写入完成且未明确失败后，worker 才上报的 `type_ahead_delivered` 回执）。
+每次物理写入另有 opaque `writeId`：queue 与 delivered 必须匹配当前 token；同一 turnId 的重试、attemptless 重写或 replacement worker replay 产生新 token，
+其 pre-write 观察会立即使旧回执失效，不能继承此前的 delivered。只有队列观察而没有当前 token 的完成回执时一律保持 Pending；
+回执携带当次实际写入通道，不从会话冻结的 RPC 偏好推断。
+整个投影不改变调度、写入、重试或持久化。
 
 `waiting.dispatch` 为 `{ state, cliId? }`，`state` 取值：
 
 | `state` | 飞书卡头 / Dashboard 标签（中 / 英） | 飞书正文提示（中 / 英，`{cliName}` 为实际 CLI 显示名） | 判定依据 |
 | --- | --- | --- | --- |
-| `pending` | 待发送（Pending） / Pending dispatch | 当前 Turn 执行中，就绪后自动发送至 {cliName}。 / Active turn in progress; will dispatch to {cliName} when ready. | 卡片绑定的 `target.turnId` 尚未进入 `ds.typeAheadPromptTurnIds`：请求仍在 Botmux 待发缓冲，worker 尚未上报 `type_ahead_queued` |
-| `steer` | 已送达 CLI（Steer） / Sent to CLI (Steer) | 已发送至 {cliName}，将在当前 Turn 间隙 Steer 介入或顺序执行。 / Sent to {cliName}; will steer into the active turn or run next. | 已进入 `typeAheadPromptTurnIds`，且 CLI 具备原生忙时输入/Steer 通道 |
-| `queued` | 已送达 CLI（Queued） / Queued in CLI | 已发送至 {cliName}，将在当前 Turn 结束后执行。 / Sent to {cliName}; will run after the active turn finishes. | 已进入 `typeAheadPromptTurnIds`，但 CLI 按自身轮次队列在当前 Turn 结束后才排空 |
+| `pending` | 待发送（Pending） / Pending dispatch | 当前 Turn 执行中，就绪后自动发送至 {cliName}。 / Active turn in progress; will dispatch to {cliName} when ready. | 目标 turn 尚无 `type_ahead_delivered` 回执；可能仍在 Botmux 缓冲，也可能已观察 `type_ahead_queued`、正在预检或写入，但未取得完成证据 |
+| `steer` | 已送达 CLI（Steer） / Sent to CLI (Steer) | 已发送至 {cliName}，将在当前 Turn 间隙 Steer 介入或顺序执行。 / Sent to {cliName}; will steer into the active turn or run next. | 队列项仍存活且已取得完成回执；实际 RPC/runner 回执 `steer: true`，或适配器写入 CLI 具备已核实的忙时 Steer/合并管线 |
+| `queued` | 已送达 CLI（Queued） / Queued in CLI | 已发送至 {cliName}，将在当前 Turn 结束后执行。 / Sent to {cliName}; will run after the active turn finishes. | 队列项仍存活且已取得完成回执；实际串行 runner/RPC turn，或适配器写入 CLI 按自身轮次队列在当前 Turn 结束后排空 |
 
 Steer / Queued 的 CLI 分组以仓库内适配器的真实能力定义为准（`src/core/wait-dispatch.ts` 是唯一分类出口）：
 
-- **Steer**：`codex`（0.134+ 忙时投递为 active-turn steer，PTY 桥与 JSON-RPC 引擎均支持，见
+- **Steer**：适配器写入的 `codex`（0.134+ 忙时投递为 active-turn steer，见
   `docs/design/2026-05-28-codex-type-ahead-steer-design.md`）、`codex-app`（App runner 有序 turn/steer 契约）、
-  `traex` 仅在会话冻结的 RPC 输入模式下（`ds.initConfig.codexRpcInput === true`，策略见
-  `src/services/codex-rpc-input-policy.ts`）；`claude-code` 及其同血统家族 `seed` / `relay` / `genius`
-  （忙时输入被 CLI 原生输入管线立即接收并按顺序作为后续轮次执行，Steer 文案的「或顺序执行」覆盖该形态）；
-  另有仓库注释已核实存在 active-turn 合并的 `grok` 与 `dsh-tui`。
+  `claude-code` 及其同血统家族 `seed` / `relay` / `genius`（忙时输入可在工具调用间隙折叠进当前 Turn，
+  也可顺序作为后续轮次执行；见 `src/services/claude-transcript.ts` 的 `isMidTurnAbsorbedQueuedCommand`
+  与 `src/services/bridge-turn-queue.ts` 的 absorbed/独立轮次分流）；另有已核实 active-turn 合并的 `grok` 与 `dsh-tui`。
+  任意 CLI 的实际 RPC / runner 回执若 `steer: true`，也归入 Steer。
 - **Queued**：`antigravity`（`agy` 队列在 Turn 结束时排空）、`doubao`（Doubao 自身发送队列）、
-  普通 PTY 模式的 `traex`（页脚 `Queued for next turn` / `Send after tool call`）、
+  实际适配器写入的 `traex`（页脚 `Queued for next turn` / `Send after tool call`，即使启动时曾请求 RPC）、
   `coco`（TUI 队列出队时才写 transcript user 事件）、`pi` / `oh-my-pi`（每条消息独立轮次，不合并）；
-  其余未知或未声明 Steer 通道的 CLI 默认归入 Queued（保守承诺「当前 Turn 结束后执行」）。
+  实际 RPC `sendTurn` 或串行 runner 回执（`steer: false`）也归入 Queued。
+  其余未知或未声明 Steer 通道的适配器写入 CLI 默认归入 Queued（保守承诺「当前 Turn 结束后执行」）。
 
-`type_ahead_queued` / `type_ahead_turn_dropped` / `type_ahead_queue_snapshot` 边沿会触发一次仅展示用的
+`type_ahead_queued` / `type_ahead_delivered` / `type_ahead_turn_dropped` / `type_ahead_queue_snapshot` 边沿会触发一次仅展示用的
 waiting 扇出（Dashboard 补丁 + 卡片重绘），让 Pending → Steer/Queued 的切换不必等待 12 秒定时刷新；
-该扇出失败只记调试日志，不影响消息处理。
+drop、promote 与 reconcile 会同步清理对应回执；新物理写入的 token、队列项离开后的重新注册及无 token 的旧协议观察也会使旧回执失效，
+迟到回执不能复活已终止或新一代写入的投影。该扇出失败只记调试日志，不影响消息处理。
 
 ## 时间和失效
 
@@ -63,7 +69,8 @@ Dashboard 的已挂载等待行共享一个秒级视图时钟，没有新会话�
 这些记录仅用于展示，不写入持久 Session，不改变调度、权限、重试或恢复行为。重启后没有旧时间证据时重新观察。
 
 跨进程兼容：`normalizeSessionWaiting` 只接受已知原因与合法时间戳；`dispatch` 为可选字段，
-旧 daemon / 旧快照下发的 `previous_turn`（无 `dispatch`）仍回退到通用「等待上一轮结束」文案，
+旧 daemon / 旧快照下发的 `previous_turn`（无 `dispatch`）仍回退到通用「等待上一轮结束」文案；
+新 daemon 配旧 worker 时没有 `type_ahead_delivered` 回执，因此保守保持 Pending，不把 pre-write 观察误当送达；
 新 daemon 下发的额外字段对旧 `botmux observe`（JSON 输出）无破坏。
 
 `botmux observe --session <id>` 的 `waiting` 字段只有在 daemon 返回已知实时状态时才出现（含 `dispatch` 结构化状态）。
@@ -71,7 +78,10 @@ Dashboard 的已挂载等待行共享一个秒级视图时钟，没有新会话�
 
 ## 验证
 
-行为用例覆盖三种投递状态（未入 `typeAheadPromptTurnIds` → Pending；已入 + Steer CLI / RPC-traex → Steer；
-已入 + Queued CLI / PTY-traex → Queued）、`elapsedSeconds` 0 与 >0 的文案拼接、capture 推进与非 working 清除、
-跨进程 normalize 对 `dispatch` 的保留与旧载荷回退、卡片中英双语渲染、Dashboard 表格/看板与 observe 投影一致。
+行为用例覆盖三种投递状态（只有 pre-write 队列观察、write 未决、untouched、ambiguous 或 stale generation → Pending；
+same-worker durable retry、attemptless/legacy 写入与 replacement worker replay 使用新 `writeId`，不得继承旧 delivered；
+实际 RPC steer / 具备合并管线的适配器写入 → Steer；串行 RPC turn、RPC 启动失败回退后的适配器写入及其它
+Queued CLI → Queued）、`elapsedSeconds` 0 与 >0 的文案拼接、capture 推进与非 working 清除、
+drop/promote/reconcile 的回执清理、跨进程 normalize 对 `dispatch` 的保留与旧载荷回退、卡片中英双语渲染、
+Dashboard 表格/看板与 observe 投影一致。
 浏览器用例加载实际 Dashboard React 页面，使用模拟 SessionRow 验证可见等待内容；截图不包含真实会话或用户数据。

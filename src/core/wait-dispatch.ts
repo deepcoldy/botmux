@@ -1,35 +1,35 @@
 import type { CliId } from '../adapters/cli/types.js';
-import type { WaitDispatchState } from './session-wait-state.js';
+import type { TypeAheadDeliveryReceipt, WaitDispatchState } from './session-wait-state.js';
 
 /**
  * Pure presentation projection for the `previous_turn` wait.
  *
- * The daemon already records every worker-reported `type_ahead_queued` turn in
- * `ds.typeAheadPromptTurnIds` (see `type-ahead-prompt-queue.ts`). Membership is
- * the exact boundary between "still in Botmux's dispatch buffer" and "the prompt
- * has crossed into the CLI delivery path". This module only classifies the
- * latter by the CLI's verified busy-turn input shape; it never touches
- * admission, scheduling, writes or retries.
+ * `type_ahead_queued` is a PRE-WRITE prompt-context observation. Only a separate
+ * `type_ahead_delivered` receipt proves that the actual write completed without
+ * an explicit failure. The queue membership scopes the target turn; it can never
+ * produce Steer/Queued by itself. Receipts also carry the transport used by that
+ * exact write, so TraeX paste fallback cannot inherit an RPC-only classification.
+ * This module never touches admission, scheduling, writes or retries.
  *
- * Classification basis (repo-verified adapter/design notes):
+ * Adapter-write classification basis (repo-verified adapter/design notes):
  *
  * - `codex` — Codex 0.134+ delivers a busy follow-up as an active-turn steer
- *   (`pending_steers` → `steer_input`, may merge into one final); both the
- *   transcript-bridge PTY path and the JSON-RPC engine implement it
- *   (`docs/design/2026-05-28-codex-type-ahead-steer-design.md`,
- *   `adapters/cli/types.ts` `supportsTypeAhead` doc, `codex-rpc-engine.ts`).
+ *   (`pending_steers` → `steer_input`, may merge into one final); the PTY
+ *   transcript bridge implements it. Actual RPC delivery is instead classified
+ *   from the receipt's per-write `steer` bit (`codex-rpc-engine.ts`).
  * - `codex-app` — the Codex App runner has an explicit ordered turn/steer
  *   contract (`codexAppSteerable`, `codex-app-runner.ts` `tryAdmitSteer`).
- * - `traex` — Codex-family hybrid RPC input mode steers via JSON-RPC
- *   `turn/start` + `steerTurn` (`services/codex-rpc-input-policy.ts`
- *   `RPC_CAPABLE_CLIS`, `worker.ts` RPC write branch). Plain PTY mode instead
- *   shows "Queued for next turn" / "Send after tool call" and drains at turn
- *   end (`adapters/cli/traex-footer.ts`).
- * - `claude-code` / `seed` / `relay` / `genius` — the Claude Code family
- *   (seed/relay share `createClaudeFamilyAdapter`; genius is a Claude-lineage
- *   fork with the same TUI/JSONL layout). Their busy input is accepted into
- *   the CLI's native input pipeline immediately and ordered as a follow-up
- *   turn; the Steer hint's "steer … or run next" wording covers that shape.
+ * - `traex` — an actual adapter write uses the terminal queue ("Queued for next
+ *   turn" / "Send after tool call", `adapters/cli/traex-footer.ts`) regardless
+ *   of the spawn-time RPC preference. Only an RPC receipt with `steer: true`
+ *   maps to Steer; an acknowledged serial RPC `sendTurn` maps to Queued.
+ * - `claude-code` / `seed` / `relay` / `genius` — the Claude Code family shares
+ *   the busy input pipeline and JSONL layout. Its queued input can either start
+ *   an ordered next turn or fold into the turn already running:
+ *   `claude-transcript.ts` `isMidTurnAbsorbedQueuedCommand`,
+ *   `bridge-turn-queue.ts` `handleAbsorbedInput`, and worker.ts
+ *   `retireTerminatedQueuedTurn` explicitly cover the mid-turn absorbed shape.
+ *   The Steer hint's "steer … or run next" wording covers both forms.
  * - `grok` — 0.2.99 transcripts can contain multiple user chunks before one
  *   `turn_completed` (active-turn merge; `adapters/cli/grok.ts`).
  * - `dsh-tui` — a mid-turn question lands on the same steer path with a merged
@@ -44,8 +44,8 @@ import type { WaitDispatchState } from './session-wait-state.js';
  * - `pi` / `oh-my-pi` — each Lark message keeps its own turn; no
  *   `mergeQueuedInput` (`adapters/cli/pi.ts`).
  *
- * Every other/unknown CLI defaults to `queued`: a per-turn queue is the safe
- * generic promise, and a steer channel is the special verified capability.
+ * Every other/unknown adapter-write CLI defaults to `queued`: a per-turn queue
+ * is the safe generic promise, and a steer channel is the verified exception.
  */
 const STEER_DELIVERY_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
   'claude-code',
@@ -58,35 +58,29 @@ const STEER_DELIVERY_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
   'dsh-tui',
 ]);
 
-/**
- * Delivery class for a turn the worker has already reported as queued into the
- * CLI. `rpcInput` is the session-frozen effective RPC preference
- * (`ds.initConfig?.codexRpcInput === true`); it only changes traex's class.
- */
+/** Classify one actual completed write. Runner/RPC uses the receipt's exact
+ * steer bit; adapter writes use the verified per-CLI busy-input capability. */
 export function cliWaitDeliveryKind(
   cliId: string | undefined,
-  opts: { rpcInput?: boolean } = {},
+  delivery: TypeAheadDeliveryReceipt,
 ): Exclude<WaitDispatchState, 'pending'> {
-  if (cliId === 'traex') return opts.rpcInput === true ? 'steer' : 'queued';
+  if (delivery.channel !== 'adapter-write') return delivery.steer ? 'steer' : 'queued';
   if (cliId && STEER_DELIVERY_CLI_IDS.has(cliId as CliId)) return 'steer';
   return 'queued';
 }
 
-/**
- * Classify the precise previous_turn dispatch state for the card-bound target
- * turn. Membership in `queuedTurnIds` is the worker's `type_ahead_queued`
- * evidence (`ds.typeAheadPromptTurnIds`).
- */
+/** Queue membership alone is pre-write. Both the live queue entry and its actual
+ * completed-write receipt are required before a delivered state is projected. */
 export function classifyPreviousTurnDispatch(input: {
   targetTurnId?: string;
   queuedTurnIds?: readonly string[] | null;
+  delivery?: TypeAheadDeliveryReceipt | null;
   cliId?: string | null;
-  rpcInput?: boolean;
 }): WaitDispatchState {
-  const { targetTurnId, queuedTurnIds, cliId, rpcInput } = input;
-  const delivered = !!targetTurnId
+  const { targetTurnId, queuedTurnIds, delivery, cliId } = input;
+  const queued = !!targetTurnId
     && Array.isArray(queuedTurnIds)
     && queuedTurnIds.includes(targetTurnId);
-  if (!delivered) return 'pending';
-  return cliWaitDeliveryKind(cliId ?? undefined, { rpcInput });
+  if (!queued || !delivery) return 'pending';
+  return cliWaitDeliveryKind(cliId ?? undefined, delivery);
 }

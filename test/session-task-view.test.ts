@@ -102,7 +102,7 @@ describe('Store clears a stale restoreFailed marker via lifecycle patches', () =
   });
 });
 
-// PR #4053 后续：previous_turn 等待按 typeAheadPromptTurnIds + CLI 能力拆成
+// PR #4053 后续：previous_turn 等待按实际投递回执 + CLI 能力拆成
 // Pending / Steer / Queued 三个精确状态，Dashboard 表格徽标与看板卡片行共用
 // sessionWaitingText，且 0 秒首拍不拼接计时前缀。
 describe('sessionWaitingText previous_turn dispatch states', () => {

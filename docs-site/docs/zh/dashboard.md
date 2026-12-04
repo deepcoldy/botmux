@@ -415,6 +415,6 @@ Dashboard 是独立进程 `botmux-dashboard`，由内置 supervisor 托管，和
 
 会话表格和看板会显示已经观察到的等待原因，例如等待主机资源、上一轮结束、CLI 启动、工具完成或你的选择。飞书流式卡片同时提供下一步提示，隐藏终端输出时也能看到。
 
-「上一轮结束」等待会进一步区分三种投递状态：**待发送（Pending）** 表示请求还在 Botmux 待发缓冲、尚未送达 CLI；**已送达 CLI（Steer）** 表示已进入支持原生忙时 Steer 的 CLI（如 Codex / Codex App、RPC 模式的 TraeX、Claude Code 家族），可能在当前 Turn 间隙介入或顺序执行；**已送达 CLI（Queued）** 表示已进入 CLI 自身的轮次队列（如 Antigravity、豆包、普通终端模式的 TraeX），当前 Turn 结束后执行。三端（飞书卡片、Dashboard、`botmux observe`）共用同一投影。
+「上一轮结束」等待会进一步区分三种投递状态：**待发送（Pending）** 表示尚未取得实际写入完成回执，请求可能仍在 Botmux 缓冲或正在预检/写入；**已送达 CLI（Steer）** 表示已完成写入且当次通道支持原生忙时 Steer（如 Codex / Codex App、实际 RPC steer 的 TraeX、Claude Code 家族），可能在当前 Turn 间隙介入或顺序执行；**已送达 CLI（Queued）** 表示已完成写入并进入串行轮次（如 Antigravity、豆包、实际终端写入的 TraeX、串行 RPC turn），当前 Turn 结束后执行。仅有写入前的队列观察不会提前显示为已送达。三端（飞书卡片、Dashboard、`botmux observe`）共用同一投影。
 
 「已等待 N 秒」从本轮首次观察到当前原因开始计算；原因切换或任务恢复后重新计时，首拍 0 秒不显示计时前缀。待激活与资源等待分别显示，缺少可靠信号时不会推断模型阶段或故障。

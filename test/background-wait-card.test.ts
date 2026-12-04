@@ -355,7 +355,7 @@ describe('activity-triggered refresh boundaries', () => {
     });
   });
 
-  it('fans out the Pending → Steer/Queued transition when type_ahead_queued arrives', async () => {
+  it('fans out Pending → Steer only after the completed-write receipt arrives', async () => {
     await withActivityClock(async () => {
       // Default beforeEach bot is claude-code (Claude family → Steer delivery class).
       ds.currentTurnId = 'om_next';
@@ -379,12 +379,20 @@ describe('activity-triggered refresh boundaries', () => {
           t('card.wait.hint.dispatch.pending', { cliName: getCliDisplayName('claude-code') }, 'zh'));
         expect(row.waiting).toMatchObject({ reason: 'previous_turn', dispatch: { state: 'pending' } });
 
-        // Worker reports the follow-up delivered into the CLI → the handler records
-        // the turn and the presentation-only fan-out repaints card + Dashboard row.
-        await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next' });
+        // The pre-write queue observation alone must keep every surface Pending.
+        await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
         await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
         expect(ds.typeAheadPromptTurnIds).toEqual(['om_next']);
         expect(mocks.patch).toHaveBeenCalledTimes(2);
+        expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.pending', undefined, 'zh'));
+        expect(row.waiting).toMatchObject({ reason: 'previous_turn', dispatch: { state: 'pending' } });
+
+        // Only the completed-write receipt moves the projection to Steer.
+        await worker.listeners('message')[0]({
+          type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+        });
+        await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+        expect(mocks.patch).toHaveBeenCalledTimes(3);
         expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.steer', undefined, 'zh'));
         expect(patchedWaitingContent()).toContain(
           t('card.wait.hint.dispatch.steer', { cliName: getCliDisplayName('claude-code') }, 'zh'));
@@ -397,7 +405,7 @@ describe('activity-triggered refresh boundaries', () => {
     });
   });
 
-  it('renders the Queued state for a CLI without a native steer channel on the queue edge', async () => {
+  it('renders the Queued state for a CLI without a native steer channel on the delivery edge', async () => {
     await withActivityClock(async () => {
       registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'doubao', replyCardMode: 'legacy' });
       ds.session.cliId = 'doubao';
@@ -405,7 +413,10 @@ describe('activity-triggered refresh boundaries', () => {
       ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
       ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
         mode: 'waiting-exact-turn', turnId: 'om_next' };
-      await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next' });
+      await worker.listeners('message')[0]({ type: 'type_ahead_queued', turnId: 'om_next', writeId: 'write-next' });
+      await worker.listeners('message')[0]({
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: 'write-next', delivery: { channel: 'adapter-write' },
+      });
       await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
       expect(patchedHeaders().at(-1)).toContain(t('card.wait.dispatch.queued', undefined, 'zh'));
       expect(patchedWaitingContent()).toContain(

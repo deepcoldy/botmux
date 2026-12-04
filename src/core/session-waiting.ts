@@ -60,15 +60,17 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
     elapsedSeconds: Math.floor((nowMs - sinceMs) / 1000),
   };
   if (reason === 'previous_turn') {
-    // Pure presentation projection over the worker's type-ahead evidence and
-    // the frozen launch mode; it never feeds admission or dispatch.
+    // Pure presentation projection over the worker's completed-write receipt;
+    // the pre-write queue observation only scopes the target turn. This never
+    // feeds admission or dispatch and never infers transport from codexRpcInput.
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+    const targetTurnId = target?.mode === 'waiting-exact-turn' ? target.turnId : turnId;
     waiting.dispatch = {
       state: classifyPreviousTurnDispatch({
-        targetTurnId: target?.mode === 'waiting-exact-turn' ? target.turnId : turnId,
+        targetTurnId,
         queuedTurnIds: ds.typeAheadPromptTurnIds,
+        delivery: targetTurnId ? ds.typeAheadDeliveryByTurnId?.get(targetTurnId) : undefined,
         cliId,
-        rpcInput: ds.initConfig?.codexRpcInput === true,
       }),
       ...(cliId ? { cliId } : {}),
     };

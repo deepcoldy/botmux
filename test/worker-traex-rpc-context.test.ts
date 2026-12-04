@@ -134,6 +134,58 @@ describe('actual worker TraeX RPC write edge', () => {
     });
   });
 
+  it('keeps a type-ahead Pending until a serial RPC turn is ACKed', async () => {
+    const h = rpcHarness();
+    Object.assign(h.scope, { currentBotmuxTurnId: 'om_active', isPromptReady: false });
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+      turnId: 'om_next', dispatchAttempt: 1, content: prompt('A', 'hello'),
+    });
+    let releaseAck!: () => void;
+    const ackGate = new Promise<void>(resolve => { releaseAck = resolve; });
+    h.scope.codexRpcEngine.sendTurn = vi.fn(async (_text: string, _identity: unknown, opts?: SendTurnOpts) => {
+      opts?.onDispatch?.();
+      await ackGate;
+      return { nativeTurnId: 'native-next' };
+    });
+    const flushing = h.flush();
+    await vi.waitFor(() => expect(h.scope.codexRpcEngine.sendTurn).toHaveBeenCalledOnce());
+    expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'type_ahead_queued', turnId: 'om_next' }));
+    expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
+      .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([]);
+
+    releaseAck();
+    await flushing;
+    expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
+      .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'rpc', steer: false },
+      }]);
+  });
+
+  it('reports an ACKed active-native steer with steer=true', async () => {
+    const h = rpcHarness();
+    Object.assign(h.scope, { currentBotmuxTurnId: 'om_active', isPromptReady: false });
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+      turnId: 'om_next', dispatchAttempt: undefined, content: prompt('A', 'hello'),
+      trustedCaller: { senderType: 'user', source: 'im' },
+    });
+    h.scope.codexRpcEngine = {
+      activeThreadId: 'thread', activeNativeTurnId: 'native-active',
+      canSteerTurn: () => true,
+      steerTurn: vi.fn(async (_text: string, _identity: unknown, _active: string, opts?: SendTurnOpts) => {
+        opts?.onDispatch?.();
+        return { nativeTurnId: 'native-active' };
+      }),
+      sendTurn: vi.fn(),
+    };
+    await h.flush();
+    expect(h.scope.codexRpcEngine.steerTurn).toHaveBeenCalledOnce();
+    expect(h.scope.codexRpcEngine.sendTurn).not.toHaveBeenCalled();
+    expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
+      .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'rpc', steer: true },
+      }]);
+  });
+
   it('keeps the exact FIFO head when a native turn is still active', async () => {
     const h = rpcHarness();
     h.scope.codexRpcEngine.activeNativeTurnId = 'running';
@@ -533,6 +585,28 @@ describe('actual worker TraeX RPC engagement', () => {
     expect(h.base.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
     expect(h.lease.release).toHaveBeenCalledTimes(1);
     expect(h.engines[0].stopAndWait.mock.invocationCallOrder[0]).toBeLessThan(h.lease.release.mock.invocationCallOrder[0]);
+  });
+
+  it('reports a later busy follow-up as an adapter write after RPC not-sent paste fallback', async () => {
+    const fallback = engageHarness({ firstOutcome: 'not-sent', receipt: acceptedOld });
+    await expect(fallback.engage()).resolves.toBe('not-engaged');
+    expect(fallback.cfg.codexRpcInput).toBe(true);
+    expect(fallback.base.codexRpcEngine).toBeUndefined();
+
+    const h = rpcHarness();
+    h.scope.lastInitConfig = fallback.cfg;
+    h.scope.codexRpcEngine = fallback.base.codexRpcEngine;
+    Object.assign(h.scope, { currentBotmuxTurnId: 'om_active', isPromptReady: false });
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, {
+      turnId: 'om_next', dispatchAttempt: 1, content: prompt('A', 'hello'),
+    });
+    h.scope.cliAdapter.writeInput = vi.fn(async () => ({ submitted: true }));
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(h.scope.send.mock.calls.map(([event]: any[]) => event)
+      .filter((event: any) => event.type === 'type_ahead_delivered')).toEqual([{
+        type: 'type_ahead_delivered', turnId: 'om_next', writeId: expect.any(String), delivery: { channel: 'adapter-write' },
+      }]);
   });
 
   it.each(['false', 'throw'] as const)('keeps a not-sent RPC lease when final teardown cannot prove death (%s)', async mode => {

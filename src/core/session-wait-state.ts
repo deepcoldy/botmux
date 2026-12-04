@@ -6,17 +6,24 @@ export const SESSION_WAIT_REASONS = [
 ] as const;
 export type SessionWaitReason = typeof SESSION_WAIT_REASONS[number];
 
+/** Actual per-write transport evidence reported after a type-ahead write finishes.
+ * `adapter-write` includes PTY/tmux/HC and framed adapter writes; `runner` and
+ * `rpc` additionally report whether that exact accepted write steered the active
+ * turn. This is deliberately separate from the pre-write `type_ahead_queued`
+ * prompt-context observation. */
+export type TypeAheadDeliveryReceipt =
+  | { channel: 'adapter-write' }
+  | { channel: 'runner' | 'rpc'; steer: boolean };
+
 /**
  * Precise delivery projection for a `previous_turn` wait.
  *
- * - `pending`: the target turn has not yet been reported by the worker as
- *   `type_ahead_queued`; it is still in Botmux's own dispatch buffer.
- * - `steer`: the worker has reported the prompt as delivered into the CLI and
- *   that CLI has a native busy-turn ingress (active-turn steer/merge, or a
- *   steer-aware live input pipeline whose hint also covers ordered next-turn
- *   execution).
- * - `queued`: the prompt is inside the CLI's own per-turn queue and runs only
- *   after the active turn finishes.
+ * - `pending`: the target turn has no `type_ahead_delivered` receipt yet; the
+ *   pre-write queue observation alone must never count as CLI delivery.
+ * - `steer`: the completed write used an active-turn steer/merge path, or an
+ *   adapter-write CLI with a verified steer-aware live input pipeline.
+ * - `queued`: the completed write entered a serial runner/RPC turn or the
+ *   adapter CLI's own per-turn queue.
  *
  * The field is optional on the wire so older daemons / snapshots that only
  * carry `reason: 'previous_turn'` keep rendering the generic copy.

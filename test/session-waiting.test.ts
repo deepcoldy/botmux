@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from '../src/core/session-waiting.js';
-import { normalizeSessionWaiting, SESSION_WAIT_REASONS } from '../src/core/session-wait-state.js';
+import { normalizeSessionWaiting, SESSION_WAIT_REASONS, type TypeAheadDeliveryReceipt } from '../src/core/session-wait-state.js';
 import { classifyPreviousTurnDispatch } from '../src/core/wait-dispatch.js';
 import { normalizeSessionRow } from '../src/services/session-observe.js';
 import { buildStreamingCard, getCliDisplayName } from '../src/im/lark/card-builder.js';
@@ -158,59 +158,96 @@ describe('previous_turn precise dispatch projection', () => {
     });
   }
 
-  it('classifies membership in typeAheadPromptTurnIds as Pending vs delivered', () => {
-    const pending = previousTurnSession();
+  function delivered(delivery: TypeAheadDeliveryReceipt): Partial<DaemonSession> {
+    return {
+      typeAheadPromptTurnIds: ['om_next'],
+      typeAheadDeliveryByTurnId: new Map([['om_next', delivery]]),
+    };
+  }
+
+  it('requires an actual delivery receipt in addition to the pre-write queue entry', () => {
+    const pending = previousTurnSession({ typeAheadPromptTurnIds: ['om_next'] });
     expect(sessionWaiting(pending, 1000)).toMatchObject({
       reason: 'previous_turn',
       dispatch: { state: 'pending', cliId: 'traex' },
     });
 
-    const delivered = previousTurnSession({ typeAheadPromptTurnIds: ['om_next'] });
-    expect(sessionWaiting(delivered, 1000)).toMatchObject({
+    const queued = previousTurnSession(delivered({ channel: 'adapter-write' }));
+    expect(sessionWaiting(queued, 1000)).toMatchObject({
       reason: 'previous_turn',
       dispatch: { state: 'queued', cliId: 'traex' },
     });
 
-    // A different turn's queue entry must not satisfy the target.
-    const otherTurn = previousTurnSession({ typeAheadPromptTurnIds: ['om_other'] });
+    // A receipt without the corresponding live queue entry is stale evidence.
+    const noQueue = previousTurnSession({
+      typeAheadDeliveryByTurnId: new Map([['om_next', { channel: 'adapter-write' }]]),
+    });
+    expect(sessionWaiting(noQueue, 1000)?.dispatch?.state).toBe('pending');
+
+    // A different turn's queue entry and receipt must not satisfy the target.
+    const otherTurn = previousTurnSession({
+      typeAheadPromptTurnIds: ['om_other'],
+      typeAheadDeliveryByTurnId: new Map([['om_other', { channel: 'adapter-write' }]]),
+    });
     expect(sessionWaiting(otherTurn, 1000)?.dispatch?.state).toBe('pending');
   });
 
   it.each([
-    ['claude-code', undefined, 'steer'],
-    ['seed', undefined, 'steer'],
-    ['relay', undefined, 'steer'],
-    ['genius', undefined, 'steer'],
-    ['codex', undefined, 'steer'],
-    ['codex-app', undefined, 'steer'],
-    ['grok', undefined, 'steer'],
-    ['dsh-tui', undefined, 'steer'],
-    ['traex', false, 'queued'],
-    ['traex', true, 'steer'],
-    ['antigravity', undefined, 'queued'],
-    ['doubao', undefined, 'queued'],
-    ['coco', undefined, 'queued'],
-    ['pi', undefined, 'queued'],
-    ['oh-my-pi', undefined, 'queued'],
-    ['opencode', undefined, 'queued'],
-    [undefined, undefined, 'queued'],
-  ] as const)('maps cli %s (rpcInput=%s) to %s after delivery', (cliId, rpcInput, state) => {
+    ['claude-code', 'steer'],
+    ['seed', 'steer'],
+    ['relay', 'steer'],
+    ['genius', 'steer'],
+    ['codex', 'steer'],
+    ['codex-app', 'steer'],
+    ['grok', 'steer'],
+    ['dsh-tui', 'steer'],
+    ['traex', 'queued'],
+    ['antigravity', 'queued'],
+    ['doubao', 'queued'],
+    ['coco', 'queued'],
+    ['pi', 'queued'],
+    ['oh-my-pi', 'queued'],
+    ['opencode', 'queued'],
+    [undefined, 'queued'],
+  ] as const)('maps cli %s to %s after an adapter write', (cliId, state) => {
     const ds = previousTurnSession({
       session: { status: 'active', rootMessageId: 'turn', ...(cliId ? { cliId } : {}) } as DaemonSession['session'],
-      typeAheadPromptTurnIds: ['om_next'],
-      ...(rpcInput === undefined
-        ? {}
-        : { initConfig: { codexRpcInput: rpcInput } as unknown as DaemonSession['initConfig'] }),
+      ...delivered({ channel: 'adapter-write' }),
+      // The actual adapter write must win even when RPC was requested at spawn.
+      initConfig: { codexRpcInput: true } as unknown as DaemonSession['initConfig'],
     });
     expect(sessionWaiting(ds, 1000)?.dispatch?.state).toBe(state);
   });
 
-  it('keeps the pure classifier membership-gated and mode-aware', () => {
+  it.each([
+    [{ channel: 'rpc', steer: true } as const, 'steer'],
+    [{ channel: 'rpc', steer: false } as const, 'queued'],
+    [{ channel: 'runner', steer: true } as const, 'steer'],
+    [{ channel: 'runner', steer: false } as const, 'queued'],
+  ])('uses the exact write channel %j instead of the CLI preference', (delivery, state) => {
+    expect(classifyPreviousTurnDispatch({
+      targetTurnId: 't', queuedTurnIds: ['t'], cliId: 'traex', delivery,
+    })).toBe(state);
+  });
+
+  it('does not let the adapter steer table override a serial RPC turn', () => {
+    expect(classifyPreviousTurnDispatch({
+      targetTurnId: 't', queuedTurnIds: ['t'], cliId: 'codex',
+      delivery: { channel: 'rpc', steer: false },
+    })).toBe('queued');
+    expect(classifyPreviousTurnDispatch({
+      targetTurnId: 't', queuedTurnIds: ['t'], cliId: 'codex',
+      delivery: { channel: 'adapter-write' },
+    })).toBe('steer');
+  });
+
+  it('keeps the pure classifier pending without matching queue and delivery evidence', () => {
     expect(classifyPreviousTurnDispatch({ targetTurnId: 't', queuedTurnIds: [], cliId: 'codex' })).toBe('pending');
     expect(classifyPreviousTurnDispatch({ targetTurnId: 't', queuedTurnIds: ['other'], cliId: 'codex' })).toBe('pending');
-    expect(classifyPreviousTurnDispatch({ targetTurnId: 't', queuedTurnIds: ['t'], cliId: 'traex' })).toBe('queued');
-    expect(classifyPreviousTurnDispatch({ targetTurnId: 't', queuedTurnIds: ['t'], cliId: 'traex', rpcInput: true })).toBe('steer');
-    expect(classifyPreviousTurnDispatch({ targetTurnId: 't', queuedTurnIds: ['t'], cliId: 'doubao' })).toBe('queued');
+    expect(classifyPreviousTurnDispatch({ targetTurnId: 't', queuedTurnIds: ['t'], cliId: 'traex' })).toBe('pending');
+    expect(classifyPreviousTurnDispatch({
+      targetTurnId: 't', queuedTurnIds: ['t'], cliId: 'doubao', delivery: { channel: 'adapter-write' },
+    })).toBe('queued');
   });
 
   it('round-trips dispatch through normalizeSessionWaiting and tolerates legacy/malformed payloads', () => {
