@@ -5,10 +5,8 @@ import {
   sameExecutableObject,
   type ExecutableIdentity,
 } from './cli-install-identity.js';
-import {
-  readTraexSnapshotProvenance,
-  traexReleaseSignature,
-} from './traex-runtime-snapshot.js';
+import { readTraexSnapshotProvenance } from './traex-runtime-snapshot.js';
+import { observeTraexSnapshotSource } from './traex-snapshot-install.js';
 
 /**
  * Per-install-entry observation shared by every worker of this daemon.
@@ -54,6 +52,8 @@ export type TraexInstallObservation =
       launchTargetIdentity?: ExecutableIdentity;
       sourceReleaseDir?: string;
       sourceSignature?: string;
+      sourceInstallEntry?: string;
+      followSourceCurrent?: boolean;
       install: ExecutableIdentity;
     };
 
@@ -94,11 +94,17 @@ export function observeTraexInstall(
   const entry = attestation.cliInstallEntry;
   if (!entry) return { state: 'unknown', reason: 'install-entry-unknown' };
 
+  // Legacy attestation: the entry may already point at the snapshot the
+  // process runs. Read the manifest to recover the configured source install.
+  const provenance = readTraexSnapshotProvenance(entry);
+  const followCurrent = ds.initConfig?.cliId === 'traex'
+    && !ds.initConfig.cliPathOverride?.trim()
+    && !ds.adoptedFrom && !ds.session?.adoptedFrom && !ds.initConfig.adoptMode;
   // Preferred path: the worker recorded both the configured entry's spawn
   // identity and the exact object it exec'd.
   const installAtSpawn = attestation.cliInstallAtSpawn;
   const launchTargetIdentity = attestation.cliLaunchTargetIdentity;
-  if (installAtSpawn && launchTargetIdentity) {
+  if (installAtSpawn && launchTargetIdentity && (!provenance || !followCurrent)) {
     if (!sameExecutableObject(running, launchTargetIdentity)) {
       return { state: 'unknown', reason: 'launch-unproven', entry };
     }
@@ -109,9 +115,6 @@ export function observeTraexInstall(
     return { state: comparison, entry, running, installAtSpawn, launchTargetIdentity, install };
   }
 
-  // Legacy attestation: the entry may already point at the snapshot the
-  // process runs. Read the manifest to recover the configured source install.
-  const provenance = readTraexSnapshotProvenance(entry);
   if (provenance) {
     const snapshotInstall = cachedInstallIdentity(entry, now);
     if (!snapshotInstall) return { state: 'unknown', reason: 'install-entry-missing', entry };
@@ -121,27 +124,20 @@ export function observeTraexInstall(
     if (!provenance.sourceSignature) {
       return { state: 'unknown', reason: 'identity-unprovable', entry };
     }
-    const currentSignature = traexReleaseSignature(provenance.sourceReleaseDir);
-    if (!currentSignature) return { state: 'unknown', reason: 'install-entry-missing', entry };
-    if (currentSignature === provenance.sourceSignature) {
-      return {
-        state: 'current', entry, running,
-        installAtSpawn: snapshotInstall, launchTargetIdentity: snapshotInstall,
-        sourceReleaseDir: provenance.sourceReleaseDir, sourceSignature: provenance.sourceSignature,
-        install: snapshotInstall,
-      };
-    }
-    // The source changed. We can prove staleness without an identity object
-    // for the new content, but the return shape requires one; resolve the
-    // current source install for diagnostics when it is readable.
-    const install = resolveInstallIdentity(provenance.sourceReleaseDir)
-      ?? cachedInstallIdentity(entry, now);
-    if (!install) return { state: 'unknown', reason: 'install-entry-missing', entry };
+    // Only an explicit managed init with no configured pin may follow current.
+    // A versioned source disappearing alone never proves which install to use.
+    const source = observeTraexSnapshotSource(
+      provenance.sourceReleaseDir, provenance.sourceSignature, followCurrent,
+    );
+    if (!source) return { state: 'unknown', reason: 'install-entry-missing', entry };
     return {
-      state: 'stale', entry, running,
+      state: source.signature === provenance.sourceSignature ? 'current' : 'stale',
+      entry, running,
       installAtSpawn: snapshotInstall, launchTargetIdentity: snapshotInstall,
       sourceReleaseDir: provenance.sourceReleaseDir, sourceSignature: provenance.sourceSignature,
-      install,
+      sourceInstallEntry: source.entry,
+      followSourceCurrent: followCurrent,
+      install: source.install,
     };
   }
 

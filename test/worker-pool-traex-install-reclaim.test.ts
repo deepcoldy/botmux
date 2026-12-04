@@ -938,6 +938,90 @@ describe('launch provenance', () => {
     expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
   });
 
+  async function versionedSnapshotUpgrade() {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-traex-versioned-reclaim-'));
+    dirs.push(root);
+    const releaseA = join(root, 'releases', '0.218.0');
+    const releaseB = join(root, 'releases', '0.219.0');
+    for (const [dir, value] of [[releaseA, 'a'], [releaseB, 'b']] as const) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'traex'), 'traex-' + value);
+      writeFileSync(join(dir, 'traex-code-mode-host'), 'helper-' + value);
+      writeFileSync(join(dir, 'trae-installation.json'), JSON.stringify({ version: value }));
+    }
+    const entry = join(root, 'current', 'traex');
+    const select = (target: string) => {
+      try { unlinkSync(join(root, 'current')); } catch { /* first publication */ }
+      symlinkSync(target, join(root, 'current'));
+    };
+    select(releaseA);
+    const snapshot = await materializeTraexSnapshot({
+      releaseDir: releaseA,
+      executablePath: join(releaseA, 'traex'),
+      snapshotsRoot: join(root, 'snapshots'),
+    });
+    const running = resolveInstallIdentity(snapshot.traexPath)!;
+    select(releaseB);
+    return { root, releaseA, releaseB, entry, select, snapshot, running };
+  }
+
+  function versionedSnapshotDs(fixture: Awaited<ReturnType<typeof versionedSnapshotUpgrade>>) {
+    return makeDs({
+      lastScreenStatus: 'working',
+      initConfig: { type: 'init', cliId: 'traex', backendType: 'tmux' } as DaemonSession['initConfig'],
+      localProcessAttestation: {
+        backendType: 'tmux', credentialIsolated: false,
+        cliExe: fixture.running, cliInstallEntry: fixture.snapshot.traexPath,
+        cliInstallAtSpawn: fixture.running, cliSpawnGeneration: 1,
+      },
+    });
+  }
+
+  it('reclaims every managed legacy snapshot after current switches and the old release is removed', async () => {
+    const fixture = await versionedSnapshotUpgrade();
+    rmSync(fixture.releaseA, { recursive: true });
+    const sessions = Array.from({ length: 6 }, () => versionedSnapshotDs(fixture));
+    expect(sweepTraexInstallChanges(sessions, { cliId: 'traex' }, 1_000)).toBe(6);
+    for (const ds of sessions) {
+      const worker = ds.worker as any;
+      expect(ds.pendingSuspendInstallClaim).toBeDefined();
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+      ds.lastScreenStatus = 'idle';
+      __testOnly_runPendingSuspendIfSettled(ds);
+      expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    }
+  });
+
+  it('detects a current switch even while the old source release remains on disk', async () => {
+    const fixture = await versionedSnapshotUpgrade();
+    const ds = versionedSnapshotDs(fixture);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(1);
+    fixture.select(fixture.releaseA);
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect((ds.worker as any).send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.pendingSuspendReason).toBeUndefined();
+  });
+
+  it('does not follow current for an explicitly pinned versioned release', async () => {
+    const fixture = await versionedSnapshotUpgrade();
+    const ds = versionedSnapshotDs(fixture);
+    ds.initConfig!.cliPathOverride = join(fixture.releaseA, 'traex');
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(0);
+    expect(ds.pendingSuspendReason).toBeUndefined();
+  });
+
+  it('keeps the claim pending when current disappears before the worker becomes idle', async () => {
+    const fixture = await versionedSnapshotUpgrade();
+    const ds = versionedSnapshotDs(fixture);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(1);
+    unlinkSync(join(fixture.root, 'current'));
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect((ds.worker as any).send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.pendingSuspendReason).toBe('cli_install_changed');
+  });
+
   it('cancels a legacy snapshot claim only when the source signature really reverts', async () => {
     const fixture = await snapshotUpgrade();
     fixture.upgradeSource();
