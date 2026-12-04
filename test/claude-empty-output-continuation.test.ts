@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BridgeTurnQueue,
+  CLI_QUEUE_HOLD_MAX_MS,
   liveFoldedReplyUuids,
   makeFingerprint,
   noteHostFinalCarried,
@@ -604,6 +605,298 @@ describe('BridgeTurnQueue empty-output continuation lifecycle (#4566)', () => {
     const q2 = new BridgeTurnQueue();
     q2.ingest([mkNudge('n_orphan', 'a_missing', ts(0.5))]);
     expect(q2.peek()).toEqual([]);
+  });
+});
+
+describe('BridgeTurnQueue empty-output continuation lineage isolation (#4566 R5)', () => {
+  it('isolates a drained old turn\'s late nudge, answer and duration from the current provisional turn', () => {
+    for (const isMeta of [false, true]) {
+      const q = new BridgeTurnQueue();
+      q.noteDurationMarkerObserved();
+      q.mark('om_old', makeFingerprint('old turn'), T0_MS, 'old turn');
+      q.ingest([
+        mkUser('u_old', 'old turn', ts(0.5)),
+        mkEmptyEndTurnAssistant('a_old_empty', 'u_old', ts(1)),
+        mkTurnDuration('td_old', 'a_old_empty', ts(1.1)),
+      ], '/t/session.jsonl');
+      expect(q.drainEmittable({ explicitTerminalOnly: true }).map(turn => turn.turnId)).toEqual(['om_old']);
+
+      q.mark('om_current', makeFingerprint('current turn'), T0_MS + 2_000, 'current turn');
+      q.ingest([
+        mkUser('u_current', 'current turn', ts(2)),
+        mkEmptyEndTurnAssistant('a_current_empty', 'u_current', ts(3)),
+      ], '/t/session.jsonl');
+      expect(q.peek()[0]).toMatchObject({
+        turnId: 'om_current', terminalObserved: true, awaitingDurationMarker: true,
+      });
+
+      // The old branch arrives only after the old turn drained and the current
+      // turn became provisional. Neither its answer nor its duration may close
+      // or be delivered as the current turn.
+      q.ingest([
+        mkNudge('n_old_late', 'a_old_empty', ts(3.1), { isMeta }),
+        mkAssistant('a_old_final', 'n_old_late', 'OLD TURN ANSWER', ts(3.2)),
+        mkTurnDuration('td_old_final', 'a_old_final', ts(3.3)),
+      ], '/t/session.jsonl');
+      expect(q.peek()).toHaveLength(1);
+      expect(q.peek()[0]).toMatchObject({
+        turnId: 'om_current', terminalObserved: true, awaitingDurationMarker: true,
+      });
+      expect(q.peek()[0]?.assistantUuids).toEqual([]);
+      expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+      // The current turn's own final still settles normally after the stale
+      // branch; no old or headless-local answer is emitted.
+      q.ingest([
+        mkAssistant('a_current_final', 'a_current_empty', 'CURRENT TURN ANSWER', ts(4)),
+        mkTurnDuration('td_current', 'a_current_final', ts(4.1)),
+      ], '/t/session.jsonl');
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(ready).toHaveLength(1);
+      expect(ready[0]?.turnId).toBe('om_current');
+      expect(ready[0]?.isLocal).toBeFalsy();
+      expect(ready[0]?.assistantUuids).toEqual(['a_current_final']);
+      expect(q.peek()).toEqual([]);
+    }
+  });
+
+  it('isolates descendants of a same-chain nudge that arrives after its own duration', () => {
+    for (const isMeta of [false, true]) {
+      const q = new BridgeTurnQueue();
+      q.noteDurationMarkerObserved();
+      const prompt = 'closed before the late continuation';
+      q.mark('om_closed', makeFingerprint(prompt), T0_MS, prompt);
+      q.ingest([
+        mkUser('u1', prompt, ts(0.5)),
+        mkEmptyEndTurnAssistant('a_empty', 'u1', ts(1)),
+        mkTurnDuration('td1', 'a_empty', ts(1.1)),
+      ], '/t/session.jsonl');
+      q.ingest([
+        mkNudge('n_late', 'a_empty', ts(1.2), { isMeta }),
+        mkAssistant('a_late_final', 'n_late', 'LATE OLD ANSWER', ts(1.3)),
+        mkTurnDuration('td_late', 'a_late_final', ts(1.4)),
+      ], '/t/session.jsonl');
+
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(ready.map(turn => turn.turnId)).toEqual(['om_closed']);
+      expect(ready[0]?.assistantUuids).toEqual([]);
+      expect(q.peek()).toEqual([]);
+    }
+  });
+
+  it('extends a lineage-matching recent-unobserved anchor across the nudge', () => {
+    for (const isMeta of [false, true]) {
+      const q = new BridgeTurnQueue();
+      const prompt = 'unobserved boundary then empty-output continuation';
+      q.mark('om_unobserved', makeFingerprint(prompt), Date.now() - 5_000, prompt);
+      q.ingest([mkUser('u1', prompt, ts(0.5))], '/t/session.jsonl');
+      expect(q.drainEmittable({ terminalBoundary: true, requireExplicitTerminalForDurable: true })[0]?.turnId)
+        .toBe('om_unobserved');
+
+      q.ingest([
+        mkEmptyEndTurnAssistant('a_empty_late', 'u1', ts(1)),
+        mkNudge('n_late', 'a_empty_late', ts(1.1), { isMeta }),
+        mkAssistant('a_final_late', 'n_late', 'RECOVERED CURRENT ANSWER', ts(2)),
+        mkTurnDuration('td_late', 'a_final_late', ts(2.1)),
+      ], '/t/session.jsonl');
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(ready).toHaveLength(1);
+      expect(ready[0]).toMatchObject({ turnId: 'om_unobserved', isLocal: false });
+      expect(ready[0]?.assistantUuids).toEqual(['a_final_late']);
+      expect(q.isLateUnobservedRecovery(ready[0]!)).toBe(true);
+    }
+  });
+});
+
+describe('BridgeTurnQueue isolated-continuation boundary interactions (#4566 R5 review)', () => {
+  function addDrainedOldTurn(q: BridgeTurnQueue, source = '/t/old.jsonl'): void {
+    q.mark('om_old', makeFingerprint('old turn'), T0_MS, 'old turn');
+    q.ingest([
+      mkUser('u_old', 'old turn', ts(0.5)),
+      mkEmptyEndTurnAssistant('a_old_empty', 'u_old', ts(1)),
+      mkTurnDuration('td_old', 'a_old_empty', ts(1.1)),
+    ], source);
+    expect(q.drainEmittable({ explicitTerminalOnly: true }).map(turn => turn.turnId)).toEqual(['om_old']);
+  }
+
+  function addProvisionalCurrent(q: BridgeTurnQueue, source = '/t/old.jsonl'): void {
+    q.mark('om_current', makeFingerprint('current turn'), T0_MS + 2_000, 'current turn');
+    q.ingest([
+      mkUser('u_current', 'current turn', ts(2)),
+      mkEmptyEndTurnAssistant('a_current_empty', 'u_current', ts(3)),
+    ], source);
+  }
+
+  function addStaleNudge(q: BridgeTurnQueue, isMeta: boolean): void {
+    q.ingest([mkNudge('n_old_late', 'a_old_empty', ts(3.1), { isMeta })], '/t/old.jsonl');
+  }
+
+  function addStaleAnswerAndDuration(q: BridgeTurnQueue): void {
+    q.ingest([
+      mkAssistant('a_old_final', 'n_old_late', 'OLD TURN ANSWER', ts(3.2)),
+      mkTurnDuration('td_old_final', 'a_old_final', ts(3.3)),
+    ], '/t/old.jsonl');
+  }
+
+  function queueWithStaleBranch(isMeta: boolean): BridgeTurnQueue {
+    const q = new BridgeTurnQueue();
+    q.noteDurationMarkerObserved();
+    addDrainedOldTurn(q);
+    addProvisionalCurrent(q);
+    addStaleNudge(q, isMeta);
+    addStaleAnswerAndDuration(q);
+    return q;
+  }
+
+  it('lets genuine next prompts and interrupts cross an isolated branch', () => {
+    for (const isMeta of [false, true]) {
+      for (const boundary of ['prompt', 'interrupt'] as const) {
+        const q = queueWithStaleBranch(isMeta);
+        if (boundary === 'prompt') {
+          q.mark('om_next', makeFingerprint('next real turn'), T0_MS + 5_000, 'next real turn');
+          q.ingest([
+            { ...mkUser('u_next', 'next real turn', ts(5)), parentUuid: 'td_old_final' },
+            mkAssistant('a_next', 'u_next', 'NEXT TURN ANSWER', ts(5.1)),
+            mkTurnDuration('td_next', 'a_next', ts(5.2)),
+          ], '/t/old.jsonl');
+          const next = q.drainEmittable({ explicitTerminalOnly: true }).find(turn => turn.turnId === 'om_next');
+          expect(next?.started).toBe(true);
+          expect(next?.isLocal).toBeFalsy();
+          expect(next?.assistantUuids).toEqual(['a_next']);
+        } else {
+          q.ingest([{
+            ...mkUser('u_interrupt', '[Request interrupted by user]', ts(5)),
+            parentUuid: 'a_old_final', interruptedMessageId: 'msg_interrupt',
+          }], '/t/old.jsonl');
+          const current = q.drainEmittable({ explicitTerminalOnly: true })
+            .find(turn => turn.turnId === 'om_current');
+          expect(current).toBeDefined();
+          expect(current?.terminalObserved).toBe(true);
+          expect(current?.closedByDurationMarker).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('keeps visible fallback delivery when an unobserved recovery window expires', () => {
+    vi.useFakeTimers();
+    try {
+      const q = new BridgeTurnQueue();
+      const prompt = 'expired recovery fallback';
+      q.mark('om_unobserved', makeFingerprint(prompt), Date.now() - 5_000, prompt);
+      q.ingest([mkUser('u1', prompt, ts(0.5))], '/t/session.jsonl');
+      q.drainEmittable({ terminalBoundary: true, requireExplicitTerminalForDurable: true });
+      q.ingest([mkEmptyEndTurnAssistant('a_empty', 'u1', ts(1))], '/t/session.jsonl');
+      vi.advanceTimersByTime(CLI_QUEUE_HOLD_MAX_MS + 1);
+      q.ingest([
+        mkNudge('n_after_cap', 'a_empty', ts(2)),
+        mkAssistant('a_after_cap', 'n_after_cap', 'VISIBLE FALLBACK', ts(2.1)),
+        mkTurnDuration('td_after_cap', 'a_after_cap', ts(2.2)),
+      ], '/t/session.jsonl');
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(ready.map(turn => turn.turnId)).toEqual(['local-headless-a_after_cap']);
+      expect(ready[0]?.assistantUuids).toEqual(['a_after_cap']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('accepts a carried turn\'s valid continuation from the rotated JSONL path', () => {
+    for (const isMeta of [false, true]) {
+      const q = new BridgeTurnQueue();
+      q.noteDurationMarkerObserved();
+      addProvisionalCurrent(q, '/t/old.jsonl');
+      q.markPendingTurnsCarriedAcrossGeneration();
+      q.resetDurationMarkerVerdicts();
+      q.ingest([
+        mkNudge('n_current', 'a_current_empty', ts(3.1), { isMeta }),
+        mkAssistant('a_current_final', 'n_current', 'CARRIED ANSWER', ts(4)),
+        mkTurnDuration('td_current', 'a_current_final', ts(4.1)),
+      ], '/t/new.jsonl');
+      const ready = q.drainEmittable({ explicitTerminalOnly: true });
+      expect(ready).toHaveLength(1);
+      expect(ready[0]?.turnId).toBe('om_current');
+      expect(ready[0]?.carriedAcrossGeneration).toBe(true);
+      expect(ready[0]?.assistantUuids).toEqual(['a_current_final']);
+    }
+  });
+
+  it('keeps isolating an old-path stale answer after generation reset', () => {
+    for (const isMeta of [false, true]) {
+      const q = new BridgeTurnQueue();
+      q.noteDurationMarkerObserved();
+      addDrainedOldTurn(q);
+      addProvisionalCurrent(q);
+      addStaleNudge(q, isMeta);
+      q.markPendingTurnsCarriedAcrossGeneration();
+      q.resetDurationMarkerVerdicts();
+      addStaleAnswerAndDuration(q);
+      expect(q.peek()[0]).toMatchObject({ turnId: 'om_current', terminalObserved: true, awaitingDurationMarker: true });
+      expect(q.peek()[0]?.assistantUuids).toEqual([]);
+      expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    }
+  });
+
+  it('does not let an unparented api-request reopen current in either stale-nudge order', () => {
+    for (const isMeta of [false, true]) {
+      for (const order of ['api-first', 'nudge-first'] as const) {
+        const q = new BridgeTurnQueue();
+        q.noteDurationMarkerObserved();
+        addDrainedOldTurn(q);
+        addProvisionalCurrent(q);
+        if (order === 'api-first') q.ingest([mkApiRequest(ts(3.05), `req-${order}-${isMeta}`)], '/t/old.jsonl');
+        addStaleNudge(q, isMeta);
+        if (order === 'nudge-first') q.ingest([mkApiRequest(ts(3.15), `req-${order}-${isMeta}`)], '/t/old.jsonl');
+        addStaleAnswerAndDuration(q);
+        expect(q.peek()[0]).toMatchObject({
+          turnId: 'om_current', terminalObserved: true, awaitingDurationMarker: true, stopHookReopened: false,
+        });
+        expect(q.peek()[0]?.assistantUuids).toEqual([]);
+        expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+
+        q.ingest([
+          mkAssistant('a_current_final', 'a_current_empty', 'CURRENT ANSWER', ts(4)),
+          mkTurnDuration('td_current', 'a_current_final', ts(4.1)),
+        ], '/t/old.jsonl');
+        const ready = q.drainEmittable({ explicitTerminalOnly: true });
+        expect(ready.map(turn => turn.turnId)).toEqual(['om_current']);
+        expect(ready[0]?.assistantUuids).toEqual(['a_current_final']);
+      }
+    }
+  });
+
+  it('does not synthesize local-headless output for a same-chain late branch after drain', () => {
+    for (const isMeta of [false, true]) {
+      const q = new BridgeTurnQueue();
+      q.noteDurationMarkerObserved();
+      addDrainedOldTurn(q);
+      q.ingest([
+        mkNudge('n_old_late', 'a_old_empty', ts(2), { isMeta }),
+        mkAssistant('a_old_final', 'n_old_late', 'LATE OLD ANSWER', ts(2.1)),
+        mkTurnDuration('td_old_final', 'a_old_final', ts(2.2)),
+      ], '/t/old.jsonl');
+      expect(q.peek()).toEqual([]);
+      expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    }
+  });
+
+  it('keeps current-turn lineage protection after isolated-UUID eviction', () => {
+    for (const isMeta of [false, true]) {
+      const q = new BridgeTurnQueue();
+      q.noteDurationMarkerObserved();
+      addDrainedOldTurn(q);
+      addProvisionalCurrent(q);
+      addStaleNudge(q, isMeta);
+      // Exceed the bounded branch store. The current chain remains the fallback
+      // authority even when the victim root itself has been evicted.
+      for (let i = 0; i < 600; i++) {
+        q.ingest([mkNudge(`n_other_${i}`, `a_other_${i}`, ts(3.1), { isMeta })], '/t/old.jsonl');
+      }
+      addStaleAnswerAndDuration(q);
+      expect(q.peek()[0]).toMatchObject({ turnId: 'om_current', terminalObserved: true, awaitingDurationMarker: true });
+      expect(q.peek()[0]?.assistantUuids).toEqual([]);
+      expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([]);
+    }
   });
 });
 
