@@ -2599,6 +2599,9 @@ type DaemonToWorkerBase =
   | import('./services/universal-output-handoff.js').OutputHandoffReceipt
   | import('./services/final-output-handoff.js').FinalOutputAccepted
   | { type: 'structured_turn_not_collected_ack'; turnId: string; noticeId: string }
+  /** A version-gated launch notice was visibly delivered, accepted by the
+   * outbox, or superseded by a newer report; the worker may stop reporting it. */
+  | { type: 'cli_launch_notice_ack'; key: string }
   | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
@@ -3478,7 +3481,18 @@ export type WorkerToDaemonBase =
    *  re-queued to this one. The daemon shows it only on a backend-outage
    *  status card (the outcome of the turn the outage cut). */
   | { type: 'inflight_requeued'; count: number; message: string }
-  | { type: 'user_notify'; message: string; turnId?: string; dispatchAttempt?: number; /** Identifies the Codex App no-progress nudge so the daemon can apply the
+  /** A launch actually injected the previously gated option. It resolves older
+   * pending notices without producing a user-visible notification of its own. */
+  | { type: 'cli_launch_notice_resolved'; turnId?: string; dispatchAttempt?: number; launchEpoch?: number;
+      cliLaunchNotice: {
+        key: string;
+        kind: 'opencode_auto_needs_newer_cli';
+        flag: string;
+        version: string;
+        /** Worker-side reports awaiting daemon settlement for this option. */
+        pendingKeys: string[];
+      } }
+  | { type: 'user_notify'; message: string; turnId?: string; dispatchAttempt?: number; launchEpoch?: number; /** Identifies the Codex App no-progress nudge so the daemon can apply the
       * per-bot `noProgressNotify.enabled` mute against the LIVE registry (an
       * already-stalled turn is silenced immediately, no worker round-trip). */
       kind?: 'codex_app_no_progress'
@@ -3512,6 +3526,17 @@ export type WorkerToDaemonBase =
       noticeId?: string
       /** Permission prompt persisted across fresh worker captures; no daemon-side grace needed. */
       permissionPromptStable?: boolean;
+      /** Structured only for daemon-settled launch notices. The identity fields
+       * let the daemon supersede stale versions and the contract gateway prove
+       * this is the narrow worker-scoped report, not arbitrary user_notify. */
+      cliLaunchNotice?: {
+        key: string;
+        kind: 'opencode_auto_needs_newer_cli';
+        flag: string;
+        version: string;
+        /** Resolution only: worker-side pending reports to settle by ACK. */
+        pendingKeys?: string[];
+      };
       /** Bounded plain-text bottom of the screen for an input_not_submitted
        *  notice (core/stuck-page-catalog stuckScreenTail). The daemon renders
        *  the notice as a card with this text; absent = plain text as before. */

@@ -1,14 +1,14 @@
 /**
- * bots.json `sessionTag` 字段（会话归属卡）的配置形状与加载校验。
+ * bots.json `sessionTag` 字段（会话归属卡）的共享配置与持久状态。
  *
- * 单独成文件：bot-registry 加载时要用它，而运行时逻辑
- * （services/session-tag.ts）依赖卡片构建与命令执行，放进 bot-registry 的
- * import 图会绕出循环。浏览器只需 session-tag-contract.ts 中的纯协议，
- * 不会因此拉到 Node-only logger。协议说明见 docs-site 的 bots-json 页 `sessionTag` 一节。
+ * 浏览器端只依赖零 import 的 `session-tag-contract.ts`（配置协议类型与
+ * 默认超时常量）；本模块 re-export 契约，并保留动作常量与持久形状，
+ * 自身不引入 Node-only 依赖。带 logger 的服务端加载校验
+ * `normalizeSessionTagConfig` 在 `session-tag-config-validation.ts`，
+ * Node 日志依赖因此不进入浏览器包。协议说明见 docs-site 的 bots-json 页
+ * `sessionTag` 一节。
  */
-import { logger } from '../utils/logger.js';
 
-import type { SessionTagConfig } from './session-tag-contract.js';
 export { SESSION_TAG_DEFAULT_TIMEOUT_MS, type SessionTagConfig } from './session-tag-contract.js';
 
 /** 一级下拉里「不选 / 清空」那一项的值；provider 的选项值不得与它相同（解析时已滤掉）。 */
@@ -19,30 +19,6 @@ export const SESSION_TAG_TOGGLE_ACTION = 'session_tag_toggle';
 
 /** 超时上限：options 命令卡在会话开头，等太久卡片就失去意义。 */
 export const SESSION_TAG_MAX_TIMEOUT_MS = 60_000;
-
-/** 两条命令都是非空字符串才启用；否则整块忽略并告警（不阻断 bot 启动）。 */
-export function normalizeSessionTagConfig(raw: unknown, botLabel = ''): SessionTagConfig | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  const where = `[bot-registry${botLabel ? `:${botLabel}` : ''}] sessionTag`;
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    logger.warn(`${where} ignored: expected an object`);
-    return undefined;
-  }
-  const rec = raw as Record<string, unknown>;
-  const optionsCommand = typeof rec.optionsCommand === 'string' ? rec.optionsCommand.trim() : '';
-  const submitCommand = typeof rec.submitCommand === 'string' ? rec.submitCommand.trim() : '';
-  const enabled = rec.enabled === true;
-  if (enabled && (!optionsCommand || !submitCommand)) {
-    logger.warn(`${where} ignored: enabled sessionTag requires non-empty optionsCommand and submitCommand`);
-    return undefined;
-  }
-  const out: SessionTagConfig = { enabled, optionsCommand, submitCommand };
-  if (typeof rec.timeoutMs === 'number' && Number.isFinite(rec.timeoutMs) && rec.timeoutMs > 0) {
-    out.timeoutMs = Math.min(Math.round(rec.timeoutMs), SESSION_TAG_MAX_TIMEOUT_MS);
-  }
-  if (rec.relatedTopicsHint === true) out.relatedTopicsHint = true;
-  return out;
-}
 
 // ─── 持久形状（Session.sessionTag）。放这里是为了让 types.ts 只做 type import。 ───
 
