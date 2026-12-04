@@ -2334,3 +2334,41 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
     expect(h.scope.antigravityPendingRebind).toBe(false);
   });
 });
+
+describe('Antigravity session ID observation after a launch-layer PID rebind', () => {
+  const launcher = 301;
+  const payload = 302;
+
+  function observe(childAliasesPayload: boolean) {
+    const backend = { cliPid: launcher, getChildPid: () => childAliasesPayload ? backend.cliPid : launcher };
+    const apply = vi.fn();
+    const timers: Array<() => void> = [];
+    const scope = {
+      cliAdapter: {}, lastInitConfig: { cliId: 'antigravity' }, backend, cliSpawnGeneration: 1,
+      nativeSessionForkPending: () => false, findLaunchedCliPid: () => null,
+      resolveAcceptedCurrentAntigravitySessionId: ({ cliPid }: { cliPid: number }) => cliPid === payload ? REAL_ID : undefined,
+      applyAuthoritativeAntigravitySessionId: apply, log: vi.fn(),
+      setTimeout: (tick: () => void) => timers.push(tick),
+    };
+    loadWorkerFunction<(pid: number) => void>('observeAntigravityCliSessionId', scope)(launcher);
+    timers.shift()!(); // Only the supervisor sh is known. The payload comm is not a CLI name.
+    expect(apply).not.toHaveBeenCalled();
+    backend.cliPid = payload;
+    return { scope, apply, timers };
+  }
+
+  it.each([true, false])('uses the rebound payload with getChildPid aliasing it: %s', childAliasesPayload => {
+    const { apply, timers } = observe(childAliasesPayload);
+    timers.shift()!();
+    expect(apply).toHaveBeenCalledWith(REAL_ID, { preserveLiveTurn: true });
+    expect(timers).toHaveLength(0);
+  });
+
+  it('retires a queued tick when the same backend object starts a new generation', () => {
+    const { scope, apply, timers } = observe(false);
+    scope.cliSpawnGeneration++;
+    timers.shift()!();
+    expect(apply).not.toHaveBeenCalled();
+    expect(timers).toHaveLength(0);
+  });
+});

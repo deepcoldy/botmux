@@ -88,7 +88,7 @@ describe('Oncall card callback', () => {
   });
   it('does not bypass the classified form when an administrator changes the policy during identity resolution', async () => {
     mocks.sender.mockImplementationOnce(async () => {
-      (mocks.bot.config as any).oncallGroup = { enabled: true, chatIds: ['oc_source'], flowMode: 'classify', formDisplay: 'private_card' };
+      (mocks.bot.config as any).oncallGroup = { enabled: true, chatIds: ['oc_source'], flowMode: 'classify', formDisplay: 'thread_card' };
       return { email: 'clicker@example.test' };
     });
     await handleOncallGroupAction(event(), 'app');

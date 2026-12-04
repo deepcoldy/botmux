@@ -47,6 +47,7 @@ import {
   type CliLaunchMode,
 } from './core/cli-launch-mode.js';
 import { logger } from './utils/logger.js';
+import { parseEntryAgent, type EntryAgent } from './core/entry-agent.js';
 import { LARK_UNION_ID_PATTERN } from './services/trigger-types.js';
 import { isLocalBotId } from './setup/local-bot.js';
 import {
@@ -77,7 +78,7 @@ import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-hosts.js';
 import { assertLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
-import { DAEMON_COMMANDS } from './core/passthrough-commands.js';
+import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { droppedReservedPerBotEnvKeys, sanitizePerBotEnv } from './core/per-bot-env.js';
 import { shouldWarnDroppedReservedEnv } from './core/dropped-env-warn-latch.js';
 import { botEnvLayer } from './core/session-env.js';
@@ -1522,6 +1523,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * re-read through this target App before a human credential is selected.
    */
   botActorOwnerBindings?: BotActorOwnerBinding[];
+  /** Agent for new Feishu topics started by a human mentioning this bot. */
+  feishuMentionAgent?: EntryAgent;
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
   /**
@@ -2304,6 +2307,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 未配置（undefined）→ 仅用内置白名单（保持现状）。
    */
   customPassthroughCommands?: string[];
+  /**
+   * 按 Bot 禁用透传给 CLI 的 slash 命令黑名单（如 `["/usage", "/diff"]`）。
+   * 归一化规则与 `customPassthroughCommands` 相同（转小写、名字内空白按 `-` 连接、
+   * 自动补前导 `/`、按 `SLASH_COMMAND_SHAPE` 过滤、去重；与 daemon 命令冲突的项在
+   * 运行时忽略）。与 `customPassthroughCommands` 同名时**禁用优先（deny-wins）**。
+   * 未配置（undefined）→ 不禁用任何透传命令（向后兼容）。
+   */
+  disabledPassthroughCommands?: string[];
   /**
    * Daemon 命令的权限例外名单：列出的命令把权限闸从 canOperate（仅 allowedUsers）降到
    * canTalk（oncall 群成员 / allowedChatGroups / chatGrant / globalGrant / p2pOpen 私聊
@@ -4703,9 +4714,23 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         .filter((x: any): x is string => typeof x === 'string')
         .map((x: string) => x.trim().toLowerCase().replace(/\s+/g, '-'))
         .map((x: string) => (x.startsWith('/') ? x : `/${x}`))
-        .filter((x: string) => /^\/[a-z0-9][a-z0-9:_-]*$/.test(x));
+        .filter((x: string) => SLASH_COMMAND_SHAPE.test(x));
       const uniq = [...new Set<string>(normalized)];
       if (uniq.length > 0) customPassthroughCommands = uniq;
+    }
+
+    // disabledPassthroughCommands：按 bot 禁用默认/自定义透传的 slash 命令。
+    // 归一化与 customPassthroughCommands 共用同一套 SLASH_COMMAND_SHAPE 规则；
+    // daemon 冲突过滤与 deny-wins 合并放在 resolvePassthroughCommands 运行时做。
+    let disabledPassthroughCommands: string[] | undefined;
+    if (Array.isArray(entry.disabledPassthroughCommands)) {
+      const normalized = entry.disabledPassthroughCommands
+        .filter((x: any): x is string => typeof x === 'string')
+        .map((x: string) => x.trim().toLowerCase().replace(/\s+/g, '-'))
+        .map((x: string) => (x.startsWith('/') ? x : `/${x}`))
+        .filter((x: string) => SLASH_COMMAND_SHAPE.test(x));
+      const uniq = [...new Set<string>(normalized)];
+      if (uniq.length > 0) disabledPassthroughCommands = uniq;
     }
 
     // canTalkDaemonCommands：daemon 命令的权限例外名单（canOperate → canTalk）。
@@ -4954,6 +4979,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkAppSecret: entry.larkAppSecret ?? '',
       clientAssertion,
       botActorOwnerBindings,
+      feishuMentionAgent: parseEntryAgent(entry.feishuMentionAgent),
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,
       localIdentity: entry.localIdentity === true || undefined,
@@ -5214,6 +5240,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Default is ON (accept bot-sent slash), so only explicit false persists.
       acceptSlashFromBots: entry.acceptSlashFromBots === false ? false : undefined,
       customPassthroughCommands,
+      disabledPassthroughCommands,
       canTalkDaemonCommands,
       // 默认关，只落显式 true。
       bareRenamePassthrough: entry.bareRenamePassthrough === true || undefined,

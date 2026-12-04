@@ -18,7 +18,7 @@
  * Only after all three succeed may the caller exec the CLI.
  */
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from '../utils/child-env.js';
 
 import { readProcessStartIdentity } from '../utils/process-identity.js';
@@ -46,8 +46,10 @@ import {
   markTraexRuntimeUnknown,
   occupantLiveness,
   readTraexRuntimeOccupants,
+  reconcileMirrorOnlyResidues,
   reconcileTraexStartingOrphans,
   releaseTraexRuntime,
+  tagLegacyMirrorResidueRows,
   type TraexRuntimeBlocker,
   type TraexReleaseFence,
   type TraexStartRequest,
@@ -382,6 +384,44 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Shared install/publish roots used to prove a mirror-only crash residue has
+ * no surviving writer.
+ *
+ * A `mirrorOnly` recovered row lost the per-row `snapshotDir`/`traexPath`
+ * identities in the mirror-first crash window, so the registry cannot scan the
+ * exact path that registration named. The gate instead supplies the shared
+ * publish roots this launch knows:
+ *   - the content-addressed snapshot root (`<root>/<comboKey>/traex` is what a
+ *     materialised new exec actually runs); `snapshotDir` is the per-combo dir,
+ *     so its parent is the shared root;
+ *   - the resolved release directory (installed/adopted runtimes exec
+ *     `<releaseDir>/traex`) and its parent (the versioned-release tree that
+ *     also covers an older release still running after an upgrade).
+ * The registry reclaims a residue only when every root scans definitively
+ * empty; an unprovable scan or no roots keeps the barrier.
+ */
+export function traexMirrorResidueScanPaths(input: {
+  snapshotDir?: string;
+  /** Shared content-addressed snapshot root (the parent of per-combo dirs).
+   *  Required by call paths that do not materialise a snapshot themselves
+   *  (occupancy/precheck); production passes the worker/daemon environment's
+   *  `defaultTraexSnapshotRoot()`, tests pass private temp roots. */
+  snapshotsRoot?: string;
+  releaseDir: string;
+}): string[] {
+  const roots: string[] = [];
+  const add = (root: string | undefined): void => {
+    if (!root) return;
+    if (!roots.includes(root)) roots.push(root);
+  };
+  add(input.snapshotsRoot);
+  if (input.snapshotDir) add(dirname(input.snapshotDir));
+  add(input.releaseDir);
+  add(dirname(input.releaseDir));
+  return roots;
+}
+
 /** Resolve the physical leaf, keeping the lexical path when the entry is gone.
  *  The caller still materialises/hashes it, so a vanished entry fails closed
  *  there instead of silently retargeting. */
@@ -601,6 +641,9 @@ export async function acquireTraexRuntimeLease(
   let snapshotSignature: string | undefined;
   let installSignature: string | undefined;
   const formatCache = new Map<string, SnapshotFormatProof>();
+  // Resolved once from the worker environment so materialisation and the
+  // mirror-residue writer scan use the same per-bot snapshot root.
+  const snapshotsRoot = input.snapshotsRoot ?? defaultTraexSnapshotRoot();
 
   for (;;) {
     const aborted = input.abort?.();
@@ -622,7 +665,7 @@ export async function acquireTraexRuntimeLease(
           ? await materializeTraexSnapshot({
               releaseDir: target.releaseDir,
               ...(target.executablePath ? { executablePath: target.executablePath } : {}),
-              snapshotsRoot: input.snapshotsRoot ?? defaultTraexSnapshotRoot(),
+              snapshotsRoot,
               __testOnly_onCaptured: input.__testOnly_onCaptured,
             })
           : await captureTraexExecutableIdentity(target.executablePath!);
@@ -646,6 +689,10 @@ export async function acquireTraexRuntimeLease(
       ownershipDomainKey: domain.domainKey,
       ...(installSignature ? { installSignature } : {}),
       ...(snapshot.snapshot ? { snapshotDir: snapshot.dir } : {}),
+      mirrorResidueScanPaths: traexMirrorResidueScanPaths({
+        snapshotDir: snapshot.dir,
+        releaseDir: target.releaseDir,
+      }),
       workerPid: input.workerPid,
       ...(input.workerStart ? { workerStart: input.workerStart } : {}),
       daemonPid: input.daemonPid,
@@ -709,6 +756,10 @@ export interface TraexRuntimeOccupancyInput {
   /** `false` for a session-private cache (scratch COW): freeze nothing and take
    *  no cross-process domain lease. */
   coordinate?: boolean;
+  /** Shared content-addressed snapshot root scanned for mirror-only residues.
+   *  Occupancy does not materialise a snapshot, so production omits this and
+   *  the gate uses the worker environment's `defaultTraexSnapshotRoot()`. */
+  snapshotsRoot?: string;
   /** How long a new exec may wait for incompatible occupants to exit. 0 means a
    *  single attempt; the caller then keeps its input and retries later. */
   waitMs?: number;
@@ -787,6 +838,10 @@ export async function acquireTraexRuntimePeerLease(
       ownershipDomainKey: parent.domain.domainKey,
       ...(installSignature ? { installSignature } : {}),
       ...(parent.snapshot.snapshot ? { snapshotDir: parent.snapshot.dir } : {}),
+      mirrorResidueScanPaths: traexMirrorResidueScanPaths({
+        snapshotDir: parent.snapshot.dir,
+        releaseDir: parent.snapshot.dir || releaseDirForExecutable(parent.snapshot.traexPath),
+      }),
       workerPid: input.workerPid,
       ...(input.workerStart ? { workerStart: input.workerStart } : {}),
       daemonPid: input.daemonPid,
@@ -866,6 +921,14 @@ export async function acquireTraexRuntimeOccupancy(
       force: input.existingRuntime === true,
       occupancyOnly: input.existingRuntime === true,
       ...(input.releaseDir ? { traexPath: input.releaseDir } : {}),
+      mirrorResidueScanPaths: traexMirrorResidueScanPaths({
+        releaseDir: input.releaseDir,
+        // The adopted runtime may itself exec from a content-addressed snapshot;
+        // the residue scan must cover the same shared snapshot root as the main
+        // lease, otherwise a live snapshot writer can be missed and the barrier
+        // reclaimed in its presence (issue #4576 review P1).
+        snapshotsRoot: input.snapshotsRoot ?? defaultTraexSnapshotRoot(),
+      }),
       ...(input.cliPid !== undefined ? { cliPid: input.cliPid } : {}),
       ...(input.cliStart ? { cliStart: input.cliStart } : {}),
       workerPid: input.workerPid,
@@ -934,6 +997,9 @@ export function precheckTraexRuntime(input: {
   releaseDir: string;
   executablePath?: string;
   now?: number;
+  /** Private snapshot root for deterministic tests; production uses the
+   *  daemon environment's shared `defaultTraexSnapshotRoot()`. */
+  snapshotsRoot?: string;
 }): TraexRuntimePrecheck {
   const traeHome = input.traeHome ?? traexHomeForDomain();
   const resolution = resolveTraexRuntimeDomain(traeHome);
@@ -947,12 +1013,28 @@ export function precheckTraexRuntime(input: {
   const occupants = readTraexRuntimeOccupants(resolution.domain);
   if (!occupants) return { state: 'unknown', detail: 'registry unreadable' };
   const now = input.now ?? Date.now();
-  const reconciled = reconcileTraexStartingOrphans(occupants, now);
-  const alive = reconciled.occupants.filter((occupant) => occupantLiveness(occupant, now) !== 'dead');
-  if (alive.length === 0) return { state: 'free' };
   const releaseDir = input.executablePath
     ? releaseDirForExecutable(input.executablePath)
     : input.releaseDir;
+  // Rows an older release seeded without `mirrorOnly` are tagged in memory only
+  // so the scheduler does not park a domain on an already-stuck upgrade residue;
+  // the persistent seed migration and reclaim happen in the spawned worker.
+  const upgradedOccupants = tagLegacyMirrorResidueRows(occupants);
+  const reconciled = reconcileTraexStartingOrphans(upgradedOccupants, now);
+  // Advisory only: the authoritative reclaim + persistence happens inside
+  // acquireTraexRuntimeStart. Running the same mirror-residue policy here lets
+  // the scheduler stop parking a scheduled run on a residue that is already
+  // eligible for bounded reclamation; the spawned worker's gate then commits it.
+  const mirrorReconciled = reconcileMirrorOnlyResidues(
+    reconciled.occupants,
+    now,
+    traexMirrorResidueScanPaths({
+      releaseDir,
+      snapshotsRoot: input.snapshotsRoot ?? defaultTraexSnapshotRoot(),
+    }),
+  );
+  const alive = mirrorReconciled.occupants.filter((occupant) => occupantLiveness(occupant, now) !== 'dead');
+  if (alive.length === 0) return { state: 'free' };
   const signature = computeTraexInstallSignature(releaseDir, input.executablePath);
   const blockers: TraexRuntimeBlocker[] = [];
   for (const occupant of alive) {

@@ -15128,7 +15128,7 @@ describe('group default model configuration', () => {
     const previous = process.env.BOTS_CONFIG;
     try {
       process.env.BOTS_CONFIG = configPath;
-      writeFileSync(configPath, JSON.stringify([{ larkAppId: 'app-models', larkAppSecret: 'test', cliId: 'codex' }]));
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: 'app-models', larkAppSecret: 'test', cliId: 'codex', serviceTier: 'priority' }]));
       loadBotConfigs().forEach(c => registerBot(c));
       setLarkAppId('app-models');
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
@@ -15145,6 +15145,7 @@ describe('group default model configuration', () => {
       const chats = await (await fetch(`http://127.0.0.1:${handle.port}/api/groups`)).json();
       expect(chats.chats[0].defaultModels).toEqual(models);
       expect(chats.chats[0].agentCliId).toBe('codex');
+      expect(chats.chats[0].agentServiceTier).toBe('priority');
       list.mockRestore();
       const before = readFileSync(configPath, 'utf8');
       expect((await put({ opencode: 'flash' })).status).toBe(400);
@@ -15154,6 +15155,40 @@ describe('group default model configuration', () => {
       expect((await put({})).status).toBe(200);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].groupDefaultModels).toBeUndefined();
     } finally {
+      if (previous === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('maps a group Codex serviceTier catalog rejection to 400 and leaves config untouched', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'group-tier-ipc-'));
+    const configPath = join(dir, 'bots.json');
+    const previous = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: 'app-group-tier', larkAppSecret: 'test', cliId: 'codex' }]));
+      loadBotConfigs().forEach(c => registerBot(c));
+      setLarkAppId('app-group-tier');
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const putTier = (body: unknown) => fetch(`http://127.0.0.1:${handle!.port}/api/group-default-models/oc_tier`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+
+      vi.mocked(validateCodexServiceTier).mockResolvedValueOnce({ ok: false, error: 'not_supported_by_model' });
+      const rejected = await putTier({ codex: { model: 'gpt-6.2-astra', serviceTier: 'ultrafast' } });
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ ok: false, reason: 'service_tier_not_supported_by_model' });
+      expect(readFileSync(configPath, 'utf8')).not.toContain('oc_tier');
+
+      // Explicit default skips the non-default catalog gate and persists.
+      const acceptedDefault = await putTier({ codex: { serviceTier: 'default' } });
+      expect(acceptedDefault.status).toBe(200);
+      expect(await acceptedDefault.json()).toMatchObject({ ok: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].groupDefaultModels.oc_tier.codex)
+        .toEqual({ serviceTier: 'default' });
+    } finally {
+      vi.mocked(validateCodexServiceTier).mockImplementation(async () => ({ ok: true }));
       if (previous === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = previous;
       rmSync(dir, { recursive: true, force: true });
@@ -15541,14 +15576,51 @@ describe('POST /api/sessions/:sessionId/reply-card-ready', () => {
 describe('Dashboard default CLI passthrough configuration', () => {
   it('reads native defaults separately from custom command names', async () => {
     const appId = 'app_passthrough_defaults';
-    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'traex', customPassthroughCommands: ['/export'] });
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'traex', customPassthroughCommands: ['/export'], disabledPassthroughCommands: ['/diff'] });
     setLarkAppId(appId);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
     const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
     expect(response.status).toBe(200);
     const body = await response.json() as any;
     expect(body.defaultPassthroughCommands).toContain('/goal');
+    expect(body.defaultPassthroughCommands).toContain('/diff');
     expect(body.defaultPassthroughCommands).not.toContain('/export');
     expect(body.customPassthroughCommands).toBe('/export');
+    expect(body.disabledPassthroughCommands).toBe('/diff');
+  });
+
+  it('omits Antigravity interactive modal commands from defaultPassthroughCommands', async () => {
+    const appId = 'app_agy_passthrough_defaults';
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity' });
+    setLarkAppId(appId);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.defaultPassthroughCommands).toContain('/clear');
+    expect(body.defaultPassthroughCommands).toContain('/model');
+    for (const modalCmd of ['/usage', '/context', '/mcp', '/diff']) {
+      expect(body.defaultPassthroughCommands).not.toContain(modalCmd);
+    }
+    expect(body.disabledPassthroughCommands).toBe('');
+  });
+
+  it('keeps Antigravity modal commands in defaultPassthroughCommands for ACP transport', async () => {
+    const appId = 'app_agy_acp_defaults';
+    registerBot({
+      larkAppId: appId,
+      larkAppSecret: 'fixture',
+      cliId: 'antigravity',
+      env: { AGY_BOTMUX_TRANSPORT: 'acp' },
+    });
+    setLarkAppId(appId);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    // The ACP adapter is runner-framed and declares no TUI modal exclusions.
+    for (const modalCmd of ['/usage', '/context', '/mcp', '/diff', '/model']) {
+      expect(body.defaultPassthroughCommands).toContain(modalCmd);
+    }
   });
 });

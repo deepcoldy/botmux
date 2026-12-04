@@ -13,6 +13,7 @@ import {
   traexReleaseSignature,
   traexReleaseStabilityStamp,
 } from './traex-runtime-snapshot.js';
+import { observeTraexSnapshotSource } from './traex-snapshot-install.js';
 
 /**
  * Per-install-entry observation shared by every worker of this daemon.
@@ -244,8 +245,13 @@ export function observeTraexInstall(
   const entry = attestation.cliInstallEntry;
   if (!entry) return { state: 'unknown', reason: 'install-entry-unknown' };
 
+  // Legacy attestation: the entry may already point at the snapshot the
+  // process runs. Read the manifest to recover the recorded source install.
+  const provenance = readTraexSnapshotProvenance(entry);
   // Preferred path: the worker recorded both the configured entry's spawn
-  // identity and the exact object it exec'd.
+  // identity and the exact object it exec'd. The configured entry is this
+  // session's own install path (including any `current` symlink), so resolving
+  // it fresh follows the correct install even when snapshots are shared.
   const installAtSpawn = attestation.cliInstallAtSpawn;
   const launchTargetIdentity = attestation.cliLaunchTargetIdentity;
   if (installAtSpawn && launchTargetIdentity) {
@@ -259,9 +265,6 @@ export function observeTraexInstall(
     return { state: comparison, entry, running, installAtSpawn, launchTargetIdentity, install };
   }
 
-  // Legacy attestation: the entry may already point at the snapshot the
-  // process runs. Read the manifest to recover the configured source install.
-  const provenance = readTraexSnapshotProvenance(entry);
   if (provenance) {
     const snapshotInstall = cachedInstallIdentity(entry, now);
     if (!snapshotInstall) return { state: 'unknown', reason: 'install-entry-missing', entry };
@@ -271,27 +274,22 @@ export function observeTraexInstall(
     if (!provenance.sourceSignature) {
       return { state: 'unknown', reason: 'identity-unprovable', entry };
     }
-    const currentSignature = traexReleaseSignature(provenance.sourceReleaseDir);
-    if (!currentSignature) return { state: 'unknown', reason: 'install-entry-missing', entry };
-    if (currentSignature === provenance.sourceSignature) {
-      return {
-        state: 'current', entry, running,
-        installAtSpawn: snapshotInstall, launchTargetIdentity: snapshotInstall,
-        sourceReleaseDir: provenance.sourceReleaseDir, sourceSignature: provenance.sourceSignature,
-        install: snapshotInstall,
-      };
-    }
-    // The source changed. We can prove staleness without an identity object
-    // for the new content, but the return shape requires one; resolve the
-    // current source install for diagnostics when it is readable.
-    const install = resolveInstallIdentity(provenance.sourceReleaseDir)
-      ?? cachedInstallIdentity(entry, now);
-    if (!install) return { state: 'unknown', reason: 'install-entry-missing', entry };
+    // Legacy attestations name the shared snapshot as their entry; the
+    // manifest's sourceReleaseDir is only the first creator's install and a
+    // content-addressed snapshot may be shared by several installs. Re-validate
+    // that exact recorded directory directly; never chase its sibling current
+    // link, which would follow another install. A missing/half-published source
+    // stays unknown and never authorizes a reclaim.
+    const source = observeTraexSnapshotSource(
+      provenance.sourceReleaseDir, provenance.sourceSignature,
+    );
+    if (!source) return { state: 'unknown', reason: 'install-entry-missing', entry };
     return {
-      state: 'stale', entry, running,
+      state: source.signature === provenance.sourceSignature ? 'current' : 'stale',
+      entry, running,
       installAtSpawn: snapshotInstall, launchTargetIdentity: snapshotInstall,
       sourceReleaseDir: provenance.sourceReleaseDir, sourceSignature: provenance.sourceSignature,
-      install,
+      install: source.install,
     };
   }
 

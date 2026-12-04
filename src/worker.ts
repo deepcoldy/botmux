@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
-import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
+import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
@@ -3728,12 +3728,15 @@ async function prepareCliPluginGenerationAndGateway(
   if (cfg.protectedHttpEgressPolicy) {
     try {
       const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
-      const loopbackServices = daemonIpcPort && usesLarkToolBinding(
-        cfg,
-        process.env.SESSION_DATA_DIR ?? config.session.dataDir,
-        isWorkflowWorker(),
-      ) ? [larkToolLoopbackService(cfg.sessionId, daemonIpcPort),
-        ...(cfg.bytedcliContainment ? bytedcliLoopbackServices(daemonIpcPort) : [])] : [];
+      const loopbackServices = daemonIpcPort ? [
+        ...managedSessionLoopbackServices(daemonIpcPort),
+        ...(usesLarkToolBinding(
+          cfg,
+          process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+          isWorkflowWorker(),
+        ) ? [larkToolLoopbackService(cfg.sessionId, daemonIpcPort),
+          ...(cfg.bytedcliContainment ? bytedcliLoopbackServices(daemonIpcPort) : [])] : []),
+      ] : [];
       sessionProtectedHttpEgressHost = await startSessionProtectedHttpEgressHost({
         sessionId: cfg.sessionId,
         dataDir: config.session.dataDir,
@@ -23395,9 +23398,10 @@ function currentCursorObservedPid(): number | undefined {
 
 /** The live `agy` conversation-holding pid (antigravity's pid probe scans the
  *  pid's children too, but the wrapper descent matches the CoT arm path). */
-function currentAntigravityObservedPid(): number | undefined {
+function currentAntigravityObservedPid(launchPid?: number): number | undefined {
   const pid = (backend as { cliPid?: number } | null)?.cliPid
     ?? backend?.getChildPid?.()
+    ?? launchPid
     ?? codexAdoptPendingPid;
   return pid ? (findLaunchedCliPid(pid, 'antigravity') ?? pid) : undefined;
 }
@@ -34916,16 +34920,16 @@ function observeAntigravityCliSessionId(pid: number, label = 'spawn'): void {
   if (lastInitConfig?.cliId !== 'antigravity') return;
 
   const backendAtSpawn = backend;
+  const generationAtSpawn = cliSpawnGeneration;
   let attempts = 0;
   const maxAttempts = 60;
   const tick = () => {
     if (!backend || lastInitConfig?.cliId !== 'antigravity') return;
     if (nativeSessionForkPending()) return;
-    if (backend !== backendAtSpawn) return;
-    const currentPid = backend.getChildPid?.();
-    if (currentPid && currentPid !== pid) return;
+    if (backend !== backendAtSpawn || cliSpawnGeneration !== generationAtSpawn) return;
 
-    const realPid = findLaunchedCliPid(pid, 'antigravity') ?? pid;
+    // Herdr/ZMX can rebind the same spawn from the supervisor to its payload.
+    const realPid = currentAntigravityObservedPid(pid) ?? pid;
     const cid = resolveAcceptedCurrentAntigravitySessionId({
       cliPid: realPid,
       cliCwd: lastInitConfig?.workingDir,

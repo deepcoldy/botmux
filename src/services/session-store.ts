@@ -2291,21 +2291,31 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
   if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
 }
 
+interface SessionCreationIntent {
+  source?: SessionCreationSource;
+  inherit?: Session;
+  messageListenerRun?: Session['messageListenerRun'];
+  cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
+}
+
 function buildNewSession(
   chatId: string,
   rootMessageId: string,
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: SessionCreationIntent = {},
 ): Session {
   const bot = configuredCodexInstanceBot(currentAppId);
   const source = intent.source ?? 'other';
+  const selected = intent.cliLaunchSnapshot;
+  const effectiveCliId = selected?.cliId ?? bot?.cliId;
+  const useBotCodex = bot?.cliId === 'codex' && effectiveCliId === 'codex' && !selected?.wrapperCli;
   const initial = intent.inherit ? {
     cliInstanceBinding: intent.inherit.cliInstanceBinding,
     cliId: intent.inherit.cliId, cliRuntime: intent.inherit.cliRuntime, cliPathOverride: intent.inherit.cliPathOverride,
     wrapperCli: intent.inherit.wrapperCli, cliLaunchMode: intent.inherit.cliLaunchMode, agentFrozen: intent.inherit.agentFrozen, creationSource: 'fork' as const,
-  } : bot ? newSessionCodexInstanceState(bot, source) : {};
+  } : bot && (!selected || useBotCodex) ? newSessionCodexInstanceState(bot, source) : {};
   const session: Session = {
     sessionId: randomUUID(),
     ...(intent.messageListenerRun ? { messageListenerRun: { ...intent.messageListenerRun } } : {}),
@@ -2317,18 +2327,29 @@ function buildNewSession(
     status: 'active',
     createdAt: new Date().toISOString(),
     creationSource: source,
-    codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' ? null : bot?.codexProfile ?? null,
-    codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
+    codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' || selected ? null : bot?.codexProfile ?? null,
+    codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && !selected && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
     promptInjection: intent.inherit ? intent.inherit.promptInjection ?? 'default'
       : bot?.promptInjection ?? 'default',
     ...initial,
+    ...(selected ? {
+      cliLaunchSnapshot: { ...selected, launchShell: bot?.launchShell ?? null, startupCommands: [...(bot?.startupCommands ?? [])] },
+      cliId: selected.cliId,
+      cliRuntime: selected.cliRuntime ?? undefined,
+      cliPathOverride: selected.cliPathOverride ?? undefined,
+      wrapperCli: selected.wrapperCli ?? undefined,
+      cliLaunchMode: selected.cliLaunchMode ?? undefined,
+      cliConfigDir: selected.cliConfigDir ?? undefined,
+      model: selected.model ?? undefined,
+      reasoningEffort: selected.reasoningEffort ?? undefined,
+    } : {}),
   };
-  if (!intent.inherit && source === 'ordinary-feishu' && bot?.cliId === 'codex'
-    && bot.existingAppServer?.newTopics === 'create') {
+  if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
+    && bot?.existingAppServer?.newTopics === 'create') {
     session.cliId = 'codex';
     session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
   }
-  if (source !== 'external' && isCodexServiceTierCliId(bot?.cliId)) {
+  if (source !== 'external' && isCodexServiceTierCliId(effectiveCliId)) {
     session.serviceTier = bot?.serviceTier ?? 'inherit';
   } else {
     delete session.serviceTier;
@@ -2346,7 +2367,7 @@ export function createSession(
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: SessionCreationIntent = {},
 ): Session {
   loadForWrite();
   const session = buildNewSession(chatId, rootMessageId, title, chatType, scope, intent);

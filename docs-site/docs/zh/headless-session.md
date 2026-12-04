@@ -96,7 +96,7 @@ botmux session publish "$SID" --create-group --name "依赖升级排查"
 | `interrupted` | 被中断 |
 | `not_found` | 找不到这个会话或这一轮 |
 
-退出码：状态为 `failed` 或 `not_found` 时非 0；参数写错时为 2。
+回合被中断（`interrupted`）、失败（`failed`）、找不到（`not_found`）、结果查询失败或等待超时，命令都以 1 退出；参数错误以 2 退出。`result` 只查询一次，读到 `running` 时退出码为 0，自动化应检查 `state` 是否为所需终态。结果回执必须回显所查询的 trigger ID；ID 缺失或与请求不一致时按查询失败处理（退出 1，且不输出无法归属到本轮的内容）。
 
 > `session start` 等待结束但轮次失败或超时（退出码非 0、输出中带 `result`）时，仍输出上面那种精简格式并沿用退出码，其中 `sessionId` 即底层的 `created.headlessId`，完整原始响应在 `raw` 字段里；只有提交被拒、参数错误等没有等待结果的非零退出，才原样输出底层 `headless run` 的 JSON。
 

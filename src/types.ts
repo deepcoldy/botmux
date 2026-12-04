@@ -1210,14 +1210,15 @@ export interface Session {
    * Durable receiver acknowledgement keyed by the exact inbound Lark
    * message_id. A receipt is written only after the worker has committed that
    * turn to its CLI input queue (or an adopt backend accepted the write).
-   * Dispatch acceptance binds this turn id, its immutable topic root, and the
-   * currently persisted worker generation; fresh aliases/timestamps or a
-   * replacement worker can never reuse an older receipt.
+   * Dispatch acceptance requires the current worker generation. Historical
+   * report attribution may use the same receipt together with a current signed
+   * kickoff; this never authenticates a worker from an earlier generation.
    */
   dispatchInputReceipts?: Record<string, {
     rootMessageId: string;
     committedAt: string;
     workerGeneration: number;
+    dispatchAttempt?: number;
   }>;
   /**
    * Set when this session executes a bot-handed workflow node (design
@@ -1833,6 +1834,9 @@ export interface TaskContinuationDispatchMarker {
 }
 
 export interface SessionCliLaunchSnapshotV1 {
+  /** Entry-selected executions freeze their model and config directory at admission. */
+  entryAgent?: import('./core/entry-agent.js').EntryAgent;
+  cliConfigDir?: string | null;
   version: 1;
   state: 'pending' | 'resolved';
   entryId: string;
