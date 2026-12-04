@@ -175,6 +175,32 @@ describe('bot-config store', () => {
     expect(switchDomain).toHaveBeenLastCalledWith('https://open.feishu.cn');
   });
 
+  it('rejects persisting clientAssertion + custom OpenAPI base before disk, memory or client change', async () => {
+    // R15（Kimi R14 review 6195803998）：/botconfig 写入必须在 rmwBotEntry
+    // 落盘前按候选 effective origin 拒绝组合；走真实 store，断言失败且
+    // 磁盘 bots.json / 内存 config / 已注册 Client 三者均不变。
+    const { registry, store } = await loaded({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-token'] },
+    });
+    const appId = 'app_default';
+    const clientBefore = registry.getBot(appId).client;
+    const spec = store.findConfigField('openApiBaseUrl')!;
+
+    const result = await store.applyConfigField(appId, spec, 'https://open-api.example.com');
+
+    expect(result).toMatchObject({ ok: false });
+    const reason = String((result as { reason?: string }).reason ?? '');
+    expect(reason).toContain('client_assertion_custom_base_unsupported');
+    expect(reason).toContain('clientAssertion');
+    // 磁盘未写入自定义基址。
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    // 内存 config 未同步。
+    expect(registry.getBot(appId).config.openApiBaseUrl).toBeUndefined();
+    // 落盘前拒绝 → 不触发 refresh，Client 实例保持不变。
+    expect(registry.getBot(appId).client).toBe(clientBefore);
+  });
+
   it('rechecks a card model pick against the persisted custom-only list', async () => {
     const { registry, store } = await loaded({ model: 'opus' });
     const model = store.findConfigField('model')!;

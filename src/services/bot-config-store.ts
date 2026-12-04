@@ -31,6 +31,8 @@ import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
 import { getBot, getOwnerOpenId, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
 import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
+import { assertEffectiveClientAssertionCombo, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
+import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { republishResolvedAllowedUsersDescriptor, scheduleAllowedUsersResolveRetryFromMutation } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolvePairedBackendId } from '../core/remote-cli-ids.js';
@@ -553,6 +555,25 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'openApiBaseUrl' && value !== null) {
     try { value = normalizeOpenApiBaseUrl(value); }
     catch { return { ok: false, reason: 'invalid_open_api_base_url' }; }
+  }
+  if (spec.configKey === 'openApiBaseUrl') {
+    // 写入边界按候选 effective origin 拒绝 clientAssertion + 自定义基址组合：
+    // 必须在 rmwBotEntry 落盘之前失败，否则不支持的组合写入磁盘/内存后，
+    // 下次启动会被 registerBot 拒绝、在线热切也只会吞错重试（R15，Kimi R14
+    // review 6195803998）。候选值即本次写入的 bot 层基址（null=清除→下层）。
+    const candidateBotBase = value === null ? undefined : typeof value === 'string' ? value : undefined;
+    try {
+      assertEffectiveClientAssertionCombo(
+        normalizeBrand(bot.config.brand),
+        candidateBotBase,
+        !!normalizeLarkClientAssertionConfig(bot.config.clientAssertion),
+      );
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `client_assertion_custom_base_unsupported:${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
   }
   if (spec.configKey === 'feedbackPresentation' && value !== null) {
     try { value = normalizeFeedbackPresentation(value); }
