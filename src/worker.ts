@@ -628,7 +628,7 @@ import { findAntigravityConversationIdByPid, findAttestedAntigravityConversation
 import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota, type AntigravityNativeQuotaRefusal } from './services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from './services/antigravity-quota-state.js';
-import { antigravityTransport, verifyAntigravityTransport } from './services/antigravity-transport.js';
+import { antigravityPersistentCliVersion, antigravityTransport, verifyAntigravityTransport } from './services/antigravity-transport.js';
 import {
   inspectAntigravityAccounts,
   reconcileActiveAntigravityToken,
@@ -43694,10 +43694,19 @@ async function spawnCliBody(
   if (cfg.cliId === 'traex' && !cfg.adoptMode && effectiveResume && effectiveCliSessionId) {
     noteTraexResumeTargetLeftInDefaultHome(effectiveCliSessionId);
   }
+  const antigravityReattachCliVersion = cfg.cliId === 'antigravity'
+    && !cliAdapter.runnerFramedInput
+    && !cfg.adoptMode
+    && willReattachPersistent
+    && !isRemoteBackendType(effectiveBackendType)
+    && typeof antigravityPersistentCliVersion === 'function'
+    ? antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, undefined, true)
+    : undefined;
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
     reattach: willReattachPersistent,
+    ...(antigravityReattachCliVersion ? { reattachCliVersion: antigravityReattachCliVersion } : {}),
     workingDir: buildArgsWorkingDir,
     resumeSessionId: effectiveCliSessionId,
     quietResume: codexAutoUpgrade?.stage === 'restoring',
@@ -46644,6 +46653,15 @@ async function spawnCliBody(
     }
   }
   lastSpawnPersistentReattach = actuallyReattachedPersistent;
+  if (cfg.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput && !cfg.adoptMode
+    && !isRemoteBackendType(effectiveBackendType) && !actuallyReattachedPersistent
+    && typeof antigravityPersistentCliVersion === 'function') {
+    try {
+      antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, cfg.cliVersion, false);
+    } catch (err) {
+      log(`WARN Antigravity CLI version not saved for reattach: ${String(err)}`);
+    }
+  }
   prepareDeploymentContinuationForSpawn(cfg, actuallyReattachedPersistent);
   // A NEW process resuming the same conversation — not a re-attach, whose CLI
   // never stopped: the transcript bridge's baseline reads what the previous

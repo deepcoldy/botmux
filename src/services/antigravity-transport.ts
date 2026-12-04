@@ -1,7 +1,9 @@
 /** Host-owned transport identity prevents writing ACP frames into a surviving native TUI. */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+
+const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Resolve only this bot's explicit opt-in; never inherit another bot's transport. */
 export function antigravityTransport(env: Readonly<Record<string, string>> | undefined): 'terminal' | 'acp' {
@@ -28,4 +30,35 @@ export function verifyAntigravityTransport(opts: {
   }
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, opts.transport + '\n', { mode: 0o600 });
+}
+
+/** Persist the probed Antigravity CLI version that actually launched this
+ *  session's persistent pane so warm reattaches can retain verified capabilities
+ *  (such as bracketed paste on agy >= 1.5.4) without assuming a newer on-disk
+ *  upgrade applies to an older surviving process. Missing/corrupt records fail
+ *  closed to undefined. */
+export function antigravityPersistentCliVersion(
+  dataDir: string,
+  sessionId: string,
+  cliVersion: string | undefined,
+  reattach: boolean,
+): string | undefined {
+  if (!SESSION_UUID_RE.test(sessionId)) return reattach ? undefined : cliVersion?.trim() || undefined;
+  const file = join(dataDir, 'sessions', `${sessionId}.antigravity-cli-version`);
+  if (reattach) {
+    try {
+      const saved: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      return typeof saved === 'string' && saved.trim() ? saved.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const normalized = cliVersion?.trim();
+  if (!normalized || normalized.toLowerCase() === 'unknown') {
+    rmSync(file, { force: true });
+    return undefined;
+  }
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  atomicWriteFileSync(file, JSON.stringify(normalized), { mode: 0o600 });
+  return normalized;
 }

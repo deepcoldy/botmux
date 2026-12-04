@@ -398,6 +398,11 @@ export interface CliAdapter {
     cliVersion?: string;
     /** True when attaching to an existing process; its version may differ from the installation. */
     reattach?: boolean;
+    /** CLI version recorded when the surviving persistent pane was originally launched.
+     *  Distinct from `cliVersion` (the currently installed binary on disk), so adapters
+     *  can safely keep capabilities proven for the running process across worker reattaches
+     *  without assuming an upgraded installation applies to an older surviving pane. */
+    reattachCliVersion?: string;
     /** Codex App only: restricted local browser extension bridge. */
     codexBrowser?: import('../../core/codex-browser-config.js').CodexBrowserConfig;
     /** Codex-family only: when true (default from the global `bypassCodexHookTrust`

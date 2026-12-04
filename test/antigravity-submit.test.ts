@@ -25,6 +25,7 @@ process.env.HOME = home;
 process.env.BOTMUX_TIME_SCALE = String(SCALE);
 
 const {
+  ANTIGRAVITY_UNCONFIRMED_SUBMIT_GRACE_MS,
   createAntigravityAdapter,
   isAntigravityProactiveFeedbackScreen,
   isAntigravityWorkingScreen,
@@ -676,6 +677,139 @@ describe('antigravity writeInput — single-Enter submit', () => {
       const result = await selected.writeInput(fake.pty, '继续？');
       expect(result).toEqual({ submitted: true, proveConsumed: expect.any(Function), settleConsumed: expect.any(Function) });
       expect(events).toEqual(['key:Escape', 'paste:继续？']);
+    });
+  });
+
+  describe('reattachCliVersion bracketed-paste gating', () => {
+    it('retains bracketed paste on reattach when reattachCliVersion proves the surviving pane is >= 1.5.4', async () => {
+      resetHistory();
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({
+        sessionId: 'agy-reattach-modern',
+        resume: true,
+        reattach: true,
+        cliVersion: '1.5.23',
+        reattachCliVersion: '1.5.18',
+      });
+      const content = 'reattached\nmodern pane';
+      const pasted: string[] = [];
+      const fake = makePty();
+      fake.pty.submitBracketedPaste = text => {
+        pasted.push(text);
+        appendHistory(text);
+        return true;
+      };
+      await selected.writeInput(fake.pty, content);
+      expect(pasted).toEqual([content]);
+      expect(fake.specialKeys).toEqual([]);
+    });
+
+    it('keeps legacy M-Enter on reattach when reattachCliVersion is < 1.5.4 even after an on-disk upgrade', async () => {
+      resetHistory();
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({
+        sessionId: 'agy-reattach-old',
+        resume: true,
+        reattach: true,
+        cliVersion: '1.5.23',
+        reattachCliVersion: '1.5.3',
+      });
+      const content = 'reattached\nolder pane';
+      const fake = makePty({ onEnter: () => appendHistory(content) });
+      let atomicCalls = 0;
+      fake.pty.submitBracketedPaste = () => { atomicCalls++; return true; };
+      await selected.writeInput(fake.pty, content);
+      expect(atomicCalls).toBe(0);
+      expect(fake.specialKeys).toEqual([['M-Enter'], ['Enter']]);
+    });
+  });
+
+  describe('unconfirmed-submit busy grace', () => {
+    const idleComposerScreen = [
+      '────────────────────────',
+      '>',
+      '────────────────────────',
+      '? for shortcuts                                          accept-edits · Gemini 3.8 Flash · high',
+    ].join('\n');
+    const finishedTurn = '{"type":"USER_INPUT","status":"DONE"}\n{"type":"PLANNER_RESPONSE","status":"DONE","content":"done"}\n';
+
+    function transcriptPaths(convId: string) {
+      const dir = join(home, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      return {
+        compact: join(dir, 'transcript.jsonl'),
+        full: join(dir, 'transcript_full.jsonl'),
+      };
+    }
+
+    it('holds busy while history.jsonl lags past the in-band budget, promotes on late history, and does not re-arm grace on late recheck', async () => {
+      resetHistory();
+      const convId = 'bbbbbbbb-0000-4000-8000-000000000001';
+      const { compact, full } = transcriptPaths(convId);
+      // Real sessions keep a larger transcript_full.jsonl next to a smaller compact transcript.jsonl.
+      writeFileSync(full, finishedTurn + '{"type":"PLANNER_RESPONSE","status":"DONE","content":"' + 'x'.repeat(2000) + '"}\n');
+      writeFileSync(compact, finishedTurn);
+
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({ sessionId: 'agy-unconfirmed-slow', resume: true, resumeSessionId: convId, reattach: true, cliVersion: '1.5.23' });
+      const fake = makePty();
+      const content = 'slow legacy submit\nline 2';
+      const result = await selected.writeInput(fake.pty, content);
+      expect(result?.submitted).toBe(false);
+      expect(typeof result?.recheck).toBe('function');
+
+      // Before history.jsonl lands, post-submit idle probes must see the session as busy
+      // so they cannot mark prompt_ready and revoke active turn authority.
+      expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+
+      // Once agy finishes ingesting the prompt and appends history.jsonl, isSessionBusy promotes
+      // to the normal post-confirm grace until transcript.jsonl grows.
+      appendHistory(content);
+      expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+
+      // Once the turn writes and finishes in compact transcript.jsonl (still smaller than full!),
+      // grace releases immediately instead of waiting out 10s.
+      appendFileSync(compact, finishedTurn);
+      expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+
+      // The worker's later deferred recheck still resolves true (suppressing the submit warning),
+      // but must NOT re-arm the 10s busy grace for an already-completed turn.
+      expect(result!.recheck!()).toBeTruthy();
+      expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+    });
+
+    it('releases unconfirmed-submit grace immediately on explicit error/interrupt and expires cleanly if Enter was dropped', async () => {
+      resetHistory();
+      const selected = adapterForVersion('1.5.23');
+      const fake = makePty();
+      fake.pty.submitBracketedPaste = () => true;
+
+      const res1 = await selected.writeInput(fake.pty, 'unconfirmed then error');
+      expect(res1?.submitted).toBe(false);
+      expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+      const errorScreen = '⚠ Request failed. Please try again.\nError ID: err-unconfirmed\n────────────────────────\n>\n────────────────────────\n';
+      expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => errorScreen })).toBe(false);
+
+      // A genuinely dropped Enter expires cleanly after scaled ANTIGRAVITY_UNCONFIRMED_SUBMIT_GRACE_MS.
+      const res2 = await selected.writeInput(fake.pty, 'genuinely dropped enter');
+      expect(res2?.submitted).toBe(false);
+      expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+      await new Promise(resolve => setTimeout(resolve, Math.round(ANTIGRAVITY_UNCONFIRMED_SUBMIT_GRACE_MS * SCALE) + 100));
+      expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+    });
+
+    it('does not arm unconfirmed-submit grace when Enter fails before submission and clears it on respawn buildArgs', async () => {
+      resetHistory();
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      const failingPty = makePty({ enterThrows: true });
+      expect(await selected.writeInput(failingPty.pty, 'dead pane')).toEqual({ submitted: false });
+      expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+
+      const livePty = makePty();
+      expect((await selected.writeInput(livePty.pty, 'slow then respawn'))?.submitted).toBe(false);
+      expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+      selected.buildArgs({ sessionId: 'agy-respawn', resume: false, reattach: false, cliVersion: '1.5.23' });
+      expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => idleComposerScreen })).toBe(false);
     });
   });
 });
