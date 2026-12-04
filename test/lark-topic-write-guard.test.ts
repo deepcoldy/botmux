@@ -4,23 +4,32 @@ import { join } from 'node:path';
 import { GROUP_SEND_UUID_REUSE_MS, sendRequestBoundMessage } from '../src/services/request-bound-group-send.js';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   config: { topicUnavailablePolicy: 'stop' as 'stop' | 'legacy', apiOnly: false },
   request: vi.fn(), create: vi.fn(), reply: vi.fn(), patch: vi.fn(), forward: vi.fn(),
   settings: vi.fn(), content: vi.fn(), element: vi.fn(), cardUpdate: vi.fn(), convert: vi.fn(), hook: vi.fn(),
   reaction: vi.fn(), removeReaction: vi.fn(), pin: vi.fn(), unpin: vi.fn(),
-}));
+};
 vi.mock('../src/bot-registry.js', () => ({
   getBot: () => ({ config: mocks.config }), getAllBots: () => [], loadBotConfigs: () => [],
+  getBotUploadClient: vi.fn(),
   formatLarkError: (value: unknown) => String(value),
-  getBotClient: () => ({ request: mocks.request,
-    im: { v1: { message: { create: mocks.create, reply: mocks.reply, patch: mocks.patch, forward: mocks.forward },
-      messageReaction: { create: mocks.reaction, delete: mocks.removeReaction }, pin: { create: mocks.pin, delete: mocks.unpin } } },
-    cardkit: { v1: { card: { settings: mocks.settings, idConvert: mocks.convert, update: mocks.cardUpdate },
-      cardElement: { content: mocks.content, patch: mocks.element } } },
+  LarkTransportDisabledError: class extends Error {},
+  LARK_REQUEST_TIMEOUT_MS: 10_000,
+  getBotClient: () => ({
+    request: (...a: any[]) => mocks.request(...a),
+    im: { v1: {
+      message: { create: (...a: any[]) => mocks.create(...a), reply: (...a: any[]) => mocks.reply(...a), patch: (...a: any[]) => mocks.patch(...a), forward: (...a: any[]) => mocks.forward(...a) },
+      messageReaction: { create: (...a: any[]) => mocks.reaction(...a), delete: (...a: any[]) => mocks.removeReaction(...a) },
+      pin: { create: (...a: any[]) => mocks.pin(...a), delete: (...a: any[]) => mocks.unpin(...a) },
+    } },
+    cardkit: { v1: {
+      card: { settings: (...a: any[]) => mocks.settings(...a), idConvert: (...a: any[]) => mocks.convert(...a), update: (...a: any[]) => mocks.cardUpdate(...a) },
+      cardElement: { content: (...a: any[]) => mocks.content(...a), patch: (...a: any[]) => mocks.element(...a) },
+    } },
   }),
 }));
-vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: mocks.hook }));
+vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: (...a: any[]) => mocks.hook(...a) }));
 import { sendMessage, replyMessage, updateMessage, forwardMessage, urgentMessage,
   updateCardStreamingSettings, updateCardStreamElementContent, patchCardStreamElement,
   resolveCardKitId, updateCardJson, MessageWithdrawnError, addReaction, removeReaction, pinMessage, unpinMessage } from '../src/im/lark/client.js';

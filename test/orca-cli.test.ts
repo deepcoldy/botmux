@@ -3,14 +3,14 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const child = vi.hoisted(() => ({
+const child = {
   sync: vi.fn(),
   async: vi.fn(),
-}));
+};
 
 vi.mock('node:child_process', () => ({
-  execFileSync: child.sync,
-  execFile: child.async,
+  execFileSync: (...a: any[]) => child.sync(...a),
+  execFile: (...a: any[]) => child.async(...a),
 }));
 
 import {

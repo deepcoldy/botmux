@@ -85,6 +85,27 @@ vi.mock('../src/core/dashboard-events.js', () => ({
 }));
 
 const forkWorkerSpy = vi.fn();
+// The shared-source read in forkFromSource is driven through this client. Tests
+// override requestImpl to exercise the in-progress / unavailable branches; the
+// default mirrors a settled last turn so the happy-path fork assertions stay.
+const sharedForkMock = vi.hoisted(() => ({
+  requestImpl: undefined as ((method: string, params: any) => any) | undefined,
+  ctorThrow: undefined as Error | undefined,
+}));
+vi.mock('../src/core/shared-thread-opening.js', () => ({
+  SharedThreadClient: class {
+    constructor() {
+      if (sharedForkMock.ctorThrow) throw sharedForkMock.ctorThrow;
+    }
+    async initialize() {}
+    async request(method: string, params: any) {
+      if (sharedForkMock.requestImpl) return sharedForkMock.requestImpl(method, params);
+      return { thread: { id: params.threadId, turns: [{ id: 'settled-turn', status: 'completed' }] } };
+    }
+    close() {}
+  },
+  openSharedThread: vi.fn(),
+}));
 
 import {
   forkSession,
@@ -167,6 +188,32 @@ describe('isForkCapableSession', () => {
       const ds = makeSourceDs({ cliId });
       expect(isForkCapableSession(ds)).toBe(true);
     }
+  });
+
+  it('allows server-side fork only for botmux-owned shared Codex threads, not adopted ones', () => {
+    const endpoint = 'unix:///tmp/server.sock';
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: endpoint }))).toBe(true);
+    // A Codex App /adopt attached to the same kind of endpoint keeps the
+    // adopt identity boundary: it must stay on the typed refusal path.
+    expect(isForkCapableSession(makeSourceDs({
+      cliId: 'codex', existingAppServerEndpoint: endpoint,
+      adoptedFrom: { source: 'codex-app', threadId: 'adopted-thread' } as any,
+    }))).toBe(false);
+    expect(isForkCapableSession(makeSourceDs(
+      { cliId: 'codex', existingAppServerEndpoint: endpoint },
+      { initConfig: { adoptMode: true } as any },
+    ))).toBe(false);
+    expect(isForkCapableSession(makeSourceDs(
+      { cliId: 'codex', existingAppServerEndpoint: endpoint },
+      { adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0' } as any },
+    ))).toBe(false);
+    // The real Codex App adopt exit (startCodexAppThreadSession) clears both
+    // adoptedFrom markers and never sets initConfig.adoptMode; its durable
+    // provenance is projectImportSource='adopt'. The gate must still refuse it.
+    expect(isForkCapableSession(makeSourceDs({
+      cliId: 'codex', existingAppServerEndpoint: endpoint,
+      projectImportSource: 'adopt',
+    }))).toBe(false);
   });
 
   it('refuses Antigravity on a remote backend without a local native terminal', () => {
@@ -296,6 +343,81 @@ describe('forkSession — frozen launch posture inheritance', () => {
       config: { cliId: 'claude-code', larkAppId: 'cli_app_test' },
       botName: 'TestBot',
     } as any);
+  });
+
+  it('prepares a shared child without handing the source ID to terminal fork', async () => {
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect(isForkCapableSession(src)).toBe(true);
+    expect((await callFork(src)).ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.cliSessionId).toBeUndefined();
+    expect(child.pendingForkSession).toBe(false);
+    expect(child.sharedThreadOpening).toMatchObject({
+      endpoint: 'unix:///tmp/server.sock', sourceThreadId: src.session.cliSessionId,
+      sourceLastTurnId: 'settled-turn',
+      cwd: '/tmp/project', projectRouteRevision: 1,
+    });
+    expect(src.session.cliSessionId).toBe('cli-native-src-abc');
+    expect(src.session.existingAppServerEndpoint).toBe('unix:///tmp/server.sock');
+  });
+
+  it('launches the server-fork child with hasHistory=false because history lives on the server thread', async () => {
+    sharedForkMock.requestImpl = undefined;
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const childDs = forkWorkerSpy.mock.calls[0]?.[0] as DaemonSession;
+    expect(childDs.hasHistory).toBe(false);
+    expect(childDs.session.sharedThreadOpening?.sourceThreadId).toBe('cli-native-src-abc');
+  });
+
+  it('returns a distinct server-busy code when the source last turn is inProgress', async () => {
+    sharedForkMock.requestImpl = async () => ({
+      thread: { id: 'cli-native-src-abc', turns: [{ id: 'turn-live', status: 'inProgress' }] },
+    });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    const createdBefore = vi.mocked(sessionStore.createSession).mock.calls.length;
+    // Distinct from local 'worker_busy': the command layer must show retry
+    // guidance instead of enqueueing behind local idle edges that never fire
+    // for an external client's server-side turn.
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_turn_in_progress' });
+    // The boundary read happens before the child row is minted.
+    expect(vi.mocked(sessionStore.createSession).mock.calls.length).toBe(createdBefore);
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns fork_source_unavailable without minting when the shared source read throws', async () => {
+    sharedForkMock.requestImpl = async () => { throw new Error('websocket disconnected'); };
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    const createdBefore = vi.mocked(sessionStore.createSession).mock.calls.length;
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+    expect(vi.mocked(sessionStore.createSession).mock.calls.length).toBe(createdBefore);
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns fork_source_unavailable when the source read identity or turns are invalid', async () => {
+    sharedForkMock.requestImpl = async () => ({ thread: { id: 'cli-native-src-abc' } });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+  });
+
+  it('maps a SharedThreadClient construction failure to fork_source_unavailable', async () => {
+    sharedForkMock.ctorThrow = new Error('invalid endpoint');
+    try {
+      const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'stale-dirty-endpoint' });
+      registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+      // Construction is inside the source-read try: the failure is a typed
+      // refusal (so the command layer maps copy and cleans the anchor/group),
+      // not an escape to the outer command catch that only logs.
+      await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+      expect(forkWorkerSpy).not.toHaveBeenCalled();
+    } finally {
+      sharedForkMock.ctorThrow = undefined;
+    }
   });
 
   // ── THE P1 death-test: forking a SANDBOXED source must yield a SANDBOXED

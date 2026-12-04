@@ -5,12 +5,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { isWebTerminalDashboardHash } from '../../src/dashboard/web/client-shell.js';
 import { NAV_ITEMS } from '../../src/dashboard/web/nav-items.js';
 
-const electron = vi.hoisted(() => ({
+const electron = {
   exposed: new Map<string, Record<string, (...args: any[]) => unknown>>(),
   invoke: vi.fn(),
   handled: new Map<string, (...args: any[]) => unknown>(),
   openExternal: vi.fn(),
-}));
+};
 
 vi.mock('electron', async () => {
   const { EventEmitter: Emitter } = await import('node:events');
@@ -24,9 +24,9 @@ vi.mock('electron', async () => {
     BrowserWindow: FakeBrowserWindow,
     contextBridge: { exposeInMainWorld: vi.fn((key: string, api: any) => electron.exposed.set(key, api)) },
     ipcMain: { handle: vi.fn((channel: string, fn: any) => electron.handled.set(channel, fn)) },
-    ipcRenderer: { invoke: electron.invoke, on: vi.fn(), off: vi.fn() },
+    ipcRenderer: { invoke: (...a: any[]) => electron.invoke(...a), on: vi.fn(), off: vi.fn() },
     screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1920, height: 1080 } }) },
-    shell: { openExternal: electron.openExternal, openPath: vi.fn() },
+    shell: { openExternal: (...a: any[]) => electron.openExternal(...a), openPath: vi.fn() },
   };
 });
 

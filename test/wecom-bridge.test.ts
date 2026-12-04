@@ -114,6 +114,41 @@ describe('企微持久文字桥接', () => {
     expect(f.core.trigger).toHaveBeenCalledTimes(1);
   });
 });
+describe('企微群聊里带 @ 的命令', () => {
+  // WeCom delivers a group message with the bot's mention in its text.
+  it('@机器人 /stop 精确中断运行中的任务', async () => {
+    const f = fixture(); const bridge = f.create();
+    vi.mocked(f.core.result).mockResolvedValue({ ok: true, state: 'running' });
+    await bridge.receive(message('1', 'alice', '@bot 跑一个很久的任务')); await bridge.tick();
+    await bridge.receive(message('stop', 'alice', '@bot /stop'));
+    expect(f.core.interrupt).toHaveBeenCalledWith('s1', 't1');
+    expect(f.transport.reply).toHaveBeenLastCalledWith(expect.objectContaining({ messageId: 'stop' }), '已请求停止当前任务。');
+  });
+  it('首次派发前的 @机器人 /stop 让任务不再执行', async () => {
+    const f = fixture(); const bridge = f.create();
+    await bridge.receive(message('1', 'alice', '@bot 你好'));
+    await bridge.receive(message('stop', 'alice', '@bot  /stop'));
+    await f.create().tick();
+    expect(f.core.trigger).not.toHaveBeenCalled();
+  });
+  it('@机器人 /help 由网关回答，不作为 CLI 任务', async () => {
+    const f = fixture(); const bridge = f.create();
+    await bridge.receive(message('help', 'alice', '@bot /help')); await bridge.tick();
+    expect(f.core.trigger).not.toHaveBeenCalled();
+    expect(f.transport.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'help' }), expect.stringContaining('/stop'));
+  });
+  it('普通消息、路径开头和网关不处理的斜杠文本保留 @ 原文交给 CLI', async () => {
+    const f = fixture(); const bridge = f.create();
+    await bridge.receive(message('1', 'alice', '@bot /tmp/x 这个目录是做什么的')); await bridge.tick();
+    await bridge.receive(message('2', 'bob', '@bot 你给@codex 介绍下自己')); await bridge.tick();
+    await bridge.receive(message('3', 'alice', '@bot /at-test')); await bridge.tick();
+    const sent = vi.mocked(f.core.trigger).mock.calls.map(call => JSON.stringify(call[0]));
+    expect(sent).toHaveLength(3);
+    expect(sent[0]).toContain('@bot /tmp/x 这个目录是做什么的');
+    expect(sent[1]).toContain('@bot 你给@codex 介绍下自己');
+    expect(sent[2]).toContain('@bot /at-test');
+  });
+});
 describe('企微配置与长结果', () => {
   it('配置要求真实userid和凭据环境变量，并拒绝远程core', () => {
     const valid = { botId: 'bot', secretEnv: 'WECOM_SECRET', allowedUsers: ['alice'], coreUrl: 'http://127.0.0.1:12345' };
