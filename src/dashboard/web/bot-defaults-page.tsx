@@ -4357,7 +4357,11 @@ export function BotAgentSection(props: {
         // Refused up front because a session still owns unfinished input: name
         // the sessions and what to do, not the bare `session_mutation_pending`.
         const blocked = sessionMutationBlockedText(res.body, tr);
-        const detail = aborted
+        const backendConflict = res.body?.error === 'zero_prompt_zmx_unsupported'
+          || res.body?.error === 'zero_prompt_remote_unsupported';
+        const detail = backendConflict && !aborted
+          ? configErrorText(res, tr)
+          : aborted
           ? [
             tr('botDefaults.agentSwitchAborted', {
               closed: abortSummary.closed,
@@ -4443,7 +4447,7 @@ export function BotAgentSection(props: {
         ].filter(Boolean).join(' · ')
         : blocked
           ? tr('botDefaults.riffAgentBlockedBySessions', { detail: blocked })
-          : responseErrorText(res);
+          : configErrorText(res, tr);
       return { ok: false, hadProblem: true, note };
     } catch (e: any) {
       return { ok: false, hadProblem: true, note: caughtErrorText(e) };

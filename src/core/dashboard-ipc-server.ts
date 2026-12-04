@@ -200,6 +200,7 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
+import { zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
 import * as backendTypeStore from '../services/backend-type-store.js';
 import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
@@ -14483,6 +14484,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // executable). Otherwise preserve the server's locked launch configuration,
       // including wrappers that have no registered Dashboard selection key.
       selected = resolveAgentSaveSelection(entry, key, body);
+      const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
+      if (backendError) return { write: false, result: { error: backendError } };
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;
