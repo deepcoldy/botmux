@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { discoverAdoptableZellijSessions, validateZellijAdoptTarget } from '../src/core/zellij-adopt-discovery.js';
+import { discoverAdoptableZellijSessions, resolveZellijAdoptTargetForRestore, validateZellijAdoptTarget } from '../src/core/zellij-adopt-discovery.js';
 
-const tree = vi.hoisted(() => new Map<number, { comm: string; argv?: string[]; children?: number[]; exeName?: string }>());
+const tree = vi.hoisted(() => new Map<number, { comm?: string; argv?: string[]; children?: number[]; exeName?: string }>());
+const zellijProbe = vi.hoisted(() => ({
+  sessionState: 'exists' as 'exists' | 'missing' | 'unknown',
+  serverPid: 100 as number | null,
+  panes: [] as any[],
+  failListPanes: false,
+}));
 vi.mock('../src/core/session-discovery.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/core/session-discovery.js')>(),
   readComm: (pid: number) => tree.get(pid)?.comm,
@@ -22,15 +28,23 @@ vi.mock('../src/core/zellij-session-discovery.js', async importOriginal => ({
 }));
 vi.mock('../src/adapters/backend/zellij-backend.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/adapters/backend/zellij-backend.js')>(),
-  findServerPid: () => 100,
+  findServerPid: () => zellijProbe.serverPid,
+  ZellijBackend: { probeSession: () => zellijProbe.sessionState },
 }));
 vi.mock('node:child_process', async importOriginal => ({
   ...await importOriginal<typeof import('node:child_process')>(),
-  execFileSync: () => JSON.stringify([{ id: 1, is_plugin: false, pane_columns: 120, pane_rows: 40 }]),
+  execFileSync: () => {
+    if (zellijProbe.failListPanes) throw new Error('temporary zellij IPC failure');
+    return JSON.stringify(zellijProbe.panes);
+  },
 }));
 
 describe('Zellij TraeX adopt discovery', () => {
   beforeEach(() => {
+    zellijProbe.sessionState = 'exists';
+    zellijProbe.serverPid = 100;
+    zellijProbe.panes = [{ id: 1, is_plugin: false, pane_columns: 120, pane_rows: 40 }];
+    zellijProbe.failListPanes = false;
     tree.clear();
     tree.set(100, { comm: 'zellij', children: [200] });
     tree.set(200, { comm: 'zsh', children: [250] });
@@ -131,16 +145,15 @@ describe('Zellij TraeX adopt discovery', () => {
     expect(validateZellijAdoptTarget('user-session', 'terminal_1', 250, 'traex')).toBe(false);
   });
 
-  it('prefers a verified-native descendant over an unverified same-comm ancestor without wrapper argv', () => {
-    // Residual chain ambiguity: the top same-comm node has neither a readable
-    // image nor interpreter argv (unknown tier), while its child is a verified
-    // native TRAE. The verified child is the root; the unknown ancestor is
-    // folded as a launcher by the final ancestor collapse.
+  it('refuses an ambiguous unknown-to-native chain instead of guessing launcher or root', () => {
+    // The unknown ancestor can be a same-named launcher above the real root, or
+    // the real root above a readable subagent. Neither deep nor shallow selection
+    // is safe without positive wrapper/native evidence for that ancestor.
     tree.set(250, { comm: 'traex', children: [300] });
     tree.set(300, { comm: 'traex', exeName: 'traex' });
     tree.delete(301);
-    expect(discoverAdoptableZellijSessions('traex')).toMatchObject([{ cliPid: 300 }]);
-    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 300, 'traex')).toBe(true);
+    expect(discoverAdoptableZellijSessions('traex')).toEqual([]);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 300, 'traex')).toBe(false);
     expect(validateZellijAdoptTarget('user-session', 'terminal_1', 250, 'traex')).toBe(false);
   });
 
@@ -161,15 +174,101 @@ describe('Zellij TraeX adopt discovery', () => {
   });
 
   it('recognises the interpreter through an /usr/bin/env argv prefix', () => {
-    // `#!/usr/bin/env bash` wrapper: cmdline is ['/usr/bin/env', 'bash', script].
+    // All loaded images are unavailable, so only the env prefix distinguishes
+    // the wrapper from the unknown root/subagent chain below it.
     tree.set(250, {
       comm: 'traex',
       argv: ['/usr/bin/env', 'bash', '/opt/wrappers/traex'],
       children: [300],
     });
-    tree.set(300, { comm: 'traex', exeName: 'traex' });
-    tree.delete(301);
+    tree.set(300, { comm: 'traex', children: [301] });
+    tree.set(301, { comm: 'traex' });
     expect(discoverAdoptableZellijSessions('traex')).toMatchObject([{ cliPid: 300 }]);
     expect(validateZellijAdoptTarget('user-session', 'terminal_1', 250, 'traex')).toBe(false);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 301, 'traex')).toBe(false);
+  });
+
+  it('refuses an unreadable real root above a readable subagent without reviving its launcher', () => {
+    tree.set(300, { comm: 'traex', children: [301] });
+    tree.set(301, { comm: 'traex', exeName: 'traex' });
+    expect(discoverAdoptableZellijSessions('traex')).toEqual([]);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 250, 'traex')).toBe(false);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 300, 'traex')).toBe(false);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 301, 'traex')).toBe(false);
+  });
+
+  it('keeps a verified sibling root while refusing an independent ambiguous branch', () => {
+    tree.set(250, { comm: 'node', argv: ['node', '/bin/traex'], children: [275, 300] });
+    tree.set(275, { comm: 'traex', children: [276] });
+    tree.set(276, { comm: 'traex', exeName: 'traex' });
+    expect(discoverAdoptableZellijSessions('traex')).toMatchObject([{ cliPid: 300 }]);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 300, 'traex')).toBe(true);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 275, 'traex')).toBe(false);
+    expect(validateZellijAdoptTarget('user-session', 'terminal_1', 276, 'traex')).toBe(false);
+  });
+
+  it('migrates a live legacy subagent pid to the current root during restore', () => {
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 300, 'traex')).toEqual({ status: 'alive' });
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 301, 'traex')).toMatchObject({
+      status: 'migrated',
+      target: { cliPid: 300, cliId: 'traex', cwd: '/work/300', sessionId: 'sid-300' },
+    });
+  });
+
+  it('keeps a live legacy pid inconclusive when its chain is still ambiguous', () => {
+    tree.set(300, { comm: 'traex', children: [301] });
+    tree.set(301, { comm: 'traex', exeName: 'traex' });
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 301, 'traex')).toEqual({ status: 'unknown' });
+  });
+
+  it.each(['server', 'panes', 'comm'])('keeps restore inconclusive when the %s probe is unavailable', failure => {
+    if (failure === 'server') zellijProbe.serverPid = null;
+    if (failure === 'panes') zellijProbe.failListPanes = true;
+    if (failure === 'comm') tree.set(301, { comm: undefined, exeName: 'traex' });
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 301, 'traex')).toEqual({ status: 'unknown' });
+  });
+
+  it.each(['unknown', 'missing'] as const)('preserves the authoritative session probe state: %s', sessionState => {
+    zellijProbe.sessionState = sessionState;
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 301, 'traex')).toEqual({ status: sessionState });
+  });
+
+  it('never migrates a live pid from another pane, but still migrates within its own pane', () => {
+    zellijProbe.panes = [
+      { id: 1, is_plugin: false, pane_columns: 120, pane_rows: 40 },
+      { id: 2, is_plugin: false, pane_columns: 100, pane_rows: 30 },
+    ];
+    tree.set(100, { comm: 'zellij', children: [200, 400] });
+    tree.set(400, { comm: 'zsh', children: [500] });
+    tree.set(500, { comm: 'traex', exeName: 'traex', children: [501] });
+    tree.set(501, { comm: 'traex', exeName: 'traex' });
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 501, 'traex')).toEqual({ status: 'unknown' });
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 500, 'traex')).toEqual({ status: 'unknown' });
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_2', 501, 'traex')).toMatchObject({
+      status: 'migrated', target: { cliPid: 500, zellijPaneId: 'terminal_2', paneCols: 100, paneRows: 30 },
+    });
+  });
+
+  it('migrates within the matching sibling lineage when one pane has independent roots', () => {
+    tree.set(200, { comm: 'zsh', children: [250, 650] });
+    tree.set(650, { comm: 'node', argv: ['node', '/bin/traex'], children: [600] });
+    tree.set(600, { comm: 'traex', exeName: 'traex', children: [601] });
+    tree.set(601, { comm: 'traex', exeName: 'traex' });
+    expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 601, 'traex')).toMatchObject({
+      status: 'migrated', target: { cliPid: 600, sessionId: 'sid-600' },
+    });
+  });
+
+  it('reports an exited legacy pid as missing during restore', () => {
+    const kill = vi.spyOn(process, 'kill').mockImplementation((() => {
+      const err: any = new Error('no such process');
+      err.code = 'ESRCH';
+      throw err;
+    }) as any);
+    try {
+      expect(resolveZellijAdoptTargetForRestore('user-session', 'terminal_1', 999, 'traex')).toEqual({ status: 'missing' });
+    } finally {
+      kill.mockRestore();
+    }
   });
 });
