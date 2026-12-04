@@ -1548,6 +1548,15 @@ export function buildCardBodyElements(
   diagnostics?: CardRenderDiagnostic[],
 ): any[] {
   if (!input) return [];
+  // JSON is data, including its quotes and URL delimiters. Feishu's Markdown
+  // autolinker can absorb following JSON fields into a URL; plain text keeps
+  // the complete serialized package intact in both display and API readback.
+  if (/^\s*[\[{]/.test(input)) {
+    try {
+      JSON.parse(input);
+      return [{ tag: 'div', text: { tag: 'plain_text', content: input } }];
+    } catch { /* A JSON fragment inside prose continues through Markdown. */ }
+  }
   input = stripCodexCitationMarkers(input);
   // Recover model-escaped fences first so markdown-it can classify their
   // contents as code before local-link normalization inspects link tokens.

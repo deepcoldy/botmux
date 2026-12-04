@@ -30,6 +30,8 @@ import { delimiter } from 'node:path';
 import { withFileLockSync } from '../src/utils/file-lock.ts';
 import { resolveBotmuxDataDir } from '../src/core/data-dir.ts';
 import { globalInstallUpdateLockTargetIn } from '../src/core/global-install-lock.ts';
+import { globalConfigPath } from '../src/global-config.ts';
+import { verifyDeploymentValidation } from '../src/core/deployment-validation.ts';
 
 // 原子写（与 src/utils/atomic-write.ts 同构，.mjs 不依赖 dist 故内联）：
 // 这个 wrapper 随时被并发会话 exec，裸写半截会让它们的 `botmux send` 全体失败。
@@ -154,6 +156,7 @@ function resolveCapableInterpreter() {
 
 let target;   // wrapper 里被 exec 的东西
 let content;  // wrapper 全文
+let candidateCommand;
 
 if (useBinary) {
   const requested = resolve(explicitBinary && !explicitBinary.startsWith('--') ? explicitBinary : defaultBinaryPath());
@@ -177,12 +180,14 @@ if (useBinary) {
   // 原子写、daemon 传的 `process.execPath` 已由 OS 解析），经软链调用时若这里写
   // 未解析路径，三处形态就会漂移。
   target = realpathSync(requested);
+  candidateCommand = [target];
   // 与 botmuxWrapperFiles() 的 standalone 分支、以及生产 postinstall 写出的 launcher
   // 逐字同构（test/claim-botmux-bin-binary.test.ts 钉住三者一致）。
   content = `#!/bin/sh\nexec "${target}" "$@"\n`;
 } else {
   target = join(repoRoot, 'dist', 'cli.js');
   const interpreter = resolveCapableInterpreter();
+  candidateCommand = [interpreter, target];
   content = `#!/bin/sh\nexec "${interpreter}" "${target}" "$@"\n`;
   console.log(`   解释器已钉死: ${interpreter}`);
   if (!existsSync(target)) {
@@ -192,6 +197,17 @@ if (useBinary) {
 
 const cliScript = target;
 
+const deploymentPermit = await verifyDeploymentValidation({
+  configFile: globalConfigPath(), phase: 'claim', candidate: () => {
+    let identity;
+    try {
+      identity = JSON.parse(execFileSync(candidateCommand[0], [...candidateCommand.slice(1), 'deployment', 'identity', '--json'],
+        { encoding: 'utf8', timeout: 30_000, stdio: ['ignore','pipe','ignore'] }));
+    } catch { throw new Error('deployment_validation_candidate_unknown'); }
+    if (identity.status !== 'known') throw new Error('deployment_validation_candidate_unknown');
+    return { command: candidateCommand, buildId: identity.buildId, ...(!useBinary ? { root: repoRoot } : {}) };
+  },
+});
 try {
   mkdirSync(binDir, { recursive: true });
   const dataDir = resolveBotmuxDataDir();
@@ -200,6 +216,7 @@ try {
   // rename. Serialize the self-destruct check and wrapper write with it, so
   // `use:here` cannot land between the installer's fingerprint check and swap.
   withFileLockSync(globalInstallUpdateLockTargetIn(dataDir), () => {
+    deploymentPermit.assertCurrent();
     // 自毁守卫。`--binary` 让 wrapper 的**内容**指向一个真实二进制，而 install.sh 把二进制
     // 装在 `~/.botmux/bin/botmux` —— 正是这个 wrapper 自己的路径。若两者是同一个文件，写入
     // 会把可执行本体替换成几十字节的 sh 壳，随后全局 botmux 与 fleet 内的 `botmux send` 全坏。
