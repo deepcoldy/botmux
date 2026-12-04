@@ -75,7 +75,7 @@ import { handleGroupSessionsCommand } from './group-sessions-command.js';
 import { ALL_CLI_IDS, cliAliasesSelecting, createCliAdapterSync, resolveCliName } from '../adapters/cli/registry.js';
 import type { CliId, ResumableSession } from '../adapters/cli/types.js';
 import { resolveCliRuntime, runtimeInstallationKey } from '../adapters/cli/runtime.js';
-import { cliSelectionSnapshot } from './cli-selection-snapshot.js';
+import { cliSelectionSnapshot, sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
@@ -4471,7 +4471,7 @@ export async function handleCommand(
                 pendingPrompt,
                 current.session.sessionId,
                 effectiveCliId,
-                current.session.cliPathOverride ?? botCfg.cliPathOverride,
+                sessionCliPathOverride(current.session, botCfg),
                 current.pendingAttachments,
                 current.pendingMentions,
                 availableBots,
@@ -9635,7 +9635,7 @@ export async function startForkSubtopicSession(
           `${childIntro}\n\n${taskText}`,
           childSessionId,
           childCliId,
-          parentSession.cliLaunchSnapshot?.cliPathOverride ?? parentSession.cliPathOverride ?? botCfg.cliPathOverride,
+          sessionCliPathOverride(parentSession, botCfg),
           presentation.attachments,
           undefined,
           availableBots,

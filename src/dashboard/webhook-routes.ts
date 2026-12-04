@@ -878,7 +878,7 @@ async function handleWebhookRouteImpl(
     try {
       // Only the verified path can select the person. Event bytes keep the
       // ordinary external-event envelope even for a user-bound turn.
-      const result = await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser);
+      const result = await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connector.target.agent);
       if (idempotency.kind === 'first') {
         guard.release = undefined;
         settleWebhookIdempotency(

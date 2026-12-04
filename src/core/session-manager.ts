@@ -1,4 +1,5 @@
 import { isDutyTurn } from '../utils/duty-turn.js';
+import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
@@ -305,7 +306,7 @@ async function resumeRestoredPendingRepoSetup(
       setup.prompt,
       ds.session.sessionId,
       cliId,
-      ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride,
+      sessionCliPathOverride(ds.session, bot.config),
       ds.pendingAttachments,
       ds.pendingMentions,
       availableBots,
@@ -423,7 +424,7 @@ function sessionBotCliMismatch(ds: DaemonSession): { sessionCli: string; botCli:
   // Includes legacy: migration pins the original runtime/home, not just pool IDs.
   // Removing the pool changes new-session defaults; it does not unbind old rows.
   if (ds.session.cliInstanceBinding) return null;
-  if (ds.session.cliLaunchSnapshot?.state === 'resolved') return null;
+  if (ds.session.cliLaunchSnapshot?.entryAgent || ds.session.cliLaunchSnapshot?.state === 'resolved') return null;
   const sessionCliId = ds.session.cliId;
   if (!sessionCliId) return null;
   let botCfg: { cliId?: CliId; cliRuntime?: CliRuntimeConfig; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode };
@@ -2495,8 +2496,8 @@ function plannedLaunchFromSession(
     : session?.agentFrozen
       ? session.wrapperCli
       : session?.wrapperCli ?? botConfig.wrapperCli;
-  const cliConfigDir = session?.adoptedFrom || session?.cliLaunchSnapshot
-    ? undefined
+  const cliConfigDir = session?.cliLaunchSnapshot
+    ? session.cliLaunchSnapshot.cliConfigDir ?? undefined
     : session?.agentFrozen
       ? (cliSupportsConfigDir(cfg.cliId) ? session.cliConfigDir : undefined)
       : (cliSupportsConfigDir(cfg.cliId) ? (session?.cliConfigDir ?? cfg.cliConfigDir ?? botConfig.cliConfigDir) : undefined);
@@ -3145,7 +3146,7 @@ export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayl
   const effectiveCliId = cliId === 'dsh'
     ? (() => { try { return resolveEffectiveCliId(cliId, bot.config.dshRuntime); } catch { return cliId; } })()
     : cliId;
-  const adapter = createCliAdapterSync(effectiveCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride);
+  const adapter = createCliAdapterSync(effectiveCliId, sessionCliPathOverride(ds.session, bot.config));
   if (adapter.injectsSessionContext || adapter.inputEnvelope === 'service-user') return input;
 
   const noTransport = sessionIsNoTransport(ds.larkAppId, ds.chatId);
@@ -5830,9 +5831,7 @@ export async function executeScheduledTask(
               fire,
               staged.session.sessionId,
               staged.session.cliLaunchSnapshot?.cliId ?? staged.session.cliId ?? bot.config.cliId,
-              staged.session.cliLaunchSnapshot?.cliPathOverride
-                ?? staged.session.cliPathOverride
-                ?? bot.config.cliPathOverride,
+              sessionCliPathOverride(staged.session, bot.config),
               undefined, undefined, undefined, undefined,
               { name: bot.botName, openId: bot.botOpenId },
               localeForBot(larkAppId),
@@ -6276,7 +6275,7 @@ export async function executeScheduledTask(
         const input = buildFollowUpCliInput(firePrompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
-          cliPathOverride: existing.session.cliLaunchSnapshot?.cliPathOverride ?? existing.session.cliPathOverride ?? bot.config.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(existing.session, bot.config),
           locale: localeForBot(larkAppId),
           larkAppId,
           chatId: task.chatId,
@@ -6455,7 +6454,7 @@ export async function executeScheduledTask(
     // cannot drift between hook-mode preflight and forkWorker.
     const liveScheduledBot = getBot(larkAppId);
     const scheduledCliId = ds.session.cliLaunchSnapshot?.cliId ?? session.cliId ?? liveScheduledBot.config.cliId;
-    const prompt = buildNewTopicCliInput(firePrompt, session.sessionId, scheduledCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? session.cliPathOverride ?? liveScheduledBot.config.cliPathOverride, undefined, undefined, undefined, undefined, { name: liveScheduledBot.botName, openId: liveScheduledBot.botOpenId }, localeForBot(larkAppId), undefined, {
+    const prompt = buildNewTopicCliInput(firePrompt, session.sessionId, scheduledCliId, sessionCliPathOverride(ds.session, liveScheduledBot.config), undefined, undefined, undefined, undefined, { name: liveScheduledBot.botName, openId: liveScheduledBot.botOpenId }, localeForBot(larkAppId), undefined, {
       larkAppId,
       chatId: task.chatId,
       whiteboardId: ds.session.whiteboardId,
@@ -6776,7 +6775,7 @@ export async function deliverOwnerBatchTurn(
         const payload = buildFollowUpCliInput(input.prompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
-          cliPathOverride: existing.session.cliLaunchSnapshot?.cliPathOverride ?? existing.session.cliPathOverride ?? bot.config.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(existing.session, bot.config),
           locale: localeForBot(larkAppId),
           larkAppId,
           chatId,
@@ -6892,7 +6891,7 @@ export async function deliverOwnerBatchTurn(
     const boardCliId = ds.session.cliLaunchSnapshot?.cliId ?? session.cliId ?? liveBoardBot.config.cliId;
     const prompt = buildNewTopicCliInput(input.prompt, session.sessionId,
       boardCliId,
-      ds.session.cliLaunchSnapshot?.cliPathOverride ?? session.cliPathOverride ?? liveBoardBot.config.cliPathOverride,
+      sessionCliPathOverride(ds.session, liveBoardBot.config),
       input.attachments, undefined, undefined, undefined, { name: liveBoardBot.botName, openId: liveBoardBot.botOpenId },
       localeForBot(larkAppId), sender, {
         larkAppId,
@@ -6982,7 +6981,7 @@ export async function deliverWorkflowNodeTurn(
         const payload = buildFollowUpCliInput(input.prompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
-          cliPathOverride: existing.session.cliLaunchSnapshot?.cliPathOverride ?? existing.session.cliPathOverride ?? bot.config.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(existing.session, bot.config),
           locale: localeForBot(larkAppId),
           larkAppId,
           chatId,
@@ -7053,7 +7052,7 @@ export async function deliverWorkflowNodeTurn(
     const workflowCliId = ds.session.cliLaunchSnapshot?.cliId ?? session.cliId ?? liveWorkflowBot.config.cliId;
     const prompt = buildNewTopicCliInput(input.prompt, session.sessionId,
       workflowCliId,
-      ds.session.cliLaunchSnapshot?.cliPathOverride ?? session.cliPathOverride ?? liveWorkflowBot.config.cliPathOverride,
+      sessionCliPathOverride(ds.session, liveWorkflowBot.config),
       input.attachments, undefined, undefined, undefined, { name: liveWorkflowBot.botName, openId: liveWorkflowBot.botOpenId },
       localeForBot(larkAppId), undefined, {
         larkAppId,
@@ -7190,7 +7189,7 @@ async function forkOrShowRepoCard(
 
   const openingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
   const buildPrompt = (openingTurnId: string) => buildNewTopicCliInput(
-    userContent, ds.session.sessionId, openingCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride,
+    userContent, ds.session.sessionId, openingCliId, sessionCliPathOverride(ds.session, bot.config),
     ds.pendingAttachments, ds.pendingMentions, undefined, ds.pendingFollowUps,
     { name: bot.botName, openId: bot.botOpenId }, locale, ds.pendingSender,
     {

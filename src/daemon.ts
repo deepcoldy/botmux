@@ -787,6 +787,7 @@ import {
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
+import { resolveSessionEnv } from './core/session-env-resolve.js';
 
 import { classifySlash, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
 import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
@@ -797,6 +798,10 @@ import { deriveSessionPhase } from './core/session-phase.js';
 import { noteObservedCliVersion } from './core/cli-version-history.js';
 import { cascadeTiming, waitForCliIdle, waitForCommandSettled } from './core/cli-idle-wait.js';
 import { parseTopicHeader, isTopicHeader, isTopicHeaderError, topicHeaderDeclaresSpec } from './core/topic-header.js';
+import { EntryAgentConfigError } from './core/resolve-entry-agent.js';
+import { threadDeliveryKey, entryCreationKey } from './core/thread-delivery-key.js';
+import { sessionCliPathOverride } from './core/cli-selection-snapshot.js';
+import { feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -24872,7 +24877,7 @@ function buildReservedInitialInput(
     ds.pendingPrompt ?? '',
     ds.session.sessionId,
     openingCliId,
-    ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? botCfg.cliPathOverride,
+    sessionCliPathOverride(ds.session, botCfg),
     ds.pendingAttachments,
     ds.pendingMentions,
     availableBots,
@@ -25084,7 +25089,7 @@ function releaseQueuedActivationReservationNow(ds: DaemonSession, acknowledgedTo
       ds.session.sessionId,
       {
         cliId,
-        cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride,
+        cliPathOverride: sessionCliPathOverride(ds.session, bot.config),
         locale: localeForBot(ds.larkAppId),
         larkAppId: ds.larkAppId,
         chatId: ds.chatId,
@@ -27340,9 +27345,7 @@ async function dispatchApprovedCrossPrincipalSuggestion(
   const cliInput = buildFollowUpCliInput(prompt, ds.session.sessionId, {
     isAdoptMode: false,
     cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId,
-    cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride
-      ?? ds.session.cliPathOverride
-      ?? botCfg.cliPathOverride,
+    cliPathOverride: sessionCliPathOverride(ds.session, botCfg),
     sender,
     larkAppId: ds.larkAppId,
     chatId: ds.chatId,
@@ -28448,9 +28451,9 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
   return cardMessageId;
 }
 
-function coldStartPassthroughCommands(larkAppId: string): ReadonlySet<string> {
+function coldStartPassthroughCommands(larkAppId: string, cliId?: string): ReadonlySet<string> {
   const disabled = resolveBotDisabledPassthroughCommands(larkAppId);
-  return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId).filter(c => !disabled.has(c)));
+  return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId, cliId).filter(c => !disabled.has(c)));
 }
 
 /** Transport governing the Antigravity modal guards for a routing/delivery
@@ -28469,13 +28472,50 @@ function guardAntigravityTransport(botCfg: BotConfig, ds?: DaemonSession): 'term
   }
 }
 
+/**
+ * Transport the passthrough guards classify with for an opening that has no
+ * live DaemonSession yet. A fresh opening carrying a launch snapshot (entry
+ * Agent or per-session /cli) launches under the snapshot session env contract:
+ * the bot's own `env` set targets the bot default CLI and is not injected
+ * (sessionSkipsBotEnvSet). Composing the same overlay env as the spawn keeps
+ * routing guards and the actual worker on one transport — otherwise a bot env
+ * opt-in such as AGY_BOTMUX_TRANSPORT=acp would make routing classify ACP
+ * while the entry session launches terminal, letting terminal-only blocked
+ * commands reach cold start. Without a snapshot the bot env does apply, so
+ * the raw botCfg.env resolution stays correct.
+ */
+function resolveOpeningAntigravityTransport(
+  botCfg: BotConfig,
+  cliLaunchSnapshot: Session['cliLaunchSnapshot'],
+  existingDs?: DaemonSession,
+): 'terminal' | 'acp' {
+  if (existingDs) return guardAntigravityTransport(botCfg, existingDs);
+  const cliId = cliLaunchSnapshot?.cliId ?? botCfg.cliId;
+  if (cliId !== 'antigravity') return 'terminal';
+  try {
+    if (cliLaunchSnapshot) {
+      const resolved = resolveSessionEnv({
+        bot: botCfg,
+        backendType: config.daemon.backendType,
+        skipBotSet: true,
+        facts: {},
+      });
+      return antigravityTransport(resolved.env);
+    }
+    return antigravityTransport(botCfg.env);
+  } catch {
+    return 'terminal';
+  }
+}
+
 function blockedPassthroughCommandReply(
   cmd: string,
   botCfg: BotConfig,
   ds?: DaemonSession,
+  transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
   const blocked = classifyBlockedPassthroughCommand(cmd, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -28485,9 +28525,10 @@ function passthroughRequiresArgsReply(
   content: string,
   botCfg: BotConfig,
   ds?: DaemonSession,
+  transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
   const blocked = classifyPassthroughRequiresArgs(cmd, content, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -28499,13 +28540,13 @@ function blockedLeadingTextReply(
   text: string,
   botCfg: BotConfig,
   ds?: DaemonSession,
+  transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
   const blocked = classifyBlockedLeadingInvocation(text, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
-
 /** `/fast` is a passthrough keystroke to Codex's native tier toggle — it only
  *  reaches the executor on a real paste TUI. In RPC input mode the pane is a
  *  pure viewer (turns go over JSON-RPC, keystrokes never reach the app-server),
@@ -28932,6 +28973,7 @@ async function startInitialPassthroughSession(args: {
   messageId: string;
   replyRootId?: string;
   parsed: LarkMessage;
+  cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
   /** 本轮附件元信息，转给 prompt.submit 校验闸（内容不在此传）。 */
   promptResources?: MessageResource[];
   cmd: string;
@@ -29005,7 +29047,7 @@ async function startInitialPassthroughSession(args: {
   const resolvedSenderIsBotTriState = senderIsBotTriState(parsed.senderType, senderIsBot === true);
   const resolvedSenderIsBot = senderIsBot ?? (parsed.senderType === 'app' || parsed.senderType === 'bot');
 
-  const botCfg = getBot(larkAppId).config;
+  const botCfg = mentionOpeningBotConfig(getBot(larkAppId).config, args.cliLaunchSnapshot);
   refreshCliVersion(botCfg);
   const directChatSender = chatType === 'p2p'
     ? await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId })
@@ -29025,7 +29067,7 @@ async function startInitialPassthroughSession(args: {
     await notifyAssistantUnclaimed(larkAppId, chatId);
     return;
   }
-  const session = sessionStore.createSession(chatId, rootIdForStore, commandContent.substring(0, 50), chatType, undefined, { source: 'ordinary-feishu' });
+  const session = sessionStore.createSession(chatId, rootIdForStore, commandContent.substring(0, 50), chatType, undefined, { source: 'ordinary-feishu', cliLaunchSnapshot: args.cliLaunchSnapshot });
   if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
   const now = Date.now();
   setDirectChatDisplayNameFromSender(session, chatType, directChatSender);
@@ -29605,7 +29647,7 @@ async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): 
   if (err instanceof MissingWorkingDirError) throw err;
   const cliSelectionRejected = err instanceof Error && err.message.startsWith('CLI selection rejected:');
   const xpiQueueFull = err instanceof XpiSharedCwdQueueFullError;
-  const notice = cliSelectionRejected
+  const notice = err instanceof EntryAgentConfigError ? err.message : cliSelectionRejected
     ? `⚠️ ${err.message}\n\n可直接发给当前 agent：\n请帮我修复 botmux 的 CLI 选择配置：检查当前 bot 的 env、Riff 和 codexRpcInput 设置，移除与会话级 /cli <cliId> 选择冲突的配置；不要修改代码，完成后告诉我具体改了什么。`
     : xpiQueueFull
       ? tr('daemon.xpi_shared_cwd_queue_full', undefined, localeForBot(ctx.larkAppId))
@@ -29667,20 +29709,19 @@ async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
   }
 
   ctx.ingressAdmission ??= { admitted: false };
+  const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
+  const openOrContinue = () => activeSessions.has(sessionKey(anchor, ctx.larkAppId))
+    ? handleThreadReplyAdmitted(data, ctx)
+    : handleNewTopicAdmitted(data, ctx);
   if (getBot(ctx.larkAppId).config.codexInstancePool) {
-    const deliveryKey = `\u0000thread-delivery:${ctx.larkAppId}:${ctx.scope}:${ctx.anchor}`;
-    return withActiveSessionKeyLock(activeSessions, deliveryKey, () => withBotTurnAdmission(ctx.larkAppId, () => {
-      // Dispatcher classification preceded this FIFO. Recheck before any
-      // createSession (and hence before drawing an instance), not after it.
-      return activeSessions.has(sessionKey(ctx.anchor, ctx.larkAppId))
-        ? handleThreadReplyAdmitted(data, ctx)
-        : handleNewTopicAdmitted(data, ctx);
-    })).catch(err => notifyOrdinaryIngressFailure(ctx, err));
+    return withActiveSessionKeyLock(activeSessions, threadDeliveryKey(ctx.larkAppId, ctx.scope, anchor),
+      () => withBotTurnAdmission(ctx.larkAppId, () => withActiveSessionKeyLock(
+        activeSessions, entryCreationKey(ctx.larkAppId, anchor), openOrContinue,
+      ))).catch(err => notifyOrdinaryIngressFailure(ctx, err));
   }
-  return withBotTurnAdmission(
-    ctx.larkAppId,
-    () => handleNewTopicAdmitted(data, ctx),
-  ).catch(err => notifyOrdinaryIngressFailure(ctx, err));
+  return withBotTurnAdmission(ctx.larkAppId, () => ctx.chatType === 'group' && !ctx.cascadeBodyReentry
+    ? withActiveSessionKeyLock(activeSessions, entryCreationKey(ctx.larkAppId, anchor), openOrContinue)
+    : handleNewTopicAdmitted(data, ctx)).catch(err => notifyOrdinaryIngressFailure(ctx, err));
 }
 
 /**
@@ -30293,9 +30334,13 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     logger.info(`[/t] Rejected topic header: ${headerParse.kind}`);
     return;
   }
+  const cliLaunchSnapshot = feishuMentionLaunchSnapshot(
+    ctx, data, isForeignBotSender, selfBotForHeader,
+  );
+  const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
   if (forceTopic) {
     const resolved = await resolveTopicSpec(forceTopic, {
-      botCfg: selfBotForHeader.config,
+      botCfg,
       scanDirs: getProjectScanDirsForBot(larkAppId),
     });
     if (!resolved.ok) {
@@ -30347,7 +30392,6 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // creatorOpenId + quoteTarget* so botmux report / first-turn quote still work.
   const ownerOpenIdForSession = isForeignBotSender ? undefined : senderOpenId;
   const ownerUnionIdForSession = isForeignBotSender ? undefined : senderUnionId;
-  const botCfg = getBot(larkAppId).config;
   // Upgrade a card match's text/title from the resolved message (button URLs the
   // simplified match-time view dropped). See refreshListenerCardTextFromResolved.
   if (messageListener) {
@@ -30435,7 +30479,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (await executeNewTopicSlash({
     ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent,
     senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger,
-    forceTopic, forceTopicMode, botCfg, trustedCaller,
+    forceTopic, forceTopicMode, botCfg, cliLaunchSnapshot, trustedCaller,
   })) return;
 
   // A setup-only `/t` must still pass the same talk-permission recheck as any
@@ -30743,7 +30787,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const rootIdForStore = scope === 'thread' ? anchor : replyAnchorId;
   const initialTurnTitle = (messageListener?.replyCardTitle ?? (ctx.forwardSeedData ? followupContent : content)).substring(0, 50);
   const session = sessionStore.createSession(chatId, rootIdForStore, initialTurnTitle, chatType, undefined, {
-    source: 'ordinary-feishu',
+    source: 'ordinary-feishu', cliLaunchSnapshot,
     ...(messageListener?.replyMode === 'none'
       ? { messageListenerRun: { sourceMessageId: messageId, replyMode: 'none' as const } } : {}),
   });
@@ -31122,12 +31166,13 @@ interface NewTopicSlashContext {
   substituteTrigger: RoutingContext['substituteTrigger'];
   forceTopic: Extract<ReturnType<typeof parseTopicHeader>, { ok: true }> | null;
   forceTopicMode: 'default' | 'here' | 'worktree';
+  cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
   botCfg: ReturnType<typeof getBot>['config'];
   trustedCaller?: TrustedCaller;
 }
 
 async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolean> {
-  const { ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent, senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger, forceTopic, forceTopicMode, botCfg } = slash;
+  const { ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent, senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger, forceTopic, forceTopicMode, botCfg, cliLaunchSnapshot } = slash;
   ctx.acceptedInput = undefined;
   // Intercept daemon commands in new topics (no session needed for some commands)
   // acceptSlashFromBots gate: a bot sender's slash command is only routed as a
@@ -31135,16 +31180,19 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // ordinary message handling — the peer bot can still talk, it just can't drive
   // /clear /model /close … into this bot. Human senders are never gated here.
   const senderIsBotForSlashGate = isBotSenderType || isForeignBotSender;
+  // Routing guards must classify Antigravity commands with the transport the
+  // prospective opening will actually launch on (entry snapshots skip the bot
+  // env set), not the raw bot config env.
+  const openingTransport = resolveOpeningAntigravityTransport(botCfg, cliLaunchSnapshot);
   // 分类交给纯函数路由器（core/command-router.ts，设计 R1）：bot 门、parse、前置特判、
   // 透传闸、DAEMON_COMMANDS 与会话政策全在 schema 驱动的一处判定里；下面只按决策执行。
-  // 新话题入口不查 activeSessions，相位恒为 none；透传集按 live bot 配置求值（R2）。
   const slashDecision = classifySlash({
-    cliId: getBot(larkAppId).config.cliId,
+    cliId: botCfg.cliId,
     text: cmdContent,
     context: 'new-topic',
     phase: 'none',
-    passthrough: resolvePassthroughCommands(larkAppId, undefined, true, guardAntigravityTransport(botCfg)),
-    coldStartPassthrough: coldStartPassthroughCommands(larkAppId),
+    passthrough: resolvePassthroughCommands(larkAppId, botCfg.cliId, true, openingTransport),
+    coldStartPassthrough: coldStartPassthroughCommands(larkAppId, botCfg.cliId),
     senderIsBot: senderIsBotForSlashGate,
     acceptSlashFromBots: botAcceptsSlashFromBots(larkAppId),
     delegatedCommands: sessionDelegatedSlashCommands(botCfg, undefined, config.daemon.backendType),
@@ -31218,7 +31266,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // 与命令是否注册无关）：受限成员的 CLI 自定义斜杠命令不能绕过这道闸进 CLI。
   if (slashDecision.kind === 'forward' && slashDecision.reason === 'unknown_slash') {
     const replyText = grantRestrictedSlashCommandText(larkAppId, chatId, senderOpenId, slashDecision.cmd)
-      ?? blockedPassthroughCommandReply(slashDecision.cmd, botCfg)
+      ?? blockedPassthroughCommandReply(slashDecision.cmd, botCfg, undefined, openingTransport)
       ?? unsupportedForwardedFastReply(slashDecision.cmd, botCfg);
     if (replyText) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
@@ -31231,7 +31279,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // reaches the CLI as an ordinary turn; the first line opens the same blocking
   // modal. Apply the command-family guard before the ordinary spawn path.
   if (slashDecision.kind === 'forward' && slashDecision.reason === 'discussion') {
-    const leadingReply = blockedLeadingTextReply(cmdContent, botCfg);
+    const leadingReply = blockedLeadingTextReply(cmdContent, botCfg, undefined, openingTransport);
     if (leadingReply) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, leadingReply, 'text', larkAppId);
@@ -31244,7 +31292,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // a blocked modal command on the first line must not reach the CLI either
   // (a peer bot's /usage otherwise opens the same focus-stealing modal).
   if (slashDecision.kind === 'forward' && slashDecision.reason === 'bot_gated') {
-    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, botCfg);
+    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, botCfg, undefined, openingTransport);
     if (gatedLeadingReply) {
       await commandDepsForInvocation({ scope, chatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, gatedLeadingReply, 'text', larkAppId);
@@ -31357,18 +31405,18 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       return true;
     }
     if (slashDecision.kind === 'passthrough') {
-      const newTopicBot = getBot(larkAppId).config;
-      if (isRemoteRunnerSessionCli({ cliId: newTopicBot.cliId, backendType: newTopicBot.backendType })) {
+      if (isRemoteRunnerSessionCli({ cliId: botCfg.cliId, backendType: botCfg.backendType })) {
         await invocationDeps.sessionReply(anchor, tr(remoteRunnerPassthroughReplyKey(cmd), { cmd }, localeForBot(larkAppId)), 'text', larkAppId);
         return true;
       }
-      const argRequiredReply = passthroughRequiresArgsReply(cmd, commandContent, newTopicBot);
+      const argRequiredReply = passthroughRequiresArgsReply(cmd, commandContent, botCfg, undefined, openingTransport);
       if (argRequiredReply) {
         await invocationDeps.sessionReply(anchor, argRequiredReply, 'text', larkAppId);
         return true;
       }
       if (slashDecision.delivery === 'cold_start') {
         await startInitialPassthroughSession({
+          cliLaunchSnapshot,
           promptResources: resources,
           larkAppId,
           chatId,
@@ -31475,7 +31523,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         await notifyAssistantUnclaimed(larkAppId, chatId);
         return false;
       }
-      const session = sessionStore.createSession(chatId, cmdRootIdForStore, cmdContent.substring(0, 50), chatType, undefined, { source: cmd === '/adopt' ? 'external' : 'ordinary-feishu' });
+      const session = sessionStore.createSession(chatId, cmdRootIdForStore, cmdContent.substring(0, 50), chatType, undefined, cmd === '/adopt' ? { source: 'external' } : { source: 'ordinary-feishu', cliLaunchSnapshot });
       if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
       const now = Date.now();
       if (chatType === 'p2p') {
@@ -32743,9 +32791,6 @@ async function handlePrincipalLaneLiveMessage(
 // external Lark/worker boundaries, not the lane orchestration itself.
 export const __testOnly_handlePrincipalLaneLiveMessage = handlePrincipalLaneLiveMessage;
 
-function threadDeliveryKey(appId: string, scope: 'chat' | 'thread', anchor: string): string {
-  return `\u0000thread-delivery:${appId}:${scope}:${anchor}`;
-}
 
 function resumeQueuedForks(ds: DaemonSession): void {
   const key = threadDeliveryKey(ds.larkAppId, ds.scope ?? ds.session.scope ?? 'thread', ds.runtimeRoutingAnchor ?? sessionAnchorId(ds));
@@ -32791,7 +32836,13 @@ async function handleThreadReply(
     deliveryKey,
     () => withBotTurnAdmission(
       ctx.larkAppId,
-      () => handleThreadReplyAdmitted(data, ctx, prepared, replay),
+      () => {
+        const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
+        const deliver = () => handleThreadReplyAdmitted(data, ctx, prepared, replay);
+        return ctx.chatType === 'group' && !activeSessions.has(sessionKey(anchor, ctx.larkAppId))
+          ? withActiveSessionKeyLock(activeSessions, entryCreationKey(ctx.larkAppId, anchor), deliver)
+          : deliver();
+      },
     ),
   ).catch(err => notifyOrdinaryIngressFailure(ctx, err));
 }
@@ -33364,13 +33415,19 @@ async function handleThreadReplyAdmittedInner(
     return;
   }
 
+  // Defer the entry rule until a fresh opening needs it. In particular, reopening an
+  // existing topic keeps working even if its former Agent template was deleted.
+  let mentionSnapshot: Session['cliLaunchSnapshot'];
+  const getOpeningSnapshot = () => mentionSnapshot ??= feishuMentionLaunchSnapshot(
+    ctx, data, isForeignBot, getBot(larkAppId),
+  );
   // 斜杠命令执行段已搬到 executeThreadSlash（输入全部显式）；true = 已处理。
   if (await executeThreadSlash({
     ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent,
     routingChatId: ctxChatId, chatType: ctxChatType, chatId: threadChatId,
     senderOpenId: threadSenderOpenId, senderUnionId: threadSenderUnionId, teamTrustUnionId: threadTeamTrustUnionId,
     teamTrustAppId: threadTeamTrustAppId,
-    isBotSenderType, isForeignBotSender: isForeignBot, substituteTrigger, getThreadSender, trustedCaller: threadTrustedCaller,
+    isBotSenderType, isForeignBotSender: isForeignBot, substituteTrigger, getThreadSender, getOpeningSnapshot, trustedCaller: threadTrustedCaller,
     botSteerRequested,
   })) return;
 
@@ -34043,7 +34100,7 @@ async function handleThreadReplyAdmittedInner(
           mentions: parsed.mentions,
           isAdoptMode: false,
           cliId: tailCliId,
-          cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? botCfg.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(ds.session, botCfg),
           sender: tailSender,
           solo: ds.soloSession,
           selfMention: { name: tailBot.botName, openId: tailBot.botOpenId },
@@ -34145,7 +34202,7 @@ async function handleThreadReplyAdmittedInner(
       // guard (the builder's own note only covers ds.pendingSender's top-level
       // tag, and is absent entirely when pendingSender is undefined).
       const followUpSenderBlock = renderBufferedSenderBlock(
-        followUpSender, getBot(larkAppId).config.cliId, localeForBot(larkAppId), larkAppId,
+        followUpSender, ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(larkAppId).config.cliId, localeForBot(larkAppId), larkAppId,
       );
       if (followUpSenderBlock) {
         enriched = `${followUpSenderBlock}\n${enriched}`;
@@ -34199,7 +34256,7 @@ async function handleThreadReplyAdmittedInner(
           mentions: parsed.mentions,
           isAdoptMode: false,
           cliId: pendingCliId,
-          cliPathOverride: ds.session.cliPathOverride ?? botCfg.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(ds.session, botCfg),
           sender: followUpSender,
           larkAppId,
           chatId: ds.session.chatId,
@@ -34334,7 +34391,8 @@ async function handleThreadReplyAdmittedInner(
 
     const autoCreateChatId: string = ctxChatId ?? data?.message?.chat_id ?? '';
     const autoCreateChatType = ctxChatType ?? (data?.message?.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
-    const botCfg = getBot(larkAppId).config;
+    const cliLaunchSnapshot = getOpeningSnapshot();
+    const botCfg = mentionOpeningBotConfig(getBot(larkAppId).config, cliLaunchSnapshot);
     const groupChatNamePromise = resolveGroupChatNameForNativeTitle(
       larkAppId,
       autoCreateChatId,
@@ -34358,7 +34416,7 @@ async function handleThreadReplyAdmittedInner(
     }
     const threadTurnTitleText = ctx.forwardSeedData && followupTitleSource ? followupTitleSource : parsed.content;
     const autoCreateTitle = threadTurnTitleText.substring(0, 50);
-    const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, autoCreateTitle, autoCreateChatType, undefined, { source: 'ordinary-feishu' });
+    const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, autoCreateTitle, autoCreateChatType, undefined, { source: 'ordinary-feishu', cliLaunchSnapshot });
     if (pendingTopicContinuity) {
       session.continuity = { ...pendingTopicContinuity, at: new Date().toISOString() };
       sessionStore.updateSession(session);
@@ -34758,7 +34816,7 @@ async function handleThreadReplyAdmittedInner(
           promptContent,
           ds.session.sessionId,
           effectiveCliId,
-          ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? dsBotCfgForMsg.cliPathOverride,
+          sessionCliPathOverride(ds.session, dsBotCfgForMsg),
           attachments,
           parsed.mentions,
           openingBots,
@@ -34797,7 +34855,7 @@ async function handleThreadReplyAdmittedInner(
           mentions: parsed.mentions,
           isAdoptMode: false,
           cliId: effectiveCliId,
-          cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? dsBotCfgForMsg.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(ds.session, dsBotCfgForMsg),
           sender: turnSender,
           larkAppId,
           chatId: ds.session.chatId,
@@ -35071,7 +35129,7 @@ async function handleThreadReplyAdmittedInner(
             mentions: parsed.mentions,
             isAdoptMode: false,
             cliId: currentCliId,
-            cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? dsBotCfgForFork.cliPathOverride,
+            cliPathOverride: sessionCliPathOverride(ds.session, dsBotCfgForFork),
             sender: stagedSender,
             solo: ds.soloSession,
             selfMention: { name: selfBot.botName, openId: selfBot.botOpenId },
@@ -35248,7 +35306,7 @@ async function handleThreadReplyAdmittedInner(
         reforkContent,
         ds.session.sessionId,
         openingCliId,
-        ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? dsBotCfgForFork.cliPathOverride,
+        sessionCliPathOverride(ds.session, dsBotCfgForFork),
         attachments,
         parsed.mentions,
         openingBots,
@@ -35287,7 +35345,7 @@ async function handleThreadReplyAdmittedInner(
         attachments: queuedHasDurableTail ? undefined : attachments,
         mentions: queuedHasDurableTail ? undefined : parsed.mentions,
         cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? dsBotCfgForFork.cliId,
-        cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? dsBotCfgForFork.cliPathOverride,
+        cliPathOverride: sessionCliPathOverride(ds.session, dsBotCfgForFork),
         selfMention: { name: selfBot.botName, openId: selfBot.botOpenId },
         sender: queuedHasDurableTail ? undefined : reforkSender,
         substituteTrigger: queuedHasDurableTail ? undefined : substituteTrigger,
@@ -35558,6 +35616,7 @@ async function handleThreadReplyAdmittedInner(
  * 推迟、透传送进已有会话。返回 true 表示已处理，入口应直接 return。
  */
 export interface ThreadSlashContext {
+  getOpeningSnapshot?: () => Session['cliLaunchSnapshot'];
   trustedCaller?: TrustedCaller;
   ctx: RoutingContext;
   data: any;
@@ -35600,12 +35659,15 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // config. Route passthrough capability from that frozen runtime so changing
   // `/botconfig cli` cannot make an old Codex App session receive raw_input
   // (or make an old interactive TUI lose its native slash commands).
+  const cliLaunchSnapshot = !existingDs && cmdContent.startsWith('/') ? slash.getOpeningSnapshot?.() : undefined;
+  const botCfg = mentionOpeningBotConfig(getBot(larkAppId).config, cliLaunchSnapshot);
   const passthroughCliId = existingDs?.session.cliLaunchSnapshot?.cliId
     ?? existingDs?.session.cliId
-    ?? getBot(larkAppId).config.cliId;
-  // Transport is frozen per session (Antigravity ACP vs terminal TUI); the
-  // routing set and the delivery guards must resolve the same adapter lists.
-  const passthroughTransport = guardAntigravityTransport(getBot(larkAppId).config, existingDs);
+    ?? botCfg.cliId;
+  // Transport is frozen per session (Antigravity ACP vs terminal TUI); for a
+  // fresh opening with an entry snapshot it must match the launch env contract
+  // (bot env set skipped), so resolve it the same way the spawn will.
+  const passthroughTransport = resolveOpeningAntigravityTransport(botCfg, cliLaunchSnapshot, existingDs);
   // 分类交给纯函数路由器（core/command-router.ts）：相位按 existingDs 推导，透传集按
   // 冻结的会话 CLI 求值（R2）。thread 入口今天与新话题入口的差异（/card /cot 无前置特判、
   // /term 在透传闸之后）由 schema 的 special.thread 如实保留。
@@ -35619,7 +35681,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       sessionIsCommandScratch: !!existingDs && isResumeRecoveryPlaceholder(existingDs),
       sessionHasBackendState: existingDs?.session.remoteBackendState !== undefined,
       passthrough: resolvePassthroughCommands(larkAppId, passthroughCliId, true, passthroughTransport),
-      coldStartPassthrough: coldStartPassthroughCommands(larkAppId),
+      coldStartPassthrough: coldStartPassthroughCommands(larkAppId, passthroughCliId),
       senderIsBot: isBotSenderType || isForeignBotSender,
       acceptSlashFromBots: botAcceptsSlashFromBots(larkAppId),
       // runtime 级联（§6）只在 PTY 家族后端、非 adopt 会话上跑：riff / mojo 一条透传是两次
@@ -35627,7 +35689,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       cascadeCapable: !!existingDs && !isRemoteBackendSession(existingDs)
         && !existingDs.adoptedFrom && !existingDs.initConfig?.adoptMode,
       hasAttachments: resources.length > 0,
-      delegatedCommands: sessionDelegatedSlashCommands(getBot(larkAppId).config, existingDs, config.daemon.backendType),
+      delegatedCommands: sessionDelegatedSlashCommands(botCfg, existingDs, config.daemon.backendType),
       pluginCommands: pluginCommandsForRouting(larkAppId, cmdContent),
       multilineCommands: multilineCommandsForRouting(larkAppId, cmdContent, parsed.mentions),
     });
@@ -35783,10 +35845,9 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   }
   // grant 限制闸对认不出的 `/xxx` 同样要查（与新话题入口、改造前一致）。
   if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'unknown_slash') {
-    const threadBotCfg = getBot(larkAppId).config;
     const replyText = grantRestrictedSlashCommandText(larkAppId, existingDs?.chatId ?? chatId, senderOpenId, slashDecision.cmd)
-      ?? blockedPassthroughCommandReply(slashDecision.cmd, threadBotCfg, existingDs)
-      ?? unsupportedForwardedFastReply(slashDecision.cmd, threadBotCfg, existingDs);
+      ?? blockedPassthroughCommandReply(slashDecision.cmd, botCfg, existingDs, passthroughTransport)
+      ?? unsupportedForwardedFastReply(slashDecision.cmd, botCfg, existingDs);
     if (replyText) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, replyText, 'text', larkAppId);
@@ -35797,7 +35858,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // use the frozen session CLI/transport so ACP sessions stay on their lane.
   if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'discussion') {
     const discussionBotCfg = getBot(larkAppId).config;
-    const leadingReply = blockedLeadingTextReply(cmdContent, discussionBotCfg, existingDs);
+    const leadingReply = blockedLeadingTextReply(cmdContent, discussionBotCfg, existingDs, passthroughTransport);
     if (leadingReply) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, leadingReply, 'text', larkAppId);
@@ -35809,7 +35870,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // frozen session CLI/transport. Safe bot conversation still falls through.
   if (slashDecision && slashDecision.kind === 'forward' && slashDecision.reason === 'bot_gated') {
     const gatedBotCfg = getBot(larkAppId).config;
-    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, gatedBotCfg, existingDs);
+    const gatedLeadingReply = blockedLeadingTextReply(cmdContent, gatedBotCfg, existingDs, passthroughTransport);
     if (gatedLeadingReply) {
       await commandDepsForInvocation({ scope, chatId: routingChatId, anchor, messageId: parsed.messageId, replyRootId, senderIsBot: isForeignBotSender })
         .sessionReply(anchor, gatedLeadingReply, 'text', larkAppId);
@@ -35969,6 +36030,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       }
       if (slashDecision.delivery === 'cold_start' && chatId) {
         await startInitialPassthroughSession({
+          cliLaunchSnapshot,
           promptResources: resources,
           larkAppId,
           chatId: chatId,
@@ -36097,7 +36159,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           await notifyAssistantUnclaimed(larkAppId, chatId);
           return false;
         }
-        const session = sessionStore.createSession(chatId, anchor, cmdContent.substring(0, 50), chatType, undefined, { source: cmd === '/adopt' ? 'external' : 'ordinary-feishu' });
+        const session = sessionStore.createSession(chatId, anchor, cmdContent.substring(0, 50), chatType, undefined, cmd === '/adopt' ? { source: 'external' } : { source: 'ordinary-feishu', cliLaunchSnapshot });
         if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
         const now = Date.now();
         if (chatType === 'p2p') {
@@ -39082,7 +39144,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         // is what makes the checked identity the one actually frozen at fork.
         assertDispatchLaunchWorkerIdentity(operation, liveCfg);
         const dispatchCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? liveCfg.cliId;
-        const dispatchCliPathOverride = ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? liveCfg.cliPathOverride;
+        const dispatchCliPathOverride = sessionCliPathOverride(ds.session, liveCfg);
         const input = buildNewTopicCliInput(
           prompt, sessionId, dispatchCliId, dispatchCliPathOverride, undefined, undefined,
           availableBots,

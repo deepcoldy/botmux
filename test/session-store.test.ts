@@ -161,6 +161,23 @@ function makeTempDir(): string {
 }
 
 describe('shared new topic persistence', () => {
+  it('writes the effective entry CLI on the first row and skips the default Codex pool', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('entry-agent-bot');
+    registerCodexInstanceBot({ larkAppId: 'entry-agent-bot', larkAppSecret: 'test', cliId: 'codex', backendType: 'tmux',
+      codexInstancePool: { enabled: true, defaultInstanceId: 'absent', scope: 'ordinary-feishu', strategy: 'random',
+        instances: [{ id: 'absent', codexHome: join(tempDir, 'unavailable-instance') }] },
+      startupCommands: ['echo ready'] });
+    const cliLaunchSnapshot = resolveEntryAgent({ kind: 'cli', selectionKey: 'traex' });
+    const session = createSession('chat', 'root-entry', 'selected', 'group', 'thread',
+      { source: 'ordinary-feishu', cliLaunchSnapshot });
+    const row = getSessionFresh(session.sessionId)!;
+    expect(row).toMatchObject({ cliId: 'traex', cliLaunchSnapshot: { cliId: 'traex', startupCommands: ['echo ready'] } });
+    expect(row.cliInstanceBinding).toBeUndefined();
+    expect(row.sharedThreadOpening).toBeUndefined();
+    expect(row.serviceTier).toBeUndefined();
+  });
+
   it('freezes creation policy only for ordinary Codex topics', () => {
     init('shared-test');
     registerCodexInstanceBot({ larkAppId: 'shared-test', larkAppSecret: 'test', cliId: 'codex',
