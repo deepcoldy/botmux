@@ -49,6 +49,8 @@ export interface WorkbenchSessionRow {
   lastMessageAt?: number;
   closedAt?: number;
   chatId?: string;
+  backendType?: string;
+  privateGuidanceAllowed?: boolean;
   chatType?: 'group' | 'p2p';
   chatDisplayName?: string;
   scope?: 'thread' | 'chat';
@@ -352,6 +354,7 @@ export function sessionSearchText(session: WorkbenchSessionRow): string {
     session.workingDir,
     session.gitBranch,
     session.chatDisplayName,
+    session.chatId,
     attentionSummary(session),
   ].filter(Boolean).join('\n').toLocaleLowerCase();
 }

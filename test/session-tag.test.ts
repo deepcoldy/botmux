@@ -18,8 +18,8 @@ vi.mock('../src/services/session-store.js', () => ({
   })),
 }));
 
+import { normalizeSessionTagConfig } from '../src/services/session-tag-config-validation.js';
 import {
-  normalizeSessionTagConfig,
   sessionTagSyncStatus,
   SESSION_TAG_CHILD_ACTION,
   SESSION_TAG_CLEAR_VALUE,

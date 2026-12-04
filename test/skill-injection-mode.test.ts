@@ -21,6 +21,8 @@ import { buildNewTopicPrompt } from '../src/core/session-manager.js';
 import { runSkillsAdminCommand } from '../src/core/skills/cli-admin-command.js';
 import { readFileSync } from 'node:fs';
 import { invalidateCustomizationCache, setSkillOverrideBody } from '../src/services/customization-store.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { cliSelectionSnapshot } from '../src/core/cli-selection-snapshot.js';
 
 const APP = 'cli_app_codex';
 
@@ -96,6 +98,39 @@ describe('skill injection-mode resolution', () => {
     expect(resolveSkillInjectionModeForApp('cli_unknown')).toBe('prompt');
     // no app id → machine default
     expect(resolveSkillInjectionModeForApp(undefined)).toBe('prompt');
+  });
+
+  it('redirected AtomCode changes only global delivery to prompt for the effective launch', () => {
+    const atom = (extra: Record<string, unknown> = {}) => codexBot({
+      cliId: 'atomcode', sandbox: true, skillInjection: 'global', ...extra,
+    });
+    vi.stubEnv('SESSION_DATA_DIR', join(home, '.botmux', 'data'));
+
+    writeBots([atom()], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('prompt');
+    writeBots([atom({ sandbox: false })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('global');
+    writeBots([atom({ readIsolation: true, sandbox: false })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('prompt');
+    writeBots([atom({ sandbox: 'scratch' })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('global');
+    writeBots([atom({ wrapperCli: 'shim' })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('global');
+    writeBots([atom({ skillInjection: 'off' })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('off');
+    writeBots([atom({ assistantMode: true, sandbox: false })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('prompt');
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'riff' })).toBe('global');
+
+    // /cli may select AtomCode even when the bot's default CLI is different.
+    writeBots([codexBot({ sandbox: true, skillInjection: 'global' })], home);
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('prompt');
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'codex', backendType: 'pty' })).toBe('global');
+
+    // Without SESSION_DATA_DIR the worker cannot redirect either.
+    writeBots([atom()], home);
+    vi.stubEnv('SESSION_DATA_DIR', '');
+    expect(resolveSkillInjectionModeForApp(APP, { cliId: 'atomcode', backendType: 'pty' })).toBe('global');
   });
 
   describe('shouldInstallGlobalSkills (per shared dir, union across bots)', () => {
@@ -421,6 +456,73 @@ describe('buildNewTopicPrompt built-in skill delivery (codex)', () => {
       expect(p).not.toContain('- botmux-ask:');
     },
   );
+});
+
+describe('buildNewTopicPrompt AtomCode redirected skill delivery', () => {
+  let home: string;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'botmux-atomcode-prompt-mode-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('SESSION_DATA_DIR', join(home, '.botmux', 'data'));
+    invalidateGlobalConfigCache();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    invalidateGlobalConfigCache();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const prompt = () => buildNewTopicPrompt(
+    'hi', 'sess-atomcode', 'atomcode', undefined, undefined, undefined, undefined, undefined,
+    { name: 'AtomCode', openId: 'ou_bot' }, 'en', undefined,
+    { larkAppId: APP, chatId: 'oc_atomcode', sessionBackendType: 'pty' },
+  );
+
+  it('global mode falls back to the prompt catalog when AtomCode will redirect', () => {
+    writeBots([codexBot({ cliId: 'atomcode', sandbox: true, skillInjection: 'global' })], home);
+    const p = prompt();
+    expect(p).toContain('<botmux_builtin_skills>');
+    expect(p).toContain('- botmux-schedule:');
+    expect(p).toContain('- botmux-send:');
+    expect(p).not.toContain('botmux --help');
+  });
+
+  it('off remains help-only even when AtomCode will redirect', () => {
+    writeBots([codexBot({ cliId: 'atomcode', sandbox: true, skillInjection: 'off' })], home);
+    const p = prompt();
+    expect(p).toContain('<botmux_builtin_skills>');
+    expect(p).toContain('botmux --help');
+    expect(p).not.toContain('- botmux-schedule:');
+  });
+
+  it('non-redirected AtomCode keeps native global delivery', () => {
+    writeBots([codexBot({ cliId: 'atomcode', sandbox: false, skillInjection: 'global' })], home);
+    const p = prompt();
+    expect(p).not.toContain('<botmux_builtin_skills>');
+    expect(p).not.toContain('- botmux-schedule:');
+  });
+
+  it('uses the effective /cli-selected AtomCode rather than the default bot CLI', () => {
+    writeBots([codexBot({ cliId: 'codex', sandbox: true, skillInjection: 'global' })], home);
+    const p = prompt();
+    expect(p).toContain('<botmux_builtin_skills>');
+    expect(p).toContain('- botmux-schedule:');
+  });
+
+  it('honors /cli clearing a wrapped default bot before choosing prompt delivery', () => {
+    writeBots([codexBot({ cliId: 'codex', sandbox: true, skillInjection: 'global', wrapperCli: 'shim' })], home);
+    const selected = cliSelectionSnapshot('atomcode');
+    expect(selected.wrapperCli).toBeNull();
+    const getSession = vi.spyOn(sessionStore, 'getSession').mockReturnValue({ cliLaunchSnapshot: selected } as any);
+    try {
+      const p = prompt();
+      expect(p).toContain('<botmux_builtin_skills>');
+      expect(p).toContain('- botmux-schedule:');
+      expect(p).not.toContain('botmux --help');
+    } finally {
+      getSession.mockRestore();
+    }
+  });
 });
 
 describe('botmux skills injection (machine-wide setter)', () => {
