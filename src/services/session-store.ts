@@ -2318,7 +2318,7 @@ function buildNewSession(
     codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' ? null : bot?.codexProfile ?? null,
     codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
     promptInjection: intent.inherit ? intent.inherit.promptInjection ?? 'default'
-      : source === 'external' ? 'default' : bot?.promptInjection ?? 'default',
+      : bot?.promptInjection ?? 'default',
     ...initial,
   };
   if (!intent.inherit && source === 'ordinary-feishu' && bot?.cliId === 'codex'
@@ -2430,8 +2430,8 @@ export function createDispatchLaunchSession(input: {
   chatType: 'group' | 'p2p';
   workingDir: string;
   larkAppId: string;
-  requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride;
-  effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride;
+  requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | null;
+  effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | null;
   createdAt: string;
   expiresAt: string;
 }): Session {
@@ -2441,13 +2441,15 @@ export function createDispatchLaunchSession(input: {
     chatType: input.chatType, rootMessageId: input.rootMessageId, scope: 'thread',
     title: input.title, status: 'active', createdAt: new Date().toISOString(),
     workingDir: input.workingDir, larkAppId: input.larkAppId,
-    reasoningEffort: input.effectiveOverride.reasoningEffort,
-    dispatchLaunchSpec: {
+  };
+  if (input.effectiveOverride && input.requestedOverride) {
+    session.reasoningEffort = input.effectiveOverride.reasoningEffort;
+    session.dispatchLaunchSpec = {
       version: 1, targetLarkAppId: input.larkAppId, chatId: input.chatId,
       rootMessageId: input.rootMessageId, requested: input.requestedOverride,
       effective: input.effectiveOverride, createdAt: input.createdAt, expiresAt: input.expiresAt,
-    },
-  };
+    };
+  }
   sessions.set(session.sessionId, session);
   persistRow(session);
   logger.info(`Created dispatch launch session ${session.sessionId} (thread: ${input.rootMessageId})`);

@@ -6,12 +6,16 @@ import { BytedcliBrokerError, type BytedcliChildResult } from './bytedcli-broker
 import type { BytedcliCredentialLease } from './bytedcli-broker-credentials.js';
 import type { SkillApiDescriptor } from './bytedcli-skill-api.js';
 import { bytedcliHostNetworkEnvironment } from './bytedcli-host-network.js';
+import { safeDutyPlan } from './bytedcli-duty-plan.js';
 export interface BytedcliHostApiInvocation {
   readonly requestRoot?: string; readonly home?: string; readonly cwd?: string;
   readonly descriptor: SkillApiDescriptor; readonly lease: BytedcliCredentialLease; readonly signal: AbortSignal;
   readonly outputLimitBytes: number; readonly onDispatch: () => void; readonly reserveOutput: (bytes: number) => boolean;
 }
 export type BytedcliHostApiRunner = (input: BytedcliHostApiInvocation) => Promise<BytedcliChildResult>;
+const jsonResult = (data: unknown, exitCode = 0): BytedcliChildResult => ({ stdout: Buffer.from(JSON.stringify(data) + '\n'), stderr: Buffer.alloc(0), exitCode });
+const dutyFailure = (code: 'DUTY_PLAN_NOT_FOUND' | 'DUTY_API_INVALID_RESPONSE' | 'DUTY_API_ERROR') =>
+  jsonResult({ status: 'error', data: null, error: { code } }, 1);
 /** Frozen daemon networking only. Never consult Agent/process env at dispatch.
  * Node HTTPS does not follow redirects. A fresh agent prevents shared cookies. */
 export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>, stillCurrent: () => boolean, requestTransport: typeof httpsRequest = httpsRequest): BytedcliHostApiRunner {
@@ -32,12 +36,19 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
     if (input.signal.aborted) throw new BytedcliBrokerError('cancelled');
     const { descriptor: api, lease } = input;
     if ((lease.realm ?? 'bytecloud') !== api.realm) throw new BytedcliBrokerError('actor_identity_unverified');
-    const headers = { ...api.headers, ...(api.realm === 'gdpr' ? { cookie: `permission=true; gdpr=${lease.jwt}` } : { 'x-jwt-token': lease.jwt }) };
+    if (api.dutyPlan && (!lease.accountUsername || !/^[A-Za-z0-9_.@-]{1,256}$/.test(lease.accountUsername))) throw new BytedcliBrokerError('actor_identity_unverified');
+    const headers = { ...api.headers, ...(api.realm === 'gdpr' ? { cookie: `permission=true; gdpr=${lease.jwt}` } : { 'x-jwt-token': lease.jwt }),
+      ...(api.dutyPlan ? { 'x-action-user': lease.accountUsername! } : {}) };
     const body = api.body === undefined ? undefined : JSON.stringify(api.body);
     const agent = new ProxyAgent({ getProxyForUrl: proxyFor, ca: [...ca], rejectUnauthorized: true });
     try {
       return await new Promise<BytedcliChildResult>((resolve, reject) => {
         const request = requestTransport(api.url, { method: api.method, headers, agent, ca: [...ca], rejectUnauthorized: true, signal: input.signal }, response => {
+          if (api.dutyPlan && response.statusCode === 404) {
+            response.destroy();
+            resolve(api.dutyPlan.format === 'results' ? jsonResult({ status: 'success', data: { results: [], count: 0 } }) : dutyFailure('DUTY_PLAN_NOT_FOUND'));
+            return;
+          }
           if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
             response.destroy(); reject(new BytedcliBrokerError('upstream_failed')); return;
           }
@@ -68,8 +79,19 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
             try {
               if (!stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
               const text = Buffer.concat(chunks).toString('utf8');
-              const data = api.id === 'skill-api.mindai.tasks.events' ? { events: text } : JSON.parse(text);
-              if (data?.success === false || data?.error || typeof data?.code === 'number' && ![0, 200].includes(data.code)) throw new BytedcliBrokerError('upstream_failed');
+              let data: any;
+              try { data = JSON.parse(text); } catch {
+                if (api.dutyPlan) { resolve(dutyFailure('DUTY_API_INVALID_RESPONSE')); return; }
+                throw new BytedcliBrokerError('upstream_failed');
+              }
+              if (api.dutyPlan) {
+                if (data?.success === false || data?.error || data?.code !== undefined && ![0, 200].includes(data.code)
+                  || data?.error_code !== undefined && data.error_code !== 0) { resolve(dutyFailure('DUTY_API_ERROR')); return; }
+                let plan: Record<string, any>;
+                try { plan = safeDutyPlan(data, api.dutyPlan.name); } catch { resolve(dutyFailure('DUTY_API_INVALID_RESPONSE')); return; }
+                data = api.dutyPlan.format === 'native' ? { name: plan.name, host: new URL(api.url).origin, action_user: lease.accountUsername, plan }
+                  : { results: [plan], count: 1 };
+              } else if (data?.success === false || data?.error || typeof data?.code === 'number' && ![0, 200].includes(data.code)) throw new BytedcliBrokerError('upstream_failed');
               resolve({ stdout: Buffer.from(JSON.stringify({ status: 'success', data }) + '\n'), stderr: Buffer.alloc(0), exitCode: 0 });
             } catch { reject(new BytedcliBrokerError('upstream_failed')); }
           });
