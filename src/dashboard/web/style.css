@@ -2680,6 +2680,7 @@ button.primary {
 }
 
 /* 休眠会话不上看板时的一行提示，放在看板下方。 */
+.sessions-link-feedback,
 .sessions-dormant-hint,
 .sessions-history-pagination {
   margin: 10px 2px 0;
@@ -2687,6 +2688,7 @@ button.primary {
   font-size: 12px;
 }
 
+.sessions-link-feedback button,
 .sessions-dormant-hint button,
 .sessions-history-pagination button {
   margin-left: 6px;
@@ -2698,6 +2700,7 @@ button.primary {
   cursor: pointer;
 }
 
+.sessions-link-feedback button:hover,
 .sessions-dormant-hint button:hover,
 .sessions-history-pagination button:hover:not(:disabled) {
   text-decoration: underline;
@@ -5077,6 +5080,16 @@ table[hidden] { display: none !important; }
   border-bottom: 1px solid var(--border-soft);
 }
 
+.monitor-room-popover-body { min-height: 0; }
+.monitor-room-popover-body > .monitor-room-placeholder {
+  height: 100%;
+  /* 覆盖 .monitor-room-placeholder 的 min-height:260px：矮视口下占位不得
+     超出 grid 行被 .monitor-room-popover 的 overflow:hidden 裁切；极端
+     矮屏内容放不下时在占位内部滚动。 */
+  min-height: 0;
+  overflow: auto;
+}
+
 .monitor-room-popover-frame {
   display: block;
   width: 100%;
@@ -6816,7 +6829,8 @@ dialog.onboarding-dialog::backdrop {
   appearance: auto;
 }
 .bd-section-note[data-trigger-user-auth-token-advisory],
-.bd-section-note[data-trigger-user-auth-mcp-advisory] {
+.bd-section-note[data-trigger-user-auth-mcp-advisory],
+.bd-section-note[data-trigger-user-auth-missing-tools-advisory] {
   margin-top: 8px;
   padding: 7px 10px;
   border-radius: 9px;
@@ -22991,6 +23005,18 @@ dialog select[multiple]:hover:not(:disabled) {
   margin-top: 12px;
 }
 
+.bd-card-example { padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; }
+.bd-card-example summary { cursor: pointer; font-weight: 600; }
+.bd-card-example select { max-width: 100%; }
+.bd-card-example > p { color: var(--muted); }
+.bd-card-example-stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 12px; margin-top: 12px; }
+.bd-card-example-stages section { min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+.bd-card-example-stages h4 { margin: 0 0 8px; }
+.bd-card-example-stages p { margin: 6px 0; padding: 6px 9px; border-inline-start: 3px solid var(--accent); background: var(--surface); }
+.bd-card-example-stages .bd-card-example-prompt { margin-inline-start: 18px; border-inline-start-color: var(--muted); }
+.bd-card-example-stages strong, .bd-card-example-stages small { display: block; }
+.bd-card-example-stages small { color: var(--muted); }
+
 .bot-defaults-page .bd-card-setting-group {
   min-width: 0;
 }
@@ -30370,6 +30396,7 @@ button.skills-issue-badge:hover {
   min-height: 0;
   overflow: hidden;
 }
+.agent-workbench-page.has-link-status { grid-template-rows: auto minmax(0, 1fr); }
 
 .wb-desktop-layout {
   display: grid;
@@ -31217,6 +31244,16 @@ a.wb-session-row-action { text-decoration: none; }
 /* Keep wheel momentum inside the list: at the boundary it would otherwise chain
    to the host document, which in the Feishu WebView reads as endless scrolling. */
 .wb-session-list { overscroll-behavior: contain; }
+.wb-linked-session-status {
+  flex: none;
+  margin: 0 12px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  color: var(--text-1);
+  background: var(--bg-l2);
+}
+.wb-linked-session-status p { margin: 0; }
+.wb-linked-session-status button { margin-top: 6px; }
 
 /* Terminal closed: use the whole column we were given rather than leaving a
    dead band beside a 300px rail — the session list is the entire product here. */
@@ -37390,3 +37427,109 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
     backdrop-filter: none;
   }
 }
+
+.substitute-routes-panel > summary { cursor: pointer; font-weight: 600; }
+.substitute-routes-panel[open] > summary { margin-bottom: 8px; }
+.substitute-routes-toolbar, .substitute-routes-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.substitute-routes-toolbar { justify-content: space-between; }
+.substitute-routes-filters { margin: 12px 0; }
+.substitute-routes-filters strong { margin-inline-start: 6px; }
+.substitute-routes-filters [aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
+.substitute-routes-scroll { overflow-x: auto; margin-bottom: 12px; }
+.substitute-routes-table { width: 100%; border-collapse: collapse; text-align: start; }
+.substitute-routes-table th, .substitute-routes-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: start; }
+.substitute-routes-table th { color: var(--muted); font-size: 12px; }
+.substitute-routes-table :where(time, th, .substitute-routes-status) { white-space: nowrap; }
+.substitute-routes-table td > code { display: block; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; }
+.substitute-routes-status { font-size: 12px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 999px; }
+.substitute-routes-status[data-status=answered] { color: var(--accent); border-color: var(--accent); }
+.substitute-routes-status[data-status=ignored] { color: var(--muted); }
+.substitute-route-messages { display: grid; gap: 8px; padding: 4px 0; }
+.substitute-route-message { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; }
+.substitute-route-message h4 { margin: 0 0 4px; }
+.substitute-route-message p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.oncall-improve-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.75rem;
+}
+
+.oncall-improve-fields input {
+  width: 100%;
+}
+
+.oncall-improve-actions,
+.oncall-improve-check {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.oncall-improve-check span,
+.oncall-improve-edit strong {
+  overflow-wrap: anywhere;
+}
+
+.oncall-improve-status,
+.oncall-improve-proposal {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+  overflow-wrap: anywhere;
+}
+
+.oncall-improve-proposal > summary {
+  cursor: pointer;
+}
+
+.oncall-improve-proposals,
+.oncall-improve-edit {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.oncall-improve-edit {
+  padding-block: 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.oncall-improve-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 0.6rem;
+}
+
+.oncall-improve-comparison > div {
+  min-width: 0;
+}
+
+.oncall-improve-diff {
+  padding: 0.6rem;
+  margin: 0;
+  overflow: auto;
+  max-height: 22rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+}
+
+.oncall-improve-diff .is-added { color: var(--success); }
+.oncall-improve-diff .is-removed { color: var(--danger); }
+
+/* DingTalk's deliberately small, provider-specific host-management profile. */
+.dingtalk-profile { display: grid; gap: 16px; padding: 20px; }
+.dingtalk-profile > .bd-tile { min-width: 0; padding: 18px; }
+.dingtalk-profile fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.dingtalk-profile .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dingtalk-profile select { max-width: 100%; padding: 6px 10px; }
+.dingtalk-profile input[name=logLines] { width: 90px; }
+.dingtalk-profile textarea { width: 100%; box-sizing: border-box; }
+.dingtalk-facts { display: grid; grid-template-columns: minmax(100px, auto) minmax(0, 1fr); gap: 8px 16px; }
+.dingtalk-facts dt { color: var(--muted); }
+.dingtalk-facts dd { margin: 0; overflow-wrap: anywhere; }
+.dingtalk-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; font: 12px/1.6 var(--mono); }

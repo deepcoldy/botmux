@@ -101,8 +101,9 @@ export function modelPinClearErrorText(body: { error?: string; busySessions?: { 
 }
 
 /** App thread takeover owns its native model; no BotMux source may leak in. */
-export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string }): void {
+export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string; codexCapacityOverride?: unknown }): void {
   delete ds.session.model;
   delete ds.session.modelPin;
   delete ds.spawnModelOverride;
+  delete ds.codexCapacityOverride;
 }

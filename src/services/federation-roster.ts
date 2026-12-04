@@ -10,10 +10,18 @@ import { buildTeamRoster, type LiveBot } from './team-roster.js';
 import { listFederatedDeployments } from './federation-store.js';
 import { getDeploymentIdentity } from './deployment-identity.js';
 import { getTeam, getDefaultTeam, DEFAULT_TEAM_ID } from './team-store.js';
+import { getBotUnionId } from './bot-union-ids-store.js';
+import { advertisedBotAdminUnions, advertisedDispatchAdminUnions } from './federated-bot-admins.js';
 
 /** A federated deployment is considered stale (likely offline) if it hasn't
  *  synced within this window — its bots are flagged so the UI can de-emphasize them. */
 export const FEDERATION_STALE_MS = 5 * 60 * 1000;
+/**
+ * 同主人跨机 Bot 互信可接受的名单年龄。daemon 每 60 秒刷新一次；hub 一时连不上（超时、断网、5xx）时
+ * 沿用最后一份验证过的名单，宽限到这个时长，免得一次抖动就把同主人的 Bot 当成陌生 Bot 弹授权卡。
+ * hub 明确拒绝（4xx、名单无效、身份不符）时立即作废，不走宽限。
+ */
+export const FEDERATION_TRUST_ROSTER_GRACE_MS = 10 * 60_000;
 
 export interface AggregatedRosterBot {
   larkAppId: string;
@@ -27,6 +35,8 @@ export interface AggregatedRosterBot {
   larkTransportEnabled?: boolean;
   /** Tenant-stable bot id (kept now so P2 拉群 by union_id needs no schema change). */
   botUnionId?: string;
+  adminUnionIds?: string[];
+  dispatchAdminUnionIds?: string[];
   /** Owner (person) of this bot — union_id is tenant-stable, used to pull the
    *  owner into a federated group regardless of app scope. */
   owner?: { unionId?: string; name?: string };
@@ -69,6 +79,9 @@ export function buildFederatedRoster(dataDir: string, teamId: string = DEFAULT_T
     // core-only bots too — same #668 invariant as remote-dep bots below.
     // undefined (no liveBots passed / legacy) → caller treats as normal.
     larkTransportEnabled: b.larkTransportEnabled,
+    botUnionId: getBotUnionId(dataDir, b.larkAppId),
+    adminUnionIds: advertisedBotAdminUnions(dataDir, b.larkAppId),
+    dispatchAdminUnionIds: advertisedDispatchAdminUnions(dataDir, b.larkAppId),
     owner: b.owner ? { unionId: b.owner.unionId, name: b.owner.name } : undefined,
     deployment: { id: localId.deploymentId, name: localId.name, local: true, stale: false },
   }));
@@ -87,6 +100,8 @@ export function buildFederatedRoster(dataDir: string, teamId: string = DEFAULT_T
         // pre-capability spoke → treated as legacy normal (transport-enabled).
         larkTransportEnabled: b.larkTransportEnabled,
         botUnionId: b.botUnionId,
+        adminUnionIds: b.adminUnionIds,
+        dispatchAdminUnionIds: b.dispatchAdminUnionIds,
         owner: (b.ownerUnionId || b.ownerName) ? { unionId: b.ownerUnionId, name: b.ownerName } : undefined,
         deployment: { id: dep.deploymentId, name: dep.name, local: false, stale },
       });

@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mockFindByRoot = vi.fn();
 const mockFindByChat = vi.fn();
-const mockLoggerWarn = vi.hoisted(() => vi.fn());
+const mockLoggerWarn = vi.fn();
 
 vi.mock('../src/services/session-store.js', () => ({
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
@@ -22,7 +22,7 @@ vi.mock('../src/services/session-store.js', () => ({
 }));
 
 vi.mock('../src/utils/logger.js', () => ({
-  logger: { warn: mockLoggerWarn },
+  logger: { warn: (...args: unknown[]) => mockLoggerWarn(...args) },
 }));
 
 import { findInheritablePeer } from '../src/core/inherit-peer.js';

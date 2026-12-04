@@ -367,7 +367,6 @@ export function createPiAdapter(
       larkToolAppId,
       replyDelivery,
       solo,
-      hideLocalAddresses,
       skillPluginDir,
       workingDir,
       env,
@@ -388,7 +387,6 @@ export function createPiAdapter(
         larkToolAppId,
         replyDelivery: effectiveReplyDelivery,
         solo,
-        hideLocalAddresses,
         // A native gateway's core gives this CLI no built-in plugin dir, which
         // is where it found the ask skill; it gets the ask hint here instead.
         builtinSkillBlock: builtinSkillsOffered() ? undefined : nativeGatewayAskHintBlock(locale),

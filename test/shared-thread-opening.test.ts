@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SharedThreadClient, openSharedThread } from '../src/core/shared-thread-opening.js';
 import { WebSocketServer } from 'ws';
 import { once } from 'node:events';
@@ -23,6 +23,45 @@ function fixture() {
 }
 
 describe('new shared thread binding', () => {
+  it('forks the source on the shared server and retains the child receipt for retries', async () => {
+    const f = fixture();
+    f.row().sharedThreadOpening!.sourceThreadId = 'source-thread';
+    f.row().sharedThreadOpening!.sourceLastTurnId = 'settled-turn';
+    const request = vi.fn(async (method: string, params: any) => {
+      if (method === 'thread/fork') {
+        expect(params).toEqual({ threadId: 'source-thread', lastTurnId: 'settled-turn', ephemeral: false });
+        return { thread: { id: 'child-thread' } };
+      }
+      return { thread: { id: 'child-thread', name: 'Inherited title' } };
+    });
+    await openSharedThread(f.mutate, { request });
+    await openSharedThread(f.mutate, { request });
+    expect(request.mock.calls.filter(([method]) => method === 'thread/fork')).toHaveLength(1);
+    expect(request.mock.calls.some(([method]) => method === 'thread/start')).toBe(false);
+    expect(request).toHaveBeenCalledWith('thread/name/set', { threadId: 'child-thread', name: 'New topic' });
+    expect(f.row().cliSessionId).toBe('child-thread');
+  });
+
+  it('rejects a fork receipt that points back at the source', async () => {
+    const f = fixture();
+    f.row().sharedThreadOpening!.sourceThreadId = 'native-thread';
+    await expect(f.run()).rejects.toThrow('Invalid shared thread creation receipt');
+    expect(f.row().cliSessionId).toBeUndefined();
+    await expect(f.run()).rejects.toThrow('result unknown');
+  });
+
+  it('does not bind a receipt after the requested history boundary changes', async () => {
+    const f = fixture();
+    f.row().sharedThreadOpening!.sourceThreadId = 'source-thread';
+    f.row().sharedThreadOpening!.sourceLastTurnId = 'turn-one';
+    f.remote.request = async () => {
+      f.row().sharedThreadOpening!.sourceLastTurnId = 'turn-two';
+      return { thread: { id: 'child-thread' } };
+    };
+    await expect(f.run()).rejects.toThrow('opening changed');
+    expect(f.row().cliSessionId).toBeUndefined();
+  });
+
   it('creates and binds without sending a turn', async () => {
     const f = fixture();
     await f.run();

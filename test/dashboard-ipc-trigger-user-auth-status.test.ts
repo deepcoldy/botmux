@@ -171,6 +171,41 @@ describe('GET /api/bot-trigger-user-auth-status', () => {
     expect(again.user).toBeUndefined();
   });
 
+  it('reports missingManagedTools and missingToolsAdvisory when triggerUserAuth is enabled but daemon PATH lacks a governed tool', async () => {
+    const cfg = getBot(APP).config as { triggerUserAuth?: unknown; env?: Record<string, string> };
+    const prevPolicy = cfg.triggerUserAuth;
+    const prevEnv = cfg.env;
+    const emptyPathDir = join(dir, 'empty-bin');
+    const populatedPathDir = join(dir, 'populated-bin');
+    mkdirSync(emptyPathDir, { recursive: true });
+    mkdirSync(populatedPathDir, { recursive: true });
+    writeFileSync(join(populatedPathDir, 'bytedcli'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    try {
+      // Disabled / absent: no missing-tools warning.
+      cfg.triggerUserAuth = undefined;
+      cfg.env = { PATH: emptyPathDir };
+      const offBody = await (await fetch(base())).json();
+      expect(offBody.missingManagedTools).toBeUndefined();
+      expect(offBody.missingToolsAdvisory).toBeUndefined();
+
+      // Enabled with bytedcli absent from effective daemon PATH: surfaces clear warning.
+      cfg.triggerUserAuth = { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'] };
+      const missingBody = await (await fetch(base())).json();
+      expect(missingBody.missingManagedTools).toEqual(['bytedcli']);
+      expect(missingBody.missingToolsAdvisory).toContain('bytedcli');
+      expect(missingBody.missingToolsAdvisory).toContain('botmux restart');
+
+      // Enabled with bytedcli present on effective PATH: warning clears.
+      cfg.env = { PATH: populatedPathDir };
+      const presentBody = await (await fetch(base())).json();
+      expect(presentBody.missingManagedTools).toBeUndefined();
+      expect(presentBody.missingToolsAdvisory).toBeUndefined();
+    } finally {
+      cfg.triggerUserAuth = prevPolicy;
+      cfg.env = prevEnv;
+    }
+  });
+
   it('still requires the trusted-host gate when auth is on', async () => {
     const locked = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
     try {

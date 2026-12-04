@@ -7,6 +7,7 @@ import {
   generateDispatchLaunchIpcNonce,
   loadDispatchLaunchIpcSecret,
   verifyDispatchLaunchIpcResponseSignature,
+  type DispatchLaunchIpcSourceCredential,
   type DispatchLaunchIpcTarget,
 } from './dispatch-launch-ipc-auth.js';
 import type { DispatchLaunchIpcMutation } from './dispatch-launch-ipc-body.js';
@@ -25,9 +26,10 @@ export class DispatchLaunchIpcTransportError extends Error {
 }
 
 export function dispatchLaunchIpcTarget(
-  daemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol'>,
+  daemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchTopicDefaultsProtocol'>,
+  allowTopicDefaults = false,
 ): DispatchLaunchIpcTarget {
-  if (daemon.dispatchLaunchIpcProtocol !== 'v1' || !daemon.bootInstanceId) {
+  if ((daemon.dispatchLaunchIpcProtocol !== 'v1' && !(allowTopicDefaults && daemon.dispatchTopicDefaultsProtocol === 'v1')) || !daemon.bootInstanceId) {
     throw new DispatchLaunchIpcTransportError(
       `daemon ${daemon.larkAppId} does not advertise dispatch launch IPC v1`,
     );
@@ -49,7 +51,7 @@ export function dispatchLaunchIpcPath(dispatchId: string, action?: DispatchLaunc
 
 /** One authenticated attempt. Callers reconcile an uncertain response through GET query. */
 export async function requestDispatchLaunchIpc(input: {
-  daemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol'>;
+  daemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchTopicDefaultsProtocol'>;
   dispatchId: string;
   action?: DispatchLaunchIpcMutation;
   body?: unknown;
@@ -58,8 +60,9 @@ export async function requestDispatchLaunchIpc(input: {
   fetchImpl?: typeof fetch;
   timestamp?: string;
   nonce?: string;
+  sourceCredential?: DispatchLaunchIpcSourceCredential;
 }): Promise<DispatchLaunchIpcResponse> {
-  const target = dispatchLaunchIpcTarget(input.daemon);
+  const target = dispatchLaunchIpcTarget(input.daemon, true);
   const secret = input.secret ?? loadDispatchLaunchIpcSecret(input.secretPath);
   const pathWithQuery = dispatchLaunchIpcPath(input.dispatchId, input.action);
   const method = input.action ? 'POST' : 'GET';
@@ -68,6 +71,7 @@ export async function requestDispatchLaunchIpc(input: {
   const headers = dispatchLaunchIpcHeaders({
     secret, method, pathWithQuery, bodyRaw, target,
     timestamp: input.timestamp, nonce,
+    ...(input.sourceCredential ? { sourceCredential: input.sourceCredential } : {}),
   });
   let response: Response;
   try {

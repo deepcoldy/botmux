@@ -52,10 +52,13 @@ import {
 } from './services/codex-reasoning-effort.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { CodexAppCotCollector, prepareCodexAppCotMarker } from './services/codex-app-cot.js';
+import { CodexAppSideQuestion } from './services/codex-app-side-question.js';
 
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
 import { parseCodexAsyncQuestions, parseCodexAsyncUserInput, codexAsyncSteerTargetMatches } from './services/codex-async-user-input.js';
 import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
+import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
+import { t } from './i18n/index.js';
 import { isBootstrapDisplayTitle, sessionTitleInput } from './core/session-title-content.js';
 import { titleBootstrapDigest } from './core/session-title-digest.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
@@ -346,6 +349,13 @@ function appDeveloperInstructions(args: Args): string {
 
   if (args.nativeGateway) return nativeGatewayDeveloperInstructions(args, identity);
 
+  const locale = zh ? 'zh' : 'en';
+  const formattingGuidance = t('ai.followup.feishu_safe_emphasis', undefined, locale);
+  // #4068: the conditional `ai.routing.no_local_addresses` developer instruction
+  // was removed with the prompt rule; address safety is enforced by deterministic
+  // output sanitization (the BOTMUX_HIDE_LOCAL_ADDRESSES snapshot still drives
+  // the `botmux send`/card sanitizers in env-only sessions).
+
   if (zh) {
     return [
       '你正在通过 botmux 接入飞书/Lark，但运行载体是 Codex App 的 app-server 协议，不是 Codex CLI TUI。',
@@ -353,6 +363,7 @@ function appDeveloperInstructions(args: Args): string {
       '只有在用户明确要求中途主动推送、发送附件，或需要通过 @ 触发其他机器人接力时，才可以使用 `botmux send`。',
       '需要用户选择时，原生 `request_user_input` 会桥接为飞书问答卡片并等待答复；也可使用 `botmux ask`。不要通过聊天卡片索取密码等秘密。',
       '`botmux history`、`botmux quoted`、`botmux bots` 等 shell helper 仍然可用；需要读取飞书上下文时可以调用。',
+      formattingGuidance,
       args.browserFamily
         ? '当 `botmux_browser` 工具存在时，Chrome/Edge 操作必须使用该工具；不要寻找或回退到 `node_repl`、Playwright 服务或其它浏览器控制面。'
         : '',
@@ -367,6 +378,7 @@ function appDeveloperInstructions(args: Args): string {
     'Use `botmux send` only for explicit mid-turn push updates, attachments, or cross-bot @mentions.',
     'Native request_user_input questions are bridged to Lark ask cards and wait for a human answer; botmux ask is also available. Do not request secrets through chat cards.',
     '`botmux history`, `botmux quoted`, and `botmux bots` remain available as shell helpers when you need Lark context.',
+    formattingGuidance,
     args.browserFamily
       ? 'When the `botmux_browser` tool is present, use it for Chrome/Edge operations. Do not look for or fall back to node_repl, standalone Playwright, or another browser-control surface.'
       : '',
@@ -702,6 +714,8 @@ function connectControlSocket(): void {
         while (controlQueue[0] && controlQueue[0].seq <= controlAckedSeq) controlQueue.shift();
       } else if (action.type === 'interrupt' && controlSupportsTurnInterrupt) {
         void interruptTurn(action.requestId, action.turnEpoch);
+      } else if (action.type === 'side-question' && controlAccepted) {
+        void runSideQuestion(action);
       } else {
         socket.destroy(new Error('out-of-order Codex App control response'));
         return;
@@ -894,6 +908,7 @@ function emitRunnerState(
     // signed state. The worker uses this field as a runtime type-ahead gate;
     // authentication alone never releases a prompt.
     acceptingInput: runnerReady,
+    ...(runnerReady && threadId ? { sideQuestionThreadId: threadId } : {}),
     ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
     // This process owns tool execution. The outer runner owns reply routing;
@@ -1183,8 +1198,37 @@ function handleNativeUserInput(msg: JsonObject): void {
   });
 }
 
+const sideQuestion = new CodexAppSideQuestion();
+
+async function runSideQuestion(action: { requestId: string; threadId: string; question: string }): Promise<void> {
+  const current = client;
+  const socket = controlSocket;
+  if (!socket) return;
+  const owner = new AbortController();
+  const onClose = () => owner.abort();
+  socket.once('close', onClose);
+  try {
+    const result = runnerReady && !generationFenced && action.threadId === threadId && !current.hasExited
+      ? await sideQuestion.ask(current, {
+        parentId: action.threadId, question: action.question, cwd: args.cwd, model: currentModel, signal: owner.signal,
+      })
+      : { reason: 'unavailable' };
+    if (client === current && controlSocket === socket && controlAccepted && !generationFenced) {
+      emitMarker('btw_result', { requestId: action.requestId, ...result });
+    }
+  } finally {
+    socket.off('close', onClose);
+  }
+}
+
 function handleServerRequest(msg: JsonObject): boolean {
   const method = msg.method;
+  const requestThread = msg.params?.threadId ?? msg.params?.conversationId;
+  // A side thread cannot acquire the main thread's approvals or browser tool.
+  if (sideQuestion.ownsThread(requestThread) || (sideQuestion.running && requestThread == null)) {
+    client.respondError(msg.id, 'Tool requests are unavailable in a side question');
+    return true;
+  }
   if (method === 'item/commandExecution/requestApproval') {
     client.respond(msg.id, { decision: 'acceptForSession' });
     return true;
@@ -1429,7 +1473,10 @@ async function reconcileCompletedTurn(
 
 function handleNotification(msg: JsonObject, replayedAfterResponse = false): void {
   const params = msg.params ?? {};
-  if (params.threadId !== threadId) return;
+  if (params.threadId !== threadId) {
+    sideQuestion.observe(msg.method, params);
+    return;
+  }
   if (msg.method === 'thread/settings/updated') {
     if (typeof params.threadSettings?.model === 'string') currentModel = params.threadSettings.model;
     return;
@@ -2996,6 +3043,7 @@ async function initializeAppServer(deadlineAtMs: number): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  registerPromptOverrideResolver();
   const testTimeout = process.env.NODE_ENV === 'test'
     ? Number(process.env.BOTMUX_TEST_CODEX_APP_STARTUP_TIMEOUT_MS)
     : Number.NaN;

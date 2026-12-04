@@ -311,6 +311,29 @@ function readBoundary(
   };
 }
 
+/**
+ * Prove that a cgroup-v2 mount point is the INITIAL hierarchy root rather
+ * than a non-root cgroup presented as a mount root by a cgroup namespace or a
+ * delegated bind mount. mountinfo's root field is `/` in both shapes, and a
+ * namespace root can be a non-root cgroup whose parent never delegated the
+ * memory controller (so `memory.max` is absent there too).
+ *
+ * The genuine v2 root lacks the non-root-only `cgroup.events` file (verified on
+ * kernel 5.15: root has neither memory.max nor cgroup.events; a child cgroup
+ * has cgroup.events even without the memory controller). Returns true only when
+ * the probe read fails with ENOENT. A successful read means this is a non-root
+ * cgroup; any other read error (EACCES, ...) cannot prove the root, so the
+ * caller keeps the conservative unavailable path.
+ */
+function isProvenCgroupV2Root(directory: string, readFile: (path: string) => string): boolean {
+  try {
+    readFile(posix.join(directory, 'cgroup.events'));
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+  }
+}
+
 function resolveCgroupMemoryHierarchy(
   version: 1 | 2,
   membershipPath: string,
@@ -332,6 +355,16 @@ function resolveCgroupMemoryHierarchy(
       try {
         memoryMax = parseLimit(readFile(posix.join(directory, files.limit)));
       } catch (error) {
+        // cgroup v2 exposes memory.max only on non-root cgroups. ENOENT at the
+        // proven hierarchy root is normal, not missing pressure data. The
+        // cgroup.events probe rules out a cgroup-namespace/delegated root that
+        // is actually a non-root cgroup with hidden ancestor limits. Keep
+        // partial/delegated hierarchies and every other read error on the
+        // existing unavailable path; never substitute host metrics there.
+        if (version === 2 && candidate.hierarchyComplete
+          && directory === candidate.mountPoint
+          && (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+          && isProvenCgroupV2Root(directory, readFile)) break;
         complete = false;
         warnings.push(`cannot read ${directory}/${files.limit}: ${error instanceof Error ? error.message : String(error)}`);
         if (directory === candidate.mountPoint) break;
@@ -463,15 +496,16 @@ export function readHostMemoryPressure(options: MemoryPressureReadOptions = {}):
   const v1 = readCgroupV1MemoryPressure(totalMemoryBytes, readFile, membershipRaw, v1MemoryMounts, cgroupRoot);
   if (v1.kind === 'finite') return finiteCgroupPressure(v1);
 
-  // No finite container limit. Read host-wide /proc metrics only when a
-  // hierarchy positively proved unlimited (bare metal / unlimited cgroup),
-  // or when no memory-controller membership exists at all. If resolution
-  // merely degraded (kind 'unavailable'), host PSI must NOT be substituted
-  // for the missing container signal — that rejected healthy v1 containers
-  // whenever an unrelated tenant stressed the host (PSI ~35% at the gate).
-  const hierarchyProvedUnlimited = v2.kind === 'unlimited' || v1.kind === 'unlimited';
-  const noMemoryHierarchy = v2.kind === 'none' && v1.kind === 'none';
-  if (!hierarchyProvedUnlimited && !noMemoryHierarchy) {
+  // No finite container limit. Read host-wide /proc metrics only when every
+  // memory hierarchy that exists positively resolved to none/unlimited (bare
+  // metal / unlimited cgroup, including the cgroup-v2 root without
+  // memory.max). If ANY hierarchy merely degraded (kind 'unavailable' —
+  // delegated mount, permission error, partial hierarchy, or a cgroup
+  // namespace root that could not be proven to be the real root), host PSI must
+  // NOT be substituted for the missing container signal: on a hybrid host the
+  // unresolved v1 memory hierarchy may own the real limit, and a busy neighbour
+  // on the host would reject container spawns with ample cgroup headroom.
+  if (v2.kind === 'unavailable' || v1.kind === 'unavailable') {
     const warnings = [
       ...(v2.kind === 'unavailable' ? v2.warnings : []),
       ...(v1.kind === 'unavailable' ? v1.warnings : []),

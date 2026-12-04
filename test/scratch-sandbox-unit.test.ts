@@ -263,6 +263,50 @@ try {
   });
 });
 
+describe('prepareScratchSandbox native COW carves', () => {
+  it.skipIf(!diskScratchInPrivateNs)('writes native files through merged COW while sibling secrets stay masked', () => {
+    const root = realpathSync(mkdtempSync('/tmp/scratch-native-cow-'));
+    try {
+      const run = runInPrivateMountNs(`
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { prepareScratchSandbox, scratchHostView } from './src/adapters/backend/scratch-sandbox.js';
+const root = ${JSON.stringify(root)};
+const home = join(root, 'home');
+const data = join(home, '.local', 'share', 'bytedcli', 'data');
+const nativeFile = join(data, 'meego_config.json');
+const secretFile = join(data, 'sso_session.json');
+mkdirSync(data, { recursive: true });
+writeFileSync(nativeFile, 'before');
+writeFileSync(secretFile, 'must-stay-hidden');
+const script = [
+  'printf after > "$HOME/.local/share/bytedcli/data/meego_config.json"',
+  'printf "native=%s\\n" "$(cat "$HOME/.local/share/bytedcli/data/meego_config.json")"',
+  'printf "secret=%s\\n" "$(cat "$HOME/.local/share/bytedcli/data/sso_session.json" 2>/dev/null || true)"',
+].join('; ');
+const plan = prepareScratchSandbox({ sessionId: 'native-cow', dataDir: join(root, 'data'),
+  storage: 'disk', chdir: home, home, cliBin: '/bin/sh', cliArgs: ['-c', script],
+  denyPaths: [data], readWriteCarvePaths: [nativeFile] });
+if (!plan) throw new Error('scratch preparation failed');
+try {
+  const child = spawnSync(plan.bin, plan.args, {
+    env: { ...process.env, ...plan.env }, encoding: 'utf8', timeout: 20_000 });
+  if (child.status !== 0) throw new Error('sandbox child failed: ' + child.stderr);
+  console.log(JSON.stringify({ output: child.stdout, host: readFileSync(nativeFile, 'utf8'),
+    merged: readFileSync(scratchHostView(plan.mergedHostPath, nativeFile), 'utf8') }));
+} finally { plan.cleanup(); }
+`);
+      const result = lastJsonLine<{ output: string; host: string; merged: string }>(run);
+      expect(run.status, run.stderr).toBe(0);
+      expect(result.output).toContain('native=after');
+      expect(result.output).not.toContain('must-stay-hidden');
+      expect(result.host).toBe('before');
+      expect(result.merged).toBe('after');
+    } finally { rmSandboxScratch(root); }
+  });
+});
+
 describe('prepareScratchSandbox tmux argument transport', () => {
   it.skipIf(!privateMountNsAvailable())('stores long bwrap options in a private file while keeping CLI argv on the command line', () => {
     const root = mkdtempSync(join(tmpdir(), 'scratch-sbx-tmux-args-'));
