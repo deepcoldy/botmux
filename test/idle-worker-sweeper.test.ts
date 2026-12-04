@@ -38,8 +38,11 @@ import {
   withBotTurnAdmission,
   withBotTurnMutation,
 } from '../src/core/bot-turn-mutation-gate.js';
+import { controllerForSession } from '../src/core/session-controller.js';
+import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
 import { updateSession } from '../src/services/session-store.js';
-import { __testOnly_setSuspendBackingVerifier } from '../src/core/worker-pool.js';
+import { persistentBackendTargetForSession } from '../src/core/persistent-backend.js';
+import { __testOnly_setSuspendBackingVerifier, suspendWorkerAsync } from '../src/core/worker-pool.js';
 
 function ds(sessionId: string, backendType: string, lastMessageAt: number, worker = {}) {
   return {
@@ -339,6 +342,49 @@ describe('maintenance idle suspension', () => {
     expect(b.worker).not.toBe(null);
   });
 
+  it.each(['registry replacement', 'new activity', 'new generation', 'queued input'] as const)(
+    'leaves a strict idle candidate live when there is %s during the yield',
+    async change => {
+      const original = ds('old-id', 'tmux', now - 9 * day);
+      const replacement = ds('old-id', 'tmux', now - 8 * day);
+      const activeSessions = new Map([['route', original]]);
+      const result = await sweepIdleWorkersByAgeAsync(activeSessions, { olderThanMs: 7 * day, now }, async () => {
+        if (change === 'registry replacement') activeSessions.set('route', replacement);
+        if (change === 'new activity') original.lastMessageAt = now;
+        if (change === 'new generation') original.workerGeneration = (original.workerGeneration ?? 0) + 1;
+        if (change === 'queued input') original.session.queuedActivationPending = true;
+      });
+
+      expect(result.suspended).toEqual([]);
+      expect(result.failures).toEqual([
+        { candidate: expect.objectContaining({ sessionId: 'old-id' }), error: 'session_changed' },
+      ]);
+      expect(original.worker).not.toBeNull();
+      expect(replacement.worker).not.toBeNull();
+    },
+  );
+
+  it('leaves a strict candidate live when an earlier same-id route becomes live during the yield', async () => {
+    const earlier = ds('shared-id', 'tmux', now - 9 * day);
+    earlier.worker = null;
+    const later = ds('shared-id', 'tmux', now - 8 * day);
+    const activeSessions = new Map([['earlier', earlier], ['later', later]]);
+    expect(persistentBackendTargetForSession(earlier)).toEqual(persistentBackendTargetForSession(later));
+
+    const result = await sweepIdleWorkersByAgeAsync(activeSessions, { olderThanMs: 7 * day, now }, async () => {
+      earlier.worker = ds('new-working-generation', 'tmux', now).worker;
+      earlier.workerGeneration = (earlier.workerGeneration ?? 0) + 1;
+      earlier.lastScreenStatus = 'working';
+    });
+
+    expect(result.suspended).toEqual([]);
+    expect(result.failures).toEqual([
+      { candidate: expect.objectContaining({ sessionId: 'shared-id' }), error: 'session_changed' },
+    ]);
+    expect(earlier.worker).not.toBeNull();
+    expect(later.worker).not.toBeNull();
+  });
+
   it('uses the same strict guard for the selected-candidate action loop', async () => {
     const a = ds('sel-a', 'tmux', now - 9 * day);
     const b = ds('sel-b', 'tmux', now - 8 * day);
@@ -364,6 +410,21 @@ describe('maintenance idle suspension', () => {
       { candidate: expect.objectContaining({ sessionId: 'sel-b' }), error: 'session_changed' },
     ]);
     expect(b.worker).not.toBe(null);
+  });
+
+  it('does not suspend a strict idle candidate whose backing moved to another socket', async () => {
+    const candidate = ds('moved-id', 'tmux', now - 9 * day);
+    candidate.session.persistentBackendTarget = { backendType: 'tmux', sessionName: 'pane', socketName: 'old' };
+    const activeSessions = new Map([['route', candidate]]);
+    const result = await sweepIdleWorkersByAgeAsync(activeSessions, { olderThanMs: 7 * day, now }, async () => {
+      candidate.session.persistentBackendTarget = { backendType: 'tmux', sessionName: 'pane', socketName: 'new' };
+    });
+
+    expect(result.suspended).toEqual([]);
+    expect(result.failures).toEqual([
+      { candidate: expect.objectContaining({ sessionId: 'moved-id' }), error: 'session_changed' },
+    ]);
+    expect(candidate.worker).not.toBeNull();
   });
 
   it('stops the action loop per-candidate once shouldAbort flips (shutdown fence)', async () => {
@@ -885,6 +946,51 @@ describe('automatic idle worker async variants', () => {
     expect(replacement.worker).not.toBe(null);
   });
 
+  it('does not reclaim a replacement worker attached to the original session object', async () => {
+    const candidate = ds('same-session', 'tmux', now - 90 * 60_000);
+    const originalWorker = candidate.worker;
+    const replacement = ds('replacement', 'tmux', now - 90 * 60_000).worker;
+    const activeSessions = new Map([['route', candidate]]);
+
+    const suspended = await reclaimIdleWorkersForAdmissionAsync(activeSessions, {}, async () => {
+      candidate.worker = replacement;
+    });
+
+    expect(suspended).toEqual([]);
+    expect(candidate.worker).toBe(replacement);
+    expect(originalWorker.send).not.toHaveBeenCalled();
+    expect(replacement.send).not.toHaveBeenCalled();
+  });
+
+  it('leaves a cap candidate live when another worker exits during the yield', async () => {
+    const idle = ds('idle-over-cap', 'tmux', now - 90 * 60_000);
+    const working = ds('working-exits', 'tmux', now - 80 * 60_000);
+    working.lastScreenStatus = 'working';
+    const activeSessions = new Map([['route-idle', idle], ['route-working', working]]);
+
+    const suspended = await sweepIdleWorkersAsync(activeSessions, { maxLiveWorkers: 1 }, async () => {
+      working.worker = null;
+    });
+
+    expect(suspended).toEqual([]);
+    expect(idle.worker).not.toBeNull();
+  });
+
+  it('accounts for a worker starting between cap candidates', async () => {
+    const oldest = ds('oldest', 'tmux', now - 90 * 60_000);
+    const next = ds('next', 'tmux', now - 80 * 60_000);
+    const newcomer = ds('newcomer', 'tmux', now - 60_000);
+    const activeSessions = new Map([['route-oldest', oldest], ['route-next', next]]);
+    let yields = 0;
+
+    const suspended = await sweepIdleWorkersAsync(activeSessions, { maxLiveWorkers: 1 }, async () => {
+      if (++yields === 2) activeSessions.set('route-newcomer', newcomer);
+    });
+
+    expect(suspended.map(candidate => candidate.sessionId)).toEqual(['oldest', 'next']);
+    expect(newcomer.worker).not.toBeNull();
+  });
+
   it('isolates one failed admission candidate and continues with unrelated safe candidates', async () => {
     const a = ds('fail-a', 'tmux', now - 90 * 60_000);
     const b = ds('safe-b', 'tmux', now - 80 * 60_000);
@@ -945,6 +1051,7 @@ describe('automatic idle worker async variants', () => {
 
   it('keeps the admission AfterTurnDrain path asynchronous and skips drift before the first kill', async () => {
     const candidate = ds('auto-admission', 'tmux', now - 90 * 60_000);
+    candidate.larkAppId = 'cli_auto_admission_async';
     const activeSessions = new Map<string, any>([['candidate', candidate]]);
     setImmediate(() => { candidate.lastScreenStatus = 'working'; });
 
@@ -960,6 +1067,16 @@ describe('reclaimIdleWorkersForAdmission (marginal-admission rescue)', () => {
   beforeEach(() => {
     __testOnly_resetBotTurnMutationGates();
   });
+
+  function primaryCandidate(appId: string) {
+    const candidate = { ...ds('primary-oldest', 'tmux', now - 90 * 60_000), larkAppId: appId };
+    const controller = controllerForSession(candidate, true)!;
+    const { worker } = controller.bindWorker(1);
+    controller.reserveBinding('binding', worker);
+    controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: '111:start', proof: 'process_start' });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    return { candidate, controller };
+  }
 
   it('reclaims idle candidates regardless of any count cap, LRU first', () => {
     // Six live, well under the default cap of 30 — the cap path does nothing,
@@ -1033,6 +1150,7 @@ describe('reclaimIdleWorkersForAdmission (marginal-admission rescue)', () => {
     const activeSessions = new Map<string, any>([
       ['a', ds('a', 'tmux', now - 90 * 60_000)],
     ]);
+    activeSessions.get('a').larkAppId = appId;
 
     await withBotTurnAdmission(appId, async () => {
       const suspended = await reclaimIdleWorkersForAdmissionAfterTurnDrain(appId, activeSessions);
@@ -1044,6 +1162,7 @@ describe('reclaimIdleWorkersForAdmission (marginal-admission rescue)', () => {
     const blocked = new Map<string, any>([
       ['b', ds('b', 'tmux', now - 90 * 60_000)],
     ]);
+    blocked.get('b').larkAppId = 'cli_wedged_reclaim';
     let release!: () => void;
     let started!: () => void;
     const gate = new Promise<void>(resolve => { started = resolve; });
@@ -1058,5 +1177,175 @@ describe('reclaimIdleWorkersForAdmission (marginal-admission rescue)', () => {
     expect(blocked.get('b').worker).not.toBe(null);
     release();
     await foreign;
+  });
+
+  it('reclaims only its lease bot and checks every live requester exclusion at the effect edge', async () => {
+    const foreign = { ...ds('foreign', 'tmux', now - 100 * 60_000), larkAppId: 'cli_foreign' };
+    const early = ds('early', 'tmux', now - 90 * 60_000);
+    const late = ds('late', 'tmux', now - 80 * 60_000);
+    const safe = ds('safe', 'tmux', now - 70 * 60_000);
+    const activeSessions = new Map([['a', foreign], ['b', early], ['c', late], ['d', safe]]);
+    const excludedSessionIds = new Set(['early']);
+    setImmediate(() => excludedSessionIds.add('late'));
+
+    await expect(reclaimIdleWorkersForAdmissionAfterTurnDrain('cli_test', activeSessions, {
+      larkAppId: 'cli_foreign',
+      excludedSessionIds,
+    })).resolves.toEqual([{ sessionId: 'safe', reason: 'admission_memory' }]);
+    for (const candidate of [foreign, early, late]) expect(candidate.worker).not.toBeNull();
+    expect(safe.worker).toBeNull();
+  });
+
+  it('does not hand an admission suspension to a new worker, bot, or backing target after a yield', async () => {
+    const newGeneration = ds('new-generation', 'tmux', now - 100 * 60_000);
+    const moved = ds('moved', 'tmux', now - 90 * 60_000);
+    const retargeted = ds('retargeted', 'tmux', now - 85 * 60_000);
+    retargeted.session.persistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-same', socketName: 'old-socket' };
+    const safe = ds('safe', 'tmux', now - 80 * 60_000);
+    const activeSessions = new Map([['a', newGeneration], ['b', moved], ['c', retargeted], ['d', safe]]);
+    const replacement = ds('new-generation', 'tmux', now - 70 * 60_000).worker;
+    const attempts = vi.fn(() => true);
+    __testOnly_setSuspendBackingVerifier(attempts);
+    await expect(reclaimIdleWorkersForAdmissionAsync(activeSessions, { larkAppId: 'cli_test' }, async () => {
+      newGeneration.worker = replacement;
+      moved.larkAppId = 'cli_foreign';
+      retargeted.session.persistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-same', socketRoot: 'old-socket' };
+    })).resolves.toEqual([{ sessionId: 'safe', reason: 'admission_memory' }]);
+    expect(attempts).toHaveBeenCalledExactlyOnceWith(safe);
+    expect(newGeneration.worker).toBe(replacement);
+    expect(moved.worker).not.toBeNull();
+    expect(retargeted.worker).not.toBeNull();
+  });
+
+  it('stops after a yield when all waiters became obsolete', async () => {
+    const candidate = ds('aborted', 'tmux', now - 90 * 60_000);
+    const activeSessions = new Map([['a', candidate]]);
+    let aborted = false;
+    await expect(reclaimIdleWorkersForAdmissionAsync(activeSessions, { shouldAbort: () => aborted }, async () => {
+      aborted = true;
+    })).resolves.toEqual([]);
+    expect(candidate.worker).not.toBeNull();
+  });
+
+  it.each(['unchanged', 'excluded', 'retargeted', 'route-moved', 'working'])('keeps the bot lease through durable suspend (%s at the effect edge)', async drift => {
+    const appId = `cli_primary_admission_${drift}`;
+    const { candidate, controller } = primaryCandidate(appId);
+    const other = { ...ds('other', 'tmux', now - 80 * 60_000), larkAppId: appId };
+    candidate.session.persistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-same', socketName: 'old-socket' };
+    const started = Promise.withResolvers<void>();
+    const allowFlush = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary').mockImplementation(() => {
+      started.resolve();
+      return allowFlush.promise;
+    });
+    const excludedSessionIds = new Set<string>();
+    const activeSessions = new Map([['a', candidate], ['b', other]]);
+    const result = reclaimIdleWorkersForAdmissionAfterTurnDrain(appId, activeSessions, {
+      maxSuspend: 1,
+      excludedSessionIds,
+      mutationEffectTimeoutMs: 5_000,
+    });
+    try {
+      await started.promise;
+      const operationId = controller.operation()!.operationId;
+      const onAdmitted = vi.fn();
+      const nextAdmission = withBotTurnAdmission(appId, onAdmitted);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(onAdmitted).not.toHaveBeenCalled();
+      expect(candidate.worker).not.toBeNull();
+      if (drift === 'excluded') excludedSessionIds.add(candidate.session.sessionId);
+      if (drift === 'retargeted') {
+        candidate.session.persistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-same', socketName: 'new-socket' };
+      }
+      if (drift === 'route-moved') {
+        activeSessions.delete('a');
+        activeSessions.set('moved-route', candidate);
+      }
+      if (drift === 'working') candidate.lastScreenStatus = 'working';
+      allowFlush.resolve();
+      await expect(result).resolves.toEqual([{
+        sessionId: drift === 'unchanged' ? candidate.session.sessionId : other.session.sessionId,
+        reason: 'admission_memory',
+      }]);
+      if (drift !== 'unchanged') {
+        expect(candidate.worker).not.toBeNull();
+        expect(controller.operation(operationId)?.phase).toBe('failed_before_effect');
+      } else {
+        expect(candidate.worker).toBeNull();
+        expect(other.worker).not.toBeNull();
+      }
+      await nextAdmission;
+      expect(onAdmitted).toHaveBeenCalledTimes(1);
+    } finally {
+      allowFlush.resolve();
+      await result;
+      flush.mockRestore();
+    }
+  });
+
+  it('releases the mutation gate on a stuck durable flush and revokes permission to suspend late', async () => {
+    const appId = 'cli_primary_admission_stuck';
+    const { candidate, controller } = primaryCandidate(appId);
+    const started = Promise.withResolvers<void>();
+    const allowFlush = Promise.withResolvers<void>();
+    const completed = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary')
+      .mockImplementationOnce(() => { started.resolve(); return allowFlush.promise; })
+      .mockImplementationOnce(async () => { completed.resolve(); });
+    const activeSessions = new Map([['a', candidate]]);
+    const result = reclaimIdleWorkersForAdmissionAfterTurnDrain(appId, activeSessions, { mutationEffectTimeoutMs: 250 });
+    try {
+      await started.promise;
+      const operationId = controller.operation()!.operationId;
+      const onAdmitted = vi.fn();
+      const nextAdmission = withBotTurnAdmission(appId, onAdmitted);
+      await expect(result).resolves.toEqual([]);
+      await nextAdmission;
+      expect(onAdmitted).toHaveBeenCalledTimes(1);
+      allowFlush.resolve();
+      await completed.promise;
+      expect(controller.operation(operationId)?.phase).toBe('failed_before_effect');
+      expect(candidate.worker).not.toBeNull();
+    } finally {
+      allowFlush.resolve();
+      await result;
+      flush.mockRestore();
+    }
+  });
+
+  it('cannot supply new authority to a primary suspend already started by another caller', async () => {
+    const appId = 'cli_primary_admission_joined';
+    const { candidate, controller } = primaryCandidate(appId);
+    const other = { ...ds('other', 'tmux', now - 80 * 60_000), larkAppId: appId };
+    const started = Promise.withResolvers<void>();
+    const allowFlush = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary').mockImplementation(() => {
+      started.resolve();
+      return allowFlush.promise;
+    });
+    let originalOwns = true;
+    const original = suspendWorkerAsync(candidate, 'independent_suspend', () => originalOwns);
+    await started.promise;
+    const originalId = controller.operation()!.operationId;
+    const checked = Promise.withResolvers<void>();
+    const activeSessions = new Map([['a', candidate], ['b', other]]);
+    const result = withBotTurnMutation(appId, () => reclaimIdleWorkersForAdmissionAsync(activeSessions, {
+      larkAppId: appId, maxSuspend: 1, mutationEffectTimeoutMs: 5_000,
+    }, async () => { checked.resolve(); }));
+    try {
+      await checked.promise;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(other.worker).not.toBeNull();
+      originalOwns = false;
+      allowFlush.resolve();
+      await expect(original).resolves.toBe(false);
+      await expect(result).resolves.toEqual([{ sessionId: 'other', reason: 'admission_memory' }]);
+      expect(controller.operation(originalId)?.phase).toBe('failed_before_effect');
+      expect(candidate.worker).not.toBeNull();
+    } finally {
+      allowFlush.resolve();
+      await Promise.all([original, result]);
+      flush.mockRestore();
+    }
   });
 });

@@ -79,6 +79,18 @@ describe('classifySlash 的级联接入条件', () => {
 });
 
 describe('MULTILINE_COMMANDS 豁免（§9 补测）', () => {
+  it('claims Codex App side questions without opening a conversation or cascading into the main turn', () => {
+    const text = '/btw What is <ref>?\n/compact is part of my question.';
+    const common = { cliId: 'codex-app', text, passthrough: new Set<string>(),
+      coldStartPassthrough: new Set<string>(), senderIsBot: false, acceptSlashFromBots: false };
+    const expected = { kind: 'daemon', cmd: '/btw', content: text, sessionPolicy: 'existing_only' };
+    expect(classifySlash({ ...common, context: 'thread', phase: 'running' })).toEqual(expected);
+    expect(classifySlash({ ...common, context: 'new-topic', phase: 'none' })).toEqual(expected);
+    expect(classifySlash({ ...common, context: 'thread', phase: 'running', cliId: 'codex' })).toEqual({
+      kind: 'forward', reason: 'discussion',
+    });
+  });
+
   it('/role set 的多行 Markdown 正文仍被当成一条命令（不是讨论文本）', async () => {
     const { parseSlashCommandInvocation } = await import('../src/core/command-router.js');
     expect(parseSlashCommandInvocation('/role set\n# 角色\n你是一个 reviewer')).toEqual({ cmd: '/role', content: '/role set\n# 角色\n你是一个 reviewer' });

@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, expect, vi } from 'vitest';
 import { canInviterTalkToMeeting } from '../src/services/vc-meeting-inviter-access.js';
-const fixtures = vi.hoisted(() => ({ route: undefined as any, records: [] as any[], ended: false }));
+const fixtures = { route: undefined as any, records: [] as any[], ended: false };
 vi.mock('../src/services/vc-meeting-im-routing.js', () => ({ resolveDurableVcMeetingImRouting: () => fixtures.route }));
 vi.mock('../src/services/vc-meeting-runtime-store.js', () => ({
   listVcMeetingRuntimeSessionsByListenerAndAgent: (_dir: string, q: any) => fixtures.records.filter(r => r.listenerChatId === q.listenerChatId),

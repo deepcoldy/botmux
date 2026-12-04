@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +12,12 @@ import { sessionChildEnvWithInject, sessionEnvUnsetFlags, trustedSessionEnvUnset
 import { herdrExecutable } from '../../utils/herdr-executable.js';
 import { herdrPaneTerminalDevice, readTerminalDeviceGrid } from '../../utils/herdr-pane-grid.js';
 import { maskCredentialShapes } from '../../core/stuck-page-catalog.js';
+import {
+  clampObserveTailLines,
+  OBSERVE_TAIL_MAX_BUFFER_BYTES,
+  OBSERVE_TAIL_READ_TIMEOUT_MS,
+  sanitizeObserveTerminalTail,
+} from '../../services/observe-terminal-tail.js';
 
 const { Terminal } = xtermHeadless;
 
@@ -495,17 +501,57 @@ function readHerdrTextCommand(args: string[]): string {
       timeout: 5000,
       maxBuffer: 16 * 1024 * 1024,
     });
-    const candidate = raw.trim();
-    if (candidate.startsWith('{')) {
-      try {
-        const text = extractReadText(JSON.parse(candidate));
-        if (text || candidate.includes('"read"')) return text;
-      } catch { /* Herdr 0.7.5 raw terminal text may itself begin with `{`. */ }
-    }
-    return raw;
+    return unwrapHerdrReadText(raw);
   } catch {
     return '';
   }
+}
+
+/** Shared Herdr read-output contract: unwrap the legacy 0.6.x JSON envelope
+ *  (`result.read.text`); treat anything else as the raw terminal bytes. */
+function unwrapHerdrReadText(raw: string): string {
+  const candidate = raw.trim();
+  if (candidate.startsWith('{')) {
+    try {
+      const text = extractReadText(JSON.parse(candidate));
+      if (text || candidate.includes('"read"')) return text;
+    } catch { /* Herdr 0.7.5 raw terminal text may itself begin with `{`. */ }
+  }
+  return raw;
+}
+
+/** Async, bounded twin of readHerdrTextCommand for diagnostic reads: one
+ *  execFile under a hard timeout + maxBuffer, SIGKILL on overrun, so a hung
+ *  herdr client can never block the Worker event loop. Resolves to '' on any
+ *  failure — never rejects. */
+function readHerdrTextCommandAsync(
+  args: string[],
+  timeoutMs: number,
+  maxBufferBytes: number,
+): Promise<string> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        herdrExecutable(),
+        args,
+        {
+          encoding: 'utf8',
+          timeout: timeoutMs,
+          killSignal: 'SIGKILL',
+          maxBuffer: maxBufferBytes,
+        },
+        (error: Error | null, stdout: string) => {
+          if (error) {
+            resolve('');
+            return;
+          }
+          resolve(unwrapHerdrReadText(String(stdout ?? '')));
+        },
+      );
+    } catch {
+      resolve('');
+    }
+  });
 }
 
 function longestSuffixPrefix(previous: string, next: string): number {
@@ -1649,6 +1695,38 @@ export class HerdrBackend implements SessionBackend {
     return readHerdrTextCommand(
       herdrSessionArgs(this.sessionName, ['agent', 'read', target, '--source', 'recent', '--lines', String(READ_LINES), '--format', 'ansi']),
     );
+  }
+
+  /** Bounded, sanitized read of the agent pane's recent text (see
+   *  SessionBackend.captureRecentText). One native async `agent read
+   *  --source recent --lines <N+1> --format text`: Herdr counts the empty
+   *  cursor row after a final newline against its native window. Read one
+   *  extra row, then let the sanitizer drop trailing blank rows and enforce
+   *  the caller's original line budget. Text format skips ANSI; the native
+   *  row and byte budgets still bound the read.
+   *  Both the legacy JSON envelope and raw-byte contracts are unwrapped by
+   *  readHerdrTextCommandAsync. Masking sees process.env plus the session's
+   *  own childEnv, so a token injected at spawn cannot come back out. Never
+   *  rejects; undefined means nothing readable right now. */
+  async captureRecentText(lines: number, env: NodeJS.ProcessEnv = process.env): Promise<string[] | undefined> {
+    if (this.exited) return undefined;
+    const count = clampObserveTailLines(lines);
+    const target = this.paneId ?? this.agentName;
+    const raw = await readHerdrTextCommandAsync(
+      herdrSessionArgs(this.sessionName, [
+        'agent', 'read', target,
+        '--source', 'recent',
+        '--lines', String(count + 1),
+        '--format', 'text',
+      ]),
+      OBSERVE_TAIL_READ_TIMEOUT_MS,
+      OBSERVE_TAIL_MAX_BUFFER_BYTES,
+    );
+    if (this.exited || raw.length === 0) return undefined;
+    const rows = sanitizeObserveTerminalTail(raw, count, {
+      env: { ...env, ...this.childEnv },
+    });
+    return rows.length > 0 ? rows : undefined;
   }
 
   private startPolling(): void {
