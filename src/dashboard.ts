@@ -1,4 +1,7 @@
+import { parseByteRange } from './core/decision-board/files.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
+import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
+import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
@@ -33,11 +36,9 @@ import { config, isWildcardBindHost } from './config.js';
 import { createCompanionApi, loadCompanionSecret, type CompanionRuntime } from './dashboard/companion-api.js';
 import { handleOncallServiceSecret } from './dashboard/oncall-service-secret.js';
 import {
-  deleteTeamRoleFile,
-  readTeamRoleInjectMode,
-  resolveTeamRoleFile,
-  writeTeamRoleFile,
-  writeTeamRoleInjectMode,
+  readTeamRoleForDisplay,
+  withTeamRoleLock,
+  updateTeamRole,
 } from './core/role-resolver.js';
 import { readBotsJsonOrEmpty, readConfiguredBotCount } from './setup/bots-store.js';
 import { resolveBotsConfigFile } from './core/config-dir.js';
@@ -129,7 +130,7 @@ import {
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
 import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
-import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
@@ -148,6 +149,7 @@ import {
 } from './dashboard/public-redact.js';
 import { handleWebhookRoute } from './dashboard/webhook-routes.js';
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
+import { handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
@@ -443,6 +445,20 @@ import { parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
+import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
+import {
+  handleClusterObservabilityApi,
+  handleReplicaReadinessProbe,
+} from './dashboard/cluster-observability-api.js';
+import { createReplicaReadinessProbe } from './services/durable-cluster-observability.js';
+import {
+  createDurableReplicaPoolRegistry,
+  DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+  DURABLE_REPLICA_TTL_DEFAULT_MS,
+  durableReplicaPoolEnvConfig,
+  resolveReplicaIdFromEnv,
+} from './services/durable-replica-pool.js';
+import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -456,6 +472,7 @@ import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/servi
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
 import { createPluginServiceProxyHandler } from './dashboard/plugin-service-proxy.js';
+import { handleDashboardImUserBridgeHttp } from './dashboard/im-user-bridge-api.js';
 import { fetchDaemonIpc } from './core/daemon-ipc-auth.js';
 import { createLazyTopicLinkBackfill } from './dashboard/lazy-topic-link-backfill.js';
 import {
@@ -586,6 +603,7 @@ const wecom = new WecomDashboard({
   isAuthSessionLive: terminalAuthSessionLive,
   dashboardPort: () => boundDashboardPort,
 });
+const dingtalk = new DingtalkDashboard();
 const terminalControl = new TerminalControlManager({
   secret: SECRET,
   audit: dashboardControlAudit,
@@ -997,6 +1015,55 @@ const dashboardCoordinationRuntime = coordinationModeIsPrimary()
     })
   : undefined;
 const terminalRouteInstanceId = (process.env.MY_POD_NAME || process.env.HOSTNAME || `dashboard-${process.pid}`).trim();
+const dashboardStartedAt = Date.now();
+const replicaPoolConfig = dashboardCoordinationRuntime?.mode === 'primary'
+  ? durableReplicaPoolEnvConfig(process.env, 'dashboard')
+  : {
+      // Non-primary mode never starts the pool or consumes its tuning knobs.
+      // Resolve only the display/routing identity; invalid pool tuning must not
+      // prevent an otherwise standalone Dashboard from starting.
+      enabled: false,
+      replicaId: resolveReplicaIdFromEnv(process.env, 'dashboard'),
+      heartbeatMs: DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
+      ttlMs: DURABLE_REPLICA_TTL_DEFAULT_MS,
+    };
+const replicaPoolRegistry = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableReplicaPoolRegistry({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `replica-pool-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      ttlMs: replicaPoolConfig.ttlMs,
+    })
+  : undefined;
+let dashboardShuttingDown = false;
+const replicaReadinessProbe = createReplicaReadinessProbe({
+  coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+  replicaId: replicaPoolConfig.replicaId,
+  ...(dashboardCoordinationRuntime?.mode === 'primary'
+    ? { store: dashboardCoordinationRuntime.store }
+    : {}),
+  isShuttingDown: () => dashboardShuttingDown,
+  onWarn: message => logger.warn(`[cluster-readiness] ${message}`),
+});
+const hostReplicaHeartbeat = dashboardCoordinationRuntime?.mode === 'primary' && replicaPoolConfig.enabled
+  ? startDurableHostReplicaHeartbeat({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `replica-pool-host:${replicaPoolConfig.replicaId}:${process.pid}`,
+      replicaId: replicaPoolConfig.replicaId,
+      heartbeatMs: replicaPoolConfig.heartbeatMs,
+      ttlMs: replicaPoolConfig.ttlMs,
+      versionTag: readBotmuxVersion(),
+      sampleHostMetrics: () => {
+        const host = resourceMonitor.current().host;
+        if (!host) return {};
+        return {
+          cpuPercent: host.cpuPct,
+          memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+          memoryLimitBytes: host.memTotalBytes,
+        };
+      },
+      onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })
+  : undefined;
 const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
   ? createDurableTerminalRouteRegistry({
       store: dashboardCoordinationRuntime.store,
@@ -4395,14 +4462,12 @@ const companionApi = (() => {
     operations: {
       readRole: () => {
         requireBoundBot();
-        return { role: resolveTeamRoleFile(appId) ?? '', injectMode: readTeamRoleInjectMode(appId), revision: null };
+        return { ...withTeamRoleLock(appId, () => readTeamRoleForDisplay(appId)), revision: null };
       },
       writeRole: ({ role, injectMode }) => {
         requireBoundBot();
-        if (role.trim()) writeTeamRoleFile(appId, role);
-        else deleteTeamRoleFile(appId);
-        writeTeamRoleInjectMode(appId, injectMode);
-        return { role: resolveTeamRoleFile(appId) ?? '', injectMode: readTeamRoleInjectMode(appId), revision: null };
+        const applied = updateTeamRole(appId, { role, injectMode })!;
+        return { role: applied.role, injectMode: applied.injectMode, revision: null };
       },
       readRuntime,
       writeRuntime: async (runtime) => {
@@ -4436,6 +4501,7 @@ const server = createServer(async (req, res) => {
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    if (url.pathname.startsWith('/api/dingtalk/')) res.setHeader('Cache-Control', 'no-store');
 
     // Loopback self-identification (no auth): echoes this process's nonce so the
     // post-bind shadow check (listen-with-probe verifyBound) can distinguish our
@@ -4460,8 +4526,16 @@ const server = createServer(async (req, res) => {
       return jsonRes(res, 200, { ok: true });
     }
 
+    // Drain-aware readiness probe (no auth, minimal payload) — for load balancers / orchestrators
+    if (await handleReplicaReadinessProbe(req, res, url, {
+      probe: replicaReadinessProbe,
+      jsonRes,
+    })) {
+      return;
+    }
+
     // The random capability grants access only to its issued native form.
-    if (handleOncallSidebar(req, res, url, config.session.dataDir,
+    if (await handleOncallSidebar(req, res, url, config.session.dataDir,
       appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId)?.oncallGroup)) return;
 
     // Pinned xterm 5.5.0 browser bundle (the #1940 set) for pages rendered at
@@ -4740,6 +4814,12 @@ const server = createServer(async (req, res) => {
       activeToken,
       publicReadOnly,
     });
+    // Private platform diagnostics have a JSON 403 gate even when the generic
+    // Dashboard would redirect/401 a public or Workbench-only viewer.
+    if (url.pathname.startsWith('/api/dingtalk/')
+      && !(legacyAuthed && requestIdentity?.kind === 'legacy-dashboard')) {
+      return jsonRes(res, 403, { error: 'dingtalk_host_admin_required' });
+    }
     // `authed` is the HOST MANAGEMENT capability: the local management cookie, or
     // a platform co-manager the platform granted `dashboard:manage`. It is still
     // NOT "any valid Workbench/platform identity" — H5 authentication cannot widen
@@ -4966,6 +5046,11 @@ const server = createServer(async (req, res) => {
     }
 
     if (await handleUsageAnalyticsApi(req, res, url, { canManageHost: authed, query: queryDashboardUsage })) return;
+    if (await handleSubstituteRoutesApi(req, res, url, {
+      isHostOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      dataDir: config.session.dataDir,
+      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && !!bot.larkAppSecret),
+    })) return;
 
     if (url.pathname.startsWith('/api/feedback/analytics/')) {
       await handleFeedbackAnalyticsApi(req, res, url, { service: (await getFeedbackStorage(config.session.dataDir)).analytics });
@@ -4988,6 +5073,25 @@ const server = createServer(async (req, res) => {
         csrfValid: () => true,
       });
       if (handled) return;
+    }
+    if (url.pathname.startsWith('/api/dingtalk/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      const csrfValid = req.method === 'GET'
+        || Boolean(hostAdmin && requestIdentity && enforceControlCsrf(req, res, requestIdentity));
+      if (!csrfValid) return; // enforceControlCsrf already wrote the no-store denial.
+      await dingtalk.handleConnectionsApi(req, res, url, {
+        hostAdmin, csrfValid,
+        readBody: async () => {
+          try { return await readJsonBody(req, 64 * 1024); }
+          catch (error) {
+            throw new DingtalkDashboardError(
+              error instanceof DashboardJsonBodyTooLargeError ? 413 : 400,
+              error instanceof DashboardJsonBodyTooLargeError ? 'dingtalk_body_too_large' : 'dingtalk_invalid_json',
+            );
+          }
+        },
+      });
+      return;
     }
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
@@ -5188,6 +5292,91 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (await handleReplicaPoolApi(req, res, url, {
+      coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+      localReplicaId: replicaPoolConfig.replicaId,
+      ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
+      localFallback: {
+        localReplicaId: replicaPoolConfig.replicaId,
+        versionTag: readBotmuxVersion(),
+        startedAt: dashboardStartedAt,
+        listLocalBots: () => {
+          const rows = aggregator.getSessions();
+          return registry.list().map(daemon => {
+            const botRows = rows.filter(r => r.larkAppId === daemon.larkAppId && r.status !== 'closed');
+            const activeTurns = botRows.filter(r => r.status === 'working' || r.status === 'starting').length;
+            return {
+              larkAppId: daemon.larkAppId,
+              activeSessions: botRows.length,
+              activeTurns,
+            };
+          });
+        },
+        sampleHostMetrics: () => {
+          const host = resourceMonitor.current().host;
+          if (!host) return {};
+          return {
+            cpuPercent: host.cpuPct,
+            memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+            memoryLimitBytes: host.memTotalBytes,
+          };
+        },
+      },
+      isAdminAuthorized: () => Boolean(requestIdentity?.canManageHost),
+      enforceControlCsrf: (r, s) => Boolean(requestIdentity && enforceControlCsrf(r, s, requestIdentity)),
+      resolveActor: () => requestIdentity?.userId ?? (legacyAuthed ? 'legacy-admin' : undefined),
+      readJsonBody,
+      isBodyTooLarge: error => error instanceof DashboardJsonBodyTooLargeError,
+      jsonRes,
+      onWarn: message => logger.warn(`[replica-pool] ${message}`),
+    })) {
+      if (req.method === 'POST') replicaReadinessProbe.invalidate();
+      return;
+    }
+
+    if (await handleClusterObservabilityApi(req, res, url, {
+      coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+      localReplicaId: replicaPoolConfig.replicaId,
+      ...(dashboardCoordinationRuntime?.mode === 'primary'
+        ? { store: dashboardCoordinationRuntime.store }
+        : {}),
+      localFallback: {
+        localReplicaId: replicaPoolConfig.replicaId,
+        versionTag: readBotmuxVersion(),
+        startedAt: dashboardStartedAt,
+        listLocalBots: () => {
+          const rows = aggregator.getSessions();
+          return registry.list().map(daemon => {
+            const botRows = rows.filter(r => r.larkAppId === daemon.larkAppId && r.status !== 'closed');
+            const activeTurns = botRows.filter(r => r.status === 'working' || r.status === 'starting').length;
+            return {
+              larkAppId: daemon.larkAppId,
+              activeSessions: botRows.length,
+              activeTurns,
+            };
+          });
+        },
+        listLocalSessions: () => aggregator.getSessions().map(row => ({
+          larkAppId: row.larkAppId,
+          status: typeof row.status === 'string' ? row.status : undefined,
+        })),
+        sampleHostMetrics: () => {
+          const host = resourceMonitor.current().host;
+          if (!host) return {};
+          return {
+            cpuPercent: host.cpuPct,
+            memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+            memoryLimitBytes: host.memTotalBytes,
+          };
+        },
+      },
+      isAuthorized: () => authed,
+      jsonRes,
+      onWarn: message => logger.warn(`[cluster-observability] ${message}`),
+    })) {
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       if (coordinationModeIsPrimary()) {
         const refreshed = await reconcileAllDaemonSessions(registry.list(), aggregator, 2_500);
@@ -5212,11 +5401,13 @@ const server = createServer(async (req, res) => {
       // WeCom sessions to read and both provider fields are omitted: a Feishu-only deployment
       // gets exactly the pre-WeCom body.
       const wecomConnections = hostAdmin ? wecom.connectionCount() : 0;
+      const dingtalkConnections = hostAdmin ? dingtalk.connectionCount() : 0;
       const privateSnapshot = wecomConnections > 0 ? await wecom.sessionSnapshot() : { sessions: [], complete: false };
       const merged = wecom.mergeSessionSnapshot<Record<string, unknown> & { sessionId: string }>(aggregator.getSessions(), hostAdmin, privateSnapshot);
       const providerFields = {
         ...(merged.wecomSessionIds ? { wecomSessionIds: merged.wecomSessionIds } : {}),
         ...(wecomConnections > 0 ? { wecomConnectionCount: wecomConnections } : {}),
+        ...(dingtalkConnections > 0 ? { dingtalkConnectionCount: dingtalkConnections } : {}),
       };
       const rows=merged.sessions;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
@@ -6681,6 +6872,7 @@ const server = createServer(async (req, res) => {
         runtimeContext: probeContext.runtimeContext,
         probeEnv: probeContext.probeEnv,
         probeSettingsEnv: probeContext.probeSettingsEnv,
+        probeConfigDir: probeContext.configDir,
         runtimeExecutable: probeContext.runtimeExecutable,
         resolveExecutable,
         supportsModelDiscovery: requestedCliId => {
@@ -7248,11 +7440,42 @@ const server = createServer(async (req, res) => {
       if (csp) headers['content-security-policy'] = csp;
       const cache = upstream.headers.get('cache-control');
       if (cache) headers['cache-control'] = cache;
+      // The owner daemon already checked the session/resource binding and size
+      // before returning these bytes. Only playable inline media supports seeking.
+      if (upstream.status === 200 && disp === 'inline' && /^(?:audio|video)\//.test(headers['content-type']!)) {
+        headers['accept-ranges'] = 'bytes';
+        // The daemon doesn't provide an ETag/Last-Modified validator.
+        const range = parseByteRange(req.headers['if-range'] ? undefined : req.headers.range, body.length);
+        if (range.kind === 'unsatisfiable') {
+          headers['content-range'] = `bytes */${body.length}`;
+          headers['content-length'] = '0';
+          res.writeHead(416, headers);
+          res.end();
+          return;
+        }
+        if (range.kind === 'range') {
+          const chunk = body.subarray(range.start, range.end + 1);
+          headers['content-range'] = `bytes ${range.start}-${range.end}/${body.length}`;
+          headers['content-length'] = String(chunk.length);
+          res.writeHead(206, headers);
+          res.end(chunk);
+          return;
+        }
+      }
       res.writeHead(upstream.status, headers);
       res.end(body);
       return;
     }
 
+    if (await handleDashboardImUserBridgeHttp(req, res, url, {
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      ownerOf: sid => aggregator.ownerOf(sid),
+      proxyToDaemon,
+      statusDeps: { forbiddenPorts: pluginProxyForbiddenPorts },
+    })) {
+      return;
+    }
     // 单会话元信息（状态/标题/cli/工作目录等）。dashboard 之前只代理了
     // GET /api/sessions（列表），没有单会话 :id 路由，编程式调用方（如任务
     // 编排器的「任务详情」面板）走 getMeta 会落到最底的 404 not_found_yet。
@@ -7812,7 +8035,7 @@ const server = createServer(async (req, res) => {
     // GET    /api/message-listeners/:larkAppId/:chatId
     // PUT    /api/message-listeners/:larkAppId/:chatId
     // DELETE /api/message-listeners/:larkAppId/:chatId
-    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview)
+    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview|preflight-preview)
     // GET    /api/message-listeners/:larkAppId/:chatId/run-preview/:runId
     let mMessageListener: RegExpMatchArray | null;
     if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/run-preview\/([^/]+)$/))) {
@@ -7830,7 +8053,7 @@ const server = createServer(async (req, res) => {
         return;
       }
     }
-    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview)$/))) {
+    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview|preflight-preview)$/))) {
       const larkAppId = decodeURIComponent(mMessageListener[1]);
       const chatId = decodeURIComponent(mMessageListener[2]);
       const op = mMessageListener[3];
@@ -8535,6 +8758,7 @@ const server = createServer(async (req, res) => {
       jsonRes,
     })) return;
 
+    if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
 
     // GET  /api/bots/:appId/slash-commands — native Lark slash-command catalog.
@@ -9347,6 +9571,8 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 
 // Graceful shutdown
 async function shutdown(): Promise<void> {
+  dashboardShuttingDown = true;
+  replicaReadinessProbe.invalidate();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();
@@ -9355,6 +9581,7 @@ async function shutdown(): Promise<void> {
   resourceMonitor.stop();
   platformTunnel?.stop();
   hostTerminalManager.shutdown();
+  await hostReplicaHeartbeat?.stop(1_500);
   await closeFeedbackStorage(config.session.dataDir);
   setDurableConfigCoordinator(undefined);
   if (oauthCallbackServer.listening) oauthCallbackServer.close();

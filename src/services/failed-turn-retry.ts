@@ -18,6 +18,21 @@ import {
 /** Cooldown between two `/retry` attempts on the same session. */
 export const RETRY_COOLDOWN_MS = 10_000;
 
+/** Clear only the current-orphan-evidence bit, retaining the real failed-turn
+ * record for /retry. An exact recovered-turn completion or a newer admitted
+ * input proves that the old recovered failure is no longer a stranded runtime. */
+export function clearRecoveredRemoteTurnMarker(
+  session: Pick<import('../types.js').Session, 'lastFailedTurn'>,
+  turnId?: string,
+): boolean {
+  const record = session.lastFailedTurn;
+  if (!record?.recoveredRemoteTurn || (turnId !== undefined && record.turnId !== turnId)) return false;
+  const next = { ...record };
+  delete next.recoveredRemoteTurn;
+  session.lastFailedTurn = next;
+  return true;
+}
+
 /** Build the persisted record for a failed/interrupted turn. Returns undefined
  *  when there is no CLI input to re-inject (e.g. a turn that died before its
  *  prompt was wrapped). */

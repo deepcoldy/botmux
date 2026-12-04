@@ -236,6 +236,9 @@ describe('dsh worker final_output integration', () => {
         LARK_APP_SECRET: 'secret',
         FAKE_DSH_SCENARIO: 'hang',
         FAKE_DSH_LOG: fakeLog,
+        // The watchdog kill restarts the runner with --resume; the shared fake
+        // server's session/resume handler needs a persistent store to answer.
+        FAKE_DSH_STORE: join(root, 'native-store'),
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });

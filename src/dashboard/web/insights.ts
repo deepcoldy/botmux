@@ -18,6 +18,7 @@ import type {
   TurnTimelineTurn,
 } from '../../services/insight/types.js';
 import { botDisplayName, escapeHtml, relTime, t } from './ui.js';
+import { requestJson } from './dashboard-api.js';
 import { INSIGHT_TABS, INSIGHT_TAB_KEYS, type InsightTab } from './insight-tabs.js';
 
 export { INSIGHT_TABS, INSIGHT_TAB_KEYS, type InsightTab };
@@ -40,7 +41,7 @@ export type ConvoState = {
   total: number;
   hasMore: boolean;
   nextOffset: number;
-  loading: boolean;
+  status: 'idle' | 'loading' | 'ready' | 'retry-first' | 'retry-more';
   q: string;
   role: string;
   tag: string;
@@ -118,7 +119,7 @@ export const CONVO_TAGS: Array<{ key: string; label: string }> = [
 export const BAD_RESULTS = new Set<string>(['tool_error', 'test_failed', 'typecheck_failed', 'lint_failed', 'command_failed', 'timeout', 'no_output']);
 
 export function newConvoState(): ConvoState {
-  return { messages: [], total: 0, hasMore: false, nextOffset: 0, loading: false, q: '', role: 'all', tag: 'all', openOps: new Set<string>() };
+  return { messages: [], total: 0, hasMore: false, nextOffset: 0, status: 'idle', q: '', role: 'all', tag: 'all', openOps: new Set<string>() };
 }
 
 export function fmtInt(n: number): string {
@@ -522,11 +523,29 @@ export function initialInsightTab(): InsightTab {
   return INSIGHT_TAB_KEYS.includes(hp.tab as InsightTab) ? hp.tab as InsightTab : 'overview';
 }
 
+function isSummaryRow(row: SafeInsightOverviewSession): boolean {
+  if (typeof row?.sessionId !== 'string' || typeof row.cliId !== 'string'
+    || [row.title, row.botName, row.workingDir, row.larkAppId].some(value => value != null && typeof value !== 'string')) return false;
+  const report = row.report;
+  if (report?.status === 'ok') {
+    return report.agg != null && typeof report.agg === 'object'
+      && Number.isSafeInteger(report.agg.totalSpans)
+      && Number.isSafeInteger(report.agg.failedSpans)
+      && Number.isSafeInteger(report.agg.slowSpans)
+      && Array.isArray(report.suggestions)
+      && report.suggestions.every(s => s != null && typeof s.id === 'string');
+  }
+  return report?.status === 'transcript_missing' || report?.status === 'unsupported_cli' || report?.status === 'parse_error';
+}
+
 export async function fetchInsightsSummary(): Promise<SafeInsightOverview> {
-  const r = await fetch('/api/insights/summary?limit=200', { cache: 'no-store' });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok || d?.ok === false || !d.overview) throw new Error(String(d?.error ?? r.status));
-  return d.overview as SafeInsightOverview;
+  const body = await requestJson<{ overview?: SafeInsightOverview }>('/api/insights/summary?limit=200', { cache: 'no-store' });
+  const overview = body?.overview;
+  if (!Array.isArray(overview?.sessions) || !Number.isSafeInteger(overview.meta?.analyzedSessions)
+    || overview.meta.analyzedSessions < 0 || !overview.sessions.every(isSummaryRow)) {
+    throw new Error('insight_summary_unavailable');
+  }
+  return overview;
 }
 
 export async function fetchInsightDetail(sessionId: string): Promise<SafeInsightReport | null> {
@@ -550,12 +569,18 @@ export async function fetchInsightConversation(sessionId: string, opts: { offset
   const d = await r.json().catch(() => ({}));
   if (!r.ok || d?.ok === false) throw new Error(String(d?.error ?? r.status));
   const c = d?.conversation;
-  return {
-    messages: c?.messages ?? [],
-    total: c?.total ?? 0,
-    hasMore: !!c?.hasMore,
-    nextOffset: c?.nextOffset ?? opts.offset + (c?.messages?.length ?? 0),
-  };
+  if (!Array.isArray(c?.messages) || !c.messages.every((message: InsightConversationMessage | null) =>
+    typeof message?.id === 'string' && typeof message.role === 'string')
+    || !Number.isSafeInteger(c.total) || c.total < 0 || typeof c.hasMore !== 'boolean'
+    || (c.status !== undefined && c.status !== 'ok')) {
+    throw new Error('insight_conversation_unavailable');
+  }
+  const nextOffset = c.nextOffset ?? opts.offset + c.messages.length;
+  if (!Number.isSafeInteger(nextOffset) || nextOffset < 0
+    || (c.hasMore && (nextOffset <= opts.offset || c.messages.length === 0))) {
+    throw new Error('insight_conversation_unavailable');
+  }
+  return { messages: c.messages, total: c.total, hasMore: c.hasMore, nextOffset };
 }
 
 export async function fetchTurnPrompt(sessionId: string, turnIndex: number): Promise<TurnPromptPreview> {
