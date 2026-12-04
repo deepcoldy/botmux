@@ -1,21 +1,15 @@
 /**
  * bots.json `sessionTag` 字段（会话归属卡）的共享配置与持久状态。
  *
- * Dashboard 浏览器端也读取默认值。服务端加载校验与日志在
- * session-tag-config-validation.ts，避免把 Node 依赖引入浏览器。
- * 协议说明见 docs-site 的 bots-json 页 `sessionTag` 一节。
+ * 浏览器端只依赖零 import 的 `session-tag-contract.ts`（配置协议类型与
+ * 默认超时常量）；本模块 re-export 契约，并保留动作常量与持久形状，
+ * 自身不引入 Node-only 依赖。带 logger 的服务端加载校验
+ * `normalizeSessionTagConfig` 在 `session-tag-config-validation.ts`，
+ * Node 日志依赖因此不进入浏览器包。协议说明见 docs-site 的 bots-json 页
+ * `sessionTag` 一节。
  */
 
-export interface SessionTagConfig {
-  /** Explicit opt-in. Missing or false keeps the feature completely off. */
-  enabled?: boolean;
-  /** 新会话开始时运行，stdout 回一份选项 JSON。无 shell，按参数切分。 */
-  optionsCommand: string;
-  /** 用户每次改动选择后运行，stdin 带完整的当前选择。 */
-  submitCommand: string;
-  /** 两条命令各自的超时；缺省 5000ms。 */
-  timeoutMs?: number;
-}
+export { SESSION_TAG_DEFAULT_TIMEOUT_MS, type SessionTagConfig } from './session-tag-contract.js';
 
 /** 一级下拉里「不选 / 清空」那一项的值；provider 的选项值不得与它相同（解析时已滤掉）。 */
 export const SESSION_TAG_CLEAR_VALUE = '__session_tag_clear__';
@@ -23,7 +17,6 @@ export const SESSION_TAG_PICK_ACTION = 'session_tag_pick';
 export const SESSION_TAG_CHILD_ACTION = 'session_tag_child';
 export const SESSION_TAG_TOGGLE_ACTION = 'session_tag_toggle';
 
-export const SESSION_TAG_DEFAULT_TIMEOUT_MS = 5_000;
 /** 超时上限：options 命令卡在会话开头，等太久卡片就失去意义。 */
 export const SESSION_TAG_MAX_TIMEOUT_MS = 60_000;
 

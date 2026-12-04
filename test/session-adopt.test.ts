@@ -826,6 +826,49 @@ describe('Adopt card actions', () => {
       expect(ds.pendingRepo).toBe(true);
       expect(ds.session.cliSessionId).not.toBe('thread-1');
     });
+
+    it('returns a localized error toast when zero-injection is unsupported on the Codex App transport', async () => {
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID,
+          larkAppSecret: 'secret',
+          cliId: 'codex-app',
+          promptInjection: 'none',
+          cliPathOverride: '/opt/codex',
+        },
+        resolvedAllowedUsers: [],
+        resolvedBlockedUsers: [],
+        botOpenId: 'ou_bot',
+      } as any);
+      vi.mocked(listCodexAppThreads).mockResolvedValueOnce([
+        {
+          threadId: 'thread-1',
+          name: 'Existing Codex App thread',
+          preview: 'preview',
+          cwd: '/repo/codex-app',
+          updatedAtMs: 1780000000000,
+        },
+      ]);
+      const ds = makeDaemonSession();
+      (ds.session as any).promptInjection = 'none';
+      const sessions = new Map<string, DaemonSession>();
+      sessions.set(sessionKey(ROOT_ID, APP_ID), ds);
+      const deps = makeDeps(sessions);
+
+      const result = await handleCardAction(
+        makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: 'thread-1' })),
+        deps,
+        APP_ID,
+      );
+
+      expect(result).toEqual({ toast: { type: 'error', content: expect.stringContaining('零提示词注入') } });
+      expect((result as { toast: { content: string } }).toast.content).not.toContain('Adopt rejected');
+      // Rejected before any switch/persist/fork and before deleting the picker card.
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      expect(deleteMessage).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+    });
   });
 
   // ── blocker #3: startAdoptSession fail-closes at the ENTRY for sandbox bots ──

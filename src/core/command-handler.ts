@@ -2,6 +2,8 @@ import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
+import { validCodexAppSideQuestion } from '../services/codex-app-side-question.js';
+import { markCodexAppBtwQuotaDispatched, settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { replyTargetKey } from './reply-target.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
@@ -28,7 +30,7 @@ import { groupTaskForwardIds, groupTaskPlaceholder, groupTaskPrompt, groupTaskPr
  * Command handler — processes /slash commands from users.
  * Extracted from daemon.ts for modularity.
  */
-import { sessionPromptInjection, supportsZeroPromptInjectionForBot, type PromptInjection } from './prompt-injection.js';
+import { sessionPromptInjection, supportsZeroPromptInjectionForBot, assertCodexAppAdoptPromptInjection, CodexAppAdoptZeroInjectionError, type PromptInjection } from './prompt-injection.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -90,7 +92,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -148,7 +150,7 @@ import { clearChatReplyMode, resolveRegularGroupMode, setChatReplyMode } from '.
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
@@ -706,14 +708,15 @@ export interface CommandHandlerDeps {
   /** Immutable Lark placement captured by the daemon for this slash-command
    * invocation. Unlike session state, it remains valid after close/replace. */
   invocationReplyTarget?: FrozenSessionReplyTarget;
-  /** `/g <task>`: authorize, resolve the complete task behind that authorization,
-   *  run prompt.submit with its text + attachment metadata, then charge quota
-   *  before the group is created. False = refused (the gate already replied). */
+  /** Authorize a slash command's model input, resolve its prompt behind that
+   *  authorization, then apply prompt.submit and message quota before delivery. */
   admitTaskPrompt?: (input: {
     larkAppId: string;
     message: LarkMessage;
     anchor: string;
     content: string;
+    /** /btw uses a durable reservation and settles it from the actual delivery outcome. */
+    deferredQuota?: 'codex-app-btw';
     resolvePrompt?: () => Promise<{
       promptContent: string;
       promptAttachments: GroupTaskPromptAttachment[];
@@ -2682,6 +2685,61 @@ export async function handleCommand(
         await sessionReply(rootId, t(accepted ? 'cmd.queue.accepted' : 'cmd.queue.failed', undefined, loc)
           + (accepted && getBot(ds.larkAppId).config.triggerUserAuth?.enabled
             ? '\n' + t('cmd.queue.identity_window', undefined, loc) : ''));
+        break;
+      }
+
+      case '/btw': {
+        const exactMessage = message.messageId.startsWith('om_');
+        const reply = (content: string) => deps.sessionReply(
+          rootId, content, 'text', larkAppId, message.messageId,
+          exactMessage ? { replyTarget: { mode: 'thread', rootMessageId: message.messageId } } : undefined,
+        );
+        const question = message.content.trim().replace(/^\/btw(?:\s+|$)/i, '').trim();
+        const embeddedResources = message.rawPostContent && extractResources(message.msgType, message.rawPostContent).length > 0;
+        if (!validCodexAppSideQuestion(question) || message.attachments?.length || embeddedResources) {
+          await reply(t('daemon.codex_app_btw_usage', undefined, loc));
+          break;
+        }
+        const nativeSessionId = ds?.session.cliSessionId;
+        const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
+        if (!ds || !nativeSessionId || cliId !== 'codex-app' || !exactMessage
+          || message.senderType !== 'user' || !message.senderId || message.chatId !== ds.chatId
+          || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId)
+          || ds.adoptedFrom || ds.initConfig?.adoptMode || isRemoteBackendSession(ds)
+          || ds.session.principalLane || privateReplyEnabled(ds.session) || isSilentMessageListenerSession(ds.session)
+          || !canTalk(ds.larkAppId, ds.chatId, message.senderId, undefined, message.senderUnionId, ds.chatType)) {
+          await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
+          break;
+        }
+        const worker = getCodexAppBtwWorker(ds, message.messageId);
+        if (!worker || !deps.admitTaskPrompt) {
+          await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
+          break;
+        }
+        const workerGeneration = ds.session.workerGeneration;
+        if (!await deps.admitTaskPrompt({
+          larkAppId: ds.larkAppId,
+          message: { ...message, chatType: ds.chatType },
+          anchor: message.messageId,
+          content: question,
+          deferredQuota: 'codex-app-btw',
+        })) break;
+        let delivered = false;
+        try {
+          const current = activeSessions.get(sessionKey(rootId, ds.larkAppId)) === ds
+            && ds.worker === worker && ds.session.workerGeneration === workerGeneration
+            && ds.session.cliSessionId === nativeSessionId;
+          if (current && await markCodexAppBtwQuotaDispatched(ds.larkAppId, message.messageId)) {
+            delivered = sendCodexAppBtw(ds, { type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId });
+          }
+        } catch (error) {
+          logger.warn(`[${logTag}] /btw dispatch failed before worker acceptance: ${String(error)}`);
+        }
+        if (!delivered) {
+          try { await settleCodexAppBtwQuota(ds.larkAppId, message.messageId, 'released'); }
+          catch (error) { logger.error(`[${logTag}] /btw quota release failed: ${String(error)}`); }
+          await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
+        }
         break;
       }
 
@@ -8478,7 +8536,18 @@ async function handleCodexAppAdoptCommand(
       await sessionReply(rootId, t('cmd.codex_app_adopt.thread_not_found', { threadId: args }, loc));
       return;
     }
-    await startCodexAppThreadSession(target, ds, deps, larkAppId);
+    try {
+      await startCodexAppThreadSession(target, ds, deps, larkAppId);
+    } catch (err) {
+      // The capability rejection is a user-facing configuration outcome: reply
+      // with localized, actionable copy instead of letting handleCommand's
+      // log-only outer catch swallow it (the /adopt <thread> text entry).
+      if (err instanceof CodexAppAdoptZeroInjectionError) {
+        await sessionReply(rootId, t('cmd.codex_app_adopt.zero_injection_unsupported', undefined, loc));
+        return;
+      }
+      throw err;
+    }
     return;
   }
 
@@ -8553,6 +8622,10 @@ export async function startCodexAppThreadSession(
   const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
   const botCfg = getBot(ds.larkAppId).config;
   const existingAppServerEndpoint = botCfg.existingAppServer?.endpoint;
+  // The existing App Server path uses the official Codex CLI; the Codex App
+  // adapter cannot honor zero injection. Reject before changing the target,
+  // including notifier adoption whose sessionReply is intentionally swallowed.
+  assertCodexAppAdoptPromptInjection(sessionPromptInjection(ds), botCfg);
   const title = codexAppThreadTitle(thread);
   if (isSessionTransferring(ds)) {
     await replyTransferInProgress((content) => sessionReply(sessionAnchorId(ds), content), loc);
