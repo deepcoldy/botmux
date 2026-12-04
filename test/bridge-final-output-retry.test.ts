@@ -3900,6 +3900,126 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       expect(card).toContain('final answer');
       expect(card.includes(`<at id=${replyTargetSenderOpenId}></at>`)).toBe(!isBot);
     });
+
+    it('zero-prompt outputControl bot requester keeps the body @ and the report stays suppressed (review R1 #1)', async () => {
+      const botOpenId = 'ou_zero_control_bot';
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.promptInjection = 'none';
+      ds.session.replyTargets = { 'turn-1': {
+        updatedAt: new Date().toISOString(), senderOpenId: botOpenId,
+        participants: [{ openId: botOpenId, isBot: true }],
+      } };
+      const control = {
+        record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId, requesterIsBot: true }, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: vi.fn(),
+      };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+        undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card.match(new RegExp(`<at id=${botOpenId}></at>`, 'g'))).toHaveLength(1);
+      expectBodyOnlyMention(card, botOpenId);
+      // The card's real body @ is the delivery channel; the extra dispatch report must not fire.
+      expect(onZeroPromptFinal).not.toHaveBeenCalled();
+    });
+
+    it('zero-prompt handoff to a bot actor keeps the body @ via the real handoff host (review R1 #1)', async () => {
+      const actorOpenId = 'ou_zero_handoff_bot';
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.larkAppId = 'app_test';
+      ds.scope = 'thread';
+      ds.session.scope = 'thread';
+      ds.session.promptInjection = 'none';
+      ds.session.turnReplyContexts = { om_handoff: {
+        target,
+        requesterOpenId: actorOpenId, requesterIsBot: true,
+        replyTargetSenderOpenId: actorOpenId, replyTargetSenderIsBot: true,
+      } };
+      const output = { sessionId: ds.session.sessionId, turnId: 'om_handoff', lastUuid: 'handoff-native', content: 'final answer' };
+      const store = new FinalOutputHandoffStore(config.session.dataDir, ds.larkAppId);
+      try {
+        store.accept(finalOutputSnapshot(ds.larkAppId, output), target, actorOpenId);
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+        const host = new FinalOutputHandoffHost(store, {
+          available: () => 'ready', error: vi.fn(), knownReceipt: () => undefined,
+          deliver: (record, control) => {
+            const handoff: any = { record, store, control, suppressed: false };
+            return new Promise((resolve, reject) => deliver(ds, { type: 'final_output', ...output }, 'tag', 0,
+              (ok, messageId) => ok && messageId ? resolve({ messageId }) : reject(new Error('unconfirmed')),
+              control.owns, record.target, undefined, undefined, { omitImages: true }, handoff));
+          },
+        });
+        const run = host.pump();
+        await vi.advanceTimersByTimeAsync(100);
+        await run;
+
+        expect(sessionReply).toHaveBeenCalledOnce();
+        const card = String(sessionReply.mock.calls[0][1]);
+        expect(card.match(new RegExp(`<at id=${actorOpenId}></at>`, 'g'))).toHaveLength(1);
+        expectBodyOnlyMention(card, actorOpenId);
+        expect(onZeroPromptFinal).not.toHaveBeenCalled();
+      } finally { store.close(); }
+    });
+
+    it('runner CLI keeps the dispatcher body @ when an outputControl bot requester exists (review R1 #2)', async () => {
+      const botOpenId = 'ou_runner_control_bot';
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = undefined;
+      ds.ownerOpenId = undefined;
+      const control = {
+        record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId, requesterIsBot: true }, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: vi.fn(),
+      };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+        undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card.match(new RegExp(`<at id=${botOpenId}></at>`, 'g'))).toHaveLength(1);
+      expectBodyOnlyMention(card, botOpenId);
+    });
+
+    it('runner restores the dispatcher body @ from persisted bot flags when the registry lacks the owner (review R1 #3)', async () => {
+      const flagged = 'ou_flagged_bot_owner';
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), JSON.stringify({}));
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = flagged;
+      ds.ownerOpenId = flagged;
+      ds.session.creatorOpenId = flagged;
+      ds.session.quoteTargetSenderOpenId = flagged;
+      ds.session.quoteTargetSenderIsBot = true;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card.match(new RegExp(`<at id=${flagged}></at>`, 'g'))).toHaveLength(1);
+      expectBodyOnlyMention(card, flagged);
+    });
   });
 
   it.each(['claude-code', 'codex', 'hermes'] as const)(

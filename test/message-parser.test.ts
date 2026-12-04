@@ -1116,6 +1116,48 @@ describe('Interactive card routing: footer-only bot mentions', () => {
     expect(isFooterOnlyBotCardMention({ ...message({}), content: '{broken' })).toBe(false);
     expect(isFooterOnlyBotCardMention({ ...message(footerOnlyFormatB), message_type: 'text' })).toBe(false);
   });
+
+  it('treats a body <at user_id=...> tag as an explicit mention (review R1 #4)', () => {
+    const card = {
+      schema: '2.0',
+      body: { elements: [
+        { tag: 'markdown', content: '<at user_id="ou_receiver_scoped"></at> 请接手' },
+        { tag: 'hr' },
+        buildReplyCardFooter({ brand: 'botmux', recipientOpenIds: ['ou_sender_scoped'], locale: 'en' })!.element,
+      ] },
+    };
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(false);
+    // The same user_id lexical form inside the signed footer is still footer-only.
+    const footerUserid = {
+      schema: '2.0',
+      body: { elements: [
+        { tag: 'markdown', content: 'Task complete' },
+        { tag: 'markdown', element_id: 'botmux_reply_footer', text_size: 'notation',
+          content: "<font color='grey'>botmux ·⁣⁣⁣⁣ Sent to: <at user_id=\"ou_sender_scoped\"></at></font>" },
+      ] },
+    };
+    expect(isFooterOnlyBotCardMention(message(footerUserid))).toBe(true);
+  });
+
+  it('matches arbitrary delivered mention keys verbatim in the body (review R1 #4)', () => {
+    const customKeyMessage = (bodyContent: string, key: string) => ({
+      message_type: 'interactive',
+      content: JSON.stringify({
+        schema: '2.0',
+        body: { elements: [
+          { tag: 'markdown', content: bodyContent },
+          { tag: 'hr' },
+          buildReplyCardFooter({ brand: 'botmux', recipientOpenIds: ['ou_sender_scoped'], locale: 'en' })!.element,
+        ] },
+      }),
+      mentions: [{ key, name: 'Reviewer', id: { open_id: 'ou_receiver_scoped' } }],
+    });
+    // Custom structured keys may contain regex punctuation and must match literally.
+    expect(isFooterOnlyBotCardMention(customKeyMessage('@reviewer.+ please review', '@reviewer.+'))).toBe(false);
+    // Numeric key token boundaries stay exact: @_user_1 must not match inside @_user_10.
+    const prefixKey = customKeyMessage('@_user_10 done', '@_user_1');
+    expect(isFooterOnlyBotCardMention(prefixKey)).toBe(true);
+  });
 });
 
 // ─── Structural footer strip (brand-agnostic, for per-bot custom brands) ──

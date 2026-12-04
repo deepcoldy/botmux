@@ -5961,16 +5961,36 @@ function finalReplyFooterRecipientIsBot(
   catch { return false; }
 }
 
-function runnerDeliveryBotRecipientOpenId(ds: DaemonSession, effectiveCliId?: string): string | undefined {
+function runnerDeliveryBotRecipientOpenId(
+  ds: DaemonSession,
+  effectiveCliId?: string,
+  automaticBotOpenId?: string,
+): string | undefined {
   if (!isRunnerDeliveryCli(effectiveCliId) || topicReportsToDispatcher(ds)) return undefined;
+  // A per-turn outputControl/handoff already proved the automatic requester is
+  // the dispatching bot: its wake belongs in the body prefix (review R1 #2).
+  if (automaticBotOpenId) return automaticBotOpenId;
   const owner = ds.session.ownerOpenId;
+  const quoteBotOpenId = ds.session.quoteTargetSenderIsBot === true
+    ? ds.session.quoteTargetSenderOpenId
+    : undefined;
+  // Persisted sender evidence stays authoritative even when the cross-ref
+  // registry reads successfully but no longer lists the id (restored session /
+  // lost cross-ref): the flagged quote bot matching owner or creator is the
+  // deliberate dispatcher wake for stdout-runner CLIs (review R1 #3).
+  if (quoteBotOpenId && (quoteBotOpenId === owner || quoteBotOpenId === ds.session.creatorOpenId)) {
+    return quoteBotOpenId;
+  }
   if (!owner) {
     return ds.session.quoteTargetSenderIsBot ? ds.session.creatorOpenId : undefined;
   }
-  try { return loadKnownBotOpenIdsForApp(ds.larkAppId).has(owner) ? owner : undefined; }
-  catch {
-    return ds.session.quoteTargetSenderIsBot && ds.session.creatorOpenId === owner ? owner : undefined;
+  try {
+    if (loadKnownBotOpenIdsForApp(ds.larkAppId).has(owner)) return owner;
+  } catch {
+    // Registry unreadable: fall through to the persisted creator/quote evidence.
   }
+  if (ds.session.quoteTargetSenderIsBot && ds.session.creatorOpenId === owner) return owner;
+  return undefined;
 }
 
 function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined {
@@ -38860,19 +38880,40 @@ function deliverFinalOutput(
         : automaticRequesterOpenId ?? (zeroPromptReply
           ? (reportInsteadOfAt || initiator?.isBot === true ? undefined : initiator?.openId)
           : daemonCardFooterRecipientOpenId(ds));
+      // The zero-prompt card must carry the initiating bot's wakeup in the
+      // body whenever the verified-report path is not the delivery channel.
+      // A per-turn outputControl/handoff requester that is itself a proven bot
+      // supplies the same identity when initiator lookup only saw the control
+      // context. Passing null here used to drop the body @ while the
+      // report-suppression invariant below still assumed the card addressed the
+      // bot, so both channels went empty (review R1 #1).
+      const zeroPromptBodyInitiator: ZeroPromptFinalInitiator | null = zeroPromptReply && !reportInsteadOfAt
+        ? (initiator?.isBot === true
+          ? initiator
+          : automaticRequesterIsBot && automaticRequesterOpenId
+            ? { openId: automaticRequesterOpenId, isBot: true }
+            : initiator)
+        : null;
       const zeroPromptAddressed = zeroPromptReply && !imOrigin && msg.turnFailed !== true
         ? addressZeroPromptReply(ds, renderedAssistantText,
-          automaticRequesterOpenId === undefined ? initiator : null, requesterOpenId,
+          zeroPromptBodyInitiator, requesterOpenId,
           reportInsteadOfAt ? initiator?.openId : undefined, t, msg.turnId)
         : undefined;
       const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId : requesterOpenId;
       // Stdout-runner CLIs cannot issue an explicit `botmux send`. Preserve
       // their deliberate dispatcher wakeup as a body mention; the signed footer
       // remains human-only and the receiver can safely reject legacy footer-only
-      // cards. Verified dispatch topics still use `botmux report` instead.
+      // cards. A proven-bot automatic requester from outputControl/handoff is
+      // the same dispatcher wake (review R1 #2); the persisted owner/quote
+      // evidence path covers sessions without a per-turn requester (R1 #3).
+      // Verified dispatch topics are excluded inside the helper and use
+      // `botmux report` instead.
       const runnerBotRecipientOpenId = !managedReceiver && !zeroPromptReply && msg.turnFailed !== true
-        && automaticRequesterOpenId === undefined
-        ? runnerDeliveryBotRecipientOpenId(ds, effectiveCliId)
+        ? (automaticRequesterIsBot
+          ? runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, automaticRequesterOpenId)
+          : automaticRequesterOpenId === undefined
+            ? runnerDeliveryBotRecipientOpenId(ds, effectiveCliId)
+            : undefined)
         : undefined;
       // 失败兜底通知正文 @ 真人。有 footer 收件人（真人 owner / 触发者）时其 <at>
       // 已经会提醒，不重复；仅当没有任何真人收件人时（bot-to-bot 派发的会话）回退

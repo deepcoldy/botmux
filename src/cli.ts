@@ -17166,9 +17166,13 @@ async function cmdSend(
       // chrome. Put any not already named in the prose at the start of the body;
       // receivers can then distinguish it from an automatic reply's implicit
       // footer recipient. Invalid custom-card shapes keep the old footer path,
-      // whose validation below still reports the schema error.
-      const bodyBotMentions = mentions.filter(mention =>
-        knownBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id));
+      // whose validation below still reports the schema error. Repeated
+      // --mention args for the same open_id render exactly one body @.
+      const bodyBotMentions = [...new Map(mentions
+        .filter(mention =>
+          knownBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id))
+        .map(mention => [mention.open_id, mention] as const))
+        .values()];
       const customBody = customCard.body as { elements?: unknown } | undefined;
       if (bodyBotMentions.length > 0 && customCard.schema === '2.0' && Array.isArray(customBody?.elements)) {
         const content = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
@@ -17348,8 +17352,13 @@ async function cmdSend(
       const inlineLayoutMentions = customCard
         ? { text: '', usedIds: customCardUsedIds }
         : applyInlineMentions(layoutBody.markdown, mentions);
-      const bodyBotMentions = customCard ? [] : mentions.filter(mention =>
-        knownBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id));
+      // Dedupe by open_id (first occurrence wins) so repeated --mention args
+      // do not render the same bot @ twice in the body prefix.
+      const bodyBotMentions = customCard ? [] : [...new Map(mentions
+        .filter(mention =>
+          knownBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
+        .map(mention => [mention.open_id, mention] as const))
+        .values()];
       const bodyBotPrefix = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
       const md = bodyBotPrefix
         ? `${bodyBotPrefix}${inlineLayoutMentions.text ? ` ${inlineLayoutMentions.text}` : ''}`

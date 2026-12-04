@@ -1538,12 +1538,23 @@ function isSignedReplyCardFooterElement(el: any): boolean {
     && (hasCurrentFooterMarker(elementText) || hasExactMarkerMarkdown(elementText));
 }
 
-const CARD_AT_TAG_RE = /<at\b[^>]*\bid\s*=\s*(?:"[^"]+"|'[^']+'|[^\s>]+)[^>]*>/i;
+const CARD_AT_TAG_RE = /<at\b[^>]*>/i;
 
 function cardStringHasMention(value: string, mentionKeys: ReadonlySet<string>): boolean {
+  // Any native <at> opening tag in card markdown is a mention shape. Match the
+  // same tag grammar as resolveMentions: both `id=` and `user_id=` attributes
+  // (quoted or bare) count, so a body mention in the user_id form fails open
+  // instead of being classified as footer-only.
   if (CARD_AT_TAG_RE.test(value)) return true;
+  // Structured mention keys arrive verbatim in message.mentions[].key. The
+  // numeric Feishu keys keep their token boundary (@_user_1 must not match
+  // inside @_user_10); every other key is matched literally (custom keys may
+  // contain regex punctuation such as `@reviewer.+`).
   for (const match of value.matchAll(/@_user_\d+/g)) {
     if (mentionKeys.has(match[0])) return true;
+  }
+  for (const key of mentionKeys) {
+    if (!/^@_user_\d+$/.test(key) && value.includes(key)) return true;
   }
   return false;
 }

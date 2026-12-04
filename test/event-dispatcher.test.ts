@@ -6656,6 +6656,32 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         anchor: 'root-human-card', scope: 'thread', larkAppId: MY_APP_ID,
       }));
     });
+
+    it('routes a bot card whose explicit body mention uses the user_id attribute form (review R1 #4)', async () => {
+      const card = {
+        schema: '2.0',
+        body: { elements: [
+          { tag: 'markdown', content: '<at user_id="ou_sender_scoped"></at> please review' },
+          { tag: 'hr' },
+          buildReplyCardFooter({ brand: 'botmux', recipientOpenIds: ['ou_sender_scoped'], locale: 'en' })!.element,
+        ] },
+      };
+      const event = makeBotMessageEvent({
+        senderOpenId: OTHER_BOT_OPEN_ID,
+        senderType: 'bot',
+        messageType: 'interactive',
+        content: JSON.stringify(card),
+        rootId: 'root-card-userid-body',
+        chatId: 'chat-bot-card-userid',
+        mentions,
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+        anchor: 'root-card-userid-body', scope: 'thread', larkAppId: MY_APP_ID,
+      }));
+    });
   });
 
   it('ignores bot message that does not @mention this bot', async () => {

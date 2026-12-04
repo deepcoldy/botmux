@@ -134,6 +134,28 @@ describe('botmux send --mention handoff', () => {
     expect(footer?.content ?? '').not.toContain(peer);
   });
 
+  it('renders a repeated identical --mention only once in the body (review R1 nit)', async () => {
+    const peer = 'ou_69e9ce5ba90525d3f70e5b318403bd18';
+    const atCount = (out: string): number => {
+      const raw = out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+      expect(raw).toBeDefined();
+      const card = JSON.parse(JSON.parse(raw!).content);
+      return String(JSON.stringify(card)).match(new RegExp(`<at id=${peer}></at>`, 'g'))?.length ?? 0;
+    };
+    // Default layout card path.
+    const defaultResult = await send(['send', '--mention', `${peer}:Peer`, '--mention', `${peer}:Peer`, '请接手']);
+    expect(defaultResult.code, defaultResult.err + defaultResult.out).toBe(0);
+    expect(atCount(defaultResult.out)).toBe(1);
+    // Custom schema-2 card path.
+    const customCard = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '自定义卡片正文' }] },
+    });
+    const customResult = await send(['send', '--mention', `${peer}:Peer`, '--mention', `${peer}:Peer`, '--card-json', customCard]);
+    expect(customResult.code, customResult.err + customResult.out).toBe(0);
+    expect(atCount(customResult.out)).toBe(1);
+  });
+
   it('a bot woken by an @ written in the text is a handoff target too', async () => {
     const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '请 @Peer 接手这一步']);
     expect(result.code, result.err + result.out).toBe(0);
