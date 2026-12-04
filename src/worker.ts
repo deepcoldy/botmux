@@ -39971,13 +39971,24 @@ function probeBusyPatternIdle(
           // and revoking managedTurnOrigin mid-turn. Require both a brief PTY
           // quiet window and a revision-checked re-sample before marking ready.
           const quietMs = typeof CURSOR_IDLE_PROBE_QUIET_MS === 'number' ? CURSOR_IDLE_PROBE_QUIET_MS : 1_000;
-          if (typeof lastPtyOutputAtMs === 'number' && lastPtyOutputAtMs > 0
-            && Date.now() - lastPtyOutputAtMs < quietMs) {
+          // Activity from either the PTY stream or a direct Web Terminal write
+          // counts as fresh: a web submit is forwarded to the backend before its
+          // PTY echo moves backendScreenRevision / lastPtyOutputAtMs, so a
+          // PTY-only quiet check would miss the in-flight submit.
+          const cursorActivityFresh = (nowMs: number): boolean => {
+            const ptyFresh = typeof lastPtyOutputAtMs === 'number' && lastPtyOutputAtMs > 0
+              && nowMs - lastPtyOutputAtMs < quietMs;
+            const webFresh = typeof lastWebTerminalInputAtMs === 'number' && lastWebTerminalInputAtMs > 0
+              && nowMs - lastWebTerminalInputAtMs < quietMs;
+            return ptyFresh || webFresh;
+          };
+          if (cursorActivityFresh(Date.now())) {
             return false;
           }
           const confirmMs = typeof CURSOR_IDLE_PROBE_CONFIRM_MS === 'number' ? CURSOR_IDLE_PROBE_CONFIRM_MS : 300;
           if (confirmMs > 0) {
             const revisionBeforeConfirm = backendScreenRevision;
+            const webGenerationBeforeConfirm = webTerminalInputGeneration;
             if (typeof cursorIdleProbeConfirmTimer !== 'undefined' && cursorIdleProbeConfirmTimer) {
               clearTimeout(cursorIdleProbeConfirmTimer);
               cursorIdleProbeConfirmTimer = null;
@@ -39988,6 +39999,12 @@ function probeBusyPatternIdle(
             }
             log(`${source} idle probe: busy marker absent, confirming stable Cursor composer before prompt ready`);
             cursorIdleProbeConfirmTimer = setTimeout(() => {
+              // The delayed callback runs outside probeBusyPatternIdle's
+              // synchronous try/catch that protected the direct publication
+              // path; contain any throw (e.g. an IPC failure from
+              // markPromptReady) so it cannot reach the worker's
+              // uncaughtException exit handler, and keep the retry chain alive.
+              try {
               if (!ownsProbe() || isPromptReady) {
                 cursorIdleProbeConfirmTimer = null;
                 return;
@@ -39997,8 +40014,12 @@ function probeBusyPatternIdle(
                 scheduleBusyPatternIdleProbe(source);
                 return;
               }
-              if (typeof lastPtyOutputAtMs === 'number' && lastPtyOutputAtMs > 0
-                && Date.now() - lastPtyOutputAtMs < quietMs) {
+              if (webTerminalInputGeneration !== webGenerationBeforeConfirm || pendingWebTerminalInput()) {
+                log(`${source} idle probe: web terminal input landed during Cursor confirm window; deferring completion`);
+                scheduleBusyPatternIdleProbe(source);
+                return;
+              }
+              if (cursorActivityFresh(Date.now())) {
                 scheduleBusyPatternIdleProbe(source);
                 return;
               }
@@ -40045,6 +40066,11 @@ function probeBusyPatternIdle(
               log(`${source} idle probe: busy marker absent, marking prompt ready`);
               markPromptReadyFromBusyProbe(be);
               if (!isPromptReady && busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
+              } catch (err: any) {
+                cursorIdleProbeConfirmTimer = null;
+                log(`${source} idle probe: Cursor confirm completion failed: ${err?.message ?? err}; re-arming`);
+                if (!isPromptReady) scheduleBusyPatternIdleProbe(source);
+              }
             }, confirmMs);
             cursorIdleProbeConfirmTimer.unref?.();
             return true;
@@ -40136,11 +40162,21 @@ function probeBusyPatternIdle(
 function scheduleReattachIdleProbe(source: string, be: SessionBackend): void {
   stopReattachIdleProbe();
   if ((!cliAdapter?.busyPattern && !cliAdapter?.isSessionBusy) || (!be.captureCurrentScreen && !be.captureViewport && !cliAdapter?.isSessionBusy)) return;
-  reattachIdleProbeTimer = setTimeout(() => {
+  const tick = () => {
     reattachIdleProbeTimer = null;
     if (backend !== be || !awaitingFirstPrompt || isPromptReady) return;
-    probeBusyPatternIdle(source, be);
-  }, IDLE_PROBE_INTERVAL_MS);
+    // This reattach probe owns no retry loop of its own. probeBusyPatternIdle
+    // may defer without arming the persistent busy-pattern chain from this
+    // caller (e.g. the Cursor quiet gate on a fresh reattach redraw); re-arm
+    // until readiness or teardown so the reattach recovery edge is not lost to
+    // a single fresh-output snapshot.
+    const takenOver = probeBusyPatternIdle(source, be);
+    if (!takenOver && !isPromptReady && backend === be && awaitingFirstPrompt) {
+      reattachIdleProbeTimer = setTimeout(tick, IDLE_PROBE_INTERVAL_MS);
+      reattachIdleProbeTimer.unref?.();
+    }
+  };
+  reattachIdleProbeTimer = setTimeout(tick, IDLE_PROBE_INTERVAL_MS);
   reattachIdleProbeTimer.unref?.();
 }
 

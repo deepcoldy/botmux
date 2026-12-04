@@ -15,8 +15,11 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
     isPromptReady: false, awaitingFirstPrompt: true,
     busyReadyDeferral: new BusyReadyDeferralTracker(),
     busyReadyFallbackGate: new BusyReadyFallbackGate(() => ({ fallbackMs: 2_000, stableScreenMs: 1_000 })),
-    busyPatternIdleProbeTimer: null, turnTerminalReadyRecovery: null,
+    busyPatternIdleProbeTimer: null, cursorIdleProbeConfirmTimer: null,
+    reattachIdleProbeTimer: null, turnTerminalReadyRecovery: null,
     forceReadyAfterTurnTerminal: false, IDLE_PROBE_INTERVAL_MS: 500,
+    webTerminalInputGeneration: 0, lastWebTerminalInputAtMs: 0,
+    pendingWebTerminalInput: () => false,
     sessionId: 'sid', lastInitConfig: {},
     cliAdapter: { busyPattern: options.dbOnly ? undefined : /BUSY/, readyPattern: /COMPOSER/, isSessionBusy: () => scope.dbBusy },
     dbBusy: false, screen: 'COMPOSER BUSY',
@@ -41,7 +44,8 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
   for (const name of ['cancelTurnTerminalReadyRecovery', 'markPromptReadyFromBusyProbe',
     'handleBusyProbeSettleAbort', 'probeBusyPatternIdle', 'stopBusyPatternIdleProbe',
     'scheduleBusyPatternIdleProbe', 'maybeForceReadyOnStaleBusyMarker',
-    'recoverDeferredPromptReadyAtTurnTerminal']) scope[name] = loadWorkerFunction(name, scope);
+    'recoverDeferredPromptReadyAtTurnTerminal', 'stopReattachIdleProbe']) scope[name] = loadWorkerFunction(name, scope);
+  scope.scheduleReattachIdleProbe = loadWorkerFunction('scheduleReattachIdleProbe', scope);
   const recover = () => scope.recoverDeferredPromptReadyAtTurnTerminal({ turnId: 'turn-1', dispatchAttempt: 1 });
   return { scope, recover };
 }
@@ -143,6 +147,90 @@ describe('terminal prompt-ready recovery', () => {
     scope.stopBusyPatternIdleProbe();
     await vi.advanceTimersByTimeAsync(500);
     expect(scope.markPromptReady).not.toHaveBeenCalled();
+  });
+
+  it('invalidates a Cursor confirm window when a web terminal submit lands mid-window', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit');
+
+    await vi.advanceTimersByTimeAsync(500); // tick enters the confirm window
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    // A direct Web Terminal submit is recorded (generation + activity time)
+    // before its PTY echo moves the screen revision.
+    scope.webTerminalInputGeneration = 1;
+    scope.lastWebTerminalInputAtMs = Date.now();
+    await vi.advanceTimersByTimeAsync(300); // confirm expires -> web fence aborts
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    // The aborted episode re-arms; the fresh web activity holds the next tick
+    // through its quiet window, then a stable confirm publishes.
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('defers a Cursor confirm when a web terminal write is still pending', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.pendingWebTerminalInput = () => true;
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit');
+
+    await vi.advanceTimersByTimeAsync(500); // confirm armed
+    await vi.advanceTimersByTimeAsync(300); // pending web write -> abort
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
+  });
+
+  it('keeps the one-shot reattach idle probe retrying through a Cursor quiet defer', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = true;
+    scope.screen = '→ Add a follow-up';
+    scope.lastPtyOutputAtMs = Date.now();
+    scope.backend.captureCurrentScreen = () => scope.screen;
+    scope.scheduleReattachIdleProbe('pipe reattach', scope.backend);
+
+    await vi.advanceTimersByTimeAsync(500); // first tick hits the quiet gate
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.reattachIdleProbeTimer).not.toBeNull(); // recovery chain re-armed
+
+    await vi.advanceTimersByTimeAsync(500); // quiet elapsed -> confirm window
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300); // confirm publishes
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('contains a publication throw inside the Cursor confirm timer and re-arms', async () => {
+    const { scope } = harness();
+    scope.cliAdapter = createCursorAdapter('/bin/cursor-agent');
+    scope.awaitingFirstPrompt = false;
+    scope.busyReadyDeferral.clear('post-submit');
+    scope.screen = '→ Add a follow-up';
+    scope.markPromptReady = vi.fn(() => { throw new Error('ipc failed'); });
+    scope.scheduleBusyPatternIdleProbe('Cursor post-submit');
+
+    await vi.advanceTimersByTimeAsync(500); // confirm armed
+    let escaped: unknown = null;
+    try {
+      await vi.advanceTimersByTimeAsync(300); // publication throws inside the timer
+    } catch (err) {
+      escaped = err;
+    }
+    expect(escaped).toBeNull(); // the throw is contained, not escaped to the timer loop
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(scope.log).toHaveBeenCalledWith(expect.stringContaining('Cursor confirm completion failed'));
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull(); // retry chain armed
   });
 
   it('vetoes screen-driven Cursor idle while a follow-up is visible without a busy hint', () => {
