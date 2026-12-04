@@ -45,6 +45,13 @@ import { observeTraexInstall } from '../services/traex-install-watch.js';
 import { traexReleaseSignature } from '../services/traex-runtime-snapshot.js';
 import { handleResumeFallbackReport } from '../services/resume-fallback-notice.js';
 import {
+  flushCliLaunchNoticesForVisibleTurn,
+  handleCliLaunchNoticeReport,
+  inheritCliLaunchNoticeAttribution,
+  resolveCliLaunchNoticeForSupportedLaunch,
+  type CliLaunchNoticeDeliveryHooks,
+} from '../services/cli-launch-notice-delivery.js';
+import {
   compareRunningToInstall,
   readRunningExeIdentity,
   resolveInstallIdentity,
@@ -1345,7 +1352,7 @@ import {
   type TurnNoticeRecord,
 } from '../services/ordinary-recovery-notice.js';
 import { deliverStructuredNotice, StructuredNoticeCardPendingError } from '../services/structured-notice-delivery.js';
-import { isStructuredNoticeProtocolMessage } from '../services/structured-notice-protocol.js';
+import { isWorkerScopedNoticeProtocolMessage as isStructuredNoticeProtocolMessage } from '../services/structured-notice-protocol.js';
 import {
   attachReadonlyTaskContinuation,
   beginReadonlyTaskContinuationDelivery,
@@ -26415,6 +26422,28 @@ function setupWorkerHandlers(
     if (isMeetingDrivenTurn(ds, turnId, dispatchAttempt)) return true;
     return ordinaryManagedSuppression(turnId, dispatchAttempt);
   };
+  const cliLaunchNoticeHooks: CliLaunchNoticeDeliveryHooks = {
+    onAttention: report => {
+      logger.warn(`[${t}] Worker user_notify: ${report.message}`);
+      emitSessionLifecycleHook(ds, 'session.requires_attention', {
+        reason: 'user_notify', message: report.message,
+      });
+    },
+    deliver: async report => {
+      await sendTurnNotice(ds, {
+        kind: 'user_notify', turnId: fallbackTurnId(ds, report.turnId),
+        msgType: 'text', content: report.message,
+      });
+    },
+    acknowledge: key => worker.send({ type: 'cli_launch_notice_ack', key }),
+    log: line => logger.warn(`[${t}] ${line}`),
+  };
+  const flushVisibleCliLaunchNotices = (turnId: string, dispatchAttempt?: number): void => {
+    if (managedAuxUiSuppressed(turnId, dispatchAttempt)) return;
+    void flushCliLaunchNoticesForVisibleTurn({
+      ds, turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}), hooks: cliLaunchNoticeHooks,
+    }).catch(error => logger.warn(`[${t}] Deferred CLI launch notice flush failed: ${String(error)}`));
+  };
   // Opt-in bot switch, read live: turning it off stops cards immediately. It is
   // not part of goalCardOwns, which also decides whether a goal is born hidden.
   const goalCardEnabled = () => {
@@ -28458,6 +28487,12 @@ function setupWorkerHandlers(
           break;
         }
         acknowledgeOrdinaryImDeliveryReceipt(ds, msg.turnId, workerGeneration);
+        // A pending launch notice was deferred on an earlier silent launch.
+        // This visible input is enough to deliver it; no new buildArgs is due.
+        // turn_input_received is ordinary-IM-only and therefore attemptless by
+        // construction. Attempt-scoped replays arrive as turn_input_committed,
+        // whose handler below passes the exact attempt into this same flush.
+        flushVisibleCliLaunchNotices(msg.turnId);
         break;
       }
       case 'failed_turn_rewind': {
@@ -28925,6 +28960,7 @@ function setupWorkerHandlers(
         // Compatibility/fallback: a commit also proves receipt if the earlier
         // receipt ACK was delayed or dropped on the reverse IPC channel.
         completeOrdinaryImDelivery(ds, msg.turnId, workerGeneration);
+        flushVisibleCliLaunchNotices(msg.turnId, msg.dispatchAttempt);
         // An input ACK proves acceptance, not a new execution. Codex can emit
         // it after transcript failure while awaiting submit confirmation. Keep
         // that HTTP terminal and its failed UI closed to late/repeated ACKs.
@@ -33412,7 +33448,41 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'cli_launch_notice_resolved': {
+        resolveCliLaunchNoticeForSupportedLaunch({
+          ds,
+          resolution: {
+            ...msg.cliLaunchNotice,
+            pendingKeys: msg.cliLaunchNotice.pendingKeys ?? [],
+            ...(msg.turnId !== undefined ? { turnId: msg.turnId } : {}),
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            workerGeneration,
+            ...(msg.launchEpoch !== undefined ? { launchEpoch: msg.launchEpoch } : {}),
+          },
+          hooks: cliLaunchNoticeHooks,
+        });
+        break;
+      }
       case 'user_notify': {
+        if (msg.cliLaunchNotice) {
+          // The worker reports each not-yet-acknowledged launch adaptation.
+          // Only the daemon knows whether this turn can show the notice, so a
+          // silent/no-transport report stays pending without spending the key.
+          const report = inheritCliLaunchNoticeAttribution(ds, {
+            ...msg.cliLaunchNotice,
+            message: msg.message,
+            ...(msg.turnId !== undefined ? { turnId: msg.turnId } : {}),
+            ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+            workerGeneration,
+            ...(msg.launchEpoch !== undefined ? { launchEpoch: msg.launchEpoch } : {}),
+          });
+          await handleCliLaunchNoticeReport({
+            ds, report,
+            auxUiSuppressed: managedAuxUiSuppressed(report.turnId, report.dispatchAttempt),
+            hooks: cliLaunchNoticeHooks,
+          });
+          break;
+        }
         if (msg.kind === 'resume_fallback') {
           // The worker reports the demotion FACT on every occurrence; the
           // delivery policy (persisted-evidence gate, per-session latch, copy)

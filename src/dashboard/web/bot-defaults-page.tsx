@@ -168,8 +168,8 @@ import {
   MAX_GRANT_QUOTA,
 } from '../../services/grant-policy.js';
 import { BOT_DESCRIPTION_MAX_CHARS, normalizeBotDescriptions } from '../../services/bot-description-schema.js';
-import { CODEX_REASONING_EFFORTS, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
-import { lookupCliSelection } from '../../setup/cli-selection.js';
+import { CODEX_COMMON_REASONING_EFFORTS, CODEX_REASONING_EFFORTS, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
+import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
@@ -3859,6 +3859,12 @@ export function BotAgentSection(props: {
   // Unlike detectingModels it starts false, so effects that run in the same
   // commit as the probe's start still see "not answered yet".
   const [modelCatalogSettled, setModelCatalogSettled] = useState(false);
+  // Monotonic identity of the catalogue probe generation. A save that changes
+  // the launch shape invalidates the current generation synchronously (the
+  // passive effect cleanup's `stale` flag can lose the window where an in-flight
+  // response resolves first); every probe captures its generation and its
+  // .then/.finally only apply while it is still current.
+  const catalogGenerationRef = useRef(0);
   useEffect(() => {
     const current = autoDraftRef.current;
     let settings = current.modelSettings;
@@ -3871,6 +3877,7 @@ export function BotAgentSection(props: {
     if (settings !== current.modelSettings) editAutoDraft({ modelSettings: settings });
   }, [detectedModels]);
   useEffect(() => {
+    const generation = ++catalogGenerationRef.current;
     if (option?.gateway === 'ttadk') {
       setDetectedModels(null);
       setDetectingModels(false);
@@ -3878,14 +3885,17 @@ export function BotAgentSection(props: {
       return;
     }
     // stale 标志防卸载/竞态：cliKey 快速切换时旧响应不得覆盖新 CLI 的候选。
+    // generation 是同步失效闸：保存等状态转换可在 passive cleanup 之前递增它，
+    // 此时在途旧响应即使先返回也会被下面的代际检查丢弃。
     let stale = false;
     setDetectedModels(null);
     setDetectingModels(true);
     setModelCatalogSettled(false);
+    const currentGeneration = generation;
     const cancel = afterNextPaint(() => {
       void fetchDetectedModels(cliKey, isWecomSource(bot)?undefined:bot.larkAppId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
         .then(result => {
-          if (stale) return;
+          if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
           // Resolve only from the response for this exact runtime, not from
           // the previous CLI's catalog while a replacement probe is loading.
@@ -3895,7 +3905,7 @@ export function BotAgentSection(props: {
           }
         })
         .finally(() => {
-          if (stale) return;
+          if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectingModels(false);
           setModelCatalogSettled(true);
         });
@@ -4259,6 +4269,27 @@ export function BotAgentSection(props: {
         setDshRuntimeTouched(false);
         setRuntimeTouched(false);
         setCliSelectionTouched(false);
+        const savedWrapperCli = res.body.wrapperCli === undefined
+          ? launcherTouched ? launcherCommand.trim() || null : bot.wrapperCli ?? null
+          : res.body.wrapperCli;
+        setLauncherCommand(savedWrapperCli ?? '');
+        setLauncherTouched(false);
+        setLauncherError(null);
+        // The save may have changed the launcher/model shape, while detectedModels
+        // still describes the previous launcher's catalogue. Drop it in this same
+        // batch before launcherTouched=false re-arms the confirmed-catalogue
+        // auto-clear effect: otherwise the stale catalogue can refute the retained
+        // effort for the newly selected model and clear it before the replacement
+        // probe lands, so a second save would silently persist the empty effort.
+        // Bump the generation too: an old probe still in flight must not write its
+        // response back after this point (its .then/.finally check the generation),
+        // which the passive effect cleanup's stale flag cannot guarantee in the
+        // window before cleanup runs. The bot-row change below re-triggers the
+        // catalogue fetch for the saved shape; the clear effect only runs again
+        // once that catalogue answers.
+        catalogGenerationRef.current += 1;
+        setDetectedModels(null);
+        setModelCatalogSettled(false);
         setNativePolicyTouched(false);
         const savedNativePolicy = res.body.nativeSubagentRuntime;
         setNativeModelMode(nativePolicyModeFrom(savedNativePolicy?.model));
@@ -4302,7 +4333,7 @@ export function BotAgentSection(props: {
           : blocked
             ? tr('botDefaults.agentBlockedBySessions', { detail: blocked })
             : res.body?.error === 'reasoning_capabilities_unconfirmed'
-              ? tr('botDefaults.launcherCapabilitiesUnconfirmed')
+              ? tr('botDefaults.launcherSaveEffortUnconfirmed')
               : typeof res.body?.message === 'string' && res.body.message
               ? res.body.message
               : configErrorText(res, tr);
@@ -4434,7 +4465,30 @@ export function BotAgentSection(props: {
   // draft may have come from a pinned-model round trip and still need clearing.
   const preserveSavedDefaultEffort = !modelName && (bot.model ?? '').trim() === ''
     && reasoningEffort === (bot.reasoningEffort ?? '');
-  const effectiveReasoningEffort = !modelName && !preserveSavedDefaultEffort
+  // Sync follow-up (#4518 × #4092): a custom Codex launcher moving from a pinned
+  // model back to the CLI default (empty model) has reasoningEffortOptions=[] by
+  // construction — the per-model catalogue has no entry for the empty model and
+  // an unconfirmed probe adds no evidence. The #4092 empty-options clear must not
+  // erase an unchanged saved common level here: the server keep-rule
+  // (cliModelMayKeepReasoningEffort for an empty Codex model = the common four)
+  // retains it and the worker launch gate makes the final call. The scope mirrors
+  // the server save preconditions exactly: the CURRENT selection must be Codex
+  // (a TraeX custom launcher's default floor lacks xhigh) and the SAVED bot must
+  // already be a custom Codex launcher (hadCustomCodexLauncher) — a first-time
+  // launcher add still takes the #4092 clear so the unconfirmed gate can pass.
+  // Above-common model-specific levels and newly drafted efforts also clear.
+  const savedCustomCodexLauncher = (bot.cliId ?? '') === 'codex'
+    && typeof bot.wrapperCli === 'string' && bot.wrapperCli.trim().length > 0
+    && selectionKeyForBot('codex', bot.wrapperCli) === 'codex';
+  const preserveSavedCustomLauncherDefaultEffort = !modelName
+    && selectedCliId === 'codex'
+    && savedCustomCodexLauncher
+    && isCodexReasoningEffort(reasoningEffort)
+    && reasoningEffort === (bot.reasoningEffort ?? '')
+    && CODEX_COMMON_REASONING_EFFORTS.includes(reasoningEffort);
+  const preserveUnchangedSavedEffort = preserveSavedDefaultEffort
+    || preserveSavedCustomLauncherDefaultEffort;
+  const effectiveReasoningEffort = !modelName && !preserveUnchangedSavedEffort
     && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
     ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(

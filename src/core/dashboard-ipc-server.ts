@@ -14533,30 +14533,52 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // the model: an explicit answer is judged as it stands.
       const entryRuntimePath = (entry.cliRuntime as { executable?: string } | undefined)?.executable
         ?? (typeof entry.cliPathOverride === 'string' && entry.cliPathOverride ? entry.cliPathOverride : undefined);
+      const entryWrapperCli = typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim() ? entry.wrapperCli : undefined;
+      const isCustomCodexLauncher = selected.cliId === 'codex'
+        && Boolean(selected.wrapperCli)
+        && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId;
+      const hadCustomCodexLauncher = entry.cliId === 'codex'
+        && Boolean(entryWrapperCli)
+        && selectionKeyForBot(entry.cliId, entryWrapperCli) === entry.cliId;
       const effortCatalog = nextProfile ? null : preflightCodexCatalog;
+      const catalogUnconfirmed = !catalogReasoningEffortsForModel(model, effortCatalog);
       const savedPairUnchanged = selected.cliId === entry.cliId
-        && (selected.wrapperCli ?? undefined) === (typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim() ? entry.wrapperCli : undefined)
+        && (selected.wrapperCli ?? undefined) === entryWrapperCli
         && (effectivePath || undefined) === entryRuntimePath
         && (nextProfile || undefined) === (typeof entry.codexProfile === 'string' && entry.codexProfile ? entry.codexProfile : undefined)
         && (model || undefined) === (typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined)
         && nextReasoningEffort === entry.reasoningEffort
-        && !catalogReasoningEffortsForModel(model, effortCatalog);
+        && catalogUnconfirmed;
+      // Editing an existing custom Codex launcher (or its model) without changing
+      // the already-saved reasoning effort must not deadlock when the launcher
+      // probe is temporarily unreachable: keep the saved effort with a warning
+      // while the worker launch gate (requireCatalog: true) still enforces it.
+      const keepSavedEffortOnCustomLauncherEdit = isCustomCodexLauncher
+        && hadCustomCodexLauncher
+        && (effectivePath || undefined) === entryRuntimePath
+        && (nextProfile || undefined) === (typeof entry.codexProfile === 'string' && entry.codexProfile ? entry.codexProfile : undefined)
+        && Boolean(nextReasoningEffort)
+        && nextReasoningEffort === entry.reasoningEffort
+        && catalogUnconfirmed;
+      const keepUnconfirmedEffort = savedPairUnchanged || keepSavedEffortOnCustomLauncherEdit;
       // The live-catalogue confirmation gate is Codex-only: the launcher model
       // probe and capabilityStatus exist only for Codex-compatible launchers.
       // Other configurable-reasoning CLIs with a custom launcher keep their
       // existing static-table validation below (review #4033 P2-2).
-      if (selected.cliId === 'codex'
-        && selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId
-        && nextReasoningEffort && !catalogReasoningEffortsForModel(model, effortCatalog) && !savedPairUnchanged) {
+      if (isCustomCodexLauncher && nextReasoningEffort && catalogUnconfirmed && !keepUnconfirmedEffort) {
         return { write: false, result: { error: 'reasoning_capabilities_unconfirmed' } };
       }
-      if (selected.cliId === 'codex' && selected.wrapperCli && selectionKeyForBot(selected.cliId, selected.wrapperCli) === selected.cliId && savedPairUnchanged) {
-        availabilityWarning ||= '启动器模型能力暂未确认，已保存的设置保持不变；实际启动只会传递确认支持的思考强度。';
+      if (isCustomCodexLauncher && keepUnconfirmedEffort && nextReasoningEffort) {
+        // This covers both the unchanged re-save and an edited launcher/model
+        // whose saved effort is unchanged: only the effort is carried over, and
+        // the worker launch gate still drops it when the catalogue cannot vouch.
+        // Without a configured effort there is nothing to retain, so no warning.
+        availabilityWarning ||= '启动器模型能力暂未确认，已保存的思考强度暂予保留；实际启动只会传递启动器确认支持的思考强度。';
       }
       if (nextReasoningEffort && effortModels.some(candidate =>
         !(model.toLowerCase() === TRAEX_AUTO_MODEL_ID && candidate && nextTraexAutoModel?.modelSettings && Object.prototype.hasOwnProperty.call(nextTraexAutoModel.modelSettings, candidate)) &&
         !(fixedTraexEfforts ? fixedTraexEfforts.includes(nextReasoningEffort)
-          : savedPairUnchanged ? cliModelMayKeepReasoningEffort(selected.cliId, candidate, nextReasoningEffort)
+          : keepUnconfirmedEffort ? cliModelMayKeepReasoningEffort(selected.cliId, candidate, nextReasoningEffort)
           : cliModelSupportsReasoningEffort(selected.cliId, candidate, nextReasoningEffort, effortCatalog)))) {
         return { write: false, result: { error: 'reasoning_effort_not_supported_by_model' } };
       }

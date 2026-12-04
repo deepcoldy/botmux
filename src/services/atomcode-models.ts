@@ -18,6 +18,7 @@ function resolveHome(env: NodeJS.ProcessEnv): string {
 export function atomcodeDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.ATOMCODE_HOME?.trim();
   if (configured) {
+    if (configured === '~') return resolveHome(env);
     return configured.startsWith('~/')
       ? join(resolveHome(env), configured.slice(2))
       : resolve(configured);
