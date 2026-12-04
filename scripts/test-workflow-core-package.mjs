@@ -75,6 +75,21 @@ if (
 ) {
   throw new Error('unexpected portable runtime exports');
 }
+// Regression for PR #4503 review P2-2: the bundled runtime includes the shared
+// logger; its SafeLogSink must not install a process-stdio 'error' listener
+// at import time and its listener must never throw past a host's own handler.
+const stdoutErrorListenersAtImport = process.stdout.listenerCount('error');
+const hostErrorCodes = [];
+const hostStdoutErrorHandler = (err) => { hostErrorCodes.push(err && err.code); };
+process.stdout.on('error', hostStdoutErrorHandler);
+process.stdout.emit('error', Object.assign(new Error('EAGAIN package smoke'), { code: 'EAGAIN' }));
+if (hostErrorCodes.length !== 1 || hostErrorCodes[0] !== 'EAGAIN') {
+  throw new Error('host stdout error handler did not run for packaged runtime: ' + JSON.stringify(hostErrorCodes));
+}
+if (process.stdout.listenerCount('error') !== stdoutErrorListenersAtImport + 1) {
+  throw new Error('packaged runtime import installed an unexpected stdout error listener');
+}
+process.stdout.removeListener('error', hostStdoutErrorHandler);
 `);
   run(process.execPath, ['smoke.mjs'], scratch);
 
@@ -102,6 +117,20 @@ if (
 ) {
   throw new Error('unexpected CJS portable runtime exports');
 }
+// PR #4503 review P2-2 regression, CJS bundle: no import-time process-stdio
+// error listener and no throwing listener past a host handler.
+const stdoutErrorListenersAtImportCjs = process.stdout.listenerCount('error');
+const hostErrorCodesCjs = [];
+const hostStdoutErrorHandlerCjs = (err) => { hostErrorCodesCjs.push(err && err.code); };
+process.stdout.on('error', hostStdoutErrorHandlerCjs);
+process.stdout.emit('error', Object.assign(new Error('EAGAIN package smoke cjs'), { code: 'EAGAIN' }));
+if (hostErrorCodesCjs.length !== 1 || hostErrorCodesCjs[0] !== 'EAGAIN') {
+  throw new Error('CJS host stdout error handler did not run: ' + JSON.stringify(hostErrorCodesCjs));
+}
+if (process.stdout.listenerCount('error') !== stdoutErrorListenersAtImportCjs + 1) {
+  throw new Error('CJS packaged runtime import installed an unexpected stdout error listener');
+}
+process.stdout.removeListener('error', hostStdoutErrorHandlerCjs);
 `);
   run(process.execPath, ['smoke.cjs'], scratch);
 

@@ -36,7 +36,7 @@ export type DismissResult =
   | { status: 'close_failed' | 'residual'; detail?: string }
   | { status: 'peer_offline'; larkAppIds: string[] }
   /** `workingDirs`: where the closed sessions ran, for the worktree cleanup offer. */
-  | { status: 'dismissed'; workingDirs: string[]; ordinaryGroup?: true }
+  | { status: 'dismissed'; workingDirs: string[]; closedSessionCount: number; ordinaryGroup?: true }
   | { status: 'unsupported' | 'owner_only' | 'no_permission' | 'shared_adopt' | 'changed' | 'disband_failed' | 'unavailable' };
 
 type CloseFailure = { kind: 'failed' | 'residual'; reason: string };
@@ -59,30 +59,42 @@ function chatInventory(larkAppId: string, chatId: string, activeSessions: Readon
   return found;
 }
 
-/** Close one session; undefined only when its teardown is verified. */
-async function closeOne(ownAppId: string, target: ChatSession): Promise<CloseFailure | undefined> {
+/** Outcome of closing one target. `alreadyClosed` means the session was already
+ *  closed by another path before this close reached it, so this dismissal did
+ *  not perform that close (it must not count as newly closed). */
+interface CloseOneOutcome {
+  failure?: CloseFailure;
+  alreadyClosed: boolean;
+}
+
+/** Close one session; the outcome carries the verified failure or the
+ *  alreadyClosed flag from the close result (own closeSession or peer IPC).
+ *  Success is represented by `failure` being absent. */
+async function closeOne(ownAppId: string, target: ChatSession): Promise<CloseOneOutcome> {
   const id = target.session.sessionId;
   if (target.larkAppId === ownAppId) {
     const closed = await closeSession(id);
-    if (!closed.ok) return { kind: 'failed', reason: [closed.error, closed.taskId].filter(Boolean).join(' · ') };
-    if (!closed.known) return { kind: 'failed', reason: 'unknown_session' };
-    if (closed.outcome !== 'closed') return { kind: 'residual', reason: describeCloseResidual(closed.residual) };
-    return undefined;
+    if (!closed.ok) return { alreadyClosed: false, failure: { kind: 'failed', reason: [closed.error, closed.taskId].filter(Boolean).join(' · ') } };
+    if (!closed.known) return { alreadyClosed: false, failure: { kind: 'failed', reason: 'unknown_session' } };
+    if (closed.outcome !== 'closed') return { alreadyClosed: false, failure: { kind: 'residual', reason: describeCloseResidual(closed.residual) } };
+    return { alreadyClosed: closed.alreadyClosed === true };
   }
   // Each bot's daemon owns its own workers; ask it, as /close wt does for siblings.
   const daemon = findOnlineDaemon(target.larkAppId);
-  if (!daemon) return { kind: 'failed', reason: 'daemon_offline' };
+  if (!daemon) return { alreadyClosed: false, failure: { kind: 'failed', reason: 'daemon_offline' } };
   const res = await fetchDaemonIpc(daemon.ipcPort, `/api/sessions/${encodeURIComponent(id)}/close`, {
     method: 'POST',
     signal: AbortSignal.timeout(PEER_CLOSE_TIMEOUT_MS),
   });
   const body = await res.json().catch(() => undefined) as Record<string, unknown> | undefined;
   if (!res.ok || body?.ok !== true) {
-    return { kind: 'failed', reason: typeof body?.error === 'string' ? body.error : `http_${res.status}` };
+    return { alreadyClosed: false, failure: { kind: 'failed', reason: typeof body?.error === 'string' ? body.error : `http_${res.status}` } };
   }
-  if (body.known === false) return { kind: 'failed', reason: 'unknown_session' };
+  if (body.known === false) return { alreadyClosed: false, failure: { kind: 'failed', reason: 'unknown_session' } };
   const residual = parseCloseResidual(body);
-  return residual ? { kind: 'residual', reason: describeCloseResidual(residual) } : undefined;
+  if (residual) return { alreadyClosed: false, failure: { kind: 'residual', reason: describeCloseResidual(residual) } };
+  // The peer endpoint serializes CloseSessionResult, including alreadyClosed.
+  return { alreadyClosed: body.alreadyClosed === true };
 }
 
 /** Sessions dismissal cannot close for the group, found before anything is closed. */
@@ -96,20 +108,32 @@ function inventoryBlocker(ownAppId: string, targets: ChatSession[]): DismissResu
   return offline.length > 0 ? { status: 'peer_offline', larkAppIds: offline } : undefined;
 }
 
-/** Close own sessions in turn and peers' in parallel; undefined only when every close is verified. */
-async function closeAll(ownAppId: string, targets: ChatSession[], botName: (larkAppId: string) => string = app => app): Promise<DismissResult | undefined> {
-  const settle = async (s: ChatSession): Promise<[ChatSession, CloseFailure | undefined]> => {
+/** Close own sessions in turn and peers' in parallel. On any verified failure
+ *  the caller aborts before disbanding and receives the DismissResult; on full
+ *  success `newlyClosed` counts only targets this invocation closed from an open
+ *  state (targets already closed by a concurrent path are excluded). */
+async function closeAll(
+  ownAppId: string,
+  targets: ChatSession[],
+  botName: (larkAppId: string) => string = app => app,
+): Promise<{ failure?: DismissResult; newlyClosed: number }> {
+  const settle = async (s: ChatSession): Promise<[ChatSession, CloseOneOutcome]> => {
     try { return [s, await closeOne(ownAppId, s)]; }
-    catch (err) { return [s, { kind: 'failed', reason: err instanceof Error ? err.message : String(err) }]; }
+    catch (err) { return [s, { alreadyClosed: false, failure: { kind: 'failed', reason: err instanceof Error ? err.message : String(err) } }]; }
   };
-  const settled: Array<[ChatSession, CloseFailure | undefined]> = [];
+  const settled: Array<[ChatSession, CloseOneOutcome]> = [];
   for (const s of targets.filter(s => s.larkAppId === ownAppId)) settled.push(await settle(s));
   settled.push(...await Promise.all(targets.filter(s => s.larkAppId !== ownAppId).map(settle)));
-  const failures = settled.filter((r): r is [ChatSession, CloseFailure] => !!r[1]);
-  if (failures.length === 0) return undefined;
+  const failures = settled.filter(([, r]) => r.failure);
+  if (failures.length === 0) {
+    return { newlyClosed: settled.filter(([, r]) => !r.alreadyClosed).length };
+  }
   return {
-    status: failures.some(([, f]) => f.kind === 'failed') ? 'close_failed' : 'residual',
-    detail: failures.map(([s, f]) => `${botName(s.larkAppId)} · ${s.session.title || s.session.sessionId}: ${f.reason}`).join('\n'),
+    newlyClosed: 0,
+    failure: {
+      status: failures.some(([, r]) => r.failure!.kind === 'failed') ? 'close_failed' : 'residual',
+      detail: failures.map(([s, r]) => `${botName(s.larkAppId)} · ${s.session.title || s.session.sessionId}: ${r.failure!.reason}`).join('\n'),
+    },
   };
 }
 
@@ -151,8 +175,8 @@ async function dismissOrdinaryGroup(args: DismissRequest): Promise<DismissResult
       ordinaryGroup: true,
     };
   }
-  const failed = await closeAll(args.larkAppId, targets, args.botName);
-  if (failed) return failed;
+  const closeOutcome = await closeAll(args.larkAppId, targets, args.botName);
+  if (closeOutcome.failure) return closeOutcome.failure;
   if (chatInventory(args.larkAppId, args.chatId, args.activeSessions).size > 0) return { status: 'changed' };
   const result = await disbandChat(args.larkAppId, args.chatId);
   if (!result.ok) {
@@ -160,7 +184,12 @@ async function dismissOrdinaryGroup(args: DismissRequest): Promise<DismissResult
     return { status: 'disband_failed' };
   }
   const workingDirs = targets.map(workingDirOf).filter((dir): dir is string => !!dir);
-  return { status: 'dismissed', workingDirs: [...new Set(workingDirs)], ordinaryGroup: true };
+  return {
+    status: 'dismissed',
+    workingDirs: [...new Set(workingDirs)],
+    closedSessionCount: closeOutcome.newlyClosed,
+    ordinaryGroup: true,
+  };
 }
 
 /**
@@ -211,8 +240,8 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
       }
 
       // Co-resident sessions first: if any refuses, the group's own session stays up.
-      const failed = await closeAll(args.larkAppId, others, args.botName);
-      if (failed) return failed;
+      const othersOutcome = await closeAll(args.larkAppId, others, args.botName);
+      if (othersOutcome.failure) return othersOutcome.failure;
 
       const closed = await closeSession(session.sessionId);
       if (!closed.ok) return { status: 'close_failed', detail: [closed.error, closed.taskId].filter(Boolean).join(' · ') };
@@ -232,7 +261,11 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
       removeSessionGroup(args.chatId);
       const workingDirs = [live?.workingDir ?? session.workingDir, ...others.map(workingDirOf)]
         .filter((dir): dir is string => !!dir);
-      return { status: 'dismissed', workingDirs: [...new Set(workingDirs)] };
+      return {
+        status: 'dismissed',
+        workingDirs: [...new Set(workingDirs)],
+        closedSessionCount: othersOutcome.newlyClosed + (closed.alreadyClosed ? 0 : 1),
+      };
     });
   } catch (err) {
     logger.warn(`[dismiss] group preserved or deletion unconfirmed: ${err}`);

@@ -3,7 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleOwner, ScheduleReasoningEffort } from '../services/schedule-store.js';
-import { removeSchedulePrecondition } from '../services/schedule-precondition-store.js';
+import {
+  rebindSchedulePreconditionForRuntimeRoot,
+  removeSchedulePrecondition,
+  repairAuthoritativeTaskRootPreconditionBinding,
+  resolveSchedulePrecondition,
+  proveSchedulePreconditionRootRollback,
+  SchedulePreconditionStoreError,
+} from '../services/schedule-precondition-store.js';
 import { checkTaskCalendar, manualCalendarCheck, normalizeCalendarBinding, normalizeCalendarDayType } from '../services/work-calendar.js';
 import { appendScheduleRunLog, queryScheduleRunLogs, removeScheduleRunLogs } from '../services/schedule-run-log-store.js';
 import type { ScheduleRunTargetResult } from '../services/schedule-run-log-store.js';
@@ -27,6 +34,7 @@ import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import {
   completeUntilDone,
   isUntilDoneClosed,
+  isUntilDoneFinalRun,
   isUntilDoneOpen,
   markUntilDoneFinalRun,
   recordMissed,
@@ -40,7 +48,10 @@ import {
   untilDoneResumeNextRunAt,
   type UntilDoneConfigInput,
 } from '../services/schedule-until-done.js';
-import type { ScheduleAuthorityStore } from '../services/schedule-authority-store.js';
+import type {
+  ScheduleAuthorityStore,
+  ScheduleRuntimeRootTransitionReason,
+} from '../services/schedule-authority-store.js';
 import type { CommitDelegatedScheduleResult, DelegatedScheduleControl } from '../services/schedule-authority-store.js';
 import { assertScheduleTopicTitleTemplateValid } from './schedule-topic-title.js';
 import { isManualScheduleRun, parseScheduledTurnId } from './scheduled-turn-provenance.js';
@@ -51,6 +62,11 @@ import {
   type MessageTriggerFireResult,
   type MessageTriggerPayload,
 } from './schedule-message-trigger.js';
+import type {
+  DurableScheduleFireRecord,
+  DurableScheduleGate,
+  DurableScheduleSettlement,
+} from '../services/durable-schedule-coordinator.js';
 
 export interface ScheduleExecutionContext {
   runId: string;
@@ -87,6 +103,203 @@ let ownerAppId: string | null = null;
 let ownerIsPrimary = false;
 let authorityStore: ScheduleAuthorityStore | null = null;
 let authorityUnavailable: string | null = null;
+let durableScheduleGate: DurableScheduleGate | null = null;
+let tickInFlight: Promise<void> | null = null;
+const durableClaimOccurrenceByRunId = new Map<string, string>();
+type DurableSettlementInput = Parameters<DurableScheduleGate['settleOccurrence']>[0];
+const pendingDurableSettlements = new Map<string, { gate: DurableScheduleGate; input: DurableSettlementInput }>();
+const publishingDurableSettlements = new Set<string>();
+const inFlightDurableSettlements = new Set<Promise<void>>();
+const inFlightScheduleAdmissions = new Set<Promise<void>>();
+type DurableTerminalInput = Parameters<NonNullable<DurableScheduleGate['publishUntilDoneTerminal']>>[0];
+const pendingDurableTerminals = new Map<string, { gate: DurableScheduleGate; input: DurableTerminalInput }>();
+const durableAdmissionRecoveryRunIds = new Set<string>();
+
+/** Installed only in `BOTMUX_COORDINATION_MODE=primary` daemons to deduplicate
+ *  automatic scheduled task firings across replicas and yield while draining. */
+export function setDurableScheduleGate(gate: DurableScheduleGate | null): void {
+  durableScheduleGate = gate;
+  if (!gate) {
+    durableClaimOccurrenceByRunId.clear();
+    pendingDurableSettlements.clear();
+    pendingDurableTerminals.clear();
+    durableAdmissionRecoveryRunIds.clear();
+  }
+}
+
+function startDurableSettlementPublication(
+  gate: DurableScheduleGate,
+  input: DurableSettlementInput,
+): void {
+  if (publishingDurableSettlements.has(input.runId)) return;
+  pendingDurableSettlements.set(input.runId, { gate, input });
+  publishingDurableSettlements.add(input.runId);
+  const publication = (async () => {
+    const result = await gate.settleOccurrence(input);
+    if (result.kind === 'settled') {
+      pendingDurableSettlements.delete(input.runId);
+      durableClaimOccurrenceByRunId.delete(input.runId);
+    } else if (result.reason === 'run_mismatch' || result.reason === 'claim_not_found' || result.reason === 'already_settled') {
+      // A newer claim or an already-fenced record makes this old publication
+      // terminally inapplicable. Retrying it cannot succeed and would leak state.
+      pendingDurableSettlements.delete(input.runId);
+      durableClaimOccurrenceByRunId.delete(input.runId);
+    } else {
+      logger.debug(`[scheduler] durable settlement for ${input.task.id}/${input.runId} deferred: ${result.reason}`);
+    }
+  })().catch(error => {
+    logger.warn(`[scheduler] durable settlement for ${input.task.id}/${input.runId} failed: ${String(error)}`);
+  }).finally(() => {
+    publishingDurableSettlements.delete(input.runId);
+    inFlightDurableSettlements.delete(publication);
+  });
+  inFlightDurableSettlements.add(publication);
+}
+
+function startDurableTerminalPublication(
+  gate: DurableScheduleGate,
+  input: DurableTerminalInput,
+): void {
+  const publish = gate.publishUntilDoneTerminal;
+  if (!publish) return;
+  const pendingKey = `${input.larkAppId}:${input.task.id}`;
+  const publishingKey = `terminal:${pendingKey}`;
+  // Always record the newest generation before checking the in-flight marker.
+  pendingDurableTerminals.set(pendingKey, { gate, input });
+  if (publishingDurableSettlements.has(publishingKey)) return;
+  publishingDurableSettlements.add(publishingKey);
+  const publication = (async () => {
+    const result = await publish.call(gate, input);
+    if ((result.kind === 'published' || result.reason === 'terminal_mismatch')
+      && pendingDurableTerminals.get(pendingKey)?.input === input) {
+      pendingDurableTerminals.delete(pendingKey);
+    }
+  })().catch(error => {
+    logger.warn(`[scheduler] durable terminal publication for ${input.task.id} failed: ${String(error)}`);
+  }).finally(() => {
+    publishingDurableSettlements.delete(publishingKey);
+    inFlightDurableSettlements.delete(publication);
+    const newest = pendingDurableTerminals.get(pendingKey);
+    if (newest && newest.input !== input) {
+      startDurableTerminalPublication(newest.gate, newest.input);
+    }
+  });
+  inFlightDurableSettlements.add(publication);
+}
+
+function publishDurableUntilDoneTerminal(
+  task: ScheduledTask,
+  untilDone: ScheduledTask['untilDone'],
+): void {
+  if (!durableScheduleGate?.publishUntilDoneTerminal || !untilDone || untilDone.status === 'open') return;
+  const larkAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (!larkAppId) return;
+  startDurableTerminalPublication(durableScheduleGate, {
+    task,
+    larkAppId,
+    untilDone: untilDone as DurableTerminalInput['untilDone'],
+  });
+}
+
+function retryPendingDurableSettlements(): void {
+  for (const { gate, input } of pendingDurableSettlements.values()) {
+    startDurableSettlementPublication(gate, input);
+  }
+  for (const { gate, input } of pendingDurableTerminals.values()) {
+    startDurableTerminalPublication(gate, input);
+  }
+}
+
+/** Best-effort barrier used during daemon shutdown and deterministic tests. A
+ *  failed write stays pending for the next tick; shutdown never turns it into a
+ *  false successful settlement. */
+export async function flushDurableScheduleSettlements(
+  options: { awaitAdmissions?: boolean } = {},
+): Promise<void> {
+  if (options.awaitAdmissions) await Promise.all([...inFlightScheduleAdmissions]);
+  retryPendingDurableSettlements();
+  while (inFlightDurableSettlements.size > 0) {
+    await Promise.all([...inFlightDurableSettlements]);
+  }
+}
+
+function finiteRepeatTimes(task: ScheduledTask): number | undefined {
+  const times = task.repeat?.times;
+  return typeof times === 'number' && Number.isSafeInteger(times) && times > 0 ? times : undefined;
+}
+
+function publishDurableSettlement(
+  before: ScheduledTask,
+  runId: string | undefined,
+  outcome: DurableScheduleSettlement['outcome'],
+  options: { recovery?: boolean } = {},
+): void {
+  if (!durableScheduleGate || !runId || before.lastRunId !== runId) return;
+  if (!options.recovery && runHasTerminalOutcome(before, runId)) return;
+  const finalBefore = isUntilDoneFinalRun(before, runId);
+  const repeatTimes = finiteRepeatTimes(before);
+  const recoveryState = before.untilDone;
+  const recoveryDeadline = recoveryState?.deadline ? Date.parse(recoveryState.deadline) : Number.NaN;
+  const recoveryLastRun = before.lastRunAt ? Date.parse(before.lastRunAt) : Number.NaN;
+  const recoveryUntilDone = !!options.recovery && !!recoveryState
+    && (recoveryState.status !== 'open' || !!recoveryState.finalRetryAt
+      || (before.lastStatus === 'skipped' && !recoveryState.finalRunId))
+    && Number.isFinite(recoveryDeadline) && Number.isFinite(recoveryLastRun)
+    && recoveryLastRun >= recoveryDeadline;
+  if (!finalBefore && !repeatTimes && !recoveryUntilDone) return;
+
+  const after = runtimeTask(before.id, before.larkAppId);
+  if (after?.lastRunId === runId && after.lastStatus === 'deferred' && after.deferredRun?.runId === runId) return;
+  const settlement: DurableScheduleSettlement = {
+    outcome,
+    settledAt: Date.now(),
+  };
+  if (repeatTimes) {
+    const previous = before.repeat?.completed ?? 0;
+    const completed = options.recovery || outcome === 'skipped' ? previous : previous + 1;
+    settlement.repeat = { completed, exhausted: completed >= repeatTimes };
+  }
+  const untilDone = finalBefore ? after?.untilDone : recoveryUntilDone ? recoveryState : undefined;
+  if (finalBefore && !untilDone) return;
+  if (finalBefore && after && isUntilDoneFinalRun(after, runId)) return;
+  if (untilDone) {
+    const { finalRunId: _final, ...remoteState } = untilDone;
+    settlement.untilDone = remoteState;
+  }
+  if (!settlement.repeat && !settlement.untilDone) return;
+  const larkAppId = before.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (!larkAppId) return;
+  startDurableSettlementPublication(durableScheduleGate, {
+    task: before,
+    larkAppId,
+    runId,
+    ...(durableClaimOccurrenceByRunId.has(runId)
+      ? { occurrenceKey: durableClaimOccurrenceByRunId.get(runId)! }
+      : {}),
+    settlement,
+  });
+}
+
+/** Compensate a shared claim whose local admission was refused. No model
+ * dispatch occurred, so repeat is not consumed and a closing key may be retried. */
+function publishDurableUnadmittedClaim(task: ScheduledTask, runId: string): void {
+  const occurrenceKey = durableClaimOccurrenceByRunId.get(runId);
+  if (!durableScheduleGate || !occurrenceKey) return;
+  const larkAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (!larkAppId) return;
+  const settlement: DurableScheduleSettlement = { outcome: 'skipped', settledAt: Date.now() };
+  if (finiteRepeatTimes(task)) {
+    settlement.repeat = { completed: task.repeat?.completed ?? 0, exhausted: false };
+  }
+  if (task.untilDone) {
+    const { finalRunId: _final, finalRetryAt: _retry, ...released } = task.untilDone;
+    settlement.untilDone = released;
+  }
+  if (!settlement.repeat && !settlement.untilDone) return;
+  startDurableSettlementPublication(durableScheduleGate, {
+    task, larkAppId, runId, occurrenceKey, settlement,
+  });
+}
 
 /** Installed only in daemon processes. CLI processes keep using the JSON
  * projection for display, but all daemon execution/mutation uses SQLite. */
@@ -118,6 +331,238 @@ export function updateRuntimeTaskState(
 ): boolean {
   assertScheduleAuthorityAvailable();
   return !!mutateRuntimeTask(id, task => ({ ...task, ...updates }), appId);
+}
+
+export type RuntimeTaskRootBindReason = ScheduleRuntimeRootTransitionReason;
+
+/** Replay one exact host-written root transition. The authority COMMIT and the
+ * pending intent are atomic; this second step finishes the sidecar and clears
+ * the intent only after the protected record is current (or already was when a
+ * crash happened between sidecar fsync and intent cleanup). */
+export function recoverRuntimeTaskRootBinding(task: ScheduledTask, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId ?? task.larkAppId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, task.id);
+  if (!pending) return false;
+
+  const preconditionAppId = pending.afterTask.larkAppId ?? effectiveAppId;
+  let alreadyBound = false;
+  try {
+    const resolved = resolveSchedulePrecondition(pending.afterTask, preconditionAppId);
+    alreadyBound = pending.transition.preconditionRef
+      ? resolved.kind === 'configured'
+      : resolved.kind === 'none';
+  } catch (error) {
+    if (!(error instanceof SchedulePreconditionStoreError) || error.code !== 'canonical_input_mismatch') {
+      throw error;
+    }
+  }
+  if (!alreadyBound) {
+    if (!pending.transition.preconditionRef) {
+      throw new Error('schedule_runtime_root_transition_precondition_missing');
+    }
+    rebindSchedulePreconditionForRuntimeRoot(pending.beforeTask, pending.afterTask, preconditionAppId);
+  }
+  if (pending.transition.awaitSession) {
+    if (pending.transition.state === 'pending') {
+      authorityStore.markRuntimeRootTransitionAwaitingSession(
+        effectiveAppId,
+        task.id,
+        pending.transition.afterCanonicalInputHash,
+      );
+      return true;
+    }
+    // The sidecar is ready, but the published fresh root must remain pinned
+    // until a real session owns it. Returning false means no NEW recovery was
+    // needed; callers must still honor getRuntimeTaskRootAwaitingSession.
+    return false;
+  }
+  authorityStore.completeRuntimeRootTransition(
+    effectiveAppId,
+    task.id,
+    pending.transition.afterCanonicalInputHash,
+  );
+  return true;
+}
+
+/** A published followActive fresh root remains forced until a session accepts
+ * its first dispatch. This is what prevents a recovered fire with no OPEN
+ * session from resolving as "fresh" a second time. */
+export function getRuntimeTaskRootAwaitingSession(id: string, appId?: string): string | undefined {
+  if (authorityUnavailable || !authorityStore) return;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id);
+  return pending?.transition.awaitSession ? pending.transition.afterRootMessageId : undefined;
+}
+
+export function hasRuntimeTaskRootAwaitingSession(id: string, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  return authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id)?.transition.awaitSession === true;
+}
+
+/** Complete the session half of a fresh-root transition. The caller invokes
+ * this only after a worker accepted the turn; failure is safe to retry on a
+ * later fire because the awaiting intent still pins the same root. */
+export function completeRuntimeTaskRootSession(id: string, rootMessageId: string, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id);
+  if (!pending?.transition.awaitSession) return false;
+  if (pending.transition.afterRootMessageId !== rootMessageId) {
+    throw new Error('schedule_runtime_root_session_root_mismatch');
+  }
+  authorityStore.completeRuntimeRootSession(effectiveAppId, id, pending.transition.afterCanonicalInputHash);
+  return true;
+}
+
+/** Trusted recovery for a first-JSON-enrollment mismatch. Do not move the
+ * sidecar forward to the imported root. Instead, roll the authority root back
+ * to the exact prior value proved by its protected record, then re-resolve. */
+export function rollbackJsonImportedTaskRootFromPrecondition(
+  task: ScheduledTask,
+  appId?: string,
+): ScheduledTask | undefined {
+  if (authorityUnavailable || !authorityStore) return;
+  const effectiveAppId = authorityAppId(appId ?? task.larkAppId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return;
+  const record = authorityStore.getRecord(effectiveAppId, task.id);
+  if (!record || record.state === 'revoked' || record.runtimeRootRepairProvenance !== 'json-import') return;
+  const proof = proveSchedulePreconditionRootRollback(record.task, effectiveAppId);
+  if (!proof) return;
+
+  const updated = mutateRuntimeTask(task.id, current => (
+    current.rootMessageId === record.task.rootMessageId
+      ? { ...current, rootMessageId: proof.rootMessageId }
+      : undefined
+  ), effectiveAppId);
+  if (!updated || updated.rootMessageId !== proof.rootMessageId) return;
+  // The proof was read under the sidecar lock; verify once more after the
+  // authority CAS so a concurrent protected-record transition cannot be
+  // mistaken for a successful recovery.
+  resolveSchedulePrecondition(updated, updated.larkAppId ?? effectiveAppId);
+  dashboardEventBus.publish({
+    type: 'schedule.updated',
+    body: { id: task.id, patch: { rootMessageId: updated.rootMessageId ?? null } },
+  });
+  return updated;
+}
+
+/**
+ * Host-trusted runtime `rootMessageId` writeback (dedicated per-task topic
+ * first-fire materialization or `followActive` landing-point update).
+ *
+ * With the daemon authority, the root update and a before/after-hash transition
+ * intent commit atomically. Sidecar failure leaves BOTH the published root and
+ * its pending intent in place, so the current/next fire fails closed and can
+ * replay the exact transition without posting a replacement topic seed.
+ */
+export function bindRuntimeTaskRootMessageId(
+  id: string,
+  rootMessageId: string,
+  appId?: string,
+  reason: RuntimeTaskRootBindReason = 'task-materialize',
+  options: { awaitSession?: boolean } = {},
+): boolean {
+  assertScheduleAuthorityAvailable();
+  const normalizedRoot = rootMessageId.trim();
+  if (!normalizedRoot) throw new Error('invalid_runtime_root_message_id');
+
+  const effectiveAppId = authorityAppId(appId);
+  let capturedBefore: ScheduledTask | undefined;
+  let changed = false;
+  const mutate = (current: ScheduledTask): ScheduledTask | undefined => {
+    capturedBefore = structuredClone(current);
+    if (reason === 'task-materialize') {
+      if (current.executionPosition !== 'task') return undefined;
+      if (current.rootMessageId?.trim()) return undefined;
+    } else {
+      if (current.followActive !== true) return undefined;
+      if (current.executionPosition !== undefined && current.executionPosition !== 'topic') return undefined;
+      if (current.rootMessageId === normalizedRoot) return undefined;
+    }
+    changed = true;
+    return { ...current, rootMessageId: normalizedRoot };
+  };
+
+  if (authorityStore && effectiveAppId && authorityStore.isInitialized(effectiveAppId)) {
+    const updated = authorityStore.updateTask(effectiveAppId, id, mutate, {
+      reason,
+      afterRoot: normalizedRoot,
+      awaitSession: options.awaitSession,
+    });
+    if (!updated) return false;
+    project(updated);
+    // Also completes a pending intent when this call was a no-op because the
+    // authority root had already committed before an earlier failure.
+    recoverRuntimeTaskRootBinding(updated, effectiveAppId);
+    return true;
+  }
+
+  // Standalone legacy callers have no host SQLite in which to persist an
+  // intent. Keep the original rollback semantics; daemon runtime paths above
+  // never use this compatibility branch.
+  const updated = mutateRuntimeTask(id, mutate, appId);
+  if (!updated || !capturedBefore) return false;
+  if (!changed) return true;
+
+  const preconditionAppId = updated.larkAppId ?? effectiveAppId;
+  if (preconditionAppId || updated.preconditionRef !== undefined) {
+    try {
+      rebindSchedulePreconditionForRuntimeRoot(capturedBefore, updated, preconditionAppId ?? '');
+    } catch (error) {
+      try {
+        mutateRuntimeTask(id, current => (
+          current.rootMessageId === normalizedRoot
+            ? { ...current, rootMessageId: capturedBefore!.rootMessageId }
+            : undefined
+        ), appId);
+      } catch (rollbackError) {
+        logger.error(
+          `[schedule-precondition] task-root rollback failed for task ${id}: `
+          + `${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+        );
+      }
+      throw error;
+    }
+  }
+  return true;
+}
+
+/** Recover exact pending transitions first. Only rows that were already
+ * authoritative when this migration shipped retain the legacy prior-hash
+ * repair; first-JSON-enrollment rows never gain that privilege on reboot. */
+export function repairAuthoritativePreconditionBindings(
+  appId: string,
+  tasks: readonly ScheduledTask[],
+): number {
+  let repaired = 0;
+  for (const task of tasks) {
+    try {
+      const recovered = recoverRuntimeTaskRootBinding(task, appId);
+      const record = authorityStore?.getRecord(appId, task.id);
+      const legacyRepaired = record && record.state !== 'revoked'
+        && record.runtimeRootRepairProvenance !== 'json-import'
+        ? repairAuthoritativeTaskRootPreconditionBinding(task, appId)
+        : false;
+      if (recovered || legacyRepaired) {
+        repaired += 1;
+        logger.info(
+          `[schedule-precondition] ${recovered ? 'replayed pending' : 'repaired legacy'} runtime root binding for task ${task.id}`,
+        );
+      }
+    } catch (error) {
+      logger.warn(
+        `[schedule-precondition] skipped repair for task ${task.id}: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  return repaired;
 }
 
 export function rollbackUnpublishedRuntimeTask(id: string, appId: string, expectedPreconditionRef?: string): boolean {
@@ -309,6 +754,32 @@ export function setScheduleFailureAlert(cb: ScheduleFailureAlert | null): void {
   failureAlert = cb;
 }
 
+/**
+ * Whether a turn of this task is still inside a model session (accepted by a
+ * live worker, not yet at its terminal). A run is settled here once its
+ * dispatch returns, which for a live session is about two seconds after the
+ * prompt was handed to the worker queue — the model may not have started it.
+ * Message triggers ask this as well, so a burst waits in the task's single
+ * queue slot instead of stacking prompts in the session (a paused task's
+ * run-once permit follows the newest run, so an older stacked prompt would be
+ * refused at its write and never reach the model).
+ */
+export type ScheduledTurnOpenProbe = (task: ScheduledTask) => boolean;
+let turnOpenProbe: ScheduledTurnOpenProbe | null = null;
+export function setScheduledTurnOpenProbe(cb: ScheduledTurnOpenProbe | null): void {
+  turnOpenProbe = cb;
+}
+
+function taskTurnStillOpen(task: ScheduledTask): boolean {
+  if (!turnOpenProbe) return false;
+  try {
+    return turnOpenProbe(task);
+  } catch (err) {
+    logger.warn(`[scheduler] Turn-open check failed for ${task.id}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
 export type ParkedRunCancellationHandler = (task: ScheduledTask, runId: string) => void;
 let parkedRunCancellationHandler: ParkedRunCancellationHandler | null = null;
 export function setParkedRunCancellationHandler(cb: ParkedRunCancellationHandler | null): void {
@@ -439,6 +910,7 @@ function markRuntimeSkipped(
       return operatorCancel ? releaseUntilDoneFinalRun(skipped, runId) : settleUntilDoneSkip(skipped, runId, Date.now());
     }, appId);
   }
+  if (before) publishDurableSettlement(before, runId, 'skipped');
   notifyAfterSettle(before, id);
 }
 
@@ -449,6 +921,17 @@ function markRuntimeSkipped(
  * a failed ledger run and crosses the same shared failure counter, so it can
  * trigger the admin alert too (deliberately more consistent — same threshold,
  * one streak, one fact source). */
+function publishDurableCalendarSettlement(before: ScheduledTask | undefined, runId: string): void {
+  if (!before || !durableScheduleGate) return;
+  if (isUntilDoneFinalRun(before, runId)) {
+    // Calendar admission happened before the model and consumed no closing run.
+    mutateRuntimeTask(before.id, current => releaseUntilDoneFinalRun(current, runId));
+    publishDurableUnadmittedClaim(before, runId);
+  } else {
+    publishDurableSettlement(before, runId, 'skipped');
+  }
+}
+
 function markRuntimeCalendarBlocked(
   id: string,
   check: NonNullable<ScheduledTask['lastCalendarCheck']>,
@@ -457,6 +940,7 @@ function markRuntimeCalendarBlocked(
   const before = runtimeTask(id);
   if (!authorityStore) {
     const result = scheduleStore.markCalendarBlocked(id, check, runId);
+    publishDurableCalendarSettlement(before, runId);
     notifyAfterSettle(before, id);
     return result;
   }
@@ -492,6 +976,7 @@ function markRuntimeCalendarBlocked(
       runStats: tracking.runStats,
     };
   });
+  publishDurableCalendarSettlement(before, runId);
   // A calendar `error` counts as a failed run in the ledger; it must earn the
   // same failing notification a dispatch failure would.
   notifyAfterSettle(before, id);
@@ -532,7 +1017,11 @@ function markRuntimeRun(
 ): { crossedFailureThreshold?: boolean; consecutiveFailures?: number } {
   const before = runtimeTask(id, options.appId);
   if (!authorityStore) {
-    const result = scheduleStore.markRun(id, success, error, deliveryError, runId, options) ?? {};
+    const result = scheduleStore.markRun(id, success, error, deliveryError, runId, {
+      ...options,
+      retainRepeatTerminal: !!durableScheduleGate,
+    }) ?? {};
+    if (before) publishDurableSettlement(before, runId, success ? 'ok' : 'error');
     notifyAfterSettle(before, id);
     return result;
   }
@@ -601,6 +1090,7 @@ function markRuntimeRun(
     // stay until marked done or their deadline's closing run is dispatched.
     return settleUntilDoneRun(settled, { success, runId, nowMs: Date.now() });
   }, options.appId);
+  publishDurableSettlement(before, runId, success ? 'ok' : 'error');
   notifyAfterSettle(before, id);
   return result;
 }
@@ -699,6 +1189,7 @@ function recordDispatchOutcome(
       // run or change the planned retry/cadence.
       return settleUntilDoneRun(dispatched, { success: true, runId: context.runId, nowMs: Date.now() });
     });
+    publishDurableSettlement(current, context.runId, 'error');
     dashboardEventBus.publish({ type: 'schedule.fired', body: {
       id: task.id, runAt: Date.now(), status: 'error', error: current.lastDeliveryError } });
     emitScheduleFiredHook(task, 'error', current.lastDeliveryError);
@@ -1793,16 +2284,73 @@ function computeGraceSeconds(parsed: ParsedSchedule): number {
   return Math.max(MIN_GRACE_SECONDS, Math.min(grace, MAX_GRACE_SECONDS));
 }
 
+/**
+ * Apply a peer's durable observation to the local task. Lifecycle occurrences
+ * deliberately wait for settlement: advancing at claim time would either lose
+ * the global repeat count or make a closing retry impossible to take over.
+ */
+export function reconcileDurableClaimedTask(
+  current: ScheduledTask,
+  record: DurableScheduleFireRecord,
+  deadlineDue: boolean,
+): ScheduledTask | undefined {
+  if (current.lastStatus === 'running' || current.manualRunRequested) return undefined;
+  const winnerIso = new Date(record.claimedAt).toISOString();
+  const alignedNext = record.plannedNextRunAt ?? computeNextRun(current.parsed, winnerIso) ?? undefined;
+
+  if (deadlineDue && current.untilDone?.status === 'open') {
+    const remote = record.settlement?.untilDone;
+    if (!remote) return undefined;
+    if (remote.status === 'open') {
+      return {
+        ...current,
+        lastRunAt: winnerIso,
+        // A retry window parks the regular cadence. With no retryAt (operator
+        // release), deadlineDue remains true and the same key can be re-claimed.
+        nextRunAt: remote.finalRetryAt ?? current.nextRunAt,
+        untilDone: remote,
+      };
+    }
+    return {
+      ...current,
+      enabled: false,
+      disabledReason: 'once_completed',
+      lastRunAt: winnerIso,
+      nextRunAt: undefined,
+      untilDone: remote,
+    };
+  }
+
+  const repeatTimes = finiteRepeatTimes(current);
+  if (repeatTimes) {
+    const remote = record.settlement?.repeat;
+    if (!remote) return undefined;
+    const completed = Math.max(current.repeat?.completed ?? 0, remote.completed);
+    const exhausted = remote.exhausted || completed >= repeatTimes;
+    return {
+      ...current,
+      ...(exhausted ? { enabled: false, disabledReason: 'once_completed' as const } : {}),
+      lastRunAt: winnerIso,
+      nextRunAt: exhausted ? undefined : alignedNext,
+      repeat: { ...current.repeat!, completed },
+    };
+  }
+
+  return { ...current, lastRunAt: winnerIso, nextRunAt: alignedNext };
+}
+
 // ─── Tick loop ──────────────────────────────────────────────────────────────
 
 async function tick(): Promise<void> {
+  retryPendingDurableSettlements();
   const tasks = runtimeTasks();
   const now = Date.now();
 
   // Re-align to a changed effective timezone before the fire loop.
   const tz = scheduleTimeZone();
   if (lastTickTz !== null && lastTickTz !== tz) {
-    applyCronRealign(planCronRealign(tasks, taskBelongsToThisDaemon));
+    applyCronRealign(planCronRealign(tasks,
+      task => taskBelongsToThisDaemon(task) && !(durableScheduleGate && finiteRepeatTimes(task))));
     // Tell the dashboard/web the effective zone changed so open tabs re-render
     // schedule times in the new zone (even when no cron task needed recompute).
     dashboardEventBus.publish({ type: 'schedule.timezone', body: { timezone: tz } });
@@ -1812,15 +2360,24 @@ async function tick(): Promise<void> {
 
   for (const task of tasks) {
     if (!taskBelongsToThisDaemon(task)) continue;
-    // A message that arrived while a run was in flight fires once that run's
-    // dispatch has settled (see fireTaskByMessage). The timed occurrence below
-    // then waits for this run, exactly as it waits for any running run.
+    // A message that arrived while a run was in flight fires once that run has
+    // settled and its turn has left the model session (see fireTaskByMessage).
+    // The timed occurrence below then waits for this run, exactly as it waits
+    // for any running run.
     const queuedMessage = task.messageTriggerState?.pending;
     if (queuedMessage && task.messageTrigger && task.lastStatus !== 'running' && !task.deferredRun) {
-      fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
-        chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
-        drainPending: true }, task.larkAppId);
-      continue;
+      if (!taskTurnStillOpen(task)) {
+        fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
+          chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
+          drainPending: true }, task.larkAppId);
+        continue;
+      }
+      // Keep the first due timed occurrence on its existing schedule, but do
+      // not let an unbounded succession of later runs overtake the waiting
+      // message. lastRunAt predates pending.at until one such run has claimed.
+      const pendingAt = Date.parse(queuedMessage.at);
+      const lastRunAt = Date.parse(task.lastRunAt ?? '');
+      if (Number.isFinite(pendingAt) && Number.isFinite(lastRunAt) && lastRunAt >= pendingAt) continue;
     }
     // A parked run is retried on its own clock, independently of enabled /
     // nextRunAt: the occurrence was already consumed and must settle exactly
@@ -1882,6 +2439,8 @@ async function tick(): Promise<void> {
     // An until-done task past its deadline gets its closing run now, whatever
     // its regular schedule says (see schedule-until-done.ts).
     const deadlineDue = untilDoneDeadlineDue(task, now);
+    let effectiveNextRunAt = task.nextRunAt;
+    let staleRepeatObservation = false;
     if (!deadlineDue) {
       // A failed closing run owns its retry window: while it is open the
       // regular cadence must not claim — even when some writer (a resume, a
@@ -1898,6 +2457,7 @@ async function tick(): Promise<void> {
         nextRunAt = recovered;
         mutateRuntimeTask(task.id, current => ({ ...current, nextRunAt }));
       }
+      effectiveNextRunAt = nextRunAt;
 
       const nextMs = new Date(nextRunAt).getTime();
       if (nextMs > now) continue;
@@ -1918,6 +2478,11 @@ async function tick(): Promise<void> {
           if (isUntilDoneOpen(task)) {
             logger.info(`[scheduler] Task "${task.name}" missed window (${lateSeconds}s late, grace=${grace}s); until-done task catches up now`);
             mutateRuntimeTask(task.id, current => ({ ...current, runStats: recordMissed(current.runStats, missedAt) }));
+          } else if (durableScheduleGate && finiteRepeatTimes(task)) {
+            // Replay every durable settlement while catching up so this replica
+            // cannot skip another winner's repeat count. An absent stale record
+            // is handled as the usual miss below, never as a late execution.
+            staleRepeatObservation = true;
           } else {
             const newNext = computeNextRun(task.parsed, new Date(now).toISOString());
             if (newNext) {
@@ -1932,12 +2497,81 @@ async function tick(): Promise<void> {
     }
 
     const executionContext = createExecutionContext('scheduler');
+    const newNext = computeNextRun(task.parsed, executionContext.startedAt);
+    if (durableScheduleGate && !task.manualRunRequested) {
+      if (task.lastStatus === 'running') continue;
+      const gateAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+      if (!gateAppId) continue;
+      const claimRes = await durableScheduleGate.claimOccurrence({
+        task,
+        larkAppId: gateAppId,
+        deadlineDue,
+        nextRunAt: effectiveNextRunAt,
+        ...(newNext ? { plannedNextRunAt: newNext } : {}),
+        ...(staleRepeatObservation ? { stale: true } : {}),
+        runId: executionContext.runId,
+      });
+      if (claimRes.kind === 'yielded') {
+        logger.debug(`[scheduler] Task "${task.name}" (${task.id}) yielded for replica pool (${claimRes.reason})`);
+        continue;
+      }
+      if (claimRes.kind === 'repeat_state') {
+        mutateRuntimeTask(task.id, current => {
+          if (!finiteRepeatTimes(current) || current.lastStatus === 'running' || current.manualRunRequested) return;
+          const preserveLocalPlan = !!current.lastRunAt
+            && Date.parse(current.lastRunAt) > claimRes.state.settledAt;
+          const completed = Math.max(current.repeat?.completed ?? 0, claimRes.state.completed);
+          const exhausted = claimRes.state.exhausted || completed >= finiteRepeatTimes(current)!;
+          return {
+            ...current,
+            ...(exhausted ? { enabled: false, disabledReason: 'once_completed' as const } : {}),
+            lastRunAt: new Date(claimRes.state.settledAt).toISOString(),
+            nextRunAt: exhausted
+              ? undefined
+              : preserveLocalPlan ? current.nextRunAt : claimRes.state.plannedNextRunAt ?? current.nextRunAt,
+            repeat: { ...current.repeat!, completed },
+          };
+        });
+        continue;
+      }
+      if (claimRes.kind === 'terminated') {
+        mutateRuntimeTask(task.id, current => ({
+          ...current,
+          enabled: false,
+          disabledReason: 'once_completed',
+          nextRunAt: undefined,
+          untilDone: claimRes.untilDone,
+        }));
+        continue;
+      }
+      if (claimRes.kind === 'stale') {
+        const missedAt = effectiveNextRunAt ?? task.nextRunAt ?? executionContext.startedAt;
+        if (newNext) {
+          mutateRuntimeTask(task.id, current => ({ ...current, nextRunAt: newNext,
+            runStats: recordMissed(current.runStats, missedAt) }));
+        }
+        continue;
+      }
+      if (claimRes.kind === 'unavailable') {
+        logger.warn(`[scheduler] Task "${task.name}" (${task.id}) skipped fail-closed (${claimRes.reason})`);
+        continue;
+      }
+      if (claimRes.kind === 'already_claimed') {
+        mutateRuntimeTask(task.id, current => reconcileDurableClaimedTask(current, claimRes.record, deadlineDue));
+        logger.debug(
+          `[scheduler] Task "${task.name}" (${task.id}) already claimed by replica ${claimRes.record.ownerReplicaId}`,
+        );
+        continue;
+      }
+      if (deadlineDue || finiteRepeatTimes(task)) {
+        durableClaimOccurrenceByRunId.set(executionContext.runId, claimRes.record.occurrenceKey);
+      }
+    }
     // Claim every due run before dispatch. Recurring tasks advance to their next
     // occurrence; one-shots persist lastRunAt and clear nextRunAt, so another
     // scheduler tick (or a daemon restart) cannot dispatch the same run while
     // its asynchronous model turn is still in flight. A precondition skip
     // explicitly restores a one-shot retry time in recordDispatchOutcome().
-    const newNext = computeNextRun(task.parsed, executionContext.startedAt);
     const legacyClaim = !authorityStore ? scheduleStore.claimRun(task.id, {
       lastRunAt: executionContext.startedAt,
       nextRunAt: newNext ?? undefined,
@@ -1959,7 +2593,27 @@ async function tick(): Promise<void> {
             manualRunRequested: undefined };
           return deadlineDue ? markUntilDoneFinalRun(claimed, executionContext.runId) : claimed;
         });
-    if (!claimedTask || claimedTask.lastRunId !== executionContext.runId) continue;
+    if (!claimedTask || claimedTask.lastRunId !== executionContext.runId) {
+      publishDurableUnadmittedClaim(task, executionContext.runId);
+      continue;
+    }
+    if (durableScheduleGate?.admitOccurrence && durableClaimOccurrenceByRunId.has(executionContext.runId)) {
+      const gateAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+      if (!gateAppId) continue;
+      const admitted = await durableScheduleGate.admitOccurrence({
+        task,
+        larkAppId: gateAppId,
+        runId: executionContext.runId,
+        occurrenceKey: durableClaimOccurrenceByRunId.get(executionContext.runId)!,
+      });
+      if (admitted.kind !== 'admitted') {
+        // The local claim is already durable, but no dispatch is legal until the
+        // shared admission fence lands. Roll back without consuming lifecycle.
+        markRuntimeSkipped(task.id, task.parsed.kind === 'once' ? task.nextRunAt : undefined,
+          executionContext.runId, undefined, true);
+        continue;
+      }
+    }
     // Mirror claimRun: the claimed snapshot must still carry the manual flag
     // (it was cleared from storage) so this run is admitted as a manual/dashboard
     // run, even though future runs are scheduled again.
@@ -2020,7 +2674,7 @@ function runClaimedExecution(
 ): void {
   if (executeCallback) {
     const taskId = claimedTask.id;
-    executeCallback(claimedTask, executionContext)
+    const admission = executeCallback(claimedTask, executionContext)
       .then(outcome => recordDispatchOutcome(claimedTask, executionContext, outcome))
       .catch(err => {
         if (runOutcomeStale(runtimeTask(taskId), executionContext.runId)) return;
@@ -2041,6 +2695,8 @@ function runClaimedExecution(
         });
         emitScheduleFiredHook(claimedTask, 'error', err);
       });
+    inFlightScheduleAdmissions.add(admission);
+    void admission.finally(() => { inFlightScheduleAdmissions.delete(admission); });
     return;
   }
   // 回调缺失本身是持续故障：阈值 crossed 时同样要告警，不能把水印静默落库。
@@ -2091,7 +2747,80 @@ function applyCronRealign(updates: Array<{ id: string; nextRunAt: string }>): vo
   }
 }
 
+function settleInterruptedScheduleRun(task: ScheduledTask): void {
+  if (!task.lastRunId) return;
+  const runResult = markRuntimeRun(
+    task.id,
+    false,
+    'schedule run interrupted by daemon restart',
+    undefined,
+    task.lastRunId,
+  );
+  emitFailureAlertIfNeeded(runtimeTask(task.id) ?? task, runResult);
+}
+
+async function recoverDurableAdmissionRuns(): Promise<void> {
+  const inspect = durableScheduleGate?.inspectOccurrence;
+  if (!inspect || durableAdmissionRecoveryRunIds.size === 0) return;
+  for (const task of runtimeTasks()) {
+    const runId = task.lastRunId;
+    if (!runId || !durableAdmissionRecoveryRunIds.has(runId)) continue;
+    const larkAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+    if (!larkAppId) continue;
+    const observed = await inspect.call(durableScheduleGate, {
+      task, larkAppId, runId, ...(task.nextRunAt ? { plannedNextRunAt: task.nextRunAt } : {}),
+    });
+    if (observed.kind === 'terminated') {
+      mutateRuntimeTask(task.id, current => ({
+        ...current,
+        enabled: false,
+        disabledReason: 'once_completed',
+        lastRunId: undefined,
+        lastStatus: 'skipped',
+        nextRunAt: undefined,
+        untilDone: observed.untilDone,
+      }));
+      durableAdmissionRecoveryRunIds.delete(runId);
+      continue;
+    }
+    if (observed.kind === 'unavailable' || observed.kind === 'not_found') continue;
+    if (observed.kind === 'found' && observed.record.admittedAt) {
+      settleInterruptedScheduleRun(task);
+    } else {
+      // No dispatch could have preceded admitOccurrence. Roll back the local
+      // claim without consuming repeat/final failure state and re-observe the
+      // original occurrence (including its successor winner, when present).
+      mutateRuntimeTask(task.id, current => {
+        if (current.lastRunId !== runId || current.lastStatus !== 'running') return;
+        const released = releaseUntilDoneFinalRun(current, runId);
+        return {
+          ...released,
+          lastRunId: undefined,
+          lastStatus: 'skipped',
+          lastError: undefined,
+          deferredRun: undefined,
+          nextRunAt: observed.record.occurrenceRunAt ?? current.nextRunAt,
+        };
+      });
+    }
+    durableAdmissionRecoveryRunIds.delete(runId);
+  }
+}
+
 // ─── Public API ─────────────────────────────────────────────────────────────
+
+export function runSchedulerTickNow(): Promise<void> {
+  if (tickInFlight) return tickInFlight;
+  const run = (async () => {
+    await flushDurableScheduleSettlements();
+    await recoverDurableAdmissionRuns();
+    await tick();
+  })().finally(() => {
+    if (tickInFlight === run) tickInFlight = null;
+  });
+  tickInFlight = run;
+  return run;
+}
 
 export function startScheduler(): void {
   const startupTasks = runtimeTasks();
@@ -2122,16 +2851,26 @@ export function startScheduler(): void {
       continue;
     }
     if (task.lastStatus !== 'running') continue;
+    if (durableScheduleGate?.inspectOccurrence && task.lastRunId
+      && (finiteRepeatTimes(task) || isUntilDoneFinalRun(task, task.lastRunId))) {
+      durableAdmissionRecoveryRunIds.add(task.lastRunId);
+      continue;
+    }
     // 重启把在途任务对账为失败时，水印也可能在这一步跨过阈值——必须补发告警，
     // 否则 failureAlertSent 已落库而私信永不发出，此后持续真失败也不再 crossed。
-    const runResult = markRuntimeRun(
-      task.id,
-      false,
-      'schedule run interrupted by daemon restart',
-      undefined,
-      task.lastRunId,
-    );
-    emitFailureAlertIfNeeded(runtimeTask(task.id) ?? task, runResult);
+    settleInterruptedScheduleRun(task);
+  }
+  // The local task commit and shared settlement are separate durable writes.
+  // Re-publish recent terminal lifecycle state after a restart; exact runId
+  // lookup makes this idempotent and prevents peers from waiting forever.
+  for (const task of runtimeTasks()) {
+    if (task.untilDone && task.untilDone.status !== 'open') {
+      publishDurableUntilDoneTerminal(task, task.untilDone);
+    }
+    if (!task.lastRunId || !runHasTerminalOutcome(task, task.lastRunId)) continue;
+    publishDurableSettlement(task, task.lastRunId,
+      task.lastStatus === 'ok' ? 'ok' : task.lastStatus === 'skipped' ? 'skipped' : 'error',
+      { recovery: true });
   }
   const tasks = runtimeTasks();
   const enabled = tasks.filter(t => t.enabled);
@@ -2154,15 +2893,16 @@ export function startScheduler(): void {
   const startupNow = Date.now();
   applyCronRealign(planCronRealign(
     tasks,
-    t => taskBelongsToThisDaemon(t) && !!t.nextRunAt && new Date(t.nextRunAt).getTime() > startupNow,
+    t => taskBelongsToThisDaemon(t) && !(durableScheduleGate && finiteRepeatTimes(t))
+      && !!t.nextRunAt && new Date(t.nextRunAt).getTime() > startupNow,
   ));
   // Seed lastTickTz so the first tick doesn't redundantly re-align what we just did.
   lastTickTz = scheduleTimeZone();
 
   // Run first tick shortly after startup, then on interval
-  setTimeout(() => { tick().catch(err => logger.error(`[scheduler] tick error: ${err.message}`)); }, 5000);
+  setTimeout(() => { runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`)); }, 5000);
   tickTimer = setInterval(() => {
-    tick().catch(err => logger.error(`[scheduler] tick error: ${err.message}`));
+    runSchedulerTickNow().catch(err => logger.error(`[scheduler] tick error: ${err.message}`));
   }, TICK_INTERVAL_MS);
 }
 
@@ -2504,9 +3244,13 @@ export function enableTask(id: string): boolean {
   if (!task) return false;
   // A finished (done / expired) until-done task is closed for good.
   if (isUntilDoneClosed(task)) return false;
+  if (durableScheduleGate && finiteRepeatTimes(task)
+    && (task.repeat?.completed ?? 0) >= finiteRepeatTimes(task)!) return false;
   // Repeating resume must not move a pending manual request to a future tick.
   if (task.enabled && task.manualRunRequested) return true;
-  const next = untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
+  const next = durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt
+    ? task.nextRunAt
+    : untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
   if (!authorityStore) {
     scheduleStore.updateTask(id, {
       enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
@@ -2651,6 +3395,8 @@ export function completeTask(id: string, note?: string): {
   if (!outcome) return { ok: false, error: 'not_found' };
   if (!outcome.ok) return { ok: false, error: outcome.error };
   if (!outcome.replay) {
+    publishDurableUntilDoneTerminal(task, outcome.task.untilDone);
+    publishDurableSettlement(task, task.lastRunId, 'ok');
     if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) marked done`);
     dashboardEventBus.publish({
@@ -2732,8 +3478,10 @@ export function setMessageTrigger(
  * core/schedule-message-trigger.ts). Same claim as runNow — a paused task runs
  * once under a host-issued manual authorization and stays paused — with three
  * differences: the hourly limit / dedupe / one-slot queue are decided in the
- * same authority write as the claim; a run already in flight queues the
- * message instead of failing; and `nextRunAt` is left alone, so a message never
+ * same authority write as the claim; a run already in flight — including one
+ * whose dispatch settled while its turn is still queued or running in the
+ * model session (setScheduledTurnOpenProbe) — queues the message instead of
+ * failing; and `nextRunAt` is left alone, so a message never
  * moves the task's timed occurrence. Tasks whose settlement would consume or
  * re-plan the timed lifecycle (one-shot, finite repeat, until-done) cannot
  * carry a trigger and are refused here too (messageTriggerLifecycleConflict).
@@ -2764,6 +3512,8 @@ export function fireTaskByMessage(
   let decision: ReturnType<typeof decideMessageTrigger> | undefined;
   let ineligible: string | undefined;
   const effectiveAppId = authorityAppId(appId) ?? task.larkAppId ?? appId ?? '';
+  // Read outside the write: it looks at live sessions, not at the task row.
+  const turnOpen = taskTurnStillOpen(task);
   const claimed = mutateRuntimeTask(id, current => {
     if (!current.messageTrigger) return undefined;
     let state = current.messageTriggerState;
@@ -2785,7 +3535,7 @@ export function fireTaskByMessage(
     );
     if (ineligible) return input.drainPending ? { ...current, messageTriggerState: state } : undefined;
     const closingRetryAt = current.untilDone?.status === 'open' ? current.untilDone.finalRetryAt : undefined;
-    const running = current.lastStatus === 'running' || !!current.deferredRun
+    const running = current.lastStatus === 'running' || !!current.deferredRun || turnOpen
       || (!!closingRetryAt && Date.now() < Date.parse(closingRetryAt));
     // A queued message stays queued while the task is still busy.
     if (input.drainPending && running) return undefined;
@@ -2872,7 +3622,7 @@ export function runNow(id: string): { ok: boolean; error?: string } {
     lastRunAt: executionContext.startedAt,
     nextRunAt: next ?? undefined,
     lastRunId: executionContext.runId,
-  }) : undefined;
+  }, undefined, { allowDisabled: true }) : undefined;
   const claimedTask = legacyClaim
     ? (legacyClaim.ok ? legacyClaim.task : undefined)
     : mutateRuntimeTask(id, current => current.lastStatus === 'running'
@@ -2931,8 +3681,14 @@ export function setEnabled(id: string, enabled: boolean): { ok: boolean; error?:
     return { ok: true };
   }
   if (enabled && isUntilDoneClosed(task)) return { ok: false, error: 'schedule_until_done_closed' };
+  if (enabled && durableScheduleGate && finiteRepeatTimes(task)
+    && (task.repeat?.completed ?? 0) >= finiteRepeatTimes(task)!) {
+    return { ok: false, error: 'schedule_repeat_completed' };
+  }
   if (enabled) {
-    const next = untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
+    const next = durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt
+      ? task.nextRunAt
+      : untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
     if (!authorityStore) {
       scheduleStore.updateTask(id, {
         enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
