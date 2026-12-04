@@ -17,6 +17,7 @@ import {
   classifyTmuxProbeFailure,
   parseTmuxVersion,
   tmuxSupportsRemainOnExitFailed,
+  resolveTmuxStartupServerVersion,
   resolveTmuxVersionAtSessionBoundary,
   serverTmuxVersion,
   getTmuxVersionCached,
@@ -144,11 +145,39 @@ describe.skipIf(process.getuid === undefined)('selected live tmux server evidenc
 
   it('reads the version only from the exact selected socket', () => {
     mockedExecFileSync.mockReturnValue('3.5a\n');
-    expect(probeLiveTmuxServerVersion('selected')).toEqual({ major: 3, minor: 5 });
+    const observed = probeLiveTmuxServerVersion('selected');
+    expect(observed).toEqual({ socketPath: socket, version: { major: 3, minor: 5 } });
     expect(mockedExecFileSync.mock.calls[0]?.[1]).toEqual(['-S', socket, 'display-message', '-p', '#{version}']);
+    expect(resolveTmuxStartupServerVersion({ socketName: 'selected', observed, clientVersion: null }))
+      .toEqual({ major: 3, minor: 5 });
     expect(probeLiveTmuxServerVersion('other')).toBeNull();
     expect(probeLiveTmuxServerVersion()).toBeNull();
     expect(mockedExecFileSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('queries the witnessed relay socket even when the default server is modern', async () => {
+    const defaultSocket = join(root, `tmux-${process.getuid!()}`, 'default');
+    const defaultListener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      defaultListener.once('error', reject);
+      defaultListener.listen(defaultSocket, resolve);
+    });
+    try {
+      mockedExecFileSync.mockReturnValueOnce('3.5a\n').mockReturnValueOnce('3.1c\n');
+      const observed = probeLiveTmuxServerVersion();
+      expect(observed).toEqual({ socketPath: defaultSocket, version: { major: 3, minor: 5 } });
+      const version = resolveTmuxStartupServerVersion({
+        exactSocketPath: socket, observed, clientVersion: { major: 3, minor: 5 },
+      });
+      expect(version).toEqual({ major: 3, minor: 1 });
+      expect(tmuxSupportsRemainOnExitFailed(version)).toBe(false);
+      expect(mockedExecFileSync.mock.calls.map(call => call[1])).toEqual([
+        ['-S', defaultSocket, 'display-message', '-p', '#{version}'],
+        ['-S', socket, 'display-message', '-p', '#{version}'],
+      ]);
+    } finally {
+      await new Promise<void>(resolve => defaultListener.close(() => resolve()));
+    }
   });
 
   it.each(['', '3.1c', 'warning from a wrapper mentioning 3.5'])('rejects a non-modern version reply %j', (reply) => {

@@ -105,7 +105,7 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `model` | Model passed to the CLI at launch (e.g. `claude --model opus`); empty means the CLI's own default. Several bots on the same CLI can run different models. It is read every time a session starts or resumes, so after a change, existing sessions without a per-group model pick up the new model on their next resume |
 | `customModels` | Up to 50 extra model IDs for the Feishu pickers in `/models`, `/models default`, `/botconfig`, and the reply-card model menu. For example, `["gateway/model-v2:1"]`. IDs are case-sensitive, start with an ASCII letter or digit, support `.`, `_`, `:`, `/`, and `-`, and are limited to 64 characters. List models your CLI or gateway accepts |
 | `customModelsOnly` | Set to `true` to offer only `customModels` in these Feishu pickers for the bot's configured runtime. An empty list offers no named models. The default is to add `customModels` to the runtime catalog. Your CLI or gateway still validates which models it can run |
-| `reasoningEffort` | Default reasoning effort for new sessions: `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. Supported CLIs: Claude Code, Codex, Codex App, TraeX, Grok, Kimi, ZCode, Doubao, `remote-runner`. Checked against the CLI and model; unsupported combinations are ignored. For example, Kimi only applies with model `kimi-code/k3` or `kimi-code/k3-256k`, and only has `low` / `high` / `max`; Claude's Haiku models take no reasoning effort |
+| `reasoningEffort` | Default reasoning effort for new sessions: `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. Supported CLIs: Claude Code, Codex, Codex App, TraeX, Grok, Kimi, ZCode, Doubao, CodeBuddy Code, `remote-runner`. Checked against the CLI and model; unsupported combinations are ignored. For example, Kimi only applies with model `kimi-code/k3` or `kimi-code/k3-256k`, and only has `low` / `high` / `max`; Claude's Haiku models take no reasoning effort |
 | `groupDefaultModels` | Per-group default model for new topics; Codex and Claude Code for now. See [Per-group default model](#group-default-models) below |
 | `serviceTier` | Codex only: speed tier for new sessions, `default` / `priority` / `ultrafast`. Empty keeps Codex's own setting |
 | `codexProfile` | Codex only: Codex config profile name; the Dashboard can scan and list them |
@@ -743,7 +743,8 @@ Off by default. Only an explicit `"enabled": true` runs `optionsCommand` and pos
   "enabled": true,
   "optionsCommand": "python3 /opt/session_tag.py options",
   "submitCommand": "python3 /opt/session_tag.py submit",
-  "timeoutMs": 5000
+  "timeoutMs": 5000,
+  "relatedTopicsHint": true
 }
 ```
 
@@ -779,6 +780,8 @@ Example options output:
 Inside a session, `botmux tag get` reads the live metadata and `botmux tag get --json` prints JSON. The CLI launch environment also exposes `BOTMUX_SESSION_TAG_PATH` as a JSON array such as `["proj-a","proj-a-cache"]`. It follows the snapshot on the next CLI launch, is absent with no selection, and is cleared by `promptInjection: "none"`.
 
 The topic index also synchronizes this selection path. `botmux topic search --tag proj-a` without keywords lists topics under `proj-a` and its child paths, most recently active first. Add `--exact-tag` for a full-path match only, or `--exclude-anchor <anchor>` to omit the current topic. Keywords and the existing `--since`, `--until`, `--bot`, `--limit`, and `--format` options can be combined with tag filtering. Visibility filtering still applies first; tags never widen it.
+
+The related-topic catalog is off by default. Both `"enabled": true` and `"relatedTopicsHint": true` must be explicit before botmux offers it once on a new session's opening turn, or on the turn after a tag is first set or changed. The catalog has at most 5 items and 1200 characters. It contains only title, anchor, open/closed status, and last-active time—never historical message bodies. Details are fetched on demand with `botmux topic show` or `botmux topic search`. Core blocks such as whiteboards, senders, and mentions take priority; the catalog sheds items and then disappears entirely when space is tight. Zero prompt injection, meeting-receiver sessions, and invisible permission domains are always skipped. Whether or not personal-assistant mode is enabled, a private session with `assistantOwnerOpenId` is visible only to a current session owned by the same owner. Personal-assistant mode additionally requires that owner on the current session and limits results to topics with the same `assistantOwnerOpenId`. The switch is also available in Dashboard under Bot Config → Cards → Session attribution tag card (the "Related-topics catalog hint" row below the command and timeout settings); it stays disabled until the master tag-card switch above is enabled. It can also be set directly in `bots.json`.
 
 ## Proactive start
 

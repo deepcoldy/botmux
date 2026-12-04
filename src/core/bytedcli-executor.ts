@@ -60,7 +60,26 @@ export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly str
     }
   }
   text = maskCredentialShapes(text)
-    .replace(/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, '[REDACTED]')
+    .replace(/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*){2,}/g, run => {
+      // Dotted Duty names, PSMs and account names are also base64url-shaped.
+      // Scan every segment so a dotted prefix cannot hide a token. JWS uses
+      // three segments; encrypted JWTs use five (possibly an empty key).
+      const parts = run.split('.'), output: string[] = [];
+      const object = (part: string | undefined): Record<string, unknown> | undefined => {
+        try {
+          const value = JSON.parse(Buffer.from(part ?? '', 'base64url').toString('utf8'));
+          return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+        } catch { return undefined; }
+      };
+      for (let i = 0; i < parts.length;) {
+        const header = object(parts[i]);
+        const size = header && typeof header.alg === 'string' ? (typeof header.enc === 'string' ? 5 : 3)
+          : header && object(parts[i + 1]) ? 3 : 0;
+        if (size && i + size <= parts.length) { output.push('[REDACTED]'); i += size; }
+        else output.push(parts[i++]!);
+      }
+      return output.join('.');
+    })
     .replace(/((?:"|\b)(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|jwt|authorization|cookie|client[_-]?secret|secret[_-]?access[_-]?key|device[_-]?code|authorize[_-]?url)(?:"\s*:|\s*[:=])\s*)(?:"(?:\\.|[^"\\])*"|[^\s,;}]+)/gi, '$1"[REDACTED]"')
     .replace(/\bBearer\s+[^\s"',;}]+/gi, 'Bearer [REDACTED]');
   return Buffer.from(text, 'utf8');

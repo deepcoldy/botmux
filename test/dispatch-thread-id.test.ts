@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
-import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
+import { parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
 import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
 import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
@@ -16,6 +16,7 @@ import { createDispatchReportBinding, hasVerifiedDispatchReportBindingForCaller,
   resolveVerifiedDispatchReportTarget } from '../src/core/dispatch-report-binding.js';
 import { isTrustedVcMeetingHostRelayParent } from '../src/services/vc-meeting-send-policy.js';
 import { resolveReportRelayFallbackTarget } from '../src/core/report-session-relay.js';
+import { isDutyTurn } from '../src/utils/duty-turn.js';
 
 function extract(path: string, names: string[]): string {
   const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
@@ -123,9 +124,9 @@ function harness(mode: Mode, options: {
   });
   const state = {
     randomUUID,
-    parseDispatchArgs, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
+    parseDispatchArgs, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
-    isSilentMessageListenerSession, messageListenerSendBlocked,
+    isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
     isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
     resolveSessionContext: () => options.freshTurnId
       ? { sessionId: 'source', turnId: options.freshTurnId }

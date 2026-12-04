@@ -91,7 +91,9 @@
 | 字段 | 说明 |
 |------|------|
 | `larkAppId` | 飞书应用的 App ID |
-| `larkAppSecret` | 飞书应用的 App Secret |
+| `larkAppSecret` | 飞书应用的 App Secret；如果配置了 `clientAssertion`，可以省略 |
+
+也可以使用 TSP / clientAssertion 替代 App Secret。详见 [Lark 机器人使用 TSP / clientAssertion 接入](/lark-tsp-client-assertion)。
 
 可选的 `brand` 说明这个应用属于哪个平台：`feishu`（默认，中国版飞书）或 `lark`（国际版 Lark）。接口地址、授权链接都按它来。`botmux setup` 会自动识别并写入；一个 bot 绑定一个租户，要换平台就重新配一个 bot。
 
@@ -105,7 +107,7 @@
 | `model` | 启动 CLI 用的模型名（比如 `claude --model opus`）；不填就用 CLI 自己的默认值。同一种 CLI 的多个 bot 可以跑不同模型。每次启动或恢复会话时都按当前配置取值，所以改完后，没设群级模型的老会话下次恢复时也会用新模型 |
 | `customModels` | 飞书模型选择器中的额外候选，最多 50 个，例如 `["gateway/model-v2:1"]`。按配置顺序置于目录前，适用于 `/models`、`/models default`、`/botconfig` 和普通回复卡中的模型菜单。ID 区分大小写，最长 64 字符，以 ASCII 字母或数字开头，可包含 `.`、`_`、`:`、`/`、`-`。模型须受当前 CLI 或网关支持 |
 | `customModelsOnly` | 设为 `true` 后，上述飞书菜单只展示当前 Bot 运行时配置的 `customModels`。列表为空时没有具体模型可选。默认将 `customModels` 添加到运行时目录。实际可调用的模型仍由 CLI 或网关校验 |
-| `reasoningEffort` | 新会话默认的思考强度，取值 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。支持的 CLI：Claude Code、Codex、Codex App、TraeX、Grok、Kimi、ZCode、Doubao、`remote-runner`。会按 CLI 和模型的能力校验，不支持的组合会被忽略。例如 Kimi 只在模型是 `kimi-code/k3` 或 `kimi-code/k3-256k` 时生效，且只有 `low` / `high` / `max` 三档；Claude 的 Haiku 模型不支持思考强度 |
+| `reasoningEffort` | 新会话默认的思考强度，取值 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。支持的 CLI：Claude Code、Codex、Codex App、TraeX、Grok、Kimi、ZCode、Doubao、CodeBuddy Code、`remote-runner`。会按 CLI 和模型的能力校验，不支持的组合会被忽略。例如 Kimi 只在模型是 `kimi-code/k3` 或 `kimi-code/k3-256k` 时生效，且只有 `low` / `high` / `max` 三档；Claude 的 Haiku 模型不支持思考强度 |
 | `groupDefaultModels` | 按群设置新话题的默认模型，目前支持 Codex 和 Claude Code。见下方[群级新话题默认模型](#group-default-models) |
 | `serviceTier` | 仅 Codex：新会话的速度档位 `default` / `priority` / `ultrafast`；不填沿用 Codex 自己的配置 |
 | `codexProfile` | 仅 Codex：使用的 Codex 配置 profile 名，可在 Dashboard 扫描选择 |
@@ -754,7 +756,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
   "enabled": true,
   "optionsCommand": "python3 /opt/session_tag.py options",
   "submitCommand": "python3 /opt/session_tag.py submit",
-  "timeoutMs": 5000
+  "timeoutMs": 5000,
+  "relatedTopicsHint": true
 }
 ```
 
@@ -790,6 +793,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 会话内可运行 `botmux tag get` 查看实时只读结果，或 `botmux tag get --json` 取 JSON。CLI 启动环境另有 `BOTMUX_SESSION_TAG_PATH`，值是选择路径的 JSON 数组，例如 `["proj-a","proj-a-cache"]`；它在下一次 CLI 启动时按快照更新，没有选择时不设置，`promptInjection: "none"` 时清空。
 
 已建立的话题索引会同步这个选择路径。`botmux topic search --tag proj-a` 不带关键词时按最近活跃时间列出 `proj-a` 及其子路径下的话题；加 `--exact-tag` 只保留完整路径完全相同的话题，加 `--exclude-anchor <anchor>` 排除当前话题。也可以同时提供正文关键词以及 `--since`、`--until`、`--bot`、`--limit`、`--format`。权限域过滤仍然先生效，标签不会扩大可见范围。
+
+关联话题目录提示默认关闭。只有同时显式设置 `"enabled": true` 和 `"relatedTopicsHint": true`，才会在新会话首轮或标签首次设置、变更后的下一轮尝试注入一次。目录最多 5 条、整块最多 1200 字，只含标题、anchor、open/closed 状态和最近活跃时间，不含历史正文；需要详情时再按提示运行 `botmux topic show` 或 `botmux topic search`。它低于白板、发送者、提及等核心块的优先级，空间不足会先减条数再整块省略。`promptInjection: "none"`、会议接收会话和不可见权限域一律跳过；无论是否开启个人助理模式，带 `assistantOwnerOpenId` 的私有会话都只对相同 owner 的当前会话可见，个人助理模式还要求当前会话必须有 owner，并只查同一 `assistantOwnerOpenId` 的话题。该开关在 Dashboard「Bot 配置 → 消息卡片 → 会话归属标签卡」Section 内（命令与超时下方的「关联话题目录提示」），需先启用上方的标签卡总开关；也可以直接在 `bots.json` 配置。
 
 ## 主动开工
 

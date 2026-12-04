@@ -1,3 +1,6 @@
+import { parseBotSteerDirective } from './bot-steer-directive.js';
+import { isHistoryInput } from '../utils/duty-steering.js';
+import { isDutyTurn, privateHistoryDeliveryContext } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { config } from '../config.js';
@@ -56,7 +59,7 @@ import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSessio
 import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
-import type { CliTurnPayload } from '../types.js';
+import type { CliTurnPayload, LarkAttachment } from '../types.js';
 import { withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
@@ -83,6 +86,10 @@ export interface TriggerSessionDeps {
  * public TriggerRequest schema: an untrusted connector must not choose a turn
  * identity that participates in durable delivery reconciliation. */
 export interface TriggerSessionInternalOptions {
+  /** Text entered by the authenticated operator, delivered as native user input. */
+  operatorMessage?: string;
+  operatorAttachments?: LarkAttachment[];
+  operatorCorrection?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -116,6 +123,11 @@ export interface TriggerSessionInternalOptions {
    *  accepting it — after `beforeDispatch` ran, so its caller can undo what
    *  it prepared for a turn that provably never reached the worker. */
   onDispatchRefused?: () => void;
+  /** A private duty caller stops waiting at its response budget, but the worker
+   *  turn remains authoritative. These trusted in-process sinks persist the
+   *  eventual outcome without reopening IM delivery. */
+  onLateFinalOutput?: (text: string) => void;
+  onLateFailure?: (error: Error) => void;
 }
 
 function triggerTitle(req: TriggerRequest): string {
@@ -880,32 +892,73 @@ function waitForSessionFinalOutput(
   timeoutMs: number,
   buildCompletedResponse: (text: string) => TriggerResponse,
   dispatchTurn: () => void,
+  onLateFinalOutput?: (text: string) => void,
+  onLateFailure?: (error: Error) => void,
 ): Promise<TriggerResponse> {
   ds.pendingWaitPromises ??= new Map();
   return new Promise<TriggerResponse>((resolve) => {
-    const timer = setTimeout(() => {
-      ds.pendingWaitPromises?.delete(triggerId);
-      resolve({ ok: false, triggerId, errorCode: 'wait_timeout', error: `wait timeout after ${timeoutMs}ms` });
-    }, timeoutMs);
-    ds.pendingWaitPromises!.set(triggerId, {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const drop = () => {
+      if (ds.pendingWaitPromises?.get(triggerId) === waiter) ds.pendingWaitPromises.delete(triggerId);
+    };
+    const waiter: NonNullable<DaemonSession['pendingWaitPromises']> extends Map<string, infer W> ? W : never = {
       createdAt: Date.now(),
+      started: false,
       resolve: (text: string) => {
-        clearTimeout(timer);
-        ds.pendingWaitPromises?.delete(triggerId);
+        settled = true;
+        if (timer) clearTimeout(timer);
+        drop();
         resolve(buildCompletedResponse(text));
       },
       reject: (err: Error) => {
-        clearTimeout(timer);
-        ds.pendingWaitPromises?.delete(triggerId);
+        settled = true;
+        if (timer) clearTimeout(timer);
+        drop();
         resolve({ ok: false, triggerId, errorCode: 'trigger_failed', error: err.message });
       },
-    });
+    };
+    const onTimeout = () => {
+      if (settled) return;
+      if (onLateFinalOutput || onLateFailure) {
+        // Keep the exact duty-turn sink alive after the synchronous caller has
+        // gone. A final/failure must persist before the worker IPC is acked;
+        // throwing leaves this expired waiter available for a replay.
+        waiter.expired = true;
+        waiter.resolve = (text: string) => {
+          onLateFinalOutput?.(text);
+          settled = true;
+          drop();
+        };
+        waiter.reject = (error: Error) => {
+          onLateFailure?.(error);
+          settled = true;
+          drop();
+        };
+      } else {
+        settled = true;
+        drop();
+      }
+      resolve({ ok: false, triggerId, errorCode: 'wait_timeout', error: `wait timeout after ${timeoutMs}ms` });
+    };
+    waiter.start = () => {
+      if (settled || waiter.started) return;
+      waiter.started = true;
+      waiter.createdAt = Date.now();
+      timer = setTimeout(onTimeout, timeoutMs);
+    };
+    ds.pendingWaitPromises!.set(triggerId, waiter);
     try {
       if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'wait' });
+      // Private duty turns can sit behind a long ordinary turn. Only their
+      // worker-start signal consumes the response budget; other HTTP waits keep
+      // the legacy admission-based timing unchanged.
+      if (!isDutyTurn(triggerId) || (!onLateFinalOutput && !onLateFailure)) waiter.start();
       dispatchTurn();
     } catch (err) {
-      clearTimeout(timer);
-      ds.pendingWaitPromises?.delete(triggerId);
+      settled = true;
+      if (timer) clearTimeout(timer);
+      drop();
       resolve({
         ok: false,
         triggerId,
@@ -1010,6 +1063,7 @@ function buildExistingSessionContent(
   turnId: string,
   owner?: ResolvedSender,
   rootMessageId?: string,
+  attachments?: LarkAttachment[],
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -1022,6 +1076,7 @@ function buildExistingSessionContent(
     chatId,
     whiteboardId: ds.session.whiteboardId,
     codexAppText,
+    attachments,
     codexAppApplicationContext,
     // Only data enters untrusted structured context; connector-owner task and
     // HTTP response directives are carried separately at application priority.
@@ -1038,7 +1093,7 @@ function buildExistingSessionContent(
 }
 
 function stageTriggerReadModel(ds: DaemonSession, req: TriggerRequest, turnId: string, owner?: ResolvedSender, rootMessageId?: string): void {
-  if (ds.session.status === 'closed') return;
+  if (ds.session.status === 'closed' || isDutyTurn(turnId)) return;
   try {
     stageSessionTurnInbound(config.session.dataDir, ds.session.sessionId, turnId, {
       via: req.actor === 'owner' ? 'owner_actor' : 'trigger',
@@ -1274,22 +1329,36 @@ async function dispatchSessionTurn(
   }
 
   const dryRun = !!req.options?.dryRun;
+  const dutyTurn = isDutyTurn(triggerId);
+  const privateHistory = ownerActor && dutyTurn;
+  // Only the authenticated dashboard marks a private turn as a queued
+  // correction. The directive is for Botmux and never part of the prompt.
+  const operatorCorrection = dutyTurn && req.instruction && internal?.operatorCorrection === true
+    ? parseBotSteerDirective(req.instruction) : undefined;
+  const operatorInstruction = operatorCorrection?.requested ? operatorCorrection.content : req.instruction;
+  const eventRequest = operatorCorrection?.requested ? { ...req, instruction: operatorInstruction } : req;
+  const correctionContext = operatorCorrection?.requested
+    ? '\nUse the operator’s correction below to continue the same task. Apply it to the work already done.' : '';
+  const privateHistoryContext = privateHistory
+    ? '<botmux_http_response_mode>' + privateHistoryDeliveryContext(triggerId) + correctionContext + '</botmux_http_response_mode>'
+    : '';
   const promptForSession = (target?: DaemonSession) => {
-    if (hostInstructionOnly) return req.instruction!;
+    if (privateHistoryContext) return privateHistoryContext + '\n\n' + operatorInstruction;
+    if (hostInstructionOnly) return operatorInstruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
-      return buildZeroInjectionTriggerPrompt(req);
+      return buildZeroInjectionTriggerPrompt(eventRequest);
     }
-    return buildUntrustedEventPrompt(req, triggerId);
+    return buildUntrustedEventPrompt(eventRequest, triggerId);
   };
   const prompt = promptForSession();
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
   const hasExplicitTopicMessage = typeof req.presentation?.topicMessage === 'string'
     && req.presentation.topicMessage.trim().length > 0;
-  const codexAppText = hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId);
+  const codexAppText = internal?.operatorMessage ?? (privateHistoryContext ? operatorInstruction! : hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId));
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = hostInstructionOnly ? { application: '', message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
+  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(eventRequest, triggerId);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──
@@ -1772,7 +1841,7 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot,
+        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
@@ -2001,7 +2070,9 @@ async function dispatchSessionTurn(
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
                 ...(owner ? { trustedCaller: content.trustedCaller } : {}),
-                ...(runAs !== undefined ? { queueAfterActiveTurn: true as const } : {}),
+                ...(runAs !== undefined || operatorCorrection?.requested || (privateHistory && !steerRequested
+                  && (!isHistoryInput(triggerId) || (target.session.cliLaunchSnapshot?.cliId ?? target.session.cliId) !== 'codex-app'))
+                  ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
                 ...(steerRequested ? { codexAppSteerable: true as const } : {}),
               });
@@ -2012,6 +2083,8 @@ async function dispatchSessionTurn(
               throw err;
             }
           },
+          internal?.onLateFinalOutput,
+          internal?.onLateFailure,
         );
       }
 
@@ -2180,6 +2253,8 @@ async function dispatchSessionTurn(
             throw err;
           }
         },
+        internal?.onLateFinalOutput,
+        internal?.onLateFailure,
       );
     }
 
@@ -2831,6 +2906,8 @@ async function dispatchSessionTurn(
           throw err;
         }
       },
+      internal?.onLateFinalOutput,
+      internal?.onLateFailure,
     );
     if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)) {
       await abortUnstartedNewSharedSession();

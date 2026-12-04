@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 // Build a self-contained botmux single-file executable with `bun build --compile`.
 // RUN WITH BUN (uses the programmatic Bun.build API + a build plugin):
-//   bun scripts/build-bun-binary.mjs [--target bun-linux-x64] [--out <path>] [--all] [--experimental-code-splitting]
+//   bun scripts/build-bun-binary.mjs [--target bun-linux-x64] [--out <path>] [--all]
+//     [--experimental-code-splitting] [--experimental-native-status-relay <elf>]
 //
 // WHY: botmux ships on npm and needs a specific Node runtime on PATH. Users with
 // two Node versions installed end up with two competing global `botmux` installs
@@ -29,6 +30,7 @@
 // daemon is Unix-only (PTY/tmux/pm2).
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -64,15 +66,20 @@ const RELEASE_TARGETS = [
 ];
 
 function parseArgs(argv) {
-  const args = { target: undefined, out: undefined, all: false, splitting: false };
+  const args = { target: undefined, out: undefined, nativeStatusRelayPath: undefined, all: false, splitting: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--all') args.all = true;
     else if (a === '--experimental-code-splitting') args.splitting = true;
     else if (a === '--target') args.target = argv[++i];
     else if (a === '--out') args.out = argv[++i];
-    else throw new Error(`unknown arg: ${a}`);
+    else if (a === '--experimental-native-status-relay') {
+      const path = argv[++i];
+      if (!path || path.startsWith('--')) throw new Error('Missing native relay ELF path');
+      args.nativeStatusRelayPath = resolve(path);
+    } else throw new Error(`unknown arg: ${a}`);
   }
+  if (args.all && args.nativeStatusRelayPath) throw new Error('Native relay experiments require a single native Linux/glibc build');
   return args;
 }
 
@@ -260,7 +267,7 @@ function makeLazyLarkSdkPlugin() {
   };
 }
 
-async function buildOne({ target, out, splitting }) {
+async function buildOne({ target, out, nativeStatusRelayPath, splitting }) {
   const { platform, arch } = targetToPlatformArch(target);
   // Checked FIRST: compiling from dist/ is a hard prerequisite, and
   // resolveCanvasSkiaNative below may download a ~30 MB tarball for the target —
@@ -273,6 +280,19 @@ async function buildOne({ target, out, splitting }) {
 
   const libc = platform === 'linux' && target ? (target.includes('-musl') ? 'musl' : 'glibc') : null;
   const { ptyNode, spawnHelper } = resolveNodePtyNative(platform, arch, libc);
+  let nativeStatusRelay;
+  if (nativeStatusRelayPath) {
+    if (platform !== 'linux' || process.platform !== 'linux' || arch !== process.arch
+      || !['x64', 'arm64'].includes(arch) || (libc ?? nativeLibc(ptyNode)) !== 'glibc') {
+      throw new Error('Native relay experiments require a matching Linux/glibc host and target');
+    }
+    const image = readFileSync(nativeStatusRelayPath);
+    if (image.length < 64 || image.length > 256 * 1024 || image.readUInt32BE(0) !== 0x7f454c46
+      || image[4] !== 2 || image[5] !== 1 || image.readUInt16LE(18) !== (arch === 'arm64' ? 183 : 62)) {
+      throw new Error('Invalid or mismatched native relay ELF');
+    }
+    nativeStatusRelay = { path: nativeStatusRelayPath, sha256: createHash('sha256').update(image).digest('hex') };
+  }
   const skiaNode = await resolveCanvasSkiaNative(platform, arch, libc ?? (platform === 'linux' ? nativeLibc(ptyNode) : null));
 
   const outDir = join(REPO_ROOT, 'dist-bin', splitting ? 'split' : '');
@@ -297,7 +317,7 @@ async function buildOne({ target, out, splitting }) {
     // this compiled path needs the constant.
     define: { 'process.env.BOTMUX_BAKED_VERSION': JSON.stringify(baked),
       '__BOTMUX_RUNTIME_BUILD_ID__': JSON.stringify(runtimeBuildId) },
-    plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode }), makeLazyLarkSdkPlugin()],
+    plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode, nativeStatusRelay }), makeLazyLarkSdkPlugin()],
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);
