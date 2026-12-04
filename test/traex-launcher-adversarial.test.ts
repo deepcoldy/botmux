@@ -578,6 +578,40 @@ describe('TraeX lease lifecycle', () => {
     return { promise, resolve, reject };
   }
 
+  // Attach a plain rejection observer before driving the rejection. Besides
+  // preventing an unhandled rejection, this works on Bun where creating an
+  // expect(...).rejects matcher for an already-pending fake-timer operation can
+  // itself wait indefinitely. A fulfilled operation still fails this observer.
+  function observeRejection(promise: Promise<unknown>, message: string): Promise<void> {
+    return promise.then(
+      () => { throw new Error(`expected rejection containing: ${message}`); },
+      error => {
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain(message);
+      },
+    );
+  }
+
+  // Vitest's async timer helpers drain the whole microtask queue, while the
+  // Bun shim drains one turn. Pump explicit turns at each observation point so
+  // these tests assert the same production state on both runners.
+  async function flushMicrotasks(turns = 32): Promise<void> {
+    for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+  }
+  async function advanceTimersAndFlush(ms: number): Promise<void> {
+    // Bun advances its clock BEFORE flushing promises already queued by the
+    // operation under test. Flush first so a backoff scheduled by those
+    // promises is visible to this advance, then flush its continuation too.
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(ms);
+    await flushMicrotasks();
+  }
+  async function pumpTimersAndFlush(ms: number, step = 50): Promise<void> {
+    for (let elapsed = 0; elapsed < ms; elapsed += step) {
+      await advanceTimersAndFlush(Math.min(step, ms - elapsed));
+    }
+  }
+
   function pendingHashHarness(platform: 'linux' | 'darwin' = 'linux') {
     const hash = deferred<{ comboKey: string } | undefined>();
     const events: string[] = [];
@@ -675,13 +709,13 @@ describe('TraeX lease lifecycle', () => {
         h.attach(123);
         let finished = false;
         const shutdown = h.shutdown().then(() => { finished = true; });
-        await vi.advanceTimersByTimeAsync(0);
+        await flushMicrotasks();
         expect(finished).toBe(false);
         expect(h.lease.release).not.toHaveBeenCalled();
         expect(h.lease.markRunning).not.toHaveBeenCalled();
 
         pidWrite.resolve();
-        await vi.advanceTimersByTimeAsync(0);
+        await flushMicrotasks();
         expect(finished).toBe(true);
         await shutdown;
         expect(h.events).toEqual(['unknown:123', 'release:123']);
@@ -690,7 +724,7 @@ describe('TraeX lease lifecycle', () => {
         expect(h.lease.abandon).not.toHaveBeenCalled();
 
         h.hash.resolve({ comboKey: 'late-proof' });
-        await vi.advanceTimersByTimeAsync(20_000);
+        await advanceTimersAndFlush(20_000);
         expect(h.scope.traexContentKeyInFlight.size).toBe(0);
         expect(h.lease.markRunning).not.toHaveBeenCalled();
         expect(h.lease.release).toHaveBeenCalledTimes(1);
@@ -702,24 +736,53 @@ describe('TraeX lease lifecycle', () => {
     },
   );
 
-  it('does not append a content write while release is still pending', async () => {
+  it('persists a content proof arriving during a pending release and retries with it', async () => {
+    // P2 regression: the capture subscriber must not drop the proof just because
+    // settlement has started. The late write extends the chain, the drain
+    // snapshot fence goes stale, the in-flight release aborts, and the 5s
+    // retry drains the content write before releasing the current generation.
     vi.useFakeTimers();
     try {
       const h = pendingHashHarness();
-      const release = deferred();
-      h.lease.release.mockImplementation(() => release.promise);
+      const attemptCommit = deferred();
+      let firstFence: TraexReleaseFence | undefined;
+      h.lease.release.mockImplementationOnce(async (fence?: TraexReleaseFence) => {
+        firstFence = fence;
+        await attemptCommit.promise;
+        if (fence?.isCurrent?.() === false) throw new Error('attachment changed');
+        fence?.onReleased?.();
+      });
       h.attach(123);
       const settling = h.scope.settleTraexSpawnLease(h.context);
-      await vi.advanceTimersByTimeAsync(0);
+      const rejection = observeRejection(settling, 'attachment changed');
+      await flushMicrotasks();
       expect(h.lease.markUnknown).toHaveBeenCalledExactlyOnceWith(123, 'birth-123');
       expect(h.lease.release).toHaveBeenCalledTimes(1);
+      expect(firstFence?.isCurrent?.()).toBe(true);
+
+      // Content hash completes while the first release is still in flight.
       h.hash.resolve({ comboKey: 'proof-during-release' });
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
+      expect(h.lease.markRunning).toHaveBeenCalledExactlyOnceWith(
+        123, 'birth-123', { comboKey: 'proof-during-release' },
+      );
+      // Extending the write chain invalidates the drain snapshot fence.
+      expect(firstFence?.isCurrent?.()).toBe(false);
+
+      attemptCommit.resolve();
+      await rejection;
       expect(h.context.settled).toBe(false);
-      expect(h.lease.markRunning).not.toHaveBeenCalled();
-      release.resolve();
-      await settling;
+      expect(h.context.attachmentsRetired).not.toBe(true);
+
+      // The scheduled retry drains the content write and releases once.
+      await advanceTimersAndFlush(5_000);
+      expect(h.events).toEqual(['unknown:123', 'running:123', 'release:123']);
+      expect(h.lease.release).toHaveBeenCalledTimes(2);
       expect(h.context.settled).toBe(true);
+      expect(h.context.attachmentsRetired).toBe(true);
+      await advanceTimersAndFlush(20_000);
+      expect(h.lease.release).toHaveBeenCalledTimes(2);
+      expect(h.lease.heartbeat).not.toHaveBeenCalled();
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -739,7 +802,7 @@ describe('TraeX lease lifecycle', () => {
       expect(h.scope.pendingTraexSpawnAbandon).toBeUndefined();
       expect(h.context.settled).toBe(false);
       h.hash.resolve({ comboKey: 'proof-after-cancellation' });
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       expect(h.lease.markRunning).toHaveBeenCalledExactlyOnceWith(
         123, 'birth-123', { comboKey: 'proof-after-cancellation' },
       );
@@ -761,8 +824,8 @@ describe('TraeX lease lifecycle', () => {
       h.lease.markRunning.mockImplementation(async () => { await backfillWrite.promise; });
       h.attach(123);
       const failed = h.scope.settleTraexSpawnLease(h.context);
-      const rejection = expect(failed).rejects.toThrow('release EIO');
-      await vi.advanceTimersByTimeAsync(0);
+      const rejection = observeRejection(failed, 'release EIO');
+      await flushMicrotasks();
       expect(h.persistedPid()).toBe(123);
       firstRelease.reject(new Error('release EIO'));
       await rejection;
@@ -771,18 +834,18 @@ describe('TraeX lease lifecycle', () => {
       // Completion in the retry gap is admitted, and shutdown then waits for
       // that write. The scheduled retry must join, not release concurrently.
       h.hash.resolve({ comboKey: 'late-proof' });
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       expect(h.lease.markRunning).toHaveBeenCalledTimes(1);
       const shutdown = h.shutdown();
-      await vi.advanceTimersByTimeAsync(5_000);
+      await advanceTimersAndFlush(5_000);
       expect(h.lease.release).toHaveBeenCalledTimes(1);
       expect(h.context.settled).toBe(false);
       backfillWrite.resolve();
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       await shutdown;
       expect(h.lease.release).toHaveBeenCalledTimes(2);
       expect(h.context.settled).toBe(true);
-      await vi.advanceTimersByTimeAsync(20_000);
+      await advanceTimersAndFlush(20_000);
       expect(h.lease.release).toHaveBeenCalledTimes(2);
       expect(h.lease.heartbeat).not.toHaveBeenCalled();
     } finally {
@@ -802,18 +865,18 @@ describe('TraeX lease lifecycle', () => {
       h.lease.release.mockImplementation(async () => { releasedPids.push(h.persistedPid()); });
       h.attach(200);
       await h.shutdown();
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       expect(h.context.cliPid).toBe(200);
       expect(releasedPids).not.toContain(100);
       expect(h.context.settled && h.persistedPid() !== 200).toBe(false);
       // Once the transient fault clears, a retry must persist the selected
       // leaf before releasing, not simply swallow the old rejected promise.
-      await vi.advanceTimersByTimeAsync(5_000);
+      await advanceTimersAndFlush(5_000);
       expect(h.persistedPid()).toBe(200);
       expect(releasedPids).toEqual([200]);
       expect(h.context.settled).toBe(true);
       h.hash.resolve({ comboKey: 'late-proof' });
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       expect(h.lease.markRunning).not.toHaveBeenCalled();
     } finally {
       vi.clearAllTimers();
@@ -833,16 +896,16 @@ describe('TraeX lease lifecycle', () => {
         await persist(pid, birth);
       });
       h.attach(100);
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       const settling = h.scope.settleTraexSpawnLease(h.context);
       h.attach(200); // e.g. a queued leaf resolver before the backend is replaced
       firstWrite.resolve();
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       expect(h.persistedPid()).toBe(100);
       expect(h.context.cliPid).toBe(200);
       expect(h.lease.release).not.toHaveBeenCalled();
       secondWrite.resolve();
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       await settling;
       expect(h.events).toEqual(['unknown:100', 'unknown:200', 'release:200']);
       expect(h.context.settled).toBe(true);
@@ -866,11 +929,11 @@ describe('TraeX lease lifecycle', () => {
       });
       h.attach(100);
       const settling = h.scope.settleTraexSpawnLease(h.context);
-      const rejection = expect(settling).rejects.toThrow('attachment changed');
-      await vi.advanceTimersByTimeAsync(0);
+      const rejection = observeRejection(settling, 'attachment changed');
+      await flushMicrotasks();
       expect(firstFence?.isCurrent?.()).toBe(true);
       h.attach(200);
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       expect(firstFence?.isCurrent?.()).toBe(false);
       expect(h.persistedPid()).toBe(200);
       attemptCommit.resolve();
@@ -878,12 +941,12 @@ describe('TraeX lease lifecycle', () => {
       expect(h.context.settled).toBe(false);
       expect(h.context.attachmentsRetired).not.toBe(true);
 
-      await vi.advanceTimersByTimeAsync(5_000);
+      await advanceTimersAndFlush(5_000);
       expect(h.events).toEqual(['unknown:100', 'unknown:200', 'release:200']);
       expect(h.lease.release).toHaveBeenCalledTimes(2);
       expect(h.context.settled).toBe(true);
       expect(h.context.attachmentsRetired).toBe(true);
-      await vi.advanceTimersByTimeAsync(20_000);
+      await advanceTimersAndFlush(20_000);
       expect(h.lease.release).toHaveBeenCalledTimes(2);
       expect(h.lease.heartbeat).not.toHaveBeenCalled();
     } finally {
@@ -904,13 +967,13 @@ describe('TraeX lease lifecycle', () => {
       });
       h.attach(100);
       const settling = h.scope.settleTraexSpawnLease(h.context);
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       expect(h.context.attachmentsRetired).toBe(true);
       expect(h.context.settled).toBe(false);
       const committedTail = h.context.attachWriteChain;
       h.attach(200);
       h.hash.resolve({ comboKey: 'proof-after-commit' });
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       expect(h.context.cliPid).toBe(100);
       expect(h.context.attachWriteChain).toBe(committedTail);
       expect(h.lease.markUnknown).toHaveBeenCalledExactlyOnceWith(100, 'birth-100');
@@ -932,12 +995,12 @@ describe('TraeX lease lifecycle', () => {
       const oldWrite = deferred();
       h.lease.markUnknown.mockImplementationOnce(() => oldWrite.promise);
       h.attach(100);
-      await vi.advanceTimersByTimeAsync(0);
+      await flushMicrotasks();
       const settling = h.scope.settleTraexSpawnLease(h.context);
       h.attach(200);
       oldWrite.reject(new Error('old PID write EIO'));
       await settling;
-      await vi.advanceTimersByTimeAsync(20_000);
+      await advanceTimersAndFlush(20_000);
       expect(h.persistedPid()).toBe(200);
       expect(h.lease.markUnknown).toHaveBeenCalledTimes(2);
       expect(h.events).toEqual(['unknown:200', 'release:200']);
@@ -976,13 +1039,13 @@ describe('TraeX lease lifecycle', () => {
       // not liveness refusal, can stop this obsolete release.
       h.alive.delete(200);
       enterLock.resolve();
-      await vi.advanceTimersByTimeAsync(100);
+      await advanceTimersAndFlush(100);
       expect(await outcome).toMatchObject({
         kind: 'rejected', error: expect.objectContaining({ message: expect.stringContaining('attachment changed') }),
       });
       expect(h.rows().find(row => row.occupantId === h!.realLease.occupantId)?.cliPid).toBe(200);
       expect(h.context.attachmentsRetired).not.toBe(true);
-      await vi.advanceTimersByTimeAsync(5_000);
+      await advanceTimersAndFlush(5_000);
       expect(h.rows()).toEqual([]);
       expect(h.context.settled).toBe(true);
       expect(h.context.attachmentsRetired).toBe(true);
@@ -1008,7 +1071,7 @@ describe('TraeX lease lifecycle', () => {
         h.locks.mockResolvedValueOnce({ acquired: false, reason: 'timeout' });
         h.attach(200);
         const shutdown = h.shutdown();
-        await vi.advanceTimersByTimeAsync(3_000);
+        await advanceTimersAndFlush(3_000);
         await shutdown;
         // The replacement remains alive. A successful Promise<void> from the
         // lease must not hide the registry's false/no-write outcome.
@@ -1021,7 +1084,7 @@ describe('TraeX lease lifecycle', () => {
           selectedPid: 200, selectedPidAlive: true, settled: false, attachmentsRetired: false,
         });
         expect(h.rows().some(row => row.occupantId === h!.realLease.occupantId)).toBe(true);
-        await vi.advanceTimersByTimeAsync(5_000);
+        await advanceTimersAndFlush(5_000);
         expect(h.rows().find(row => row.occupantId === h!.realLease.occupantId)?.cliPid).toBe(200);
         expect(h.context.attachmentsRetired).not.toBe(true);
       } finally {
@@ -1067,7 +1130,7 @@ describe('TraeX lease lifecycle', () => {
       const retained = h.rows().find(row => row.occupantId === h!.realLease.occupantId);
       if (retained) expect(retained).toMatchObject({ cliPid: 100, cliStart: 'birth-100' });
       // Run both the lease's internal backoff and worker's scheduled retry.
-      await vi.advanceTimersByTimeAsync(10_000);
+      await pumpTimersAndFlush(10_000);
       await settling;
       expect(h.rows().find(row => row.occupantId === h!.realLease.occupantId)).toBeUndefined();
       expect(h.context.settled).toBe(true);
@@ -1140,8 +1203,8 @@ describe('TraeX lease lifecycle', () => {
         cliPid: 100, cliStart: 'birth-100',
       });
       const settling = h.scope.settleTraexSpawnLease(h.context);
-      const rejection = expect(settling).rejects.toThrow('lease retained for retry');
-      await vi.advanceTimersByTimeAsync(1_500);
+      const rejection = observeRejection(settling, 'lease retained for retry');
+      await pumpTimersAndFlush(1_500);
       await rejection;
       expect(h.context.settled).toBe(false);
       expect(h.context.attachmentsRetired).not.toBe(true);
@@ -1149,7 +1212,7 @@ describe('TraeX lease lifecycle', () => {
       // The exact same queued birth becomes releasable once the PID is truly
       // gone; unreadability alone was never accepted as death.
       h.alive.delete(100);
-      await vi.advanceTimersByTimeAsync(5_000);
+      await advanceTimersAndFlush(5_000);
       expect(h.context.settled).toBe(true);
       expect(h.rows()).toEqual([]);
     } finally {

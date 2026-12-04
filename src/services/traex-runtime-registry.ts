@@ -162,6 +162,9 @@ type SeedResult =
       kind: 'ok';
       legacyOccupantIds: ReadonlySet<string>;
       protectedOccupantIds: ReadonlySet<string>;
+      /** Full occupant ids of the synthetic `.botmux-relocated:` mirror rows
+       *  present in the legacy file at seed time. */
+      mirrorIds: ReadonlySet<string>;
     }
   | { kind: 'corrupt'; detail: string }
   | { kind: 'unreadable'; detail: string };
@@ -288,7 +291,7 @@ function isLegacyMirror(occupant: TraexRuntimeOccupant): boolean {
  */
 function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
   if (!existsSync(domain.legacyRegistryPath)) {
-    return { kind: 'ok', ...legacyOccupantState([]) };
+    return { kind: 'ok', ...legacyOccupantState([]), mirrorIds: new Set<string>() };
   }
   let raw: string;
   try {
@@ -344,7 +347,11 @@ function seedRegistryFromLegacy(domain: TraexRuntimeDomain): SeedResult {
   } catch (err) {
     return { kind: 'unreadable', detail: `legacy registry merge failed: ${errorText(err)}` };
   }
-  return { kind: 'ok', ...legacyOccupantState(legacyOccupants) };
+  return {
+    kind: 'ok',
+    ...legacyOccupantState(legacyOccupants),
+    mirrorIds: new Set(mirrorOccupants.map((occupant) => occupant.occupantId)),
+  };
 }
 
 /**
@@ -1130,6 +1137,20 @@ export async function releaseTraexRuntime(
             syncMirror(occupants);
             return false;
           }
+        }
+        // The legacy mirror is a derived, lossy copy of the primary. A previous
+        // mirror-first attempt may have removed this occupant's legacy row and
+        // then failed the primary removal with its rollback also failing (or the
+        // process crashed in that window), leaving the primary owner in place
+        // but no legacy-protocol blocker. Republish the mirror from the durable
+        // primary before attempting another removal; if the repair write fails,
+        // stay fail-closed and let the caller retry instead of releasing the
+        // locks with the old-protocol side unprotected.
+        const hasLegacyBarrier = seed.legacyOccupantIds.has(occupantId)
+          || seed.mirrorIds.has(`${TRAEX_LEGACY_MIRROR_PREFIX}${occupantId}`);
+        if (!hasLegacyBarrier) {
+          if (!syncMirror(read.registry.occupants)) return false;
+          return false;
         }
         if (options.isCurrent?.() === false) return false;
         const next = read.registry.occupants.filter((occupant) => occupant.occupantId !== occupantId);

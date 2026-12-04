@@ -236,6 +236,9 @@ describe.skipIf(process.platform === 'win32')('TRAE release settlement fence', (
   });
 
   it('lease release rechecks its guard under lock, not only before awaiting the registry', async () => {
+    // This case exercises the gate's real backoff after the stale-fence result.
+    // Bun fakes setTimeout even with toFake: ['Date'], so use real timers here.
+    vi.useRealTimers();
     const lease = await leaseFixture();
     const held = await hold(lease.domain.lockPath);
     const checked = deferred();
@@ -247,7 +250,7 @@ describe.skipIf(process.platform === 'win32')('TRAE release settlement fence', (
     // Attach rejection handler before unblocking the real I/O.
     const outcome = release.then(() => undefined, error => error);
     await checked.promise;
-    current = false; vi.setSystemTime(NOW + 500);
+    current = false;
     held.unlock(); await held.done;
     expect(await outcome).toBeInstanceOf(Error);
     expect(readTraexRuntimeOccupants(lease.domain)?.some(row => row.occupantId === lease.occupantId)).toBe(true);
@@ -272,6 +275,71 @@ describe.skipIf(process.platform === 'win32')('TRAE release settlement fence', (
     const onReleased = vi.fn();
     await lease.release({ isCurrent: () => false, onReleased }).catch(() => undefined);
     expect(onReleased).not.toHaveBeenCalled();
+  });
+
+  it('repairs a missing legacy barrier after a double-fault release and converges', async () => {
+    // P2 regression: mirror-first delete succeeds, primary removal fails, and the
+    // rollback mirror restore also fails. The next release must detect the
+    // primary-only drift, republish the legacy blocker, and only then remove.
+    const domain = await fixture(true);
+    const actual = atomicWrite.atomicWriteFileSync;
+    let primaryRemovalFaults = 1;
+    let rollbackMirrorFaults = 1;
+    const fault = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
+      const rows = JSON.parse(String(data)).occupants as Array<{ occupantId: string }>;
+      if (path === domain.registryPath && !rows.some(row => row.occupantId === 'subject') && primaryRemovalFaults > 0) {
+        primaryRemovalFaults -= 1;
+        throw Error('injected primary removal failure');
+      }
+      if (path === domain.legacyRegistryPath && rows.some(row => row.occupantId === '.botmux-relocated:subject') && rollbackMirrorFaults > 0) {
+        rollbackMirrorFaults -= 1;
+        throw Error('injected mirror rollback failure');
+      }
+      return actual(path, data, options);
+    });
+    const onReleased = vi.fn();
+    const options = { requireCliGone: true, isCurrent: () => true, onReleased };
+    await expect(releaseTraexRuntime(domain, 'subject', options)).rejects.toThrow('rollback could not restore');
+    expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'subject')).toBe(true);
+    expect(mirrorIds(domain)).not.toContain('.botmux-relocated:subject');
+    expect(onReleased).not.toHaveBeenCalled();
+    fault.mockRestore();
+
+    // The retry repairs the drifted legacy mirror and reports "not removed yet"
+    // so the caller re-enters and performs the actual removal.
+    expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(false);
+    expect(mirrorIds(domain)).toContain('.botmux-relocated:subject');
+    expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(true);
+    expect(onReleased).toHaveBeenCalledTimes(1);
+    expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'subject')).toBe(false);
+    expect(mirrorIds(domain)).not.toContain('.botmux-relocated:subject');
+    // The unrelated live peer is untouched.
+    expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'peer')).toBe(true);
+  });
+
+  it('stays fail-closed on retries while the legacy barrier cannot be repaired', async () => {
+    const domain = await fixture(true);
+    const actual = atomicWrite.atomicWriteFileSync;
+    const fault = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
+      const rows = JSON.parse(String(data)).occupants as Array<{ occupantId: string }>;
+      if (path === domain.registryPath && !rows.some(row => row.occupantId === 'subject')) {
+        throw Error('injected primary removal failure');
+      }
+      if (path === domain.legacyRegistryPath && rows.some(row => row.occupantId === '.botmux-relocated:subject')) {
+        throw Error('injected persistent mirror rollback failure');
+      }
+      return actual(path, data, options);
+    });
+    const onReleased = vi.fn();
+    const options = { requireCliGone: true, isCurrent: () => true, onReleased };
+    await expect(releaseTraexRuntime(domain, 'subject', options)).rejects.toThrow('rollback could not restore');
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      // Drift repair cannot publish the barrier: every retry stays non-success.
+      expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(false);
+    }
+    expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'subject')).toBe(true);
+    expect(onReleased).not.toHaveBeenCalled();
+    fault.mockRestore();
   });
 });
 
