@@ -1038,7 +1038,8 @@ describe('codex buildArgs', () => {
     expect(args).toEqual([
       ...(flag ? ['--dangerously-bypass-hook-trust'] : []),
       '--remote', 'ws://127.0.0.1:9932', 'resume', '--no-alt-screen',
-      '-c', 'check_for_update_on_startup=false', 'thread-xyz',
+      '-c', 'check_for_update_on_startup=false',
+      '-c', 'tui.prompt_suggestions=false', 'thread-xyz',
     ]);
   });
 
@@ -4294,6 +4295,23 @@ describe('traex automation trust flags', () => {
   it('omits the reasoning effort launch config when none is configured', () => {
     const args = createTraexAdapter('/bin/traex').buildArgs({ sessionId: 'traex-effort', resume: false });
     expect(args.join(' ')).not.toContain('model_reasoning_effort');
+  });
+
+  it('disables TRAE prompt suggestions for every botmux-owned launch', () => {
+    for (const args of [
+      createTraexAdapter('/bin/traex').buildArgs({ sessionId: 'traex-suggest', resume: false }),
+      createTraexAdapter('/bin/traex').buildArgs({
+        sessionId: 'traex-suggest', resume: true, resumeSessionId: 'native-session',
+      }),
+      createTraexAdapter('/bin/traex').buildArgs({
+        sessionId: 'traex-suggest', resume: true,
+        remoteWsUrl: 'ws://127.0.0.1:9932', remoteThreadId: 'thread-xyz',
+      }),
+    ]) {
+      const idx = args.indexOf('tui.prompt_suggestions=false');
+      expect(idx).toBeGreaterThan(0);
+      expect(args[idx - 1]).toBe('-c');
+    }
   });
 
   it('bypasses both permission and hook-review gates for automation when the hook-trust toggle is on', () => {
