@@ -39787,6 +39787,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               if (!primaryRuntime) throw new Error('durable primary runtime is not ready');
               return primaryRuntime.ingress.enqueueClusterControlBeforeAck(input);
             },
+            clientAssertion: cfg.clientAssertion,
             listPrimaryRecoveryChats: !durableCoordinationRuntime.store.listSessions ? undefined : () => collectRecentRecoveryChats({
               larkAppId: cfg.larkAppId,
               store: durableCoordinationRuntime.store,
@@ -40212,6 +40213,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             botEventHandlers,
             normalizeBrand(cfg.brand),
             durableCoordinationRuntime?.store,
+            cfg.clientAssertion,
           ));
         }
       }

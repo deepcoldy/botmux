@@ -372,3 +372,22 @@ export function larkCredentialParams(config: { larkAppSecret?: string; clientAss
   }
   return { appSecret: config.larkAppSecret ?? '' };
 }
+
+/**
+ * Bound a token-manager call that accepts no AbortSignal (the Lark SDK's
+ * `tokenManager.getTenantAccessToken()`). The caller stops waiting after
+ * `timeoutMs`; the underlying provider subprocess and SDK HTTP exchange keep
+ * their own timeouts (provider `timeoutMs`, the SDK client HTTP timeout), so
+ * an abandoned call cannot wedge the request path indefinitely.
+ */
+export function raceDeadline<T>(work: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} 超过 ${timeoutMs}ms 未返回`));
+    }, timeoutMs);
+  });
+  return Promise.race([work, deadline]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
