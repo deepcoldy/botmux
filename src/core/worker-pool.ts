@@ -25614,6 +25614,7 @@ function forkWorkerPrepared(
     // independent facts (see core/config-dir.ts BotsConfigProvenance).
     loadedBotsConfigProvenance: getLoadedConfigProvenance(),
     brand: normalizeBrand(botCfg.brand),
+    openApiBaseUrl: botCfg.openApiBaseUrl,
     botName: bot.botName,
     botOpenId: bot.botOpenId,
     locale: botLocale(botCfg),
@@ -39757,6 +39758,7 @@ export function forkAdoptWorker(
     apiOnly: botCfg.apiOnly,
     headless: ds.session.headless ? { id: ds.session.headless.id, source: ds.session.headless.source } : undefined,
     brand: normalizeBrand(botCfg.brand),
+    openApiBaseUrl: botCfg.openApiBaseUrl,
     botName: bot.botName,
     botOpenId: bot.botOpenId,
     locale: botLocale(botCfg),

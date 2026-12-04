@@ -38,7 +38,7 @@ import { join, dirname } from 'node:path';
 import { getBot, getBotClient, effectiveBotDisplayName, type BotState } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveOwnerUserToken, resolveUserToken, generateAuthUrl, FEED_GROUP_OAUTH_SCOPES } from '../utils/user-token.js';
-import { larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage } from '../im/lark/client.js';
 import { t, localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
@@ -318,7 +318,7 @@ async function maybeNudgeScope(larkAppId: string, ownerOpenId: string, scope: st
   if (nudgeThrottled(larkAppId)) return;
   try {
     const cfg = getBot(larkAppId).config;
-    const host = larkHosts(normalizeBrand(cfg.brand)).openApi;
+    const host = larkHosts(normalizeBrand(cfg.brand), cfg.openApiBaseUrl).openApi;
     const loc = localeForBot(larkAppId);
     await sendUserMessage(
       larkAppId,
@@ -490,6 +490,7 @@ async function maybeNudgeOwnerForAuth(larkAppId: string, ownerOpenId: string, re
       // 飞书「消息分组」是 owner 自己的收件箱侧边栏，所以这个授权本就只能是他本人
       // 的；归属写明 owner，别让它落到 per-app 文件里跟别人的 token 混在一起。
       ownerOpenId,
+      cfg.openApiBaseUrl,
     );
     const loc = localeForBot(larkAppId);
     await sendUserMessage(
@@ -704,11 +705,11 @@ async function ensureFeedGroup(ctx: FeedGroupCtx): Promise<ResolvedFeedGroup | n
 async function tagViaFeedGroup(larkAppId: string, chatId: string, ownerOpenId: string, name: string): Promise<void> {
   const cfg = getBot(larkAppId).config;
   const brand = normalizeBrand(cfg.brand);
-  const host = larkHosts(brand).openApi;
+  const host = larkHosts(brand, cfg.openApiBaseUrl).openApi;
 
   // Owner 个人功能：飞书「消息分组」是 owner 自己的收件箱侧边栏，bot 没有收件箱，
   // 所以这里始终用 owner 本人的 token，跟本轮消息是谁发的无关。
-  const userToken = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, ownerOpenId);
+  const userToken = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, ownerOpenId, cfg.openApiBaseUrl);
   if (!userToken) {
     logger.info(`[session-tag] no user token for ${larkAppId}; skip feed-group tagging ${chatId.substring(0, 12)}`);
     void maybeNudgeOwnerForAuth(larkAppId, ownerOpenId, 'no_token');
@@ -759,9 +760,9 @@ export async function addCreatedChatToFeedGroup(larkAppId: string, chatId: strin
   if (!openId || !name.trim() || [...name.trim()].length > 60) throw new Error('Invalid tag user or name');
   const cfg = getBot(larkAppId).config;
   const brand = normalizeBrand(cfg.brand);
-  const host = larkHosts(brand).openApi;
+  const host = larkHosts(brand, cfg.openApiBaseUrl).openApi;
   const signal = AbortSignal.timeout(10_000);
-  const token = await resolveUserToken(larkAppId, cfg.larkAppSecret, brand, openId, signal);
+  const token = await resolveUserToken(larkAppId, cfg.larkAppSecret, brand, openId, signal, cfg.openApiBaseUrl);
   signal.throwIfAborted();
   if (!token) throw new Error('User authorization required: /login --scope im:feed_group_v1:read im:feed_group_v1:write offline_access');
   let groupId = await findFeedGroupByName(host, token, name, signal, true);
@@ -870,8 +871,8 @@ export async function tagClosedSessionGroup(larkAppId: string, chatId: string, s
     await pendingTags.get(JSON.stringify([larkAppId, chatId, owner]));
     const cfg = state.config;
     const brand = normalizeBrand(cfg.brand);
-    const host = larkHosts(brand).openApi;
-    const token = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, owner);
+    const host = larkHosts(brand, cfg.openApiBaseUrl).openApi;
+    const token = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, owner, cfg.openApiBaseUrl);
     if (!token) {
       void maybeNudgeOwnerForAuth(larkAppId, owner, 'no_token');
       return { status: 'failed' };

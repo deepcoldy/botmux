@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Brand } from '../im/lark/lark-hosts.js';
-import { larkHosts } from '../im/lark/lark-hosts.js';
+import { larkHosts } from '../im/lark/lark-runtime-hosts.js';
 import {
   controlAuditRecord,
   type ControlAuditAction,

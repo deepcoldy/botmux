@@ -29,7 +29,8 @@ import type { BackendType } from '../adapters/backend/types.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
-import { getBot, getOwnerOpenId, readBotSkillPolicy } from '../bot-registry.js';
+import { getBot, getOwnerOpenId, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
+import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
 import { republishResolvedAllowedUsersDescriptor, scheduleAllowedUsersResolveRetryFromMutation } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolvePairedBackendId } from '../core/remote-cli-ids.js';
@@ -147,6 +148,7 @@ export interface ConfigFieldSpec {
  */
 export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'displayName', configKey: 'displayName', kind: 'string', effect: 'immediate', clearable: true, maxLen: 64, hint: '自定义展示名（dashboard 名册/会话列表用，≤64 字符）；不改飞书群内应用名；unset 回飞书名称' },
+  { key: 'openApiBaseUrl', configKey: 'openApiBaseUrl', kind: 'string', effect: 'immediate', clearable: true, hint: '单 Bot OpenAPI origin（仅 HTTPS；回环可 HTTP）；保存后立即热切 Client/WSClient，不中断会话；unset 跟随环境变量/全局/平台默认' },
   { key: 'model', configKey: 'model', kind: 'string', effect: 'next-session', clearable: true, hint: 'CLI 模型名（如 opus）；unset 回 CLI 默认' },
   { key: 'codexRpcInput', configKey: 'codexRpcInput', kind: 'boolean', effect: 'next-session', clearable: true, hint: 'Codex/TraeX RPC 输入 on|off；off 显式使用终端输入，unset 跟随全局；Auto 启用时自动使用终端输入' },
   { key: 'archiveCodex', configKey: 'archiveCodex', kind: 'boolean', effect: 'immediate', clearable: true, hint: '关闭/清理会话时同步归档原生 Codex on|off；unset 继承全局 sessionCleanup.archiveCodex；不影响已有归档的恢复和标题同步' },
@@ -549,6 +551,10 @@ async function applyConfigFieldInternal(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const expectedAllowedUsers = precondition?.actorOpenId ? JSON.stringify(bot.config.allowedUsers ?? []) : undefined;
+  if (spec.configKey === 'openApiBaseUrl' && value !== null) {
+    try { value = normalizeOpenApiBaseUrl(value); }
+    catch { return { ok: false, reason: 'invalid_open_api_base_url' }; }
+  }
   if (spec.configKey === 'feedbackPresentation' && value !== null) {
     try { value = normalizeFeedbackPresentation(value); }
     catch (error) { return { ok: false, reason: `invalid_feedback_presentation: ${error instanceof Error ? error.message : String(error)}` }; }
@@ -1012,6 +1018,10 @@ async function applyConfigFieldInternal(
   if (spec.configKey === 'displayName') {
     try { displayNameRefresher?.(); } catch { /* best effort */ }
   }
+  if (spec.configKey === 'openApiBaseUrl') {
+    try { refreshBotOpenApiTransport(larkAppId); }
+    catch (error) { logger.warn(`[config:${larkAppId}] OpenAPI 热切将在下个周期重试: ${error instanceof Error ? error.message : String(error)}`); }
+  }
   if (spec.configKey === 'assistantMode' && bot.config.assistantMode === true) {
     try { assistantModeEnabledHook?.(larkAppId); } catch { /* best effort */ }
   }
@@ -1129,7 +1139,7 @@ export async function setBotAllowedUsers(
   const openIdEntries = [...new Set(rawEntries.filter(e => e.startsWith('ou_') && e !== senderOpenId))];
   if (openIdEntries.length > 0) {
     const unusableOpenIds = await detectUnusableOwnerEntries(
-      larkAppId, bot.config.larkAppSecret, bot.config.brand ?? 'feishu', openIdEntries,
+      larkAppId, bot.config.larkAppSecret, bot.config.brand ?? 'feishu', openIdEntries, bot.config.openApiBaseUrl,
     );
     if (unusableOpenIds.length > 0) {
       logger.warn(`[config:${larkAppId}] allowedUsers set rejected: open_id(s) unusable by this app: ${unusableOpenIds.join(', ')}`);
@@ -1345,7 +1355,7 @@ export type CoerceResult =
   | { ok: true; value: unknown }
   // A few reasons carry detail (e.g. which keys were rejected), so this is a
   // union of literals plus those prefixed forms rather than a closed literal set.
-  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_idle_spin_suspend' };
+  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
 
 /** herdr 块全部可写字段；与 normalizeHerdrBackendConfig 接受的键必须一致（有 parity 测试）。 */
 export const HERDR_FIELD_NAMES = ['sessionName', 'placement', 'workspace', 'tab', 'splitDirection', 'chatTypes'] as const;
@@ -1422,6 +1432,10 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
   if (spec.kind === 'number') {
     const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
     return isConfigNumberInRange(spec, n) ? { ok: true, value: n } : { ok: false, reason: 'invalid_number' };
+  }
+  if (spec.configKey === 'openApiBaseUrl') {
+    try { return { ok: true, value: normalizeOpenApiBaseUrl(raw) }; }
+    catch { return { ok: false, reason: 'invalid_open_api_base_url' }; }
   }
   const s = String(raw ?? '').trim();
   if (!s) return { ok: false, reason: 'empty' };

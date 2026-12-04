@@ -7,6 +7,7 @@ import { WebSocket, type RawData } from 'ws';
 import { setPlatformTeams, clearPlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
 import { registerPlatformTunnelBridge } from './tunnel-peers.js';
 import { registerWebhookUserKey, clearWebhookUserKey } from './webhook-user.js';
+import { applyPlatformClientDefaults } from './client-defaults.js';
 
 /** 本机一个 botmux bot 的概要（上报给平台，供团队页「人→机器→bot」展示 + 拉群）。 */
 export interface PlatformBotInfo {
@@ -258,7 +259,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     }, CONTROL_PING_MS);
 
     sock.on('message', (data) => {
-      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; dataEncoding?: string };
+      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; dataEncoding?: string; clientDefaults?: unknown };
       try {
         msg = JSON.parse(data.toString());
       } catch {
@@ -267,6 +268,9 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       if (msg.type === 'registered' && ws === sock && !stopped && msg.machineId === opts.binding.machineId) {
         registerWebhookUserKey(sock, opts.binding.machineId, msg.webhookIdentityKey);
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
+        // Absent means an older/no-defaults server; an explicit empty value
+        // clears platform-owned state. Never merge this into user config.json.
+        if (Object.hasOwn(msg, 'clientDefaults')) applyPlatformClientDefaults(msg.clientDefaults);
       } else if (msg.type === 'open-stream' && msg.streamId) {
         openDataStream(msg.streamId);
       } else if (msg.type === 'join-team' && msg.teamId) {

@@ -44,6 +44,8 @@ import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './services/cl
  *   botmux delete all     — close all active sessions
  *   botmux autostart enable|disable|status — manage boot-time autostart (launchd / user systemd / Windows Task Scheduler)
  *   botmux whiteboard status|enable|disable|current|list|read|update|write — local project whiteboard
+ *   botmux lark-openapi show|set|clear — brand-scoped OpenAPI origins with live transport reload
+ *   botmux bind|unbind — manage platform binding and platform-provided client defaults
  */
 import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
   requireScheduleCreatorUnionId, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
@@ -951,7 +953,7 @@ function safeCollectBotmuxRedirectUrls(collect: () => string[]): string[] {
 function printRemainingSteps(appId: string, brand: 'feishu' | 'lark', redirectUrls: string[]): void {
   // 同时覆盖 Web 企业自建应用与 SDK PersonalAgent fallback：后者的 bot / 事件
   // 步骤通常已完成，但重复核对无害；前者在自动化中途失败时必须补齐这些步骤。
-  const home = `${larkHosts(brand).openApi}/app/${appId}`;
+  const home = `${larkHosts(brand).console}/app/${appId}`;
   let scopesJsonPath = '';
   try {
     scopesJsonPath = writeScopesJsonToConfigDir();
@@ -1622,7 +1624,7 @@ export async function obtainCredentials(
     if (brandIdx === null && interactive) continue; // Esc → 回「飞书应用来源」
     const brand: Brand = brandIdx === 1 ? 'lark' : 'feishu';
 
-    console.log(`\n${t('setup.credentials.manual_url_hint', { url: larkHosts(brand).openApi })}\n`);
+    console.log(`\n${t('setup.credentials.manual_url_hint', { url: larkHosts(brand).console })}\n`);
     const appId = (await ask(rl, t('setup.credentials.appid_prompt'))).trim();
     const appSecret = (await ask(rl, t('setup.credentials.appsecret_prompt'))).trim();
 
@@ -2607,6 +2609,7 @@ export async function cmdSetupScripted(
             sourceBot.larkAppSecret,
             sourceOwnerOpenId,
             botBrand(sourceBot),
+            sourceBot.openApiBaseUrl,
           );
         },
       );
@@ -2822,7 +2825,7 @@ export async function cmdSetupScripted(
 
     // 凭证校验与 TUI 同口径：换不到 tenant_access_token 一律不写盘。
     const { validateCredentials } = await import('./setup/verify-permissions.js');
-    const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot));
+    const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), { openApiBaseUrl: bot.openApiBaseUrl });
     if (!v.ok) {
       const continueCommand = createdAppId
         ? setupAddContinuationCommand(createdAppId, botBrand(bot), undefined, extraScopesFile)
@@ -2845,6 +2848,7 @@ export async function cmdSetupScripted(
       bot.larkAppSecret,
       botBrand(bot),
       bot.allowedUsers ?? [],
+      bot.openApiBaseUrl,
     );
     if (unusableOwners.length > 0) {
       const continueCommand = createdAppId
@@ -3085,7 +3089,7 @@ export async function cmdSetupScripted(
     }
     if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret) && edited.apiOnly !== true) {
       const { validateCredentials } = await import('./setup/verify-permissions.js');
-      const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited));
+      const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), { openApiBaseUrl: edited.openApiBaseUrl });
       if (!v.ok) {
         failSetupScripted(cmd.json, `凭证校验失败 (${v.error}): ${v.message}。配置未修改。`);
         return;
@@ -3359,7 +3363,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         if ((appIdChanged || appSecretChanged) && edited.apiOnly !== true) {
           console.log(`\n${t('setup.credentials.validating')}`);
           const { validateCredentials } = await import('./setup/verify-permissions.js');
-          const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited));
+          const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), { openApiBaseUrl: edited.openApiBaseUrl });
           if (!v.ok) {
             rl.close();
             console.log(`\n${t('setup.credentials.invalid', { error: v.error, message: v.message })}`);
@@ -23139,6 +23143,23 @@ async function notifyDaemonsReloadLocale(): Promise<{ notified: number; failed: 
   return { notified, failed };
 }
 
+async function notifyDaemonsReloadOpenApiTransport(): Promise<{ notified: number; failed: number }> {
+  const daemons = listOnlineDaemons();
+  let notified = 0;
+  let failed = 0;
+  await Promise.all(daemons.map(async daemon => {
+    try {
+      const response = await fetchDaemonIpc(daemon.ipcPort, '/api/bot-config/reload', {
+        method: 'POST',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.ok) notified++;
+      else failed++;
+    } catch { failed++; }
+  }));
+  return { notified, failed };
+}
+
 /** Fan the locale change out to live daemons and tell the user whether it took
  *  effect immediately or will apply on next daemon start. */
 async function reportLocaleApplied(): Promise<void> {
@@ -24929,10 +24950,22 @@ switch (command) {
     break;
   }
   case 'dashboard': await cmdDashboard(process.argv.slice(3)); break;
+  case 'lark-openapi': {
+    const { runLarkOpenApiCommand } = await import('./cli/lark-openapi.js');
+    process.exitCode = await runLarkOpenApiCommand(process.argv.slice(3), {
+      notifyDaemons: notifyDaemonsReloadOpenApiTransport,
+    });
+    break;
+  }
   case 'bind': {
     // `botmux bind <code>` — 把本机绑定到中心化平台
     const { cmdBind } = await import('./platform/bind.js');
     await cmdBind(process.argv.slice(3));
+    break;
+  }
+  case 'unbind': {
+    const { cmdUnbind } = await import('./platform/bind.js');
+    await cmdUnbind();
     break;
   }
   case 'device': {

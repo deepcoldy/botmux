@@ -30,6 +30,8 @@ import {
   writeScheduleBotGrantConfig,
   writeGlobalTaskRoutingConfig,
   patchGlobalTaskRoutingConfig,
+  writeGlobalLarkOpenApiBaseUrls,
+  type LarkOpenApiBaseUrls,
   type ScheduleBotGrant,
   SESSION_CLEANUP_HOUR_OPTIONS,
   SESSION_CLEANUP_MIN_INTERVAL_MINUTES,
@@ -60,6 +62,8 @@ export interface ResolvedDashboardSettingsView {
   /** Whether new groups @-mention their owner with the "group is ready" notice. Default ON. */
   groupOwnerNotice: boolean;
   worktreeRoot: string;
+  /** User-owned per-brand OpenAPI origins; empty string means unset. */
+  larkOpenApiBaseUrls?: { feishu: string; lark: string };
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
   enableLocalCliOpen: boolean;
@@ -223,6 +227,8 @@ export interface SettingsWriteApplierDeps {
   writeGlobalTaskRoutingConfig: (raw: unknown) => ReturnType<typeof writeGlobalTaskRoutingConfig>;
   /** Atomically patch explicit fields against the latest on-disk taskRouting block. */
   patchGlobalTaskRoutingConfig: (raw: unknown) => ReturnType<typeof patchGlobalTaskRoutingConfig>;
+  /** Strict locked write of per-brand OpenAPI origins. */
+  writeGlobalLarkOpenApiBaseUrls: (patch: { feishu?: unknown; lark?: unknown }) => LarkOpenApiBaseUrls;
   /** Atomic write of maintenance-level fields (autoUpdate / autoRestart). */
   mergeMaintenanceConfig: (patch: MaintenanceConfig) => MaintenanceConfig;
   /** Set global UI locale (null = clear). Fans out to daemons via IPC. */
@@ -274,6 +280,7 @@ export function defaultSettingsWriteApplierDeps(
     writeScheduleBotGrantConfig,
     writeGlobalTaskRoutingConfig,
     patchGlobalTaskRoutingConfig,
+    writeGlobalLarkOpenApiBaseUrls,
     mergeMaintenanceConfig,
     setGlobalLocale,
     parseMaintenancePatch,
@@ -373,6 +380,9 @@ export type ApplySettingsWriteError =
   | 'invalid_scheduleTimeZone'
   | 'invalid_oauthRedirectBase'
   | 'invalid_httpProxy'
+  | 'invalid_larkOpenApiBaseUrls'
+  | 'invalid_larkOpenApiBaseUrls_feishu'
+  | 'invalid_larkOpenApiBaseUrls_lark'
   | 'invalid_whiteboard'
   | 'invalid_whiteboard_enabled'
   | 'invalid_lang'
@@ -1072,6 +1082,25 @@ export async function applySettingsWrite(
       touched = true;
     } else {
       return { ok: false, error: 'invalid_httpProxy' };
+    }
+  }
+
+  if ('larkOpenApiBaseUrls' in obj) {
+    const value = obj.larkOpenApiBaseUrls;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { ok: false, error: 'invalid_larkOpenApiBaseUrls' };
+    }
+    try {
+      // The shared writer validates BOTH supplied brands before acquiring the
+      // lock, so one invalid value cannot partially apply its sibling.
+      deps.writeGlobalLarkOpenApiBaseUrls(value as { feishu?: unknown; lark?: unknown });
+      touched = true;
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      if (code === 'invalid_larkOpenApiBaseUrls_feishu' || code === 'invalid_larkOpenApiBaseUrls_lark') {
+        return { ok: false, error: code };
+      }
+      return { ok: false, error: 'invalid_larkOpenApiBaseUrls' };
     }
   }
 

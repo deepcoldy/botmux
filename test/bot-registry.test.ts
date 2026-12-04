@@ -200,6 +200,34 @@ describe('registerBot', () => {
     expect(state.nativeSubagentRuntimeState).toEqual({ status: 'absent' });
   });
 
+  it('hot-replaces SDK clients and switches WS only when the effective origin changes', () => {
+    const state = mod.registerBot(makeCfg({ openApiBaseUrl: 'https://open-api.example.com' }));
+    const switchDomain = vi.fn(() => true);
+    mod.registerLarkDomainConnection('app_test_001', { switchDomain });
+    switchDomain.mockClear();
+    const originalClient = state.client;
+    const originalUploadClient = state.uploadClient;
+
+    expect(mod.reloadBotOpenApiBaseUrl('app_test_001', 'https://open-api.example.com/')).toBe(false);
+    expect(state.client).toBe(originalClient);
+    expect(state.uploadClient).toBe(originalUploadClient);
+    expect(switchDomain).not.toHaveBeenCalled();
+
+    expect(mod.reloadBotOpenApiBaseUrl('app_test_001', 'https://open-api.example.com:8443/')).toBe(true);
+    expect(state.client).not.toBe(originalClient);
+    expect(state.uploadClient).not.toBe(originalUploadClient);
+    expect((state.client as any).opts.domain).toBe('https://open-api.example.com:8443');
+    expect((state.uploadClient as any).opts.domain).toBe('https://open-api.example.com:8443');
+    expect(switchDomain).toHaveBeenCalledExactlyOnceWith('https://open-api.example.com:8443');
+  });
+
+  it('preserves openApiBaseUrl through bots.json parsing', async () => {
+    const [config] = mod.parseBotConfigsFromText(JSON.stringify([
+      makeCfg({ openApiBaseUrl: 'https://open-api.example.com/' }),
+    ]));
+    expect(config.openApiBaseUrl).toBe('https://open-api.example.com/');
+  });
+
   it('should create a Lark Client with appId and appSecret', () => {
     const cfg = makeCfg();
     const state = mod.registerBot(cfg);

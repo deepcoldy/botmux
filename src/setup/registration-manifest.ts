@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AppAddons } from '@larksuiteoapi/node-sdk';
-import { larkHosts } from '../im/lark/lark-hosts.js';
+import { larkHosts } from '../im/lark/lark-runtime-hosts.js';
 import {
   BOT_BASELINE_APP_EVENTS,
   BOT_BASELINE_CALLBACKS,
@@ -18,7 +18,7 @@ import type { RegisterAppOk, RegisterAppOptions } from './register-app.js';
 
 type ScopeBuckets = { tenant: string[]; user: string[] };
 type ScopeGrant = { scope_name?: string; scope_type?: string; grant_status?: number };
-type RegistrationIdentity = Pick<RegisterAppOk, 'appId' | 'appSecret' | 'brand'>;
+type RegistrationIdentity = Pick<RegisterAppOk, 'appId' | 'appSecret' | 'brand'> & { openApiBaseUrl?: string };
 
 // 已在 PersonalAgent 确认页验证无法授予。清单已有细分 base:*；旧总权限仅保留给手动导入。
 const WEB_ONLY_SCOPES = new Set(['bitable:app']);
@@ -80,7 +80,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T | undef
 async function registrationToken(identity: RegistrationIdentity): Promise<string | undefined> {
   const { appId, appSecret, brand } = identity;
   const body = await requestJson<{ code?: number; tenant_access_token?: string }>(
-    `${larkHosts(brand).openApi}/open-apis/auth/v3/tenant_access_token/internal`,
+    `${larkHosts(brand, identity.openApiBaseUrl).openApi}/open-apis/auth/v3/tenant_access_token/internal`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -90,9 +90,9 @@ async function registrationToken(identity: RegistrationIdentity): Promise<string
   return body?.code === 0 ? body.tenant_access_token : undefined;
 }
 
-async function readGrants(brand: RegistrationIdentity['brand'], token: string, wanted: ScopeBuckets) {
+async function readGrants(brand: RegistrationIdentity['brand'], token: string, wanted: ScopeBuckets, openApiBaseUrl?: string) {
   const result = await requestJson<{ code?: number; data?: { scopes?: ScopeGrant[] } }>(
-    `${larkHosts(brand).openApi}/open-apis/application/v6/scopes`,
+    `${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/application/v6/scopes`,
     { headers: { Authorization: `Bearer ${token}` } },
   );
   if (result?.code === 0 && Array.isArray(result.data?.scopes)) {
@@ -103,7 +103,7 @@ async function readGrants(brand: RegistrationIdentity['brand'], token: string, w
 
 export async function readRegistrationScopes(identity: RegistrationIdentity, wanted: ScopeBuckets) {
   const token = await registrationToken(identity);
-  return token ? (await readGrants(identity.brand, token, wanted)).grants : undefined;
+  return token ? (await readGrants(identity.brand, token, wanted, identity.openApiBaseUrl)).grants : undefined;
 }
 
 /** 只在完整创建清单上判断灰度。增量修复无结果时也可能是单项不可授予。 */
@@ -163,7 +163,7 @@ export async function completeRegisteredApp(
     return { ok: false, reason: 'aborted', message: '用户已取消操作', redirectConfigured: false };
   }
   const { appId, brand } = identity;
-  let scopeRead = token ? await readGrants(brand, token, wanted) : undefined;
+  let scopeRead = token ? await readGrants(brand, token, wanted, identity.openApiBaseUrl) : undefined;
   if (token && (scopeRead?.denied || (scopeRead?.grants && classifyCreationGrants(wanted, scopeRead.grants) === 'likely_ignored'))) {
     // 刚确认时授权可能仍在传播。再读一次后才决定是否进入网页补配。
     try {
@@ -173,7 +173,7 @@ export async function completeRegisteredApp(
         return { ok: false, reason: 'aborted', message: '用户已取消操作', redirectConfigured: false };
       }
     }
-    scopeRead = await readGrants(brand, token, wanted);
+    scopeRead = await readGrants(brand, token, wanted, identity.openApiBaseUrl);
   }
   if (options.signal?.aborted) {
     return { ok: false, reason: 'aborted', message: '用户已取消操作', redirectConfigured: false };
@@ -188,7 +188,7 @@ export async function completeRegisteredApp(
     ? '注册后只查到极少数清单权限，当前租户可能未开启 addons 灰度。'
     : warning ?? `已回读确认 ${readback?.grantedCount} 项权限`);
 
-  const origin = larkHosts(brand).openApi;
+  const origin = larkHosts(brand, identity.openApiBaseUrl).openApi;
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   let app = token ? await readAppInfo(origin, appId, headers) : undefined;
   const redirectUrls = collectBotmuxRedirectUrls();

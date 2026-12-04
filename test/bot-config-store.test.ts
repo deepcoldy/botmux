@@ -154,6 +154,27 @@ describe('bot-config store', () => {
     return { registry, store, pinStreamingCardChange, sessionGroups, awaySummaryFocusRevocation };
   }
 
+  it('validates and hot-switches a per-Bot OpenAPI origin on save and unset', async () => {
+    const { registry, store } = await loaded();
+    const switchDomain = vi.fn(() => true);
+    registry.registerLarkDomainConnection('app_default', { switchDomain });
+    switchDomain.mockClear();
+    const spec = store.findConfigField('openApiBaseUrl')!;
+
+    expect(await store.applyConfigField('app_default', spec, 'https://open-api.example.com/path'))
+      .toMatchObject({ ok: false, reason: 'invalid_open_api_base_url' });
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    expect(switchDomain).not.toHaveBeenCalled();
+
+    expect(await store.applyConfigField('app_default', spec, 'https://open-api.example.com/')).toMatchObject({ ok: true });
+    expect(readConfig().openApiBaseUrl).toBe('https://open-api.example.com');
+    expect(switchDomain).toHaveBeenLastCalledWith('https://open-api.example.com');
+
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    expect(switchDomain).toHaveBeenLastCalledWith('https://open.feishu.cn');
+  });
+
   it('rechecks a card model pick against the persisted custom-only list', async () => {
     const { registry, store } = await loaded({ model: 'opus' });
     const model = store.findConfigField('model')!;

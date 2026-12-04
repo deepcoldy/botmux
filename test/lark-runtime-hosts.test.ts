@@ -1,0 +1,119 @@
+import './helpers/require-fenced-data-dir.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  invalidateGlobalConfigCache,
+  readGlobalOpenApiBaseUrls,
+  writeGlobalLarkOpenApiBaseUrls,
+} from '../src/global-config.js';
+import {
+  clearPlatformBinding,
+  writePlatformBinding,
+} from '../src/platform/binding.js';
+import {
+  applyPlatformClientDefaults,
+  invalidatePlatformClientDefaultsCache,
+  onPlatformClientDefaultsChange,
+  platformClientDefaultsPath,
+  readPlatformClientDefaults,
+  __testOnly_resetPlatformClientDefaultsWarnings,
+} from '../src/platform/client-defaults.js';
+import { larkHosts } from '../src/im/lark/lark-runtime-hosts.js';
+
+const FEISHU_CUSTOM = 'https://open-api.example.com';
+const LARK_CUSTOM = 'https://open-api.example.com:8443';
+let tempDir: string;
+
+beforeEach(() => {
+  tempDir = mkdtempSync('/tmp/botmux-openapi-runtime-');
+  vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempDir, 'config.json'));
+  vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', '');
+  vi.stubEnv('BOTMUX_LARK_OPEN_API_BASE_URL', '');
+  clearPlatformBinding();
+  invalidateGlobalConfigCache();
+  invalidatePlatformClientDefaultsCache();
+  __testOnly_resetPlatformClientDefaultsWarnings();
+});
+
+afterEach(() => {
+  clearPlatformBinding();
+  invalidateGlobalConfigCache();
+  invalidatePlatformClientDefaultsCache();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe('lark-runtime-hosts', () => {
+  it('resolves all five layers independently per brand', () => {
+    writeGlobalLarkOpenApiBaseUrls({ feishu: FEISHU_CUSTOM, lark: LARK_CUSTOM });
+    expect(larkHosts('feishu').openApi).toBe(FEISHU_CUSTOM);
+    expect(larkHosts('lark').openApi).toBe(LARK_CUSTOM);
+
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://open-api.example.com:9443');
+    expect(larkHosts('feishu').openApi).toBe('https://open-api.example.com:9443');
+    expect(larkHosts('lark').openApi).toBe(LARK_CUSTOM);
+    expect(larkHosts('feishu', 'https://open-api.example.com:10443').openApi).toBe('https://open-api.example.com:10443');
+    expect(larkHosts('feishu').console).toBe('https://open.feishu.cn');
+    expect(larkHosts('lark').console).toBe('https://open.larksuite.com');
+  });
+
+  it('uses platform defaults only while bound and clears them on unbind', () => {
+    const changed = vi.fn();
+    const stopObserving = onPlatformClientDefaultsChange(changed);
+    writePlatformBinding({ platformUrl: 'https://platform.example.com', machineId: 'machine', machineToken: 'token' });
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: FEISHU_CUSTOM } });
+    expect(larkHosts('feishu').openApi).toBe(FEISHU_CUSTOM);
+    expect(larkHosts('lark').openApi).toBe('https://open.larksuite.com');
+    expect(existsSync(platformClientDefaultsPath())).toBe(true);
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { feishu: 'http://open-api.example.com' } });
+    expect(larkHosts('feishu').openApi).toBe(FEISHU_CUSTOM);
+    clearPlatformBinding();
+    expect(larkHosts('feishu').openApi).toBe('https://open.feishu.cn');
+    expect(existsSync(platformClientDefaultsPath())).toBe(false);
+    expect(readPlatformClientDefaults()).toEqual({});
+    expect(changed).toHaveBeenCalledTimes(2);
+    stopObserving();
+  });
+
+  it('falls back after empty platform defaults without touching user config', () => {
+    writeGlobalLarkOpenApiBaseUrls({ feishu: FEISHU_CUSTOM });
+    writePlatformBinding({ platformUrl: 'https://platform.example.com', machineId: 'machine', machineToken: 'token' });
+    applyPlatformClientDefaults({ larkOpenApiBaseUrls: { lark: LARK_CUSTOM } });
+    expect(larkHosts('lark').openApi).toBe(LARK_CUSTOM);
+    applyPlatformClientDefaults({});
+    expect(larkHosts('lark').openApi).toBe('https://open.larksuite.com');
+    expect(larkHosts('feishu').openApi).toBe(FEISHU_CUSTOM);
+    expect(JSON.parse(readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, 'utf8')).larkOpenApiBaseUrls.feishu).toBe(FEISHU_CUSTOM);
+  });
+
+  it('warns once for an invalid on-disk value and keeps running with defaults', () => {
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({ larkOpenApiBaseUrls: { feishu: 'http://open-api.example.com' } }));
+    invalidateGlobalConfigCache();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(larkHosts('feishu').openApi).toBe('https://open.feishu.cn');
+    expect(larkHosts('feishu').openApi).toBe('https://open.feishu.cn');
+    expect(warn.mock.calls.filter(call => String(call[0]).includes('OpenAPI'))).toHaveLength(1);
+  });
+});
+
+describe('writeGlobalLarkOpenApiBaseUrls', () => {
+  it('normalizes, clears and preserves unknown fields under the shared lock', () => {
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({
+      unknownTopLevel: { keep: true },
+      larkOpenApiBaseUrls: { future: 'keep', lark: LARK_CUSTOM },
+    }));
+    invalidateGlobalConfigCache();
+    writeGlobalLarkOpenApiBaseUrls({ feishu: `${FEISHU_CUSTOM}/` });
+    expect(readGlobalOpenApiBaseUrls()).toEqual({ feishu: FEISHU_CUSTOM, lark: LARK_CUSTOM });
+    writeGlobalLarkOpenApiBaseUrls({ lark: null });
+    const raw = JSON.parse(readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, 'utf8'));
+    expect(raw.unknownTopLevel).toEqual({ keep: true });
+    expect(raw.larkOpenApiBaseUrls).toEqual({ future: 'keep', feishu: FEISHU_CUSTOM });
+    expect(() => writeGlobalLarkOpenApiBaseUrls({ feishu: 'https://open-api.example.com/path' })).toThrow('invalid_larkOpenApiBaseUrls_feishu');
+    expect(readGlobalOpenApiBaseUrls().feishu).toBe(FEISHU_CUSTOM);
+  });
+});

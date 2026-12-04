@@ -85,6 +85,7 @@ Two bots, one on Claude Code and one on Codex:
 | Track spend and get budget alerts | `pricing`, `budget` (see [Spend and budget](#budget)) |
 | Remind the owner when a session keeps waiting on a person | `sessionOwnerReminder` (see [Waiting and no-progress reminders](#reminders)) |
 | Use international Lark | `brand: "lark"` |
+| Route only this Bot through a custom OpenAPI gateway | `openApiBaseUrl` |
 
 ## Required
 
@@ -94,6 +95,8 @@ Two bots, one on Claude Code and one on Codex:
 | `larkAppSecret` | Feishu app App Secret |
 
 The optional `brand` says which platform the app belongs to: `feishu` (default, Feishu in China) or `lark` (international Lark). API hosts and authorization links follow it. `botmux setup` detects it and writes it for you. A bot is bound to one tenant; to switch platforms, set up another bot.
+
+The optional `openApiBaseUrl` overrides OpenAPI and WS handshake origins for this Bot only, for example `"openApiBaseUrl": "https://open-api.example.com"`. It takes precedence over brand environment variables, user global settings, and platform defaults without affecting other Bots or the official console host. Use `/botconfig set openApiBaseUrl https://open-api.example.com` to set it and `/botconfig unset openApiBaseUrl` to clear it. Saving hot-switches Client/WSClient immediately without restarting or interrupting sessions; manual `bots.json` edits are picked up by the daemon's 30-second reconciliation. See [Global settings](/en/global-settings#custom-openapi-base-urls) for full precedence and URL validation.
 
 ## CLI and model
 

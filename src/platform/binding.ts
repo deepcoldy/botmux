@@ -7,6 +7,7 @@ import {
   UnsafeHostAuthorityFileError,
   writeSecureHostFileSync,
 } from './secure-host-file.js';
+import { clearPlatformClientDefaults } from './client-defaults.js';
 
 export interface PlatformBinding {
   /** 平台对外地址 */
@@ -70,6 +71,9 @@ export function clearPlatformBinding(): void {
   } catch {
     /* ignore */
   }
+  // Platform defaults are valid only during a binding. Clearing them here covers
+  // both a remote `unbound` frame and local unbind flows without touching config.json.
+  clearPlatformClientDefaults();
 }
 
 /**

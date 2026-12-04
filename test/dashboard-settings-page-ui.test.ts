@@ -414,6 +414,22 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     return { settings, onSave, renderer };
   }
 
+  it('reads brand-scoped OpenAPI origins, clears them, and blocks invalid input', () => {
+    const view = renderBody({ larkOpenApiBaseUrls: {
+      feishu: 'https://open-api.example.com', lark: 'https://open-api.example.com:8443',
+    } });
+    expect(view.renderer.root.findByProps({ 'data-input': 'feishuOpenApiBaseUrl' }).props.value).toBe('https://open-api.example.com');
+    expect(view.renderer.root.findByProps({ 'data-input': 'larkOpenApiBaseUrl' }).props.value).toBe('https://open-api.example.com:8443');
+    const input = view.renderer.root.findByProps({ 'data-input': 'feishuOpenApiBaseUrl' });
+    const save = () => view.renderer.root.findByProps({ 'data-action': 'feishu-open-api-save' });
+    act(() => input.props.onChange({ currentTarget: { value: '' } }));
+    expect(save().props.disabled).toBe(false);
+    act(() => save().props.onClick());
+    expect(view.onSave).toHaveBeenCalledWith('larkOpenApiBaseUrls', { larkOpenApiBaseUrls: { feishu: '' } }, expect.any(Function));
+    act(() => input.props.onChange({ currentTarget: { value: 'https://open-api.example.com/path' } }));
+    expect(save().props.disabled).toBe(true);
+  });
+
   it('groupOwnerNotice, modelQueueNotify, and notifyOnNewVersion switches toggle, update optimistically, and respect readonly/saving', () => {
     // groupOwnerNotice (default ON)
     const g1 = renderBody({});
