@@ -167,6 +167,17 @@ describe('deriveSessionTaskStatus', () => {
     expect(normalizeLastTurn({ turnId: 't', outcome: 'delivered', at: T0, startedAt: T0 + 5 })).toEqual({ turnId: 't', outcome: 'delivered', at: T0 });
   });
 
+  it('projects only the allowlisted diagnostic for the current pre-start interruption', () => {
+    const detail = 'Provider API authentication failed (HTTP 401)';
+    const lastTurn = { turnId: 't', outcome: 'interrupted', at: T0, errorCode: 'no_transcript_start', detail };
+    expect(deriveSessionTaskStatus({ status: 'idle', lastTurn })).toEqual({ kind: 'needs_you', reason: 'interrupted', detail, at: T0 });
+    expect(deriveSessionTaskStatus({ status: 'interrupted', lastTurn })).toEqual({ kind: 'needs_you', reason: 'interrupted', detail });
+    expect(deriveSessionTaskStatus({ status: 'idle', lastTurn, lastMessageAt: T0 + 1 })).toEqual({ kind: 'idle' });
+    expect(deriveSessionTaskStatus({ status: 'idle', lastTurn: { ...lastTurn, detail: 'API Error: 401 Bearer fixture-secret' } })).toMatchObject({ detail: 'no_transcript_start' });
+    expect(normalizeLastTurn({ ...lastTurn, errorCode: 'other' })).not.toHaveProperty('detail');
+    expect(normalizeLastTurn({ ...lastTurn, outcome: 'delivered' })).not.toHaveProperty('detail');
+  });
+
   it('taskStatusChangedAt takes the newest of message, turn start, turn end and raised hand', () => {
     expect(taskStatusChangedAt({})).toBe(0);
     expect(taskStatusChangedAt({ lastMessageAt: T0, busySinceAt: T0 + 1, lastTurn: delivered(T0 + 2) })).toBe(T0 + 2);

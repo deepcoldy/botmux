@@ -145,6 +145,166 @@ const mockDocument = {
 };
 
 describe('POST /api/current-execution', () => {
+  it('classifies registered background Git separately from a live Webhook turn', async () => {
+    const ds = session();
+    ds.managedTurnOrigin.turnId = 'trg_runas_webhook_a';
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
+    const attestation = await import('../src/core/current-actor-attestation.js');
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
+      ok: true, peer: { pid: process.pid, procStart: '1' },
+    });
+    const proven = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockReturnValue({
+      ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
+      dispatchAttempt: 3, capability: ds.managedTurnOrigin.capability,
+      workerPid: process.pid, workerProcStart: '1', processIdentities: [],
+    });
+    const background = vi.spyOn(await import('../src/core/detached-scheduled-identity.js'),
+      'resolveRegisteredBackgroundContext').mockReturnValue(null);
+    ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const classify = () => request({ sessionId: 's-execution', fields: ['git-webhook'] });
+    expect(await (await classify()).json()).toEqual({
+      sessionId: 's-execution', larkAppId: 'cli_execution', gitTurn: 'trg_runas_webhook_a',
+    });
+    background.mockReturnValue({ larkAppId: 'cli_execution' } as ReturnType<typeof background>);
+    expect(await (await classify()).json()).toEqual({
+      sessionId: 's-execution', larkAppId: 'cli_execution', gitTurn: 'legacy',
+    });
+    background.mockReturnValue(null);
+    proven.mockReturnValue(null);
+    const { rememberWebhookGitPreDispatchProcesses } = await import('../src/core/webhook-tool-credential.js');
+    const before = new Set(['123:456']);
+    vi.spyOn(attestation, 'snapshotPreDispatchGitProcesses').mockReturnValue(before);
+    rememberWebhookGitPreDispatchProcesses(ds, 'trg_runas_webhook_a');
+    const prior = vi.spyOn(attestation, 'attestPreDispatchGitPeer').mockReturnValue(true);
+    expect(await (await classify()).json()).toEqual({
+      sessionId: 's-execution', larkAppId: 'cli_execution', gitTurn: 'legacy',
+    });
+    expect(prior.mock.calls[0]?.[1]).toBe(before);
+    prior.mockReturnValue(false);
+    expect((await classify()).status).toBe(403);
+    prior.mockReturnValue(true);
+    ds.workerGeneration++;
+    expect((await classify()).status).toBe(403);
+  });
+
+  it('serves only the current request credential, including after expiry or loss of its binding', async () => {
+    const { ds, dataDir } = await startProvenPlatformTurn();
+    const turnId = 'trg_runas_webhook_bound';
+    ds.managedTurnOrigin.turnId = turnId;
+    const credentials = await import('../src/core/webhook-tool-credential.js');
+    const allow = vi.spyOn(await import('../src/im/lark/event-dispatcher.js'), 'canOperate').mockReturnValue(true);
+    const fetchIdentity = (fields: Record<string, unknown> = {}) => fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli', ...fields }),
+    });
+    try {
+      writeSessionIdentity(dataDir, ds.session.sessionId, {
+        tool: 'bytedcli', cloudJwt: 'stored.user.token', openId: ds.managedTurnOrigin.callerOpenId, turnId,
+      }, 'proven');
+      const token = `header.${Buffer.from('{"region":"cn"}').toString('base64url')}.signature`;
+      expect(await credentials.bindWebhookToolCredential(
+        'proof', ds.larkAppId, ds.managedTurnOrigin.callerOpenId, 'on_caller', turnId,
+        async () => ({ status: 200, json: { jwt: token, username: 'caller', expiresAt: Date.now() + 60_000 } }),
+        { machineId: 'test-machine', machineToken: 'test-token', platformUrl: 'https://platform.example.test' },
+      )).toBe(true);
+      const verified = await (await fetchIdentity({ region: 'cn' })).json();
+      expect(verified.env).toContain(token);
+      expect(verified.env).not.toContain('stored.user.token');
+      expect(allow).toHaveBeenCalledWith(ds.larkAppId, ds.chatId, ds.managedTurnOrigin.callerOpenId, 'on_caller');
+      expect((await fetchIdentity({ as: 'ou_else' })).status).toBe(403);
+      allow.mockReturnValue(false);
+      expect((await (await fetchIdentity()).json()).env).toContain("BOTMUX_IDENTITY_MODE='denied'");
+      allow.mockReturnValue(true);
+      credentials.clearWebhookToolCredential(turnId);
+      const missing = await (await fetchIdentity()).json();
+      expect(missing.env).toContain("BOTMUX_IDENTITY_MODE='denied'");
+      expect(missing.env).not.toMatch(/stored.user.token|signature/);
+      ds.managedTurnOrigin.identityTurnId = 'om_prior';
+      expect((await fetchIdentity()).status).toBe(403);
+    } finally {
+      credentials.clearWebhookToolCredential(turnId);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { tool: 'codebase', demand: {}, next: undefined },
+    { tool: 'bytedcli', demand: { codebase: true }, next: 'https://new.example.test/exchange' },
+    { tool: 'bitscli', demand: { needsCodebase: true }, next: undefined },
+    { tool: 'bytedcli', demand: { needsCodebase: true }, next: 'https://new.example.test/exchange' },
+  ])('refuses a pending Codebase exchange when its endpoint changes ($tool, $demand, $next)', async ({ tool, demand, next }) => {
+    const { ds, botConfig, dataDir } = await startProvenPlatformTurn();
+    const turnId = 'trg_runas_webhook_exchange';
+    const initial = 'https://initial.example.test/exchange';
+    ds.managedTurnOrigin.turnId = turnId;
+    botConfig.triggerUserAuth.gitTokenExchangeUrl = initial;
+    const credentials = await import('../src/core/webhook-tool-credential.js');
+    vi.spyOn(await import('../src/im/lark/event-dispatcher.js'), 'canOperate').mockReturnValue(true);
+    let started!: () => void;
+    let resume!: () => void;
+    const pending = new Promise<void>(resolve => { started = resolve; });
+    const result = new Promise<void>(resolve => { resume = resolve; });
+    const exchange = vi.spyOn(await import('../src/platform/platform-http.js'), 'postJson').mockImplementation(async () => {
+      started();
+      await result;
+      return { status: 200, json: { code: 0, data: { code_base_token: 'old.exchange.token' } } };
+    });
+    const requestIdentity = (fields: Record<string, unknown>) => fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: ds.session.sessionId, ...fields }),
+    });
+    try {
+      expect(await credentials.bindWebhookToolCredential('proof', ds.larkAppId, ds.managedTurnOrigin.callerOpenId, 'on_caller', turnId,
+        async () => ({ status: 200, json: { jwt: 'bound.request.token', username: 'caller', expiresAt: Date.now() + 60_000 } }),
+        { machineId: 'test-machine', machineToken: 'test-token', platformUrl: 'https://platform.example.test' },
+      )).toBe(true);
+      const requested = requestIdentity({ tool, ...demand });
+      await pending;
+      expect(exchange.mock.calls[0]?.[0]).toBe(initial);
+      botConfig.triggerUserAuth = { ...botConfig.triggerUserAuth, gitTokenExchangeUrl: next };
+      resume();
+      const response = await requested;
+      expect(response.status).toBe(403);
+      expect(await response.json()).not.toHaveProperty('env');
+      const cloudOnly = await requestIdentity({ tool: 'bitscli' });
+      expect((await cloudOnly.json()).env).toContain("CLOUD_JWT='bound.request.token'");
+      expect(exchange).toHaveBeenCalledTimes(1);
+    } finally {
+      resume();
+      credentials.clearWebhookToolCredential(turnId);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('checks the sticky broker policy again after resolving a Webhook credential', async () => {
+    const { ds, botConfig, dataDir } = await startProvenPlatformTurn();
+    ds.managedTurnOrigin.turnId = 'trg_runas_webhook_switch';
+    vi.spyOn(await import('../src/im/lark/event-dispatcher.js'), 'canOperate').mockReturnValue(true);
+    const render = vi.spyOn(await import('../src/core/webhook-tool-credential.js'), 'renderWebhookToolCredential')
+      .mockImplementationOnce(async input => {
+        expect(input.needsCodebase).toBe(true);
+        expect(input.executionStillCurrent('on_caller')).toBe(true);
+        botConfig.triggerUserAuth = { ...botConfig.triggerUserAuth, bytecloudExecution: 'read-machine-write-actor' };
+        return 'sensitive-result';
+      });
+    const fetchIdentity = () => fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli', codebase: true }),
+    });
+    try {
+      for (let check = 0; check < 2; check++) {
+        const response = await fetchIdentity();
+        expect(response.status).toBe(403);
+        expect(await response.json()).toEqual({
+          schema: 'botmux.current-execution-identity.v1', status: 'blocked',
+          error: 'current_execution_unverified', reason: 'broker_export_disabled',
+        });
+        botConfig.triggerUserAuth = { ...botConfig.triggerUserAuth, bytecloudExecution: 'trigger-user' };
+      }
+      expect(render).toHaveBeenCalledTimes(1);
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
   it.skipIf(process.platform !== 'linux')('serves the proven identity content bound to the execution turn', async () => {
     const ds = session();
     ds.managedTurnOrigin.identityTurnId = 'identity-original';

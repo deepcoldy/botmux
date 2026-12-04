@@ -61,7 +61,7 @@
 
 新模式必须封住 ByteCloud 凭据出口。当前 `codebase`、`bitscli/bits-cli`、git askpass 会共享 bytedcli 身份材料；如果继续向 Agent 发布这些 token，Agent 可绕过 broker，甚至保留上一轮的个人 token。因此首期在新模式中关闭这些独立凭据出口及未适配的 standalone 远端操作，使用已登记的 `bytedcli codebase ...`、`bytedcli bits ...` 操作替代。旧模式的 standalone 行为保持现状。
 
-这是一项明确的兼容限制：首期新模式不开放 standalone git push、MR create 的 `--push`、本地 MR branch 工作流或 standalone Codebase/Bits 远端命令。git 本地编辑、status、diff 等不需要业务凭据的操作仍可在 Agent 工作区运行。后续增加独立 host adapter 后再开放远端操作，不能在过渡期间恢复 token 导出。已有 `gitCommitIdentity` 仍用于本地署名，不代表拥有推送权限。
+首期没有开放 standalone git push、MR create 的 `--push`、本地 MR branch 工作流或 standalone Codebase/Bits 远端命令。2026-11-30 增加了普通 Git push 的独立宿主适配：会话 wrapper 只上传固定提交的有界 bundle，宿主在隔离的空裸仓库里用本轮真人授权推送，沿用 broker 身份、审计、撤销与结果未知的防重合同。支持范围与限制见[混合模式 Git 推送](bytedcli-read-write-identity.md#混合模式-git-推送)。其余原生远端工作流仍未开放，不能恢复 token 导出来绕过边界。`gitCommitIdentity` 仍只用于本地署名，推送另需该人的有效授权。
 
 Meego 是单独的授权能力。首期新的 ByteCloud 目录不开放 `bytedcli meego`，也不把它的原生分支带进 broker。新模式的全局 ByteCloud 身份选项不能被 Meego 原生分支带出；原生 Meego 若存在获得宿主 ByteCloud 凭据或执行任意子程序的旁路，则该会话组合不可启用新模式。独立 `meegle` 的既有能力边界不因此扩大。
 

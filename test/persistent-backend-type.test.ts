@@ -12,7 +12,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Mutable per-test bot backend config the mocked getBot returns.
-const bot = vi.hoisted(() => ({ backendType: undefined as string | undefined }));
+const bot = { backendType: undefined as string | undefined };
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({ config: { backendType: bot.backendType } })),

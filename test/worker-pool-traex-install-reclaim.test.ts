@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ts from 'typescript';
 
-const { emitHookEventMock } = vi.hoisted(() => ({ emitHookEventMock: vi.fn() }));
+const emitHookEventMock = vi.fn();
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
@@ -66,6 +66,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(), persistStreamCardState: vi.fn(),
 }));
 
@@ -1656,5 +1657,15 @@ describe('same-turn steer settlement', () => {
 
     requestInstallChangeSuspend(ds, detail(entry, old, identity), { tryNow: true });
     expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+  });
+});
+
+describe('draining worker live-send gate', () => {
+  it('holds a new input for replacement instead of sending it to a draining worker', () => {
+    const ds = makeDs({ pendingSuspendReason: 'cli_install_changed', pendingSuspendGeneration: 7 });
+    const worker = ds.worker as any;
+    expect(sendWorkerInput(ds, 'accepted next input', 'om_next_during_handoff')).toBe(true);
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail?.some(entry => entry.turnId === 'om_next_during_handoff' && entry.ownerRuntime === 'new')).toBe(true);
   });
 });

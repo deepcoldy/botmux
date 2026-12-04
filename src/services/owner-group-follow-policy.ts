@@ -15,6 +15,7 @@ export interface OwnerGroupFollowConfig {
   includeRules?: OwnerGroupFollowRule[];
   excludeRules?: OwnerGroupFollowRule[];
   pollIntervalSeconds?: number;
+  maxOncallChatMembers?: number;
 }
 
 export interface OwnerGroupFollowChatMetadata {
@@ -32,6 +33,7 @@ export interface OwnerGroupFollowMatchResult {
 
 export const MAX_OWNER_GROUP_FOLLOW_RULES = 50;
 export const MAX_OWNER_GROUP_FOLLOW_PATTERN_LENGTH = 200;
+export const DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS = 50;
 
 // Scan classes, escapes and group prefixes as units. The native parser checks syntax.
 const regexTokens = /\[(?:\\.|[^\\\]])*\]|\\(?:\d+|k<|x[\da-fA-F]{2}|u[\da-fA-F]{4}|.)|\(\?(?:[:=!]|<[=!]|<[^>]+>|[ims-]+:)|\{\d+(?:,\d*)?\}|./gs;
@@ -234,12 +236,17 @@ export function normalizeOwnerGroupFollowConfig(raw: unknown): OwnerGroupFollowC
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('ownerGroupFollow must be an object');
   const value = raw as Record<string, unknown>;
   for (const key of Object.keys(value)) {
-    if (!['enabled', 'excludeChatIds', 'includeRules', 'excludeRules', 'pollIntervalSeconds'].includes(key)) throw new Error(`unknown ownerGroupFollow field: ${key}`);
+    if (!['enabled', 'excludeChatIds', 'includeRules', 'excludeRules', 'pollIntervalSeconds', 'maxOncallChatMembers'].includes(key)) throw new Error(`unknown ownerGroupFollow field: ${key}`);
   }
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new Error('enabled must be boolean');
   if (value.pollIntervalSeconds !== undefined && (!Number.isInteger(value.pollIntervalSeconds)
       || Number(value.pollIntervalSeconds) < 30 || Number(value.pollIntervalSeconds) > 3600)) {
     throw new Error('pollIntervalSeconds must be an integer between 30 and 3600');
+  }
+  const maxOncallChatMembers = value.maxOncallChatMembers;
+  if (maxOncallChatMembers !== undefined && (typeof maxOncallChatMembers !== 'number'
+      || !Number.isSafeInteger(maxOncallChatMembers) || maxOncallChatMembers < 1)) {
+    throw new Error('maxOncallChatMembers must be a positive integer');
   }
   if (value.excludeChatIds !== undefined && (!Array.isArray(value.excludeChatIds)
       || value.excludeChatIds.length > 1000
@@ -256,6 +263,8 @@ export function normalizeOwnerGroupFollowConfig(raw: unknown): OwnerGroupFollowC
     ...(excludeRules.length ? { excludeRules } : {}),
     ...(value.pollIntervalSeconds !== undefined && value.pollIntervalSeconds !== 60
       ? { pollIntervalSeconds: Number(value.pollIntervalSeconds) } : {}),
+    ...(maxOncallChatMembers !== undefined && maxOncallChatMembers !== DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS
+      ? { maxOncallChatMembers } : {}),
   };
   return Object.keys(result).length ? result : undefined;
 }

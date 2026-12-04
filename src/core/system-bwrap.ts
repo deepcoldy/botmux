@@ -1,7 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { locateExecutable } from '../utils/executable.js';
-import { t, type Locale } from '../i18n/index.js';
 
 /**
  * Which bubblewrap every Linux sandbox flavour (oncall, scratch,
@@ -162,12 +161,4 @@ export function diagnoseSandboxNamespaceFailure(input: {
 /** Docs section the startup-failure hint links to (docs-site sandbox.md). */
 export function bwrapNamespaceDocUrl(locale: 'zh' | 'en'): string {
   return `https://deepcoldy.github.io/botmux/${locale === 'en' ? 'en/' : ''}sandbox#linux-namespace`;
-}
-
-/** Startup-failure line for a host whose bwrap cannot create a namespace. */
-export function sandboxNamespaceNotice(kind: BwrapNamespaceFailure, locale: Locale): string {
-  return t('worker.sandbox_namespace_unsupported', {
-    kind: kind === 'pid' ? 'PID' : 'user',
-    docUrl: bwrapNamespaceDocUrl(locale === 'en' ? 'en' : 'zh'),
-  }, locale);
 }

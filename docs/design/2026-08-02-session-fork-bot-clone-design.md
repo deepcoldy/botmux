@@ -152,7 +152,8 @@ fork 出的 child 自动写区分标题 `🔱 <原标题>`（source=`system`，�
 | Claude 系（claude-code/seed/relay/aiden） | 本地 `<id>.jsonl` | ✅ | 原生 `--fork-session`（已实测） |
 | Codex CLI 终端模式 | 本地 `rollout-*.jsonl` | ✅ | 原生 `codex fork`（已实测） |
 | CoCo | 本地目录 | ⚠️ 后续 | 目录拷贝可行，但共享全局 history.jsonl |
-| Codex App / Codex CLI 开了 Hybrid RPC | app-server 进程 + SQLite 活会话 | ❌ 默认关 | 拷 rollout 让 app-server 认新 thread 未验证 |
+| Codex CLI 连接共享 App Server | 同一 server 的原生 thread | ✅ | 固定最后一个已结束 turn，`thread/fork` 创建子 thread，持久化 ID 后连接；无历史时拒绝，不复制 rollout |
+| Codex App / Codex CLI 开了 Hybrid RPC（未绑定共享 endpoint） | app-server 进程 + SQLite 活会话 | ❌ 默认关 | 尚未接入此后端的 fork |
 | Riff 等纯远端 | 远端沙箱 | ❌ | 本地无可复制 rollout（可选走原生 parentTaskId，后续） |
 
 **不支持的后端输 `/fork`**：复用现成 typed-refusal 范式，handler 开头判 `cliId`，回一句明确中文并 break，**不误跑、不污染会话**：

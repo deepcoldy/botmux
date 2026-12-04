@@ -15,15 +15,17 @@ function setup(authSource = 'request_jwt') {
   const jwt = `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.signature`;
   const trustedCli = async () => ({ executable: '/trusted/node', prefixArgs: ['/trusted/bytedcli.js'], path: '/trusted:/usr/bin:/bin',
     version: '0.199.0', stillCurrent: () => true });
+  const status = { authenticated: true, auth_as: 'user', auth_source: 'bytecloud_auth', token_expires_at: '2099-01-01T00:00:00.000Z', bytecloud_auth: {
+    site: 'bytedance', authSource: 'bytecloud_auth',
+    identity: { username: 'person', email: 'person@example.test' }, expiresAt: '2099-01-01T00:00:00.000Z' } };
+  let duringMint = () => {};
   const run = async (invocation: any) => {
     calls.push(invocation); expect(invocation.executable).toBe('/trusted/node'); expect(invocation.argv[0]).toBe('/trusted/bytedcli.js');
     expect(invocation.env.NODE_OPTIONS).toBeUndefined(); expect(invocation.env.BYTEDCLI_PROFILE).toBeUndefined();
     expect(invocation.cwd).not.toBe(process.cwd()); expect(invocation.argv).not.toContain(jwt);
     let stdout: string;
-    if (invocation.argv.includes('status')) stdout = JSON.stringify({ status: 'success', data: { authenticated: true,
-      auth_as: 'user', bytecloud_auth: { site: 'bytedance', authSource: 'bytecloud_auth',
-        identity: { username: 'person', email: 'person@example.test' }, expiresAt: '2099-01-01T00:00:00.000Z' } } });
-    else if (invocation.argv.includes('get-bytecloud-jwt-token')) stdout = jwt;
+    if (invocation.argv.includes('status')) stdout = JSON.stringify({ status: 'success', data: status });
+    else if (invocation.argv.includes('get-bytecloud-jwt-token')) { duringMint(); stdout = jwt; }
     else {
       const file = invocation.argv[invocation.argv.indexOf('--bytecloud-user-jwt-file') + 1];
       expect(readFileSync(file, 'utf8')).toBe(jwt); expect(invocation.env.HOME).not.toBe(root);
@@ -34,9 +36,67 @@ function setup(authSource = 'request_jwt') {
   };
   const request = { region: 'cn' as const, signal: new AbortController().signal, recheck: async () => undefined,
     actor: { credentialOpenId: 'ou_host_test_person', verifiedEmail: 'person@example.test', source: 'local' as const } };
-  return { root, calls, request, jwt, options: { machineHome: root, machineProfile: 'shared', privateRoot: join(root, 'private'), trustedCli, run } };
+  return { root, calls, request, jwt, status, duringMint: (run: () => void) => { duringMint = run; },
+    options: { machineHome: root, machineProfile: 'shared', privateRoot: join(root, 'private'), trustedCli, run } };
 }
 describe('production host credential assembly through fake SDK only', () => {
+  it.each(['machine', 'actor'] as const)('allows same-account refresh during %s mint and later lease checks', async kind => {
+    const s = setup();
+    if (kind === 'actor') mkdirSync(bytedcliHomeFor(s.request.actor.credentialOpenId), { recursive: true, mode: 0o700 });
+    s.duringMint(() => { s.status.bytecloud_auth.expiresAt = '2099-02-01T00:00:00.000Z'; s.status.token_expires_at = '2099-02-01T00:00:00.000Z'; });
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    const lease = await resolver[kind](s.request);
+    s.status.bytecloud_auth.expiresAt = '2099-03-01T00:00:00.000Z';
+    s.status.token_expires_at = '2099-03-01T00:00:00.000Z';
+    expect(await lease.stillCurrent()).toBeUndefined();
+    expect(lease.source).toBe(kind === 'machine' ? 'machine' : 'local');
+  });
+  it.each(['during-mint', 'after-mint'] as const)('rejects an effective provider override %s even when SDK identity stays unchanged', async phase => {
+    const s = setup();
+    const switchProvider = () => { s.status.auth_source = 'bytecloud_jwt_override'; s.status.token_expires_at = '2099-02-01T00:00:00.000Z'; };
+    if (phase === 'during-mint') s.duringMint(switchProvider);
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    if (phase === 'during-mint') await expect(resolver.machine(s.request)).rejects.toMatchObject({ code: 'binding_changed' });
+    else { const lease = await resolver.machine(s.request); switchProvider(); expect(await lease.stillCurrent()).toBe('binding_changed'); }
+  });
+  it('retains expiry-sensitive checks for alternate sources whose effective account is absent from status', async () => {
+    const s = setup(); s.status.auth_source = 'bytecloud_jwt_override';
+    const resolver = await createBytedcliHostCredentialResolver(s.options); const lease = await resolver.machine(s.request);
+    s.status.token_expires_at = '2099-02-01T00:00:00.000Z';
+    expect(await lease.stillCurrent()).toBe('binding_changed');
+  });
+  it('keeps expiry-sensitive binding when auth_source is absent but expiry marks exist', async () => {
+    const s = setup();
+    delete (s.status as { auth_source?: string }).auth_source;
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    const lease = await resolver.machine(s.request);
+    s.status.token_expires_at = '2099-02-01T00:00:00.000Z';
+    expect(await lease.stillCurrent()).toBe('binding_changed');
+  });
+  it('fails closed when auth_source and every expiry mark are absent', async () => {
+    const s = setup();
+    delete (s.status as { auth_source?: string }).auth_source;
+    delete (s.status as { token_expires_at?: string }).token_expires_at;
+    delete (s.status.bytecloud_auth as { expiresAt?: string }).expiresAt;
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    await expect(resolver.machine(s.request)).rejects.toMatchObject({ code: 'machine_auth_required' });
+  });
+  it.each(['account', 'site', 'provider', 'logout'] as const)('rejects a %s change after mint', async change => {
+    const s = setup(); const resolver = await createBytedcliHostCredentialResolver(s.options);
+    const lease = await resolver.machine(s.request);
+    if (change === 'account') s.status.bytecloud_auth.identity.email = 'other@example.test';
+    if (change === 'site') s.status.bytecloud_auth.site = 'other-site';
+    if (change === 'provider') s.status.bytecloud_auth.authSource = 'other-provider';
+    if (change === 'logout') s.status.authenticated = false;
+    expect(await lease.stillCurrent()).toBe('binding_changed');
+  });
+  it('rejects an account switch during mint and status without an account', async () => {
+    const s = setup(); s.duringMint(() => { s.status.bytecloud_auth.identity.username = 'other'; });
+    const resolver = await createBytedcliHostCredentialResolver(s.options);
+    await expect(resolver.machine(s.request)).rejects.toMatchObject({ code: 'binding_changed' });
+    s.status.bytecloud_auth.identity = { username: '', email: '' };
+    await expect(resolver.machine(s.request)).rejects.toMatchObject({ code: 'machine_auth_required' });
+  });
   it('uses the shared host profile only for mint and verifies its exact token in a fresh HOME', async () => {
     const s = setup(); const resolver = await createBytedcliHostCredentialResolver(s.options);
     const lease = await resolver.machine(s.request); expect(lease.kind).toBe('machine'); expect(lease.accountFingerprint).toMatch(/^sha256:/);
@@ -74,6 +134,14 @@ describe('production host credential assembly through fake SDK only', () => {
     const resolver = await createBytedcliHostCredentialResolver(s.options);
     await expect(resolver.actor({ ...s.request, botAppId: 'app', sessionId: 'session', actor: { ...s.request.actor, source: 'auto' } }))
       .rejects.toMatchObject({ code: 'actor_auth_required' });
+    expect(s.calls).toEqual([]);
+  });
+  it.each([{state:'unavailable',detail:'temporary outage'},{state:'unbound'},
+    {state:'granted',identity:{tool:'lark-cli'}}])('does not classify platform failure %j as a missing personal login',async result=>{
+    const s=setup();platform.binding='binding';platform.result=result;
+    const resolver=await createBytedcliHostCredentialResolver(s.options);
+    await expect(resolver.actor({...s.request,botAppId:'app',sessionId:'session',actor:{...s.request.actor,source:'auto'}}))
+      .rejects.toMatchObject({code:'executor_unavailable'});
     expect(s.calls).toEqual([]);
   });
 });

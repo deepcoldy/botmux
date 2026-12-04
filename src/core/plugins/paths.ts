@@ -39,6 +39,14 @@ export function pluginWebhookTokenPath(pluginId: string): string {
   return join(pluginPrivateDir(pluginId), 'webhooks.token');
 }
 
+export function pluginImUserBridgeTokenPath(pluginId: string): string {
+  return join(pluginPrivateDir(pluginId), 'im-user-bridge.token');
+}
+
+export function pluginSubstituteIntentTokenPath(pluginId: string): string {
+  return join(pluginPrivateDir(pluginId), 'substitute-intent.token');
+}
+
 export function pluginConfigPath(pluginId: string): string {
   return join(pluginHome(pluginId), 'config.json');
 }

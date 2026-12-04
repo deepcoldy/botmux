@@ -117,6 +117,18 @@ describe('extractBotmuxLarkNativeSessionTitlePrompt', () => {
     const bare = '继续看一下这个 PR\n\n<botmux_formatting>短进度优先纯文本；强调仅包短词或无中文标点的短语，标点和后文放在 `**` 外。</botmux_formatting>';
     expect(extractBotmuxLarkNativeSessionTitlePrompt(bare)).toBe('继续看一下这个 PR');
   });
+
+  it('bare 跨群续轮前置的 <message_location> 与 <cross_chat_reply_hint> 不进标题模型输入', () => {
+    const bareCross = '<message_location message_id="om_1" placement="thread" chat_id="oc_b" root_message_id="om_r" default_reply_chat_id="oc_a" />\n'
+      + '<cross_chat_reply_hint chat_id="oc_b" root_message_id="om_r" default_reply_chat_id="oc_a">本条消息来自跨群</cross_chat_reply_hint>\n\n'
+      + '请帮我看下跨群的构建失败';
+    expect(extractBotmuxLarkNativeSessionTitlePrompt(bareCross)).toBe('请帮我看下跨群的构建失败');
+  });
+
+  it('Codex 首轮带 <botmux_formatting> 时仍准确提取用户原文进标题模型', () => {
+    const opening = '<botmux_routing>\n规则\n</botmux_routing>\n\n<session_id>sid-1</session_id>\n\n<botmux_formatting>短进度优先纯文本。</botmux_formatting>\n\n<user_message>\n排查登录超时\n</user_message>';
+    expect(extractBotmuxLarkNativeSessionTitlePrompt(opening)).toBe('排查登录超时');
+  });
 });
 
 describe('updateSessionTitle', () => {

@@ -1562,15 +1562,18 @@ export function prepareDirectSandbox(opts: {
   // different files — still gets the overlay.
   let selfExec: string | undefined;
   try { selfExec = realpathSync(process.execPath); } catch { selfExec = undefined; }
+  const boundTargets = new Set<string>();
   for (const rawTarget of [...new Set(opts.trustedBotmuxCommandPaths ?? [])]) {
     if (typeof rawTarget !== 'string' || !isAbsolute(rawTarget)) continue;
     const target = resolve(rawTarget);
     try {
-      if (!lstatSync(target).isFile()) continue;
       const resolvedTarget = realpathSync(target);
+      if (!statSync(resolvedTarget).isFile()) continue;
       // Compare resolved paths: either side may be reached through a symlink.
       if (selfExec !== undefined && resolvedTarget === selfExec) continue;
-      args.push('--ro-bind', shim, target);
+      if (boundTargets.has(resolvedTarget)) continue;
+      boundTargets.add(resolvedTarget);
+      args.push('--ro-bind', shim, resolvedTarget);
     } catch { /* missing/stale config target — PATH shim remains available */ }
   }
 
@@ -2041,8 +2044,9 @@ export function validateRelayRequest(
   // chat and refuses it unless it equals the validated target chat
   // (dispatch_chat_mismatch), then applies that chat's dispatch policy. At most
   // one root, so the request cannot mean different things on either side.
-  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url']);
+  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery', '--start-in']);
   let dispatchIntoSeen = false;
+  let dispatchDirectorySeen = false;
   const sendRoutingSeen = new Set<string>();
   for (let i = 0; i < rawFlags.length; i++) {
     const f = rawFlags[i];
@@ -2053,6 +2057,12 @@ export function validateRelayRequest(
       const v = rawFlags[i + 1];
       if (typeof v !== 'string' || !v || v.startsWith('--') || v.length > 512) {
         return { ok: false, error: `dispatch flag ${f} needs a bounded string value` };
+      }
+      if (f === '--start-in') {
+        if (dispatchDirectorySeen || !isAbsolute(v) || /[\x00-\x1f]/.test(v)) {
+          return { ok: false, error: 'dispatch topic directory must be a single absolute path' };
+        }
+        dispatchDirectorySeen = true;
       }
       if (f === '--bot-app' && !/^cli_[A-Za-z0-9_-]{1,128}(?::[^\0]{1,200})?$/.test(v)) {
         return { ok: false, error: 'dispatch --bot-app must be a stable app id' };
@@ -2070,6 +2080,13 @@ export function validateRelayRequest(
       // write. Same https normalisation as the card (safeRequirementUrl).
       if (f === '--kind' && v !== 'task' && v !== 'review') {
         return { ok: false, error: 'dispatch --kind must be task or review' };
+      }
+      if (f === '--session-mode' && v !== 'resume' && v !== 'fresh') {
+        return { ok: false, error: 'dispatch --session-mode must be resume or fresh' };
+      }
+      if (f === '--result-delivery'
+        && !['relay', 'publish', 'publish-and-relay', 'reply'].includes(v)) {
+        return { ok: false, error: 'dispatch --result-delivery must be relay|publish|publish-and-relay|reply' };
       }
       if (f === '--task-url' && !safeRequirementUrl(v)) {
         return { ok: false, error: 'dispatch --task-url must be an https URL' };
@@ -2124,6 +2141,9 @@ export function validateRelayRequest(
       flags.push(f, v); i++; continue;
     }
     return { ok: false, error: `flag not allowed: ${f}` };
+  }
+  if (dispatchDirectorySeen && (!dispatchIntoSeen || !flags.includes('--bot-app'))) {
+    return { ok: false, error: 'dispatch topic directory requires --into and --bot-app' };
   }
   if (flags.includes('--plugin-card-action') && cardName === undefined) {
     return { ok: false, error: 'flag --plugin-card-action requires a card file' };
@@ -2258,6 +2278,13 @@ export function buildRelayHostEnv(
   // path then correctly demands a pane channel we intentionally remove below.
   delete env.BOTMUX_READ_ISOLATED;
   delete env.BOTMUX_READ_ISOLATION;
+  // Host-read credentials are minted only after session-tool authorization.
+  // Never inherit a pane-controlled or stale value into an unrelated relay.
+  for (const key of [
+    'BOTMUX_PROTECTED_SESSION_TOOL_READ', 'BOTMUX_PROTECTED_READ_OPEN_ID',
+    'BOTMUX_PROTECTED_READ_UNION_ID', 'BOTMUX_PROTECTED_READ_USER_TOKEN',
+    'BOTMUX_PROTECTED_READ_CHANNEL_ID', 'BOTMUX_PROTECTED_READ_CAPABILITY',
+  ]) delete env[key];
   delete env.BOTMUX_LINK_REFS_MODE;
   delete env.BOTMUX_LINK_REF_TURN_MODE;
   // This channel locates the pane's read-isolation proof, not the host
@@ -2319,7 +2346,7 @@ export function startOutboxWatcher(
     /** Host-side authorization for a relay's claimed origin capability. When
      *  absent the relay still runs, but carries NO durable origin — a missing
      *  hook must never let the sandbox promote its own origin fields. */
-    authorize?: (claim: { capability?: string }) =>
+    authorize?: (claim: { capability?: string; command?: string }) =>
       | {
           ok: true;
           origin: {
@@ -2345,6 +2372,13 @@ export function startOutboxWatcher(
     /** Serve `session-tool` requests (history / quoted) for this session's
      *  chat. Absent → such requests are rejected. Requires `authorize`. */
     sessionToolChatId?: string;
+    /** Marker selects host-only exact read grants. Content is not an authority:
+     * a pane can rewrite it, but protected direct fallback remains redacted. */
+    sessionToolProtectedResults?: boolean;
+    /** Rebuild exact human read authority only after the outbox origin passed
+     * the worker's live-turn check. Undefined keeps every protected read masked. */
+    sessionToolReadAuthority?: (origin: { capability: string; turnId: string; dispatchAttempt?: number }) =>
+      Promise<import('../../services/protected-session-tool-read.js').ProtectedSessionToolReadAuthority | undefined>;
   } = {},
 ): () => void {
   const cliInvocation = botmuxCliInvocation(opts.cliPath);
@@ -2386,7 +2420,8 @@ export function startOutboxWatcher(
 
   if (opts.sessionToolChatId) {
     try {
-      atomicWriteFileSync(join(outbox, RELAY_SESSION_TOOLS_MARKER), '1\n', { mode: 0o600, followTargetSymlink: false });
+      atomicWriteFileSync(join(outbox, RELAY_SESSION_TOOLS_MARKER),
+        opts.sessionToolProtectedResults ? 'protected-results\n' : '1\n', { mode: 0o600, followTargetSymlink: false });
     } catch { /* the sandbox then keeps its direct path and fails visibly */ }
   }
 
@@ -2398,11 +2433,18 @@ export function startOutboxWatcher(
       finish(id, reqPath, name, [], 2, '', 'relay rejected: session tools are not served for this sandbox');
       return;
     }
-    const authorization = authorize({ capability: v.value.originCapability });
+    const claimedCapability = v.value.originCapability;
+    if (!claimedCapability) { finish(id, reqPath, name, [], 2, '', 'relay rejected: session tools need an origin capability'); return; }
+    const authorization = authorize({ capability: claimedCapability });
     if (!authorization.ok) { finish(id, reqPath, name, [], 2, '', `relay rejected: ${authorization.error}`); return; }
     const turnId = authorization.origin.turnId;
     if (!turnId) { finish(id, reqPath, name, [], 2, '', 'relay rejected: session tools need a live turn'); return; }
     try {
+      const protectedRead = await opts.sessionToolReadAuthority?.({
+        capability: claimedCapability, turnId,
+        ...(authorization.origin.dispatchAttempt !== undefined
+          ? { dispatchAttempt: authorization.origin.dispatchAttempt } : {}),
+      });
       const { runRemoteRunnerSessionTool } = await import('../../services/remote-runner-session-tool.js');
       // Relayed `quoted` downloads land in a host-private sibling of the outbox,
       // never in the shared attachments bucket the sandbox can write to (where a
@@ -2419,6 +2461,7 @@ export function startOutboxWatcher(
         env: { ...baseEnv, BOTMUX_ATTACHMENTS_ROOT: attachmentsRoot },
         ...(opts.cliPath ? { cliPath: opts.cliPath } : {}),
         maxAttachmentBytes: RELAY_SESSION_TOOL_ATTACHMENT_BYTES,
+        ...(protectedRead ? { protectedRead } : {}),
       });
       if (result.outcome === 'completed') {
         finish(id, reqPath, name, [], result.exitCode, result.stdout, result.stderr,
@@ -2450,7 +2493,7 @@ export function startOutboxWatcher(
       }
       const v = validateRelayRequest(req, { allowRouting: opts.allowRouting === true });
       if (!v.ok) { finish(id, reqPath, name, staged, 1, '', `relay rejected: ${v.error}`); continue; }
-      const authorization = authorize?.({ capability: v.value.originCapability });
+      const authorization = authorize?.({ capability: v.value.originCapability, command: v.value.command });
       if (authorization && !authorization.ok) {
         finish(id, reqPath, name, staged, 2, '', `relay rejected: ${authorization.error}`);
         continue;

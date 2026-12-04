@@ -8,6 +8,7 @@ import { resolveDesktopPaths } from './main/paths.js';
 import { resolveBundledRuntimeCandidate } from './main/bundled-runtime.js';
 import { probeShellPathEnv } from './main/external-runtime.js';
 import { listFleetApps } from './main/fleet-apps.js';
+import { createElectronFleetOwner } from './main/fleet-owner-wiring.js';
 import { runRuntimeAction, type RuntimeStateMonitor } from './main/runtime-actions.js';
 import { createRuntimeService } from './main/runtime-service.js';
 import { createDesktopTray } from './main/tray.js';
@@ -109,6 +110,18 @@ async function bootstrap(): Promise<void> {
     appVersion,
     env: process.env,
   });
+  // Recognize and follow a fleet already started by a separately installed
+  // botmux CLI — the install.sh layout puts a standalone binary at
+  // ~/.botmux/bin/botmux, and npm/pnpm globals or source checkouts record their
+  // own launcher in fleet-state.json. Without this seam Desktop treated such a
+  // live fleet as an unlocatable "other botmux install" and disabled every
+  // control (the 检测到由其他 botmux 安装… dead end). The native shell host
+  // wires the same classifier via src/desktop/host/desktop-host.ts.
+  const fleetOwner = createElectronFleetOwner({
+    botmuxHome: paths.botmuxHome,
+    bundledExecPath: bundledRuntime.cliPath,
+    bundledRoot: bundledRuntime.root,
+  });
   const rawRuntime = createRuntimeService({
     paths,
     appVersion,
@@ -120,6 +133,7 @@ async function bootstrap(): Promise<void> {
     // user's real shell PATH (zsh/bash, profile+rc) to find per-bot CLIs.
     shellPathEnv: () => probeShellPathEnv(),
     fleetApps: () => listFleetApps(paths),
+    fleetOwner,
   });
   const hostLease = createDesktopHostLeaseRegistry(paths.botmuxHome);
   activeHostLease = hostLease;

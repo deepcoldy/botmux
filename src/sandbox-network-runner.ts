@@ -16,7 +16,7 @@ import {
   type ProtectedLocalServicePeerResolver,
 } from './core/protected-http-egress-loopback.js';
 import type { Readable, Writable } from 'node:stream';
-import type { ProcessIdentity } from './core/current-actor-attestation.js';
+import type { ProcessIdentity } from './core/loopback-peer-process.js';
 import { mapPidNamespacePeerToHost, resolvePidNamespaceRoot } from './core/pid-namespace-peer.js';
 
 const argv = process.argv.slice(isStandaloneBinary() ? 3 : 2);

@@ -18,6 +18,7 @@ import {
   parseWorkflowDaemonMutationBody,
 } from './daemon-ipc-body.js';
 import type { ScheduledTask } from '../../types.js';
+import type { V3WorkflowGateOrigin } from './event-contract.js';
 import {
   authorizeV3RunEditForCurrentTuple,
   authorizeV3RunMutationForCurrentTuple,
@@ -113,6 +114,7 @@ export type V3SessionRelayDecision =
       runDir: string;
       /** Owning bot from the run binding (== the daemon's own app id). */
       larkAppId: string;
+      workflowGateOrigin?: V3WorkflowGateOrigin;
     }
   | { ok: false; status: number; error: string; detail?: string };
 
@@ -421,6 +423,19 @@ export function authorizeV3SessionRunMutationRequest(input: V3SessionRelayAuthIn
     body: parsed.body.value as Record<string, unknown>,
     runDir: authority.runDir,
     larkAppId: authority.larkAppId,
+    ...(input.mutation === 'start' && authenticated.turnId
+      && (authenticated.scheduledTurn || (!authenticated.workflowEvent && isInboundMessageTurnId(authenticated.turnId))) ? {
+      workflowGateOrigin: {
+        turnId: authenticated.turnId,
+        ...(authenticated.scheduledTurn
+          ? { kind: 'scheduled' as const, taskId: parseScheduledTurnId(authenticated.turnId)! }
+          : { kind: 'chat' as const }),
+        ownerOpenId: callerOpenId,
+        larkAppId: current.larkAppId,
+        chatId: current.chatId,
+        sessionId: authenticated.sessionId,
+      },
+    } : {}),
   };
 }
 
