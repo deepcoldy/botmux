@@ -285,6 +285,7 @@ export const SCRATCH_FAILURE_REASONS = [
   'cwd-not-writable',
   'cwd-write-leaked',
   'mcp-socket',
+  'trusted-command-writable-alias',
   'mac-sandbox-exec-missing',
   'mac-cross-volume',
   'mac-clone-failed',
@@ -359,6 +360,10 @@ const REASON_TEXT: Record<ScratchFailureReason, (f: ScratchFailure) => { what: s
   'mcp-socket': () => ({
     what: 'MCP 网关的 socket 不可用',
     fix: '重试一次；仍然失败请检查 daemon 日志里的 MCP gateway 报错',
+  }),
+  'trusted-command-writable-alias': f => ({
+    what: `可信 Botmux 入口含有可被沙盒替换的符号链接${f.detail ? `（${f.detail}）` : ''}`,
+    fix: '把 BOTMUX_BIN_PATH 改成不带符号链接的绝对路径，或把链接及其父目录移到沙盒只读的位置后重试',
   }),
   'mac-sandbox-exec-missing': () => ({ what: '找不到 sandbox-exec', fix: 'macOS 自带 /usr/bin/sandbox-exec，请确认系统没有移除它' }),
   'mac-cross-volume': f => ({

@@ -283,7 +283,9 @@ describe('auto-model Worker admission and original-input retirement', () => {
       isPromptReady: false, flushPending: vi.fn(), armSessionRenameIdleTimeout: vi.fn(),
       sessionRenamePhase: 'writing', sessionRenameResubmitted: false,
       sessionRenameHoldLogged: false, sessionRenameHoldNoticeSent: true,
-      sessionRenameSurfaceNow: () => 'settled', sessionRenameRecorded: () => false,
+      sessionRenameSurfaceSnapshotNow: () => ({ surface: 'settled', fingerprint: 'settled' }),
+      sessionRenameBlockedReattachRecoveryAllowed: () => false,
+      sessionRenameRecorded: () => false,
       decideSessionRenameSettlement, cliName: () => 'TRAE', notifySessionRenameInputHeld: vi.fn(),
     });
     h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
@@ -312,7 +314,8 @@ describe('auto-model Worker admission and original-input retirement', () => {
       // The timeout releases only after this thread records the rename; this
       // test is about what that release's flush does, so provide that receipt.
       Object.assign(h.scope, {
-        sessionRenameSurfaceNow: () => 'settled',
+        sessionRenameSurfaceSnapshotNow: () => ({ surface: 'settled', fingerprint: 'settled' }),
+        sessionRenameBlockedReattachRecoveryAllowed: () => false,
         sessionRenameRecorded: () => true,
         decideSessionRenameSettlement,
       });

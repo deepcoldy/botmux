@@ -9919,6 +9919,30 @@ describe('handleCommand', () => {
       expect(reply).toContain('Vendor Codex');
     });
 
+    it('resets a previous A binding when a continuous A→B import is admitted', async () => {
+      const ds = makeDaemonSession({
+        initConfig: { forkSession: true } as DaemonSession['initConfig'],
+        session: makeSession({
+          cliSessionId: 'native-a',
+          pendingSharedResumeImport: 'native-a',
+          pendingSharedResumeImportGeneration: 4,
+          pendingForkSession: true,
+        }),
+      });
+      const deps = makeDeps(ds);
+
+      await startResumeImportSession({
+        cliSessionId: 'native-b', cwd: '/repo', title: 'Imported B', lastActivityAt: 1,
+      }, ds, deps, LARK_APP_ID);
+
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(ds.session.cliSessionId).toBe('native-b');
+      expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+      expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+      expect(ds.session.pendingForkSession).toBeUndefined();
+      expect(ds.initConfig?.forkSession).toBe(false);
+    });
+
     it('does not announce a successful association or retain an import notification after adopt admission is rejected', async () => {
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);

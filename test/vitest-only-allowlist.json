@@ -113,6 +113,7 @@
   "test/dismiss-command.test.ts",
   "test/dispatch-launch-reasoning-effort.test.ts",
   "test/dispatch-protocol-receive-wiring.test.ts",
+  "test/dispatch-report-continuation-route.test.ts",
   "test/doc-comment-audit-gate.test.ts",
   "test/doc-comment-drop-signal.test.ts",
   "test/doc-comment-event-identity.test.ts",

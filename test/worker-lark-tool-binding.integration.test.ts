@@ -85,7 +85,11 @@ it.each([
   const botBin = join(root, 'bot-bin'); mkdirSync(botBin);
   const fakeLark = join(botBin, 'lark-cli');
   if (daemonTool) writeFileSync(join(root, 'lark-cli'), '#!/usr/bin/env node\n' + fakeLarkHelpScript() + 'process.stdout.write("WRONG_DAEMON_TOOL");\n', { mode: 0o755 });
-  writeFileSync(fakeLark, '#!/usr/bin/env node\n' + fakeLarkHelpScript() + 'process.stdout.write(process.env.LARKSUITE_CLI_APP_ID);\n', { mode: 0o755 });
+  const dispatcher = join(botBin, 'tool-dispatcher');
+  writeFileSync(dispatcher, '#!/usr/bin/env node\n'
+    + 'if (require("node:path").basename(process.argv[1]) !== "lark-cli") process.exit(126);\n'
+    + fakeLarkHelpScript() + 'process.stdout.write(process.env.LARKSUITE_CLI_APP_ID);\n', { mode: 0o755 });
+  symlinkSync('tool-dispatcher', fakeLark);
   writeFileSync(fakeCli, `#!/usr/bin/env node
 const fs = require('node:fs');
 const {spawnSync} = require('node:child_process');
