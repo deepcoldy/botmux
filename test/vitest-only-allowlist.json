@@ -324,6 +324,7 @@
   "test/traex-adopt-native-command-gate.test.ts",
   "test/traex-auto-model-settings.test.ts",
   "test/traex-rollout-lookup-perf.test.ts",
+  "test/traex-snapshot-install-adversarial.test.ts",
   "test/traex-tool-image-recovery.test.ts",
   "test/transfer-gate-atmostonce.test.ts",
   "test/transfer-gate-steer-authorization.test.ts",
