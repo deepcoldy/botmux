@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -1049,7 +1050,7 @@ function ScheduleRunLogDialog(props: {
 // 中文自然语言。服务端仍是最终校验者。
 
 type ScheduleCheck =
-  | { ok: true; preview?: string }
+  | { ok: true; preview?: string; usesHostClock?: true }
   | { ok: false; error: string };
 
 const CRON_TEMPLATES: Array<{ label: string; expr: string }> = [
@@ -1064,6 +1065,39 @@ const DURATION_UNIT_MS: Record<string, number> = {
   h: 3_600_000,
   d: 86_400_000,
 };
+
+/** Date 忽略括号里的说明；从末尾跳过连续或嵌套的说明，保留括号前的时区。 */
+function withoutTrailingDateComments(input: string): string {
+  let end = input.length;
+  let depth = 0;
+  while (end > 0) {
+    const char = input[end - 1]!;
+    if (char === ')') depth++;
+    else if (char === '(' && depth > 0) depth--;
+    else if (depth === 0 && char.trim()) break;
+    end--;
+  }
+  return input.slice(0, end);
+}
+
+/** 调用前已验证 Date 可解析；分类需与宿主 parseSchedule 的 ISO/旧式日期语义一致。 */
+export function scheduleInputHasInstant(raw: string): boolean {
+  const input = raw.trim();
+  const isoDate = /^\d{4}-\d{2}-\d{2}$/;
+  if (isoDate.test(input)) return true;
+
+  // 规范化顺序与 Date 的后缀解析对齐：先剥末尾括号说明，再去末尾 meridiem
+  // （AM/PM 可能出现在时区之后，如 `10:00 PST PM`、`GMT+0800 (c) PM`），
+  // 最后再剥一次因去掉 meridiem 而暴露到末尾的括号说明。
+  let core = withoutTrailingDateComments(input);
+  core = core.replace(/\s*[APap]\.?[Mm]\.?\s*$/, '').trim();
+  core = withoutTrailingDateComments(core);
+
+  // 纯日期后有注解时，Date 改走旧式本地日期解析，末尾的日（如 -15）仍属于日期。
+  if (isoDate.test(core)) return false;
+  return /(?:^|[^a-z])(?:Z|GMT|UTC|UT|[ECMP][SD]T)$/i.test(core)
+    || /[+-]\d{1,2}(?::?\d{2})?$/.test(core);
+}
 
 export function checkSchedule(
   input: string,
@@ -1096,10 +1130,12 @@ export function checkSchedule(
     return { ok: true, preview: fmtScheduleDate(new Date(Date.now() + ms).toISOString(), timeZone) };
   }
 
-  // ISO 时间戳 — one-shot
+  // A date alone is UTC. An unqualified date + time is parsed in the daemon's
+  // host zone, which may differ from both the browser and scheduleTimeZone.
   if (/^\d{4}-\d{2}-\d{2}(T| |$)/.test(s)) {
     const dt = new Date(s);
     if (!isNaN(dt.getTime())) {
+      if (!scheduleInputHasInstant(s)) return { ok: true, usesHostClock: true };
       return { ok: true, preview: fmtScheduleDate(dt.toISOString(), timeZone) };
     }
   }
@@ -1815,6 +1851,8 @@ export function ScheduleFormModal(props: {
   onSubmit(data: ScheduleFormData): void;
 }) {
   const { editing, tr, bots, open, scheduleTimeZone } = props;
+  const scheduleInputId = useId();
+  const scheduleDescriptionId = `${scheduleInputId}-description`;
   const locale = useDashboardLocale();
   const chatPickerRef = useRef<HTMLDivElement | null>(null);
   const chatPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -2292,9 +2330,9 @@ export function ScheduleFormModal(props: {
           ) : null}
         </label>
         <div className="schedule-form-field">
-          <span className="schedule-form-label">
+          <label className="schedule-form-label" htmlFor={scheduleInputId}>
             {tr('schedules.form.schedule')} <i className="req" aria-hidden="true">*</i>
-          </span>
+          </label>
           <div className="schedule-templates" role="group" aria-label={tr('schedules.form.templates')}>
             {CRON_TEMPLATES.map(t => (
               <button
@@ -2308,19 +2346,23 @@ export function ScheduleFormModal(props: {
             ))}
           </div>
           <input
+            id={scheduleInputId}
             type="text"
             value={schedule}
+            aria-describedby={scheduleDescriptionId}
             onChange={e => { setSchedule(e.target.value); setScheduleTouched(true); }}
             placeholder={tr('schedules.form.scheduleHelp')}
             required
             aria-invalid={scheduleInvalid || undefined}
           />
           {scheduleInvalid ? (
-            <small className="schedule-form-error-inline">{check.error}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-error-inline">{check.error}</small>
           ) : schedulePreview ? (
-            <small className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
           ) : (
-            <small className="schedule-form-help">{tr('schedules.form.scheduleHelp')}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-help">
+              {tr(check.ok && check.usesHostClock ? 'schedules.form.hostClockHelp' : 'schedules.form.scheduleHelp')}
+            </small>
           )}
         </div>
         <label className="schedule-form-field">

@@ -211,13 +211,21 @@ export interface WorkspaceTrustOutcome {
 /** How the most recent buildArgs() adapted to the installed CLI, worth telling
  *  the user once (they can fix it by upgrading). */
 export interface CliLaunchNotice {
-  kind: 'flag_needs_newer_cli';
+  kind: 'flag_needs_newer_cli' | 'opencode_auto_needs_newer_cli';
   /** The option left out of the launch. */
   flag: string;
   /** Installed version. */
   version: string;
   /** First version that accepts `flag`. */
   minVersion: string;
+}
+
+/** A launch that actually used a previously gated option and can therefore
+ * settle older, still-unseen launch notices for that same option. */
+export interface CliLaunchResolution {
+  kind: 'opencode_auto_needs_newer_cli';
+  flag: string;
+  version: string;
 }
 
 /** Options for {@link CliAdapter.detectModels}. */
@@ -252,6 +260,10 @@ export interface CliAdapter {
   /** Notice for the launch the latest buildArgs() produced; undefined when the
    *  launch is the adapter's normal one. */
   launchNotice?(): CliLaunchNotice | undefined;
+
+  /** Latest buildArgs actually injected a previously gated option. Undefined
+   * for unknown versions, disabled bypass and every non-OpenCode adapter. */
+  launchResolution?(): CliLaunchResolution | undefined;
 
   /** Controls whether BotMux uses its routing/session XML envelope or the
    *  non-command service-user envelope. The latter preserves the original

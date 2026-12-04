@@ -3,7 +3,7 @@
  *
  * This module deliberately imports nothing. Keep the configuration contract and
  * constants free of Node-only logging/process imports; runtime normalization
- * lives in session-tag-config.ts, where daemon-side warnings are allowed.
+ * lives in session-tag-config-validation.ts, where daemon-side warnings are allowed.
  */
 
 export interface SessionTagConfig {
@@ -15,6 +15,8 @@ export interface SessionTagConfig {
   submitCommand: string;
   /** 两条命令各自的超时；缺省 5000ms。 */
   timeoutMs?: number;
+  /** Opt-in compact catalog of related tagged topics injected into the prompt; independent of the attribution card. */
+  relatedTopicsHint?: boolean;
 }
 
 export const SESSION_TAG_DEFAULT_TIMEOUT_MS = 5_000;

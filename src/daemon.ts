@@ -1039,6 +1039,7 @@ import {
   isRemoteBackendSession,
   isRemoteBackendType,
   isSuspendableBackendType,
+  killOwnedPersistentBackendTarget,
   killPersistentBackendTarget,
   killPersistentSession,
   probePersistentBackendTarget,
@@ -1896,6 +1897,21 @@ let testOnlyVcMeetingBootBackingMissing:
   | ((sessionId: string, destroy: boolean) => boolean)
   | undefined;
 
+function killVcMeetingPersistentBackend(
+  backendType: PersistentBackendType,
+  sessionName: string,
+  sessionId: string,
+  target: PersistentBackendTarget | undefined,
+  owningSession?: Session,
+): void {
+  if (target && owningSession) {
+    // A native relay checkpoint forbids the historical name-only fallback.
+    // Let identity failures propagate: both recovery loops retain their gate.
+    killOwnedPersistentBackendTarget(target, owningSession);
+  } else if (target) killPersistentBackendTarget(target, sessionId);
+  else killPersistentSession(backendType, sessionName, sessionId);
+}
+
 function vcMeetingBootBackingMissing(sessionId: string, destroy: boolean): boolean {
   if (testOnlyVcMeetingBootBackingMissing) {
     return testOnlyVcMeetingBootBackingMissing(sessionId, destroy);
@@ -1926,7 +1942,7 @@ function vcMeetingBootBackingMissing(sessionId: string, destroy: boolean): boole
       persistedSession?.persistentBackendTarget,
     );
     if (destroy) {
-      try { killPersistentBackendTarget(target, sessionId); }
+      try { killVcMeetingPersistentBackend(backendType, target.sessionName, sessionId, target, persistedSession); }
       catch (err) {
         logger.warn(
           `[vc-delivery] boot recovery backing kill failed backend=${backendType} `
@@ -2568,6 +2584,7 @@ function resolveVcMeetingMissingPersistentScope(sessionId: string): VcMeetingRun
 export const __testOnly_vcMeetingPersistentScope = {
   resolveMissing: resolveVcMeetingMissingPersistentScope,
   backendAvailable: vcMeetingPersistentBackendAvailable,
+  killPersistent: killVcMeetingPersistentBackend,
 };
 
 const vcMeetingRuntimeLeaseRecovery = createVcMeetingRuntimeLeaseRecovery({
@@ -2590,9 +2607,10 @@ const vcMeetingRuntimeLeaseRecovery = createVcMeetingRuntimeLeaseRecovery({
       ?? sessionStore.getSession(sessionId)?.persistentBackendTarget;
   },
   backendAvailable: vcMeetingPersistentBackendAvailable,
-  killPersistent: (backendType, sessionName, sessionId, target) => target
-    ? killPersistentBackendTarget(target, sessionId)
-    : killPersistentSession(backendType, sessionName, sessionId),
+  killPersistent: (backendType, sessionName, sessionId, target) => {
+    const owningSession = findActiveBySessionId(sessionId)?.session ?? sessionStore.getSession(sessionId);
+    killVcMeetingPersistentBackend(backendType, sessionName, sessionId, target, owningSession);
+  },
   probePersistent: (backendType, sessionName, target) => target
     ? probePersistentBackendTarget(target)
     : probePersistentSession(backendType, sessionName),
