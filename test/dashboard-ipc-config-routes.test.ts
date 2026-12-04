@@ -238,6 +238,21 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('applies mention permission changes to the running bot and persists them for the next start', async () => {
+    const live = getBot(APP_ID).config;
+    const route = '/api/bot-grant-prefs';
+    expect(live.allowArbitraryMention).toBeUndefined();
+    for (const enabled of [true, false]) {
+      const response = await put(route, JSON.stringify({ allowArbitraryMention: enabled }));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, allowArbitraryMention: enabled });
+      expect(live.allowArbitraryMention === true).toBe(enabled);
+      expect(persistedBot().allowArbitraryMention).toBe(enabled || undefined);
+    }
+    expect((await put(route, '{"allowArbitraryMention":"true"}')).status).toBe(400);
+    expect(live.allowArbitraryMention).toBeUndefined();
+  });
+
   it.each(ROUTES)('%s answers 503 before the daemon is bound, without touching bots.json', async (path, notBound) => {
     setLarkAppId('');
     const before = readFileSync(configPath, 'utf8');

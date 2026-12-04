@@ -13408,6 +13408,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     grantRequestToOwnerDm: grantPrefs.grantRequestToOwnerDm,
     trustSameOwnerBots: grantPrefs.trustSameOwnerBots,
     grantDelegateBots: grantPrefs.grantDelegateBots,
+    allowArbitraryMention: grantPrefs.allowArbitraryMention,
     scheduleCreateByTalkers: grantPrefs.scheduleCreateByTalkers,
     workflowAutoApproveHumanGates: grantPrefs.workflowAutoApproveHumanGates,
     autoApprovePermissionRequests: grantPrefs.autoApprovePermissionRequests,
@@ -13873,6 +13874,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     grantDefaultDurationMs?: unknown;
     trustSameOwnerBots?: unknown;
     grantDelegateBots?: unknown;
+    allowArbitraryMention?: unknown;
     scheduleCreateByTalkers?: unknown;
     workflowAutoApproveHumanGates?: unknown;
     autoApprovePermissionRequests?: unknown;
@@ -13887,6 +13889,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     grantDefaultDurationMs?: number | null;
     trustSameOwnerBots?: boolean;
     grantDelegateBots?: string[];
+    allowArbitraryMention?: boolean;
     scheduleCreateByTalkers?: boolean;
     workflowAutoApproveHumanGates?: boolean;
     autoApprovePermissionRequests?: boolean;
@@ -13896,6 +13899,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.p2pOpen === 'boolean') patch.p2pOpen = body.p2pOpen;
   if (typeof body.grantRequestToOwnerDm === 'boolean') patch.grantRequestToOwnerDm = body.grantRequestToOwnerDm;
   if (typeof body.trustSameOwnerBots === 'boolean') patch.trustSameOwnerBots = body.trustSameOwnerBots;
+  if (typeof body.allowArbitraryMention === 'boolean') patch.allowArbitraryMention = body.allowArbitraryMention;
   if (typeof body.scheduleCreateByTalkers === 'boolean') patch.scheduleCreateByTalkers = body.scheduleCreateByTalkers;
   if (typeof body.workflowAutoApproveHumanGates === 'boolean') patch.workflowAutoApproveHumanGates = body.workflowAutoApproveHumanGates;
   if (typeof body.autoApprovePermissionRequests === 'boolean') patch.autoApprovePermissionRequests = body.autoApprovePermissionRequests;
