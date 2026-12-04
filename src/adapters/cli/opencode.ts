@@ -5,7 +5,7 @@ import { resolveCommand } from './registry.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type CliModelDetectionOptions, type PtyHandle, type ResumableSession } from './types.js';
+import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type CliLaunchNotice, type CliLaunchResolution, type CliModelDetectionOptions, type PtyHandle, type ResumableSession } from './types.js';
 import { opencodeDbPath } from '../../services/opencode-paths.js';
 
 import { delay, scaleMs } from '../../utils/timing.js';
@@ -523,11 +523,11 @@ export interface OpenCodeLikeAdapterOptions {
 }
 
 /**
- * 版本门控：`>= min` 返回 true。版本未知 / 解析失败 / 主次版本缺失一律 false
+ * 版本门控：`>= min` 返回 true。版本未知 / 解析失败 / 主次版本缺失返回 undefined
  * （= 当作不支持），调用方据此保持旧 argv。只比较 major.minor.patch，
  * 允许 `v` 前缀和 `-beta.1` 这类预发布后缀。
  */
-function versionAtLeast(version: string | undefined, min: string): boolean {
+function versionAtLeast(version: string | undefined, min: string): boolean | undefined {
   const parse = (value: string): number[] | null => {
     const core = value.trim().replace(/^[^0-9]*/, '').split(/[-+]/, 1)[0];
     const parts = core.split('.');
@@ -537,7 +537,7 @@ function versionAtLeast(version: string | undefined, min: string): boolean {
   };
   const have = parse(version ?? '');
   const want = parse(min);
-  if (!have || !want) return false;
+  if (!have || !want) return undefined;
   for (let i = 0; i < Math.max(have.length, want.length); i++) {
     const a = have[i] ?? 0;
     const b = want[i] ?? 0;
@@ -552,6 +552,8 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
   // is a spawn-time concern.
   const rawBin = pathOverride ?? runtime.defaultBin;
   let cachedBin: string | undefined;
+  let launchNotice: CliLaunchNotice | undefined;
+  let launchResolution: CliLaunchResolution | undefined;
   // 已等过输入框的终端句柄。每次 spawn 都是新的 backend 句柄，所以只有启动
   // 后的第一次写入会等；之后输入框被弹窗遮住也照常打字。
   const composerChecked = new WeakSet<PtyHandle>();
@@ -570,16 +572,30 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
     authPaths: [...(runtime.authPaths ?? [runtime.dataRoot])],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
+    launchNotice: () => launchNotice,
+    launchResolution: () => launchResolution,
     buildArgs({ sessionId, resume, resumeSessionId, initialPrompt, model, disableCliBypass, cliVersion }) {
+      launchNotice = undefined;
+      launchResolution = undefined;
       const args: string[] = [...(runtime.startupArgs ?? [])];
       // 权限确认放行：不传 `--auto` 时，OpenCode 的默认 `ask`（V1 是
       // external_directory / .env 等）会停在 TUI 里等确认，而飞书侧完全看不到，
       // 整个 turn 静默卡死。`disableCliBypass` 显式打开时保持现状让人工把关；
       // 声明了最低版本的 flag 还要版本够新（探测不到就不加，见
       // autoApproveMinVersion）。
-      if (runtime.autoApproveArg && !disableCliBypass
-        && (!runtime.autoApproveMinVersion || versionAtLeast(cliVersion, runtime.autoApproveMinVersion))) {
-        args.push(runtime.autoApproveArg);
+      if (runtime.autoApproveArg && !disableCliBypass) {
+        const minVersion = runtime.autoApproveMinVersion;
+        const supported = minVersion ? versionAtLeast(cliVersion, minVersion) : true;
+        if (supported) {
+          args.push(runtime.autoApproveArg);
+          if (cliVersion) {
+            launchResolution = {
+              kind: 'opencode_auto_needs_newer_cli', flag: runtime.autoApproveArg, version: cliVersion,
+            };
+          }
+        } else if (supported === false && cliVersion && minVersion) {
+          launchNotice = { kind: 'opencode_auto_needs_newer_cli', flag: runtime.autoApproveArg, version: cliVersion, minVersion };
+        }
       }
       if (model && model.trim()) {
         args.push('--model', model.trim());

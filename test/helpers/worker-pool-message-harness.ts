@@ -5,6 +5,8 @@ import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.j
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
 import { loadWorkerPoolFunction } from './worker-pool-function-harness.js';
 import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
+import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<string, unknown>, asynchronous = false) {
@@ -26,6 +28,13 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // the sliced branch's scope and must be injected like the other free bindings.
   if (!('clearWebhookToolCredential' in scope)) scope.clearWebhookToolCredential = clearWebhookToolCredential;
   if (!('forgetWebhookGitPreDispatchProcesses' in scope)) scope.forgetWebhookGitPreDispatchProcesses = forgetWebhookGitPreDispatchProcesses;
+  // The turn_input_received/committed branches call setupWorkerHandlers'
+  // closure-local flushVisibleCliLaunchNotices (PR #4171 launch-notice
+  // delivery). Sliced clauses run outside that closure; reply-card fixtures
+  // do not model launch notices, so an inert no-op keeps the receipt/commit
+  // paths executable. The real flush is covered by the PR's lifecycle/integration
+  // tests against the full handler.
+  if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
   if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
   if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
   // PR #4050's turn_terminal branch clears Remote Runner timing via this local
@@ -37,6 +46,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // would load the full daemon graph and conflict with isolated test mocks.
   if (!('INTERNAL_BRIDGE_FINAL_REJECTION' in scope)) scope.INTERNAL_BRIDGE_FINAL_REJECTION = 'output_internal_bridge_text';
   if (!('readHistoricalSink' in scope)) scope.readHistoricalSink = readHistoricalSink;
+  if (!('isDutyTurn' in scope)) scope.isDutyTurn = isDutyTurn;
+  if (!('dutyStreamingCardSuppressed' in scope)) scope.dutyStreamingCardSuppressed = dutyStreamingCardSuppressed;
+  if (!('recordLateGuidanceFinal' in scope)) scope.recordLateGuidanceFinal = recordLateGuidanceFinal;
+  if (!('recordLateGuidanceFailure' in scope)) scope.recordLateGuidanceFailure = recordLateGuidanceFailure;
+  if (!('rejectDutyWaiter' in scope)) scope.rejectDutyWaiter = loadWorkerPoolFunction('rejectDutyWaiter', scope);
   if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);

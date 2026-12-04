@@ -6,7 +6,7 @@ import { readDingtalkConfiguration } from '../config/store.js';
 import { ALL_CLI_IDS } from '../../../adapters/cli/registry.js';
 import { withDingtalkInstanceLock } from '../config/instance-lock.js';
 import { writeDingtalkRuntime, type DingtalkRuntimeRecord } from '../config/runtime.js';
-import { dingtalkConnectionConfig } from '../contract/runtime-config.js';
+import { dingtalkConnectionConfig, dingtalkRestartSettingsFingerprint } from '../contract/runtime-config.js';
 import { DINGTALK_FLEET_MEMBER_ENV, DINGTALK_GATEWAY_NO_RESTART_EXIT_CODE } from '../contract/fleet-member.js';
 import { DINGTALK_GATEWAY_DRAIN_BUDGET_MS } from '../config/gateway-budgets.js';
 import { readDingtalkSecret } from '../config/config.js';
@@ -54,16 +54,12 @@ export async function runDingtalkGateway(file: string, options: DingtalkGatewayC
   }
   const botRoot = dirname(resolve(file)), configId = dingtalkConfigId(file);
   const configAtStart = config;
-  const settingsKey = (value: typeof config) => JSON.stringify({
-    clientId: value.clientId, corpId: value.corpId, robotCode: value.robotCode,
-    secretFile: value.secretFile, secretEnv: value.secretEnv, managedCore: value.managedCore,
-  });
-  const frozen = settingsKey(config);
+  const frozen = dingtalkRestartSettingsFingerprint(config);
   const current = () => {
     let next: typeof config;
     try { next = readDingtalkConfiguration(file, root).config; }
     catch { throw new DingtalkHaltedError(); }
-    if (settingsKey(next) !== frozen) throw new DingtalkHaltedError();
+    if (dingtalkRestartSettingsFingerprint(next) !== frozen) throw new DingtalkHaltedError();
     return next;
   };
   if (!stateRelative || stateRelative.startsWith('..') || isAbsolute(stateRelative)
@@ -87,7 +83,7 @@ export async function runDingtalkGateway(file: string, options: DingtalkGatewayC
       const record: DingtalkRuntimeRecord = {
         version: 1, configId, pid: process.pid, processStart: birth,
         pidNamespace: fleetProcessIdentityRuntime.readPidNamespace(process.pid),
-        supervised, phase: 'starting', updatedAt: new Date().toISOString(),
+        supervised, phase: 'starting', updatedAt: new Date().toISOString(), settingsFingerprint: frozen,
       };
       const publish = (phase: DingtalkRuntimeRecord['phase'], why?: string) => {
         record.phase = phase; record.updatedAt = new Date().toISOString(); record.reason = why;

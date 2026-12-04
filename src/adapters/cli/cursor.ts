@@ -65,6 +65,69 @@ export function appendCursorInputMarker(content: string, marker: string): string
   return `${content}\n\n${marker}`;
 }
 
+/** A fresh Cursor process gets its own opening-input nonce. Unlike the stable
+ * botmux session id, this marker proves which physical spawn wrote the first
+ * user record. Precise resume, persistent reattach, adopt and zero-injection
+ * launches must not mint one: none has a new botmux-owned opening envelope. */
+export function createCursorOpeningPromptMarker(opts: {
+  cliId: string;
+  prompt?: string;
+  promptInjection?: string;
+  adoptMode?: boolean;
+  resume?: boolean;
+  reattach?: boolean;
+}): string | undefined {
+  if (opts.cliId !== 'cursor' || !opts.prompt || opts.promptInjection === 'none'
+    || opts.adoptMode || opts.resume || opts.reattach) return undefined;
+  return createCursorInputMarker();
+}
+
+/** Mark both physical opening-prompt transports with the same spawn nonce.
+ * logicalContent deliberately stays untouched for turn attribution. */
+export function applyCursorOpeningPromptMarker(
+  delivery: { argvPrompt?: string; queuedContent?: string; logicalContent?: string },
+  marker: string | undefined,
+): { argvPrompt?: string; queuedContent?: string; logicalContent?: string } {
+  if (!marker) return delivery;
+  return {
+    ...delivery,
+    ...(delivery.argvPrompt ? { argvPrompt: appendCursorInputMarker(delivery.argvPrompt, marker) } : {}),
+    ...(delivery.queuedContent ? { queuedContent: appendCursorInputMarker(delivery.queuedContent, marker) } : {}),
+  };
+}
+
+/** The queued opening prompt already carries its spawn nonce. Reuse that exact
+ * marker for the first managed write instead of appending a second input id;
+ * ordinary follow-ups (and marker-shaped user text) still get a fresh id. */
+export function prepareCursorManagedWrite(opts: {
+  content: string;
+  eligible: boolean;
+  currentSpawnMarker?: string;
+}): { content: string; marker?: string } {
+  if (!opts.eligible) return { content: opts.content };
+  if (opts.currentSpawnMarker && readCursorInputMarker(opts.content) === opts.currentSpawnMarker) {
+    return { content: opts.content, marker: opts.currentSpawnMarker };
+  }
+  const marker = createCursorInputMarker();
+  return { content: appendCursorInputMarker(opts.content, marker), marker };
+}
+
+/** Physical argv text is needed for whole-input proof on every backend. Only
+ * raw PTY attaches marker identity to drained events; tmux keeps its literal-
+ * marker behavior and uses the unchanged text-fingerprint matching path. */
+export function cursorOpeningBridgeMarkInput(opts: {
+  logicalPrompt: string;
+  physicalPrompt: string;
+  spawnMarker?: string;
+  backendType?: string;
+}): { submittedMessage?: string; cursorInputMarker?: string } {
+  if (!opts.spawnMarker || opts.physicalPrompt === opts.logicalPrompt) return {};
+  return {
+    submittedMessage: opts.physicalPrompt,
+    ...(opts.backendType === 'pty' ? { cursorInputMarker: opts.spawnMarker } : {}),
+  };
+}
+
 /** Cursor agent-transcripts JSONL. Always-on structured fallback (adopt,
  *  ordinary spawns and zero-prompt spawns share the same send-marker-gated
  *  harvest — except under the scratch COW sandbox, where the host cannot read

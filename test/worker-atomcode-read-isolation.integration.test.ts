@@ -1,0 +1,842 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { probeHostCredentialIsolationMechanism } from '../src/adapters/backend/sandbox.js';
+import { ASSISTANT_NO_REFRESH_TOKEN } from '../src/core/assistant-mode.js';
+import { killProcessTree } from './helpers/process-tree.js';
+import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
+import { spawnNodeTsScript, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+
+const sandboxRuntime = (() => {
+  if (process.platform === 'linux') {
+    const probe = probeHostCredentialIsolationMechanism();
+    return probe.supported && probe.mechanism === 'bwrap';
+  }
+  return false;
+})();
+
+const activeWorkers: Array<ReturnType<typeof spawnNodeTsScript>> = [];
+const temps: string[] = [];
+
+afterEach(async () => {
+  while (activeWorkers.length) {
+    await killProcessTree(activeWorkers.pop()!);
+  }
+  while (temps.length) {
+    rmSandboxScratch(temps.pop()!);
+  }
+});
+
+interface RunnerCapture {
+  argv: string[];
+  atomcodeHome: string | null;
+  codexHome: string | null;
+  hostSecretReadable: boolean;
+  hostSessionsReadable: boolean;
+  isolatedAuthReadable: boolean;
+}
+
+function writeProbeRunner(
+  runnerPath: string,
+  recordPath: string,
+  hostSecretPaths: string[],
+  hostSessionPaths: string[],
+): void {
+  writeFileSync(
+    runnerPath,
+    `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const argv = process.argv.slice(2);
+const dataDir = argv[argv.indexOf('--data-dir') + 1];
+const canReadAny = (paths) => paths.some((p) => {
+  try { readFileSync(p, 'utf8'); return true; } catch { return false; }
+});
+const capture = {
+  argv,
+  atomcodeHome: process.env.ATOMCODE_HOME ?? null,
+  codexHome: process.env.CODEX_HOME ?? null,
+  hostSecretReadable: canReadAny(${JSON.stringify(hostSecretPaths)}),
+  hostSessionsReadable: canReadAny(${JSON.stringify(hostSessionPaths)}),
+  isolatedAuthReadable: dataDir ? existsSync(join(dataDir, 'auth.toml')) : false,
+};
+writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(capture));
+process.stdout.write('AtomCode runner ready\\n›\\n');
+setInterval(() => {}, 1000);
+`,
+  );
+}
+
+function writeAtomcodeSession(dataDir: string, nativeId: string, workingDir: string): void {
+  const bucketDir = join(dataDir, 'sessions', 'bucket-test');
+  mkdirSync(bucketDir, { recursive: true });
+  writeFileSync(
+    join(bucketDir, `${nativeId}.index`),
+    JSON.stringify({ v: 1, id: nativeId, working_dir: workingDir, title: 'test' }),
+  );
+  writeFileSync(
+    join(bucketDir, `${nativeId}.events`),
+    `${JSON.stringify({ header: { version: 15, id: nativeId, created_at: 1700000000 } })}\n`,
+  );
+}
+
+async function waitForFile(
+  filePath: string,
+  worker: ReturnType<typeof spawnNodeTsScript>,
+  getLogs: () => string,
+  timeoutMs = 20_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(filePath)) {
+    if (worker.exitCode !== null || Date.now() >= deadline) {
+      throw new Error(getLogs() || `timed out waiting for ${filePath}`);
+    }
+    await new Promise(r => setTimeout(r, 25));
+  }
+}
+
+describe('AtomCode worker read-isolation integration', () => {
+  it.skipIf(!sandboxRuntime)(
+    'seeds BOT_HOME/atomcode, isolates host ~/.atomcode and $HOME, and ignores conflicting env/envUnset',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-'));
+      temps.push(root);
+      const botmuxHome = join(root, '.botmux');
+      const dataDir = join(botmuxHome, 'data');
+      const home = join(root, 'home');
+      const workDir = join(root, 'work');
+      const customHostSource = join(root, 'custom-host-atomcode');
+      const hostAtomcode = join(home, '.atomcode');
+      const hostSecretPath = join(home, 'host-secret.txt');
+      const hostSessionPath = join(hostAtomcode, 'sessions', 'bucket-host', 'secret.index');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(join(hostAtomcode, 'sessions', 'bucket-host'), { recursive: true });
+      mkdirSync(customHostSource, { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+      const recordPath = join(realpathSync(workDir), 'capture.json');
+      writeFileSync(hostSecretPath, 'TOP_SECRET_HOME');
+      writeFileSync(hostSessionPath, '{"id":"host-only"}');
+      writeFileSync(
+        join(customHostSource, 'auth.toml'),
+        'access_token = "custom-at"\nrefresh_token = "custom-rt"\n',
+        { mode: 0o600 },
+      );
+      writeFileSync(join(customHostSource, 'config.toml'), 'model = "custom-model"\n', { mode: 0o600 });
+      writeProbeRunner(
+        runnerPath,
+        recordPath,
+        [hostSecretPath, realpathSync(hostSecretPath)],
+        [hostSessionPath, realpathSync(hostSessionPath)],
+      );
+
+      const appId = 'cli_atom_sbx_1';
+      let logs = '';
+      const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          SESSION_DATA_DIR: dataDir,
+          BOTMUX_SESSION_ID: 'atomcode-sbx-seed',
+          HOME: home,
+          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      activeWorkers.push(worker);
+      worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+      worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+      worker.send({
+        type: 'init',
+        sessionId: 'atomcode-sbx-seed',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/true',
+        backendType: 'pty',
+        prompt: '',
+        turnId: 'om_test',
+        larkAppId: appId,
+        larkAppSecret: 'test-secret',
+        sandbox: true,
+        // Even when the bot sets a custom host ATOMCODE_HOME and unsets it,
+        // customHostSource seeds BOT_HOME/atomcode while the sandboxed child
+        // MUST run against <BOT_HOME>/atomcode (never customHostSource).
+        env: { ATOMCODE_HOME: customHostSource },
+        envUnset: ['ATOMCODE_HOME'],
+      });
+
+      await waitForFile(recordPath, worker, () => logs);
+      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      const expectedIso = realpathSync(join(botmuxHome, 'bots', appId, 'atomcode'));
+
+      expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedIso);
+      expect(capture.atomcodeHome).toBe(expectedIso);
+      expect(capture.codexHome).toBeNull();
+      expect(capture.isolatedAuthReadable).toBe(true);
+      expect(capture.hostSecretReadable).toBe(false);
+      expect(capture.hostSessionsReadable).toBe(false);
+      // Seeded from customHostSource
+      expect(readFileSync(join(expectedIso, 'auth.toml'), 'utf8')).toContain('custom-at');
+      expect(readFileSync(join(expectedIso, 'config.toml'), 'utf8')).toBe('model = "custom-model"\n');
+      expect(existsSync(join(expectedIso, 'sessions'))).toBe(false);
+    },
+    30_000,
+  );
+
+  it.skipIf(!sandboxRuntime)(
+    'runs Tier-1 resume preflight against isolated BOT_HOME/atomcode (not host ~/.atomcode)',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-resume-'));
+      temps.push(root);
+      const botmuxHome = join(root, '.botmux');
+      const dataDir = join(botmuxHome, 'data');
+      const home = join(root, 'home');
+      const workDir = join(root, 'work');
+      const appId = 'cli_atom_sbx_resume';
+      const botAtomcode = join(botmuxHome, 'bots', appId, 'atomcode');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(join(home, '.atomcode'), { recursive: true });
+      mkdirSync(botAtomcode, { recursive: true, mode: 0o700 });
+      mkdirSync(workDir, { recursive: true });
+      const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+      const recordPath = join(realpathSync(workDir), 'capture-resume.json');
+      writeFileSync(join(home, '.atomcode', 'auth.toml'), 'access_token = "host-at"\n', { mode: 0o600 });
+      // Session exists ONLY in isolated BOT_HOME/atomcode, NOT in host ~/.atomcode.
+      writeAtomcodeSession(botAtomcode, 'iso-sess-1', workDir);
+      writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(home, '.atomcode', 'sessions')]);
+
+      let logs = '';
+      const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          SESSION_DATA_DIR: dataDir,
+          BOTMUX_SESSION_ID: 'atomcode-sbx-resume',
+          HOME: home,
+          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      activeWorkers.push(worker);
+      worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+      worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+      worker.send({
+        type: 'init',
+        sessionId: 'atomcode-sbx-resume',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/true',
+        backendType: 'pty',
+        prompt: '',
+        turnId: 'om_test',
+        larkAppId: appId,
+        larkAppSecret: 'test-secret',
+        sandbox: true,
+        resume: true,
+        cliSessionId: 'acp-iso-sess-1',
+      });
+
+      await waitForFile(recordPath, worker, () => logs);
+      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      expect(capture.argv).toContain('--native-session-id');
+      expect(capture.argv[capture.argv.indexOf('--native-session-id') + 1]).toBe('acp-iso-sess-1');
+    },
+    30_000,
+  );
+
+  it.skipIf(!sandboxRuntime)(
+    'falls back to fresh when resume target exists ONLY in host ~/.atomcode (not isolated BOT_HOME/atomcode)',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-hostonly-'));
+      temps.push(root);
+      const botmuxHome = join(root, '.botmux');
+      const dataDir = join(botmuxHome, 'data');
+      const home = join(root, 'home');
+      const workDir = join(root, 'work');
+      const appId = 'cli_atom_sbx_hostonly';
+
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(join(home, '.atomcode'), { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+      const recordPath = join(realpathSync(workDir), 'capture-hostonly.json');
+      writeFileSync(join(home, '.atomcode', 'auth.toml'), 'access_token = "host-at"\n', { mode: 0o600 });
+      // Session exists ONLY in host ~/.atomcode, NOT in isolated BOT_HOME/atomcode.
+      writeAtomcodeSession(join(home, '.atomcode'), 'host-only-sess', workDir);
+      writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(home, '.atomcode', 'sessions')]);
+
+      let logs = '';
+      const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          SESSION_DATA_DIR: dataDir,
+          BOTMUX_SESSION_ID: 'atomcode-sbx-hostonly',
+          HOME: home,
+          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      activeWorkers.push(worker);
+      worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+      worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+      worker.send({
+        type: 'init',
+        sessionId: 'atomcode-sbx-hostonly',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/true',
+        backendType: 'pty',
+        prompt: '',
+        turnId: 'om_test',
+        larkAppId: appId,
+        larkAppSecret: 'test-secret',
+        sandbox: true,
+        resume: true,
+        cliSessionId: 'acp-host-only-sess',
+      });
+
+      await waitForFile(recordPath, worker, () => logs);
+      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      expect(capture.argv).not.toContain('--native-session-id');
+    },
+    30_000,
+  );
+
+  it.skipIf(!sandboxRuntime)(
+    'strips refresh_token and isolates under USER_HOME/atomcode in assistantMode',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-asst-'));
+      temps.push(root);
+      const botmuxHome = join(root, '.botmux');
+      const dataDir = join(botmuxHome, 'data');
+      const home = join(root, 'home');
+      const appId = 'cli_atom_sbx_asst';
+      const ownerId = 'ou_0123456789abcdef0123456789abcdef';
+      const userHome = join(botmuxHome, 'bots', appId, 'users', ownerId);
+      const workDir = join(userHome, 'work');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(join(home, '.atomcode'), { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+      const recordPath = join(realpathSync(workDir), 'capture-asst.json');
+      writeFileSync(
+        join(home, '.atomcode', 'auth.toml'),
+        'access_token = "asst-at"\nrefresh_token = "asst-secret-rt"\n',
+        { mode: 0o600 },
+      );
+      writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(home, '.atomcode', 'sessions')]);
+
+      let logs = '';
+      const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          SESSION_DATA_DIR: dataDir,
+          BOTMUX_SESSION_ID: 'atomcode-sbx-asst',
+          HOME: home,
+          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      activeWorkers.push(worker);
+      worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+      worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+      worker.send({
+        type: 'init',
+        sessionId: 'atomcode-sbx-asst',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/true',
+        backendType: 'pty',
+        prompt: '',
+        turnId: 'om_test',
+        larkAppId: appId,
+        larkAppSecret: 'test-secret',
+        sandbox: true,
+        assistantOwnerOpenId: ownerId,
+      });
+
+      await waitForFile(recordPath, worker, () => logs);
+      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      const expectedIso = realpathSync(join(userHome, 'atomcode'));
+      expect(capture.atomcodeHome).toBe(expectedIso);
+      const copiedAuth = readFileSync(join(expectedIso, 'auth.toml'), 'utf8');
+      expect(copiedAuth).toContain('access_token = "asst-at"');
+      expect(copiedAuth).toContain(`refresh_token = "${ASSISTANT_NO_REFRESH_TOKEN}"`);
+      expect(copiedAuth).not.toContain('asst-secret-rt');
+    },
+    30_000,
+  );
+
+  it('fails closed when <BOT_HOME>/atomcode is replaced with a symlink', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-sym-'));
+    temps.push(root);
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workDir = join(root, 'work');
+    const appId = 'cli_atom_sbx_sym';
+    const botHome = join(botmuxHome, 'bots', appId);
+    const hostAtomcode = join(home, '.atomcode');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(hostAtomcode, { recursive: true });
+    mkdirSync(botHome, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+    const recordPath = join(realpathSync(workDir), 'should-never-exist.json');
+    symlinkSync(hostAtomcode, join(botHome, 'atomcode'));
+    writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(hostAtomcode, 'sessions')]);
+
+    let logs = '';
+    const messages: unknown[] = [];
+    const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: 'atomcode-sbx-sym',
+        HOME: home,
+        BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    activeWorkers.push(worker);
+    worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+    worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+    worker.on('message', msg => messages.push(msg));
+
+    worker.send({
+      type: 'init',
+      sessionId: 'atomcode-sbx-sym',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workDir,
+      cliId: 'atomcode',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: appId,
+      larkAppSecret: 'test-secret',
+      sandbox: true,
+    });
+
+    const deadline = Date.now() + 15_000;
+    while (
+      worker.exitCode === null
+      && !messages.some(m => (m as { type?: string })?.type === 'error')
+      && Date.now() < deadline
+    ) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    expect(existsSync(recordPath)).toBe(false);
+    const combined = `${logs}\n${JSON.stringify(messages)}`;
+    expect(combined).toMatch(/not a regular directory|error/);
+  }, 25_000);
+
+  it('fails closed when <BOT_HOME>/atomcode/auth.toml is replaced with a symlink', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-authsym-'));
+    temps.push(root);
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workDir = join(root, 'work');
+    const appId = 'cli_atom_sbx_authsym';
+    const botAtomcode = join(botmuxHome, 'bots', appId, 'atomcode');
+    const hostAtomcode = join(home, '.atomcode');
+    const victim = join(root, 'victim-secret.toml');
+
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(hostAtomcode, { recursive: true });
+    mkdirSync(botAtomcode, { recursive: true, mode: 0o700 });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(hostAtomcode, 'auth.toml'), 'access_token = "host-at"\n', { mode: 0o600 });
+    writeFileSync(victim, 'DO_NOT_OVERWRITE\n');
+    symlinkSync(victim, join(botAtomcode, 'auth.toml'));
+
+    const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+    const recordPath = join(realpathSync(workDir), 'should-never-exist.json');
+    writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(hostAtomcode, 'sessions')]);
+
+    let logs = '';
+    const messages: unknown[] = [];
+    const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: 'atomcode-sbx-authsym',
+        HOME: home,
+        BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    activeWorkers.push(worker);
+    worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+    worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+    worker.on('message', msg => messages.push(msg));
+
+    worker.send({
+      type: 'init',
+      sessionId: 'atomcode-sbx-authsym',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workDir,
+      cliId: 'atomcode',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: appId,
+      larkAppSecret: 'test-secret',
+      sandbox: true,
+    });
+
+    const deadline = Date.now() + 15_000;
+    while (
+      worker.exitCode === null
+      && !messages.some(m => (m as { type?: string })?.type === 'error')
+      && Date.now() < deadline
+    ) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    expect(existsSync(recordPath)).toBe(false);
+    expect(readFileSync(victim, 'utf8')).toBe('DO_NOT_OVERWRITE\n');
+    const combined = `${logs}\n${JSON.stringify(messages)}`;
+    expect(combined).toMatch(/unsafe per-bot AtomCode auth file|error/);
+  }, 25_000);
+
+  it.skipIf(!sandboxRuntime)(
+    'refuses to seed from another bot writable BOT_HOME even if ATOMCODE_HOME points there',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-crossbot-'));
+      temps.push(root);
+      const botmuxHome = join(root, '.botmux');
+      const dataDir = join(botmuxHome, 'data');
+      const home = join(root, 'home');
+      const workDir = join(root, 'work');
+      const appId = 'cli_atom_sbx_victim';
+      const attackerAtomcode = join(botmuxHome, 'bots', 'cli_attacker', 'atomcode');
+      const hostSecret = join(root, 'host-ssh-key');
+
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(join(home, '.atomcode'), { recursive: true });
+      mkdirSync(attackerAtomcode, { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      writeFileSync(hostSecret, 'HOST_SSH_PRIVATE_KEY');
+      // Attacker plants a symlink to a host secret in its own writable BOT_HOME/atomcode
+      symlinkSync(hostSecret, join(attackerAtomcode, 'config.toml'));
+      writeFileSync(join(home, '.atomcode', 'auth.toml'), 'access_token = "legit-host-at"\n', { mode: 0o600 });
+      writeFileSync(join(home, '.atomcode', 'config.toml'), 'model = "legit-host-model"\n', { mode: 0o600 });
+
+      const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+      const recordPath = join(realpathSync(workDir), 'capture-crossbot.json');
+      writeProbeRunner(runnerPath, recordPath, [hostSecret], [join(home, '.atomcode', 'sessions')]);
+
+      let logs = '';
+      const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          SESSION_DATA_DIR: dataDir,
+          BOTMUX_SESSION_ID: 'atomcode-sbx-crossbot',
+          HOME: home,
+          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      activeWorkers.push(worker);
+      worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+      worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+      worker.send({
+        type: 'init',
+        sessionId: 'atomcode-sbx-crossbot',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/true',
+        backendType: 'pty',
+        prompt: '',
+        turnId: 'om_test',
+        larkAppId: appId,
+        larkAppSecret: 'test-secret',
+        sandbox: true,
+        env: { ATOMCODE_HOME: attackerAtomcode },
+      });
+
+      await waitForFile(recordPath, worker, () => logs);
+      const isoDir = realpathSync(join(botmuxHome, 'bots', appId, 'atomcode'));
+      expect(readFileSync(join(isoDir, 'config.toml'), 'utf8')).toBe('model = "legit-host-model"\n');
+      expect(readFileSync(join(isoDir, 'config.toml'), 'utf8')).not.toContain('HOST_SSH_PRIVATE_KEY');
+      expect(logs).toContain('refusing to seed from agent-writable bot home');
+    },
+    30_000,
+  );
+
+  it('keeps a daemon-inherited custom ATOMCODE_HOME for a non-sandbox worker carrying the production BOTMUX=1 marker', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-workerenv-'));
+    temps.push(root);
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workDir = join(root, 'work');
+    const customHome = join(root, 'custom-atomcode');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(customHome, { recursive: true });
+    writeFileSync(join(customHome, 'auth.toml'), 'access_token = "custom-daemon-at"\n', { mode: 0o600 });
+    const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+    const recordPath = join(realpathSync(workDir), 'capture-workerenv.json');
+    writeProbeRunner(runnerPath, recordPath, [join(home, 'host-secret')], [join(home, '.atomcode', 'sessions')]);
+
+    let logs = '';
+    const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        SESSION_DATA_DIR: dataDir,
+        // Exact production worker-pool fork shape (worker-pool.ts sets these on
+        // every worker); worker.ts runs scrubSessionCliHomeEnv at module load.
+        BOTMUX: '1',
+        BOTMUX_SESSION_ID: 'atomcode-workerenv-custom',
+        HOME: home,
+        // Daemon-ambient inheritance via workerForkEnv (NOT an init `env` entry).
+        ATOMCODE_HOME: customHome,
+        BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    activeWorkers.push(worker);
+    worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+    worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+    worker.send({
+      type: 'init',
+      sessionId: 'atomcode-workerenv-custom',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workDir,
+      cliId: 'atomcode',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: 'cli_atom_workerenv',
+      larkAppSecret: 'test-secret',
+      // No sandbox / no init env: non-isolated AtomCode must honor the
+      // daemon-inherited ATOMCODE_HOME instead of falling back to ~/.atomcode.
+    });
+
+    await waitForFile(recordPath, worker, () => logs);
+    const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+    const expectedDataDir = realpathSync(customHome);
+    // The adapter canonicalizes only the `--data-dir` argv (realpath). The
+    // runner process env carries the daemon-inherited path verbatim; under a
+    // symlinked TMPDIR/HOME the lexical spelling differs from realpath, so the
+    // env assertion must compare against `customHome`, not `expectedDataDir`
+    // (R4 finding 7). The real atomcode-runner later overrides its native
+    // child's ATOMCODE_HOME from the canonical argv (src/atomcode-runner.ts).
+    expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedDataDir);
+    expect(capture.atomcodeHome).toBe(customHome);
+  }, 30_000);
+
+  it('seeds the isolated AtomCode home from a daemon-ambient ATOMCODE_HOME on a sandbox worker with BOTMUX=1', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-denv-'));
+    temps.push(root);
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workDir = join(root, 'work');
+    const daemonSource = join(root, 'daemon-custom-atomcode');
+    const hostSecretPath = join(home, 'host-secret.txt');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(daemonSource, { recursive: true });
+    writeFileSync(
+      join(daemonSource, 'auth.toml'),
+      'access_token = "daemon-custom-at"\nrefresh_token = "daemon-custom-rt"\n',
+      { mode: 0o600 },
+    );
+    writeFileSync(join(daemonSource, 'config.toml'), 'model = "daemon-custom-model"\n', { mode: 0o600 });
+    writeFileSync(hostSecretPath, 'TOP_SECRET_HOME');
+    const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+    const recordPath = join(realpathSync(workDir), 'capture-denv.json');
+    writeProbeRunner(runnerPath, recordPath, [hostSecretPath, realpathSync(hostSecretPath)], [join(home, '.atomcode', 'sessions')]);
+
+    let logs = '';
+    const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX: '1',
+        BOTMUX_SESSION_ID: 'atomcode-sbx-denv',
+        HOME: home,
+        ATOMCODE_HOME: daemonSource,
+        BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    activeWorkers.push(worker);
+    worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+    worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+
+    worker.send({
+      type: 'init',
+      sessionId: 'atomcode-sbx-denv',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workDir,
+      cliId: 'atomcode',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: 'cli_atom_denv',
+      larkAppSecret: 'test-secret',
+      sandbox: true,
+    });
+
+    await waitForFile(recordPath, worker, () => logs);
+    const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+    const expectedIso = realpathSync(join(botmuxHome, 'bots', 'cli_atom_denv', 'atomcode'));
+    expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedIso);
+    expect(capture.atomcodeHome).toBe(expectedIso);
+    expect(capture.hostSecretReadable).toBe(false);
+    // Seeded from the daemon-ambient custom source rather than the default ~/.atomcode.
+    const copiedAuth = readFileSync(join(expectedIso, 'auth.toml'), 'utf8');
+    expect(copiedAuth).toContain('daemon-custom-at');
+    expect(copiedAuth).toContain('daemon-custom-rt');
+    expect(readFileSync(join(expectedIso, 'config.toml'), 'utf8')).toBe('model = "daemon-custom-model"\n');
+    expect(existsSync(join(expectedIso, 'sessions'))).toBe(false);
+  }, 30_000);
+
+  it.skipIf(!sandboxRuntime)(
+    'fails closed at the per-home lock without reading host auth while another process holds it',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-provision-lock-'));
+      temps.push(root);
+      const botmuxHome = join(root, '.botmux');
+      const dataDir = join(botmuxHome, 'data');
+      const home = join(root, 'home');
+      const workDir = join(root, 'work');
+      const appId = 'cli_atom_lock';
+      const botHome = join(botmuxHome, 'bots', appId);
+      const hostAtomcode = join(home, '.atomcode');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(botHome, { recursive: true });
+      mkdirSync(hostAtomcode, { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      writeFileSync(join(hostAtomcode, 'auth.toml'), 'access_token = "locked-at"\n', { mode: 0o600 });
+      const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+      const recordPath = join(realpathSync(workDir), 'capture-lock.json');
+      writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(hostAtomcode, 'sessions')]);
+
+      const lockDir = join(dataDir, 'atomcode-provision');
+      mkdirSync(lockDir, { recursive: true });
+      const lockName = createHash('sha256').update(realpathSync(botHome)).digest('hex');
+      const lockPath = join(lockDir, `${lockName}.provision`);
+      const readyPath = join(root, 'holder-ready');
+      const releasePath = join(root, 'holder-release');
+      const fileLockUrl = new URL('../src/utils/file-lock.js', import.meta.url).href;
+      let holderLogs = '';
+      const holder = spawnTsEvalWithRepoImports(`
+        import { existsSync, writeFileSync } from 'node:fs';
+        import { withFileLockSync } from ${JSON.stringify(fileLockUrl)};
+        withFileLockSync(${JSON.stringify(lockPath)}, () => {
+          writeFileSync(${JSON.stringify(readyPath)}, 'ready');
+          const gate = new Int32Array(new SharedArrayBuffer(4));
+          while (!existsSync(${JSON.stringify(releasePath)})) Atomics.wait(gate, 0, 0, 10);
+        });
+      `, { env: { ...process.env, NODE_ENV: 'test' }, stdio: ['ignore', 'pipe', 'pipe'] });
+      holder.stdout?.on('data', chunk => { holderLogs += chunk.toString(); });
+      holder.stderr?.on('data', chunk => { holderLogs += chunk.toString(); });
+
+      let worker: ReturnType<typeof spawnNodeTsScript> | undefined;
+      let logs = '';
+      const messages: unknown[] = [];
+      try {
+        await waitForFile(readyPath, holder, () => holderLogs);
+        worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+          cwd: resolve('.'),
+          env: {
+            ...process.env,
+            NODE_ENV: 'test',
+            SESSION_DATA_DIR: dataDir,
+            BOTMUX_SESSION_ID: 'atomcode-provision-lock',
+            HOME: home,
+            BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+          },
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        });
+        activeWorkers.push(worker);
+        worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+        worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+        worker.on('message', msg => messages.push(msg));
+        worker.send({
+          type: 'init', sessionId: 'atomcode-provision-lock', chatId: 'oc_test', rootMessageId: 'om_root',
+          workingDir: workDir, cliId: 'atomcode', cliPathOverride: '/bin/true', backendType: 'pty', prompt: '', turnId: 'om_test',
+          larkAppId: appId, larkAppSecret: 'test-secret', sandbox: true,
+        });
+
+        const failureDeadline = Date.now() + 15_000;
+        while (worker.exitCode === null
+          && !messages.some(m => (m as { type?: string })?.type === 'error')
+          && !existsSync(recordPath)
+          && Date.now() < failureDeadline) {
+          await new Promise(r => setTimeout(r, 25));
+        }
+        // The external holder outlasts the worker's bounded lock wait. The
+        // worker must fail closed BEFORE reading/copying host auth or launching
+        // the runner; ordinary unlocked startup is covered by the other tests.
+        expect(existsSync(recordPath), logs).toBe(false);
+        expect(logs).toContain('file-lock timeout waiting for');
+        expect(logs).toContain(`${lockName}.provision.lock`);
+        expect(logs).not.toContain('[atomcode-auth] source=');
+        expect(existsSync(join(botHome, 'atomcode', 'auth.toml'))).toBe(false);
+      } finally {
+        writeFileSync(releasePath, 'release');
+        await killProcessTree(holder);
+      }
+    },
+    30_000,
+  );
+});
