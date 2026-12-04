@@ -1,3 +1,5 @@
+import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../src/core/model-removal-interrupt.js';
+import { sendCriticalControlKey } from '../src/adapters/backend/critical-control-key.js';
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +18,7 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 // whole worker would start its IPC/runtime; a copy of the handler would miss
 // regressions in the ACK ordering we need to exercise here.
 const source = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8');
-const start = source.indexOf('async function handleExactTurnInterrupt(');
+const start = source.indexOf('const modelRemovalReceipts');
 const end = source.indexOf('/** Key name → ANSI escape sequence', start);
 if (start < 0 || end < start) throw new Error('Exact interrupt handler not found');
 const handler = transpileModule(source.slice(start, end), {
@@ -37,6 +39,11 @@ function harness(delivered = true, interruptKey?: 'ctrlc' | 'esc', cliId = 'code
   const submitCursorParkedFollowUpAfterStop = vi.fn();
   const context = createContext({
     activeTranscriptImagePurge: undefined,
+    modelRemovalReceipts: new Map(),
+    modelRemovalReceiptKey,
+    shouldInterruptRemovedModel, publishedActiveRuntime: { model: 'astra' }, publishedActiveRuntimeSeeded: false,
+    statuslineLaunchGenAtSpawn: { generation: 1, token: 'launch-1' }, cliSpawnGeneration: 1, cliInterruptGeneration: 0,
+    turnTerminalEmitted: vi.fn(() => false),
     workerSessionEventScope: undefined,
     currentBotmuxTurnId: 'stop', currentBotmuxDispatchAttempt: undefined, backend: {}, lastInitConfig: { cliId }, effectiveBackendType: 'pty', isCodexAppCliId,
     codexCliEffortOperation: undefined, cliLifetimeNonce: 1,
@@ -58,8 +65,14 @@ function harness(delivered = true, interruptKey?: 'ctrlc' | 'esc', cliId = 'code
   context.settleStoppedTraexRecovery = loadWorkerFunction('settleStoppedTraexRecovery', context);
   runInContext(handler, context);
   const interrupt = () => runInContext("handleExactTurnInterrupt('request', 'stop')", context) as Promise<void>;
+  const interruptRemoved = (models = ['5.6']) => runInContext(
+    "handleExactTurnInterrupt('request', 'stop', removal)", Object.assign(context, {
+      removal: { model: 'astra', launchGeneration: 'launch-1',
+        observation: { availableModels: models, fetchedAtMs: Date.now() } },
+    }),
+  ) as Promise<void>;
   const replay = () => { inflightInputs.onCliExit(); return inflightInputs.takeCarryOver().map(item => item.turnId); };
-  return { context, pendingMessages, send, control, controlKey, retireDoubaoBridgeTurnOnInterrupt, submitCursorParkedFollowUpAfterStop, interrupt, replay, inflightInputs };
+  return { context, pendingMessages, send, control, controlKey, retireDoubaoBridgeTurnOnInterrupt, submitCursorParkedFollowUpAfterStop, interrupt, interruptRemoved, replay, inflightInputs };
 }
 
 describe('worker exact interrupt acknowledgement and crash replay', () => {
@@ -295,5 +308,119 @@ describe('worker exact interrupt for Cursor', () => {
     const h = harness(true, 'ctrlc', 'codex');
     await h.interrupt();
     expect(h.submitCursorParkedFollowUpAfterStop).not.toHaveBeenCalled();
+  });
+});
+
+describe('catalog-driven exact worker interrupt', () => {
+  it('interrupts once and preserves unrelated input, including after a duplicate request', async () => {
+    const h = harness();
+    await h.interruptRemoved();
+    await h.interruptRemoved();
+    expect(h.control).toHaveBeenCalledOnce();
+    expect(h.send).toHaveBeenNthCalledWith(1, expect.objectContaining({ delivered: true }));
+    expect(h.send).toHaveBeenNthCalledWith(2, expect.objectContaining({ delivered: false }));
+    expect(h.replay()).toEqual(['next']);
+  });
+
+  it('leaves the CLI alone if its model is still available', async () => {
+    const h = harness();
+    await h.interruptRemoved(['astra', '5.6']);
+    expect(h.control).not.toHaveBeenCalled();
+    expect(h.replay()).toEqual(['stop', 'next']);
+  });
+
+  it('rechecks model and generation immediately before the transport write', async () => {
+    const h = harness();
+    h.context.runAfterAmbiguousSubmissionWrites = async (_backend, action) => {
+      h.context.statuslineLaunchGenAtSpawn.token = 'launch-2';
+      return action();
+    };
+    await h.interruptRemoved();
+    expect(h.control).not.toHaveBeenCalled();
+    expect(h.replay()).toEqual(['stop', 'next']);
+  });
+
+  it('keeps a receipt per turn so a successor removal cannot overwrite the earlier turn correlation', async () => {
+    // Regression for the single-slot state machine: two removals for two
+    // different turns in one CLI generation must each retain their own receipt,
+    // otherwise the first turn's emit-time notice match silently fails.
+    const h = harness();
+    const removalPayload = () => ({
+      model: 'astra', launchGeneration: 'launch-1',
+      observation: { availableModels: ['5.6'], fetchedAtMs: Date.now() },
+    });
+    await runInContext(
+      "handleExactTurnInterrupt('req-A', 'turn-A', removal)",
+      Object.assign(h.context, { currentBotmuxTurnId: 'turn-A', removal: removalPayload() }),
+    ) as Promise<void>;
+    await runInContext(
+      "handleExactTurnInterrupt('req-B', 'turn-B', removal)",
+      Object.assign(h.context, { currentBotmuxTurnId: 'turn-B', removal: removalPayload() }),
+    ) as Promise<void>;
+    expect(h.control).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenNthCalledWith(1, expect.objectContaining({ requestId: 'req-A', turnId: 'turn-A', delivered: true }));
+    expect(h.send).toHaveBeenNthCalledWith(2, expect.objectContaining({ requestId: 'req-B', turnId: 'turn-B', delivered: true }));
+    // The slice declares its own per-harness Map in the shared vm lexical
+    // scope; read it back through the same context. Keys are the full
+    // attempt identity (generation:turnId:dispatchAttempt).
+    const receipts = runInContext('modelRemovalReceipts', h.context) as Map<string, { turnId: string; generation: number }>;
+    const keyA = modelRemovalReceiptKey('turn-A', undefined, 1);
+    const keyB = modelRemovalReceiptKey('turn-B', undefined, 1);
+    expect([...receipts.keys()]).toEqual([keyA, keyB]);
+    const abortedTurn = (turnId: string) => ({
+      turnId, dispatchAttempt: undefined, terminalStatus: 'ambiguous',
+      terminalErrorCode: 'codex_turn_aborted:interrupted',
+    });
+    expect(isModelRemovalAbort(receipts.get(keyA), abortedTurn('turn-A'), 1)).toBe(true);
+    expect(isModelRemovalAbort(receipts.get(keyB), abortedTurn('turn-B'), 1)).toBe(true);
+  });
+
+  it('retries the keypress after a failed first write but suppresses a confirmed duplicate', async () => {
+    // The receipt is recorded before the write; an unconfirmed entry must not
+    // poison the bounded critical-key retry or a client retry. Once the write
+    // is confirmed, a duplicate request skips the keypress.
+    const h = harness();
+    h.context.sendCriticalControlKey = sendCriticalControlKey;
+    const syncWrite = vi.fn()
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    h.context.sendTermActionOnce = syncWrite;
+    await h.interruptRemoved();
+    // The real helper retries once after the 550ms Ctrl+C cooldown.
+    expect(syncWrite).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenLastCalledWith(expect.objectContaining({ delivered: true }));
+
+    syncWrite.mockClear();
+    await h.interruptRemoved();
+    expect(syncWrite).not.toHaveBeenCalled();
+    expect(h.send).toHaveBeenLastCalledWith(
+      expect.objectContaining({ delivered: false, reason: 'delivery_failed' }),
+    );
+  });
+
+  it('delivers a new dispatch attempt for the same turn id instead of deduping on the old attempt receipt', async () => {
+    // The duplicate guard must compare the full (turnId, dispatchAttempt,
+    // generation) identity: after attempt 0 is confirmed, attempt 1 of the
+    // same logical turn must write the key again and ACK delivered.
+    const h = harness();
+    const syncWrite = vi.fn(() => true);
+    h.context.sendTermActionOnce = syncWrite;
+    const removalPayload = () => ({
+      model: 'astra', launchGeneration: 'launch-1',
+      observation: { availableModels: ['5.6'], fetchedAtMs: Date.now() },
+    });
+    const call = (attempt: number) => runInContext(
+      `handleExactTurnInterrupt('req-a${attempt}', 'stop', removal)`,
+      Object.assign(h.context, { currentBotmuxDispatchAttempt: attempt, removal: removalPayload() }),
+    ) as Promise<void>;
+    await call(0);
+    await call(1);
+    expect(syncWrite).toHaveBeenCalledTimes(2);
+    expect(h.send).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      requestId: 'req-a0', turnId: 'stop', delivered: true,
+    }));
+    expect(h.send).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      requestId: 'req-a1', turnId: 'stop', delivered: true,
+    }));
   });
 });

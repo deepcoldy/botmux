@@ -19,6 +19,48 @@ describe('listChatMemberDisplays larkAppId enrichment', () => {
     vi.clearAllMocks();
   });
 
+  it('applies the configured read deadline to every page and never returns a partial roster on timeout', async () => {
+    const expired = new Error('request timed out');
+    larkGetMock.mockResolvedValueOnce({ code: 0, data: {
+      has_more: true, page_token: 'next', items: [{ member_id: 'ou_first', member_type: 'user' }],
+    } }).mockRejectedValueOnce(expired);
+    await expect(listChatMemberDisplays('cli_view', 'oc_large', 750)).rejects.toThrow('request timed out');
+    expect(larkGetMock.mock.calls.map(([, , params, options]) => [params.page_token, options?.timeoutMs]))
+      .toEqual([[undefined, 750], ['next', 750]]);
+    expect(listChatBotMembersMock).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'same'])('rejects incomplete read-only pagination rather than showing the first page (cursor %s)', async next => {
+    larkGetMock.mockResolvedValueOnce({ code: 0, data: {
+      items: [{ member_id: 'ou_first' }], has_more: true, page_token: 'same',
+    } }).mockResolvedValueOnce({ code: 0, data: { items: [], has_more: true, page_token: next } });
+    await expect(listChatMemberDisplays('cli_view', 'oc_incomplete', 750)).rejects.toThrow('Invalid chat members cursor');
+    expect(larkGetMock).toHaveBeenCalledTimes(2);
+    expect(listChatBotMembersMock).not.toHaveBeenCalled();
+  });
+
+  it('bounds SDK token acquisition even when no HTTP response exists yet', async () => {
+    larkGetMock.mockImplementationOnce(() => new Promise(() => {}));
+    await expect(listChatMemberDisplays('cli_view', 'oc_hanging', 20)).rejects.toThrow('timed out');
+    expect(larkGetMock.mock.calls[0]![3].signal.aborted).toBe(true);
+    expect(listChatBotMembersMock).not.toHaveBeenCalled();
+  });
+
+  it('still shows the live member list if optional bot enrichment never returns', async () => {
+    larkGetMock.mockResolvedValueOnce({ code: 0, data: { items: [{ member_id: 'ou_local', member_type: 'user' }] } });
+    listChatBotMembersMock.mockImplementationOnce(() => new Promise(() => {}));
+    await expect(listChatMemberDisplays('cli_view', 'oc_hanging_peer', 20))
+      .resolves.toEqual([{ openId: 'ou_local', name: 'ou_local', memberType: 'user' }]);
+  });
+
+  it('distinguishes an invalid read-only page from a successful empty member list', async () => {
+    larkGetMock.mockResolvedValueOnce({ code: 0, data: {} })
+      .mockResolvedValueOnce({ code: 0, data: { items: [] } });
+    listChatBotMembersMock.mockResolvedValue([]);
+    await expect(listChatMemberDisplays('cli_view', 'oc_invalid', 750)).rejects.toThrow('Invalid chat members page');
+    await expect(listChatMemberDisplays('cli_view', 'oc_empty', 750)).resolves.toEqual([]);
+  });
+
   it('includes larkAppId on configured bot entries and omits it for humans and external bots', async () => {
     larkGetMock.mockResolvedValue({
       code: 0,

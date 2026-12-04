@@ -1,4 +1,11 @@
-export interface UsagePageFilters { fromDate: string; toDate: string; bot: string; model: string }
+export interface UsagePageFilters {
+  fromDate: string;
+  toDate: string;
+  bot: string;
+  cliId?: string;
+  provider?: string;
+  model: string;
+}
 export type UsagePreset = 'today' | '7d' | '30d' | 'week' | 'month';
 
 function dateValue(date: Date): string {
@@ -31,6 +38,8 @@ export function usageAnalyticsQuery(filters: UsagePageFilters, timeZone = Intl.D
   if (day(to) - day(from) > 366 * 86400000) throw new Error('usage.rangeTooLarge');
   const result = new URLSearchParams({ from: from.toISOString(), to: to.toISOString(), timeZone });
   if (filters.bot) result.set('bot', filters.bot);
+  if (filters.cliId) result.set('cliId', filters.cliId);
+  if (filters.provider) result.set('provider', filters.provider);
   if (filters.model) result.set('model', filters.model);
   return result;
 }

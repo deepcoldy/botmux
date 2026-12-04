@@ -32,6 +32,8 @@ import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { setScheduleAuthorityStore } from '../src/core/scheduler.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
+import { scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
+import { turnDispatchedAt } from '../src/core/turn-outcome.js';
 
 // ── in-memory session store ──────────────────────────────────────────────
 const store = new Map<string, Session>();
@@ -227,6 +229,8 @@ vi.mock('../src/adapters/hook-installer.js', () => ({
 }));
 
 import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } from '../src/core/session-manager.js';
+import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
+import { executeScheduledTaskWithPrecondition } from '../src/services/schedule-precondition-gate.js';
 import { recordDispatchInputCommit, foldableChatSessionAppIds } from '../src/core/dispatch.js';
 import { sessionKey } from '../src/core/types.js';
 import { writeDeferredTopicBinding, removeDeferredTopicBinding } from '../src/core/deferred-topic-binding.js';
@@ -1285,6 +1289,53 @@ describe('executeScheduledTask — live-session injection', () => {
     const injected = sendWorkerInputMock.mock.calls[0][1];
     const content = typeof injected === 'string' ? injected : injected.content;
     expect(content).toContain('<botmux_silent_schedule');
+  });
+
+  it.each(['live', 'cold', 'fresh'] as const)('starts ACK grace at actual %s dispatch after slow identity preparation', async mode => {
+    vi.useFakeTimers();
+    try {
+      const active = new Map<string, DaemonSession>();
+      let existing: DaemonSession | undefined;
+      if (mode !== 'fresh') {
+        existing = liveSession('idle');
+        if (mode === 'cold') {
+          existing.worker = null;
+          existing.workerPort = null;
+          existing.workerToken = null;
+          existing.session.suspendedColdResume = true;
+          forkWorkerMock.mockImplementationOnce(() => true);
+        }
+        active.set(sessionKey(ROOT, APP), existing);
+      } else {
+        forkWorkerMock.mockImplementationOnce(() => true);
+      }
+      const turnId = 'schedule:task0001:00000000-0000-4000-8000-000000000009';
+      const startedAt = Date.now();
+      const outcome = await executeScheduledTask(
+        baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }),
+        active,
+        refreshCliVersion,
+        undefined,
+        {
+          runId: 'run-slow-dispatch',
+          turnId,
+          prepareTurnIdentity: async () => { await vi.advanceTimersByTimeAsync(31_000); },
+        },
+      );
+      expect(outcome).toBe('dispatched');
+      if (mode === 'live') expect(sendWorkerInputMock).toHaveBeenCalledOnce();
+      else expect(forkWorkerMock).toHaveBeenCalledOnce();
+      const ds = existing ?? [...active.values()][0]!;
+      expect(turnDispatchedAt(ds, turnId)).toBe(startedAt + 31_000);
+      ds.worker = { killed: false } as any;
+      ds.workerGeneration = 1;
+      const open = () => scheduledTaskTurnOpen(ds, 'task0001', Date.now(), id => turnDispatchedAt(ds, id));
+      expect(open()).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(open()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('live injection carries the creator identity in OPTS (sendWorkerInput never reads the payload)', async () => {
@@ -2695,5 +2746,433 @@ describe('assistant mode without multi-user groups (assistantGroupChat off)', ()
       .catch(notRefused);
     expect(getChatRoutingFactsMock).not.toHaveBeenCalled();
     expect(listChatMemberOpenIdsMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('executeScheduledTaskWithPrecondition + executeScheduledTask — cross-run rootMessageId binding', () => {
+  let root: string;
+  let previousDataDir: string;
+  let authority: ScheduleAuthorityStore;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-sched-precondition-e2e-'));
+    previousDataDir = config.session.dataDir;
+    config.session.dataDir = join(root, 'data');
+    authority = ScheduleAuthorityStore.open(config.session.dataDir);
+    authority.initializeApp(APP, []);
+    realScheduler.setScheduleAuthorityStore(authority);
+    realScheduler.setOwnerFilter(APP, true);
+    daemonActiveSessions.clear();
+  });
+
+  afterEach(() => {
+    daemonActiveSessions.clear();
+    realScheduler.setScheduleAuthorityStore(null);
+    authority.close();
+    config.session.dataDir = previousDataDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('loud task-position + Bash precondition succeeds on Run 1 and Run 2, and still blocks tampered targets/prompts', async () => {
+    const task = createTaskWithOptionalPrecondition({
+      name: '专属话题巡检',
+      schedule: 'every 30m',
+      prompt: '检查服务状态',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'task',
+      scope: 'thread',
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    const active = new Map<string, DaemonSession>();
+    forkWorkerMock.mockImplementation((ds: DaemonSession) => {
+      ds.worker = { killed: false, send: vi.fn() } as any;
+    });
+
+    // Run 1: creates dedicated topic om_banner_123, persists rootMessageId, and rebinds precondition.
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    )).resolves.toBe('executed');
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_banner_123');
+    expect(active.get(sessionKey('om_banner_123', APP))).toBeTruthy();
+
+    // Run 2: precondition passes with the materialized root and continues in the same dedicated topic.
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    )).resolves.toBe('executed');
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
+
+    // Negative tamper checks: changing rootMessageId, chatId, or prompt fails closed before execution.
+    const materialized = realScheduler.getRuntimeTask(task.id, APP)!;
+    for (const tampered of [
+      { ...materialized, rootMessageId: 'om_hijacked' },
+      { ...materialized, chatId: 'oc_other_chat' },
+      { ...materialized, prompt: 'tampered prompt' },
+    ]) {
+      const blocked = vi.fn(async () => undefined);
+      await expect(executeScheduledTaskWithPrecondition(tampered, APP, blocked))
+        .rejects.toMatchObject({ code: 'canonical_input_mismatch' });
+      expect(blocked).not.toHaveBeenCalled();
+    }
+  });
+
+  it('silent task-position + Bash precondition succeeds on Run 2 after live promotion', async () => {
+    const task = createTaskWithOptionalPrecondition({
+      name: '静默专属话题巡检',
+      schedule: 'every 30m',
+      prompt: '静默巡检',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'task',
+      scope: 'thread',
+      silent: true,
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    forkWorkerMock.mockImplementation((ds: DaemonSession) => {
+      ds.worker = { killed: false, send: vi.fn() } as any;
+    });
+
+    // Run 1 starts at virtual anchor schedule-task:<id>.
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, daemonActiveSessions, refreshCliVersion, extra),
+    )).resolves.toBe('executed');
+    const virtualKey = sessionKey(`schedule-task:${task.id}`, APP);
+    const ds = daemonActiveSessions.get(virtualKey)!;
+    expect(ds).toBeTruthy();
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBeUndefined();
+
+    // First botmux send materializes om_silent_real; promotion writes root and rebinds precondition.
+    ds.session.rootMessageId = 'om_silent_real';
+    await expect(promoteTaskPositionSession(daemonActiveSessions, ds, 'om_silent_real')).resolves.toBe('promoted');
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_silent_real');
+
+    // Run 2 passes precondition and injects into the promoted topic session.
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, daemonActiveSessions, refreshCliVersion, extra),
+    )).resolves.toBe('executed');
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
+    expect(sendWorkerInputMock.mock.calls[0][0]).toBe(ds);
+  });
+
+  it('silent task-position + Bash precondition succeeds on Run 2 after restart recovery promotion', async () => {
+    const task = createTaskWithOptionalPrecondition({
+      name: '重启恢复专属话题',
+      schedule: 'every 30m',
+      prompt: '静默巡检',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'task',
+      scope: 'thread',
+      silent: true,
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+
+    const persistedSession: Session = {
+      sessionId: 'sess-precond-restore',
+      chatId: CHAT,
+      rootMessageId: `schedule-task:${task.id}`,
+      title: 'hidden task',
+      status: 'active',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      scope: 'chat',
+      larkAppId: APP,
+      deferredScheduleRun: {
+        taskId: task.id,
+        turnId: `schedule:${task.id}:turn1`,
+        routingAnchor: `schedule-task:${task.id}`,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    };
+    store.set(persistedSession.sessionId, persistedSession);
+    writeDeferredTopicBinding(config.session.dataDir, {
+      sessionId: persistedSession.sessionId,
+      turnId: `schedule:${task.id}:turn1`,
+      chatId: CHAT,
+      larkAppId: APP,
+      routingAnchor: `schedule-task:${task.id}`,
+      rootMessageId: 'om_restored_task_root',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    await restoreActiveSessions(daemonActiveSessions);
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_restored_task_root');
+
+    // Run 2 after restart passes the precondition gate.
+    const nextRunExecute = vi.fn(async () => undefined);
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      nextRunExecute,
+    )).resolves.toBe('executed');
+    expect(nextRunExecute).toHaveBeenCalledOnce();
+  });
+
+  it('followActive + Bash precondition succeeds across Run 1 topic move and Run 2', async () => {
+    const task = createTaskWithOptionalPrecondition({
+      name: '跟随活跃话题巡检',
+      schedule: 'every 30m',
+      prompt: '检查状态',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'topic',
+      scope: 'thread',
+      rootMessageId: ROOT,
+      creatorChatId: CHAT,
+      creatorRootMessageId: ROOT,
+      followActive: true,
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+
+    findActiveThreadSessionsByChatMock.mockImplementation(() => [{
+      sessionId: 'sess-human-active',
+      chatId: CHAT,
+      rootMessageId: 'om_human_topic_2',
+      title: 'human',
+      scope: 'thread',
+      status: 'active',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      lastHumanMessageAt: '2026-01-01T09:00:00.000Z',
+    }]);
+    const active = new Map<string, DaemonSession>();
+
+    // Run 1 moves landing point from ROOT to om_human_topic_2 and rebinds precondition.
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    )).resolves.toBe('executed');
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_human_topic_2');
+
+    // Run 2 passes precondition and continues in om_human_topic_2.
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    )).resolves.toBe('executed');
+    expect(active.get(sessionKey('om_human_topic_2', APP))).toBeTruthy();
+  });
+
+  it('new-topic + Bash precondition creates a fresh topic on both Run 1 and Run 2', async () => {
+    let seq = 0;
+    sendMessageMock.mockImplementation(async () => `om_fresh_${++seq}`);
+    const task = createTaskWithOptionalPrecondition({
+      name: '每次新话题巡检',
+      schedule: 'every 30m',
+      prompt: '检查状态',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'new-topic',
+      scope: 'chat',
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    const active = new Map<string, DaemonSession>();
+
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    )).resolves.toBe('executed');
+    await expect(executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    )).resolves.toBe('executed');
+
+    expect(sendMessageMock).toHaveBeenCalledTimes(2);
+    expect(active.has(sessionKey('om_fresh_1', APP))).toBe(true);
+    expect(active.has(sessionKey('om_fresh_2', APP))).toBe(true);
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBeUndefined();
+  });
+
+  it('task-position seed + transient bind failure reuses the published root on the next fire', async () => {
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    const { schedulePreconditionPath } = await import('../src/services/schedule-precondition-store.js');
+    const task = createTaskWithOptionalPrecondition({
+      name: '首跑重绑瞬时失败',
+      schedule: 'every 30m',
+      prompt: '检查服务状态',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'task',
+      scope: 'thread',
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    const sidecar = schedulePreconditionPath(APP, task.id);
+    const originalSidecar = readFileSync(sidecar, 'utf8');
+    let seq = 0;
+    sendMessageMock.mockImplementation(async () => {
+      const seed = `om_transient_seed_${++seq}`;
+      if (seq === 1) writeFileSync(sidecar, '{corrupt', { mode: 0o600 });
+      return seed;
+    });
+    forkWorkerMock.mockImplementation((ds: DaemonSession) => {
+      ds.worker = { killed: false, send: vi.fn() } as any;
+    });
+    const active = new Map<string, DaemonSession>();
+    const run = () => executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    );
+
+    await expect(run()).rejects.toMatchObject({ code: 'corrupt_record' });
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_transient_seed_1');
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ reason: 'task-materialize', afterRootMessageId: 'om_transient_seed_1' });
+    expect(active.size).toBe(0);
+
+    writeFileSync(sidecar, originalSidecar, { mode: 0o600 });
+    await expect(run()).resolves.toBe('executed');
+
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(active.get(sessionKey('om_transient_seed_1', APP))).toBeTruthy();
+    expect(active.has(sessionKey('om_transient_seed_2', APP))).toBe(false);
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)).toBeUndefined();
+  });
+
+  it('followActive fresh seed keeps awaiting-session until the recovered fire reuses its root', async () => {
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    const { schedulePreconditionPath } = await import('../src/services/schedule-precondition-store.js');
+    const task = createTaskWithOptionalPrecondition({
+      name: '跟随活跃新话题恢复',
+      schedule: 'every 30m',
+      prompt: '检查状态',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'topic',
+      scope: 'thread',
+      rootMessageId: ROOT,
+      creatorChatId: CHAT,
+      creatorRootMessageId: ROOT,
+      followActive: true,
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    findActiveThreadSessionsByChatMock.mockImplementation(() => []);
+    const sidecar = schedulePreconditionPath(APP, task.id);
+    const originalSidecar = readFileSync(sidecar, 'utf8');
+    let seq = 0;
+    sendMessageMock.mockImplementation(async () => {
+      const seed = `om_follow_fresh_${++seq}`;
+      if (seq === 1) writeFileSync(sidecar, '{corrupt', { mode: 0o600 });
+      return seed;
+    });
+    forkWorkerMock.mockImplementation((ds: DaemonSession) => {
+      ds.worker = { killed: false, send: vi.fn() } as any;
+    });
+    const active = new Map<string, DaemonSession>();
+    const run = () => executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    );
+
+    await expect(run()).rejects.toMatchObject({ code: 'corrupt_record' });
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_follow_fresh_1');
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ state: 'pending', awaitSession: true, afterRootMessageId: 'om_follow_fresh_1' });
+    expect(active.size).toBe(0);
+
+    writeFileSync(sidecar, originalSidecar, { mode: 0o600 });
+    await expect(run()).resolves.toBe('executed');
+
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_follow_fresh_1');
+    expect(active.get(sessionKey('om_follow_fresh_1', APP))).toBeTruthy();
+    expect(active.has(sessionKey('om_follow_fresh_2', APP))).toBe(false);
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)).toBeUndefined();
+  });
+
+  it('followActive awaiting-session rejects edits while admission is blocked and still reuses seed1', async () => {
+    const task = createTaskWithOptionalPrecondition({
+      name: '等待投递时编辑',
+      schedule: 'every 30m',
+      prompt: '检查状态',
+      workingDir: root,
+      chatId: CHAT,
+      chatType: 'group',
+      larkAppId: APP,
+      executionPosition: 'topic',
+      scope: 'thread',
+      rootMessageId: ROOT,
+      creatorChatId: CHAT,
+      creatorRootMessageId: ROOT,
+      followActive: true,
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    findActiveThreadSessionsByChatMock.mockImplementation(() => []);
+    let seq = 0;
+    sendMessageMock.mockImplementation(async () => `om_awaiting_edit_${++seq}`);
+    forkWorkerMock.mockImplementation((ds: DaemonSession) => {
+      ds.worker = { killed: false, send: vi.fn() } as any;
+    });
+    forkWorkerMock.mockClear();
+    const active = new Map<string, DaemonSession>();
+    const run = (onBeforeDispatch?: () => Promise<boolean>) => executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!,
+      APP,
+      extra => executeScheduledTask(
+        realScheduler.getRuntimeTask(task.id, APP)!,
+        active,
+        refreshCliVersion,
+        extra,
+        { onBeforeDispatch },
+      ),
+    );
+
+    let admissionStarted!: () => void;
+    const started = new Promise<void>(resolve => { admissionStarted = resolve; });
+    let releaseAdmission!: (accepted: boolean) => void;
+    const admission = new Promise<boolean>(resolve => { releaseAdmission = resolve; });
+    const firstRun = run(() => {
+      admissionStarted();
+      return admission;
+    });
+    await started;
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ state: 'awaiting-session', afterRootMessageId: 'om_awaiting_edit_1' });
+
+    expect(updateTaskWithOptionalPrecondition(task.id, { name: '改名仍太早' }, APP))
+      .toMatchObject({ ok: false, error: 'schedule_runtime_root_session_pending' });
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ state: 'awaiting-session', afterRootMessageId: 'om_awaiting_edit_1' });
+
+    releaseAdmission(false);
+    await expect(firstRun).resolves.toBe('deferred');
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+    expect(active.size).toBe(0);
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)?.transition)
+      .toMatchObject({ state: 'awaiting-session', afterRootMessageId: 'om_awaiting_edit_1' });
+
+    await expect(run()).resolves.toBe('executed');
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_awaiting_edit_1');
+    expect(active.get(sessionKey('om_awaiting_edit_1', APP))).toBeTruthy();
+    expect(active.has(sessionKey('om_awaiting_edit_2', APP))).toBe(false);
+    expect(authority.getPendingRuntimeRootTransition(APP, task.id)).toBeUndefined();
   });
 });

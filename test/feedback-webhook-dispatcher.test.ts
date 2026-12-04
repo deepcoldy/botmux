@@ -430,5 +430,43 @@ describe('feedback webhook attempt contract', () => {
     expect(computeRetryDelay({ attempts: 4, retryAfter: '999999', random: () => 1, maxDelayMs: 300_000 })).toBe(300_000);
     expect(computeRetryDelay({ attempts: 2, random: () => 0.5, baseDelayMs: 1000, maxDelayMs: 300_000 })).toBe(1000);
   });
+
+  // #4470: quiesce() clears the interval and commits stopped before awaiting
+  // the in-flight tick. When that tick rejects, the first quiesce rejects too;
+  // the participant retries stop on its next drain tick, so a second quiesce
+  // on the same handle must be idempotent and resolve once the failed tick has
+  // settled (running cleared by its finally).
+  it('repeat quiesce resolves after the waited in-flight tick rejected', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-webhook-quiesce-reject-')); dirs.push(dir);
+    const db = await SkillFeedbackStore.open(dir);
+    const errors: unknown[] = [];
+    const dispatcher = startFeedbackWebhookDispatcher({
+      store: db, readSecret: () => 'secret', intervalMs: 50,
+      onError: error => errors.push(error),
+    });
+    await dispatcher.ready;
+
+    const faultEntered = deferred<void>();
+    let rejectFaultTick!: (error: Error) => void;
+    const faultGate = new Promise<never>((_, reject) => { rejectFaultTick = reject; });
+    const resetSpy = vi.spyOn(db, 'tryResetExpiredFeedbackOutboxClaims').mockImplementation((() => {
+      faultEntered.resolve();
+      return faultGate;
+    }) as any);
+    try {
+      await faultEntered.promise;
+      const firstQuiesce = dispatcher.quiesce();
+      rejectFaultTick(new Error('SQLITE_BUSY: database is locked'));
+      await expect(firstQuiesce).rejects.toThrow('SQLITE_BUSY');
+      expect(errors.some(error => String((error as Error)?.message ?? error).includes('SQLITE_BUSY'))).toBe(true);
+
+      resetSpy.mockRestore();
+      await expect(dispatcher.quiesce()).resolves.toBeUndefined();
+    } finally {
+      resetSpy.mockRestore();
+      await dispatcher.stop(0).catch(() => {});
+      db.close();
+    }
+  });
 });
 import { deferred } from './helpers/feedback-deferred.js';

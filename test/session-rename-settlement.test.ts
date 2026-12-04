@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { decideSessionRenameSettlement, sessionRenameWriteFailureAction } from '../src/core/session-rename-settlement.js';
-import { traexSessionRenameSurface } from '../src/adapters/cli/traex-footer.js';
+import { traexDimSuggestionMasksDraft, traexSessionRenameSurface } from '../src/adapters/cli/traex-footer.js';
+import { parseCapturedScreenRows } from '../src/utils/captured-screen-rows.js';
 import { codexNativeComposerState, codexSessionRenameSurface, codexNativeFooterRows } from '../src/services/codex-terminal-session.js';
 import { detectCodexChoiceModal } from '../src/utils/codex-choice-modal.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
@@ -144,6 +145,44 @@ describe('TRAE native rename surface (0.216.0)', () => {
     const edited = fixture('traex-0.216.0-rename-left-in-composer.txt')
       .replace(`❯ ${COMMAND}`, '❯ /rename 😎');
     expect(traexSessionRenameSurface(edited, '/rename 😀')).toBe('blocked');
+  });
+
+  it('treats a dim prompt suggestion as ghost text and a normal-intensity draft as input', () => {
+    const suggestion = 'Push the branch and watch CI';
+    const plain = fixture('traex-0.216.0-rename-left-in-composer.txt')
+      .replace(`❯ ${COMMAND}`, `❯ ${suggestion}`);
+    expect(traexSessionRenameSurface(plain, COMMAND)).toBe('blocked');
+    const dim = plain.replace(
+      `❯ ${suggestion}`,
+      `❯ \x1b[2m${suggestion}\x1b[0m`,
+    );
+    expect(traexDimSuggestionMasksDraft(plain, parseCapturedScreenRows(dim))).toBe(true);
+    expect(traexDimSuggestionMasksDraft(plain, parseCapturedScreenRows(plain))).toBe(false);
+    const cursorOnSuggestion = plain.replace(
+      `❯ ${suggestion}`,
+      `❯ \x1b[7mP\x1b[27m\x1b[2mush the branch and watch CI\x1b[0m`,
+    );
+    expect(traexDimSuggestionMasksDraft(plain, parseCapturedScreenRows(cursorOnSuggestion))).toBe(true);
+    const typedIntoSuggestion = plain.replace(
+      `❯ ${suggestion}`,
+      `❯ \x1b[2mPush\x1b[0m the branch and watch CI`,
+    );
+    expect(traexDimSuggestionMasksDraft(plain, parseCapturedScreenRows(typedIntoSuggestion))).toBe(false);
+  });
+
+  it('does not treat a dim paste chip or a dim model picker as a suggestion', () => {
+    const chip = '[Pasted Content 12 chars]';
+    const pasted = fixture('traex-0.216.0-rename-left-in-composer.txt')
+      .replace(`❯ ${COMMAND}`, `❯ ${chip}`);
+    const dimChip = pasted.replace(`❯ ${chip}`, `❯ \x1b[2m${chip}\x1b[0m`);
+    expect(traexSessionRenameSurface(pasted, COMMAND)).toBe('blocked');
+    expect(traexDimSuggestionMasksDraft(pasted, parseCapturedScreenRows(dimChip))).toBe(false);
+
+    const picker = ['─'.repeat(80), '', '  Select Model and Effort', '',
+      '❯  7. GPT-5.6-Sol / Standard', '  2. Other option', '', '  enter confirm  |  esc go back'].join('\n');
+    const dimPicker = picker.replace('❯  7. GPT-5.6-Sol / Standard', '\x1b[2m❯  7. GPT-5.6-Sol / Standard\x1b[0m');
+    expect(traexSessionRenameSurface(picker, COMMAND)).toBe('blocked');
+    expect(traexDimSuggestionMasksDraft(picker, parseCapturedScreenRows(dimPicker))).toBe(false);
   });
 
   it('does not claim an unrelated collapsed paste from its character count', () => {
@@ -301,6 +340,39 @@ describe('Codex native rename surface (0.167.0)', () => {
   it('is the judge the Codex adapter declares', () => {
     const adapter = createCodexAdapter();
     expect(adapter.sessionRenameSurface!({ viewport: left }, adapter.buildSessionRenameCommand!(TITLE))).toBe('unsubmitted');
+  });
+
+  it('accepts Codex 0.174+ bordered composer footers and keeps malformed borders fail-closed', () => {
+    const rule = '─'.repeat(80);
+    const twoRow = [
+      '  Worked for 25s • 11:16 AM',
+      '',
+      rule,
+      '› Ask Codex to do anything',
+      rule,
+      '  GPT-6.2-Astra high fast · Context 92% left · ~/project/desk-agent/home · Fast',
+      '  ← for agents · ? for shortcuts                                    ⚠ 4 warnings · f2 to view',
+    ].join('\n');
+    const oneRow = [
+      rule,
+      '› Ask Codex to do anything',
+      rule,
+      '  GPT-6.2-Astra high fast · Context 92% left · ~/project/desk-agent/home · Fast',
+    ].join('\n');
+    const adapter = createCodexAdapter();
+    expect(adapter.inputBoxReady!({ viewport: twoRow, cursor: { x: 2, y: 3 } })).toBe(true);
+    expect(adapter.inputBoxReady!({ viewport: oneRow, cursor: { x: 2, y: 1 } })).toBe(true);
+    expect(codexSessionRenameSurface({ viewport: twoRow, cursor: { x: 2, y: 3 } }, COMMAND)).toBe('settled');
+
+    const unsubmittedBordered = twoRow.replace('› Ask Codex to do anything', `› ${COMMAND}`);
+    expect(codexSessionRenameSurface({ viewport: unsubmittedBordered, cursor: { x: 2 + COMMAND.length, y: 3 } }, COMMAND)).toBe('unsubmitted');
+
+    const borderOnly = [rule, '› Ask Codex to do anything', rule].join('\n');
+    const doubleBorder = [rule, '› Ask Codex to do anything', rule, rule, '  GPT-6.2-Astra · ~/data'].join('\n');
+    const trailingBorder = [rule, '› Ask Codex to do anything', '  GPT-6.2-Astra · ~/data', rule].join('\n');
+    for (const bad of [borderOnly, doubleBorder, trailingBorder]) {
+      expect(adapter.inputBoxReady!({ viewport: bad, cursor: { x: 2, y: 1 } })).toBe(false);
+    }
   });
 });
 

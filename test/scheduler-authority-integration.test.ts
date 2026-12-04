@@ -96,6 +96,21 @@ describe('scheduler host authority integration', () => {
     owner: { kind: 'ownerless' as const },
   };
 
+  it('persists root-repair provenance across reopen for direct and first-JSON-enrollment rows', () => {
+    const direct = scheduler.addTask(params);
+    const jsonApp = 'cli_json_enrollment';
+    const imported: ScheduledTask = { ...direct, id: 'json-imported', larkAppId: jsonApp };
+    store.initializeApp(jsonApp, [imported]);
+    expect(store.getRecord(APP, direct.id)?.runtimeRootRepairProvenance).toBe('authority');
+    expect(store.getRecord(jsonApp, imported.id)?.runtimeRootRepairProvenance).toBe('json-import');
+
+    store.close();
+    store = ScheduleAuthorityStore.open(dataDir);
+    scheduler.setScheduleAuthorityStore(store);
+    expect(store.getRecord(APP, direct.id)?.runtimeRootRepairProvenance).toBe('authority');
+    expect(store.getRecord(jsonApp, imported.id)?.runtimeRootRepairProvenance).toBe('json-import');
+  });
+
   it('runs a paused task once, preserves pause, and revokes the exact permit on another pause', async () => {
     vi.useFakeTimers();
     const task = scheduler.addTask(params);

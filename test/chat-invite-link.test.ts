@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const mocks=vi.hoisted(()=>({link:vi.fn(),brand:'feishu'}));
-vi.mock('../src/bot-registry.js',()=>({getBotClient:()=>({request:mocks.link}),getBot:()=>({config:{brand:mocks.brand}}),getAllBots:()=>[],loadBotConfigs:()=>[]}));
+const mocks = { link: vi.fn(), brand: 'feishu' };
+vi.mock('../src/bot-registry.js', () => ({ getBotClient: () => ({ request: (...a: any[]) => mocks.link(...a) }), getBot: () => ({ config: { brand: mocks.brand } }), getAllBots: () => [], loadBotConfigs: () => [] }));
 vi.mock('../src/utils/logger.js',()=>({logger:{info:vi.fn(),warn:vi.fn(),debug:vi.fn(),error:vi.fn()}}));
 import { getChatInviteLink } from '../src/im/lark/client.js';
 beforeEach(()=>{mocks.link.mockReset();mocks.brand='feishu';});

@@ -128,7 +128,7 @@ describe('dismiss_confirm card action', () => {
 describe('buildDismissReceiptCard', () => {
   it('lists each worktree with its safety checks and offers only the ready ones', () => {
     const card = JSON.parse(buildDismissReceiptCard({
-      invokerOpenId: OWNER, loc: 'zh',
+      invokerOpenId: OWNER, loc: 'zh', closedSessionCount: 0,
       offers: [
         { dir: '/wt/a', status: 'ready', jobId: JOB_A, safety: safety({ dirty: true, uncommittedCount: 3 }) },
         { dir: '/wt/b', status: 'busy', activeCount: 1 },
@@ -147,13 +147,13 @@ describe('buildDismissReceiptCard', () => {
     expect(button.behaviors[0].value).toEqual({ action: DISMISS_CLEANUP_WT_ACTION, job_ids: JOB_A, invoker_open_id: OWNER });
   });
   it('titles the receipt by the kind of group disbanded', () => {
-    const title = (ordinaryGroup?: boolean) => JSON.parse(buildDismissReceiptCard({ invokerOpenId: OWNER, loc: 'zh', offers: [], ordinaryGroup })).header.title.content;
+    const title = (ordinaryGroup?: boolean) => JSON.parse(buildDismissReceiptCard({ invokerOpenId: OWNER, loc: 'zh', closedSessionCount: 0, offers: [], ordinaryGroup })).header.title.content;
     expect(title()).toBe('✅ 会话群已解散');
     expect(title(true)).toBe('✅ 群已解散');
   });
   it('uses a non-danger button when every offered worktree is clean', () => {
     const card = JSON.parse(buildDismissReceiptCard({
-      invokerOpenId: OWNER, loc: 'zh',
+      invokerOpenId: OWNER, loc: 'zh', closedSessionCount: 0,
       offers: [
         { dir: '/wt/a', status: 'ready', jobId: JOB_A, safety: safety() },
         { dir: '/wt/b', status: 'ready', jobId: JOB_B, safety: safety() },
@@ -165,7 +165,7 @@ describe('buildDismissReceiptCard', () => {
   });
   it('has no button when nothing can be cleaned up', () => {
     for (const offers of [[], [{ dir: '/wt/b', status: 'busy' as const, activeCount: 1 }]]) {
-      const card = JSON.parse(buildDismissReceiptCard({ invokerOpenId: OWNER, loc: 'zh', offers }));
+      const card = JSON.parse(buildDismissReceiptCard({ invokerOpenId: OWNER, loc: 'zh', closedSessionCount: 0, offers }));
       expect(card.body.elements.some((e: any) => e.tag === 'button')).toBe(false);
     }
   });

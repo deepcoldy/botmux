@@ -19,7 +19,7 @@ import {
   findCodexSessionIdByBotmuxSessionId,
   type CodexDrainState,
 } from '../../services/codex-transcript.js';
-import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
+import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexComposerFooterRows, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
@@ -80,7 +80,7 @@ function restoredCodexHistoryReady(history: string): boolean {
   if (fromBottom < 0) return false;
   const prompt = lines.length - 1 - fromBottom;
   if (!/^\s*[›»]\s*(?:Ask Codex to do anything)?\s*$/.test(lines[prompt])) return false;
-  const footer = lines.slice(prompt + 1).filter(line => line.trim());
+  const footer = codexComposerFooterRows(lines.slice(prompt + 1));
   const nativeFooter = codexNativeFooterRows(footer);
   if (nativeFooter === undefined) return false;
   const restoredReady = (restored || initialized)
@@ -111,7 +111,7 @@ function resumedCodexPromptReady(screen: string): boolean {
   // The composer must be the bottom input surface, followed only by its
   // initialized model/path or thread-id footer. Pickers, dialogs and history alone
   // cannot satisfy this shape. Do not depend on a particular model name.
-  const footer = lines.slice(prompt + 1).filter(line => line.trim());
+  const footer = codexComposerFooterRows(lines.slice(prompt + 1));
   const nativeFooter = codexNativeFooterRows(footer);
   return nativeFooter !== undefined && (/^\s*\S[^\n]* · (?:\/|~)\S*/.test(footer[0])
     || codexFooterSessionId(nativeFooter) !== undefined);
@@ -571,8 +571,9 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
         // Enter is a separate write right after the frame (see the tmux
         // backend's submitBracketedPaste): in one write it can be stranded in
         // the tty when the frame fills Codex's 1024-byte read exactly.
-        if (pty.submitBracketedPaste) pty.submitBracketedPaste(content);
-        else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
+        if (pty.submitBracketedPaste) {
+          if (pty.submitBracketedPaste(content) === true) context?.onPasteAcknowledged?.();
+        } else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
       } catch { /* The frame may have landed before acknowledgement failed. */ }
       const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
       if (match.found) return historyMatchResult(match, cliPid !== undefined);
