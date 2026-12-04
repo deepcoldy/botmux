@@ -47,7 +47,7 @@ import {
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
-import { traexReleaseSignature } from '../services/traex-runtime-snapshot.js';
+import { observeTraexSnapshotSource } from '../services/traex-snapshot-install.js';
 import { handleResumeFallbackReport } from '../services/resume-fallback-notice.js';
 import {
   flushCliLaunchNoticesForVisibleTurn,
@@ -16165,9 +16165,13 @@ function revalidateInstallChangeClaim(
   // itself would falsely revert every upgrade claim.
   if (claim.sourceReleaseDir !== undefined || claim.sourceSignature !== undefined) {
     if (!claim.sourceReleaseDir || !claim.sourceSignature) return 'unknown';
-    const sourceSignature = traexReleaseSignature(claim.sourceReleaseDir);
-    if (!sourceSignature) return 'unknown';
-    return sourceSignature === claim.sourceSignature ? 'reverted' : 'stale';
+    // Re-validate the exact recorded source directory directly. The manifest
+    // source may belong to the first creator of a shared content snapshot, so
+    // no sibling-current follow or policy re-derivation is allowed here; an
+    // unreadable/half-published source stays unknown and keeps the claim.
+    const source = observeTraexSnapshotSource(claim.sourceReleaseDir, claim.sourceSignature);
+    if (!source) return 'unknown';
+    return source.signature === claim.sourceSignature ? 'reverted' : 'stale';
   }
   const install = resolveInstallIdentity(claim.entry);
   if (!install) return 'unknown';
