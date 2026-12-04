@@ -175,6 +175,11 @@ export const BUN_ISOLATED_FILES = new Set([
   // batch-only; every one-file-per-process retry passed. Keep its process
   // boundary like the other real-CLI subprocess suites above.
   'test/dispatch-continue-binding-cli.test.ts',
+  // Root-help/send argv suites spawn many real CLI processes with held-open
+  // socket stdin. In the 2026-12-05 scoped-token five-file batch, the bad --as
+  // case hit the 180s timeout only alongside token-store siblings; every file
+  // passed its isolated retry. Keep the process-spawn suite out of shared batches.
+  'test/cli-root-help.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
