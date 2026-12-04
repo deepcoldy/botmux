@@ -1076,6 +1076,8 @@ export interface DaemonSession {
     /** Legacy snapshot attestation: source release identity frozen at claim time. */
     sourceReleaseDir?: string;
     sourceSignature?: string;
+    /** Reattached managed snapshot whose selected content must be re-proven. */
+    snapshotContentKey?: string;
     workerGeneration: number;
     cliSpawnGeneration?: number;
     cliPid?: number;
