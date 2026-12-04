@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { shouldRecoverUnconfirmedSessionRename } from '../src/core/session-rename-settlement.js';
+import {
+  decideSessionRenameSettlement,
+  shouldRecoverUnconfirmedSessionRename,
+} from '../src/core/session-rename-settlement.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { classifyRestartTeardown } from '../src/adapters/backend/destroy-result.js';
 import { isRemoteBackendType } from '../src/core/persistent-backend.js';
@@ -131,6 +134,97 @@ describe('worker rename receipt timeout', () => {
     expect(h.scope.pendingSessionRename).toBe(null);
     expect(queue('new-title')).toBe(true);
     expect(h.scope.pendingSessionRename).toBe('new-title');
+  });
+});
+
+/** Drives the real `settleSessionRename('timer')` composition seam: the
+ *  provenance flag inherited from persistent reattach must be the only thing
+ *  that authorizes `allowBlocked` on the blocked recovery call. The direct
+ *  `recoverUnconfirmedSessionRename` cases above prove the admission gate;
+ *  these prove the call-site wiring that decides whether an ordinary blocked
+ *  dialog/draft is ever replaced. */
+function settleBlockedWiringHarness(reattachProvenance: boolean, elapsedMs = 100_000) {
+  vi.useFakeTimers();
+  vi.setSystemTime(100_000);
+  const followUp = { content: 'follow-up', turnId: 'next', trustedCaller: { requestUserOpenId: 'caller' } };
+  const scope: Record<string, any> = {
+    backend: {}, lastInitConfig: { cliId: 'traex' }, effectiveBackendType: 'tmux',
+    cliRestartInProgress: false, rawInputRestartGate: false, codexAutoUpgrade: undefined,
+    closeRequested: false, pendingWebTerminalInput: () => false, commandLineWritesPending: 0,
+    isFlushing: false, injectionFlushing: false, pendingMessages: [followUp], pendingRawInputs: [],
+    sessionRenamePhase: 'sent',
+    sessionRenamePreserveReattachReadiness: reattachProvenance,
+    sessionRenameSentAtMs: 100_000 - elapsedMs,
+    SESSION_RENAME_IDLE_TIMEOUT_MS: 5_000,
+    SESSION_RENAME_RECHECK_MS: 2_000,
+    SESSION_RENAME_SLOW_RECHECK_MS: 10_000,
+    SESSION_RENAME_FAST_RECHECK_WINDOW_MS: 30_000,
+    SESSION_RENAME_HOLD_TIMEOUT_MS: 45_000,
+    SESSION_RENAME_RECOVERY_AFTER_MS: 60_000,
+    sessionRenameRecoveryUsed: false, abandonedAutomaticRenameCommand: undefined,
+    sessionRenameCommand: '/rename expected-title',
+    sessionRenameSurfaceNow: () => 'blocked',
+    sessionRenameRecorded: () => false,
+    sessionRenameHistoricalRecorded: undefined,
+    sessionRenameResubmitted: false,
+    sessionRenameHoldLogged: false, sessionRenameHoldTimeoutLogged: false,
+    sessionRenameNativeSessionIdNow: () => 'live-native-thread',
+    currentTraexObservedPid: () => 123, findTraexRolloutSetByPid: () => new Set(['live-native-thread']),
+    currentBotmuxDispatchAttempt: undefined,
+    shouldRecoverUnconfirmedSessionRename, decideSessionRenameSettlement,
+    send: vi.fn(), t: (key: string) => key, cliName: () => 'TRAE', log: vi.fn(),
+    restartCliProcess: vi.fn(),
+    notifySessionRenameInputHeld: vi.fn(), notifySessionRenameInputTimeout: vi.fn(),
+    armSessionRenameIdleTimeout: vi.fn(), forceClearSessionRenameInFlight: vi.fn(),
+    restoreSessionRenameReadiness: vi.fn(), flushPending: vi.fn(),
+    idleDetector: { programStatusHeldBusy: () => false, adoptPromptReady: vi.fn() },
+    programStatusBlockedHoldsTypeAhead: () => false,
+    isPromptReady: false, reattachOpenTurnGate: true,
+  };
+  scope.sessionRenameRecoveryRuntimeAllowed = loadWorkerFunction('sessionRenameRecoveryRuntimeAllowed', scope);
+  scope.sessionRenameOwnedRecoverySessionId = loadWorkerFunction('sessionRenameOwnedRecoverySessionId', scope);
+  scope.recoverUnconfirmedSessionRename = loadWorkerFunction<
+    (surface: string, opts?: { allowBlocked?: boolean; timeoutMs?: number }) => boolean
+  >('recoverUnconfirmedSessionRename', scope);
+  const settle = loadWorkerFunction<(source: 'prompt' | 'timer') => void>('settleSessionRename', scope);
+  return { scope, settle, followUp };
+}
+
+describe('settleSessionRename blocked recovery wiring', () => {
+  it('restarts the owned CLI through the timer when blocked carries reattach provenance', () => {
+    const h = settleBlockedWiringHarness(true);
+    h.settle('timer');
+    expect(h.scope.restartCliProcess).toHaveBeenCalledOnce();
+    expect(h.scope.restartCliProcess).toHaveBeenCalledWith('native session rename receipt timeout', {
+      immediate: true, preservePending: true, skipRestartBudget: true, exactResumeSessionId: 'live-native-thread',
+    });
+    expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'worker.session_rename_recovering_blocked',
+    }));
+    expect(h.scope.pendingMessages).toEqual([h.followUp]);
+    // Recovery owns the tick: the generic hold-timeout notice and re-arm must not run.
+    expect(h.scope.notifySessionRenameInputTimeout).not.toHaveBeenCalled();
+    expect(h.scope.armSessionRenameIdleTimeout).not.toHaveBeenCalled();
+  });
+
+  it('never restarts an ordinary blocked surface whose rename is not reattach-inherited', () => {
+    const h = settleBlockedWiringHarness(false);
+    h.settle('timer');
+    expect(h.scope.restartCliProcess).not.toHaveBeenCalled();
+    expect(h.scope.send).not.toHaveBeenCalledWith(expect.objectContaining({
+      message: 'worker.session_rename_recovering_blocked',
+    }));
+    // The blocked surface stays on the bounded hold path with the cap notice and re-check.
+    expect(h.scope.notifySessionRenameInputTimeout).toHaveBeenCalledWith('held');
+    expect(h.scope.armSessionRenameIdleTimeout).toHaveBeenCalled();
+    expect(h.scope.pendingMessages).toEqual([h.followUp]);
+  });
+
+  it('keeps the blocked reattach recovery behind the 45s cap', () => {
+    const h = settleBlockedWiringHarness(true, 1_000);
+    h.settle('timer');
+    expect(h.scope.restartCliProcess).not.toHaveBeenCalled();
+    expect(h.scope.notifySessionRenameInputHeld).toHaveBeenCalled();
   });
 });
 
