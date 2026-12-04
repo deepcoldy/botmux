@@ -252,6 +252,7 @@
   "test/quota-fallback-worker.test.ts",
   "test/rate-limit-notify.test.ts",
   "test/recall-frozen-cards.test.ts",
+  "test/registration-manifest-combo-base-url.test.ts",
   "test/relay-attachment-short-write.test.ts",
   "test/remote-runner-explicit-close.test.ts",
   "test/remote-runner-usage-card.test.ts",

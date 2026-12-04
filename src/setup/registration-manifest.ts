@@ -84,12 +84,14 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T | undef
 }
 
 async function registrationToken(identity: RegistrationIdentity): Promise<string | undefined> {
-  const { appId, appSecret, brand, clientAssertion } = identity;
+  const { appId, appSecret, brand, clientAssertion, openApiBaseUrl } = identity;
   if (clientAssertion) {
     try {
       // 复用 detached client：自带脱敏错误 logger（token 交换失败时 SDK 不会把
       // 含 client_assertion 的请求体/配置写进日志）与 SDK HTTP 超时。
-      const client = createDetachedLarkClient({ larkAppId: appId, larkAppSecret: appSecret, brand, clientAssertion });
+      // openApiBaseUrl 必须与下方 scope 回读同一自定义域，否则 assertion 换
+      // token 走官方域、scope 回读走私有网关，组合配置必然域不匹配。
+      const client = createDetachedLarkClient({ larkAppId: appId, larkAppSecret: appSecret, brand, clientAssertion, openApiBaseUrl });
       return await raceDeadline(
         (client as unknown as { tokenManager: { getTenantAccessToken(): Promise<string> } }).tokenManager.getTenantAccessToken(),
         REGISTRATION_TOKEN_TIMEOUT_MS,
