@@ -25,6 +25,12 @@ export interface UsageBreakdown extends UsageGroup {
   cacheReadShare: number | null;
 }
 
+export interface UsageAgentProviderBreakdown extends UsageBreakdown {
+  bot: string;
+  cliId: string;
+  provider: string;
+}
+
 /** Rates describe ledger settlement times, not model generation speed. */
 export interface UsageMetrics {
   rateWindowEnd: string;
@@ -51,6 +57,8 @@ export interface UsageQuery {
   to: string;
   timeZone: string;
   bot?: string;
+  cliId?: string;
+  provider?: string;
   model?: string;
 }
 
@@ -61,10 +69,13 @@ export interface UsageReport {
   metrics: UsageMetrics;
   trend: UsageGroup[];
   bots: UsageBreakdown[];
+  clis: UsageBreakdown[];
+  providers: UsageBreakdown[];
+  botProviders: UsageAgentProviderBreakdown[];
   models: UsageBreakdown[];
   sessions: UsageSession[];
   sessionCount: number;
-  options: { bots: string[]; models: string[] };
+  options: { bots: string[]; clis: string[]; providers: string[]; models: string[] };
   coverage: {
     ledgerMissing: boolean;
     filesRead: number;

@@ -26,6 +26,15 @@ function request(caller: ProtectedToolConfirmationRequest['caller'], now: number
     intentHash: sha(JSON.stringify([command, method, url, sha(body)])) };
 }
 describe('host-private concrete tool confirmation', () => {
+  it('admits result operations without deriving a credential-withholding policy', () => {
+    const f = fixture();
+    delete f.ds.initConfig!.sandboxWithholdBotSecret;
+    const authority = f.capture();
+    expect(authority.caller).toMatchObject({ openId: 'ou_component', appId: 'cli_component' });
+    expect(authority.isCurrent()).toBe(true);
+    f.ds.reportedIdentityModel!.sandboxEngaged = false;
+    expect(authority.isCurrent()).toBe(false);
+  });
   it('checks only the exact current caller without creating a card', async () => {
     const f = fixture(), authority = f.capture(), now = 1_900_000_000_000;
     let calls = 0;
@@ -92,7 +101,7 @@ describe('host-private concrete tool confirmation', () => {
       (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.trustedCaller!.senderType = 'bot'; },
       (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.trustedCaller!.source = 'schedule'; },
       (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.callerOpenId = 'ou_other'; },
-      (f: ReturnType<typeof fixture>) => { f.ds.initConfig!.sandboxWithholdBotSecret = false; },
+      (f: ReturnType<typeof fixture>) => { f.ds.initConfig!.sandbox = false; },
       (f: ReturnType<typeof fixture>) => { f.policy.protectedResults = false; },
       (f: ReturnType<typeof fixture>) => { f.policy.larkToolBinding = false; },
       (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.provenanceIncomplete = true; },

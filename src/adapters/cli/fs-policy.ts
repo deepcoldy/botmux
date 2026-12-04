@@ -189,6 +189,10 @@ export interface FsPolicyContext {
    *  host relay. Without it the secret is readable in-sandbox, and anyone who
    *  can steer the agent can mint this bot's tenant token directly. */
   withholdSendCredential?: boolean;
+  /** Expose the non-sensitive protected-result index read-only. Host relay is
+   * the normal reader; this is the fail-closed fallback when a pane bypasses
+   * the outbox marker and directly uses its readable bot credential. */
+  protectedResults?: boolean;
   /** Extra writable roots (resolved TMPDIR, admin extras). */
   extraWritePaths?: readonly string[];
   /** Per-bot user config (bots.json sandboxPaths) — highest precedence. */
@@ -1213,6 +1217,12 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // host's validation and its open/rename — a cross-process race no path-based
   // check can close — and a read-only bucket removes that class outright.
   push([ctx.attachmentsBucket ?? `${ctx.sessionDataDir}/attachments/${ctx.currentAppId}`], ctx.withholdSendCredential ? 'readOnly' : 'readWrite', 'internal');
+  if (ctx.protectedResults === true) {
+    // bwrap needs a real directory bind; Seatbelt additionally receives the
+    // finalReadOnlyPaths rule below. The directory contains metadata only and
+    // remains read-only even when the parent data root is denied.
+    push([`${ctx.sessionDataDir}/protected-results-v1`], 'readOnly', 'mandatory');
+  }
   // Own per-turn hook context（UserPromptSubmit sidecar，#794）——read-only。
   // daemon 在每次提交 user turn 前把 reminder/whiteboard 写到这里；hook 子进程
   // （在沙盒内）按内容指纹读回。worker 预创建目录以通过 existence-filter。
@@ -1498,6 +1508,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   };
   const finalReadOnlyPaths = [...new Set([
     ...serviceCredentialReadOnlyPaths,
+    ...(ctx.protectedResults === true ? [`${ctx.sessionDataDir}/protected-results-v1`] : []),
     ...(ctx.mandatoryReadOnlyPaths ?? []),
   ]
     .map(normalizeFsPath)
@@ -1966,7 +1977,7 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   a.push('--tmpfs', '/');
   a.push('--proc', '/proc', '--dev', '/dev');
   a.push('--tmpfs', '/tmp', '--tmpfs', '/run', '--tmpfs', '/var/tmp', '--tmpfs', '/dev/shm');
-  for (const s of opts.symlinks ?? []) a.push('--symlink', s.target, s.path);
+  for (const s of opts.symlinks ?? []) a.push('--dir', s.path.slice(0, s.path.lastIndexOf('/')) || '/', '--symlink', s.target, s.path);
 
   const exposed: string[] = []; // non-deny paths emitted so far (for deny reachability)
   const remountRo: string[] = []; // deny tmpfs masks to re-seal read-only after nested binds

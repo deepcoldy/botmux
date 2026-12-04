@@ -11,6 +11,12 @@ import { parseArgs, MAX_TURN_TIMEOUT_MS } from '../src/dsh-runner-args.js';
 const REQUIRED = ['--session-id', 's1', '--dsh-bin', '/usr/bin/dsh'];
 
 describe('dsh-runner parseArgs', () => {
+  it('parses resume without treating another flag value as a resume request', () => {
+    expect(parseArgs([...REQUIRED, '--resume', '--resume-session-id', 'session-native'])).toMatchObject({
+      resume: true, resumeSessionId: 'session-native',
+    });
+    expect(parseArgs([...REQUIRED, '--bot-name', '--resume']).resume).toBeUndefined();
+  });
   it('leaves turnTimeoutMs undefined (no watchdog) when the flag is absent', () => {
     const args = parseArgs([...REQUIRED]);
     expect(args.turnTimeoutMs).toBeUndefined();

@@ -102,6 +102,7 @@ import { config } from '../src/config.js';
 import { managedHerdrAgentName } from '../src/adapters/backend/session-backend-selector.js';
 import type { SessionWorkerProcessRuntime } from '../src/core/session-worker-identity.js';
 import {
+  destroyLivePaneBeforeRestart,
   killStalePids,
   killWorker,
   sweepStaleSessionWorkerPids,
@@ -740,6 +741,28 @@ describe('teardownAuthoritativePersistentBackingBeforeClose', () => {
     teardownAuthoritativePersistentBackingBeforeClose(ds({ adoptedFrom: { source: 'tmux' } as any }, { backendType: 'zmx' }));
 
     expect(zmxKill).not.toHaveBeenCalled();
+    expect(tmuxKill).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('checkpointed workerless tmux lifecycle', () => {
+  const checkpointed = () => ds({
+    session: { sessionId: SID, larkAppId: 'app', backendType: 'tmux', status: 'active',
+      nativeStatusRelayWitness: { version: 1 } } as DaemonSession['session'],
+  });
+
+  it('rejects a mismatched checkpoint before authoritative close or restart can change the session', () => {
+    const d = checkpointed();
+    expect(() => teardownAuthoritativePersistentBackingBeforeClose(d)).toThrow('checkpoint does not match');
+    expect(() => teardownAuthoritativePersistentBackingBeforeClose(d.session)).toThrow('checkpoint does not match');
+    expect(() => destroyLivePaneBeforeRestart(d)).toThrow('checkpoint does not match');
+    expect(d.session.status).toBe('active');
+    expect(tmuxKill).not.toHaveBeenCalled();
+  });
+
+  it('does not make a name-only kill during best-effort orphan teardown', () => {
+    killWorker(checkpointed());
     expect(tmuxKill).not.toHaveBeenCalled();
   });
 });

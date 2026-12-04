@@ -14,11 +14,13 @@ export function parseTopicArguments(args: readonly string[]): TopicArguments {
   const words: string[] = [];
   const values = new Map<string,string>();
   let rebuild = false;
+  let exactTag = false;
   for (let i=1;i<args.length;i++) {
     const arg = args[i];
     if (arg === '--rebuild' && command === 'reindex' && !rebuild) { rebuild = true; continue; }
+    if (arg === '--exact-tag' && command === 'search' && !exactTag) { exactTag = true; continue; }
     if (!arg.startsWith('-')) { words.push(arg); continue; }
-    const allowed = command === 'search' ? ['--limit','--hits','--since','--until','--bot','--format']
+    const allowed = command === 'search' ? ['--limit','--hits','--since','--until','--bot','--format','--tag','--exclude-anchor']
       : command === 'show' ? ['--limit','--format'] : [];
     if (!allowed.includes(arg) || values.has(arg)) throw new TopicQueryError(`未知或重复参数：${arg}`);
     const value = args[++i];
@@ -34,8 +36,10 @@ export function parseTopicArguments(args: readonly string[]): TopicArguments {
     return Number(value);
   };
   if (command === 'search') {
+    if (!words.length && !values.get('--tag')?.trim()) throw new TopicQueryError('search 需要关键词或 --tag');
     const request: SearchRequest = { query: words,limit: number('--limit',20),hits: number('--hits',3),
-      since: values.get('--since'),until: values.get('--until'),bot: values.get('--bot') };
+      since: values.get('--since'),until: values.get('--until'),bot: values.get('--bot'),
+      tag: values.get('--tag'),exactTag,excludeAnchor: values.get('--exclude-anchor') };
     parseTopicQuery(request); return { command,request,format };
   }
   if (command === 'show') {

@@ -103,6 +103,34 @@ function readHostFile(path: string): Buffer | null | 'not_file' {
   }
 }
 
+type HostAgentsError = 'host_agents_not_file' | 'host_agents_unreadable';
+
+/** Follow the operator's dotfile symlink, and inspect the very file we open.
+ * The metadata request passes a callback that never reads its contents. */
+function withHostAgentsFile<T>(path: string, read: (fd: number) => T): T | null | HostAgentsError {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    return fstatSync(fd).isFile() ? read(fd) : 'host_agents_not_file';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EISDIR') return 'host_agents_not_file';
+    if (code === 'ENOENT') {
+      // A missing optional file permits a config-only sync; a broken dotfile
+      // link represents instructions the operator expected us to be able to read.
+      try { if (!lstatSync(path, { throwIfNoEntry: false })) return null; }
+      catch { /* source is unreadable */ }
+    }
+    return 'host_agents_unreadable';
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function hasReadableHostCodexAgents(path: string): boolean {
+  return withHostAgentsFile(path, () => true) === true;
+}
+
 /**
  * Whether a NEW session of this bot runs a LOCAL Codex that reads the per-bot
  * CODEX_HOME (`<BOT_HOME>/codex/config.toml`) — the file the Dashboard path and
@@ -156,7 +184,9 @@ export type CodexConfigResyncResult =
     agentsPath: string | null;
     agentsBackupPath: string | null;
   }
-  | { ok: false; error: 'host_config_missing' | 'host_config_not_file' | 'target_not_regular_file' };
+  | { ok: false; error: 'host_config_missing' | 'host_config_not_file' | 'target_not_regular_file' | HostAgentsError }
+  | { ok: false; error: 'host_agents_changed'; hostAgentsExists: boolean }
+  | { ok: false; error: 'agents_resync_unconfirmed'; backupPath: string | null; message: string };
 
 /** Read a regular file without following a leaf symlink; null when absent. */
 function readRegularFileNoFollow(path: string): Buffer | null | 'not_regular' {
@@ -194,12 +224,17 @@ export function resyncIsolatedCodexConfig(opts: {
   botHome: string;
   hostConfigPath?: string;
   hostAgentsPath?: string;
+  expectedHostAgents?: boolean;
   now?: Date;
 }): CodexConfigResyncResult {
   const host = readHostFile(opts.hostConfigPath ?? hostCodexConfigPath());
   if (host === null) return { ok: false, error: 'host_config_missing' };
   if (host === 'not_file') return { ok: false, error: 'host_config_not_file' };
-  const hostAgents = readHostFile(opts.hostAgentsPath ?? hostCodexAgentsPath());
+  const hostAgents = withHostAgentsFile(opts.hostAgentsPath ?? hostCodexAgentsPath(), fd => readFileSync(fd));
+  if (typeof hostAgents === 'string') return { ok: false, error: hostAgents };
+  if (opts.expectedHostAgents !== undefined && opts.expectedHostAgents !== (hostAgents !== null)) {
+    return { ok: false, error: 'host_agents_changed', hostAgentsExists: hostAgents !== null };
+  }
   const codexHome = secureCodexHome(opts.botHome);
   const target = join(codexHome, CODEX_CONFIG_FILE);
   const current = readRegularFileNoFollow(target);
@@ -219,6 +254,10 @@ export function resyncIsolatedCodexConfig(opts: {
   };
   const backupPath = replace(target, CODEX_CONFIG_FILE, host, current);
   if (!Buffer.isBuffer(hostAgents)) return { ok: true, path: target, backupPath, agentsPath: null, agentsBackupPath: null };
-  const agentsBackupPath = replace(agentsTarget, CODEX_AGENTS_FILE, hostAgents, agentsCurrent);
-  return { ok: true, path: target, backupPath, agentsPath: agentsTarget, agentsBackupPath };
+  try {
+    const agentsBackupPath = replace(agentsTarget, CODEX_AGENTS_FILE, hostAgents, agentsCurrent);
+    return { ok: true, path: target, backupPath, agentsPath: agentsTarget, agentsBackupPath };
+  } catch (error) {
+    return { ok: false, error: 'agents_resync_unconfirmed', backupPath, message: error instanceof Error ? error.message : String(error) };
+  }
 }

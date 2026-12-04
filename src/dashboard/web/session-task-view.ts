@@ -72,7 +72,19 @@ export function sessionExecutionActivityText(raw: unknown, now: number = Date.no
 
 export function sessionWaitingText(raw: unknown, now = Date.now()): string | undefined {
   const waiting = normalizeSessionWaiting(raw, now);
-  return waiting ? `${t(`sessions.wait.${waiting.reason}`)} · ${t('sessions.wait.elapsed', { seconds: waiting.elapsedSeconds })}` : undefined;
+  if (!waiting) return undefined;
+  // The precise previous_turn dispatch state (Pending / Steer / Queued) takes
+  // the status line; legacy payloads without `dispatch` keep the generic reason.
+  const labelKey = waiting.reason === 'previous_turn' && waiting.dispatch?.state
+    ? `sessions.wait.dispatch.${waiting.dispatch.state}`
+    : `sessions.wait.${waiting.reason}`;
+  const label = t(labelKey);
+  // Match the Feishu card: a zero-second first observation shows the state
+  // label alone instead of a misleading "已等待 0 秒" prefix.
+  const elapsed = waiting.elapsedSeconds > 0
+    ? ` · ${t('sessions.wait.elapsed', { seconds: waiting.elapsedSeconds })}`
+    : '';
+  return `${label}${elapsed}`;
 }
 
 /** 表格状态列：任务状态短语，休眠会话补一个「休眠」。 */

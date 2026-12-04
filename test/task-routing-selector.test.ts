@@ -372,6 +372,34 @@ describe('bot one-shot matcher parsing and ref resolution', () => {
     if (!blocked.ok) expect(blocked.errorCode).toBe('matcher_bot_not_allowed');
   });
 
+  it.skipIf(process.platform === 'win32').each([
+    { cliId: 'antigravity', launch: 'path', expected: 'true' },
+    { cliId: 'antigravity', launch: 'wrapper', expected: 'true' },
+    { cliId: 'claude-code', launch: 'path', expected: 'false' },
+  ] as const)('runs the $cliId semantic judge via $launch with its one-shot updater policy', async ({ cliId, launch, expected }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-matcher-updater-'));
+    try {
+      const cli = join(dir, 'judge');
+      const evidence = join(dir, 'policy');
+      writeFileSync(cli, `#!/bin/sh
+printf '%s' "$AGY_CLI_DISABLE_AUTO_UPDATE" > "$MATCHER_TEST_POLICY"
+printf '%s\n' '{"selectedAppId":"cli_worker","confidence":"high","reason":"matches task"}'
+`, { mode: 0o700 });
+      const config = { larkAppId: 'cli_judge', cliId,
+        ...(launch === 'wrapper' ? { wrapperCli: cli } : { cliPathOverride: cli }),
+        env: { MATCHER_TEST_POLICY: evidence, AGY_CLI_DISABLE_AUTO_UPDATE: 'false' } } as BotConfig;
+      const req = { task: 'route the review', candidates: evaluateCandidates([
+        makeBot({ larkAppId: 'cli_worker', name: 'Review', profile: { enabled: true, costTier: 'low' } }),
+      ], {}, NOW).eligible };
+      const res = await runBotOneShotMatcher(req, { botConfig: config, timeoutMs: 5000 });
+      expect(res).toMatchObject({ ok: true, match: { selectedAppId: 'cli_worker' } });
+      expect(readFileSync(evidence, 'utf8')).toBe(expected);
+      expect(config.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('false');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('resolves bot refs uniquely and fails closed on ambiguous names', () => {
     const list = [
       { larkAppId: 'cli_1', name: 'Worker', cliId: 'claude-code' },

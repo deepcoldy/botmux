@@ -951,6 +951,19 @@ describe('buildMarkdownCard', () => {
     expect(fallbackElements).toEqual(explicitSendElements);
   });
 
+  it('omits raw Codex citations from the Feishu reply body', () => {
+    const firstCitation = '\uE200cite\uE202turn1view0\uE202turn0search1\uE201';
+    const secondCitation = '\uE200cite\uE202turn1view1\uE201';
+    const firstParagraph = '查看 [说明](https://example.com/docs)。';
+    const secondParagraph = '检查 `manifest.xml`。';
+    const markdown = `${firstParagraph}${firstCitation}\n\n${secondParagraph}${secondCitation}`;
+    const card = JSON.parse(buildCanonicalFinalReplyCard({ markdown, brand: '' }));
+
+    expect(mdElements(card.body.elements).map(element => element.content)).toEqual([
+      `${firstParagraph}\n\n${secondParagraph}`,
+    ]);
+  });
+
   it('renders native context in the reply-card footer (token stays off the footer)', () => {
     const json = buildMarkdownCard('hello', 'ou_abc', undefined, 'zh', undefined, 'filesystem', {
       context: { usedTokens: 159_861, windowTokens: 258_400, percentUsed: 62 },

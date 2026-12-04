@@ -249,7 +249,10 @@ More commands: [CLI Commands](/en/cli-commands).
 
 ### Can I follow up or interrupt a running session?
 
-By default it doesn't interrupt. New messages queue up and are entered in order after the current turn ends.
+You can follow up. What happens to a new message depends on who sent it:
+
+- **A person**: it goes to the CLI right away. CLIs that accept input while busy (such as Claude Code and Codex) may fold it into the current turn as an addition; ZCode stops the current turn and takes the new message instead; other CLIs queue it and enter it after the turn ends. With serial handling of multi-person messages turned on for the group, people's messages queue too.
+- **Another bot**: it is queued and entered in order after the current turn ends; it never joins that turn. A bot that really needs to cut in puts `@steer` on the first semantic line of the body.
 
 To stop and change course right away:
 
