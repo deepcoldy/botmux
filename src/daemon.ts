@@ -899,12 +899,12 @@ import {
 } from './core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './core/dispatch-launch-operation-store.js';
 import { createDispatchLaunchAdmissionStore } from './core/dispatch-launch-admission-store.js';
-import { resolveDispatchLaunchIdentity } from './core/dispatch-launch-identity.js';
+import { assertDispatchLaunchWorkerIdentity, isDispatchLaunchWorkerForkAccepted, resolveDispatchLaunchIdentity } from './core/dispatch-launch-identity.js';
 import { createDispatchLaunchTargetCoordinator, type DispatchLaunchTargetCoordinator } from './core/dispatch-launch-target.js';
 import { parseDispatchLaunchIpcBody, type DispatchLaunchIpcMutation } from './core/dispatch-launch-ipc-body.js';
+import { handleDispatchLaunchIpcAction } from './core/dispatch-launch-ipc-action.js';
 import {
   createDispatchLaunchIpcNonceStore,
-  dispatchLaunchIpcSourceAccepted,
   DISPATCH_LAUNCH_IPC_HEADERS,
   DISPATCH_LAUNCH_IPC_ROUTE_PREFIX,
   loadDispatchLaunchIpcSecret,
@@ -6887,6 +6887,7 @@ interface DaemonDescriptor {
   dispatchLaunchIpcProtocol?: 'v1';
   /** Existing-topic first-turn launch with target-verified working directory. */
   dispatchLaunchTopicStartProtocol?: 'v1';
+  dispatchTopicDefaultsProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to node sessions (§15.4). */
   workflowNodeWorkingDir: 'v1';
   /** Reads a run's `nodeProjectDir` (the launching draft's project, §15.4). */
@@ -9616,41 +9617,27 @@ async function dispatchLaunchIpcRoute(
     return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
   }
   try {
-    const sourceAccepted = (claimedSourceLarkAppId: string, topicStart: boolean) =>
-      dispatchLaunchIpcSourceAccepted({
-        authenticatedSourceLarkAppId: verified.sourceLarkAppId,
-        claimedSourceLarkAppId, topicStart,
-      });
-    const sourceRefusal = () => reply(403, {
-      ok: false, errorCode: 'UNAUTHORIZED_SOURCE', message: 'source app proof is missing or does not match the operation',
+    let body: import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1
+      | import('./core/dispatch-launch-contract.js').DispatchLaunchStartRequestV1
+      | import('./core/dispatch-launch-contract.js').DispatchLaunchCancelRequestV1
+      | undefined;
+    if (action) {
+      const parsed = parseDispatchLaunchIpcBody(action, verified.bodyRaw);
+      if (!parsed.ok || parsed.body.value.dispatchId !== params.dispatchId) {
+        return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
+      }
+      body = parsed.body.value as typeof body;
+    }
+    const result = await handleDispatchLaunchIpcAction({
+      coordinator: dispatchLaunchTargetCoordinator!,
+      dispatchId: params.dispatchId,
+      action,
+      ...(body ? { body } : {}),
+      managedEnabled: getBot(selfV3LarkAppId).config.dispatchLaunchPolicy?.enabled === true,
+      verifiedSourceLarkAppId: verified.sourceLarkAppId,
+      runMutation: callback => withBotTurnMutation(selfV3LarkAppId!, callback),
     });
-    if (!action) {
-      const operation = dispatchLaunchTargetCoordinator.query(params.dispatchId);
-      if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) return sourceRefusal();
-      return operation ? reply(200, { ok: true, operation }) : reply(404, { ok: false, errorCode: 'OPERATION_NOT_FOUND' });
-    }
-    const parsed = parseDispatchLaunchIpcBody(action, verified.bodyRaw);
-    if (!parsed.ok || parsed.body.value.dispatchId !== params.dispatchId) {
-      return reply(400, { ok: false, errorCode: 'BAD_REQUEST' });
-    }
-    if (action === 'prepare') {
-      const body = parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1;
-      if (!sourceAccepted(body.source.larkAppId, !!body.kickoff.payload.topicStart)) return sourceRefusal();
-    } else {
-      const operation = dispatchLaunchTargetCoordinator.query(params.dispatchId);
-      if (operation && !sourceAccepted(operation.sourceLarkAppId, !!operation.kickoff.payload.topicStart)) return sourceRefusal();
-    }
-    const result = action === 'prepare'
-      ? await dispatchLaunchTargetCoordinator.prepare(
-          parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1,
-          { sourceProofVerified: verified.sourceLarkAppId === (parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchPrepareRequestV1).source.larkAppId },
-        )
-      : action === 'start'
-        ? await withBotTurnMutation(selfV3LarkAppId, () => dispatchLaunchTargetCoordinator!.start(
-            parsed.body.value as import('./core/dispatch-launch-contract.js').DispatchLaunchStartRequestV1,
-          ))
-        : await withBotTurnMutation(selfV3LarkAppId, () => dispatchLaunchTargetCoordinator!.cancel(params.dispatchId));
-    return reply(result.ok ? 200 : result.errorCode === 'OPERATION_NOT_FOUND' ? 404 : 409, result);
+    return reply(result.status, result.payload);
   } catch (error) {
     logger.error(`[dispatch-launch-ipc] ${action ?? 'query'} failed: ${error instanceof Error ? error.message : String(error)}`);
     return reply(500, { ok: false, errorCode: 'INTERNAL_ERROR' });
@@ -37645,6 +37632,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       dispatchLaunchIpcProtocol: 'v1' as const,
       dispatchLaunchTopicStartProtocol: 'v1' as const,
     } : {}),
+    ...(!cfg.apiOnly ? { dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
     workflowNodeWorkingDir: 'v1',
     workflowNodeProjectDir: 'v1',
     workflowMainPlacement: 'v1',
@@ -38572,7 +38560,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     );
   });
 
-  if (cfg.dispatchLaunchPolicy?.enabled === true) {
+  if (!cfg.apiOnly) {
     const operationStore = createDispatchLaunchOperationStore({
       dataDir: config.session.dataDir, ownerLarkAppId: cfg.larkAppId,
     });
@@ -38585,7 +38573,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         reasoningEffort: cfg.reasoningEffort, policy: cfg.dispatchLaunchPolicy,
       },
       operationStore, admissionStore, now: () => new Date(),
-      resolveIdentity: () => resolveDispatchLaunchIdentity(getBot(cfg.larkAppId).config),
+      resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(getBot(cfg.larkAppId).config, targetDefaults),
+      resolvePolicy: () => getBot(cfg.larkAppId).config.dispatchLaunchPolicy,
       resolveWorkingDir: (chatId) => {
         const candidate = findOncallChat(cfg.larkAppId, chatId)?.workingDir
           ?? effectiveDefaultWorkingDir(cfg) ?? cfg.workingDir;
@@ -38671,7 +38660,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           : rootOwners.length > 0) throw new Error('dispatch launch root is already owned');
         const admission = admissionStore.get(operation.dispatchId);
         if (!admission) throw new Error('dispatch launch admission is missing');
-        if (!('effectiveOverride' in operation) || !operation.effectiveOverride) {
+        if (!('effectiveOverride' in operation) || operation.effectiveOverride === undefined) {
           throw new Error('dispatch launch operation has no prepared override');
         }
         const session = sessionStore.createDispatchLaunchSession({
@@ -38714,16 +38703,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (ds.workerGeneration && ds.worker && !ds.worker.killed) {
           return { kickoffTurnId: operation.sourceTurnId, workerGeneration: ds.workerGeneration };
         }
+        const availableBots = await getAvailableBots(cfg.larkAppId, operation.chatId);
         const prompt = [
           operation.kickoff.payload.role ? `角色：${operation.kickoff.payload.role}` : '',
           operation.kickoff.payload.brief,
         ].filter(Boolean).join('\n\n');
         const sender = { openId: sourceOpenId, type: 'bot' as const, name: operation.kickoff.payload.sourceDisplay };
-        beginReplyTargetTurn(ds, rootMessageId, operation.sourceTurnId, new Date().toISOString(), {
-          senderOpenId: sourceOpenId, participants: [{ openId: sourceOpenId, name: sender.name, isBot: true }],
-          participantsIncomplete: false, inThread: true,
-        });
-        sessionStore.updateSession(ds.session);
         // The authenticated + policy-allowlisted source daemon is the trust
         // anchor for callerUnionId. Preserve it as human-caller testimony while
         // marking the immediate trigger as a bot; it must never feed bot-talk.
@@ -38732,11 +38717,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         );
         const liveBot = getBot(cfg.larkAppId);
         const liveCfg = liveBot.config;
+        // No await is allowed between this final fence and forkWorker: config
+        // hot reload mutates the registry in place, so the synchronous section
+        // is what makes the checked identity the one actually frozen at fork.
+        assertDispatchLaunchWorkerIdentity(operation, liveCfg);
         const dispatchCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? liveCfg.cliId;
         const dispatchCliPathOverride = ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? liveCfg.cliPathOverride;
         const input = buildNewTopicCliInput(
           prompt, sessionId, dispatchCliId, dispatchCliPathOverride, undefined, undefined,
-          await getAvailableBots(cfg.larkAppId, operation.chatId),
+          availableBots,
           undefined, { name: liveBot.botName, openId: liveBot.botOpenId },
           localeForBot(cfg.larkAppId), sender,
           {
@@ -38748,12 +38737,25 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             sessionBackendType: plannedOpeningBackendType(ds, dispatchCliId, liveCfg),
           },
         );
-        if (!forkWorker(ds, input, { turnId: operation.sourceTurnId, trustedCaller: input.trustedCaller,
-          ...(operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}) })) {
-          throw new Error('dispatch launch worker fork was rejected');
+        beginReplyTargetTurn(ds, rootMessageId, operation.sourceTurnId, new Date().toISOString(), {
+          senderOpenId: sourceOpenId, participants: [{ openId: sourceOpenId, name: sender.name, isBot: true }],
+          participantsIncomplete: false, inThread: true,
+        });
+        sessionStore.updateSession(ds.session);
+        let workerAdmission: 'accepted' | 'deferred' | 'rejected' | undefined;
+        const forkAccepted = forkWorker(ds, input, {
+          turnId: operation.sourceTurnId,
+          trustedCaller: input.trustedCaller,
+          ...(operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
+        }, {
+          deferDuringDeviceIsolation: false,
+          onAdmission: admission => { workerAdmission = admission; },
+        });
+        const workerGeneration = ds.workerGeneration;
+        if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
+          throw new Error('dispatch launch worker was not synchronously admitted');
         }
-        if (!ds.workerGeneration) throw new Error('dispatch launch worker generation was not reserved');
-        return { kickoffTurnId: operation.sourceTurnId, workerGeneration: ds.workerGeneration };
+        return { kickoffTurnId: operation.sourceTurnId, workerGeneration };
       },
       isLaunchSessionActive: (operation) => {
         const session = sessionStore.listSessions().find(candidate =>
@@ -40084,7 +40086,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // are intentionally terminal for this v1 transport and runtime observation is
   // projected through the Session row. Recovery also releases any authorized
   // admission receipt whose operation expired or can no longer continue.
-  if (dispatchLaunchTargetCoordinator && cfg.dispatchLaunchPolicy?.enabled === true) {
+  if (dispatchLaunchTargetCoordinator) {
     try {
       await withBotTurnMutation(cfg.larkAppId, () => dispatchLaunchTargetCoordinator!.recover());
     } catch (error) {
