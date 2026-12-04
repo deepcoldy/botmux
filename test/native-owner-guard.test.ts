@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnOwnedModelProcess } from '../src/services/constrained-invocation/native-process.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { spawnNodeTsScript, spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const supported = ['linux', 'darwin'].includes(process.platform);
 const temps: string[] = [];
@@ -186,10 +186,12 @@ setInterval(() => {}, 1000);
     const src = readFileSync(resolve('src/services/constrained-invocation/native-process.ts'), 'utf8');
     const match = /const OWNER_GUARD = `([\s\S]*?)`;/.exec(src);
     expect(match).not.toBeNull();
-    const script = match![1]!.replace(/\\\$/g, '$');
+    // Some macOS bash builds ignore imported SHELLOPTS. Enable the options in
+    // the actual parent so this test proves the guard preserves active flags.
+    const script = 'set -eu\n' + match![1]!.replace(/\\\$/g, '$');
 
-    const runBash = async (nativeScript: string): Promise<{ code: number | null; stdout: string; pid: number }> => {
-      const child = spawn('/bin/bash', ['--posix', '-c', script, 'botmux-model-only', '/bin/sh', '-c', nativeScript], {
+    const runBash = async (nativeScript: string, command = ['/bin/sh', '-c', nativeScript]): Promise<{ code: number | null; stdout: string; pid: number }> => {
+      const child = spawn('/bin/bash', ['--posix', '-c', script, 'botmux-model-only', ...command], {
         cwd: '/tmp',
         env: {
           PATH: '/usr/bin:/bin',
@@ -224,7 +226,10 @@ setInterval(() => {}, 1000);
     // Bash exports and rewrites SHELLOPTS when `set` changes shell options. The
     // wrapper must not strip errexit/nounset from the native environment, and a
     // non-zero native wait must still reap the guard before the leader exits.
-    const failed = await runBash('printf "native SHELLOPTS=%s\\n" "$SHELLOPTS"; exit 7');
+    // Inspect the native environment directly: macOS /bin/sh rewrites its own
+    // SHELLOPTS at startup, which would hide what the owner guard exported.
+    const failed = await runBash('', [process.execPath, '-e',
+      'console.log("native SHELLOPTS=" + process.env.SHELLOPTS); process.exit(7)']);
     expect(failed.code).toBe(7);
     expect(failed.stdout).toMatch(/SHELLOPTS=.*errexit/);
     expect(failed.stdout).toMatch(/SHELLOPTS=.*nounset/);
@@ -305,5 +310,53 @@ setInterval(() => {}, 1000);
     });
     const err = await new Promise<Error>(resolveErr => child.once('error', resolveErr));
     expect(err).toBeInstanceOf(Error);
+  });
+
+  it('keeps the gated caller alive after a missing cwd without running beforeStart or leaving an unhandled spawn error', () => {
+    const result = spawnSyncTsEvalWithRepoImports(`
+      import { spawnOwnedModelProcess } from './src/services/constrained-invocation/native-process.js';
+      let calls = 0;
+      try {
+        spawnOwnedModelProcess('/bin/cat', [], {
+          cwd: '/nonexistent/botmux-owner-guard-gated-cwd',
+          env: { PATH: '/usr/bin:/bin' },
+          beforeStart() { calls++; },
+        });
+        console.log(JSON.stringify({ unexpectedlyReturned: true }));
+      } catch (error) {
+        console.log(JSON.stringify({ error: error.message, calls }));
+      }
+      // No uncaughtException handler: delayed child errors must remain fatal
+      // here so this probe detects the real Bun runner crash.
+      setTimeout(() => console.log('survived'), 25);
+    `, { cwd: process.cwd(), env: { ...process.env }, encoding: 'utf8', timeout: 10_000 });
+    expect(result.status, String(result.stderr)).toBe(0);
+    const lines = String(result.stdout).trim().split('\n');
+    expect(JSON.parse(lines[0]!)).toEqual({ error: 'native_owner_guard_start_failed', calls: 0 });
+    expect(lines.at(-1)).toBe('survived');
+  });
+
+  it('reaps the gated group and prevents native execution if beforeStart throws', () => {
+    const dir = tmp(); const receipt = join(dir, 'native-started');
+    const result = spawnSyncTsEvalWithRepoImports(`
+      import { spawnOwnedModelProcess } from './src/services/constrained-invocation/native-process.js';
+      let pid;
+      try {
+        spawnOwnedModelProcess('/bin/sh', ['-c', 'echo started > "$1"', 'sh', ${JSON.stringify(receipt)}], {
+          cwd: ${JSON.stringify(dir)}, env: { PATH: '/usr/bin:/bin' },
+          beforeStart(value) { pid = value; throw new Error('lease write failed'); },
+        });
+      } catch (error) { console.log(JSON.stringify({ error: error.message, pid })); }
+      setTimeout(() => console.log('survived'), 100);
+    `, { cwd: process.cwd(), env: { ...process.env }, encoding: 'utf8', timeout: 10_000 });
+    expect(result.status, String(result.stderr)).toBe(0);
+    const lines = String(result.stdout).trim().split('\n');
+    const outcome = JSON.parse(lines[0]!) as { error: string; pid: number };
+    cleanupPids.push(outcome.pid);
+    expect(outcome.error).toBe('lease write failed');
+    expect(outcome.pid).toBeGreaterThan(1);
+    expect(lines.at(-1)).toBe('survived');
+    expect(existsSync(receipt)).toBe(false);
+    expect(isRunning(outcome.pid)).toBe(false);
   });
 });

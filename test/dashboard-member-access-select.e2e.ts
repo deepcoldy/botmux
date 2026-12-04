@@ -36,7 +36,15 @@ describe('member access rows in the group drawer are selectable with a mouse', (
             const path = new URL(String(input), location.href).pathname;
             const body = init.body ? JSON.parse(String(init.body)) : null;
             window.__calls.push({ path, method: init.method ?? 'GET', body });
-            if (path.endsWith('/members-display')) return json({ members });
+            if (path.endsWith('/members-display')) {
+              const failure = window.__rosterFailure;
+              if (failure) {
+                window.__rosterFailure = undefined;
+                if (failure === 'unavailable') return json({ ok: false, error: 'fixture_timeout' }, 502);
+                return json({});
+              }
+              return json({ members: window.__emptyRoster ? [] : members });
+            }
             if (path.endsWith('/blocked-users')) {
               const entries = body?.entries ?? [];
               return json({ ok: true, raw: entries, resolved: entries });
@@ -83,7 +91,7 @@ describe('member access rows in the group drawer are selectable with a mouse', (
     await page?.close();
   });
 
-  async function openDrawer(): Promise<Page> {
+  async function openDrawer(failure?: string, empty = false): Promise<Page> {
     page = await browser.newPage({ viewport: { width: 900, height: 900 } });
     const html = `<!doctype html><html lang="zh" data-theme="light"><head><style>${css}</style></head>`
       + '<body><dialog id="g-drawer" class="groups-manage-drawer" open><article class="g-manage-dialog">'
@@ -91,13 +99,37 @@ describe('member access rows in the group drawer are selectable with a mouse', (
       + '</article></dialog></body></html>';
     await page.route('http://drawer.test/**', route => route.fulfill({ contentType: 'text/html', body: html }));
     await page.goto('http://drawer.test/');
+    await page.evaluate(([failure, empty]) => {
+      (window as any).__rosterFailure = failure;
+      (window as any).__emptyRoster = empty;
+    }, [failure, empty]);
     await page.addScriptTag({ content: script });
+    if (failure || empty) return page;
     await page.locator('[data-member-row="ou_person_a"]').waitFor();
     return page;
   }
 
   const row = (openId: string) => page.locator(`[data-member-row="${openId}"]`);
   const box = (openId: string) => row(openId).locator('input[type=checkbox]');
+
+  it.each(['unavailable', 'malformed'])('recovers from a %s roster without writing a grant', async failure => {
+    await openDrawer(failure);
+    const retry = page.getByRole('button', { name: 'grantAdmin.retryLoad' });
+    await retry.waitFor({ timeout: 2000 });
+    expect(await page.locator('[data-action="whole-grant"]').count()).toBe(0);
+    await retry.click();
+    await row('ou_person_a').waitFor();
+    expect(await retry.count()).toBe(0);
+    const calls = await page.evaluate(() => (window as any).__calls);
+    expect(calls.filter((call: any) => call.path.endsWith('/members-display'))).toHaveLength(2);
+    expect(calls.filter((call: any) => call.method !== 'GET').every((call: any) => call.body?.operation === 'readback')).toBe(true);
+  });
+
+  it('renders an authoritative empty roster without offering a retry', async () => {
+    await openDrawer(undefined, true);
+    await page.locator('[data-member-group="users"]').waitFor();
+    expect(await page.getByRole('button', { name: 'grantAdmin.retryLoad' }).count()).toBe(0);
+  });
 
   it('clicking a member pill selects it and enables the grant button; clicking again unselects', async () => {
     await openDrawer();

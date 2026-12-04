@@ -9,13 +9,16 @@ import { ATOMCODE_REASONING_EFFORTS, type CodexReasoningEffort } from './codex-r
 const ATOMCODE_CONFIG_MAX_BYTES = 2 * 1024 * 1024;
 
 function resolveHome(env: NodeJS.ProcessEnv): string {
-  return env.HOME?.trim() || homedir();
+  // Preserve significant literal whitespace in non-blank HOME (matching native
+  // atomcode and os.homedir()) while treating blank/whitespace-only HOME as unset.
+  return env.HOME?.trim() ? env.HOME : homedir();
 }
 
 // Treat blank ATOMCODE_HOME as unset (mirrors atomcode-config distribution.rs so empty env never resolves to cwd).
 export function atomcodeDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.ATOMCODE_HOME?.trim();
   if (configured) {
+    if (configured === '~') return resolveHome(env);
     return configured.startsWith('~/')
       ? join(resolveHome(env), configured.slice(2))
       : resolve(configured);
@@ -41,6 +44,9 @@ export function atomcodeConfigIdentity(env: NodeJS.ProcessEnv = process.env): st
   }
 }
 
+export function atomcodeMcpConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(atomcodeDataDir(env), 'mcp.json');
+}
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }

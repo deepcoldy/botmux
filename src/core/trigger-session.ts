@@ -1,3 +1,6 @@
+import { parseBotSteerDirective } from './bot-steer-directive.js';
+import { isHistoryInput } from '../utils/duty-steering.js';
+import { isDutyTurn, privateHistoryDeliveryContext } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { config } from '../config.js';
@@ -46,6 +49,7 @@ import {
   sendWorkerInput,
   setActiveSessionIfActive,
   withActiveSessionKeyLock,
+  type ForkWorkerOptions,
 } from './worker-pool.js';
 import { armTriggerFinalSuppression, disarmTriggerFinalSuppression, inheritTriggerReplyAnchor } from './trigger-final-suppression.js';
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
@@ -57,7 +61,7 @@ import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../servi
 import { triggerEnvDigest } from '../services/trigger-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
-import type { CliTurnPayload } from '../types.js';
+import type { CliTurnPayload, LarkAttachment } from '../types.js';
 import { withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
@@ -86,6 +90,10 @@ export interface TriggerSessionDeps {
  * public TriggerRequest schema: an untrusted connector must not choose a turn
  * identity that participates in durable delivery reconciliation. */
 export interface TriggerSessionInternalOptions {
+  /** Text entered by the authenticated operator, delivered as native user input. */
+  operatorMessage?: string;
+  operatorAttachments?: LarkAttachment[];
+  operatorCorrection?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
   validateBeforeClaim?: () => void;
   /** Final synchronous host-side policy fence for internal metadata events.
@@ -119,6 +127,11 @@ export interface TriggerSessionInternalOptions {
    *  accepting it — after `beforeDispatch` ran, so its caller can undo what
    *  it prepared for a turn that provably never reached the worker. */
   onDispatchRefused?: () => void;
+  /** A private duty caller stops waiting at its response budget, but the worker
+   *  turn remains authoritative. These trusted in-process sinks persist the
+   *  eventual outcome without reopening IM delivery. */
+  onLateFinalOutput?: (text: string) => void;
+  onLateFailure?: (error: Error) => void;
 }
 
 function triggerTitle(req: TriggerRequest): string {
@@ -481,6 +494,10 @@ export function resolveIdempotencyHit(
   if (freshAdmission && live?.larkAppId === hit.ownerLarkAppId) {
     const rejection = settleFreshAsyncMemoryRejection(live, hit.triggerId);
     if (rejection) return { kind: 'admission', response: rejection };
+    const launchFailure = settleAsyncDeferredLaunchFailure(live, hit.triggerId);
+    if (launchFailure && (launchFailure.ok === false || launchFailure.state === 'failed')) {
+      return { kind: 'admission', response: launchFailure };
+    }
   }
   // "In flight" for reuse decisions means a genuinely EXECUTING worker, not mere
   // registry presence. A worker that died with no final_output sets ds.worker=null
@@ -531,7 +548,7 @@ export function resolveIdempotencyHit(
     return { kind: 'terminal', chatId, message: 'previous dispatch was interrupted; not re-run under the same idempotency key' };
   }
   if (hit.state === 'attempting') {
-    const pending = freshAdmission && live?.larkAppId === hit.ownerLarkAppId && live.session.status === 'active'
+    const pending = live?.larkAppId === hit.ownerLarkAppId && live.session.status === 'active'
       ? live.asyncTriggerResults?.get(hit.triggerId) : undefined;
     if (pending?.status === 'pending' && pending.awaitingWorkerAdmission) {
       return { kind: 'reuse', chatId, message: 'waiting for worker admission' };
@@ -620,48 +637,69 @@ export async function reconcileIdempotencyLeasesOnBoot(
     }
     asyncTriggerStore.recordFailedStrict(rec.sessionId, rec.triggerId, now, ownerLarkAppId, 'dispatch_unknown');
   };
+  // Phase 1 — settle TURN leases BEFORE any fresh-session quarantine decision.
+  // Turn leases govern a follow-up turn on a SHARED, long-lived session (reconcile
+  // fences only the exact turn and never closes the session itself, codex #818
+  // P1-3). A turn lease on the same session can change the protection answer for a
+  // failed FRESH lease; deciding fresh cleanup from a snapshot taken before the
+  // turn CAS-settlement made the result depend on directory enumeration order:
+  // a snapshot-`reserved` turn that reclassified to `attempting` at CAS time
+  // could let the fresh A be quarantined/closed before B's barrier-crossing was
+  // durably recorded (R2 review race). Every turn lease is fenced first:
+  // durable-terminal outcomes become visible to the store check in phase 2,
+  // provably pre-dispatch `reserved` leases are CAS-removed, and unresolved
+  // CAS/IO cases conservatively keep the session protected.
+  const protectedTurnSessions = new Set<string>();
+  const settleTurnLease = ({ file, record }: { file: string; record: idempotencyStore.IdempotencyRecord }): void => {
+    if (record.ownerLarkAppId !== ownerLarkAppId) return;
+    if (record.ownerBootId === currentBootId) {
+      // This boot's own in-flight turn (reconcile normally runs before bind).
+      protectedTurnSessions.add(record.sessionId);
+      return;
+    }
+    try {
+      const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
+      const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
+      if (outcome === 'completed' || outcome === 'failed' || outcome === 'interrupted') return; // already durable-terminal
+      if (record.state === 'attempting') {
+        terminalizeAttempting(record); // durable dispatch_unknown; throws on real I/O failure
+        return;
+      }
+      // reserved: provably never dispatched → fenced remove (only if still this
+      // exact snapshot). changed-under-us / EIO → aggregated fail-closed below.
+      const rm = idempotencyStore.compareAndRemoveByPath(file, record);
+      if (rm.kind === 'changed' && rm.current.state === 'attempting' && rm.current.ownerBootId !== currentBootId) {
+        // A previous-boot crossed the commit-unknown barrier for this same turn
+        // → terminalize by the current record so phase 2's store check sees it.
+        terminalizeAttempting(rm.current);
+        return;
+      }
+      if (rm.kind === 'changed') {
+        // CAS did not prove the reserved lease was removed (state/identity moved
+        // under us): do not treat the shared session as unprotected.
+        protectedTurnSessions.add(record.sessionId);
+      }
+    } catch (err) {
+      const e = err as Error;
+      logger.error(`[idempotency] reconcile could not converge TURN lease for ${record.sessionId}/${record.triggerId}: ${e.message}`);
+      if (!hardFailure) hardFailure = e;
+      protectedTurnSessions.add(record.sessionId);
+    }
+  };
+  for (const entry of leases) {
+    if (entry.record.kind === 'turn') settleTurnLease(entry);
+  }
+  const sessionUsedByAnotherOwnedTurn = (sessionId: string, freshTriggerId: string): boolean =>
+    protectedTurnSessions.has(sessionId)
+    || asyncTriggerStore.hasOtherOwnedTrigger(sessionId, freshTriggerId, ownerLarkAppId);
+
+  // Phase 2 — reconcile FRESH (non-turn) leases with all turn outcomes settled.
   for (const { file, record } of leases) {
     // Defensive re-check (listAllForOwner already filtered) + skip current boot's
-    // own in-flight leases.
+    // own in-flight leases; turn leases were handled in phase 1.
     if (record.ownerLarkAppId !== ownerLarkAppId) continue;
     if (record.ownerBootId === currentBootId) continue;
-    // TURN leases govern a follow-up turn on a SHARED, long-lived session — NOT a
-    // throwaway fresh-session. The fresh-session reconcile below quarantines +
-    // closeSession(record.sessionId) to stop restore reviving an orphaned session;
-    // doing that to a turn lease would destroy a healthy shared session that other
-    // (completed or future) turns depend on (codex #818 P1-3). So reconcile a turn
-    // lease by fencing ONLY the exact turn: terminalize an attempting lease into
-    // the async store (so the caller polls `failed` at-most-once) or CAS-remove a
-    // provably-pre-dispatch reserved lease — and NEVER touch the session. A
-    // genuine I/O failure still throws → fail-closed (aggregated below).
-    if (record.kind === 'turn') {
-      try {
-        const asyncRec = asyncTriggerStore.lookup(record.sessionId, record.triggerId);
-        const outcome = (asyncRec && asyncRec.ownerLarkAppId === ownerLarkAppId) ? asyncRec.result.status : undefined;
-        if (outcome === 'completed' || outcome === 'failed' || outcome === 'interrupted') continue; // already durable-terminal
-        if (record.state === 'attempting') {
-          terminalizeAttempting(record); // durable dispatch_unknown; throws on real I/O failure
-          continue;
-        }
-        // reserved: provably never dispatched → fenced remove (only if still this
-        // exact snapshot). changed-under-us / EIO throws → fail-closed. We do NOT
-        // reclassify a different-identity winner here: turn leases never close a
-        // session, and the winner (if any) is a live/attempting turn the
-        // worker-exit convergence + retry path already handle at-most-once.
-        const rm = idempotencyStore.compareAndRemoveByPath(file, record);
-        if (rm.kind === 'changed' && rm.current.state === 'attempting' && rm.current.ownerBootId !== currentBootId) {
-          // A previous-boot crossed the commit-unknown barrier for this same turn
-          // → terminalize by the current record so the caller polls `failed`.
-          terminalizeAttempting(rm.current);
-        }
-        continue;
-      } catch (err) {
-        const e = err as Error;
-        logger.error(`[idempotency] reconcile could not converge TURN lease for ${record.sessionId}/${record.triggerId}: ${e.message}`);
-        if (!hardFailure) hardFailure = e;
-        continue;
-      }
-    }
+    if (record.kind === 'turn') continue;
     try {
       // Trust async terminal evidence ONLY when it was written by THIS owner. A
       // foreign completed/failed on the same sessionId/triggerId must NOT let us
@@ -681,6 +719,7 @@ export async function reconcileIdempotencyLeasesOnBoot(
         // subsequently used the virtual session, so do not retire it at boot.
         if (asyncRec?.result.reason === 'turn_terminal'
           && asyncRec.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED) continue;
+        if (sessionUsedByAnotherOwnedTurn(record.sessionId, record.triggerId)) continue;
         // Already durable-failed, but a PREVIOUS boot may have crashed after
         // writing failed and before closing → always re-quarantine and re-attempt
         // close, so restore never re-attaches a session the caller already saw failed.
@@ -690,8 +729,9 @@ export async function reconcileIdempotencyLeasesOnBoot(
       }
       if (record.state === 'attempting') {
         // Write the authoritative terminal FIRST (throws on I/O failure), THEN
-        // quarantine + close. Quarantine happens regardless of close success.
+        // quarantine + close only if no other owned turn used this session.
         terminalizeAttempting(record);
+        if (sessionUsedByAnotherOwnedTurn(record.sessionId, record.triggerId)) continue;
         quarantined.add(record.sessionId);
         if (getSession(record.sessionId)) await closeSessionForBackgroundCleanup(record.sessionId, 'trigger-session cleanup');
         continue;
@@ -842,6 +882,15 @@ export function convergeIdempotentAsyncTurnOnWorkerExit(
     // generation (post-completion re-fork, takeover) exiting must not retro-fail
     // a turn that already produced output on an earlier generation.
     if (turn.workerGeneration !== exitingWorkerGeneration) continue;
+    // A turn still awaiting marginal admission or retrying a pre-spawn/deferred
+    // failure write never ran on this exiting worker generation — leave it to
+    // its own admission/settlement lifecycle.
+    const pending = ds.asyncTriggerResults?.get(triggerId);
+    if (pending?.status === 'pending' && (
+      pending.awaitingWorkerAdmission
+      || pending.hostMemoryRejectedAt !== undefined
+      || pending.deferredLaunchFailedAt !== undefined
+    )) continue;
     // Already completed by THIS owner (final_output cleared the entry, or a durable
     // owner-matched completed exists)? Then drop the entry and skip the write.
     // CRITICAL: only OUR OWN completed counts. async-trigger-store is keyed by
@@ -883,32 +932,73 @@ function waitForSessionFinalOutput(
   timeoutMs: number,
   buildCompletedResponse: (text: string) => TriggerResponse,
   dispatchTurn: () => void,
+  onLateFinalOutput?: (text: string) => void,
+  onLateFailure?: (error: Error) => void,
 ): Promise<TriggerResponse> {
   ds.pendingWaitPromises ??= new Map();
   return new Promise<TriggerResponse>((resolve) => {
-    const timer = setTimeout(() => {
-      ds.pendingWaitPromises?.delete(triggerId);
-      resolve({ ok: false, triggerId, errorCode: 'wait_timeout', error: `wait timeout after ${timeoutMs}ms` });
-    }, timeoutMs);
-    ds.pendingWaitPromises!.set(triggerId, {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const drop = () => {
+      if (ds.pendingWaitPromises?.get(triggerId) === waiter) ds.pendingWaitPromises.delete(triggerId);
+    };
+    const waiter: NonNullable<DaemonSession['pendingWaitPromises']> extends Map<string, infer W> ? W : never = {
       createdAt: Date.now(),
+      started: false,
       resolve: (text: string) => {
-        clearTimeout(timer);
-        ds.pendingWaitPromises?.delete(triggerId);
+        settled = true;
+        if (timer) clearTimeout(timer);
+        drop();
         resolve(buildCompletedResponse(text));
       },
       reject: (err: Error) => {
-        clearTimeout(timer);
-        ds.pendingWaitPromises?.delete(triggerId);
+        settled = true;
+        if (timer) clearTimeout(timer);
+        drop();
         resolve({ ok: false, triggerId, errorCode: 'trigger_failed', error: err.message });
       },
-    });
+    };
+    const onTimeout = () => {
+      if (settled) return;
+      if (onLateFinalOutput || onLateFailure) {
+        // Keep the exact duty-turn sink alive after the synchronous caller has
+        // gone. A final/failure must persist before the worker IPC is acked;
+        // throwing leaves this expired waiter available for a replay.
+        waiter.expired = true;
+        waiter.resolve = (text: string) => {
+          onLateFinalOutput?.(text);
+          settled = true;
+          drop();
+        };
+        waiter.reject = (error: Error) => {
+          onLateFailure?.(error);
+          settled = true;
+          drop();
+        };
+      } else {
+        settled = true;
+        drop();
+      }
+      resolve({ ok: false, triggerId, errorCode: 'wait_timeout', error: `wait timeout after ${timeoutMs}ms` });
+    };
+    waiter.start = () => {
+      if (settled || waiter.started) return;
+      waiter.started = true;
+      waiter.createdAt = Date.now();
+      timer = setTimeout(onTimeout, timeoutMs);
+    };
+    ds.pendingWaitPromises!.set(triggerId, waiter);
     try {
       if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'wait' });
+      // Private duty turns can sit behind a long ordinary turn. Only their
+      // worker-start signal consumes the response budget; other HTTP waits keep
+      // the legacy admission-based timing unchanged.
+      if (!isDutyTurn(triggerId) || (!onLateFinalOutput && !onLateFailure)) waiter.start();
       dispatchTurn();
     } catch (err) {
-      clearTimeout(timer);
-      ds.pendingWaitPromises?.delete(triggerId);
+      settled = true;
+      if (timer) clearTimeout(timer);
+      drop();
       resolve({
         ok: false,
         triggerId,
@@ -979,6 +1069,74 @@ export function settleFreshAsyncMemoryRejection(ds: DaemonSession, triggerId: st
   }
 }
 
+/** Persist or retry persistence for a deferred async launch failure (marginal
+ * re-entry throw or refusal). Uses strict `dispatch_unknown` persistence
+ * (at-most-once, distinct from `host_memory_admission_rejected`) and refuses
+ * to claim a terminal state until the durable write is verified on disk. */
+export function settleAsyncDeferredLaunchFailure(ds: DaemonSession, triggerId: string): TriggerResponse | undefined {
+  const pending = ds.asyncTriggerResults?.get(triggerId);
+  if (ds.session.status !== 'active' || pending?.status !== 'pending' || pending.deferredLaunchFailedAt === undefined) return;
+  const sessionId = ds.session.sessionId;
+  try {
+    asyncTriggerStore.recordFailedStrict(sessionId, triggerId, pending.deferredLaunchFailedAt,
+      ds.larkAppId, 'dispatch_unknown');
+    const persisted = asyncTriggerStore.lookup(sessionId, triggerId);
+    if (!persisted || persisted.ownerLarkAppId !== ds.larkAppId || persisted.result.status === 'pending') {
+      throw new Error('durable terminal outcome unavailable');
+    }
+    ds.asyncTriggerResults?.delete(triggerId);
+    ds.idempotentAsyncTurns?.delete(triggerId);
+    disarmTriggerFinalSuppression(ds, triggerId);
+    return resolveAsyncTriggerState({ sessionId, chatId: ds.chatId, liveActive: true, persisted, requestedTriggerId: triggerId });
+  } catch (error) {
+    logger.warn(`[${sessionId.slice(0, 8)}] Could not persist deferred async worker launch failure: ${String(error)}`);
+    return {
+      ok: false,
+      triggerId,
+      errorCode: 'trigger_failed',
+      error: 'Deferred worker launch failed and its terminal outcome could not be persisted',
+      target: { kind: 'turn', sessionId, chatId: ds.chatId },
+    };
+  }
+}
+
+function createAsyncForkDeferredCallbacks(
+  ds: DaemonSession,
+  triggerId: string,
+  activeSessions: Map<string, DaemonSession>,
+): Pick<ForkWorkerOptions, 'onAdmission' | 'onDeferredLaunchFailed'> {
+  return {
+    onAdmission(admission) {
+      const pending = ds.asyncTriggerResults?.get(triggerId);
+      if (pending?.status !== 'pending') return;
+      if (admission === 'deferred') {
+        pending.awaitingWorkerAdmission = true;
+      } else {
+        delete pending.awaitingWorkerAdmission;
+        if (admission === 'accepted') {
+          const turn = ds.idempotentAsyncTurns?.get(triggerId);
+          const liveGen = ds.workerGeneration ?? ds.session.workerGeneration;
+          if (turn && liveGen) turn.workerGeneration = liveGen;
+        }
+      }
+    },
+    onDeferredLaunchFailed(turnId) {
+      // Authoritative deferred launch failure (e.g. marginal re-entry throw or
+      // refusal) for THIS exact turn. Persist durable `dispatch_unknown`
+      // without touching sibling turns or closing the session (a sibling turn
+      // may already share this session).
+      if (turnId !== triggerId
+        || ds.session.status !== 'active'
+        || activeBySessionId(activeSessions, ds.session.sessionId) !== ds) return;
+      const pending = ds.asyncTriggerResults?.get(triggerId);
+      if (pending?.status !== 'pending' || pending.hostMemoryRejectedAt !== undefined) return;
+      delete pending.awaitingWorkerAdmission;
+      pending.deferredLaunchFailedAt ??= Date.now();
+      settleAsyncDeferredLaunchFailure(ds, triggerId);
+    },
+  };
+}
+
 function freshAdmissionPostResponse(response: TriggerResponse, idempotencyKey?: string, idempotent = false): TriggerResponse {
   return { ...response, ok: response.state === 'failed' ? false : response.ok,
     ...(idempotencyKey ? { idempotencyKey, idempotent } : {}) };
@@ -1013,6 +1171,7 @@ function buildExistingSessionContent(
   turnId: string,
   owner?: ResolvedSender,
   rootMessageId?: string,
+  attachments?: LarkAttachment[],
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -1025,6 +1184,7 @@ function buildExistingSessionContent(
     chatId,
     whiteboardId: ds.session.whiteboardId,
     codexAppText,
+    attachments,
     codexAppApplicationContext,
     // Only data enters untrusted structured context; connector-owner task and
     // HTTP response directives are carried separately at application priority.
@@ -1041,7 +1201,7 @@ function buildExistingSessionContent(
 }
 
 function stageTriggerReadModel(ds: DaemonSession, req: TriggerRequest, turnId: string, owner?: ResolvedSender, rootMessageId?: string): void {
-  if (ds.session.status === 'closed') return;
+  if (ds.session.status === 'closed' || isDutyTurn(turnId)) return;
   try {
     stageSessionTurnInbound(config.session.dataDir, ds.session.sessionId, turnId, {
       via: req.actor === 'owner' ? 'owner_actor' : 'trigger',
@@ -1288,22 +1448,36 @@ async function dispatchSessionTurn(
   }
 
   const dryRun = !!req.options?.dryRun;
+  const dutyTurn = isDutyTurn(triggerId);
+  const privateHistory = ownerActor && dutyTurn;
+  // Only the authenticated dashboard marks a private turn as a queued
+  // correction. The directive is for Botmux and never part of the prompt.
+  const operatorCorrection = dutyTurn && req.instruction && internal?.operatorCorrection === true
+    ? parseBotSteerDirective(req.instruction) : undefined;
+  const operatorInstruction = operatorCorrection?.requested ? operatorCorrection.content : req.instruction;
+  const eventRequest = operatorCorrection?.requested ? { ...req, instruction: operatorInstruction } : req;
+  const correctionContext = operatorCorrection?.requested
+    ? '\nUse the operator’s correction below to continue the same task. Apply it to the work already done.' : '';
+  const privateHistoryContext = privateHistory
+    ? '<botmux_http_response_mode>' + privateHistoryDeliveryContext(triggerId) + correctionContext + '</botmux_http_response_mode>'
+    : '';
   const promptForSession = (target?: DaemonSession) => {
-    if (hostInstructionOnly) return req.instruction!;
+    if (privateHistoryContext) return privateHistoryContext + '\n\n' + operatorInstruction;
+    if (hostInstructionOnly) return operatorInstruction!;
     if (!deps.verifiedUserWebhook && zeroPromptInjectionForBot(larkAppId, undefined, target && sessionPromptInjection(target))) {
-      return buildZeroInjectionTriggerPrompt(req);
+      return buildZeroInjectionTriggerPrompt(eventRequest);
     }
-    return buildUntrustedEventPrompt(req, triggerId);
+    return buildUntrustedEventPrompt(eventRequest, triggerId);
   };
   const prompt = promptForSession();
   const topicMessage = buildExternalEventTopicMessage(req, larkAppId);
   const hasExplicitTopicMessage = typeof req.presentation?.topicMessage === 'string'
     && req.presentation.topicMessage.trim().length > 0;
-  const codexAppText = hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId);
+  const codexAppText = internal?.operatorMessage ?? (privateHistoryContext ? operatorInstruction! : hostInstructionOnly ? prompt : buildExternalEventVisibleText(req, larkAppId));
   const {
     application: codexAppApplicationContext,
     message: codexAppMessageContext,
-  } = hostInstructionOnly ? { application: '', message: '' } : buildExternalEventCodexAppContexts(req, triggerId);
+  } = hostInstructionOnly ? { application: privateHistoryContext, message: '' } : buildExternalEventCodexAppContexts(eventRequest, triggerId);
   const promptPreview = prompt.length > 4000 ? prompt.slice(0, 4000) + '\n...[truncated]' : prompt;
 
   // ── Idempotency (fresh async virtual only — validator guarantees the shape) ──
@@ -1469,6 +1643,19 @@ async function dispatchSessionTurn(
           error: 'turnIdempotencyKey already used with a different request payload',
           turnIdempotencyKey,
         };
+      }
+      const liveTurnDs = activeBySessionId(deps.activeSessions, hit.sessionId);
+      if (liveTurnDs?.larkAppId === hit.ownerLarkAppId
+        && liveTurnDs.asyncTriggerResults?.get(hit.triggerId)?.deferredLaunchFailedAt !== undefined) {
+        const settled = settleAsyncDeferredLaunchFailure(liveTurnDs, hit.triggerId);
+        if (settled && (settled.ok === false || settled.state === 'failed')) {
+          return {
+            ...settled,
+            ok: settled.state === 'failed' ? false : settled.ok,
+            turnIdempotencyKey,
+            idempotent: true,
+          };
+        }
       }
       const decision = resolveIdempotencyHit(hit, ownerBootId, deps.activeSessions);
       if (decision.kind === 'reuse') {
@@ -1793,7 +1980,7 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot,
+        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
@@ -1904,6 +2091,19 @@ async function dispatchSessionTurn(
       const reuseWinner = (winner: idempotencyStore.IdempotencyRecord): TriggerResponse => {
         // No session to close (existing-session append): just resolve from the
         // winner's terminal evidence, never dispatching a second time.
+        const liveWinnerDs = activeBySessionId(deps.activeSessions, winner.sessionId);
+        if (liveWinnerDs?.larkAppId === winner.ownerLarkAppId
+          && liveWinnerDs.asyncTriggerResults?.get(winner.triggerId)?.deferredLaunchFailedAt !== undefined) {
+          const settled = settleAsyncDeferredLaunchFailure(liveWinnerDs, winner.triggerId);
+          if (settled && (settled.ok === false || settled.state === 'failed')) {
+            return {
+              ...settled,
+              ok: settled.state === 'failed' ? false : settled.ok,
+              turnIdempotencyKey,
+              idempotent: true,
+            };
+          }
+        }
         const decision = resolveIdempotencyHit(winner, ownerBootId, deps.activeSessions);
         const winnerChatId = (decision.kind !== 'takeover' && decision.chatId) ? decision.chatId : chatId;
         if (decision.kind === 'terminal') {
@@ -2022,7 +2222,9 @@ async function dispatchSessionTurn(
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
                 ...(owner ? { trustedCaller: content.trustedCaller } : {}),
-                ...(runAs !== undefined ? { queueAfterActiveTurn: true as const } : {}),
+                ...(runAs !== undefined || operatorCorrection?.requested || (privateHistory && !steerRequested
+                  && (!isHistoryInput(triggerId) || (target.session.cliLaunchSnapshot?.cliId ?? target.session.cliId) !== 'codex-app'))
+                  ? { queueAfterActiveTurn: true as const } : {}),
                 ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
                 ...(steerRequested ? { codexAppSteerable: true as const } : {}),
               });
@@ -2033,6 +2235,8 @@ async function dispatchSessionTurn(
               throw err;
             }
           },
+          internal?.onLateFinalOutput,
+          internal?.onLateFailure,
         );
       }
 
@@ -2201,6 +2405,8 @@ async function dispatchSessionTurn(
             throw err;
           }
         },
+        internal?.onLateFinalOutput,
+        internal?.onLateFailure,
       );
     }
 
@@ -2234,12 +2440,18 @@ async function dispatchSessionTurn(
         beginAsyncTrigger(target, triggerId);
         const dispatchAttempt = prepareExistingDispatch(true);
         armFinalOutputSuppression(target, dispatchAttempt);
-        forkWorker(target, withSteer(content), {
+        const forkArg = {
           resume: target.hasHistory,
           turnId: triggerId,
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
-          ...(atMostOnce ? { atMostOnce: true } : {}),
-        });
+          ...(atMostOnce ? { atMostOnce: true as const } : {}),
+        };
+        forkWorker(
+          target,
+          withSteer(content),
+          forkArg,
+          createAsyncForkDeferredCallbacks(target, triggerId, deps.activeSessions),
+        );
         recordHeadlessTurn(target);
       } catch (err) {
         abortSharedTopicDispatch();
@@ -2854,6 +3066,8 @@ async function dispatchSessionTurn(
           throw err;
         }
       },
+      internal?.onLateFinalOutput,
+      internal?.onLateFailure,
     );
     if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)) {
       await abortUnstartedNewSharedSession();
@@ -2969,13 +3183,9 @@ async function dispatchSessionTurn(
         ? triggerId
         : { turnId: triggerId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}), ...(atMostOnce ? { atMostOnce: true } : {}) };
       let admissionResponse: TriggerResponse | undefined;
+      const deferredCallbacks = createAsyncForkDeferredCallbacks(newDs, triggerId, deps.activeSessions);
       forkWorker(newDs, promptInput, forkArg, httpVirtual ? {
-        onAdmission(admission) {
-          const pending = newDs.asyncTriggerResults?.get(triggerId);
-          if (pending?.status !== 'pending') return;
-          if (admission === 'deferred') pending.awaitingWorkerAdmission = true;
-          else delete pending.awaitingWorkerAdmission;
-        },
+        ...deferredCallbacks,
         onHostMemoryAdmissionRejected(turnId) {
           // The rejection is authoritative for THIS exact pre-spawn fork
           // (worker-pool only invokes it on a rejection outcome, before this
@@ -2986,11 +3196,11 @@ async function dispatchSessionTurn(
             || newDs.session.status !== 'active'
             || activeBySessionId(deps.activeSessions, session.sessionId) !== newDs) return;
           const pending = newDs.asyncTriggerResults?.get(triggerId);
-          if (pending?.status !== 'pending') return;
+          if (pending?.status !== 'pending' || pending.deferredLaunchFailedAt !== undefined) return;
           pending.hostMemoryRejectedAt ??= Date.now();
           admissionResponse = settleFreshAsyncMemoryRejection(newDs, triggerId);
         },
-      } : undefined);
+      } : deferredCallbacks);
       releaseInitialReservation();
       if (admissionResponse) return freshAdmissionPostResponse(admissionResponse, idempotencyKey);
     } catch (err) {

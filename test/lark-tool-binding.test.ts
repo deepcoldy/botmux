@@ -230,7 +230,8 @@ describe('managed lark-cli binding', () => {
     expect(result.status, String(result.stderr)).toBe(3);
     expect(result.stdout).toBe('cli_current|--version');
   });
-  it('reports a stable bridge rejection code instead of hiding it as an unavailable identity', async () => {
+  it.each(['botmux_protected_loopback_forbidden', 'protected_result_credential_export_denied'])(
+    'reports identity refusal %s directly without any host execution fallback', async error => {
     const bin = join(dir, 'bin'); mkdirSync(bin);
     const real = join(bin, 'lark-cli');
     writeFileSync(real, '#!/usr/bin/env node\n' + fakeLarkHelpScript() + 'process.stdout.write("unexpected execution");\n');
@@ -238,9 +239,11 @@ describe('managed lark-cli binding', () => {
     symlinkSync(nodeTsRunnerPrefix().command, join(bin, 'node'));
     const env = { PATH: bin, HOME: dir };
     const binding = prepareLarkToolEnv({ env, dataDir: dir, sessionId: 'session-a', appId: defaults.appId });
-    const server = createServer((_req, res) => {
+    const paths: string[] = [];
+    const server = createServer((req, res) => {
+      paths.push(req.url!);
       res.writeHead(403, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ code: 'botmux_protected_loopback_forbidden' }));
+      res.end(JSON.stringify({ code: error }));
     });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
@@ -260,8 +263,9 @@ describe('managed lark-cli binding', () => {
         child.once('close', code => resolve({ code, out, err }));
       });
       expect(result.code).toBe(77);
-      expect(result.err).toContain('botmux_protected_loopback_forbidden');
+      expect(result.err).toContain(error);
       expect(result.out).toBe('');
+      expect(paths).toEqual(['/api/sessions/session-a/lark-tool-identity']);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

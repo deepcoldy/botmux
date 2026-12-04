@@ -1,4 +1,5 @@
-import { useProviderRoster } from './provider-roster.js';
+import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from './image-upload.js';
+import { deploymentSupports, useProviderRoster } from './provider-roster.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
 import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
@@ -131,7 +132,18 @@ import {
   type UserBridgeOptimisticMessage,
 } from './session-history/UserBridgeComposer.js';
 
-type SessionRow = Record<string, any> & { sessionId: string; status: string };
+import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
+import { AssistantComposer, useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
+
+type SessionRow = Record<string, any> & {
+  sessionId: string;
+  status: string;
+  cliId?: string;
+  chatType?: string;
+  chatId?: string;
+  backendType?: string;
+  privateGuidanceAllowed?: boolean;
+};
 
 type FiltersState = SessionRowFilters;
 
@@ -402,20 +414,6 @@ type CreateSessionImage = {
   data: { dataBase64: string; previewUrl: string } | null;
 };
 type CreateSessionDraft = { content: string; images: CreateSessionImage[] };
-
-const CREATE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const CREATE_IMAGE_MAX_COUNT = 8;
-const CREATE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
-const CREATE_IMAGE_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
-
-function imageFileDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('bad_image_data'));
-    reader.onerror = () => reject(reader.error ?? new Error('image_read_failed'));
-    reader.readAsDataURL(file);
-  });
-}
 
 function createSessionImageMarker(ordinal: number): string {
   return `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`;
@@ -1293,6 +1291,7 @@ export function HistoryModal(props: {
   onClose: () => void;
   onLoadMore?: () => void;
   footer?: React.ReactNode;
+  messageAction?: (messageId?: string) => React.ReactNode;
 }): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -1390,6 +1389,7 @@ export function HistoryModal(props: {
                 hasMore={props.state.hasMore}
                 loadingMore={props.state.loadingMore}
                 onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                messageAction={props.messageAction}
                 scrollContainerRef={bodyRef}
               />
             ) : null}
@@ -1669,6 +1669,15 @@ export function SessionDetailsDrawer(props: {
   suspendSession?: (row:any,button?:HTMLButtonElement)=>Promise<boolean>;
 }): React.JSX.Element {
   const row = props.row;
+  // A control request may settle after this drawer has been dismissed and
+  // another one opened, even for the same session.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [row?.sessionId]);
+  async function dismissOnSuccess(operation: Promise<boolean>): Promise<void> {
+    const origin = opening.current;
+    if (await operation && opening.current === origin) props.onClose();
+  }
+
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
   const footActions = row ? drawerFootActions(row) : 'none';
@@ -1712,7 +1721,7 @@ export function SessionDetailsDrawer(props: {
                   id="resume-btn"
                   type="button"
                   className="primary drawer-btn-primary"
-                  onClick={async event => { if (await props.resumeSession(row, event.currentTarget)) props.onClose(); }}
+                  onClick={event => void dismissOnSuccess(props.resumeSession(row, event.currentTarget))}
                 >
                   {t('sessions.resume')}
                 </button>
@@ -1743,7 +1752,7 @@ export function SessionDetailsDrawer(props: {
                       id="restart-btn"
                       type="button"
                       className="drawer-btn-secondary"
-                      onClick={async event => { if (await props.restartSession(row, event.currentTarget)) props.onClose(); }}
+                      onClick={event => void dismissOnSuccess(props.restartSession(row, event.currentTarget))}
                     >
                       {t('sessions.restart')}
                     </button>
@@ -1752,7 +1761,7 @@ export function SessionDetailsDrawer(props: {
                     id="close-btn"
                     type="button"
                     className="drawer-btn-danger"
-                    onClick={async event => { if (await props.closeSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.closeSession(row, event.currentTarget))}
                   >
                     {t('sessions.close')}
                   </button> : null}
@@ -1818,7 +1827,7 @@ export function SessionDetailsDrawer(props: {
                     id="start-btn"
                     type="button"
                     role="menuitem"
-                    onClick={async event => { if (await props.startSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.startSession(row, event.currentTarget))}
                   >
                     {t('sessions.create.start')}
                   </button>
@@ -2485,7 +2494,8 @@ export function useSessionCreateEntry(openCreateSession: () => Promise<void>, bl
 
 export function SessionsPage(): React.JSX.Element {
   useT();
-  const { onlyWecom, hasWecomBots } = useProviderRoster();
+  const providerRoster = useProviderRoster();
+  const { onlyWecom, hasWecomBots } = providerRoster;
   const storeRows = useStoreSelector(snapshot => [...snapshot.sessions.values()] as SessionRow[]);
   const showProviderSources = useMemo(
     () => hasWecomBots || storeRows.some(row => isWecomSource(row)),
@@ -2664,6 +2674,16 @@ export function SessionsPage(): React.JSX.Element {
     () => rows.slice(0, tableLimit).filter(row => row.status !== 'closed' && (sessionSupports(row, 'close') || sessionSupports(row, 'lock') || sessionSupports(row, 'monitorRoom'))),
     [rows, tableLimit],
   );
+  const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const privateHistory = usePrivateHistory(assistantSession);
+  const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
+  const historyWithNotes = historyState && historyNotes.length ? {
+    ...historyState,
+    messages: [...historyState.messages, ...historyNotes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
+  } : historyState;
+
   const selectedRows = useMemo(
     () => [...selected]
       .map(id => rowsById.get(id))
@@ -3266,6 +3286,7 @@ export function SessionsPage(): React.JSX.Element {
   const kanbanOnOpenTerminal = dashboardShellAllowsWebTerminal() ? takeoverSession : undefined;
 
   const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
+  const createBlocked = wecomSelected || !deploymentSupports('createSession', providerRoster);
   const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
@@ -3274,7 +3295,7 @@ export function SessionsPage(): React.JSX.Element {
   }, []);
 
   const openCreateSession = useCallback(async (): Promise<void> => {
-    if (wecomSelected) return;
+    if (createBlocked) return;
     const requestId = createRequestRef.current + 1;
     createRequestRef.current = requestId;
     setCreateState({ bots: [], loading: true });
@@ -3286,9 +3307,9 @@ export function SessionsPage(): React.JSX.Element {
     } finally {
       if (createRequestRef.current === requestId) setCreateLoading(false);
     }
-  }, [wecomSelected]);
+  }, [createBlocked]);
 
-  useSessionCreateEntry(openCreateSession, wecomSelected);
+  useSessionCreateEntry(openCreateSession, createBlocked);
 
   return (
     <section className="page sessions-page">
@@ -3322,7 +3343,7 @@ export function SessionsPage(): React.JSX.Element {
               {t('sessions.monitorRoom')}
             </button>
           ) : null}
-          {ui.authed && !wecomSelected ? (
+          {ui.authed && !createBlocked ? (
             <CreateActionButton
               className="page-primary-action create-session-btn"
               disabled={createLoading}
@@ -3485,10 +3506,25 @@ export function SessionsPage(): React.JSX.Element {
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
-        state={historyState}
+        state={historyWithNotes}
+        messageAction={id => {
+          const { view, sending, request } = privateHistory;
+          const turn = view?.turns.find(t => t.history && t.id === id);
+          if (!view || !turn) return null;
+          const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
+          if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
+          return <button className="fh-private-publish" type="button"
+            disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
+              if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
+                await refreshHistoryModal(assistantSession);
+              }
+            }}>发到{target}</button>;
+        }}
         onClose={closeHistoryModal}
         onLoadMore={loadMoreSessionHistory}
-        footer={historyState ? (
+        footer={historyState ? (<>
+          {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
+          {assistantSession && historyRow?.status !== 'closed' && <AssistantComposer key={assistantSession} history={privateHistory} />}
           <UserBridgeComposer
             sessionId={historyState.sessionId}
             open={!!historyState}
@@ -3496,7 +3532,7 @@ export function SessionsPage(): React.JSX.Element {
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
             onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}
           />
-        ) : undefined}
+        </>) : undefined}
       />
       {createDialogEl ? createPortal(
         <CreateSessionDialog

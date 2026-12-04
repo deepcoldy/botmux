@@ -103,6 +103,64 @@ describe('BotAgentSection save patch & fetchCliOptions probe=none', () => {
     }));
   });
 
+  // 迁移自 #4313 合并删除的 dashboard-bot-defaults-agent-save-source.test.ts。
+  // 点真实「保存 Agent」按钮，返回 400 + 指定 body，返回状态栏节点与保存按钮。
+  async function renderAgentSaveFailure(locale: DashboardLocale, response: Record<string, unknown>) {
+    vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: () => {} } });
+    vi.stubGlobal('document', { documentElement: {}, addEventListener: () => {}, removeEventListener: () => {} });
+    ui.setLocale(locale);
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => new Response(
+      JSON.stringify(init?.method === 'PUT' ? { ok: false, ...response } : { models: [], source: 'static', profiles: [] }),
+      { status: init?.method === 'PUT' ? 400 : 200 },
+    )));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(BotAgentSection, {
+        bot: { larkAppId: 'cli_fixture', cliId: 'cursor', model: '', agentSelectionKey: 'cursor' },
+        sessionFallback: 'cursor',
+        cliState: {
+          options: [{ id: 'cursor', label: 'Cursor' }],
+          ttadkModelDefault: '',
+          ttadkModelSuggestions: [],
+        },
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => { renderer.root.findByProps({ 'data-action': 'save-agent' }).props.onClick(); });
+    const status = renderer.root.findAll(node => node.props['data-agent-status'] !== undefined)[0];
+    const saveButton = renderer.root.findByProps({ 'data-action': 'save-agent' });
+    return { status, patchBot, saveButton };
+  }
+
+  it.each([
+    ['zh', 'zero_prompt_unsupported', 'botDefaults.promptInjectionUnsupportedScratch'],
+    ['en', 'zero_prompt_unsupported', 'botDefaults.promptInjectionUnsupportedScratch'],
+    ['zh', 'reply_delivery_unsupported', 'botDefaults.replyDeliverySaveUnsupported'],
+    ['en', 'reply_delivery_unsupported', 'botDefaults.replyDeliverySaveUnsupported'],
+  ] as const)('shows the shared translated invariant copy (%s, %s)', async (locale, code, i18nKey) => {
+    // 期望值从同一份 i18n 字典按 key 取：本用例钉的是「错误码接到了正确文案键」，
+    // 文案本身改写不应让映射测试变红。
+    const expected = createDashboardTranslator(locale)(i18nKey);
+    const { status, patchBot, saveButton } = await renderAgentSaveFailure(locale, { error: code });
+    expect(status.props.children).toContain(expected);
+    expect(patchBot).not.toHaveBeenCalled();
+    expect(saveButton.props.disabled).toBe(false);
+  });
+
+  it.each([
+    ['zh', { error: 'reply_delivery_unsupported', message: 'Server-supplied explanation' }, 'Server-supplied explanation'],
+    ['zh', { error: 'unexpected_failure', reason: 'specific_reason', manualCommand: 'botmux help' }, 'specific_reason（botmux help）'],
+    ['zh', { error: 'unexpected_failure', reason: 'constructor', manualCommand: 'botmux help' }, 'constructor（botmux help）'],
+    ['zh', { error: 'zero_prompt_unsupported', reason: '' }, createDashboardTranslator('zh')('botDefaults.promptInjectionUnsupportedScratch')],
+  ] as const)('keeps server message and raw-reason fallback (%j)', async (locale, response, expected) => {
+    const { status, patchBot, saveButton } = await renderAgentSaveFailure(locale, response);
+    expect(status.props.children).toContain(expected);
+    expect(patchBot).not.toHaveBeenCalled();
+    expect(saveButton.props.disabled).toBe(false);
+  });
+
   it('fetchCliOptions passes ?probe=none to skip remote login probing', async () => {
     const fetchSpy = vi.fn(async () => ({
       ok: true,

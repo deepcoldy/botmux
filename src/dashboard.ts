@@ -1,4 +1,7 @@
+import { parseByteRange } from './core/decision-board/files.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
+import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
+import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
@@ -32,12 +35,11 @@ import { gracefulProcessExitCode } from './pm2-graceful-exit.js';
 import { config, isWildcardBindHost } from './config.js';
 import { createCompanionApi, loadCompanionSecret, type CompanionRuntime } from './dashboard/companion-api.js';
 import { handleOncallServiceSecret } from './dashboard/oncall-service-secret.js';
+import { handleBotWorkspaceAgentsApi } from './dashboard/bot-workspace-agents-api.js';
 import {
-  deleteTeamRoleFile,
-  readTeamRoleInjectMode,
-  resolveTeamRoleFile,
-  writeTeamRoleFile,
-  writeTeamRoleInjectMode,
+  readTeamRoleForDisplay,
+  withTeamRoleLock,
+  updateTeamRole,
 } from './core/role-resolver.js';
 import { readBotsJsonOrEmpty, readConfiguredBotCount } from './setup/bots-store.js';
 import { resolveBotsConfigFile } from './core/config-dir.js';
@@ -129,7 +131,7 @@ import {
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
 import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
-import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
@@ -225,7 +227,7 @@ import { modelCatalogProbeContext } from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { hostLocalTimeZone, scheduleTimeZone } from './utils/timezone.js';
 import {
   buildDashboardUrls,
@@ -341,7 +343,7 @@ import { listProjectGroups, type ProjectGroupState } from './services/project-gr
 import { resolveProjectProgressCardConfig } from './services/project-progress-card-config.js';
 import { listTeamReports, readTeamBoard, setTeamBoardEntry } from './services/team-board-store.js';
 import type { CliId } from './adapters/cli/types.js';
-import { ALL_CLI_IDS, CLI_ALIASES, cliAdapterHasReliableTurnTerminal, createCliAdapterSync, rawCliExecutable, resolveCommandReal } from './adapters/cli/registry.js';
+import { ALL_CLI_IDS, CLI_ALIASES, cliAdapterHasReliableTurnTerminal, createCliAdapterSync, rawCliExecutable, resolveCommandEntry } from './adapters/cli/registry.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 import { createDashboardExecutableResolver, resolveDashboardRuntimeUpdateTargets } from './dashboard/cli-executable-resolver.js';
 import type { ConnectorDefinition } from './services/connector-store.js';
@@ -440,11 +442,16 @@ import { repairOpenPlatformRedirects } from './setup/open-platform-redirect-repa
 import { VC_MEETING_FEATURE_SCOPES, VC_MEETING_REALTIME_VOICE_SCOPES } from './setup/verify-permissions.js';
 import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAEX_RECOMMENDED_REF } from './setup/ensure-herdr-integrations.js';
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
-import { parseDashboardImageUploads } from './core/dashboard-images.js';
+import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
+import {
+  handleClusterObservabilityApi,
+  handleReplicaReadinessProbe,
+} from './dashboard/cluster-observability-api.js';
+import { createReplicaReadinessProbe } from './services/durable-cluster-observability.js';
 import {
   createDurableReplicaPoolRegistry,
   DURABLE_REPLICA_HEARTBEAT_DEFAULT_MS,
@@ -597,6 +604,7 @@ const wecom = new WecomDashboard({
   isAuthSessionLive: terminalAuthSessionLive,
   dashboardPort: () => boundDashboardPort,
 });
+const dingtalk = new DingtalkDashboard();
 const terminalControl = new TerminalControlManager({
   secret: SECRET,
   audit: dashboardControlAudit,
@@ -1027,6 +1035,16 @@ const replicaPoolRegistry = dashboardCoordinationRuntime?.mode === 'primary'
       ttlMs: replicaPoolConfig.ttlMs,
     })
   : undefined;
+let dashboardShuttingDown = false;
+const replicaReadinessProbe = createReplicaReadinessProbe({
+  coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+  replicaId: replicaPoolConfig.replicaId,
+  ...(dashboardCoordinationRuntime?.mode === 'primary'
+    ? { store: dashboardCoordinationRuntime.store }
+    : {}),
+  isShuttingDown: () => dashboardShuttingDown,
+  onWarn: message => logger.warn(`[cluster-readiness] ${message}`),
+});
 const hostReplicaHeartbeat = dashboardCoordinationRuntime?.mode === 'primary' && replicaPoolConfig.enabled
   ? startDurableHostReplicaHeartbeat({
       store: dashboardCoordinationRuntime.store,
@@ -1126,7 +1144,8 @@ const sessionPresentation = createSessionPresentationCoordinator(aggregator, asy
       `/api/sessions/${encodeURIComponent(String(row.sessionId))}/workspace${options.force ? '?force=1' : ''}`,
       { signal: AbortSignal.timeout(10_000) });
     if (!response.ok) return null; // Older daemons remain usable without metadata.
-    const body = await response.json() as { workingDir?: string; workspace?: WorkspaceMetadata };
+    const body = await response.json() as { workingDir?: string; backendType?: string | null; workspace?: WorkspaceMetadata };
+    if (body.backendType !== undefined && body.backendType !== (row.backendType ?? null)) return null;
     return body.workingDir === row.workingDir ? body.workspace ?? null : null;
   });
 const groupsMatrixSnapshot = createGroupsMatrixSnapshot(buildGroupsMatrix, {
@@ -1316,7 +1335,7 @@ function createDshProfile(name: string): string {
   // dashboard POST handler can surface it to the caller.
   const nodeModules = join(profileDir, 'node_modules');
   if (!existsSync(nodeModules)) {
-    const dshBin = resolveCommandReal('dsh');
+    const dshBin = resolveCommandEntry('dsh');
     installDshProfileDeps(name, dshBin);
   }
 
@@ -2351,7 +2370,10 @@ const daemonInternalApi = createDaemonInternalApi({
   getSessions: () => aggregator.getSessions(),
   getSchedules: () => aggregator.getSchedules(),
   resolveDashboardSettings,
-  buildGroupsMatrix: () => groupsMatrixSnapshot.get(),
+  buildGroupsMatrix: async () => {
+    const { chats, bots } = await groupsMatrixSnapshot.get();
+    return { chats, bots };
+  },
   settingsApplierDeps: settingsWriteApplierDeps,
   groupsActionDeps,
   proxyToDaemon,
@@ -3866,6 +3888,7 @@ async function createLifecycleGroupForWebhook(
  */
 async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   const out = new Map<string, any>();
+  const unread = new Set<string>();
   const cliIds = configuredCliIds();
   const onlineBots = [...registry.list()]
     .map(b => withConfiguredCliId(b, cliIds))
@@ -3873,9 +3896,20 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   await Promise.all(onlineBots.map(async d => {
     try {
       const r = await fetchDaemonIpc(d.ipcPort, '/api/groups');
-      if (!r.ok) return;
-      const j = await r.json() as { chats?: any[] };
-      for (const c of j.chats ?? []) {
+      if (!r.ok) {
+        unread.add(d.larkAppId);
+        return;
+      }
+      const j = await r.json() as { chats?: any[] } | null;
+      if (!Array.isArray(j?.chats)) {
+        unread.add(d.larkAppId);
+        return;
+      }
+      for (const c of j.chats) {
+        if (typeof c?.chatId !== 'string' || !c.chatId.trim()) {
+          unread.add(d.larkAppId);
+          continue;
+        }
         const {
           oncallChat,
           defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort,
@@ -3930,7 +3964,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
         }
         out.set(c.chatId, cur);
       }
-    } catch { /* skip offline daemons silently — best-effort */ }
+    } catch { unread.add(d.larkAppId); }
   }));
   for (const c of out.values()) {
     const present = new Set<string>(c.memberBots.map((mb: any) => mb.larkAppId));
@@ -3961,7 +3995,8 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
   // 派生飞书后台深链 host；冷缓存 / 缺配置时前端 normalizeBrand 兜底 feishu。
   const brandByAppId = configuredBrands();
   const bots = onlineBots.map(d => botSummaryPayload({ ...d, brand: brandByAppId.get(d.larkAppId) }));
-  return { chats, bots };
+  const unavailableBotIds = onlineBots.filter(bot => unread.has(bot.larkAppId)).map(bot => bot.larkAppId);
+  return { chats, bots, ...(unavailableBotIds.length ? { unavailableBotIds } : {}) };
 }
 
 /**
@@ -4187,6 +4222,12 @@ function loadBotConfigsAllowMissingDefault(): BotConfig[] {
 
 function loadBotConfigsSafe(): BotConfig[] {
   try { return loadBotConfigs(); } catch { return []; }
+}
+
+function dashboardProbeBotConfig(appId: string | undefined): BotConfig | undefined {
+  if (!appId) return undefined;
+  try { return getBot(appId).config; }
+  catch { return loadBotConfigsSafe().find(bot => bot.larkAppId === appId); }
 }
 
 function botsReferencingPack(packId: string, bots: BotConfig[]): Array<{ larkAppId: string; botName: string }> {
@@ -4445,14 +4486,12 @@ const companionApi = (() => {
     operations: {
       readRole: () => {
         requireBoundBot();
-        return { role: resolveTeamRoleFile(appId) ?? '', injectMode: readTeamRoleInjectMode(appId), revision: null };
+        return { ...withTeamRoleLock(appId, () => readTeamRoleForDisplay(appId)), revision: null };
       },
       writeRole: ({ role, injectMode }) => {
         requireBoundBot();
-        if (role.trim()) writeTeamRoleFile(appId, role);
-        else deleteTeamRoleFile(appId);
-        writeTeamRoleInjectMode(appId, injectMode);
-        return { role: resolveTeamRoleFile(appId) ?? '', injectMode: readTeamRoleInjectMode(appId), revision: null };
+        const applied = updateTeamRole(appId, { role, injectMode })!;
+        return { role: applied.role, injectMode: applied.injectMode, revision: null };
       },
       readRuntime,
       writeRuntime: async (runtime) => {
@@ -4486,6 +4525,7 @@ const server = createServer(async (req, res) => {
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    if (url.pathname.startsWith('/api/dingtalk/')) res.setHeader('Cache-Control', 'no-store');
 
     // Loopback self-identification (no auth): echoes this process's nonce so the
     // post-bind shadow check (listen-with-probe verifyBound) can distinguish our
@@ -4508,6 +4548,14 @@ const server = createServer(async (req, res) => {
     // Health probe (no auth) — for pm2
     if (url.pathname === '/__health') {
       return jsonRes(res, 200, { ok: true });
+    }
+
+    // Drain-aware readiness probe (no auth, minimal payload) — for load balancers / orchestrators
+    if (await handleReplicaReadinessProbe(req, res, url, {
+      probe: replicaReadinessProbe,
+      jsonRes,
+    })) {
+      return;
     }
 
     // The random capability grants access only to its issued native form.
@@ -4790,6 +4838,12 @@ const server = createServer(async (req, res) => {
       activeToken,
       publicReadOnly,
     });
+    // Private platform diagnostics have a JSON 403 gate even when the generic
+    // Dashboard would redirect/401 a public or Workbench-only viewer.
+    if (url.pathname.startsWith('/api/dingtalk/')
+      && !(legacyAuthed && requestIdentity?.kind === 'legacy-dashboard')) {
+      return jsonRes(res, 403, { error: 'dingtalk_host_admin_required' });
+    }
     // `authed` is the HOST MANAGEMENT capability: the local management cookie, or
     // a platform co-manager the platform granted `dashboard:manage`. It is still
     // NOT "any valid Workbench/platform identity" — H5 authentication cannot widen
@@ -4919,7 +4973,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/workbench/capabilities') {
       return jsonRes(res, 200, {
         ok: true,
-        capabilities: projectWorkbenchOperationCapabilities(requestIdentity),
+        capabilities: { ...projectWorkbenchOperationCapabilities(requestIdentity),
+          ...(requestIdentity?.kind === 'feishu-h5' && requestIdentity.principalUnionId ? { canRequestGuidance: true } : {}),
+        },
       });
     }
 
@@ -5044,6 +5100,25 @@ const server = createServer(async (req, res) => {
       });
       if (handled) return;
     }
+    if (url.pathname.startsWith('/api/dingtalk/')) {
+      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
+      const csrfValid = req.method === 'GET'
+        || Boolean(hostAdmin && requestIdentity && enforceControlCsrf(req, res, requestIdentity));
+      if (!csrfValid) return; // enforceControlCsrf already wrote the no-store denial.
+      await dingtalk.handleConnectionsApi(req, res, url, {
+        hostAdmin, csrfValid,
+        readBody: async () => {
+          try { return await readJsonBody(req, 64 * 1024); }
+          catch (error) {
+            throw new DingtalkDashboardError(
+              error instanceof DashboardJsonBodyTooLargeError ? 413 : 400,
+              error instanceof DashboardJsonBodyTooLargeError ? 'dingtalk_body_too_large' : 'dingtalk_invalid_json',
+            );
+          }
+        },
+      });
+      return;
+    }
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
       if (hostAdmin && req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity!)) return;
@@ -5106,6 +5181,10 @@ const server = createServer(async (req, res) => {
         const authorityDigest = createHash('sha256').update(currentDashboardToken() || '').digest('hex');
         if (url.pathname === '/api/plugins/market/refresh') return jsonRes(res, 200, await pluginMarket.catalog(true));
         if (url.pathname === '/api/plugins/market/prepare') {
+          if (body.checkInstalled === true) {
+            const result = await pluginMarket.prepare(body.id, requestIdentity.authSessionId, true);
+            return jsonRes(res, 200, 'currentVersion' in result ? result : { plan: result });
+          }
           return jsonRes(res, 200, { plan: await pluginMarket.prepare(body.id, requestIdentity.authSessionId) });
         }
         if (url.pathname === '/api/plugins/market/install') {
@@ -5281,6 +5360,50 @@ const server = createServer(async (req, res) => {
       jsonRes,
       onWarn: message => logger.warn(`[replica-pool] ${message}`),
     })) {
+      if (req.method === 'POST') replicaReadinessProbe.invalidate();
+      return;
+    }
+
+    if (await handleClusterObservabilityApi(req, res, url, {
+      coordinationMode: dashboardCoordinationRuntime?.mode ?? 'disabled',
+      localReplicaId: replicaPoolConfig.replicaId,
+      ...(dashboardCoordinationRuntime?.mode === 'primary'
+        ? { store: dashboardCoordinationRuntime.store }
+        : {}),
+      localFallback: {
+        localReplicaId: replicaPoolConfig.replicaId,
+        versionTag: readBotmuxVersion(),
+        startedAt: dashboardStartedAt,
+        listLocalBots: () => {
+          const rows = aggregator.getSessions();
+          return registry.list().map(daemon => {
+            const botRows = rows.filter(r => r.larkAppId === daemon.larkAppId && r.status !== 'closed');
+            const activeTurns = botRows.filter(r => r.status === 'working' || r.status === 'starting').length;
+            return {
+              larkAppId: daemon.larkAppId,
+              activeSessions: botRows.length,
+              activeTurns,
+            };
+          });
+        },
+        listLocalSessions: () => aggregator.getSessions().map(row => ({
+          larkAppId: row.larkAppId,
+          status: typeof row.status === 'string' ? row.status : undefined,
+        })),
+        sampleHostMetrics: () => {
+          const host = resourceMonitor.current().host;
+          if (!host) return {};
+          return {
+            cpuPercent: host.cpuPct,
+            memoryUsedBytes: Math.max(0, host.memTotalBytes - host.memAvailableBytes),
+            memoryLimitBytes: host.memTotalBytes,
+          };
+        },
+      },
+      isAuthorized: () => authed,
+      jsonRes,
+      onWarn: message => logger.warn(`[cluster-observability] ${message}`),
+    })) {
       return;
     }
 
@@ -5308,11 +5431,13 @@ const server = createServer(async (req, res) => {
       // WeCom sessions to read and both provider fields are omitted: a Feishu-only deployment
       // gets exactly the pre-WeCom body.
       const wecomConnections = hostAdmin ? wecom.connectionCount() : 0;
+      const dingtalkConnections = hostAdmin ? dingtalk.connectionCount() : 0;
       const privateSnapshot = wecomConnections > 0 ? await wecom.sessionSnapshot() : { sessions: [], complete: false };
       const merged = wecom.mergeSessionSnapshot<Record<string, unknown> & { sessionId: string }>(aggregator.getSessions(), hostAdmin, privateSnapshot);
       const providerFields = {
         ...(merged.wecomSessionIds ? { wecomSessionIds: merged.wecomSessionIds } : {}),
         ...(wecomConnections > 0 ? { wecomConnectionCount: wecomConnections } : {}),
+        ...(dingtalkConnections > 0 ? { dingtalkConnectionCount: dingtalkConnections } : {}),
       };
       const rows=merged.sessions;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
@@ -5584,7 +5709,9 @@ const server = createServer(async (req, res) => {
       const latest = latestResult.value;
       let configuredUpdateTargets: ReturnType<typeof selectCodexRuntimeUpdateTargets> = [];
       try {
-        configuredUpdateTargets = await resolveDashboardRuntimeUpdateTargets(loadBotConfigsAllowMissingDefault());
+        configuredUpdateTargets = await resolveDashboardRuntimeUpdateTargets(
+          loadBotConfigsAllowMissingDefault(), undefined, readBuiltinCodexUpdateSource,
+        );
       } catch {
         // Config unreadable or an adapter unavailable: fail closed and hide
         // persisted badges whose continued relevance cannot be established.
@@ -6735,12 +6862,8 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
       const appId = url.searchParams.get('bot')?.trim();
-      let botConfig: BotConfig | undefined;
-      try {
-        botConfig = appId ? getBot(appId).config ?? loadBotConfigs().find(bot => bot.larkAppId === appId) : undefined;
-      } catch {
-        botConfig = undefined;
-      }
+      const botConfig = dashboardProbeBotConfig(appId);
+      if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
       const refresh = url.searchParams.get('refresh') === '1';
       const response = await cliAvailabilityResponse(key, botConfig, process.env, undefined, undefined, { refresh });
       return jsonRes(res, response.statusCode, response.body);
@@ -6756,14 +6879,8 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
       const appId = url.searchParams.get('bot')?.trim() || undefined;
-      let botConfig: BotConfig | undefined;
-      try {
-        botConfig = appId
-          ? getBot(appId).config ?? loadBotConfigs().find(bot => bot.larkAppId === appId)
-          : undefined;
-      } catch {
-        botConfig = undefined;
-      }
+      const botConfig = dashboardProbeBotConfig(appId);
+      if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
       const probeContext = modelCatalogProbeContext(key, botConfig, process.env);
       const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
       const body = await buildModelChoicesResponse(key, {
@@ -6777,6 +6894,7 @@ const server = createServer(async (req, res) => {
         runtimeContext: probeContext.runtimeContext,
         probeEnv: probeContext.probeEnv,
         probeSettingsEnv: probeContext.probeSettingsEnv,
+        probeConfigDir: probeContext.configDir,
         runtimeExecutable: probeContext.runtimeExecutable,
         resolveExecutable,
         supportsModelDiscovery: requestedCliId => {
@@ -7286,6 +7404,23 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/private-guidance$/))) {
+      const operatorUnionId = requestIdentity?.kind === 'feishu-h5' ? requestIdentity.principalUnionId : undefined;
+      if (!requestIdentity || (!authed && !operatorUnionId)) return jsonRes(res, 403, { error: '值班管理身份才能访问' });
+      if (!enforceControlCsrf(req, res, requestIdentity)) return;
+      const sid = decodeURIComponent(m[1]);
+      const owner = aggregator.ownerOf(sid);
+      if (!owner) return jsonRes(res, 404, { error: 'unknown_session' });
+      const { op, text, images, attachments, revision, turnId, target, allowPublish } = (await readJsonBody(req, allowOwnerActor ? DASHBOARD_IMAGE_JSON_LIMIT : 48_000) ?? {}) as Record<string, unknown>;
+      if ((op === 'append' || op === 'guide' || op === 'publish-answer') && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/private-guidance`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, text, images, attachments, revision, turnId, target, allowPublish, ...(authed ? {} : { operatorUnionId }) }),
+      });
+      res.writeHead(upstream.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(await upstream.text());
+      return;
+    }
+
     // 会话历史（飞书消息实时拉取）。不在公开读白名单 → 只读访客 401。
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history$/))) {
       const sid = decodeURIComponent(m[1]);
@@ -7325,6 +7460,7 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const mid = decodeURIComponent(m[2]);
       const rkey = decodeURIComponent(m[3]);
+      if (mid.startsWith('duty-image-') && !allowOwnerActor) return jsonRes(res, 403, { error: '需要后台管理员身份' });
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
       const upstream = await proxyToDaemon(
@@ -7344,6 +7480,28 @@ const server = createServer(async (req, res) => {
       if (csp) headers['content-security-policy'] = csp;
       const cache = upstream.headers.get('cache-control');
       if (cache) headers['cache-control'] = cache;
+      // The owner daemon already checked the session/resource binding and size
+      // before returning these bytes. Only playable inline media supports seeking.
+      if (upstream.status === 200 && disp === 'inline' && /^(?:audio|video)\//.test(headers['content-type']!)) {
+        headers['accept-ranges'] = 'bytes';
+        // The daemon doesn't provide an ETag/Last-Modified validator.
+        const range = parseByteRange(req.headers['if-range'] ? undefined : req.headers.range, body.length);
+        if (range.kind === 'unsatisfiable') {
+          headers['content-range'] = `bytes */${body.length}`;
+          headers['content-length'] = '0';
+          res.writeHead(416, headers);
+          res.end();
+          return;
+        }
+        if (range.kind === 'range') {
+          const chunk = body.subarray(range.start, range.end + 1);
+          headers['content-range'] = `bytes ${range.start}-${range.end}/${body.length}`;
+          headers['content-length'] = String(chunk.length);
+          res.writeHead(206, headers);
+          res.end(chunk);
+          return;
+        }
+      }
       res.writeHead(upstream.status, headers);
       res.end(body);
       return;
@@ -7807,6 +7965,7 @@ const server = createServer(async (req, res) => {
       return jsonRes(res, 200, {
         chats: authed ? authenticatedChats : redactGroupsForPublic(matrix.chats),
         bots: matrix.bots,
+        ...(authed && matrix.unavailableBotIds ? { unavailableBotIds: matrix.unavailableBotIds } : {}),
       });
     }
 
@@ -7917,7 +8076,7 @@ const server = createServer(async (req, res) => {
     // GET    /api/message-listeners/:larkAppId/:chatId
     // PUT    /api/message-listeners/:larkAppId/:chatId
     // DELETE /api/message-listeners/:larkAppId/:chatId
-    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview)
+    // POST   /api/message-listeners/:larkAppId/:chatId/(preview|run-preview|preflight-preview)
     // GET    /api/message-listeners/:larkAppId/:chatId/run-preview/:runId
     let mMessageListener: RegExpMatchArray | null;
     if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/run-preview\/([^/]+)$/))) {
@@ -7935,7 +8094,7 @@ const server = createServer(async (req, res) => {
         return;
       }
     }
-    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview)$/))) {
+    if ((mMessageListener = url.pathname.match(/^\/api\/message-listeners\/([^/]+)\/([^/]+)\/(preview|run-preview|preflight-preview)$/))) {
       const larkAppId = decodeURIComponent(mMessageListener[1]);
       const chatId = decodeURIComponent(mMessageListener[2]);
       const op = mMessageListener[3];
@@ -8640,6 +8799,13 @@ const server = createServer(async (req, res) => {
       jsonRes,
     })) return;
 
+    if (await handleBotWorkspaceAgentsApi(req, res, url, {
+      hostAdmin: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      getBot: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
+    })) return;
+    if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
 
     // GET  /api/bots/:appId/slash-commands — native Lark slash-command catalog.
@@ -9452,6 +9618,8 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 
 // Graceful shutdown
 async function shutdown(): Promise<void> {
+  dashboardShuttingDown = true;
+  replicaReadinessProbe.invalidate();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();

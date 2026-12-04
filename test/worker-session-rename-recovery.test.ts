@@ -31,7 +31,9 @@ function recoveryHarness(surface: 'settled' | 'unsubmitted' | 'occupied' | 'bloc
       watchSessionRename,
     },
     backendScreenEvidenceIsAuthoritativeForMutation: () => true,
-    sessionRenameSurfaceNow: () => surface,
+    sessionRenameSurfaceSnapshotNow: () => ({ surface, fingerprint: `surface:${surface}` }),
+    sessionRenameBlockedReattachRecovery: undefined,
+    webTerminalInputGeneration: 0,
     sessionRenameNativeSessionIdNow: () => 'native-id',
     sessionRenameResubmitted: false,
     sessionRenameHoldLogged: false,
@@ -49,6 +51,7 @@ function recoveryHarness(surface: 'settled' | 'unsubmitted' | 'occupied' | 'bloc
     armSessionRenameIdleTimeout: vi.fn(),
     log: vi.fn(),
   };
+  scope.sessionRenameBlockedReattachRecoveryAllowed = loadWorkerFunction('sessionRenameBlockedReattachRecoveryAllowed', scope);
   scope.restoreSessionRenameReadiness = loadWorkerFunction('restoreSessionRenameReadiness', scope);
   return { scope, probe, watchSessionRename, recover: loadWorkerFunction<() => boolean>('recoverSessionRenameAfterPersistentReattach', scope) };
 }
@@ -84,7 +87,7 @@ describe('native rename recovery after persistent worker reattach', () => {
       }) => watchNativeSessionIndex(path, TITLE, opts.getCliSessionId, opts.fromByte);
       expect(h.recover()).toBe(true);
 
-      h.scope.sessionRenameSurfaceNow = () => 'unknown';
+      h.scope.sessionRenameSurfaceSnapshotNow = () => ({ surface: 'unknown', fingerprint: 'surface:unknown' });
       expect(h.scope.sessionRenameRecorded()).toBe(false);
       expect(decideSessionRenameSettlement({
         surface: 'unknown', recorded: h.scope.sessionRenameRecorded(), resubmitted: true, fromPrompt: false,
@@ -110,10 +113,10 @@ describe('native rename recovery after persistent worker reattach', () => {
       h.scope.cliAdapter.watchSessionRename = (_command: string, opts: {
         getCliSessionId: () => string | undefined; fromByte?: number;
       }) => watchNativeSessionIndex(path, TITLE, opts.getCliSessionId, opts.fromByte);
-      h.scope.sessionRenameSurfaceNow = () => {
+      h.scope.sessionRenameSurfaceSnapshotNow = () => {
         // The receipt lands in the exact window between arming and screen read.
         appendFileSync(path, receipt);
-        return 'unsubmitted';
+        return { surface: 'unsubmitted', fingerprint: 'surface:unsubmitted' };
       };
       expect(h.recover()).toBe(true);
       expect(h.scope.sessionRenameRecorded()).toBe(true);
@@ -185,10 +188,10 @@ describe('native rename recovery after persistent worker reattach', () => {
   });
 
   it.each([
-    { before: 'unsubmitted' as const, after: 'settled' as const },
-    { before: 'occupied' as const, after: 'unknown' as const },
-    { before: 'blocked' as const, after: 'unknown' as const },
-  ])('preserves reattach readiness provenance across $before → $after before timer release', async ({ before, after }) => {
+    { before: 'unsubmitted' as const, after: 'settled' as const, cancelled: false },
+    { before: 'occupied' as const, after: 'unknown' as const, cancelled: false },
+    { before: 'blocked' as const, after: 'unknown' as const, cancelled: true },
+  ])('preserves reattach readiness provenance across $before → $after before timer settlement', async ({ before, after, cancelled }) => {
     vi.useFakeTimers();
     const h = recoveryHarness(before);
     Object.assign(h.scope, {
@@ -202,6 +205,7 @@ describe('native rename recovery after persistent worker reattach', () => {
       recoverUnconfirmedSessionRename: vi.fn(() => false),
       resubmitSessionRename: vi.fn(() => false),
       flushPending: vi.fn(),
+      notifySessionRenameBlockedRecoveryCancelled: vi.fn(),
       cliName: () => 'Codex',
     });
     h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
@@ -211,10 +215,17 @@ describe('native rename recovery after persistent worker reattach', () => {
     expect(h.recover()).toBe(true);
     expect(h.scope.sessionRenamePhase).toBe('sent');
     expect(h.scope.reattachOpenTurnGate).toBe(true);
-    h.scope.sessionRenameSurfaceNow = () => after;
+    h.scope.sessionRenameSurfaceSnapshotNow = () => ({ surface: after, fingerprint: `surface:${after}` });
     await vi.advanceTimersByTimeAsync(46_000);
 
-    expect(h.scope.sessionRenamePhase).toBe('idle');
+    if (cancelled) {
+      expect(h.scope.sessionRenamePhase).toBe('sent');
+      expect(h.scope.flushPending).not.toHaveBeenCalled();
+      expect(h.scope.recoverUnconfirmedSessionRename).not.toHaveBeenCalled();
+      expect(h.scope.notifySessionRenameBlockedRecoveryCancelled).toHaveBeenCalled();
+    } else {
+      expect(h.scope.sessionRenamePhase).toBe('idle');
+    }
     expect(h.scope.isPromptReady).toBe(false);
     expect(h.scope.reattachOpenTurnGate).toBe(true);
     expect(h.scope.idleDetector.adoptPromptReady).not.toHaveBeenCalled();
@@ -246,7 +257,7 @@ describe('native rename recovery after persistent worker reattach', () => {
     h.scope.idleDetector.reset = vi.fn();
     h.scope.backend.write = vi.fn(() => {
       h.probe.mockReturnValue(true);
-      h.scope.sessionRenameSurfaceNow = () => 'settled';
+      h.scope.sessionRenameSurfaceSnapshotNow = () => ({ surface: 'settled', fingerprint: 'surface:settled' });
     });
     h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
     h.scope.beginCliWriteCycle = loadWorkerFunction('beginCliWriteCycle', h.scope);
@@ -292,7 +303,7 @@ describe('native rename recovery after persistent worker reattach', () => {
     h.scope.idleDetector.reset = vi.fn();
     h.scope.backend.write = vi.fn(() => {
       h.probe.mockReturnValue(true);
-      h.scope.sessionRenameSurfaceNow = () => 'settled';
+      h.scope.sessionRenameSurfaceSnapshotNow = () => ({ surface: 'settled', fingerprint: 'surface:settled' });
     });
     h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
     h.scope.beginCliWriteCycle = loadWorkerFunction('beginCliWriteCycle', h.scope);
@@ -326,14 +337,14 @@ describe('native rename recovery after persistent worker reattach', () => {
     const startedAt = Date.now() - 1_000;
     h.scope.sessionRenameSentAtMs = startedAt;
     expect(h.recover()).toBe(true);
-    h.scope.sessionRenameSurfaceNow = () => 'unsubmitted';
+    h.scope.sessionRenameSurfaceSnapshotNow = () => ({ surface: 'unsubmitted', fingerprint: 'surface:unsubmitted' });
     expect(h.recover()).toBe(true);
     expect(h.scope.sessionRenameSentAtMs).toBe(startedAt);
   });
   it('holds an occupied surface even when the predecessor already wrote this exact receipt', () => {
     const h = recoveryHarness('occupied');
     expect(h.recover()).toBe(true);
-    const surface = h.scope.sessionRenameSurfaceNow();
+    const surface = h.scope.sessionRenameSurfaceSnapshotNow().surface;
     expect(decideSessionRenameSettlement({ surface, recorded: true, resubmitted: false, fromPrompt: false })).toBe('hold');
   });
 
@@ -350,7 +361,7 @@ describe('native rename recovery after persistent worker reattach', () => {
     expect(h.recover()).toBe(true);
     expect(h.scope.sessionRenameReattachRecoveryGeneration).toBe(-1);
     expect(h.scope.armSessionRenameReattachRecoveryRetry).toHaveBeenCalledOnce();
-    h.scope.sessionRenameSurfaceNow = () => 'unsubmitted';
+    h.scope.sessionRenameSurfaceSnapshotNow = () => ({ surface: 'unsubmitted', fingerprint: 'surface:unsubmitted' });
     expect(h.recover()).toBe(true);
     expect(h.scope.sessionRenamePhase).toBe('sent');
   });

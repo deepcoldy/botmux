@@ -9,13 +9,29 @@ type Trend = { bucket: string; positive: number; negative: number; ratings: numb
 type Reason = { reasonKey: string; count: number };
 type Delivery = { deliveryId: string; createdAt: string; status?: string; botAppId?: string; chatId?: string; topicRootId?: string; model?: string; cliId?: string; skillName?: string; semantic?: string; reasonKey?: string };
 type DeliveryPage = { items: Delivery[]; nextCursor?: string };
-type Analytics = { summary: Summary; trend: Trend[]; reasons: Reason[]; deliveries: Delivery[]; cursor?: string };
+type Analytics = { summary?: Summary; trend?: Trend[]; reasons?: Reason[]; deliveries?: Delivery[]; cursor?: string };
 type Bot = { larkAppId: string; botName?: string; name?: string };
+
+class FeedbackReadError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
 
 async function get<T>(path: string, query: URLSearchParams, signal: AbortSignal): Promise<T> {
   const response = await fetch(query.size ? path + '?' + query : path, { signal });
-  if (!response.ok) throw new Error(await response.text());
+  if (!response.ok) throw new FeedbackReadError(response.status, await response.text());
   return response.json() as Promise<T>;
+}
+
+function collection<T>(value: { items: T[] }, valid: (row: T) => boolean): T[] {
+  if (!Array.isArray(value?.items) || !value.items.every(row => row != null && valid(row))) throw new Error('invalid_feedback_rows');
+  return value.items;
+}
+
+function deliveryPage(value: DeliveryPage): DeliveryPage {
+  collection(value, row => typeof row.deliveryId === 'string' && typeof row.createdAt === 'string'
+    && [row.botAppId, row.model, row.cliId, row.semantic, row.status].every(field => field == null || typeof field === 'string'));
+  if (value.nextCursor != null && typeof value.nextCursor !== 'string') throw new Error('invalid_feedback_cursor');
+  return value;
 }
 
 export function FeedbackPage(): React.JSX.Element {
@@ -26,13 +42,18 @@ export function FeedbackPage(): React.JSX.Element {
   const [data, setData] = useState<Analytics>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [unavailable, setUnavailable] = useState<string[]>([]);
   const [validation, setValidation] = useState('');
   const request = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     void get<{ bots: Bot[] }>('/api/bots', new URLSearchParams(), controller.signal)
-      .then(body => { if (!controller.signal.aborted) setBots(body.bots); })
+      .then(body => {
+        if (!Array.isArray(body?.bots) || !body.bots.every(bot => typeof bot?.larkAppId === 'string'
+          && [bot.botName, bot.name].every(name => name == null || typeof name === 'string'))) throw new Error('invalid_feedback_bots');
+        if (!controller.signal.aborted) setBots(body.bots);
+      })
       .catch(() => { if (!controller.signal.aborted) setBotsError(true); });
     return () => controller.abort();
   }, []);
@@ -43,26 +64,52 @@ export function FeedbackPage(): React.JSX.Element {
     request.current = controller;
     setLoading(true);
     setError('');
-    if (!next) setData(undefined);
+    if (!next) { setData(undefined); setUnavailable([]); }
     const q = new URLSearchParams(snapshot);
     const pageQuery = new URLSearchParams(q);
     pageQuery.set('limit', '25');
     if (next) pageQuery.set('cursor', next);
     try {
       if (next) {
-        const page = await get<DeliveryPage>('/api/feedback/analytics/deliveries', pageQuery, controller.signal);
-        if (!controller.signal.aborted) setData(old => old && { ...old, deliveries: [...old.deliveries, ...page.items], cursor: page.nextCursor });
+        const page = deliveryPage(await get<DeliveryPage>('/api/feedback/analytics/deliveries', pageQuery, controller.signal));
+        if (page.nextCursor === next) throw new Error(t('feedback.invalidPage'));
+        if (!controller.signal.aborted) setData(old => old && { ...old, deliveries: [...(old.deliveries ?? []), ...page.items], cursor: page.nextCursor });
       } else {
+        // Each section is a separate read for the same submitted filter.
+        const missing: string[] = [];
+        async function section<T>(label: string, read: Promise<T>): Promise<T | undefined> {
+          try { return await read; } catch (cause) {
+            if (cause instanceof FeedbackReadError && (cause.status === 401 || cause.status === 403)) throw cause;
+            missing.push(label);
+            return undefined;
+          }
+        }
         const [summary, trend, reasons, page] = await Promise.all([
-          get<Summary>('/api/feedback/analytics/summary', q, controller.signal),
-          get<{ items: Trend[] }>('/api/feedback/analytics/trend', q, controller.signal),
-          get<{ items: Reason[] }>('/api/feedback/analytics/reasons', q, controller.signal),
-          get<DeliveryPage>('/api/feedback/analytics/deliveries', pageQuery, controller.signal),
+          section('feedback.title', get<Summary>('/api/feedback/analytics/summary', q, controller.signal).then(value => {
+            if (![value?.delivered, value?.ratedDeliveries, value?.ratingCoverage, value?.positiveRate,
+              value?.deliveryFailures, value?.outboxFailures].every(Number.isFinite)) throw new Error('invalid_feedback_summary');
+            return value;
+          })),
+          section('feedback.trend', get<{ items: Trend[] }>('/api/feedback/analytics/trend', q, controller.signal).then(value =>
+            collection(value, row => typeof row.bucket === 'string' && [row.ratings, row.positive, row.negative].every(Number.isFinite)))),
+          section('feedback.reasons', get<{ items: Reason[] }>('/api/feedback/analytics/reasons', q, controller.signal).then(value =>
+            collection(value, row => typeof row.reasonKey === 'string' && Number.isFinite(row.count)))),
+          section('feedback.deliveries', get<DeliveryPage>('/api/feedback/analytics/deliveries', pageQuery, controller.signal).then(deliveryPage)),
         ]);
-        if (!controller.signal.aborted) setData({ summary, trend: trend.items, reasons: reasons.items, deliveries: page.items, cursor: page.nextCursor });
+        if (!controller.signal.aborted) {
+          setData({ summary, trend, reasons, deliveries: page?.items, cursor: page?.nextCursor });
+          setUnavailable(missing);
+        }
       }
     } catch (e) {
-      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+      if (!controller.signal.aborted) {
+        const authFailure = e instanceof FeedbackReadError && (e.status === 401 || e.status === 403);
+        if (authFailure) { setData(undefined); setUnavailable([]); }
+        const message = e instanceof Error ? e.message : String(e);
+        // 鉴权层/网关可能返回空正文的 401/403（或其他空体错误）；message 为空时
+        // 错误横幅不渲染，会出现报告被清空却无任何提示，这里用本地化兜底文案。
+        setError(message || t(authFailure ? 'feedback.authDenied' : 'feedback.requestFailed'));
+      }
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
@@ -110,11 +157,15 @@ export function FeedbackPage(): React.JSX.Element {
       {botsError && <p role="status">{t('feedback.botsError')}</p>}
       {validation && <p className="error-banner" role="alert">{validation}</p>}
     </form>
+    {unavailable.length > 0 && <div className="error-banner" role="alert">
+      {t('feedback.sectionsUnavailable', { sections: unavailable.map(key => t(key)).join(', ') })}
+      {' '}<button type="button" disabled={loading} onClick={() => void load(query)}>{t('feedback.retryRead')}</button>
+    </div>}
     {error && <p className="error-banner" role="alert">{error}</p>}
     {loading && <p role="status">{t('feedback.loading')}</p>}
     <section className="feedback-kpis">{[['feedback.delivered', summary?.delivered], ['feedback.rated', summary?.ratedDeliveries], ['feedback.coverage', summary ? Math.round(summary.ratingCoverage * 100) + '%' : undefined], ['feedback.positiveRate', summary ? Math.round(summary.positiveRate * 100) + '%' : undefined], ['feedback.deliveryFailures', summary?.deliveryFailures], ['feedback.outboxFailures', summary?.outboxFailures]].map(([label, value]) => <article key={String(label)}><span>{t(String(label))}</span><strong>{value ?? '—'}</strong></article>)}</section>
     <div className="feedback-grid"><section className="panel"><h2>{t('feedback.trend')} <small>UTC</small></h2>{trend.map(row => <div className="feedback-bar" key={row.bucket}><span>{row.bucket}</span><i style={{ width: row.ratings / maxTrend * 100 + '%' }} /><b>{row.positive}/{row.ratings}</b></div>)}</section><section className="panel"><h2>{t('feedback.reasons')}</h2>{reasons.map(row => <div className="feedback-bar negative" key={row.reasonKey}><span>{row.reasonKey}</span><i style={{ width: row.count / maxReason * 100 + '%' }} /><b>{row.count}</b></div>)}</section></div>
-    <section className="panel"><h2>{t('feedback.deliveries')}</h2><div className="feedback-deliveries">{data?.deliveries.map(item => <div key={item.deliveryId}><code>{item.deliveryId}</code><span>{item.createdAt}</span><span>{item.botAppId ?? '—'} · {item.model ?? item.cliId ?? '—'}</span><b>{item.semantic ?? item.status ?? 'unrated'}</b></div>)}</div>{data && !data.deliveries.length && <p>{t('feedback.empty')}</p>}{data?.cursor && <button className="btn-link feedback-more" disabled={loading} onClick={() => void load(query, data.cursor)}>{t('feedback.loadMore')}</button>}</section>
+    <section className="panel"><h2>{t('feedback.deliveries')}</h2><div className="feedback-deliveries">{data?.deliveries?.map(item => <div key={item.deliveryId}><code>{item.deliveryId}</code><span>{item.createdAt}</span><span>{item.botAppId ?? '—'} · {item.model ?? item.cliId ?? '—'}</span><b>{item.semantic ?? item.status ?? 'unrated'}</b></div>)}</div>{data?.deliveries?.length === 0 && <p>{t('feedback.empty')}</p>}{data?.cursor && <button className="btn-link feedback-more" disabled={loading} onClick={() => void load(query, data.cursor)}>{t('feedback.loadMore')}</button>}</section>
   </div>;
 }
 

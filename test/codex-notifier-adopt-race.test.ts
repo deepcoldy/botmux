@@ -71,6 +71,8 @@ import {
 } from '../src/daemon.js';
 import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
+import * as sessionStore from '../src/services/session-store.js';
+import { getBot } from '../src/bot-registry.js';
 
 const KEY = 'oc_dm:cli_app';
 
@@ -278,5 +280,44 @@ describe('P2#2 · adoptCodexNotifierEvent transfer guard (integration)', () => {
     const ctrl = new AbortController();
     const card = await adoptEvent('cli_app', EVENT, 'om_card', 'ou_owner', ctrl.signal, Date.now() + 2200);
     expect(JSON.stringify(card)).toContain('已接管');
+  });
+
+  it.each([false, true])('unsupported zero-injection takeover preserves the durable session and buffered input (transport changed=%s)', async transportChanged => {
+    sessionStore.init('cli_app');
+    const session = sessionStore.createSession('oc_dm', 'oc_dm', 'original', 'p2p', 'chat');
+    Object.assign(session, { cliId: 'codex', promptInjection: 'none', wrapperCli: 'original-wrapper', model: 'original-model' });
+    sessionStore.updateSession(session);
+    const ds = makeDs({ session, pendingRepo: true, pendingPrompt: 'undelivered task',
+      pendingRawInput: 'raw task', pendingFollowUps: ['follow-up'] });
+    activeSessions.set(sessionKey('oc_dm', 'cli_app'), ds);
+    const before = structuredClone(session);
+    if (transportChanged) {
+      // The first config permits official Codex; after the import boundary,
+      // the current Bot has lost its existing App Server transport.
+      vi.mocked(getBot).mockReturnValueOnce({
+        config: { larkAppId: 'cli_app', cliId: 'codex', p2pMode: 'chat',
+          existingAppServer: { endpoint: 'unix:///tmp/test-app-server.sock' } },
+      } as any);
+    }
+    await expect(adoptEvent('cli_app', EVENT, 'om_card', 'ou_owner',
+      new AbortController().signal, Date.now() + 2200)).rejects.toThrow(/zero prompt injection/);
+    expect(ds.session).toEqual(before);
+    expect(ds).toMatchObject({ pendingRepo: true, pendingPrompt: 'undelivered task',
+      pendingRawInput: 'raw task', pendingFollowUps: ['follow-up'] });
+    expect(sessionStore.getSessionFresh(session.sessionId)).toEqual(before);
+    expect(ds.worker).toBeNull();
+  });
+
+  it('unsupported zero-injection notification does not create a session', async () => {
+    sessionStore.init('cli_app');
+    const before = sessionStore.listSessions();
+    vi.mocked(getBot).mockReturnValueOnce({
+      config: { larkAppId: 'cli_app', cliId: 'codex', p2pMode: 'chat', promptInjection: 'none' },
+    } as any);
+    const result = await adoptEvent('cli_app', EVENT, 'om_card', 'ou_owner',
+      new AbortController().signal, Date.now() + 2200).catch(error => error);
+    expect(activeSessions.size).toBe(0);
+    expect(sessionStore.listSessions()).toEqual(before);
+    expect(result).toBeInstanceOf(Error);
   });
 });

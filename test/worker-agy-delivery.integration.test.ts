@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { antigravityTerminalStateDir } from '../src/services/antigravity-acp-state.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { extractAntigravityErrorComposerKey } from '../src/adapters/cli/antigravity.js';
 import { detectCliUsageLimit } from '../src/utils/cli-usage-limit.js';
@@ -77,7 +78,7 @@ async function waitFor(check: () => boolean, logs: string[], timeout = 10_000): 
 }
 
 function startWorker(
-  mode: 'prompt' | 'delayed' | 'interrupted' | 'manual' | 'native-error' | 'quota' | 'quota-with-footer' | 'expired-quota' | 'running' | 'foreground-tool',
+  mode: 'prompt' | 'delayed' | 'interrupted' | 'manual' | 'native-error' | 'quota' | 'quota-with-footer' | 'expired-quota' | 'running' | 'foreground-tool' | 'truncated-long',
   cliId: 'antigravity' | 'traex' = 'antigravity',
   opts: { ownTranscript?: boolean; followupDelayMs?: number; transcriptLagMs?: number; followupTranscriptLagMs?: number } = {},
 ) {
@@ -87,11 +88,13 @@ function startWorker(
   const root = mkdtempSync(join(tmpdir(), 'botmux-agy-delivery-'));
   roots.add(root);
   const dataDir = join(root, 'session');
-  const cliHome = join(root, '.gemini', 'antigravity-cli');
+  const sharedCliHome = join(root, '.gemini', 'antigravity-cli');
+  const cliHome = cliId === 'antigravity' ? antigravityTerminalStateDir(sessionId, root) : sharedCliHome;
   const nativeId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
   const transcriptDir = join(cliHome, 'brain', nativeId, '.system_generated', 'logs');
+  const truncatedLong = mode === 'truncated-long';
   mkdirSync(dataDir, { recursive: true });
-  mkdirSync(transcriptDir, { recursive: true });
+  if (!truncatedLong) mkdirSync(transcriptDir, { recursive: true });
   const transcript = join(transcriptDir, 'transcript.jsonl');
   const inputLog = join(root, 'input.log');
   const cliPidFile = join(root, 'fake-cli.pid');
@@ -108,7 +111,7 @@ function startWorker(
     }) + '\n');
   }
   if (isQuotaWithFooter) {
-    const botmuxLogDir = join(cliHome, 'botmux');
+    const botmuxLogDir = join(sharedCliHome, 'botmux');
     mkdirSync(botmuxLogDir, { recursive: true });
     const nativeLogPath = join(botmuxLogDir, `${encodeURIComponent(sessionId)}.log`);
     writeFileSync(nativeLogPath, [
@@ -141,23 +144,36 @@ function startWorker(
   const initialScreenGate = passive ? join(root, 'worker-ready') : '';
   writeFileSync(fakeCli, `#!${tsRunnerPrefix().command}
 const fs = require('node:fs');
+const path = require('node:path');
 fs.writeFileSync(${JSON.stringify(cliPidFile + '.tmp')}, String(process.pid));
 fs.renameSync(${JSON.stringify(cliPidFile + '.tmp')}, ${JSON.stringify(cliPidFile)});
 const inputLog = ${JSON.stringify(inputLog)};
-const history = ${JSON.stringify(history)};
+const appDataAt = process.argv.indexOf('--app_data_dir');
+const resolvedAgyHome = appDataAt >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', process.argv[appDataAt + 1])
+  : ${JSON.stringify(sharedCliHome)};
+const history = ${JSON.stringify(cliId)} === 'antigravity'
+  ? path.join(resolvedAgyHome, 'history.jsonl')
+  : ${JSON.stringify(history)};
+const transcriptDir = path.join(resolvedAgyHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const ready = ${JSON.stringify(ready)};
 const screen = ${JSON.stringify(screen)};
 const delayed = ${mode === 'delayed'};
 const manual = ${mode === 'manual'};
 const foregroundTool = ${mode === 'foreground-tool'};
+const truncatedLong = ${truncatedLong};
 const ownTranscript = ${opts.ownTranscript === true};
-const fullTranscript = ${JSON.stringify(join(transcriptDir, 'transcript_full.jsonl'))};
+const fullTranscript = path.join(transcriptDir, 'transcript_full.jsonl');
 const logFileAt = process.argv.indexOf('--log-file');
 const logFile = logFileAt >= 0 ? process.argv[logFileAt + 1] : '';
 // Real agy writes its --log-file from startup, then names the conversation it streams.
 if (logFile) fs.appendFileSync(logFile, 'I1127 00:00:00.000000 1 main.go:1] starting\\n');
 const initialScreenGate = ${JSON.stringify(initialScreenGate)};
 process.stdin.setRawMode?.(true);
+// Long UTF-8 pastes can split a codepoint across OS chunks; let Node's string
+// decoder carry the partial bytes instead of inserting U+FFFD per chunk.
+process.stdin.setEncoding('utf8');
 const drawInitialScreen = () => process.stdout.write('\\x1b[2J\\x1b[H' + screen);
 if (initialScreenGate) {
   // The parent opens this gate only after the worker's ready IPC. A one-shot
@@ -171,37 +187,55 @@ if (initialScreenGate) {
 } else {
   setTimeout(drawInitialScreen, 150);
 }
+let pastedInput = '';
+const handledLongMarkers = new Set();
 process.stdin.on('data', chunk => {
   const text = chunk.toString();
   fs.appendFileSync(inputLog, text);
+  if (truncatedLong) pastedInput += text;
+  const observedText = truncatedLong ? pastedInput : text;
   for (const marker of ['ACTIVATION_UNIQUE_MARKER', 'FOLLOWUP_UNIQUE_MARKER']) {
-    if (!text.includes(marker)) continue;
+    if (!observedText.includes(marker)) continue;
+    let submitted = marker;
+    if (truncatedLong) {
+      if (handledLongMarkers.has(marker)) continue;
+      const paste = /\\x1b\\[200~([\\s\\S]*?)\\x1b\\[201~/.exec(observedText);
+      if (!paste) continue;
+      handledLongMarkers.add(marker);
+      submitted = paste[1];
+    }
     if (foregroundTool) {
       const steps = [
         { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: marker },
         { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command' }] },
       ];
-      fs.appendFileSync(${JSON.stringify(transcript)}, steps.map(step => JSON.stringify(step)).join('\\n') + '\\n');
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      fs.appendFileSync(transcriptPath, steps.map(step => JSON.stringify(step)).join('\\n') + '\\n');
       drawInitialScreen();
     }
     if (!manual) setTimeout(() => {
+      const display = truncatedLong
+        ? Buffer.from(submitted, 'utf8').subarray(0, 8_192).toString('utf8') + '…'
+        : marker;
       const row = ${JSON.stringify(cliId)} === 'antigravity'
-        ? { display: marker, workspace: ${JSON.stringify(dataDir)}, timestamp: Date.now() }
+        ? { display, workspace: ${JSON.stringify(dataDir)}, timestamp: Date.now() }
         : { text: marker, session_id: ${JSON.stringify(nativeId)}, ts: Date.now() };
+      fs.mkdirSync(path.dirname(history), { recursive: true });
       fs.appendFileSync(history, JSON.stringify(row) + '\\n');
       // Real agy names the conversation it streams in its own --log-file.
       if (logFile) fs.appendFileSync(logFile, 'I1127 00:00:01.000000 1 x.go:1] Streaming conversation ' + ${JSON.stringify(nativeId)} + '\\n');
-      if (ownTranscript) setTimeout(() => {
-        // agy feeds the input to its model: this pane's own conversation transcript.
+      if (ownTranscript || truncatedLong) setTimeout(() => {
+        // agy feeds the full input to its model even though history display is capped.
+        fs.mkdirSync(transcriptDir, { recursive: true });
         fs.appendFileSync(fullTranscript, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
-          content: '<USER_REQUEST>\\n' + marker + '\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nnow\\n</ADDITIONAL_METADATA>' }) + '\\n');
+          content: '<USER_REQUEST>\\n' + submitted + '\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nnow\\n</ADDITIONAL_METADATA>' }) + '\\n');
       }, marker === 'FOLLOWUP_UNIQUE_MARKER' ? ${opts.followupTranscriptLagMs ?? opts.transcriptLagMs ?? 0} : ${opts.transcriptLagMs ?? 0});
     }, marker === 'FOLLOWUP_UNIQUE_MARKER' && ${opts.followupDelayMs ?? -1} >= 0 ? ${opts.followupDelayMs ?? -1} : delayed ? 2_900 : 0);
     if (foregroundTool) continue; // Keep the same composer on screen while the tool runs.
     // Force several real quiescence idle edges (>500ms apart, past 600ms spinner
     // guard) before the delayed receipt lands at 2.9s. Re-enqueueing the
     // activation on a false submit result used to paste the whole input again.
-    for (const ms of [200, 1_100, 2_000]) {
+    if (!truncatedLong) for (const ms of [200, 1_100, 2_000]) {
       setTimeout(() => process.stdout.write('\\x1b[2J\\x1b[H' + ready + '\\n'), ms);
     }
   }
@@ -242,15 +276,20 @@ setInterval(() => {}, 1_000);
   child.send({
     type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: dataDir, cliId, cliPathOverride: fakeCli, backendType: 'pty',
-    cliSessionId: nativeId,
-    ...(isQuotaWithFooter ? { cliVersion: '1.5.15' } : {}),
+    ...(!truncatedLong ? { cliSessionId: nativeId } : {}),
+    ...(isQuotaWithFooter ? { cliVersion: '1.5.15' } : truncatedLong ? { cliVersion: '1.5.4' } : {}),
     antigravityQuotaHistory,
-    prompt: passive ? '' : 'ACTIVATION_UNIQUE_MARKER',
-    ...(!passive ? { queuedActivationToken: 'activation-token', turnId: 'om_initial' } : {}),
+    prompt: passive ? '' : truncatedLong
+      ? `${'x'.repeat(7_900)}${'中文'.repeat(200)}ACTIVATION_UNIQUE_MARKER`
+      : 'ACTIVATION_UNIQUE_MARKER',
+    ...(!passive ? {
+      turnId: 'om_initial',
+      ...(!truncatedLong ? { queuedActivationToken: 'activation-token' } : {}),
+    } : {}),
     larkAppId: 'app_test', larkAppSecret: 'secret',
   } satisfies DaemonToWorker);
   return {
-    child, messages, logs, root, cliPidFile, sessionId, transcript,
+    child, messages, logs, root, cliPidFile, sessionId, transcript, historyPath: history,
     recordReceipt: () => writeFileSync(history, JSON.stringify({
       display: 'ACTIVATION_UNIQUE_MARKER', workspace: dataDir, timestamp: Date.now(),
     }) + '\n'),
@@ -325,6 +364,21 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
       worker.logs, 20_000);
     expect(consumedReceipts(worker.messages).filter(m => m.type === 'native_input_consumed' && m.turnId === 'om_followup'))
       .toEqual([expect.objectContaining({ proofKind: 'antigravity_transcript_user_input' })]);
+  }, 60_000);
+
+  it('settles a cold first input whose history display is truncated above 8 KiB without submit_unconfirmed', async () => {
+    const worker = startWorker('truncated-long');
+    await waitFor(() => consumedReceipts(worker.messages).some(m => m.turnId === 'om_initial'), worker.logs, 30_000);
+    await waitFor(() => worker.logs.join('').includes('Deferred recheck found submit'), worker.logs, 20_000);
+    // The ordinary warning chain must consume the adapter's owned deferred
+    // proof, not a queued-activation observer's independent transcript proof.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(worker.messages.filter(m => m.type === 'user_notify')).toEqual([]);
+    expect(worker.input().match(/ACTIVATION_UNIQUE_MARKER/g)).toHaveLength(1);
+    const history = readFileSync(worker.historyPath, 'utf8');
+    expect(history).toContain('…');
+    expect(history).not.toContain('ACTIVATION_UNIQUE_MARKER');
+    expect(existsSync(join(worker.root, '.gemini', 'antigravity-cli', 'history.jsonl'))).toBe(false);
   }, 60_000);
 
   it('acknowledges native consumption of a follow-up whose receipt only the deferred recheck sees', async () => {
