@@ -46,6 +46,7 @@ export interface OnlineDaemonInfo {
   sessionStoreProtocol?: string;
   /** Running binary version. Copy only; never compared by size. */
   botmuxVersion?: string;
+  runtimeBuildId?: string;
   botName?: string;
   cliId?: string;
   pid?: number;
@@ -132,6 +133,8 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
         ...(typeof d.botmuxVersion === 'string' && d.botmuxVersion
           ? { botmuxVersion: d.botmuxVersion }
           : {}),
+        ...(typeof d.runtimeBuildId === 'string' && /^[a-f0-9]{64}$/.test(d.runtimeBuildId)
+          ? { runtimeBuildId: d.runtimeBuildId } : {}),
         ...(typeof d.botName === 'string' && d.botName.trim() ? { botName: d.botName.trim() } : {}),
         ...(typeof d.cliId === 'string' && d.cliId.trim() ? { cliId: d.cliId.trim() } : {}),
         pid: d.pid,
