@@ -341,6 +341,39 @@ describe('Codex native rename surface (0.167.0)', () => {
     const adapter = createCodexAdapter();
     expect(adapter.sessionRenameSurface!({ viewport: left }, adapter.buildSessionRenameCommand!(TITLE))).toBe('unsubmitted');
   });
+
+  it('accepts Codex 0.174+ bordered composer footers and keeps malformed borders fail-closed', () => {
+    const rule = '─'.repeat(80);
+    const twoRow = [
+      '  Worked for 25s • 11:16 AM',
+      '',
+      rule,
+      '› Ask Codex to do anything',
+      rule,
+      '  GPT-6.2-Astra high fast · Context 92% left · ~/project/desk-agent/home · Fast',
+      '  ← for agents · ? for shortcuts                                    ⚠ 4 warnings · f2 to view',
+    ].join('\n');
+    const oneRow = [
+      rule,
+      '› Ask Codex to do anything',
+      rule,
+      '  GPT-6.2-Astra high fast · Context 92% left · ~/project/desk-agent/home · Fast',
+    ].join('\n');
+    const adapter = createCodexAdapter();
+    expect(adapter.inputBoxReady!({ viewport: twoRow, cursor: { x: 2, y: 3 } })).toBe(true);
+    expect(adapter.inputBoxReady!({ viewport: oneRow, cursor: { x: 2, y: 1 } })).toBe(true);
+    expect(codexSessionRenameSurface({ viewport: twoRow, cursor: { x: 2, y: 3 } }, COMMAND)).toBe('settled');
+
+    const unsubmittedBordered = twoRow.replace('› Ask Codex to do anything', `› ${COMMAND}`);
+    expect(codexSessionRenameSurface({ viewport: unsubmittedBordered, cursor: { x: 2 + COMMAND.length, y: 3 } }, COMMAND)).toBe('unsubmitted');
+
+    const borderOnly = [rule, '› Ask Codex to do anything', rule].join('\n');
+    const doubleBorder = [rule, '› Ask Codex to do anything', rule, rule, '  GPT-6.2-Astra · ~/data'].join('\n');
+    const trailingBorder = [rule, '› Ask Codex to do anything', '  GPT-6.2-Astra · ~/data', rule].join('\n');
+    for (const bad of [borderOnly, doubleBorder, trailingBorder]) {
+      expect(adapter.inputBoxReady!({ viewport: bad, cursor: { x: 2, y: 1 } })).toBe(false);
+    }
+  });
 });
 
 describe('watchNativeSessionIndex', () => {
