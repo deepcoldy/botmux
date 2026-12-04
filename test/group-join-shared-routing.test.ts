@@ -2273,11 +2273,11 @@ describe('bot→bot input on a session with a running turn', () => {
 
   it('recognizes same-line @steer in non-zh post locales and interactive cards', async () => {
     const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
-    const rawReply = async (id: string, messageType: string, payload: unknown) => {
+    const rawReply = async (id: string, messageType: string, payload: unknown, mentions?: unknown[]) => {
       await modules.daemon.__testOnly_handleThreadReply({
         sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
         message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: messageType,
-          content: JSON.stringify(payload), create_time: String(Date.now()) },
+          content: JSON.stringify(payload), create_time: String(Date.now()), ...(mentions ? { mentions } : {}) },
       }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
         anchor: chatId, replyRootId: id, larkAppId: appId });
       return vi.mocked(ds.worker!.send).mock.calls
@@ -2305,6 +2305,26 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(cardV2).not.toHaveProperty('queueAfterActiveTurn');
     expect(cardV2.content).toContain('fix the locale and card shapes');
     expect(cardV2.content).not.toContain('@steer');
+
+    // A/B resolution carries the renderer-produced names beside merged text.
+    const merged = await rawReply('om_card_merged_steer', 'interactive', {
+      elements: [{ tag: 'markdown', content: 'structured body without the A-only mention' }],
+      __botmux_card_text__: '@Claude Code @steer fix the merged card',
+      __botmux_card_mention_names__: ['Claude Code'],
+    });
+    expect(merged).toBeDefined();
+    expect(merged).not.toHaveProperty('queueAfterActiveTurn');
+    expect(merged.content).toContain('fix the merged card');
+    expect(merged.content).not.toContain('@steer');
+
+    // Even a top-level structured mention must not lend its name to a literal
+    // prefix in the selected locale when its at-node exists only in ja_jp.
+    const mixed = await rawReply('om_mixed_locale_structured', 'post', {
+      zh_cn: { title: '', content: [[{ tag: 'text', text: '@Claude Code @steer discuss the syntax' }]] },
+      ja_jp: { title: '', content: [[atNode, { tag: 'text', text: ' unrelated translation' }]] },
+    }, [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target_bot' } }]);
+    expect(mixed).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(mixed.content).toContain('@steer discuss the syntax');
   });
 
   it('carries the consumed @steer through the new-topic registration-race reroute', async () => {
@@ -2384,6 +2404,22 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(registryId).not.toHaveProperty('queueAfterActiveTurn');
     expect(registryId.content).toContain('use the registry name');
     expect(registryId.content).not.toContain('@steer');
+
+    // The real mention resolver accepts self-closing tags too; both explicit
+    // name attributes and id-only registry lookup must reach the directive.
+    const selfClosingName = await sendText('om_r6_selfclosing_name',
+      '<at name="Claude Code" /> @steer fix a self-closing name');
+    expect(selfClosingName).toBeDefined();
+    expect(selfClosingName).not.toHaveProperty('queueAfterActiveTurn');
+    expect(selfClosingName.content).toContain('fix a self-closing name');
+    expect(selfClosingName.content).not.toContain('@steer');
+
+    const selfClosingRegistry = await sendText('om_r6_selfclosing_registry',
+      '<at id="ou_registry_target" /> @steer use a self-closing registry mention');
+    expect(selfClosingRegistry).toBeDefined();
+    expect(selfClosingRegistry).not.toHaveProperty('queueAfterActiveTurn');
+    expect(selfClosingRegistry.content).toContain('use a self-closing registry mention');
+    expect(selfClosingRegistry.content).not.toContain('@steer');
 
     // Cascade deferred replay: the snapshot carries the first-pass steer fact.
     const replayId = 'om_r5_replay';

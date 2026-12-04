@@ -1912,6 +1912,10 @@ export interface LarkMessage {
   createTime: string;
   attachments?: LarkAttachment[];
   mentions?: LarkMention[];
+  /** Display names actually emitted by the message renderer, in render order.
+   *  Transport-only metadata for `@steer` parsing; never re-derived by scanning
+   *  unselected post locales or discarded card components. */
+  renderedMentionNames?: string[];
 }
 
 /**

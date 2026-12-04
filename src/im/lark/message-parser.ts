@@ -205,122 +205,17 @@ export function extractPostAtParticipants(message: { content?: string } | null |
   return out;
 }
 
-/** Regex for inline `<at …>…</at>` tags in decoded text/markdown; groups: attrs, inner. */
-const INLINE_AT_TAG_RE = /<at\b([^>]*)>([\s\S]*?)<\/at>/gi;
-
-/** Display name of one inline `<at>` tag, mirroring resolveMentions' resolution sources. */
-function resolveInlineAtTagName(
-  attrs: string,
-  inner: string,
-  mentionList: ReadonlyArray<{ name?: string | null; openId?: string; appId?: string }>,
-): string | undefined {
-  const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
-  const id = idMatch?.[1] ?? '';
-  const nameMatch = attrs.match(/\bname=["']([^"']+)["']?/i);
-  const nameAttr = nameMatch?.[1]?.trim() ?? '';
-  const innerText = inner.replace(/<[^>]*>/g, '').trim();
-  if (id) {
-    const exact = mentionList.find(m => (m.openId && m.openId === id) || (m.appId && m.appId === id));
-    if (exact?.name?.trim()) return exact.name.trim();
-  }
-  if (innerText && !/^@?_user_\d+$/i.test(innerText)) {
-    return innerText.startsWith('@') ? innerText.slice(1).trim() : innerText;
-  }
-  if (nameAttr) return nameAttr;
-  if (id) return lookupBotDisplayName(id);
-  return undefined;
-}
-
 /**
- * Walk a renderer-selected tree (the selected post body, the card's selected
- * root elements, or a decoded text string) and collect the mention display names
- * the renderer actually turns into `@Name` text: structured `{tag:'at',
- * user_name}` nodes (with local-registry fallback for id-only nodes) and
- * `<at …>…</at>` tags in string fields resolved like resolveMentions.
- */
-function collectSelectedMentionNames(
-  value: unknown,
-  out: string[],
-  mentionList: ReadonlyArray<{ name?: string | null; openId?: string; appId?: string }>,
-  seen: WeakSet<object> = new WeakSet(),
-): void {
-  if (typeof value === 'string') {
-    for (const match of value.matchAll(INLINE_AT_TAG_RE)) {
-      const name = resolveInlineAtTagName(match[1] ?? '', match[2] ?? '', mentionList);
-      if (name) out.push(name);
-    }
-    return;
-  }
-  if (!value || typeof value !== 'object') return;
-  if (seen.has(value as object)) return;
-  seen.add(value as object);
-  if (Array.isArray(value)) {
-    for (const item of value) collectSelectedMentionNames(item, out, mentionList, seen);
-    return;
-  }
-  const record = value as Record<string, unknown>;
-  if (record.tag === 'at') {
-    if (typeof record.user_name === 'string' && record.user_name.trim()) {
-      out.push(record.user_name.trim());
-    } else {
-      const id = typeof record.user_id === 'string' ? record.user_id
-        : typeof record.id === 'string' ? record.id : undefined;
-      if (id) {
-        const registryName = lookupBotDisplayName(id);
-        if (registryName) out.push(registryName);
-      }
-    }
-  }
-  for (const key of Object.keys(record)) {
-    collectSelectedMentionNames(record[key], out, mentionList, seen);
-  }
-}
-
-/**
- * Display names the `@steer` same-line parser needs, sourced from the SAME
- * selected view and mention resolution that produced `parsed.content`:
- * structured `message.mentions[]` names; the post body `resolvePostBody`
- * selects (one locale wrapper only — never borrowing from unselected locales);
- * the interactive card's selected `body.elements` / `elements` tree; and
- * `<at>` tags resolved with the same name-attr / inner-text / local-registry
- * sources as `resolveMentions`. Transport-only: it never mutates
- * `parsed.mentions`, so routing / prompt-rendering lanes are unchanged.
+ * Names actually emitted as `@Name` by the renderer for this exact parsed
+ * message. The parser records them while producing `content`; directive parsing
+ * consumes this same view instead of re-walking raw post/card JSON and guessing
+ * which locale, component, or merged representation supplied a name.
  */
 export function steerDirectiveMentionNames(
-  parsed: {
-    msgType?: string;
-    mentions?: ReadonlyArray<{ name?: string | null; openId?: string; appId?: string }>;
-  } | undefined,
-  message: { content?: string } | null | undefined,
+  parsed: { renderedMentionNames?: readonly string[] } | undefined,
 ): string[] {
-  const names: string[] = [];
-  const push = (n: unknown) => { if (typeof n === 'string' && n.trim()) names.push(n.trim()); };
-  for (const mention of parsed?.mentions ?? []) push(mention?.name);
-
-  const rawContent = typeof message?.content === 'string' ? message.content : '';
-  if (rawContent) {
-    let json: any;
-    try { json = JSON.parse(rawContent); } catch { json = undefined; }
-    const mentionList = parsed?.mentions ?? [];
-    if (json && typeof json === 'object') {
-      // Post: exactly the body resolvePostBody selects (unwrapped or first locale key).
-      const postBody = resolvePostBody(json);
-      if (postBody.content.length > 0) {
-        collectSelectedMentionNames(postBody.content, names, mentionList);
-      } else {
-        // Interactive card: exactly the root elements extractCardContent selects.
-        const cardRoot = Array.isArray(json.body?.elements) ? json.body.elements
-          : Array.isArray(json.elements) ? json.elements : null;
-        if (cardRoot) {
-          collectSelectedMentionNames(cardRoot, names, mentionList);
-        } else if (typeof json.text === 'string') {
-          // Plain text message: the decoded text carries the <at> tags.
-          collectSelectedMentionNames(json.text, names, mentionList);
-        }
-      }
-    }
-  }
-  return [...new Set(names)].filter(Boolean);
+  return [...new Set((parsed?.renderedMentionNames ?? [])
+    .map(name => name.trim()).filter(Boolean))];
 }
 
 /**
@@ -843,6 +738,14 @@ export function parseEventMessage(
         }))
       : undefined;
 
+  const renderedMentionNames: string[] = [];
+  const content = extractTextContent(
+    message.message_type,
+    message.content,
+    message.mentions ?? [],
+    numberer,
+    name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+  );
   const parsed: LarkMessage = {
     messageId: message.message_id,
     rootId: message.root_id ?? '',
@@ -854,9 +757,12 @@ export function parseEventMessage(
     senderType: sender.sender_type,
     msgType: message.message_type,
     ...(message.message_type === 'post' ? { rawPostContent: message.content } : {}),
-    content: extractTextContent(message.message_type, message.content, message.mentions ?? [], numberer),
+    content,
     createTime: message.create_time,
     mentions,
+    ...(renderedMentionNames.length > 0
+      ? { renderedMentionNames: [...new Set(renderedMentionNames)] }
+      : {}),
   };
   return { parsed, resources, data };
 }
@@ -877,6 +783,14 @@ export function parseApiMessage(msg: any, numberer?: ImgNumberer, options?: { re
   const senderName = typeof msg.sender?.sender_name === 'string' && msg.sender.sender_name.trim()
     ? msg.sender.sender_name.trim()
     : undefined;
+  const renderedMentionNames: string[] = [];
+  const content = extractTextContent(
+    msgType,
+    normalizeApiMessageContent(msgType, rawContent),
+    mentions,
+    numberer,
+    name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+  );
   return {
     messageId: msg.message_id ?? '',
     rootId: msg.root_id ?? msg.thread_id ?? '',
@@ -885,8 +799,11 @@ export function parseApiMessage(msg: any, numberer?: ImgNumberer, options?: { re
     ...(senderName ? { senderName } : {}),
     msgType,
     ...(msgType === 'post' ? { rawPostContent: rawContent } : {}),
-    content: extractTextContent(msgType, normalizeApiMessageContent(msgType, rawContent), mentions, numberer),
+    content,
     createTime: msg.create_time ?? '',
+    ...(renderedMentionNames.length > 0
+      ? { renderedMentionNames: [...new Set(renderedMentionNames)] }
+      : {}),
   };
 }
 
@@ -1192,7 +1109,7 @@ function lookupBotDisplayName(id: string): string | undefined {
   return undefined;
 }
 
-export function resolveMentions(text: string, mentions?: Array<any>): string {
+export function resolveMentions(text: string, mentions?: Array<any>, onMentionName?: (name: string) => void): string {
   if (!text) return '';
 
   const mentionList = (mentions ?? []).filter(
@@ -1220,7 +1137,10 @@ export function resolveMentions(text: string, mentions?: Array<any>): string {
       const member = byKey.get(key);
       spans.push(raw.slice(cursor, match.index));
       cursor = match.index + key.length;
-      if (member) spans.push(`@${member.name.trim()}`);
+      if (member) {
+        spans.push(`@${member.name.trim()}`);
+        onMentionName?.(member.name);
+      }
       else if (raw[match.index - 1] === ' ' && raw[cursor] === ' ') cursor++;
     }
     return spans.join('') + raw.slice(cursor);
@@ -1355,6 +1275,10 @@ export function resolveMentions(text: string, mentions?: Array<any>): string {
     for (const tag of tagMatches) {
       chunks.push(renderText(text.slice(cursor, tag.start)));
       const replacement = tag.resolved ?? (mentions === undefined ? renderKeys(tag.fullMatch) : '');
+      if (tag.resolved?.startsWith('@')) {
+        const renderedName = tag.resolved.slice(1).trim();
+        if (renderedName) onMentionName?.(renderedName);
+      }
       chunks.push(replacement);
       cursor = tag.end;
       if (!replacement && text[tag.start - 1] === ' ' && text[cursor] === ' ') cursor++;
@@ -1388,7 +1312,7 @@ function renderPostCodeBlock(node: any): string {
   return `\n${fence}${lang}\n${code}\n${fence}\n`;
 }
 
-function renderPostNode(node: any, numberer?: ImgNumberer): string {
+function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
   if (node.tag === 'text') return node.text ?? '';
   if (node.tag === 'a') {
     // Titled links keep their destination only in href. Preserve it just as
@@ -1398,7 +1322,10 @@ function renderPostNode(node: any, numberer?: ImgNumberer): string {
       ? `${text}(${node.href})`
       : (text || node.href || '');
   }
-  if (node.tag === 'at') return `@${node.user_name ?? 'unknown'}`;
+  if (node.tag === 'at') {
+    if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
+    return `@${node.user_name ?? 'unknown'}`;
+  }
   if (node.tag === 'code_block') return renderPostCodeBlock(node);
   if (node.tag === 'media') {
     const resource = mediaResource(node);
@@ -1441,14 +1368,14 @@ export function extractAuthoredMessageText(msgType: string, rawContent: string, 
   return title ? `${title}\n${body}` : body;
 }
 
-function extractTextContent(msgType: string, rawContent: string, mentions?: RawEventData['message']['mentions'], numberer?: ImgNumberer): string {
+function extractTextContent(msgType: string, rawContent: string, mentions?: RawEventData['message']['mentions'], numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
   try {
     if (msgType === 'text') {
       const parsed = JSON.parse(rawContent);
       const text = typeof parsed.text === 'string'
         ? unwrapParagraphWrappedText(parsed.text)
         : rawContent;
-      return resolveMentions(text, mentions);
+      return resolveMentions(text, mentions, onMentionName);
     }
     if (msgType === 'post') {
       const parsed = JSON.parse(rawContent);
@@ -1456,7 +1383,7 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       const body = content
         .map((paragraph: any[]) => {
           const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-          return joinPostNodeText(nodes.map((node: any) => renderPostNode(node, numberer)));
+          return joinPostNodeText(nodes.map((node: any) => renderPostNode(node, numberer, onMentionName)));
         })
         .filter(Boolean)
         .join('\n');
@@ -1485,7 +1412,7 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       return AUDIO_PLACEHOLDER;
     }
     if (msgType === 'interactive') {
-      return extractCardContent(rawContent, numberer, mentions);
+      return extractCardContent(rawContent, numberer, mentions, onMentionName);
     }
     if (msgType === 'merge_forward') {
       return '[合并转发消息]';
@@ -1493,9 +1420,9 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
     if (msgType === 'share_chat') {
       return formatShareChatContent(rawContent);
     }
-    return resolveMentions(rawContent, mentions);
+    return resolveMentions(rawContent, mentions, onMentionName);
   } catch {
-    return resolveMentions(rawContent, mentions);
+    return resolveMentions(rawContent, mentions, onMentionName);
   }
 }
 
@@ -1671,9 +1598,9 @@ function extractRenderedCardContent(rawContent: string): string | undefined {
  * This is similar to post message body.  We also handle the original card JSON
  * (header/config/elements with tag objects) for locally-cached cards.
  */
-export function extractCardContent(rawContent: string, numberer?: ImgNumberer, mentions?: RawEventData['message']['mentions']): string {
+export function extractCardContent(rawContent: string, numberer?: ImgNumberer, mentions?: RawEventData['message']['mentions'], onMentionName?: (name: string) => void): string {
   const rendered = extractRenderedCardContent(rawContent);
-  if (rendered !== undefined) return resolveMentions(rendered, mentions);
+  if (rendered !== undefined) return resolveMentions(rendered, mentions, onMentionName);
 
   try {
     const card = JSON.parse(rawContent);
@@ -1681,7 +1608,19 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
     // Pre-resolved merged text injected by resolveMergedCardContent (the
     // A+B union for complex cards). Return it verbatim so the merge flows
     // through both parseEventMessage (live) and parseApiMessage (history).
-    if (typeof card[RESOLVED_TEXT_KEY] === 'string') return resolveMentions(card[RESOLVED_TEXT_KEY], mentions);
+    if (typeof card[RESOLVED_TEXT_KEY] === 'string') {
+      const mergedText = card[RESOLVED_TEXT_KEY] as string;
+      // A/B merging preserves this renderer-produced name metadata alongside
+      // the text. Only names still visible in the selected merged text count.
+      if (Array.isArray(card[RESOLVED_MENTION_NAMES_KEY])) {
+        for (const value of card[RESOLVED_MENTION_NAMES_KEY]) {
+          if (typeof value !== 'string' || !value.trim()) continue;
+          const name = value.trim();
+          if (mergedText.includes(`@${name}`)) onMentionName?.(name);
+        }
+      }
+      return resolveMentions(mergedText, mentions, onMentionName);
+    }
 
     // Template-based card — no inline content to extract
     if (card.type === 'template') {
@@ -1770,7 +1709,10 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
               if (t && t === node.href) textNodes.push(t);
               else textNodes.push(node.href && t ? `${t}(${node.href})` : (t || node.href || ''));
             }
-            else if (node.tag === 'at') textNodes.push(`@${node.user_name ?? 'unknown'}`);
+            else if (node.tag === 'at') {
+              if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
+              textNodes.push(`@${node.user_name ?? 'unknown'}`);
+            }
             else if (node.tag === 'img' || node.tag === 'image') {
               const k = node.image_key ?? node.img_key;
               if (k) textNodes.push(imgLabel(k));
@@ -1853,7 +1795,7 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
       }
     }
     const cleaned = visibleParts.join('\n');
-    return resolveMentions(cleaned || '[卡片]', mentions);
+    return resolveMentions(cleaned || '[卡片]', mentions, onMentionName);
   } catch {
     return '[卡片]';
   }
@@ -1863,6 +1805,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
 
 /** Sentinel key carrying pre-merged card text through extractCardContent. */
 const RESOLVED_TEXT_KEY = '__botmux_card_text__';
+/** Renderer-produced names surviving beside the merged card text. */
+const RESOLVED_MENTION_NAMES_KEY = '__botmux_card_mention_names__';
 
 /**
  * Marker for sub-cards Lark renders only client-side (collapsible panels,
@@ -2025,10 +1969,11 @@ export function mergeCardText(textA: string, textB: string): string {
  */
 export async function resolveMergedCardContent(
   larkAppId: string, messageId: string, numberer?: ImgNumberer, requestOptions?: LarkRequestOptions,
-): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; updateTime?: number } | null> {
+  readDetail: typeof getMessageDetail = getMessageDetail,
+): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; renderedMentionNames: string[]; updateTime?: number } | null> {
   const [aRes, bRes] = await Promise.all([
-    getMessageDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
-    getMessageDetail(larkAppId, messageId, { userCardContent: true, ...requestOptions }).catch(() => null),
+    readDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
+    readDetail(larkAppId, messageId, { userCardContent: true, ...requestOptions }).catch(() => null),
   ]);
   const aContent = aRes?.items?.[0]?.body?.content;
   const bContent = bRes?.items?.[0]?.body?.content;
@@ -2041,14 +1986,22 @@ export async function resolveMergedCardContent(
   // contract as parseEventMessage / buildForwardedTree). Callers that don't
   // pass a numberer are unaffected (fresh internal one, unnumbered text).
   const resources = extractResources('interactive', structuredContent, numberer);
-  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer) : '';
-  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer) : '';
+  const namesA: string[] = [];
+  const namesB: string[] = [];
+  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer, undefined, name => { namesA.push(name); }) : '';
+  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer, undefined, name => { namesB.push(name); }) : '';
   const merged = mergeCardText(textA, textB);
   if (!merged) return null;
+  // mergeCardText uses B as the base whenever B has meaningful content. A-only
+  // names are retained only when A is the actual selected source; never lend a
+  // discarded A mention to literal text that survived from B (or vice versa).
+  const selectedNames = textB.trim() && !isPureCardUpgradeFallback(textB) ? namesB : namesA;
+  const renderedMentionNames = selectedNames.filter(name => merged.includes(`@${name.trim()}`));
   // Carry the structured card JSON (B preferred) alongside the merged text so
   // resource extraction (image_key/file_key) keeps working — extractResources
   // walks elements/body, extractCardContent short-circuits on the text key.
   return { text: merged, structuredContent, resources,
+    renderedMentionNames: [...new Set(renderedMentionNames.map(name => name.trim()).filter(Boolean))],
     ...(Number.isFinite(updateTime) && updateTime > 0 ? { updateTime } : {}) };
 }
 
@@ -2059,14 +2012,21 @@ export async function resolveMergedCardContent(
  * Falls back to local user_dsl unwrap if the REST merge yields nothing. Shared
  * by the live daemon path so forwarded cards reach the model fully parsed.
  */
-export async function resolveEventCard(data: RawEventData, larkAppId: string): Promise<void> {
+export async function resolveEventCard(
+  data: RawEventData,
+  larkAppId: string,
+  readDetail: typeof getMessageDetail = getMessageDetail,
+): Promise<void> {
   let resolved: Awaited<ReturnType<typeof resolveMergedCardContent>> = null;
   try {
-    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id);
+    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id, undefined, undefined, readDetail);
   } catch { /* fall through to local unwrap */ }
   if (resolved) {
     const structured = (() => { try { return JSON.parse(resolved!.structuredContent); } catch { return {}; } })();
-    data.message.content = JSON.stringify({ ...structured, [RESOLVED_TEXT_KEY]: resolved.text });
+    data.message.content = JSON.stringify({ ...structured,
+      [RESOLVED_TEXT_KEY]: resolved.text,
+      [RESOLVED_MENTION_NAMES_KEY]: resolved.renderedMentionNames,
+    });
     if (resolved.updateTime !== undefined) data.message.update_time = String(resolved.updateTime);
     return;
   }
