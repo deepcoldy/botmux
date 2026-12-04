@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { redactProtectedLarkEvent } from '../im/lark/protected-event.js';
 import { getAllBots, type BotState, type MessageListenerConfig } from '../bot-registry.js';
-import { extractCardContent, extractMentionIdentities, extractPostListenerText, unwrapUserDslContent } from '../im/lark/message-parser.js';
+import { extractCardContent, extractMentionIdentities, extractPostListenerText, extractResources, unwrapUserDslContent } from '../im/lark/message-parser.js';
 import { resolveCurrentChatBotOpenIdsByLarkAppIds } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 import { resolveListenerDocumentTitles } from './message-listener-document-titles.js';
@@ -11,6 +12,7 @@ export const MAX_MESSAGE_LISTENER_PROMPT_BYTES = 32 * 1024;
 export type MessageListenerSenderType = 'user' | 'bot';
 
 export interface MessageListenerMatch {
+  preflight?: { config: NonNullable<MessageListenerConfig['preflight']>; revision: string };
   autoCloseAfterCompletion?: boolean;
   name?: string;
   replyCardTitle?: string;
@@ -42,7 +44,7 @@ export function messageTypeOf(message: any): string {
   return String(message?.message_type ?? message?.msg_type ?? '').trim() || 'text';
 }
 
-function listenerMessageRawContent(message: any): string {
+export function listenerMessageRawContent(message: any): string {
   const content = message?.content ?? message?.body?.content;
   return typeof content === 'string' ? content : '';
 }
@@ -251,9 +253,11 @@ export type MessageListenerContentPolicy = NonNullable<MessageListenerConfig['co
  * feeds evaluateMessageListener (realtime delivery, polled backfill, dashboard
  * preview) so they can never diverge on content matching.
  *
- * - Absent policy, or one with neither text keywords nor identity terms →
+ * - Absent policy, or one with no inclusion or exclusion terms →
  *   match everything (legacy behavior: every non-mention text message woke the
  *   Agent).
+ * - Any excludeKeywords hit rejects the message before positive matching,
+ *   regardless of matchMode or a matching native @mention.
  * - Text keywords: case-insensitive substring match (Chinese-friendly; both
  *   sides lowercased, plain `includes`). Substring search is linear-time, so an
  *   attacker-controlled group message cannot stall the daemon main loop.
@@ -274,11 +278,12 @@ export type MessageListenerContentPolicy = NonNullable<MessageListenerConfig['co
  */
 export function matchesContentPolicy(text: string, policy: MessageListenerContentPolicy | undefined, message?: any): boolean {
   if (!policy) return true;
+  const haystack = text.toLowerCase();
+  if (policy.excludeKeywords?.some(keyword => keyword.length > 0 && haystack.includes(keyword.toLowerCase()))) return false;
   const keywords = (policy.includeKeywords ?? []).filter(keyword => keyword.length > 0);
   const identities = policy.includeMentionedOpenIds;
   if (identities !== undefined && identities.length === 0) return false;
   if (keywords.length === 0 && identities === undefined) return true;
-  const haystack = text.toLowerCase();
   const hits = keywords.map(keyword => haystack.includes(keyword.toLowerCase()));
   if (identities !== undefined) {
     // Forwarded cards may inherit mentions that the sender did not make.
@@ -298,6 +303,10 @@ export function matchesContentPolicy(text: string, policy: MessageListenerConten
     return hits.every(Boolean);
   }
   return hits.some(Boolean);
+}
+
+export function listenerPreflightRevision(listener: MessageListenerConfig): string {
+  return createHash('sha256').update(JSON.stringify(listener)).digest('hex');
 }
 
 export function findMessageListenerForChat(bot: BotState, chatId: string): MessageListenerConfig | undefined {
@@ -372,7 +381,11 @@ export function evaluateMessageListener(input: {
   const messageText = input.messageTextOverride ?? extractListenerMessageText(input.message);
   // A rich post containing only @nodes has no text projection, but can still
   // satisfy an identity-only rule. The content policy below verifies the @.
-  if (!messageText && (msgType === 'text' || msgType === 'post') && !listener.contentPolicy?.includeMentionedOpenIds?.length) return undefined;
+  if (!messageText && (msgType === 'text' || msgType === 'post') && !listener.contentPolicy?.includeMentionedOpenIds?.length) {
+    const hasImage = listener.preflight?.enabled && msgType === 'post'
+      && extractResources('post', listenerMessageRawContent(input.message)).some(resource => resource.type === 'image');
+    if (!hasImage) return undefined;
+  }
   const messageTitle = extractListenerMessageTitle(input.message);
 
   // Daemon-side keyword pre-filter: the shared choke point for the
@@ -388,6 +401,7 @@ export function evaluateMessageListener(input: {
     replyMode: normalizeMessageListenerReplyMode(listener.replyPolicy?.mode),
     sourceMessageId: messageId || undefined,
     ...(listener.autoCloseAfterCompletion === true ? { autoCloseAfterCompletion: true } : {}),
+    ...(listener.preflight?.enabled ? { preflight: { config: listener.preflight, revision: listenerPreflightRevision(listener) } } : {}),
     messageText,
     messageTitle,
     msgType,
@@ -419,11 +433,16 @@ export async function evaluateMessageListenerWithDocumentTitles(
         ...(input.bot.config.groupMessageListenerOverrides ?? {}),
         [input.chatId]: { mode: 'custom', listener: {
           ...listener!,
-          // Titles may satisfy text keywords, never a missing mention identity.
-          contentPolicy: policy.includeMentionedOpenIds !== undefined
-            && (policy.matchMode === 'all' || policy.includeMentionedOpenIds.length === 0)
-            ? { includeMentionedOpenIds: policy.includeMentionedOpenIds, matchMode: 'all' }
-            : undefined,
+          // Titles may satisfy positive text keywords, never exclusions or a
+          // missing mention identity. Reject locally excluded messages before
+          // making any title-resolution request.
+          contentPolicy: {
+            excludeKeywords: policy.excludeKeywords,
+            ...(policy.includeMentionedOpenIds !== undefined
+              && (policy.matchMode === 'all' || policy.includeMentionedOpenIds.length === 0)
+              ? { includeMentionedOpenIds: policy.includeMentionedOpenIds, matchMode: 'all' as const }
+              : {}),
+          },
         } },
       },
     },

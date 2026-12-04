@@ -10,9 +10,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { emitHookEventMock } = vi.hoisted(() => ({
-  emitHookEventMock: vi.fn(),
-}));
+const emitHookEventMock = vi.fn();
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
@@ -70,6 +68,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),
 }));
@@ -250,24 +249,47 @@ describe('type_ahead_queued tracking', () => {
     const worker = makeFakeWorker();
     const ds = makeDs(worker);
     __testOnly_setupWorkerHandlers(ds, worker);
-    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_2' });
-    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_3' });
-    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_2' });
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_2', writeId: 'write-2' });
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_3', writeId: 'write-3' });
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_2', writeId: 'write-2' });
     await flush();
     expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_2', 'om_turn_3']);
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId: 'om_turn_2', writeId: 'write-2', delivery: { channel: 'rpc', steer: false },
+    });
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId: 'om_turn_3', writeId: 'write-3', delivery: { channel: 'adapter-write' },
+    });
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId: 'om_missing', writeId: 'write-missing', delivery: { channel: 'adapter-write' },
+    });
+    await flush();
+    expect(ds.typeAheadDeliveryByTurnId).toEqual(new Map([
+      ['om_turn_2', { channel: 'rpc', steer: false }],
+      ['om_turn_3', { channel: 'adapter-write' }],
+    ]));
 
     ds.worker = makeFakeWorker();
-    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_4' });
+    worker.emit('message', { type: 'type_ahead_queued', turnId: 'om_turn_4', writeId: 'write-4' });
+    worker.emit('message', {
+      type: 'type_ahead_delivered', turnId: 'om_turn_2', writeId: 'write-2', delivery: { channel: 'rpc', steer: true },
+    });
     worker.emit('message', { type: 'type_ahead_turn_dropped', turnId: 'om_turn_2' });
     worker.emit('message', { type: 'type_ahead_queue_snapshot', turnIds: [] });
     await flush();
     expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_2', 'om_turn_3']);
+    expect(ds.typeAheadDeliveryByTurnId).toEqual(new Map([
+      ['om_turn_2', { channel: 'rpc', steer: false }],
+      ['om_turn_3', { channel: 'adapter-write' }],
+    ]));
 
     ds.worker = worker;
     worker.emit('message', { type: 'type_ahead_queue_snapshot', turnIds: ['om_turn_3', 'om_turn_5'] });
     worker.emit('message', { type: 'type_ahead_turn_dropped', turnId: 'om_turn_3' });
     await flush();
     expect(ds.typeAheadPromptTurnIds).toEqual(['om_turn_5']);
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    expect(ds.typeAheadWriteIdByTurnId).toBeUndefined();
 
     worker.emit('message', { type: 'capture_identity', revision: 1, turnId: 'om_turn_5' });
     await flush();

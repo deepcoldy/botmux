@@ -60,6 +60,8 @@ export interface BuildInsightTurnPromptOptions {
   severity?: InsightSeverity;
   tag?: SafeSpanTag;
   turnIndexes?: number[];
+  /** Select actual turn activity and optionally include preceding context for this interval. */
+  activityWindow?: { from: number; to: number; contextTurns: number };
 }
 
 const DEFAULT_MAX_SPANS = 500;
@@ -1121,7 +1123,18 @@ export function buildSafeInsightConversation(
   const resolved = resolveAndParseForPrompt(q, 400);
   if ('error' in resolved) return conversationUnavailable(q, offset, limit, resolved.error);
   const turnTimeline = buildDetailTimelineFromParsed(resolved.parsed, DEFAULT_SLOW_THRESHOLD_MS);
-  const all = filterConversationMessages(buildConversationProjection(turnTimeline), opts);
+  let all = filterConversationMessages(buildConversationProjection(turnTimeline), opts);
+  if (opts.activityWindow) {
+    const { from, to, contextTurns } = opts.activityWindow;
+    const activity = resolved.parsed.turnActivityMs ?? [];
+    const today = new Set(activity.flatMap((at, turn) => at !== undefined && at >= from && at <= to ? [turn] : []));
+    const first = today.values().next().value ?? Infinity;
+    const context = new Set(contextTurns > 0
+      ? activity.flatMap((at, turn) => at !== undefined && at < from && turn < first ? [turn] : []).slice(-contextTurns)
+      : []);
+    all = today.size ? all.filter(m => today.has(m.turnIndex) || context.has(m.turnIndex))
+      .map(m => ({ ...m, turnAtMs: activity[m.turnIndex] })) : [];
+  }
   const messages = all.slice(offset, offset + limit);
   const nextOffset = offset + messages.length;
   const hasMore = nextOffset < all.length;

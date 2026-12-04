@@ -165,7 +165,8 @@ function parseControl(
     throw new Error(`durable primary Session ${recordSessionKey} has an invalid control commit`);
   }
   const action = raw.action;
-  if (action !== 'close' && action !== 'resume' && action !== 'toggle_display') {
+  if (action !== 'close' && action !== 'resume' && action !== 'toggle_display'
+      && action !== 'handoff' && action !== 'terminalize_orphan') {
     throw new Error(`durable primary Session ${recordSessionKey} has an invalid control action`);
   }
   const result = raw.result;
@@ -477,6 +478,191 @@ export async function commitDurableLarkSessionControl(input: {
   return { kind: 'committed', lease: written.lease, record: written.record };
 }
 
+class DurableRemoteSnapshotNotApplicable extends Error {}
+
+export type DurableLarkRemoteSnapshotResult =
+  | { kind: 'committed'; record: DurableSessionRecord }
+  | { kind: 'unchanged'; record: DurableSessionRecord }
+  | { kind: 'not_applicable'; reason: string }
+  | Exclude<DurableSessionFacadeWriteResult, { kind: 'written' | 'unchanged' }>;
+
+/**
+ * Commit this owner's remote backend lineage (`remoteBackendState`,
+ * `remoteRunnerUsage`, `openTodos`, and `activeTurnOwners`) to the canonical
+ * record before the route lease is released or handed off. Worker lineage
+ * reports only reach the replica-local store; turn admissions and lifecycle
+ * controls are the only canonical writers, so whoever takes the Session over
+ * next would otherwise resume from a lagging generation. Every other canonical
+ * field is preserved, and the lineage never moves backwards.
+ */
+export async function commitDurableLarkRemoteSnapshot(input: {
+  facade: DurableSessionFacade;
+  session: Session;
+}): Promise<DurableLarkRemoteSnapshotResult> {
+  if (input.session.status !== 'active') {
+    return { kind: 'not_applicable', reason: 'local Session is not active' };
+  }
+  const identity = primarySessionIdentity(input.session);
+  const local = cloneSession(input.session) as unknown as Session;
+  let written: DurableSessionFacadeWriteResult;
+  try {
+    written = await input.facade.writeExactFromCurrent(identity.sessionKey, current => {
+      if (!current) throw new DurableRemoteSnapshotNotApplicable('canonical Session is missing');
+      const parsed = parseDurablePrimarySessionRecord(current);
+      if (parsed.session.sessionId !== input.session.sessionId) {
+        throw new DurableRemoteSnapshotNotApplicable('canonical Session was replaced');
+      }
+      if (parsed.session.status !== 'active') {
+        throw new DurableRemoteSnapshotNotApplicable('canonical Session is not active');
+      }
+      const prior = parsed.session.remoteBackendState?.generation;
+      const next = local.remoteBackendState?.generation;
+      if (typeof prior === 'number' && (typeof next !== 'number' || next < prior)) {
+        throw new DurableRemoteSnapshotNotApplicable('local remote lineage is behind the canonical record');
+      }
+      const session: Session = { ...preserveContractCheckpoint(parsed.session, parsed.session) };
+      if (local.remoteBackendState) session.remoteBackendState = local.remoteBackendState;
+      if (local.remoteRunnerUsage) session.remoteRunnerUsage = local.remoteRunnerUsage;
+      else delete session.remoteRunnerUsage;
+      if (local.openTodos) session.openTodos = local.openTodos;
+      else delete session.openTodos;
+      const canonicalFailed = parsed.session.lastFailedTurn;
+      const localFailed = local.lastFailedTurn;
+      if (localFailed?.recoveredRemoteTurn) {
+        session.lastFailedTurn = localFailed;
+      } else if (canonicalFailed?.recoveredRemoteTurn) {
+        // Propagate resolution of the exact recovered failure too, not only its
+        // original assertion. A missing local record or a newer/same record from
+        // the authoritative owner clears the stale stranded marker; an older,
+        // unrelated local record cannot overwrite newer canonical evidence.
+        const sameRecord = !!localFailed
+          && localFailed.turnId === canonicalFailed.turnId
+          && localFailed.failedAt === canonicalFailed.failedAt;
+        const localIsNewer = !!localFailed
+          && Date.parse(localFailed.failedAt) >= Date.parse(canonicalFailed.failedAt);
+        if (!localFailed || sameRecord || localIsNewer) {
+          if (localFailed) session.lastFailedTurn = localFailed;
+          else delete session.lastFailedTurn;
+        }
+      }
+      if (local.activeTurnOwners !== undefined) {
+        // The detached owner has the authoritative bounded list once it has
+        // observed the ledger. Replacement, rather than union, removes terminal
+        // turns; undefined preserves data from a mixed-version previous owner.
+        if (local.activeTurnOwners.length > 0) session.activeTurnOwners = local.activeTurnOwners;
+        else delete session.activeTurnOwners;
+      }
+      const projection: DurablePrimarySessionProjection = {
+        version: DURABLE_PRIMARY_SESSION_VERSION,
+        type: 'botmux.session.primary',
+        session: session as unknown as DurableJson,
+        admission: parsed.admission,
+        admissions: parsed.admissions,
+        ...(parsed.controls.length > 0
+          ? { control: parsed.controls[parsed.controls.length - 1], controls: parsed.controls }
+          : {}),
+      };
+      return projection as unknown as DurableJson;
+    });
+  } catch (error) {
+    if (error instanceof DurableRemoteSnapshotNotApplicable) {
+      return { kind: 'not_applicable', reason: error.message };
+    }
+    throw error;
+  }
+  if (written.kind === 'written') return { kind: 'committed', record: written.record };
+  if (written.kind === 'unchanged') return { kind: 'unchanged', record: written.record };
+  return written;
+}
+
+/** The canonical record no longer describes the Session this replica closed. */
+class DurableBackgroundCloseNotApplicable extends Error {}
+
+export type DurableLarkBackgroundCloseResult =
+  | { kind: 'committed'; record: DurableSessionRecord }
+  | { kind: 'not_applicable'; reason: string }
+  | Exclude<DurableSessionFacadeWriteResult, { kind: 'written' | 'unchanged' }>;
+
+/**
+ * Commit a close that happened without a lifecycle control (group idle,
+ * message-listener completion, withdraw auto-close, etc.). Synchronizes the
+ * canonical record through the Session lease so the next message in the topic
+ * does not attempt to take over a runtime that has already closed.
+ */
+export async function commitDurableLarkBackgroundClose(input: {
+  facade: DurableSessionFacade;
+  session: Session;
+  reason: string;
+}): Promise<DurableLarkBackgroundCloseResult> {
+  if (input.session.status !== 'closed') {
+    return { kind: 'not_applicable', reason: 'local Session is not closed' };
+  }
+  const identity = primarySessionIdentity(input.session);
+  const closedAt = input.session.closedAt ?? new Date().toISOString();
+  const control: DurablePrimarySessionControl = {
+    version: 1,
+    type: 'botmux.lark.session-control-commit',
+    operationId: boundedText(
+      ['trusted-host.background-close', identity.larkAppId, input.session.sessionId, closedAt].join(':'),
+      'durable background close operationId',
+      1_024,
+    ),
+    larkAppId: identity.larkAppId,
+    action: 'close',
+    sessionId: input.session.sessionId,
+    operatorOpenId: 'trusted-host',
+    cardMessageId: 'none',
+    source: 'trusted-host',
+    result: {
+      version: 1,
+      type: 'botmux.lark.session-control-result',
+      action: 'close',
+      sessionId: input.session.sessionId,
+      status: 'closed',
+      reason: boundedText(input.reason, 'durable background close reason', 256),
+    },
+  };
+  const snapshot = cloneSession(input.session) as unknown as Session;
+  let written: DurableSessionFacadeWriteResult;
+  try {
+    written = await input.facade.writeExactFromCurrent(identity.sessionKey, current => {
+      if (!current) throw new DurableBackgroundCloseNotApplicable('canonical Session is missing');
+      const parsed = parseDurablePrimarySessionRecord(current);
+      if (parsed.session.sessionId !== input.session.sessionId) {
+        throw new DurableBackgroundCloseNotApplicable('canonical Session was replaced');
+      }
+      if (parsed.session.status !== 'active') {
+        throw new DurableBackgroundCloseNotApplicable('canonical Session is already closed');
+      }
+      const next: DurablePrimarySessionProjection = {
+        version: DURABLE_PRIMARY_SESSION_VERSION,
+        type: 'botmux.session.primary',
+        session: cloneSession(preserveContractCheckpoint(parsed.session, snapshot)),
+        admission: parsed.admission,
+        admissions: parsed.admissions,
+        control,
+        controls: [...parsed.controls, control].slice(-DURABLE_PRIMARY_CONTROL_LIMIT),
+      };
+      return next as unknown as DurableJson;
+    });
+  } catch (error) {
+    if (error instanceof DurableBackgroundCloseNotApplicable) {
+      if (error.message === 'canonical Session is missing'
+          || error.message === 'canonical Session is already closed'
+          || error.message === 'canonical Session was replaced') {
+        await input.facade.releaseLease(identity.sessionKey).catch(() => undefined);
+      }
+      return { kind: 'not_applicable', reason: error.message };
+    }
+    throw error;
+  }
+  if (written.kind === 'written' || written.kind === 'unchanged') {
+    await input.facade.releaseLease(identity.sessionKey).catch(() => undefined);
+    return { kind: 'committed', record: written.record };
+  }
+  return written;
+}
+
 /**
  * Save pre-admission Session state under the existing active canonical identity.
  * This never admits the pending message or creates an input-acceptance receipt.
@@ -545,6 +731,9 @@ export async function admitDurableLarkSession(input: {
   facade: DurableSessionFacade;
   message: DurableLarkMessageClaim;
   session: Session;
+  /** Scheduled/output paths may replace a foreign closed row only with exact
+   * predecessor proof; revalidated inside this final fenced CAS builder. */
+  requireProvenSuccessor?: boolean;
 }): Promise<DurableLarkSessionAdmissionResult> {
   const confirmation = input.session.codexEffortTaskConfirmations?.find(item => item.messageId === input.message.messageId);
   const snapshot = confirmation ? { ...input.session, codexEffortTaskConfirmations:
@@ -553,7 +742,16 @@ export async function admitDurableLarkSession(input: {
   const next = projection.value as unknown as DurablePrimarySessionProjection;
   const written = await input.facade.writeExactFromCurrent(
     projection.sessionKey,
-    current => mergePrimaryProjection(current, next),
+    current => {
+      if (input.requireProvenSuccessor && current) {
+        const currentSession = parseDurablePrimarySessionRecord(current).session;
+        if (currentSession.sessionId !== snapshot.sessionId
+            && successorPrimarySessionValue(current, snapshot) === undefined) {
+          throw new Error('durable output cannot replace a foreign Session without exact predecessor proof');
+        }
+      }
+      return mergePrimaryProjection(current, next);
+    },
   );
   if (written.kind !== 'written' && written.kind !== 'unchanged') return written;
   if (written.coalescedCount !== 1) {

@@ -110,7 +110,26 @@ export interface TranscriptEvent {
     commandMode?: string;
     /** A peer Agent report is internal context, not a newly submitted prompt. */
     origin?: { kind?: string };
+    /** Hook event / name for hook_* attachments (e.g. `Stop`, `PostToolUse`). */
+    hookEvent?: string;
+    hookName?: string;
+    /** Content array/text carried by `hook_additional_context` / `hook_error_during_execution`. */
+    content?: unknown;
+    /** Blocking payload carried by `hook_blocking_error`. */
+    blockingError?: unknown;
+    /** Stop reason carried by `hook_stopped_continuation`. */
+    message?: string;
   };
+  /** Present on `type:"system", subtype:"stop_hook_summary"` records. */
+  hookErrors?: unknown;
+  /** Indices in `hookErrors` produced by non-blocking hook failures (Claude Code ≥2.1.332). */
+  failedHookErrorIndexes?: unknown;
+  /** Additional contexts returned by Stop hooks (triggers continuation when non-empty). */
+  hookAdditionalContext?: unknown;
+  /** True when a Stop hook returned `{"continue":false}` and halted continuation. */
+  preventedContinuation?: boolean;
+  /** Stop reason reported by `stop_hook_summary`. */
+  stopReason?: string;
   /** Present on `type:"system"` model-switch records (see
    *  {@link parseClaudeModelFallbackEvent}). `scope:"local"` marks a sub-agent /
    *  side-question fallback that leaves the main session model untouched. */
@@ -1225,16 +1244,42 @@ export class BackgroundTaskTracker {
   /** Launches stamped earlier than this belong to a CLI process that is gone. */
   private liveSinceMs = 0;
   private mainTurnOpen = false;
+  /** Authoritative turn boundary (turn_duration / interrupt / worker final)
+   *  seen for the current segment. The provisional assistant end_turn does
+   *  not set it, so the empty-output nudge can still reopen the main turn in
+   *  the nudge-only window; a late nudge after a duration must not. */
+  private mainTurnAuthoritativelyClosed = false;
 
   observe(ev: TranscriptEvent): void {
     if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
-    if (isClaudeUserInterruptEvent(ev)) {
+    if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       this.mainTurnOpen = false;
+      this.mainTurnAuthoritativelyClosed = true;
       return;
     }
-    if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)) this.mainTurnOpen = true;
-    else if (isClaudeTurnTerminalEvent(ev)) this.mainTurnOpen = false;
-    else if (hasTranscriptRole(ev, 'assistant')) this.mainTurnOpen = true;
+    if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)) {
+      this.mainTurnOpen = true;
+      this.mainTurnAuthoritativelyClosed = false;
+    } else if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      this.mainTurnOpen = true;
+    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
+      // Reopen only from a provisional end_turn. After an authoritative
+      // turn_duration with no intervening provisional end a late nudge is
+      // replayed/late and must not clear backgroundWait; a tail orphan with
+      // no boundary in window keeps the flag false and stays open.
+      if (!this.mainTurnAuthoritativelyClosed) this.mainTurnOpen = true;
+    } else if (isClaudeTurnTerminalEvent(ev)) {
+      this.mainTurnOpen = false;
+      if (isClaudeTurnDurationEvent(ev)) {
+        this.mainTurnAuthoritativelyClosed = true;
+      } else {
+        // Provisional assistant end_turn: the nudge's reopen anchor, and a
+        // fresh segment after an older duration in a multi-turn / tail scan.
+        this.mainTurnAuthoritativelyClosed = false;
+      }
+    } else if (hasTranscriptRole(ev, 'assistant')) {
+      this.mainTurnOpen = true;
+    }
     if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev)) {
       this.promptSeq++;
       return;
@@ -1355,6 +1400,7 @@ export class BackgroundTaskTracker {
    *  transcript: input the worker is submitting, or another CLI's turn records. */
   noteMainTurn(open: boolean): void {
     this.mainTurnOpen = open;
+    this.mainTurnAuthoritativelyClosed = !open;
   }
 
   /** Background tasks still running after the main turn has ended; 0 while
@@ -1383,6 +1429,7 @@ export class BackgroundTaskTracker {
     this.promptSeq = 0;
     this.liveSinceMs = liveSinceMs;
     this.mainTurnOpen = false;
+    this.mainTurnAuthoritativelyClosed = false;
   }
 }
 
@@ -1790,15 +1837,29 @@ export function trailingAssistantText(
     if (events[i]?.uuid === lastUuid) { end = i; break; }
   }
   if (end === -1) return '';
-  // The turn must actually END in text: if an assistant tool_use line follows
-  // the last text event (before any real next-turn user message), the turn
-  // closed mid-tooling — there is no final answer to fall back with.
+  // The turn must actually END in text: if an assistant tool_use line or an
+  // un-halted Stop-hook continuation follows the last text event (before the
+  // turn's duration marker or any next-turn boundary), there is no final answer
+  // to fall back with — never leak a draft that a Stop hook already rejected.
+  const lastIsProvisionalTerminal = isClaudeTurnTerminalEvent(events[end]!);
+  let stopHookContinued = false;
   for (let i = end + 1; i < events.length; i++) {
     const ev = events[i];
     if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) continue;
+    if (isClaudeTurnDurationEvent(ev)
+      || isMeaningfulQueuedCommand(ev)
+      || isScheduledTurnStartEvent(ev)) break;
+    if (hasTranscriptRole(ev, 'user')
+      && (isMeaningfulUserEvent(ev) || isClaudeUserInterruptEvent(ev) || isSyntheticUserPrefixEvent(ev))) break;
     if (hasTranscriptRole(ev, 'assistant') && hasToolUseBlock(ev)) return '';
-    if (hasTranscriptRole(ev, 'user') && (isMeaningfulUserEvent(ev) || isClaudeUserInterruptEvent(ev))) break;
+    if (isClaudeStopHookStoppedContinuationEvent(ev)) {
+      stopHookContinued = false;
+    } else if (isClaudeStopHookContinuationEvent(ev)
+      || (lastIsProvisionalTerminal && isMainThreadApiRequestEvent(ev))) {
+      stopHookContinued = true;
+    }
   }
+  if (stopHookContinued) return '';
   const { run, boundary } = collectTrailingTextRun(events, end, uuids);
   const trailing = joinAssistantText(run);
   if (!opts.isHousekeepingToolUse || !trailing || opts.endsWithSentinel?.(trailing)) return trailing;
@@ -1930,11 +1991,17 @@ function collectTrailingTextRun(
   uuids: ReadonlySet<string>,
 ): { run: TranscriptEvent[]; boundary: number } {
   const run: TranscriptEvent[] = [];
+  let sawApiRequest = false;
   for (let i = end; i >= 0; i--) {
     const ev = events[i];
     if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) continue;
+    if (isMainThreadApiRequestEvent(ev)) {
+      sawApiRequest = true;
+      continue;
+    }
     if (hasTranscriptRole(ev, 'assistant')) {
       if (hasToolUseBlock(ev)) return { run, boundary: i };
+      if (sawApiRequest && isClaudeTurnTerminalEvent(ev)) return { run, boundary: i };
       if (ev.uuid && uuids.has(ev.uuid)) { run.unshift(ev); continue; }
       // Thinking-only / non-turn assistant lines: cross unless they belong to
       // a DIFFERENT turn's visible text (then we've walked past our turn).
@@ -1942,6 +2009,7 @@ function collectTrailingTextRun(
       continue;
     }
     if (hasTranscriptRole(ev, 'user')) return { run, boundary: i };
+    if (isClaudeStopHookContinuationEvent(ev) || isClaudeStopHookSummaryEvent(ev)) return { run, boundary: i };
     // system / attachment / meta lines (last-prompt, ai-title, …): cross.
   }
   return { run, boundary: -1 };
@@ -1980,6 +2048,7 @@ function textBeforeHousekeeping(
       for (const block of content) toolResultIds.push(block.tool_use_id);
       continue;
     }
+    if (isClaudeStopHookContinuationEvent(ev) || isClaudeStopHookSummaryEvent(ev)) return '';
   }
   if (i < 0 || toolUseIds.size === 0) return '';
   if (!toolResultIds.every(id => typeof id === 'string' && toolUseIds.has(id))) return '';
@@ -2068,6 +2137,27 @@ export function isClaudeUserInterruptEvent(ev: TranscriptEvent | null | undefine
   return false;
 }
 
+/** Exact standalone nudge Claude Code (>= 2.1.212) injects when an assistant
+ *  turn ends with no user-visible text (thinking-only / empty content plus
+ *  `stop_reason: "end_turn"`): the CLI appends this user record and immediately
+ *  continues the same model turn so a visible response is produced. Some builds
+ *  persist the record with `isMeta: true`; others write it as a plain user
+ *  record, so the predicate deliberately does not gate on the flag.
+ *
+ *  Matching is anchored to the WHOLE trimmed text: a human message that quotes,
+ *  translates, or discusses this sentence inside longer prose must never match. */
+const CLAUDE_EMPTY_OUTPUT_CONTINUATION_TEXT_RE =
+  /^\[Your previous response had no visible output\. Please continue and produce a user-visible response\.]$/;
+
+export function isClaudeEmptyOutputContinuationEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) return false;
+  if (!hasTranscriptRole(ev, 'user') || (ev as any).isSidechain === true) return false;
+  if ((ev as any).isCompactSummary === true) return false;
+  const content = ev!.message?.content;
+  if (isPureToolResultUserEvent(content)) return false;
+  return CLAUDE_EMPTY_OUTPUT_CONTINUATION_TEXT_RE.test(stringifyUserContent(content).trim());
+}
+
 /** True when a user-role event carries a Claude synthetic/command prefix
  *  (`<command-name>`, `<local-command-*>`, `<task-notification>`, …). */
 export function isSyntheticUserPrefixEvent(ev: TranscriptEvent | null | undefined): boolean {
@@ -2114,6 +2204,115 @@ export function isMainThreadApiRequestEvent(ev: TranscriptEvent | null | undefin
     && ev.querySource === MAIN_THREAD_QUERY_SOURCE;
 }
 
+const CLAUDE_STOP_HOOK_FEEDBACK_RE = /^(?:Stop|TaskCompleted|TeammateIdle) hook feedback:(?:\s|$)/;
+const CLAUDE_STOP_HOOK_EVENTS = new Set(['Stop', 'TaskCompleted', 'TeammateIdle']);
+
+function matchesStopHookEventName(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (CLAUDE_STOP_HOOK_EVENTS.has(value)) return true;
+  const colonIdx = value.indexOf(':');
+  return colonIdx > 0 && CLAUDE_STOP_HOOK_EVENTS.has(value.slice(0, colonIdx));
+}
+
+function isClaudeStopHookSummaryEvent(ev: TranscriptEvent | null | undefined): boolean {
+  return !!ev && typeof ev === 'object' && ev.isSidechain !== true
+    && ev.type === 'system' && ev.subtype === 'stop_hook_summary';
+}
+
+/** True when a main-thread `role:'user'` record is Claude Code's internal Stop-
+ *  family hook feedback (`isMeta:true`, `"Stop hook feedback:\n..."` etc.)
+ *  written when a Stop hook returns `{"decision":"block","reason":"..."}` or
+ *  exits with blocking code 2. Requiring `isMeta === true` ensures human prompts
+ *  that literally mention "Stop hook feedback:" are never swallowed. */
+export function isClaudeStopHookFeedbackEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return false;
+  if (!hasTranscriptRole(ev, 'user') || ev.isMeta !== true || ev.isCompactSummary === true) return false;
+  if (isPureToolResultUserEvent(ev.message?.content)) return false;
+  const text = stringifyUserContent(ev.message?.content).trimStart();
+  return CLAUDE_STOP_HOOK_FEEDBACK_RE.test(text);
+}
+
+/** True when a main-thread `type:'attachment'` record carries a Stop-family
+ *  continuation trigger (`hook_blocking_error` for Stop/TaskCompleted/TeammateIdle,
+ *  or non-empty `hook_additional_context` for Stop). */
+export function isClaudeStopHookContinuationAttachment(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || ev.isSidechain === true || ev.type !== 'attachment') return false;
+  const att = ev.attachment;
+  if (!att || typeof att !== 'object') return false;
+  if (att.type === 'hook_blocking_error') {
+    return matchesStopHookEventName(att.hookEvent) || matchesStopHookEventName(att.hookName);
+  }
+  const isStopHook = att.hookEvent === 'Stop'
+    || (att.hookEvent === undefined && (att.hookName === 'Stop' || (typeof att.hookName === 'string' && att.hookName.startsWith('Stop:'))));
+  if (att.type === 'hook_additional_context' && isStopHook) {
+    if (Array.isArray(att.content)) {
+      return att.content.some(item => typeof item === 'string' && item.trim().length > 0);
+    }
+    return typeof att.content === 'string' && att.content.trim().length > 0;
+  }
+  return false;
+}
+
+/** True when a main-thread `type:'attachment'` record reports a non-blocking
+ *  Stop-family hook failure (exit code != 0 and != 2, or execution error).
+ *  These populate `stop_hook_summary.hookErrors` without continuing the turn. */
+export function isClaudeStopHookNonBlockingErrorAttachment(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || ev.isSidechain === true || ev.type !== 'attachment') return false;
+  const att = ev.attachment;
+  if (!att || typeof att !== 'object') return false;
+  if (att.type !== 'hook_non_blocking_error' && att.type !== 'hook_error_during_execution') return false;
+  return matchesStopHookEventName(att.hookEvent) || matchesStopHookEventName(att.hookName);
+}
+
+/** True when a main-thread `system/stop_hook_summary` deterministically proves
+ *  that a Stop hook forced same-turn model continuation (`preventedContinuation`
+ *  is not true).
+ *
+ *  - Non-empty `hookAdditionalContext` always triggers continuation.
+ *  - When `failedHookErrorIndexes` is present (Claude Code ≥2.1.332), any index
+ *    in `hookErrors` outside `failedHookErrorIndexes` is a blocking hook error.
+ *  - On older builds lacking `failedHookErrorIndexes`, `hookErrors` mixes
+ *    non-blocking exit-1/127 stderr with blocking reasons, so this predicate
+ *    stays fail-closed (blocking hooks on those builds already emit `Stop hook
+ *    feedback:`, `hook_blocking_error`, and/or a main-thread `api-request`). */
+export function isClaudeStopHookBlockingSummary(
+  ev: TranscriptEvent | null | undefined,
+): boolean {
+  if (!isClaudeStopHookSummaryEvent(ev)) return false;
+  if (ev!.preventedContinuation === true) return false;
+  if (Array.isArray(ev!.hookAdditionalContext)
+    && ev!.hookAdditionalContext.some(item => typeof item === 'string' && item.trim().length > 0)) {
+    return true;
+  }
+  if (!Array.isArray(ev!.hookErrors) || ev!.hookErrors.length === 0) return false;
+  if (!Array.isArray(ev!.failedHookErrorIndexes)) return false;
+  const failed = new Set(ev!.failedHookErrorIndexes.filter((n): n is number => typeof n === 'number'));
+  return ev!.hookErrors.some((item, idx) => !failed.has(idx) && typeof item === 'string' && item.trim().length > 0);
+}
+
+/** True when a main-thread record deterministically proves a Stop-family hook
+ *  blocked turn completion and triggered same-turn continuation. */
+export function isClaudeStopHookContinuationEvent(ev: TranscriptEvent | null | undefined): boolean {
+  return isClaudeStopHookFeedbackEvent(ev)
+    || isClaudeStopHookContinuationAttachment(ev)
+    || isClaudeStopHookBlockingSummary(ev);
+}
+
+/** True when a main-thread Stop-family hook record explicitly halted
+ *  continuation (`attachment(hook_stopped_continuation)` or
+ *  `system/stop_hook_summary` with `preventedContinuation: true`). Overrides
+ *  any earlier blocking hook in the same Stop-hook batch so the turn settles. */
+export function isClaudeStopHookStoppedContinuationEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || ev.isSidechain === true) return false;
+  if (ev.type === 'attachment') {
+    const att = ev.attachment;
+    return !!att && typeof att === 'object'
+      && att.type === 'hook_stopped_continuation'
+      && (matchesStopHookEventName(att.hookEvent) || matchesStopHookEventName(att.hookName));
+  }
+  return isClaudeStopHookSummaryEvent(ev) && ev.preventedContinuation === true;
+}
+
 /** True when a non-sidechain `type:"attachment"` record is intra-turn machinery
  *  (e.g. inactivity reminders, `hook_additional_context`, `edited_text_file`,
  *  mid-turn absorbed `queued_command`, or absorbed `task-notification`) rather
@@ -2142,6 +2341,11 @@ export function isMeaningfulUserEvent(ev: TranscriptEvent | null | undefined): b
   const content = ev!.message?.content;
   if (isPureToolResultUserEvent(content)) return false;
   if (isClaudeUserInterruptEvent(ev)) return false;
+  // Claude Code's built-in empty-output auto-continuation nudge is intra-turn
+  // machinery (exact standalone sentence, see
+  // isClaudeEmptyOutputContinuationEvent), not a human prompt — including on
+  // builds that persist it without `isMeta`.
+  if (isClaudeEmptyOutputContinuationEvent(ev)) return false;
   const text = normaliseForFingerprint(stringifyUserContent(content));
   if (text.length === 0) return false;
   if (SYNTHETIC_USER_PREFIXES.some(p => text.startsWith(p))) return false;

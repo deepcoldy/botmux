@@ -14,6 +14,7 @@ import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { TraexAutoModelController, TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS } from '../src/services/traex-auto-model.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { InflightInputTracker } from '../src/core/inflight-input-tracker.js';
+import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { isRemoteBackendType } from '../src/core/persistent-backend.js';
 import { createHash } from 'node:crypto';
 import { addTurnNotice } from '../src/services/ordinary-recovery-notice.js';
@@ -254,7 +255,7 @@ describe('independent continuation follow-up adversarial probes', () => {
       expect(database.prepare('SELECT payload FROM notices WHERE id=1').get()).toBeDefined();
     });
     state.hostEnv.enqueueContinuationFailureNotice = loadWorkerPoolFunction('enqueueContinuationFailureNotice', {
-      createHash, addTurnNotice, resumeTurnNotices: resume,
+      createHash, addTurnNotice, resumeTurnNotices: resume, isSilentScheduledTurn,
       sessionStore: { updateSession: (session: unknown) =>
         database.prepare('INSERT OR REPLACE INTO notices VALUES (1,?)').run(JSON.stringify(session)) },
     });

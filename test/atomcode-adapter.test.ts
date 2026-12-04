@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -51,7 +52,7 @@ describe('AtomCode CLI adapter', () => {
       env: { ATOMCODE_HOME: dataDir },
     });
 
-    expect(args[args.indexOf('--atomcode-bin') + 1]).toBe(realpathSync('/bin/true'));
+    expect(args[args.indexOf('--atomcode-bin') + 1]).toBe('/bin/true');
     expect(args[args.indexOf('--data-dir') + 1]).toBe(realpathSync(dataDir));
     expect(args[args.indexOf('--cwd') + 1]).toBe(dir);
     expect(args[args.indexOf('--native-session-id') + 1]).toBe('acp-uuid-1');
@@ -61,7 +62,32 @@ describe('AtomCode CLI adapter', () => {
     expect(args[args.indexOf('--turn-timeout-ms') + 1]).toBe('120000');
     expect(adapter.authPaths).toEqual([realpathSync(dataDir)]);
     expect(adapter.skillsDir).toBe(join(realpathSync(dataDir), 'skills'));
+    expect(adapter.mcpGateway).toEqual({
+      configPath: join(realpathSync(dataDir), 'mcp.json'),
+      format: 'atomcode-json',
+    });
     expect(adapter.sandboxExtraExecPaths?.()).toHaveLength(1);
+  });
+
+  it('resolves mcpGateway configPath dynamically from ATOMCODE_HOME before buildArgs pins it', () => {
+    const dir = makeTempDir();
+    const first = join(dir, 'first-atomcode');
+    const second = join(dir, 'second-atomcode');
+    vi.stubEnv('ATOMCODE_HOME', first);
+    const adapter = createAtomcodeAdapter('/bin/true');
+    expect(adapter.mcpGateway).toEqual({
+      configPath: join(first, 'mcp.json'),
+      format: 'atomcode-json',
+    });
+    vi.stubEnv('ATOMCODE_HOME', second);
+    expect(adapter.mcpGateway?.configPath).toBe(join(second, 'mcp.json'));
+
+    // A throwing buildArgs() clears any previously pinned dataDir instead of leaving stale state.
+    adapter.buildArgs({ sessionId: 's1', resume: false, env: { ATOMCODE_HOME: first } });
+    expect(adapter.mcpGateway?.configPath).toBe(join(realpathSync(first), 'mcp.json'));
+    expect(() => adapter.buildArgs({ sessionId: 's2', resume: true, resumeSessionId: 'acp-1', forkSession: true }))
+      .toThrow(/does not support session forks/);
+    expect(adapter.mcpGateway?.configPath).toBe(join(second, 'mcp.json'));
   });
 
   it('applies envUnset to inherited ATOMCODE_HOME before the explicit env overlay', () => {
@@ -156,13 +182,20 @@ describe('AtomCode CLI adapter', () => {
 [models.fast]
 account = "a"
 model = "m-fast"
+context_window = 262144
+reasoning_effort = "high"
 
 [providers.smart]
 type = "openai"
 model = "m-smart"
+context_window = 512000
 `);
     const adapter = createAtomcodeAdapter('/bin/true');
     expect(await adapter.detectModels?.({ env: { ATOMCODE_HOME: dir } })).toEqual(['fast', 'smart']);
+    expect(await adapter.detectModelCapabilities?.({ env: { ATOMCODE_HOME: dir } })).toEqual([
+      { slug: 'fast', serviceTiers: [], reasoningEfforts: ['high', 'max'], contextWindow: 262144, defaultReasoningEffort: 'high' },
+      { slug: 'smart', serviceTiers: [], reasoningEfforts: ['high', 'max'], contextWindow: 512000 },
+    ]);
 
     const writes: string[] = [];
     const pty = { write: vi.fn((chunk: string) => { writes.push(chunk); return true; }) };
@@ -177,5 +210,20 @@ model = "m-smart"
       replyTurnId: 't-1',
       replyDispatchAttempt: 2,
     });
+  });
+
+  it('probes the native atomcode binary via versionCommand instead of process.execPath', () => {
+    const dir = makeTempDir();
+    const fakeBin = join(dir, 'fake-atomcode');
+    const linkBin = join(dir, 'atomcode-link');
+    writeFileSync(fakeBin, '#!/bin/sh\necho "atomcode 5.2.9 (test-build)"\n', { mode: 0o700 });
+    symlinkSync(fakeBin, linkBin);
+
+    const adapter = createAtomcodeAdapter(linkBin);
+    expect(adapter.resolvedBin).toBe(process.execPath);
+    const cmd = adapter.versionCommand?.();
+    expect(cmd).toEqual({ bin: linkBin, args: ['--version'] });
+    const raw = execFileSync(cmd!.bin, cmd!.args, { encoding: 'utf8', timeout: 5_000 }).trim();
+    expect(raw.replace(/^[^0-9]*/, '')).toBe('5.2.9 (test-build)');
   });
 });
