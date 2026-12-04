@@ -27,7 +27,7 @@ import { readDurableProcessIdentity } from '../utils/process-identity.js';
 import { isFeedGroupSelection, setChatFeedGroup } from '../services/chat-feed-groups.js';
 import { readOncallDeploymentEnv } from '../services/oncall-deployment-config.js';
 import { loadOncallPresetOptions } from '../services/oncall-preset-options.js';
-import { loadOncallGroupTarget, readOncallGroupSettings, saveOncallGroupTarget } from '../services/oncall-group-client.js';
+import { loadOncallGroupTarget, normalizeOncallGroupTarget, readOncallDeploymentConnection, readOncallGroupSettings, saveOncallGroupTarget } from '../services/oncall-group-client.js';
 import { readOncallBusinessName, readOncallChoices } from '../services/oncall-platform.js';
 import { ModelPinBusyError, modelPinClearError } from './model-pin.js';
 import { botModelPins, clearModelPins } from './model-pin-store.js';
@@ -200,6 +200,7 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
+import { zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
 import * as backendTypeStore from '../services/backend-type-store.js';
 import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
@@ -13443,6 +13444,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     grantRequestToOwnerDm: grantPrefs.grantRequestToOwnerDm,
     trustSameOwnerBots: grantPrefs.trustSameOwnerBots,
     grantDelegateBots: grantPrefs.grantDelegateBots,
+    allowArbitraryMention: grantPrefs.allowArbitraryMention,
     scheduleCreateByTalkers: grantPrefs.scheduleCreateByTalkers,
     workflowAutoApproveHumanGates: grantPrefs.workflowAutoApproveHumanGates,
     autoApprovePermissionRequests: grantPrefs.autoApprovePermissionRequests,
@@ -13908,6 +13910,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     grantDefaultDurationMs?: unknown;
     trustSameOwnerBots?: unknown;
     grantDelegateBots?: unknown;
+    allowArbitraryMention?: unknown;
     scheduleCreateByTalkers?: unknown;
     workflowAutoApproveHumanGates?: unknown;
     autoApprovePermissionRequests?: unknown;
@@ -13922,6 +13925,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     grantDefaultDurationMs?: number | null;
     trustSameOwnerBots?: boolean;
     grantDelegateBots?: string[];
+    allowArbitraryMention?: boolean;
     scheduleCreateByTalkers?: boolean;
     workflowAutoApproveHumanGates?: boolean;
     autoApprovePermissionRequests?: boolean;
@@ -13931,6 +13935,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.p2pOpen === 'boolean') patch.p2pOpen = body.p2pOpen;
   if (typeof body.grantRequestToOwnerDm === 'boolean') patch.grantRequestToOwnerDm = body.grantRequestToOwnerDm;
   if (typeof body.trustSameOwnerBots === 'boolean') patch.trustSameOwnerBots = body.trustSameOwnerBots;
+  if (typeof body.allowArbitraryMention === 'boolean') patch.allowArbitraryMention = body.allowArbitraryMention;
   if (typeof body.scheduleCreateByTalkers === 'boolean') patch.scheduleCreateByTalkers = body.scheduleCreateByTalkers;
   if (typeof body.workflowAutoApproveHumanGates === 'boolean') patch.workflowAutoApproveHumanGates = body.workflowAutoApproveHumanGates;
   if (typeof body.autoApprovePermissionRequests === 'boolean') patch.autoApprovePermissionRequests = body.autoApprovePermissionRequests;
@@ -14483,6 +14488,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // executable). Otherwise preserve the server's locked launch configuration,
       // including wrappers that have no registered Dashboard selection key.
       selected = resolveAgentSaveSelection(entry, key, body);
+      const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
+      if (backendError) return { write: false, result: { error: backendError } };
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;
@@ -15377,7 +15384,21 @@ async function oncallTargetPresentation() {
   const deployment = readOncallDeploymentEnv();
   const settings = readOncallGroupSettings(config.session.dataDir, cachedLarkAppId);
   const secret = deployment.ONCALL_SERVICE_SECRET?.trim() ?? '';
-  const state = { ...settings, credentialActive: Boolean(secret) };
+  const state: Record<string, unknown> = { ...settings, credentialActive: Boolean(secret) };
+  const routes = (() => { try { return getBot(cachedLarkAppId).config.oncallGroup?.routes ?? []; } catch { return []; } })();
+  if (settings.connectionReady && secret && routes.length) {
+    const conn = readOncallDeploymentConnection(config.session.dataDir, cachedLarkAppId, deployment);
+    const tenantIds = [...new Set(routes.map(route => route.target.tenantId).filter(id => Number.isSafeInteger(id) && id > 0))];
+    const entries = await Promise.all(tenantIds.map(async tenantId => {
+      try {
+        const tenantName = await readOncallBusinessName(normalizeOncallGroupTarget({ ...conn, tenantId }), secret);
+        return [String(tenantId), { tenantName, connectionOk: true }] as const;
+      } catch (error) {
+        return [String(tenantId), { connectionOk: false, connectionError: error instanceof Error ? error.message : '连接校验失败' }] as const;
+      }
+    }));
+    state.routeTargets = Object.fromEntries(entries);
+  }
   if (!settings.target || !settings.connectionReady || !secret) return state;
   try {
     const tenantName = await readOncallBusinessName(loadOncallGroupTarget(config.session.dataDir, cachedLarkAppId, deployment), secret);
@@ -15410,11 +15431,26 @@ ipcRoute('POST', '/api/bot-oncall-target/choices', requireBoundBot(async (req, r
   } catch (error) { jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : '区域和分类读取失败' }); }
 }));
 
-ipcRoute('POST', '/api/bot-oncall-target/check', requireBoundBot(async (_req, res) => {
+ipcRoute('POST', '/api/bot-oncall-target/check', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{ tenantId?: unknown }>(req, res);
+  if (body === BAD_JSON) return;
   try {
     const deployment = readOncallDeploymentEnv();
-    const choices = await readOncallChoices(loadOncallGroupTarget(config.session.dataDir, cachedLarkAppId, deployment), deployment.ONCALL_SERVICE_SECRET?.trim() ?? '', '');
-    jsonRes(res, 200, { ok: true, regions: Object.keys(choices.regions), checkedAtMs: Date.now(), createPermissionVerified: false });
+    const secret = deployment.ONCALL_SERVICE_SECRET?.trim() ?? '';
+    let target;
+    if (body?.tenantId !== undefined) {
+      if (!Number.isSafeInteger(body.tenantId) || Number(body.tenantId) <= 0) {
+        return jsonRes(res, 400, { ok: false, error: '请选择有效业务线' });
+      }
+      target = normalizeOncallGroupTarget({ ...readOncallDeploymentConnection(config.session.dataDir, cachedLarkAppId, deployment), tenantId: Number(body.tenantId) });
+    } else {
+      target = loadOncallGroupTarget(config.session.dataDir, cachedLarkAppId, deployment);
+    }
+    const [choices, tenantName] = await Promise.all([
+      readOncallChoices(target, secret, ''),
+      readOncallBusinessName(target, secret).catch(() => ''),
+    ]);
+    jsonRes(res, 200, { ok: true, regions: Object.keys(choices.regions), ...(tenantName ? { tenantName } : {}), checkedAtMs: Date.now(), createPermissionVerified: false });
   } catch (error) { jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : '连接校验失败' }); }
 }));
 

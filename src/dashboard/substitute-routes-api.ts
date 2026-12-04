@@ -9,7 +9,7 @@ import { jsonRes } from './http.js';
 
 const statuses: readonly SubstituteRouteStatus[] = ['ignored', 'passed', 'opened', 'answered'];
 
-type RouteAuditBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand'>;
+type RouteAuditBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion'>;
 
 function createMessageReader(bot: RouteAuditBot) {
   const client = createDetachedLarkClient(bot);

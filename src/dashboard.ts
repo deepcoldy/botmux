@@ -376,7 +376,7 @@ import {
   enrichPacksForDashboard,
   sanitizeSkillForDashboard,
 } from './dashboard/skill-pack-response.js';
-import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
+import { createDetachedLarkClient, effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type VcMeetingAgentConfig } from './bot-registry.js';
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
   findQuotaFallbackCycles,
@@ -446,6 +446,7 @@ import { deriveCreateGroupName, selectCreateSessionTargets } from './core/sessio
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { larkHosts, normalizeBrand } from './im/lark/lark-runtime-hosts.js';
+import { raceDeadline } from './im/lark/client-assertion.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
 import {
@@ -1844,7 +1845,7 @@ async function broadcastOpenApiTransportReload(): Promise<void> {
  * Used after automateOpenPlatformSetup to verify that VC meeting scopes were
  * actually applied (not just "requested").
  */
-async function fetchGrantedScopesForBot(bot: { larkAppId: string; larkAppSecret: string; brand?: string; openApiBaseUrl?: string; apiOnly?: boolean }): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
+async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'openApiBaseUrl'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
   // Core-only (apiOnly) bots have no real Feishu credentials — refuse the raw
   // token/application fetch outright rather than dialing the open platform with
   // a synthetic/empty secret. (Belt-and-suspenders: apiOnly is already excluded
@@ -1857,19 +1858,33 @@ async function fetchGrantedScopesForBot(bot: { larkAppId: string; larkAppSecret:
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 10_000);
   try {
-    const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: bot.larkAppId, app_secret: bot.larkAppSecret }),
-      signal: ac.signal,
-    });
-    const tokenData = await tokenRes.json() as any;
-    if (tokenData?.code !== 0 || typeof tokenData?.tenant_access_token !== 'string') {
-      return { ok: false, error: `invalid_credentials: code=${tokenData?.code ?? '?'} msg=${tokenData?.msg ?? ''}` };
+    let tenantAccessToken: string | undefined;
+    if (bot.clientAssertion) {
+      // The SDK token call takes no AbortSignal; bound it with the same 10s
+      // budget as the raw fetches below so a stalled assertion provider cannot
+      // outlive the scope-check deadline.
+      tenantAccessToken = await raceDeadline(
+        (createDetachedLarkClient(bot) as any).tokenManager.getTenantAccessToken() as Promise<string>,
+        10_000,
+        'client assertion token',
+      );
+    } else {
+      const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app_id: bot.larkAppId, app_secret: bot.larkAppSecret }),
+        signal: ac.signal,
+      });
+      const tokenData = await tokenRes.json() as any;
+      if (tokenData?.code !== 0 || typeof tokenData?.tenant_access_token !== 'string') {
+        return { ok: false, error: `invalid_credentials: code=${tokenData?.code ?? '?'} msg=${tokenData?.msg ?? ''}` };
+      }
+      tenantAccessToken = tokenData.tenant_access_token;
     }
+    if (!tenantAccessToken) return { ok: false, error: 'tenant_access_token unavailable' };
     const infoRes = await fetch(
       `${openApi}/open-apis/application/v6/applications/${bot.larkAppId}?lang=zh_cn`,
-      { headers: { Authorization: `Bearer ${tokenData.tenant_access_token}` }, signal: ac.signal },
+      { headers: { Authorization: `Bearer ${tenantAccessToken}` }, signal: ac.signal },
     );
     const infoData = await infoRes.json() as any;
     if (infoData?.code === 99991672) {
@@ -1902,7 +1917,7 @@ async function fetchGrantedScopesForBot(bot: { larkAppId: string; larkAppSecret:
  * Checks both VC_MEETING_FEATURE_SCOPES and (if realtimeVoice is enabled)
  * VC_MEETING_REALTIME_VOICE_SCOPES.
  */
-async function validateVcMeetingScopesForBot(bot: { larkAppId: string; larkAppSecret: string; brand?: string; vcMeetingAgent?: any }): Promise<{ ok: true } | { ok: false; error: string }> {
+async function validateVcMeetingScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'vcMeetingAgent'>): Promise<{ ok: true } | { ok: false; error: string }> {
   const result = await fetchGrantedScopesForBot(bot);
   if (!result.ok) return { ok: false, error: result.error };
   const needsRealtime = bot.vcMeetingAgent?.realtimeVoice?.enabled === true;
@@ -5093,7 +5108,7 @@ const server = createServer(async (req, res) => {
     if (await handleSubstituteRoutesApi(req, res, url, {
       isHostOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       dataDir: config.session.dataDir,
-      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && !!bot.larkAppSecret),
+      findBot: appId => loadBotConfigsCached().find(bot => bot.larkAppId === appId && !bot.apiOnly && (!!bot.larkAppSecret || !!bot.clientAssertion)),
     })) return;
 
     if (url.pathname.startsWith('/api/feedback/analytics/')) {

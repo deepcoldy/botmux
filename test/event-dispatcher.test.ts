@@ -1073,6 +1073,7 @@ function setupBotState(opts?: {
 	  summaryMemory?: boolean;
 	  summaryMemoryPath?: string;
 	  cardActionAckTimeoutMs?: number;
+	  clientAssertion?: { command: string; args?: string[] };
 	  substituteIntentPlugin?: string;
   substituteTopicSessions?: boolean;
   substituteMode?: {
@@ -1123,6 +1124,7 @@ function setupBotState(opts?: {
 	      summaryMemory: opts?.summaryMemory,
 	      summaryMemoryPath: opts?.summaryMemoryPath,
 	      cardActionAckTimeoutMs: opts?.cardActionAckTimeoutMs,
+	      clientAssertion: opts?.clientAssertion,
 	      substituteIntentPlugin: opts?.substituteIntentPlugin,
       substituteTopicSessions: opts?.substituteTopicSessions,
       substituteMode: opts?.substituteMode,
@@ -1298,6 +1300,24 @@ describe('startLarkEventDispatcher — connection wiring', () => {
     client.close();
     expect(capturedHandlers['im.message.receive_v1']).toBeTypeOf('function');
     expect(capturedHandlers['card.action.trigger']).toBeTypeOf('function');
+  });
+
+  it('passes clientAssertion to WS and omits appSecret for keyless bots', () => {
+    // 故意不给 mock registry 播种 clientAssertion：WS 选项里的 assertion 只能
+    // 来自 startLarkEventDispatcher 的第 6 个参数，否则 fallback 同源会让接线
+    // 变异（删掉显式透传）存活。
+    setupBotState();
+    const client = startLarkEventDispatcher(
+      MY_APP_ID,
+      'stale-secret',
+      makeHandlers(),
+      'feishu',
+      undefined,
+      { command: 'printf', args: ['assertion-token'] },
+    );
+    expect(capturedWsClientOptions?.appSecret).toBeUndefined();
+    expect(capturedWsClientOptions?.clientAssertionProvider).toBeDefined();
+    client.close();
   });
 });
 

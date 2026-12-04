@@ -64,7 +64,7 @@ import {
   markReportReplyInput,
   appendReportReplyReference,
 } from './core/report-source-reply.js';
-import { oncallPrivateIntakeEnabled } from './services/oncall-group-policy.js';
+import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from './services/oncall-group-policy.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, assertCodexAppAdoptPromptInjection, type PromptInjection } from './core/prompt-injection.js';
 import { plannedOpeningBackendType } from './core/opening-backend.js';
@@ -4880,7 +4880,7 @@ function receivedReactionEmojiFor(ds: DaemonSession): string {
 
 function registerOncallTurn(ds: DaemonSession, turnId: string): void {
   const bot = getBot(ds.larkAppId).config;
-  if (!bot.apiOnly && ds.chatType !== 'p2p' && bot.oncallGroup?.chatIds.includes(ds.chatId)) {
+  if (!bot.apiOnly && ds.chatType !== 'p2p' && hasOncallGroupChat(bot.oncallGroup, ds.chatId)) {
     new OncallGroupStore(config.session.dataDir).registerTurn(ds.larkAppId, ds.session.sessionId,
       turnId, { chatId: ds.chatId, rootId: sessionAnchorId(ds) });
   }
@@ -6542,7 +6542,7 @@ export async function enforceMessageQuotaForCliInput(
   if (privateIntake && (botSender || chatType !== 'p2p' || privateIntake.appId !== larkAppId
     || privateIntake.chatId !== chatId || privateIntake.rootMessageId !== anchor
     || privateIntake.ownerOpenId !== senderOpenId
-    || !getBot(larkAppId).config.oncallGroup?.chatIds.includes(privateIntake.groupChatId))) return false;
+    || !hasOncallGroupChat(getBot(larkAppId).config.oncallGroup, privateIntake.groupChatId))) return false;
   const ev = botSender
     ? evaluateBotTalk(larkAppId, chatId, senderOpenId, senderUnionId, opts?.senderAppId)
     : evaluateTalk(larkAppId, privateIntake?.groupChatId ?? chatId, senderOpenId, senderUnionId,
@@ -39775,6 +39775,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               if (!primaryRuntime) throw new Error('durable primary runtime is not ready');
               return primaryRuntime.ingress.enqueueClusterControlBeforeAck(input);
             },
+            clientAssertion: cfg.clientAssertion,
             listPrimaryRecoveryChats: !durableCoordinationRuntime.store.listSessions ? undefined : () => collectRecentRecoveryChats({
               larkAppId: cfg.larkAppId,
               store: durableCoordinationRuntime.store,
@@ -40200,6 +40201,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             botEventHandlers,
             normalizeBrand(cfg.brand),
             durableCoordinationRuntime?.store,
+            cfg.clientAssertion,
           ));
         }
       }

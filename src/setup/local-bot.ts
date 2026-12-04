@@ -1,6 +1,7 @@
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
+import { normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 
 /**
  * Persisted local bots: a fleet entry with no Feishu app.
@@ -16,9 +17,15 @@ export function isLocalBotId(id: unknown): id is string {
   return typeof id === 'string' && LOCAL_BOT_ID_RE.test(id);
 }
 
-/** Fleet `botmux start` must not call Feishu for these bots. */
-export function botSkipsFeishuCredentialCheck(bot: { apiOnly?: unknown } | null | undefined): boolean {
-  return bot?.apiOnly === true;
+/**
+ * Fleet `botmux start` must not call Feishu for these bots. A truthy but
+ * malformed `clientAssertion` does NOT qualify: the preflight rejects the entry
+ * (the daemon would fail config normalization later anyway) instead of silently
+ * skipping every structural check.
+ */
+export function botSkipsFeishuCredentialCheck(bot: { apiOnly?: unknown; clientAssertion?: unknown } | null | undefined): boolean {
+  if (bot?.apiOnly === true) return true;
+  return normalizeLarkClientAssertionConfig(bot?.clientAssertion) !== undefined;
 }
 
 export function allocateLocalBotId(displayName: string | undefined, taken: Iterable<string>): string {
@@ -111,11 +118,12 @@ export interface FleetCredentialBot {
   /** 单 Bot 自定义 OpenAPI 基址；启动预检必须与运行时走同一域，否则私有网关
    *  独有的应用会被官方域误判为凭证无效而中止 fleet 启动。 */
   openApiBaseUrl?: string;
+  clientAssertion?: LarkClientAssertionConfig | null;
 }
 
 /**
- * The credential half of `botmux start`. Local / apiOnly bots are skipped
- * before any secret check or `tenant_access_token` call. A normal Feishu bot
+ * The credential half of `botmux start`. Local / apiOnly / keyless clientAssertion bots are skipped
+ * before any appSecret check or `tenant_access_token` call. A normal Feishu bot
  * with a missing secret still fails closed. Network/unknown validation errors
  * stay warnings (the daemon retries) and do not land in the returned list.
  */
@@ -142,15 +150,36 @@ export async function findInvalidFleetCredentials(
     const rawAppId = typeof bot.larkAppId === 'string' ? bot.larkAppId : '';
     const rawAppSecret = typeof bot.larkAppSecret === 'string' ? bot.larkAppSecret : '';
     if (rawAppId && opts.blockedBotIds?.has(rawAppId)) continue;
-    if (botSkipsFeishuCredentialCheck(bot)) continue;
-    if (!rawAppId.trim() || !rawAppSecret.trim()) {
-      invalid.push({ appId: rawAppId.trim() || '(空 appId)', reason: 'larkAppId/larkAppSecret 缺失' });
+    // appId is required for every real entry — including local/apiOnly/keyless
+    // bots — and must not carry whitespace: bot-registry passes raw strings to
+    // the daemon, so a padded id would resolve a different app.
+    if (!rawAppId.trim()) {
+      invalid.push({ appId: rawAppId.trim() || '(空 appId)', reason: 'larkAppId 缺失' });
       continue;
     }
-    if (rawAppId !== rawAppId.trim() || rawAppSecret !== rawAppSecret.trim()) {
+    if (rawAppId !== rawAppId.trim()) {
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId 包含首尾空白字符' });
+      continue;
+    }
+    // A present but unparseable clientAssertion fails the preflight here rather
+    // than skipping the whole record (and the appId/whitespace gates above).
+    const assertionConfig = normalizeLarkClientAssertionConfig(bot.clientAssertion);
+    if (bot.clientAssertion !== undefined && bot.clientAssertion !== null && !assertionConfig) {
+      invalid.push({
+        appId: rawAppId.trim(),
+        reason: 'clientAssertion 配置非法：必须是 { command: string, args?: string[] } 或 { tsp: { psm: string, ... } }',
+      });
+      continue;
+    }
+    if (botSkipsFeishuCredentialCheck(bot)) continue;
+    if (!rawAppSecret.trim()) {
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId/larkAppSecret 缺失' });
+      continue;
+    }
+    if (rawAppSecret !== rawAppSecret.trim()) {
       // bot-registry passes raw strings to the daemon; reject leading/trailing
       // whitespace instead of validating trimmed values that differ at runtime.
-      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppId/larkAppSecret 包含首尾空白字符' });
+      invalid.push({ appId: rawAppId.trim(), reason: 'larkAppSecret 包含首尾空白字符' });
       continue;
     }
     const verdict = await opts.validate(
