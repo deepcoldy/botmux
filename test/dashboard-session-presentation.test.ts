@@ -232,4 +232,58 @@ describe('workspace IPC scheduling', () => {
     await flush();
     expect(calls).toEqual([false, true, false]);
   });
+
+  it('caps concurrent workspace lookups at four per bot through handoff waves and late arrivals', async () => {
+    const aggregator = new Aggregator();
+    let active = 0;
+    let maxActive = 0;
+    let calls = 0;
+    const gates: Array<() => void> = [];
+    const coordinator = createSessionPresentationCoordinator(aggregator, async () => null, async (_app, row) => {
+      calls += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise<void>(resolve => gates.push(resolve));
+      active -= 1;
+      return workspace(String(row.workingDir));
+    });
+    const scheduleKey = (k: number) => {
+      const row = { sessionId: `cap-${k}`, larkAppId: 'A', backendType: 'pty', workingDir: `/repo/cap-${k}` };
+      aggregator.hydrateSessions('A', [row]);
+      coordinator.schedule('A', row);
+    };
+
+    // Fill the four slots, then queue eight more behind the waiter queue.
+    for (let k = 0; k < 4; k++) scheduleKey(k);
+    await flush();
+    expect(calls).toBe(4);
+    expect(maxActive).toBe(4);
+    for (let k = 4; k < 12; k++) scheduleKey(k);
+    await flush();
+    expect(calls).toBe(4);
+    expect(maxActive).toBe(4);
+
+    // Completing the first wave hands the slots to the queued jobs.
+    gates.splice(0, 4).forEach(release => release());
+    await flush();
+    expect(maxActive).toBe(4);
+
+    // Arrivals while a wave drains must still queue instead of over-admitting.
+    for (let k = 12; k < 20; k++) scheduleKey(k);
+    await flush();
+    expect(maxActive).toBeLessThanOrEqual(4);
+
+    // Drain every remaining gate in waves; all twenty distinct keys are served.
+    while (gates.length > 0) {
+      const batch = gates.splice(0);
+      batch.forEach(release => release());
+      await flush();
+    }
+    await flush();
+    expect(calls).toBe(20);
+    expect(maxActive).toBeLessThanOrEqual(4);
+    for (let k = 0; k < 20; k++) {
+      expect(aggregator.getSession(`cap-${k}`)?.workspace?.displayName).toBe(`/repo/cap-${k}`);
+    }
+  });
 });
