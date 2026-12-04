@@ -41,6 +41,9 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);
+  // The turn_terminal branch ends the card-command raw-input fence through this
+  // worker-pool function; wire the real implementation like the bindings above.
+  if (!('releaseRawInputFenceOnTerminal' in scope)) scope.releaseRawInputFenceOnTerminal = loadWorkerPoolFunction('releaseRawInputFenceOnTerminal', scope);
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
   const clauses: string[] = [];
   function visit(node: ts.Node) {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import { parseDingtalkConfig, type DingtalkConfig } from '../config/config.js';
@@ -36,4 +37,29 @@ export function parseDingtalkRuntimeConfig(input: unknown): DingtalkRuntimeConfi
 export function dingtalkConnectionConfig(config: DingtalkRuntimeConfig): DingtalkConfig {
   const { managedCore: _core, displayName: _name, ...connection } = config;
   return parseDingtalkConfig(connection);
+}
+
+/** Restart-only settings, shared by the running gateway and host projections.
+ * Fixed field order is independent of JSON/property insertion order. Paths are
+ * normalized lexically only: this function must never inspect the filesystem.
+ * Model strings retain runtime semantics; callers normalize edits before save.
+ */
+export function dingtalkRestartSettingsFingerprint(config: DingtalkRuntimeConfig): string {
+  const core = config.managedCore;
+  return createHash('sha256').update(JSON.stringify({
+    clientId: config.clientId,
+    corpId: config.corpId,
+    robotCode: config.robotCode,
+    secretFile: config.secretFile,
+    secretEnv: config.secretEnv,
+    managedCore: {
+      botId: core.botId,
+      cli: core.cli,
+      backend: core.backend,
+      workingDirectory: resolve(core.workingDirectory),
+      stateDir: resolve(core.stateDir),
+      port: core.port,
+      model: core.model,
+    },
+  })).digest('hex');
 }

@@ -1,6 +1,8 @@
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
+import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
@@ -21,7 +23,7 @@ import {
 } from './providers/profile.js';
 import { isWecomSource, providerBotKey, providerCopy, providerLabelKey, providerOf, providerProfile } from './providers/registry.js';
 import type { BotProfileCapabilities, CardBehaviorField, ProviderKind } from './providers/types.js';
-import { deploymentLacksProvider } from './provider-roster.js';
+import { deploymentLacksProvider, useProviderRoster } from './provider-roster.js';
 import { useWecomConnections } from './wecom-connections-section.js';
 import {
   TASK_ROUTING_COST_TIERS,
@@ -788,6 +790,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     replyCardMode: body.replyCardMode,
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
+    claudeEffortApplyNow: body.claudeEffortApplyNow,
+    claudeAdvisorButton: body.claudeAdvisorButton,
     streamingCardAutoTitle: body.streamingCardAutoTitle,
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
@@ -967,6 +971,10 @@ export function BotDefaultsPage() {
   const refreshGateRef = useRef(createRefreshGate());
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const wecom = useWecomConnections();
+  const dingtalk = useDingtalkConnections();
+  const providerRoster = useProviderRoster();
+  const [choosingDingtalk, setChoosingDingtalk] = useState(() => hashQueryParam('provider') === 'dingtalk');
+  const [selectedDingtalkId, setSelectedDingtalkId] = useState<string | null>(() => hashQueryParam('provider') === 'dingtalk' ? hashQueryParam('bot') : null);
   const [wecomConfigGeneration,setWecomConfigGeneration]=useState(0);
   const [wecomReadyKey,setWecomReadyKey]=useState<string|null>(null);
   const pendingWecomSelectionRef = useRef<string | null>(null);
@@ -988,7 +996,7 @@ export function BotDefaultsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState('');
   // `#/bot-defaults?bot=<appId>` 深链（Agent 页「Bot 配置」入口）直接选中该 Bot。
-  const [selectedAppId, setSelectedAppId] = useState<string | null>(() => hashQueryParam('provider') === 'wecom' ? null : hashQueryParam('bot'));
+  const [selectedAppId, setSelectedAppId] = useState<string | null>(() => ['wecom', 'dingtalk'].includes(hashQueryParam('provider') ?? '') ? null : hashQueryParam('bot'));
   // larkAppId → 关联的 Agent 名称；只用于提示条，加载失败时静默为空。
   const [linkedAgentNames, setLinkedAgentNames] = useState<Record<string, AgentLockInfo>>({});
   const [profileRoleVersion, setProfileRoleVersion] = useState(0);
@@ -1075,6 +1083,8 @@ export function BotDefaultsPage() {
     const selectCreated = (event: Event) => {
       const detail = (event as CustomEvent<{platform?:string;connectionId?:string}>).detail;
       if (detail?.platform !== 'wecom' || !detail.connectionId) return;
+      setChoosingDingtalk(false);
+      setSelectedDingtalkId(null);
       pendingWecomSelectionRef.current = detail.connectionId;
       setQuery('');
       setSelectedWecomId(detail.connectionId);
@@ -1082,8 +1092,28 @@ export function BotDefaultsPage() {
       setActiveTab('common');
     };
     const selectHash = () => {
-      const id = hashQueryParam('provider') === 'wecom' ? hashQueryParam('bot') : null;
-      if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+      const provider = hashQueryParam('provider');
+      if (provider === 'dingtalk') {
+        setChoosingDingtalk(true);
+        setSelectedDingtalkId(hashQueryParam('bot'));
+        setSelectedWecomId(null);
+        setSelectedAppId(null);
+        setQuery('');
+        return;
+      }
+      if (provider === 'wecom') {
+        const id = hashQueryParam('bot');
+        if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        return;
+      }
+      // A plain Lark deep link (or the bare defaults hash) must release the
+      // DingTalk/WeCom selection; otherwise a hashchange back to ?bot=<lark>
+      // keeps rendering the previously selected provider card.
+      setChoosingDingtalk(false);
+      setSelectedDingtalkId(null);
+      setSelectedWecomId(null);
+      const larkBotId = hashQueryParam('bot');
+      if (larkBotId) setSelectedAppId(larkBotId);
     };
     if (typeof window === 'undefined') return;
     window.addEventListener?.(BOT_ONBOARDING_COMPLETED_EVENT, selectCreated);
@@ -1101,7 +1131,7 @@ export function BotDefaultsPage() {
   }, [bots, query]);
 
   // 带 provider=wecom 打开时，定下企业微信机器人之前、以及选中着企业微信机器人时，飞书名单不自动选中。
-  const holdLarkSelection = wecomLink && (choosingWecom || selectedWecomId !== null);
+  const holdLarkSelection = choosingDingtalk || selectedDingtalkId !== null || (wecomLink && (choosingWecom || selectedWecomId !== null));
   useEffect(() => {
     if (holdLarkSelection) return;
     if (loadError || loading) return;
@@ -1121,7 +1151,7 @@ export function BotDefaultsPage() {
     return wecom.connections.filter(bot => !q || `${bot.label} ${bot.botIdHint} ${tr('provider.wecom')} wecom`.toLowerCase().includes(q));
   }, [wecom.connections, query, tr]);
   useEffect(() => {
-    if (wecom.loading) return;
+    if (wecom.loading || choosingDingtalk || selectedDingtalkId) return;
     if (pendingWecomSelectionRef.current) {
       if (!filteredWecom.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
       pendingWecomSelectionRef.current = null;
@@ -1136,7 +1166,25 @@ export function BotDefaultsPage() {
     }
     if (selectedWecomId && !filteredWecom.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
     if (!selectedWecomId && filtered.length === 0 && filteredWecom.length) setSelectedWecomId(filteredWecom[0].id);
-  }, [filtered.length, filteredWecom, selectedWecomId, wecom.loading, choosingWecom]);
+  }, [filtered.length, filteredWecom, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
+  const filteredDingtalk = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return dingtalk.connections.filter(bot => !q || `${dingtalkConnectionLabel(bot, tr)} ${bot.clientIdHint} ${tr('provider.dingtalk')} dingtalk`.toLowerCase().includes(q));
+  }, [dingtalk.connections, query, tr]);
+  useEffect(() => {
+    if (dingtalk.loading || (choosingDingtalk && !providerRoster.dingtalkKnown)) return;
+    if (choosingDingtalk) {
+      if (dingtalk.error) return;
+      setChoosingDingtalk(false);
+      setSelectedDingtalkId(filteredDingtalk.find(row => row.id === selectedDingtalkId)?.id ?? filteredDingtalk[0]?.id ?? null);
+      return;
+    }
+    if (selectedDingtalkId && !filteredDingtalk.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
+    if (!selectedDingtalkId && !selectedWecomId && filtered.length === 0 && filteredWecom.length === 0 && filteredDingtalk.length) {
+      setSelectedDingtalkId(filteredDingtalk[0].id);
+    }
+  }, [dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, filteredDingtalk, selectedDingtalkId, selectedWecomId, filtered.length, filteredWecom.length]);
+  const selectedDingtalk = filteredDingtalk.find(row => row.id === selectedDingtalkId);
   const selectedWecom = selectedWecomId ? filteredWecom.find(bot => bot.id === selectedWecomId) : undefined;
   const selectedBot = selectedAppId ? filtered.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
 
@@ -1154,7 +1202,7 @@ export function BotDefaultsPage() {
   // 带 provider=wecom 的深链由下一个 effect 处理。
   useEffect(() => {
     const link = deepLinkRef.current;
-    if (!link || wecomLink) return;
+    if (!link || wecomLink || choosingDingtalk || selectedDingtalkId) return;
     if (!selectedBot&&(!selectedWecom||wecomReadyKey!==wecomConfigurationKey)) return;
     deepLinkRef.current = null;
     for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
@@ -1206,6 +1254,7 @@ export function BotDefaultsPage() {
     setWecomConfigGeneration(value=>value+1);
     setRefreshing(true);
     wecom.onRefresh();
+    void dingtalk.onRefresh();
     try {
       await refresh(true);
     } finally {
@@ -1214,7 +1263,11 @@ export function BotDefaultsPage() {
   };
 
   let detail: ReactNode;
-  if (selectedWecom) {
+  if (selectedDingtalk) {
+    detail = <DingtalkBotDefaultsCard key={`${selectedDingtalk.id}:${dingtalk.epoch}`} connection={selectedDingtalk} />;
+  } else if (choosingDingtalk) {
+    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : <LoadingState label={tr('common.loading')} />;
+  } else if (selectedWecom) {
     detail = <WecomBotDefaultsCard key={`${selectedWecom.id}:${wecomConfigGeneration}`} shared={BOT_PROFILE_SHARED_PARTS} connection={selectedWecom} onConfigurationReady={onWecomConfigurationReady} onConfigurationFailed={wecomLink ? onWecomConfigurationFailed : undefined} cliState={cliState} activeTab={activeTab} onTabChange={setActiveTab} onRefresh={wecom.onRefresh} onAction={wecom.onAction} pending={wecom.pending.has(selectedWecom.id)} error={wecom.error}/>;
   } else if (choosingWecom) {
     // 带 provider=wecom 打开：定下选哪个企业微信机器人之前先等着，不先显示飞书机器人。
@@ -1231,7 +1284,7 @@ export function BotDefaultsPage() {
     );
   } else if (filtered.length === 0) {
     // 没有飞书机器人时，企业微信名单还在路上就先等它（选中逻辑会在它回来后接管），别闪空状态。
-    detail = wecom.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
+    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : wecom.loading || dingtalk.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
   } else if (selectedBot) {
     detail = (
       <BotDefaultsCard
@@ -1303,6 +1356,7 @@ export function BotDefaultsPage() {
           ) : null}
         </div>
       </div>
+      {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
       <div className="bd-layout">
         <aside id="bd-roster" className="bd-roster">
           <form id="bd-filters" className="filters dashboard-toolbar" onSubmit={event => event.preventDefault()}>
@@ -1315,12 +1369,28 @@ export function BotDefaultsPage() {
             />
           </form>
           <div className="bd-roster-meta">
-            <span>{tr('botDefaults.rosterCount', { count: filtered.length + filteredWecom.length })}</span>
-            {query.trim() && filtered.length + filteredWecom.length !== bots.length + wecom.connections.length ? (
-              <span>{tr('botDefaults.rosterFiltered', { total: bots.length + wecom.connections.length })}</span>
+            <span>{dingtalk.error ? tr('dingtalk.rosterUnavailable') : tr('botDefaults.rosterCount', { count: filtered.length + filteredWecom.length + filteredDingtalk.length })}</span>
+            {query.trim() && filtered.length + filteredWecom.length + filteredDingtalk.length !== bots.length + wecom.connections.length + dingtalk.connections.length ? (
+              <span>{tr('botDefaults.rosterFiltered', { total: bots.length + wecom.connections.length + dingtalk.connections.length })}</span>
             ) : null}
           </div>
           <div className="bd-roster-list">
+            {filteredDingtalk.map(bot => {
+              const label = dingtalkConnectionLabel(bot, tr);
+              return (
+              <BotRosterRow key={`dingtalk:${bot.id}`} id={`dingtalk:${bot.id}`} name={label}
+                subtitle={`${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))}`}
+                avatar={<Html html={botAvatarHtml({ name: label, size: 'sm' })} />}
+                selected={selectedDingtalkId === bot.id}
+                onSelect={() => {
+                  userTookOverWecomLink();
+                  setChoosingDingtalk(false);
+                  setSelectedDingtalkId(bot.id);
+                  setSelectedWecomId(null);
+                  setSelectedAppId(null);
+                }} />
+              );
+            })}
             {filteredWecom.map(bot => (
               <BotRosterRow
                 key={`wecom:${bot.id}`}
@@ -1330,6 +1400,8 @@ export function BotDefaultsPage() {
                 selected={selectedWecomId === bot.id}
                 onSelect={() => {
                   if (bot.id !== selectedWecomId) userTookOverWecomLink();
+                  setChoosingDingtalk(false);
+                  setSelectedDingtalkId(null);
                   setSelectedWecomId(bot.id);
                   setSelectedAppId(null);
                 }}
@@ -1340,10 +1412,12 @@ export function BotDefaultsPage() {
               <RosterItem
                 key={bot.larkAppId}
                 bot={bot}
-                showProvider={wecom.connections.length > 0}
-                selected={!selectedWecomId && bot.larkAppId === selectedAppId}
+                showProvider={wecom.connections.length > 0 || dingtalk.connections.length > 0}
+                selected={!selectedDingtalkId && !selectedWecomId && bot.larkAppId === selectedAppId}
                 onSelect={() => {
                   userTookOverWecomLink();
+                  setChoosingDingtalk(false);
+                  setSelectedDingtalkId(null);
                   setSelectedWecomId(null);
                   setSummaryTarget(null);
                   setSelectedAppId(bot.larkAppId);
@@ -1725,6 +1799,7 @@ export function BotDefaultsCard(props: {
           <BdTabGrid filter={filterForTab('cards')}>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall')}><OncallSettingsSection bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('reply-style')}><ReplyStyleSection bot={bot} patchBot={patchBot} /></section>
@@ -2729,6 +2804,60 @@ export function LongTaskReminderSection(props: { bot: BotDefaultsRow; patchBot: 
       <div className="actions">
         <button type="button" className="primary" data-action="save-long-task-reminder" disabled={busy} onClick={() => void save()}>{tr('botDefaults.longTaskReminderSave')}</button>
         <StatusSpan status={status} attr={{ 'data-long-task-reminder-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+/** Explicit opt-in attribution card. Command paths never enter group config. */
+export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const initial = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+  const [enabled, setEnabled] = useState(initial.enabled === true);
+  const [relatedTopicsHint, setRelatedTopicsHint] = useState(initial.relatedTopicsHint === true);
+  const [optionsCommand, setOptionsCommand] = useState(initial.optionsCommand);
+  const [submitCommand, setSubmitCommand] = useState(initial.submitCommand);
+  const [timeoutMs, setTimeoutMs] = useState(String(initial.timeoutMs ?? 5000));
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const next = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+    setEnabled(next.enabled === true);
+    setRelatedTopicsHint(next.relatedTopicsHint === true);
+    setOptionsCommand(next.optionsCommand);
+    setSubmitCommand(next.submitCommand);
+    setTimeoutMs(String(next.timeoutMs ?? 5000));
+  }, [props.bot.larkAppId, props.bot.sessionTag]);
+
+  async function save(): Promise<void> {
+    const timeout = Number(timeoutMs);
+    if ((enabled && (!optionsCommand.trim() || !submitCommand.trim()))
+      || !Number.isInteger(timeout) || timeout <= 0 || timeout > 60000) {
+      setStatus({ text: `✗ ${tr('botDefaults.sessionTagInvalid')}` });
+      return;
+    }
+    const payload = { enabled, relatedTopicsHint, optionsCommand: optionsCommand.trim(), submitCommand: submitCommand.trim(), timeoutMs: timeout };
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/session-tag`, payload),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => props.patchBot(props.bot.larkAppId, { sessionTag: body.sessionTag ?? payload }),
+    });
+  }
+
+  return (
+    <section className="bd-section bd-session-tag">
+      <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sessionTagHelp')}>{tr('botDefaults.sessionTagTitle')}</FieldTitle></h3>
+      <ToggleRow checked={enabled} disabled={busy} dataAction="toggle-session-tag" title={tr('botDefaults.sessionTagEnabled')} help={tr('botDefaults.sessionTagHelp')} onChange={setEnabled} />
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagOptionsCommand')}</span><input type="text" data-input="sessionTagOptionsCommand" value={optionsCommand} disabled={busy} onChange={event => setOptionsCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagSubmitCommand')}</span><input type="text" data-input="sessionTagSubmitCommand" value={submitCommand} disabled={busy} onChange={event => setSubmitCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagTimeout')}</span><input type="number" min={1} max={60000} step={1} data-input="sessionTagTimeout" value={timeoutMs} disabled={busy} onChange={event => setTimeoutMs(event.currentTarget.value)} /></label></div>
+      <ToggleRow checked={relatedTopicsHint} disabled={busy || !enabled} dataAction="toggle-session-related-topics" title={tr('botDefaults.sessionTagRelatedTopics')} help={tr('botDefaults.sessionTagRelatedTopicsHelp')} onChange={setRelatedTopicsHint} />
+      <div className="actions">
+        <button type="button" className="primary" data-action="save-session-tag" disabled={busy} onClick={() => void save()}>{tr('botDefaults.sessionTagSave')}</button>
+        <StatusSpan status={status} attr={{ 'data-session-tag-status': '' }} />
       </div>
     </section>
   );
@@ -3803,10 +3932,13 @@ export function BotAgentSection(props: {
     ? modelCapabilities.serviceTiers.filter((tier): tier is 'priority' | 'ultrafast' =>
         tier === 'priority' || tier === 'ultrafast')
     : [];
+  // An accelerated tier needs a pinned model. Keep the draft while editing a
+  // custom model so temporarily emptying its input does not discard the tier.
+  const effectiveServiceTier = modelName || serviceTier === 'default' ? serviceTier : '';
   const serviceTierValues = [
     ...serviceTierChoices,
-    ...((serviceTier && serviceTier !== 'default' && !serviceTierChoices.includes(serviceTier))
-      ? [serviceTier]
+    ...((effectiveServiceTier && effectiveServiceTier !== 'default' && !serviceTierChoices.includes(effectiveServiceTier))
+      ? [effectiveServiceTier]
       : []),
   ];
 
@@ -4005,9 +4137,9 @@ export function BotAgentSection(props: {
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
-        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? reasoningEffort : '',
-        ...(serviceTierTouched && (saveCliId === 'codex' || saveCliId === 'codex-app')
-          ? { serviceTier }
+        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? effectiveReasoningEffort : '',
+        ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
+          ? { serviceTier: effectiveServiceTier }
           : {}),
         // Only send a supported budget when edited. For supported runners, the
         // server preserves omitted values; for unsupported CLIs, it deletes them.
@@ -4177,7 +4309,7 @@ export function BotAgentSection(props: {
               ? tr('botDefaults.launcherCapabilitiesUnconfirmed')
               : typeof res.body?.message === 'string' && res.body.message
               ? res.body.message
-              : responseErrorText(res);
+              : configErrorText(res, tr);
         const text = `✗ ${detail}`;
         setAgentStatus({ text });
         if (cliKey === 'codex' && runtimeDraft.mode === 'custom') setRuntimeStatus({ text });
@@ -4302,6 +4434,13 @@ export function BotAgentSection(props: {
     },
     [bot.model, bot.reasoningEffort, cliKey, codexProfile, codexProfileTouched, detectedModels, initialKey, isCodexSelection, isTraex, model, modelBackendVariant, runtimeTouched, customLauncherMode, launcherModelConfirmed],
   );
+  // Preserve only the untouched saved default-model pair. A changed effort
+  // draft may have come from a pinned-model round trip and still need clearing.
+  const preserveSavedDefaultEffort = !modelName && (bot.model ?? '').trim() === ''
+    && reasoningEffort === (bot.reasoningEffort ?? '');
+  const effectiveReasoningEffort = !modelName && !preserveSavedDefaultEffort
+    && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
+    ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(
     () => nativeModelMode === 'custom'
       ? reasoningEffortsForCliModel('traex', nativeModel)
@@ -4310,6 +4449,9 @@ export function BotAgentSection(props: {
   );
 
   useEffect(() => {
+    // An empty custom input can be temporary; the effective value above also
+    // covers an intentional reset when saving. Preserve the per-model draft.
+    if (!model.trim()) return;
     // Await positive per-model metadata before clearing a saved TraeX value.
     // A pending or missing live catalog is not evidence that a level is invalid.
     if (isTraex && !detectedModels?.modelCapabilities?.some(entry => entry.slug.toLowerCase() === model.toLowerCase())) return;
@@ -4837,7 +4979,7 @@ export function BotAgentSection(props: {
             <DropdownField
               dataInput="agentReasoningEffort"
               ariaLabel={tr('botDefaults.agentReasoningEffort')}
-              value={reasoningEffort}
+              value={effectiveReasoningEffort}
               disabled={agentBusy}
               options={[
                 {
@@ -4872,7 +5014,7 @@ export function BotAgentSection(props: {
             <DropdownField
               dataInput="agentServiceTier"
               ariaLabel={tr('botDefaults.agentServiceTier')}
-              value={serviceTier}
+              value={effectiveServiceTier}
               disabled={agentBusy}
               options={[
                 { value: '', label: tr('botDefaults.agentServiceTierInherit') },
@@ -6868,10 +7010,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       setStatus,
       setBusy,
       saved: tr('botDefaults.sandboxSaved'),
-      // On this route only scratch can trip the zero-injection invariant.
-      errorText: res => res.body?.error === 'zero_prompt_unsupported'
-        ? tr('botDefaults.promptInjectionUnsupportedScratch')
-        : configErrorText(res, tr),
+      errorText: res => configErrorText(res, tr),
       onSaved: body => patchBot(providerBotKey(bot), {
         sandbox: body.sandbox === true,
         sandboxMode: (body.mode ?? next) as 'off' | 'oncall' | 'scratch',
@@ -7877,6 +8016,8 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
+  const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
+  const [advisorButton, setAdvisorButton] = useState(bot.claudeAdvisorButton === true);
   const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
@@ -7902,6 +8043,8 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setReplyMode(bot.replyCardMode ?? 'legacy');
     setHiddenButtons(bot.hiddenStreamingCardButtons ?? []);
     setFoldedLayout(resolveStreamingCardFoldedLayout(bot));
+    setEffortApplyNow(bot.claudeEffortApplyNow === true);
+    setAdvisorButton(bot.claudeAdvisorButton === true);
     setAutoTitle(bot.streamingCardAutoTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
@@ -7917,7 +8060,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setCotEnabled(bot.cotEnabled !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     await saveBotField({
@@ -8150,6 +8293,34 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
               void savePatch({ streamingCardFoldedLayout: checked }, 'folded-layout', () => setFoldedLayout(previous));
             }}
           />
+          {(bot.cliId ?? 'claude-code') === 'claude-code' && (
+            <ToggleRow
+              checked={effortApplyNow}
+              disabled={busy !== null}
+              supported={!props.supportedFields} dataAction="toggle-claude-effort-apply-now"
+              title={tr('botDefaults.claudeEffortApplyNow')}
+              help={tr('botDefaults.claudeEffortApplyNowHelp')}
+              onChange={checked => {
+                const previous = effortApplyNow;
+                setEffortApplyNow(checked);
+                void savePatch({ claudeEffortApplyNow: checked }, 'effort-apply-now', () => setEffortApplyNow(previous));
+              }}
+            />
+          )}
+          {(bot.cliId ?? 'claude-code') === 'claude-code' && (
+            <ToggleRow
+              checked={advisorButton}
+              disabled={busy !== null}
+              supported={!props.supportedFields} dataAction="toggle-claude-advisor-button"
+              title={tr('botDefaults.claudeAdvisorButton')}
+              help={tr('botDefaults.claudeAdvisorButtonHelp')}
+              onChange={checked => {
+                const previous = advisorButton;
+                setAdvisorButton(checked);
+                void savePatch({ claudeAdvisorButton: checked }, 'advisor-button', () => setAdvisorButton(previous));
+              }}
+            />
+          )}
           <ToggleRow
             checked={autoTitle}
             disabled={busy !== null}

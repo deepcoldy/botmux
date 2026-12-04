@@ -30,6 +30,7 @@ export interface OnlineDaemonInfo {
   dispatchLaunchIpcProtocol?: 'v1';
   /** Existing-topic first-turn launch with target-verified working directory. */
   dispatchLaunchTopicStartProtocol?: 'v1';
+  dispatchTopicDefaultsProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to its node sessions
    *  (design 2026-11-03 §15.4). Absent = an older daemon that ignores it. */
   workflowNodeWorkingDir?: 'v1';
@@ -120,6 +121,7 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
         ...(d.dispatchLaunchIpcProtocol === 'v1'
           ? { dispatchLaunchIpcProtocol: d.dispatchLaunchIpcProtocol }
           : {}),
+        ...(d.dispatchTopicDefaultsProtocol === 'v1' ? { dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
         ...(d.dispatchLaunchTopicStartProtocol === 'v1'
           ? { dispatchLaunchTopicStartProtocol: d.dispatchLaunchTopicStartProtocol }
           : {}),

@@ -2,6 +2,8 @@ import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
+import { validCodexAppSideQuestion } from '../services/codex-app-side-question.js';
+import { markCodexAppBtwQuotaDispatched, settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { replyTargetKey } from './reply-target.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
@@ -28,7 +30,7 @@ import { groupTaskForwardIds, groupTaskPlaceholder, groupTaskPrompt, groupTaskPr
  * Command handler — processes /slash commands from users.
  * Extracted from daemon.ts for modularity.
  */
-import { sessionPromptInjection, supportsZeroPromptInjectionForBot, type PromptInjection } from './prompt-injection.js';
+import { sessionPromptInjection, supportsZeroPromptInjectionForBot, assertCodexAppAdoptPromptInjection, CodexAppAdoptZeroInjectionError, type PromptInjection } from './prompt-injection.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -62,7 +64,7 @@ import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../services/git-worktree.js';
 import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
-import { getSessionPersistentBackendType, isRemoteBackendSession, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
+import { getSessionPersistentBackendType, isRemoteBackendSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteCliId } from './remote-cli-ids.js';
 import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
 import { TABLE_AUTO_ROW_STYLE } from '../im/lark/table-style.js';
@@ -90,7 +92,7 @@ import { updateReplyCardNativeThinking, replyCardModeFor, updateTurnReplyCard } 
 import { supportsUnifiedReplyCardCli } from '../services/turn-reply-card.js';
 import { publicReplyCardActivity, publicReplyCardTools } from '../im/lark/turn-reply-card.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -102,6 +104,7 @@ import {
   resumeSession,
 } from './session-manager.js';
 import { markInitialUserTurnPending } from './initial-user-turn.js';
+import { clearSessionTagViaSubmit, resendSessionTagCard, sessionTagSnapshot } from '../services/session-tag.js';
 import { discoverSlashCommandsForAdapter, listMcpServerNames, supportsFilesystemCommandDiscovery } from './command-discovery.js';
 import { validateWorkingDir } from './working-dir.js';
 import { resolveRepoSelection } from './repo-selection.js';
@@ -147,7 +150,7 @@ import { clearChatReplyMode, resolveRegularGroupMode, setChatReplyMode } from '.
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
@@ -705,14 +708,15 @@ export interface CommandHandlerDeps {
   /** Immutable Lark placement captured by the daemon for this slash-command
    * invocation. Unlike session state, it remains valid after close/replace. */
   invocationReplyTarget?: FrozenSessionReplyTarget;
-  /** `/g <task>`: authorize, resolve the complete task behind that authorization,
-   *  run prompt.submit with its text + attachment metadata, then charge quota
-   *  before the group is created. False = refused (the gate already replied). */
+  /** Authorize a slash command's model input, resolve its prompt behind that
+   *  authorization, then apply prompt.submit and message quota before delivery. */
   admitTaskPrompt?: (input: {
     larkAppId: string;
     message: LarkMessage;
     anchor: string;
     content: string;
+    /** /btw uses a durable reservation and settles it from the actual delivery outcome. */
+    deferredQuota?: 'codex-app-btw';
     resolvePrompt?: () => Promise<{
       promptContent: string;
       promptAttachments: GroupTaskPromptAttachment[];
@@ -2516,6 +2520,59 @@ export async function handleCommand(
 
   try {
     switch (cmd) {
+      case '/tag': {
+        if (!ds) { await replyNoSession(replyHere, loc); break; }
+        const args = message.content.trim().split(/\s+/).slice(1);
+        const action = args.length === 0 ? 'status' : args[0]!.toLowerCase();
+        if (args.length > 1 || !['status', 'get', 'resend', 'clear'].includes(action)) {
+          await sessionReply(rootId, t('cmd.tag.usage', undefined, loc)); break;
+        }
+        const isTagOwner = !!message.senderId && !!ds.session.ownerOpenId
+          && message.senderId === ds.session.ownerOpenId;
+        if ((action === 'clear' || action === 'resend')
+          && !isTagOwner
+          && (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message))) {
+          await sessionReply(rootId, t('cmd.tag.operator_only', undefined, loc)); break;
+        }
+        if (action === 'clear') {
+          const result = await clearSessionTagViaSubmit(ds.session, ds.larkAppId, {
+            // Old states may lack a workingDir snapshot and have an unset raw
+            // workingDir; keep the clear submit on the same live directory
+            // ladder as options/card submits instead of sending an empty path.
+            workingDir: () => getSessionWorkingDir(ds),
+          });
+          const messageKey = result === 'cleared' ? 'cmd.tag.cleared'
+            : result === 'busy' ? 'cmd.tag.clear_busy'
+            : result === 'missing' ? 'cmd.tag.clear_already'
+            : 'cmd.tag.clear_failed';
+          await sessionReply(rootId, t(messageKey, undefined, loc));
+          break;
+        }
+        if (action === 'resend') {
+          const result = await resendSessionTagCard(ds, {
+            sessionReply: (rid, content, msgType) => sessionReply(rid, content, msgType),
+            sessionGone: () => ds.session.status === 'closed'
+              || activeSessions.get(sessionKey(rootId, ds.larkAppId)) !== ds,
+          });
+          await sessionReply(rootId, result.ok
+            ? t('cmd.tag.resent', { messageId: result.messageId ?? '' }, loc)
+            : t('cmd.tag.resend_failed', { reason: result.reason ?? 'unknown' }, loc));
+          break;
+        }
+        const snapshot = sessionTagSnapshot(ds.session);
+        if (!snapshot) { await sessionReply(rootId, t('cmd.tag.none', undefined, loc)); break; }
+        const path = snapshot.selection.path.join(' / ') || t('card.session_tag.none', undefined, loc);
+        const toggles = Object.entries(snapshot.selection.toggles).filter(([, on]) => on).map(([key]) => key).join(', ') || '-';
+        await sessionReply(rootId, t('cmd.tag.status', {
+          path,
+          toggles,
+          sync: snapshot.sync,
+          seq: snapshot.seq,
+          submittedSeq: snapshot.submittedSeq,
+          expired: snapshot.cardExpired ? 'true' : 'false',
+        }, loc));
+        break;
+      }
       case '/modelpin': {
         if (!ds) { await replyNoSession(replyHere, loc); break; }
         if (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
@@ -2670,6 +2727,61 @@ export async function handleCommand(
         await sessionReply(rootId, t(accepted ? 'cmd.queue.accepted' : 'cmd.queue.failed', undefined, loc)
           + (accepted && getBot(ds.larkAppId).config.triggerUserAuth?.enabled
             ? '\n' + t('cmd.queue.identity_window', undefined, loc) : ''));
+        break;
+      }
+
+      case '/btw': {
+        const exactMessage = message.messageId.startsWith('om_');
+        const reply = (content: string) => deps.sessionReply(
+          rootId, content, 'text', larkAppId, message.messageId,
+          exactMessage ? { replyTarget: { mode: 'thread', rootMessageId: message.messageId } } : undefined,
+        );
+        const question = message.content.trim().replace(/^\/btw(?:\s+|$)/i, '').trim();
+        const embeddedResources = message.rawPostContent && extractResources(message.msgType, message.rawPostContent).length > 0;
+        if (!validCodexAppSideQuestion(question) || message.attachments?.length || embeddedResources) {
+          await reply(t('daemon.codex_app_btw_usage', undefined, loc));
+          break;
+        }
+        const nativeSessionId = ds?.session.cliSessionId;
+        const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
+        if (!ds || !nativeSessionId || cliId !== 'codex-app' || !exactMessage
+          || message.senderType !== 'user' || !message.senderId || message.chatId !== ds.chatId
+          || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId)
+          || ds.adoptedFrom || ds.initConfig?.adoptMode || isRemoteBackendSession(ds)
+          || ds.session.principalLane || privateReplyEnabled(ds.session) || isSilentMessageListenerSession(ds.session)
+          || !canTalk(ds.larkAppId, ds.chatId, message.senderId, undefined, message.senderUnionId, ds.chatType)) {
+          await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
+          break;
+        }
+        const worker = getCodexAppBtwWorker(ds, message.messageId);
+        if (!worker || !deps.admitTaskPrompt) {
+          await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
+          break;
+        }
+        const workerGeneration = ds.session.workerGeneration;
+        if (!await deps.admitTaskPrompt({
+          larkAppId: ds.larkAppId,
+          message: { ...message, chatType: ds.chatType },
+          anchor: message.messageId,
+          content: question,
+          deferredQuota: 'codex-app-btw',
+        })) break;
+        let delivered = false;
+        try {
+          const current = activeSessions.get(sessionKey(rootId, ds.larkAppId)) === ds
+            && ds.worker === worker && ds.session.workerGeneration === workerGeneration
+            && ds.session.cliSessionId === nativeSessionId;
+          if (current && await markCodexAppBtwQuotaDispatched(ds.larkAppId, message.messageId)) {
+            delivered = sendCodexAppBtw(ds, { type: 'codex_app_btw', question, messageId: message.messageId, nativeSessionId });
+          }
+        } catch (error) {
+          logger.warn(`[${logTag}] /btw dispatch failed before worker acceptance: ${String(error)}`);
+        }
+        if (!delivered) {
+          try { await settleCodexAppBtwQuota(ds.larkAppId, message.messageId, 'released'); }
+          catch (error) { logger.error(`[${logTag}] /btw quota release failed: ${String(error)}`); }
+          await reply(t('daemon.codex_app_btw_unavailable', undefined, loc));
+        }
         break;
       }
 
@@ -3142,7 +3254,13 @@ export async function handleCommand(
           try {
             const offers = await offerWorktreeCleanup(appId, result.workingDirs);
             await sendUserMessage(appId, message.senderId,
-              buildDismissReceiptCard({ offers, invokerOpenId: message.senderId, ordinaryGroup: result.ordinaryGroup, loc }), 'interactive');
+              buildDismissReceiptCard({
+                offers,
+                closedSessionCount: result.closedSessionCount,
+                invokerOpenId: message.senderId,
+                ordinaryGroup: result.ordinaryGroup,
+                loc,
+              }), 'interactive');
           } catch (err) { logger.warn(`[dismiss] private receipt failed: ${err}`); }
         } else if (result.status === 'confirm') {
           await sessionReply(rootId, buildDismissConfirmCard({
@@ -4892,10 +5010,14 @@ export async function handleCommand(
                 const backingTarget = persistentBackendTargetForSession(current);
                 if (backingTarget) {
                   try {
-                    killPersistentBackendTarget(backingTarget, current.session.sessionId);
-                    const probe = probePersistentBackendTargetAfterKill(backingTarget);
-                    if (probe !== 'missing') {
-                      return { ok: false as const, code: 'error' as const, error: `backing ${backingType} session still present after stop (${probe}); refusing to rewind` };
+                    if (backingTarget.backendType === 'tmux' && current.session.nativeStatusRelayWitness) {
+                      killOwnedPersistentBackendTarget(backingTarget, current.session);
+                    } else {
+                      killPersistentBackendTarget(backingTarget, current.session.sessionId);
+                      const probe = probePersistentBackendTargetAfterKill(backingTarget);
+                      if (probe !== 'missing') {
+                        return { ok: false as const, code: 'error' as const, error: `backing ${backingType} session still present after stop (${probe}); refusing to rewind` };
+                      }
                     }
                   } catch (err) {
                     return asError(err, 'could not verify backing session is stopped');
@@ -8287,6 +8409,7 @@ export async function handleCommand(
           t('help.status', undefined, loc),
           t('help.models', undefined, loc),
           t('help.modelpin', undefined, loc),
+          t('help.tag', undefined, loc),
           t('help.retry', undefined, loc),
           t('help.rewind', undefined, loc),
           t('help.idlecompact', undefined, loc),
@@ -8438,7 +8561,18 @@ async function handleCodexAppAdoptCommand(
       await sessionReply(rootId, t('cmd.codex_app_adopt.thread_not_found', { threadId: args }, loc));
       return;
     }
-    await startCodexAppThreadSession(target, ds, deps, larkAppId);
+    try {
+      await startCodexAppThreadSession(target, ds, deps, larkAppId);
+    } catch (err) {
+      // The capability rejection is a user-facing configuration outcome: reply
+      // with localized, actionable copy instead of letting handleCommand's
+      // log-only outer catch swallow it (the /adopt <thread> text entry).
+      if (err instanceof CodexAppAdoptZeroInjectionError) {
+        await sessionReply(rootId, t('cmd.codex_app_adopt.zero_injection_unsupported', undefined, loc));
+        return;
+      }
+      throw err;
+    }
     return;
   }
 
@@ -8513,6 +8647,10 @@ export async function startCodexAppThreadSession(
   const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
   const botCfg = getBot(ds.larkAppId).config;
   const existingAppServerEndpoint = botCfg.existingAppServer?.endpoint;
+  // The existing App Server path uses the official Codex CLI; the Codex App
+  // adapter cannot honor zero injection. Reject before changing the target,
+  // including notifier adoption whose sessionReply is intentionally swallowed.
+  assertCodexAppAdoptPromptInjection(sessionPromptInjection(ds), botCfg);
   const title = codexAppThreadTitle(thread);
   if (isSessionTransferring(ds)) {
     await replyTransferInProgress((content) => sessionReply(sessionAnchorId(ds), content), loc);

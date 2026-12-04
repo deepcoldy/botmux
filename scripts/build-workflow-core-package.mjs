@@ -108,6 +108,12 @@ function assertBundleInputsAllowed(metafile) {
     'src/utils/file-lock.ts',
     'src/utils/fs-durability.ts',
     'src/utils/logger.ts',
+    // logger's safe sink (issue #4491): only node:fs writeSync plus the
+    // stdio classification below; no daemon/Lark/session/worker imports.
+    'src/utils/logger-sink.ts',
+    // Stdio error-code classification shared by the logger sink and the stdio
+    // guard; only a node:fs builtin import, no runtime side effects at import.
+    'src/utils/stdio-epipe-guard.ts',
     'src/utils/process-identity.ts',
     'src/utils/darwin-libproc.ts',   // leaf: only node: builtin static imports (bun:ffi lives in a bridge string, loaded at darwin runtime only)
     'src/utils/darwin-runtime-directory.ts',

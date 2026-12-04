@@ -196,7 +196,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { parseDispatchArgs } from './cli/dispatch-args.js';
+import { dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
@@ -9594,6 +9594,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               通过 daemon 实时 IPC 输出 canonical worker/session JSON；失败保持 unknown，不回退缓存
               --include-task 附任务状态；--active / --since 只列没关闭且在跑或窗口内有消息的会话
               --session <id> --tail-lines <N> 附脱敏的只读终端尾屏
+  tag get [--json]
+              只读查询当前会话的归属标签；经 daemon 实时 IPC，不使用旧缓存兜底
   owner-board boards|list|show|decide --bot <appId> …
               本机外部客户端读管家的决策看板、提交决定（JSON，宿主机 host HMAC；见 botmux owner-board --help）
   interaction-context --bot <appId> --session <id> [--actor <openId>]
@@ -9692,7 +9694,9 @@ ${SEND_HELP_BODY}
   quoted <message_id> [<id> ...] [--raw] [--no-download]
                                        按消息 id 定向读取（最多 20 条）；默认下载附件，--no-download 只取文本和资源信息；
                                        --raw 附原始内容（卡片 → cardJson，其它 → rawContent）
-  topic search <词...> [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
+  topic search [<词...>] [--tag path] [--exact-tag] [--exclude-anchor anchor]
+          [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
+                                       按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
   topic show <anchor|messageId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
@@ -9707,7 +9711,7 @@ ${SEND_HELP_BODY}
   ask buttons [--multi] --options "a,b" "<问题>"
                                        把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key
                                        （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）
-  skill list                           列出本会话可用的技能（用户自定义 + botmux 内置）及其描述
+  skill list [--json]                  列出本会话可用的技能（用户自定义 + botmux 内置）及其描述
   skill show <name>                    读取某技能的完整 SKILL.md 说明（prompt 注入模式下按需拉取内置技能全文）
 
 编排 / workflow（v3）:
@@ -12334,7 +12338,11 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
     }));
     process.exit(2);
   }
+  const parsedRelayArgs = parseDispatchArgs(rest);
+  if (!parsedRelayArgs.ok) throw new Error(parsedRelayArgs.error);
+  const topicDirectory = topicDispatchDirectory(parsedRelayArgs.value);
   const allowedFlags = new Set([
+    ...(topicDirectory !== undefined ? ['--repo', '--start-in'] : []),
     '--title', '--bot-app', '--chat-id', '--into', '--steer', '--session-mode',
     '--brief', '--brief-file', '--session-id', '--delegate', '--no-delegate',
     // Result routing and task-tree card metadata are relayed verbatim; the host
@@ -12364,7 +12372,6 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   // are never two independently authorized targets. Reject ambiguity here so
   // a duplicate cannot be resolved differently on either side of the relay.
   const intoTokens = rest.filter(token => token === '--into' || token.startsWith('--into='));
-  const parsedRelayArgs = parseDispatchArgs(rest);
   const intoRoot = parsedRelayArgs.ok ? parsedRelayArgs.value.into?.trim() : undefined;
   if (intoTokens.length > 1 || (intoTokens.length === 1
     && (!intoRoot || !/^om_[A-Za-z0-9_-]{1,128}$/.test(intoRoot)))) {
@@ -12394,6 +12401,7 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
     for (const value of argValues(rest, flag)) flags.push(flag, value);
   }
   if (intoRoot) flags.push('--into', intoRoot);
+  if (topicDirectory !== undefined) flags.push('--start-in', topicDirectory);
   if (rest.includes('--steer')) flags.push('--steer');
   const relaySessionMode = parsedRelayArgs.ok ? parsedRelayArgs.value.sessionMode : undefined;
   if (relaySessionMode !== undefined) flags.push('--session-mode', relaySessionMode);
@@ -12418,7 +12426,8 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
     ...(originCapability ? { originCapability } : {}),
   }));
   const resPath = join(relayDir, `${id}.res.json`);
-  const deadlineMs = Date.now() + 120_000;
+  const timeoutMs = dispatchRelayTimeoutMs(parsedRelayArgs.value);
+  const deadlineMs = Date.now() + timeoutMs;
   while (Date.now() < deadlineMs) {
     if (existsSync(resPath)) {
       try {
@@ -12433,10 +12442,9 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   console.error(JSON.stringify({
     success: false,
     sourceSessionId: sid,
-    transportState: 'failed',
-    acceptanceState: 'not_requested',
-    errorCode: 'TRANSPORT_FAILED',
-    detail: 'daemon relay response timed out after 120s',
+    ...(topicDirectory === undefined ? { transportState: 'failed', acceptanceState: 'not_requested',
+      errorCode: 'TRANSPORT_FAILED' } : { acceptanceState: 'timed_out', errorCode: 'RECEIPT_TIMEOUT' }),
+    detail: `daemon relay did not return a receipt within ${timeoutMs / 1000}s; check target sessions before retrying`,
   }));
   process.exit(1);
 }
@@ -18619,16 +18627,10 @@ function freezeDispatchOriginClaim(sessionId: string): ManagedOriginCapabilityCl
 
 /** Dispatch options the host relay deliberately refuses (see relayDispatch's
  *  allowlist). In a credential-only pane these select the direct path. */
-function credentialOnlyDirectDispatchOptions(args: {
-  bots: readonly string[];
-  repo?: string;
-  standby: boolean;
-  model?: string;
-  reasoningEffort?: string;
-}): string[] {
+function credentialOnlyDirectDispatchOptions(args: DispatchArgs): string[] {
   return [
     ...(args.bots.length > 0 ? ['--bot'] : []),
-    ...(args.repo !== undefined ? ['--repo'] : []),
+    ...(args.repo !== undefined && topicDispatchDirectory(args) === undefined ? ['--repo'] : []),
     ...(args.standby ? ['--standby'] : []),
     ...(args.model !== undefined ? ['--model'] : []),
     ...(args.reasoningEffort !== undefined ? ['--reasoning-effort'] : []),
@@ -18893,14 +18895,14 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   往已有话题追加（激活待命 bot / 追加协调）:
     botmux dispatch --into <话题根消息id> --bot-app <larkAppId[:角色]> (--brief ... | --brief-file ...)
   同机目标 Bot 首次在已有话题接任务（需要目标启用 dispatchLaunchPolicy 和 /repo 权限）:
-    botmux dispatch --into <话题根消息id> --bot-app <app_id> --start-in <绝对目录> --brief "任务"
+    botmux dispatch --into <话题根消息id> --bot-app <app_id> [--bot-app <app_id> ...] --repo <绝对目录> --brief "任务"
   在已有话题、指定目录里换一个全新会话（关掉该话题正在跑的会话，不派简报）:
     botmux dispatch --into <话题根消息id> --bot <open_id> --repo <工作目录> --standby
 
 说明:
   新开话题: 发一条顶层「子项目」种子消息，在它线程里把 bot @ 进来各起独立会话。
   --repo:   先用 /repo 给每个子 bot 定好工作目录——spawn 时不弹「选仓库」卡、不用手点。
-  --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格；新话题使用；与 --into 同用仅限 --start-in 首轮启动，不传 --model 时取目标 Bot 配置的默认模型。
+  --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格；新话题使用；与 --into 同用仅限 --start-in 首轮启动，不指定覆盖时由每个目标自行启动。
   --standby: 配合 --repo——只把 bot 拉起来定好目录待命（不派简报），之后用 --into 派具体任务。
   --into:   不建种子，直接回到已有话题线程 @ bot 追加一条。
   --session-mode resume|fresh（仅配合 --into）: 该话题里目标 bot 的会话已关闭时怎么接：
@@ -18921,7 +18923,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   --title <t>           子项目标题（新开话题时必填）
   --bot-app <spec>      推荐；稳定 App 身份，可重复；spec = larkAppId[:角色]。
                         派单前按双方 receiver 视角建立并回读 talk-only exact chatGrant，
-                        发送后等待目标 session 接单确认；不支持 --repo 管理命令
+                        发送后等待目标 session 接单确认；已有话题可用 --repo 启动首轮任务，选仓权限由目标端验证
   --bot <spec>          兼容外部/旧链路；spec = open_id[:名字[:角色]]，不保证本机双向授权
   --brief <text>        子项目简报 / 追加内容；首个语义行写 @steer 可显式调整活跃 Codex App turn
   --brief-file <path|-> 从文件读取简报；- 读标准输入（正文含反引号、路径、多行时配单引号 heredoc）
@@ -18933,10 +18935,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   --no-delegate schedule:create
                         本次派发不附带来源 Bot 配置的默认 schedule 创建权限
   --repo <path>         预设子 bot 工作目录（绝对路径，需在子 bot 所在机器上存在）；
-                        与 --into 同用时只有配合 --standby 才生效，否则仍被忽略
-  --start-in <绝对目录>  与 --into <话题根消息id> 和唯一 --bot-app 同用：在该已有话题里为目标
+                        已有话题用 --bot-app 启动首轮，多个目标各用自己的配置；旧 --bot 仅 --standby 选仓
+  --start-in <绝对目录>  已有话题 --repo 的兼容拼写：在该已有话题里为目标
                         Bot 启动首轮任务；目录必须是绝对路径、真实存在且在目标 Bot 配置的目录
-                        范围内，目标须启用 dispatchLaunchPolicy 并授权来源 Bot 的 /repo 权限
+                        范围内，目标须授权来源 Bot 的 /repo 权限；覆盖模型仍需受管启动策略
   --model <catalog-id>  目标 Codex 实时目录中的模型；单 Worker（新话题，或 --into --start-in 首轮启动）
   --reasoning-effort <level>  low|medium|high|xhigh|max|ultra（按模型校验）
   --standby             仅 --repo 待命，不派简报
@@ -19022,13 +19024,13 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     brief = readFileSync(briefFile, 'utf-8');
   }
 
-  const topicStart = dispatchArgs.startIn === undefined ? undefined
-    : { workingDir: dispatchArgs.startIn, rootMessageId: intoRoot ?? '' };
+  const topicDir = topicDispatchDirectory(dispatchArgs);
+  const topicStart = topicDir === undefined ? undefined : { workingDir: topicDir, rootMessageId: intoRoot ?? '' };
   if (topicStart && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(topicStart.rootMessageId)
-      || !isAbsolute(topicStart.workingDir) || botAppSpecs.length !== 1 || botSpecs.length
-      || repo || standby || steer || dispatchArgs.sessionMode || dispatchArgs.resultDelivery
+      || !isAbsolute(topicStart.workingDir) || !botAppSpecs.length || botSpecs.length
+      || standby || steer || dispatchArgs.sessionMode || dispatchArgs.resultDelivery
       || delegateScheduleCreate || suppressScheduleCreate || dispatchArgs.taskId || dispatchArgs.taskUrl || dispatchArgs.kind)) {
-    console.error('--start-in 需要绝对路径、--into 话题根消息和唯一 --bot-app，仅支持启动首轮任务。');
+    console.error('已有话题选仓需要绝对目录、--into 和至少一个 --bot-app；仅支持首轮简报，不与待命、追加控制或结果转发选项混用。');
     process.exit(2);
   }
 
@@ -19061,7 +19063,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--model/--reasoning-effort 只允许一个 Worker 目标。');
     process.exit(1);
   }
-  if (hasLaunchOverride && repo && botSpecs.length !== 1) {
+  if (hasLaunchOverride && repo && !topicStart && botSpecs.length !== 1) {
     console.error('--repo 与 launch spec 同用时仍需一个 --bot open_id 走既有 operate 授权入口。');
     process.exit(1);
   }
@@ -19089,7 +19091,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--delegate schedule:create 仅支持带 --bot-app 的非 standby 受管派发。');
     process.exit(1);
   }
-  if (botAppSpecs.length > 0 && repo && !hasLaunchOverride) {
+  if (botAppSpecs.length > 0 && repo && !topicStart && !hasLaunchOverride) {
     console.error('--bot-app 仅自动建立 talk-only chatGrant，不能授权 /repo 管理命令；请使用驻守 Bot 的默认工作目录，或另走显式 operate 信任链路。');
     process.exit(1);
   }
@@ -19258,7 +19260,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       console.error('--bot-app 不能指向当前编排 Bot 自己。');
       process.exit(1);
     }
-    if (!botConfigs.some(cfg => cfg.larkAppId === targetAppId)) {
+    if (!topicStart && !botConfigs.some(cfg => cfg.larkAppId === targetAppId)) {
       console.error(`--bot-app 不是本机已配置 Bot: ${targetAppId}`);
       process.exit(1);
     }
@@ -19387,6 +19389,83 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
+  const launchTarget = async (target: { appId: string; role?: string }) => {
+    const targetDaemon = findDaemon(target.appId);
+    if (!targetDaemon) {
+      throw new Error(`目标 Bot daemon 不在线: ${target.appId}`);
+    }
+    const origin = findAncestorSessionContext();
+    const sourceTurnId = origin?.turnId;
+    if (!sourceTurnId || (topicStart && origin?.sessionId !== sid)) {
+      throw new Error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
+    }
+    if (topicStart) await assertDispatchOriginLive();
+    const dispatchId = createDispatchLaunchId();
+    const request: DispatchLaunchPrepareRequestV1 = {
+      schemaVersion: 1,
+      protocol: 'v1',
+      dispatchId,
+      source: { larkAppId: appId, sessionId: sid, turnId: sourceTurnId },
+      targetLarkAppId: target.appId,
+      chatId: targetChatId,
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        ...(topicStart ? { topicStart } : {}),
+        title: title.trim() || '话题任务', brief,
+        ...(target.role ? { role: target.role } : {}),
+        sourceDisplay: appId, targetLarkAppId: target.appId,
+      }),
+      requestedOverride: requestedLaunch ?? null,
+      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    };
+    const sourceAppCredential = botConfigs.find(cfg => cfg.larkAppId === appId)?.larkAppSecret;
+    const coordinator = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: appId,
+      ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
+      store: createDispatchLaunchOperationStore({ dataDir: resolveDataDir(), ownerLarkAppId: appId }),
+      targetDaemon,
+      now: () => new Date(),
+    });
+    const prepared = await coordinator.prepare(request);
+    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, ...prepared };
+    if (topicStart) await assertDispatchOriginLive();
+    const started = await coordinator.start(dispatchId);
+    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, ...started };
+    const operation = started.operation;
+    return {
+      success: operation.state === 'awaiting_proof',
+      taskSent: operation.state === 'awaiting_proof',
+      mode: topicStart ? 'topic-start' : 'dispatch',
+      sourceSessionId: sid,
+      targetAppIds: [target.appId],
+      threadRootId: 'rootMessageId' in operation ? operation.rootMessageId : null,
+      seedMessageId: !topicStart && 'rootMessageId' in operation ? operation.rootMessageId : null,
+      threadId: null,
+      chatId: targetChatId,
+      repo: topicStart?.workingDir ?? repo ?? null,
+      ...('errorCode' in operation ? { errorCode: operation.errorCode } : {}),
+      ...dispatchLaunchInspection(operation),
+    };
+  };
+
+  if (topicStart) {
+    const results = [];
+    for (const target of parsedBotApps) {
+      try {
+        await assertDispatchOriginLive();
+        await ensureLocalBotCollaboration(targetChatId, [appId, target.appId]);
+        results.push(await launchTarget(target));
+      } catch (error) {
+        results.push({ success: false, targetAppIds: [target.appId],
+          error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const success = results.every(result => result.success);
+    console.log(JSON.stringify(results.length === 1 ? results[0] : {
+      success, mode: 'topic-start', threadRootId: intoRoot, results,
+    }));
+    if (!success) process.exitCode = 1;
+    return;
+  }
   let appBots: Array<{ openId: string; name?: string; role?: string }> = [];
   if (parsedBotApps.length > 0) {
     const resolveLocalBots = async (appIds: string[]) => {
@@ -19469,101 +19548,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`dispatch 构建失败: ${err.message}`);
     process.exit(1);
   }
-  if (topicStart && !requestedLaunch) {
-    const targetModel = botConfigs.find(cfg => cfg.larkAppId === parsedBotApps[0]!.appId)?.model;
-    if (!targetModel) {
-      console.error('--start-in 需要目标配置默认模型或显式 --model。');
-      process.exit(2);
-    }
-    requestedLaunch = { model: targetModel };
-  }
-  if (requestedLaunch && (topicStart || (effectiveRuntime && !repo))) {
-    const target = parsedBotApps[0]!;
-    const targetDaemon = findDaemon(target.appId);
-    if (!targetDaemon) {
-      console.error(`目标 Bot daemon 不在线: ${target.appId}`);
-      process.exit(1);
-    }
-    const origin = findAncestorSessionContext();
-    const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId || (topicStart && origin?.sessionId !== sid)) {
-      console.error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
-      process.exit(1);
-    }
-    if (topicStart) await assertDispatchOriginLive();
-    const dispatchId = createDispatchLaunchId();
-    const request: DispatchLaunchPrepareRequestV1 = {
-      schemaVersion: 1,
-      protocol: 'v1',
-      dispatchId,
-      source: { larkAppId: appId, sessionId: sid, turnId: sourceTurnId },
-      targetLarkAppId: target.appId,
-      chatId: targetChatId,
-      kickoff: canonicalizeDispatchLaunchKickoff({
-        ...(topicStart ? { topicStart } : {}),
-        title: title.trim() || '话题任务', brief,
-        ...(target.role ? { role: target.role } : {}),
-        sourceDisplay: appId, targetLarkAppId: target.appId,
-      }),
-      requestedOverride: requestedLaunch,
-      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
-    };
-    const sourceAppCredential = botConfigs.find(cfg => cfg.larkAppId === appId)?.larkAppSecret;
-    const coordinator = createDispatchLaunchSourceCoordinator({
-      sourceLarkAppId: appId,
-      ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
-      store: createDispatchLaunchOperationStore({ dataDir: resolveDataDir(), ownerLarkAppId: appId }),
-      targetDaemon,
-      now: () => new Date(),
-    });
-    // validateRequestAuthority throws plain Error (not DispatchLaunchFailure)
-    // when the target daemon does not advertise IPC v1 or is behind a stale
-    // findDaemon lookup. Convert to a human-readable exit instead of letting
-    // the stack trace bubble out of the CLI.
-    let prepared: Awaited<ReturnType<typeof coordinator.prepare>>;
-    try {
-      prepared = await coordinator.prepare(request);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`DISPATCH_LAUNCH_UNAVAILABLE: ${message}`);
-      process.exit(1);
-    }
-    if (!prepared.ok) {
-      console.error(`${prepared.errorCode}: ${prepared.message}`);
-      process.exit(1);
-    }
-    let started: Awaited<ReturnType<typeof coordinator.start>>;
-    try {
-      if (topicStart) await assertDispatchOriginLive();
-      started = await coordinator.start(dispatchId);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`DISPATCH_LAUNCH_UNAVAILABLE: ${message}`);
-      process.exit(1);
-    }
-    if (!started.ok) {
-      console.error(`${started.errorCode}: ${started.message}`);
-      process.exit(1);
-    }
-    const operation = started.operation;
-    // Direct-IPC dispatch requires !repo; --standby was rejected above when it
-    // arrived without --repo. So `standby` is provably false in this branch —
-    // do not compute `!standby` / `standby ? ...` here.
-    console.log(JSON.stringify({
-      success: operation.state === 'awaiting_proof',
-      taskSent: operation.state === 'awaiting_proof',
-      mode: topicStart ? 'topic-start' : 'dispatch',
-      sourceSessionId: sid,
-      targetAppIds: [target.appId],
-      threadRootId: 'rootMessageId' in operation ? operation.rootMessageId : null,
-      seedMessageId: !topicStart && 'rootMessageId' in operation ? operation.rootMessageId : null,
-      threadId: null,
-      chatId: targetChatId,
-      repo: topicStart?.workingDir ?? repo ?? null,
-      ...('errorCode' in operation ? { errorCode: operation.errorCode } : {}),
-      ...dispatchLaunchInspection(operation),
-    }));
-    if (operation.state !== 'awaiting_proof') process.exitCode = 1;
+  if (requestedLaunch && effectiveRuntime && !repo) {
+    const receipt = await launchTarget(parsedBotApps[0]!);
+    console.log(JSON.stringify(receipt));
+    if (!receipt.success) process.exitCode = 1;
     return;
   }
   // The kickoff is rebuilt per root: an exact-root dispatch posts the brief
@@ -20776,6 +20764,9 @@ botmux create-group — 用一组机器人新建飞书群
                   cliId（如 claude-code）仅作 fallback —— 多个 bot 常共用同一个 cliId，重名命中只能取
                   bots.json 中第一个。重名 → 取 bots.json 中第一个匹配，stderr 打 warning。
                   重复 ref → 自动去重保留首次顺序。
+                  本机找不到的 ref 会再查团队名册（与群内 /invite 同一份：平台团队 + 联邦名册），
+                  命中的其他机器上的 bot 按 appId 拉进群；同名多个 → 报错要求改用 larkAppId。
+                  建群者总是第一个本机 bot；其他机器上的 bot 不做 --working-dir 绑定和 bot 对话授权。
   --name <群名>   可选；不传则用飞书默认无名群。
   --chat-mode <group|topic>
                  可选；建群时的群形态，仅在建群那一刻生效且之后不可通过接口更改。
@@ -20965,6 +20956,28 @@ botmux create-group — 用一组机器人新建飞书群
   );
 
   for (const w of resolved.ambiguousWarnings) console.error(`⚠️  ${w}`);
+  // Not on this machine: look the ref up in the team bot directory (platform
+  // team + federation rosters — the same directory in-group /invite uses).
+  // Such bots are invited by app_id; the creator is always a local bot.
+  let remoteBots: Array<{ larkAppId: string; botName: string; source: string }> = [];
+  if (resolved.invalid.length > 0) {
+    const { fetchTeamBotDirectory, hasAnyTeamDirectorySource } = await import('./services/team-bot-directory.js');
+    if (hasAnyTeamDirectorySource(dataDir)) {
+      const { resolveTeamBotRefs, mergeTeamBotMatches } = await import('./cli/create-group-resolver.js');
+      const team = resolveTeamBotRefs(resolved.invalid, await fetchTeamBotDirectory(dataDir));
+      if (team.ambiguous.length > 0) {
+        for (const a of team.ambiguous) {
+          console.error(`--bot ${a.ref} 在团队名册里对应多个 bot，请改用 larkAppId：`);
+          for (const c of a.candidates) console.error(`  - ${c.botName}  ${c.larkAppId}  (${c.source})`);
+        }
+        process.exit(1);
+      }
+      const merged = mergeTeamBotMatches(resolved.larkAppIds, team.matched, botConfigs);
+      resolved.larkAppIds = merged.localLarkAppIds;
+      remoteBots = merged.remoteBots;
+      resolved.invalid = team.invalid;
+    }
+  }
   if (resolved.invalid.length > 0) {
     console.error(`无法解析的 --bot 引用: ${resolved.invalid.join(', ')}`);
     console.error('可用 bot：');
@@ -20975,9 +20988,12 @@ botmux create-group — 用一组机器人新建飞书群
     process.exit(1);
   }
   if (resolved.larkAppIds.length === 0) {
-    console.error('未解析到任何 bot，请检查 --bot 引用。');
+    console.error(remoteBots.length > 0
+      ? '至少要有一个本机 bot 来建群：其他机器上的 bot 只能被拉进群，不能作为建群者。'
+      : '未解析到任何 bot，请检查 --bot 引用。');
     process.exit(1);
   }
+  for (const b of remoteBots) console.error(`ℹ️  ${b.botName}（${b.larkAppId}）不在本机，按团队名册拉进群（来源 ${b.source}）`);
 
   const creatorLarkAppId = resolved.larkAppIds[0];
   const kickoff = resolveKickoff(
@@ -21025,6 +21041,7 @@ botmux create-group — 用一组机器人新建飞书群
     result = await createGroupWithBots({
       creatorLarkAppId,
       larkAppIds: resolved.larkAppIds,
+      remoteLarkAppIds: remoteBots.map(b => b.larkAppId),
       name: name?.trim() || undefined,
       chatMode: resolvedChatMode.chatMode,
       userOpenIds: targetOpenId ? [targetOpenId] : [],
@@ -21075,6 +21092,8 @@ botmux create-group — 用一组机器人新建飞书群
 
   const invalidBots = new Set(result.invalidBotIds);
   const joinedBotAppIds = [...new Set(resolved.larkAppIds)].filter(appId => !invalidBots.has(appId));
+  const joinedRemote = remoteBots.filter(b => !invalidBots.has(b.larkAppId));
+  if (joinedRemote.length > 0) console.error(`✅ 已拉入其他机器上的 bot：${joinedRemote.map(b => b.botName).join('、')}`);
   const collaborationReady = !result.collaborationError;
   const kickoffRequested = !!kickoff.targetLarkAppId && !!kickoff.prompt;
 
@@ -21088,6 +21107,8 @@ botmux create-group — 用一组机器人新建飞书群
   }
   if (result.invalidBotIds.length > 0) {
     console.error(`⚠️  飞书拒绝邀请的 bot: ${result.invalidBotIds.join(', ')}`);
+    console.error('   常见原因：被拉的应用没开「允许其他应用将机器人拉入群聊」（飞书错误码 230003），'
+      + '需要它的管理员在开发者后台「机器人」页打开并发布新版本。');
   }
   if (result.botCountMismatch) {
     const { expected, actual } = result.botCountMismatch;
@@ -25204,6 +25225,11 @@ switch (command) {
     }
     const { cmdSession } = await import('./cli/session-command.js');
     process.exitCode = await cmdSession(process.argv.slice(3));
+    break;
+  }
+  case 'tag': {
+    const { runTagCommand } = await import('./cli/tag-command.js');
+    process.exitCode = await runTagCommand(process.argv.slice(3));
     break;
   }
   case 'observe': {

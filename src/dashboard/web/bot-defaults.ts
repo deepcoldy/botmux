@@ -14,6 +14,7 @@ import type { ProviderId } from './providers/types.js';
 import { REPLY_FOOTER_KEYS } from '../../services/reply-footer.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-policy.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
+import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
 export type BotDefaultsTab = 'common' | 'sessions' | 'security' | 'cards' | 'advanced';
@@ -260,6 +261,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.streamingButton.stop', 'botDefaults.streamingButton.close',
       'botDefaults.streamingButton.substitute',
       'botDefaults.streamingCardFoldedLayout',
+      'botDefaults.claudeEffortApplyNow', 'botDefaults.claudeAdvisorButton',
       'botDefaults.streamingCardAutoTitle',
       'quietPreset.title', 'quietPreset.switch',
     ],
@@ -332,6 +334,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   { id: 'owner-reminder', tab: 'advanced', titleKey: 'botDefaults.ownerReminderTitle', fieldKeys: ['botDefaults.ownerReminderEnabled', 'botDefaults.ownerReminderText', 'botDefaults.ownerReminderInterval', 'botDefaults.ownerReminderQuietHours', 'botDefaults.ownerReminderQuietHoursStart', 'botDefaults.ownerReminderQuietHoursEnd'] },
   { id: 'long-task-reminder', tab: 'cards', titleKey: 'botDefaults.longTaskReminderTitle', fieldKeys: ['botDefaults.longTaskReminderEnabled', 'botDefaults.longTaskReminderThreshold', 'botDefaults.longTaskReminderInterval'] },
+  { id: 'session-tag', tab: 'cards', titleKey: 'botDefaults.sessionTagTitle', fieldKeys: ['botDefaults.sessionTagEnabled', 'botDefaults.sessionTagOptionsCommand', 'botDefaults.sessionTagSubmitCommand', 'botDefaults.sessionTagTimeout', 'botDefaults.sessionTagRelatedTopics'] },
 
   // 企业微信专属格子（只在企业微信配置页出现），名字与飞书对应的那一格一致：会话页「/summary 总结范围」、
   // 安全页「授权与额度」、高级页「额度耗尽交接」，另有卡片页的可操作终端开关（飞书把它放在共用的「卡片」格里，
@@ -673,6 +676,8 @@ export type BotDefaultsRow = {
   replyCardMode?: 'legacy' | 'unified';
   hiddenStreamingCardButtons?: StreamingCardButtonId[];
   streamingCardFoldedLayout?: boolean;
+  claudeEffortApplyNow?: boolean;
+  claudeAdvisorButton?: boolean;
   streamingCardAutoTitle?: boolean;
   pinStreamingCard?: boolean;
   silentTurnReactions?: boolean;
@@ -766,6 +771,8 @@ export type BotDefaultsRow = {
   dormantSessionCount?: number;
   /** Per-bot native execution reminder preferences; absent means opt-in defaults. */
   longTaskReminder?: import('../../services/long-task-reminder-policy.js').LongTaskReminderConfig | null;
+  /** Explicit opt-in attribution card and Dashboard-managed command drafts. */
+  sessionTag?: import('../../services/session-tag-contract.js').SessionTagConfig | null;
   sessionOwnerReminder?: import('../../core/session-owner-reminder.js').SessionOwnerReminderConfig | null;
   startupCommands?: string;
   customPassthroughCommands?: string;
@@ -915,7 +922,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.suppressResumeSuccessNotice || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.suppressResumeSuccessNotice || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
       || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.cotEnabled === false
@@ -923,6 +930,10 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes
       || bot.longTaskReminder.intervalMinutes !== DEFAULT_LONG_TASK_REMINDER.intervalMinutes)],
+    ['session-tag', bot.sessionTag?.enabled || bot.sessionTag?.relatedTopicsHint === true
+      || text(bot.sessionTag?.optionsCommand)
+      || text(bot.sessionTag?.submitCommand)
+      || (bot.sessionTag?.timeoutMs != null && bot.sessionTag.timeoutMs !== SESSION_TAG_DEFAULT_TIMEOUT_MS)],
     ['feedback', fields(bot.feedback)],
     ['oncall', fields(bot.oncallGroup)],
     ['reply-style', fields(bot.replyStyle)],

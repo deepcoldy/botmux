@@ -14,6 +14,7 @@
 | `/status` | 查看会话信息（运行时间、终端地址等） |
 | `/models` | 顶层消息直接选择机器人的默认模型及思考强度，新会话生效（仅管理员）；强度选项随模型变化，可恢复 CLI 默认。模型/强度不兼容时保留旧设置并提示先恢复默认强度。已有话题内选择模型会显式固定到本话题（来源 card），切换时需空闲；没有高优先级覆盖时透传后重启 CLI；有覆盖时只保存并显示实际启动选择，不承诺重启必应用 pin。adopt、远端后端及正在迁移/重启的会话拒绝应用。 本地托管 TraeX 话题还可保存当前模型的会话思考强度；选择后点击“应用并重载会话”，空闲时恢复原生会话上下文，不改机器人或 CLI 默认配置。重载会停止该会话的后台终端任务。 模型下拉框为每个候选标注负载：本地原生 TRAE CLI 使用模型目录返回的百分比，支持超过 100%；没有数据、读取失败或其它 CLI 显示“负载未知”。负载只反映读取时的快照，重新打开 /models 刷新；数值不参与模型切换或思考强度的校验。 |
 | `/modelpin <model> [effort]` / `/modelpin --follow-bot` | 显式固定当前话题的模型与可选推理强度，或解除固定。仅有命令操作权限的人可修改；不创建会话。固定参与恢复、重启及 Codex `/clear` 的启动配置；dispatch/trigger 覆盖仍有更高优先级，界面显示被覆盖及实际启动模型/强度。空闲时设置会重启 CLI 应用；忙碌时保存为下次启动设置。解除后恢复原有的群默认快照 → bot 默认模型解析顺序。同模型省略 effort 保留原 pin effort，换模型不复制旧 pin effort；匹配模型的后续会话强度修改会同步更新 pin。无 pin 解除无副作用。Dashboard 可单清或按 bot 原子批清（含关闭会话），忙碌时列出阻塞会话及原因，整批不提交，可稍后重试。 |
+| `/tag [status\|resend\|clear]` | 查询当前会话的只读归属标签；`resend` 用已保存的选项快照重发新卡并轮换 nonce，用于 14 天编辑窗口后或原卡撤回后；`clear` 清空当前标签。仅作用于已有会话，不创建会话。 |
 | `/lane status` | 查看本人的独立 principal lane，包括分支、worktree、脏状态和未推送提交数（打开 [XPI 实验开关](/global-settings#xpi)后可用） |
 | `/lane close` | 安全关闭本人的独立 principal lane：有运行中/排队任务或未提交文件时拒绝，回收前先推送未发布提交，且不会自动合并或删除分支 |
 | `/retry` | 重试最近一个失败或被中断的 turn（10s 冷却） |
@@ -27,6 +28,7 @@
 | `/dismiss` | 卡片确认后关闭群内本机 Bot 的全部会话，再解散整个群。专属会话群：只能在顶层发，仅建群者本人且具备操作权限；普通群和话题群：需要操作权限，并且 Bot 是群主、是群里唯一的 Bot，否则直接回复没有权限、不关任何会话。代码与 worktree 保留；私聊、adopt 会话不支持。只想关闭会话、保留群聊请用 `/close` |
 | `/cleanup-wt <ID>` | worktree 最终删除失败后重试已持久化的清理任务；删除前会重新校验权限、活动会话、worktree 身份和安全状态 |
 | `/fork <任务>` | 继承当前会话上下文，在同一聊天中创建独立话题。原会话忙时排队，空闲后自动执行。BotMux 重启后需重发排队中的指令。适用于私聊、话题群及普通群的会话话题，支持 Claude 系、Codex 或 TraeX 终端模式及本机 Antigravity。Antigravity 专属群可在顶层发送，排队提示、执行卡片和结果都发在以指令消息为根的话题中。 |
+| `/btw <问题>`（Codex App） | 在已启动的本机 Codex App 会话中复用上下文提一个简短的纯文本旁问。有当前聊天的对话权限即可使用，遵循该聊天的命令限制、内容规则和消息额度。旁问在临时分支作答，主任务可以继续，回答发在旁问消息下。升级 Botmux 后，仍连接旧 runner 的话题需要重启该会话才能使用。 |
 | `/btw <问题>`（Antigravity） | 在本机交互会话中发起旁问，复用当前会话上下文，在指令消息下的话题回复。主任务可继续执行，旁问和回答留在独立转录中。 |
 | `/forklist` | 重发当前会话的分身任务面板，显示运行/结束状态和子话题链接 |
 | `/rename <标题>` | 重命名当前 Botmux 会话，并同步运行中的 Codex/Claude 原生会话名；开启 `bareRenamePassthrough` 后，Claude Code 会话不带标题时由 Claude 自动起名 |
@@ -204,7 +206,7 @@ Claude Code 等其它 CLI 的 `/effort` 仍按下面的透传规则处理。
 
 ## 🔀 透传给底层 CLI
 
-`/compact` `/model` `/clear` `/plugin` `/usage` `/new` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` `/effort` `/fast` —— 字面送达底层 CLI，交给它的内置命令处理（Codex CLI / App 的 `/effort` 例外，见上文）。
+`/compact` `/model` `/clear` `/plugin` `/usage` `/new` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` `/effort` `/fast` —— 字面送达底层 CLI，交给它的内置命令处理（Codex CLI / App 的 `/effort` 和 Codex App 的 `/btw` 例外，见上文）。
 
 **Riff 后端无透传面**：Riff 没有本地 CLI，上述斜杠命令不会以按键方式送达，而是按普通消息封装成**一次远端任务**，命令文本也不会进入任何斜杠解析器。因此在 Riff 会话里发 `/compact`、`/model` 等（含 `customPassthroughCommands` 自定义项）等价于发一条普通对话文本，不会被拆成多次远端任务。
 

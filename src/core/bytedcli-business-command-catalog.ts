@@ -5,7 +5,7 @@ type Fields = Readonly<Record<string, Check | true>>;
 interface Tokens { readonly words: readonly string[]; readonly values: ReadonlyMap<string, string> }
 export interface BytedcliBusinessCommand {
   readonly id: string; readonly path: readonly string[]; readonly aliases: readonly (readonly string[])[];
-  readonly effect: 'read' | 'write'; readonly execution: 'isolated-native';
+  readonly effect: 'read' | 'write'; readonly execution: 'isolated-native' | 'host-api';
   readonly flags: Fields; readonly required: readonly string[]; readonly positional: readonly Check[];
   readonly matches?: (tokens: Tokens) => boolean; readonly validate?: (tokens: Tokens) => boolean;
   readonly condition: string; readonly inputFlags: readonly string[];
@@ -124,7 +124,7 @@ export function isBytedcliReadOnlySql(sql: string): boolean {
 }
 const rows: BytedcliBusinessCommand[] = [];
 function add(id: string, path: string, effect: 'read' | 'write', flags: Fields = {}, required: readonly string[] = [],
-  positional: readonly Check[] = [], extra: Partial<Pick<BytedcliBusinessCommand, 'aliases' | 'matches' | 'validate' | 'condition' | 'inputFlags' | 'requiredRuntime'>> = {}) {
+  positional: readonly Check[] = [], extra: Partial<Pick<BytedcliBusinessCommand, 'aliases' | 'matches' | 'validate' | 'condition' | 'inputFlags' | 'requiredRuntime' | 'execution'>> = {}) {
   rows.push({ id, path: path.split(' '), aliases: [], effect, execution: 'isolated-native', flags, required, positional,
     condition: 'Closed arguments; CN; isolated native process', inputFlags: [], ...extra });
 }
@@ -249,7 +249,8 @@ add('bits.release.get', 'bits release get', 'read', { '--ticket-id': id, '--url'
   validate: t => t.values.has('--ticket-id') !== t.values.has('--url'),
   condition: 'one ticket-id or fixed CN release detail URL; no stage, origin or operator overrides',
 });
-add('duty.plan.get', 'duty plan get', 'read', { '--name': value => /^[A-Za-z0-9._-]{1,128}$/.test(value) && !value.includes('..') }, ['--name'], [], {
+add('duty.plan.get', 'duty plan get', 'read', { '--name': value => /^[A-Za-z0-9._-]{1,128}$/.test(value) && value !== '.' && !value.includes('..') }, ['--name'], [], {
+  execution: 'host-api',
   condition: 'one plan name; fixed CN Duty endpoint; action user from selected identity; no host/user overrides',
 });
 const mindaiTask: Check = value => /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value) && !value.includes('..');
