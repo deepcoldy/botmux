@@ -239,3 +239,87 @@ it('R26: 未变更条目的推理强度预检不阻断无关 CLI 更新（effort
   expect(r2).toEqual({ ok: false, reason: 'unsupported_reasoning_effort' });
   expect(readFileSync(customConfig, 'utf8')).toBe(diskBeforeReject);
 });
+
+it('persists Codex group serviceTier default and validates non-default tiers against catalog', async () => {
+  const customConfig = join(dir, 'bots-tier.json');
+  writeFileSync(customConfig, JSON.stringify([
+    { larkAppId: 'app-tier', larkAppSecret: 'test-secret', cliId: 'codex', model: 'gpt-6.2-astra', serviceTier: 'priority' },
+  ]));
+  vi.stubEnv('BOTS_CONFIG', customConfig);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+
+  const resDefault = await setGroupDefaultModels('app-tier', 'oc_tier', {
+    codex: { model: 'gpt-6.2-astra', reasoningEffort: 'low', serviceTier: 'default' },
+  });
+  expect(resDefault).toEqual({
+    ok: true,
+    models: { codex: { model: 'gpt-6.2-astra', reasoningEffort: 'low', serviceTier: 'default' } },
+  });
+  expect(JSON.parse(readFileSync(customConfig, 'utf8'))[0].groupDefaultModels.oc_tier.codex)
+    .toEqual({ model: 'gpt-6.2-astra', reasoningEffort: 'low', serviceTier: 'default' });
+
+  const tierCatalog = await import('../src/services/codex-service-tier-catalog.js');
+  const spy = vi.spyOn(tierCatalog, 'validateCodexServiceTier');
+  try {
+    spy.mockResolvedValueOnce({ ok: false, error: 'not_supported_by_model' });
+    const rejected = await setGroupDefaultModels('app-tier', 'oc_tier', {
+      codex: { model: 'gpt-6.2-astra', serviceTier: 'ultrafast' },
+    });
+    expect(rejected).toEqual({ ok: false, reason: 'service_tier_not_supported_by_model' });
+
+    spy.mockResolvedValueOnce({ ok: true });
+    const accepted = await setGroupDefaultModels('app-tier', 'oc_tier', {
+      codex: { model: 'gpt-6.2-astra', serviceTier: 'priority' },
+    });
+    expect(accepted).toEqual({ ok: true, models: { codex: { model: 'gpt-6.2-astra', serviceTier: 'priority' } } });
+
+    let releaseProbe!: (v: { ok: true }) => void;
+    spy.mockImplementationOnce(() => new Promise(resolve => { releaseProbe = resolve; }));
+    const pendingWrite = setGroupDefaultModels('app-tier', 'oc_race', {
+      codex: { serviceTier: 'ultrafast' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const mutated = JSON.parse(readFileSync(customConfig, 'utf8'));
+    mutated[0].model = 'gpt-changed-mid-probe';
+    writeFileSync(customConfig, JSON.stringify(mutated));
+    releaseProbe({ ok: true });
+    const raceResult = await pendingWrite;
+    expect(raceResult).toEqual({ ok: false, reason: 'config_selection_changed' });
+    expect(JSON.parse(readFileSync(customConfig, 'utf8'))[0].groupDefaultModels?.oc_race).toBeUndefined();
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('rejects non-default group serviceTier with codexProfile in both directions', async () => {
+  const { assertCodexProfileConfig, CodexProfileError } = await import('../src/services/codex-profiles.js');
+  const customConfig = join(dir, 'bots-profile-tier.json');
+  writeFileSync(customConfig, JSON.stringify([
+    { larkAppId: 'app-prof', larkAppSecret: 'test-secret', cliId: 'codex', model: 'gpt-6.2-astra', codexProfile: 'team' },
+  ]));
+  vi.stubEnv('BOTS_CONFIG', customConfig);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+
+  const before = readFileSync(customConfig, 'utf8');
+  const rejected = await setGroupDefaultModels('app-prof', 'oc_prof', {
+    codex: { model: 'gpt-6.2-astra', serviceTier: 'priority' },
+  });
+  expect(rejected).toEqual({ ok: false, reason: 'unsupported_service_tier' });
+  expect(readFileSync(customConfig, 'utf8')).toBe(before);
+
+  const allowedDefault = await setGroupDefaultModels('app-prof', 'oc_prof', {
+    codex: { model: 'gpt-6.2-astra', serviceTier: 'default' },
+  });
+  expect(allowedDefault).toEqual({ ok: true, models: { codex: { model: 'gpt-6.2-astra', serviceTier: 'default' } } });
+
+  expect(() => assertCodexProfileConfig({
+    cliId: 'codex',
+    groupDefaultModels: { oc_prof: { codex: { serviceTier: 'priority' } } },
+  })).toThrow(CodexProfileError);
+  expect(() => assertCodexProfileConfig({
+    cliId: 'codex',
+    groupDefaultModels: { oc_prof: { codex: { serviceTier: 'default' } } },
+  })).not.toThrow();
+});

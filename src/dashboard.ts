@@ -3938,7 +3938,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
         }
         const {
           oncallChat,
-          defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort,
+          defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           firstSeenAt,
           hasRole,
           hasMessageListener,
@@ -3972,7 +3972,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           serialInput: serialInput === true,
           idleClose,
           ...(replyMode ? { replyMode } : {}),
-          agentCliId, agentModel, agentReasoningEffort,
+          agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           hasRole: hasRole ?? false,
           hasMessageListener: hasMessageListener ?? false,
           hasMessageListenerConfig: hasMessageListenerConfig ?? hasMessageListener ?? false,
