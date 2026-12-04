@@ -5469,6 +5469,10 @@ export function resetSessionCodexModelSelection(ds: DaemonSession): boolean {
 
 function sessionServiceTier(ds: DaemonSession, cliId: CliId): CodexServiceTier | undefined {
   const tier = ds.session.serviceTier;
+  // Existing App Server shared-thread attachments own the model/runtime and the
+  // worker attachment guard rejects any explicit serviceTier (worker.ts);
+  // openSharedThread resets the choice to 'inherit'. Never surface a tier here.
+  if (ds.session.existingAppServerEndpoint) return undefined;
   if (tier === 'inherit') return undefined;
   if (tier !== undefined) {
     if (isCodexServiceTierCliId(cliId)) return tier;
@@ -5534,7 +5538,7 @@ function sessionAgentConfig(
       ds.session.cliLaunchMode = cliLaunchMode;
       ds.session.reasoningEffort = reasoningEffort;
       ds.session.modelBackendVariant = modelBackendVariant;
-      if (selected.cliId === 'codex' && groupServiceTier) ds.session.serviceTier = groupServiceTier;
+      if (selected.cliId === 'codex' && groupServiceTier && !ds.session.existingAppServerEndpoint) ds.session.serviceTier = groupServiceTier;
       ds.session.agentFrozen = true;
       sessionStore.updateSession(ds.session);
     }
@@ -5623,7 +5627,7 @@ function sessionAgentConfig(
     ds.session.modelBackendVariant = isBackendVariantCliId(ds.session.cliId)
       ? ds.session.modelBackendVariant ?? botCfg.modelBackendVariant
       : undefined;
-    if (ds.session.cliId === 'codex' && groupServiceTier) {
+    if (ds.session.cliId === 'codex' && groupServiceTier && !ds.session.existingAppServerEndpoint) {
       ds.session.serviceTier = groupServiceTier;
     }
     ds.session.agentFrozen = true;
@@ -5663,6 +5667,22 @@ function sessionAgentConfig(
       repaired = true;
     }
     if (repaired) sessionStore.updateSession(ds.session);
+  }
+  // Codex instance-pool sessions are born with agentFrozen:true (see
+  // newSessionCodexInstanceState), so the first-freeze group write above never
+  // runs for them. Apply the scope-gated group tier at launch for pool/default
+  // instance-bound Codex topics; chat/p2p scopes resolve no group tier and the
+  // Bot freeze stays. Legacy bindings (source 'legacy') keep the frozen path.
+  const poolBinding = ds.session.cliInstanceBinding;
+  if (
+    ds.session.cliId === 'codex'
+    && poolBinding
+    && poolBinding.source !== 'legacy'
+    && groupServiceTier
+    && !ds.session.existingAppServerEndpoint
+  ) {
+    ds.session.serviceTier = groupServiceTier;
+    sessionStore.updateSession(ds.session);
   }
   // Resolved at EVERY spawn, resume included — see resolveSessionLaunchModel.
   refreshNativeCodexModel(ds, botCfg);
