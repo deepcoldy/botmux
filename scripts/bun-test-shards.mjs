@@ -180,6 +180,15 @@ export const BUN_ISOLATED_FILES = new Set([
   // case hit the 180s timeout only alongside token-store siblings; every file
   // passed its isolated retry. Keep the process-spawn suite out of shared batches.
   'test/cli-root-help.test.ts',
+  // Document-comment send routing spawns the real `botmux send` CLI with a
+  // capture request log and pid-marker/session resolution. In the shared Bun
+  // shard 3 batch (PR #4241 run 47426917637 attempts 2/3; jobs 145369985878 /
+  // 145392828573) the ordinary-chat case at cli-send-doc-comment.test.ts:342
+  // recorded a phantom second provider request (expected length 1, received 2)
+  // on every batch run, while the file passes 38/38 one-file-per-process.
+  // Keep its process boundary like the other real-CLI subprocess suites
+  // (flake tracking issue #4598).
+  'test/cli-send-doc-comment.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
