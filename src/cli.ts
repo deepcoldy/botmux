@@ -3617,6 +3617,9 @@ async function cmdStart(): Promise<void> {
       process.exit(1);
     }
   }
+  const deploymentPermit = !watchdogStart && !bootHookStart
+    ? await (await import('./cli/deployment-command.js')).verifyCurrentDeployment('start', join(PKG_ROOT, 'dist', 'cli.js'))
+    : undefined;
   ensureConfigDir();
   await (await import('./setup/feedback-storage.js')).configureFeedbackStorage(resolveDataDir());
   if (watchdogStart) {
@@ -3651,7 +3654,8 @@ async function cmdStart(): Promise<void> {
   const botsForCheck = await preflightConfiguredBotCredentials();
   // The boot hook marks itself so purely presentational waiting can be skipped
   // there (see startConfiguredFleet).
-  await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty });
+  await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
+    assertDeploymentCurrent: deploymentPermit?.assertCurrent });
 }
 
 async function cmdWatchdog(): Promise<void> {
@@ -3692,7 +3696,7 @@ async function preflightConfiguredBotCredentials() {
 
 async function startConfiguredFleet(
   botsForCheck: ReturnType<typeof loadBotsJson>,
-  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean } = {},
+  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void } = {},
 ): Promise<void> {
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
@@ -3705,6 +3709,7 @@ async function startConfiguredFleet(
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
+      options.assertDeploymentCurrent?.();
       // Re-check under the fleet mutation lock. This closes the race where an
       // operator runs `botmux stop` after the watchdog's initial cheap check but
       // before it reaches the actual spawn.
@@ -4102,6 +4107,8 @@ async function cmdRestart(): Promise<void> {
     console.error(`❌ ${initialValidation.message}`);
     process.exit(1);
   }
+  const deploymentPermit = await (await import('./cli/deployment-command.js'))
+    .verifyCurrentDeployment('restart', join(PKG_ROOT, 'dist', 'cli.js'));
   ensureConfigDir();
   clearWatchdogStopped(CONFIG_DIR);
   // Resolved BEFORE taking the fleet mutation lock so probing never stalls a
@@ -4113,6 +4120,7 @@ async function cmdRestart(): Promise<void> {
   const restartLoginShellPath = resolveFleetLoginShellPath();
   let restartedEmptyOnboarding = false;
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
+    deploymentPermit.assertCurrent();
     // Report recovery guidance before any live-fleet mutation. The locked
     // check below repeats against the exact generation used for restart.
     const botsBeforeRestart = loadBotsJson();
@@ -4140,6 +4148,7 @@ async function cmdRestart(): Promise<void> {
     cleanupStaleDaemonDescriptors();
 
     await withFileLock(BOTS_JSON_FILE, async () => {
+      deploymentPermit.assertCurrent();
       const restartBots = loadBotsJson();
       const lockedValidation = validateBotConfigEntries(restartBots);
       if (!lockedValidation.ok) {
@@ -9539,6 +9548,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               可用 --companion-secret-file <绝对路径> --companion-bot <appId> 开启封闭本机 Companion API
   stop        停止 daemon（默认不停止插件 service；--with-plugin 显式停止 mode=auto 的插件 service）
   restart     重启 daemon（同样接受 --companion-secret-file / --companion-bot；--with-plugin 显式先停再启动 auto service）
+  deployment identity|verify --json
+              查询构建身份或执行本机配置的部署前验证；必选测试失败时拒绝启动、重启或切换全局命令
   logs        查看/跟随 daemon 日志（--lines N, --bot <0-based-index|name|appId>, --no-follow 只打印不跟随）
   sandbox-network-policy check <JSON文件> | set <appId> <JSON文件> | clear <appId>
               配置 Linux 本地 PTY oncall 公网/内网目标 IP 策略，下个新会话生效
@@ -24593,6 +24604,11 @@ switch (command) {
       break;
     }
     process.stdout.write(`${JSON.stringify(botmuxCapabilities())}\n`);
+    break;
+  }
+  case 'deployment': {
+    const { cmdDeployment } = await import('./cli/deployment-command.js');
+    process.exitCode = await cmdDeployment(process.argv.slice(3), join(PKG_ROOT, 'dist', 'cli.js'));
     break;
   }
   case 'execution': {

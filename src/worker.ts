@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel, type ModelRemovalInterruptReceipt } from './core/model-removal-interrupt.js';
-import { bytedcliLoopbackServices } from './core/bytedcli-protected-loopback.js';
+import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
@@ -3691,12 +3691,15 @@ async function prepareCliPluginGenerationAndGateway(
   if (cfg.protectedHttpEgressPolicy) {
     try {
       const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
-      const loopbackServices = daemonIpcPort && usesLarkToolBinding(
-        cfg,
-        process.env.SESSION_DATA_DIR ?? config.session.dataDir,
-        isWorkflowWorker(),
-      ) ? [larkToolLoopbackService(cfg.sessionId, daemonIpcPort),
-        ...(cfg.bytedcliContainment ? bytedcliLoopbackServices(daemonIpcPort) : [])] : [];
+      const loopbackServices = daemonIpcPort ? [
+        ...managedSessionLoopbackServices(daemonIpcPort),
+        ...(usesLarkToolBinding(
+          cfg,
+          process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+          isWorkflowWorker(),
+        ) ? [larkToolLoopbackService(cfg.sessionId, daemonIpcPort),
+          ...(cfg.bytedcliContainment ? bytedcliLoopbackServices(daemonIpcPort) : [])] : []),
+      ] : [];
       sessionProtectedHttpEgressHost = await startSessionProtectedHttpEgressHost({
         sessionId: cfg.sessionId,
         dataDir: config.session.dataDir,
