@@ -1264,13 +1264,19 @@ export class BackgroundTaskTracker {
       this.mainTurnOpen = true;
     } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
       // Reopen only from a provisional end_turn. After an authoritative
-      // turn_duration a late nudge is replayed/late and must not clear
-      // backgroundWait; a tail orphan with no boundary in window keeps the
-      // flag false and stays open.
+      // turn_duration with no intervening provisional end a late nudge is
+      // replayed/late and must not clear backgroundWait; a tail orphan with
+      // no boundary in window keeps the flag false and stays open.
       if (!this.mainTurnAuthoritativelyClosed) this.mainTurnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       this.mainTurnOpen = false;
-      if (isClaudeTurnDurationEvent(ev)) this.mainTurnAuthoritativelyClosed = true;
+      if (isClaudeTurnDurationEvent(ev)) {
+        this.mainTurnAuthoritativelyClosed = true;
+      } else {
+        // Provisional assistant end_turn: the nudge's reopen anchor, and a
+        // fresh segment after an older duration in a multi-turn / tail scan.
+        this.mainTurnAuthoritativelyClosed = false;
+      }
     } else if (hasTranscriptRole(ev, 'assistant')) {
       this.mainTurnOpen = true;
     }

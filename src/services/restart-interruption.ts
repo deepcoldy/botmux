@@ -272,14 +272,22 @@ export function claudeInterruptedWork(
       turnOpen = true;
     } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
       // The built-in empty-output nudge continues the same turn only from a
-      // provisional end_turn (no turn_duration yet). After an authoritative
-      // close the record is late/replayed and must not fabricate interrupted
-      // work; a tail-truncated scan with no boundary in window leaves the
-      // flag false and stays conservatively open.
+      // provisional end_turn (no authoritative duration yet). After a
+      // duration/interrupt with no intervening provisional end the record
+      // is late/replayed and must not fabricate interrupted work; a tail
+      // orphan with no boundary in window leaves the flag false and stays open.
       if (!authoritativeTurnClosed) turnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       turnOpen = false;
-      if (isClaudeTurnDurationEvent(ev)) authoritativeTurnClosed = true;
+      if (isClaudeTurnDurationEvent(ev)) {
+        authoritativeTurnClosed = true;
+      } else {
+        // A provisional assistant end_turn is the anchor the nudge reopens
+        // from. After an older turn_duration in a multi-turn / tail-truncated
+        // scan it also marks the start of a fresh segment, so it clears the
+        // stale authoritative flag (the following nudge then reopens).
+        authoritativeTurnClosed = false;
+      }
     } else if (isAssistant) {
       turnOpen = true;
     }

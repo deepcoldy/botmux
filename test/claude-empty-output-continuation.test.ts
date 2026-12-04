@@ -931,3 +931,120 @@ describe('cross-consumer half-persisted nudge keeps downstream turn state open (
     }
   });
 });
+
+describe('R4 segment boundary: an old duration flag must clear when a new segment starts (#4566)', () => {
+  // The authoritative-close flag from a PREVIOUS turn's turn_duration must not
+  // leak into a later segment that starts via a main-thread api-request or a
+  // non-terminal assistant record (tool_use / wake activity), nor into a new
+  // provisional end_turn after the duration. The R3 late-nudge shape
+  // (duration directly followed by the nudge with no segment activity) stays
+  // closed and is covered by the R3 cases above.
+  const taskNotification = (uuid: string, at: string): TranscriptEvent => ({
+    type: 'user',
+    uuid,
+    timestamp: at,
+    message: {
+      role: 'user',
+      content: '<task-notification>\n<task-id>agent-bg-1</task-id>\n<tool-use-id>tu-old</tool-use-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>',
+    },
+  });
+  const agentDispatch = (uuid: string, toolUseId: string): TranscriptEvent => ({
+    type: 'assistant',
+    uuid,
+    message: {
+      role: 'assistant',
+      model: 'claude-sonnet-4-6',
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: toolUseId, name: 'Agent', input: { description: 'review', prompt: 'run' } }],
+    },
+  } as TranscriptEvent);
+  const agentLaunchAck = (uuid: string, toolUseId: string, agentId: string): TranscriptEvent => ({
+    type: 'user',
+    uuid,
+    message: {
+      role: 'user',
+      content: [{
+        type: 'tool_result',
+        tool_use_id: toolUseId,
+        content: `Async agent launched successfully.\nagentId: ${agentId} (internal ID)\nThe agent is working in the background.`,
+      }],
+    },
+  } as TranscriptEvent);
+
+  it('claudeInterruptedWork reopens for a new-turn nudge after api-request or assistant segment activity', () => {
+    for (const segment of ['api-request', 'non-terminal-assistant'] as const) {
+      for (const isMeta of [false, true]) {
+        const events: TranscriptEvent[] = [
+          mkUser('u_old', '旧回合 prompt', ts(0.5)),
+          mkEmptyEndTurnAssistant('a_old_empty', 'u_old', ts(10)),
+          mkTurnDuration('td_old', 'a_old_empty', ts(10.5)),
+        ];
+        if (segment === 'api-request') {
+          events.push(mkApiRequest(ts(11), 'req-new-segment'));
+        } else {
+          // Wake notification then a tool_use assistant record (non-terminal).
+          events.push(taskNotification('tn_wake', ts(10.8)));
+          events.push(mkAssistantToolUse('a_new_tool', 'td_old', 'tu-new', 'Agent', ts(11), { prompt: 'next' }));
+        }
+        events.push(mkEmptyEndTurnAssistant('a_new_empty', segment === 'api-request' ? 'req-new-segment' : 'a_new_tool', ts(11.5)));
+        events.push(mkNudge('n_new', 'a_new_empty', ts(12), { isMeta }));
+        const work = claudeInterruptedWork(events, T0_MS + 120_000);
+        expect(work.turnOpen, `segment=${segment} isMeta=${isMeta}`).toBe(true);
+      }
+    }
+  });
+
+  it('claudeInterruptedWork reopens for a new provisional end_turn that follows an old duration with no other signal', () => {
+    for (const isMeta of [false, true]) {
+      const events = [
+        mkTurnDuration('td_old', 'a_old_empty', ts(10.5)),
+        mkEmptyEndTurnAssistant('a_new_empty', 'td_old', ts(11)),
+        mkNudge('n_new', 'a_new_empty', ts(11.2), { isMeta }),
+      ];
+      expect(claudeInterruptedWork(events, T0_MS + 120_000).turnOpen).toBe(true);
+    }
+  });
+
+  it('BackgroundTaskTracker clears backgroundWait for a new-turn nudge after api-request or assistant segment activity', () => {
+    for (const segment of ['api-request', 'non-terminal-assistant'] as const) {
+      for (const isMeta of [false, true]) {
+        const tracker = new BackgroundTaskTracker();
+        tracker.observe(mkUser('u_old', '旧回合启动后台 Agent', ts(0.5)));
+        tracker.observe(agentDispatch('a_dispatch', 'tu-agent'));
+        tracker.observe(agentLaunchAck('ack', 'tu-agent', 'agent-bg-1'));
+        tracker.observe(mkEmptyEndTurnAssistant('a_old_empty', 'ack', ts(10)));
+        tracker.observe(mkTurnDuration('td_old', 'a_old_empty', ts(10.5)));
+        expect(tracker.pending()).toBe(1);
+        expect(tracker.backgroundWait()).toBe(1);
+
+        if (segment === 'api-request') {
+          tracker.observe(mkApiRequest(ts(11), 'req-new-segment'));
+        } else {
+          // Notification omitted: tail window only shows the assistant activity.
+          tracker.observe(mkAssistantToolUse('a_new_tool', 'td_old', 'tu-new', 'Agent', ts(11), { prompt: 'next' }));
+        }
+        tracker.observe(mkEmptyEndTurnAssistant('a_new_empty', segment === 'api-request' ? 'req-new-segment' : 'a_new_tool', ts(11.5)));
+        tracker.observe(mkNudge('n_new', 'a_new_empty', ts(12), { isMeta }));
+
+        expect(tracker.pending(), `segment=${segment} isMeta=${isMeta} pending`).toBe(1);
+        expect(tracker.backgroundWait(), `segment=${segment} isMeta=${isMeta} wait`).toBe(0);
+        expect((tracker as unknown as { promptSeq: number }).promptSeq, `segment=${segment}`).toBe(1);
+      }
+    }
+  });
+
+  it('BackgroundTaskTracker reopens for a new provisional end_turn after an old duration', () => {
+    for (const isMeta of [false, true]) {
+      const tracker = new BackgroundTaskTracker();
+      tracker.observe(mkUser('u_old', '后台 Agent 跨回合', ts(0.5)));
+      tracker.observe(agentDispatch('a_dispatch', 'tu-agent'));
+      tracker.observe(agentLaunchAck('ack', 'tu-agent', 'agent-bg-1'));
+      tracker.observe(mkTurnDuration('td_old', 'a_old_empty', ts(10.5)));
+      expect(tracker.backgroundWait()).toBe(1);
+      tracker.observe(mkEmptyEndTurnAssistant('a_new_empty', 'td_old', ts(11)));
+      tracker.observe(mkNudge('n_new', 'a_new_empty', ts(11.2), { isMeta }));
+      expect(tracker.pending()).toBe(1);
+      expect(tracker.backgroundWait()).toBe(0);
+    }
+  });
+});
