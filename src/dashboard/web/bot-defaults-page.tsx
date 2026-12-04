@@ -56,6 +56,7 @@ import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
+import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
@@ -1308,7 +1309,7 @@ export function BotDefaultsPage() {
   }
 
   return (
-    <section className="page bot-defaults-page">
+    <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
       <div className="page-heading">
         <div>
           <p className="eyebrow">{tr('nav.botDefaults')}</p>
@@ -1426,7 +1427,7 @@ export function BotDefaultsPage() {
         </aside>
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>
-    </section>
+    </section></WorkspaceAgentsDialogHost>
   );
 }
 
@@ -1816,6 +1817,9 @@ export function BotDefaultsCard(props: {
               <section className="bd-tile" id={botDefaultsSectionDomId('backend')}><BackendTypeSection {...sectionProps.backend} bot={bot} patchBot={patchBot} lock={props.linkedAgent} /></section>
             ) : null}
             {caps.advancedOther?<>
+            {providerOf(bot) === 'lark' && <section className="bd-tile" id={botDefaultsSectionDomId('workspace-agents')}>
+              <WorkspaceAgentsEditor appId={bot.larkAppId} autoWorktree={bot.defaultWorkingDirAutoWorktree === true} />
+            </section>}
             {/* 有效后端解析为 herdr 时才展示放置配置；herdr 不是远端 CLI，无上面那条隐藏限制。 */}
             {herdrConfigVisible(bot) ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('herdr')}><HerdrConfigSection bot={bot} patchBot={patchBot} /></section>
@@ -4353,7 +4357,11 @@ export function BotAgentSection(props: {
         // Refused up front because a session still owns unfinished input: name
         // the sessions and what to do, not the bare `session_mutation_pending`.
         const blocked = sessionMutationBlockedText(res.body, tr);
-        const detail = aborted
+        const backendConflict = res.body?.error === 'zero_prompt_zmx_unsupported'
+          || res.body?.error === 'zero_prompt_remote_unsupported';
+        const detail = backendConflict && !aborted
+          ? configErrorText(res, tr)
+          : aborted
           ? [
             tr('botDefaults.agentSwitchAborted', {
               closed: abortSummary.closed,
@@ -4439,7 +4447,7 @@ export function BotAgentSection(props: {
         ].filter(Boolean).join(' · ')
         : blocked
           ? tr('botDefaults.riffAgentBlockedBySessions', { detail: blocked })
-          : responseErrorText(res);
+          : configErrorText(res, tr);
       return { ok: false, hadProblem: true, note };
     } catch (e: any) {
       return { ok: false, hadProblem: true, note: caughtErrorText(e) };

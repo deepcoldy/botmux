@@ -1,3 +1,4 @@
+import { isRemoteBackendId, resolvePairedBackendId } from '../core/remote-cli-ids.js';
 import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
 // 直接依赖叶子模块，勿改从 core/reply-delivery 取：reply-delivery import
 // bot-registry，而 bot-registry 经 turn-reply-card → card-handler →
@@ -24,6 +25,28 @@ function codexBrowserEnabled(entry: any): boolean {
  *  oncall/scratch strings — a false/"off" string is not active). */
 function sandboxEngaged(entry: any): boolean {
   return entry?.sandbox === true || entry?.sandbox === 'oncall' || entry?.sandbox === 'scratch';
+}
+
+/** A Dashboard change can replace both sides of the spawn pairing. Check the
+ * effective pair inside the bots.json mutation, while leaving an unchanged
+ * legacy pair editable. Machine-level defaults may also change after saving;
+ * the worker still checks the actual backend on every launch. */
+export function zeroPromptBackendChangeError(
+  entry: { cliId?: string; backendType?: string; promptInjection?: string },
+  nextCliId: string | undefined,
+  nextOverride: string | null | undefined,
+  daemonDefault: string,
+): 'zero_prompt_remote_unsupported' | 'zero_prompt_zmx_unsupported' | undefined {
+  if (entry.promptInjection !== 'none') return undefined;
+  const nextBackend = resolvePairedBackendId(nextCliId, nextOverride, daemonDefault);
+  if (!nextBackend) return undefined;
+  const currentBackend = resolvePairedBackendId(entry.cliId, entry.backendType, daemonDefault);
+  if (nextCliId === entry.cliId && nextBackend === currentBackend) return undefined;
+  if (isRemoteBackendId(nextBackend)) return 'zero_prompt_remote_unsupported';
+  if (zeroPromptInjectionUnsupportedReason(nextCliId, { backendType: nextBackend }) === 'zmx_unsupported_for_antigravity') {
+    return 'zero_prompt_zmx_unsupported';
+  }
+  return undefined;
 }
 
 /** Cross-field invariants shared by every bots.json writer. */
@@ -74,11 +97,8 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
   // worker spawnCli 会拒绝启动。同上，sandbox 切换与 cliId 切换经 rmwBotEntry 落盘、不过
   // applyConfigField 的零注入门禁。只拦 scratch 致因：切回非 scratch 或关掉零注入即可修复；
   // CLI 本身不支持零注入的存量 entry 不在此锁。
-  // 后端维度同样有写盘缺口、不在此锁：PUT /api/bot-backend-type（zmx 在可编辑后端名单）
-  // 与 PUT /api/bot-agent（entry 已带 backendType 覆盖时切到 antigravity）也直走
-  // rmwBotEntry、不过 applyConfigField，可落盘 antigravity × zmx（远端后端同形）；单看
-  // entry 解析不出生效后端（daemon 默认 + CLI 配对），由 worker spawnCli 权威闸
-  // fail-closed 拒启动。跟踪 issue #3064。
+  // Backend and CLI selections use zeroPromptBackendChangeError under the write
+  // lock, with the daemon default that this raw-file invariant cannot know.
   if (entry.promptInjection === 'none'
       && entry.sandbox === 'scratch'
       && zeroPromptInjectionUnsupportedReason(entry.cliId, { sandbox: 'scratch' }) === 'scratch_unsupported_for_cli') {

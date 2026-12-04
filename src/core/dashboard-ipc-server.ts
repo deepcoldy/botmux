@@ -200,6 +200,7 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
+import { zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
 import * as backendTypeStore from '../services/backend-type-store.js';
 import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
@@ -401,7 +402,7 @@ import { safeRequirementUrl } from './dispatch-task-tree.js';
 import { createDispatchTaskTreeCards, isTaskTreeCardGone, type TaskTreeOrchestrator } from '../services/dispatch-task-tree-card.js';
 import { listDispatchTreeSessionRows } from '../services/dispatch-task-tree-sessions.js';
 import { knownBotAppIds } from '../services/known-bot-app-ids.js';
-import { deleteMessage, getChatMode, getChatModeStrict, replyMessage, sendMessage, resolveUnionIdFromOpenId, resolveTargetAppOpenId, listChatMessagesUntil, getUserProfile, getUserProfileStrict, resolveAllowedUsersWithMap, getMessageThreadId, getMessageDetail } from '../im/lark/client.js';
+import { deleteMessage, urgentMessage, getChatMode, getChatModeStrict, replyMessage, sendMessage, resolveUnionIdFromOpenId, resolveTargetAppOpenId, listChatMessagesUntil, getUserProfile, getUserProfileStrict, resolveAllowedUsersWithMap, getMessageThreadId, getMessageDetail } from '../im/lark/client.js';
 import { fillNativeTopicId, isNativeTopicId } from './native-topic-id.js';
 import { parseProjectCoordinatorAction } from '../services/project-coordinator.js';
 import { createGroupMessageRecallService } from '../services/group-message-recall-lark.js';
@@ -2812,7 +2813,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/workspace', async (req, res, params) =
   const backend = persisted.backendType;
   const force = new URL(req.url!, 'http://localhost').searchParams.get('force') === '1';
   const workspace = await resolveWorkspace(workingDir ?? '', backend, force);
-  jsonRes(res, 200, { workingDir, workspace });
+  jsonRes(res, 200, { workingDir, backendType: backend ?? null, workspace });
 });
 
 // Separate from the dashboard/session-row routes: neither dashboard nor the
@@ -11703,7 +11704,7 @@ ipcRoute('POST', HOST_POST_PATH, requireBoundBot(async (req, res) => {
   if (body === BAD_JSON) return;
   const parsed = hostPostRequest.safeParse(body);
   if (!parsed.success) return jsonRes(res, 400, { ok: false, error: 'invalid_request' });
-  const { larkAppId, text, requestId, ...target } = parsed.data;
+  const { larkAppId, text, requestId, urgent, urgentUserOpenIds, recallAfterSec, ...target } = parsed.data;
   const { chatId, rootMessageId, userOpenId } = target;
   // Discovery can race an IPC port being reused. The bound Bot must match.
   if (larkAppId !== cachedLarkAppId) return jsonRes(res, 409, { ok: false, error: 'bot_mismatch' });
@@ -11732,7 +11733,42 @@ ipcRoute('POST', HOST_POST_PATH, requireBoundBot(async (req, res) => {
       return jsonRes(res, result.status, { ok: false, error, retryable: result.retryable ?? false, requestId,
         ...('providerCode' in result ? { providerCode: result.providerCode } : {}), });
     }
-    return jsonRes(res, 200, { ok: true, larkAppId, ...target, messageId: result.messageId, requestId, replayed: result.replayed });
+    let urgentReceipt: { mode: 'app' | 'sms' | 'phone'; sent: boolean; skippedReplay?: boolean; error?: string } | undefined;
+    if (urgent) {
+      if (result.replayed) {
+        urgentReceipt = { mode: urgent, sent: false, skippedReplay: true };
+      } else {
+        const recipients = urgentUserOpenIds ?? (userOpenId ? [userOpenId] : []);
+        try {
+          await urgentMessage(larkAppId, result.messageId, recipients, urgent);
+          urgentReceipt = { mode: urgent, sent: true };
+        } catch (urgentErr) {
+          const detail = urgentErr instanceof Error ? urgentErr.message : String(urgentErr);
+          logger.warn(`[host-post] urgent(${urgent}) failed for ${result.messageId}: ${detail}`);
+          urgentReceipt = { mode: urgent, sent: false, error: detail };
+        }
+      }
+    }
+    let recallScheduledSec: number | undefined;
+    if (recallAfterSec !== undefined && !result.replayed) {
+      recallScheduledSec = recallAfterSec;
+      const timer = setTimeout(() => {
+        void deleteMessage(larkAppId, result.messageId, { acceptWithdrawn: true }).catch((recallErr) => {
+          logger.warn(`[host-post] scheduled recall failed for ${result.messageId}: ${recallErr instanceof Error ? recallErr.message : String(recallErr)}`);
+        });
+      }, recallAfterSec * 1000);
+      timer.unref?.();
+    }
+    return jsonRes(res, 200, {
+      ok: true,
+      larkAppId,
+      ...target,
+      messageId: result.messageId,
+      requestId,
+      replayed: result.replayed,
+      ...(urgentReceipt ? { urgent: urgentReceipt } : {}),
+      ...(recallScheduledSec !== undefined ? { recallScheduledSec } : {}),
+    });
   } catch (error) {
     if (error instanceof HostPostDestinationError) {
       return jsonRes(res, error.status, { ok: false, error: error.message, retryable: error.status === 502, providerCode: error.providerCode, requestId });
@@ -14455,6 +14491,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // executable). Otherwise preserve the server's locked launch configuration,
       // including wrappers that have no registered Dashboard selection key.
       selected = resolveAgentSaveSelection(entry, key, body);
+      const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
+      if (backendError) return { write: false, result: { error: backendError } };
       const nextTraexAutoModel = selected.cliId === 'traex'
         ? (autoFieldPresent ? requestedAuto.config : normalizeTraexAutoModelConfig(entry.traexAutoModel).config)
         : undefined;

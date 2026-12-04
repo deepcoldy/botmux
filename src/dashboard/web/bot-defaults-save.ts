@@ -25,6 +25,8 @@ export function responseErrorText(res: DashboardJsonResponse): string {
  *  invariants a save can trip, plus the read-isolation route's own 409 guards
  *  (its first dashboard caller is the legacy-flag clear button). */
 const CONFIG_INVARIANT_TEXT_KEYS: Record<string, string> = {
+  zero_prompt_zmx_unsupported: 'botDefaults.promptInjectionUnsupportedZmx',
+  zero_prompt_remote_unsupported: 'botDefaults.promptInjectionUnsupportedCli',
   sandbox_network_policy_requires_local_pty_oncall: 'botDefaults.networkPolicyBlocksChange',
   invalid_sandbox_network_policy: 'botDefaults.networkPolicyStoredInvalid',
   zero_prompt_unsupported: 'botDefaults.promptInjectionUnsupportedScratch',
