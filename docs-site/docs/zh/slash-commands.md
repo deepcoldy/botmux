@@ -28,6 +28,7 @@
 | `/dismiss` | 卡片确认后关闭群内本机 Bot 的全部会话，再解散整个群。专属会话群：只能在顶层发，仅建群者本人且具备操作权限；普通群和话题群：需要操作权限，并且 Bot 是群主、是群里唯一的 Bot，否则直接回复没有权限、不关任何会话。代码与 worktree 保留；私聊、adopt 会话不支持。只想关闭会话、保留群聊请用 `/close` |
 | `/cleanup-wt <ID>` | worktree 最终删除失败后重试已持久化的清理任务；删除前会重新校验权限、活动会话、worktree 身份和安全状态 |
 | `/fork <任务>` | 继承当前会话上下文，在同一聊天中创建独立话题。原会话忙时排队，空闲后自动执行。BotMux 重启后需重发排队中的指令。适用于私聊、话题群及普通群的会话话题，支持 Claude 系、Codex 或 TraeX 终端模式及本机 Antigravity。Antigravity 专属群可在顶层发送，排队提示、执行卡片和结果都发在以指令消息为根的话题中。 |
+| `/btw <问题>`（Codex App） | 在已启动的本机 Codex App 会话中复用上下文提一个简短的纯文本旁问。有当前聊天的对话权限即可使用，遵循该聊天的命令限制、内容规则和消息额度。旁问在临时分支作答，主任务可以继续，回答发在旁问消息下。升级 Botmux 后，仍连接旧 runner 的话题需要重启该会话才能使用。 |
 | `/btw <问题>`（Antigravity） | 在本机交互会话中发起旁问，复用当前会话上下文，在指令消息下的话题回复。主任务可继续执行，旁问和回答留在独立转录中。 |
 | `/forklist` | 重发当前会话的分身任务面板，显示运行/结束状态和子话题链接 |
 | `/rename <标题>` | 重命名当前 Botmux 会话，并同步运行中的 Codex/Claude 原生会话名；开启 `bareRenamePassthrough` 后，Claude Code 会话不带标题时由 Claude 自动起名 |
@@ -205,7 +206,7 @@ Claude Code 等其它 CLI 的 `/effort` 仍按下面的透传规则处理。
 
 ## 🔀 透传给底层 CLI
 
-`/compact` `/model` `/clear` `/plugin` `/usage` `/new` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` `/effort` `/fast` —— 字面送达底层 CLI，交给它的内置命令处理（Codex CLI / App 的 `/effort` 例外，见上文）。
+`/compact` `/model` `/clear` `/plugin` `/usage` `/new` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` `/effort` `/fast` —— 字面送达底层 CLI，交给它的内置命令处理（Codex CLI / App 的 `/effort` 和 Codex App 的 `/btw` 例外，见上文）。
 
 **Riff 后端无透传面**：Riff 没有本地 CLI，上述斜杠命令不会以按键方式送达，而是按普通消息封装成**一次远端任务**，命令文本也不会进入任何斜杠解析器。因此在 Riff 会话里发 `/compact`、`/model` 等（含 `customPassthroughCommands` 自定义项）等价于发一条普通对话文本，不会被拆成多次远端任务。
 
