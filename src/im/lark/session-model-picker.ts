@@ -45,15 +45,31 @@ async function pickerLoadFromProbe(probe: ModelCatalogProbeContext, cwd?: string
 }
 
 /**
+ * TraeX 本地负载探针的实际启用条件，会话路径与默认菜单路径共用同一判定
+ * （Kimi R3 review 6191149907：默认代际签名必须覆盖负载启用条件）：
+ * 选择键为原生 traex（无 wrapper/launchMode）且运行后端不是远程后端。
+ * 会话路径还需额外满足会话形态与 Bot 匹配（matchesBot）与 includeLoad。
+ */
+function traexNativeLoadEligible(
+  key: string,
+  cfg: BotConfig,
+  backendType?: string,
+): boolean {
+  return key === 'traex'
+    && !cfg.wrapperCli
+    && !cfg.cliLaunchMode
+    && !isRemoteBackendId(backendType ?? cfg.backendType ?? 'pty');
+}
+
+/**
  * Default-bot picker load query: only a native local TraeX catalogue advertises
  * load metadata. Do not substitute a host account for a wrapper/remote/
  * session-selected runtime.
  */
 async function pickerLoad(key: string, cfg: BotConfig, session?: DaemonSession): Promise<ModelPickerLoad> {
   const unavailable = { loads: null, checkedAt: null };
-  if (key !== 'traex' || cfg.wrapperCli || cfg.cliLaunchMode
-    || (session && !sessionModelCatalogueContext(session, cfg).matchesBot)
-    || isRemoteBackendId(session?.session.backendType ?? cfg.backendType ?? 'pty')) return unavailable;
+  if (!traexNativeLoadEligible(key, cfg, session?.session.backendType)
+    || (session && !sessionModelCatalogueContext(session, cfg).matchesBot)) return unavailable;
   try {
     const probe = modelCatalogProbeContext(key, cfg, process.env);
     if (!probe.runtimeContext) return unavailable;
@@ -304,8 +320,8 @@ function pickerSource(appId: string, session: DaemonSession | undefined, include
   const { key, matchesBot, canProbe, configDir } = ctx;
   const useConfigured = pickerUsesBotModels(config, matchesBot);
   const customModelsOnly = useConfigured && config.customModelsOnly === true;
-  const nativeLoad = includeLoad && key === 'traex' && matchesBot && !config.wrapperCli && !config.cliLaunchMode
-    && !isRemoteBackendId(session?.session.backendType ?? config.backendType ?? 'pty');
+  const nativeLoad = includeLoad && matchesBot
+    && traexNativeLoadEligible(key, config, session?.session.backendType);
   let probe: ModelCatalogProbeContext | undefined;
   if (canProbe && (!customModelsOnly || nativeLoad)) {
     try {
@@ -704,13 +720,19 @@ export function defaultPickerGeneration(appId: string, cfg: BotConfig): string {
   }
   const useConfigured = pickerUsesBotModels(cfg, true);
   const customModelsOnly = useConfigured && cfg.customModelsOnly === true;
+  // 负载探针启用条件（后端代际 + 原生 TraeX 资格）与会话 queryKey 的
+  // !!loadProbe 同源；后端在负载查询在途切换（tmux→remote-runner）时
+  // 签名变化触发重试，旧负载结果被丢弃、负载显示未知。
+  const loadEligible = traexNativeLoadEligible(key, cfg);
   return JSON.stringify([
     key,
+    cfg.backendType ?? 'pty',
     cfg.cliConfigDir ?? '',
     probe?.runtimeContext,
     probe?.runtimeExecutable,
     probe?.fingerprint,
     probe?.configDir,
+    loadEligible,
     customModelsOnly,
     useConfigured && cfg.customModels,
     useConfigured && cfg.model,

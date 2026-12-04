@@ -278,6 +278,28 @@ it('default menu does not keep the old default model when config.model changes i
   expect(result!.models).not.toContain('old-default');
 });
 
+// Kimi R3（review 6191149907）：默认代际签名必须包含负载探针的实际启用条件。
+// TraeX 本地 tmux 后端的负载查询在途时切到 remote-runner（远程后端不跑本地
+// TraeX 负载探针），旧负载（含百分比/快照时间）不得被采用，应显示负载未知。
+it('default menu drops stale TraeX load when backend switches to remote during the load window (R3 load-enable regression)', async () => {
+  bot.cliId = 'traex';
+  bot.backendType = 'tmux';
+  detectModelsMock.mockResolvedValue(['live-only']);
+  const oldLoad = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(oldLoad.promise).mockResolvedValue(new Map([['shared', 7]]));
+
+  const pending = defaultModelPickerData(app);
+  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
+  bot.backendType = 'remote-runner';
+  oldLoad.resolve(new Map([['live-only', 42]]));
+
+  const result = await pending;
+  expect(result).not.toBeNull();
+  expect(result!.load.loads).toBeNull();
+  expect(result!.load.checkedAt).toBeNull();
+  expect(result!.load.loads?.get('live-only')).toBeUndefined();
+});
+
 it('discards both obsolete session replies when the retry also overlaps a runtime change', async () => {
   bot.cliId = 'traex';
   let revision = 0;
