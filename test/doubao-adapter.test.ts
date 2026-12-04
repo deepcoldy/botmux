@@ -825,6 +825,59 @@ describe('doubao writeInput', () => {
     expect(pty.log).toEqual(['text:line one\nline two\x13']);
   });
 
+  it.each(['line one\nline two', ''])('keeps the native submit key out of tmux paste text (body=%j)', async (content) => {
+    const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
+    adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });
+    const log: string[] = [];
+    const rule = '─'.repeat(60);
+    const pty: PtyHandle = {
+      write: data => { log.push(`write:${data}`); },
+      sendText: text => { log.push(`text:${text}`); },
+      submitUnbracketedText: (text, key) => { log.push(`submit:${text}:${key}`); },
+      sendSpecialKeys: (...keys) => { log.push(`keys:${keys.join(',')}`); },
+      captureViewportAsync: async () => [rule, '❯ Ask Doubao to do anything', rule].join('\n'),
+    };
+
+    await adapter.writeInput(pty, content);
+    expect(log).toEqual([`submit:${content}:C-s`]);
+  });
+
+  it.each([true, false])('separates text and Ctrl+S for split-only transports (paste confirmed=%s)', async (confirmed) => {
+    const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
+    adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });
+    const log: string[] = [];
+    const rule = '─'.repeat(60);
+    const pty: PtyHandle = {
+      write: data => { log.push(`write:${data}`); },
+      sendUnbracketedText: text => { log.push(`text:${text}`); return confirmed; },
+      sendSpecialKeys: (...keys) => { log.push(`keys:${keys.join(',')}`); },
+      captureViewportAsync: async () => [rule, '❯ Ask Doubao to do anything', rule].join('\n'),
+    };
+
+    const result = await adapter.writeInput(pty, 'hi');
+    expect(log).toEqual(confirmed ? ['text:hi', 'keys:C-s'] : ['text:hi']);
+    if (!confirmed) expect(result).toMatchObject({ submitted: false });
+  });
+
+  it('does not fall back to another write or key when tmux rejects the paste', async () => {
+    const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
+    adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });
+    const log: string[] = [];
+    const rule = '─'.repeat(60);
+    const pty: PtyHandle = {
+      write: data => { log.push(`write:${data}`); },
+      sendText: text => { log.push(`text:${text}`); },
+      submitUnbracketedText: (text, key) => { log.push(`submit:${text}:${key}`); return false; },
+      sendSpecialKeys: (...keys) => { log.push(`keys:${keys.join(',')}`); },
+      captureViewportAsync: async () => [rule, '❯ Ask Doubao to do anything', rule].join('\n'),
+    };
+
+    const result = await adapter.writeInput(pty, 'hi');
+    expect(result).toMatchObject({ submitted: false });
+    expect(typeof (result as { recheck?: unknown }).recheck).toBe('function');
+    expect(log).toEqual(['submit:hi:C-s']);
+  });
+
   it('uses native soft newlines and a single final submit on raw PTY', async () => {
     const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: submitClock() });
     adapter.buildArgs({ sessionId: 's', resume: true, resumeSessionId: SID });

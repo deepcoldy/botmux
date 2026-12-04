@@ -140,6 +140,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 
 import { config } from '../src/config.js';
 import { updateMessage } from '../src/im/lark/client.js';
+import * as sessionStore from '../src/services/session-store.js';
 import {
   cachedStreamingCardStatus,
   hasUnsettledAcceptedInput,
@@ -147,6 +148,7 @@ import {
   isForkSourceBusy,
   killWorker,
   postTurnStartingCard,
+  readWorkerObserveTerminalTail,
   setActiveSessionsRegistry,
   sweepStaleLiveCardStatuses,
   __testOnly_setupWorkerHandlers,
@@ -156,6 +158,8 @@ import { SessionEventGateway } from '../src/core/session-event-gateway.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
+import { armPreStartDiagnostic } from '../src/services/pre-start-diagnostic.js';
 import { BridgeTurnQueue, makeFingerprint } from '../src/services/bridge-turn-queue.js';
 import { CodexBridgeQueue, pruneExpiredPreStartHeadsAndEmit } from '../src/services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from '../src/services/structured-uncollected-notice.js';
@@ -1437,6 +1441,371 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists a fixed diagnostic when the exact no-receipt mark drops before its lease', async () => {
+    const turnId = 'om_deferred_no_receipt';
+    const rawFrame = { viewport: '■ unexpected status 403: never-persist-provider-body', cursor: { x: 2, y: 1 }, pane: 'same' };
+    const before = { ...rawFrame, viewport: 'empty' };
+    const detail = 'Provider API access denied (HTTP 403)';
+    const getSession = vi.mocked(sessionStore.getSession);
+    getSession.mockReturnValue({ status: 'active' } as any);
+    const ds = setupDs({ currentTurnId: turnId });
+    const q = new CodexBridgeQueue();
+    q.mark(turnId, 'exact input', Date.now());
+    q.beginSubmitVerification(turnId, Date.now());
+    q.finishSubmitVerification(turnId, Date.now());
+    const mark = q.peek()[0]!;
+    const classify = armPreStartDiagnostic(before, 'exact input');
+    const events: string[] = [];
+    const drop = loadWorkerFunction<(turnId: string, attempt: undefined, diagnose: boolean) => void>('dropFailedBridgeMark', {
+      structuredTurnsWithSubmitNotice: new Set(), bridgeQueue: new BridgeTurnQueue(), codexBridgeQueue: q,
+      preStartDiagnosticReaders: new WeakMap([[mark, () => classify(rawFrame)]]),
+      emitReadyCodexTurns: () => events.push('drain'),
+      // The R3 strict final-evidence gate runs on the drop path too; no send
+      // markers here, so the legacy diagnostic interruption still applies.
+      sessionId: SESSION,
+      lastInitConfig: { chatId: 'oc_chat', rootMessageId: 'om_root' },
+      inputDeliveryEvidence: { writeStartedAtMs: () => 0 },
+      readSendMarkers: () => [],
+      send: (msg: unknown) => {
+        expect(JSON.stringify(msg)).not.toContain('never-persist-provider-body');
+        events.push('settlement');
+        (ds.worker as any).emit('message', msg);
+      },
+      log: vi.fn(),
+    });
+    try {
+      (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId });
+      // This removal happens while the real queue still has a live lease.
+      expect(q.pruneExpiredPreStartHeads()).toEqual([]);
+      drop(turnId, undefined, true);
+      await flushMicrotasks();
+      expect(events).toEqual(['settlement', 'drain']);
+      expect(hasUnsettledAcceptedInput(ds)).toBe(false);
+      expect(ds.session.lastTurn).toMatchObject({ turnId, outcome: 'interrupted', errorCode: 'no_transcript_start', detail });
+      const idle = { ...ds.session, status: 'idle' };
+      expect(deriveSessionTaskStatus(idle)).toMatchObject({ kind: 'needs_you', reason: 'interrupted', detail });
+      expect(deriveSessionTaskStatus({ ...idle, lastMessageAt: ds.session.lastTurn!.at + 1 })).toEqual({ kind: 'idle' });
+    } finally {
+      getSession.mockReset();
+      killWorker(ds);
+    }
+  });
+
+  it('discards replaced-child tail replies and releases an in-flight read on disconnect', async () => {
+    const ds = makeDs();
+    const first = ds.worker as any;
+    first.connected = true;
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const pending = readWorkerObserveTerminalTail(ds, 2);
+    const query = first.send.mock.calls[0]?.[0];
+    expect(query).toMatchObject({ type: 'observe_terminal_tail', sessionId: SESSION, lines: 2 });
+    await expect(readWorkerObserveTerminalTail(ds, 2)).resolves.toBeUndefined();
+
+    const replacement = makeFakeWorker();
+    replacement.connected = true;
+    ds.worker = replacement;
+    ds.session.workerGeneration = ds.workerGeneration = 2;
+    first.emit('message', { ...query, type: 'observe_terminal_tail_result', lines: ['stale-pane'] });
+    await expect(pending).resolves.toBeUndefined();
+    const next = readWorkerObserveTerminalTail(ds, 2);
+    const nextQuery = replacement.send.mock.calls[0]?.[0];
+    expect(nextQuery).toMatchObject({ type: 'observe_terminal_tail' });
+    replacement.emit('disconnect');
+    await expect(next).resolves.toBeUndefined();
+    const final = readWorkerObserveTerminalTail(ds, 2);
+    const finalQuery = replacement.send.mock.calls[1]?.[0];
+    expect(finalQuery.requestId).not.toBe(nextQuery.requestId);
+    replacement.emit('message', { ...finalQuery, type: 'observe_terminal_tail_result', lines: ['current-pane'] });
+    await expect(final).resolves.toEqual(['current-pane']);
+  });
+
+  it('persists interrupted/no_transcript_start only for an ordinary pre-start expiry of the exact current turn', async () => {
+    const getSession = vi.mocked(sessionStore.getSession);
+    const updateSession = vi.mocked(sessionStore.updateSession);
+    // The handler test harness mocks the store without rows; the outcome commit
+    // requires an active stored row, mirroring the production guard.
+    getSession.mockReturnValue({ status: 'active' } as any);
+    const expiryWrites = () => updateSession.mock.calls
+      .map(call => call[0] as { lastTurn?: { errorCode?: string } })
+      .filter(session => session.lastTurn?.errorCode === 'no_transcript_start');
+
+    try {
+      // Positive: ordinary (attempt-less) current turn, pre-start lease expiry.
+      const ds = setupDs({ streamCardId: CARD, currentTurnId: 'om_lease_expiry', lastScreenStatus: 'working' });
+      (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_lease_expiry' });
+      updateSession.mockClear();
+      (ds.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_lease_expiry',
+        reason: 'structured_pre_start_expired', rememberTerminal: false,
+      });
+      await flushMicrotasks();
+      expect(hasUnsettledAcceptedInput(ds)).toBe(false);
+      expect(expiryWrites()).toHaveLength(1);
+      expect(expiryWrites()[0]!.lastTurn).toMatchObject({
+        turnId: 'om_lease_expiry', outcome: 'interrupted', errorCode: 'no_transcript_start',
+      });
+      killWorker(ds);
+
+      // Negative: the lease expired on a turn that is no longer the exact current turn.
+      const ds2 = setupDs({ streamCardId: CARD, currentTurnId: 'om_running_next', lastScreenStatus: 'working' });
+      (ds2.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_stale_expiry' });
+      updateSession.mockClear();
+      (ds2.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_stale_expiry',
+        reason: 'structured_pre_start_expired', rememberTerminal: false,
+      });
+      await flushMicrotasks();
+      expect(expiryWrites()).toEqual([]);
+      killWorker(ds2);
+
+      // Negative: durable attempts keep their own ambiguous terminal settlement.
+      const ds3 = setupDs({ streamCardId: CARD, currentTurnId: 'om_durable_expiry', lastScreenStatus: 'working' });
+      (ds3.worker as any).emit('message', {
+        type: 'turn_input_committed', turnId: 'om_durable_expiry', dispatchAttempt: 1,
+      });
+      updateSession.mockClear();
+      (ds3.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_durable_expiry', dispatchAttempt: 1,
+        reason: 'structured_pre_start_expired', rememberTerminal: false,
+      });
+      await flushMicrotasks();
+      expect(expiryWrites()).toEqual([]);
+      killWorker(ds3);
+
+      // Negative: other superseded reasons never write this outcome for the current turn.
+      const ds4 = setupDs({ streamCardId: CARD, currentTurnId: 'om_rate_limited', lastScreenStatus: 'working' });
+      (ds4.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_rate_limited' });
+      updateSession.mockClear();
+      (ds4.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_rate_limited', reason: 'bridge_rate_limited',
+      });
+      await flushMicrotasks();
+      expect(expiryWrites()).toEqual([]);
+      killWorker(ds4);
+
+      // Negative: a supersession carrying verified precise botmux-send final
+      // delivery evidence must not project no_transcript_start (the turn was
+      // already answered out of the transcript path).
+      const ds5 = setupDs({ streamCardId: CARD, currentTurnId: 'om_final_send_guard', lastScreenStatus: 'working' });
+      (ds5.worker as any).emit('message', { type: 'turn_input_committed', turnId: 'om_final_send_guard' });
+      updateSession.mockClear();
+      (ds5.worker as any).emit('message', {
+        type: 'turn_input_superseded', turnId: 'om_final_send_guard',
+        reason: 'structured_pre_start_expired', rememberTerminal: false, finalSendDelivered: true,
+      });
+      await flushMicrotasks();
+      expect(expiryWrites()).toEqual([]);
+      expect(ds5.session.lastTurn).toBeUndefined();
+      killWorker(ds5);
+    } finally {
+      getSession.mockReset();
+    }
+  });
+
+  const strictFinalMarker = (turnId: string, overrides: Record<string, unknown> = {}) => ({
+    sentAtMs: Date.now(),
+    sessionId: SESSION,
+    turnId,
+    dispatchAttempt: undefined,
+    responseKind: 'final',
+    deliveryKind: 'current_session_send',
+    targetChatId: 'oc_chat',
+    targetRootMessageId: 'om_root',
+    ...overrides,
+  });
+
+  const pruneScopeWithMarker = (ds: DaemonSession, turnId: string, marker: unknown, notifySpy: ReturnType<typeof vi.fn>) => ({
+    holdStructuredStartLeasesWhileCliStarting: vi.fn(),
+    holdStructuredStartLeasesWhileCliHoldsInput: vi.fn(),
+    holdStructuredStartLeaseWhileDriverAwaitsInput: vi.fn(),
+    codexBridgeQueue: new CodexBridgeQueue(),
+    emitReadyCodexTurns: vi.fn(),
+    // The queue-level prune boundary is stubbed to deliver the expired head;
+    // the real worker prune function (with its settlement/notice wiring) runs.
+    pruneExpiredPreStartHeadsAndEmit: (_q: unknown, _e: unknown, _now: unknown, onDropped: (t: any[]) => void) => {
+      const expiredTurn = { turnId, dispatchAttempt: undefined, isLocal: false, passedBySuccessor: false } as any;
+      onDropped([expiredTurn]);
+      return [expiredTurn];
+    },
+    rpcTurnOwnerKey: (id: { turnId: string; dispatchAttempt?: number }) => `${id.turnId}|${id.dispatchAttempt ?? '-'}`,
+    rpcLifecycleFailClosedOwners: new Map(),
+    clearRpcLifecycleFailClosedOwner: vi.fn(),
+    clearAwaitingRpcActivation: vi.fn(),
+    sameRpcGeneration: vi.fn(),
+    deferredFreshRpcTurn: undefined,
+    codexRpcEngine: undefined,
+    cliSpawnGeneration: 1,
+    cliRestartInProgress: false,
+    emitTurnTerminal: vi.fn(),
+    retireStructuredTurnAttribution: vi.fn(),
+    restartCliProcess: vi.fn(),
+    uncollectedTurnsNeedingNotice,
+    structuredTurnsWithSubmitNotice: new Set<string>(),
+    submitFailureChains: { has: () => false },
+    sessionId: SESSION,
+    lastInitConfig: { chatId: 'oc_chat', rootMessageId: 'om_root' },
+    inputDeliveryEvidence: { writeStartedAtMs: () => 0 },
+    readSendMarkers: () => (marker ? [marker] : []),
+    // The restored NOTICE suppression keeps the broad activity selector; the
+    // state gate under test uses the strict marker predicate above.
+    submitActivityEvidenceSince: () => 'botmux-send',
+    notifyUncollectedStructuredTurns: notifySpy,
+    uncollectedStructuredTurnNotice: () => 'uncollected',
+    redriveRejectedStructuredReady: vi.fn(),
+    send: (msg: any) => {
+      (ds.worker as any).emit('message', msg);
+    },
+    log: vi.fn(),
+  });
+
+  it('worker prune encodes a precise own-thread final send and the daemon skips the interruption', async () => {
+    // R1 regression (tightened in R3): an exact-turn, responseKind=final marker
+    // delivered to the same chat/topic is the answered-turn evidence that must
+    // carry finalSendDelivered and suppress the no_transcript_start projection.
+    const turnId = 'om_sent_during_receipt_probe';
+    const getSession = vi.mocked(sessionStore.getSession);
+    getSession.mockReturnValue({ status: 'active' } as any);
+    const ds = setupDs({ streamCardId: CARD, currentTurnId: turnId, lastScreenStatus: 'working' });
+    (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId });
+    vi.mocked(sessionStore.updateSession).mockClear();
+
+    const sent: any[] = [];
+    const notifySpy = vi.fn();
+    const scope = pruneScopeWithMarker(ds, turnId, strictFinalMarker(turnId), notifySpy);
+    scope.send = (msg: any) => {
+      sent.push(msg);
+      (ds.worker as any).emit('message', msg);
+    };
+    const prune = loadWorkerFunction<(source: string) => boolean>('pruneExpiredStructuredHeadsAndEmit', scope);
+    try {
+      expect(prune('test')).toBe(true);
+      await flushMicrotasks();
+
+      const superseded = sent.find(m => m.type === 'turn_input_superseded' && m.turnId === turnId);
+      expect(superseded).toMatchObject({
+        type: 'turn_input_superseded',
+        reason: 'structured_pre_start_expired',
+        finalSendDelivered: true,
+        rememberTerminal: false,
+      });
+      // The evidence turn is suppressed from the uncollected-notice list.
+      expect(notifySpy).toHaveBeenCalledWith([]);
+      // The daemon must not persist the wrong interrupted projection.
+      expect(ds.session.lastTurn).toBeUndefined();
+      const writes = vi.mocked(sessionStore.updateSession).mock.calls
+        .map(call => call[0] as { lastTurn?: { errorCode?: string } })
+        .filter(session => session.lastTurn?.errorCode === 'no_transcript_start');
+      expect(writes).toEqual([]);
+    } finally {
+      getSession.mockReset();
+      killWorker(ds);
+    }
+  });
+
+  it('does not encode finalSendDelivered for progress, auxiliary or detoured final markers', async () => {
+    // R2 P2: the broad activity selector accepted non-final kinds and
+    // cross-chat finals. For the state-write gate only an exact own-thread
+    // final counts; each negative case must leave the interrupted projection.
+    const turnId = 'om_progress_not_final';
+    const getSession = vi.mocked(sessionStore.getSession);
+    getSession.mockReturnValue({ status: 'active' } as any);
+    const negativeMarkers: Array<[string, any]> = [
+      ['progress', strictFinalMarker(turnId, { responseKind: 'progress' })],
+      ['auxiliary', strictFinalMarker(turnId, { responseKind: 'auxiliary' })],
+      ['detoured-final-other-chat', strictFinalMarker(turnId, {
+        deliveryKind: 'detoured_send', targetChatId: 'oc_other', targetRootMessageId: 'om_other',
+      })],
+      ['current-session-send-other-root', strictFinalMarker(turnId, {
+        deliveryKind: 'current_session_send', targetChatId: 'oc_chat', targetRootMessageId: 'om_other',
+      })],
+    ];
+    try {
+      for (const [label, marker] of negativeMarkers) {
+        const ds = setupDs({ streamCardId: CARD, currentTurnId: turnId, lastScreenStatus: 'working' });
+        (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId });
+        const sent: any[] = [];
+        const scope = pruneScopeWithMarker(ds, turnId, marker, vi.fn());
+        scope.send = (msg: any) => {
+          sent.push(msg);
+          (ds.worker as any).emit('message', msg);
+        };
+        const prune = loadWorkerFunction<(source: string) => boolean>('pruneExpiredStructuredHeadsAndEmit', scope);
+        expect(prune('test'), label).toBe(true);
+        await flushMicrotasks();
+
+        const superseded = sent.find(m => m.type === 'turn_input_superseded' && m.turnId === turnId);
+        expect(superseded, label).toMatchObject({ reason: 'structured_pre_start_expired', rememberTerminal: false });
+        expect(superseded?.finalSendDelivered, label).toBeUndefined();
+        // The current task was not finally answered: the normal interruption
+        // projection still lands (other settlement order unchanged).
+        expect(ds.session.lastTurn, label).toMatchObject({
+          turnId, outcome: 'interrupted', errorCode: 'no_transcript_start',
+        });
+        killWorker(ds);
+      }
+    } finally {
+      getSession.mockReset();
+    }
+  });
+
+  it('carries strict final-send evidence on a diagnostic submit-failed drop and the daemon skips the interruption', async () => {
+    // R2 supplementary P2: dropFailedBridgeMark's submit_failed entry must use
+    // the same strict evidence; an exact own-thread final plus a 403 diagnostic
+    // must not re-project the answered turn as no_transcript_start.
+    const turnId = 'om_deferred_final_already_sent';
+    const rawFrame = { viewport: '■ unexpected status 403: never-persist-provider-body', cursor: { x: 2, y: 1 }, pane: 'same' };
+    const before = { ...rawFrame, viewport: 'empty' };
+    const getSession = vi.mocked(sessionStore.getSession);
+    getSession.mockReturnValue({ status: 'active' } as any);
+    const ds = setupDs({ currentTurnId: turnId });
+    const q = new CodexBridgeQueue();
+    q.mark(turnId, 'exact input', Date.now());
+    q.beginSubmitVerification(turnId, Date.now());
+    q.finishSubmitVerification(turnId, Date.now());
+    const mark = q.peek()[0]!;
+    const classify = armPreStartDiagnostic(before, 'exact input');
+    const sent: any[] = [];
+    const drop = loadWorkerFunction<(turnId: string, attempt: undefined, diagnose: boolean) => void>('dropFailedBridgeMark', {
+      structuredTurnsWithSubmitNotice: new Set(),
+      bridgeQueue: new BridgeTurnQueue(),
+      codexBridgeQueue: q,
+      preStartDiagnosticReaders: new WeakMap([[mark, () => classify(rawFrame)]]),
+      emitReadyCodexTurns: vi.fn(),
+      sessionId: SESSION,
+      cliSpawnGeneration: 1,
+      lastInitConfig: { chatId: 'oc_chat', rootMessageId: 'om_root' },
+      inputDeliveryEvidence: { writeStartedAtMs: () => 0 },
+      readSendMarkers: () => [strictFinalMarker(turnId)],
+      send: (msg: unknown) => {
+        sent.push(msg);
+        (ds.worker as any).emit('message', msg);
+      },
+      log: vi.fn(),
+    });
+    try {
+      (ds.worker as any).emit('message', { type: 'turn_input_committed', turnId });
+      vi.mocked(sessionStore.updateSession).mockClear();
+      drop(turnId, undefined, true);
+      await flushMicrotasks();
+      const superseded = sent.find(m => m.type === 'turn_input_superseded' && m.turnId === turnId);
+      expect(superseded).toMatchObject({
+        reason: 'submit_failed_bridge_mark_dropped',
+        preStartDiagnostic: 'permission',
+        finalSendDelivered: true,
+        rememberTerminal: false,
+      });
+      expect(hasUnsettledAcceptedInput(ds)).toBe(false);
+      expect(ds.session.lastTurn).toBeUndefined();
+      const writes = vi.mocked(sessionStore.updateSession).mock.calls
+        .map(call => call[0] as { lastTurn?: { errorCode?: string } })
+        .filter(session => session.lastTurn?.errorCode === 'no_transcript_start');
+      expect(writes).toEqual([]);
+    } finally {
+      getSession.mockReset();
+      killWorker(ds);
     }
   });
 });

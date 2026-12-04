@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ dataDir: '' }));
+const state = { dataDir: '' };
 vi.mock('../src/config.js', () => ({ config: {
   session: { get dataDir() { return state.dataDir; } },
   dashboard: { externalHost: 'localhost', port: 7891 },
@@ -190,7 +190,7 @@ describe('handleFederationSpokeApi', () => {
       resolveAllowed: async (id) => (id === 'cli_a' ? [] : ['ou_1', 'ou_1', 'ou_2']),
       resolveUnion: async (_id, oid) => (oid === 'ou_1' ? { unionId: 'on_1', name: '甲' } : { unionId: 'on_2', name: '乙' }),
     });
-    expect(ensured).toEqual(['cli_a', 'cli_b']);   // skipped the empty bot; ensured a client for each candidate bot
+    expect([...new Set(ensured)]).toEqual(['cli_a', 'cli_b']); // empty skipped; contact awaits may revalidate each bot
     expect(cands).toEqual([{ unionId: 'on_1', name: '甲' }, { unionId: 'on_2', name: '乙' }]); // ou_1 deduped
   });
 
@@ -206,7 +206,7 @@ describe('handleFederationSpokeApi', () => {
       resolveAllowed: async () => ['ou_mail'],
       resolveUnion: async () => ({ unionId: 'on_mail', name: 'Mail Owner' }),
     });
-    expect(ensured).toEqual(['cli_mail']);
+    expect([...new Set(ensured)]).toEqual(['cli_mail']);
     expect(cands).toEqual([
       { unionId: 'on_direct', name: '' },
       { unionId: 'on_mail', name: 'Mail Owner' },
