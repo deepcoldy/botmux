@@ -24,12 +24,21 @@ const CI = parseYaml(readFileSync(resolve(import.meta.dirname, '../.github/workf
 const unwrap = (value: string) => value.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
 
 /** cancel-in-progress 在给定事件下的取值，按 Actions 的表达式语义求值。 */
-/** 每个事件真实的 ref 形状：PR 是 refs/pull/N/merge，master push 是 refs/heads/master。 */
-const REF = { pull_request: 'refs/pull/2636/merge', push: 'refs/heads/master' } as const;
+/** 每个事件真实的 ref 形状：PR 是 refs/pull/N/merge，master push 是 refs/heads/master，workflow_call 来自 ci-dispatch.yml。 */
+const REF = {
+  pull_request: 'refs/pull/2636/merge',
+  push: 'refs/heads/master',
+  workflow_call: 'refs/heads/master',
+} as const;
 
-function cancelInProgress(eventName: keyof typeof REF) {
+function cancelInProgress(eventName: keyof typeof REF, inputs: Record<string, unknown> = {}) {
   const cancel = CI.concurrency['cancel-in-progress'];
-  const context = { github: { event_name: eventName, workflow: 'CI', ref: REF[eventName] }, inputs: {} };
+  const effectiveEvent = eventName === 'workflow_call' ? 'issue_comment' : eventName;
+  const effectiveInputs = eventName === 'workflow_call' ? { pr_number: '2636', ...inputs } : inputs;
+  const context = {
+    github: { event_name: effectiveEvent, workflow: eventName === 'workflow_call' ? 'CI Dispatch' : 'CI', ref: REF[eventName] },
+    inputs: effectiveInputs,
+  };
   return {
     group: interpolate(CI.concurrency.group, context, { format }),
     cancel: typeof cancel === 'string'
@@ -42,6 +51,7 @@ function cancelInProgress(eventName: keyof typeof REF) {
 const EXPECTED: Record<string, boolean> = {
   pull_request: true,
   push: false,
+  workflow_call: true,
 };
 
 describe('ci.yml concurrency per trigger', () => {
@@ -49,7 +59,7 @@ describe('ci.yml concurrency per trigger', () => {
     expect(Object.keys(CI.on ?? {}).sort()).toEqual(Object.keys(EXPECTED).sort());
   });
 
-  it('runs ci.yml only on pull requests and on master pushes', () => {
+  it('runs ci.yml only on pull requests, master pushes, and reusable workflow_call dispatch', () => {
     const on = CI.on as { push?: { branches?: string[] } };
     expect(on.push?.branches).toEqual(['master']);
   });
@@ -60,7 +70,24 @@ describe('ci.yml concurrency per trigger', () => {
     });
   }
 
-  it('keeps pull requests and master in separate groups', () => {
+  it('keeps pull requests, master pushes, and distinct dispatched PRs in separate groups', () => {
     expect(cancelInProgress('pull_request').group).not.toBe(cancelInProgress('push').group);
+    expect(cancelInProgress('workflow_call', { pr_number: '101' }).group).not.toBe(
+      cancelInProgress('workflow_call', { pr_number: '102' }).group,
+    );
+    expect(cancelInProgress('workflow_call', { pr_number: '101' }).group).not.toBe(
+      cancelInProgress('push').group,
+    );
+  });
+
+  it('isolates independent dispatch generations so an obsolete retry cannot cancel newer CI', () => {
+    const older = cancelInProgress('workflow_call', { dispatch_generation: '100.1' });
+    const newer = cancelInProgress('workflow_call', { dispatch_generation: '101.1' });
+    const sameGenerationRetry = cancelInProgress('workflow_call', { dispatch_generation: '100.1' });
+
+    expect(older.group).not.toBe(newer.group);
+    expect(sameGenerationRetry.group).toBe(older.group);
+    expect(older.cancel).toBe(true);
+    expect(newer.cancel).toBe(true);
   });
 });

@@ -5,7 +5,7 @@
  * cumulative segment list → one reasoning message (node) per segment,
  * latest-wins pumping, RUN_FINISHED terminal batch on finalize, per-turn
  * disable on API failure (handleCotThinkingUpdate returns false; thinking is
- * simply not displayed), and the error-path explicit complete when the
+ * simply not displayed), and the explicit completion fallback when the
  * terminal batch fails.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -825,19 +825,188 @@ describe('finalizeCotMessage', () => {
     expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
   });
 
-  it('falls back to explicit complete when the terminal batch fails', async () => {
+  it.each(['completed', 'failed', 'cancelled'] as const)(
+    'does not create an uncloseable bubble when thinking_update arrives after %s finalizeCotMessage in legacy mode',
+    async status => {
+      const ds = makeDs();
+      expect(finalizeCotMessage(ds, 'om_turn1', status, 1)).toBe(false);
+      expect(handleCotThinkingUpdate(ds, { ...upd([think('late after idle')], 'om_turn1'), dispatchAttempt: 1 })).toBe(false);
+      await flush();
+      expect(request).not.toHaveBeenCalled();
+
+      // A retry attempt (dispatchAttempt 2) of the same turn still creates and finishes normally.
+      expect(handleCotThinkingUpdate(ds, { ...upd([think('retry attempt')], 'om_turn1'), dispatchAttempt: 2 })).toBe(true);
+      await flush();
+      expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+      expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(true);
+      await flush();
+      expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+    },
+  );
+
+  it('does not supersede a newer active turn when a late thinking_update arrives for an already-finalized older turn', async () => {
+    const ds = makeDs();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 active')], 'om_turn2'))).toBe(true);
+    await flush();
+    request.mockClear();
+
+    expect(handleCotThinkingUpdate(ds, upd([think('stale turn 1')], 'om_turn1'))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(true);
+    await flush();
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('preserves unified mode late bubble creation after a previous turn settled', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 1')], 'om_turn1'), 'unified')).toBe(true);
+    await flush();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(true);
+    await flush();
+    request.mockClear();
+
+    // Turn 2 finishes before emitting thinking, then unified reply prepares its bubble.
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2')], 'om_turn2'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('unified mode swallows a late update for an early-finalized older turn without disrupting the live newer turn', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    // The daemon's current turn is the newer T2, which owns the live CoT state.
+    const ds = makeDs({ currentTurnId: 'om_turn2' });
+    // The newer turn already owns a live unified CoT bubble and has not finalized.
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 active')], 'om_turn2'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    request.mockClear();
+
+    // The older turn's terminal was processed before any of its own thinking created a state.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    // Its stale late update must be rejected: no new request and turn 2 stays the live state.
+    expect(handleCotThinkingUpdate(ds, upd([think('stale turn 1')], 'om_turn1'), 'unified')).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // The live newer turn still settles its own bubble exactly once.
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(true);
+    await flush();
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('unified mode 补建当前轮的早终结更新，同时把仍活跃的旧轮气泡按顶替收口', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    // Type-ahead admits T2 while T1 is still running: currentTurnId is T2 but
+    // the single live CotState still belongs to T1.
+    const ds = makeDs({ currentTurnId: 'om_turn2' });
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 1 live')], 'om_turn1'), 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+
+    // T2's terminal lands before any T2 thinking state exists (key -> earlyTerminals).
+    expect(finalizeCotMessage(ds, 'om_turn2', 'completed')).toBe(false);
+    // T2's own late unified update must not be swallowed by the live-T1 guard:
+    // the normal replacement settles T1 as superseded, and T2's state is born
+    // with the recorded terminal status so its bubble is created and closed at once.
+    expect(handleCotThinkingUpdate(ds, upd([think('turn 2 late')], 'om_turn2'), 'unified')).toBe(true);
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+
+    // Both timelines create one bubble and each emits exactly one RUN_FINISHED.
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(2);
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(2);
+  });
+
+  it('unified 同 turn 较旧 dispatchAttempt 的迟到更新被拦截，活跃的较新 retry 继续收口一次', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    // Same turnId across attempts; the daemon's current-turn authority is the turn itself.
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    // Attempt 1 finalizes before any of its thinking creates a state.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 1)).toBe(false);
+    // Retry attempt 2 creates the live unified CoT bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('retry 2 live')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+    request.mockClear();
+
+    // The late update from the OLD attempt 1 must be swallowed: no request,
+    // and the live attempt-2 state must not be retired/replaced.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('stale attempt 1')], 'om_turn1'), dispatchAttempt: 1 }, 'unified')).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // The live attempt 2 keeps accepting updates and settles exactly once.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('retry 2 more')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    await flush();
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(true);
+    await flush();
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(1);
+    expect(pushedEvents().at(-1)!.type).toBe('RUN_FINISHED');
+  });
+
+  it('unified 同 turn 较新 dispatchAttempt 的早终结补建放行，旧 attempt 活跃气泡按顶替收口', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true } } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    // Attempt 1 owns the live bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('attempt 1 live')], 'om_turn1'), dispatchAttempt: 1 }, 'unified')).toBe(true);
+    await flush();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+
+    // The newer attempt 2 finalizes before its own thinking state exists.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed', 2)).toBe(false);
+    // Its late update is the newer timeline: the guard must not block it;
+    // attempt 1 is settled as superseded and attempt 2 补建-and-closes.
+    expect(handleCotThinkingUpdate(ds, { ...upd([think('attempt 2 late')], 'om_turn1'), dispatchAttempt: 2 }, 'unified')).toBe(true);
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(2);
+    const terminalEvents = pushedEvents().filter(event => event.type === 'RUN_FINISHED');
+    expect(terminalEvents).toHaveLength(2);
+  });
+
+  it('preserves success when falling back after a failed terminal batch', async () => {
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think('step 1')]));
     await flush();
     request.mockImplementation(async (req: any) => {
-      if (req.method === 'PUT') throw new Error('COT already in terminal state');
+      if (req.method === 'PUT') throw new Error('terminal update unavailable');
       return { code: 0, data: {} };
     });
     finalizeCotMessage(ds, 'om_turn1', 'completed');
     await flush();
     const complete = request.mock.calls.find(([req]) => String(req.url).includes('/message_cot/complete/'));
     expect(complete).toBeTruthy();
-    expect(complete![0].params).toEqual({ message_id: 'om_cot_msg1', reason: 'error' });
+    expect(complete![0].params).toEqual({ message_id: 'om_cot_msg1', reason: 'done' });
+  });
+
+  it('retries successful completion after Feishu rejects the fallback', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('first')]));
+    await flush();
+    request.mockImplementation(async req => {
+      if (req.method === 'PUT') throw new Error('terminal update unavailable');
+      return { code: 123, msg: 'completion rejected' };
+    });
+
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    const completes = () => request.mock.calls.filter(([req]) => req.url === '/open-apis/im/v1/message_cot/complete/cot1');
+    expect(completes().map(([req]) => req.params.reason)).toEqual(['done']);
+    expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(true);
+
+    request.mockResolvedValue({ code: 0 });
+    await sweepOrphanCotMessages('app1');
+    expect(completes().map(([req]) => req.params.reason)).toEqual(['done', 'done']);
+    expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(false);
   });
 
   it('closes a bubble disabled mid-turn (push failure before terminal) at finalize', async () => {
@@ -1212,6 +1381,33 @@ describe('CoT stop policy', () => {
     expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(policy === 'stop');
     if (policy === 'legacy') expect(request.mock.calls.some(([r]) => r.method === 'GET')).toBe(false);
   });
+
+  it.each([
+    ['completed', 'done'],
+    ['failed', 'error'],
+  ] as const)('uses the %s turn outcome after Feishu rejects a progress update', async (status, reason) => {
+    stopPolicy();
+    const ds = makeDs({ session: { cliId: 'claude-code', backendType: 'tmux' } });
+    handleCotThinkingUpdate(ds, upd([think('first')]));
+    await vi.waitFor(() => expect(pushedEvents().some(e => e.content.delta === 'first')).toBe(true));
+
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async req => req.method === 'PUT' ? { code: 123, msg: 'append rejected' } : original(req));
+    const next = upd([think('first'), think('second')]);
+    handleCotThinkingUpdate(ds, next);
+    await vi.waitFor(() => expect(handleCotThinkingUpdate(ds, next)).toBe(false));
+
+    const completes = () => request.mock.calls.filter(([req]) => req.url === '/open-apis/im/v1/message_cot/complete/cot1');
+    expect(completes()).toHaveLength(0);
+    finalizeCotMessage(ds, 'om_turn1', status);
+    await vi.waitFor(() => expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(false));
+    expect(completes().map(([req]) => req.params)).toEqual([{ message_id: 'om_cot_msg1', reason }]);
+
+    finalizeCotMessage(ds, 'om_turn1', status);
+    await flush();
+    expect(completes()).toHaveLength(1);
+  });
+
   it('does not create a thinking bubble for a withdrawn source topic', async () => {
     const unavailable = stopPolicy(); unavailable(true);
     const ds = makeDs(); handleCotThinkingUpdate(ds, upd([think('private')]));

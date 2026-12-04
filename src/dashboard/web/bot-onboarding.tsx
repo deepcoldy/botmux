@@ -851,7 +851,7 @@ function OnboardingForm(props: {
   );
   const modelDisabled = selectedCli?.gateway === 'ttadk' && selectedCli.acceptsModel === false;
   // live 探测当前 CLI 的可用模型（ttadk 网关项保持现状，只用静态建议列表）。
-  const [detectedModels, setDetectedModels] = useState<{ models: string[]; source: 'live' | 'static' } | null>(null);
+  const [detectedModels, setDetectedModels] = useState<{ models: string[]; source: 'live' | 'static'; claudePickerReplace?: boolean } | null>(null);
   const cliId = props.form.cliId;
   useEffect(() => {
     if (selectedCli?.gateway === 'ttadk') {
@@ -1108,6 +1108,7 @@ function OnboardingForm(props: {
             detectedLabel={detectedLiveCount > 0
               ? t('botDefaults.modelPickerDetected', { count: detectedLiveCount })
               : undefined}
+            strictCatalogue={detectedModels?.claudePickerReplace === true}
           />
         </div>
       ) : null}

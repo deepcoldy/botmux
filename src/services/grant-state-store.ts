@@ -23,6 +23,7 @@ import {
   journalGrantTx,
   objectGrantTx,
   parseGrantStateFields,
+  parseCodexAppBtwReservationIds,
   replayGrantOps,
   type DispatchReceipt,
   type GrantOp,
@@ -34,7 +35,13 @@ import { logger } from '../utils/logger.js';
 
 export const grantStateDbPath = (dataDir: string): string => join(dataDir, 'grants.sqlite');
 
-const SCHEMA_VERSION = 2;
+function dbReservationIds(value: unknown): string[] | undefined {
+  if (value == null) return undefined;
+  try { return parseCodexAppBtwReservationIds(JSON.parse(String(value))); }
+  catch { throw new Error('Invalid Codex App /btw quota reservation IDs'); }
+}
+
+const SCHEMA_VERSION = 3;
 
 type Fail = { ok: false; reason: string };
 
@@ -76,6 +83,7 @@ export class SqliteGrantStateStore {
           grant_key TEXT NOT NULL,
           quota_limit INTEGER NOT NULL CHECK (quota_limit > 0),
           quota_used INTEGER NOT NULL CHECK (quota_used >= 0),
+          reservation_ids TEXT NOT NULL DEFAULT '[]',
           PRIMARY KEY (app_id, grant_key)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS grant_expiry (
@@ -89,9 +97,20 @@ export class SqliteGrantStateStore {
           receipt_id TEXT NOT NULL,
           allow INTEGER NOT NULL CHECK (allow IN (0, 1)),
           charged_at TEXT NOT NULL,
+          btw_state TEXT,
+          expires_at INTEGER,
           PRIMARY KEY (app_id, receipt_id)
         ) WITHOUT ROWID;
       `);
+      // Deferred /btw quota reservations persist their IDs beside the counter.
+      // The same IDs live in receipts, so a late release cannot decrement a
+      // deleted/recreated grant cycle (ABA).
+      {
+        const cols = new Set(
+          (db.prepare('PRAGMA table_info(grant_quota)').all() as Array<{ name: string }>).map(r => r.name),
+        );
+        if (!cols.has('reservation_ids')) db.exec("ALTER TABLE grant_quota ADD COLUMN reservation_ids TEXT NOT NULL DEFAULT '[]';");
+      }
       // 协作 creator 准入回执（adm_ 前缀）额外携带 provenance 字段。旧库只有 4 列，
       // 用 ALTER TABLE 补列（幂等，列已存在则忽略），不破坏既有派发回执行。
       {
@@ -105,6 +124,8 @@ export class SqliteGrantStateStore {
         addCol('quota_used', 'quota_used INTEGER NOT NULL DEFAULT 0');
         addCol('reason', 'reason TEXT');
         addCol('quota_key', 'quota_key TEXT');
+        addCol('btw_state', 'btw_state TEXT');
+        addCol('expires_at', 'expires_at INTEGER');
       }
       if (version < SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
       db.exec('COMMIT;');
@@ -161,16 +182,22 @@ export class SqliteGrantStateStore {
       ),
       globalRemove: openId => this.run('DELETE FROM grant_global_members WHERE app_id = ? AND open_id = ?', appId, openId),
       quotaGet: key => {
-        const row = this.stmt('SELECT quota_limit, quota_used FROM grant_quota WHERE app_id = ? AND grant_key = ?')
-          .get(appId, key) as { quota_limit: unknown; quota_used: unknown } | null | undefined;
-        return row ? { limit: Number(row.quota_limit), used: Number(row.quota_used) } : undefined;
+        const row = this.stmt('SELECT quota_limit, quota_used, reservation_ids FROM grant_quota WHERE app_id = ? AND grant_key = ?')
+          .get(appId, key) as { quota_limit: unknown; quota_used: unknown; reservation_ids: unknown } | null | undefined;
+        if (!row) return undefined;
+        const reservationIds = dbReservationIds(row.reservation_ids);
+        return {
+          limit: Number(row.quota_limit), used: Number(row.quota_used),
+          ...(reservationIds ? { reservationIds } : {}),
+        };
       },
       quotaSet: (key, rec) => {
         if (!rec) return this.run('DELETE FROM grant_quota WHERE app_id = ? AND grant_key = ?', appId, key);
         this.run(
-          `INSERT INTO grant_quota (app_id, grant_key, quota_limit, quota_used) VALUES (?, ?, ?, ?)
-           ON CONFLICT (app_id, grant_key) DO UPDATE SET quota_limit = excluded.quota_limit, quota_used = excluded.quota_used`,
-          appId, key, rec.limit, rec.used,
+          `INSERT INTO grant_quota (app_id, grant_key, quota_limit, quota_used, reservation_ids) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (app_id, grant_key) DO UPDATE SET quota_limit = excluded.quota_limit, quota_used = excluded.quota_used,
+             reservation_ids = excluded.reservation_ids`,
+          appId, key, rec.limit, rec.used, JSON.stringify(rec.reservationIds ?? []),
         );
         return true;
       },
@@ -189,24 +216,37 @@ export class SqliteGrantStateStore {
         return true;
       },
       receiptGet: id => {
-        const row = this.stmt('SELECT allow, charged_at, quota_used, reason, quota_key FROM grant_dispatch_receipts WHERE app_id = ? AND receipt_id = ?')
-          .get(appId, id) as { allow: unknown; charged_at: unknown; quota_used: unknown; reason: unknown; quota_key: unknown } | null | undefined;
+        const row = this.stmt(`SELECT allow, charged_at, quota_used, reason, quota_key,
+          btw_state, expires_at
+          FROM grant_dispatch_receipts WHERE app_id = ? AND receipt_id = ?`)
+          .get(appId, id) as {
+            allow: unknown; charged_at: unknown; quota_used: unknown; reason: unknown; quota_key: unknown;
+            btw_state: unknown; expires_at: unknown;
+          } | null | undefined;
         if (!row) return undefined;
+        const btwState = row.btw_state;
+        const expiresAt = Number(row.expires_at);
         return {
           allow: Number(row.allow) === 1,
           chargedAt: String(row.charged_at),
           ...(Number(row.quota_used) > 0 ? { used: Number(row.quota_used) } : {}),
           ...(typeof row.reason === 'string' && row.reason ? { reason: row.reason } : {}),
           ...(typeof row.quota_key === 'string' && row.quota_key ? { quotaKey: row.quota_key } : {}),
+          ...(btwState === 'reserved' || btwState === 'dispatched' || btwState === 'answered' || btwState === 'released' || btwState === 'unknown'
+            ? { btwState } : {}),
+          ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}),
         };
       },
       receiptSet: (id, rec) => {
         this.run(
-          `INSERT INTO grant_dispatch_receipts (app_id, receipt_id, allow, charged_at, quota_used, reason, quota_key)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO grant_dispatch_receipts (app_id, receipt_id, allow, charged_at, quota_used, reason, quota_key,
+             btw_state, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (app_id, receipt_id) DO UPDATE SET allow = excluded.allow, charged_at = excluded.charged_at,
-             quota_used = excluded.quota_used, reason = excluded.reason, quota_key = excluded.quota_key`,
+             quota_used = excluded.quota_used, reason = excluded.reason, quota_key = excluded.quota_key,
+             btw_state = excluded.btw_state, expires_at = excluded.expires_at`,
           appId, id, rec.allow ? 1 : 0, rec.chargedAt, rec.used ?? 0, rec.reason ?? null, rec.quotaKey ?? null,
+          rec.btwState ?? null, rec.expiresAt ?? null,
         );
       },
     };
@@ -225,30 +265,43 @@ export class SqliteGrantStateStore {
     const globalRows = this.stmt('SELECT open_id FROM grant_global_members WHERE app_id = ? ORDER BY 1')
       .all(appId) as Array<{ open_id: string }>;
     if (globalRows.length > 0) out.globalGrants = globalRows.map(row => row.open_id);
-    const quotaRows = this.stmt('SELECT grant_key, quota_limit, quota_used FROM grant_quota WHERE app_id = ? ORDER BY 1')
-      .all(appId) as Array<{ grant_key: string; quota_limit: unknown; quota_used: unknown }>;
+    const quotaRows = this.stmt('SELECT grant_key, quota_limit, quota_used, reservation_ids FROM grant_quota WHERE app_id = ? ORDER BY 1')
+      .all(appId) as Array<{ grant_key: string; quota_limit: unknown; quota_used: unknown; reservation_ids: unknown }>;
     if (quotaRows.length > 0) {
-      out.quotaState = Object.fromEntries(quotaRows.map(row =>
-        [row.grant_key, { limit: Number(row.quota_limit), used: Number(row.quota_used) } satisfies QuotaRec]));
+      out.quotaState = Object.fromEntries(quotaRows.map(row => {
+        const reservationIds = dbReservationIds(row.reservation_ids);
+        return [row.grant_key, {
+          limit: Number(row.quota_limit), used: Number(row.quota_used),
+          ...(reservationIds ? { reservationIds } : {}),
+        } satisfies QuotaRec];
+      }));
     }
     const expiryRows = this.stmt('SELECT grant_key, expires_at FROM grant_expiry WHERE app_id = ? ORDER BY 1')
       .all(appId) as Array<{ grant_key: string; expires_at: unknown }>;
     if (expiryRows.length > 0) {
       out.grantExpiryState = Object.fromEntries(expiryRows.map(row => [row.grant_key, { expiresAt: Number(row.expires_at) }]));
     }
-    const receiptRows = this.stmt('SELECT receipt_id, allow, charged_at, quota_used, reason, quota_key FROM grant_dispatch_receipts WHERE app_id = ? ORDER BY 1')
-      .all(appId) as Array<{ receipt_id: string; allow: unknown; charged_at: unknown; quota_used: unknown; reason: unknown; quota_key: unknown }>;
+    const receiptRows = this.stmt(`SELECT receipt_id, allow, charged_at, quota_used, reason, quota_key,
+      btw_state, expires_at FROM grant_dispatch_receipts WHERE app_id = ? ORDER BY 1`)
+      .all(appId) as Array<{
+        receipt_id: string; allow: unknown; charged_at: unknown; quota_used: unknown; reason: unknown; quota_key: unknown;
+        btw_state: unknown; expires_at: unknown;
+      }>;
     if (receiptRows.length > 0) {
-      out.dispatchLaunchQuotaReceipts = Object.fromEntries(receiptRows.map(row => [
-        row.receipt_id,
-        {
+      out.dispatchLaunchQuotaReceipts = Object.fromEntries(receiptRows.map(row => {
+        const btwState = row.btw_state;
+        const expiresAt = Number(row.expires_at);
+        return [row.receipt_id, {
           allow: Number(row.allow) === 1,
           chargedAt: String(row.charged_at),
           ...(Number(row.quota_used) > 0 ? { used: Number(row.quota_used) } : {}),
           ...(typeof row.reason === 'string' && row.reason ? { reason: row.reason } : {}),
           ...(typeof row.quota_key === 'string' && row.quota_key ? { quotaKey: row.quota_key } : {}),
-        } satisfies DispatchReceipt,
-      ]));
+          ...(btwState === 'reserved' || btwState === 'dispatched' || btwState === 'answered' || btwState === 'released' || btwState === 'unknown'
+            ? { btwState } : {}),
+          ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}),
+        } satisfies DispatchReceipt];
+      }));
     }
     return out;
   }
@@ -268,8 +321,8 @@ export class SqliteGrantStateStore {
       for (const openId of fields.globalGrants ?? []) if (tx.globalAdd(openId)) added++;
       for (const [key, rec] of Object.entries(fields.quotaState ?? {})) {
         if (this.run(
-          'INSERT OR IGNORE INTO grant_quota (app_id, grant_key, quota_limit, quota_used) VALUES (?, ?, ?, ?)',
-          appId, key, rec.limit, rec.used,
+          'INSERT OR IGNORE INTO grant_quota (app_id, grant_key, quota_limit, quota_used, reservation_ids) VALUES (?, ?, ?, ?, ?)',
+          appId, key, rec.limit, rec.used, JSON.stringify(rec.reservationIds ?? []),
         )) added++;
       }
       for (const [key, rec] of Object.entries(fields.grantExpiryState ?? {})) {
@@ -280,8 +333,10 @@ export class SqliteGrantStateStore {
       }
       for (const [id, rec] of Object.entries(fields.dispatchLaunchQuotaReceipts ?? {})) {
         if (this.run(
-          'INSERT OR IGNORE INTO grant_dispatch_receipts (app_id, receipt_id, allow, charged_at, quota_used, reason, quota_key) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          `INSERT OR IGNORE INTO grant_dispatch_receipts (app_id, receipt_id, allow, charged_at, quota_used, reason, quota_key,
+             btw_state, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           appId, id, rec.allow ? 1 : 0, rec.chargedAt, rec.used ?? 0, rec.reason ?? null, rec.quotaKey ?? null,
+          rec.btwState ?? null, rec.expiresAt ?? null,
         )) added++;
       }
       this.db.exec('COMMIT;');
@@ -439,4 +494,12 @@ export async function initGrantStateForDaemon(input: {
     try { store.close(); } catch { /* preserve the init error */ }
     throw error;
   }
+}
+
+/** Test isolation hook: close any open SQLite grant store and revert backend to bots-json. */
+export function __resetGrantStateForTest(): void {
+  if (backend.kind === 'sqlite') {
+    try { backend.store.close(); } catch { /* best effort */ }
+  }
+  backend = { kind: 'bots-json' };
 }
