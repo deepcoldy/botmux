@@ -45,6 +45,7 @@ import {
   type TraexRuntimeOccupant,
 } from '../src/services/traex-runtime-registry.js';
 import {
+  acquireTraexRuntimeLease,
   acquireTraexRuntimeOccupancy,
   precheckTraexRuntime,
   traexMirrorResidueScanPaths,
@@ -410,6 +411,53 @@ describe('mirror-only crash residue bounded recovery (#4576)', () => {
         expect(occupants.some(occupant => occupant.occupantId === id)).toBe(false);
         await result.lease.abandon();
       }
+    },
+  );
+
+  it.skipIf(!sleepProbe.path)(
+    'wires the shared scan roots through the main lease gate so a residue is reclaimed on the worker spawn path',
+    async () => {
+      const home = tempDir('botmux-4576-lease-home-');
+      const snapshotsRoot = tempDir('botmux-4576-lease-snapshots-');
+      const publishBase = tempDir('botmux-4576-lease-publish-');
+      // Minimal release layout the lease materialises a snapshot from.
+      const releaseDir = join(publishBase, 'releases', '0.219.0-test');
+      mkdirSync(releaseDir, { recursive: true });
+      writeFileSync(join(releaseDir, 'traex'), 'traex-lease-fixture');
+      writeFileSync(join(releaseDir, 'traex-code-mode-host'), 'helper-lease-fixture');
+      writeFileSync(join(releaseDir, 'trae-installation.json'), JSON.stringify({ version: '0.219.0-test' }));
+      const domain = domainForHome(home);
+      const dead = await spawnDeadWorker();
+      const now = Date.now();
+      const id = plantMirrorResidue(domain, {
+        workerPid: dead.pid,
+        workerStart: dead.workerStart,
+        createdAt: now - 60 * 60_000,
+      });
+
+      // waitMs: 0 -> a single attempt; the residue is eligible on the first
+      // attempt, so the lease must be granted instead of returning blocked.
+      const result = await acquireTraexRuntimeLease({
+        traeHome: home,
+        releaseDir,
+        workerPid: process.pid,
+        workerStart: readProcessStartIdentity(process.pid),
+        daemonPid: process.ppid,
+        snapshotsRoot,
+        waitMs: 0,
+        pollMs: 50,
+        now: () => now,
+      });
+
+      expect(result.kind).toBe('granted');
+      if (result.kind !== 'granted') {
+        // Surface the blocker detail if the wiring regressed.
+        throw new Error(`lease not granted: ${JSON.stringify(result)}`);
+      }
+      const occupants = readTraexRuntimeOccupants(domain) ?? [];
+      expect(occupants.some(occupant => occupant.occupantId === id)).toBe(false);
+      expect(readLegacyIds(domain)).not.toContain(`.botmux-relocated:${id}`);
+      await result.lease.abandon();
     },
   );
 
