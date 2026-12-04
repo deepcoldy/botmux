@@ -300,6 +300,30 @@ describe('independent snapshot handoff adversarial behavior', () => {
     expect(pinned?.signature).toBe(f.snapshot.manifest.sourceSignature);
   });
 
+  it('isolates the release-pool containment guard with a complete out-of-pool bundle', async () => {
+    const f = await fixture();
+    clockAndSweep(f.ds);
+    // A fully published bundle outside the install's own releases pool, on the
+    // same filesystem: component-completeness and device checks alone would
+    // accept it, so the pool containment check is the sole remaining guard.
+    const outside = join(f.root, 'outside-complete');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'traex'), 'outside-complete-main');
+    writeFileSync(join(outside, 'traex-code-mode-host'), 'outside-complete-helper');
+    writeFileSync(join(outside, 'trae-installation.json'), JSON.stringify({ version: 'outside' }));
+    f.select(outside);
+    expect(observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true)).toBeUndefined();
+    // Positive control: the same complete bundle INSIDE the pool is followed and
+    // reported as a changed selection, so the negative above is not a universal
+    // "this fixture always returns undefined".
+    const inside = release(f.root, 'C-complete');
+    f.select(inside);
+    const source = observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true);
+    expect(source).toBeDefined();
+    expect(source?.entry).toBe(join(f.root, 'current', 'traex'));
+    expect(source?.signature).not.toBe(f.snapshot.manifest.sourceSignature);
+  });
+
   it('releases replacement-owned input when an operator pins the unchanged old release mid-turn', async () => {
     const f = await fixture();
     f.ds.session.queuedActivationTail = [tail('om_pin_during_work')];
