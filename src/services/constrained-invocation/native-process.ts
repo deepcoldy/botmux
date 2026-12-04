@@ -35,11 +35,33 @@ exec 4<&0
   command kill -KILL -$$ 2>/dev/null
 ) </dev/null >/dev/null 2>&1 &
 guard=$!
-"$@" <&4 4<&- 3<&- &
+gated_start=0
+if [ "$1" = '--botmux-gated-start' ]; then
+  shift
+  gated_start=1
+  # Remain alive until the native child is reaped, including the owner-death
+  # guard's TERM -> KILL window. Its PID is the durable native-process lease.
+  trap '' TERM INT
+  if ! IFS= command read -r permit <&5 || [ "$permit" != start ]; then
+    command kill -TERM "$guard" 2>/dev/null || :
+    exit 1
+  fi
+  exec 5<&-
+  (trap - TERM INT; exec "$@" <&4 4<&- 3<&-) &
+else
+  "$@" <&4 4<&- 3<&- &
+fi
 native=$!
 exec 4<&- 3<&-
 status=0
 wait "$native" || status=$?
+if [ "$gated_start" = 1 ]; then
+  # Keep the lease PID alive through descendant cleanup even if the native
+  # process finishes just as its owner crashes. KILL retires the whole group.
+  command kill -TERM -$$ 2>/dev/null || :
+  PATH="/usr/bin:/bin\${PATH:+:\$PATH}" command sleep 1
+  command kill -KILL -$$ 2>/dev/null || :
+fi
 command kill -TERM "$guard" 2>/dev/null || :
 wait "$guard" 2>/dev/null || :
 exit "$status"
@@ -48,12 +70,17 @@ exit "$status"
 export function spawnOwnedModelProcess(
   executable: string,
   args: readonly string[],
-  runtime: { cwd: string; env: NodeJS.ProcessEnv },
+  runtime: { cwd: string; env: NodeJS.ProcessEnv; beforeStart?: (pid: number) => void },
 ): ChildProcessByStdio<Writable, Readable, Readable> {
   if (!['darwin', 'linux'].includes(process.platform)) throw new Error('native_owner_guard_unsupported');
-  const child = spawn('/bin/sh', ['-c', OWNER_GUARD, 'botmux-model-only', executable, ...args], {
-    cwd: runtime.cwd, env: runtime.env, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], detached: true,
+  const child = spawn('/bin/sh', ['-c', OWNER_GUARD, 'botmux-model-only',
+    ...(runtime.beforeStart ? ['--botmux-gated-start'] : []), executable, ...args], {
+    cwd: runtime.cwd, env: runtime.env,
+    stdio: runtime.beforeStart ? ['pipe', 'pipe', 'pipe', 'pipe', 'ignore', 'pipe'] : ['pipe', 'pipe', 'pipe', 'pipe'], detached: true,
   });
+  // A gated spawn may fail synchronously below and never return its child to
+  // the caller. Consume the later spawn error before touching nullable fds.
+  if (runtime.beforeStart) child.once('error', () => {});
   const guard = child.stdio[3];
   if (guard) {
     guard.on('error', () => {});
@@ -63,6 +90,23 @@ export function spawnOwnedModelProcess(
     const closeGuard = () => guard.destroy();
     child.once('exit', closeGuard);
     child.once('error', closeGuard);
+  }
+  if (runtime.beforeStart) {
+    const gate = (child.stdio as Array<Readable | Writable | null>)[5] as Writable | null | undefined;
+    try {
+      if (!child.pid || !gate) throw new Error('native_owner_guard_start_failed');
+      gate.on('error', () => {});
+      runtime.beforeStart(child.pid);
+      gate.end('start\n');
+    } catch (error) {
+      gate?.destroy();
+      guard?.destroy();
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already exited */ } }
+      throw error;
+    }
   }
   return child as ChildProcessByStdio<Writable, Readable, Readable>;
 }

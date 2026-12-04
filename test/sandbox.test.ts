@@ -1125,6 +1125,43 @@ describe('validateRelayRequest', () => {
     // Governance/launch flags stay outside the dispatch relay allowlist.
     expect(validateRelayRequest({ ...base, flags: ['--result-delivery', 'relay', '--model', 'x'] }).ok).toBe(false);
   });
+
+  it('validates the relayed topic directory for the multi-target dispatch path', () => {
+    const base = { command: 'dispatch' as const, contentFile: 'c.brief' };
+    const accepted = validateRelayRequest({
+      ...base,
+      flags: [
+        '--into', 'om_root', '--bot-app', 'cli_a', '--bot-app', 'cli_b',
+        '--start-in', '/workspace/project',
+      ],
+    });
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) {
+      expect(accepted.value.flags).toEqual([
+        '--into', 'om_root', '--bot-app', 'cli_a', '--bot-app', 'cli_b',
+        '--start-in', '/workspace/project',
+      ]);
+    }
+    // The directory must be a single absolute path without control characters.
+    expect(validateRelayRequest({
+      ...base, flags: ['--into', 'om_root', '--bot-app', 'cli_a', '--start-in', 'relative/dir'],
+    })).toMatchObject({ ok: false, error: 'dispatch topic directory must be a single absolute path' });
+    expect(validateRelayRequest({
+      ...base, flags: ['--into', 'om_root', '--bot-app', 'cli_a', '--start-in', '/a', '--start-in', '/b'],
+    })).toMatchObject({ ok: false, error: 'dispatch topic directory must be a single absolute path' });
+    expect(validateRelayRequest({
+      ...base, flags: ['--into', 'om_root', '--bot-app', 'cli_a', '--start-in', '/a\x00b'],
+    })).toMatchObject({ ok: false, error: 'dispatch topic directory must be a single absolute path' });
+    // A directory launch needs both the existing root and at least one stable app target.
+    expect(validateRelayRequest({ ...base, flags: ['--start-in', '/work'] }))
+      .toMatchObject({ ok: false, error: 'dispatch topic directory requires --into and --bot-app' });
+    expect(validateRelayRequest({ ...base, flags: ['--into', 'om_root', '--start-in', '/work'] }))
+      .toMatchObject({ ok: false, error: 'dispatch topic directory requires --into and --bot-app' });
+    // A dash-prefixed token is a flag, not a directory value.
+    expect(validateRelayRequest({
+      ...base, flags: ['--into', 'om_root', '--bot-app', 'cli_a', '--start-in', '--into'],
+    })).toMatchObject({ ok: false, error: 'dispatch flag --start-in needs a bounded string value' });
+  });
 });
 
 // ── materializeOutboxFile: TOCTOU-safe read of an outbox file (UNCHANGED) ────

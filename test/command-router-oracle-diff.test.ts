@@ -24,7 +24,7 @@ import {
 /** 设计 §10 的字母表：命令 / 子命令 / 透传 / 冷启动 / 未注册 / 多行豁免 / 占位符 / 中文 / latin / 引号 / 大小写。 */
 const ALPHABET = [
   '/cd', '/repo', 'wt', '/rename', '/sessions', '/card', '/cot', '/term', '/vc-auth',
-  '/context-sharing', '/effort', '/queue', '/resume', '/dash',
+  '/context-sharing', '/effort', '/queue', '/resume', '/dash', '/tag',
   '/compact', '/btw', '/model', '/goal', '/foo', '/schedule', '/role', '/fork', '/watch-comment', 'list',
   '<pane>', '中文', 'latin', '"x y"', '/T',
 ];
@@ -100,6 +100,11 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
 
   (input, legacy, next) => /^\s*\/modelpin(?:\s|$)/i.test(input.text)
     && legacy.kind === 'forward' && next.kind === 'daemon' && next.cmd === '/modelpin'
+    && next.sessionPolicy === 'existing_only',
+  // /tag is an existing-session command; never precreate a scratch session.
+  (input, legacy, next) => /^\s*\/tag(?:\s|$)/i.test(input.text)
+    && legacy.kind === 'forward' && (legacy.reason === 'unknown_slash' || legacy.reason === 'discussion')
+    && next.kind === 'daemon' && next.cmd === '/tag'
     && next.sessionPolicy === 'existing_only',
   // /models opens the existing session's model picker; it is no longer model text.
   (input, legacy, next) => legacy.kind === 'forward'
@@ -179,6 +184,12 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
     && legacy.kind === 'forward' && legacy.reason === 'discussion'
     && (next.kind === 'cascade' || next.kind === 'cascade_unsupported')
     && next.items.length >= 2 && next.items[0]!.kind === 'passthrough',
+  // Codex App /btw becomes a native side question in an existing session.
+  (input, legacy, next) => input.cliId === 'codex-app'
+    && (legacy.kind === 'forward' && ['unknown_slash', 'discussion'].includes(legacy.reason)
+      || legacy.kind === 'passthrough' && legacy.cmd === '/btw')
+    && next.kind === 'daemon' && next.cmd === '/btw'
+    && next.content === input.text.trim() && next.sessionPolicy === 'existing_only',
   // #3741: Antigravity /btw is one literal side question, including later
   // slash-shaped lines and angle brackets; never split it into the main turn.
   (input, legacy, next) => input.cliId === 'antigravity'

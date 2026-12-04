@@ -222,6 +222,9 @@ export interface CopyChatRolesResult {
 /** 角色正文连同它在源群的注入/回报/私聊设置一起复制，新群行为与源群一致。 */
 function roleCopyPayload(content: string, source: any): Record<string, unknown> {
   const payload: Record<string, unknown> = { content };
+  const mode: unknown = source?.compositionMode;
+  if (mode === 'replace' || mode === 'append') payload.compositionMode = mode;
+  else if (mode !== undefined) throw new Error('source_role_unconfirmed');
   if (source?.injectMode === 'once' || source?.injectMode === 'every') payload.injectMode = source.injectMode;
   if (typeof source?.dispatchCompletionEnabled === 'boolean') payload.dispatchCompletionEnabled = source.dispatchCompletionEnabled;
   if (typeof source?.replyPrivately === 'boolean') payload.replyPrivately = source.replyPrivately;

@@ -1,3 +1,4 @@
+import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
 import type { PermissionRequestApprovalPolicy, WorkflowHumanGatePolicy } from './types.js';
@@ -66,7 +67,9 @@ import type { PricingOverrides } from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
 import { normalizePricingOverrides } from './services/model-pricing.js';
 import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
+import { normalizeSessionTagConfig, type SessionTagConfig } from './services/session-tag-config.js';
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
+import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-hosts.js';
@@ -91,7 +94,7 @@ import {
 } from './core/plugins/mcp/runtime-options.js';
 import { normalizeVcMeetingProfileInstructions } from './services/vc-meeting-profile-instructions.js';
 import { isGrantDurationOption } from './services/grant-policy.js';
-import { parseGrantStateFields } from './services/grant-state.js';
+import { parseGrantStateFields, type DispatchReceipt, type QuotaRec } from './services/grant-state.js';
 import {
   normalizeExistingAppServerConfig,
   type ExistingAppServerConfig,
@@ -159,8 +162,11 @@ import type {
 } from './types.js';
 import type { VcMeetingActivityType } from './vc-agent/types.js';
 import {
+  normalizeClaudeAdvisorButtonModel,
   normalizeHiddenStreamingCardButtons,
+  normalizeStreamingCardCommandButtons,
   type StreamingCardButtonId,
+  type StreamingCardCommandButton,
 } from './im/lark/streaming-card-buttons.js';
 
 /**
@@ -315,13 +321,15 @@ export interface MessageListenerConfig {
     scope?: 'top_level';
   };
   /**
-   * Optional daemon-side keyword pre-filter. Absent or empty text keywords =
+   * Optional daemon-side keyword pre-filter. No inclusion/exclusion terms =
    * match every message (legacy behavior). Text keywords use case-insensitive
    * substrings; identity keywords match native text/post @mentions by this
    * bot application's open_id, independent of display names / @_user_N keys.
    * A present but invalid/empty identity list fails closed.
    * `matchMode` 'any' (default) matches when at least one keyword hits; 'all'
    * requires every keyword to hit.
+   * Any `excludeKeywords` substring hit always rejects the message, even when
+   * positive text or identity terms match; exclusions do not use `matchMode`.
    *
    * V1 intentionally does NOT support regexes: the policy is evaluated on the
    * daemon main event loop for every inbound/backfilled message, and a user-
@@ -1335,6 +1343,8 @@ export interface SubstituteTarget {
 }
 
 export interface SubstituteModeConfig {
+  ignoreMentionsBetweenTargets?: boolean;
+  ignoredSenderOpenIds?: string[];
   enabled: boolean;
   targets: SubstituteTarget[];
   /** Optional case-insensitive body substrings; any match qualifies an @target.
@@ -1640,6 +1650,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   model?: string;
   /** Up to 50 extra model IDs for this bot’s configured CLI or gateway. */
   customModels?: string[];
+  /** Optional card display names keyed by exact runtime model ID; never used for launch. */
+  modelDisplayNames?: ModelDisplayNames;
   /** Limit Feishu's model pickers for the configured runtime to customModels. */
   customModelsOnly?: boolean;
   /** Experimental TraeX-only ordered model allowlist used when model=`auto`.
@@ -1759,6 +1771,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyDelivery?: 'send' | 'transcript';
   /** Persist and recover final replies to this bot's ordinary human IM turns. */
   durableImReplies?: boolean;
+  /** Exact texts reserved for internal use by this bot's ordinary IM bridge.
+   * Applies to terminal-backed turns with durableImReplies enabled. */
+  imBridgeFinalExcludedTexts?: string[];
   /** Opt in to one evidence-only recovery of a missing Codex reply on direct human IM. */
   imEmptyReplyRecovery?: boolean;
   turnResults?: { enabled: boolean };
@@ -1936,8 +1951,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * agent mint the tenant token itself.
    */
   sandboxWithholdBotSecret?: boolean;
-  /** Opt-in opaque plugin results. Requires a sandbox and withholds all CLI Lark credentials. */
+  /** Opt-in opaque plugin results. Requires a managed oncall sandbox. */
   protectedResults?: boolean;
+  protectedResultTools?: Record<string, string[]>;
   /**
    * LEGACY read-isolation flag (pre fs-policy). The unified sandbox is
    * deny-by-default, so cross-bot read isolation is inherent — this flag is
@@ -2226,9 +2242,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 仅在 /grant 带额度（显式数字，或开启 default 时取 default）时建记录；
    * used 达到 limit 后自动收回**对应 scope** 的授权并删除本记录。纯 talk-only。
    */
-  quotaState?: { [quotaKey: string]: { limit: number; used: number } };
-  /** Internal exactly-once receipts for dispatch-launch quota charges. */
-  dispatchLaunchQuotaReceipts?: { [receiptId: string]: { allow: boolean; chargedAt: string } };
+  quotaState?: { [quotaKey: string]: QuotaRec };
+  /** Internal exactly-once receipts for dispatch-launch and deferred side-question quota charges. */
+  dispatchLaunchQuotaReceipts?: { [receiptId: string]: DispatchReceipt };
   /**
    * scope-aware 授权绝对过期时间。缺少对应记录表示永久授权；旧配置因此保持兼容。
    * key 与 quotaState 相同，便于授权、撤销和到期回收在同一 scope 上原子处理。
@@ -2412,6 +2428,24 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   hiddenStreamingCardButtons?: StreamingCardButtonId[];
   /** Fold low-frequency live-card controls. Default on; false restores the classic layout. */
   streamingCardFoldedLayout?: boolean;
+  /** Extra live-card buttons, each typing one fixed CLI slash command into the session. */
+  streamingCardCommandButtons?: StreamingCardCommandButton[];
+  /** Claude Code: a card effort pick reloads the idle session in place (conversation kept)
+   *  instead of waiting for the next restart. Default off. */
+  claudeEffortApplyNow?: boolean;
+  /** Claude Code: live-card Advisor button typing `/advisor <claudeAdvisorButtonModel>`,
+   *  plus a note once the CLI reports the result. Default off. */
+  claudeAdvisorButton?: boolean;
+  /** Model the Advisor button passes to `/advisor` (one alias or id). Default `opus`. */
+  claudeAdvisorButtonModel?: string;
+  /**
+   * Opt-in (default off): prefer the manual session title or the CLI's native
+   * AI-summarized title (Antigravity, Claude Code, Codex) in streaming card
+   * headers, following updates as the CLI refreshes its summary. Falls back to
+   * the current-turn user input until a title is available. Persisted only when
+   * true.
+   */
+  streamingCardAutoTitle?: boolean;
   /**
    * Pin the current public streaming card. Default false; best-effort only.
    */
@@ -2445,6 +2479,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * both kinds of feedback.
    */
   silentTurnReactions?: boolean;
+  /** Omit the ordinary successful Feishu session-resume receipt. */
+  suppressResumeSuccessNotice?: boolean;
   /**
    * Feishu emoji_type for the "received" turn reaction in card-off sessions.
    * Undefined → default GoGoGo (冲!). Free-form string; a bad emoji_type just
@@ -2634,6 +2670,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   autoInviteOwnerOnGroupAdd?: boolean;
   /** Default OFF. Use the configured owner's user authorization to follow newly joined groups. */
   ownerGroupFollow?: OwnerGroupFollowConfig;
+  oncallSelfImprovement?: OncallSelfImprovementConfig;
   /**
    * 主动开工 — 场景②. When true, in a 话题群 (topic mode) every new topic's first
    * message auto-starts a session even without an @mention (the default role +
@@ -2689,6 +2726,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * persists so all of this bot's future sessions default to it. Default false.
    */
   worktreeMultiPicker?: boolean;
+  /** Optional attribution card. Explicit enabled=true is required; command
+   * paths are managed by bots.json/Dashboard, never by group config commands. */
+  sessionTag?: SessionTagConfig;
   /**
    * Per-bot DEFAULT session mode for regular Lark groups (overridable per-chat
    * via `/reply-mode` → `chatReplyModes`). Resolved by
@@ -4458,6 +4498,15 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     if (entry.protectedResults != null && typeof entry.protectedResults !== 'boolean') {
       throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
     }
+    if (entry.protectedResultTools !== undefined) {
+      if (entry.protectedResults !== true || !entry.protectedResultTools
+        || typeof entry.protectedResultTools !== 'object' || Array.isArray(entry.protectedResultTools)
+        || Object.entries(entry.protectedResultTools).some(([pluginId, tools]) =>
+          !/^[a-z0-9][a-z0-9-]{0,99}$/.test(pluginId) || !Array.isArray(tools) || !tools.length
+          || tools.some(tool => typeof tool !== 'string' || !/^[A-Za-z0-9_.-]{1,200}$/.test(tool)))) {
+        throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
+      }
+    }
     if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
       throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
     }
@@ -4973,6 +5022,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       model,
       customModels: normalizeCustomModels(entry.customModels),
+      modelDisplayNames: normalizeModelDisplayNames(entry.modelDisplayNames),
       customModelsOnly: entry.customModelsOnly === true || undefined,
       traexAutoModel,
       groupDefaultModels: normalizeGroupDefaultModels(entry.groupDefaultModels),
@@ -5009,6 +5059,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       topicUnavailablePolicy: entry.topicUnavailablePolicy === 'stop' ? 'stop' : undefined,
       replyDelivery: entry.replyDelivery === 'transcript' || entry.replyDelivery === 'send' ? entry.replyDelivery : undefined,
       durableImReplies: entry.durableImReplies === true || undefined,
+      imBridgeFinalExcludedTexts: Array.isArray(entry.imBridgeFinalExcludedTexts)
+        ? [...new Set<string>(entry.imBridgeFinalExcludedTexts.flatMap((text: unknown) =>
+          typeof text === 'string' && text.trim() ? [text.trim()] : []))]
+        : undefined,
       imEmptyReplyRecovery: entry.imEmptyReplyRecovery === true || undefined,
       promptInjection: entry.promptInjection === 'none' ? 'none' : undefined,
       // Legacy `envelopeInjection` ('auto' | 'off') keys in existing bots.json
@@ -5044,8 +5098,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       sandboxReadonlyPaths: normalizeStringList(entry.sandboxReadonlyPaths),
       sandboxNetwork: typeof entry.sandboxNetwork === 'boolean' ? entry.sandboxNetwork : undefined,
       // assistantMode implies it (see sandboxWithholdsBotSecret)
-      ...(entry.sandboxWithholdBotSecret === true || entry.assistantMode === true || entry.protectedResults === true ? { sandboxWithholdBotSecret: true } : {}),
+      ...(entry.sandboxWithholdBotSecret === true || entry.assistantMode === true ? { sandboxWithholdBotSecret: true } : {}),
       ...(entry.protectedResults === true ? { protectedResults: true } : {}),
+      ...(entry.protectedResultTools ? { protectedResultTools: structuredClone(entry.protectedResultTools) } : {}),
       ...(entry.sandboxNetworkPolicy !== undefined ? { sandboxNetworkPolicy: parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy) } : {}),
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
@@ -5189,6 +5244,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
+      streamingCardCommandButtons: normalizeStreamingCardCommandButtons(entry.streamingCardCommandButtons),
+      claudeEffortApplyNow: entry.claudeEffortApplyNow === true || undefined,
+      claudeAdvisorButton: entry.claudeAdvisorButton === true || undefined,
+      claudeAdvisorButtonModel: normalizeClaudeAdvisorButtonModel(entry.claudeAdvisorButtonModel),
+      streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
@@ -5210,6 +5270,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.noCotChats.filter((x: any): x is string => typeof x === 'string' && x.trim().length > 0).map((x: string) => x.trim())
         : undefined,
       silentTurnReactions: entry.silentTurnReactions === true || undefined,
+      suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true || undefined,
       receivedReactionEmoji: typeof entry.receivedReactionEmoji === 'string' && entry.receivedReactionEmoji.trim()
         ? entry.receivedReactionEmoji.trim() : undefined,
       doneReactionEmoji: typeof entry.doneReactionEmoji === 'string' && entry.doneReactionEmoji.trim()
@@ -5278,6 +5339,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoStartOnGroupJoinAnchor: entry.autoStartOnGroupJoinAnchor === 'latest-message' ? 'latest-message' : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       autoInviteOwnerOnGroupAdd: entry.autoInviteOwnerOnGroupAdd === false ? false : undefined,
+      oncallSelfImprovement: (() => {
+        try { return normalizeOncallSelfImprovementConfig(entry.oncallSelfImprovement); }
+        catch { return undefined; }
+      })(),
       ownerGroupFollow: (() => { try { return normalizeOwnerGroupFollowConfig(entry.ownerGroupFollow); } catch { return undefined; } })(),
       // Preserve the configured prompt verbatim; trim-to-undefined when blank
       // so an empty string doesn't linger in bots.json.
@@ -5320,6 +5385,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       messageListeners: legacyMessageListeners,
       commandTriggers,
       worktreeMultiPicker: entry.worktreeMultiPicker === true || undefined,
+      sessionTag: normalizeSessionTagConfig(entry.sessionTag, entry.larkAppId),
       // Per-bot regular-group default mode. Default is 'chat-topic' (顶层平铺
       // 连续会话；群内原生话题各自独立会话), so only the NON-default modes
       // ('chat' | 'new-topic' | 'shared') are meaningful and persist; 'chat-topic'

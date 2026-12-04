@@ -6,7 +6,7 @@ import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
-import { atomcodeDataDir, detectAtomcodeModelCapabilities, detectAtomcodeModels } from '../../services/atomcode-models.js';
+import { atomcodeDataDir, atomcodeMcpConfigPath, detectAtomcodeModelCapabilities, detectAtomcodeModels } from '../../services/atomcode-models.js';
 import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
 import type { CliAdapter } from './types.js';
 
@@ -19,17 +19,24 @@ export { atomcodeDataDir } from '../../services/atomcode-models.js';
 export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride?.trim() || 'atomcode';
   let cachedBin: string | undefined;
-  let dataDir = atomcodeDataDir();
+  let pinnedDataDir: string | undefined;
+  const currentDataDir = () => pinnedDataDir ?? atomcodeDataDir();
   const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
 
   return {
     id: 'atomcode',
+    mcpGateway: {
+      get configPath(): string {
+        return pinnedDataDir ? join(pinnedDataDir, 'mcp.json') : atomcodeMcpConfigPath();
+      },
+      format: 'atomcode-json',
+    },
     resolvedBin: process.execPath,
     get authPaths() {
-      return [dataDir];
+      return [currentDataDir()];
     },
     get skillsDir() {
-      return join(dataDir, 'skills');
+      return join(currentDataDir(), 'skills');
     },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
@@ -50,6 +57,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       env,
       envUnset,
     }) {
+      pinnedDataDir = undefined;
       if (resume && forkSession) {
         throw new Error('AtomCode ACP does not support session forks; create a new topic instead.');
       }
@@ -58,11 +66,12 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       const inheritedEnv = { ...process.env };
       for (const key of envUnset ?? []) delete inheritedEnv[key];
       const nativeEnv = { ...inheritedEnv, ...env };
-      dataDir = atomcodeDataDir(nativeEnv);
+      let dataDir = atomcodeDataDir(nativeEnv);
       mkdirSync(dataDir, { recursive: true });
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
       // canonical path to --data-dir ensures ATOMCODE_HOME resolves on symlinked homes.
       try { dataDir = realpathSync(dataDir); } catch { /* keep resolved path */ }
+      pinnedDataDir = dataDir;
       const args = [
         runnerArgv0('atomcode-runner', resolveRunnerPath('atomcode-runner.js', {
           testOverrideEnv: 'BOTMUX_TEST_ATOMCODE_RUNNER_PATH',
@@ -122,6 +131,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     runnerFramedInput: true,
     reliableTurnTerminal: true,
     supportsTypeAhead: false,
+    supportsProgramStatus: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[AtomCode\] running…/,
     staticBusyClearPattern: /^›\r?$/m,

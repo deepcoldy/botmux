@@ -1,5 +1,6 @@
+import {snapshotToText} from '../src/utils/transient-snapshot.js';
 import {describe, expect, it} from 'vitest';
-import {claudeActionPrompt, screenHasUnresolvedPermissionQuestion} from '../src/services/claude-action-prompt.js';
+import {claudeActionPrompt, ClaudePermissionNoticeTracker, screenHasUnresolvedPermissionQuestion} from '../src/services/claude-action-prompt.js';
 
 /** 2026-10-02 incident screen (paths swapped for placeholders): a background
  * fork agent's Bash permission dialog sat on a session the main turn had
@@ -56,6 +57,38 @@ it.each([
   ['the composer box', ['─'.repeat(64), '❯ ', '─'.repeat(64), '  ⏵⏵ bypass permissions on (shift+tab to cycle)']],
 ])('does not notify for a dialog quoted in the transcript when %s follows the footer', (_, below) => {
   expect(claudeActionPrompt([...DIALOG_ROWS, ...below].join('\n'))).toBeUndefined();
+});
+
+// The terminal captures physical rows at the pane width, then the worker
+// replays the viewport into a wider transient terminal before inspecting it.
+it.each([
+  [' Esc to cancel · Tab to', ' amend'],
+  [' Esc to cancel ·', ' Tab to amend'],
+])('recognizes a wrapped permission footer in a narrow terminal snapshot (%s)', async (...footer) => {
+  const viewport = [' Edit file', '', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', '', ...footer].join('\n');
+  const capture = {
+    getPaneSize: () => ({ cols: 29, rows: 20 }),
+    captureViewport: () => viewport,
+    captureCurrentScreen: () => viewport,
+  };
+  const snapshot = await snapshotToText(capture, 160, 50, { filter: false });
+  const tracker = new ClaudePermissionNoticeTracker();
+  expect(tracker.needsCapture([snapshot!.content])).toBe(true);
+  expect(tracker.observe(snapshot!.content, 'session', 0)).toBeUndefined();
+  expect(tracker.observe(snapshot!.content, 'session', 2_000)).toBeUndefined();
+  expect(tracker.observe(snapshot!.content, 'session', 4_000)).toContain('Do you want to proceed?');
+  expect(tracker.observe(snapshot!.content, 'session', 6_000)).toBeUndefined();
+});
+
+it.each([
+  ['amend the source file'],
+  ['', 'amend'],
+  ['amend', '❯ next message'],
+  ['amend', '  ```'],
+])('rejects unrelated text below a partially wrapped footer: %j', (...below) => {
+  const screen = [...DIALOG_ROWS.slice(0, -1), ' Esc to cancel · Tab to', ...below].join('\n');
+  expect(claudeActionPrompt(screen)).toBeUndefined();
+  expect(claudeActionPrompt(screen, { footerAnywhere: true })).toBeDefined();
 });
 
 it('still notifies when only blank or border rows follow the footer', () => {

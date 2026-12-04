@@ -620,6 +620,45 @@ function turnKeyOf(msg: { turnId: string; dispatchAttempt?: number }): string {
   return `${msg.turnId}|${msg.dispatchAttempt ?? ''}`;
 }
 
+/** Numeric dispatch attempt encoded in a CoT turn key (`<turnId>|<attempt>`).
+ *  A key with the empty suffix (an update without dispatchAttempt) is the
+ *  legacy first-dispatch identity and yields undefined. */
+function dispatchAttemptFromTurnKey(turnId: string, turnKey: string): number | undefined {
+  const prefix = `${turnId}|`;
+  if (!turnKey.startsWith(prefix)) return undefined;
+  const suffix = turnKey.slice(prefix.length);
+  return /^\d+$/.test(suffix) && Number.isSafeInteger(Number(suffix)) ? Number(suffix) : undefined;
+}
+
+/**
+ * Whether an early-terminal late `msg` is an OLDER timeline than the live CoT
+ * `state` it would replace. The unified-mode guard uses this to swallow stale
+ * events while letting the current turn's / a newer attempt's terminal-injected
+ * 补建 path run:
+ * - Different turnId: direction follows the daemon's current-turn authority
+ *   (`ds.currentTurnId`). A non-current incoming turn is stale; when
+ *   currentTurnId is unknown the predicate stays conservative (block).
+ * - Same turnId: direction follows dispatchAttempt ordering. An unmarked
+ *   update is the legacy first dispatch (older than a numeric retry); a
+ *   numeric attempt is newer than an unmarked live state. Equal attempts
+ *   produce equal keys and never reach this predicate (outer key mismatch).
+ */
+function isStaleEarlyTerminalKey(
+  ds: DaemonSession,
+  msg: { turnId: string; dispatchAttempt?: number },
+  state: CotState,
+): boolean {
+  if (msg.turnId !== state.turnId) {
+    return !ds.currentTurnId || ds.currentTurnId !== msg.turnId;
+  }
+  const incomingAttempt = msg.dispatchAttempt;
+  const liveAttempt = dispatchAttemptFromTurnKey(state.turnId, state.turnKey);
+  if (incomingAttempt === undefined || liveAttempt === undefined) {
+    return incomingAttempt === undefined && liveAttempt !== undefined;
+  }
+  return incomingAttempt < liveAttempt;
+}
+
 /** Effective per-session gate: the native switch for the accepted display mode
  *  (legacy cotEnabled defaults ON; unified replyCardNativeCot defaults OFF),
  *  AND the chat not opted out via
@@ -1173,6 +1212,17 @@ export function handleCotThinkingUpdate(
   const key = turnKeyOf(msg);
   let state = states.get(ds);
   if (state?.turnKey !== key && (retiredKeys.get(ds)?.includes(key) || recentStates.get(ds)?.has(key))) return true;
+  // A turn/attempt that already finalized before ever emitting thinking must
+  // not spawn an uncloseable zombie bubble in legacy mode, nor replace a live
+  // newer timeline. Legacy never injects a terminal status into a freshly
+  // created state, so every early-terminal late update is suppressed there.
+  // In unified mode the terminal-injected create path can safely 补建-and-close
+  // the current turn's / a newer attempt's late update; the guard only swallows
+  // updates that are older than the live state (cross-turn authority via
+  // ds.currentTurnId, same-turn ordering via dispatchAttempt).
+  if (state?.turnKey !== key && earlyTerminals.get(ds)?.has(key)
+    && (mode === 'legacy'
+      || (state && !state.settled && !state.finishStatus && isStaleEarlyTerminalKey(ds, msg, state)))) return false;
   if (canResumeCotMessage(ds) && ds.currentTurnId && ds.currentTurnId !== msg.turnId) return false;
   if (!state || state.pausedForRestore || (state.disabled && !state.cotId)) {
     resumeCotMessage(ds);
@@ -1272,6 +1322,7 @@ export function handleCotThinkingSuperseded(
 ): boolean {
   if (msg.sessionId !== ds.session.sessionId) return false;
   const key = turnKeyOf(msg);
+  retireKey(ds, key);
   if (ds.lastThinkingUpdate && turnKeyOf(ds.lastThinkingUpdate) === key) {
     ds.lastThinkingUpdate = undefined;
   }

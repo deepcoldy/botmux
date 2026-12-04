@@ -253,9 +253,11 @@ export type MessageListenerContentPolicy = NonNullable<MessageListenerConfig['co
  * feeds evaluateMessageListener (realtime delivery, polled backfill, dashboard
  * preview) so they can never diverge on content matching.
  *
- * - Absent policy, or one with neither text keywords nor identity terms →
+ * - Absent policy, or one with no inclusion or exclusion terms →
  *   match everything (legacy behavior: every non-mention text message woke the
  *   Agent).
+ * - Any excludeKeywords hit rejects the message before positive matching,
+ *   regardless of matchMode or a matching native @mention.
  * - Text keywords: case-insensitive substring match (Chinese-friendly; both
  *   sides lowercased, plain `includes`). Substring search is linear-time, so an
  *   attacker-controlled group message cannot stall the daemon main loop.
@@ -276,11 +278,12 @@ export type MessageListenerContentPolicy = NonNullable<MessageListenerConfig['co
  */
 export function matchesContentPolicy(text: string, policy: MessageListenerContentPolicy | undefined, message?: any): boolean {
   if (!policy) return true;
+  const haystack = text.toLowerCase();
+  if (policy.excludeKeywords?.some(keyword => keyword.length > 0 && haystack.includes(keyword.toLowerCase()))) return false;
   const keywords = (policy.includeKeywords ?? []).filter(keyword => keyword.length > 0);
   const identities = policy.includeMentionedOpenIds;
   if (identities !== undefined && identities.length === 0) return false;
   if (keywords.length === 0 && identities === undefined) return true;
-  const haystack = text.toLowerCase();
   const hits = keywords.map(keyword => haystack.includes(keyword.toLowerCase()));
   if (identities !== undefined) {
     // Forwarded cards may inherit mentions that the sender did not make.
@@ -430,11 +433,16 @@ export async function evaluateMessageListenerWithDocumentTitles(
         ...(input.bot.config.groupMessageListenerOverrides ?? {}),
         [input.chatId]: { mode: 'custom', listener: {
           ...listener!,
-          // Titles may satisfy text keywords, never a missing mention identity.
-          contentPolicy: policy.includeMentionedOpenIds !== undefined
-            && (policy.matchMode === 'all' || policy.includeMentionedOpenIds.length === 0)
-            ? { includeMentionedOpenIds: policy.includeMentionedOpenIds, matchMode: 'all' }
-            : undefined,
+          // Titles may satisfy positive text keywords, never exclusions or a
+          // missing mention identity. Reject locally excluded messages before
+          // making any title-resolution request.
+          contentPolicy: {
+            excludeKeywords: policy.excludeKeywords,
+            ...(policy.includeMentionedOpenIds !== undefined
+              && (policy.matchMode === 'all' || policy.includeMentionedOpenIds.length === 0)
+              ? { includeMentionedOpenIds: policy.includeMentionedOpenIds, matchMode: 'all' as const }
+              : {}),
+          },
         } },
       },
     },

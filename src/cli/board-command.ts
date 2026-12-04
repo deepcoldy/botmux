@@ -26,7 +26,8 @@ export const BOARD_CLI_USAGE = `botmux board — 决策看板（只在管家 bot
   botmux board show <编号|key> [--json]                  一项的全部字段、关联、最近历史、未执行的决定
   botmux board add <标题> --link chat=oc_… [字段…]        新建，必须带群（或 --no-chat "<原因>"）；带 --key 且已存在时按 set 更新（已完成 / 已关闭的不改，重开用 set）
   botmux board set <编号|key> [字段…] [--clear-ask]      改字段；改状态和待拍板内容会自动进历史
-  botmux board history <编号|key> <一句话> [--handled]   追加历史；--handled = 这项最近一批决定已执行
+  botmux board history <编号|key> <一句话> [--handled|--receipt]
+     追加历史。--handled 标记这一批决定已执行。--receipt 仅记录已上报，保留原进展和未读状态。
   botmux board attach <编号|key> <文件>... [--note 说明] 附截图（png / jpg / gif / webp）或图文说明（.html 说明页 / .mp4 / .webm 视频）
   botmux board pending [--json]                         owner 已提交、还没标记执行的决定
 
@@ -72,7 +73,7 @@ const VALUE_FLAGS = new Set([
   '--option', '--recommend', '--reason', '--link', '--unlink', '--note', '--title', '--session-id',
   '--primary-chat', '--no-chat', '--close-when', '--depends-on', '--next-check', '--parent', '--waiting-on',
 ]);
-const BOOL_FLAGS = new Set(['--json', '--handled', '--clear-ask', '--allow-unverified-chat', '--dismiss-hint', '--help', '-h']);
+const BOOL_FLAGS = new Set(['--json', '--handled', '--receipt', '--clear-ask', '--allow-unverified-chat', '--dismiss-hint', '--help', '-h']);
 
 /** 字段 flag → daemon 侧 patch 字段名。 */
 const FIELD_FLAGS: Record<string, string> = {
@@ -109,7 +110,11 @@ function tokenize(args: string[]): Tokens | { error: string } {
     if (arg.startsWith('-') && arg !== '-') {
       const eq = arg.indexOf('=');
       const name = eq > 0 ? arg.slice(0, eq) : arg;
-      if (BOOL_FLAGS.has(name)) { bools.add(name); continue; }
+      if (BOOL_FLAGS.has(name)) {
+        if (name === '--receipt' && eq > 0) return { error: '--receipt 不接受值' };
+        bools.add(name);
+        continue;
+      }
       if (!VALUE_FLAGS.has(name)) return { error: `未知参数: ${name}` };
       const value = eq > 0 ? arg.slice(eq + 1) : args[++i];
       if (value === undefined) return { error: `${name} 缺少值` };
@@ -225,10 +230,14 @@ export function parseBoardArgs(argv: string[]): { ok: true; help: true } | { ok:
     case 'history': {
       const bad = allowOnly(['--session-id']);
       if (bad) return { ok: false, error: bad };
-      if (pos.length < 2) return { ok: false, error: '用法: botmux board history <编号|key> <一句话> [--handled]' };
+      if (pos.length < 2) return { ok: false, error: '用法: botmux board history <编号|key> <一句话> [--handled|--receipt]' };
+      if (t.bools.has('--handled') && t.bools.has('--receipt')) return { ok: false, error: '--handled 与 --receipt 不能同时使用' };
       request.ref = pos[0];
       request.text = pos.slice(1).join(' ');
       if (t.bools.has('--handled')) request.handled = true;
+      // A daemon that predates receipts must reject this write instead of
+      // silently treating it as an ordinary progress note.
+      if (t.bools.has('--receipt')) request.action = 'history-receipt';
       break;
     }
     case 'attach': {
@@ -243,6 +252,7 @@ export function parseBoardArgs(argv: string[]): { ok: true; help: true } | { ok:
     }
   }
   if (t.bools.has('--handled') && action !== 'history') return { ok: false, error: `${action} 不支持 --handled` };
+  if (t.bools.has('--receipt') && action !== 'history') return { ok: false, error: `${action} 不支持 --receipt` };
   if (t.bools.has('--clear-ask') && action !== 'set') return { ok: false, error: `${action} 不支持 --clear-ask` };
   if (t.bools.has('--dismiss-hint') && action !== 'set') return { ok: false, error: `${action} 不支持 --dismiss-hint` };
   if (t.bools.has('--allow-unverified-chat') && action !== 'add' && action !== 'set') {
