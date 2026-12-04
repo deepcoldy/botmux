@@ -160,6 +160,11 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     };
   }
 
+  function readMarkersForTargets(targets: readonly IdleSpinTarget[]): ReadonlyMap<number, CliMarkerInfo> | undefined {
+    // The sampler considers marker attribution only when an attestation is absent.
+    return targets.some(target => !target.attestation) ? readMarkers() : undefined;
+  }
+
   function readMarkers(): ReadonlyMap<number, CliMarkerInfo> | undefined {
     try {
       return deps.readMarkers?.();
@@ -199,7 +204,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     }
 
     const targets = eligible.map(({ sessionId, ds }) => targetFor(sessionId, ds));
-    const markers = readMarkers();
+    const markers = readMarkersForTargets(targets);
 
     const sample = await deps.sampler.sample(targets, markers);
     if (!sample.supported) {
@@ -330,10 +335,8 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     if (!config.enabled || config.cliIds.length === 0) return new Set();
     const { eligible } = selectEligible(config, now());
     if (eligible.length === 0) return new Set();
-    const counts = deps.sampler.liveCliChildren(
-      eligible.map(({ sessionId, ds }) => targetFor(sessionId, ds)),
-      readMarkers(),
-    );
+    const targets = eligible.map(({ sessionId, ds }) => targetFor(sessionId, ds));
+    const counts = deps.sampler.liveCliChildren(targets, readMarkersForTargets(targets));
     return new Set(eligible
       .map(entry => entry.sessionId)
       .filter(sessionId => counts.get(sessionId) === 0));
