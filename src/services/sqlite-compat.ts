@@ -50,6 +50,10 @@ export interface DatabaseSyncLike {
   readonly inTransaction?: boolean;
 }
 
+export function sqliteTransactionIsOpen(db: DatabaseSyncLike): boolean {
+  return db.isTransaction === true || db.inTransaction === true;
+}
+
 export interface OpenOptions {
   /** Open read-only (node:sqlite `readOnly` / bun:sqlite `readonly`). */
   readOnly?: boolean;

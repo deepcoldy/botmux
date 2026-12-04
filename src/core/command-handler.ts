@@ -2399,7 +2399,7 @@ async function cleanupFailedForkGroup(
       logger.warn(`[fork] Durable-primary inventory is outside the local deletion fence for ${chatId}`);
       return 'unverified';
     }
-    const { disbandChat } = await import('../services/groups-store.js');
+    const { disbandChat, probeChatGone, botInChat } = await import('../services/groups-store.js');
     let guard: ReturnType<typeof acquireChatDeletionGuardSync>;
     try {
       guard = acquireChatDeletionGuardSync(config.session.dataDir, chatId, () => {
@@ -2420,6 +2420,23 @@ async function cleanupFailedForkGroup(
     } catch (error) {
       logger.warn(`[fork] Cannot disband group ${chatId}: ${String(error)}`);
     }
+    let retained = false;
+    if (!disbanded) {
+      // A missing ACK is not proof of failure: the delete may have committed.
+      // Reopen creation only on positive proof that the chat still exists.
+      try {
+        const gone = await probeChatGone(appId, chatId);
+        if (gone === 'disbanded') {
+          disbanded = true;
+          logger.info(`[fork] Group ${chatId} deletion confirmed by read-back after an uncertain reply`);
+        } else {
+          retained = gone === 'bot_removed' || await botInChat(appId, chatId) === true;
+        }
+      } catch (error) {
+        logger.warn(`[fork] Cannot verify retained group ${chatId}: ${String(error)}`);
+      }
+      if (!disbanded && !retained) return 'unverified';
+    }
     if (disbanded) {
       // Keep a tombstone so a creator queued behind the fence cannot recreate a
       // row after Lark confirms deletion. Completion is bookkeeping only: the
@@ -2427,8 +2444,8 @@ async function cleanupFailedForkGroup(
       try { guard.complete(); }
       catch (error) { logger.warn(`[fork] Cannot finalize deletion marker for ${chatId}: ${String(error)}`); }
     } else {
-      // Reopen creation only after a definite disband failure. If ownership of
-      // the marker cannot be proven, keep the fence and report unverified.
+      // Reopen creation only after read-back proves the group was retained. If
+      // marker ownership cannot be proven, keep the fence and report unverified.
       try { guard.abort(); }
       catch (error) {
         logger.warn(`[fork] Cannot release deletion marker for ${chatId}: ${String(error)}`);

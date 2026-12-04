@@ -8,7 +8,7 @@ import {
   acquireChatDeletionGuardSync,
   ChatDeletionInProgressError,
 } from '../src/services/chat-deletion-guard.js';
-import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { spawnSyncTsEvalWithRepoImports, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 let dataDir: string;
 let previousDataDir: string | undefined;
@@ -49,6 +49,29 @@ describe('chat deletion creation fence', () => {
     expect(store.createSession('chat-abort', 'root-after-abort', 'allowed').status).toBe('active');
   });
 
+  it('fences a closed-to-active resume as well as new-row creation', () => {
+    const session = store.createSession('chat-resume', 'root-resume', 'resume target');
+    store.closeSession(session.sessionId);
+    expect(store.getOwnedSession(session.sessionId)?.status).toBe('closed');
+    expect(store.getSessionFresh(session.sessionId)?.status).toBe('closed');
+    const guard = acquireChatDeletionGuardSync(
+      dataDir,
+      'chat-resume',
+      () => store.findActiveSessionsByChatStrict('chat-resume').length === 0,
+    );
+    expect(guard).toBeDefined();
+    try {
+      expect(() => store.createSession('chat-resume', 'root-resume-other', 'ordinary blocked')).toThrow(ChatDeletionInProgressError);
+      expect(() => store.reactivateClosedSession(session.sessionId)).toThrow(ChatDeletionInProgressError);
+      expect(store.getOwnedSession(session.sessionId)?.status).toBe('closed');
+    } finally { guard!.abort(); }
+
+    expect(store.reactivateClosedSession(session.sessionId)).toMatchObject({
+      ok: true,
+      session: { status: 'active' },
+    });
+  });
+
   it('fences a first active-row write through updateSession upsert', () => {
     const seed = store.createSession('chat-upsert-seed', 'root-upsert-seed', 'seed');
     const row = structuredClone(seed);
@@ -84,6 +107,118 @@ describe('chat deletion creation fence', () => {
       })).toThrow(ChatDeletionInProgressError);
       expect(store.listSessionsStrict().filter(session => session.chatId === 'chat-dispatch')).toEqual([]);
     } finally { guard!.abort(); }
+  });
+
+  it('fences an active row moving into a deleted target chat', () => {
+    const source = store.createSession('chat-rehome-source', 'root-rehome', 'source');
+    const guard = acquireChatDeletionGuardSync(dataDir, 'chat-rehome-target', () => true);
+    expect(guard).toBeDefined();
+    const moved = structuredClone(source);
+    moved.chatId = 'chat-rehome-target';
+    try {
+      expect(() => store.updateSession(moved)).toThrow(ChatDeletionInProgressError);
+      expect(store.getSessionFresh(source.sessionId)?.chatId).toBe('chat-rehome-source');
+    } finally { guard!.abort(); }
+
+    moved.chatId = 'chat-rehome-target';
+    store.updateSession(moved);
+    expect(store.getSessionFresh(source.sessionId)?.chatId).toBe('chat-rehome-target');
+  });
+
+  it('does not stall a nonblocking creator behind a peer fence', async () => {
+    const parent = store.createSession('chat-nonblocking-parent', 'root-nonblocking-parent', 'parent');
+    const holderSource = `
+      import { withChatSessionCreationFenceSync } from './src/services/chat-deletion-guard.js';
+      withChatSessionCreationFenceSync(${JSON.stringify(dataDir)}, 'chat-nonblocking-child', false, () => {
+        console.log('PEER_FENCE_HELD');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
+        console.log('PEER_FENCE_RELEASE');
+      });
+    `;
+    const holder = spawnTsEvalWithRepoImports(holderSource, {
+      env: { ...process.env, SESSION_DATA_DIR: dataDir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 10_000,
+    });
+    let output = '';
+    holder.stdout?.on('data', chunk => { output += chunk; });
+    holder.stderr?.on('data', chunk => { output += chunk; });
+    const held = new Promise<void>((resolve, reject) => {
+      holder.stdout?.on('data', () => { if (output.includes('PEER_FENCE_HELD')) resolve(); });
+      holder.on('error', reject);
+    });
+    const exited = new Promise<number | null>(resolve => holder.on('close', resolve));
+    let completed = false;
+    try {
+      await held;
+      const startedAt = performance.now();
+      let creationError: unknown;
+      try {
+        store.createSessionWithOwnedMutation({
+          chatId: 'chat-nonblocking-child',
+          rootMessageId: 'root-nonblocking-child',
+          title: 'child',
+          ownedSessionIds: [parent.sessionId],
+          nonblocking: true,
+        }, () => undefined);
+      } catch (error) { creationError = error; }
+      expect(creationError, creationError instanceof Error ? creationError.stack : String(creationError))
+        .toBeInstanceOf(store.SessionStoreBusyError);
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      completed = true;
+    } finally {
+      if (!completed && holder.exitCode === null && holder.signalCode === null) holder.kill();
+      const holderExit = await exited;
+      if (completed) expect(holderExit, output).toBe(0);
+    }
+
+    store.createSessionWithOwnedMutation({
+      chatId: 'chat-nonblocking-child',
+      rootMessageId: 'root-nonblocking-child',
+      title: 'child',
+      ownedSessionIds: [parent.sessionId],
+      nonblocking: true,
+    }, () => undefined);
+    expect(store.findActiveSessionsByChatStrict('chat-nonblocking-child')).toHaveLength(1);
+  });
+
+  it('fresh-reads the current store across restart overlap', () => {
+    const appId = 'shared-restart-app';
+    const chatId = 'chat-restart-overlap';
+    store.init(appId);
+    const childSource = `
+      import { init, createSession } from './src/services/session-store.js';
+      init(${JSON.stringify(appId)});
+      const session = createSession(${JSON.stringify(chatId)}, 'root-restart', 'peer');
+      console.log('ROW_ID=' + session.sessionId);
+    `;
+    const created = spawnSyncTsEvalWithRepoImports(childSource, {
+      encoding: 'utf-8', env: { ...process.env, SESSION_DATA_DIR: dataDir }, timeout: 10_000,
+    });
+    expect(created.status, created.stdout + created.stderr).toBe(0);
+    const sessionId = created.stdout.match(/ROW_ID=([^\s]+)/)?.[1];
+    expect(sessionId).toBeDefined();
+    expect(store.getSessionFresh(sessionId!)?.status).toBe('active');
+    expect(store.findActiveSessionsByChatStrict(chatId)).toHaveLength(1);
+    expect(acquireChatDeletionGuardSync(dataDir, chatId, () =>
+      store.findActiveSessionsByChatStrict(chatId).length === 0)).toBeUndefined();
+
+    store.init(appId);
+    const closeSource = `
+      import { init, closeSession } from './src/services/session-store.js';
+      init(${JSON.stringify(appId)});
+      closeSession(${JSON.stringify(sessionId)});
+    `;
+    const closed = spawnSyncTsEvalWithRepoImports(closeSource, {
+      encoding: 'utf-8', env: { ...process.env, SESSION_DATA_DIR: dataDir }, timeout: 10_000,
+    });
+    expect(closed.status, closed.stdout + closed.stderr).toBe(0);
+    expect(store.getSessionFresh(sessionId!)?.status).toBe('closed');
+    expect(store.findActiveSessionsByChatStrict(chatId)).toEqual([]);
+    const guard = acquireChatDeletionGuardSync(dataDir, chatId, () =>
+      store.findActiveSessionsByChatStrict(chatId).length === 0);
+    expect(guard).toBeDefined();
+    guard!.abort();
   });
 
   it('holds the creation lock through COMMIT and exposes the committed child to inventory', () => {

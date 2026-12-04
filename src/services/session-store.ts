@@ -34,6 +34,7 @@ import {
 import {
   openDatabaseSyncOrThrow,
   sqliteEngineAvailable,
+  sqliteTransactionIsOpen,
   type DatabaseSyncLike,
   type StatementLike,
 } from './sqlite-compat.js';
@@ -609,10 +610,6 @@ function isTransientStoreContentionError(err: unknown): boolean {
   return /database is locked|SQLITE_BUSY|SQLITE_LOCKED|file-lock timeout/i.test(message);
 }
 
-function sqliteTransactionOpen(db: SqliteDatabaseLike): boolean {
-  return db.isTransaction === true || db.inTransaction === true;
-}
-
 /** Run one owned-row write transaction, optionally borrowing busy_timeout=0.
  *
  * BEGIN intentionally sits outside the transaction-body try/finally: when
@@ -647,7 +644,7 @@ function runOwnedWriteTransaction<T>(
     } finally {
       if (nonblocking) store.db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
     }
-  });
+  }, nonblocking ? { maxWaitMs: 0 } : undefined);
 }
 
 function attachOwnStore(path: string): OwnSqliteStore {
@@ -2207,8 +2204,12 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
   if (session.workspaceRetirement && session.status !== 'closed') throw new Error('workspace_retired');
   testOnlyBeforeRowPersist?.(session.sessionId);
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
+  let durableWasActive = false;
+  let durableChatId: string | undefined;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    durableWasActive = durable.status === 'active';
+    durableChatId = durable.chatId;
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
     // Late metadata must not rewind creation or erase a received identity.
@@ -2306,11 +2307,11 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       : store.insertNew.run(session.sessionId, sessionStatusText(session), json);
     if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
   };
-  if (!existing && session.status === 'active') {
+  if (session.status === 'active' && (!durableWasActive || durableChatId !== session.chatId)) {
     withChatSessionCreationFenceSync(
       config.session.dataDir,
       session.chatId,
-      sqliteTransactionOpen(ownStore.db),
+      sqliteTransactionIsOpen(ownStore.db),
       writeRow,
     );
     // Test hook: after the fenced row write, but still inside any outer transaction.
@@ -6100,15 +6101,38 @@ export function findActiveSessionsByChatStrict(chatId: string): Session[] {
       );
     }
   }
-  const matches = [...sessions.values()].filter(s => s.chatId === chatId && s.status === 'active');
+  const matches = new Map<string, Session>();
+  const ownDurableIds = new Set<string>();
+  const keyOf = (appId: string | undefined, sessionId: string) => `${appId ?? ''}\0${sessionId}`;
+  // The process cache may predate another daemon's commit. Read the current
+  // store fresh too, then let durable rows win over same-id cached projections;
+  // only a genuinely unpersisted runtime row is added from the cache.
+  const ownRef = currentAppId ? resolveStoreFile(currentAppId, dataDir) : undefined;
+  if (ownRef) {
+    for (const [sessionId, session] of readStoreEntries(ownRef, true)) {
+      ownDurableIds.add(sessionId);
+      if (session.chatId === chatId && session.status === 'active') {
+        const stamped = { ...session, larkAppId: ownRef.appId ?? session.larkAppId };
+        matches.set(keyOf(stamped.larkAppId, sessionId), stamped);
+      }
+    }
+  }
+  for (const session of sessions.values()) {
+    if (session.chatId === chatId && session.status === 'active' && !ownDurableIds.has(session.sessionId)) {
+      matches.set(keyOf(session.larkAppId ?? currentAppId, session.sessionId), session);
+    }
+  }
   for (const ref of listStoreRefs(dataDir, { strict: true })) {
     if (ref.appId === currentAppId) continue;
     for (const session of readStoreActiveRows(ref, undefined, { strict: true })) {
       // The store filename owns legacy rows that predate larkAppId persistence.
-      if (session.chatId === chatId) matches.push({ ...session, larkAppId: ref.appId ?? session.larkAppId });
+      if (session.chatId === chatId) {
+        const stamped = { ...session, larkAppId: ref.appId ?? session.larkAppId };
+        matches.set(keyOf(stamped.larkAppId, session.sessionId), stamped);
+      }
     }
   }
-  return matches;
+  return [...matches.values()];
 }
 
 export function findActiveSessionsByWorkingDir(workingDir: string): Session[] {
@@ -6502,6 +6526,14 @@ function runUnownedRowTxn<T>(
   options: UnownedRowOptions,
   step: UnownedRowStep<T>,
 ): T | UnownedRowBlocked {
+  return withChatSessionCreationTransactionSync(() => runUnownedRowTxnWithFence(target, options, step));
+}
+
+function runUnownedRowTxnWithFence<T>(
+  target: { sessionId: string; larkAppId: string },
+  options: UnownedRowOptions,
+  step: UnownedRowStep<T>,
+): T | UnownedRowBlocked {
   const dataDir = options.dataDir ?? config.session.dataDir;
   const presence = classifyStorePresence(target.larkAppId, dataDir);
   if (presence === 'unmigrated') return { outcome: 'unmigrated' };
@@ -6537,10 +6569,18 @@ function runUnownedRowTxn<T>(
     if (!hit) return { outcome: 'missing' };
     const current = JSON.parse(hit.row) as Session;
     const previousStatus = current.status;
+    const previousChatId = current.chatId;
     const { publish, result } = step(current);
     if (!publish) return result;
-    const write = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
-      .run(sessionStatusText(current), JSON.stringify(current), target.sessionId);
+    const write = () => {
+      const persist = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
+        .run(sessionStatusText(current), JSON.stringify(current), target.sessionId);
+      if (current.status === 'active' && (previousStatus !== 'active' || previousChatId !== current.chatId)) {
+        withChatSessionCreationFenceSync(dataDir, current.chatId, sqliteTransactionIsOpen(db!), persist);
+        return;
+      }
+      persist();
+    };
     if (contract && current.status !== previousStatus) contract.usingDatabase(db, () => {
       const ref = { appId: target.larkAppId, sessionId: target.sessionId };
       contract.ensure(ref, { closed: previousStatus === 'closed' });

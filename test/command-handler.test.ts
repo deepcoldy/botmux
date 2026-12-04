@@ -3985,6 +3985,12 @@ describe('handleCommand', () => {
       return JSON.parse(readFileSync(configPath, 'utf-8'))[0].chatReplyModes;
     }
 
+    function proveGroupRetained(groups: typeof import('../src/services/groups-store.js')): () => void {
+      const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue(undefined);
+      const inChat = vi.spyOn(groups, 'botInChat').mockResolvedValue(true);
+      return () => { gone.mockRestore(); inChat.mockRestore(); };
+    }
+
     async function forkCreate(): Promise<DaemonSession> {
       const ds = makeDaemonSession({
         scope: 'chat',
@@ -4039,6 +4045,9 @@ describe('handleCommand', () => {
 
     it('renders the localized fork-source notice when the shared source read fails in the --create path', async () => {
       useBotDefault('chat');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: false, error: 'new owner' });
+      const restoreRetention = proveGroupRetained(groups);
       vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_unavailable' } as any);
       const ds = makeDaemonSession({
         scope: 'chat',
@@ -4046,14 +4055,19 @@ describe('handleCommand', () => {
         session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
       });
       const deps = makeDeps(ds);
-      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
-      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
-      expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
-      expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+        const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+        expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
+        expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+      } finally { restoreRetention(); disband.mockRestore(); }
     });
 
     it('renders retry guidance for a server-only inProgress fork in the --create path without queueing', async () => {
       useBotDefault('chat');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: false, error: 'new owner' });
+      const restoreRetention = proveGroupRetained(groups);
       vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_turn_in_progress' } as any);
       const ds = makeDaemonSession({
         scope: 'chat',
@@ -4061,11 +4075,13 @@ describe('handleCommand', () => {
         session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
       });
       const deps = makeDeps(ds);
-      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 服务器忙'), deps, LARK_APP_ID);
-      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
-      expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
-      expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
-      expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 服务器忙'), deps, LARK_APP_ID);
+        const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+        expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
+        expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
+        expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
+      } finally { restoreRetention(); disband.mockRestore(); }
     });
 
     it.each(['chat', 'chat-topic', 'shared'] as const)('Bot 默认 %s：顶层本来就落在 chatId，不写群级覆盖', async (mode) => {
@@ -4262,11 +4278,12 @@ describe('handleCommand', () => {
         await setChatReplyMode(LARK_APP_ID, NEW_CHAT, 'shared');
         return { ok: false, error: 'new owner' };
       });
+      const restoreRetention = proveGroupRetained(groups);
       vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
       try {
         await forkCreate();
         expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'shared' });
-      } finally { disband.mockRestore(); }
+      } finally { restoreRetention(); disband.mockRestore(); }
     });
 
     it('fences peer creation during disband and leaves a tombstone after success', async () => {
@@ -4303,6 +4320,7 @@ describe('handleCommand', () => {
           .toThrow(ChatDeletionInProgressError);
         return { ok: false, error: 'new owner' };
       });
+      const restoreRetention = proveGroupRetained(groups);
       vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
       try {
         await forkCreate();
@@ -4310,7 +4328,49 @@ describe('handleCommand', () => {
         expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
         expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
           .not.toThrow();
-      } finally { disband.mockRestore(); }
+      } finally { restoreRetention(); disband.mockRestore(); }
+    });
+
+    it('finishes the tombstone when read-back proves deletion after a lost ACK', async () => {
+      useBotDefault('new-topic');
+      const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
+        await import('../src/services/chat-deletion-guard.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockRejectedValueOnce(new Error('timeout after server commit'));
+      const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue('disbanded');
+      const inChat = vi.spyOn(groups, 'botInChat').mockResolvedValue(undefined);
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(disband).toHaveBeenCalledOnce();
+        expect(gone).toHaveBeenCalledOnce();
+        expect(inChat).not.toHaveBeenCalled();
+        expect(storedOverrides()).toBeUndefined();
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
+          .toThrow(ChatDeletionInProgressError);
+      } finally { gone.mockRestore(); inChat.mockRestore(); disband.mockRestore(); }
+    });
+
+    it('keeps the pending fence and reports unverified when delete and read-back are inconclusive', async () => {
+      useBotDefault('new-topic');
+      const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
+        await import('../src/services/chat-deletion-guard.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockRejectedValueOnce(new Error('network timeout'));
+      const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue(undefined);
+      const inChat = vi.spyOn(groups, 'botInChat').mockResolvedValue(undefined);
+      const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+      const deps = makeDeps(ds);
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+        expect(disband).toHaveBeenCalledOnce();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
+          .toThrow(ChatDeletionInProgressError);
+      } finally { gone.mockRestore(); inChat.mockRestore(); disband.mockRestore(); }
     });
 
     it('refuses automatic disband when durable primary is outside the local fence', async () => {
@@ -4344,12 +4404,13 @@ describe('handleCommand', () => {
         await setChatReplyMode(LARK_APP_ID, NEW_CHAT, 'chat-topic');
         return { ok: false, error: 'new owner' };
       });
+      const restoreRetention = proveGroupRetained(groups);
       vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
       try {
         await forkCreate();
         expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
         expect(resolveRegularGroupMode(LARK_APP_ID, NEW_CHAT)).toBe('chat-topic');
-      } finally { disband.mockRestore(); }
+      } finally { restoreRetention(); disband.mockRestore(); }
     });
 
     it('写群级覆盖抛错时仍照常完成分身', async () => {

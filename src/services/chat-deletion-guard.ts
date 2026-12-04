@@ -100,6 +100,7 @@ function withGuardLock<T>(paths: GuardPaths, action: () => T): T {
 
 interface CreationTransactionContext {
   leases: Map<string, FileLockSyncLease>;
+  lockOptions?: FileLockOptions;
 }
 
 const creationTransactions: CreationTransactionContext[] = [];
@@ -107,8 +108,11 @@ const creationTransactions: CreationTransactionContext[] = [];
 /** Hold every new-active-row fence acquired by persistRow through the outermost
  * synchronous transaction's COMMIT/ROLLBACK. Releasing after the INSERT but
  * before COMMIT would let cleanup scan an empty snapshot and delete too early. */
-export function withChatSessionCreationTransactionSync<T>(action: () => T): T {
-  const context: CreationTransactionContext = { leases: new Map() };
+export function withChatSessionCreationTransactionSync<T>(
+  action: () => T,
+  lockOptions?: FileLockOptions,
+): T {
+  const context: CreationTransactionContext = { leases: new Map(), lockOptions };
   creationTransactions.push(context);
   try {
     return action();
@@ -118,20 +122,23 @@ export function withChatSessionCreationTransactionSync<T>(action: () => T): T {
   }
 }
 
-/** Fence one first active-row write. Autocommit writes release on return;
- * transactional writes transfer the lease to withChatSessionCreationTransactionSync. */
+/** Fence one first active-row write or a non-active→active transition. Autocommit
+ * writes release on return; transactional writes transfer the lease to
+ * withChatSessionCreationTransactionSync. */
 export function withChatSessionCreationFenceSync<T>(
   dataDir: string,
   chatId: string,
   transactionOpen: boolean,
   action: () => T,
-  lockOptions: FileLockOptions = {},
+  lockOptions?: FileLockOptions,
 ): T {
   const paths = pathsFor(dataDir, chatId);
   // The explicit context also covers compatibility fakes that do not expose the
   // SQLite transaction flag; holding through its finally is still correct after COMMIT.
   const transactional = transactionOpen || creationTransactions.length > 0;
+  let inheritedLockOptions: FileLockOptions | undefined;
   for (let i = creationTransactions.length - 1; i >= 0; i--) {
+    inheritedLockOptions ??= creationTransactions[i].lockOptions;
     if (creationTransactions[i].leases.has(paths.key)) return action();
   }
   if (transactional && creationTransactions.length === 0) {
@@ -139,7 +146,7 @@ export function withChatSessionCreationFenceSync<T>(
   }
 
   mkdirSync(paths.root, { recursive: true });
-  const lease = acquireFileLockSync(paths.lockTarget, lockOptions);
+  const lease = acquireFileLockSync(paths.lockTarget, lockOptions ?? inheritedLockOptions ?? {});
   let transferred = false;
   try {
     // Any marker — including a crash-left pending marker — fails closed.
