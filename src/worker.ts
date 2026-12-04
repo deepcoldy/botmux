@@ -2861,7 +2861,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // The PTY log also belongs to the worker and can fill while its CLI is closing.
   // Side-question results also belong to the worker, without a main-session execution.
   if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'failed_turn_rewind'
-    || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_turn_dropped'
+    || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded') {
     delete context.scope.execution;
@@ -36836,6 +36836,11 @@ async function flushPending(): Promise<void> {
       const scheduledWriteIsCurrent = () => writeContinuationIsCurrent()
         && cliInterruptGeneration === writeInterruptGeneration && !webTerminalInputWireDirty();
       let normalWritePrepared = false;
+      // Opaque identity allocated by each established type-ahead preparation.
+      // It separates physical writes of the same turnId across retries and
+      // replacement workers; the special activeTurnSteer direct branch has no
+      // pre-write queue observation and therefore no delivery projection.
+      let typeAheadWriteId: string | undefined;
       // Deferred preparation parks this exact item in pendingMessages until
       // beforeSubmit: the queue, not this write, owns it until then.
       let deferredQueueOwned = false;
@@ -36994,8 +36999,9 @@ async function flushPending(): Promise<void> {
           ? rememberSubmittedTurnText(item.turnId, item.content, item.dispatchAttempt, { isTypeAhead })
           : undefined;
         if (isTypeAhead && item.turnId) {
+          typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
-          send({ type: 'type_ahead_queued', turnId: item.turnId });
+          send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
           if (!queuedTypeAheadTurns.some(t => t.turnId === item.turnId)) {
             queuedTypeAheadTurns.push({
               turnId: item.turnId,
@@ -37645,6 +37651,20 @@ async function flushPending(): Promise<void> {
         if (!writeContinuationIsCurrent()) {
           handleStaleWriteContinuation('write_generation_changed');
           break;
+        }
+        if (typeAheadWriteId && item.turnId && result?.submitted !== false) {
+          // Presentation evidence only. The earlier type_ahead_queued event is
+          // intentionally pre-write for prompt-context claims; this receipt is
+          // emitted only after the actual write finished without an explicit
+          // failure. Adapter success may be void; RPC reaches here only after
+          // its ACK. Record the channel used by THIS write, not codexRpcInput.
+          const delivery: Extract<WorkerToDaemon, { type: 'type_ahead_delivered' }>['delivery'] =
+            rpcTurnIdentity && writeRpcEngine
+              ? { channel: 'rpc', steer: rpcSteering }
+              : writeBackend.submitTurn
+                ? { channel: 'runner', steer: item.activeTurnSteer === true }
+                : { channel: 'adapter-write' };
+          send({ type: 'type_ahead_delivered', turnId: item.turnId, writeId: typeAheadWriteId, delivery });
         }
         // Transcript-backed CLIs (Grok/Codex/… reliableTurnTerminal) own idle via
         // assistant_final → fireIdle. Their busyPattern is often missing for

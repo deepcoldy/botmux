@@ -15,7 +15,7 @@ import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
-import { dropTypeAheadPromptTurn, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns } from '../src/core/type-ahead-prompt-queue.js';
+import { dropTypeAheadPromptTurn, noteTypeAheadDelivery, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns } from '../src/core/type-ahead-prompt-queue.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import type { RuntimeEventBinding } from '../src/services/session-event-scope.js';
 import { sameWorker, sameRuntime } from '../src/services/session-contract.js';
@@ -51,7 +51,7 @@ function nativeSessionHandler(s: ReturnType<typeof fixture>, cliId = 'codex-app'
   const worker: any = { send: vi.fn() }; s.ds.worker = worker;
   const persisted: unknown[] = [];
   const env: any = { sessionController: s.controller, contractWorker: s.worker, ds: s.ds, worker, sameWorker,
-    workerGeneration: 1, noteTypeAheadPromptTurn, dropTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns,
+    workerGeneration: 1, noteTypeAheadPromptTurn, noteTypeAheadDelivery, dropTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns,
     logger: { debug: vi.fn(), warn: vi.fn() }, t: 'test', botCfg: {}, sessionCliId: () => cliId,
     isLocalCliOpenReady: () => false, managedAuxUiSuppressed: () => !interactiveTraexWait,
     syncAntigravityGroupTitle: vi.fn(),
@@ -2091,11 +2091,24 @@ describe('contract gateway and real worker boundaries', () => {
     // flushPending enters the queued turn before its queue notification; the
     // literal write and recordSubmission have not happened yet.
     scope.enterTurn('om_queued');
-    env.send({ type: 'type_ahead_queued', turnId: 'om_queued' });
+    env.send({ type: 'type_ahead_queued', turnId: 'om_queued', writeId: 'write-queued' });
     const queued = wires.shift() as any;
     expect(queued.sessionContract.scope).toEqual({});
     await handle(queued);
     expect(s.ds.typeAheadPromptTurnIds).toEqual(['om_queued']);
+    expect(s.store.execution(s.ref, execution.executionId)?.phase).toBe('queued');
+    expect(s.store.execution(s.ref, execution.executionId)?.runtime).toBeUndefined();
+
+    env.send({
+      type: 'type_ahead_delivered', turnId: 'om_queued', writeId: 'write-queued', delivery: { channel: 'rpc', steer: true },
+    });
+    const delivered = wires.shift() as any;
+    expect(delivered.sessionContract.scope).toEqual({});
+    await handle(delivered);
+    expect(s.ds.typeAheadDeliveryByTurnId).toEqual(new Map([
+      ['om_queued', { channel: 'rpc', steer: true }],
+    ]));
+    expect(s.ds.typeAheadWriteIdByTurnId).toEqual(new Map([['om_queued', 'write-queued']]));
     expect(s.store.execution(s.ref, execution.executionId)?.phase).toBe('queued');
     expect(s.store.execution(s.ref, execution.executionId)?.runtime).toBeUndefined();
 
@@ -2106,6 +2119,8 @@ describe('contract gateway and real worker boundaries', () => {
     env.send({ type: 'type_ahead_turn_dropped', turnId: 'om_queued' });
     await handle(wires.shift());
     expect(s.ds.typeAheadPromptTurnIds).toEqual(['om_restored']);
+    expect(s.ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    expect(s.ds.typeAheadWriteIdByTurnId).toBeUndefined();
   });
 
   it('publishes process attestation while the opening attempt is still unbound', async () => {
