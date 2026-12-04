@@ -336,6 +336,7 @@ function ForwardedMessageTree(props: {
 }
 
 export interface FeishuHistoryViewProps {
+  messageAction?: (messageId?: string) => React.ReactNode;
   sessionId: string;
   messages: readonly HistoryMessageItem[];
   ownerOpenId?: string;
@@ -543,6 +544,7 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
                 onOpenLightbox={setLightbox}
                 onOpenMergeForward={(id, title) => { setParents([]); handleOpenMergeForward(id, title); }}
               />
+              {props.messageAction?.(message.messageId)}
             </div>
           );
         })}
