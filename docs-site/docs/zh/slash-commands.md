@@ -104,7 +104,7 @@ Codex 网关暂态故障自动续跑同样**默认关闭**，与容量续跑相�
 
 在源会话所在的话题里发送 `/fork 根据刚才的讨论列出回归用例`。新话题会继承已有上下文，并把“根据刚才的讨论列出回归用例”作为第一项任务。你可以在原话题继续原来的工作。若想在独立群里继续，可在源会话发送 `/fork --create 回归验证`，然后到新群发任务。
 
-这两种形式支持 Claude 系（Claude Code、Seed、Relay）、Grok、终端模式的 Codex / TraeX，以及本机终端模式的 Antigravity。Codex App、Hybrid RPC 和外部 App Server 会话不支持分叉。
+这两种形式支持 Claude 系（Claude Code、Seed、Relay）、Grok、终端模式的 Codex / TraeX、本机终端模式的 Antigravity，以及连接共享 App Server 的 Codex 会话。共享 App Server 源会话的分身由服务器基于源线程最后一个已结束轮次创建；如果该线程正在服务器上执行一轮（例如由 Codex Desktop 或其他客户端发起），`/fork` 会提示源会话忙、请等该轮结束后重发，本次不会加入排队。本机 Codex App 会话、Hybrid RPC 模式的 Codex / TraeX 和其他纯远端后端不支持分叉；通过 `/adopt` 从外部 Codex App 导入的线程仍在分叉边界之外。
 
 BotMux 从 **v3.57.0** 起支持 Antigravity 原生分叉。请选择本机 agy 终端模式。Antigravity 的 ACP 模式、远端后端和 `scratch` 沙箱均不支持分叉。在 agy 终端内直接输入 `/fork` 会复制当前会话，原生命令的可选参数是目标项目 ID。要给分身布置任务，请在飞书话题里发送 `/fork <任务>`。
 
