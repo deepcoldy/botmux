@@ -47,12 +47,12 @@ describe('maintenance global config', () => {
     expect(readGlobalConfig().maintenance).toBeUndefined();
   });
 
-  it('observes a separate Dashboard process saving the source before the normal config cache expires', () => {
+  it('observes a separate Dashboard process saving the source before the normal config cache expires', async () => {
     mergeMaintenanceConfig({ builtinCodexUpdateSource: 'internal' });
-    expect(readBuiltinCodexUpdateSource()).toBe('internal');
+    expect(await readBuiltinCodexUpdateSource()).toBe('internal');
     // An external writer cannot invalidate this process's in-memory cache.
     writeFileSync(globalConfigPath(), JSON.stringify({ maintenance: { builtinCodexUpdateSource: 'none' } }));
-    expect(readBuiltinCodexUpdateSource()).toBe('none');
+    expect(await readBuiltinCodexUpdateSource()).toBe('none');
   });
 
   it('round-trips the built-in Codex source independently of botmux notifications', () => {

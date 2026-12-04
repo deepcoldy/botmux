@@ -1748,8 +1748,28 @@ export function writeScheduleBotGrantConfig(patch: {
 }
 
 // The Dashboard may save this in another process while the daemon awaits a version probe.
-export function readBuiltinCodexUpdateSource(): MaintenanceConfig['builtinCodexUpdateSource'] {
-  return readGlobalConfig({ fresh: true }).maintenance?.builtinCodexUpdateSource;
+// Read the authoritative document directly: in durable-coordination mode readGlobalConfig
+// intentionally returns the process snapshot, whose watcher may not have applied the save yet.
+// Async file I/O keeps shared-storage reads off the daemon's event loop. The bounded
+// budget lets the hourly monitor release its in-flight guard and retry after a stall.
+export async function readBuiltinCodexUpdateSource(
+  readDocument: typeof readGlobalConfigDocument = readGlobalConfigDocument,
+): Promise<MaintenanceConfig['builtinCodexUpdateSource']> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { config } = await Promise.race([
+      readDocument(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('builtin_codex_update_source_read_timeout'));
+        }, 5_000);
+        timer.unref?.();
+      }),
+    ]);
+    return config.maintenance?.builtinCodexUpdateSource;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** Merge only the maintenance sub-config, preserving unknown sibling keys.
