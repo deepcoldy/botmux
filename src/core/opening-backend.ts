@@ -5,6 +5,7 @@ import type { BackendType } from '../adapters/backend/types.js';
 import type { DaemonSession } from './types.js';
 import { reconcilePairedBackendId, resolvePairedBackendId } from './remote-cli-ids.js';
 import { zeroPromptInjectionUnsupportedReason } from './zero-prompt-support.js';
+import { EntryAgentConfigError } from './entry-agent.js';
 
 /** An entry choice changes the CLI while retaining the bot's execution backend and prompt policy. */
 export function assertEntryAgentBackend(
@@ -14,14 +15,14 @@ export function assertEntryAgentBackend(
   const backend = resolvePairedBackendId(bot.cliId, bot.backendType, config.daemon.backendType);
   const selectedBackend = resolvePairedBackendId(cliId, bot.backendType, config.daemon.backendType);
   if (cliId === 'riff' || bot.riff !== undefined || backend === 'riff') {
-    throw new Error('Riff requires bot-level backend configuration and cannot be selected per entry');
+    throw new EntryAgentConfigError('Riff requires bot-level backend configuration and cannot be selected per entry');
   }
   if (backend !== selectedBackend) {
-    throw new Error(`Entry Agent ${cliId} requires backend ${selectedBackend}; this bot uses ${backend}`);
+    throw new EntryAgentConfigError(`Entry Agent ${cliId} requires backend ${selectedBackend}; this bot uses ${backend}`);
   }
   if (bot.promptInjection === 'none') {
     const reason = zeroPromptInjectionUnsupportedReason(cliId, { ...bot, backendType: selectedBackend });
-    if (reason) throw new Error(`Entry Agent ${cliId} cannot use zero prompt injection: ${reason}`);
+    if (reason) throw new EntryAgentConfigError(`Entry Agent ${cliId} cannot use zero prompt injection: ${reason}`);
   }
 }
 

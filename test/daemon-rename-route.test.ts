@@ -2780,7 +2780,7 @@ describe('/rename production routing — must not pre-create a session (review P
     );
   });
 
-  it('routes a colliding daemon command to the canonical pending owner and closes only the loser', async () => {
+  it('routes a colliding daemon command to the canonical pending owner without creating a loser', async () => {
     const anchor = 'om_pending_owner';
     const incumbent = seedThreadSession(anchor, 'durable owner');
     incumbent.session.codexAppDispatchLedger = [{
@@ -2795,10 +2795,11 @@ describe('/rename production routing — must not pre-create a session (review P
     await handleNewTopic(makeEventData(anchor, '/status'), makeCtx(anchor, anchor));
 
     expect(activeSessions.get(sessionKey(anchor, APP))).toBe(incumbent);
-    expect(mocks.createSession).toHaveBeenCalledTimes(1);
-    const incomingId = mocks.createSession.mock.results[0]!.value.sessionId;
-    expect(mocks.closeSession).toHaveBeenCalledWith(incomingId);
-    expect(mocks.closeSession).not.toHaveBeenCalledWith(incumbent.session.sessionId);
+    // The entry-creation lock makes the incumbent check authoritative before
+    // any session row is built: the colliding command is delivered to the
+    // owner directly, so no loser session is created or closed.
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
     expect(repliedText()).toContain(`Session: ${incumbent.session.sessionId}`);
   });
 
@@ -3036,7 +3037,7 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.getChatNameAndMode).toHaveBeenCalledTimes(2);
   });
 
-  it('delivers an ordinary loser turn to the canonical owner exactly once', async () => {
+  it('delivers an ordinary colliding turn to the canonical owner exactly once without a loser row', async () => {
     const anchor = 'om_collision_delivery';
     const incumbent = seedThreadSession(anchor, 'canonical owner');
     const send = vi.fn();
@@ -3048,13 +3049,37 @@ describe('/rename production routing — must not pre-create a session (review P
     );
 
     expect(activeSessions.get(sessionKey(anchor, APP))).toBe(incumbent);
-    expect(mocks.createSession).toHaveBeenCalledTimes(1);
-    expect(mocks.closeSession).toHaveBeenCalledWith(
-      mocks.createSession.mock.results[0]!.value.sessionId,
-    );
+    // Direct reuse under the entry-creation lock: no loser row is created and
+    // therefore none is closed; the turn reaches the incumbent worker once.
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
     const inputCalls = send.mock.calls.filter(call => call[0]?.type === 'message');
     expect(inputCalls).toHaveLength(1);
     expect(JSON.stringify(inputCalls[0]![0])).toContain('deliver this once');
+  });
+
+  it('surfaces the entry Agent backend incompatibility reason in the topic notice and creates no session', async () => {
+    const anchor = 'om_entry_backend_mismatch';
+    const badBot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'mojo',
+      backendType: 'mojo',
+      allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'codex' },
+    } as any);
+    badBot.botOpenId = 'ou_bot';
+
+    // Mention targets the bot's open_id; the configured entry CLI (codex)
+    // cannot run on the bot's mojo backend. The failure is a configuration
+    // error whose concrete reason must reach the topic reply instead of the
+    // generic "please resend" notice.
+    const data = makeMentionOnlyEventData(anchor);
+    await expect(handleNewTopic(data, makeCtx(anchor, anchor))).rejects.toThrow(/requires backend/);
+    const text = repliedText();
+    expect(text).toContain('requires backend');
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
   });
 
   it('buffers a later turn while the winning initial start is paused, then forks once in input order', async () => {

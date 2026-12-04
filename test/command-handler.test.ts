@@ -2676,6 +2676,31 @@ describe('handleCommand', () => {
       const result = await startForkSubtopicSession('task', parent(), makeLarkMessage('/fork task', { threadId: 'omt_parent' }), LARK_APP_ID);
       expect(result.ok).toBe(true); expect(writes).toEqual(['send']); expect(deleteMessage).not.toHaveBeenCalled();
     });
+    it('gives the entry launch snapshot path authority when building the fork opening input', async () => {
+      // R2 P3: an entry snapshot with an explicit null path means the selected
+      // CLI uses its standard binary; the parent row's stale path and the bot
+      // default path must not leak into the fork opening input construction.
+      const ds = parent();
+      ds.session.cliPathOverride = '/fixture/parent-default';
+      ds.session.cliLaunchSnapshot = {
+        version: 1, state: 'pending', entryId: 'codex', cliId: 'codex',
+        cliRuntime: null, cliPathOverride: null, wrapperCli: null, cliLaunchMode: null,
+        model: null, reasoningEffort: null, modelBackendVariant: null, launchShell: null,
+        startupCommands: [], entryAgent: { kind: 'cli', selectionKey: 'codex' },
+      } as any;
+      let forked = false;
+      vi.mocked(forkSession).mockImplementationOnce(async (_parentId, _chatId, _anchor, _chatType, _scope, opts: any) => {
+        forked = true;
+        await opts.buildInitialPrompt('child-sess-1');
+        return { ok: true, childSessionId: 'child-sess-1' };
+      });
+      vi.mocked(sessionStore.getSession).mockReturnValue(makeSession({ sessionId: 'child-sess-1' }));
+      vi.mocked(getMessageDetail).mockImplementation(async (_app, id) => ({ items: [{ message_id: id, deleted: forked && id === 'msg_001' }] }) as any);
+      const result = await startForkSubtopicSession('task', ds, makeLarkMessage('/fork task', { threadId: 'omt_parent' }), LARK_APP_ID);
+      expect(result.ok).toBe(true);
+      const { buildNewTopicCliInput } = await import('../src/core/session-manager.js');
+      expect(vi.mocked(buildNewTopicCliInput).mock.calls.at(-1)?.[3]).toBeUndefined();
+    });
   });
 
   it.each([

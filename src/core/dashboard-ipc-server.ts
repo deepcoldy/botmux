@@ -747,6 +747,7 @@ import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
 import { parseEntryAgent, type EntryAgent } from './entry-agent.js';
+import { assertEntryAgentBackend } from './opening-backend.js';
 import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import {
   decideOwnerFallback,
@@ -15005,7 +15006,12 @@ ipcRoute('PUT', '/api/feishu-mention-agent', requireBoundBot(async (req, res) =>
   let agent: EntryAgent | undefined;
   try {
     agent = parseEntryAgent(body.agent);
-    if (agent) resolveEntryAgent(agent);
+    if (agent) {
+      const snapshot = resolveEntryAgent(agent);
+      // Reject rules the bot's backend/prompt policy cannot host before saving;
+      // the runtime assert stays as the guard for later bot-config changes.
+      assertEntryAgentBackend(bot.config, snapshot.cliId);
+    }
   } catch (error) {
     return jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' });
   }
