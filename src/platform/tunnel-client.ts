@@ -270,7 +270,14 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
         // Absent means an older/no-defaults server; an explicit empty value
         // clears platform-owned state. Never merge this into user config.json.
-        if (Object.hasOwn(msg, 'clientDefaults')) applyPlatformClientDefaults(msg.clientDefaults);
+        // Stamp the active binding identity so a stale cache from a previous
+        // platform/machine cannot survive a rebind.
+        if (Object.hasOwn(msg, 'clientDefaults')) {
+          applyPlatformClientDefaults(msg.clientDefaults, {
+            platformUrl: opts.binding.platformUrl,
+            machineId: opts.binding.machineId,
+          });
+        }
       } else if (msg.type === 'open-stream' && msg.streamId) {
         openDataStream(msg.streamId);
       } else if (msg.type === 'join-team' && msg.teamId) {

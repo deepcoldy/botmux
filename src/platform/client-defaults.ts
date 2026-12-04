@@ -17,8 +17,23 @@ import {
   writeSecureHostFileSync,
 } from './secure-host-file.js';
 
+export interface PlatformClientDefaultsOwner {
+  /** 下发这份默认值的绑定平台地址（PlatformBinding.platformUrl）。 */
+  platformUrl: string;
+  /** 下发这份默认值的机器身份（PlatformBinding.machineId）。 */
+  machineId: string;
+}
+
 export interface PlatformClientDefaults {
   larkOpenApiBaseUrls?: LarkOpenApiBaseUrls;
+  /** 这份缓存所属的绑定身份；重绑到别的平台/机器后，旧缓存即使残留也不得生效。 */
+  owner?: PlatformClientDefaultsOwner;
+}
+
+function isOwnerIdentity(raw: unknown): raw is PlatformClientDefaultsOwner {
+  return !!raw && typeof raw === 'object' && !Array.isArray(raw)
+    && typeof (raw as PlatformClientDefaultsOwner).platformUrl === 'string'
+    && typeof (raw as PlatformClientDefaultsOwner).machineId === 'string';
 }
 
 const BRANDS: readonly OpenApiBaseUrlBrand[] = ['feishu', 'lark'];
@@ -84,7 +99,10 @@ export function readPlatformClientDefaults(): PlatformClientDefaults {
         try { normalized[brand] = normalizeOpenApiBaseUrl(candidate); }
         catch { warnOnce(`read:${brand}:${String(candidate)}`, `忽略非法的 ${brand} OpenAPI 基址缓存`); }
       }
-      if (Object.keys(normalized).length > 0) value = { larkOpenApiBaseUrls: normalized };
+      const owner = isOwnerIdentity((raw as Record<string, unknown>).owner)
+        ? (raw as { owner: PlatformClientDefaultsOwner }).owner
+        : undefined;
+      if (Object.keys(normalized).length > 0) value = { larkOpenApiBaseUrls: normalized, ...(owner ? { owner } : {}) };
     }
   } catch (error) {
     warnOnce(`parse:${path}:${String(error)}`, '读取平台默认基址缓存失败，本次按未下发处理');
@@ -98,8 +116,10 @@ export function readPlatformClientDefaults(): PlatformClientDefaults {
  * Undefined is left to the caller (field absent = no protocol update). Null or
  * an empty object clears the cache. Invalid individual URLs are ignored, so a
  * bad new value cannot destroy the last known-good default for that brand.
+ * `owner` stamps the active binding identity so a stale cache from a previous
+ * platform/machine cannot take effect after a rebind.
  */
-export function applyPlatformClientDefaults(raw: unknown): void {
+export function applyPlatformClientDefaults(raw: unknown, owner?: PlatformClientDefaultsOwner): void {
   if (raw === null) {
     clearPlatformClientDefaults();
     return;
@@ -138,12 +158,34 @@ export function applyPlatformClientDefaults(raw: unknown): void {
   try {
     writeSecureHostFileSync(
       platformClientDefaultsPath(),
-      `${JSON.stringify({ larkOpenApiBaseUrls: next }, null, 2)}\n`,
+      `${JSON.stringify({ larkOpenApiBaseUrls: next, ...(owner ? { owner } : {}) }, null, 2)}\n`,
     );
     publishChange();
   } catch (error) {
     warnOnce(`write:${String(error)}`, '平台默认基址缓存落盘失败，保留原配置');
   }
+}
+
+/**
+ * Rebind path: remove the previous platform's defaults cache BEFORE the new
+ * binding is committed. Unlike {@link clearPlatformClientDefaults} (unbind is
+ * best-effort and swallows unlink errors), a failure here must propagate so
+ * `writePlatformBinding` aborts instead of persisting the dangerous combination
+ * "new binding B + old platform A gateway cache".
+ */
+export function clearPlatformClientDefaultsForRebind(): void {
+  const hadValues = Object.keys(readPlatformClientDefaults().larkOpenApiBaseUrls ?? {}).length > 0;
+  let removed = false;
+  try {
+    removed = unlinkSecureHostFileSync(platformClientDefaultsPath());
+  } catch (error) {
+    readCache = null;
+    throw new Error(
+      `切换平台绑定前清理旧平台默认基址缓存失败，已中止绑定写入: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  readCache = null;
+  if (removed || hadValues) publishChange();
 }
 
 /** Clear only platform-owned state; never touches the user's config.json. */

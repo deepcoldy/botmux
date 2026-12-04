@@ -114,7 +114,9 @@ describe('tunnel-client 不强制协议族', () => {
     expect(applyClientDefaults).not.toHaveBeenCalled();
     const clientDefaults = { larkOpenApiBaseUrls: { feishu: 'https://open-api.example.com' } };
     socket.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1', clientDefaults }));
-    expect(applyClientDefaults).toHaveBeenCalledExactlyOnceWith(clientDefaults);
+    expect(applyClientDefaults).toHaveBeenCalledExactlyOnceWith(clientDefaults, {
+      platformUrl: 'https://platform.test', machineId: 'm-1',
+    });
     handle.stop();
   });
 

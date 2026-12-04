@@ -39,8 +39,15 @@ export function larkHosts(brand: Brand = 'feishu', openApiBaseUrl?: string): Lar
   const envName = openApiBaseUrlEnvVar(brand);
   const env = forgivingOverride(process.env[envName], envName);
   const user = readGlobalOpenApiBaseUrls()[brand];
-  const platform = readPlatformBinding()
-    ? readPlatformClientDefaults().larkOpenApiBaseUrls?.[brand]
+  // 平台缓存只在其 owning platform/machine 与当前绑定一致时生效：重绑的两步
+  // 写入若在极端中断下留下「B 绑定 + A 缓存」，身份不匹配会在这里 fail-closed
+  // 回退，而不是让旧平台网关在新绑定下继续生效。
+  const binding = readPlatformBinding();
+  const cachedDefaults = readPlatformClientDefaults();
+  const platform = binding && cachedDefaults.owner
+    && cachedDefaults.owner.platformUrl === binding.platformUrl
+    && cachedDefaults.owner.machineId === binding.machineId
+    ? cachedDefaults.larkOpenApiBaseUrls?.[brand]
     : undefined;
   return { ...base, openApi: resolveOpenApiBaseUrl(brand, { bot, env, user, platform }) };
 }
