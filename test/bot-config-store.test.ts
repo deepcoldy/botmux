@@ -2778,6 +2778,31 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.customPassthroughCommands).toBeUndefined();
   });
 
+  it('stringList (disabledPassthroughCommands) coerces, persists immediately, and clears on empty', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('disabledPassthroughCommands')!;
+    expect(spec.kind).toBe('stringList');
+    expect(spec.effect).toBe('immediate');
+    expect(store.coerceConfigValue(spec, 'Usage, /DIFF /usage /status /b@d /foo:bar'))
+      .toEqual({ ok: true, value: ['/usage', '/diff', '/foo:bar'] });
+    expect(store.coerceConfigValue(spec, '/status /!bad')).toEqual({ ok: false, reason: 'empty' });
+
+    const r1 = await store.applyConfigField('app_default', spec, ['/usage', '/diff']);
+    expect(r1.ok).toBe(true);
+    if (r1.ok) {
+      expect(r1.oldText).toBe('∅');
+      expect(r1.newText).toBe('/usage, /diff');
+      expect(r1.effect).toBe('immediate');
+    }
+    expect(readConfig().disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+
+    const r2 = await store.applyConfigField('app_default', spec, []);
+    expect(r2.ok).toBe(true);
+    expect(readConfig().disabledPassthroughCommands).toBeUndefined();
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toBeUndefined();
+  });
+
   it('getConfigCardData surfaces customPassthroughCommands as a space-joined string', async () => {
     const { store } = await loaded({ customPassthroughCommands: ['/goal', '/export'] });
     expect(store.getConfigCardData('app_default')?.customPassthroughCommands).toBe('/goal /export');
