@@ -5,6 +5,20 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { renderIdentityWrapper, writeSessionIdentity, recallProvenIdentityContent } from '../src/core/cli-identity.js';
 import { persistBytedcliStrictSession } from '../src/core/bytedcli-strict-session.js';
+import { renderGitCommitWrapper } from '../src/core/cli-identity.js';
+
+it('delegates only mixed-mode push to its credential-free client and preserves global arguments', () => {
+  const root = mkdtempSync(join(tmpdir(), 'strict-git-push-'));
+  try {
+    const wrapper = join(root, 'git');
+    // Merge adaptation: renderGitCommitWrapper's third parameter is the #4055
+    // webhook config; the #4040 mixed-mode refusePush/pushClient follow it.
+    writeFileSync(wrapper, renderGitCommitWrapper('/bin/echo', undefined, undefined, true, ['/bin/echo', 'broker']), { mode: 0o700 });
+    const push = spawnSync(wrapper, ['-C', root, 'push', '-u', 'origin', 'HEAD:topic/test'], { encoding: 'utf8' });
+    expect(push.status).toBe(0); expect(push.stdout.trim()).toBe(`broker -C ${root} push -u origin HEAD:topic/test`);
+    expect(spawnSync(wrapper, ['status'], { encoding: 'utf8' }).stdout.trim()).toBe('status');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 describe('strict ByteCloud runtime', () => {
   it('executes only the no-credential client and rejects actor/native/companion escapes', () => {
@@ -56,17 +70,25 @@ it('installs strict wrappers under source Bun, keeps them after policy disable, 
     try {
       const env = { ...process.env };
       const execution = { appId: 'app', ipcPort: 1 };
-      const policy = { enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor' };
+      const policy = { enabled: true, tools: ['bytedcli'], bytecloudExecution: 'read-machine-write-actor', gitHost: 'code.example.com' };
       prepareTurnGitConfigEnv(env, root, 's', policy, () => {}, 'proven', execution, { loopbackShared: true });
       prepareTurnGitConfigEnv(env, root, 's', undefined, () => {}, 'proven', execution, { loopbackShared: true });
       const run = (name, args = []) => spawnSync(join(sessionIdentityBinDir(root, 's'), name), args, { env, encoding: 'utf8' });
       for (const name of ['codebase', 'bitscli', 'botmux-git-askpass']) {
         const result = run(name); if (result.status !== 77 || result.stdout) throw new Error('credential bypass');
+        if (name === 'botmux-git-askpass' && !result.stderr.includes('git_remote_unavailable_in_mixed_mode')) throw new Error('opaque git refusal');
       }
       const byted = run('bytedcli', ['auth', 'token']);
-      if (byted.status !== 77 || !byted.stderr.includes('broker_request_failed')) throw new Error('not client entry: ' + byted.stderr);
+      if (byted.status !== 77 || !byted.stderr.includes('unsupported_operation')) throw new Error('not client entry: ' + byted.stderr);
       const git = spawnSync('git', ['--version'], { env, encoding: 'utf8' });
       if (git.status !== 0) throw new Error('local git broken');
+      const push = run('git', ['-C', root, '-c', 'remote.origin.url=ssh://code.example.com/repo', 'push']);
+      if (push.status !== 77 || push.stdout || !push.stderr.includes('git_push_host_not_configured')) throw new Error('git push bypassed host adapter');
+      const credential = spawnSync('git', ['credential', 'fill'], {
+        env:{ ...env, GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:'/dev/null' },
+        input:'protocol=https\\nhost=code.example.com\\n\\n', encoding:'utf8',
+      });
+      if (credential.status === 0 || credential.stdout || !credential.stderr.includes('git_remote_unavailable_in_mixed_mode')) throw new Error('git lost mode refusal');
       if (env.GIT_CONFIG_KEY_0 !== 'credential.helper' || env.GIT_CONFIG_VALUE_0 !== '') throw new Error('credential helper override');
       process.stdout.write('strict-bun-ok');
     } finally { rmSync(root, { recursive: true, force: true }); }

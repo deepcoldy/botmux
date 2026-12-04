@@ -204,6 +204,21 @@ export async function maybeBirthSessionGroup(
     // can never re-trigger a turn.
     let forwardedMessageId: string | undefined;
     if (sg.forwardOrigin !== false) {
+      const seedOriginId = typeof ctx.forwardSeedData?.message?.message_id === 'string'
+        && ctx.forwardSeedData.message.message_id
+        && ctx.forwardSeedData.message.message_id !== messageId
+        ? ctx.forwardSeedData.message.message_id
+        : undefined;
+      let forwardedSeedId: string | undefined;
+      if (seedOriginId) {
+        try {
+          await sourceOptions?.beforeWrite();
+          forwardedSeedId = await forwardMessage(larkAppId, seedOriginId, newChatId);
+        } catch (err) {
+          if (err instanceof TopicSendError) throw err;
+          logger.info(`[session-group] origin forward-seed failed for ${newChatId.substring(0, 12)}: ${err}`);
+        }
+      }
       try {
         await sourceOptions?.beforeWrite();
         forwardedMessageId = await forwardMessage(larkAppId, messageId, newChatId);
@@ -211,6 +226,7 @@ export async function maybeBirthSessionGroup(
         if (err instanceof TopicSendError) throw err;
         logger.info(`[session-group] origin forward failed for ${newChatId.substring(0, 12)}; falling back to an inline excerpt: ${err}`);
       }
+      forwardedMessageId ??= forwardedSeedId;
     }
 
     // Intro message: says who started this and where it came from. Its
@@ -278,7 +294,10 @@ export async function maybeBirthSessionGroup(
     // after it parses (and, for 合并转发, expands) the message: that path holds
     // the real content, so the title is summarised from the forwarded
     // conversation itself rather than from an empty string.
-    const titleScheduled = !!trimmed;
+    // When coalesced with a forwarded seed (`ctx.forwardSeedData`), defer AI
+    // titling to the recursed handleNewTopic so the title sees BOTH the fully
+    // resolved seed (e.g. share_chat name / merge_forward / file) AND comment.
+    const titleScheduled = !!trimmed && !ctx.forwardSeedData;
     if (titleScheduled) scheduleSessionGroupTitle({ larkAppId, chatId: newChatId, userText: trimmed });
 
     logger.info(

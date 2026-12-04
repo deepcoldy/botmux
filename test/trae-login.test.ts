@@ -40,6 +40,32 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+describe('verified login events', () => {
+  it('does not authenticate an exit-zero attempt without a submitted callback', async () => {
+    const { m, child } = manager(); const t = target(); const listener = vi.fn(); m.onAuthenticated(listener);
+    await m.begin(t, owner); child.emit('exit', 0);
+    await vi.waitFor(() => expect(m.status(t, owner)?.state).toBe('succeeded'));
+    expect(listener).not.toHaveBeenCalled();
+  });
+  it('publishes one credential-free success only after the native callback completed', async () => {
+    const { m, child } = manager(); const t = target(); const listener = vi.fn(); m.onAuthenticated(listener);
+    const view = await m.begin(t, owner); expect(listener).not.toHaveBeenCalled();
+    await m.complete(t, owner, view.id, callback + '?token=CALLBACK_SECRET');
+    expect(listener).not.toHaveBeenCalled(); child.emit('exit', 0);
+    await vi.waitFor(() => expect(listener).toHaveBeenCalledOnce());
+    expect(listener.mock.calls[0][0]).toMatchObject({ appId: owner.appId, openId: owner.openId, loginId: view.id });
+    expect(JSON.stringify(listener.mock.calls)).not.toContain('CALLBACK_SECRET');
+    expect(listener.mock.calls[0][0]).not.toHaveProperty('env');
+  });
+  it('does not report success when authorization is withdrawn during login', async () => {
+    const { m, child } = manager(); const t = target(); let allowed = true; const listener = vi.fn(); m.onAuthenticated(listener);
+    const view = await m.begin(t, owner, async () => allowed);
+    await m.complete(t, owner, view.id, callback + '?token=synthetic'); allowed = false; child.emit('exit', 0);
+    await vi.waitFor(() => expect(m.status(t, owner)?.state).toBe('cancelled'));
+    expect(listener).not.toHaveBeenCalled();
+  });
+});
+
 describe('native login protocol boundaries', () => {
   it('requires the remote callback contract and the official enterprise endpoint', () => {
     expect(parseTraeLoginChallenge(prompt)?.callback.href).toBe(callback);

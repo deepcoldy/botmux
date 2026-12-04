@@ -2,7 +2,7 @@
 //
 // Shape (v1):
 //   botmux observe [--session <id>] [--lark-app <appId>] [--include-raw]
-//                  [--include-task] [--active | --since <duration>]
+//                  [--include-task] [--tail-lines <N>] [--active | --since <duration>]
 //
 // The command shells out to `fetchObserveSnapshot` / `fetchObserveSession`,
 // which reuse the daemon HMAC loopback IPC. It never talks to backends, tmux,
@@ -20,6 +20,7 @@ import {
   fetchObserveSnapshot,
 } from '../services/session-observe-command-fetch.js';
 import type { ObserveProbeStatus } from '../services/session-observe.js';
+import { OBSERVE_TAIL_MAX_LINES, parseObserveTailLines } from '../services/observe-terminal-tail.js';
 import { parseIdleDurationMs } from './idle-suspend-command.js';
 
 const ACTIVE_DEFAULT_WINDOW_MS = 24 * 60 * 60_000;
@@ -29,6 +30,7 @@ interface ParsedArgs {
   larkAppId?: string;
   includeRaw: boolean;
   includeTask: boolean;
+  tailLines?: number;
   activeWithinMs?: number;
   help: boolean;
 }
@@ -42,6 +44,15 @@ function parseArgs(argv: string[]): { ok: true; args: ParsedArgs } | { ok: false
     if (raw === '--help' || raw === '-h') { args.help = true; continue; }
     if (raw === '--include-raw') { args.includeRaw = true; continue; }
     if (raw === '--include-task') { args.includeTask = true; continue; }
+    if (raw === '--tail-lines' || raw.startsWith('--tail-lines=')) {
+      const value = raw === '--tail-lines' ? argv[++i] : raw.slice('--tail-lines='.length);
+      const lines = parseObserveTailLines(value);
+      if (lines === undefined) {
+        return { ok: false, error: `--tail-lines 需要 1 到 ${OBSERVE_TAIL_MAX_LINES} 之间的整数` };
+      }
+      args.tailLines = lines;
+      continue;
+    }
     if (raw === '--active') { active = true; continue; }
     if (raw === '--since' || raw?.startsWith('--since=')) {
       const v = raw === '--since' ? argv[++i] : raw.slice('--since='.length);
@@ -67,6 +78,9 @@ function parseArgs(argv: string[]): { ok: true; args: ParsedArgs } | { ok: false
     if (raw?.startsWith('--lark-app=')) { args.larkAppId = raw.slice('--lark-app='.length); continue; }
     return { ok: false, error: `未知参数：${raw}` };
   }
+  if (args.tailLines !== undefined && !args.sessionId) {
+    return { ok: false, error: '--tail-lines 仅用于 --session <id> 单会话查询' };
+  }
   if (active || since !== undefined) {
     if (args.sessionId) return { ok: false, error: '--active / --since 只用于列表，不能和 --session 一起用' };
     args.activeWithinMs = since ?? ACTIVE_DEFAULT_WINDOW_MS;
@@ -82,6 +96,7 @@ const HELP_TEXT = `botmux observe — 读取 daemon 实时 SessionRow 投影（v
   botmux observe --lark-app <appId>    # 仅指定 daemon
   botmux observe --include-raw         # 附加原始 SessionRow 供诊断
   botmux observe --include-task        # 每个会话附加 task（任务状态，见下）
+  botmux observe --session <id> --tail-lines <N>  # 只读尾屏，N 为 1–${OBSERVE_TAIL_MAX_LINES}
   botmux observe --active              # 只列没关闭、且在跑或 24 小时内有消息的会话
   botmux observe --since 6h            # 同 --active，窗口改成 6 小时（支持 ms/s/m/h/d/w）
 
@@ -91,7 +106,8 @@ const HELP_TEXT = `botmux observe — 读取 daemon 实时 SessionRow 投影（v
   phase (仅 'unknown'), queued/parkedOrSuspended/closed (boolean|'unknown'),
   executionActivity: 已验证阶段(tool|model_queue|unknown)、来源、运行时长与最后活动；缺少时长时不填 0。
   pendingRepo, queuedActivationPending, queuedActivationTailCount, lastActivityAt, workingDirectory, rawStatus, context.
-  probe.status: ok|unauthorized|unreachable|not_found|daemon_offline。
+  probe.status: ok|unauthorized|unreachable|not_found|daemon_offline|not_hosted_here。
+  not_hosted_here：指定的 Bot 不在本机（在别的机器上），本机看不到，不代表离线。
 
 context（上下文占用，仅 --session 单会话查询；Claude Code / Codex / AtomCode）：
   { usedTokens, windowTokens|null, compactions|null, measuredAt, source }
@@ -108,12 +124,16 @@ task（任务状态，仅 --include-task；与 Dashboard 看板 / 决策看板�
   { kind, reason?, detail?, at?, busySinceAt?, summary?, remaining? }
   kind          needs_you | working | delivered | unfinished | idle | closed。
   reason        仅 needs_you：attention | tui_prompt | pending_repo | limited | stalled | interrupted。
-  detail        仅 needs_you：举手原因原文或中断错误码（有才给）。
+  detail        仅 needs_you：举手原因、中断诊断或错误码（有才给）。
   at            needs_you：举手 / 中断时刻；delivered：本轮结果时刻；closed：关闭时刻（epoch ms）。
   busySinceAt   仅 working：这一段忙碌的开始时刻（有才给）。
   summary       仅 delivered：最终回复第一行（有才给）。
   remaining     仅 unfinished：还剩几项 TODO。
   daemon 没给出已知运行态时不带 task；读不到本轮结果的会话按空闲 / 没做完给，不推成已交付。
+
+terminalTail（仅 --session <id> --tail-lines <N> 且找到了会话时）：
+  { status: "ok", lines: string[] } 或 { status: "unavailable" }。只读 tmux / Herdr
+  最近的纯文本行，可能少于 N；凭证或敏感行会被遮蔽。未显式请求时不读取终端。
 
 --active / --since 只作用于列表：保留没关闭、并且在跑（liveness=alive）或
   lastActivityAt 落在窗口内的会话；不传时输出与以前一致。
@@ -122,7 +142,7 @@ Probe 失败不回退旧缓存；phase 目前只报 unknown。
 `;
 
 function isFailureProbe(status: ObserveProbeStatus): boolean {
-  return status === 'unauthorized' || status === 'unreachable' || status === 'daemon_offline';
+  return status === 'unauthorized' || status === 'unreachable' || status === 'daemon_offline' || status === 'not_hosted_here';
 }
 
 export async function runObserveCommand(argv: string[]): Promise<number> {
@@ -135,10 +155,10 @@ export async function runObserveCommand(argv: string[]): Promise<number> {
     process.stdout.write(HELP_TEXT);
     return 0;
   }
-  const { sessionId, larkAppId, includeRaw, includeTask, activeWithinMs } = parsed.args;
+  const { sessionId, larkAppId, includeRaw, includeTask, activeWithinMs, tailLines } = parsed.args;
   try {
     if (sessionId) {
-      const session = await fetchObserveSession(sessionId, { larkAppId, includeRaw, includeTask });
+      const session = await fetchObserveSession(sessionId, { larkAppId, includeRaw, includeTask, tailLines });
       process.stdout.write(`${JSON.stringify(session, null, 2)}\n`);
       return isFailureProbe(session.probe.status) ? 1 : 0;
     }

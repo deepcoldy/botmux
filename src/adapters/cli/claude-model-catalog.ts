@@ -1,16 +1,21 @@
 /**
  * claude-model-catalog.ts
  *
- * Claude Code 的「用户能用哪些模型」有两个可读来源，按可靠性排序：
+ * Claude Code 的「用户能用哪些模型」有三个可读来源：
  *
  *   1. **bot 实际指向的 Anthropic 兼容端点**（`ANTHROPIC_BASE_URL` + token）。
  *      走网关 / 代理（coding-plan、GLM 等）的 bot，可选集合只有网关知道，
  *      `GET /v1/models` 是唯一权威来源 —— 官方目录里那些 id 在这类 bot 上根本跑不到。
- *   2. **CLI 自己缓存的签名模型目录**
+ *   2. **有效配置根下 `settings.json` 中的 `modelPicker`**（`options[].model` 与
+ *      `replaceBuiltInOptions`）。本地 bridge / 自定义模型列表场景常在这里声明本机
+ *      Claude Code 的 `/model` 候选项：当 `replaceBuiltInOptions === true` 且 `options`
+ *      非空（且无显式 bot 端点覆盖）时，它就是权威可用模型列表；未开启替换时，
+ *      自定义项与端点/官方缓存目录保序合并去重。
+ *   3. **CLI 自己缓存的签名模型目录**
  *      `<CLAUDE_CONFIG_DIR>/cache/model-catalog/published-*.json`。官方账户没有
  *      base override，`/model` 选择器就是按这份目录渲染的，与用户本机 `claude` 一致。
  *
- * 两者都失败才由调用方回退 `CLI_MODEL_CHOICES` 的静态快照（项目维护，不取自任何一台机器）。
+ * 都不可用才由调用方回退 `CLI_MODEL_CHOICES` 的静态快照（项目维护，不取自任何一台机器）。
  *
  * 目录里的 `document` 形如：
  *   { surfaces: { cc: { model_selector_config: [{ models: [{ id, name, section }] }] } } }
@@ -21,9 +26,11 @@
  * 而过期列表仍比静态快照更贴近本机。
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expandHomePath } from '../../utils/working-dir.js';
+import { CLI_MODEL_CHOICES } from './model-choices.js';
 
 /** 缓存相对 CLI 数据根（`~/.claude` 或 `CLAUDE_CONFIG_DIR`）的目录。 */
 const CATALOG_SUBDIR = join('cache', 'model-catalog');
@@ -37,6 +44,14 @@ const ENDPOINT_MAX_BYTES = 1_000_000;
 const ENDPOINT_MAX_PAGES = 20;
 
 type FetchImpl = typeof fetch;
+
+/**
+ * 标记返回列表是「picker 自定义项 + 项目维护的静态内置表」的离线回退结果
+ * （端点与磁盘签名目录都不可用），并非成功的 live 探测。服务层据此不缓存
+ * 该结果，使端点恢复后的下一次请求重新探测，而不是在 TTL 内一直返回旧静态表。
+ * 标记以不可枚举属性附加，不影响数组相等断言与序列化。
+ */
+export const CLAUDE_STATIC_FALLBACK_MARKER = '__claudeStaticFallback';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -163,63 +178,176 @@ export function readClaudeModelCatalogFromRoot(root: string): readonly string[] 
   }
 }
 
+// ─── settings.json 读取（modelPicker 与 env）─────────────────────────────────
+
+export interface ClaudeModelPickerConfig {
+  readonly models: readonly string[];
+  readonly replaceBuiltInOptions: boolean;
+}
+
 /**
- * 读取选中数据根下的 Claude CLI 模型目录。没有可用缓存时返回 null
- * （调用方回退静态候选），绝不抛异常。
+ * 从 `settings.json` 顶层对象中提取 `modelPicker.options`（非空 `model`，保序去重）
+ * 与 `replaceBuiltInOptions`。缺少有效模型项时返回 null（调用方回退既有逻辑）。
  */
-export async function readClaudeModelCatalog(
-  options: {
-    env?: NodeJS.ProcessEnv;
-    configDir?: string;
-    allowImplicitConfigRoot?: boolean;
-  } = {},
-): Promise<readonly string[] | null> {
-  try {
-    for (const root of catalogRoots(options)) {
-      const models = readClaudeModelCatalogFromRoot(root);
-      if (models) return models;
-    }
-    return null;
-  } catch {
-    return null;
+export function parseClaudeModelPicker(input: unknown): ClaudeModelPickerConfig | null {
+  if (!isRecord(input)) return null;
+  const picker = input.modelPicker;
+  if (!isRecord(picker) || !Array.isArray(picker.options)) return null;
+
+  const models: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of picker.options) {
+    if (!isRecord(entry)) continue;
+    const raw = entry.model;
+    if (typeof raw !== 'string') continue;
+    const slug = raw.trim();
+    if (slug === '' || seen.has(slug)) continue;
+    seen.add(slug);
+    models.push(slug);
   }
+  if (models.length === 0) return null;
+  return {
+    models,
+    replaceBuiltInOptions: picker.replaceBuiltInOptions === true,
+  };
+}
+
+/**
+ * Claude 有效配置根下 `settings.json` 的缓存指纹（供上层目录缓存感知修改）。
+ * 严格复用 `catalogRoots` 的隔离边界，绝不抛异常。
+ */
+export function claudeConfigIdentity(
+  env?: NodeJS.ProcessEnv,
+  configDir?: string,
+  allowImplicitConfigRoot = true,
+): string {
+  try {
+    const root = catalogRoots({ env, configDir, allowImplicitConfigRoot })[0];
+    if (!root) return 'no-root';
+    const settingsPath = join(root, 'settings.json');
+    try {
+      const stat = statSync(settingsPath);
+      // 内容哈希是主身份：同长改写并恢复 mtime 的替换（保留时间戳的复制/部署
+      // 工具会制造这种形态）也必须改变指纹，否则上层目录缓存会在 TTL 内继续用旧列表。
+      const contentHash = createHash('sha256').update(readFileSync(settingsPath)).digest('hex');
+      return `${root}:${stat.size}:${stat.mtimeMs}:${contentHash}`;
+    } catch {
+      return `${root}:absent`;
+    }
+  } catch {
+    return 'error';
+  }
+}
+
+function mergeUniqueModels(...lists: readonly (readonly string[] | null | undefined)[]): readonly string[] | null {
+  const models: string[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const item of list) {
+      if (seen.has(item)) continue;
+      seen.add(item);
+      models.push(item);
+    }
+  }
+  return models.length > 0 ? models : null;
 }
 
 // ─── 端点探测（bot 实际指向的 Anthropic 兼容网关）─────────────────────────────
 
-/** 读 `<root>/settings.json` 里的 `env` 块（CLI 启动时确实会应用它）。 */
-function readSettingsEnvFile(root: string): Record<string, string> {
+/**
+ * 一次探测内对 `<root>/settings.json` 的不可变快照：picker 配置、env 块与
+ * 缓存身份都派生自同一次文件读取，避免两次读取之间文件被替换而拼出新旧混合
+ * 的结果，也保证上层缓存键身份与 adapter 实际使用的配置代际同源。
+ */
+export interface ClaudeSettingsSnapshot {
+  readonly picker: ClaudeModelPickerConfig | null;
+  readonly env: Record<string, string>;
+  /** 与本次快照同一次读取得到的缓存身份（root:size:mtimeMs:sha256）。 */
+  readonly identity: string;
+}
+
+export function readClaudeSettingsSnapshot(root: string): ClaudeSettingsSnapshot {
+  const settingsPath = join(root, 'settings.json');
+  let raw: string | null = null;
+  let stat: ReturnType<typeof statSync> | null = null;
   try {
-    const parsed = parseJsonRecord(readFileSync(join(root, 'settings.json'), 'utf8'));
-    const env = parsed?.env;
-    if (!isRecord(env)) return {};
-    const out: Record<string, string> = {};
-    for (const [key, value] of Object.entries(env)) {
-      if (typeof value === 'string') out[key] = value;
-    }
-    return out;
+    raw = readFileSync(settingsPath, 'utf8');
+    stat = statSync(settingsPath);
   } catch {
-    return {};
+    raw = null;
+    stat = null;
+  }
+  const parsed = raw === null ? null : parseJsonRecord(raw);
+  const env: Record<string, string> = {};
+  const rawEnv = parsed?.env;
+  if (isRecord(rawEnv)) {
+    for (const [key, value] of Object.entries(rawEnv)) {
+      if (typeof value === 'string') env[key] = value;
+    }
+  }
+  const identity = stat && raw !== null
+    ? `${root}:${stat.size}:${stat.mtimeMs}:${createHash('sha256').update(raw).digest('hex')}`
+    : `${root}:absent`;
+  return { picker: parseClaudeModelPicker(parsed), env, identity };
+}
+
+/**
+ * 供上层缓存层在一次探测内同源取得配置身份与 settings 快照；
+ * 配置根无法解析或发生意外错误时返回 null（调用方回退到独立身份计算）。
+ */
+export function readClaudeProbeSnapshot(
+  env?: NodeJS.ProcessEnv,
+  configDir?: string,
+  allowImplicitConfigRoot = true,
+): ClaudeSettingsSnapshot | null {
+  try {
+    const root = catalogRoots({ env, configDir, allowImplicitConfigRoot })[0];
+    return root ? readClaudeSettingsSnapshot(root) : null;
+  } catch {
+    return null;
   }
 }
 
 /**
- * 端点探测用的有效环境，按 CLI 的 settings 源逐 key 合并：
- * botmux `--settings` overlay > 用户 settings env > 普通继承 env。
- * 调用方可禁止隐式宿主根；显式 configDir 始终保留。
+ * 写路径专用的轻量 replace 严格目录判定：只对当前 `settings.json` 做一次
+ * 同步快照读取（读 + 哈希），**不**做端点 `/v1/models` 探测、磁盘签名目录
+ * 扫描或适配器构造——卡片同步 ACK 上限约 2.5s，而端点探测超时为 3s，写前
+ * 完整 live 探测会让离线网关下的保存/清除在 ACK 侧超时。
+ *
+ * 账户边界与 {@link detectClaudeModels} 完全同源：
+ *  - `env`/`settingsEnv` 中存在显式 `ANTHROPIC_BASE_URL`（Bot 网关或
+ *    botmux overlay）时禁用 modelPicker——网关目录是唯一权威，不能用宿主/
+ *    profile settings 的 replace 列表限制保存；
+ *  - 调用方应只在共享 probe 上下文 `canProbe` 为真时调用（readIsolation/
+ *    oncall/凭据源重定向会把 Claude 数据根移到探针无法重建的 BOT_HOME），
+ *    并传入该上下文解析出的 `configDir`/`probeEnv`/`probeSettingsEnv`。
+ *
+ * 仅当 `modelPicker.replaceBuiltInOptions === true` 且声明了有效 options
+ * 时返回声明模型（与 `detectClaudeModels` replace 短路返回的列表同源）与
+ * 该 settings 代际身份（root:size:mtime:sha256）；其余情况返回 null。
+ * 绝不抛异常。
  */
-export function resolveEndpointEnvironment(
-  env: NodeJS.ProcessEnv | undefined,
-  configDir?: string,
-  settingsEnv: NodeJS.ProcessEnv = {},
-  allowImplicitConfigRoot = true,
-): NodeJS.ProcessEnv {
-  const root = catalogRoots({ env, configDir, allowImplicitConfigRoot })[0];
-  const fileEnv = root ? readSettingsEnvFile(root) : {};
-  // Match the real launcher per key: botmux --settings overlay > user settings
-  // env > ordinary inherited env. A base-only overlay still inherits the
-  // settings token; conversely plain inherited values must not shadow settings.
-  return { ...env, ...fileEnv, ...settingsEnv };
+export function readClaudeReplaceCatalogue(inputs: {
+  configDir?: string;
+  env?: NodeJS.ProcessEnv;
+  settingsEnv?: NodeJS.ProcessEnv;
+} = {}): { readonly models: readonly string[]; readonly identity: string } | null {
+  try {
+    const env = inputs.env ?? process.env;
+    const hasExplicitBaseOverride = Boolean(
+      env?.ANTHROPIC_BASE_URL?.trim()
+      || inputs.settingsEnv?.ANTHROPIC_BASE_URL?.trim(),
+    );
+    if (hasExplicitBaseOverride) return null;
+    const snapshot = readClaudeProbeSnapshot(env, inputs.configDir);
+    if (snapshot?.picker?.replaceBuiltInOptions) {
+      return { models: snapshot.picker.models, identity: snapshot.identity };
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** 从 bot 环境里取探测目标；没有 base override 或没有凭据时返回 null。 */
@@ -368,8 +496,12 @@ export async function detectModelsViaEndpoint(
 }
 
 /**
- * Claude Code 的模型探测入口：端点 → 磁盘目录 → null（调用方回退静态表）。
- * 绝不抛异常。
+ * Claude Code 的模型探测入口：
+ * - bot/调用方显式覆盖 `ANTHROPIC_BASE_URL` 时：仅探测该端点（不混入宿主配置或官方缓存）；
+ * - 否则读取有效配置根下的 `settings.json` `modelPicker`：
+ *   - `replaceBuiltInOptions === true` 且 `options` 非空 → 直接返回自定义列表；
+ *   - 否则探测端点 → 磁盘 `published-*.json`，若 `options` 非空则自定义项在前保序合并去重；
+ * - 都不可用时返回 null（调用方回退静态表）。绝不抛异常。
  */
 export async function detectClaudeModels(
   options: {
@@ -380,26 +512,55 @@ export async function detectClaudeModels(
     /** False excludes an implicit ~/.claude root; explicit configDir still works. */
     allowImplicitConfigRoot?: boolean;
     fetchImpl?: FetchImpl;
+    /** 上层缓存层为本次探测代际已读取的 settings 快照；提供时直接复用，
+     *  不再自行读文件，保证缓存键身份与探测实际使用的配置同源。 */
+    claudeSettingsSnapshot?: ClaudeSettingsSnapshot;
   } = {},
 ): Promise<readonly string[] | null> {
-  const viaEndpoint = await detectModelsViaEndpoint(
-    resolveEndpointEnvironment(
-      options.env,
-      options.configDir,
-      options.settingsEnv,
-      options.allowImplicitConfigRoot,
-    ),
-    options.fetchImpl,
-  );
-  if (viaEndpoint) return viaEndpoint;
-  // bot 自己注入了 base URL，说明它指向的是网关：可选集合只有网关知道，
-  // 而磁盘目录是官方账户的签名目录。端点一次失败就退回官方列表，会让网关
-  // bot 拿到一批根本跑不到的模型，所以这里直接回退静态表。
-  // base URL 来自用户自己的 settings.json 时不设限——那正是「本机 CLI」。
-  if (options.env?.ANTHROPIC_BASE_URL?.trim() || options.settingsEnv?.ANTHROPIC_BASE_URL?.trim()) return null;
-  return readClaudeModelCatalog({
-    env: options.env,
-    configDir: options.configDir,
-    allowImplicitConfigRoot: options.allowImplicitConfigRoot,
-  });
+  try {
+    const hasExplicitBaseOverride = Boolean(
+      options.env?.ANTHROPIC_BASE_URL?.trim() || options.settingsEnv?.ANTHROPIC_BASE_URL?.trim(),
+    );
+    const root = catalogRoots({
+      env: options.env,
+      configDir: options.configDir,
+      allowImplicitConfigRoot: options.allowImplicitConfigRoot,
+    })[0];
+
+    // 整个探测只读一次 settings.json：picker 与端点 env 都派生自同一不可变
+    // 快照，防止两次读取之间配置被替换而混合两代模型/网关。上层缓存层注入
+    // 快照时（model-catalog 的同源缓存身份）直接复用，不再读盘。
+    const snapshot = options.claudeSettingsSnapshot ?? (root ? readClaudeSettingsSnapshot(root) : null);
+
+    // bot 自己注入了 base URL，说明它指向的是网关：可选集合只有网关知道，
+    // 不能让宿主 settings.json 的 modelPicker 或官方磁盘目录污染网关 bot。
+    // base URL 仅来自用户自己的 settings.json 时不设限——那正是「本机 CLI」。
+    const picker = !hasExplicitBaseOverride && snapshot ? snapshot.picker : null;
+    if (picker?.replaceBuiltInOptions) return picker.models;
+
+    // 叠层顺序与 CLI 启动一致：继承 env < 用户 settings.json env < botmux --settings overlay。
+    const endpointEnv: NodeJS.ProcessEnv = {
+      ...(options.env ?? {}),
+      ...(snapshot?.env ?? {}),
+      ...(options.settingsEnv ?? {}),
+    };
+    const viaEndpoint = await detectModelsViaEndpoint(endpointEnv, options.fetchImpl);
+    if (hasExplicitBaseOverride) return viaEndpoint;
+
+    const discovered = viaEndpoint ?? (root ? readClaudeModelCatalogFromRoot(root) : null);
+    if (picker) {
+      // append 语义（replaceBuiltInOptions=false）：自定义项补充内置候选。
+      // 端点与官方缓存都不可用时，以项目维护的静态内置表为基础合并，避免非空
+      // 自定义 live 被上层当成完整目录而丢掉内置模型；显式 replace 已在前面短路。
+      const merged = mergeUniqueModels(picker.models, discovered ?? CLI_MODEL_CHOICES['claude-code']);
+      // 两端 live/磁盘来源都缺失：这是静态回退，打标让缓存层不要把它当成功 live 缓存。
+      if (!discovered && merged) {
+        Object.defineProperty(merged, CLAUDE_STATIC_FALLBACK_MARKER, { value: true, enumerable: false });
+      }
+      return merged;
+    }
+    return discovered;
+  } catch {
+    return null;
+  }
 }

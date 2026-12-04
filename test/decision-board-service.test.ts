@@ -17,6 +17,7 @@ import {
 import type { ChatLookupResult } from '../src/core/decision-board/chat-lookup.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { decisionBoardDbPath } from '../src/services/decision-board-store.js';
+import { parseBoardArgs } from '../src/cli/board-command.js';
 
 const APP = 'cli_steward';
 const PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7]).toString('base64');
@@ -75,6 +76,24 @@ async function addDecideItem(title = 'PR #1 合不合') {
   }, { sessionId: 'sess-1' }) as { item: { seq: number; rev: number } };
   return res.item;
 }
+
+it('透过管家 CLI 记录上报回执，owner 时间线仍可看到回执', async () => {
+  const item = await addDecideItem();
+  const store = service.store();
+  const before = store.detail(APP, item.seq)!;
+  store.markSeen(APP, item.seq, before.item.updatedAt);
+  const parsed = parseBoardArgs(['history', String(item.seq), '已报给 owner', '--receipt']);
+  if (!parsed.ok || parsed.help) throw new Error('invalid test receipt command');
+  const request = parsed.parsed.request;
+  await expect(service.cli({ ...request, handled: true }, { sessionId: 'steward-session' }))
+    .rejects.toMatchObject({ code: 'invalid_receipt' });
+  const result = await service.cli(request, { sessionId: 'steward-session' });
+  expect(result).toMatchObject({ seq: item.seq, handledDecisions: 0 });
+  expect(service.detail(item.seq, 'owner').events[0]).toMatchObject({
+    id: result.eventId, kind: 'receipt', actor: 'steward', text: '已报给 owner',
+  });
+  expect(store.listItems(APP, 'all')[0]).toMatchObject({ unseen: false, lastActivityAt: before.lastActivityAt });
+});
 
 describe('close in chat', () => {
   it.each(['zh', 'en'] as const)('仅关闭（%s）：记录本地化历史、清本项草稿和提示，重复请求与重启不重复记账，不投递', async language => {

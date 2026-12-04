@@ -27,7 +27,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function harness(policy: WecomBridgePolicy, options: { cards?: boolean; state?: unknown; terminalMintClient?: TerminalMintClient } = {}) {
+function harness(policy: WecomBridgePolicy, options: { cards?: boolean | 'rejected'; state?: unknown; terminalMintClient?: TerminalMintClient } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'wecom-converged-'));
   dirs.push(root);
   const stateFile = join(root, 'state.json');
@@ -43,7 +43,10 @@ function harness(policy: WecomBridgePolicy, options: { cards?: boolean; state?: 
     }),
     send: vi.fn(async (to: string, text: string) => { sends.push({ to, text }); }),
     ...(options.cards === false ? {} : {
-      sendCard: vi.fn(async (to: string, card: WecomTemplateCard) => { cards.push({ to, card }); }),
+      sendCard: vi.fn(async (to: string, card: WecomTemplateCard) => {
+        if (options.cards === 'rejected') throw new Error('WeCom request rejected');
+        cards.push({ to, card });
+      }),
       updateCard: vi.fn(async () => {}),
     }),
   };
@@ -148,6 +151,16 @@ describe('/help and /commands', () => {
     const lines = h.replies[0]!.text.split('\n').filter(line => line.startsWith('/'));
     expect(lines).toEqual(cardLines(withCards.cards[0]!.card));
     for (const command of removed) expect(commandsOf(lines)).not.toContain(command);
+  });
+
+  it('answers with the same lines as text when the platform rejects the card', async () => {
+    const withCards = harness({ allowedUsers: ['alice'] });
+    await withCards.bridge.receive(groupMessage('/help'));
+    const h = harness({ allowedUsers: ['alice'] }, { cards: 'rejected' });
+    await h.bridge.receive(groupMessage('/help'));
+    expect(h.cards).toEqual([]);
+    expect(h.replies).toHaveLength(1);
+    expect(h.replies[0]!.text.split('\n').filter(line => line.startsWith('/'))).toEqual(cardLines(withCards.cards[0]!.card));
   });
 });
 

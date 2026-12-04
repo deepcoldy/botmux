@@ -1,4 +1,5 @@
 import { matchSkillApi } from './bytedcli-skill-api.js';
+import { matchGitPushOperation, GIT_PUSH_OPERATION_ID } from './git-push-operation.js';
 import {
   BYTEDCLI_EXEC_LIMITS, decodeBytedcliBase64, parseBytedcliExecInputs, validateBytedcliArgv,
   type BytedcliExecInputs,
@@ -226,6 +227,12 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
   declarations: readonly BytedcliCustomCommandRule[] = []): BytedcliOperation {
   const args = validateBytedcliArgv(argv);
   const snapshots = inputs === undefined ? {} : parseBytedcliExecInputs(inputs);
+  try {
+    const git = matchGitPushOperation(args, snapshots);
+    if (git) return Object.freeze({ ...result(GIT_PUSH_OPERATION_ID, 'write', [...git.argv],
+      { repo: git.repo, branch: git.branch, commit: git.commit }, git.bundle ? [{ id: git.bundle.id,
+        flag: '--body-file', argvIndex: 9, dataBase64: git.bundle.dataBase64, encoding: 'binary' }] : [], 'host-git'), timeoutMs: BYTEDCLI_EXEC_LIMITS.maxTimeoutMs });
+  } catch { deny(); }
   const skillApi = matchSkillApi(args, snapshots);
   if (skillApi) {
     const staged: BytedcliStagedInput[] = skillApi.stagedRequest ? [{...skillApi.stagedRequest, id:skillApi.stagedRequest.id === '-' ? 'stdin' : skillApi.stagedRequest.id, flag:'--body-file', argvIndex:skillApi.argv.indexOf('--body-file')+1, encoding:'utf8'}] : [];
@@ -276,7 +283,9 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
           staged.push({ id: id === '-' ? 'stdin' : id, flag: flag as '--file' | '--attachment', argvIndex, dataBase64, encoding: 'binary' });
         }
         if (snapshots.stdinBase64 !== undefined && !business.argv.includes('-') || snapshots.files?.some(file => !staged.some(input => input.id === file.id))) deny();
-        return result(business.entry.id, business.entry.effect, business.argv, {}, staged, 'isolated-native', business.entry.requiredRuntime);
+        const executionArgv = business.entry.execution === 'host-api'
+          ? matchSkillApi(business.argv, snapshots)?.argv ?? deny() : business.argv;
+        return result(business.entry.id, business.entry.effect, executionArgv, {}, staged, business.entry.execution, business.entry.requiredRuntime);
       }
       const canonical = declaredCanonical ?? parseBytedcliFallbackArgv(args);
       const staged: BytedcliStagedInput[] = [];

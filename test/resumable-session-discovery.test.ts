@@ -227,6 +227,26 @@ describe('discoverClaudeFamilySessions (Claude-family / Genius)', () => {
     expect(out[0]).toMatchObject({ cliSessionId: 'fmt-bare-title-1', title: '继续看一下这个 PR' });
   });
 
+  it('drops slimmed follow-up shapes led by <botmux_reminder> + <message_location /> or cross-chat <cross_chat_reply_hint>', async () => {
+    writeSession('-root-slim', 'slim-send-1', [
+      { type: 'user', cwd: '/root/slim', message: { role: 'user', content: '<botmux_reminder>需要回复的请求，结束前必须用 botmux send 发结论。</botmux_reminder>\n\n<message_location message_id="om_1" placement="chat" />\n\n<user_message>\n继续\n</user_message>' } },
+    ]);
+    writeSession('-root-slim', 'slim-cross-1', [
+      { type: 'user', cwd: '/root/slim', message: { role: 'user', content: '<message_location message_id="om_2" placement="thread" chat_id="oc_b" root_message_id="om_r" default_reply_chat_id="oc_a" />\n<cross_chat_reply_hint chat_id="oc_b" root_message_id="om_r" default_reply_chat_id="oc_a">跨群提示</cross_chat_reply_hint>\n\n<user_message>\n跨群回复\n</user_message>' } },
+    ]);
+    writeSession('-root-slim', 'slim-bare-cross-1', [
+      { type: 'user', cwd: '/root/slim', message: { role: 'user', content: '<message_location message_id="om_3" placement="thread" chat_id="oc_b" root_message_id="om_r" default_reply_chat_id="oc_a" />\n<cross_chat_reply_hint chat_id="oc_b" root_message_id="om_r" default_reply_chat_id="oc_a">跨群提示</cross_chat_reply_hint>\n\nbare 跨群回复' } },
+    ]);
+    writeSession('-root-slim', 'slim-ext-1', [
+      { type: 'user', cwd: '/root/slim', message: { role: 'user', content: '<message_location message_id="om_x" placement="chat" /> please explain this tag\n<user_message>foo</user_message>' } },
+    ]);
+    writeSession('-root-slim', 'slim-ext-2', [
+      { type: 'user', cwd: '/root/slim', message: { role: 'user', content: '<message_location is a tag, see <foo/>\n<user_message>foo</user_message>' } },
+    ]);
+    const out = await discoverClaudeFamilySessions(dataDir, 10);
+    expect(out.map((s) => s.cliSessionId).sort()).toEqual(['slim-ext-1', 'slim-ext-2']);
+  });
+
   it('keeps external sessions that only mention botmux tags in prose', async () => {
     writeSession('-root-p', 'ext-discuss-1', [
       { type: 'user', cwd: '/root/p', message: { role: 'user', content: 'I am debugging botmux and the <user_message> tag behavior, and why does <sender type= show up?' } },

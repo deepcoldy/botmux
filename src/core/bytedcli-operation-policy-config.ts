@@ -127,6 +127,7 @@ export function parseBytedcliOperationPolicy(raw: unknown): BytedcliOperationPol
     if ((rec.catalogVersion === '2026-11-27.1' && !previousIds.has(operationId))
       || (rec.catalogVersion === '2026-11-26.1' && !Object.hasOwn(legacyEffects, operationId))
       || !operation || typeof rule !== 'string' || !['machine', 'actor', 'deny'].includes(rule)
+      || (operation?.execution === 'host-git' && rule === 'machine')
       || (rec.schema === 'botmux.bytedcli-operation-policy.v1' && legacyEffects[operationId] === 'write' && rule === 'machine')) invalid();
     rules[operationId] = rule as BytedcliOperationRule;
   }

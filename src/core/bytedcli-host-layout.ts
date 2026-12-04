@@ -8,6 +8,7 @@ import { snapshotBytedcliRuntimeTrees, snapshotBytedcliTrustedFiles } from './by
 import { bytedcliHostNetworkEnvironment } from './bytedcli-host-network.js';
 import { BYTEDCLI_TRUSTED_HELPER_DIRECTORIES, discoverBytedcliDbRuntime } from './bytedcli-broker-process.js';
 import { discoverBytedcliPythonRuntime } from './bytedcli-python-runtime.js';
+import { discoverGitPushRuntime } from './git-push-host.js';
 import { pluginsHome, pluginRegistryPath } from './plugins/paths.js';
 /** Frozen once at host assembly. Daemon PATH only discovers the CLI/runtime;
  * helper execution uses canonical fixed system directories, never workspace entries. */
@@ -27,6 +28,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
     `db-cli-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`);
   const dbRuntime = discoverBytedcliDbRuntime(dbBinary, join(privateRoot, 'db-code'));
   const pythonRuntime = discoverBytedcliPythonRuntime();
+  const gitRuntime = discoverGitPushRuntime();
   // Explicit host selection is exclusive. A missing/changed dedicated install
   // cannot silently fall back to a different global CLI or dependency tree.
   let unavailableReason: string | undefined = configuredEntry && !candidates.length ? 'configured ByteCloud CLI unavailable' : undefined;
@@ -68,7 +70,10 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
     ...directories.flatMap(dir=>{try{const canonical=realpathSync(dir);return BYTEDCLI_TRUSTED_HELPER_DIRECTORIES.includes(canonical)?[canonical]:[];}catch{return [];}}),
     ...directories.filter(dir=>existsSync(join(dir,'bytedcli'))),...directories.map(dir=>join(dir,'bytedcli')).filter(existsSync),
     runtimeExecutable,dirname(runtimeExecutable)];
-  executableReadOnlyRoots.push(...(entrySnapshot?.protectedPaths ?? []));
+  // Host execution needs /bin/sh at its lexical path for askpass. Session
+  // sandboxes rebuild /bin as an usrmerge symlink and protect its real target;
+  // a separate lexical /bin/sh rule has no policy parent and cannot be mounted.
+  executableReadOnlyRoots.push(...(entrySnapshot?.protectedPaths ?? []), ...(gitRuntime?.protectedPaths ?? []).map(path=>realpathSync(path)));
   if([...credentialRoots,...executableReadOnlyRoots].some(root=>!isAbsolute(root)||root.startsWith('/$bunfs/')))throw new Error('invalid trusted protected root');
   const canonicalAliases=(paths:readonly string[])=>Object.freeze([...new Set(paths.flatMap(root=>{
     let ancestor=root;const suffix:string[]=[];
@@ -78,7 +83,7 @@ export function bytedcliTrustedHostLayout(settings:BytedcliBrokerConfig & {reado
   const credentialRootAliases=canonicalAliases(credentialRoots);
   const executableRootAliases=canonicalAliases(executableReadOnlyRoots).filter(path=>existsSync(path));
   const aliases=canonicalAliases([...credentialRootAliases,...executableRootAliases]);
-  return Object.freeze({machineHome,path,gdprMachineFile,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,mcpRuntime,
+  return Object.freeze({machineHome,path,gdprMachineFile,candidates:Object.freeze(candidates),runtimeExecutable,dbRuntime,pythonRuntime,mcpRuntime,gitRuntime,
     installationRoots:Object.freeze(installationRoots),privateRoot,auditRoot,machineProfile:parseBytedcliMachineProfile(settings.machineProfile),credentialRoots:credentialRootAliases,
     executableReadOnlyRoots:executableRootAliases,protectedRoots:aliases,networkEnv:Object.freeze(networkEnv),
     unavailableReason,

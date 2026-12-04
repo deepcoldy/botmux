@@ -51,6 +51,8 @@ export interface RuntimeIdentity {
   physicalId: string;
   nativeSessionId?: string;
   nativeGeneration?: string;
+  /** Configured entry and its authenticated path before a managed spawn. */
+  configuredExecutable?: { entry: string; resolved: string };
   proof: 'process_start' | 'native_generation' | 'persistent_lineage' | 'opaque';
 }
 export type SessionLifecycle = 'active' | 'suspending' | 'suspended' | 'resuming' | 'closing' | 'closed';
@@ -136,7 +138,9 @@ export type ContractEvent =
   /** A successor worker re-attached the very CLI process `from` ran in, with
    * the same native conversation, and that process now is `runtime`. */
   | { type: 'execution_reattached'; execution: ExecutionRef; from: RuntimeRef; runtime: RuntimeRef }
-  | { type: 'execution_terminal'; execution: ExecutionRef; runtime: RuntimeRef; status: 'succeeded' | 'failed' | 'cancelled' | 'reconciling'; evidence: string; errorCode?: string }
+  /** Native terminals carry their runtime. A current worker may instead cancel
+   *  an exactly identified, superseded input before any runtime was bound. */
+  | { type: 'execution_terminal'; execution: ExecutionRef; runtime?: RuntimeRef; status: 'succeeded' | 'failed' | 'cancelled' | 'reconciling'; evidence: string; errorCode?: string }
   | { type: 'execution_output'; execution: ExecutionRef; output: NonNullable<ExecutionContract['output']>; delivery?: ExecutionContract['deliveries'][number] }
   | { type: 'control_requested'; operation: ControlOperation }
   | { type: 'control_started'; operationId: string }

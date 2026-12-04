@@ -15,9 +15,18 @@ export interface PtyHandle {
    *  occurred, so callers must treat false as ambiguous rather than proof that
    *  zero bytes landed. `void`/`true` means the write was issued. */
   sendText?(text: string): void | boolean;
+  /** Unframed text in one operation, without argv size limits. Only for CLIs
+   * with synchronous native text/key parsing. Terminal control keys must be
+   * sent separately: newer tmux versions escape control bytes in paste buffers. */
+  sendUnbracketedText?(text: string): void | boolean;
   /** Send special keys via tmux send-keys, e.g. 'Enter', 'Escape', 'C-c' (tmux mode only).
    *  Returns `false` on an unconfirmed write (see sendText). */
   sendSpecialKeys?(...keys: string[]): void | boolean;
+  /** Paste unframed literal text, then synchronously send one named submit key.
+   * Keeps terminal control bytes out of tmux paste buffers. Empty text skips the
+   * buffer. `false` means the paste or key was not confirmed; a rejected paste
+   * must never be followed by the key. */
+  submitUnbracketedText?(text: string, submitKey: string): void | boolean;
   /** Deliver one explicit bracketed-paste frame, preserving embedded newlines.
    * Unlike pasteText, this capability guarantees the boundary markers. */
   sendBracketedPaste?(text: string): void | boolean;
@@ -107,6 +116,8 @@ export interface WriteInputContext {
    * Returning false vetoes the paste when the worker's generation became stale. */
   beforeSubmit?: () => boolean | void;
   onInputPrepared?: (content: string) => void;
+  /** Transport acknowledged both paste and submit key; not a native receipt. */
+  onPasteAcknowledged?: () => void;
   /** Durable replay identity. Runner adapters may forward this with turnId so
    * late output from an older attempt cannot settle its successor. */
   dispatchAttempt?: number;
@@ -168,7 +179,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -200,13 +211,21 @@ export interface WorkspaceTrustOutcome {
 /** How the most recent buildArgs() adapted to the installed CLI, worth telling
  *  the user once (they can fix it by upgrading). */
 export interface CliLaunchNotice {
-  kind: 'flag_needs_newer_cli';
+  kind: 'flag_needs_newer_cli' | 'opencode_auto_needs_newer_cli';
   /** The option left out of the launch. */
   flag: string;
   /** Installed version. */
   version: string;
   /** First version that accepts `flag`. */
   minVersion: string;
+}
+
+/** A launch that actually used a previously gated option and can therefore
+ * settle older, still-unseen launch notices for that same option. */
+export interface CliLaunchResolution {
+  kind: 'opencode_auto_needs_newer_cli';
+  flag: string;
+  version: string;
 }
 
 /** Options for {@link CliAdapter.detectModels}. */
@@ -225,15 +244,26 @@ export interface CliModelDetectionOptions {
    *  runs in this process's own environment switch to `env` only when this
    *  is set; adapters that already use `env` may ignore it. */
   isolatedEnv?: boolean;
+  /** Claude Code only: a settings snapshot already read by the catalog cache
+   *  layer for this probe generation. When provided, detectClaudeModels uses it
+   *  instead of re-reading settings.json, so the cache key identity and the
+   *  probed configuration are the same generation (rollback-safe caching). */
+  claudeSettingsSnapshot?: import('./claude-model-catalog.js').ClaudeSettingsSnapshot;
 }
 
 export interface CliAdapter {
+  /** A local launcher can delegate execution to an off-host workspace without sharing its cwd. */
+  readonly remoteWorkspace?: boolean;
   /** Unique identifier */
   readonly id: string;
 
   /** Notice for the launch the latest buildArgs() produced; undefined when the
    *  launch is the adapter's normal one. */
   launchNotice?(): CliLaunchNotice | undefined;
+
+  /** Latest buildArgs actually injected a previously gated option. Undefined
+   * for unknown versions, disabled bypass and every non-OpenCode adapter. */
+  launchResolution?(): CliLaunchResolution | undefined;
 
   /** Controls whether BotMux uses its routing/session XML envelope or the
    *  non-command service-user envelope. The latter preserves the original
@@ -335,9 +365,6 @@ export interface CliAdapter {
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;
-    /** BotConfig.hideLocalAddresses when the worker was forked: adapters that
-     *  build the Botmux system prompt add the full local-address rule. */
-    hideLocalAddresses?: boolean;
     /** UI / response language for prompts injected into the CLI (e.g. zh / en). */
     locale?: import('../../i18n/index.js').Locale;
     /** Optional model name from BotConfig.model. Adapters whose CLI accepts a
@@ -383,6 +410,11 @@ export interface CliAdapter {
     cliVersion?: string;
     /** True when attaching to an existing process; its version may differ from the installation. */
     reattach?: boolean;
+    /** CLI version recorded when the surviving persistent pane was originally launched.
+     *  Distinct from `cliVersion` (the currently installed binary on disk), so adapters
+     *  can safely keep capabilities proven for the running process across worker reattaches
+     *  without assuming an upgraded installation applies to an older surviving pane. */
+    reattachCliVersion?: string;
     /** Codex App only: restricted local browser extension bridge. */
     codexBrowser?: import('../../core/codex-browser-config.js').CodexBrowserConfig;
     /** Codex-family only: when true (default from the global `bypassCodexHookTrust`
@@ -452,6 +484,22 @@ export interface CliAdapter {
     /** Project trust state from session context if resolved. */
     projectTrusted?: boolean;
   }): string[];
+
+  /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
+   *  outcome is known. buildArgs() runs before the backend spawn and decides
+   *  from the predicted reattach flag; a backend may downgrade a predicted
+   *  reattach to a fresh spawn (e.g. a missing Zellij session), in which case
+   *  the live process runs the on-disk CLI version rather than the persisted
+   *  launch version. The worker calls this with the real `isReattach` result
+   *  before any input is written. Adapters without launch-capability caching
+   *  omit it. */
+  applySpawnOutcome?(outcome: {
+    reattach: boolean;
+    /** Currently installed/probed CLI version of the freshly spawned process. */
+    cliVersion?: string;
+    /** Persisted version of the originally launched surviving pane (reattach). */
+    reattachCliVersion?: string;
+  }): void;
 
   /** Adapter-specific chance to rewrite the first prompt before buildArgs sees
    *  it. Used for CLIs that support file positional args for long prompts: the
@@ -593,8 +641,10 @@ export interface CliAdapter {
     isCurrent: () => boolean;
   }): Promise<string>;
 
-  /** Exact active identity for a CLI which retains retired conversation DB
-   * handles (Antigravity after /fork). Prefer over the generic first-FD probe. */
+  /** Exact active identity for a CLI which can rotate its native session in one
+   * process (Antigravity /fork; CodeBuddy /clear and /new). Prefer over the
+   * generic first-FD probe. Implementations must apply their own ownership /
+   * ambiguity gates rather than guessing the newest transcript. */
   resolveActiveSessionId?(pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>): string | undefined;
 
   /** Atomic identity + provenance when the adapter has both an authoritative
@@ -660,6 +710,12 @@ export interface CliAdapter {
     settleConsumed?: () => void;
   }>;
 
+  /** Prepare a literal native command line before raw passthrough. The returned
+   *  line is what the backend writes. Adapters can attach process-unique proof
+   *  to native session resets (CodeBuddy /clear and /new) so the replacement
+   *  transcript can be identified without guessing from a shared cwd. */
+  prepareRawCommand?(command: string): string;
+
   /** Press the composer's SUBMIT key once for a draft already parked in the
    *  input box (the cold-start late-SessionStart re-submit path). Must use the
    *  same key resolution as {@link writeInput}: users can remap submit
@@ -678,6 +734,9 @@ export interface CliAdapter {
    *  Returns undefined when no such evidence is available — the worker then
    *  falls back to PTY evidence (output after the submit key, then the prompt). */
   commandExecutionProbe?(pty: PtyHandle, commandLine: string): (() => boolean) | undefined;
+
+  /** Wait for the first startup command to be accepted by a newly drawn TUI. */
+  readonly waitForStartupCommandInput?: (pty: PtyHandle, isCurrent: () => boolean) => Promise<void>;
 
   /** Optional: a confirmation dialog the CLI raised for a startup-command LINE
    *  botmux typed itself (e.g. Claude Code's "Change effort level?" prompt-cache
@@ -1338,6 +1397,14 @@ export interface CliAdapter {
      *  (claude-family), before parsing — so a host with many live sessions still
      *  surfaces `limit` resumable ones instead of being starved by exclusion. */
     exclude?: ReadonlySet<string>;
+    /** Effective bot env (when the adapter's session store relocates with per-bot
+     *  env such as `ATOMCODE_HOME`). Omitted by legacy callers → `process.env`. */
+    env?: NodeJS.ProcessEnv;
+    /** Exact id from a direct `/adopt <id>` invocation (`acp-<native>` wire id
+     *  or the CLI's bare native id). When set, adapters that can narrow their
+     *  store scan return only that session and are not bounded by the display
+     *  `limit`; the display-cap listing calls omit it. */
+    targetId?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */
@@ -1436,6 +1503,9 @@ export interface StructuredBridgeDrainContext {
   adoptMode: boolean;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
+  /** The worker may have tagged managed raw-PTY Cursor inputs. */
+  cursorInputMarkers?: boolean;
+  cursorTranscriptIdentity?: import('../../services/cursor-transcript.js').CursorTranscriptIdentity;
   /** `state` returned by the previous drain; undefined right after attach/detach. */
   state: unknown;
   /** Release a provisionally held trailing final (drivers that hold one). */
@@ -1535,7 +1605,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

@@ -30,7 +30,11 @@ export interface DurableLarkPostAdmissionOutput {
 export type DurableLarkCanonicalHandlerResult =
   | { kind: 'admitted'; session: Session }
   | { kind: 'ignored'; reason: string }
-  | { kind: 'retry'; reason: string; progressToken?: string };
+  | {
+      kind: 'retry';
+      reason: string;
+      progressToken?: string;
+    };
 
 export interface DurableLarkCanonicalHandlerContext extends DurableInboxPrimaryDispatchContext {
   /** Raw event data after the durable envelope identity has been validated. */
@@ -62,6 +66,38 @@ export interface DurableLarkCanonicalDispatchOptions {
     message: DurableLarkMessageClaim,
     context: DurableLarkCanonicalHandlerContext,
   ): Promise<DurableLarkCanonicalHandlerResult>;
+  /** Waits between admission commit attempts after a thrown store error. */
+  admissionRetryDelaysMs?: readonly number[];
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Observer for an admission attempt that threw and will be retried. */
+  onAdmissionRetry?: (input: { eventId: string; attempt: number; error: unknown }) => void;
+}
+
+/**
+ * The handler has already applied local side effects for an admitted message,
+ * so a single failed provider request must not turn into an Inbox redelivery
+ * that finds the message already handled and drops it with no canonical
+ * Session. The admission write merges from the current record under the same
+ * owner, so retrying a failed or unknown-outcome attempt is idempotent.
+ */
+export const DURABLE_CANONICAL_ADMISSION_RETRY_DELAYS_MS: readonly number[] = [200, 500, 1_000, 2_000, 4_000];
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(abortError(signal));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -201,11 +237,26 @@ export function createDurableLarkCanonicalDispatch(
     if (result.kind !== 'admitted' || !result.session) {
       throw new Error('durable canonical handler returned an invalid result');
     }
-    const admitted = await admitDurableLarkSession({
-      facade: options.facade,
-      message,
-      session: result.session,
-    });
+    const retryDelays = options.admissionRetryDelaysMs ?? DURABLE_CANONICAL_ADMISSION_RETRY_DELAYS_MS;
+    const sleep = options.sleep ?? abortableSleep;
+    let admitted: Awaited<ReturnType<typeof admitDurableLarkSession>>;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        admitted = await admitDurableLarkSession({
+          facade: options.facade,
+          message,
+          session: result.session,
+        });
+        break;
+      } catch (error) {
+        if (context.signal.aborted || attempt >= retryDelays.length) throw error;
+        try {
+          options.onAdmissionRetry?.({ eventId: message.eventId, attempt: attempt + 1, error });
+        } catch { /* observers cannot alter admission */ }
+        await sleep(retryDelays[attempt]!, context.signal);
+        if (context.signal.aborted) throw abortError(context.signal);
+      }
+    }
     if (admitted.kind !== 'committed') {
       throw new Error(`durable canonical Session admission failed: ${admitted.kind}`);
     }

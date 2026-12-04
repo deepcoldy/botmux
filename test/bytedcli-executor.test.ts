@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,11 +6,14 @@ import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
 import { parseBytedcliExecResponse } from '../src/cli/bytedcli-exec-protocol.js';
+import { logger } from '../src/utils/logger.js';
+import { bytedcliSafeFingerprint } from '../src/core/bytedcli-broker-credentials.js';
 
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const read = () => parseBytedcliOperation(['codebase', 'repo', 'get', 'org/repo']);
 const write = () => parseBytedcliOperation(['codebase', 'mr', 'close', '1', '--repo', 'org/repo']);
+const gitPush = () => parseBytedcliOperation(['botmux-git', 'push', '--repo', 'ecom/mix', '--branch', 'topic/test', '--commit', 'a'.repeat(40)]);
 function setup(options: Record<string, any> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'broker-executor-')); roots.push(root);
   const dispatches: any[] = []; const audit: any[] = []; const providers: string[] = [];
@@ -25,7 +28,7 @@ function setup(options: Record<string, any> = {}) {
       : { stdout: Buffer.from('ok active-secret'), stderr: Buffer.alloc(0), exitCode: 0 }; },
     ...options.dependencies });
   const authority = { daemonBootId: 'boot', botAppId: 'app', sessionId: 'session', turnId: 'turn', identityTurnId: 'identity',
-    workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'policy', actor: { verifiedEmail: 'person@example.test', credentialOpenId: 'ou_person', source: 'local' },
+    workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'policy', gitHost: 'code.example.com', actor: { verifiedEmail: 'person@example.test', credentialOpenId: 'ou_person', source: 'local' },
     recheck: async () => options.recheck?.() };
   const request = (operation = read(), requestId = 'request', extra: Record<string, any> = {}) => ({ operation, requestId, authority, ...extra });
   return { executor, request, dispatches, audit, providers, root, authority };
@@ -35,6 +38,77 @@ const machinePolicy = () => Object.freeze({ globalRevision: 'explicit', botPolic
 }) });
 const machineAuthority = (authority: any) => ({ ...authority, actor: undefined, executionIdentity: 'machine', operationPolicy: machinePolicy() });
 describe('bounded host business execution', () => {
+  it.each(['credentials', 'execution', 'output_validation'] as const)('reports safe timing when %s exhausts the request deadline', async stage => {
+    vi.useFakeTimers(); const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    let release!: () => void; const gate = new Promise<void>(resolve => release = resolve);
+    let reached!: () => void; const entered = new Promise<void>(resolve => reached = resolve);
+    const pause = async () => { reached(); await gate; };
+    const fakeLease = { jwt: 'diagnostic-secret', kind: 'machine', source: 'machine', region: 'cn',
+      expiresAt: Date.now() + 60_000, accountFingerprint: 'sha256:machine',
+      stillCurrent: async () => { if (stage === 'output_validation' && dispatched) await pause(); } };
+    let dispatched = false;
+    const s = setup({ dependencies: { sync: () => undefined, leases: {
+      machine: async () => { if (stage === 'credentials') await pause(); return fakeLease; },
+      actor: async () => { throw new Error('unexpected actor'); },
+    } }, run: async () => { dispatched = true; if (stage === 'execution') await pause();
+      return { stdout: Buffer.from('private-business-body'), stderr: Buffer.alloc(0), exitCode: 0 }; } });
+    const pending = s.executor.execute(s.request({ ...read(), timeoutMs: 1000 }, 'timed-stage'));
+    await entered;
+    await vi.advanceTimersByTimeAsync(1000);
+    const response = await pending; release(); await s.executor.close();
+    expect(response).toMatchObject({ errorCode: 'timeout', stdoutBase64: '' });
+    expect(warning).toHaveBeenCalledWith('[bytedcli-executor] request failed', expect.objectContaining({
+      requestFingerprint: bytedcliSafeFingerprint('timed-stage'), operationId: 'codebase.repo.get', code: 'timeout', stage,
+      durationMs: 1000, stageDurationMs: 1000, dispatched: stage !== 'credentials',
+    }));
+    expect(JSON.stringify(warning.mock.calls)).not.toMatch(/diagnostic-secret|private-business-body|person@example/);
+  });
+  it('hashes caller-supplied request IDs in failure logs instead of exposing credential-shaped strings', async () => {
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const s = setup({ lease: { stillCurrent: async () => 'binding_changed' } });
+    const response = await s.executor.execute(s.request(read(), 'e30.e30.signature')); await s.executor.close();
+    expect(response.errorCode).toBe('binding_changed');
+    expect(warning).toHaveBeenCalledWith('[bytedcli-executor] request failed', expect.objectContaining({
+      requestFingerprint: bytedcliSafeFingerprint('e30.e30.signature'), code: 'binding_changed', stage: 'pre_dispatch_validation',
+    }));
+    expect(JSON.stringify(warning.mock.calls)).not.toContain('e30.e30.signature');
+  });
+  it('requires the Git adapter and never passes an internal Git operation to native bytedcli', async () => {
+    const s = setup();
+    expect((await s.executor.execute(s.request(gitPush()))).errorCode).toBe('executor_unavailable');
+    expect(s.dispatches).toEqual([]);
+  });
+  it('routes Git through actor leases, durable intent and the dedicated adapter with exact replay deduplication', async () => {
+    let calls = 0;
+    const s = setup({ dependencies: { hostGit: async (input: any) => {
+      calls++; await input.recheck(); expect(input.lease.kind).toBe('actor'); input.onDispatch();
+      return { stdout: Buffer.from('git pushed'), stderr: Buffer.alloc(0), exitCode: 0 };
+    } } });
+    const request = s.request(gitPush()); const first = await s.executor.execute(request);
+    expect(first).toMatchObject({ outcome: 'completed', effectiveIdentity: { kind: 'actor' } });
+    expect(Buffer.from(first.stdoutBase64, 'base64').toString()).toBe('git pushed');
+    expect(await s.executor.execute(request)).toEqual(first); expect(calls).toBe(1);
+    expect(s.dispatches).toEqual([]); expect(s.providers).toEqual(['actor']);
+    expect(s.audit.map(row => [row.phase, row.operationId])).toEqual([['intent', 'git.push'], ['result', 'git.push']]);
+  });
+  it.each(['before', 'after'])('Git revocation %s dispatch retains the correct write outcome', async phase => {
+    let revoked = false;
+    const s = setup({ recheck: () => revoked ? 'authorization_revoked' : undefined,
+      dependencies: { hostGit: async (input: any) => {
+        if (phase === 'after') input.onDispatch(); revoked = true; await input.recheck();
+        return { stdout: Buffer.from('private'), stderr: Buffer.alloc(0), exitCode: 0 };
+      } } });
+    const result = await s.executor.execute(s.request(gitPush()));
+    expect(result).toMatchObject({ outcome: phase === 'before' ? 'rejected' : 'write_outcome_unknown',
+      errorCode: phase === 'before' ? 'authorization_revoked' : 'write_outcome_unknown', stdoutBase64: '' });
+  });
+  it.each([false, true])('Git preserves confirmed rejection evidence (confirmed=%s)', async confirmed => {
+    const s = setup({ dependencies: { hostGit: async (input: any) => {
+      input.onDispatch(); return { stdout: Buffer.from('ref rejected'), stderr: Buffer.from('non-fast-forward'), exitCode: 1, writeRejected: confirmed };
+    } } });
+    const result = await s.executor.execute(s.request(gitPush()));
+    expect(result).toMatchObject({ outcome: confirmed ? 'failed' : 'write_outcome_unknown', errorCode: confirmed ? 'upstream_failed' : 'write_outcome_unknown' });
+  });
   const unknown = () => parseBytedcliOperation(['new-business', 'mutate', '--force']);
   const isolated = (options: Record<string, any> = {}) => setup({ ...options, dependencies: { trustedCli: async () => ({
     executable: '/usr/bin/true', path: '/usr/bin', protectedPaths: ['/usr/bin/true'], version: '0.199.0', stillCurrent: () => true,

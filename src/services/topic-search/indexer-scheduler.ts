@@ -1,6 +1,6 @@
 const THROTTLE_MS = 2_000;
 const FULL_CHECK_MS = 60_000;
-const DIRECTORIES = ['queues','turn-sends','group-context','output-delivery-journals'];
+const DIRECTORIES = ['queues','turn-sends','group-context','output-delivery-journals','session-stores'];
 export interface IndexerClock {
   setTimeout(callback: () => void, delay: number): ReturnType<typeof setTimeout>;
   clearTimeout(handle: ReturnType<typeof setTimeout>): void;
@@ -9,6 +9,7 @@ export interface IndexerWatch { close(): void }
 export interface IndexerSchedulerOptions {
   clock: IndexerClock;
   watch(path: string, changed: (filename?: string) => void, failed: () => void): IndexerWatch | undefined;
+  listDirectories?(path: string): readonly string[];
   sync(options: { paths?: readonly string[]; shouldStop: () => boolean }): Promise<unknown>;
   onError(error: unknown): void;
   parentPid: number;
@@ -44,7 +45,16 @@ export function createIndexerScheduler(options: IndexerSchedulerOptions): { star
   };
   function attach(): void {
     if (stopping) return;
-    for (const directory of ['',...DIRECTORIES]) {
+    const appIds = (options.listDirectories?.('session-stores') ?? [])
+      .filter(name => /^[A-Za-z0-9_-]+$/.test(name));
+    const sessionStores = appIds.map(appId => `session-stores/${appId}`);
+    const activeSessionStores = new Set(sessionStores);
+    for (const [directory, watcher] of watches) {
+      if (directory.startsWith('session-stores/') && !activeSessionStores.has(directory)) {
+        watcher.close(); watches.delete(directory);
+      }
+    }
+    for (const directory of ['',...DIRECTORIES,...sessionStores]) {
       if (watches.has(directory)) continue;
       const watcher = options.watch(directory, filename => {
         if (!directory) {
@@ -52,6 +62,21 @@ export function createIndexerScheduler(options: IndexerSchedulerOptions): { star
             watches.get(filename)?.close(); watches.delete(filename);
             attach(); request();
           }
+          return;
+        }
+        if (directory === 'session-stores') {
+          if (filename === undefined) request();
+          else if (/^[A-Za-z0-9_-]+$/.test(filename)) {
+            const appDirectory = `session-stores/${filename}`;
+            watches.get(appDirectory)?.close(); watches.delete(appDirectory);
+            attach(); request();
+          }
+          return;
+        }
+        if (directory.startsWith('session-stores/')) {
+          const name = filename?.replace(/-(wal|shm)$/,'');
+          if (name === undefined) request();
+          else if (name === 'sessions.db') request(`${directory}/sessions.db`);
           return;
         }
         const name = filename?.replace(/-(wal|shm)$/,'');
