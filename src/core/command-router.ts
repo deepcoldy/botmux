@@ -1,5 +1,6 @@
 import { normalizeDelegatedSlashCommand } from './delegated-slash.js';
 import { isTraeLoginCompleteCommandText } from './trae-login-command.js';
+import { resolveCliName } from '../adapters/cli/registry.js';
 /**
  * 命令路由器 —— 斜杠命令的**分类层**（设计 docs/design/2026-09-11-command-router.md R1 / §5）。
  *
@@ -102,10 +103,25 @@ export function isSessionlessCommandInvocation(cmd: string, content: string): bo
   return !docWatchCommandNeedsSession(content);
 }
 
+/**
+ * `/cli <唯一可解析 CLI>` 在命令处理器里会用用户的显式选择替换入口快照，因此全新
+ * 话题不必先解析入口 Agent（失效模板不得阻断显式选择）。裸 `/cli`、多参数、未知或
+ * 歧义名称只回 usage/错误、不替换快照，必须继续保留入口 Agent。判定与
+ * `command-handler` 的 `/cli` 分支使用同一个 `resolveCliName`。
+ */
+function isExplicitCliSelection(cmd: string, fullText: string): boolean {
+  if (cmd !== '/cli') return false;
+  // parseSlashCommandInvocation returns the whole invocation as `content`;
+  // strip the command prefix to get the argument list, mirroring the handler.
+  const args = fullText.replace(/^\/cli(?:\s+|$)/i, '').trim().split(/\s+/u).filter(Boolean);
+  if (args.length !== 1) return false;
+  return resolveCliName(args[0]!)?.kind === 'cli';
+}
+
 /** Commands that a fresh topic can handle before selecting an Agent. CLI-specific
  * commands still need the prospective CLI to decide between handling and passthrough.
- * `entryAgentIndependent` commands (`/adopt`, `/cli`) bring their own session/CLI
- * decision and must not be blocked by an invalid configured entry template. */
+ * `entryAgentIndependent` commands (`/adopt`) never consume the entry snapshot;
+ * `/cli` only skips it for a confirmed explicit CLI selection. */
 export function isCliIndependentNoSessionCommand(text: string, multilineCommands?: ReadonlySet<string>): boolean {
   const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
   if (!invocation) return false;
@@ -113,6 +129,7 @@ export function isCliIndependentNoSessionCommand(text: string, multilineCommands
   if (!spec || spec.cliId) return false;
   return !!spec.special || !!spec.claimWithoutSessionOnly || spec.sessionPolicy === 'existingOnly'
     || !!spec.entryAgentIndependent
+    || isExplicitCliSelection(invocation.cmd, invocation.content)
     || isSessionlessCommandInvocation(invocation.cmd, invocation.content);
 }
 

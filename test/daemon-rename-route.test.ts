@@ -1497,6 +1497,66 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(activeSessions.size).toBe(0);
   });
 
+  it.each(['new-topic', 'thread'] as const)('preserves the entry Agent for bare `/cli` at %s (no explicit selection)', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'traex' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = `om_r4_bare_cli_${entry}`;
+    const root = entry === 'thread' ? `om_r4_bare_cli_root_${entry}` : undefined;
+    const data = makeMentionOnlyEventData(id, root);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli' });
+    if (entry === 'thread') await handleThreadReply(data, makeCtx(root!, id));
+    else await handleNewTopic(data, makeCtx(id, id));
+    // Bare `/cli` only prints usage; the handler never replaces the snapshot, so
+    // the precreated session must still carry the entry-selected TraeX snapshot.
+    const intent = mocks.createSession.mock.calls.at(-1)?.[5] as
+      { cliLaunchSnapshot?: { cliId?: string } } | undefined;
+    expect(intent?.cliLaunchSnapshot?.cliId).toBe('traex');
+    expect(repliedText()).not.toContain('CLI selected:');
+  });
+
+  it('preserves the entry Agent when `/cli` gets an unresolvable argument', async () => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'traex' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r4_unknown_cli';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli definitely-not-a-real-cli' });
+    await handleNewTopic(data, makeCtx(id, id));
+    const intent = mocks.createSession.mock.calls.at(-1)?.[5] as
+      { cliLaunchSnapshot?: { cliId?: string } } | undefined;
+    expect(intent?.cliLaunchSnapshot?.cliId).toBe('traex');
+    expect(repliedText()).not.toContain('CLI selected:');
+  });
+
+  it('validates a model-bearing bare `/t` header against the entry CLI, not the bot default', async () => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'dsh-tui' as never, allowedUsers: [OWNER],
+      defaultWorkingDir: '/tmp', disableStreamingCard: true,
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'codex' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r4_t_model';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /t /model gpt-5.6-terra' });
+    await handleNewTopic(data, makeCtx(id, id));
+    // The header carries session state (model) and must create the idle-start
+    // Session validated under the entry-selected Codex CLI, not the dsh-tui default.
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    const created = mocks.createSession.mock.results[0]!.value as { modelPin?: { model?: string } };
+    expect(created.modelPin?.model).toBe('gpt-5.6-terra');
+  });
+
   it('serializes pool creation before drawing or persisting a second same-topic binding', async () => {
     mkdirSync(mocks.dataDir, { recursive: true });
     const home = mkdtempSync(join(mocks.dataDir, 'instance-'));

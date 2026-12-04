@@ -30059,12 +30059,21 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       : undefined;
   let cliLaunchSnapshot: Session['cliLaunchSnapshot'];
   if (forceTopic) {
-    // A bare `/t` (empty prompt) is topic setup: its ready-only early returns
-    // below create no Session and must not parse the entry Agent (a deleted
-    // template would otherwise block the setup reply). Real `/t <task>` prompts
-    // resolve here as before; bare headers that do start a Session resolve
-    // lazily on the creation path after the ready-only returns.
-    cliLaunchSnapshot = forceTopic.prompt.trim() ? openingSnapshot(forceTopic.prompt) : undefined;
+    // Only the argument-free bare sentinel (`/t`, `/topic`) is pure setup that
+    // may take a no-Session ready return and must not parse the entry Agent
+    // (a deleted template would block the ready reply). A header carrying a
+    // task prompt, directives (`/model` `/effort` `/repo`), a worktree or a
+    // lifecycle variant (`/th` `/tw`) owns session state: the entry snapshot
+    // must be resolved BEFORE resolveTopicSpec so model/effort capability
+    // validation runs against the entry-selected CLI, not the bot default.
+    // Minimal bare headers that nonetheless create a Session (repo picker)
+    // resolve lazily on the creation path after the ready-only returns.
+    const minimalBareTopic = forceTopic.prompt.trim() === ''
+      && Object.keys(forceTopic.directives).length === 0
+      && forceTopic.worktree === undefined
+      && forceTopic.lifecycle === undefined
+      && forceTopic.title === undefined;
+    cliLaunchSnapshot = minimalBareTopic ? undefined : openingSnapshot(forceTopic.prompt);
     const resolved = await resolveTopicSpec(forceTopic, {
       botCfg: mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot),
       scanDirs: getProjectScanDirsForBot(larkAppId),
