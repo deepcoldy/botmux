@@ -110,6 +110,12 @@ function compactionWorker(relocate: () => Located = () => 'none', movedLive?: ()
     scope[name] = loadWorkerFunction(name, scope);
   }
   const judgeNow = loadWorkerFunction<() => void>('judgeClaudeBridgeTurn', scope);
+  // The real Web terminal controller calls noteWebTerminalInput on every route
+  // (including countHuman=false attach, which now advances the rename-activity
+  // generation). The extracted controller resolves worker free variables through
+  // this harness scope, so the real function must be injected for the attach suites.
+  const noteWebTerminalInput = loadWorkerFunction<(data: string) => void>('noteWebTerminalInput', scope);
+  scope.noteWebTerminalInput = noteWebTerminalInput;
   return {
     scope,
     watch,
@@ -117,7 +123,7 @@ function compactionWorker(relocate: () => Located = () => 'none', movedLive?: ()
     relocateUnreadClaudeTranscript,
     bridgeDrainAndMaybeEmit,
     compactionSignal: loadWorkerFunction<(hookStartedAtMs: number) => void>('handleClaudeCompactionSignal', scope),
-    webInput: loadWorkerFunction<(data: string) => void>('noteWebTerminalInput', scope),
+    webInput: noteWebTerminalInput,
     /** The prompt-ready judgement alone. */
     judgeNow,
     teardown: loadWorkerFunction<() => void>('settleUnreadClaudeTurnLookOnTeardown', scope),

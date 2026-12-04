@@ -49,6 +49,7 @@ function harness(
     STARTUP_BLOCKER_HOLD_MAX_MS: 'startup-blocker-cap',
     // No CLI process had its fd table refused, no transcript bound yet.
     codexBridgeRolloutPath: undefined,
+    cursorHcLaunch: undefined,
     structuredBridgeIs: (id: string) => id === 'traex',
     currentTraexObservedPid: () => 4242,
     currentCodexObservedPid: () => undefined,
@@ -110,6 +111,15 @@ function harness(
 }
 
 describe('worker: expired structured heads', () => {
+  it('directs the user to recovery when the current Cursor hc transcript cannot be attributed', () => {
+    const { scope, prune } = harness([{ turnId: 'om_followup', started: false }]);
+    scope.cursorHcLaunch = { phase: 'retired', backend: scope.backend, generation: scope.cliSpawnGeneration };
+    expect(prune('structured bridge tick')).toBe(true);
+    expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'user_notify', turnId: 'om_followup', message: 'worker.cursor_hc_transcript_unproven',
+    }));
+  });
+
   it('export recovery queues an ambiguous uncollected terminal before retiring the display, and uses the shared emitter for replies', () => {
     const queue = new CodexBridgeQueue();
     const scope = {
