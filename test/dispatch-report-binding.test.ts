@@ -483,6 +483,17 @@ describe('thread-scoped dispatch report binding continuation', () => {
     expect(decision).toEqual({ ok: false, error: 'continuation_thread_unproven' });
   });
 
+  it('counts legacy rows without an explicit scope as thread rivals (missing scope defaults to thread)', () => {
+    // Persisted legacy thread rows predate the optional scope field and are
+    // normalized to 'thread' on the restore path; the rival scan must not
+    // treat their missing scope as "not a thread session".
+    const legacyRival = { ...liveSuccessor, sessionId: 'session-legacy-rival', scope: undefined };
+    const decision = resolveDispatchReportContinuation(input({
+      sessions: [closedOriginal, liveSuccessor, legacyRival],
+    }));
+    expect(decision).toEqual({ ok: false, error: 'continuation_ambiguous' });
+  });
+
   it('leaves chat-scope bindings and bindings with their own authority model to their existing paths', () => {
     const chatScope = createDispatchReportBinding(SECRET, { ...originalBinding().payload, targetScope: 'chat' });
     expect(resolveDispatchReportContinuation(input({ registry: { om_thread_seed: { reportBinding: chatScope } } })))

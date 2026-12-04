@@ -394,7 +394,9 @@ export function resolveDispatchReportContinuation(input: {
     && session.sessionId !== input.caller.sessionId
     && session.larkAppId === binding.targetLarkAppId
     && session.chatId === binding.targetChatId
-    && session.scope === 'thread'
+    // Legacy persisted thread rows omit scope and the restore path treats them
+    // as 'thread'; a missing scope must count as a thread rival, not be ignored.
+    && (session.scope ?? 'thread') === 'thread'
     && session.rootMessageId === threadRoot
     && session.status !== 'closed' && session.status !== 'dormant' && session.status !== undefined);
   if (rivals.length > 0) return { ok: false, error: 'continuation_ambiguous' };

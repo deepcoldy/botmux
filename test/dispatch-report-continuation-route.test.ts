@@ -233,6 +233,22 @@ describe('dispatch report binding continuation route', () => {
     expect(readBytes()).toBe(before);
   });
 
+  it('fails closed when a legacy thread row omits scope and shares the thread', async () => {
+    // Legacy persisted thread rows predate the optional scope field and default
+    // to thread on restore; a live one in the same thread is a rival and must
+    // block the transfer with continuation_ambiguous (R2 P2 regression).
+    const legacyRival = { ...row('session-legacy-rival', 'active'), scope: undefined } as any;
+    replaceSessionRows({
+      [ORIGINAL]: row(ORIGINAL, 'closed'),
+      [SUCCESSOR]: row(SUCCESSOR, 'active'),
+      'session-legacy-rival': legacyRival,
+    });
+    const before = readBytes();
+    const res = await continueBinding({ dispatchRoot: ROOT, apply: true });
+    expect(res).toMatchObject({ status: 409, body: { ok: false, error: 'continuation_ambiguous' } });
+    expect(readBytes()).toBe(before);
+  });
+
   it('fails closed when the signed target was edited in the registry', async () => {
     const seeded = seedRegistry();
     seeded[ROOT].reportBinding.payload.targetSessionId = 'session_forged';
