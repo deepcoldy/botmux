@@ -635,6 +635,7 @@ import {
   antigravitySessionStateDir,
   antigravityTerminalStateName,
   prepareAntigravityTerminalState,
+  syncAntigravityTerminalSharedLinks,
 } from './services/antigravity-acp-state.js';
 import {
   inspectAntigravityAccounts,
@@ -4179,6 +4180,20 @@ let lastSpawnEffectiveCliSessionId: string | undefined;
  * adopt/wrapper/pre-isolation warm-reattach uses the shared store. */
 let antigravityTerminalActiveStateDir: string | undefined;
 
+function resolveEffectiveAntigravityHome(
+  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'env' | 'envPolicy' | 'envUnset' | 'protectedMcpPolicy'> | undefined,
+  perBotEnv?: Readonly<Record<string, string>>,
+): string {
+  if (!cfg) return process.env.HOME ?? homedir();
+  const baseEnv = typeof buildSessionChildEnv === 'function'
+    ? buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy)
+    : process.env;
+  const botEnv = perBotEnv ?? (typeof botInjectedEnv === 'function'
+    ? botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy)
+    : (cfg.env ?? {}));
+  return botEnv.HOME ?? baseEnv.HOME ?? homedir();
+}
+
 function currentAntigravityStateDir(): string | undefined {
   if (
     lastInitConfig?.cliId !== 'antigravity'
@@ -4189,9 +4204,9 @@ function currentAntigravityStateDir(): string | undefined {
     || lastResolvedSandboxMode === 'scratch'
   ) return undefined;
   if (antigravityTerminalActiveStateDir) return antigravityTerminalActiveStateDir;
-  const home = lastInitConfig.env?.HOME;
+  const home = resolveEffectiveAntigravityHome(lastInitConfig);
   const dir = antigravitySessionStateDir(lastInitConfig.sessionId, home);
-  return dir === join(home ?? homedir(), '.gemini', 'antigravity-cli') ? undefined : dir;
+  return dir === join(home, '.gemini', 'antigravity-cli') ? undefined : dir;
 }
 
 function currentAntigravityBrainDir(): string | undefined {
@@ -44051,6 +44066,7 @@ async function spawnCliBody(
   });
   let antigravityStateName: string | undefined;
   let antigravityStateDir: string | undefined;
+  let antigravityStateHome: string | undefined;
   antigravityTerminalActiveStateDir = undefined;
   if (
     effectiveCliId === 'antigravity'
@@ -44060,7 +44076,8 @@ async function spawnCliBody(
     && !isRemoteBackendType(cfg.backendType)
     && !cfg.wrapperCli?.trim()
   ) {
-    const agyHome = perBotInjectEnv.HOME ?? process.env.HOME ?? homedir();
+    const agyHome = resolveEffectiveAntigravityHome(cfg, perBotInjectEnv);
+    antigravityStateHome = agyHome;
     if (willReattachPersistent) {
       const existingDir = antigravitySessionStateDir(cfg.sessionId, agyHome);
       if (existingDir !== join(agyHome, '.gemini', 'antigravity-cli')) {
@@ -44071,8 +44088,17 @@ async function spawnCliBody(
         sessionId: cfg.sessionId,
         nativeSessionId: effectiveResume ? effectiveCliSessionId : undefined,
         forkSourceSessionId: cfg.forkSession === true && effectiveResume ? cfg.forkSourceSessionId : undefined,
+        allowSharedImport: effectiveResume && cfg.allowSharedResumeImport === true,
         home: agyHome,
       });
+      if (cfg.allowSharedResumeImport) {
+        // One-shot `/adopt` resume-import consumed; clear so in-worker /restart
+        // cannot later resurrect stale global history if the isolated DB is lost.
+        cfg.allowSharedResumeImport = false;
+        if (lastInitConfig?.sessionId === cfg.sessionId) {
+          lastInitConfig.allowSharedResumeImport = false;
+        }
+      }
       antigravityStateName = antigravityTerminalStateName(cfg.sessionId);
     }
     antigravityTerminalActiveStateDir = antigravityStateDir;
@@ -46922,6 +46948,12 @@ async function spawnCliBody(
           } else if (reconciled.restored) {
             log(`Antigravity live token restored to active account ${reconciled.activeId}`);
           }
+        }
+        // Re-sync shared links after managed account reconciliation: when the
+        // live oauth token was missing during prepareAntigravityTerminalState and
+        // just restored above, link it before launching agy.
+        if (antigravityStateDir) {
+          syncAntigravityTerminalSharedLinks(antigravityStateDir, effectiveChildEnv.HOME ?? antigravityStateHome ?? homedir());
         }
       }
     }

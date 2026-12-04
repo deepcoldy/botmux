@@ -8955,6 +8955,7 @@ export async function startResumeImportSession(
     current.session.title = target.title || `Import: ${project}`;
     current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
     current.session.projectImportSource = 'resume_import';
+    current.session.pendingSharedResumeImport = target.cliSessionId;
     markProjectImportPending(current.session);
     // Resume sandbox decision is left to forkWorker (resume=true → not
     // sandboxed, matching restore semantics). Mark history so this is a resume.

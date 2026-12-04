@@ -7,6 +7,7 @@ import {
   antigravityTerminalStateDir,
   antigravityTerminalStateName,
   prepareAntigravityTerminalState,
+  syncAntigravityTerminalSharedLinks,
 } from '../src/services/antigravity-acp-state.js';
 import { antigravityBridgeSpec, createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
 import { readLiveCliAutoTitle } from '../src/core/cli-auto-title.js';
@@ -247,6 +248,68 @@ describe('Antigravity terminal topic state isolation', () => {
       },
     }, 'isolated submit ok');
     expect(result).toMatchObject({ submitted: true });
+  });
+
+  it('allows explicit /adopt shared import into an already-isolated topic while keeping ordinary DB loss fail-closed', () => {
+    const { home, shared } = fixture();
+    // Topic was already initialized once, so .store-ready exists.
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'adopted-topic' });
+    expect(existsSync(join(root, '.store-ready'))).toBe(true);
+
+    // External conversation lives in the shared store alongside an unrelated sibling.
+    const externalDb = createConversation(join(shared, 'conversations', 'external-conv.db'), 'external-step-1');
+    try {
+      externalDb.exec("INSERT INTO steps VALUES ('external-wal-step-2')");
+      writeFileSync(join(shared, 'conversations', 'unrelated.db'), 'foreign');
+      const externalBrain = join(shared, 'brain', 'external-conv', '.system_generated', 'logs');
+      mkdirSync(externalBrain, { recursive: true });
+      writeFileSync(join(externalBrain, 'transcript_full.jsonl'), 'external-transcript\n');
+
+      // Without allowSharedImport, importing into an already-isolated store fails closed.
+      expect(() => prepareAntigravityTerminalState({
+        home, sessionId: 'adopted-topic', nativeSessionId: 'external-conv',
+      })).toThrow(/stale global history/);
+
+      // With one-shot allowSharedImport (explicit /adopt), exact DB + brain migrate cleanly.
+      prepareAntigravityTerminalState({
+        home, sessionId: 'adopted-topic', nativeSessionId: 'external-conv', allowSharedImport: true,
+      });
+      expect(readdirSync(join(root, 'conversations'))).toEqual(['external-conv.db']);
+      const imported = openDatabaseSyncOrThrow(join(root, 'conversations', 'external-conv.db'));
+      try {
+        expect(imported.prepare('SELECT text FROM steps').all()).toEqual([
+          { text: 'external-step-1' },
+          { text: 'external-wal-step-2' },
+        ]);
+      } finally { imported.close(); }
+      expect(readFileSync(join(root, 'brain', 'external-conv', '.system_generated', 'logs', 'transcript_full.jsonl'), 'utf8'))
+        .toBe('external-transcript\n');
+
+      // Once allowSharedImport is cleared, losing the isolated DB still fails closed.
+      rmSync(join(root, 'conversations', 'external-conv.db'));
+      expect(() => prepareAntigravityTerminalState({
+        home, sessionId: 'adopted-topic', nativeSessionId: 'external-conv',
+      })).toThrow(/stale global history/);
+    } finally { externalDb.close(); }
+  });
+
+  it('idempotently links shared oauth token restored after initial terminal store preparation', () => {
+    const { home, shared } = fixture();
+    // Shared live oauth token is absent when prepareAntigravityTerminalState runs.
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'pool-topic' });
+    expect(existsSync(join(root, 'antigravity-oauth-token'))).toBe(false);
+
+    // Managed account pool later restores the live token to the shared dir.
+    writeFileSync(join(shared, 'antigravity-oauth-token'), 'restored-active-token');
+    syncAntigravityTerminalSharedLinks(root, home);
+
+    const linkPath = join(root, 'antigravity-oauth-token');
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(isAbsolute(readlinkSync(linkPath))).toBe(false);
+    expect(readFileSync(linkPath, 'utf8')).toBe('restored-active-token');
+    // Calling again is a safe no-op (no EEXIST).
+    syncAntigravityTerminalSharedLinks(root, home);
+    expect(readFileSync(linkPath, 'utf8')).toBe('restored-active-token');
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {

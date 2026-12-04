@@ -182,6 +182,7 @@ function applyFreshCliLaunch(ds: DaemonSession, snapshot: SessionCliLaunchSnapsh
   s.cliLaunchSnapshot = snapshot;
   s.cliSessionId = undefined;
   s.pendingForkSession = undefined;
+  s.pendingSharedResumeImport = undefined;
   s.cliConfigDir = undefined;
   s.codexModelSelection = undefined;
   s.traexAutoModelRuntime = undefined;
@@ -228,7 +229,7 @@ type SwitchOutcome = 'switched' | 'declined' | 'gone' | 'failed';
 const SWITCHED_SESSION_FIELDS = [
   'cliId', 'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode', 'agentFrozen',
   'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'serviceTier', 'quotaFallback', 'cliSessionId',
-  'pendingForkSession', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
+  'pendingForkSession', 'pendingSharedResumeImport', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
   'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
 ] as const satisfies readonly (keyof Session)[];
 

@@ -223,16 +223,26 @@ export function prepareAntigravityAcpState(input: {
   return ready();
 }
 
+/** Idempotently link any newly created/restored shared auth/settings/onboarding
+ * files into an already-prepared isolated terminal state store (e.g. after
+ * managed multi-account reconciliation restores a missing live oauth token). */
+export function syncAntigravityTerminalSharedLinks(root: string, home = homedir()): void {
+  const shared = join(home, '.gemini', 'antigravity-cli');
+  linkSharedAntigravityFiles(shared, root, true);
+}
+
 /** Prepare a topic-isolated state store for native terminal Antigravity TUI
  * (`agy --app_data_dir`). Keeps restart-resumption DBs, history.jsonl, brain
  * transcripts and presence locks private per topic so another topic's active
  * conversation or timer can never be resumed into this topic's BOTMUX_SESSION_ID.
- * On first cold resume of a pre-isolation topic (or `/fork` from a parent topic),
- * imports only that exact conversation DB (including committed WAL) and brain. */
+ * On first cold resume of a pre-isolation topic, `/fork` from a parent topic,
+ * or explicit `/adopt` resume-import (`allowSharedImport`), imports only that
+ * exact conversation DB (including committed WAL) and brain. */
 export function prepareAntigravityTerminalState(input: {
   sessionId: string;
   nativeSessionId?: string;
   forkSourceSessionId?: string;
+  allowSharedImport?: boolean;
   home?: string;
 }): string {
   const home = input.home ?? homedir();
@@ -249,7 +259,7 @@ export function prepareAntigravityTerminalState(input: {
   if (!SAFE_ID.test(id)) throw new Error('Invalid Antigravity native session identity');
   const target = join(root, 'conversations', `${id}.db`);
   if (existsSync(target)) return ready();
-  if (!input.forkSourceSessionId && existsSync(join(root, '.store-ready'))) {
+  if (!input.forkSourceSessionId && !input.allowSharedImport && existsSync(join(root, '.store-ready'))) {
     throw new Error('Antigravity isolated conversation is unavailable; refusing to restore stale global history');
   }
   const sourceRoot = input.forkSourceSessionId

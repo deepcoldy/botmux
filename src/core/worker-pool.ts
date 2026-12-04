@@ -25499,6 +25499,9 @@ function forkWorkerPrepared(
     ...(ds.session.pendingForkSession === true && ds.session.forkedFrom
       ? { forkSourceSessionId: ds.session.forkedFrom }
       : {}),
+    ...(resume && ds.session.pendingSharedResumeImport && ds.session.pendingSharedResumeImport === ds.session.cliSessionId
+      ? { allowSharedResumeImport: true }
+      : {}),
     cliSessionId: ds.session.cliSessionId,
     ownerOpenId: ds.ownerOpenId,
     webPort: ds.session.webPort,
@@ -29259,6 +29262,10 @@ function setupWorkerHandlers(
         // 绝不落盘（含凭证）；warm reattach 时 worker 不重算，故为空——这是有意的
         // （reattach 不代表本次新算命令真的执行了）。worker 每次 ready 会重报。
         ds.spawnCommand = msg.spawnCommand;
+        if (ds.session.pendingSharedResumeImport) {
+          ds.session.pendingSharedResumeImport = undefined;
+          if (ds.initConfig) ds.initConfig.allowSharedResumeImport = false;
+        }
         sessionStore.updateSession(ds.session);
         const readOnlyUrl = liveReadableTerminalUrlFor(ds);
         if (readOnlyUrl) {
@@ -30382,6 +30389,10 @@ function setupWorkerHandlers(
           if (ds.session.pendingForkSession) {
             ds.session.pendingForkSession = undefined;
             if (ds.initConfig) ds.initConfig.forkSession = false;
+          }
+          if (ds.session.pendingSharedResumeImport) {
+            ds.session.pendingSharedResumeImport = undefined;
+            if (ds.initConfig) ds.initConfig.allowSharedResumeImport = false;
           }
           if (ds.adoptedFrom) ds.adoptedFrom.sessionId = msg.cliSessionId;
           if (ds.session.adoptedFrom) ds.session.adoptedFrom.sessionId = msg.cliSessionId;

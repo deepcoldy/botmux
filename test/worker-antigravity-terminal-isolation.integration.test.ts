@@ -4,7 +4,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { antigravityTerminalStateDir } from '../src/services/antigravity-acp-state.js';
+import { antigravityTerminalStateDir, prepareAntigravityTerminalState } from '../src/services/antigravity-acp-state.js';
+import { saveAntigravityAccount } from '../src/services/antigravity-accounts.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { spawnNodeTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
@@ -73,7 +74,15 @@ const sessionId = process.env.BOTMUX_SESSION_ID || 'unknown';
 const stateDir = path.join(${JSON.stringify(root)}, '.gemini', appDataDir || 'antigravity-cli');
 const convDir = path.join(stateDir, 'conversations');
 fs.mkdirSync(convDir, { recursive: true });
-fs.appendFileSync(${JSON.stringify(opts.launchLog)}, JSON.stringify({ sessionId, appDataDir: appDataDir || null, resumedCid: resumedCid || null }) + '\\n');
+fs.appendFileSync(${JSON.stringify(opts.launchLog)}, JSON.stringify({
+  sessionId,
+  appDataDir: appDataDir || null,
+  resumedCid: resumedCid || null,
+  isolatedTokenVisible: fs.existsSync(path.join(stateDir, 'antigravity-oauth-token')),
+  isolatedToken: fs.existsSync(path.join(stateDir, 'antigravity-oauth-token'))
+    ? fs.readFileSync(path.join(stateDir, 'antigravity-oauth-token'), 'utf8')
+    : null,
+}) + '\\n');
 
 // Mimic agy server.go:5311 startup restart-resumption: any *.running marker in
 // THIS process's appDataDir/conversations/ gets resumed under THIS process's BOTMUX_SESSION_ID.
@@ -135,6 +144,8 @@ function spawnWorker(root: string, fakeCli: string, opts: {
   turnId: string;
   resume?: boolean;
   cliSessionId?: string;
+  allowSharedResumeImport?: boolean;
+  extraEnv?: Record<string, string>;
 }) {
   const dataDir = join(root, 'data');
   mkdirSync(dataDir, { recursive: true });
@@ -150,6 +161,7 @@ function spawnWorker(root: string, fakeCli: string, opts: {
       BOTMUX_TIME_SCALE: '0.05',
       LARK_APP_ID: 'app_test',
       LARK_APP_SECRET: 'secret',
+      ...opts.extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
@@ -169,6 +181,7 @@ function spawnWorker(root: string, fakeCli: string, opts: {
     promptInjection: 'none',
     resume: opts.resume ?? false,
     ...(opts.cliSessionId ? { cliSessionId: opts.cliSessionId } : {}),
+    ...(opts.allowSharedResumeImport ? { allowSharedResumeImport: true } : {}),
     prompt: opts.prompt,
     turnId: opts.turnId,
     larkAppId: 'app_test',
@@ -218,7 +231,9 @@ describe('worker Antigravity default terminal state isolation', () => {
     // Zero cross-topic resumption!
     expect(existsSync(leakLog)).toBe(false);
     const launches = readFileSync(launchLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    expect(launches).toEqual([
+    expect(launches.map(({ sessionId, appDataDir, resumedCid }: Record<string, unknown>) => ({
+      sessionId, appDataDir, resumedCid,
+    }))).toEqual([
       { sessionId: topicA, appDataDir: `antigravity-cli/botmux-terminal/${topicA}`, resumedCid: null },
       { sessionId: topicB, appDataDir: `antigravity-cli/botmux-terminal/${topicB}`, resumedCid: null },
     ]);
@@ -292,5 +307,79 @@ describe('worker Antigravity default terminal state isolation', () => {
       w2.logs,
     );
     expect(existsSync(join(isolatedDir, 'conversations', `${legacyCid}.db`))).toBe(false);
+  }, 60_000);
+
+  it('re-links restored live oauth token from managed account vault and honors one-shot /adopt shared import', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-agy-term-p2-'));
+    roots.add(root);
+    // worker.ts resolves configuredBotmuxHome = dirname(SESSION_DATA_DIR) = root.
+    const shared = join(root, '.gemini', 'antigravity-cli');
+    mkdirSync(join(shared, 'conversations'), { recursive: true });
+
+    // Seed a managed account vault, then remove the live shared token before spawn
+    // so only reconcileAntigravitySpawnAccount can restore it.
+    const liveTokenPath = join(shared, 'antigravity-oauth-token');
+    const tokenPayload = JSON.stringify({
+      token: {
+        access_token: 'restored-vault-access',
+        token_type: 'Bearer',
+        refresh_token: 'restored-vault-refresh',
+        expiry: '2099-01-01T00:00:00Z',
+        expires_in: 3599,
+      },
+      auth_method: 'consumer',
+      id_token_email: 'pool@example.com',
+    });
+    writeFileSync(liveTokenPath, tokenPayload, { mode: 0o600 });
+    saveAntigravityAccount('pool-primary', { homeDir: root, botmuxConfigDir: root, activate: true });
+    rmSync(liveTokenPath);
+    expect(existsSync(liveTokenPath)).toBe(false);
+
+    // Pre-initialize topic store (.store-ready exists) and seed an external shared conversation for /adopt.
+    const topicId = `adopt-pool-${randomUUID()}`;
+    const isolatedDir = prepareAntigravityTerminalState({ home: root, sessionId: topicId });
+    expect(existsSync(join(isolatedDir, '.store-ready'))).toBe(true);
+    expect(existsSync(join(isolatedDir, 'antigravity-oauth-token'))).toBe(false);
+
+    const adoptCid = 'eeeeeeee-5555-4555-8555-555555555555';
+    const adoptDb = openDatabaseSyncOrThrow(join(shared, 'conversations', `${adoptCid}.db`));
+    try {
+      adoptDb.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps (text TEXT); INSERT INTO steps VALUES ('adopted-step')");
+    } finally { adoptDb.close(); }
+
+    const leakLog = join(root, 'leaks.jsonl');
+    const launchLog = join(root, 'launches.jsonl');
+    const pidFile = join(root, 'cli.pids');
+    pidFiles.add(pidFile);
+    const fakeCli = createFakeAgy(root, { leakLog, launchLog, pidFile, nativeIdsBySession: {} });
+
+    const worker = spawnWorker(root, fakeCli, {
+      sessionId: topicId,
+      resume: true,
+      cliSessionId: adoptCid,
+      allowSharedResumeImport: true,
+      prompt: 'TURN_AFTER_ADOPT',
+      turnId: 'om_adopt_1',
+    });
+    await waitFor(
+      () => worker.messages.some(m => m.type === 'final_output' && m.content.includes(`reply-from-${topicId}:TURN_AFTER_ADOPT`)),
+      worker.logs,
+    );
+
+    // P2-2: live token restored by reconcileAntigravitySpawnAccount is visible inside the isolated dir before launch.
+    const launches = readFileSync(launchLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(launches[0].isolatedTokenVisible).toBe(true);
+    expect(launches[0].isolatedToken).toContain('restored-vault-access');
+
+    // P2-1: one-shot allowSharedResumeImport was consumed; deleting the isolated DB and doing an in-worker restart fails closed.
+    rmSync(join(isolatedDir, 'conversations', `${adoptCid}.db`));
+    worker.child.send({ type: 'restart', attemptId: 'post-adopt-restart' } satisfies DaemonToWorker);
+    await waitFor(
+      () => worker.messages.some(m =>
+        (m.type === 'restart_result' && m.attemptId === 'post-adopt-restart' && m.status === 'failed' && /stale global history/.test(m.error ?? ''))
+        || (m.type === 'error' && /stale global history/.test(m.message))),
+      worker.logs,
+    );
+    expect(existsSync(join(isolatedDir, 'conversations', `${adoptCid}.db`))).toBe(false);
   }, 60_000);
 });
