@@ -1596,7 +1596,11 @@ describe('launch provenance', () => {
     return { root, releaseA, releaseB, entry, select, snapshot, running, spawnEntry };
   }
 
-  function versionedSnapshotDs(fixture: Awaited<ReturnType<typeof versionedSnapshotUpgrade>>) {
+  // Models the NEW-shape per-session attestation: the worker recorded the
+  // session's own configured entry (`<install>/current/traex`), its spawn
+  // identity and the exact snapshot object exec'd, so observation takes the
+  // preferred launched-from-entry path (not pure-legacy provenance/reattach).
+  function versionedPreferredDs(fixture: Awaited<ReturnType<typeof versionedSnapshotUpgrade>>) {
     return makeDs({
       lastScreenStatus: 'working',
       initConfig: { type: 'init', cliId: 'traex', backendType: 'tmux' } as DaemonSession['initConfig'],
@@ -1611,10 +1615,10 @@ describe('launch provenance', () => {
     });
   }
 
-  it('reclaims every managed legacy snapshot after current switches and the old release is removed', async () => {
+  it('reclaims every managed snapshot session through its per-session current entry after upgrade and old release removal', async () => {
     const fixture = await versionedSnapshotUpgrade();
     rmSync(fixture.releaseA, { recursive: true });
-    const sessions = Array.from({ length: 6 }, () => versionedSnapshotDs(fixture));
+    const sessions = Array.from({ length: 6 }, () => versionedPreferredDs(fixture));
     expect(sweepTraexInstallChanges(sessions, { cliId: 'traex' }, 1_000)).toBe(6);
     for (const ds of sessions) {
       const worker = ds.worker as any;
@@ -1626,9 +1630,9 @@ describe('launch provenance', () => {
     }
   });
 
-  it('detects a current switch even while the old source release remains on disk', async () => {
+  it('cancels a per-session current-entry claim when the entry reverts to the spawn release', async () => {
     const fixture = await versionedSnapshotUpgrade();
-    const ds = versionedSnapshotDs(fixture);
+    const ds = versionedPreferredDs(fixture);
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(1);
     fixture.select(fixture.releaseA);
     ds.lastScreenStatus = 'idle';
@@ -1657,9 +1661,9 @@ describe('launch provenance', () => {
     expect(ds.pendingSuspendReason).toBeUndefined();
   });
 
-  it('keeps the claim pending when current disappears before the worker becomes idle', async () => {
+  it('keeps the per-session claim pending when its current entry becomes unresolvable before idle', async () => {
     const fixture = await versionedSnapshotUpgrade();
-    const ds = versionedSnapshotDs(fixture);
+    const ds = versionedPreferredDs(fixture);
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(1);
     unlinkSync(join(fixture.root, 'current'));
     ds.lastScreenStatus = 'idle';
