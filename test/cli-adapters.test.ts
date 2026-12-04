@@ -197,11 +197,12 @@ describe('Codex zero injection isolation', () => {
   });
 });
 
-// The full local-address rule rides the Botmux system prompt only for a bot that
-// turned on BotConfig.hideLocalAddresses; the worker hands the flag to every
-// adapter that builds that prompt.
-describe('local-address rule in adapter-built system prompts', () => {
-  const rule = t('ai.routing.no_local_addresses', undefined, 'zh');
+// The local-address rule is no longer injected into adapter system prompts
+// (removed by maintainer decision; the deterministic output policy handles
+// address rewriting). Every self-built adapter's routing block stays present
+// but must be free of the old rule copy.
+describe('local-address rule absent from adapter-built system prompts', () => {
+  const ruleFragment = '无法访问开发机文件或本机服务';
   const adapters = [
     ['claude-code', () => createClaudeCodeAdapter()],
     ['genius', () => createGeniusAdapter('/bin/genius')],
@@ -209,16 +210,14 @@ describe('local-address rule in adapter-built system prompts', () => {
     ['pi', () => createPiAdapter('/bin/pi', () => '/tmp/boundary.js')],
     ['oh-my-pi', () => createOhMyPiAdapter('/bin/omp', () => '/tmp/boundary.js')],
   ] as const;
-  it.each(adapters.flatMap(([name, create]) => [true, false, undefined].map(on => [name, create, on] as const)))(
-    '%s carries the rule when hideLocalAddresses=%s', (_name, create, hideLocalAddresses) => {
-      const env: Record<string, string> = {};
-      const args = create().buildArgs({ sessionId: 'sess-local-rule', resume: false, locale: 'zh', botName: 'B',
-        botOpenId: 'ou_b', env, ...(hideLocalAddresses === undefined ? {} : { hideLocalAddresses }) });
-      const prompt = [...args, ...Object.values(env)].join('\n');
-      expect(prompt).toContain('<botmux_routing>');
-      if (hideLocalAddresses) expect(prompt).toContain(rule);
-      else expect(prompt).not.toContain(rule);
-    });
+  it.each(adapters)('%s keeps the routing block and drops the local-address rule', (_name, create) => {
+    const env: Record<string, string> = {};
+    const args = create().buildArgs({ sessionId: 'sess-local-rule', resume: false, locale: 'zh', botName: 'B',
+      botOpenId: 'ou_b', env });
+    const prompt = [...args, ...Object.values(env)].join('\n');
+    expect(prompt).toContain('<botmux_routing>');
+    expect(prompt).not.toContain(ruleFragment);
+  });
 });
 
 describe('zero injection with structured final reply adapters', () => {
@@ -402,19 +401,31 @@ describe('claude-code buildArgs', () => {
     const idx = args.indexOf('--append-system-prompt');
     expect(idx).toBeGreaterThanOrEqual(0);
     const prompt = args[idx + 1];
+    expect(prompt).toContain("botmux send '消息'");
+    expect(prompt).not.toContain('botmux send "消息"');
     expect(prompt).toContain("botmux send <<'EOF'");
     expect(prompt).toContain('第一行');
     expect(prompt).toContain('第二行');
+    expect(prompt).toContain('反引号');
+    expect(prompt).toContain('botmux send "..."');
+    expect(prompt).toContain('命令替换');
     expect(prompt).toContain('botmux send "第一行\\n第二行"');
     expect(prompt).toContain('字面量');
     expect(prompt).toContain('JSON.stringify');
     expect(prompt).toContain('--content-file');
   });
 
-  it('keeps English system and inline shell hints aligned on raw multiline input', () => {
+  it('keeps English system and inline shell hints aligned on raw multiline input and shell quoting', () => {
     const systemPrompt = buildBotmuxSystemPromptText({ locale: 'en' });
     const shellHints = buildBotmuxShellHints('en').join('\n');
+    expect(systemPrompt).toContain("botmux send 'message'");
+    expect(systemPrompt).not.toContain('botmux send "message"');
+    expect(shellHints).toContain("botmux send 'your message'");
+    expect(shellHints).not.toContain('botmux send "your message"');
     for (const prompt of [systemPrompt, shellHints]) {
+      expect(prompt).toContain('backticks');
+      expect(prompt).toContain('botmux send "..."');
+      expect(prompt).toContain('command substitution');
       expect(prompt).toContain('JSON.stringify');
       expect(prompt).toContain('JSON-escaped text as a positional argument');
       expect(prompt).toContain('literal `\\n` back into newlines');
@@ -849,6 +860,24 @@ describe('coco buildArgs', () => {
     expect(args).not.toContain('--session-id');
   });
 
+  it('resumes the recorded native conversation from the worker and the local command', () => {
+    const nativeId = '11111111-1111-4111-8111-111111111111';
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: true, resumeSessionId: nativeId }).slice(0, 2))
+      .toEqual(['--resume', nativeId]);
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-3', cliSessionId: nativeId }))
+      .toBe(`coco --resume ${nativeId}`);
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: false, resumeSessionId: nativeId }).slice(0, 2))
+      .toEqual(['--session-id', 'sess-3']);
+  });
+
+  it('uses the original session ID when a stored value is not a session name', () => {
+    const value = 'another/session';
+    expect(adapter.buildArgs({ sessionId: 'sess-3', resume: true, resumeSessionId: value }).slice(0, 2))
+      .toEqual(['--resume', 'sess-3']);
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-3', cliSessionId: value }))
+      .toBe('coco --resume sess-3');
+  });
+
   it('disallows plan mode tools', () => {
     const args = adapter.buildArgs({ sessionId: 's', resume: false });
     // CoCo uses repeated --disallowed-tool flags
@@ -1009,7 +1038,8 @@ describe('codex buildArgs', () => {
     expect(args).toEqual([
       ...(flag ? ['--dangerously-bypass-hook-trust'] : []),
       '--remote', 'ws://127.0.0.1:9932', 'resume', '--no-alt-screen',
-      '-c', 'check_for_update_on_startup=false', 'thread-xyz',
+      '-c', 'check_for_update_on_startup=false',
+      '-c', 'tui.prompt_suggestions=false', 'thread-xyz',
     ]);
   });
 
@@ -1367,7 +1397,7 @@ describe('codex-app buildArgs', () => {
     expect(quiet).toEqual([...normal, '--strict-resume']);
   });
 
-  it('canonicalizes a symlinked codex so --codex-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked codex entry so --codex-bin and sandbox exec paths stay identical', () => {
     // Regression, same class as the dsh case below: `codex` on PATH is commonly a
     // symlink CHAIN — measured on the dev box, ~/.local/bin/codex →
     // …/standalone/current/bin/codex → …/releases/<version>/bin/codex, where the
@@ -1401,10 +1431,13 @@ describe('codex-app buildArgs', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const binIdx = args.indexOf('--codex-bin');
       expect(binIdx).toBeGreaterThanOrEqual(0);
-      expect(args[binIdx + 1]).toBe(canonicalReal);
-      // Must equal the argv exactly — the sandbox authorizes from THIS list while
-      // the runner spawns the argv; any divergence is the bug.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
+      // and handed to executableLinks for topology reconstruction; the worker
+      // canonicalizes this same list for the sandbox grants.
+      expect(args[binIdx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      // The argv and the declared exec entry stay identical.
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1459,6 +1492,15 @@ describe('mira buildArgs', () => {
 describe('dsh buildArgs (runner model)', () => {
   const adapter = createDshAdapter('/opt/dsh/bin/dsh');
   const originalBridgeFlag = process.env.BOTMUX_DSH_ASK_BRIDGE;
+
+  it('forwards exact resume identity and keeps fresh launches distinct', () => {
+    const resumed = adapter.buildArgs({ sessionId: 'topic-a', resume: true, resumeSessionId: 'session-native-a' });
+    expect(resumed).toContain('--resume');
+    expect(resumed[resumed.indexOf('--resume-session-id') + 1]).toBe('session-native-a');
+    const fresh = adapter.buildArgs({ sessionId: 'topic-b', resume: false, resumeSessionId: 'stale-id' });
+    expect(fresh).not.toContain('--resume');
+    expect(fresh).not.toContain('stale-id');
+  });
 
   beforeEach(() => {
     process.env.BOTMUX_DSH_ASK_BRIDGE = '0';
@@ -1596,12 +1638,13 @@ describe('dsh buildArgs (runner model)', () => {
     expect(adapter.modelChoices).toEqual(['deepseek-v4-flash', 'deepseek-v4-pro']);
   });
 
-  it('canonicalizes a symlinked bin so --dsh-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked dsh entry so --dsh-bin and sandbox exec paths stay identical', () => {
     // Regression: a symlink-installed dsh (e.g. ~/.local/bin →
     // SDK package dir) plus a symlinked HOME made the runner spawn the raw
     // symlink path, which the file sandbox never exposes (it authorizes only
     // dirname(realpath(bin))) → `spawn ... ENOENT` crash-loop under sandbox=true.
-    // Both --dsh-bin and sandboxExtraExecPaths() must resolve to the real target.
+    // PR #4544 keeps the named entry for spawn + link topology; the worker
+    // canonicalizes the same list for the sandbox grants.
     const root = mkdtempSync(join(tmpdir(), 'dsh-symlink-'));
     try {
       const realDir = join(root, 'opt', 'runtime');
@@ -1619,8 +1662,11 @@ describe('dsh buildArgs (runner model)', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const binIdx = args.indexOf('--dsh-bin');
       expect(binIdx).toBeGreaterThanOrEqual(0);
-      expect(args[binIdx + 1]).toBe(canonicalReal);
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): keep the named symlink entry for
+      // spawn + link reconstruction; the worker canonicalizes for sandbox grants.
+      expect(args[binIdx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1968,6 +2014,8 @@ describe('mir buildArgs (runner model)', () => {
     expect(args).toContain('ou_x');
     expect(args).toContain('--locale');
     expect(args).toContain('zh');
+    expect(args).not.toContain('--no-transport');
+    expect(adapter.buildArgs({ sessionId: 's', resume: false, noTransport: true })).toContain('--no-transport');
   });
 
   it('ignores model (mircli model is a global file, not a flag)', () => {
@@ -1989,14 +2037,12 @@ describe('mir buildArgs (runner model)', () => {
     expect(args).not.toContain('--mircli-bin');
   });
 
-  it('canonicalizes a symlinked mircli so --mircli-bin matches the sandbox-authorized path', () => {
+  it('retains a symlinked mircli entry so --mircli-bin and sandbox exec paths stay identical', () => {
     // Same defect class as codex-app above and dsh below: mir-runner.ts spawns
     // `this.mircliBin || MIRCLI_BIN || 'mircli'` verbatim, while the file sandbox
     // authorizes only dirname(realpath(bin)) (worker.ts `execDirs`) → a raw
-    // symlink path ENOENTs inside the sandbox.
-    //
-    // mir's gap used to be the WIDEST of the three: before this it declared no
-    // sandboxExtraExecPaths at all, so the second-stage binary was never exposed.
+    // symlink path ENOENTs inside the sandbox. PR #4544 keeps the named entry
+    // for spawn + executableLinks topology; grants canonicalize downstream.
     const root = mkdtempSync(join(tmpdir(), 'mircli-symlink-'));
     try {
       const realDir = join(root, 'releases', '2.0.0', 'bin');
@@ -2020,10 +2066,12 @@ describe('mir buildArgs (runner model)', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const idx = args.indexOf('--mircli-bin');
       expect(idx).toBeGreaterThanOrEqual(0);
-      expect(args[idx + 1]).toBe(canonicalReal);
-      // The sandbox authorizes from this list while the runner spawns the argv —
-      // any divergence between the two IS the bug.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
+      // and used for link topology; the worker canonicalizes for sandbox grants.
+      expect(args[idx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      // The argv and the declared exec entry stay identical.
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -2162,10 +2210,10 @@ describe('cursor buildArgs', () => {
 
   it('delivers the opening prompt through argv and enables post-ready type-ahead', () => {
     expect(adapter.passesInitialPromptViaArgs).toBe(true);
-    // The positional prompt historically counted toward the inline launch
-    // budget; 8192 matches OpenCode and is retained so short turns stay on
-    // argv while longer ones defer until readyPattern.
-    expect(adapter.maxInitialPromptArgBytes).toBe(8192);
+    // Lark-sized opening prompts (10–19 KB) stay on argv; the budget itself
+    // is covered in initial-prompt-arg-limit.test.ts. Longer ones defer until
+    // readyPattern.
+    expect(adapter.maxInitialPromptArgBytes).toBeGreaterThan(19_000);
     expect(adapter.readyPattern?.test('  → Plan, search, build anything')).toBe(true);
     expect(adapter.deferFirstPromptTimeoutUntilReady).toBe(true);
     expect(adapter.supportsTypeAhead).toBe(true);
@@ -2417,6 +2465,34 @@ describe('opencode buildArgs', () => {
   it('omits --auto when disableCliBypass is set even on a new version', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '1.19.1', disableCliBypass: true });
     expect(args).toEqual([]);
+  });
+
+  it('only reports a known unsupported version on the current launch', () => {
+    const launch = { sessionId: 'sess-6', resume: false };
+    for (const opts of [{ cliVersion: 'unknown' }, {}, { cliVersion: '1.17.11', disableCliBypass: true }, { cliVersion: '1.17.12' }]) {
+      adapter.buildArgs({ ...launch, cliVersion: '1.17.11' });
+      expect(adapter.launchNotice?.()).toEqual({
+        kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.11', minVersion: '1.17.12',
+      });
+      adapter.buildArgs({ ...launch, ...opts });
+      expect(adapter.launchNotice?.()).toBeUndefined();
+    }
+  });
+
+  it('resolves a gated option only on a launch that actually injects it', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false, cliVersion: '1.17.12' });
+    expect(args).toContain('--auto');
+    expect(adapter.launchResolution?.()).toEqual({
+      kind: 'opencode_auto_needs_newer_cli', flag: '--auto', version: '1.17.12',
+    });
+    for (const opts of [
+      { cliVersion: 'unknown' }, {},
+      { cliVersion: '1.17.11' },
+      { cliVersion: '1.17.12', disableCliBypass: true },
+    ]) {
+      adapter.buildArgs({ sessionId: 'sess-6', resume: false, ...opts });
+      expect(adapter.launchResolution?.()).toBeUndefined();
+    }
   });
 
   it('mimo (same adapter family) never gets --auto: it has no such flag', () => {
@@ -4254,6 +4330,23 @@ describe('traex automation trust flags', () => {
   it('omits the reasoning effort launch config when none is configured', () => {
     const args = createTraexAdapter('/bin/traex').buildArgs({ sessionId: 'traex-effort', resume: false });
     expect(args.join(' ')).not.toContain('model_reasoning_effort');
+  });
+
+  it('disables TRAE prompt suggestions for every botmux-owned launch', () => {
+    for (const args of [
+      createTraexAdapter('/bin/traex').buildArgs({ sessionId: 'traex-suggest', resume: false }),
+      createTraexAdapter('/bin/traex').buildArgs({
+        sessionId: 'traex-suggest', resume: true, resumeSessionId: 'native-session',
+      }),
+      createTraexAdapter('/bin/traex').buildArgs({
+        sessionId: 'traex-suggest', resume: true,
+        remoteWsUrl: 'ws://127.0.0.1:9932', remoteThreadId: 'thread-xyz',
+      }),
+    ]) {
+      const idx = args.indexOf('tui.prompt_suggestions=false');
+      expect(idx).toBeGreaterThan(0);
+      expect(args[idx - 1]).toBe('-c');
+    }
   });
 
   it('bypasses both permission and hook-review gates for automation when the hook-trust toggle is on', () => {

@@ -23,6 +23,7 @@ export function enqueueDurableLarkFinalOutput(input: {
   message: DurableOutboxMessage;
   intervalMs?: number;
   signal?: AbortSignal;
+  onPhase?: (phase: 'admitted' | 'enqueued') => void;
 }): Promise<DurableLarkSessionOutputResult> {
   const finishDrain = beginFinalOutputDelivery(input.daemonSession);
   return enqueueDurableLarkSessionOutput({
@@ -33,6 +34,7 @@ export function enqueueDurableLarkFinalOutput(input: {
     message: input.message,
     ...(input.intervalMs === undefined ? {} : { intervalMs: input.intervalMs }),
     ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.onPhase ? { onPhase: input.onPhase } : {}),
   }).then(result => {
     if (result.kind !== 'accepted') {
       finishDrain();

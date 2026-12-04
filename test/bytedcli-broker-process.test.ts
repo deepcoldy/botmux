@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { bytedcliMinimalEnv, discoverBytedcliTrustedCli, runBoundedBytedcliChild } from '../src/core/bytedcli-broker-process.js';
+import { bytedcliMinimalEnv, discoverBytedcliTrustedCli, reuseBytedcliTrustedCli, runBoundedBytedcliChild } from '../src/core/bytedcli-broker-process.js';
 import { tsEvalArgs, copyTrustedNodeExecutable } from './helpers/ts-runner.js';
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
@@ -37,11 +37,20 @@ describe('private bounded CLI processes', () => {
     const root = setup(); const entry = join(root, 'bytedcli.mjs'); writeFileSync(entry, 'console.log("0.199.0")'); chmodSync(entry, 0o700);
     const home = join(root, 'home'); const cwd = join(root, 'cwd'); mkdirSync(home, { mode: 0o700 }); mkdirSync(cwd, { mode: 0o700 });
     const node = copyTrustedNodeExecutable(root);
-    const cli = await discoverBytedcliTrustedCli({ candidates: [entry], installationRoots: [root], runtimeExecutable: node,
-      path: '/usr/bin:/bin', probeHome: home, probeCwd: cwd, signal: new AbortController().signal });
+    let probes = 0;
+    const trusted = reuseBytedcliTrustedCli(signal => discoverBytedcliTrustedCli({ candidates: [entry], installationRoots: [root], runtimeExecutable: node,
+      path: '/usr/bin:/bin', probeHome: home, probeCwd: cwd, signal,
+      run: async invocation => { probes++; return runBoundedBytedcliChild(invocation); } }));
+    const signal = new AbortController().signal;
+    const cli = await trusted(signal);
     expect(cli.executable).toBe(node); expect(cli.prefixArgs).toEqual([entry]);
     expect(cli.path.split(':')[0]).toBe(dirname(node)); expect(cli.stillCurrent()).toBe(true);
+    const initialProbes = probes;
+    expect(initialProbes).toBeGreaterThan(0);
+    expect(await trusted(signal)).toBe(cli); expect(probes).toBe(initialProbes);
     writeFileSync(entry, 'console.log("0.200.0")'); expect(cli.stillCurrent()).toBe(false);
+    await expect(trusted(signal)).rejects.toMatchObject({ code: 'executor_unavailable' });
+    expect(probes).toBe(initialProbes);
   });
   it('uses only canonical fixed helper directories after a custom PATH alias is retargeted', async () => {
     const root = setup(); const install = join(root, 'install'); mkdirSync(install, { recursive: true });

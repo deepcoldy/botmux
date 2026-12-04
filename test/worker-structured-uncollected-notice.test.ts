@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
-import { CodexBridgeQueue, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, STRUCTURED_SUBMIT_START_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from '../src/services/structured-uncollected-notice.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
@@ -49,6 +49,7 @@ function harness(
     STARTUP_BLOCKER_HOLD_MAX_MS: 'startup-blocker-cap',
     // No CLI process had its fd table refused, no transcript bound yet.
     codexBridgeRolloutPath: undefined,
+    cursorHcLaunch: undefined,
     structuredBridgeIs: (id: string) => id === 'traex',
     currentTraexObservedPid: () => 4242,
     currentCodexObservedPid: () => undefined,
@@ -110,6 +111,43 @@ function harness(
 }
 
 describe('worker: expired structured heads', () => {
+  it('directs the user to recovery when the current Cursor hc transcript cannot be attributed', () => {
+    const { scope, prune } = harness([{ turnId: 'om_followup', started: false }]);
+    scope.cursorHcLaunch = { phase: 'retired', backend: scope.backend, generation: scope.cliSpawnGeneration };
+    expect(prune('structured bridge tick')).toBe(true);
+    expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'user_notify', turnId: 'om_followup', message: 'worker.cursor_hc_transcript_unproven',
+    }));
+  });
+
+  it('export recovery queues an ambiguous uncollected terminal before retiring the display, and uses the shared emitter for replies', () => {
+    const queue = new CodexBridgeQueue();
+    const scope = {
+      checkpointStructuredBridgeRecovery: vi.fn(),
+      emitReadyCodexTurns: vi.fn(() => queue.drainEmittable()),
+      redriveRejectedStructuredReady: vi.fn(),
+      send: vi.fn(), t: () => 'uncollected reply',
+    };
+    const settle = loadWorkerFunction<(turn: CodexPendingTurn, answer?: string) => void>('settleDoubaoExportTurn', scope);
+    const first: CodexPendingTurn = { turnId: 'om_missing', started: true };
+    queue.restoreDrained([first]);
+    settle(first);
+    expect(scope.checkpointStructuredBridgeRecovery).toHaveBeenCalledOnce();
+    expect(scope.emitReadyCodexTurns.mock.results[0]!.value).toEqual([
+      expect.objectContaining({ turnId: 'om_missing', finalText: '', terminalStatus: 'ambiguous', terminalErrorCode: 'doubao_reply_not_collected' }),
+    ]);
+    expect(queue.hasPendingTurn('om_missing')).toBe(false);
+    expect(scope.redriveRejectedStructuredReady).toHaveBeenCalledOnce();
+    expect(scope.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_display_retired', turnId: 'om_missing' }));
+    const second: CodexPendingTurn = { turnId: 'om_answer', started: true };
+    queue.restoreDrained([second]);
+    settle(second, 'RECOVERED');
+    expect(scope.emitReadyCodexTurns.mock.results[1]!.value).toEqual([
+      expect.objectContaining({ turnId: 'om_answer', finalText: 'RECOVERED' }),
+    ]);
+    expect(scope.send).toHaveBeenCalledOnce();
+  });
+
   it('tells the thread about an ordinary Lark turn only', () => {
     const { scope, prune } = harness([
       { turnId: 'om_ordinary', started: false },
@@ -280,6 +318,101 @@ describe('worker: expired structured heads', () => {
       h.scope.cliHeldInputProbe.atMs -= 1_000;
       h.prune('structured bridge tick');
       expect(h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease).not.toHaveBeenCalled();
+    });
+
+    it('keeps Cursor follow-ups attributable after a transient empty composer redraw', () => {
+      const cursorAdapter = createCursorAdapter('/bin/cursor-agent');
+      const turn: CodexPendingTurn = {
+        turnId: 'om_follow_up', started: false, writeSettledAtMs: Date.now() - 3_500,
+      };
+      let screen = '> Add a follow-up';
+      const h = harness([turn], undefined, {
+        cliAdapter: cursorAdapter,
+        captureBackendScreen: () => screen,
+      });
+      h.prune('structured bridge tick');
+      expect(h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease).not.toHaveBeenCalled();
+
+      screen = '┌─ follow-ups ────┐\n│ Queued message │\n└────────────────┘\n> Add a follow-up';
+      h.scope.cliHeldInputProbe.atMs -= 1_000;
+      h.prune('structured bridge tick');
+      const eligible = h.scope.codexBridgeQueue.refreshUnstartedHeadAttributionLease.mock.calls[0][2];
+      expect(eligible(turn)).toBe(true);
+    });
+
+    it('resets the Cursor free-composer anchor per write so a leftover freeSinceMs cannot release a new turn on its first transient sample', () => {
+      // R2 阻断 P1（review 6155376240）：freeSinceMs 只按 CLI generation 清理，
+      // 上一轮留下的空闲起点会被同一 generation 的下一轮写入继承，使「空输入框
+      // 连续稳定 2s」在新轮第一次瞬时空采样时即被旧时间戳满足，新 turn 被永久
+      // 加入 cliHeldInputReleased，之后 follow-ups 面板也无法恢复租约续期。
+      let now = 1_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        const cursorAdapter = createCursorAdapter('/bin/cursor-agent');
+        const queue = new CodexBridgeQueue(() => now);
+        // 旧轮次：写入已 settle，1s/4s 两次空输入框采样留下 freeSinceMs=1000；
+        // 其 user record 在 4s 之后才到达并保持 started。
+        queue.mark('old-turn', 'old first prompt', 1_000);
+        const oldTurn = queue.peek().find(t => t.turnId === 'old-turn')!;
+        oldTurn.writeSettledAtMs = 1_000;
+
+        let screen = '> Add a follow-up';
+        const h = harness([], undefined, {
+          codexBridgeQueue: queue,
+          cliAdapter: cursorAdapter,
+          captureBackendScreen: () => screen,
+          lastInitConfig: { adoptMode: false, cliId: 'cursor' },
+          effectiveBackendType: 'pty',
+          activeTurnAuthority: { identity: () => ({ turnId: 'new-turn', dispatchAttempt: undefined }) },
+          queuedTypeAheadTurns: [],
+          preStartAttributionLeaseRemainingMs,
+          CLI_HELD_INPUT_MAX_MS: 30 * 60_000,
+          deferBusyReady: vi.fn(),
+          idleDetector: { reset: vi.fn() },
+          scheduleBusyPatternIdleProbe: vi.fn(),
+          traexQuestionHoldsIdle: () => false,
+        });
+        const hold = h.scope.holdStructuredStartLeasesWhileCliHoldsInput as () => void;
+        const grace = loadWorkerFunction<() => number | undefined>('cursorPreStartGraceRemainingMs', h.scope);
+        const released = () => h.scope.cliHeldInputReleased as WeakSet<CodexPendingTurn>;
+
+        hold(); // now=1000，旧轮第一次空输入框采样
+        now = 4_000;
+        hold(); // 连续空闲，锚点保持 1000
+        expect(h.scope.cliHeldInputProbe.freeSinceMs).toBe(1_000);
+
+        // 旧轮 user record 到达，旧轮开始执行（仍在运行）。
+        queue.ingest([{ kind: 'user', uuid: 'old-user-row', timestampMs: 4_500, text: 'old first prompt' }]);
+        expect(oldTurn.started).toBe(true);
+
+        // 6s 写入追问，7s settle 并进入已确认归属租约。
+        queue.mark('new-turn', 'new follow-up prompt', 6_000);
+        const newTurn = queue.peek().find(t => t.turnId === 'new-turn')!;
+        newTurn.writeSettledAtMs = 7_000;
+        newTurn.submitConfirmedAtMs = 7_000;
+
+        // 10s：新一轮第一次瞬时空输入框采样。修复前会继承 freeSinceMs=1000，
+        // 两道 2s 条件同时满足，新轮被永久加入 released。
+        now = 10_000;
+        screen = '> Add a follow-up';
+        hold();
+        expect(released().has(newTurn)).toBe(false);
+
+        // 11s：follow-ups 面板出现（CLI 实际持有追问）；held 证据必须经
+        // 资格谓词继续为新轮续期，而不是被 released 永久排除。
+        now = 11_000;
+        screen = '┌─ follow-ups ────┐\n│ Queued message │\n└────────────────┘\n> Add a follow-up';
+        hold();
+        expect(released().has(newTurn)).toBe(false);
+        expect(newTurn.submitConfirmedAtMs).toBe(11_000);
+
+        // 27.001s：predecessor 仍在运行；追问租约从 11s 续期后仍有剩余，
+        // cursor 就绪闸门不得返回 undefined（修复前租约停在 7000，已过期）。
+        now = 27_001;
+        expect(grace()).toBe(STRUCTURED_SUBMIT_START_GRACE_MS - (27_001 - 11_000));
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
   });
 

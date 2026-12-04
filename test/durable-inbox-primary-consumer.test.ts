@@ -386,6 +386,7 @@ describe('durable inbox primary consumer', () => {
       workerId: 'primary-boot',
       concurrency: 1,
       intervalMs: 60_000,
+      now: () => 8_000,
       dispatch: async () => ({ kind: 'committed' } as never),
     });
     await consumer.ready;
@@ -403,6 +404,7 @@ describe('durable inbox primary consumer', () => {
       workerId: 'primary-boot',
       concurrency: 1,
       intervalMs: 60_000,
+      now: () => 8_000,
       dispatch: async message => {
         const result = committed(message);
         return {
@@ -541,5 +543,365 @@ describe('durable inbox primary consumer', () => {
     await sawAbort.promise;
     await consumer.ready;
     expect(store.completeInboxClaim).not.toHaveBeenCalled();
+  });
+
+  it('carries worker-acceptance evidence into failure exhaustion in SQLite', async () => {
+    let clock = 1_000;
+    const store = sqliteStore(() => clock);
+    await store.enqueueInbox(claim('om_worker_evidence').event);
+    const exhausted: Array<{ inputReachedWorker: boolean }> = [];
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      maxAttempts: 1,
+      now: () => clock,
+      dispatch: async (_message, context) => {
+        context.admissionEvidence!.inputReachedWorker = true;
+        throw new Error('canonical admission failed after worker acceptance');
+      },
+      onExhausted: entry => { exhausted.push(entry); },
+    });
+    await vi.waitFor(() => expect(exhausted).toHaveLength(1));
+    expect(exhausted[0]).toMatchObject({ inputReachedWorker: true });
+    await consumer.stop();
+    await store.close();
+  });
+
+  it('restores worker-acceptance evidence from shared storage after a consumer restart', async () => {
+    let clock = 1_000;
+    const store = sqliteStore(() => clock);
+    await store.enqueueInbox(claim('om_worker_restart_evidence').event);
+    const retried = deferred<void>();
+    const first = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-first-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      retryDelayMs: 100,
+      now: () => clock,
+      dispatch: async (_message, context) => {
+        context.admissionEvidence!.inputReachedWorker = true;
+        return { kind: 'retry', reason: 'provider submit receipt is still pending' };
+      },
+      onRetried: () => {
+        clock += 100;
+        retried.resolve();
+      },
+    });
+    await retried.promise;
+    await first.stop();
+
+    const exhausted: Array<{ inputReachedWorker: boolean; inputEvidenceUnknown: boolean }> = [];
+    const second = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-second-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      maxAttempts: 1,
+      now: () => clock,
+      dispatch: async () => { throw new Error('failed before another worker admission'); },
+      onExhausted: entry => { exhausted.push(entry); },
+    });
+    await vi.waitFor(() => expect(exhausted).toHaveLength(1));
+    expect(exhausted[0]).toMatchObject({ inputReachedWorker: true, inputEvidenceUnknown: false });
+    await second.stop();
+    await store.close();
+  });
+
+  it('clears per-claim memory and restores evidence from shared state on the next attempt', async () => {
+    let clock = 1_000;
+    const store = sqliteStore(() => clock);
+    await store.enqueueInbox(claim('om_claim_memory_cleanup').event);
+    const readEvidence = vi.spyOn(store, 'readAuxiliaryState');
+    const retried = deferred<void>();
+    const exhausted: Array<{ inputReachedWorker: boolean; inputEvidenceUnknown: boolean }> = [];
+    let dispatches = 0;
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-memory-cleanup',
+      concurrency: 1,
+      intervalMs: 10,
+      retryDelayMs: 100,
+      maxAttempts: 1,
+      now: () => clock,
+      dispatch: async (_message, context) => {
+        dispatches += 1;
+        if (dispatches === 1) {
+          context.admissionEvidence!.inputReachedWorker = true;
+          return { kind: 'retry', reason: 'provider submit receipt is still pending' };
+        }
+        throw new Error('failed after the first claim released its memory');
+      },
+      onRetried: () => {
+        clock += 100;
+        readEvidence.mockClear();
+        retried.resolve();
+      },
+      onExhausted: entry => { exhausted.push(entry); },
+    });
+    await retried.promise;
+    await vi.waitFor(() => expect(exhausted).toHaveLength(1));
+    expect(dispatches).toBe(2);
+    // Without finally-cleanup the old in-memory Set/Map short-circuits this
+    // recovery read. The read proves the next claim uses durable evidence and
+    // still reaches the correct positive notification outcome.
+    expect(readEvidence).toHaveBeenCalled();
+    expect(exhausted[0]).toMatchObject({ inputReachedWorker: true, inputEvidenceUnknown: false });
+    await consumer.stop();
+    await store.close();
+  });
+
+  it('keeps an accepted intent unknown when the acceptance upgrade failed before restart', async () => {
+    let clock = 1_000;
+    const store = sqliteStore(() => clock);
+    await store.enqueueInbox(claim('om_acceptance_upgrade_failed').event);
+    const originalWrite = store.writeAuxiliaryState.bind(store);
+    vi.spyOn(store, 'writeAuxiliaryState').mockImplementation(async input => {
+      if ((input.value as { type?: unknown }).type === 'botmux.inbox.worker-accepted') {
+        throw new Error('simulated acceptance evidence write failure');
+      }
+      return originalWrite(input);
+    });
+    const retried = deferred<void>();
+    const first = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-intent-first-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      retryDelayMs: 100,
+      now: () => clock,
+      dispatch: async (_message, context) => {
+        context.admissionEvidence!.inputReachedWorker = true;
+        return { kind: 'retry', reason: 'provider submit receipt is still pending' };
+      },
+      onRetried: () => {
+        clock += 100;
+        retried.resolve();
+      },
+    });
+    await retried.promise;
+    await first.stop();
+
+    const exhausted: Array<{ inputReachedWorker: boolean; inputEvidenceUnknown: boolean }> = [];
+    const second = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-intent-second-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      maxAttempts: 1,
+      now: () => clock,
+      dispatch: async () => { throw new Error('failed before another worker admission'); },
+      onExhausted: entry => { exhausted.push(entry); },
+    });
+    await vi.waitFor(() => expect(exhausted).toHaveLength(1));
+    expect(exhausted[0]).toMatchObject({ inputReachedWorker: false, inputEvidenceUnknown: true });
+    await second.stop();
+    await store.close();
+  });
+
+  it('does not call dispatch when the pre-dispatch intent cannot be persisted', async () => {
+    let clock = 1_000;
+    const store = sqliteStore(() => clock);
+    await store.enqueueInbox(claim('om_intent_write_failed').event);
+    vi.spyOn(store, 'writeAuxiliaryState').mockRejectedValue(new Error('intent store unavailable'));
+    const dispatch = vi.fn(async () => { throw new Error('dispatch must not run'); });
+    const exhausted: Array<{ inputReachedWorker: boolean; inputEvidenceUnknown: boolean }> = [];
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-no-intent-no-worker',
+      concurrency: 1,
+      intervalMs: 60_000,
+      maxAttempts: 1,
+      now: () => clock,
+      dispatch,
+      onExhausted: entry => { exhausted.push(entry); },
+    });
+    await vi.waitFor(() => expect(exhausted).toHaveLength(1));
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(exhausted[0]).toMatchObject({ inputReachedWorker: false, inputEvidenceUnknown: false });
+    await consumer.stop();
+    await store.close();
+  });
+
+  it('routes stalled terminal completion through the same exhaustion notification in SQLite', async () => {
+    let clock = 1_000;
+    const store = sqliteStore(() => clock);
+    await store.enqueueInbox(claim('om_stalled_notice').event);
+    const exhausted: Array<{ inputReachedWorker: boolean }> = [];
+    const commits: DurableInboxPrimaryDispatchResult[] = [];
+    let dispatches = 0;
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 10,
+      retryDelayMs: 100,
+      maxStalledRetries: 3,
+      now: () => clock,
+      dispatch: async () => {
+        dispatches += 1;
+        return { kind: 'retry', reason: 'live worker did not accept input', progressToken: 'live-worker:1:123' };
+      },
+      onRetried: () => { clock += 100; },
+      onExhausted: entry => { exhausted.push(entry); },
+      onCommitted: ({ result }) => { commits.push(result); },
+    });
+    await vi.waitFor(() => expect(exhausted).toHaveLength(1));
+    expect(dispatches).toBe(3);
+    expect(exhausted[0]).toMatchObject({ inputReachedWorker: false });
+    expect(commits).toEqual([{
+      kind: 'ignored',
+      reason: 'durable primary retry made no progress: live worker did not accept input',
+    }]);
+    await consumer.stop();
+    await store.close();
+  });
+
+  it('pauses and resumes claims, counts consecutive thrown failures, and reports claim timing', async () => {
+    let clock = 1_000;
+    const timings: unknown[] = [];
+    const exhausted: unknown[] = [];
+    const completed: InboxClaim[] = [];
+    const baseClaim = claim('om_fail');
+    const c1 = { ...baseClaim, event: { ...baseClaim.event, createdAt: 900 } };
+    const c2 = { ...baseClaim, event: { ...baseClaim.event, createdAt: 900 }, attempts: 2 };
+    const okClaim = claim('om_ok');
+    const c3 = { ...okClaim, event: { ...okClaim.event, createdAt: 950 } };
+    const store = inboxStore({ claims: [c1, c2, c3], completed });
+
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      maxAttempts: 2,
+      now: () => clock,
+      dispatch: async message => {
+        clock += 50;
+        if (message.messageId === 'om_fail') {
+          throw new Error('receipt timed out');
+        }
+        return committed(message);
+      },
+      onExhausted: entry => { exhausted.push(entry); },
+      onClaimSettled: timing => { timings.push(timing); },
+    });
+    await consumer.ready;
+    expect(exhausted).toHaveLength(1);
+    expect(completed.map(c => c.event.eventId)).toEqual([
+      'im.message.receive_v1:cli_test:om_fail',
+      'im.message.receive_v1:cli_test:om_ok',
+    ]);
+    expect(timings).toHaveLength(1);
+    expect(timings[0]).toMatchObject({ eventId: 'im.message.receive_v1:cli_test:om_ok', heldMs: 50 });
+
+    consumer.pauseClaims();
+    const afterPause = claim('om_paused');
+    vi.mocked(store.claimNextInbox).mockImplementationOnce(async input => ({
+      ...afterPause,
+      workerId: input.workerId,
+    }));
+    consumer.wake();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(completed.some(c => c.event.eventId === afterPause.event.eventId)).toBe(false);
+
+    consumer.resumeClaims();
+    await vi.waitFor(() => expect(completed.some(c => c.event.eventId === afterPause.event.eventId)).toBe(true));
+    await consumer.stop();
+  });
+
+  it('requeues a claim returned after pause and drains every in-flight admission', async () => {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const delayed = claim('om_inflight_pause');
+    const store = inboxStore({ claims: [] });
+    vi.mocked(store.claimNextInbox).mockImplementationOnce(async input => {
+      entered.resolve();
+      await release.promise;
+      return { ...delayed, workerId: input.workerId };
+    });
+    const dispatch = vi.fn();
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      now: () => 1_000,
+      dispatch,
+    });
+    await entered.promise;
+    expect(consumer.inFlightClaims()).toBe(1);
+
+    let quiesced = false;
+    const barrier = consumer.pauseClaimsAndDrain().then(() => { quiesced = true; });
+    await Promise.resolve();
+    expect(quiesced).toBe(false);
+    release.resolve();
+    await barrier;
+
+    expect(quiesced).toBe(true);
+    expect(consumer.inFlightClaims()).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(store.completeInboxClaim).not.toHaveBeenCalled();
+    expect(store.retryInboxClaim).toHaveBeenCalledWith({
+      claim: { ...delayed, workerId: 'primary-boot:0' },
+      visibleAt: 1_000,
+    });
+    await consumer.stop();
+  });
+
+  it('requeues a pre-pause provider claim even if resume reopens the latest gate', async () => {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const delayed = claim('om_pause_resume_epoch');
+    const store = inboxStore({ claims: [] });
+    vi.mocked(store.claimNextInbox).mockImplementationOnce(async input => {
+      entered.resolve();
+      await release.promise;
+      return { ...delayed, workerId: input.workerId };
+    });
+    const dispatch = vi.fn();
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      concurrency: 1,
+      intervalMs: 60_000,
+      now: () => 1_000,
+      dispatch,
+    });
+    await entered.promise;
+    const barrier = consumer.pauseClaimsAndDrain();
+    consumer.resumeClaims();
+    release.resolve();
+    await barrier;
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(store.retryInboxClaim).toHaveBeenCalledWith({
+      claim: { ...delayed, workerId: 'primary-boot:0' },
+      visibleAt: 1_000,
+    });
+    expect(store.completeInboxClaim).not.toHaveBeenCalled();
+    await consumer.stop();
+  });
+
+  it('initiallyPaused prevents the ready tick from issuing any claim', async () => {
+    const completed: InboxClaim[] = [];
+    const store = inboxStore({ claims: [claim('om_initially_paused')], completed });
+    const consumer = startDurableInboxPrimaryConsumer({
+      store,
+      workerId: 'primary-boot',
+      initiallyPaused: true,
+      intervalMs: 60_000,
+      dispatch: async message => committed(message),
+    });
+    await consumer.ready;
+    expect(store.claimNextInbox).not.toHaveBeenCalled();
+    expect(completed).toEqual([]);
+
+    consumer.resumeClaims();
+    await vi.waitFor(() => expect(completed).toHaveLength(1));
+    await consumer.stop();
   });
 });

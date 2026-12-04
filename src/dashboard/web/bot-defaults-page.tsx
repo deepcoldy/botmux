@@ -1,3 +1,8 @@
+import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
+import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
+import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
+import { DingtalkBotDefaultsCard, dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
+import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
@@ -8,7 +13,7 @@ import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
-import { botCliDisplayOptions, BotAgentSettings, BotProfileLayout, BotRosterRow, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
+import { botCliDisplayOptions, BotProfileLayout, BotRosterRow, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
 import {
   botProfileCapabilities,
   botProfileSectionProps,
@@ -18,7 +23,7 @@ import {
 } from './providers/profile.js';
 import { isWecomSource, providerBotKey, providerCopy, providerLabelKey, providerOf, providerProfile } from './providers/registry.js';
 import type { BotProfileCapabilities, CardBehaviorField, ProviderKind } from './providers/types.js';
-import { deploymentLacksProvider } from './provider-roster.js';
+import { deploymentLacksProvider, useProviderRoster } from './provider-roster.js';
 import { useWecomConnections } from './wecom-connections-section.js';
 import {
   TASK_ROUTING_COST_TIERS,
@@ -30,11 +35,12 @@ import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminde
 import type { OncallPresetOptions } from '../../services/oncall-preset-options.js';
 import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../core/passthrough-commands.js';
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
-import type { OncallGroupPolicy } from '../../services/oncall-group-policy.js';
+import type { OncallCustomFormMode, OncallFlowMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides, OncallRouteRule } from '../../services/oncall-group-policy.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
+import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
 import {
-  evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
+  DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
   type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
 } from '../../services/owner-group-follow-policy.js';
 import { OWNER_GROUP_FOLLOW_PRESETS, missingOwnerGroupFollowRules } from './owner-group-follow-rules.js';
@@ -50,6 +56,8 @@ import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
+import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
+import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import type { ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
@@ -79,6 +87,8 @@ import {
   createDshProfile,
   fmtSince,
   mergeModelCandidates,
+  catalogModelLabels,
+  resolveCatalogModelValue,
   modelSuggestionsForOption,
   resolveSubstituteTarget,
   selectedCliOption,
@@ -118,6 +128,8 @@ import { SessionEnvEditor } from './session-env-editor.js';
 import { zeroPromptInjectionUnsupportedReason, type ZeroPromptUnsupportedReason } from '../../core/zero-prompt-support.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { confirm } from './confirm-modal.js';
+import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.js';
+import { CardBehaviorExample } from './card-behavior-example.js';
 import { useT } from './react-hooks.js';
 import { DropdownField, ModelPickerField, type DropdownFieldOption } from './field-controls.js';
 import {
@@ -157,8 +169,8 @@ import {
   MAX_GRANT_QUOTA,
 } from '../../services/grant-policy.js';
 import { BOT_DESCRIPTION_MAX_CHARS, normalizeBotDescriptions } from '../../services/bot-description-schema.js';
-import { CODEX_REASONING_EFFORTS, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
-import { lookupCliSelection } from '../../setup/cli-selection.js';
+import { CODEX_COMMON_REASONING_EFFORTS, CODEX_REASONING_EFFORTS, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
+import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
@@ -776,8 +788,12 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     replyCardMode: body.replyCardMode,
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
+    claudeEffortApplyNow: body.claudeEffortApplyNow,
+    claudeAdvisorButton: body.claudeAdvisorButton,
+    streamingCardAutoTitle: body.streamingCardAutoTitle,
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
+    suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
     codexAppCleanInput: body.codexAppCleanInput,
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
@@ -953,6 +969,10 @@ export function BotDefaultsPage() {
   const refreshGateRef = useRef(createRefreshGate());
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const wecom = useWecomConnections();
+  const dingtalk = useDingtalkConnections();
+  const providerRoster = useProviderRoster();
+  const [choosingDingtalk, setChoosingDingtalk] = useState(() => hashQueryParam('provider') === 'dingtalk');
+  const [selectedDingtalkId, setSelectedDingtalkId] = useState<string | null>(() => hashQueryParam('provider') === 'dingtalk' ? hashQueryParam('bot') : null);
   const [wecomConfigGeneration,setWecomConfigGeneration]=useState(0);
   const [wecomReadyKey,setWecomReadyKey]=useState<string|null>(null);
   const pendingWecomSelectionRef = useRef<string | null>(null);
@@ -974,7 +994,7 @@ export function BotDefaultsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState('');
   // `#/bot-defaults?bot=<appId>` 深链（Agent 页「Bot 配置」入口）直接选中该 Bot。
-  const [selectedAppId, setSelectedAppId] = useState<string | null>(() => hashQueryParam('provider') === 'wecom' ? null : hashQueryParam('bot'));
+  const [selectedAppId, setSelectedAppId] = useState<string | null>(() => ['wecom', 'dingtalk'].includes(hashQueryParam('provider') ?? '') ? null : hashQueryParam('bot'));
   // larkAppId → 关联的 Agent 名称；只用于提示条，加载失败时静默为空。
   const [linkedAgentNames, setLinkedAgentNames] = useState<Record<string, AgentLockInfo>>({});
   const [profileRoleVersion, setProfileRoleVersion] = useState(0);
@@ -1061,6 +1081,8 @@ export function BotDefaultsPage() {
     const selectCreated = (event: Event) => {
       const detail = (event as CustomEvent<{platform?:string;connectionId?:string}>).detail;
       if (detail?.platform !== 'wecom' || !detail.connectionId) return;
+      setChoosingDingtalk(false);
+      setSelectedDingtalkId(null);
       pendingWecomSelectionRef.current = detail.connectionId;
       setQuery('');
       setSelectedWecomId(detail.connectionId);
@@ -1068,8 +1090,28 @@ export function BotDefaultsPage() {
       setActiveTab('common');
     };
     const selectHash = () => {
-      const id = hashQueryParam('provider') === 'wecom' ? hashQueryParam('bot') : null;
-      if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+      const provider = hashQueryParam('provider');
+      if (provider === 'dingtalk') {
+        setChoosingDingtalk(true);
+        setSelectedDingtalkId(hashQueryParam('bot'));
+        setSelectedWecomId(null);
+        setSelectedAppId(null);
+        setQuery('');
+        return;
+      }
+      if (provider === 'wecom') {
+        const id = hashQueryParam('bot');
+        if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        return;
+      }
+      // A plain Lark deep link (or the bare defaults hash) must release the
+      // DingTalk/WeCom selection; otherwise a hashchange back to ?bot=<lark>
+      // keeps rendering the previously selected provider card.
+      setChoosingDingtalk(false);
+      setSelectedDingtalkId(null);
+      setSelectedWecomId(null);
+      const larkBotId = hashQueryParam('bot');
+      if (larkBotId) setSelectedAppId(larkBotId);
     };
     if (typeof window === 'undefined') return;
     window.addEventListener?.(BOT_ONBOARDING_COMPLETED_EVENT, selectCreated);
@@ -1087,7 +1129,7 @@ export function BotDefaultsPage() {
   }, [bots, query]);
 
   // 带 provider=wecom 打开时，定下企业微信机器人之前、以及选中着企业微信机器人时，飞书名单不自动选中。
-  const holdLarkSelection = wecomLink && (choosingWecom || selectedWecomId !== null);
+  const holdLarkSelection = choosingDingtalk || selectedDingtalkId !== null || (wecomLink && (choosingWecom || selectedWecomId !== null));
   useEffect(() => {
     if (holdLarkSelection) return;
     if (loadError || loading) return;
@@ -1107,7 +1149,7 @@ export function BotDefaultsPage() {
     return wecom.connections.filter(bot => !q || `${bot.label} ${bot.botIdHint} ${tr('provider.wecom')} wecom`.toLowerCase().includes(q));
   }, [wecom.connections, query, tr]);
   useEffect(() => {
-    if (wecom.loading) return;
+    if (wecom.loading || choosingDingtalk || selectedDingtalkId) return;
     if (pendingWecomSelectionRef.current) {
       if (!filteredWecom.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
       pendingWecomSelectionRef.current = null;
@@ -1122,7 +1164,25 @@ export function BotDefaultsPage() {
     }
     if (selectedWecomId && !filteredWecom.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
     if (!selectedWecomId && filtered.length === 0 && filteredWecom.length) setSelectedWecomId(filteredWecom[0].id);
-  }, [filtered.length, filteredWecom, selectedWecomId, wecom.loading, choosingWecom]);
+  }, [filtered.length, filteredWecom, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
+  const filteredDingtalk = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return dingtalk.connections.filter(bot => !q || `${dingtalkConnectionLabel(bot, tr)} ${bot.clientIdHint} ${tr('provider.dingtalk')} dingtalk`.toLowerCase().includes(q));
+  }, [dingtalk.connections, query, tr]);
+  useEffect(() => {
+    if (dingtalk.loading || (choosingDingtalk && !providerRoster.dingtalkKnown)) return;
+    if (choosingDingtalk) {
+      if (dingtalk.error) return;
+      setChoosingDingtalk(false);
+      setSelectedDingtalkId(filteredDingtalk.find(row => row.id === selectedDingtalkId)?.id ?? filteredDingtalk[0]?.id ?? null);
+      return;
+    }
+    if (selectedDingtalkId && !filteredDingtalk.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
+    if (!selectedDingtalkId && !selectedWecomId && filtered.length === 0 && filteredWecom.length === 0 && filteredDingtalk.length) {
+      setSelectedDingtalkId(filteredDingtalk[0].id);
+    }
+  }, [dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, filteredDingtalk, selectedDingtalkId, selectedWecomId, filtered.length, filteredWecom.length]);
+  const selectedDingtalk = filteredDingtalk.find(row => row.id === selectedDingtalkId);
   const selectedWecom = selectedWecomId ? filteredWecom.find(bot => bot.id === selectedWecomId) : undefined;
   const selectedBot = selectedAppId ? filtered.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
 
@@ -1140,7 +1200,7 @@ export function BotDefaultsPage() {
   // 带 provider=wecom 的深链由下一个 effect 处理。
   useEffect(() => {
     const link = deepLinkRef.current;
-    if (!link || wecomLink) return;
+    if (!link || wecomLink || choosingDingtalk || selectedDingtalkId) return;
     if (!selectedBot&&(!selectedWecom||wecomReadyKey!==wecomConfigurationKey)) return;
     deepLinkRef.current = null;
     for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
@@ -1192,6 +1252,7 @@ export function BotDefaultsPage() {
     setWecomConfigGeneration(value=>value+1);
     setRefreshing(true);
     wecom.onRefresh();
+    void dingtalk.onRefresh();
     try {
       await refresh(true);
     } finally {
@@ -1200,7 +1261,11 @@ export function BotDefaultsPage() {
   };
 
   let detail: ReactNode;
-  if (selectedWecom) {
+  if (selectedDingtalk) {
+    detail = <DingtalkBotDefaultsCard key={`${selectedDingtalk.id}:${dingtalk.epoch}`} connection={selectedDingtalk} />;
+  } else if (choosingDingtalk) {
+    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : <LoadingState label={tr('common.loading')} />;
+  } else if (selectedWecom) {
     detail = <WecomBotDefaultsCard key={`${selectedWecom.id}:${wecomConfigGeneration}`} shared={BOT_PROFILE_SHARED_PARTS} connection={selectedWecom} onConfigurationReady={onWecomConfigurationReady} onConfigurationFailed={wecomLink ? onWecomConfigurationFailed : undefined} cliState={cliState} activeTab={activeTab} onTabChange={setActiveTab} onRefresh={wecom.onRefresh} onAction={wecom.onAction} pending={wecom.pending.has(selectedWecom.id)} error={wecom.error}/>;
   } else if (choosingWecom) {
     // 带 provider=wecom 打开：定下选哪个企业微信机器人之前先等着，不先显示飞书机器人。
@@ -1217,7 +1282,7 @@ export function BotDefaultsPage() {
     );
   } else if (filtered.length === 0) {
     // 没有飞书机器人时，企业微信名单还在路上就先等它（选中逻辑会在它回来后接管），别闪空状态。
-    detail = wecom.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
+    detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : wecom.loading || dingtalk.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
   } else if (selectedBot) {
     detail = (
       <BotDefaultsCard
@@ -1244,7 +1309,7 @@ export function BotDefaultsPage() {
   }
 
   return (
-    <section className="page bot-defaults-page">
+    <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
       <div className="page-heading">
         <div>
           <p className="eyebrow">{tr('nav.botDefaults')}</p>
@@ -1289,6 +1354,7 @@ export function BotDefaultsPage() {
           ) : null}
         </div>
       </div>
+      {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
       <div className="bd-layout">
         <aside id="bd-roster" className="bd-roster">
           <form id="bd-filters" className="filters dashboard-toolbar" onSubmit={event => event.preventDefault()}>
@@ -1301,12 +1367,28 @@ export function BotDefaultsPage() {
             />
           </form>
           <div className="bd-roster-meta">
-            <span>{tr('botDefaults.rosterCount', { count: filtered.length + filteredWecom.length })}</span>
-            {query.trim() && filtered.length + filteredWecom.length !== bots.length + wecom.connections.length ? (
-              <span>{tr('botDefaults.rosterFiltered', { total: bots.length + wecom.connections.length })}</span>
+            <span>{dingtalk.error ? tr('dingtalk.rosterUnavailable') : tr('botDefaults.rosterCount', { count: filtered.length + filteredWecom.length + filteredDingtalk.length })}</span>
+            {query.trim() && filtered.length + filteredWecom.length + filteredDingtalk.length !== bots.length + wecom.connections.length + dingtalk.connections.length ? (
+              <span>{tr('botDefaults.rosterFiltered', { total: bots.length + wecom.connections.length + dingtalk.connections.length })}</span>
             ) : null}
           </div>
           <div className="bd-roster-list">
+            {filteredDingtalk.map(bot => {
+              const label = dingtalkConnectionLabel(bot, tr);
+              return (
+              <BotRosterRow key={`dingtalk:${bot.id}`} id={`dingtalk:${bot.id}`} name={label}
+                subtitle={`${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))}`}
+                avatar={<Html html={botAvatarHtml({ name: label, size: 'sm' })} />}
+                selected={selectedDingtalkId === bot.id}
+                onSelect={() => {
+                  userTookOverWecomLink();
+                  setChoosingDingtalk(false);
+                  setSelectedDingtalkId(bot.id);
+                  setSelectedWecomId(null);
+                  setSelectedAppId(null);
+                }} />
+              );
+            })}
             {filteredWecom.map(bot => (
               <BotRosterRow
                 key={`wecom:${bot.id}`}
@@ -1316,6 +1398,8 @@ export function BotDefaultsPage() {
                 selected={selectedWecomId === bot.id}
                 onSelect={() => {
                   if (bot.id !== selectedWecomId) userTookOverWecomLink();
+                  setChoosingDingtalk(false);
+                  setSelectedDingtalkId(null);
                   setSelectedWecomId(bot.id);
                   setSelectedAppId(null);
                 }}
@@ -1326,10 +1410,12 @@ export function BotDefaultsPage() {
               <RosterItem
                 key={bot.larkAppId}
                 bot={bot}
-                showProvider={wecom.connections.length > 0}
-                selected={!selectedWecomId && bot.larkAppId === selectedAppId}
+                showProvider={wecom.connections.length > 0 || dingtalk.connections.length > 0}
+                selected={!selectedDingtalkId && !selectedWecomId && bot.larkAppId === selectedAppId}
                 onSelect={() => {
                   userTookOverWecomLink();
+                  setChoosingDingtalk(false);
+                  setSelectedDingtalkId(null);
                   setSelectedWecomId(null);
                   setSummaryTarget(null);
                   setSelectedAppId(bot.larkAppId);
@@ -1341,7 +1427,7 @@ export function BotDefaultsPage() {
         </aside>
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>
-    </section>
+    </section></WorkspaceAgentsDialogHost>
   );
 }
 
@@ -1502,6 +1588,10 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; onLocate(
     { id: 'sandbox', section: 'sandbox', label: tr('botDefaults.sectionSandbox'),
       value: summary.sandbox === 'off' ? tr('botDefaults.summaryOff') : summary.sandbox, active: summary.sandbox !== 'off',
       disabled: props.bot.cliId === 'riff' },
+    ...(!props.bot.apiOnly && props.bot.brand !== 'lark' && props.bot.oncallSelfImprovement?.enabled ? [{
+      id: 'oncall-self-improve', section: 'oncall-self-improve', label: tr('botDefaults.sectionOncallSelfImprove'),
+      value: tr(props.bot.defaultOncall?.enabled ? 'botDefaults.summaryOn' : 'botDefaults.oncallImprovePaused'), active: !!props.bot.defaultOncall?.enabled,
+    }] : []),
     { id: 'follow', section: 'working-dir', field: 'botDefaults.ownerGroupFollow', label: tr('botDefaults.summaryFollow'),
       value: !summary.followEnabled ? tr('botDefaults.summaryOff') : summary.followRuleCount
         ? tr(summary.followRuleCount === 1 ? 'botDefaults.summaryFollowRule' : 'botDefaults.summaryFollowRules', { count: summary.followRuleCount })
@@ -1634,6 +1724,9 @@ export function BotDefaultsCard(props: {
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
               <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent} />
             </section>:null}
+            {!bot.apiOnly && bot.brand !== 'lark' && (bot.defaultOncall?.enabled === true || bot.oncallSelfImprovement != null) ? <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall-self-improve')}>
+              <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'common'} />
+            </section> : null}
             {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
           </BdTabGrid>
         </LazyTabPanel>
@@ -1645,6 +1738,12 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('steward')}><StewardSection bot={bot} patchBot={patchBot} active={props.activeTab === 'sessions'} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('task-routing')}><TaskRoutingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('substitute')}><SubstituteModeSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('substitute-routes')}>
+              {/* 审计详情用所属 Bot 的飞书凭证读消息；apiOnly/core-only Bot 无飞书
+                  传输且 /api/bots 载荷排除它们，渲染面板只会得到 404。格子本身保留
+                  （⌘K 落点契约按 section id 解析），仅门控面板内容。 */}
+              {!bot.apiOnly ? <SubstituteRoutesPanel appId={bot.larkAppId} /> : null}
+            </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('command-trigger')}><CommandTriggerSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('cross-bot')}>
               <CrossBotSection bot={bot} putCardPref={putCardPref} />
@@ -1697,6 +1796,7 @@ export function BotDefaultsCard(props: {
           <BdTabGrid filter={filterForTab('cards')}>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall')}><OncallSettingsSection bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('reply-style')}><ReplyStyleSection bot={bot} patchBot={patchBot} /></section>
@@ -1717,6 +1817,9 @@ export function BotDefaultsCard(props: {
               <section className="bd-tile" id={botDefaultsSectionDomId('backend')}><BackendTypeSection {...sectionProps.backend} bot={bot} patchBot={patchBot} lock={props.linkedAgent} /></section>
             ) : null}
             {caps.advancedOther?<>
+            {providerOf(bot) === 'lark' && <section className="bd-tile" id={botDefaultsSectionDomId('workspace-agents')}>
+              <WorkspaceAgentsEditor appId={bot.larkAppId} autoWorktree={bot.defaultWorkingDirAutoWorktree === true} />
+            </section>}
             {/* 有效后端解析为 herdr 时才展示放置配置；herdr 不是远端 CLI，无上面那条隐藏限制。 */}
             {herdrConfigVisible(bot) ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('herdr')}><HerdrConfigSection bot={bot} patchBot={patchBot} /></section>
@@ -1842,40 +1945,170 @@ function OncallIdentitySettings(props: { source: 'bot' | 'shared'; draft: Oncall
   </div>;
 }
 
-function OncallBasicSettings(props: { draft: OncallBasicDraft; busy: boolean; connectionPending: boolean;
-  onTargetChange: (target: OncallGroupBusinessTarget) => void; onSecretChange: (secret: string) => void; onCheck: () => void }) {
+type OncallRouteMeta = { tenantName?: string; connectionOk?: boolean; connectionError?: string };
+
+type OncallRuleDraft = {
+  id: string;
+  name: string;
+  chatIds: string[];
+  privateIntakeChatIds: string[];
+  target: OncallGroupBusinessTarget;
+  flowMode: OncallFlowMode;
+  overrides?: OncallRouteOverrides;
+};
+
+function hasRuleOverrides(overrides?: OncallRouteOverrides): boolean {
+  if (!overrides) return false;
+  return overrides.forwardMode !== undefined
+    || overrides.formDisplay !== undefined
+    || overrides.customFormMode !== undefined
+    || overrides.button?.timing !== undefined
+    || overrides.button?.minTurns !== undefined;
+}
+
+function countRuleOverrides(overrides?: OncallRouteOverrides): number {
+  if (!overrides) return 0;
+  let count = 0;
+  if (overrides.forwardMode !== undefined) count++;
+  if (overrides.formDisplay !== undefined) count++;
+  if (overrides.customFormMode !== undefined) count++;
+  if (overrides.button?.timing !== undefined) count++;
+  if (overrides.button?.minTurns !== undefined) count++;
+  return count;
+}
+
+function canonicalUiFormDisplay(value: string | undefined): OncallFormDisplay | undefined {
+  return value === 'private_card' ? 'thread_card' : value as OncallFormDisplay | undefined;
+}
+
+function cleanRuleOverrides(overrides?: OncallRouteOverrides): OncallRouteOverrides | undefined {
+  if (!overrides) return undefined;
+  const next: OncallRouteOverrides = {};
+  if (overrides.forwardMode !== undefined) next.forwardMode = overrides.forwardMode;
+  const formDisplay = canonicalUiFormDisplay(overrides.formDisplay);
+  if (formDisplay !== undefined) next.formDisplay = formDisplay;
+  if (overrides.customFormMode !== undefined) next.customFormMode = overrides.customFormMode;
+  const timing = overrides.button?.timing;
+  const minTurns = overrides.button?.minTurns;
+  if (timing !== undefined || minTurns !== undefined) {
+    next.button = { ...(timing !== undefined ? { timing } : {}), ...(minTurns !== undefined ? { minTurns } : {}) };
+  }
+  return Object.keys(next).length ? next : undefined;
+}
+
+function defaultOncallPolicy(policy?: OncallGroupPolicy | null): OncallGroupPolicy {
+  if (!policy) return { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } };
+  const formDisplay = canonicalUiFormDisplay(policy.formDisplay);
+  const routes = policy.routes?.map(route => {
+    const cleaned = cleanRuleOverrides(route.overrides);
+    return cleaned === route.overrides ? route : { ...route, ...(cleaned ? { overrides: cleaned } : { overrides: undefined }) };
+  });
+  return {
+    ...policy,
+    ...(formDisplay !== undefined ? { formDisplay } : {}),
+    ...(routes ? { routes } : {}),
+  };
+}
+
+function rulesFromPolicy(policy: OncallGroupPolicy, fallbackTarget: OncallGroupBusinessTarget): OncallRuleDraft[] {
+  if (policy.routes?.length) {
+    return policy.routes.map(route => ({
+      id: route.id,
+      name: route.name ?? '',
+      chatIds: [...route.chatIds],
+      privateIntakeChatIds: [...(route.privateIntakeChatIds ?? [])],
+      target: { ...route.target },
+      flowMode: route.flowMode,
+      overrides: cleanRuleOverrides(route.overrides),
+    }));
+  }
+  return [{
+    id: 'rule_1',
+    name: '',
+    chatIds: [...policy.chatIds],
+    privateIntakeChatIds: [...(policy.privateIntakeChatIds ?? [])],
+    target: { ...fallbackTarget },
+    flowMode: policy.flowMode ?? 'direct',
+  }];
+}
+
+function nextRuleId(rules: OncallRuleDraft[]): string {
+  const used = new Set(rules.map(rule => rule.id));
+  let n = rules.length + 1;
+  while (used.has(`rule_${n}`)) n++;
+  return `rule_${n}`;
+}
+
+function buildPolicyFromRules(base: OncallGroupPolicy, rules: OncallRuleDraft[]): OncallGroupPolicy {
+  const normalizedRules = rules.length ? rules : [{
+    id: 'rule_1', name: '', chatIds: [], privateIntakeChatIds: [], target: { tenantId: 0 }, flowMode: base.flowMode ?? 'classify',
+  }];
+  const singleLegacy = normalizedRules.length === 1 && !hasRuleOverrides(normalizedRules[0].overrides);
+  const { routes: _oldRoutes, ...rest } = base;
+  if (singleLegacy) {
+    const only = normalizedRules[0];
+    return {
+      ...rest,
+      chatIds: [...only.chatIds],
+      privateIntakeChatIds: only.privateIntakeChatIds.length ? [...only.privateIntakeChatIds] : undefined,
+      flowMode: only.flowMode,
+    };
+  }
+  const routes: OncallRouteRule[] = normalizedRules.map(rule => {
+    const overrides = cleanRuleOverrides(rule.overrides);
+    const trimmedName = rule.name.trim();
+    return {
+      id: rule.id,
+      ...(trimmedName ? { name: trimmedName } : {}),
+      chatIds: [...rule.chatIds],
+      ...(rule.privateIntakeChatIds.length ? { privateIntakeChatIds: [...rule.privateIntakeChatIds] } : {}),
+      target: {
+        tenantId: rule.target.tenantId,
+        ...(rule.target.region ? { region: rule.target.region } : {}),
+        ...(rule.target.typeId ? { typeId: rule.target.typeId } : {}),
+      },
+      flowMode: rule.flowMode,
+      ...(overrides ? { overrides } : {}),
+    };
+  });
+  const allChatIds = [...new Set(routes.flatMap(route => route.chatIds))];
+  const allPrivateChatIds = [...new Set(routes.flatMap(route => route.privateIntakeChatIds ?? []))];
+  return {
+    ...rest,
+    chatIds: allChatIds,
+    privateIntakeChatIds: allPrivateChatIds.length ? allPrivateChatIds : undefined,
+    flowMode: routes[0].flowMode,
+    routes,
+  };
+}
+
+function oncallSecretStatusText(draft: OncallBasicDraft): string {
+  if (oncallSecretDirty(draft)) return '待保存';
+  if (draft.credentialActive) return '已配置 · 当前可用';
+  if (draft.secretConfigured === true) return '已保存 · 待加载';
+  if (draft.secretConfigured === null) return '无法确认凭据状态';
+  return '尚未配置';
+}
+
+function OncallServiceSecretFields(props: { draft: OncallBasicDraft; busy: boolean; onSecretChange: (secret: string) => void }) {
   const { draft, busy } = props;
   const secretId = useId();
-  const dirty = oncallTargetDirty(draft);
-  return <details className="bd-oncall-details" open><summary>基础设置</summary>
-    <fieldset className="bd-oncall-fields" disabled={!draft.loaded || busy}>
-      <div className="bd-oncall-grid bd-oncall-basic-grid">
-        <div className="bd-oncall-field">
-          <label><FieldTitle help="填写 Oncall 平台的业务线（租户）ID。保存后会自动读取业务线名称。">业务线 ID</FieldTitle><span className="bd-oncall-required">必需</span>
-            <input name="tenantId" type="number" min={1} step={1} value={draft.target.tenantId || ''} onChange={event => props.onTargetChange({ ...draft.target, tenantId: Number(event.currentTarget.value) })} />
-          </label>
-          <div className="bd-oncall-business-meta" role="status">
-            <span>{draft.loadError ? '配置读取失败' : !draft.loaded ? '读取中…' : dirty ? '保存后读取业务线名称' : draft.tenantName || (draft.savedTarget ? `业务线 ${draft.savedTarget.tenantId}` : '未设置业务线')}</span>
-            {draft.loaded && <><span className="bd-oncall-status" data-state={!props.connectionPending && !dirty && draft.connectionOk === true ? 'ok' : !props.connectionPending && !dirty && draft.connectionOk === false ? 'error' : 'idle'}>{props.connectionPending ? '连接待更新' : dirty ? '待保存' : !draft.connectionReady || !draft.credentialActive ? '待配置' : draft.connectionOk === true ? '连接正常' : draft.connectionOk === false ? '连接异常' : '待检测'}</span>
-              <InfoTip>检测已保存业务线的平台连接。连通成功不代表已验证建群及入群权限。</InfoTip>
-              <button type="button" disabled={busy || props.connectionPending || !draft.savedTarget || dirty || oncallSecretDirty(draft) || !draft.connectionReady || !draft.credentialActive} onClick={props.onCheck}>检测连接</button></>}
-          </div>
-
-        </div>
-        <div className="bd-oncall-field">
-          <label htmlFor={secretId}><FieldTitle help="获取方式：联系 Oncall 平台或服务账号管理员，申请目标业务线访问和建群权限，获取该服务账号的 Service Secret。它不是个人 JWT，也不是 AK/SK 中的 SK。已保存凭据默认以密码圆点显示；修改后点击底部保存，保存后自动生效。">服务凭据</FieldTitle><span className="bd-oncall-required">必需</span>
-            <input id={secretId} name="serviceSecret" type="password" autoComplete="new-password" spellCheck={false} maxLength={8192}
-              value={draft.secret} disabled={busy || draft.secretConfigured === null}
-              placeholder="输入服务账号的 Service Secret"
-              onChange={event => props.onSecretChange(event.currentTarget.value)} />
-          </label>
-          <small className="bd-section-note">{oncallSecretDirty(draft) ? '待保存' : draft.credentialActive ? '已配置 · 当前可用' : draft.secretConfigured === true ? '已保存 · 待加载' : draft.secretConfigured === null ? '无法确认凭据状态' : '尚未配置'}</small>
-        </div>
+  const statusText = oncallSecretStatusText(draft);
+  return <div className="bd-oncall-subgroup">
+    <div className="bd-oncall-subgroup-title">服务凭据（全局共用）</div>
+    <div className="bd-oncall-grid bd-oncall-basic-grid">
+      <div className="bd-oncall-field bd-oncall-field-wide">
+        <label htmlFor={secretId}><FieldTitle help="获取方式：联系 Oncall 平台或服务账号管理员，申请目标业务线访问和建群权限，获取该服务账号的 Service Secret。同一部署下的所有规则共用此凭据；已保存凭据默认以密码圆点显示，修改后点击底部保存生效。">Service Secret</FieldTitle><span className="bd-oncall-required">必需</span>
+          <input id={secretId} name="serviceSecret" type="password" autoComplete="new-password" spellCheck={false} maxLength={8192}
+            value={draft.secret} disabled={!draft.loaded || busy || draft.secretConfigured === null}
+            placeholder="输入服务账号的 Service Secret"
+            onChange={event => props.onSecretChange(event.currentTarget.value)} />
+        </label>
+        <small className="bd-section-note">{statusText}</small>
       </div>
-    </fieldset>
+    </div>
     {draft.loadError && <p className="bd-section-note bd-warn" role="alert">{draft.loadError}。修复后刷新页面重新读取。</p>}
-    {draft.connectionError && <p className="bd-section-note bd-warn">{draft.connectionError}</p>}
-  </details>;
+  </div>;
 }
 
 function OncallPresetSettings(props: { appId: string; target: OncallGroupBusinessTarget; busy: boolean; credentialActive: boolean;
@@ -1921,27 +2154,248 @@ function OncallPresetSettings(props: { appId: string; target: OncallGroupBusines
   </div>;
 }
 
+function OncallRuleCard(props: {
+  appId: string;
+  rule: OncallRuleDraft;
+  index: number;
+  totalRules: number;
+  policyEnabled: boolean;
+  globalDefaults: OncallGroupPolicy;
+  replyCardMode?: string;
+  busy: boolean;
+  basicLoaded: boolean;
+  credentialActive: boolean;
+  connectionReady: boolean;
+  connectionPending: boolean;
+  secretDirty: boolean;
+  targetDirty: boolean;
+  meta?: OncallRouteMeta;
+  savedTargetExists: boolean;
+  presetRevision: number;
+  collapsed: boolean;
+  groupOptions: Array<{ chatId: string; name?: string }>;
+  disabledGroups: Record<string, string>;
+  onToggleCollapse: () => void;
+  onChange: (next: OncallRuleDraft) => void;
+  onPresetValidChange: (valid: boolean) => void;
+  onCheck: () => void;
+  onDuplicate: () => void;
+  onDelete: () => void;
+}) {
+  const { rule, index, totalRules, busy } = props;
+  const fieldPrefix = useId();
+  const multi = totalRules > 1;
+  // A persisted single route may already carry overrides. Keep those settings
+  // visible and editable; clearing the last one still returns to legacy format.
+  const showOverrides = multi || hasRuleOverrides(rule.overrides);
+  const defaultTitle = `规则 ${index + 1}`;
+  const displayTitle = rule.name.trim() || defaultTitle;
+  const meta = props.meta;
+  const statusState = !props.connectionPending && !props.targetDirty && meta?.connectionOk === true
+    ? 'ok'
+    : !props.connectionPending && !props.targetDirty && meta?.connectionOk === false ? 'error' : 'idle';
+  const statusLabel = props.connectionPending ? '连接待更新'
+    : props.targetDirty ? '待保存'
+      : !props.connectionReady || !props.credentialActive ? '待配置'
+        : meta?.connectionOk === true ? '连接正常'
+          : meta?.connectionOk === false ? '连接异常' : '待检测';
+  const tenantDisplay = !props.basicLoaded ? '读取中…'
+    : props.targetDirty ? '保存后读取业务线名称'
+      : meta?.tenantName || (rule.target.tenantId > 0 ? `业务线 ${rule.target.tenantId}` : '未设置业务线');
+  const canCheck = !busy && !props.connectionPending && !props.targetDirty && !props.secretDirty
+    && props.connectionReady && props.credentialActive && rule.target.tenantId > 0
+    && (showOverrides || props.savedTargetExists);
+  const overrideCount = countRuleOverrides(rule.overrides);
+  const forwardLabels: Record<OncallForwardMode, string> = { none: '无', individual: '逐条消息', merge: '聊天记录' };
+  const formLabels: Record<OncallFormDisplay, string> = { thread_card: '群内分类卡', native: '直接打开 Oncall 侧栏' };
+  const customFormLabels: Record<OncallCustomFormMode, string> = { native: '打开侧栏补填', botmux: '优先在分类卡填写' };
+  const timingLabels = { first: '开始处理时', final: '回答完成后' };
+  const defaultForward = props.globalDefaults.forwardMode ?? 'individual';
+  const defaultForm = props.globalDefaults.formDisplay ?? 'native';
+  const defaultCustomForm = props.globalDefaults.customFormMode ?? 'native';
+  const defaultTiming = props.globalDefaults.button?.timing ?? 'final';
+  const defaultMinTurns = props.globalDefaults.button?.minTurns ?? 1;
+  const effectiveFormDisplay = rule.overrides?.formDisplay ?? defaultForm;
+  const updateOverrides = (patch: Partial<OncallRouteOverrides>) => {
+    props.onChange({ ...rule, overrides: cleanRuleOverrides({ ...rule.overrides, ...patch }) });
+  };
+  return <div className="bd-oncall-rule-card" data-collapsed={props.collapsed ? 'true' : 'false'} data-rule-id={rule.id}>
+    <div className="bd-oncall-rule-head">
+      <div className="bd-oncall-rule-head-left">
+        <button type="button" className="bd-oncall-rule-toggle" aria-expanded={!props.collapsed} aria-label={props.collapsed ? `展开${displayTitle}` : `收起${displayTitle}`} onClick={props.onToggleCollapse}>
+          {props.collapsed ? '▶' : '▼'}
+        </button>
+        {multi
+          ? <input type="text" className="bd-oncall-rule-name-input" name={`ruleName-${rule.id}`} maxLength={80} disabled={busy}
+            placeholder={defaultTitle} value={rule.name}
+            onChange={event => props.onChange({ ...rule, name: event.currentTarget.value })} />
+          : <span className="bd-oncall-rule-title">{defaultTitle}</span>}
+        <span className="bd-oncall-rule-summary">
+          {rule.chatIds.length ? `${rule.chatIds.length} 个群` : '未选群'} · {tenantDisplay} · {rule.flowMode === 'classify' ? '先选分类' : '按预设建群'}
+        </span>
+      </div>
+      <div className="bd-oncall-rule-head-actions">
+        {props.basicLoaded && <>
+          <span className="bd-oncall-status" data-state={statusState}>{statusLabel}</span>
+          <InfoTip>检测已保存业务线的平台连接。连通成功不代表已验证建群及入群权限。</InfoTip>
+          <button type="button" disabled={!canCheck} onClick={props.onCheck}>检测连接</button>
+        </>}
+        <button type="button" disabled={busy} onClick={props.onDuplicate}>复制</button>
+        {multi && <button type="button" disabled={busy} onClick={props.onDelete}>删除</button>}
+      </div>
+    </div>
+    {!props.collapsed && <div className="bd-oncall-rule-body">
+      <fieldset className="bd-oncall-settings" disabled={!props.basicLoaded || busy} aria-busy={busy}>
+        <div className="bd-oncall-grid">
+          <div className="bd-oncall-field">
+            <label htmlFor={`${fieldPrefix}-chats`}><FieldTitle help="仅在选定群聊的回答卡片中展示入口；同一群聊只能归属一条路由规则。">适用群聊</FieldTitle></label>
+            <SearchableGroupPicker id={`${fieldPrefix}-chats`} label={`${displayTitle} 生效群`} groups={props.groupOptions} value={rule.chatIds} multiple
+              disabled={busy || !props.policyEnabled} disabledGroups={props.disabledGroups}
+              placeholder="选择生效群" searchPlaceholder="搜索生效群" emptyLabel="暂无匹配群" selectedCountLabel={count => `已选 ${count} 个群`}
+              onChange={value => {
+                const chatIds = value as string[];
+                props.onChange({ ...rule, chatIds, privateIntakeChatIds: rule.privateIntakeChatIds.filter(id => chatIds.includes(id)) });
+              }} />
+          </div>
+          <div className="bd-oncall-field">
+            <label><FieldTitle help="填写 Oncall 平台的业务线（租户）ID。保存后会自动读取业务线名称。">业务线 ID</FieldTitle><span className="bd-oncall-required">必需</span>
+              <input name={index === 0 ? 'tenantId' : `tenantId-${rule.id}`} type="number" min={1} step={1} value={rule.target.tenantId || ''}
+                onChange={event => {
+                  const tenantId = Number(event.currentTarget.value);
+                  const nextTarget = tenantId !== rule.target.tenantId ? { tenantId } : { ...rule.target, tenantId };
+                  props.onPresetValidChange(false);
+                  props.onChange({ ...rule, target: nextTarget });
+                }} />
+            </label>
+            <div className="bd-oncall-business-meta" role="status">
+              <span>{tenantDisplay}</span>
+            </div>
+            {meta?.connectionError && !props.targetDirty && <p className="bd-section-note bd-warn">{meta.connectionError}</p>}
+          </div>
+          <div className="bd-oncall-field bd-oncall-field-wide">
+            <FieldTitle help="先选分类再建群：用户点击转人工后，在表单中选择或确认问题区域、分类，再提交建群。按预设直接建群：使用下方预设的区域和分类，用户无需填写分类，点击转人工后需再次确认才会建群。">建群方式</FieldTitle>
+            <DropdownField dataInput={index === 0 ? 'oncallFlowMode' : `oncallFlowMode-${rule.id}`} ariaLabel="建群方式" disabled={busy} value={rule.flowMode}
+              options={[{ value: 'classify', label: '先选分类再建群', hint: '用户选择问题区域和分类，确认提交后创建人工群' }, { value: 'direct', label: '按预设直接建群', hint: '使用预设的问题区域和分类，用户无需选择' }]}
+              onChange={flowMode => { props.onPresetValidChange(false); props.onChange({ ...rule, flowMode }); }} />
+            <small className="bd-section-note">{rule.flowMode === 'classify' ? '用户点击转人工后，先填写分类，再确认建群。' : '使用下方预设分类，用户确认后创建人工群。'}</small>
+            {rule.flowMode === 'direct' && <OncallPresetSettings key={`${rule.id}-${props.presetRevision}`} appId={props.appId} target={rule.target} busy={busy} credentialActive={props.credentialActive}
+              onValidChange={props.onPresetValidChange} onChange={target => props.onChange({ ...rule, target })} />}
+          </div>
+        </div>
+        <details className="bd-oncall-rule-overrides">
+          <summary>高级选项<span className="bd-oncall-summary-meta">{[
+            rule.privateIntakeChatIds.length ? `仅私聊 ${rule.privateIntakeChatIds.length} 个群` : null,
+            showOverrides && overrideCount ? `覆盖 ${overrideCount} 项交接` : null,
+          ].filter(Boolean).join(' · ') || '默认'}</span></summary>
+          <div className="bd-oncall-subgroup">
+            <div className="bd-oncall-grid">
+              <div className="bd-oncall-field bd-oncall-field-wide">
+                <label htmlFor={`${fieldPrefix}-private`}><FieldTitle help="这些群收到 @ 后只在私聊处理。私聊失败时群内只显示固定提示。转人工仅提交用户填写的信息。">仅私聊处理的群</FieldTitle></label>
+                <SearchableGroupPicker id={`${fieldPrefix}-private`} label={`${displayTitle} 仅私聊处理的群`} groups={props.groupOptions.filter(chat => rule.chatIds.includes(chat.chatId))}
+                  value={rule.privateIntakeChatIds} multiple disabled={busy || !rule.chatIds.length}
+                  placeholder="选择需要保护的群" searchPlaceholder="搜索适用群" emptyLabel="请先选择适用群聊"
+                  selectedCountLabel={count => `已选 ${count} 个群`}
+                  onChange={value => props.onChange({ ...rule, privateIntakeChatIds: value as string[] })} />
+              </div>
+            </div>
+          </div>
+          {showOverrides && <div className="bd-oncall-subgroup">
+            <div className="bd-oncall-subgroup-title">覆盖默认交接与按钮设置</div>
+            <div className="bd-oncall-grid">
+              <div className="bd-oncall-field">
+                <FieldTitle help="覆盖本规则转人工按钮的显示时机。">显示时机</FieldTitle>
+                <DropdownField dataInput={`oncallRuleButtonTiming-${rule.id}`} ariaLabel="规则显示时机" disabled={busy} value={rule.overrides?.button?.timing ?? ''}
+                  options={[
+                    { value: '', label: `沿用全局默认（${timingLabels[defaultTiming]}）` },
+                    { value: 'first', label: '开始处理时', disabled: props.replyCardMode !== 'unified' },
+                    { value: 'final', label: '回答完成后' },
+                  ]}
+                  onChange={value => updateOverrides({ button: { ...rule.overrides?.button, timing: value ? value as 'first' | 'final' : undefined } })} />
+              </div>
+              <label className="bd-oncall-field"><FieldTitle help="留空则沿用全局默认起始轮次。">起始轮次</FieldTitle>
+                <input type="number" min={1} max={100} placeholder={`沿用默认（第 ${defaultMinTurns} 轮）`}
+                  value={rule.overrides?.button?.minTurns ?? ''}
+                  onChange={event => {
+                    const raw = event.currentTarget.value.trim();
+                    updateOverrides({ button: { ...rule.overrides?.button, minTurns: raw ? Number(raw) : undefined } });
+                  }} />
+              </label>
+              {rule.flowMode === 'classify' && <>
+                <div className="bd-oncall-field">
+                  <FieldTitle help="覆盖本规则的分类提单入口。">提单入口</FieldTitle>
+                  <DropdownField dataInput={`oncallRuleFormDisplay-${rule.id}`} ariaLabel="规则提单入口" disabled={busy} value={rule.overrides?.formDisplay ?? ''}
+                    options={[
+                      { value: '', label: `沿用全局默认（${formLabels[defaultForm]}）` },
+                      { value: 'thread_card', label: '群内分类卡（推荐）' },
+                      { value: 'native', label: '直接打开 Oncall 侧栏' },
+                    ]}
+                    onChange={value => updateOverrides({ formDisplay: value ? value as OncallFormDisplay : undefined })} />
+                </div>
+                {effectiveFormDisplay !== 'native' && <div className="bd-oncall-field">
+                  <FieldTitle help="覆盖本规则的自定义字段填写方式。">自定义字段在哪填</FieldTitle>
+                  <DropdownField dataInput={`oncallRuleCustomFormMode-${rule.id}`} ariaLabel="规则自定义字段在哪填" disabled={busy} value={rule.overrides?.customFormMode ?? ''}
+                    options={[
+                      { value: '', label: `沿用全局默认（${customFormLabels[defaultCustomForm]}）` },
+                      { value: 'native', label: '打开侧栏补填' },
+                      { value: 'botmux', label: '优先在分类卡填写' },
+                    ]}
+                    onChange={value => updateOverrides({ customFormMode: value ? value as OncallCustomFormMode : undefined })} />
+                </div>}
+              </>}
+              <div className="bd-oncall-field">
+                <FieldTitle help="覆盖本规则命中群聊的对话交接方式；选择沿用则跟随下方默认交接设置。">对话交接</FieldTitle>
+                <DropdownField dataInput={`oncallRuleForwardMode-${rule.id}`} ariaLabel="规则对话交接" disabled={busy} value={rule.overrides?.forwardMode ?? ''}
+                  options={[
+                    { value: '', label: `沿用全局默认（${forwardLabels[defaultForward]}）` },
+                    { value: 'none', label: '无', hint: '仅创建人工群，不自动转发当前对话' },
+                    { value: 'individual', label: '逐条消息', hint: '按原顺序发送' },
+                    { value: 'merge', label: '聊天记录', hint: '合并展示' },
+                  ]}
+                  onChange={value => updateOverrides({ forwardMode: value ? value as OncallForwardMode : undefined })} />
+              </div>
+            </div>
+          </div>}
+        </details>
+      </fieldset>
+    </div>}
+  </div>;
+}
+
 export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: PatchBot; chats: GroupChat[]; active: boolean }) {
   const tr = useT();
   const [visited, setVisited] = useState(props.active);
   useEffect(() => { if (props.active) setVisited(true); }, [props.active]);
-  const [policy, setPolicy] = useState<OncallGroupPolicy>(props.bot.oncallGroup ?? { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } });
+  const savedPolicy = defaultOncallPolicy(props.bot.oncallGroup);
+  const [policy, setPolicy] = useState<OncallGroupPolicy>(savedPolicy);
+  const [rules, setRules] = useState<OncallRuleDraft[]>(() => rulesFromPolicy(savedPolicy, { tenantId: 0 }));
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [basic, setBasic] = useState<OncallBasicDraft>(emptyOncallBasicDraft);
+  const [routeMeta, setRouteMeta] = useState<Record<string, OncallRouteMeta>>({});
   const [connection, setConnection] = useState<OncallConnectionDraft>(emptyOncallConnection);
   const [identity, setIdentity] = useState<OncallIdentityDraft>(emptyOncallIdentity);
-  const [presetValid, setPresetValid] = useState(false);
+  const [presetValidByRule, setPresetValidByRule] = useState<Record<string, boolean>>({});
   const [presetRevision, setPresetRevision] = useState(0);
-  const groupLabel = useId();
-  const savedPolicy = props.bot.oncallGroup ?? { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } };
+  const [collapsedRules, setCollapsedRules] = useState<Record<string, boolean>>({});
   const latestSavedPolicy = useRef(savedPolicy);
   latestSavedPolicy.current = savedPolicy;
-  useEffect(() => { setPolicy(props.bot.oncallGroup ?? { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } }); }, [props.bot.oncallGroup]);
+  const latestSavedTarget = useRef<OncallGroupBusinessTarget | null>(basic.savedTarget);
+  latestSavedTarget.current = basic.savedTarget;
+
+  useEffect(() => {
+    const next = defaultOncallPolicy(props.bot.oncallGroup);
+    setPolicy(next);
+    setRules(previous => {
+      if (next.routes?.length) return rulesFromPolicy(next, latestSavedTarget.current ?? { tenantId: 0 });
+      const currentTarget = previous[0]?.target ?? latestSavedTarget.current ?? { tenantId: 0 };
+      return rulesFromPolicy(next, currentTarget);
+    });
+  }, [props.bot.oncallGroup]);
+
   useEffect(() => {
     if (!visited || !ui.authed) return;
     let current = true;
-    setBasic(emptyOncallBasicDraft()); setConnection(emptyOncallConnection()); setIdentity(emptyOncallIdentity()); setStatus(null);
+    setBasic(emptyOncallBasicDraft()); setRouteMeta({}); setConnection(emptyOncallConnection()); setIdentity(emptyOncallIdentity()); setStatus(null);
     void Promise.allSettled([
       sendJson('GET', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target`),
       sendJson('GET', '/api/oncall-service-secret'),
@@ -1969,11 +2423,25 @@ export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: Patc
       const target = body.target as OncallGroupBusinessTarget | null;
       const savedSecret = secretResult.status === 'fulfilled' && secretResult.value.ok && typeof secretResult.value.body.secret === 'string'
         ? secretResult.value.body.secret : null;
-      setBasic({ ...emptyOncallBasicDraft(), target: target ?? { tenantId: 0 }, savedTarget: target,
+      const nextBasic: OncallBasicDraft = { ...emptyOncallBasicDraft(), target: target ?? { tenantId: 0 }, savedTarget: target,
         secret: savedSecret ?? '', savedSecret,
         secretConfigured: savedSecret !== null && secretResult.status === 'fulfilled' ? secretResult.value.body.configured === true : null,
         credentialActive: body.credentialActive === true, connectionReady: body.connectionReady === true,
-        connectionOk: body.connectionOk, connectionError: body.connectionError ?? '', tenantName: body.tenantName ?? '', loaded: true });
+        connectionOk: body.connectionOk, connectionError: body.connectionError ?? '', tenantName: body.tenantName ?? '', loaded: true };
+      setBasic(nextBasic);
+      const nextMeta: Record<string, OncallRouteMeta> = { ...(body.routeTargets ?? {}) };
+      if (target?.tenantId) {
+        nextMeta[String(target.tenantId)] = {
+          tenantName: body.tenantName ?? nextMeta[String(target.tenantId)]?.tenantName ?? '',
+          connectionOk: body.connectionOk ?? nextMeta[String(target.tenantId)]?.connectionOk,
+          connectionError: body.connectionError ?? nextMeta[String(target.tenantId)]?.connectionError ?? '',
+        };
+      }
+      setRouteMeta(nextMeta);
+      const currentPolicy = latestSavedPolicy.current;
+      if (!currentPolicy.routes?.length) {
+        setRules(rulesFromPolicy(currentPolicy, target ?? { tenantId: 0 }));
+      }
     }).catch(error => {
       if (!current) return;
       const text = caughtErrorText(error);
@@ -1982,26 +2450,119 @@ export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: Patc
     });
     return () => { current = false; };
   }, [props.bot.larkAppId, visited]);
-  function updateDraft(next: OncallGroupPolicy): void {
-    setPolicy(next);
+
+  function syncDraft(nextBase: OncallGroupPolicy, nextRules: OncallRuleDraft[]): void {
+    const built = buildPolicyFromRules(nextBase, nextRules);
+    setPolicy(built);
+    setRules(nextRules);
+    if (nextRules.length === 1) {
+      setBasic(previous => ({ ...previous, target: nextRules[0].target }));
+    }
     setStatus(null);
   }
-  async function save(next: typeof policy): Promise<void> {
+
+  function updateRule(ruleId: string, nextRule: OncallRuleDraft): void {
+    const nextRules = rules.map(item => item.id === ruleId ? nextRule : item);
+    syncDraft(policy, nextRules);
+  }
+
+  function addRule(): void {
+    const id = nextRuleId(rules);
+    const nextRule: OncallRuleDraft = {
+      id,
+      name: '',
+      chatIds: [],
+      privateIntakeChatIds: [],
+      target: { tenantId: 0 },
+      flowMode: policy.flowMode ?? 'classify',
+    };
+    const nextRules = [...rules, nextRule];
+    setCollapsedRules(previous => ({ ...previous, [id]: false }));
+    syncDraft(policy, nextRules);
+  }
+
+  function duplicateRule(source: OncallRuleDraft, index: number): void {
+    const id = nextRuleId(rules);
+    const baseName = source.name.trim() || `规则 ${index + 1}`;
+    const copy: OncallRuleDraft = {
+      id,
+      name: `${baseName} 副本`,
+      chatIds: [],
+      privateIntakeChatIds: [],
+      target: { ...source.target },
+      flowMode: source.flowMode,
+      overrides: source.overrides ? { ...source.overrides, ...(source.overrides.button ? { button: { ...source.overrides.button } } : {}) } : undefined,
+    };
+    const nextRules = [...rules];
+    nextRules.splice(index + 1, 0, copy);
+    setCollapsedRules(previous => ({ ...previous, [id]: false }));
+    syncDraft(policy, nextRules);
+  }
+
+  function deleteRule(ruleId: string): void {
+    if (rules.length <= 1) return;
+    const remaining = rules.filter(item => item.id !== ruleId);
+    let nextBase = policy;
+    let nextRules = remaining;
+    if (remaining.length === 1 && hasRuleOverrides(remaining[0].overrides)) {
+      const ov = remaining[0].overrides!;
+      nextBase = {
+        ...policy,
+        ...(ov.forwardMode !== undefined ? { forwardMode: ov.forwardMode } : {}),
+        ...(ov.formDisplay !== undefined ? { formDisplay: ov.formDisplay } : {}),
+        ...(ov.customFormMode !== undefined ? { customFormMode: ov.customFormMode } : {}),
+        ...(ov.button ? { button: { ...policy.button, ...ov.button } } : {}),
+      };
+      nextRules = [{ ...remaining[0], name: '', overrides: undefined }];
+    } else if (remaining.length === 1) {
+      nextRules = [{ ...remaining[0], name: '', overrides: undefined }];
+    }
+    syncDraft(nextBase, nextRules);
+  }
+
+  const isMultiRule = rules.length > 1 || (rules.length === 1 && hasRuleOverrides(rules[0].overrides));
+  const candidatePolicy = buildPolicyFromRules(policy, rules);
+  const policyChanged = JSON.stringify(candidatePolicy) !== JSON.stringify(savedPolicy);
+  const singleTargetChanged = !isMultiRule && oncallTargetDirty({ ...basic, target: rules[0]?.target ?? basic.target });
+
+  function findRuleValidationError(nextPolicy: OncallGroupPolicy): string | null {
+    const seenChats = new Set<string>();
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i];
+      const label = rule.name.trim() || `规则 ${i + 1}`;
+      const needTarget = nextPolicy.enabled || isMultiRule || singleTargetChanged;
+      if (needTarget && (!oncallTargetValid(rule.target, rule.flowMode === 'direct') || (rule.flowMode === 'direct' && !presetValidByRule[rule.id]))) {
+        return rules.length > 1 ? `请为「${label}」填写有效业务线，并在预设建群模式下选择区域和分类` : '请填写有效业务线，并在建群方式下选择预设区域和分类';
+      }
+      for (const chatId of rule.chatIds) {
+        if (seenChats.has(chatId)) return '同一群聊只能归属一条 Oncall 路由规则';
+        seenChats.add(chatId);
+      }
+      if (nextPolicy.enabled && !rule.chatIds.length) {
+        return rules.length > 1 ? `请为「${label}」选择适用群聊` : '请选择适用群聊';
+      }
+    }
+    return null;
+  }
+
+  async function save(next: OncallGroupPolicy): Promise<void> {
     const policyBaseline = JSON.stringify(savedPolicy);
-    const policyChanged = JSON.stringify(next) !== policyBaseline;
+    const nextPolicy = buildPolicyFromRules(next, rules);
+    const nextPolicyChanged = JSON.stringify(nextPolicy) !== policyBaseline;
     const secret = basic.secret.trim();
     const secretChanged = oncallSecretDirty(basic);
-    const targetChanged = oncallTargetDirty(basic);
+    const targetChanged = !isMultiRule && oncallTargetDirty({ ...basic, target: rules[0]?.target ?? basic.target });
     const connectionChanged = oncallConnectionDirty(connection);
-    const identityChanged = next.identitySource === 'shared' && oncallIdentityDirty(identity);
-    if ((identityChanged || (policyChanged && next.enabled && next.identitySource === 'shared')) && !oncallIdentityValid(identity)) {
+    const identityChanged = nextPolicy.identitySource === 'shared' && oncallIdentityDirty(identity);
+    if ((identityChanged || (nextPolicyChanged && nextPolicy.enabled && nextPolicy.identitySource === 'shared')) && !oncallIdentityValid(identity)) {
       setStatus({ text: '请在高级设置中填写有效的统一查询应用 App ID 和 App Secret' }); return;
     }
     if (connectionChanged && !oncallConnectionValid(connection)) {
       setStatus({ text: '请填写有效的 HTTPS 网关地址和邮箱域（不含 @）' }); return;
     }
-    if ((targetChanged || (policyChanged && next.enabled)) && (!oncallTargetValid(basic.target, (next.flowMode ?? 'direct') === 'direct') || ((next.flowMode ?? 'direct') === 'direct' && !presetValid))) {
-      setStatus({ text: '请填写有效业务线，并在建群方式下选择预设区域和分类' }); return;
+    if (targetChanged || (nextPolicyChanged && (nextPolicy.enabled || isMultiRule))) {
+      const ruleError = findRuleValidationError(nextPolicy);
+      if (ruleError) { setStatus({ text: ruleError }); return; }
     }
     if (secretChanged && (!secret || secret.length > 8192 || /[^\x21-\x7e]/.test(secret))) {
       setStatus({ text: '服务凭据必须是有效的单行 Service Secret' }); return;
@@ -2030,8 +2591,9 @@ export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: Patc
       }
       if (targetChanged || secretChanged || connectionChanged) {
         const url = `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target`;
+        const primaryTarget = rules[0]?.target ?? basic.target;
         const response = targetChanged
-          ? await sendJson('PUT', url, { target: basic.target }, controlCsrfHeaders())
+          ? await sendJson('PUT', url, { target: primaryTarget }, controlCsrfHeaders())
           : await sendJson('GET', url);
         if (!response.ok) throw new Error(responseErrorText(response));
         savedParts = true;
@@ -2039,140 +2601,215 @@ export function OncallGroupSettings(props: { bot: BotDefaultsRow; patchBot: Patc
         setBasic(previous => ({ ...previous, target: body.target ?? previous.target, savedTarget: body.target, tenantName: body.tenantName ?? '',
           connectionReady: body.connectionReady ?? previous.connectionReady, credentialActive: body.credentialActive ?? previous.credentialActive,
           connectionOk: body.connectionOk, connectionError: body.connectionError ?? '' }));
+        if (!isMultiRule && body.target) {
+          setRules(previous => previous.length === 1 ? [{ ...previous[0], target: { ...body.target } }] : previous);
+        }
+        setRouteMeta(previous => ({
+          ...previous,
+          ...(body.routeTargets ?? {}),
+          ...(body.target?.tenantId ? { [String(body.target.tenantId)]: { tenantName: body.tenantName ?? '', connectionOk: body.connectionOk, connectionError: body.connectionError ?? '' } } : {}),
+        }));
       }
-      if (policyChanged) {
+      if (nextPolicyChanged) {
         if (JSON.stringify(latestSavedPolicy.current) !== policyBaseline) {
           throw new Error('交接配置已在其他页面更新，请重新确认后保存');
         }
-        const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-group`, { oncallGroup: next }, controlCsrfHeaders());
+        const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-group`, { oncallGroup: nextPolicy }, controlCsrfHeaders());
         if (!res.ok) throw new Error(responseErrorText(res));
         setPolicy(res.body.oncallGroup);
         props.patchBot(props.bot.larkAppId, { oncallGroup: res.body.oncallGroup });
+        if (isMultiRule) {
+          const refresh = await sendJson('GET', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target`);
+          if (refresh.ok && refresh.body.routeTargets) {
+            setRouteMeta(previous => ({ ...previous, ...refresh.body.routeTargets }));
+          }
+        }
       }
       setStatus({ text: '✓ 已保存并生效', ok: true });
     } catch (error) { setStatus({ text: `${savedParts ? '部分配置已保存，请重试剩余项：' : ''}${caughtErrorText(error)}` }); }
     finally { setBusy(false); }
   }
-  async function checkConnection(): Promise<void> {
+
+  async function checkRuleConnection(rule: OncallRuleDraft): Promise<void> {
     setBusy(true); setStatus(null);
     try {
-      const response = await sendJson('POST', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target/check`, {}, controlCsrfHeaders());
+      const payload = isMultiRule ? { tenantId: rule.target.tenantId } : {};
+      const response = await sendJson('POST', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/oncall-target/check`, payload, controlCsrfHeaders());
       if (!response.ok) throw new Error(responseErrorText(response));
-      setBasic(previous => ({ ...previous, connectionOk: true, connectionError: '' }));
+      const key = String(rule.target.tenantId);
+      setRouteMeta(previous => ({
+        ...previous,
+        [key]: { tenantName: response.body.tenantName ?? previous[key]?.tenantName ?? '', connectionOk: true, connectionError: '' },
+      }));
+      if (!isMultiRule) setBasic(previous => ({ ...previous, connectionOk: true, connectionError: '' }));
       setStatus({ text: '连接正常', ok: true });
     } catch (error) {
-      setBasic(previous => ({ ...previous, connectionOk: false }));
-      setStatus({ text: caughtErrorText(error) });
+      const key = String(rule.target.tenantId);
+      const errText = caughtErrorText(error);
+      setRouteMeta(previous => ({ ...previous, [key]: { ...previous[key], connectionOk: false, connectionError: errText } }));
+      if (!isMultiRule) setBasic(previous => ({ ...previous, connectionOk: false }));
+      setStatus({ text: errText });
     } finally { setBusy(false); }
   }
-  const targetValid = oncallTargetValid(basic.target, (policy.flowMode ?? 'direct') === 'direct') && ((policy.flowMode ?? 'direct') !== 'direct' || presetValid);
+
+  const allTargetsValid = rules.every(rule => oncallTargetValid(rule.target, rule.flowMode === 'direct') && (rule.flowMode !== 'direct' || presetValidByRule[rule.id] === true));
   const hasCredential = basic.credentialActive || basic.secretConfigured === true || Boolean(basic.secret.trim());
   const connectionChanged = oncallConnectionDirty(connection);
   const connectionValid = oncallConnectionValid(connection);
-  const identityChanged = policy.identitySource === 'shared' && oncallIdentityDirty(identity);
-  const identityReady = policy.identitySource !== 'shared' || oncallIdentityValid(identity);
-  const canEnable = basic.loaded && targetValid && (basic.connectionReady || (connectionChanged && connectionValid)) && hasCredential && identityReady;
-  const policyChanged = JSON.stringify(policy) !== JSON.stringify(savedPolicy);
-  const dirty = identityChanged || connectionChanged || oncallTargetDirty(basic) || oncallSecretDirty(basic) || policyChanged;
-  const options = [...props.chats, ...policy.chatIds.filter(id => !props.chats.some(chat => chat.chatId === id)).map(chatId => ({ chatId }))];
+  const identityChanged = candidatePolicy.identitySource === 'shared' && oncallIdentityDirty(identity);
+  const identityReady = candidatePolicy.identitySource !== 'shared' || oncallIdentityValid(identity);
+  const canEnable = basic.loaded && allTargetsValid && (basic.connectionReady || (connectionChanged && connectionValid)) && hasCredential && identityReady;
+  const dirty = identityChanged || connectionChanged || singleTargetChanged || oncallSecretDirty(basic) || policyChanged;
+  const allSelectedChatIds = [...new Set(rules.flatMap(rule => rule.chatIds))];
+  const options = [...props.chats, ...allSelectedChatIds.filter(id => !props.chats.some(chat => chat.chatId === id)).map(chatId => ({ chatId }))];
   const formDisplay = policy.formDisplay ?? 'native';
+  const showGlobalFormDisplay = isMultiRule || rules.some(rule => rule.flowMode === 'classify');
+  const ruleValidationError = (singleTargetChanged || (policyChanged && (candidatePolicy.enabled || isMultiRule))) ? findRuleValidationError(candidatePolicy) : null;
+  const saveDisabled = busy || !basic.loaded || !dirty
+    || (identityChanged && !oncallIdentityValid(identity))
+    || (oncallSecretDirty(basic) && !basic.secret.trim())
+    || (connectionChanged && !connectionValid)
+    || Boolean(ruleValidationError)
+    || (policyChanged && candidatePolicy.enabled && !canEnable);
+
   return <section className="bd-section bd-oncall-section">
     <h3 className="bd-section-title"><FieldTitle help="同一会话的回答卡片共用一个人工群。建群后统一显示进群入口，并按对话交接设置同步提交前的会话记录。">{tr('botDefaults.sectionOncall')}</FieldTitle></h3>
     {!savedPolicy.enabled && <p className="bd-section-note" role="note">使用前，请由应用管理员选择身份查询方式：为当前机器人申请全员通讯录邮箱读取范围，或在下方高级设置中配置统一查询应用。两种方式均不改变 AI 使用授权；权限需审核发布后生效。</p>}
-    <ToggleRow checked={policy.enabled} disabled={busy || (!policy.enabled && !canEnable)} title="启用转人工 Oncall" help="需要先配置业务线和服务凭据。此处修改为草稿，点击底部保存后生效。" description="在回答卡片中显示转人工入口。" onChange={enabled => updateDraft({ ...policy, enabled })} />
-    {visited && ui.authed ? <OncallBasicSettings draft={basic} busy={busy} connectionPending={connectionChanged}
-      onTargetChange={target => { setBasic(previous => ({ ...previous, target: target.tenantId !== previous.target.tenantId ? { tenantId: target.tenantId } : target })); setPresetValid(false); setStatus(null); }}
-      onSecretChange={secret => { setBasic(previous => ({ ...previous, secret })); setStatus(null); }} onCheck={() => void checkConnection()} /> : null}
-    <details className="bd-oncall-details"><summary>交接设置<span className="bd-oncall-summary-meta">{policy.chatIds.length ? `${policy.chatIds.length} 个群聊` : '未选择群聊'}</span></summary>
-    <fieldset className="bd-oncall-settings" disabled={busy} aria-busy={busy}>
-    <div className="bd-oncall-grid">
-    <div className="bd-oncall-field">
-      <label htmlFor={groupLabel}><FieldTitle help="仅在选定群聊的回答卡片中展示入口；未选择的群聊不受影响。">适用群聊</FieldTitle></label>
-      <SearchableGroupPicker id={groupLabel} label="生效群" groups={options} value={policy.chatIds} multiple disabled={busy || !policy.enabled}
-        placeholder="选择生效群" searchPlaceholder="搜索生效群" emptyLabel="暂无匹配群" selectedCountLabel={count => `已选 ${count} 个群`}
-        onChange={value => updateDraft({ ...policy, chatIds: value as string[] })} />
+    <ToggleRow checked={policy.enabled} disabled={busy || (!policy.enabled && !canEnable)} title="启用转人工 Oncall" help="需要先配置业务线和服务凭据。此处修改为草稿，点击底部保存后生效。" description="在回答卡片中显示转人工入口。" onChange={enabled => syncDraft({ ...policy, enabled }, rules)} />
+    <div className="bd-oncall-rules-header">
+      <div className="bd-oncall-rules-header-left">
+        <span className="bd-oncall-rules-title">路由规则</span>
+        <span className="bd-oncall-summary-meta">共 {rules.length} 条 · 覆盖 {allSelectedChatIds.length} 个群聊</span>
+      </div>
+      <button type="button" disabled={busy || !basic.loaded || rules.length >= 100} onClick={addRule}>+ 添加规则</button>
     </div>
-    <div className="bd-oncall-field">
-      <FieldTitle help="先选分类再建群：用户点击转人工后，在表单中选择或确认问题区域、分类，再提交建群。按预设直接建群：使用下方预设的区域和分类，用户无需填写分类，点击转人工后需再次确认才会建群。">建群方式</FieldTitle>
-      <DropdownField dataInput="oncallFlowMode" ariaLabel="建群方式" disabled={busy} value={policy.flowMode ?? 'direct'}
-        options={[{ value: 'classify', label: '先选分类再建群', hint: '用户选择问题区域和分类，确认提交后创建人工群' }, { value: 'direct', label: '按预设直接建群', hint: '使用预设的问题区域和分类，用户无需选择' }]}
-        onChange={flowMode => { setPresetValid(false); updateDraft({ ...policy, flowMode }); }} />
-      <small className="bd-section-note">{(policy.flowMode ?? 'direct') === 'classify' ? '用户点击转人工后，先填写分类，再确认建群。' : '使用下方预设分类，用户确认后创建人工群。'}</small>
-      {(policy.flowMode ?? 'direct') === 'direct' && <OncallPresetSettings key={presetRevision} appId={props.bot.larkAppId} target={basic.target} busy={busy} credentialActive={basic.credentialActive}
-        onValidChange={setPresetValid} onChange={target => { setBasic(previous => ({ ...previous, target })); setStatus(null); }} />}
+    <div className="bd-oncall-rules-list">
+      {rules.map((rule, index) => {
+        const disabledGroups: Record<string, string> = {};
+        rules.forEach((other, otherIndex) => {
+          if (other.id === rule.id) return;
+          const label = other.name.trim() || `规则 ${otherIndex + 1}`;
+          for (const chatId of other.chatIds) disabledGroups[chatId] = `已在「${label}」使用`;
+        });
+        const savedRouteTarget = savedPolicy.routes?.find(item => item.id === rule.id)?.target ?? (index === 0 ? basic.savedTarget : null);
+        const ruleTargetDirty = savedRouteTarget ? JSON.stringify(rule.target) !== JSON.stringify(savedRouteTarget) : rule.target.tenantId !== 0;
+        const meta = routeMeta[String(rule.target.tenantId)] ?? (index === 0 && !isMultiRule ? { tenantName: basic.tenantName, connectionOk: basic.connectionOk, connectionError: basic.connectionError } : undefined);
+        return <OncallRuleCard
+          key={rule.id}
+          appId={props.bot.larkAppId}
+          rule={rule}
+          index={index}
+          totalRules={rules.length}
+          policyEnabled={policy.enabled}
+          globalDefaults={policy}
+          replyCardMode={props.bot.replyCardMode}
+          busy={busy}
+          basicLoaded={basic.loaded}
+          credentialActive={basic.credentialActive}
+          connectionReady={basic.connectionReady}
+          connectionPending={connectionChanged}
+          secretDirty={oncallSecretDirty(basic)}
+          targetDirty={ruleTargetDirty}
+          meta={meta}
+          savedTargetExists={Boolean(basic.savedTarget)}
+          presetRevision={presetRevision}
+          collapsed={Boolean(collapsedRules[rule.id])}
+          groupOptions={options}
+          disabledGroups={disabledGroups}
+          onToggleCollapse={() => setCollapsedRules(previous => ({ ...previous, [rule.id]: !previous[rule.id] }))}
+          onChange={nextRule => updateRule(rule.id, nextRule)}
+          onPresetValidChange={valid => setPresetValidByRule(previous => previous[rule.id] === valid ? previous : ({ ...previous, [rule.id]: valid }))}
+          onCheck={() => void checkRuleConnection(rule)}
+          onDuplicate={() => duplicateRule(rule, index)}
+          onDelete={() => deleteRule(rule.id)}
+        />;
+      })}
     </div>
-    <div className="bd-oncall-field">
-      <FieldTitle help="选择“无”时只建群，不自动转发当前对话记录；提单的问题描述仍保留。聊天记录会合并展示，超过 100 条自动分批；逐条消息保持原始发送顺序。只影响新发起的交接，已发起的交接仍按提交时的设置继续。">对话交接</FieldTitle>
-      <DropdownField dataInput="oncallForwardMode" ariaLabel="对话交接" disabled={busy} value={policy.forwardMode ?? 'individual'}
-        options={[{ value: 'none', label: '无', hint: '仅创建人工群，不自动转发当前对话' }, { value: 'individual', label: '逐条消息', hint: '按原顺序发送' }, { value: 'merge', label: '聊天记录', hint: '合并展示' }]}
-        onChange={forwardMode => updateDraft({ ...policy, forwardMode })} />
-    </div>
-    {policy.flowMode === 'classify' && <div className="bd-oncall-field">
-      <FieldTitle help="决定用户点击转人工后，先在哪选择问题区域和分类。">提单入口</FieldTitle>
-      <DropdownField dataInput="oncallFormDisplay" ariaLabel="提单入口" disabled={busy} value={formDisplay}
-        options={[
-          { value: 'thread_card', label: '群内分类卡（推荐）', hint: '在原群聊或话题中选分类，群成员可见，仅发起人可操作' },
-          { value: 'private_card', label: '仅本人可见的分类卡', hint: '仅发起人可见和操作，适用于普通群' },
-          { value: 'native', label: '直接打开 Oncall 侧栏', hint: '从选择分类开始就在侧栏操作' },
-        ]}
-        onChange={formDisplay => updateDraft({ ...policy, formDisplay })} />
-      {formDisplay === 'native'
-        ? <small className="bd-section-note bd-warn">从侧栏直接提单暂不自动关联人工群或转交对话。</small>
-        : <>
-          {formDisplay === 'private_card' && <small className="bd-section-note">仅支持普通群。话题群请选择群内分类卡。</small>}
-          <div className="bd-oncall-field bd-oncall-form-followup">
-            <FieldTitle help="只有所选分类要求补充自定义字段时才生效。复杂字段和 P0 自定义表单会使用 Oncall 侧栏。">自定义字段在哪填</FieldTitle>
-            <DropdownField dataInput="oncallCustomFormMode" ariaLabel="自定义字段在哪填" disabled={busy} value={policy.customFormMode ?? 'native'}
-              options={[
-                { value: 'native', label: '打开侧栏补填', hint: '先在分类卡选分类，再到 Oncall 侧栏补充信息' },
-                { value: 'botmux', label: '留在分类卡填写', hint: '普通文本字段直接显示在分类卡里，可在卡内提交' },
-              ]}
-              onChange={customFormMode => updateDraft({ ...policy, customFormMode })} />
+    <details className="bd-oncall-details">
+      <summary>{isMultiRule ? '默认交接与按钮设置' : '交接与按钮设置'}<span className="bd-oncall-summary-meta">{policy.button?.timing === 'first' ? '开始处理时' : '回答完成后'} · 第 {policy.button?.minTurns ?? 1} 轮起 · {(policy.forwardMode ?? 'individual') === 'none' ? '不转发对话' : (policy.forwardMode ?? 'individual') === 'merge' ? '聊天记录' : '逐条消息'}</span></summary>
+      <fieldset className="bd-oncall-settings" disabled={busy} aria-busy={busy}>
+        <div className="bd-oncall-subgroup">
+          <div className="bd-oncall-subgroup-title">1. 按钮触发</div>
+          <div className="bd-oncall-grid">
+            <div className="bd-oncall-field">
+              <FieldTitle help="选择转人工按钮的出现时机。“开始处理时”需要启用动态单卡。关联人工群后会持续显示进群入口。">显示时机</FieldTitle>
+              <DropdownField dataInput="oncallButtonTiming" ariaLabel="显示时机" disabled={busy} value={policy.button?.timing ?? 'final'}
+                options={[{ value: 'first', label: '开始处理时', disabled: props.bot.replyCardMode !== 'unified' }, { value: 'final', label: '回答完成后' }]}
+                onChange={timing => syncDraft({ ...policy, button: { ...policy.button, timing } }, rules)} />
+            </div>
+            <label className="bd-oncall-field"><FieldTitle help="从当前会话的第几轮开始显示按钮。设为 1 表示首轮即可转人工。">起始轮次</FieldTitle>
+              <input type="number" min={1} max={100} value={policy.button?.minTurns ?? 1}
+                onChange={event => syncDraft({ ...policy, button: { ...policy.button, minTurns: Number(event.currentTarget.value) } }, rules)} />
+            </label>
           </div>
-        </>}
-    </div>}
-    </div>
-    <details className="bd-oncall-details"><summary>按钮显示<span className="bd-oncall-summary-meta">{policy.button?.timing === 'first' ? '开始处理时' : '回答完成后'} · 第 {policy.button?.minTurns ?? 1} 轮起</span></summary>
-      <div className="bd-oncall-grid">
-      <div className="bd-oncall-field">
-        <FieldTitle help="选择转人工按钮的出现时机。“开始处理时”需要启用动态单卡。关联人工群后会持续显示进群入口。">显示时机</FieldTitle>
-        <DropdownField dataInput="oncallButtonTiming" ariaLabel="显示时机" disabled={busy} value={policy.button?.timing ?? 'final'}
-          options={[{ value: 'first', label: '开始处理时', disabled: props.bot.replyCardMode !== 'unified' }, { value: 'final', label: '回答完成后' }]}
-          onChange={timing => updateDraft({ ...policy, button: { ...policy.button, timing } })} />
-      </div>
-      <label className="bd-oncall-field"><FieldTitle help="从当前会话的第几轮开始显示按钮。设为 1 表示首轮即可转人工。">起始轮次</FieldTitle>
-        <input type="number" min={1} max={100} value={policy.button?.minTurns ?? 1}
-          onChange={event => updateDraft({ ...policy, button: { ...policy.button, minTurns: Number(event.currentTarget.value) } })} />
-      </label>
-      </div>
-    </details>
-    </fieldset>
-    </details>
-    {visited && ui.authed ? <details className="bd-oncall-details bd-oncall-advanced"><summary>高级设置</summary>
-      <fieldset className="bd-oncall-fields" disabled={busy || connection.saved === null}>
-        <div className="bd-oncall-grid">
-          <label className="bd-oncall-field"><FieldTitle help="Oncall 建群接口的完整 HTTPS 地址，由部署方提供。同一部署的机器人共用，保存后自动生效。">网关地址</FieldTitle>
-            <input type="text" name="oncallEndpoint" autoComplete="off" spellCheck={false} placeholder="输入完整的 HTTPS 接口地址" value={connection.endpoint}
-              onChange={event => { const endpoint = event.currentTarget.value; setConnection(previous => ({ ...previous, endpoint })); setStatus(null); }} />
-          </label>
-          <label className="bd-oncall-field"><FieldTitle help="用于识别提单人企业邮箱，不填写 @。同一部署的机器人共用，保存后自动生效。">企业邮箱域</FieldTitle>
-            <input type="text" name="oncallEmailDomain" autoComplete="off" spellCheck={false} placeholder="例如 example.com，不含 @" value={connection.emailDomain}
-              onChange={event => { const emailDomain = event.currentTarget.value; setConnection(previous => ({ ...previous, emailDomain })); setStatus(null); }} />
-          </label>
+        </div>
+        {showGlobalFormDisplay && <div className="bd-oncall-subgroup">
+          <div className="bd-oncall-subgroup-title">2. 提单表单</div>
+          <div className="bd-oncall-grid">
+            <div className="bd-oncall-field">
+              <FieldTitle help="决定用户点击转人工后，先在哪选择问题区域和分类。">提单入口</FieldTitle>
+              <DropdownField dataInput="oncallFormDisplay" ariaLabel="提单入口" disabled={busy} value={formDisplay}
+                options={[
+                  { value: 'thread_card', label: '群内分类卡（推荐）', hint: '在原群聊或话题中选分类，群成员可见，仅发起人可操作' },
+                  { value: 'native', label: '直接打开 Oncall 侧栏', hint: '从选择分类开始就在侧栏操作' },
+                ]}
+                onChange={nextFormDisplay => syncDraft({ ...policy, formDisplay: nextFormDisplay }, rules)} />
+              {formDisplay === 'native' && <small className="bd-section-note bd-warn">从侧栏直接提单暂不自动关联人工群或转交对话。</small>}
+            </div>
+            {formDisplay !== 'native' && <div className="bd-oncall-field">
+              <FieldTitle help="只有所选分类要求补充自定义字段时才生效。分类卡支持单行、多行文本和静态单选、下拉选项，保留必填校验。图片上传、动态选项、条件联动及未支持字段使用 Oncall 侧栏，卡片会提示原因。">自定义字段在哪填</FieldTitle>
+              <DropdownField dataInput="oncallCustomFormMode" ariaLabel="自定义字段在哪填" disabled={busy} value={policy.customFormMode ?? 'native'}
+                options={[
+                  { value: 'native', label: '打开侧栏补填', hint: '先在分类卡选分类，再到 Oncall 侧栏补充信息' },
+                  { value: 'botmux', label: '优先在分类卡填写', hint: '文本和静态单选可在卡内提交；未支持的表单会提示并转到侧栏' },
+                ]}
+                onChange={customFormMode => syncDraft({ ...policy, customFormMode }, rules)} />
+            </div>}
+          </div>
+        </div>}
+        <div className="bd-oncall-subgroup">
+          <div className="bd-oncall-subgroup-title">{showGlobalFormDisplay ? '3. 对话交接' : '2. 对话交接'}</div>
+          <div className="bd-oncall-grid">
+            <div className="bd-oncall-field">
+              <FieldTitle help="选择“无”时只建群，不自动转发当前对话记录；提单的问题描述仍保留。聊天记录会合并展示，超过 100 条自动分批；逐条消息保持原始发送顺序。只影响新发起的交接，已发起的交接仍按提交时的设置继续。">同步方式</FieldTitle>
+              <DropdownField dataInput="oncallForwardMode" ariaLabel="对话交接" disabled={busy} value={policy.forwardMode ?? 'individual'}
+                options={[{ value: 'none', label: '无', hint: '仅创建人工群，不自动转发当前对话' }, { value: 'individual', label: '逐条消息', hint: '按原顺序发送' }, { value: 'merge', label: '聊天记录', hint: '合并展示' }]}
+                onChange={forwardMode => syncDraft({ ...policy, forwardMode }, rules)} />
+            </div>
+          </div>
         </div>
       </fieldset>
-      <p className={`bd-section-note${connection.error ? ' bd-warn' : ''}`}>{connection.error || '已提供默认值；同一部署的机器人共用，修改后点击底部保存即可生效。'}</p>
-      <OncallIdentitySettings source={policy.identitySource ?? 'bot'} draft={identity} busy={busy}
-        onSourceChange={identitySource => updateDraft({ ...policy, identitySource })}
-        onChange={value => { setIdentity(previous => ({ ...previous, ...value })); setStatus(null); }} />
+    </details>
+    {visited && ui.authed ? <details className="bd-oncall-details bd-oncall-advanced" open={!basic.credentialActive || oncallSecretDirty(basic) || Boolean(basic.loadError)}>
+      <summary>接入与高级设置<span className="bd-oncall-summary-meta">凭据{oncallSecretStatusText(basic)}</span></summary>
+      <OncallServiceSecretFields draft={basic} busy={busy}
+        onSecretChange={secret => { setBasic(previous => ({ ...previous, secret })); setStatus(null); }} />
+      <div className="bd-oncall-subgroup">
+        <div className="bd-oncall-subgroup-title">网关与身份查询</div>
+        <fieldset className="bd-oncall-fields" disabled={busy || connection.saved === null}>
+          <div className="bd-oncall-grid">
+            <label className="bd-oncall-field"><FieldTitle help="Oncall 建群接口的完整 HTTPS 地址，由部署方提供。同一部署的机器人共用，保存后自动生效。">网关地址</FieldTitle>
+              <input type="text" name="oncallEndpoint" autoComplete="off" spellCheck={false} placeholder="输入完整的 HTTPS 接口地址" value={connection.endpoint}
+                onChange={event => { const endpoint = event.currentTarget.value; setConnection(previous => ({ ...previous, endpoint })); setStatus(null); }} />
+            </label>
+            <label className="bd-oncall-field"><FieldTitle help="用于识别提单人企业邮箱，不填写 @。同一部署的机器人共用，保存后自动生效。">企业邮箱域</FieldTitle>
+              <input type="text" name="oncallEmailDomain" autoComplete="off" spellCheck={false} placeholder="例如 example.com，不含 @" value={connection.emailDomain}
+                onChange={event => { const emailDomain = event.currentTarget.value; setConnection(previous => ({ ...previous, emailDomain })); setStatus(null); }} />
+            </label>
+          </div>
+        </fieldset>
+        <p className={`bd-section-note${connection.error ? ' bd-warn' : ''}`}>{connection.error || '已提供默认值；同一部署的机器人共用，修改后点击底部保存即可生效。'}</p>
+        <OncallIdentitySettings source={policy.identitySource ?? 'bot'} draft={identity} busy={busy}
+          onSourceChange={identitySource => syncDraft({ ...policy, identitySource }, rules)}
+          onChange={value => { setIdentity(previous => ({ ...previous, ...value })); setStatus(null); }} />
+      </div>
     </details> : null}
     <div className="actions bd-oncall-actions">
-      <StatusSpan status={status ?? (identityChanged && !oncallIdentityValid(identity) ? { text: '请填写有效的查询应用 App ID 和 App Secret' } : policy.enabled && !policy.chatIds.length ? { text: '请选择适用群聊' } : basic.loaded && !hasCredential ? { text: '请先填写服务凭据' } : dirty ? { text: '有未保存的修改' } : null)} />
-      <button type="button" className="primary" disabled={busy || !basic.loaded || !dirty || (identityChanged && !oncallIdentityValid(identity)) || (oncallSecretDirty(basic) && !basic.secret.trim()) || (connectionChanged && !connectionValid) || (oncallTargetDirty(basic) && !targetValid) || (policyChanged && policy.enabled && (!policy.chatIds.length || !canEnable))} onClick={() => void save(policy)}>{busy ? '保存中…' : '保存配置'}</button>
+      <StatusSpan status={status ?? (identityChanged && !oncallIdentityValid(identity) ? { text: '请填写有效的查询应用 App ID 和 App Secret' } : ruleValidationError ? { text: ruleValidationError } : basic.loaded && !hasCredential ? { text: '请先填写服务凭据' } : dirty ? { text: '有未保存的修改' } : null)} />
+      <button type="button" className="primary" disabled={saveDisabled} onClick={() => void save(policy)}>{busy ? '保存中…' : '保存配置'}</button>
     </div>
   </section>;
 }
-
 function useBotChats(appId: string, active: boolean): GroupChat[] {
   const [chats, setChats] = useState<Record<string, GroupChat[]>>({});
   const gate = useRef(createOncePerKeyGate());
@@ -2202,11 +2839,22 @@ function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; suppor
   const [busy, setBusy] = useState(false);
   const [chatId, setChatId] = useState('');
   const chats = useBotChats(providerBotKey(props.bot), props.active&&props.supportsChatOverrides!==false);
-  const [preview, setPreview] = useState<any>(null);
+  const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [chatStatus, setChatStatus] = useState<StatusMessage>(null);
+  const previewVersion = useRef(0);
+  useEffect(() => () => { previewVersion.current += 1; }, []);
+  const resetChatPreview = useCallback(() => {
+    previewVersion.current += 1;
+    setPreview(null);
+    setPreviewFailed(false);
+    setChatStatus(null);
+  }, []);
   useEffect(() => {
     setOn(props.bot.feedback?.enabled === true);
     setJson(JSON.stringify(props.bot.feedback ?? { enabled: true }, null, 2));
-  }, [props.bot.feedback]);
+    resetChatPreview();
+  }, [props.bot.feedback, resetChatPreview]);
   async function save(nextOn = on): Promise<void> {
     setBusy(true); setStatus(null);
     try {
@@ -2224,21 +2872,39 @@ function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; suppor
     finally { setBusy(false); }
   }
   async function loadPreview(): Promise<void> {
-    const q = chatId.trim() ? `?chatId=${encodeURIComponent(chatId.trim())}` : '';
-    const res = await fetch(`/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/feedback/effective${q}`);
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
-    setPreview(body.trace);
+    const version = ++previewVersion.current;
+    setPreview(null);
+    setPreviewFailed(false);
+    try {
+      const query = new URLSearchParams({ chatId: chatId.trim() });
+      const response = await fetch(`/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/feedback/effective?${query}`);
+      if (!response.ok) throw new Error();
+      const body = await response.json();
+      if (body?.ok !== true || !body.trace || typeof body.trace !== 'object' || Array.isArray(body.trace)
+        || typeof body.trace.reason !== 'string' || !Object.hasOwn(body.trace, 'effective')) throw new Error();
+      if (version === previewVersion.current) setPreview(body.trace);
+    } catch {
+      if (version === previewVersion.current) setPreviewFailed(true);
+    }
   }
   async function saveChat(): Promise<void> {
-    if (!chatId.trim()) return setStatus({ text: '✗ 请输入聊天 ID' });
-    setBusy(true); setStatus(null);
+    if (!chatId.trim()) return;
+    const version = previewVersion.current;
+    setBusy(true); setChatStatus(null);
     try {
       const feedback = JSON.parse(json);
       const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/chats/${encodeURIComponent(chatId.trim())}/feedback`, { feedback });
       if (!res.ok) throw new Error(responseErrorText(res));
-      await loadPreview(); setStatus({ text: '✓ 聊天覆盖已保存', ok: true });
-    } catch (e: any) { setStatus({ text: `✗ ${caughtErrorText(e)}` }); } finally { setBusy(false); }
+      if (res.body?.ok !== true) throw new Error(tr('botDefaults.feedbackSaveUnconfirmed'));
+      if (version === previewVersion.current) {
+        setChatStatus({ text: '✓ 聊天覆盖已保存', ok: true });
+        void loadPreview();
+      }
+    } catch (e) {
+      if (version === previewVersion.current) setChatStatus({ text: `✗ ${caughtErrorText(e)}` });
+    } finally {
+      setBusy(false);
+    }
   }
   return (
     <>
@@ -2247,7 +2913,7 @@ function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; suppor
         <FieldTitle help={tr('botDefaults.sectionFeedbackHelp')}>{tr('botDefaults.sectionFeedback')}</FieldTitle>
       </h3>
       <div>
-        <ToggleRow checked={on} disabled={busy} title={tr('botDefaults.sectionFeedback')} help={null} description={tr('botDefaults.sectionFeedbackDesc')} onChange={checked => { setOn(checked); void save(checked); }} />
+        <ToggleRow checked={on} disabled={busy} title={tr('botDefaults.sectionFeedback')} help={null} description={tr('botDefaults.sectionFeedbackDesc')} onChange={checked => { resetChatPreview(); setOn(checked); void save(checked); }} />
         {props.active&&props.supportsExtensions!==false && <FeedbackExtensionPanel appId={providerBotKey(props.bot)} />}
       </div>
       <StatusSpan status={status} />
@@ -2261,10 +2927,12 @@ function FeedbackSettingsSection(props: { supportsChatOverrides?:boolean; suppor
             {props.supportsChatOverrides!==false?<div className="bd-feedback-chat-override">
               <h4><FieldTitle help="让同一个 bot 在不同飞书聊天中使用不同反馈规则；聊天配置优先于 bot 默认配置。只有各群规则不同时才需要设置。">每聊天覆盖</FieldTitle></h4>
               <p className="hint">仅当这个 bot 在不同聊天中需要不同反馈规则时设置。</p>
-              <label className="bd-row"><span>聊天</span><select value={chatId} onChange={e => { setChatId(e.target.value); setPreview(null); }}><option value="">选择聊天</option>{chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}</select></label>
+              <label className="bd-row"><span>聊天</span><select value={chatId} onChange={e => { resetChatPreview(); setChatId(e.target.value); }}><option value="">选择聊天</option>{chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}</select></label>
               {chatId.trim() ? (
                 <>
                   <div className="actions"><button type="button" disabled={busy} onClick={() => void saveChat()}>保存聊天覆盖</button><button type="button" disabled={busy} onClick={() => void loadPreview()}>生效预览</button></div>
+                  <StatusSpan status={chatStatus} />
+                  {previewFailed ? <p className="hint-warn" role="alert">{tr('botDefaults.feedbackPreviewFailed')}</p> : null}
                   {preview ? <pre className="code-block">{JSON.stringify(preview, null, 2)}</pre> : null}
                 </>
               ) : null}
@@ -2690,6 +3358,60 @@ export function LongTaskReminderSection(props: { bot: BotDefaultsRow; patchBot: 
       <div className="actions">
         <button type="button" className="primary" data-action="save-long-task-reminder" disabled={busy} onClick={() => void save()}>{tr('botDefaults.longTaskReminderSave')}</button>
         <StatusSpan status={status} attr={{ 'data-long-task-reminder-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+/** Explicit opt-in attribution card. Command paths never enter group config. */
+export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const initial = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+  const [enabled, setEnabled] = useState(initial.enabled === true);
+  const [relatedTopicsHint, setRelatedTopicsHint] = useState(initial.relatedTopicsHint === true);
+  const [optionsCommand, setOptionsCommand] = useState(initial.optionsCommand);
+  const [submitCommand, setSubmitCommand] = useState(initial.submitCommand);
+  const [timeoutMs, setTimeoutMs] = useState(String(initial.timeoutMs ?? 5000));
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const next = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+    setEnabled(next.enabled === true);
+    setRelatedTopicsHint(next.relatedTopicsHint === true);
+    setOptionsCommand(next.optionsCommand);
+    setSubmitCommand(next.submitCommand);
+    setTimeoutMs(String(next.timeoutMs ?? 5000));
+  }, [props.bot.larkAppId, props.bot.sessionTag]);
+
+  async function save(): Promise<void> {
+    const timeout = Number(timeoutMs);
+    if ((enabled && (!optionsCommand.trim() || !submitCommand.trim()))
+      || !Number.isInteger(timeout) || timeout <= 0 || timeout > 60000) {
+      setStatus({ text: `✗ ${tr('botDefaults.sessionTagInvalid')}` });
+      return;
+    }
+    const payload = { enabled, relatedTopicsHint, optionsCommand: optionsCommand.trim(), submitCommand: submitCommand.trim(), timeoutMs: timeout };
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/session-tag`, payload),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => props.patchBot(props.bot.larkAppId, { sessionTag: body.sessionTag ?? payload }),
+    });
+  }
+
+  return (
+    <section className="bd-section bd-session-tag">
+      <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sessionTagHelp')}>{tr('botDefaults.sessionTagTitle')}</FieldTitle></h3>
+      <ToggleRow checked={enabled} disabled={busy} dataAction="toggle-session-tag" title={tr('botDefaults.sessionTagEnabled')} help={tr('botDefaults.sessionTagHelp')} onChange={setEnabled} />
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagOptionsCommand')}</span><input type="text" data-input="sessionTagOptionsCommand" value={optionsCommand} disabled={busy} onChange={event => setOptionsCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagSubmitCommand')}</span><input type="text" data-input="sessionTagSubmitCommand" value={submitCommand} disabled={busy} onChange={event => setSubmitCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagTimeout')}</span><input type="number" min={1} max={60000} step={1} data-input="sessionTagTimeout" value={timeoutMs} disabled={busy} onChange={event => setTimeoutMs(event.currentTarget.value)} /></label></div>
+      <ToggleRow checked={relatedTopicsHint} disabled={busy || !enabled} dataAction="toggle-session-related-topics" title={tr('botDefaults.sessionTagRelatedTopics')} help={tr('botDefaults.sessionTagRelatedTopicsHelp')} onChange={setRelatedTopicsHint} />
+      <div className="actions">
+        <button type="button" className="primary" data-action="save-session-tag" disabled={busy} onClick={() => void save()}>{tr('botDefaults.sessionTagSave')}</button>
+        <StatusSpan status={status} attr={{ 'data-session-tag-status': '' }} />
       </div>
     </section>
   );
@@ -3521,6 +4243,11 @@ export function BotAgentSection(props: {
   const previousAutoSettings = useRef<TraexAutoModelPreviousSettings>({ ...bot.traexAutoModel?.previousSettings });
   const [cliKey, setCliKey] = useState(initialKey);
   const [cliSelectionTouched, setCliSelectionTouched] = useState(false);
+  const [customLauncherMode, setCustomLauncherMode] = useState(Boolean(bot.localLauncherConfigSupported && bot.wrapperCli && initialKey === selectedAgentCliId(initialKey)));
+  const [launcherCommand, setLauncherCommand] = useState(bot.wrapperCli ?? '');
+  const [launcherTouched, setLauncherTouched] = useState(false);
+  const [launcherError, setLauncherError] = useState<string | null>(null);
+  const launcherInput = useRef<HTMLInputElement>(null);
   const [model, setModel] = useState(autoDraftRef.current.enabled ? 'auto'
     : typeof bot.model === 'string' ? bot.model : '');
   const [autoModelEnabled, setAutoModelEnabled] = useState(autoDraftRef.current.enabled);
@@ -3615,6 +4342,10 @@ export function BotAgentSection(props: {
   useEffect(() => {
     setCliKey(agentSelectionKey(bot, props.sessionFallback));
     setCliSelectionTouched(false);
+    setCustomLauncherMode(Boolean(bot.localLauncherConfigSupported && bot.wrapperCli && agentSelectionKey(bot, props.sessionFallback) === selectedAgentCliId(agentSelectionKey(bot, props.sessionFallback))));
+    setLauncherCommand(bot.wrapperCli ?? '');
+    setLauncherTouched(false);
+    setLauncherError(null);
     const stored = selectedAgentCliId(agentSelectionKey(bot, props.sessionFallback)) === 'traex'
       ? readAutoModelDraft(providerBotKey(bot)) : undefined;
     const draft = autoModelDraftFromConfig(bot.traexAutoModel, {
@@ -3686,6 +4417,12 @@ export function BotAgentSection(props: {
   // Unlike detectingModels it starts false, so effects that run in the same
   // commit as the probe's start still see "not answered yet".
   const [modelCatalogSettled, setModelCatalogSettled] = useState(false);
+  // Monotonic identity of the catalogue probe generation. A save that changes
+  // the launch shape invalidates the current generation synchronously (the
+  // passive effect cleanup's `stale` flag can lose the window where an in-flight
+  // response resolves first); every probe captures its generation and its
+  // .then/.finally only apply while it is still current.
+  const catalogGenerationRef = useRef(0);
   useEffect(() => {
     const current = autoDraftRef.current;
     let settings = current.modelSettings;
@@ -3698,6 +4435,7 @@ export function BotAgentSection(props: {
     if (settings !== current.modelSettings) editAutoDraft({ modelSettings: settings });
   }, [detectedModels]);
   useEffect(() => {
+    const generation = ++catalogGenerationRef.current;
     if (option?.gateway === 'ttadk') {
       setDetectedModels(null);
       setDetectingModels(false);
@@ -3705,15 +4443,27 @@ export function BotAgentSection(props: {
       return;
     }
     // stale 标志防卸载/竞态：cliKey 快速切换时旧响应不得覆盖新 CLI 的候选。
+    // generation 是同步失效闸：保存等状态转换可在 passive cleanup 之前递增它，
+    // 此时在途旧响应即使先返回也会被下面的代际检查丢弃。
     let stale = false;
     setDetectedModels(null);
     setDetectingModels(true);
     setModelCatalogSettled(false);
+    const currentGeneration = generation;
     const cancel = afterNextPaint(() => {
       void fetchDetectedModels(cliKey, isWecomSource(bot)?undefined:bot.larkAppId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
-        .then(result => { if (!stale) setDetectedModels(result); })
+        .then(result => {
+          if (stale || catalogGenerationRef.current !== currentGeneration) return;
+          setDetectedModels(result);
+          // Resolve only from the response for this exact runtime, not from
+          // the previous CLI's catalog while a replacement probe is loading.
+          if (selectedAgentCliId(cliKey) === 'doubao' && !customLauncherMode && result?.source === 'live') {
+            setModel(current => resolveCatalogModelValue(current,
+              result.modelCapabilities?.filter(entry => result.models.includes(entry.slug))));
+          }
+        })
         .finally(() => {
-          if (stale) return;
+          if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectingModels(false);
           setModelCatalogSettled(true);
         });
@@ -3721,7 +4471,7 @@ export function BotAgentSection(props: {
     return () => { stale = true; cancel(); };
     // Runtime/path/env-policy/env edits save into the bot row first. A new row
     // identity is the probe revision; env values themselves stay write-only.
-  }, [cliKey, bot]);
+  }, [cliKey, bot, customLauncherMode]);
   // Fetch DSH profile list when dsh is selected.
   useEffect(() => {
     if (cliKey !== 'dsh') return;
@@ -3729,19 +4479,30 @@ export function BotAgentSection(props: {
     fetchDshProfiles().then(list => { if (!stale) { setDshProfileList(list); if (!list.includes(dshProfile) && dshProfile !== '') { setDshProfile(''); } } });
     return () => { stale = true; };
   }, [cliKey]);
-  const modelCandidates = mergeModelCandidates(suggestions, detectedModels?.models ?? null);
-  const detectedLiveCount = detectedModels?.source === 'live' ? detectedModels.models.length : 0;
+  const launcherCatalogReady = customLauncherMode && !launcherTouched && detectedModels?.capabilityStatus === 'confirmed';
+  const modelCandidates = customLauncherMode
+    ? launcherCatalogReady ? detectedModels?.models ?? [] : []
+    : mergeModelCandidates(suggestions, detectedModels?.models ?? null);
+  const catalogCapabilities = detectedModels?.modelCapabilities
+    ?.filter(entry => modelCandidates.includes(entry.slug));
+  const modelLabels = catalogModelLabels(modelCandidates, catalogCapabilities);
+  const detectedLiveCount = (!customLauncherMode || launcherCatalogReady) && detectedModels?.source === 'live' ? detectedModels.models.length : 0;
   const modelName = model.trim().toLowerCase();
   const modelCapabilities = detectedModels?.modelCapabilities
     ?.find(item => item.slug.toLowerCase() === modelName);
-  const serviceTierChoices = modelCapabilities
+  const launcherModelConfirmed = launcherCatalogReady && Boolean(modelCapabilities);
+  const launcherReasoningConfirmed = launcherModelConfirmed && liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model) !== undefined;
+  const serviceTierChoices = modelCapabilities && (!customLauncherMode || launcherModelConfirmed)
     ? modelCapabilities.serviceTiers.filter((tier): tier is 'priority' | 'ultrafast' =>
         tier === 'priority' || tier === 'ultrafast')
     : [];
+  // An accelerated tier needs a pinned model. Keep the draft while editing a
+  // custom model so temporarily emptying its input does not discard the tier.
+  const effectiveServiceTier = modelName || serviceTier === 'default' ? serviceTier : '';
   const serviceTierValues = [
     ...serviceTierChoices,
-    ...((serviceTier && serviceTier !== 'default' && !serviceTierChoices.includes(serviceTier))
-      ? [serviceTier]
+    ...((effectiveServiceTier && effectiveServiceTier !== 'default' && !serviceTierChoices.includes(effectiveServiceTier))
+      ? [effectiveServiceTier]
       : []),
   ];
 
@@ -3749,6 +4510,9 @@ export function BotAgentSection(props: {
     const previousKey = cliKey;
     setCliKey(nextKey);
     setCliSelectionTouched(true);
+    setLauncherCommand(selectedCliOption(cliState.options, nextKey)?.wrapperCli ?? '');
+    setLauncherTouched(false);
+    setLauncherError(null);
     // A saved profile applies only to native Codex. Leaving Codex with a
     // profile still selected must explicitly clear it on save (the daemon
     // rejects the combination); coming back before saving restores it.
@@ -3806,6 +4570,19 @@ export function BotAgentSection(props: {
     setAgentStatus(null);
     setRuntimeStatus(null);
     setNativePolicyErrors({ model: null, effort: null });
+    if (launcherTouched) {
+      try { normalizeLauncherCommand(launcherCommand); }
+      catch {
+        setLauncherError(tr('botDefaults.launcherInvalid'));
+        launcherInput.current?.focus();
+        return;
+      }
+    }
+    if (customLauncherMode && !launcherCommand.trim()) {
+      setLauncherError(tr('botDefaults.launcherRequired'));
+      launcherInput.current?.focus();
+      return;
+    }
     let cliRuntime: CliRuntimeConfig | null | undefined;
     if (runtimeTouched) cliRuntime = null;
     if (runtimeTouched && cliKey === 'codex' && runtimeDraft.mode === 'custom') {
@@ -3919,13 +4696,14 @@ export function BotAgentSection(props: {
         cliId: cliKey,
         ...(codexProfileTouched ? { codexProfile: codexProfile || null } : {}),
         ...(cliSelectionTouched ? { replaceCliSelection: true } : {}),
+        ...(launcherTouched ? { wrapperCli: launcherCommand.trim() || null } : {}),
         model,
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
-        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? reasoningEffort : '',
-        ...(serviceTierTouched && (saveCliId === 'codex' || saveCliId === 'codex-app')
-          ? { serviceTier }
+        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? effectiveReasoningEffort : '',
+        ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
+          ? { serviceTier: effectiveServiceTier }
           : {}),
         // Only send a supported budget when edited. For supported runners, the
         // server preserves omitted values; for unsupported CLIs, it deletes them.
@@ -3949,7 +4727,9 @@ export function BotAgentSection(props: {
           cliPathOverride: res.body.cliPathOverride === undefined
             ? runtimeTouched ? null : bot.cliPathOverride ?? null
             : res.body.cliPathOverride,
-          wrapperCli: res.body.wrapperCli ?? null,
+          wrapperCli: res.body.wrapperCli === undefined
+            ? launcherTouched ? launcherCommand.trim() || null : bot.wrapperCli ?? null
+            : res.body.wrapperCli,
           cliLaunchMode: res.body.cliLaunchMode ?? null,
           model: res.body.model ?? '',
           traexAutoModel: res.body.traexAutoModel ?? undefined,
@@ -4047,6 +4827,27 @@ export function BotAgentSection(props: {
         setDshRuntimeTouched(false);
         setRuntimeTouched(false);
         setCliSelectionTouched(false);
+        const savedWrapperCli = res.body.wrapperCli === undefined
+          ? launcherTouched ? launcherCommand.trim() || null : bot.wrapperCli ?? null
+          : res.body.wrapperCli;
+        setLauncherCommand(savedWrapperCli ?? '');
+        setLauncherTouched(false);
+        setLauncherError(null);
+        // The save may have changed the launcher/model shape, while detectedModels
+        // still describes the previous launcher's catalogue. Drop it in this same
+        // batch before launcherTouched=false re-arms the confirmed-catalogue
+        // auto-clear effect: otherwise the stale catalogue can refute the retained
+        // effort for the newly selected model and clear it before the replacement
+        // probe lands, so a second save would silently persist the empty effort.
+        // Bump the generation too: an old probe still in flight must not write its
+        // response back after this point (its .then/.finally check the generation),
+        // which the passive effect cleanup's stale flag cannot guarantee in the
+        // window before cleanup runs. The bot-row change below re-triggers the
+        // catalogue fetch for the saved shape; the clear effect only runs again
+        // once that catalogue answers.
+        catalogGenerationRef.current += 1;
+        setDetectedModels(null);
+        setModelCatalogSettled(false);
         setNativePolicyTouched(false);
         const savedNativePolicy = res.body.nativeSubagentRuntime;
         setNativeModelMode(nativePolicyModeFrom(savedNativePolicy?.model));
@@ -4079,7 +4880,11 @@ export function BotAgentSection(props: {
         // Refused up front because a session still owns unfinished input: name
         // the sessions and what to do, not the bare `session_mutation_pending`.
         const blocked = sessionMutationBlockedText(res.body, tr);
-        const detail = aborted
+        const backendConflict = res.body?.error === 'zero_prompt_zmx_unsupported'
+          || res.body?.error === 'zero_prompt_remote_unsupported';
+        const detail = backendConflict && !aborted
+          ? configErrorText(res, tr)
+          : aborted
           ? [
             tr('botDefaults.agentSwitchAborted', {
               closed: abortSummary.closed,
@@ -4089,9 +4894,11 @@ export function BotAgentSection(props: {
           ].filter(Boolean).join(' · ')
           : blocked
             ? tr('botDefaults.agentBlockedBySessions', { detail: blocked })
-            : typeof res.body?.message === 'string' && res.body.message
+            : res.body?.error === 'reasoning_capabilities_unconfirmed'
+              ? tr('botDefaults.launcherSaveEffortUnconfirmed')
+              : typeof res.body?.message === 'string' && res.body.message
               ? res.body.message
-              : responseErrorText(res);
+              : configErrorText(res, tr);
         const text = `✗ ${detail}`;
         setAgentStatus({ text });
         if (cliKey === 'codex' && runtimeDraft.mode === 'custom') setRuntimeStatus({ text });
@@ -4163,7 +4970,7 @@ export function BotAgentSection(props: {
         ].filter(Boolean).join(' · ')
         : blocked
           ? tr('botDefaults.riffAgentBlockedBySessions', { detail: blocked })
-          : responseErrorText(res);
+          : configErrorText(res, tr);
       return { ok: false, hadProblem: true, note };
     } catch (e: any) {
       return { ok: false, hadProblem: true, note: caughtErrorText(e) };
@@ -4198,6 +5005,7 @@ export function BotAgentSection(props: {
       const live = isTraex
         ? capability?.contextVariants?.find(entry => entry.id === modelBackendVariant)?.reasoningEfforts ?? capability?.reasoningEfforts
         : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model) : undefined;
+      if (customLauncherMode) return launcherModelConfirmed ? live?.filter(isCodexReasoningEffort) ?? [] : [];
       const levels = live?.filter(isCodexReasoningEffort)
         ?? reasoningEffortsForCliModel(reasoningCatalogKey(cliKey), model);
       // The bot's saved Codex pair already passed config load. Unless the live
@@ -4213,8 +5021,38 @@ export function BotAgentSection(props: {
         ? CODEX_REASONING_EFFORTS.filter(effort => effort === savedEffort || levels.includes(effort))
         : levels;
     },
-    [bot.model, bot.reasoningEffort, cliKey, codexProfile, codexProfileTouched, detectedModels, initialKey, isCodexSelection, isTraex, model, modelBackendVariant, runtimeTouched],
+    [bot.model, bot.reasoningEffort, cliKey, codexProfile, codexProfileTouched, detectedModels, initialKey, isCodexSelection, isTraex, model, modelBackendVariant, runtimeTouched, customLauncherMode, launcherModelConfirmed],
   );
+  // Preserve only the untouched saved default-model pair. A changed effort
+  // draft may have come from a pinned-model round trip and still need clearing.
+  const preserveSavedDefaultEffort = !modelName && (bot.model ?? '').trim() === ''
+    && reasoningEffort === (bot.reasoningEffort ?? '');
+  // Sync follow-up (#4518 × #4092): a custom Codex launcher moving from a pinned
+  // model back to the CLI default (empty model) has reasoningEffortOptions=[] by
+  // construction — the per-model catalogue has no entry for the empty model and
+  // an unconfirmed probe adds no evidence. The #4092 empty-options clear must not
+  // erase an unchanged saved common level here: the server keep-rule
+  // (cliModelMayKeepReasoningEffort for an empty Codex model = the common four)
+  // retains it and the worker launch gate makes the final call. The scope mirrors
+  // the server save preconditions exactly: the CURRENT selection must be Codex
+  // (a TraeX custom launcher's default floor lacks xhigh) and the SAVED bot must
+  // already be a custom Codex launcher (hadCustomCodexLauncher) — a first-time
+  // launcher add still takes the #4092 clear so the unconfirmed gate can pass.
+  // Above-common model-specific levels and newly drafted efforts also clear.
+  const savedCustomCodexLauncher = (bot.cliId ?? '') === 'codex'
+    && typeof bot.wrapperCli === 'string' && bot.wrapperCli.trim().length > 0
+    && selectionKeyForBot('codex', bot.wrapperCli) === 'codex';
+  const preserveSavedCustomLauncherDefaultEffort = !modelName
+    && selectedCliId === 'codex'
+    && savedCustomCodexLauncher
+    && isCodexReasoningEffort(reasoningEffort)
+    && reasoningEffort === (bot.reasoningEffort ?? '')
+    && CODEX_COMMON_REASONING_EFFORTS.includes(reasoningEffort);
+  const preserveUnchangedSavedEffort = preserveSavedDefaultEffort
+    || preserveSavedCustomLauncherDefaultEffort;
+  const effectiveReasoningEffort = !modelName && !preserveUnchangedSavedEffort
+    && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
+    ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(
     () => nativeModelMode === 'custom'
       ? reasoningEffortsForCliModel('traex', nativeModel)
@@ -4223,6 +5061,9 @@ export function BotAgentSection(props: {
   );
 
   useEffect(() => {
+    // An empty custom input can be temporary; the effective value above also
+    // covers an intentional reset when saving. Preserve the per-model draft.
+    if (!model.trim()) return;
     // Await positive per-model metadata before clearing a saved TraeX value.
     // A pending or missing live catalog is not evidence that a level is invalid.
     if (isTraex && !detectedModels?.modelCapabilities?.some(entry => entry.slug.toLowerCase() === model.toLowerCase())) return;
@@ -4230,8 +5071,9 @@ export function BotAgentSection(props: {
     // The static table is the fallback for "no catalogue", not evidence while
     // the probe is still in flight (it would clear a catalogue-only max/ultra).
     if (isCodexSelection && !modelCatalogSettled) return;
+    if (customLauncherMode && !launcherReasoningConfirmed) return;
     if (reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)) setReasoningEffort('');
-  }, [reasoningEffort, reasoningEffortOptions, isTraex, isCodexSelection, modelCatalogSettled, detectedModels, model]);
+  }, [reasoningEffort, reasoningEffortOptions, isTraex, isCodexSelection, modelCatalogSettled, detectedModels, model, customLauncherMode, launcherReasoningConfirmed]);
   useEffect(() => {
     if (nativeModelMode !== 'custom') {
       if (nativePolicyErrors.model) setNativePolicyErrors(current => ({ ...current, model: null }));
@@ -4267,7 +5109,7 @@ export function BotAgentSection(props: {
   // Old dashboard payloads can omit agentSelectionKey while still carrying a
   // legacy wrapperCli. Keep the custom-runtime editor hidden until the user
   // explicitly selects bare Codex; structured runtimes and wrappers cannot mix.
-  const isBareCodex = cliKey === 'codex' && (!bot.wrapperCli || cliSelectionTouched);
+  const isBareCodex = cliKey === 'codex' && !customLauncherMode && !launcherCommand.trim();
   const usesAlternativeCodexExecutable = isBareCodex && runtimeDraft.mode !== 'official';
 
   // 与添加机器人弹窗一致：按名称首字母排序，便于在 20+ 个 CLI 里定位。
@@ -4289,11 +5131,89 @@ export function BotAgentSection(props: {
     { value: 'none', label: tr('botDefaults.runtimeProviderNone') },
   ];
 
-  if(props.commonOnly)return <BotAgentSettings cli={{value:cliKey,disabled:agentBusy,options:cliOptions,onChange:updateCli}} model={{value:model,onChange:setModel,options:modelCandidates,disabled:agentBusy||modelDisabledByCli,dataInput:'agentModel',ariaLabel:tr('botDefaults.agentModel'),defaultLabel:tr('botDefaults.modelPickerDefault'),customLabel:tr('botDefaults.modelPickerCustom'),includeDefault:true,menuClassName:'bd-field-menu'}} actions={{action:'save-agent',label:tr('botDefaults.agentSave'),busy:agentBusy,onSave:()=>void saveAgent(),section:true,status:agentStatus,statusAttr:'data-agent-status'}}/>;
+  const launcherCliField = (<BotCliField value={customLauncherMode ? 'custom-local-cli' : cliKey} disabled={agentBusy}
+        options={[...cliOptions, ...(bot.localLauncherConfigSupported ? [{value:'custom-local-cli',label:tr('botDefaults.customLocalCli')}] : [])]}
+        onChange={key => {
+          if (key === 'custom-local-cli') {
+            const currentCommand = launcherCommand;
+            updateCli(supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? selectedCliId : 'codex');
+            setCustomLauncherMode(true);
+            setLauncherCommand(currentCommand);
+            setLauncherTouched(true);
+          } else {
+            updateCli(key);
+            setCustomLauncherMode(false);
+          }
+        }}
+        hint={!customLauncherMode && availabilityStatus==='unavailable'&&!usesAlternativeCodexExecutable?<small className="hint-warn">{tr('botDefaults.agentMissingHint',{command:option?.command??cliKey})}</small>:undefined}/>);
+  const launcherControls = (<>{/* The same custom entry is available in compact and full Agent settings. */}
+{customLauncherMode ? (
+        <div className="bd-row">
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.launcherCompatibilityHelp')}>{tr('botDefaults.launcherCompatibility')}</FieldTitle>
+            <DropdownField dataInput="agentLauncherCompatibility" ariaLabel={tr('botDefaults.launcherCompatibility')}
+              value={cliKey} disabled={agentBusy}
+              options={cliOptions.filter(entry => entry.value === selectedAgentCliId(entry.value) && supportsLocalLauncher(entry.value, bot.antigravityTransport))}
+              onChange={key => {
+                const command = launcherCommand;
+                updateCli(key);
+                setLauncherCommand(command);
+                setLauncherTouched(true);
+                setCustomLauncherMode(true);
+              }} />
+          </div>
+        </div>
+      ) : null}
+      {customLauncherMode && bot.localLauncherConfigSupported && supportsLocalLauncher(selectedCliId, bot.antigravityTransport) && !option?.cliLaunchMode ? (
+        <div className="bd-row" data-local-launcher="">
+          <label>
+            <FieldTitle help={tr('botDefaults.launcherHelp')}>{tr('botDefaults.launcherTitle')}</FieldTitle>
+            <input
+              ref={launcherInput}
+              type="text"
+              name="localLauncherCommand"
+              data-input="agentLauncherCommand"
+              value={launcherCommand}
+              disabled={agentBusy}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={tr('botDefaults.launcherPlaceholder')}
+              aria-invalid={!!launcherError}
+              onChange={event => {
+                const value = event.currentTarget.value;
+                setLauncherCommand(value);
+                setLauncherTouched(true);
+                setLauncherError(null);
+                if (value.trim() && (runtimeDraft.mode !== 'official' || bot.cliPathOverride)) {
+                  setRuntimeDraft(runtimeDraftFromBot({ cliRuntime: null, cliPathOverride: null }));
+                  setRuntimeTouched(true);
+                }
+              }}
+            />
+          </label>
+          <small className={launcherError ? 'hint-warn' : 'hint'} aria-live="polite">
+            {launcherError ?? tr('botDefaults.launcherNote')}
+          </small>
+          <small data-launcher-capability-status="" role="status" className={launcherModelConfirmed ? 'hint-ok' : 'hint-warn'}>
+            {tr(launcherTouched ? 'botDefaults.launcherCapabilitiesPending' : launcherModelConfirmed ? 'botDefaults.launcherCapabilitiesConfirmed' : 'botDefaults.launcherCapabilitiesUnconfirmed')}
+          </small>
+        </div>
+      ) : null}
+  </>);
+  if (props.commonOnly) return <BotSettingSection title={tr('botDefaults.sectionAgent')}>
+    {launcherCliField}{launcherControls}
+    <BotModelField value={model} onChange={setModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
+      dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
+      customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu"
+      strictCatalogue={detectedModels?.claudePickerReplace === true} />
+    <BotSettingActions action="save-agent" label={tr('botDefaults.agentSave')} busy={agentBusy} onSave={() => void saveAgent()}
+      section status={agentStatus} statusAttr="data-agent-status" />
+  </BotSettingSection>;
   return (
     <BotSettingSection title={tr('botDefaults.sectionAgent')}>
       <AgentManagedLock lock={props.lock} section="exec">
-      <BotCliField value={cliKey} disabled={agentBusy} options={cliOptions} onChange={updateCli} hint={availabilityStatus==='unavailable'&&!usesAlternativeCodexExecutable?<small className="hint-warn">{tr('botDefaults.agentMissingHint',{command:option?.command??cliKey})}</small>:undefined}/>
+      {launcherCliField}{launcherControls}
       {isBareCodex ? (
         <div className="bd-codex-runtime" data-codex-runtime="">
           <div className="bd-runtime-heading">
@@ -4416,6 +5336,7 @@ export function BotAgentSection(props: {
               value={model}
               onChange={setModel}
               options={autoModelEnabled && selectedCliId === 'traex' ? ['auto', ...modelCandidates] : modelCandidates}
+              modelLabels={modelLabels}
               disabled={agentBusy || modelDisabledByCli || (selectedCliId === 'traex' && autoModelEnabled)}
               busy={detectingModels}
               dataInput="agentModel"
@@ -4428,6 +5349,7 @@ export function BotAgentSection(props: {
               detectedLabel={detectedLiveCount > 0
                 ? tr('botDefaults.modelPickerDetected', { count: detectedLiveCount })
                 : undefined}
+              strictCatalogue={detectedModels?.claudePickerReplace === true}
             />
       )}
       {props.supportsModelPins!==false?<BotModelPinSummary appId={providerBotKey(bot)} model={bot.model}/>:null}
@@ -4669,7 +5591,7 @@ export function BotAgentSection(props: {
             <DropdownField
               dataInput="agentReasoningEffort"
               ariaLabel={tr('botDefaults.agentReasoningEffort')}
-              value={reasoningEffort}
+              value={effectiveReasoningEffort}
               disabled={agentBusy}
               options={[
                 {
@@ -4688,6 +5610,9 @@ export function BotAgentSection(props: {
                   value,
                   label: tr(`botDefaults.agentReasoningEffort${value === 'xhigh' ? 'Xhigh' : value[0]!.toUpperCase() + value.slice(1)}`),
                 })),
+                ...(customLauncherMode && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort) ? [{
+                  value: reasoningEffort, label: `${reasoningEffort} (${tr('botDefaults.launcherSavedUnconfirmed')})`, disabled: true,
+                }] : []),
               ]}
               onChange={next => setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')}
             />
@@ -4701,13 +5626,14 @@ export function BotAgentSection(props: {
             <DropdownField
               dataInput="agentServiceTier"
               ariaLabel={tr('botDefaults.agentServiceTier')}
-              value={serviceTier}
+              value={effectiveServiceTier}
               disabled={agentBusy}
               options={[
                 { value: '', label: tr('botDefaults.agentServiceTierInherit') },
                 { value: 'default', label: tr('botDefaults.agentServiceTierDefault') },
                 ...serviceTierValues.map(value => ({
                   value,
+                  disabled: customLauncherMode && !serviceTierChoices.includes(value),
                   label: value === 'priority'
                     ? tr('botDefaults.agentServiceTierPriority')
                     : value === 'ultrafast'
@@ -4763,6 +5689,7 @@ export function BotAgentSection(props: {
                   defaultLabel={tr('botDefaults.modelPickerDefault')}
                   customLabel={tr('botDefaults.modelPickerCustom')}
                   menuClassName="bd-field-menu"
+                  strictCatalogue={detectedModels?.claudePickerReplace === true}
                 />
                 {nativePolicyErrors.model ? (
                   <small className="hint-warn" data-native-subagent-error="">{nativePolicyErrors.model}</small>
@@ -4908,6 +5835,284 @@ function skillInjectionResolved(bot: BotDefaultsRow): string {
   const override = bot.skillInjection === 'global' || bot.skillInjection === 'prompt' || bot.skillInjection === 'off' ? bot.skillInjection : '';
   const def = bot.skillInjectionDefault === 'global' || bot.skillInjectionDefault === 'off' ? bot.skillInjectionDefault : 'prompt';
   return override || def;
+}
+
+interface ImprovementView {
+  config: OncallSelfImprovementConfig | null;
+  available: boolean;
+  readiness: ImprovementReadiness | null;
+  nextAt: number | null;
+  candidates: Array<{ name: string; path: string }>;
+  run: { state: string; error?: string; coverage?: ImprovementCoverage } | null;
+  nextCursor?: string;
+  cursorExpired?: boolean;
+  proposals: Array<{
+    id: string; version: string; createdAt: number; state: ImprovementProposal['state'];
+    coverage: ImprovementCoverage; evidence: EvidenceRef[]; hasSnapshot: boolean; error?: string;
+    notification: ImprovementProposal['notification']['state'];
+    snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
+    edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
+  }>;
+}
+
+function oncallRequestId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function oncallBrowserId(): string {
+  const key = 'botmux-oncall-improvement-browser';
+  try {
+    const prior = sessionStorage.getItem(key);
+    if (prior && /^[a-f0-9]{32}$/.test(prior)) return prior;
+    const id = oncallRequestId();
+    sessionStorage.setItem(key, id);
+    return id;
+  } catch { return oncallRequestId(); }
+}
+
+const improvementReadinessLabels = {
+  ready: 'botDefaults.oncallImproveReady', disabled: 'botDefaults.summaryOff', paused: 'botDefaults.oncallImprovePaused',
+  owner_unresolved: 'botDefaults.oncallImproveOwner', user_authorization_required: 'botDefaults.oncallImproveNeedsAuth',
+  app_permissions_required: 'botDefaults.oncallImproveAppPermissions', group_history_unavailable: 'botDefaults.oncallImproveNoHistory',
+  temporarily_unavailable: 'botDefaults.oncallImproveUnavailable', expansion_include_required: 'botDefaults.ownerGroupFollowIncludeRequired',
+} as const;
+
+const improvementProposalLabels = {
+  pending: 'botDefaults.oncallImprovePending', approved: 'botDefaults.oncallImproveApplying', applying: 'botDefaults.oncallImproveApplying',
+  applied: 'botDefaults.oncallImproveApplied', rejected: 'botDefaults.oncallImproveRejected', superseded: 'botDefaults.oncallImproveSuperseded',
+  conflict: 'botDefaults.oncallImproveConflict', rolling_back: 'botDefaults.oncallImproveRollingBack', rolled_back: 'botDefaults.oncallImproveRolledBack',
+} as const;
+
+function OncallImprovementSection({ bot, patchBot, active }: { bot: BotDefaultsRow; patchBot: PatchBot; active: boolean }) {
+  const tr = useT();
+  const sendJson = useContext(BotProfileRequestContext);
+  const url = `/api/bots/${encodeURIComponent(bot.larkAppId)}/oncall-self-improvement`;
+  const [browser] = useState(oncallBrowserId);
+  const [view, setView] = useState<ImprovementView | null>(null);
+  const [ownerRequired, setOwnerRequired] = useState(false);
+  const [draft, setDraft] = useState<OncallSelfImprovementConfig>(() => bot.oncallSelfImprovement ?? {
+    enabled: false, time: '18:00', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  });
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [authUrl, setAuthUrl] = useState('');
+  const [selected, setSelected] = useState<Record<string, string[]>>({});
+  const [manualKey, setManualKey] = useState<string>();
+  const [pages, setPages] = useState<string[]>([]);
+  const before = pages.at(-1);
+  const working = bot.defaultOncall?.enabled === true;
+
+  useEffect(() => {
+    if (!active || busy) return;
+    let current = true;
+    const refresh = async () => {
+      try {
+        const result = await sendJson<ImprovementView>('GET', before ? `${url}?before=${encodeURIComponent(before)}` : url, undefined, { 'x-botmux-oncall-browser': browser });
+        if (!current) return;
+        if (result.ok && Array.isArray(result.body?.candidates) && Array.isArray(result.body?.proposals)) {
+          setView(result.body);
+          setOwnerRequired(false);
+          if (before && result.body.cursorExpired) setPages([]);
+        } else setOwnerRequired(result.status === 403);
+      } catch { /* A stopped daemon can still display the saved configuration. */ }
+    };
+    void refresh();
+    const timer = setInterval(() => void refresh(), 4000);
+    return () => { current = false; clearInterval(timer); };
+  }, [active, busy, before, browser, sendJson, url]);
+
+  async function action(command: string, body: unknown = {}) {
+    setBusy(true); setNotice(''); setAuthUrl('');
+    try {
+      const saved = command === 'save';
+      const headers = { 'x-botmux-oncall-browser': browser, ...controlCsrfHeaders() };
+      const result = await sendJson(saved ? 'PUT' : 'POST', saved ? url : `${url}/${command}`, body, headers);
+      if (command === 'rollback' && Array.isArray(result.body?.proposals)) {
+        setView(result.body);
+        setPages([]);
+      }
+      if (!result.ok) {
+        if (result.status === 403) setOwnerRequired(true);
+        setNotice(tr('botDefaults.oncallImproveActionFailed', { reason: String(result.body?.error ?? result.status) }));
+        return;
+      }
+      if (saved) {
+        setView(result.body);
+        patchBot(bot.larkAppId, { oncallSelfImprovement: result.body.config });
+      }
+      if (result.body?.readiness) setView(old => old ? { ...old, readiness: result.body.readiness } : old);
+      if (command === 'pair') setNotice(tr('botDefaults.oncallImprovePairSent', { code: result.body.code }));
+      if (command === 'authorize' && result.body?.delivery) {
+        setNotice(tr('botDefaults.oncallImproveDelivery', { result: result.body.delivery }));
+      }
+      if (command === 'run') {
+        setManualKey(undefined);
+        setNotice(tr('botDefaults.oncallImproveRunResult', { state: result.body.status }));
+      }
+      if (typeof result.body?.authUrl === 'string' && result.body.authUrl.startsWith('https://')) setAuthUrl(result.body.authUrl);
+    } catch {
+      setNotice(tr('botDefaults.oncallImproveUnavailable'));
+    } finally { setBusy(false); }
+  }
+
+  const readiness = view?.readiness;
+  const disabled = busy || !view || ownerRequired;
+  const customRules = draft.expansion?.kind === 'rules' ? draft.expansion.rules : null;
+  const editablePaths = new Set(view?.candidates?.map(file => file.path) ?? []);
+  return <BotSettingSection title={tr('botDefaults.sectionOncallSelfImprove')}>
+    {ownerRequired ? <div className="oncall-improve-status" role="status">
+      <span>{tr('botDefaults.oncallImproveOwner')}</span>
+      <button type="button" className="btn-sm" disabled={busy} onClick={() => void action('pair')}>{tr('botDefaults.oncallImprovePair')}</button>
+    </div> : null}
+    <ToggleRow checked={draft.enabled} disabled={disabled || (!working && !draft.enabled)}
+      title={tr('botDefaults.oncallImproveEnabled')} onChange={enabled => setDraft(value => ({ ...value, enabled }))} />
+    {!working && <p className="bd-section-note">{tr('botDefaults.oncallImprovePaused')}</p>}
+    <p className="bd-section-note">{tr('botDefaults.oncallImproveScopeHelp')}</p>
+    <div className="oncall-improve-fields">
+      <label><FieldTitle>{tr('botDefaults.oncallImproveTime')}</FieldTitle>
+        <input type="time" value={draft.time} disabled={disabled} onChange={e => setDraft({ ...draft, time: e.currentTarget.value })} /></label>
+      <label><FieldTitle>{tr('botDefaults.oncallImproveTimezone')}</FieldTitle>
+        <input value={draft.timezone} list="oncall-improvement-timezones" disabled={disabled}
+          onChange={e => setDraft({ ...draft, timezone: e.currentTarget.value })} /></label>
+      <datalist id="oncall-improvement-timezones">
+        {Array.from(new Set(['UTC', ...Intl.supportedValuesOf('timeZone')])).map(zone => <option key={zone} value={zone} />)}
+      </datalist>
+    </div>
+    <div className="oncall-improve-status" role="status">
+      <span>{tr(readiness ? improvementReadinessLabels[readiness.state] : 'botDefaults.oncallImproveNotChecked')}
+        {readiness?.source ? ` · ${tr(readiness.source === 'local' ? 'botDefaults.oncallImproveLocal' : 'botDefaults.oncallImprovePlatform')}` : ''}</span>
+      {readiness?.missingScopes?.length ? <code>{readiness.missingScopes.join(' · ')}</code> : null}
+      <div className="oncall-improve-actions">
+        <button type="button" className="btn-sm" disabled={disabled || !working || !view?.config?.enabled}
+          onClick={() => void action('check')}>{tr('botDefaults.oncallImproveCheck')}</button>
+        <button type="button" className="btn-sm" disabled={disabled || readiness?.state !== 'user_authorization_required'}
+          onClick={() => void action('authorize')}>{tr('botDefaults.oncallImproveAuthorize')}</button>
+        {authUrl && <a href={authUrl} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveOpenAuth')}</a>}
+      </div>
+    </div>
+    <label><FieldTitle>{tr('botDefaults.oncallImproveExpansion')}</FieldTitle>
+      <select value={draft.expansion?.kind ?? 'none'} disabled={disabled} onChange={event => {
+        const value = event.currentTarget.value;
+        setDraft({ ...draft, expansion: value === 'follow' ? { kind: 'follow' }
+          : value === 'rules' ? { kind: 'rules', rules: { includeRules: [], excludeRules: [] } } : undefined });
+      }}>
+        <option value="none">{tr('botDefaults.oncallImproveScopeDefault')}</option>
+        <option value="follow">{tr('botDefaults.oncallImproveUseFollow')}</option>
+        <option value="rules">{tr('botDefaults.oncallImproveCustomRules')}</option>
+      </select>
+    </label>
+    {customRules && <div className="ogf-scope">
+      <OwnerGroupFollowRuleList list="includeRules" rules={customRules.includeRules ?? []} disabled={disabled}
+        onChange={includeRules => setDraft({ ...draft, expansion: { kind: 'rules', rules: { ...customRules, includeRules } } })} />
+      <OwnerGroupFollowRuleList list="excludeRules" rules={customRules.excludeRules ?? []} disabled={disabled}
+        onChange={excludeRules => setDraft({ ...draft, expansion: { kind: 'rules', rules: { ...customRules, excludeRules } } })} />
+    </div>}
+    <div role="group" aria-label={tr('botDefaults.oncallImproveTargets')}>
+      <FieldTitle>{tr('botDefaults.oncallImproveTargets')}</FieldTitle>
+      <label className="oncall-improve-check"><input type="checkbox" checked={draft.teamRole} disabled={disabled}
+        onChange={event => setDraft({ ...draft, teamRole: event.currentTarget.checked })} /><span>{tr('botDefaults.oncallImproveRole')}</span></label>
+      {[...(view?.candidates ?? []), ...draft.skillPaths.filter(path => !editablePaths.has(path)).map(path => ({ name: '', path }))].map(file =>
+        <label className="oncall-improve-check" key={file.path}><input type="checkbox" checked={draft.skillPaths.includes(file.path)}
+          disabled={disabled || (!editablePaths.has(file.path) && !draft.skillPaths.includes(file.path))} onChange={event => setDraft({
+            ...draft, skillPaths: event.currentTarget.checked ? [...draft.skillPaths, file.path] : draft.skillPaths.filter(path => path !== file.path),
+          })} /><span><strong>{file.name}</strong> <code>{file.path}</code></span></label>)}
+    </div>
+    <label><FieldTitle>{tr('botDefaults.oncallImproveAnalyzer')}</FieldTitle>
+      <select value={draft.analyzer.kind} disabled={disabled} onChange={event => setDraft({
+        ...draft, analyzer: event.currentTarget.value === 'isolated-cli' ? { kind: 'isolated-cli' }
+          : { kind: 'openai-compatible', endpoint: '', model: '' },
+      })}>
+        <option value="isolated-cli">{tr('botDefaults.oncallImproveIsolated')}</option>
+        <option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
+      </select>
+    </label>
+    {draft.analyzer.kind === 'openai-compatible' && <div className="oncall-improve-fields">
+      <label><FieldTitle>{tr('botDefaults.oncallImproveEndpoint')}</FieldTitle>
+        <input value={draft.analyzer.endpoint} disabled={disabled} onChange={event => {
+          if (draft.analyzer.kind === 'openai-compatible') setDraft({ ...draft, analyzer: { ...draft.analyzer, endpoint: event.currentTarget.value } });
+        }} /></label>
+      <label><FieldTitle>{tr('botDefaults.oncallImproveModel')}</FieldTitle>
+        <input value={draft.analyzer.model} disabled={disabled} onChange={event => {
+          if (draft.analyzer.kind === 'openai-compatible') setDraft({ ...draft, analyzer: { ...draft.analyzer, model: event.currentTarget.value } });
+        }} /></label>
+      <label><FieldTitle>{tr('botDefaults.oncallImproveKeyEnv')}</FieldTitle>
+        <input value={draft.analyzer.apiKeyEnv ?? ''} placeholder="BOTMUX_ONCALL_MODEL_" disabled={disabled} onChange={event => {
+          if (draft.analyzer.kind === 'openai-compatible') setDraft({ ...draft, analyzer: { ...draft.analyzer, apiKeyEnv: event.currentTarget.value || undefined } });
+        }} /></label>
+    </div>}
+    <div className="oncall-improve-actions">
+      <button type="button" className="btn-sm" disabled={disabled || (!working && draft.enabled)}
+        onClick={() => void action('save', { config: draft })}>{tr('botDefaults.save')}</button>
+      <button type="button" className="btn-sm" disabled={disabled || !working || !view?.config?.enabled || view.run?.state === 'running'}
+        onClick={() => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); }}>
+        {tr('botDefaults.oncallImproveRun')}
+      </button>
+      {view?.nextAt ? <span>{tr('botDefaults.oncallImproveNext', { time: new Date(view.nextAt).toLocaleString(undefined, { timeZone: view.config?.timezone }) })}</span> : null}
+    </div>
+    {notice && <p className="bd-section-note" role="status">{notice}</p>}
+    {view?.run && <p className="bd-section-note" role="status">{tr('botDefaults.oncallImproveRunResult', { state: view.run.error ?? view.run.state })}</p>}
+    {view?.run?.coverage && <p className="bd-section-note">{tr('botDefaults.oncallImproveCoverage', {
+      chats: view.run.coverage.chatsRead, gaps: view.run.coverage.chatsSkipped.length,
+      sessions: view.run.coverage.sessionsRead, skipped: view.run.coverage.sessionsSkipped,
+    })}</p>}
+    <div className="oncall-improve-proposals">
+      <div className="oncall-improve-actions">
+        {pages.length > 0 && <button type="button" className="btn-sm" onClick={() => setPages(pages.slice(0, -1))}>{tr('botDefaults.oncallImproveNewer')}</button>}
+        {view?.nextCursor && <button type="button" className="btn-sm" onClick={() => setPages([...pages, view.nextCursor!])}>{tr('botDefaults.oncallImproveOlder')}</button>}
+      </div>
+      {view?.proposals?.map(proposal => {
+        const options = selected[proposal.id] ?? proposal.edits.map(edit => edit.targetId);
+        const payload = { id: proposal.id, version: proposal.version };
+        return <details key={proposal.id} className="oncall-improve-proposal">
+          <summary>{new Date(proposal.createdAt).toLocaleString()} · {tr(improvementProposalLabels[proposal.state])} · {proposal.edits.length}</summary>
+          <p className="bd-section-note">{tr('botDefaults.oncallImproveCoverage', {
+            chats: proposal.coverage.chatsRead, gaps: proposal.coverage.chatsSkipped.length,
+            sessions: proposal.coverage.sessionsRead, skipped: proposal.coverage.sessionsSkipped,
+          })}{proposal.coverage.truncated ? ` · ${tr('botDefaults.oncallImproveCapped')}` : ''}</p>
+          {proposal.coverage.chatsSkipped.map((chat, index) => <p key={index} className="bd-section-note">{chat.chatId} {chat.reason}</p>)}
+          {proposal.error && <p role="status">{proposal.error}</p>}
+          {proposal.snapshot && <details>
+            <summary>{tr('botDefaults.oncallImproveSnapshot')}</summary>
+            <ul>{proposal.snapshot.map(item => <li key={item.path ?? item.kind}>
+              {item.path ?? tr('botDefaults.oncallImproveRole')} · {tr(item.existed ? 'botDefaults.oncallImproveSnapshotSaved' : 'botDefaults.oncallImproveSnapshotAbsent')}
+            </li>)}</ul>
+          </details>}
+          {proposal.edits.map(edit => <div key={edit.targetId} className="oncall-improve-edit">
+            <label className="oncall-improve-check">
+              {proposal.state === 'pending' && <input type="checkbox" disabled={busy} checked={options.includes(edit.targetId)}
+                onChange={e => setSelected({ ...selected, [proposal.id]: e.currentTarget.checked ? [...options, edit.targetId] : options.filter(id => id !== edit.targetId) })} />}
+              <strong>{edit.kind === 'role' ? tr('botDefaults.oncallImproveRole') : edit.path}</strong>
+            </label>
+            <p>{edit.rationale}</p>
+            <ul>{proposal.evidence.filter(ref => edit.evidenceIds.includes(ref.id)).map(ref => <li key={ref.id}>
+              {ref.chatId ? <a href={`https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(ref.chatId)}`}
+                target="_blank" rel="noopener noreferrer">{ref.messageId}</a> : <code>{ref.sessionId}</code>}
+            </li>)}</ul>
+            <div className="oncall-improve-comparison">
+              {(['before', 'after'] as const).map(side => <div key={side}>
+                <span className="bd-section-note">{tr(side === 'before' ? 'botDefaults.oncallImproveBefore' : 'botDefaults.oncallImproveAfter')}</span>
+                <pre className="oncall-improve-diff">{edit.diff.split('\n')
+                  .filter(line => !line.startsWith(side === 'before' ? '+' : '-'))
+                  .map((line, index) => <span key={index} className={line.startsWith('+') ? 'is-added' : line.startsWith('-') ? 'is-removed' : undefined}>
+                    {line}{'\n'}
+                  </span>)}</pre>
+              </div>)}
+            </div>
+          </div>)}
+          <div className="oncall-improve-actions">
+            {proposal.state === 'pending' && <>
+              <button type="button" className="btn-sm" disabled={disabled || !working || !options.length}
+                onClick={() => void action('approve', { ...payload, selected: options })}>{tr('botDefaults.oncallImproveApprove')}</button>
+              <button type="button" className="btn-sm" disabled={disabled} onClick={() => void action('reject', payload)}>{tr('botDefaults.oncallImproveReject')}</button>
+            </>}
+            {proposal.state === 'applied' && proposal.hasSnapshot && <button type="button" className="btn-sm" disabled={disabled}
+              onClick={() => void action('rollback', payload)}>{tr('botDefaults.oncallImproveRollback')}</button>}
+          </div>
+        </details>;
+      })}
+    </div>
+  </BotSettingSection>;
 }
 
 function WorkingDirSection(props: {
@@ -5088,6 +6293,7 @@ function ownerGroupFollowDraft(config: OwnerGroupFollowConfig | null | undefined
     includeRules: config?.includeRules ?? [],
     excludeRules: config?.excludeRules ?? [],
     excluded: (config?.excludeChatIds ?? []).join('\n'),
+    maxOncallChatMembers: String(config?.maxOncallChatMembers ?? DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS),
   };
 }
 
@@ -5112,6 +6318,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
     },
   });
   const includeRules = draft.filtered ? draft.includeRules : undefined;
+  const maxOncallChatMembers = Number(draft.maxOncallChatMembers);
   const invalidDraft = draft.filtered && !draft.includeRules.some(rule => !validateOwnerGroupFollowRule(rule))
     ? 'botDefaults.ownerGroupFollowIncludeRequired'
     : [...(includeRules ?? []), ...draft.excludeRules].some(rule => validateOwnerGroupFollowRule(rule))
@@ -5121,6 +6328,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
     excludeChatIds: draft.excluded.split(/\s+/).filter(Boolean),
     includeRules,
     excludeRules: draft.excludeRules.length ? draft.excludeRules : undefined,
+    maxOncallChatMembers: maxOncallChatMembers === DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS ? undefined : maxOncallChatMembers,
   };
   const updateRules = (list: 'includeRules' | 'excludeRules', rules: OwnerGroupFollowRule[]) => {
     setDraft(current => ({ ...current, [list]: rules }));
@@ -5141,6 +6349,15 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
       onChange={enabled => { void save({ ...bot.ownerGroupFollow, enabled }); }}
     />
     <p className="bd-section-note">{tr('botDefaults.ownerGroupFollowAuth')}</p>
+    <div className="bd-row"><label>
+      <FieldTitle help={tr('botDefaults.ownerGroupFollowMaxMembersHelp')}>{tr('botDefaults.ownerGroupFollowMaxMembers')}</FieldTitle>
+      <input type="number" min={1} step={1} data-input="ownerGroupFollowMaxOncallChatMembers"
+        value={draft.maxOncallChatMembers} disabled={busy} onChange={event => {
+          const maxOncallChatMembers = event.currentTarget.value;
+          setDraft(current => ({ ...current, maxOncallChatMembers }));
+          setStatus(null);
+        }} />
+    </label></div>
     <div className="ogf-editor">
       <FieldTitle>{tr('botDefaults.ownerGroupFollowScope')}</FieldTitle>
       <div className="ogf-scope" data-owner-group-follow-scope role="group" aria-label={tr('botDefaults.ownerGroupFollowScope')}>
@@ -5182,11 +6399,14 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
           setStatus(null);
         }} />
     </label></div>
-    <OwnerGroupFollowTester config={draftConfig} invalidDraft={invalidDraft} />
+    <OwnerGroupFollowTester config={draftConfig} invalidDraft={invalidDraft} defaultOncallEnabled={bot.defaultOncall?.enabled === true} />
     <div className="actions">
       <button type="button" data-action="save-owner-group-follow-exclusions" disabled={busy}
         onClick={() => {
           if (invalidDraft) { setStatus({ text: tr(invalidDraft) }); return; }
+          if (!Number.isSafeInteger(maxOncallChatMembers) || maxOncallChatMembers < 1) {
+            setStatus({ text: tr('botDefaults.ownerGroupFollowMaxMembersInvalid') }); return;
+          }
           void save(draftConfig, true);
         }}>
         {tr('botDefaults.save')}
@@ -5274,11 +6494,14 @@ const OWNER_GROUP_FOLLOW_RESULT_KEYS: Record<OwnerGroupFollowMatchResult['reason
   excluded_chat_id: 'botDefaults.ownerGroupFollowTestExcludedId',
 };
 
-function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalidDraft?: string }) {
+function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalidDraft?: string; defaultOncallEnabled: boolean }) {
   const tr = useT();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const result = props.invalidDraft ? undefined : evaluateOwnerGroupFollowFilter(props.config, { name, description });
+  const resultKey = result && (props.defaultOncallEnabled && result.matched
+    ? result.reason === 'included_rule' ? 'botDefaults.ownerGroupFollowTestOncallIncluded' : 'botDefaults.ownerGroupFollowTestOncallAll'
+    : OWNER_GROUP_FOLLOW_RESULT_KEYS[result.reason]);
   return <details className="ogf-tester">
     <summary>{tr('botDefaults.ownerGroupFollowTester')}</summary>
     <div className="ogf-test-inputs">
@@ -5291,7 +6514,7 @@ function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalid
       </label>
     </div>
     <output className={`ogf-test-result ${result?.matched ? 'is-match' : 'is-skip'}`}>
-      {result ? tr(OWNER_GROUP_FOLLOW_RESULT_KEYS[result.reason], { index: (result.ruleIndex ?? 0) + 1 }) : tr(props.invalidDraft!)}
+      {resultKey ? tr(resultKey, { index: (result?.ruleIndex ?? 0) + 1 }) : tr(props.invalidDraft!)}
     </output>
   </details>;
 }
@@ -5521,6 +6744,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     authorizedCount?: number;
     tokenStoreAdvisory?: string;
     mcpAdvisory?: string;
+    missingManagedTools?: string[];
+    missingToolsAdvisory?: string;
     platformBound?: boolean;
     platformCredentialsUrl?: string;
     crossPrincipalIsolation?: boolean;
@@ -5976,6 +7201,11 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
               ⚠️ {info.mcpAdvisory}
             </p>
           ) : null}
+          {info?.missingToolsAdvisory ? (
+            <p className="bd-section-note" data-trigger-user-auth-missing-tools-advisory="">
+              ⚠️ {info.missingToolsAdvisory}
+            </p>
+          ) : null}
         </>
       ) : null}
       <div className="actions">
@@ -6240,12 +7470,13 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
   const [status, setStatus] = useState<StatusMessage>(null);
   const url = `/api/bots/${encodeURIComponent(bot.larkAppId)}/codex-config`;
 
-  const load = useCallback(async (): Promise<void> => {
+  const load = useCallback(async (keepCurrentOnError = false): Promise<void> => {
     try {
       const res = await sendJson<CodexConfigInfo>('GET', url);
-      setInfo(res.ok ? res.body : null);
+      if (res.ok) setInfo(res.body);
+      else if (!keepCurrentOnError) setInfo(null);
     } catch {
-      setInfo(null);
+      if (!keepCurrentOnError) setInfo(null);
     }
   }, [url]);
 
@@ -6267,8 +7498,10 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
     setBusy(true);
     setStatus(null);
     try {
-      const res = await sendJson<{ ok: boolean; backupPath?: string | null; agentsBackupPath?: string | null; error?: string; message?: string }>('POST', `${url}/resync`, {});
-      if (res.ok) {
+      const res = await sendJson<{ ok?: boolean; backupPath?: string | null; agentsBackupPath?: string | null; error?: string; message?: string }>(
+        'POST', `${url}/resync`, { expectedHostAgents: withAgents },
+      );
+      if (res.ok && res.body?.ok === true) {
         const backups = [res.body.backupPath, res.body.agentsBackupPath].filter(Boolean).join(', ');
         setStatus({
           text: backups
@@ -6278,12 +7511,20 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
         });
         await load();
       } else {
-        setStatus({
-          text: res.body?.error === 'host_config_missing'
-            ? tr('botDefaults.codexConfigHostMissing', { host: info.hostPath })
-            : `${tr('botDefaults.codexConfigResyncFailed')}: ${res.body?.message ?? res.body?.error ?? res.status}`,
-          ok: false,
-        });
+        const error = res.body?.error;
+        let text = `${tr('botDefaults.codexConfigResyncFailed')}: ${res.body?.message ?? error ?? res.status}`;
+        if (error === 'host_config_missing') text = tr('botDefaults.codexConfigHostMissing', { host: info.hostPath });
+        if (error === 'host_agents_not_file' || error === 'host_agents_unreadable') text = tr('botDefaults.codexConfigAgentsUnreadable');
+        if (error === 'agents_resync_unconfirmed') {
+          text = res.body.backupPath
+            ? tr('botDefaults.codexConfigAgentsPartialWithBackup', { backup: res.body.backupPath })
+            : tr('botDefaults.codexConfigAgentsPartial');
+        }
+        if (error === 'host_agents_changed') {
+          text = tr('botDefaults.codexConfigAgentsChanged');
+          await load(true);
+        }
+        setStatus({ text, ok: false });
       }
     } catch (error) {
       setStatus({ text: `${tr('botDefaults.codexConfigResyncFailed')}: ${(error as Error).message}`, ok: false });
@@ -6381,10 +7622,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       setStatus,
       setBusy,
       saved: tr('botDefaults.sandboxSaved'),
-      // On this route only scratch can trip the zero-injection invariant.
-      errorText: res => res.body?.error === 'zero_prompt_unsupported'
-        ? tr('botDefaults.promptInjectionUnsupportedScratch')
-        : configErrorText(res, tr),
+      errorText: res => configErrorText(res, tr),
       onSaved: body => patchBot(providerBotKey(bot), {
         sandbox: body.sandbox === true,
         sandboxMode: (body.mode ?? next) as 'off' | 'oncall' | 'scratch',
@@ -7390,8 +8628,12 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
+  const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
+  const [advisorButton, setAdvisorButton] = useState(bot.claudeAdvisorButton === true);
+  const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
+  const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
   const [writableLink, setWritableLink] = useState(bot.writableTerminalLinkInCard === true);
   const [goalStatusCard, setGoalStatusCard] = useState(bot.goalStatusCard === true);
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
@@ -7413,8 +8655,12 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setReplyMode(bot.replyCardMode ?? 'legacy');
     setHiddenButtons(bot.hiddenStreamingCardButtons ?? []);
     setFoldedLayout(resolveStreamingCardFoldedLayout(bot));
+    setEffortApplyNow(bot.claudeEffortApplyNow === true);
+    setAdvisorButton(bot.claudeAdvisorButton === true);
+    setAutoTitle(bot.streamingCardAutoTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
+    setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
@@ -7426,7 +8672,7 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setCotEnabled(bot.cotEnabled !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     await saveBotField({
@@ -7468,6 +8714,13 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     <section className="bd-section" aria-busy={busy !== null}>
       <h3 className="bd-section-title">{tr('botDefaults.sectionCard')}</h3>
       <div className="bd-card-settings">
+        {providerOf(bot) === 'lark' && !bot.apiOnly && <CardBehaviorExample
+          cliId={bot.cliId ?? 'claude-code'}
+          unified={replyMode === 'unified' && !botSandboxBlocksReplyCard(bot)
+            && supportsUnifiedReplyCardCli(bot.cliId ?? 'claude-code') && !['riff', 'mojo'].includes(bot.backendType ?? '')}
+          separateStatus={!disableStreaming}
+          reactions={!silentReactions} activity={cotEnabled} nativeCot={nativeCot} tools={showTools} pinStatus={pinStreamingCard}
+        />}
         <section className="bd-card-setting-group" data-card-feedback-group>
           <h4 className="bd-card-setting-heading">{tr('botDefaults.cardFeedbackGroup')}</h4>
           <div className="bd-row bd-card-display">
@@ -7526,6 +8779,20 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
             />
             <p role="status" data-card-pref-moot className="bd-card-mode-note">{tr('botDefaults.manualCardHint')}</p>
           </div>
+          <ToggleRow
+            checked={quietResumeNotice}
+            disabled={busy !== null}
+            supported={supports('suppressResumeSuccessNotice')}
+            dataAction="toggle-quiet-resume-notice"
+            title={tr('botDefaults.suppressResumeSuccessNotice')}
+            description={tr('botDefaults.suppressResumeSuccessNoticeDescription')}
+            help={tr('botDefaults.suppressResumeSuccessNoticeHelp')}
+            onChange={checked => {
+              const previous = quietResumeNotice;
+              setQuietResumeNotice(checked);
+              void savePatch({ suppressResumeSuccessNotice: checked }, 'quiet-resume-notice', () => setQuietResumeNotice(previous));
+            }}
+          />
           <ToggleRow
             checked={goalStatusCard}
             disabled={busy !== null}
@@ -7636,6 +8903,47 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
               const previous = foldedLayout;
               setFoldedLayout(checked);
               void savePatch({ streamingCardFoldedLayout: checked }, 'folded-layout', () => setFoldedLayout(previous));
+            }}
+          />
+          {(bot.cliId ?? 'claude-code') === 'claude-code' && (
+            <ToggleRow
+              checked={effortApplyNow}
+              disabled={busy !== null}
+              supported={!props.supportedFields} dataAction="toggle-claude-effort-apply-now"
+              title={tr('botDefaults.claudeEffortApplyNow')}
+              help={tr('botDefaults.claudeEffortApplyNowHelp')}
+              onChange={checked => {
+                const previous = effortApplyNow;
+                setEffortApplyNow(checked);
+                void savePatch({ claudeEffortApplyNow: checked }, 'effort-apply-now', () => setEffortApplyNow(previous));
+              }}
+            />
+          )}
+          {(bot.cliId ?? 'claude-code') === 'claude-code' && (
+            <ToggleRow
+              checked={advisorButton}
+              disabled={busy !== null}
+              supported={!props.supportedFields} dataAction="toggle-claude-advisor-button"
+              title={tr('botDefaults.claudeAdvisorButton')}
+              help={tr('botDefaults.claudeAdvisorButtonHelp')}
+              onChange={checked => {
+                const previous = advisorButton;
+                setAdvisorButton(checked);
+                void savePatch({ claudeAdvisorButton: checked }, 'advisor-button', () => setAdvisorButton(previous));
+              }}
+            />
+          )}
+          <ToggleRow
+            checked={autoTitle}
+            disabled={busy !== null}
+            supported={!props.supportedFields} dataAction="toggle-streaming-card-auto-title"
+            title={tr('botDefaults.streamingCardAutoTitle')}
+            description={tr('botDefaults.streamingCardAutoTitleDescription')}
+            help={tr('botDefaults.streamingCardAutoTitleHelp')}
+            onChange={checked => {
+              const previous = autoTitle;
+              setAutoTitle(checked);
+              void savePatch({ streamingCardAutoTitle: checked }, 'auto-title', () => setAutoTitle(previous));
             }}
           />
           <div className="bd-card-button-grid" data-card-button-grid>
@@ -8474,8 +9782,6 @@ function SessionModeSection(props: {
   const [chatManagerStatus, setChatManagerStatus] = useState<StatusMessage>(null);
   const [chatManagerSharedTopic, setChatManagerSharedTopic] = useState(props.bot.chatManagerSharedTopic === true);
   const [chatManagerSharedTopicStatus, setChatManagerSharedTopicStatus] = useState<StatusMessage>(null);
-  const [groupSecretary, setGroupSecretary] = useState(props.bot.groupSecretaryEnabled === true);
-  const [groupSecretaryStatus, setGroupSecretaryStatus] = useState<StatusMessage>(null);
 
   useEffect(() => {
     setP2p(normalizeP2pMode(props.bot.p2pMode));
@@ -8494,9 +9800,6 @@ function SessionModeSection(props: {
   useEffect(() => {
     setChatManagerSharedTopic(props.bot.chatManagerSharedTopic === true);
   }, [props.bot.chatManagerSharedTopic]);
-  useEffect(() => {
-    setGroupSecretary(props.bot.groupSecretaryEnabled === true);
-  }, [props.bot.groupSecretaryEnabled]);
 
   async function saveP2p(next: string): Promise<void> {
     const mode = normalizeP2pMode(next);
@@ -8730,19 +10033,6 @@ function SessionModeSection(props: {
         }}
       />
       <div className="bd-mode-group-side" style={{ margin: '0 0 8px' }}><StatusSpan status={chatManagerSharedTopicStatus} attr={{ 'data-chat-manager-shared-topic-status': '' }} /></div>
-
-      <ToggleRow
-        checked={groupSecretary}
-        disabled={busy === 'groupSecretary'}
-        dataAction="toggle-group-secretary"
-        title={tr('botDefaults.groupSecretaryTitle')}
-        help={tr('botDefaults.groupSecretaryHelp')}
-        onChange={checked => {
-          setGroupSecretary(checked);
-          void saveCardMode('groupSecretary', { groupSecretaryEnabled: checked }, setGroupSecretaryStatus);
-        }}
-      />
-      <div className="bd-mode-group-side" style={{ margin: '0 0 8px' }}><StatusSpan status={groupSecretaryStatus} attr={{ 'data-group-secretary-status': '' }} /></div>
 
       <footer className="bd-session-mode-footer">{tr('botDefaults.sessionModeFooter')}</footer>
 
@@ -9488,6 +10778,8 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   }
   const [disclosure, setDisclosure] = useState<'prefix' | 'none'>(initial?.disclosure === 'none' ? 'none' : 'prefix');
   const [replyMode, setReplyMode] = useState<'thread' | 'quote'>(initial?.replyMode === 'quote' ? 'quote' : 'thread');
+  const [ignoreMutual, setIgnoreMutual] = useState(initial?.ignoreMentionsBetweenTargets === true);
+  const [ignoredSenders, setIgnoredSenders] = useState(() => formatSubstituteChats(initial?.ignoredSenderOpenIds));
   const [controlCard, setControlCard] = useState(initial?.disableControlCard !== true);
   const [chatsText, setChatsText] = useState(() => formatSubstituteChats(initial?.chats));
   const [excludedChatsText, setExcludedChatsText] = useState(() => formatSubstituteChats(initial?.excludedChats));
@@ -9495,10 +10787,50 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   // 话题群相关开关缺省开：只有显式 false 才是关（与 normalize 语义一致）。
   const [topicGroups, setTopicGroups] = useState(initial?.topicGroups !== false);
   const [topicActiveSessionTrigger, setTopicActiveSessionTrigger] = useState(initial?.topicActiveSessionTrigger !== false);
+  // 两项新路由能力均缺省关/未选：substituteTopicSessions 显式 true 才开；
+  // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
+  const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
+  const [intentPlugin, setIntentPlugin] = useState<string>(props.bot.substituteIntentPlugin ?? '');
+  const [intentPluginOptions, setIntentPluginOptions] = useState<Array<{ id: string; label: string; enabledForBot: boolean }>>([]);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
   const targetSequence = useRef(0);
   const skipModeSync = useRef(false);
+
+  // 拉取已安装且声明替身意图回调的插件作为下拉选项；列表只是配置辅助，
+  // 运行时网关还会重新校验插件安装、启用与服务存活，失败一律回原路由。
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const response = await fetch('/api/plugins');
+        if (!response.ok) return;
+        const body = await response.json() as {
+          plugins?: Array<{ id?: unknown; displayName?: unknown; contributions?: { substituteIntent?: unknown } }>;
+          bots?: Array<{ id?: unknown; plugins?: unknown }>;
+        };
+        const botPayload = (body.bots ?? []).find(entry => entry?.id === props.bot.larkAppId);
+        const effectivePlugins = new Set(
+          Array.isArray(botPayload?.plugins)
+            ? botPayload.plugins.filter((value): value is string => typeof value === 'string')
+            : [],
+        );
+        const options = (body.plugins ?? [])
+          .filter((plugin): plugin is { id: string; displayName?: unknown; contributions?: { substituteIntent?: unknown } } =>
+            typeof plugin?.id === 'string' && Boolean(plugin.contributions?.substituteIntent))
+          .map(plugin => ({
+            id: plugin.id,
+            label: typeof plugin.displayName === 'string' && plugin.displayName.trim() ? plugin.displayName.trim() : plugin.id,
+            enabledForBot: effectivePlugins.has(plugin.id),
+          }))
+          .sort((a, b) => a.label.localeCompare(b.label));
+        if (!cancelled) setIntentPluginOptions(options);
+      } catch {
+        // 插件列表不可用时保留当前已选值（下拉里仍会显示持久化的插件 id）。
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [props.bot.larkAppId]);
 
   function makeTargetDraft(target?: BotSubstituteTarget): SubstituteTargetDraft {
     const idField = substituteTargetIdField(target);
@@ -9585,16 +10917,20 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
     setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
     setControlCard(next?.disableControlCard !== true);
+    setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
+    setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
     setChatsText(formatSubstituteChats(next?.chats));
     setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
     setKeywordsText((next?.keywords ?? []).join('\n'));
     setTopicGroups(next?.topicGroups !== false);
     setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
+    setTopicSessions(props.bot.substituteTopicSessions === true);
+    setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
   }, [props.bot.larkAppId, props.bot.substituteMode]);
 
-  async function save(body: { enabled: boolean; targets: BotSubstituteTarget[]; keywords?: string[]; disclosure?: 'prefix' | 'none'; chats?: string[]; excludedChats?: string[]; replyMode?: 'thread' | 'quote'; disableControlCard?: boolean; topicGroups?: boolean; topicActiveSessionTrigger?: boolean }): Promise<void> {
+  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; substituteIntentPlugin?: string }): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -9614,6 +10950,8 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
         setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
         setControlCard(next?.disableControlCard !== true);
+        setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
+        setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
         setChatsText(formatSubstituteChats(next?.chats));
         setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
         setKeywordsText((next?.keywords ?? []).join('\n'));
@@ -9651,7 +10989,16 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           const targets = next?.targets ?? [];
           setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
         }
-        props.patchBot(props.bot.larkAppId, { substituteMode: next });
+        props.patchBot(props.bot.larkAppId, {
+          substituteMode: next,
+          // 仅在本次保存显式携带这两项时同步本地行；「关闭替身」等精简载荷不动它们。
+          ...(body.substituteIntentPlugin !== undefined
+            ? { substituteIntentPlugin: body.substituteIntentPlugin || undefined }
+            : {}),
+          ...(body.substituteTopicSessions !== undefined
+            ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
+            : {}),
+        });
         setStatus(unresolved.length
           ? { text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}: ${unresolved.join(', ')}` }
           : { text: `✓ ${tr('botDefaults.cardPrefSaved')}`, ok: true });
@@ -9689,7 +11036,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -9727,6 +11074,22 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         </label>
       </div>
       <ToggleRow
+        checked={ignoreMutual}
+        disabled={busy}
+        dataAction="toggle-substitute-ignore-mutual"
+        title={tr('botDefaults.substituteIgnoreMutual')}
+        help={tr('botDefaults.substituteIgnoreMutualHelp')}
+        onChange={setIgnoreMutual}
+      />
+      <div className="bd-row">
+        <label>
+          <FieldTitle help={tr('botDefaults.substituteIgnoredSendersHelp')}>{tr('botDefaults.substituteIgnoredSenders')}</FieldTitle>
+          <textarea data-input="substituteIgnoredSenders" rows={2} value={ignoredSenders} disabled={busy}
+            onChange={event => setIgnoredSenders(event.currentTarget.value)} />
+          <p className="help">{tr('botDefaults.substituteIgnoredSendersHelp')}</p>
+        </label>
+      </div>
+      <ToggleRow
         checked={topicGroups}
         disabled={busy}
         dataAction="toggle-substitute-topic-groups"
@@ -9742,6 +11105,37 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         help={tr('botDefaults.substituteTopicActiveHelp')}
         onChange={setTopicActiveSessionTrigger}
       />
+      <ToggleRow
+        checked={topicSessions}
+        disabled={busy}
+        dataAction="toggle-substitute-topic-sessions"
+        title={tr('botDefaults.substituteTopicSessions')}
+        help={tr('botDefaults.substituteTopicSessionsHelp')}
+        onChange={setTopicSessions}
+      />
+      <div className="bd-row">
+        <div className="bd-field">
+          <FieldTitle help={tr('botDefaults.substituteIntentPluginHelp')}>{tr('botDefaults.substituteIntentPlugin')}</FieldTitle>
+          <select
+            data-input="substituteIntentPlugin"
+            aria-label={tr('botDefaults.substituteIntentPlugin')}
+            value={intentPlugin}
+            disabled={busy}
+            onChange={event => setIntentPlugin(event.currentTarget.value)}
+          >
+            <option value="">{tr('botDefaults.substituteIntentPluginNone')}</option>
+            {intentPluginOptions.map(option => (
+              <option key={option.id} value={option.id}>
+                {option.label}{option.enabledForBot ? '' : ` — ${tr('botDefaults.substituteIntentPluginNotEnabled')}`}
+              </option>
+            ))}
+            {intentPlugin && !intentPluginOptions.some(option => option.id === intentPlugin) ? (
+              <option value={intentPlugin}>{intentPlugin}</option>
+            ) : null}
+          </select>
+          <p className="help">{tr('botDefaults.substituteIntentPluginHelp')}</p>
+        </div>
+      </div>
       <div className="bd-row">
         <div className="bd-field">
           <FieldTitle>{tr('botDefaults.substituteDisclosure')}</FieldTitle>
@@ -9915,7 +11309,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           type="button"
           data-action="off-substitute-mode"
           disabled={busy}
-          onClick={() => void save({ enabled: false, targets: [] })}
+          onClick={() => void save({ enabled: false, targets: [], disclosure })}
         >
           {tr('botDefaults.substituteOff')}
         </button>
@@ -11852,6 +13246,8 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const [restrict, setRestrict] = useState(props.bot.restrictGrantCommands === true);
   const [p2pOpen, setP2pOpen] = useState(props.bot.p2pOpen === true);
   const [talkerSchedules, setTalkerSchedules] = useState(props.bot.scheduleCreateByTalkers === true);
+  const [autoWorkflowGates, setAutoWorkflowGates] = useState(props.bot.workflowAutoApproveHumanGates === true);
+  const [autoApprovePermission, setAutoApprovePermission] = useState(props.bot.autoApprovePermissionRequests === true);
   const [trustSameOwner, setTrustSameOwner] = useState(props.bot.trustSameOwnerBots !== false);
   const [delegateBots, setDelegateBots] = useState<string[]>(props.bot.grantDelegateBots ?? []);
   const [delegateBotsInput, setDelegateBotsInput] = useState((props.bot.grantDelegateBots ?? []).join(', '));
@@ -11886,6 +13282,14 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   }, [props.bot.scheduleCreateByTalkers]);
 
   useEffect(() => {
+    setAutoWorkflowGates(props.bot.workflowAutoApproveHumanGates === true);
+  }, [props.bot.workflowAutoApproveHumanGates]);
+
+  useEffect(() => {
+    setAutoApprovePermission(props.bot.autoApprovePermissionRequests === true);
+  }, [props.bot.autoApprovePermissionRequests]);
+
+  useEffect(() => {
     setTrustSameOwner(props.bot.trustSameOwnerBots !== false);
   }, [props.bot.trustSameOwnerBots]);
 
@@ -11914,6 +13318,8 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       restrictGrantCommands?: boolean;
       p2pOpen?: boolean;
       scheduleCreateByTalkers?: boolean;
+      workflowAutoApproveHumanGates?: boolean;
+      autoApprovePermissionRequests?: boolean;
       trustSameOwnerBots?: boolean;
       grantDelegateBots?: string[];
       grantDefaultDurationMs?: number | null;
@@ -11941,6 +13347,8 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         setRestrict(body.restrictGrantCommands === true);
         setP2pOpen(body.p2pOpen === true);
         setTalkerSchedules(body.scheduleCreateByTalkers === true);
+        setAutoWorkflowGates(body.workflowAutoApproveHumanGates === true);
+        setAutoApprovePermission(body.autoApprovePermissionRequests === true);
         setTrustSameOwner(body.trustSameOwnerBots !== false);
         setDelegateBots(nextDelegateBots);
         setDuration(nextDuration);
@@ -11956,6 +13364,8 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           restrictGrantCommands: body.restrictGrantCommands === true,
           p2pOpen: body.p2pOpen === true,
           scheduleCreateByTalkers: body.scheduleCreateByTalkers === true,
+          workflowAutoApproveHumanGates: body.workflowAutoApproveHumanGates === true,
+          autoApprovePermissionRequests: body.autoApprovePermissionRequests === true,
           trustSameOwnerBots: body.trustSameOwnerBots !== false,
           grantDelegateBots: nextDelegateBots,
           grantDefaultDurationMs: nextDuration,
@@ -12119,6 +13529,30 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             const previous = talkerSchedules;
             setTalkerSchedules(checked);
             void savePatch({ scheduleCreateByTalkers: checked }, 'talkerSchedules', () => setTalkerSchedules(previous));
+          }}
+        />
+        <ToggleRow
+          checked={autoWorkflowGates}
+          disabled={busy !== null}
+          dataAction="toggle-workflow-auto-approve-human-gates"
+          title={tr('botDefaults.workflowAutoApproveHumanGates')}
+          help={tr('botDefaults.workflowAutoApproveHumanGatesHelp')}
+          onChange={checked => {
+            const previous = autoWorkflowGates;
+            setAutoWorkflowGates(checked);
+            void savePatch({ workflowAutoApproveHumanGates: checked }, 'autoWorkflowGates', () => setAutoWorkflowGates(previous));
+          }}
+        />
+        <ToggleRow
+          checked={autoApprovePermission}
+          disabled={busy !== null}
+          dataAction="toggle-auto-approve-permission-requests"
+          title={tr('botDefaults.autoApprovePermissionRequests')}
+          help={tr('botDefaults.autoApprovePermissionRequestsHelp')}
+          onChange={checked => {
+            const previous = autoApprovePermission;
+            setAutoApprovePermission(checked);
+            void savePatch({ autoApprovePermissionRequests: checked }, 'autoApprovePermission', () => setAutoApprovePermission(previous));
           }}
         />
         <ToggleRow

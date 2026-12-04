@@ -80,9 +80,11 @@ describe('worker wiring', () => {
   // 问默认 server 会把独立 server 上还活着的受限 pane 当成冷机器清掉。
   it('feeds only the read-isolation gate through the tmux cold-machine probe upgrade', () => {
     const src = stripComments(readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf-8'));
-    const call = src.match(/(\w+) = resolveReadIsolationPaneProbe\([\s\S]{0,300}?serverAbsentOnColdMachine\(([^)]*)\)/);
+    const call = src.match(/(\w+) = resolveReadIsolationPaneProbe\(\s*rawPaneProbe,\s*effectiveBackendType,\s*\(\) => tmuxPaneProbe\?\.serverAbsentOnColdMachine\(\) === true,/);
     expect(call).not.toBeNull();
-    expect(call![2]).toMatch(/^persistentTarget\?\.backendType === 'tmux' \? persistentTarget\.socketName : undefined$/);
+    expect(src).toMatch(/const tmuxPaneProbe = persistentTarget\?\.backendType === 'tmux'\s*\? TmuxBackend\.probeSessionForReadIsolation\(persistentTarget\.sessionName, \{\s*socketName: persistentTarget\.socketName,\s*socketRoot: persistentTarget\.socketRoot,/);
+    expect(src).toMatch(/const rawPaneProbe = zmxOwnedProbe\?\.probe \?\? tmuxPaneProbe\?\.probe/);
+    expect(src).toMatch(/reattachSelected: selectedBackend\.isReattach === true,/);
     expect(src.match(/resolveReadIsolationPaneProbe\(/g)).toHaveLength(1);
     expect(src.match(/serverAbsentOnColdMachine\(/g)).toHaveLength(1);
     // The gate's state machine consumes the resolved probe, never the raw one.

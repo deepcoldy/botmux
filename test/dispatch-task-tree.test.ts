@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildDispatchTaskTree, safeRequirementUrl, taskTreeDisplayTitle, recordDispatchLastReport, renderDispatchTaskTreeCard, renderDispatchTaskTreeText,
+  TASK_TREE_CARD_MAX_ACTIVE_NODES, TASK_TREE_CARD_STALE_MS,
 } from '../src/core/dispatch-task-tree.js';
+import {
+  buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree, summarizeDispatchTaskTree,
+} from '../src/core/dispatch-task-tree-json.js';
+import { turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import type { DispatchRegistry } from '../src/core/dispatch-registry.js';
 
 const ORCH = 'orch-session';
@@ -14,9 +20,11 @@ function entry(extra: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
-function tree(registry: DispatchRegistry, sessions: Array<Record<string, unknown>> = []) {
+function tree(registry: DispatchRegistry, sessions: Array<Record<string, unknown>> = [], now?: number) {
   return buildDispatchTaskTree({
     registry, orchSessionId: ORCH, title: '主任务', sessions: sessions as never, localAppIds: LOCAL,
+    deriveStatus: deriveSessionTaskStatus,
+    ...(now !== undefined ? { now } : {}),
   });
 }
 
@@ -47,6 +55,46 @@ describe('buildDispatchTaskTree', () => {
       om_done: 'done', om_blocked: 'waiting', om_failed: 'failed',
       om_live: 'running', om_closed: 'closed', om_sent: 'dispatched',
     });
+  });
+
+  it('derives active child running/waiting states from SessionTaskFacts without changing report priority', () => {
+    const at = Date.parse('2026-11-03T01:00:00.000Z');
+    const child = (rootMessageId: string, facts: Record<string, unknown>) => ({
+      sessionId: `child-${rootMessageId}`, larkAppId: 'cli_local', rootMessageId, status: 'active', taskFacts: facts,
+    });
+    const t = tree({
+      om_working: entry({ status: 'dispatched' }),
+      om_attention: entry({ status: 'dispatched' }),
+      om_prompt: entry({ status: 'dispatched' }),
+      om_delivered: entry({ status: 'dispatched' }),
+      om_unfinished: entry({ status: 'dispatched' }),
+      om_reported: entry({ status: 'dispatched', lastReport: { status: 'in_progress', at: '2026-11-03T01:01:00.000Z' } }),
+    }, [
+      child('om_working', { status: 'working', busySinceAt: at }),
+      child('om_attention', { status: 'working', busySinceAt: at, agentAttention: { source: 'agent', reason: '请确认', at: at + 1 } }),
+      child('om_prompt', { status: 'working', tuiPromptActive: true }),
+      child('om_delivered', { status: 'idle', lastMessageAt: at - 1, lastTurn: { turnId: 'turn-1', outcome: 'delivered', at } }),
+      child('om_unfinished', { status: 'idle', openTodos: { remaining: 2 } }),
+      child('om_reported', { status: 'idle', tuiPromptActive: true }),
+    ], at + 60_000);
+    expect(Object.fromEntries(t.nodes.map(n => [n.dispatchRoot, n.state]))).toEqual({
+      om_working: 'running', om_attention: 'waiting', om_prompt: 'waiting',
+      om_delivered: 'waiting', om_unfinished: 'running', om_reported: 'running',
+    });
+  });
+
+  it('does not turn an expired dormant interruption back into running', () => {
+    const at = Date.parse('2026-11-03T01:00:00.000Z');
+    const registry = { om_dormant: entry({ status: 'dispatched' }) };
+    const sessions = [{
+      sessionId: 'child-dormant', larkAppId: 'cli_local', rootMessageId: 'om_dormant', status: 'active',
+      taskFacts: {
+        status: 'dormant', lastMessageAt: at - 1,
+        lastTurn: { turnId: 'turn-1', outcome: 'interrupted', at, errorCode: 'api_error' },
+      },
+    }];
+    expect(tree(registry, sessions, at + 60 * 60_000).nodes[0]!.state).toBe('waiting');
+    expect(tree(registry, sessions, at + TASK_TREE_CARD_STALE_MS + 1).nodes[0]!.state).toBe('dispatched');
   });
 
   it('a child that reports after its acceptance timed out shows its reported state', () => {
@@ -227,5 +275,198 @@ describe('renderDispatchTaskTreeCard', () => {
     const header = renderDispatchTaskTreeCard(named).header as { title: { content: string } };
     expect(header.title.content).toBe('主任务标题');
     expect(renderDispatchTaskTreeText(named).split('\n')[0]).toMatch(/^主任务标题（/);
+  });
+
+  it('marks only non-terminal nodes whose update is older than the stale threshold', () => {
+    const updatedAt = '2026-11-03T01:00:00.000Z';
+    const at = Date.parse(updatedAt);
+    const t = tree({
+      om_old: entry({ title: '活跃旧任务', status: 'dispatched', updatedAt }),
+      om_done: entry({ title: '完成旧任务', lastReport: { status: 'completed', at: updatedAt } }),
+    });
+    const elements = (renderDispatchTaskTreeCard(t, { now: new Date(at + TASK_TREE_CARD_STALE_MS + 1) }).body as {
+      elements: Array<{ content?: string; element_id?: string }>;
+    }).elements.filter(e => e.element_id);
+    expect(elements.find(e => e.content?.includes('活跃旧任务'))?.content).toContain('久未更新');
+    expect(elements.find(e => e.content?.includes('完成旧任务'))?.content).not.toContain('久未更新');
+    const atBoundary = JSON.stringify(renderDispatchTaskTreeCard(t, { now: new Date(at + TASK_TREE_CARD_STALE_MS) }));
+    expect(atBoundary).not.toContain('久未更新');
+  });
+
+  it('keeps all 20 active nodes first, shows only the latest five terminal nodes and stays below the card limit', () => {
+    const base = Date.parse('2026-11-03T01:00:00.000Z');
+    const registry = Object.fromEntries(Array.from({ length: 50 }, (_, i) => {
+      const active = i < 10 || i >= 40;
+      const at = new Date(base + i * 60_000).toISOString();
+      const status = active ? (['failed', 'blocked', 'in_progress', 'pending'] as const)[i % 4] : 'completed';
+      return [`om_${i}`, entry({
+        title: `节点 ${i} ${'长'.repeat(500)}`, createdAt: at,
+        lastReport: { status, line: '进'.repeat(500), at },
+      })];
+    }));
+    const large = tree(registry);
+    const card = renderDispatchTaskTreeCard(large, { now: new Date(base + 50 * 60_000) });
+    const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+    const nodeElements = elements.filter(e => typeof e.element_id === 'string');
+    const order = nodeElements.map(e => Number(String(e.content).match(/^\*\*节点 (\d+)/)?.[1]));
+    expect(order).toEqual([
+      ...Array.from({ length: 10 }, (_, i) => i),
+      ...Array.from({ length: 10 }, (_, i) => i + 40),
+      35, 36, 37, 38, 39,
+    ]);
+    expect(large.nodes).toHaveLength(50);
+    expect(renderDispatchTaskTreeText(large)).not.toContain('已折叠');
+    for (let i = 0; i < 50; i += 1) expect(renderDispatchTaskTreeText(large)).toContain(`节点 ${i} `);
+    const folded = elements.filter(e => String(e.content).includes('`botmux dispatch tree`'));
+    expect(folded).toHaveLength(1);
+    expect(String(folded[0]!.content)).toContain('25');
+    expect(Buffer.byteLength(JSON.stringify(card), 'utf8')).toBeLessThan(30_000);
+  });
+
+  it('applies the emergency active-node cap and card-size guard to an oversized all-active tree', () => {
+    const registry = Object.fromEntries(Array.from({ length: TASK_TREE_CARD_MAX_ACTIVE_NODES + 30 }, (_, i) => {
+      const at = new Date(Date.parse('2026-11-03T01:00:00.000Z') + i * 60_000).toISOString();
+      return [`om_${i}`, entry({
+        title: `活跃 ${i} ${'长'.repeat(500)}`,
+        lastReport: { status: 'in_progress', line: '忙'.repeat(500), at },
+      })];
+    }));
+    const large = tree(registry);
+    const card = renderDispatchTaskTreeCard(large, { now: new Date('2026-11-03T02:00:00.000Z') });
+    const elements = (card.body as { elements: Array<Record<string, unknown>> }).elements;
+    expect(elements.filter(e => typeof e.element_id === 'string')).toHaveLength(TASK_TREE_CARD_MAX_ACTIVE_NODES);
+    expect(elements.filter(e => String(e.content).includes('`botmux dispatch tree`'))).toHaveLength(1);
+    expect(large.nodes).toHaveLength(TASK_TREE_CARD_MAX_ACTIVE_NODES + 30);
+    expect(Buffer.byteLength(JSON.stringify(card), 'utf8')).toBeLessThan(30_000);
+  });
+
+  it('enforces the serialized byte limit for wide graphemes, combining marks and a huge requirement URL', () => {
+    const registry = Object.fromEntries(Array.from({ length: 50 }, (_, i) => {
+      const at = new Date(Date.parse('2026-11-03T01:00:00.000Z') + i * 60_000).toISOString();
+      const title = i === 19
+        ? `组合 a${'́'.repeat(1_000_000)}`
+        : '👨‍👩‍👧‍👦'.repeat(40);
+      return [`om_${i}`, entry({
+        title, threadId: `omt_${i}`,
+        lastReport: { status: 'in_progress', line: 'x'.repeat(80), at },
+      })];
+    }));
+    const wide = tree(registry);
+    const now = new Date('2026-11-03T02:00:00.000Z');
+    const card = renderDispatchTaskTreeCard(wide, { now });
+    expect(Buffer.byteLength(JSON.stringify(card), 'utf8')).toBeLessThanOrEqual(30_000);
+    expect(JSON.stringify(card)).toContain('已折叠');
+
+    const hugeRequirement = {
+      ...wide,
+      requirement: { id: 'huge', url: `https://example.com/${'x'.repeat(40_000)}` },
+    };
+    const fallback = renderDispatchTaskTreeCard(hugeRequirement, { now });
+    expect(Buffer.byteLength(JSON.stringify(fallback), 'utf8')).toBeLessThanOrEqual(30_000);
+    expect(JSON.stringify(fallback)).toContain('`botmux dispatch tree`');
+  });
+
+  it('sizes the 30KB guard against the real Feishu request body for quote/combining-dense cards', () => {
+    // The guard must measure the delivery wire, not the inner card object: the
+    // card is embedded as the `content` string, so quotes/backslashes are
+    // escaped a second time. A quote+combining cluster eats the 1024-byte
+    // title cap while keeping many quotes; 25 such nodes with 80-quote lines
+    // render an inner card near 29.7KB (an inner-only guard passes) but a wire
+    // body around 34KB that Feishu rejects.
+    const denseCluster = `"${'́'.repeat(24)}`; // one grapheme cluster, ~49 bytes
+    const denseTitle = denseCluster.repeat(40);
+    const nowMs = Date.parse('2026-11-03T02:00:00.000Z');
+    const registry = Object.fromEntries(Array.from({ length: 25 }, (_, i) => {
+      const at = new Date(Date.parse('2026-11-03T01:59:00.000Z') + i * 1000).toISOString();
+      return [`om_${i}`, entry({
+        title: denseTitle, threadId: `omt_${i}`, createdAt: at,
+        lastReport: { status: 'in_progress', line: '"'.repeat(80), at },
+      })];
+    }));
+    const dense = tree(registry, [], nowMs);
+    const card = renderDispatchTaskTreeCard(dense, { now: new Date(nowMs) });
+    const cardJson = JSON.stringify(card);
+    // PATCH wire shape: { content: cardJson } with the double escaping.
+    expect(Buffer.byteLength(JSON.stringify({ content: cardJson }), 'utf8')).toBeLessThanOrEqual(30_000);
+    // Canonical repo ruler for the POST reply envelope (msg_type/content/uuid/receive).
+    expect(turnReplyCardRequestBytes(cardJson, `oc_${'a'.repeat(40)}`)).toBeLessThanOrEqual(30_000);
+    // The pathological tree is folded and the wire guard popped visible nodes.
+    const nodeElements = (card.body as { elements: Array<Record<string, unknown>> }).elements
+      .filter(e => typeof e.element_id === 'string');
+    expect(nodeElements.length).toBeLessThan(20);
+    expect(JSON.stringify(card)).toContain('已折叠');
+  });
+});
+
+describe('dispatch task-tree JSON view', () => {
+  it('summarizes every state, including zero counts', () => {
+    const t = tree({
+      om_done: entry({ lastReport: { status: 'completed', at: 'x' } }),
+      om_blocked: entry({ lastReport: { status: 'blocked', at: 'x' } }),
+      om_failed: entry({ status: 'failed', errorCode: 'X' }),
+      om_live: entry({ status: 'dispatched' }),
+      om_closed: entry({ status: 'dispatched' }),
+      om_sent: entry({ status: 'dispatched' }),
+    }, [
+      { sessionId: 'c1', larkAppId: 'cli_local', rootMessageId: 'om_live', status: 'active' },
+      { sessionId: 'c2', larkAppId: 'cli_local', rootMessageId: 'om_closed', status: 'closed' },
+    ]);
+    expect(summarizeDispatchTaskTree(t.nodes)).toEqual({
+      total: 6, running: 1, waiting: 1, done: 1, failed: 1, dispatched: 1, closed: 1,
+    });
+  });
+
+  it('represents an empty tree as a zero summary with no nodes', () => {
+    const empty = tree({});
+    expect(buildDispatchTaskTreeJsonView(empty)).toEqual({
+      sessionId: ORCH,
+      title: '主任务',
+      summary: { total: 0, running: 0, waiting: 0, done: 0, failed: 0, dispatched: 0, closed: 0 },
+      nodes: [],
+    });
+    expect(isDispatchTaskTree(empty)).toBe(true);
+    expect(isDispatchTaskTree({ ...empty, nodes: [{}] })).toBe(false);
+    expect(isDispatchTaskTree(null)).toBe(false);
+    expect(isDispatchTaskTree({ orchSessionId: ORCH, title: 'x', nodes: 'nope' })).toBe(false);
+  });
+
+  it('filters to one dispatch root and recomputes the summary, keeping the requirement', () => {
+    const t = buildDispatchTaskTree({
+      registry: {
+        om_a: entry({ title: 'A', createdAt: '2026-11-03T01:00:00.000Z' }),
+        om_b: entry({ title: 'B', createdAt: '2026-11-03T02:00:00.000Z' }),
+      },
+      orchSessionId: ORCH, title: '主任务', requirement: { id: 'REQ-1', url: 'https://example.com/1' },
+      sessions: [], localAppIds: LOCAL,
+    });
+    const onlyB = filterDispatchTaskTree(t, 'om_b');
+    expect(onlyB.nodes.map(n => n.dispatchRoot)).toEqual(['om_b']);
+    expect(onlyB.requirement).toEqual({ id: 'REQ-1', url: 'https://example.com/1' });
+    expect(buildDispatchTaskTreeJsonView(onlyB)).toMatchObject({
+      sessionId: ORCH,
+      requirement: { id: 'REQ-1', url: 'https://example.com/1' },
+      summary: { total: 1, running: 1, waiting: 0, done: 0, failed: 0, dispatched: 0, closed: 0 },
+      nodes: [{ dispatchRoot: 'om_b', title: 'B', state: 'running' }],
+    });
+    expect(filterDispatchTaskTree(t, 'om_missing').nodes).toEqual([]);
+  });
+
+  it('never echoes registry-only fields into the JSON view', () => {
+    const t = tree({
+      om_a: entry({
+        title: 'A', brief: 'TOP-SECRET-BRIEF', targetAppIds: ['cli_secret_app'],
+        errorCode: 'SECRET_CODE', projectAttachment: { state: 'active', sourceSessionId: 'secret-session' },
+        lastReport: { status: 'in_progress', line: '进展', at: '2026-11-03T03:00:00.000Z' },
+      }),
+    });
+    const view = buildDispatchTaskTreeJsonView(t);
+    const rendered = JSON.stringify(view);
+    for (const secret of ['TOP-SECRET-BRIEF', 'cli_secret_app', 'SECRET_CODE', 'secret-session']) {
+      expect(rendered).not.toContain(secret);
+    }
+    expect(Object.keys(view).sort()).toEqual(['nodes', 'sessionId', 'summary', 'title']);
+    expect(Object.keys(view.nodes[0]!).sort()).toEqual([
+      'dispatchRoot', 'kind', 'lastLine', 'otherMachine', 'state', 'targetChatId', 'title', 'updatedAt',
+    ]);
   });
 });

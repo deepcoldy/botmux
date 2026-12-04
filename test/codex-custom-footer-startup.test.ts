@@ -78,6 +78,7 @@ describe('Codex 恢复后的自定义状态栏', () => {
     ['后续对话框', screen + '\nPress enter to continue'],
     ['旧底栏后又进入 loading', screen + '\n' + loading],
     ['仅历史输出含 UUID', `Previously used ${threadId}\n` + screen.replace(threadId, 'weekly 38% left')],
+    ['双横线边框底栏', screen.replace('\n\n  custom-model', `\n${'─'.repeat(40)}\n${'─'.repeat(40)}\n  custom-model`)],
   ])('%s 不作为初始化证据', (_name, value) => {
     const adapter = createCodexAdapter('/bin/codex');
     const detector = new IdleDetector(adapter);
@@ -87,5 +88,30 @@ describe('Codex 恢复后的自定义状态栏', () => {
       expect(detector.observeStartupHistory(value)).toBe(false);
       expect(detector.isStartupPending()).toBe(true);
     } finally { detector.dispose(); }
+  });
+
+  it('Codex 0.174+ 带底部边框线的单行、双行及 Context 状态栏均识别为就绪', () => {
+    const rule = '─'.repeat(60);
+    const borderedThreadOneRow = `Conversation interrupted\n\n${rule}\n› Ask Codex to do anything\n${rule}\n  custom-model medium · ${threadId}`;
+    const borderedThreadTwoRow = `${borderedThreadOneRow}\n  ← for agents · ? for shortcuts   ⚠ 4 warnings · f2 to view`;
+    const borderedContextTwoRow = [
+      'Conversation interrupted',
+      '',
+      rule,
+      '› Ask Codex to do anything',
+      rule,
+      '  GPT-6.2-Sol xhigh · Context 100% left · weekly 97% left',
+      '  ← for agents · ? for shortcuts   ⚠ 3 warnings · f2 to view',
+    ].join('\n');
+    for (const value of [borderedThreadOneRow, borderedThreadTwoRow, borderedContextTwoRow]) {
+      const adapter = createCodexAdapter('/bin/codex');
+      const detector = new IdleDetector(adapter);
+      try {
+        detector.feed(loading);
+        expect(adapter.startupResume!.isReady(value)).toBe(true);
+        expect(detector.observeStartupHistory(value)).toBe(true);
+        expect(detector.isStartupPending()).toBe(false);
+      } finally { detector.dispose(); }
+    }
   });
 });

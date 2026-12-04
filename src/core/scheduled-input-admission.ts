@@ -33,7 +33,9 @@ export function admitScheduledInput(
   // Old rows without host trigger evidence fail closed. Queue policy likewise
   // treats them as non-automatic, so they cannot bypass STOP/quota protection.
   if (!trigger || task.id !== taskId
-    || (trigger !== 'dashboard' && !recoveryOfTurnId && task.lastRunId !== run.runId)
+    // One-off runs (Dashboard run-now, a message trigger) are not tied to the
+    // task's latest run: a timed run may claim lastRunId while they still wait.
+    || (trigger !== 'dashboard' && trigger !== 'message' && !recoveryOfTurnId && task.lastRunId !== run.runId)
     || (task.larkAppId && task.larkAppId !== larkAppId)
     || task.untilDone?.status === 'done') return 'reject';
   if (task.enabled || isManualScheduledTurn(task, turnId)) return 'allow';

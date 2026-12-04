@@ -1,0 +1,441 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { getBotCardPrefs, updateBotCardPrefs } from '../src/services/card-prefs-store.js';
+import { applyConfigField, findConfigField } from '../src/services/bot-config-store.js';
+import {
+  broadcastFoldBackgroundUpdatesToWorkers,
+  registerFoldBackgroundUpdatesChangeHandler,
+} from '../src/services/fold-background-updates-change.js';
+import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
+import {
+  broadcastStreamingCardAutoTitleChange,
+  registerStreamingCardAutoTitleChangeHandler,
+} from '../src/services/streaming-card-auto-title-change.js';
+
+const previousBotsConfig = process.env.BOTS_CONFIG;
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+  else process.env.BOTS_CONFIG = previousBotsConfig;
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function createBotsFixture(prefix: string, bots: Record<string, unknown>[]) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  const path = join(dir, 'bots.json');
+  process.env.BOTS_CONFIG = path;
+  writeFileSync(path, JSON.stringify(bots));
+  loadBotConfigs().forEach(registerBot);
+  return { path, read: () => JSON.parse(readFileSync(path, 'utf8')) };
+}
+
+describe('bot-scoped browser approval preferences', () => {
+  const browser = { enabled: true, family: 'edge', pluginRoot: '/tmp/example-browser-plugin' };
+  const fixture = () => createBotsFixture('site-policy-store-', [
+    { larkAppId: 'cli_policy_one', larkAppSecret: 'test', cliId: 'codex-app', codexBrowser: browser },
+    { larkAppId: 'cli_policy_two', larkAppSecret: 'test', cliId: 'codex-app', codexBrowser: true },
+  ]);
+
+  it('persists through reload, keeps Edge/pluginRoot and isolates another bot', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_policy_one').codexBrowserAutoApproveOrigins).toBe(false);
+    expect((await updateBotCardPrefs('cli_policy_one', { codexBrowserAutoApproveOrigins: true })).ok).toBe(true);
+    expect(f.read()[0].codexBrowser).toEqual({ ...browser, autoApproveOrigins: true });
+    expect(f.read()[1].codexBrowser).toBe(true);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_policy_one').codexBrowserAutoApproveOrigins).toBe(true);
+    expect(getBotCardPrefs('cli_policy_two').codexBrowserAutoApproveOrigins).toBe(false);
+    await updateBotCardPrefs('cli_policy_one', { codexBrowserAutoApproveOrigins: false });
+    expect(f.read()[0].codexBrowser).toEqual(browser);
+    expect(getBot('cli_policy_one').config.codexBrowser).toEqual(browser);
+  });
+
+  it('clears delegation when the bridge is disabled and does not revive it on re-enable', async () => {
+    fixture();
+    await updateBotCardPrefs('cli_policy_one', { codexBrowserAutoApproveOrigins: true });
+    await updateBotCardPrefs('cli_policy_one', { codexBrowser: false });
+    expect(getBot('cli_policy_one').config.codexBrowser).toBeUndefined();
+    expect(getBotCardPrefs('cli_policy_one').codexBrowserAutoApproveOrigins).toBe(false);
+    await updateBotCardPrefs('cli_policy_one', { codexBrowser: true });
+    expect(getBotCardPrefs('cli_policy_one').codexBrowserAutoApproveOrigins).toBe(false);
+  });
+
+  it('rechecks the locked file when another writer disabled the bridge', async () => {
+    const f = fixture();
+    const raw = f.read();
+    delete raw[0].codexBrowser;
+    writeFileSync(f.path, JSON.stringify(raw));
+    expect(await updateBotCardPrefs('cli_policy_one', { codexBrowserAutoApproveOrigins: true }))
+      .toEqual({ ok: false, reason: 'codex_browser_not_enabled' });
+    expect(f.read()[0].codexBrowser).toBeUndefined();
+    expect(getBotCardPrefs('cli_policy_one').codexBrowserAutoApproveOrigins).toBe(false);
+  });
+});
+
+describe('foldBackgroundUpdates bot switch persistence and live sync', () => {
+  const fixture = () => createBotsFixture('fold-bg-updates-store-', [
+    { larkAppId: 'cli_fold_one', larkAppSecret: 'fixture', cliId: 'claude-code' },
+    { larkAppId: 'cli_fold_two', larkAppSecret: 'fixture', cliId: 'claude-code', foldBackgroundUpdates: true },
+  ]);
+
+  it('is off by default, persists only when true, updates live bot.config, and stays isolated per bot', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_fold_one').foldBackgroundUpdates).toBe(false);
+    expect(getBotCardPrefs('cli_fold_two').foldBackgroundUpdates).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_fold_one' }, getBotCardPrefs('cli_fold_one')).foldBackgroundUpdates).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_fold_one', { foldBackgroundUpdates: true })).ok).toBe(true);
+    expect(getBot('cli_fold_one').config.foldBackgroundUpdates).toBe(true);
+    expect(f.read()[0].foldBackgroundUpdates).toBe(true);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_fold_one').foldBackgroundUpdates).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_fold_one' }, getBotCardPrefs('cli_fold_one')).foldBackgroundUpdates).toBe(true);
+
+    expect((await updateBotCardPrefs('cli_fold_two', { foldBackgroundUpdates: false })).ok).toBe(true);
+    expect(f.read()[1]).not.toHaveProperty('foldBackgroundUpdates');
+    expect(getBot('cli_fold_two').config.foldBackgroundUpdates).toBeUndefined();
+    expect(f.read()[0].foldBackgroundUpdates).toBe(true);
+  });
+
+  it('agrees with /botconfig applyConfigField and notifies live workers after updating in-memory bot.config', async () => {
+    const f = fixture();
+    const field = findConfigField('foldBackgroundUpdates')!;
+    expect(field).toMatchObject({ key: 'foldBackgroundUpdates', kind: 'boolean', effect: 'immediate' });
+
+    const observed: Array<{ appId: string; enabled: boolean; inMemory: boolean | undefined }> = [];
+    const unregister = registerFoldBackgroundUpdatesChangeHandler((appId, enabled) => {
+      observed.push({ appId, enabled, inMemory: getBot(appId).config.foldBackgroundUpdates });
+    });
+    try {
+      expect((await applyConfigField('cli_fold_one', field, true)).ok).toBe(true);
+      expect(getBotCardPrefs('cli_fold_one').foldBackgroundUpdates).toBe(true);
+      expect((await updateBotCardPrefs('cli_fold_one', { foldBackgroundUpdates: false })).ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('foldBackgroundUpdates');
+      expect((await applyConfigField('cli_fold_one', field, false)).ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('foldBackgroundUpdates');
+    } finally {
+      unregister();
+    }
+    expect(observed).toEqual([
+      { appId: 'cli_fold_one', enabled: true, inMemory: true },
+      { appId: 'cli_fold_one', enabled: false, inMemory: undefined },
+      { appId: 'cli_fold_one', enabled: false, inMemory: undefined },
+    ]);
+  });
+
+  it('broadcasts to deduplicated live workers for the matching bot only', () => {
+    const sentOwn: unknown[] = [];
+    const sentOther: unknown[] = [];
+    const sharedSession = {
+      larkAppId: 'app_a',
+      worker: { killed: false, connected: true, send: (m: unknown) => { sentOwn.push(m); } },
+    };
+    const killedSession = {
+      larkAppId: 'app_a',
+      worker: { killed: true, connected: false, send: (m: unknown) => { sentOwn.push(m); } },
+    };
+    const disconnectedSession = {
+      larkAppId: 'app_a',
+      worker: { killed: false, connected: false, send: (m: unknown) => { sentOwn.push(m); } },
+    };
+    const otherBotSession = {
+      larkAppId: 'app_b',
+      worker: { killed: false, connected: true, send: (m: unknown) => { sentOther.push(m); } },
+    };
+    broadcastFoldBackgroundUpdatesToWorkers(
+      [sharedSession, sharedSession, killedSession, disconnectedSession, otherBotSession],
+      'app_a',
+      true,
+    );
+    expect(sentOwn).toEqual([{ type: 'set_fold_background_updates', enabled: true }]);
+    expect(sentOther).toEqual([]);
+
+    const dispatched: Array<{ appId: string; enabled: boolean }> = [];
+    broadcastFoldBackgroundUpdatesToWorkers(
+      [sharedSession, sharedSession, killedSession, otherBotSession],
+      'app_a',
+      false,
+      (ds, enabled) => { dispatched.push({ appId: ds.larkAppId, enabled }); },
+    );
+    expect(dispatched).toEqual([{ appId: 'app_a', enabled: false }]);
+  });
+});
+
+describe('mid-turn reply (followUpReply) dashboard switch', () => {
+  const fixture = () => createBotsFixture('follow-up-reply-store-', [
+    { larkAppId: 'cli_follow_one', larkAppSecret: 'fixture', cliId: 'codex' },
+    { larkAppId: 'cli_follow_two', larkAppSecret: 'fixture', cliId: 'claude-code', followUpReply: true },
+  ]);
+
+  it('is off by default, persists only when on, updates the live config the daemon reads, and stays per bot', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_follow_one').followUpReply).toBe(false);
+    expect(getBotCardPrefs('cli_follow_two').followUpReply).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_follow_one' }, getBotCardPrefs('cli_follow_one')).followUpReply).toBe(false);
+    expect((await updateBotCardPrefs('cli_follow_one', { followUpReply: true })).ok).toBe(true);
+    expect(getBot('cli_follow_one').config.followUpReply).toBe(true);
+    expect(f.read()[0].followUpReply).toBe(true);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_follow_one').followUpReply).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_follow_one' }, getBotCardPrefs('cli_follow_one')).followUpReply).toBe(true);
+    expect((await updateBotCardPrefs('cli_follow_two', { followUpReply: false })).ok).toBe(true);
+    expect(f.read()[1]).not.toHaveProperty('followUpReply');
+    expect(getBot('cli_follow_two').config.followUpReply).toBeUndefined();
+    expect(f.read()[0].followUpReply).toBe(true);
+  });
+
+  it('agrees with /botconfig, which writes the same field', async () => {
+    const f = fixture();
+    const field = findConfigField('followUpReply')!;
+    expect((await applyConfigField('cli_follow_one', field, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_follow_one').followUpReply).toBe(true);
+    expect((await updateBotCardPrefs('cli_follow_one', { followUpReply: false })).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('followUpReply');
+  });
+});
+
+describe('goal status card bot switch', () => {
+  const fixture = () => createBotsFixture('goal-status-card-store-', [
+    { larkAppId: 'cli_goal_one', larkAppSecret: 'fixture', cliId: 'codex' },
+    { larkAppId: 'cli_goal_two', larkAppSecret: 'fixture', cliId: 'traex' },
+  ]);
+
+  it('is off by default, persists only when on, and stays per bot across reloads', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_goal_one').goalStatusCard).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_goal_one' }, getBotCardPrefs('cli_goal_one')).goalStatusCard).toBe(false);
+    expect((await updateBotCardPrefs('cli_goal_one', { goalStatusCard: true })).ok).toBe(true);
+    expect(getBot('cli_goal_one').config.goalStatusCard).toBe(true);
+    expect(f.read()[0].goalStatusCard).toBe(true);
+    expect(f.read()[1]).not.toHaveProperty('goalStatusCard');
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_goal_one').goalStatusCard).toBe(true);
+    expect(getBotCardPrefs('cli_goal_two').goalStatusCard).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_goal_one' }, getBotCardPrefs('cli_goal_one')).goalStatusCard).toBe(true);
+    expect((await updateBotCardPrefs('cli_goal_one', { goalStatusCard: false })).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('goalStatusCard');
+    expect(getBot('cli_goal_one').config.goalStatusCard).toBeUndefined();
+  });
+
+  it('round-trips through /botconfig without writing the default', async () => {
+    const f = fixture();
+    const field = findConfigField('goalStatusCard')!;
+    expect(field.effect).toBe('next-session');
+    expect((await applyConfigField('cli_goal_two', field, true)).ok).toBe(true);
+    expect(f.read()[1].goalStatusCard).toBe(true);
+    expect(getBotCardPrefs('cli_goal_two').goalStatusCard).toBe(true);
+    expect((await applyConfigField('cli_goal_two', field, false)).ok).toBe(true);
+    expect(f.read()[1]).not.toHaveProperty('goalStatusCard');
+    expect(getBot('cli_goal_two').config.goalStatusCard).toBeUndefined();
+  });
+});
+
+describe('independent native CoT preference', () => {
+  const fixture = () => createBotsFixture('native-cot-store-', [
+    { larkAppId: 'cli_native_one', larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified', cotEnabled: false },
+    { larkAppId: 'cli_native_two', larkAppSecret: 'fixture', cliId: 'claude-code' },
+  ]);
+
+  it('defaults off, persists across reload and mode switches, and isolates other preferences and bots', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_native_one').replyCardNativeCot).toBe(false);
+    expect((await updateBotCardPrefs('cli_native_one', { replyCardNativeCot: true })).ok).toBe(true);
+    expect(getBot('cli_native_one').config.replyCardNativeCot).toBe(true);
+    expect(f.read()[0]).toMatchObject({ cotEnabled: false, replyCardNativeCot: true });
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_native_one')).toMatchObject({ cotEnabled: false, replyCardNativeCot: true });
+    expect(getBotCardPrefs('cli_native_two').replyCardNativeCot).toBe(false);
+    await updateBotCardPrefs('cli_native_one', { replyCardMode: 'legacy' });
+    expect(f.read()[0].replyCardNativeCot).toBe(true);
+    await updateBotCardPrefs('cli_native_one', { replyCardMode: 'unified', replyCardNativeCot: false });
+    expect(f.read()[0]).not.toHaveProperty('replyCardNativeCot');
+    expect(f.read()[0].cotEnabled).toBe(false);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_native_one').replyCardNativeCot).toBe(false);
+  });
+
+  it('supports the same round trip through /config without resetting card activity', async () => {
+    const f = fixture();
+    const field = findConfigField('replyCardNativeCot')!;
+    expect((await applyConfigField('cli_native_one', field, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_native_one')).toMatchObject({ cotEnabled: false, replyCardNativeCot: true });
+    expect((await applyConfigField('cli_native_one', field, false)).ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('replyCardNativeCot');
+    expect(getBot('cli_native_one').config.replyCardNativeCot).toBeUndefined();
+    expect(getBotCardPrefs('cli_native_one').cotEnabled).toBe(false);
+  });
+});
+
+describe('showUsageQuota card preference', () => {
+  const fixture = () => createBotsFixture('show-usage-quota-store-', [
+    { larkAppId: 'cli_quota_on', larkAppSecret: 'fixture', cliId: 'antigravity' },
+    { larkAppId: 'cli_quota_off', larkAppSecret: 'fixture', cliId: 'claude-code', showUsageQuota: false },
+  ]);
+
+  it('defaults to on, persists only explicit false, updates live config, and stays per bot', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_quota_on').showUsageQuota).toBe(true);
+    expect(getBotCardPrefs('cli_quota_off').showUsageQuota).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quota_on' }, getBotCardPrefs('cli_quota_on')).showUsageQuota).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quota_off' }, getBotCardPrefs('cli_quota_off')).showUsageQuota).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_quota_on', { showUsageQuota: false })).ok).toBe(true);
+    expect(getBot('cli_quota_on').config.showUsageQuota).toBe(false);
+    expect(f.read()[0].showUsageQuota).toBe(false);
+
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_quota_on').showUsageQuota).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quota_on' }, getBotCardPrefs('cli_quota_on')).showUsageQuota).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_quota_off', { showUsageQuota: true })).ok).toBe(true);
+    expect(f.read()[1]).not.toHaveProperty('showUsageQuota');
+    expect(getBot('cli_quota_off').config.showUsageQuota).toBeUndefined();
+    expect(f.read()[0].showUsageQuota).toBe(false);
+  });
+
+  it('agrees with /botconfig set and unset on the same field', async () => {
+    const f = fixture();
+    const field = findConfigField('showUsageQuota')!;
+    expect(field).toBeTruthy();
+    expect(field.effect).toBe('immediate');
+    expect(field.defaultOn).toBe(true);
+
+    expect((await applyConfigField('cli_quota_on', field, false)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_quota_on').showUsageQuota).toBe(false);
+    expect(f.read()[0].showUsageQuota).toBe(false);
+
+    expect((await applyConfigField('cli_quota_on', field, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_quota_on').showUsageQuota).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('showUsageQuota');
+
+    expect((await applyConfigField('cli_quota_on', field, false)).ok).toBe(true);
+    expect((await applyConfigField('cli_quota_on', field, undefined)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_quota_on').showUsageQuota).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('showUsageQuota');
+  });
+});
+
+describe('streamingCardAutoTitle bot switch persistence and /config alignment', () => {
+  const fixture = () => createBotsFixture('streaming-card-auto-title-store-', [
+    { larkAppId: 'cli_title_off', larkAppSecret: 'fixture', cliId: 'antigravity' },
+    { larkAppId: 'cli_title_on', larkAppSecret: 'fixture', cliId: 'claude-code', streamingCardAutoTitle: true },
+  ]);
+
+  it('is off by default, persists only when true, updates live bot.config, and stays isolated per bot', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_title_off').streamingCardAutoTitle).toBe(false);
+    expect(getBotCardPrefs('cli_title_on').streamingCardAutoTitle).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_title_off' }, getBotCardPrefs('cli_title_off')).streamingCardAutoTitle).toBe(false);
+
+    expect((await updateBotCardPrefs('cli_title_off', { streamingCardAutoTitle: true })).ok).toBe(true);
+    expect(getBot('cli_title_off').config.streamingCardAutoTitle).toBe(true);
+    expect(f.read()[0].streamingCardAutoTitle).toBe(true);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_title_off').streamingCardAutoTitle).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_title_off' }, getBotCardPrefs('cli_title_off')).streamingCardAutoTitle).toBe(true);
+
+    expect((await updateBotCardPrefs('cli_title_on', { streamingCardAutoTitle: false })).ok).toBe(true);
+    expect(f.read()[1]).not.toHaveProperty('streamingCardAutoTitle');
+    expect(getBot('cli_title_on').config.streamingCardAutoTitle).toBeUndefined();
+    expect(f.read()[0].streamingCardAutoTitle).toBe(true);
+  });
+
+  it('agrees with /botconfig applyConfigField without requiring restart', async () => {
+    const f = fixture();
+    const field = findConfigField('streamingCardAutoTitle')!;
+    expect(field).toMatchObject({ key: 'streamingCardAutoTitle', kind: 'boolean', effect: 'immediate' });
+
+    expect((await applyConfigField('cli_title_off', field, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_title_off').streamingCardAutoTitle).toBe(true);
+    expect(f.read()[0].streamingCardAutoTitle).toBe(true);
+
+    expect((await applyConfigField('cli_title_off', field, false)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_title_off').streamingCardAutoTitle).toBe(false);
+    expect(f.read()[0]).not.toHaveProperty('streamingCardAutoTitle');
+  });
+
+  it('uses one post-write notification for Dashboard and /botconfig after live config is updated', async () => {
+    fixture();
+    const observed: Array<{ enabled: boolean; inMemory: boolean | undefined }> = [];
+    const unregister = registerStreamingCardAutoTitleChangeHandler((appId, enabled) => {
+      expect(appId).toBe('cli_title_off');
+      observed.push({ enabled, inMemory: getBot(appId).config.streamingCardAutoTitle });
+    });
+    try {
+      await updateBotCardPrefs('cli_title_off', { streamingCardAutoTitle: true });
+      await applyConfigField('cli_title_off', findConfigField('streamingCardAutoTitle')!, false);
+      await updateBotCardPrefs('cli_title_off', { goalStatusCard: true });
+    } finally {
+      unregister();
+    }
+    expect(observed).toEqual([
+      { enabled: true, inMemory: true },
+      { enabled: false, inMemory: undefined },
+    ]);
+  });
+
+  it('triggers and repaints every deduplicated matching session in both directions', () => {
+    const own = { larkAppId: 'cli_title_off', cliAutoTitleControl: { trigger: vi.fn() } };
+    const workerless = { larkAppId: 'cli_title_off' };
+    const other = { larkAppId: 'cli_title_on', cliAutoTitleControl: { trigger: vi.fn() } };
+    const repaint = vi.fn();
+
+    broadcastStreamingCardAutoTitleChange([own, own, workerless, other], 'cli_title_off', repaint);
+    broadcastStreamingCardAutoTitleChange([own, own, workerless, other], 'cli_title_off', repaint);
+
+    expect(own.cliAutoTitleControl.trigger).toHaveBeenCalledTimes(2);
+    expect(other.cliAutoTitleControl.trigger).not.toHaveBeenCalled();
+    expect(repaint.mock.calls).toEqual([[own], [workerless], [own], [workerless]]);
+  });
+});
+
+
+describe('suppressResumeSuccessNotice quiet resume receipt switch', () => {
+  const fixture = () => createBotsFixture('quiet-resume-prefs-', [
+    { larkAppId: 'cli_quiet_resume_one', larkAppSecret: 'test', cliId: 'claude-code' },
+    { larkAppId: 'cli_quiet_resume_two', larkAppSecret: 'test', cliId: 'claude-code', suppressResumeSuccessNotice: true },
+  ]);
+
+  it('defaults off, reads the raw config, and round-trips through card-prefs and the payload', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(false);
+    expect(getBotCardPrefs('cli_quiet_resume_two').suppressResumeSuccessNotice).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quiet_resume_one' } as any, f.read()[0]).suppressResumeSuccessNotice).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quiet_resume_two' } as any, f.read()[1]).suppressResumeSuccessNotice).toBe(true);
+
+    const on = await updateBotCardPrefs('cli_quiet_resume_one', { suppressResumeSuccessNotice: true });
+    expect(on.ok).toBe(true);
+    if (on.ok) expect(on.prefs.suppressResumeSuccessNotice).toBe(true);
+    expect(f.read()[0].suppressResumeSuccessNotice).toBe(true);
+    expect(getBot('cli_quiet_resume_one').config.suppressResumeSuccessNotice).toBe(true);
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_quiet_resume_one' } as any, f.read()[0]).suppressResumeSuccessNotice).toBe(true);
+
+    const off = await updateBotCardPrefs('cli_quiet_resume_one', { suppressResumeSuccessNotice: false });
+    expect(off.ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('suppressResumeSuccessNotice');
+    expect(getBot('cli_quiet_resume_one').config.suppressResumeSuccessNotice).toBeUndefined();
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(false);
+  });
+
+  it('agrees with the /config field spec on and off', async () => {
+    const f = fixture();
+    const field = findConfigField('suppressResumeSuccessNotice')!;
+    expect(field).toBeTruthy();
+    expect(field.kind).toBe('boolean');
+    expect(field.effect).toBe('immediate');
+
+    expect((await applyConfigField('cli_quiet_resume_one', field, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(true);
+    expect(f.read()[0].suppressResumeSuccessNotice).toBe(true);
+
+    expect((await applyConfigField('cli_quiet_resume_one', field, false)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(false);
+    expect(f.read()[0]).not.toHaveProperty('suppressResumeSuccessNotice');
+  });
+});

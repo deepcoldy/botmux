@@ -10,6 +10,7 @@
  */
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 import { MAX_SEGMENTS, MAX_SEGMENT_CHARS } from '../services/card-footer-extension.js';
+import { MODEL_DISPLAY_UNSAFE_CONTROL } from '../services/model-display-name.js';
 import type { StatuslineQuota } from '../services/statusline-snapshot.js';
 
 function nonNegativeFinite(v: unknown): v is number {
@@ -35,6 +36,7 @@ export function normalizeCardUsageQuota(value: unknown): StatuslineQuota | undef
     if (v !== undefined) out[k] = v;
   };
   set('contextPercent', percentField(q.contextPercent));
+  set('contextUsedTokens', nonNegativeFinite(q.contextUsedTokens) && q.contextUsedTokens > 0 ? Math.round(q.contextUsedTokens) : undefined);
   set('contextWindowTokens', nonNegativeFinite(q.contextWindowTokens) && q.contextWindowTokens > 0 ? q.contextWindowTokens : undefined);
   set('fiveHourPercent', percentField(q.fiveHourPercent));
   set('fiveHourResetsAtMs', resetsAtField(q.fiveHourResetsAtMs));
@@ -104,11 +106,25 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
   for (const key of ['model', 'reasoningEffort', 'modelBackendVariant'] as const) {
     if (typeof raw[key] === 'string' && raw[key].trim()) identity[key] = raw[key].trim();
   }
+  // Effort provenance drives the selected/last-execution wording in the
+  // runtime identity segment; preserve only the two protocol enums so an
+  // unknown/forged value cannot alter card copy.
+  if (raw.reasoningEffortSource === 'selected' || raw.reasoningEffortSource === 'last-execution') {
+    identity.reasoningEffortSource = raw.reasoningEffortSource;
+  }
+  if (identity.model && raw.modelDisplayNameModel === identity.model
+    && typeof raw.modelDisplayName === 'string' && raw.modelDisplayName.trim()
+    && raw.modelDisplayName.length <= 128 && !MODEL_DISPLAY_UNSAFE_CONTROL.test(raw.modelDisplayName)) {
+    identity.modelDisplayName = raw.modelDisplayName.trim();
+    identity.modelDisplayNameModel = identity.model;
+  }
   const extensionSegments = normalizeExtensionSegments(raw.extensionSegments);
+  const credits = nonNegativeFinite(raw.credits) && raw.credits > 0 ? raw.credits : undefined;
   return {
     context,
     tokens,
     ...(quota ? { quota } : {}),
+    ...(credits !== undefined ? { credits } : {}),
     ...(extensionSegments ? { extensionSegments } : {}),
     ...identity,
   };
