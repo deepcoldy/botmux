@@ -177,6 +177,8 @@ function parseAssertion(stdout: string): string {
   return trimmed;
 }
 
+const TSP_CREDS_PROVIDER_MODULE = '@byted/tsp-creds-provider';
+
 function isBunRuntime(): boolean {
   return typeof process.versions.bun === 'string';
 }
@@ -328,8 +330,8 @@ export function createLarkClientAssertionProvider(config: LarkClientAssertionCon
     let providerPromise: Promise<Lark.ClientAssertionProvider & { close?: () => Promise<void> }> | undefined;
     const loadProvider = async () => {
       if (!providerPromise) {
-        providerPromise = import('@byted/tsp-creds-provider')
-          .then(mod => mod.LarkCredentialsProvider.createWithSD(tspProviderOptions(config.tsp!)));
+        providerPromise = import(TSP_CREDS_PROVIDER_MODULE)
+          .then(mod => mod.LarkCredentialsProvider.createWithSD(tspProviderOptions(config.tsp!)) as Promise<Lark.ClientAssertionProvider & { close?: () => Promise<void> }>);
       }
       return providerPromise;
     };
