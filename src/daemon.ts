@@ -789,7 +789,7 @@ import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, r
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
-import { classifySlash, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
+import { classifySlash, isCliIndependentNoSessionCommand, isExplicitCliSelectionText, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
 import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
 import { commandSpec } from './core/command-schema.js';
 import { groupCommandStartsTaskForRouting, isGroupCommandText, type GroupRoutingBotDefaults } from './services/group-creation-options.js';
@@ -30334,13 +30334,46 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     logger.info(`[/t] Rejected topic header: ${headerParse.kind}`);
     return;
   }
-  const cliLaunchSnapshot = feishuMentionLaunchSnapshot(
-    ctx, data, isForeignBotSender, selfBotForHeader,
-  );
-  const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
+  const openingSnapshot = (text: string) => {
+    if (!selfBotForHeader.config.feishuMentionAgent
+      || isCliIndependentNoSessionCommand(text, multilineCommandsForRouting(larkAppId, text, parsed.mentions))) {
+      return undefined;
+    }
+    try {
+      return feishuMentionLaunchSnapshot(ctx, data, isForeignBotSender, selfBotForHeader);
+    } catch (error) {
+      // An explicit `/cli <resolvable CLI>` replaces the snapshot in the command
+      // handler, so a dead/unusable entry template must not block that override.
+      // For every other command the entry Agent is consumed and the error stays
+      // fail-closed. If the later `/cli` selection is rejected (Riff / bot env /
+      // security), a successfully resolved entry snapshot was already attached.
+      if (error instanceof EntryAgentConfigError && isExplicitCliSelectionText(text)) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
+  let cliLaunchSnapshot: Session['cliLaunchSnapshot'];
   if (forceTopic) {
+    // Only the argument-free bare sentinel (`/t`, `/topic`) and the bare
+    // `/th` / `/t here` lifecycle variant (which reuses the current chat dir
+    // and answers ready without a Session) are pure setup that may take a
+    // no-Session ready return and must not parse the entry Agent (a deleted
+    // template would block the ready reply). `/tw` (lifecycle 'worktree')
+    // creates a worktree Session and stays eager. A header carrying a task
+    // prompt, directives (`/model` `/effort` `/repo`) or a title owns session
+    // state: the entry snapshot must be resolved BEFORE resolveTopicSpec so
+    // model/effort capability validation runs against the entry-selected CLI,
+    // not the bot default. Minimal bare headers that nonetheless create a
+    // Session (repo picker) resolve lazily on the creation path below.
+    const minimalBareTopic = forceTopic.prompt.trim() === ''
+      && Object.keys(forceTopic.directives).length === 0
+      && forceTopic.worktree === undefined
+      && (forceTopic.lifecycle === undefined || forceTopic.lifecycle === 'here')
+      && forceTopic.title === undefined;
+    cliLaunchSnapshot = minimalBareTopic ? undefined : openingSnapshot(forceTopic.prompt);
     const resolved = await resolveTopicSpec(forceTopic, {
-      botCfg,
+      botCfg: mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot),
       scanDirs: getProjectScanDirsForBot(larkAppId),
     });
     if (!resolved.ok) {
@@ -30476,6 +30509,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   }
 
   // 斜杠命令执行段已搬到 executeNewTopicSlash（输入全部显式）；true = 已处理。
+  if (!forceTopic) cliLaunchSnapshot = openingSnapshot(cmdContent);
+  const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
   if (await executeNewTopicSlash({
     ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent,
     senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger,
@@ -30784,10 +30819,17 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     );
     return;
   }
+  // Bare `/t` headers skipped eager resolution above; reaching here means this
+  // path creates the Session (repo picker with projects, or a header carrying
+  // session state), so resolve the entry Agent exactly once now. The ready-only
+  // bare-`/t` returns (pinned cwd / no project) already exited without parsing it.
+  if (forceTopic && cliLaunchSnapshot === undefined && selfBotForHeader.config.feishuMentionAgent) {
+    cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
+  }
   const rootIdForStore = scope === 'thread' ? anchor : replyAnchorId;
   const initialTurnTitle = (messageListener?.replyCardTitle ?? (ctx.forwardSeedData ? followupContent : content)).substring(0, 50);
   const session = sessionStore.createSession(chatId, rootIdForStore, initialTurnTitle, chatType, undefined, {
-    source: 'ordinary-feishu', cliLaunchSnapshot,
+    source: 'ordinary-feishu', cliLaunchSnapshot, entryAgentModel: topicSpec?.model,
     ...(messageListener?.replyMode === 'none'
       ? { messageListenerRun: { sourceMessageId: messageId, replyMode: 'none' as const } } : {}),
   });
@@ -33417,10 +33459,15 @@ async function handleThreadReplyAdmittedInner(
 
   // Defer the entry rule until a fresh opening needs it. In particular, reopening an
   // existing topic keeps working even if its former Agent template was deleted.
-  let mentionSnapshot: Session['cliLaunchSnapshot'];
-  const getOpeningSnapshot = () => mentionSnapshot ??= feishuMentionLaunchSnapshot(
-    ctx, data, isForeignBot, getBot(larkAppId),
-  );
+  let mentionSnapshot: Session['cliLaunchSnapshot'] | null = null;
+  const getOpeningSnapshot = () => {
+    // An unmatched group inherits the Bot default (undefined). Keep that
+    // decision across slash classification and creation just like a selection.
+    if (mentionSnapshot === null) {
+      mentionSnapshot = feishuMentionLaunchSnapshot(ctx, data, isForeignBot, getBot(larkAppId));
+    }
+    return mentionSnapshot;
+  };
   // 斜杠命令执行段已搬到 executeThreadSlash（输入全部显式）；true = 已处理。
   if (await executeThreadSlash({
     ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent,
@@ -35659,7 +35706,23 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // config. Route passthrough capability from that frozen runtime so changing
   // `/botconfig cli` cannot make an old Codex App session receive raw_input
   // (or make an old interactive TUI lose its native slash commands).
-  const cliLaunchSnapshot = !existingDs && cmdContent.startsWith('/') ? slash.getOpeningSnapshot?.() : undefined;
+  const multilineCommands = multilineCommandsForRouting(larkAppId, cmdContent, parsed.mentions);
+  let cliLaunchSnapshot: Session['cliLaunchSnapshot'] | undefined;
+  if (!existingDs && cmdContent.startsWith('/') && !isCliIndependentNoSessionCommand(cmdContent, multilineCommands)) {
+    try {
+      cliLaunchSnapshot = slash.getOpeningSnapshot?.();
+    } catch (error) {
+      // Mirror the new-topic boundary: a dead entry template must not block an
+      // explicit `/cli <resolvable CLI>` override; every other command keeps the
+      // fail-closed resolution error. A successfully resolved entry snapshot is
+      // already attached when a later `/cli` selection is rejected.
+      if (error instanceof EntryAgentConfigError && isExplicitCliSelectionText(cmdContent, multilineCommands)) {
+        cliLaunchSnapshot = undefined;
+      } else {
+        throw error;
+      }
+    }
+  }
   const botCfg = mentionOpeningBotConfig(getBot(larkAppId).config, cliLaunchSnapshot);
   const passthroughCliId = existingDs?.session.cliLaunchSnapshot?.cliId
     ?? existingDs?.session.cliId
@@ -35691,7 +35754,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       hasAttachments: resources.length > 0,
       delegatedCommands: sessionDelegatedSlashCommands(botCfg, existingDs, config.daemon.backendType),
       pluginCommands: pluginCommandsForRouting(larkAppId, cmdContent),
-      multilineCommands: multilineCommandsForRouting(larkAppId, cmdContent, parsed.mentions),
+      multilineCommands,
     });
   // PR-3b-2 gate 接入（命令路径，thread）：classifySlash 之后、首个 return 之前。只拦「会注入
   // CLI」的非豁免命令；豁免白名单（special / daemon(sessionless) 无副作用）放行；所有 forward（含 bot_gated）不豁免。

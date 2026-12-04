@@ -231,6 +231,18 @@ describe('IPC group idle-close, reply-mode, and session-group naming config', ()
     expect(larkClient.getChatModeStrict).toHaveBeenCalledTimes(2);
   });
 
+  it('reads entry Agent statistics only from the daemon’s bound Bot and surfaces store failure', async () => {
+    const path = '/api/entry-agent-stats';
+    const rows = [{ source: 'webhook' as const, connectorId: 'ops', agent: { kind: 'cli' as const, selectionKey: 'traex' },
+      cliId: 'traex' as const, model: null, count: 3 }];
+    const read = vi.spyOn(store, 'readEntryAgentStats').mockReturnValue(rows);
+    expect(routeHasNarrowUntrustedAuth('GET', path)).toBe(false);
+    expect(await request(path + '?appId=other')).toEqual({ status: 200, body: { rows } });
+    expect(read).toHaveBeenCalledWith('app-a');
+    read.mockImplementationOnce(() => { throw new Error('store unavailable'); });
+    expect((await request(path)).status).toBe(503);
+  });
+
   it('saves and clears the Feishu entry independently of the bot default, preserving runtime on errors', async () => {
     const path = '/api/feishu-mention-agent';
     const agent = { kind: 'cli', selectionKey: 'traex' };
@@ -247,6 +259,13 @@ describe('IPC group idle-close, reply-mode, and session-group naming config', ()
     vi.mocked(configStore.rmwBotEntry).mockRejectedValueOnce(new Error('disk full'));
     expect((await request(path, { agent: null })).status).toBe(500);
     expect(botConfig.feishuMentionAgent).toEqual(agent);
+    const weighted = { kind: 'weighted', candidates: [], groups: [{ chatId: 'oc_ops', candidates: [{ agent, weight: 3 }] }] };
+    expect((await request(path, { agent: weighted })).body.agent).toEqual(weighted);
+    expect((await request(path)).body.agent).toEqual(weighted);
+    const missing = { kind: 'template', agentId: 'ag_deleted' };
+    const invalidPool = { ...weighted, candidates: [{ agent, weight: 99 }, { agent: missing, weight: 1 }] };
+    expect((await request(path, { agent: invalidPool })).status).toBe(400);
+    expect((await request(path)).body.agent).toEqual(weighted);
     expect((await request(path, { agent: null })).body.agent).toBeNull();
     expect(entry).not.toHaveProperty('feishuMentionAgent');
   });

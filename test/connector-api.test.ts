@@ -221,6 +221,13 @@ describe('connector-api write routes', () => {
     const invalid = await save(url, 'PUT', { target: { agent: { kind: 'cli', selectionKey: 'unknown-cli' } } });
     expect(invalid.status).toBe(400);
     expect((await json(await fetch(url))).connector.target.agent).toEqual(agent);
+    const weighted = { kind: 'weighted', candidates: [{ agent, weight: 2 }], groups: [
+      { chatId: 'oc_ops', candidates: [{ agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 }] },
+    ] };
+    expect((await json(await save(url, 'PUT', { target: { agent: weighted } }))).connector.target.agent).toEqual(weighted);
+    const badGroup = { chatId: 'oc_ops', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] };
+    expect((await save(url, 'PUT', { target: { agent: { ...weighted, groups: [badGroup] } } })).status).toBe(400);
+    expect((await json(await save(url, 'PUT', { enabled: false }))).connector.target.agent).toEqual(weighted);
     expect((await json(await save(url, 'PUT', { target: { agent: null } }))).connector.target.agent).toBeUndefined();
   });
 

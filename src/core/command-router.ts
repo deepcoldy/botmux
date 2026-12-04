@@ -1,5 +1,6 @@
 import { normalizeDelegatedSlashCommand } from './delegated-slash.js';
 import { isTraeLoginCompleteCommandText } from './trae-login-command.js';
+import { resolveCliName } from '../adapters/cli/registry.js';
 /**
  * 命令路由器 —— 斜杠命令的**分类层**（设计 docs/design/2026-09-11-command-router.md R1 / §5）。
  *
@@ -100,6 +101,49 @@ export function isSessionlessCommandInvocation(cmd: string, content: string): bo
   if (!SESSIONLESS_DAEMON_COMMANDS.has(cmd)) return false;
   if (cmd !== '/watch-comment') return true;
   return !docWatchCommandNeedsSession(content);
+}
+
+/**
+ * `/cli <唯一可解析 CLI>` is the only `/cli` shape whose handler replaces the
+ * entry snapshot (and even that replacement can still be rejected by Riff /
+ * bot-env / security checks). The routing gate therefore does NOT skip entry
+ * resolution for `/cli`; call sites use {@link isExplicitCliSelectionText} to
+ * make a dead entry template non-fatal for that explicit-override shape, while
+ * a successfully resolved entry snapshot stays attached if the handler rejects.
+ * The resolution check mirrors `command-handler`'s `/cli` branch via the same
+ * `resolveCliName`.
+ */
+function isExplicitCliSelection(cmd: string, fullText: string): boolean {
+  if (cmd !== '/cli') return false;
+  // parseSlashCommandInvocation returns the whole invocation as `content`;
+  // strip the command prefix to get the argument list, mirroring the handler.
+  const args = fullText.replace(/^\/cli(?:\s+|$)/i, '').trim().split(/\s+/u).filter(Boolean);
+  if (args.length !== 1) return false;
+  return resolveCliName(args[0]!)?.kind === 'cli';
+}
+
+/** Text-level form of {@link isExplicitCliSelection} for call sites that only
+ * have the raw slash text (e.g. the daemon snapshot-resolution boundary). */
+export function isExplicitCliSelectionText(text: string, multilineCommands?: ReadonlySet<string>): boolean {
+  const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
+  if (!invocation) return false;
+  return isExplicitCliSelection(invocation.cmd, invocation.content);
+}
+
+/** Commands that a fresh topic can handle before selecting an Agent. CLI-specific
+ * commands still need the prospective CLI to decide between handling and passthrough.
+ * `entryAgentIndependent` commands (`/adopt`) never consume the entry snapshot.
+ * `/cli` is intentionally NOT gated here: bare/unknown/rejected shapes must keep
+ * the entry Agent, and the explicit-selection dead-template tolerance is handled
+ * at the snapshot-resolution call sites via {@link isExplicitCliSelectionText}. */
+export function isCliIndependentNoSessionCommand(text: string, multilineCommands?: ReadonlySet<string>): boolean {
+  const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
+  if (!invocation) return false;
+  const spec = commandSpec(invocation.cmd);
+  if (!spec || spec.cliId) return false;
+  return !!spec.special || !!spec.claimWithoutSessionOnly || spec.sessionPolicy === 'existingOnly'
+    || !!spec.entryAgentIndependent
+    || isSessionlessCommandInvocation(invocation.cmd, invocation.content);
 }
 
 export type RouteContext = 'new-topic' | 'thread';

@@ -66,7 +66,7 @@ import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
-import type { EntryAgent } from './entry-agent.js';
+import { selectEntryAgent, type EntryAgent } from './entry-agent.js';
 import { resolveEntryAgent } from './resolve-entry-agent.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
@@ -1269,10 +1269,12 @@ async function triggerSessionTurnAdmitted(
 }
 
 function resolveTriggerOpeningAgent(
-  agent: EntryAgent | undefined, bot: ReturnType<typeof getBot>['config'], options: TriggerRequest['options'],
+  rule: EntryAgent | undefined, chatId: string | undefined,
+  bot: ReturnType<typeof getBot>['config'], options: TriggerRequest['options'],
 ) {
   let cliLaunchSnapshot;
   try {
+    const agent = rule && selectEntryAgent(rule, chatId);
     if (agent) {
       cliLaunchSnapshot = resolveEntryAgent(agent);
       assertEntryAgentBackend(bot, cliLaunchSnapshot.cliId);
@@ -2573,13 +2575,15 @@ async function dispatchSessionTurn(
     && !internal?.messageListenerRun
     && !httpVirtual
     && (opensExplicitTopic || externalEventOpensOwnTopic(chatMode, regularGroupMode));
-  // A newly posted seed supplies a unique routing key. Validate before creating that
-  // visible topic. For caller-supplied anchors the owner may race us: defer both
-  // template resolution and model validation until inside the ownership lock.
+  const routingChatId = httpVirtual || chatMode === 'p2p' ? undefined : chatId;
+  // Single selections can be validated before posting a seed. Weighted rules must
+  // wait for ownership: a reply to that seed can open the topic first.
   let seededOpening: ReturnType<typeof resolveTriggerOpeningAgent> | undefined;
   if (shouldOpenOwnTopic && topicMessage !== null) {
-    seededOpening = resolveTriggerOpeningAgent(deps.connectorAgent, bot.config, req.options);
-    if (seededOpening.kind === 'invalid') return { ok: false, errorCode: 'bad_request', error: seededOpening.error };
+    if (deps.connectorAgent?.kind !== 'weighted') {
+      seededOpening = resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
+      if (seededOpening.kind === 'invalid') return { ok: false, errorCode: 'bad_request', error: seededOpening.error };
+    }
     anchor = await sendMessage(larkAppId, chatId, topicMessage);
     scope = 'thread';
   }
@@ -2614,12 +2618,20 @@ async function dispatchSessionTurn(
     const current = deps.activeSessions.get(key);
     if (current) return { kind: 'existing' as const, ds: current };
 
-    const opening = seededOpening ?? resolveTriggerOpeningAgent(deps.connectorAgent, bot.config, req.options);
+    const opening = seededOpening ?? resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
     if (opening.kind === 'invalid') return opening;
     const { cliLaunchSnapshot, openingCliId, acceptsTaskOverride } = opening;
+    const triggerModelOverride = acceptsTaskOverride
+      && typeof req.options?.model === 'string'
+      && req.options.model.trim()
+      ? req.options.model.trim()
+      : undefined;
     const session = sessionStore.createSession(chatId, anchor, triggerTitle(req), 'group', undefined, {
       source: 'http', messageListenerRun: internal?.messageListenerRun,
-      ...(cliLaunchSnapshot ? { cliLaunchSnapshot } : {}),
+      cliLaunchSnapshot, entryAgentModel: triggerModelOverride,
+      webhookEntry: cliLaunchSnapshot && req.source.type === 'webhook' && req.source.connectorId
+        ? { connectorId: req.source.connectorId, groupChatId: routingChatId }
+        : undefined,
     });
     if (internal?.messageListenerAutoClose) session.messageListenerAutoClose = true;
     const now = Date.now();
@@ -2649,11 +2661,6 @@ async function dispatchSessionTurn(
     // persisted copy used to survive every later resume and outrank the bot's
     // configured model forever (see sessionAgentConfig). reasoningEffort stays
     // persisted with the session (unchanged by that PR).
-    const triggerModelOverride = acceptsTaskOverride
-      && typeof req.options?.model === 'string'
-      && req.options.model.trim()
-      ? req.options.model.trim()
-      : undefined;
     if (acceptsTaskOverride && req.options?.reasoningEffort) {
       session.reasoningEffort = req.options.reasoningEffort;
     }
@@ -2738,7 +2745,10 @@ async function dispatchSessionTurn(
     ? await withActiveSessionKeyLock(deps.activeSessions, entryCreationKey(larkAppId, anchor), claimOwner)
     : await claimOwner();
   if (claim.kind === 'existing') return deliverToExisting(claim.ds);
-  if (claim.kind === 'invalid') return { ok: false, errorCode: 'bad_request', error: claim.error };
+  if (claim.kind === 'invalid') {
+    if (shouldOpenOwnTopic && topicMessage !== null) withdrawMessageBestEffort(anchor);
+    return { ok: false, errorCode: 'bad_request', error: claim.error };
+  }
   if (claim.kind === 'refused') {
     return {
       ok: false,
@@ -3308,7 +3318,7 @@ export async function triggerSessionTurn(
   deps: TriggerSessionDeps,
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
-  const result = await withBotTurnAdmission(
+  const admit = () => withBotTurnAdmission(
     deps.larkAppId,
     () => {
       if (req.runAs !== undefined && req.options?.turnIdempotencyKey && !req.options.asyncReturnSessionId) {
@@ -3334,6 +3344,13 @@ export async function triggerSessionTurn(
         }));
     },
   );
+  // Fresh async retries have different virtual chat IDs. Serialize by the
+  // durable lease key so a concurrent retry observes the winner before it
+  // chooses an Agent or creates a provisional session of its own.
+  const freshKey = req.options?.idempotencyKey?.trim();
+  const result = freshKey
+    ? await withActiveSessionKeyLock(deps.activeSessions, `\u0000fresh-trigger:${deps.larkAppId}:${freshKey}`, admit)
+    : await admit();
   // Echo the steer AUTHORIZATION at the single response chokepoint (the many
   // buildAsyncQueuedResponse sites stay untouched). Skip an idempotent REUSE:
   // nothing was dispatched on this call, so the echo must not claim it was.
