@@ -21,10 +21,20 @@ export interface QuotaFallbackChainStep {
   model?: string;
 }
 
+/**
+ * Where the chain's progress notices (same-CLI retry, switched) go.
+ * `thread` (default): the session's topic; `owner_dm`: a DM to the bot owner
+ * only; `off`: log only. A failed switch still asks the topic for a resend.
+ */
+export type QuotaFallbackNotice = 'thread' | 'owner_dm' | 'off';
+export const QUOTA_FALLBACK_NOTICES: readonly QuotaFallbackNotice[] = ['thread', 'owner_dm', 'off'];
+
 export interface QuotaFallbackChainConfig {
   enabled: true;
   kinds: QuotaFallbackKind[];
   steps: QuotaFallbackChainStep[];
+  /** Missing means `thread`. */
+  notice?: Exclude<QuotaFallbackNotice, 'thread'>;
 }
 
 /** Where a session currently sits on its bot's chain (1-based step index). */
@@ -72,6 +82,12 @@ export function normalizeQuotaFallbackChainConfig(
   const normalizedKinds = normalizeQuotaFallbackKinds(value.kinds, 'quotaFallbackChain');
   if ('error' in normalizedKinds) return { error: normalizedKinds.error };
 
+  if (value.notice !== undefined && value.notice !== null
+    && !QUOTA_FALLBACK_NOTICES.includes(value.notice as QuotaFallbackNotice)) {
+    return { error: `quotaFallbackChain.notice must be one of ${QUOTA_FALLBACK_NOTICES.join(', ')}` };
+  }
+  const notice = value.notice === 'owner_dm' || value.notice === 'off' ? value.notice : undefined;
+
   if (!Array.isArray(value.steps) || value.steps.length === 0) {
     return { error: 'quotaFallbackChain.steps must contain at least one step' };
   }
@@ -112,7 +128,7 @@ export function normalizeQuotaFallbackChainConfig(
     steps.push(model ? { cliId, model } : { cliId });
     previous = { cliId, model };
   }
-  return { config: { enabled: true, kinds: normalizedKinds.kinds, steps } };
+  return { config: { enabled: true, kinds: normalizedKinds.kinds, steps, ...(notice ? { notice } : {}) } };
 }
 
 /** The step a session moves to after a limit of `kind`, if the chain has one. */

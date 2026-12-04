@@ -34,6 +34,18 @@ describe('quotaFallbackChain config', () => {
     expect(normalizeQuotaFallbackChainConfig(undefined, CLAUDE_BOT)).toEqual({});
   });
 
+  it('keeps a non-default switch notice destination and drops the default one', () => {
+    const steps = [{ cliId: 'traex', model: 'GPT-6.1-Sol' }];
+    for (const notice of ['owner_dm', 'off'] as const) {
+      expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice }, CLAUDE_BOT))
+        .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps, notice } });
+    }
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'thread' }, CLAUDE_BOT))
+      .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps } });
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'group' }, CLAUDE_BOT))
+      .toEqual({ error: expect.stringMatching(/quotaFallbackChain\.notice/) });
+  });
+
   it.each([
     ['returns to a CLI it left', [{ cliId: 'traex', model: 'GPT-6.1-Sol' }, { cliId: 'claude-code', model: 'sonnet' }], /returns to claude-code/],
     ['repeats the bot default', [{ cliId: 'claude-code', model: 'claude-opus-5-5' }], /repeats the previous/],

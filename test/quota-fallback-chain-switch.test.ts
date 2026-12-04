@@ -630,4 +630,108 @@ describe('quota fallback chain switch', () => {
       expect(forkWorkerMock).not.toHaveBeenCalled();
     });
   });
+
+  describe('switch notice destination', () => {
+    function registerWithNotice(notice: string | undefined): void {
+      registerBot({
+        larkAppId: APP,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        model: 'claude-opus-5-5',
+        allowedUsers: ['ou_owner'],
+        quotaFallbackChain: {
+          enabled: true,
+          kinds: ['usage', 'rate'],
+          steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }],
+          ...(notice ? { notice } : {}),
+        },
+      } as any);
+    }
+
+    function withOwnerDm(ds: any, kind: 'usage' | 'rate' = 'rate', transient = false) {
+      const base = trigger(ds, kind, transient);
+      const notifyOwner = vi.fn(async (_text: string) => 'om_dm');
+      return { ...base, notifyOwner, args: { ...base.args, notifyOwner } };
+    }
+
+    afterEach(() => vi.useRealTimers());
+
+    it('posts the switch notice in the topic by default', async () => {
+      registerWithNotice(undefined);
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('sends the switch notice only to the owner by DM with owner_dm', async () => {
+      registerWithNotice('owner_dm');
+      const ds = makeDs({}, { title: '登录页报错' });
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+      expect(notifyOwner.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
+      expect(notifyOwner.mock.calls[0]![0]).toContain('登录页报错');
+    });
+
+    it('sends the same-CLI retry notice only to the owner with owner_dm', () => {
+      vi.useFakeTimers();
+      registerWithNotice('owner_dm');
+      const ds = makeDs();
+      activeDs = ds;
+      ds.session.lastFailedTurn = { turnId: TURN, failedAt: '2026-11-24T00:00:00.000Z', limitedSnapshot: true };
+      const { reply, notifyOwner, args } = withOwnerDm(ds, 'rate', true);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+      expect(notifyOwner.mock.calls[0]![0]).toContain('最多 5 次');
+    });
+
+    it('switches without any message with off', async () => {
+      registerWithNotice('off');
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('keeps the topic quiet with owner_dm when no owner channel is wired', async () => {
+      registerWithNotice('owner_dm');
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, args } = trigger(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(reply).not.toHaveBeenCalled();
+    });
+
+    it.each(['owner_dm', 'off'])('still asks in the topic for a resend when the switch fails (%s)', async notice => {
+      registerWithNotice(notice);
+      forkWorkerMock.mockImplementation(() => false);
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toMatch(/^<at id=ou_owner><\/at> /);
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+  });
 });

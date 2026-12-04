@@ -27948,6 +27948,7 @@ function setupWorkerHandlers(
       sourceTurnId: turnId,
       worker,
       reply: text => scopedReply(text, 'text', turnId),
+      notifyOwner: text => Promise.resolve(callbacks?.notifyOwner?.(ds.larkAppId, text)),
       fallThrough: () => {
         if (ownsLifecycleMutation() && ds.lastScreenStatus === 'limited' && ds.usageLimit
           && usageLimitStateKey(ds.usageLimit) === limitKey) notifyOwnerAndHandOff();
@@ -34963,6 +34964,7 @@ function setupWorkerHandlers(
             sourceTurnId: msg.turnId,
             worker,
             reply: text => scopedReply(text, 'text', msg.turnId),
+            notifyOwner: text => Promise.resolve(callbacks?.notifyOwner?.(ds.larkAppId, text)),
             fallThrough,
           });
           if (!chainOwnsLimit) fallThrough();

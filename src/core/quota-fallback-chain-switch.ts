@@ -83,6 +83,8 @@ export interface QuotaFallbackChainTrigger {
   worker: ChildProcess;
   /** Topic reply routed to the interrupted turn. */
   reply: (text: string) => Promise<unknown>;
+  /** DM to the bot's current owner, used when the chain's `notice` is `owner_dm`. */
+  notifyOwner?: (text: string) => Promise<unknown>;
   /** The limit's usual handling, run when the switch does not start. */
   fallThrough?: () => void;
 }
@@ -473,6 +475,20 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
       logger.debug(`${tagged}: notice failed: ${error instanceof Error ? error.message : String(error)}`);
     });
   };
+  // Progress notices follow the bot's `notice` setting; the switch itself is unchanged.
+  const notice = getBot(ds.larkAppId).config.quotaFallbackChain?.notice ?? 'thread';
+  const progress = (text: string): void => {
+    if (notice === 'thread') return reply(text);
+    if (notice === 'off' || !trigger.notifyOwner) {
+      logger.info(`${tagged}: notice not posted (notice=${notice}): ${text}`);
+      return;
+    }
+    const title = ds.session.title?.trim();
+    const dm = title ? `${t('worker.quota_chain.owner_dm_context', { title }, locale)}\n${text}` : text;
+    trigger.notifyOwner(dm).catch(error => {
+      logger.debug(`${tagged}: owner notice failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  };
   const previous = ds.quotaFallbackChainRetries;
   // Only the exact source turn and worker share an attempt. Timer fire does not
   // release ownership: the recovery Promise may still be in flight. Meanwhile a
@@ -489,7 +505,7 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
     if (spent < QUOTA_FALLBACK_SAME_CLI_RETRIES) {
       const attempt = spent + 1;
       if (attempt === 1) {
-        reply(t('worker.quota_chain.retrying', { from: plan.from, to: plan.to, max: QUOTA_FALLBACK_SAME_CLI_RETRIES }, locale));
+        progress(t('worker.quota_chain.retrying', { from: plan.from, to: plan.to, max: QUOTA_FALLBACK_SAME_CLI_RETRIES }, locale));
       }
       scheduleSameCliRetry(ds, trigger, plan, attempt, tagged);
       return true;
@@ -502,7 +518,7 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
   const settle = (outcome: SwitchOutcome): void => {
     logger.info(`${tagged}: switch to ${plan.to} ${outcome}`);
     if (outcome === 'switched') {
-      reply(t('worker.quota_chain.switched', { from: plan.from, to: plan.to }, locale));
+      progress(t('worker.quota_chain.switched', { from: plan.from, to: plan.to }, locale));
     } else if (outcome === 'declined') {
       ds.quotaFallbackChainSwitchFallThrough?.();
     } else if (outcome === 'failed') {

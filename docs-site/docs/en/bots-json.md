@@ -186,12 +186,13 @@ With `quotaFallbackChain`, when a session hits a quota limit the same bot moves 
 | `enabled` | Only `true` turns it on |
 | `kinds` | `usage` (usage cap) and/or `rate` (rate limit); both if omitted. Claude Code quota exhaustion is only recognized as `rate`, so with `usage` alone Claude never switches |
 | `steps` | Ordered switch steps, each with a `cliId`; omit `model` to use that CLI's default model. A step that stays on the same CLI must name a model |
+| `notice` | Where the same-CLI retry and successful switch notices go: `thread` (default) posts in the current topic; `owner_dm` only DMs the bot owner (see `ownerOpenId`) and posts nothing in the topic; `off` only logs. The switch itself is unaffected, and a failed switch that needs a resend is still reported in the topic. Use it to keep quota and model-switch notices out of shared groups |
 
 Good to know:
 
 - A rate limit without a reset time (e.g. a bare 429) is first retried on the same CLI 5 times, with the delay doubling from 30 seconds; a limit with a reset time or a quota error code switches at once.
 - A model change on the same CLI resumes the native conversation. A CLI change starts a new native conversation whose first message is a handoff: read the previous CLI's session file, then the topic with `botmux history`, check the working directory, and continue the interrupted request from where it stopped.
-- The continued request runs as its original sender and replies in the original topic; a notice is posted once the switch is done. When the switch cannot start (for example a newer message is already waiting, or the original sender is unknown), the usual owner notice and backup-bot handoff happen instead.
+- The continued request runs as its original sender and replies in the original topic; once the switch is done a notice is sent as set by `notice` (in the topic by default). When the switch cannot start (for example a newer message is already waiting, or the original sender is unknown), the usual owner notice and backup-bot handoff happen instead.
 - A different CLI starts with its own local sign-in and without this bot's `env`. The chain cannot return to a CLI it has left.
 - A session only moves forward and never switches back; it stays on its step across daemon restarts. New sessions start from the bot's own configuration.
 

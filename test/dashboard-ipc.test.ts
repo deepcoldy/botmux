@@ -408,6 +408,12 @@ describe('dashboard IPC server', () => {
       expect(getBot(source).config.quotaFallbackChain).toEqual(chain);
       expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).quotaFallbackChain).toEqual(chain);
 
+      const quiet = { ...chain, notice: 'owner_dm' };
+      const savedQuiet = await put(quiet);
+      expect(await savedQuiet.json()).toEqual({ ok: true, quotaFallbackChain: quiet });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].quotaFallbackChain).toEqual(quiet);
+      expect(getBot(source).config.quotaFallbackChain).toEqual(quiet);
+
       const before = readFileSync(configPath, 'utf8');
       const rejected = await put({ enabled: true, steps: [{ cliId: 'traex' }, { cliId: 'claude-code' }] });
       expect(rejected.status).toBe(400);
