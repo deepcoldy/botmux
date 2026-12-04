@@ -32,8 +32,11 @@ import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/services/final-output-handoff-host.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
 
 const topicDetailMock = vi.fn(async () => ({ items: [{ message_id: 'om_root', deleted: true }] }));
+const settleCodexAppBtwQuotaMock = vi.hoisted(() => vi.fn(async () => true));
+vi.mock('../src/services/codex-app-btw-quota.js', () => ({ settleCodexAppBtwQuota: settleCodexAppBtwQuotaMock }));
 const updateMessageMock = vi.fn(async () => {});
 const uploadReplyFile = vi.fn(async (_appId: string, _file: { name: string; bytes: Buffer }) => 'file_reply');
 const uploadImageMock = vi.fn(async (_appId: string, _image: string | Buffer) => 'img_v3_uploaded_preview');
@@ -260,6 +263,15 @@ function finalOutputMsg(): Extract<WorkerToDaemon, { type: 'final_output' }> {
   return { type: 'final_output', content: 'final answer', lastUuid: 'uuid-1', turnId: 'turn-1' };
 }
 
+function expectBodyOnlyMention(cardJson: string, openId: string): void {
+  const card = JSON.parse(cardJson);
+  const elements = card.body.elements as Array<any>;
+  const footer = elements.find(element => element.element_id === 'botmux_reply_footer');
+  expect(footer?.content ?? '').not.toContain(openId);
+  expect(elements.some(element => element.element_id !== 'botmux_reply_footer'
+    && typeof element.content === 'string' && element.content.includes(`<at id=${openId}></at>`))).toBe(true);
+}
+
 function listenerFinalOutputMsg(
   content = 'final answer',
 ): Extract<WorkerToDaemon, { type: 'final_output' }> {
@@ -358,6 +370,34 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     clearMessageListenerRunPreviewStore();
     linkRefRuntime.current = undefined;
     vi.useRealTimers();
+  });
+
+  it('persists a late duty final through the real no-waiter final_output branch after restart', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = 'app_test';
+    ds.session.sessionId = 'sid-duty-restart';
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    await call({ op: 'append', revision: opened.revision, text: 'long task' });
+    const running = await call({ op: 'open' });
+    const turn = running.turns[0]!;
+    expect(turn.state).toBe('running');
+    ds.pendingWaitPromises = undefined; // daemon restart drops the expired waiter
+    const sessionReply = vi.fn(async () => 'om_should_not_send');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: turn.dispatchTurnId!, content: 'late after restart' }, 'tag', 0, complete);
+    expect(complete).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({
+      answer: 'late after restart', answeredAt: expect.any(Number),
+    });
   });
 
   it.each([3_000_000, 8_000_000])('delivers a %i-byte MiniMax final as one Markdown file after a transient send failure', async size => {
@@ -2199,7 +2239,12 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply.mock.calls[0][5]).not.toHaveProperty('suppressHook');
   });
 
-  it('posts an Antigravity side answer below its command with a valid, stable Lark dedupe key', async () => {
+  it.each([
+    ['antigravity', 'antigravity_btw_result', false],
+    ['antigravity', 'antigravity_btw_result', true],
+    ['codex-app', 'codex_app_btw_result', false],
+    ['codex-app', 'codex_app_btw_result', true],
+  ] as const)('posts a %s side answer (%s, long question: %s) below its own command with a stable Lark dedupe key', async (cliId, type, longQuestion) => {
     const sessionReply = vi.fn(async () => 'om_side_reply');
     initWorkerPool({
       sessionReply,
@@ -2211,24 +2256,104 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.adoptedFrom = undefined;
     ds.scope = 'chat';
     ds.session.scope = 'chat';
-    ds.session.cliId = 'antigravity';
+    ds.session.cliId = cliId;
+    ds.session.cliSessionId = 'native-current';
     __testOnly_setupWorkerHandlers(ds, ds.worker!);
     const messageId = 'om_0123456789abcdef0123456789abcdef';
-    const result = { type: 'antigravity_btw_result', messageId, question: 'Read the inherited value', answer: 'QA-42' } as const;
-    ds.worker!.emit('message', { type: result.type, messageId, question: result.question, reason: 'busy' });
+    const result = {
+      type, messageId, nativeSessionId: 'native-current',
+      question: 'What is `status`?' + (longQuestion ? ` ${'Include the context. '.repeat(110).trim()}` : ''),
+      answer: 'QA-42 [See the archive](https://example.com/archive.zip)',
+    } as const;
+    if (cliId === 'codex-app') {
+      ds.worker!.emit('message', { ...result, nativeSessionId: 'native-replaced', answer: 'Stale answer' });
+    }
+    ds.worker!.emit('message', { type, messageId, nativeSessionId: 'native-current', question: result.question, reason: 'busy' });
     ds.worker!.emit('message', result);
     ds.worker!.emit('message', result);
     await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(3));
     const [status, ...replies] = sessionReply.mock.calls as unknown as [string, string, string, string, string, { replyTarget: unknown; uuid: string }][];
     expect(status[2]).toBe('text');
+    expect(status[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
     expect(status[5].uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
     expect(status[5].uuid).not.toBe(replies[0][5].uuid);
     for (const call of replies) {
-      expect(call[1]).toContain('QA-42');
+      const card = JSON.parse(call[1]);
+      expect(card.config.width_mode).toBe('default');
+      const [title, answer] = card.body.elements;
+      if (longQuestion) {
+        expect(title).toMatchObject({
+          tag: 'collapsible_panel',
+          expanded: false,
+          header: { title: { tag: 'plain_text', content: expect.stringMatching(/What is `status`\?.*…$/) } },
+          elements: [{ tag: 'div', text: { tag: 'plain_text', content: result.question } }],
+        });
+      } else {
+        expect(title).toMatchObject({ tag: 'column_set', background_style: 'turquoise-50' });
+        expect(title.columns).toHaveLength(1);
+        expect(title.columns[0].elements[0].text).toMatchObject({
+          tag: 'plain_text', content: expect.stringContaining(result.question), lines: 1,
+        });
+      }
+      expect(answer).toMatchObject({ tag: 'markdown', content: result.answer });
       expect(call[5].replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
       expect(call[5].uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
     }
     expect(replies[1][5].uuid).toBe(replies[0][5].uuid);
+  });
+
+  it('delivers a stale-native Codex negative receipt but still drops a same-shape stale answer', () => {
+    const sessionReply = vi.fn(async () => 'om_side_reply');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.cliId = 'codex-app';
+    // The native session moved from N1 (the /btw command target) to N2 before
+    // the worker's contract-rejection receipt arrived.
+    ds.session.cliSessionId = 'native-new';
+    __testOnly_setupWorkerHandlers(ds, ds.worker!);
+    const messageId = 'om_0123456789abcdef0123456789abcdef';
+
+    // A model-content-free negative receipt echoing the old native session must
+    // still reach the command's thread; the handler delivers it synchronously.
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId, nativeSessionId: 'native-old',
+      question: 'What is the label?', reason: 'unavailable',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    const [, content, msgType, , , options] = sessionReply.mock.calls[0] as unknown as [
+      string, string, string, string, string, { replyTarget: { mode: string; rootMessageId: string }; uuid: string },
+    ];
+    expect(msgType).toBe('text');
+    expect(content.length).toBeGreaterThan(0);
+    expect(options.replyTarget).toEqual({ mode: 'thread', rootMessageId: messageId });
+    expect(options.uuid).toMatch(/^[A-Za-z0-9_-]{1,50}$/);
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, messageId, 'released');
+
+    // A same-shape message carrying model content from the old native session
+    // is a stale answer and the strict native correlation still drops it.
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId, nativeSessionId: 'native-old',
+      question: 'What is the label?', answer: 'Stale old-session answer',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    // Accounting runs even though this stale model-bearing card is suppressed.
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, messageId, 'answered');
+
+    const unconfirmedMessageId = 'om_1123456789abcdef0123456789abcdef';
+    ds.worker!.emit('message', {
+      type: 'codex_app_btw_result', messageId: unconfirmedMessageId, nativeSessionId: 'native-new',
+      question: 'What is the label?', reason: 'unconfirmed',
+    });
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(settleCodexAppBtwQuotaMock).toHaveBeenCalledWith(ds.larkAppId, unconfirmedMessageId, 'answered');
   });
 
   it('routes sequential Codex App settlements through each ledger-frozen shared-chat root', async () => {
@@ -3214,6 +3339,66 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     } finally { (config.dashboard as any).port = dashboardPort; vi.unstubAllEnvs(); journal.close(); rmSync(home, { recursive: true, force: true }); }
   });
 
+  it('patches a recovered legacy footer-only card with the zero-prompt body wakeup (review R3 replay)', async () => {
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const { buildCanonicalFinalReplyCard } = await import('../src/im/lark/md-card.js');
+    const botOpenId = 'ou_legacy_replay_bot';
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.larkAppId = 'cli_test';
+    ds.scope = 'thread';
+    ds.session.promptInjection = 'none';
+    ds.session.turnReplyContexts = { 'turn-1': {
+      target: { mode: 'thread', rootMessageId: 'om_root' },
+      replyTargetSenderOpenId: botOpenId, replyTargetSenderIsBot: true,
+    } };
+    getBot('cli_test').config.replyCardMode = 'legacy';
+    let restarted = false;
+    const sessionReply = vi.fn(async (root: string, body: string, kind: string, appId: string) => {
+      if (!restarted) throw new Error('socket hang up');
+      return providerBoundary(root, body, kind, appId);
+    });
+    const onZeroPromptFinal = vi.fn(async () => {});
+    initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    // Match the real updateMessage boundary: beforeWrite runs immediately before
+    // the provider PATCH, which is where the durable effect records its start.
+    updateMessageMock.mockImplementation(async (...args: any[]) => { await args[3]?.beforeWrite?.(); });
+    const message = { ...finalOutputMsg(), sessionId: ds.session.sessionId };
+    const journal = new OutputDeliveryJournal(config.session.dataDir, 'cli_test');
+    try {
+      const record = journal.accept(outputSnapshot('cli_test', message), {
+        kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_root' } }, chatId: ds.chatId, chatType: ds.chatType,
+      });
+      const coordinator = new OutputDeliveryCoordinator(journal);
+      const oldFooterOnly = buildCanonicalFinalReplyCard({
+        markdown: 'final answer', recipientOpenId: botOpenId, brand: 'botmux', locale: 'en',
+      });
+      const attempt = (control: (control: any) => any) => coordinator.deliver(record, { owns: () => true, settled: vi.fn(), error: vi.fn(),
+        process: (_record, base) => new Promise(resolve => deliver(ds, message, 'probe', 0,
+          (ok, id) => resolve(ok ? { status: 'delivered', messageId: id! } : undefined), base.owns,
+          { mode: 'thread', rootMessageId: 'om_root' }, undefined, undefined, undefined, undefined, control(base))) });
+      const first = attempt(base => ({ ...base,
+        freezeTransport: (key: string, proposed: any) => base.freezeTransport(key, { ...proposed, content: oldFooterOnly }) }));
+      for (const ms of [0, 5_000, 15_000, 100]) await vi.advanceTimersByTimeAsync(ms);
+      await first;
+      expect(journal.read(record.id)?.state).toBe('blocked');
+
+      restarted = true;
+      await vi.advanceTimersByTimeAsync(6_000);
+      const second = attempt(base => base);
+      await vi.advanceTimersByTimeAsync(100);
+      await second;
+
+      expect(journal.read(record.id)?.state).toBe('settled');
+      const patch = updateMessageMock.mock.calls.find(call => call[1] === 'om_frozen_final');
+      expect(patch).toBeDefined();
+      expect(String(patch?.[2])).toContain(`<at id=${botOpenId}></at> final answer`);
+      expect(onZeroPromptFinal).not.toHaveBeenCalled();
+    } finally {
+      journal.close();
+    }
+  });
+
   it('keeps a shutdown drain registration until an ordinary bridge final finishes delivery', async () => {
     let resolveReply!: (messageId: string) => void;
     const sessionReply = vi.fn(() => new Promise<string>(resolve => {
@@ -3638,6 +3823,575 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(cardJson).not.toContain('<at id=ou_foreign_bot></at>');
   });
 
+  describe('automatic reply footer recipients across delivery sources', () => {
+    const target = { mode: 'thread', rootMessageId: 'om_root' } as const;
+
+    // bindReportRoot stubs BOTMUX_CORE_ONLY so the dispatch binding secret lives
+    // inside the fenced data dir (the non-core-only path anchors at
+    // dirname(dataDir), whose parent can be owned by another user on shared
+    // self-hosted runners and trip the secure-host ownership check).
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    it.each([
+      { source: 'bot handoff actor', isBot: true },
+      { source: 'human handoff actor', isBot: false },
+    ])('filters only bot recipients for a $source', async ({ isBot }) => {
+      const actorOpenId = isBot ? 'ou_handoff_bot' : 'ou_handoff_human';
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.larkAppId = 'cli_test';
+      ds.scope = 'thread';
+      ds.session.turnReplyContexts = { om_handoff: {
+        target, requesterOpenId: actorOpenId, requesterIsBot: isBot,
+      } };
+      const output = { sessionId: ds.session.sessionId, turnId: 'om_handoff', lastUuid: 'handoff-native', content: 'final answer' };
+      const store = new FinalOutputHandoffStore(config.session.dataDir, ds.larkAppId);
+      try {
+        store.accept(finalOutputSnapshot(ds.larkAppId, output), target, actorOpenId);
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+        const host = new FinalOutputHandoffHost(store, {
+          available: () => 'ready', error: vi.fn(), knownReceipt: () => undefined,
+          deliver: (record, control) => {
+            const handoff: any = { record, store, control, suppressed: false };
+            return new Promise((resolve, reject) => deliver(ds, { type: 'final_output', ...output }, 'tag', 0,
+              (ok, messageId) => ok && messageId ? resolve({ messageId }) : reject(new Error('unconfirmed')),
+              control.owns, record.target, undefined, undefined, { omitImages: true }, handoff));
+          },
+        });
+        const run = host.pump();
+        await vi.advanceTimersByTimeAsync(100);
+        await run;
+
+        expect(sessionReply).toHaveBeenCalledOnce();
+        const card = String(sessionReply.mock.calls[0][1]);
+        expect(card).toContain('final answer');
+        expect(card.includes(`<at id=${actorOpenId}></at>`)).toBe(!isBot);
+      } finally { store.close(); }
+    });
+
+    it('suppresses a bot owner from its sender flag even without a registry entry', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.ownerOpenId = 'ou_flagged_bot_owner';
+      ds.session.quoteTargetSenderOpenId = 'ou_flagged_bot_owner';
+      ds.session.quoteTargetSenderIsBot = true;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(String(sessionReply.mock.calls[0][1])).not.toContain('<at id=ou_flagged_bot_owner></at>');
+    });
+
+    it.each([
+      {
+        name: 'requester bot flag',
+        context: { target, requesterOpenId: 'ou_output_bot', requesterIsBot: true },
+      },
+      {
+        name: 'reply-target bot flag',
+        context: { target, replyTargetSenderOpenId: 'ou_output_bot', replyTargetSenderIsBot: true },
+      },
+      {
+        name: 'app-scoped known-bot registry fallback',
+        context: { target, requesterOpenId: 'ou_output_bot' },
+        registerBot: true,
+      },
+      {
+        name: 'human requester',
+        context: { target, requesterOpenId: 'ou_output_human', requesterIsBot: false },
+        human: true,
+      },
+    ])('applies bot filtering to outputControl: $name', async ({ context, registerBot, human }) => {
+      const openId = context.requesterOpenId ?? context.replyTargetSenderOpenId!;
+      if (registerBot) {
+        writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), JSON.stringify({ Caller: openId }));
+      }
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const control = {
+        record: { sink: { kind: 'im', context, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: vi.fn(),
+      };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+        undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card).toContain('final answer');
+      expect(card.includes(`<at id=${openId}></at>`)).toBe(human === true);
+    });
+
+    it.each([
+      { source: 'bot imOrigin sender', isBot: true },
+      { source: 'human imOrigin sender', isBot: false },
+    ])('filters only bot recipients for a $source', async ({ isBot }) => {
+      const replyTargetSenderOpenId = isBot ? 'ou_origin_bot' : 'ou_origin_human';
+      if (isBot) {
+        writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), JSON.stringify({ Caller: replyTargetSenderOpenId }));
+      }
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'chat';
+      ds.session.scope = 'chat';
+      const origin = {
+        listenerAppId: 'listener-app', meetingId: 'meeting-footer', memberId: 'member-footer', memberEpoch: 1,
+        agentAppId: 'app_test', ownerBootId: 'owner-boot', ownerEpoch: 1,
+        membershipGeneration: 1, sinkOwnerGeneration: 1,
+        receiverSessionId: ds.session.sessionId, larkMessageId: 'om_origin_turn', replyTargetSenderOpenId,
+      };
+      expect(applyVcMeetingMemberProjection(config.session.dataDir, {
+        ...origin, role: 'minutes', status: 'active', responseMode: 'silent',
+        capabilities: ['meeting.read'], ownedSinks: [], joinedAtIngestSeq: 0, outputChatId: ds.chatId,
+      })).toMatchObject({ ok: true });
+      ds.session.vcMeetingImTurnOrigins = { om_origin_turn: origin };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_origin_turn' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card).toContain('final answer');
+      expect(card.includes(`<at id=${replyTargetSenderOpenId}></at>`)).toBe(!isBot);
+    });
+
+    it('zero-prompt outputControl bot requester keeps the body @ and the report stays suppressed (review R1 #1)', async () => {
+      const botOpenId = 'ou_zero_control_bot';
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.promptInjection = 'none';
+      ds.session.replyTargets = { 'turn-1': {
+        updatedAt: new Date().toISOString(), senderOpenId: botOpenId,
+        participants: [{ openId: botOpenId, isBot: true }],
+      } };
+      const control = {
+        record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId, requesterIsBot: true }, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: vi.fn(),
+      };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+        undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card.match(new RegExp(`<at id=${botOpenId}></at>`, 'g'))).toHaveLength(1);
+      expectBodyOnlyMention(card, botOpenId);
+      // The card's real body @ is the delivery channel; the extra dispatch report must not fire.
+      expect(onZeroPromptFinal).not.toHaveBeenCalled();
+    });
+
+    it('zero-prompt handoff to a bot actor keeps the body @ via the real handoff host (review R1 #1)', async () => {
+      const actorOpenId = 'ou_zero_handoff_bot';
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.larkAppId = 'app_test';
+      ds.scope = 'thread';
+      ds.session.scope = 'thread';
+      ds.session.promptInjection = 'none';
+      ds.session.turnReplyContexts = { om_handoff: {
+        target,
+        requesterOpenId: actorOpenId, requesterIsBot: true,
+        replyTargetSenderOpenId: actorOpenId, replyTargetSenderIsBot: true,
+      } };
+      const output = { sessionId: ds.session.sessionId, turnId: 'om_handoff', lastUuid: 'handoff-native', content: 'final answer' };
+      const store = new FinalOutputHandoffStore(config.session.dataDir, ds.larkAppId);
+      try {
+        store.accept(finalOutputSnapshot(ds.larkAppId, output), target, actorOpenId);
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+        const host = new FinalOutputHandoffHost(store, {
+          available: () => 'ready', error: vi.fn(), knownReceipt: () => undefined,
+          deliver: (record, control) => {
+            const handoff: any = { record, store, control, suppressed: false };
+            return new Promise((resolve, reject) => deliver(ds, { type: 'final_output', ...output }, 'tag', 0,
+              (ok, messageId) => ok && messageId ? resolve({ messageId }) : reject(new Error('unconfirmed')),
+              control.owns, record.target, undefined, undefined, { omitImages: true }, handoff));
+          },
+        });
+        const run = host.pump();
+        await vi.advanceTimersByTimeAsync(100);
+        await run;
+
+        expect(sessionReply).toHaveBeenCalledOnce();
+        const card = String(sessionReply.mock.calls[0][1]);
+        expect(card.match(new RegExp(`<at id=${actorOpenId}></at>`, 'g'))).toHaveLength(1);
+        expectBodyOnlyMention(card, actorOpenId);
+        expect(onZeroPromptFinal).not.toHaveBeenCalled();
+      } finally { store.close(); }
+    });
+
+    it('runner CLI keeps the dispatcher body @ when an outputControl bot requester exists (review R1 #2)', async () => {
+      const botOpenId = 'ou_runner_control_bot';
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = undefined;
+      ds.ownerOpenId = undefined;
+      const control = {
+        record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId, requesterIsBot: true }, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: vi.fn(),
+      };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+        undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card.match(new RegExp(`<at id=${botOpenId}></at>`, 'g'))).toHaveLength(1);
+      expectBodyOnlyMention(card, botOpenId);
+    });
+
+    it('runner restores the dispatcher body @ from persisted bot flags when the registry lacks the owner (review R1 #3)', async () => {
+      const flagged = 'ou_flagged_bot_owner';
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), JSON.stringify({}));
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = flagged;
+      ds.ownerOpenId = flagged;
+      ds.session.creatorOpenId = flagged;
+      ds.session.quoteTargetSenderOpenId = flagged;
+      ds.session.quoteTargetSenderIsBot = true;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card.match(new RegExp(`<at id=${flagged}></at>`, 'g'))).toHaveLength(1);
+      expectBodyOnlyMention(card, flagged);
+    });
+
+    it.each([
+      { registry: 'empty' },
+      { registry: 'corrupt' },
+    ])('runner Mira keeps an openId-only requester in the body when bot registry evidence is $registry (review R2 #2)', async ({ registry }) => {
+      const botOpenId = 'ou_r2_unknown_registry_bot';
+      const dataDir = mkdtempSync(join(tmpdir(), 'botmux-pr4584-r2-'));
+      const previousDataDir = config.session.dataDir;
+      try {
+        config.session.dataDir = dataDir;
+        writeFileSync(join(dataDir, 'bots-info.json'), registry === 'corrupt' ? '{not valid json' : '[]');
+        writeFileSync(join(dataDir, 'bot-openids-app_test.json'), JSON.stringify({}));
+        const sessionReply = vi.fn(async () => 'om_reply');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        const ds = makeDs();
+        ds.session.cliId = 'mira';
+        ds.session.ownerOpenId = undefined;
+        ds.ownerOpenId = undefined;
+        const control = {
+          record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId }, chatId: ds.chatId, chatType: ds.chatType } },
+          owns: () => true,
+          freezeTransport: (_key: string, proposed: unknown) => proposed,
+          effect: vi.fn(),
+        };
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+        deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+          undefined, undefined, undefined, undefined, control);
+        await vi.advanceTimersByTimeAsync(10);
+
+        expect(sessionReply).toHaveBeenCalledOnce();
+        const card = String(sessionReply.mock.calls[0][1]);
+        expect(card.match(new RegExp(`<at id=${botOpenId}></at>`, 'g'))).toHaveLength(1);
+        expectBodyOnlyMention(card, botOpenId);
+      } finally {
+        config.session.dataDir = previousDataDir;
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    it('zero-prompt keeps an openId-only requester in the body when registry evidence is missing (review R2 #2)', async () => {
+      const botOpenId = 'ou_r2_zero_unknown_bot';
+      const dataDir = mkdtempSync(join(tmpdir(), 'botmux-pr4584-r2-'));
+      const previousDataDir = config.session.dataDir;
+      try {
+        config.session.dataDir = dataDir;
+        writeFileSync(join(dataDir, 'bots-info.json'), '[]');
+        writeFileSync(join(dataDir, 'bot-openids-app_test.json'), JSON.stringify({}));
+        const onZeroPromptFinal = vi.fn(async () => {});
+        const sessionReply = vi.fn(async () => 'om_reply');
+        initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        const ds = makeDs();
+        ds.adoptedFrom = undefined;
+        ds.session.promptInjection = 'none';
+        const control = {
+          record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId }, chatId: ds.chatId, chatType: ds.chatType } },
+          owns: () => true,
+          freezeTransport: (_key: string, proposed: unknown) => proposed,
+          effect: vi.fn(),
+        };
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+        deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+          undefined, undefined, undefined, undefined, control);
+        await vi.advanceTimersByTimeAsync(10);
+
+        expect(sessionReply).toHaveBeenCalledOnce();
+        const card = String(sessionReply.mock.calls[0][1]);
+        expect(card.match(new RegExp(`<at id=${botOpenId}></at>`, 'g'))).toHaveLength(1);
+        expectBodyOnlyMention(card, botOpenId);
+      } finally {
+        config.session.dataDir = previousDataDir;
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    it('direct zero-prompt unknown initiator gets exactly one body delivery (review R3 #3)', async () => {
+      const botOpenId = 'ou_r3_direct_unknown_bot';
+      writeFileSync(join(config.session.dataDir, 'bots-info.json'), '[]');
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), '{}');
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.promptInjection = 'none';
+      ds.session.turnReplyContexts = { 'turn-1': { target, replyTargetSenderOpenId: botOpenId } };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expectBodyOnlyMention(card, botOpenId);
+      expect(onZeroPromptFinal).not.toHaveBeenCalled();
+    });
+
+    it('zero-prompt imOrigin bot requester gets exactly one body delivery (review R3 #4)', async () => {
+      const botOpenId = 'ou_r3_origin_bot';
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'chat';
+      ds.session.scope = 'chat';
+      ds.session.promptInjection = 'none';
+      ds.session.turnReplyContexts = { om_origin_r3: {
+        target, replyTargetSenderOpenId: botOpenId, replyTargetSenderIsBot: true,
+      } };
+      const origin = {
+        listenerAppId: 'listener-app', meetingId: 'meeting-r3', memberId: 'member-r3', memberEpoch: 1,
+        agentAppId: 'app_test', ownerBootId: 'owner-boot', ownerEpoch: 1,
+        membershipGeneration: 1, sinkOwnerGeneration: 1,
+        receiverSessionId: ds.session.sessionId, larkMessageId: 'om_origin_r3', replyTargetSenderOpenId: botOpenId,
+      };
+      expect(applyVcMeetingMemberProjection(config.session.dataDir, {
+        ...origin, role: 'minutes', status: 'active', responseMode: 'silent',
+        capabilities: ['meeting.read'], ownedSinks: [], joinedAtIngestSeq: 0, outputChatId: ds.chatId,
+      })).toMatchObject({ ok: true });
+      ds.session.vcMeetingImTurnOrigins = { om_origin_r3: origin };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_origin_r3' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expectBodyOnlyMention(String(sessionReply.mock.calls[0][1]), botOpenId);
+      expect(onZeroPromptFinal).not.toHaveBeenCalled();
+    });
+
+    it('runner owner with unknown evidence uses the body instead of a footer-only card (review R3 #6)', async () => {
+      const owner = 'ou_r3_unknown_runner_owner';
+      writeFileSync(join(config.session.dataDir, 'bots-info.json'), '[]');
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), '{}');
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = owner;
+      ds.ownerOpenId = owner;
+      ds.session.creatorOpenId = owner;
+      // A newer human turn is not evidence about the original owner.
+      ds.session.quoteTargetSenderOpenId = 'ou_recent_human';
+      ds.session.quoteTargetSenderIsBot = false;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expectBodyOnlyMention(String(sessionReply.mock.calls[0][1]), owner);
+    });
+
+    it('runner owner with definitive human evidence keeps the footer (review R3 #6)', async () => {
+      const owner = 'ou_r3_human_runner_owner';
+      writeFileSync(join(config.session.dataDir, 'bots-info.json'), '[]');
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), '{}');
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = owner;
+      ds.ownerOpenId = owner;
+      ds.session.creatorOpenId = owner;
+      ds.session.quoteTargetSenderOpenId = owner;
+      ds.session.quoteTargetSenderIsBot = false;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = JSON.parse(String(sessionReply.mock.calls[0][1]));
+      const footer = card.body.elements.find((element: any) => element.element_id === 'botmux_reply_footer');
+      expect(footer?.content).toContain(`<at id=${owner}></at>`);
+      expect(card.body.elements[0]?.content ?? '').not.toContain(owner);
+    });
+
+    async function bindReportRoot() {
+      vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+      const { createDispatchReportBinding, loadOrCreateDispatchReportBindingSecret } = await import('../src/core/dispatch-report-binding.js');
+      const reportBinding = createDispatchReportBinding(loadOrCreateDispatchReportBindingSecret(config.session.dataDir), {
+        dispatchRoot: 'om_root', targetLarkAppId: 'cli_orchestrator', targetSessionId: 'session-orchestrator',
+        targetChatId: 'oc_orchestrator', targetScope: 'chat', sourceName: 'review', issuedAt: new Date().toISOString(),
+      });
+      writeFileSync(join(config.session.dataDir, 'orchestrate-dispatch.json'), JSON.stringify({ om_root: { reportBinding } }));
+    }
+
+    it('unknown direct initiator in a verified dispatch topic uses report only (review R3 dispatch #2)', async () => {
+      const dispatcher = 'ou_unknown_dispatch_direct';
+      writeFileSync(join(config.session.dataDir, 'bots-info.json'), '[]');
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), '{}');
+      await bindReportRoot();
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'thread';
+      ds.session.scope = 'thread';
+      ds.session.promptInjection = 'none';
+      ds.session.turnReplyContexts = { 'turn-1': { target, replyTargetSenderOpenId: dispatcher } };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(String(sessionReply.mock.calls[0][1])).not.toContain(dispatcher);
+      expect(onZeroPromptFinal).toHaveBeenCalledWith(ds, { turnId: 'turn-1', content: 'final answer', dispatchRoot: 'om_root' });
+    });
+
+    it('control-only bot requester in a verified dispatch topic uses report only (review R3 dispatch #2)', async () => {
+      const dispatcher = 'ou_verified_control_dispatcher';
+      await bindReportRoot();
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'thread';
+      ds.session.scope = 'thread';
+      ds.session.promptInjection = 'none';
+      const control = {
+        record: { sink: { kind: 'im', context: { target, requesterOpenId: dispatcher, requesterIsBot: true }, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: vi.fn(),
+      };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+        undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(String(sessionReply.mock.calls[0][1])).not.toContain(dispatcher);
+      expect(onZeroPromptFinal).toHaveBeenCalledWith(ds, { turnId: 'turn-1', content: 'final answer', dispatchRoot: 'om_root' });
+    });
+
+    it('runner explicit-human evidence wins over a stale bot registry hit (review R3 owner conflict)', async () => {
+      const owner = 'ou_runner_human_stale_hit';
+      writeFileSync(join(config.session.dataDir, 'bots-info.json'), JSON.stringify([
+        { larkAppId: 'cli_stale', botName: 'StaleOwner', botOpenId: 'ou_stale_self' },
+      ]));
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), JSON.stringify({ StaleOwner: owner }));
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = owner;
+      ds.ownerOpenId = owner;
+      ds.session.creatorOpenId = owner;
+      ds.session.quoteTargetSenderOpenId = owner;
+      ds.session.quoteTargetSenderIsBot = false;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = JSON.parse(String(sessionReply.mock.calls[0][1]));
+      const footer = card.body.elements.find((element: any) => element.element_id === 'botmux_reply_footer');
+      expect(footer?.content).toContain(`<at id=${owner}></at>`);
+    });
+
+    it('runner unknown owner is not reintroduced by the footer in a verified dispatch topic (review R3 dispatch #5)', async () => {
+      const owner = 'ou_runner_dispatch_unknown';
+      writeFileSync(join(config.session.dataDir, 'bots-info.json'), '[]');
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), '{}');
+      await bindReportRoot();
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = owner;
+      ds.ownerOpenId = owner;
+      ds.session.creatorOpenId = owner;
+      ds.session.quoteTargetSenderOpenId = 'ou_recent_human';
+      ds.session.quoteTargetSenderIsBot = false;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(String(sessionReply.mock.calls[0][1])).not.toMatch(/<at\b/);
+    });
+
+    it('runner dispatch keeps an exact human owner in the footer (review R3 dispatch #5)', async () => {
+      const owner = 'ou_runner_dispatch_human';
+      writeFileSync(join(config.session.dataDir, 'bots-info.json'), '[]');
+      writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), '{}');
+      await bindReportRoot();
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'mira';
+      ds.session.ownerOpenId = owner;
+      ds.ownerOpenId = owner;
+      ds.session.creatorOpenId = owner;
+      ds.session.quoteTargetSenderOpenId = owner;
+      ds.session.quoteTargetSenderIsBot = false;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = JSON.parse(String(sessionReply.mock.calls[0][1]));
+      const footer = card.body.elements.find((element: any) => element.element_id === 'botmux_reply_footer');
+      expect(footer?.content).toContain(`<at id=${owner}></at>`);
+    });
+  });
+
   it.each(['claude-code', 'codex', 'hermes'] as const)(
     'zero-prompt %s terminal finals inherit the initiator at start and use fresh normal cards through retries', async cliId => {
       const sessionReply = vi.fn().mockRejectedValueOnce(new Error('network error')).mockResolvedValue('om_reply');
@@ -3732,6 +4486,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       await vi.advanceTimersByTimeAsync(10);
       const card = String(sessionReply.mock.calls[0][1]);
       expect(card.match(/<at id=ou_initiating_bot><\/at>/g)).toHaveLength(1);
+      expectBodyOnlyMention(card, 'ou_initiating_bot');
       for (const id of ['ou_owner', 'ou_new_sender', 'ou_other']) expect(card).not.toContain(`<at id=${id}>`);
       expect(onZeroPromptFinal).not.toHaveBeenCalled();
     },
@@ -3950,6 +4705,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).toHaveBeenCalledTimes(1);
     const cardJson = sessionReply.mock.calls[0][1] as string;
     expect(cardJson).toContain('<at id=ou_dispatcher_bot></at>');
+    expectBodyOnlyMention(cardJson, 'ou_dispatcher_bot');
   });
 
   it.each(['mira', 'mir', 'dsh'] as const)('addresses %s daemon fallback output back to the bot dispatcher', async (cliId) => {
@@ -3976,6 +4732,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).toHaveBeenCalledTimes(1);
     const cardJson = sessionReply.mock.calls[0][1] as string;
     expect(cardJson).toContain('<at id=ou_dispatcher_bot></at>');
+    expectBodyOnlyMention(cardJson, 'ou_dispatcher_bot');
   });
 
   it('addresses Mira fallback output to a known-bot owner (/repo-primed dispatch)', async () => {
@@ -4010,6 +4767,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).toHaveBeenCalledTimes(1);
     const cardJson = sessionReply.mock.calls[0][1] as string;
     expect(cardJson).toContain('<at id=ou_orch_bot></at>');
+    expectBodyOnlyMention(cardJson, 'ou_orch_bot');
   });
 
   describe('in a topic opened by botmux dispatch', () => {

@@ -1,3 +1,4 @@
+import { resolveTurnTerminalWrite } from './skill-feedback-store.js';
 import { createClient } from '@supabase/supabase-js';
 import type { FeedbackAnalytics, FeedbackStore, SupabaseTarget } from './feedback-storage-types.js';
 import { readFeedbackStorageSecret } from './feedback-storage-config.js';
@@ -115,7 +116,6 @@ export async function openSupabaseFeedbackStorage(
     }
   }
   for (const [method, operation, property] of [
-    ['tryRecordTurnTerminal', 'recordTurnTerminal', 'payload'],
     ['tryClaimFeedbackOutbox', 'claimFeedbackOutbox', 'rows'],
     ['tryStartFeedbackOutboxRequest', 'startFeedbackOutboxRequest', 'changed'],
     ['trySettleFeedbackOutboxDelivered', 'settleFeedbackOutboxDelivered', 'changed'],
@@ -124,6 +124,12 @@ export async function openSupabaseFeedbackStorage(
   ]) {
     storeMethods[method] = async (...args: unknown[]) => ({ done: true, [property]: await invoke(operation, args) });
   }
+  const tryRecordTurnTerminal: FeedbackStore['tryRecordTurnTerminal'] = async (input, resolveStatus) => {
+    const write = resolveTurnTerminalWrite(input, resolveStatus);
+    const payload = write ? await invoke('recordTurnTerminal', [write]) : undefined;
+    return { done: true, payload: payload as Awaited<ReturnType<FeedbackStore['recordTurnTerminal']>> };
+  };
+  storeMethods.tryRecordTurnTerminal = tryRecordTurnTerminal;
   const analyticsMethods: Record<string, unknown> = { close: async () => {} };
   for (const method of ['summary', 'trend', 'reasons', 'deliveries']) {
     analyticsMethods[method] = (...args: unknown[]) => invoke(`analytics_${method}`, args);

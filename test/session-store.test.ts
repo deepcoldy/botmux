@@ -18,6 +18,8 @@ import { dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { readCodexModelLaunchReceipt, recordCodexModelLaunch, refreshCodexModelSelection, spawnWithCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
+import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
+import { buildFollowUpCliInput } from '../src/core/session-manager.js';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────
 
@@ -88,6 +90,7 @@ import {
   getOwnedSession,
   listSessions,
   listSessionsStrict,
+  readEntryAgentStats,
   SessionStoreBusyError,
   SessionStoreUnavailableError,
   beginMojoCloseJournal,
@@ -98,6 +101,7 @@ import {
   registerSessionBridgeSendMarkerCleanupFence,
   reactivateClosedSession,
   updateSession,
+  updateSessionTag,
   updateSessionPid,
   persistActiveRemoteLineageExact,
   persistActiveRemoteLineagesExactBatch,
@@ -157,6 +161,92 @@ function makeTempDir(): string {
 }
 
 describe('shared new topic persistence', () => {
+  it('shows the originally selected weighted template after config deletion and store reload', async () => {
+    const { selectEntryAgent } = await import('../src/core/entry-agent.js');
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    const { composeRowFromPersistedActive, composeRowFromClosed } = await import('../src/core/dashboard-rows.js');
+    init('weighted-test');
+    const path = join(tempDir, 'agents.json');
+    const template = { kind: 'template', agentId: 'ag_weighted' } as const;
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [
+      { id: template.agentId, name: 'Group Agent', exec: { cliId: 'traex', model: 'model-b' } },
+    ] }));
+    const choice = selectEntryAgent({ kind: 'weighted', candidates: [
+      { agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 }, { agent: template, weight: 1 },
+    ] }, 'oc_group', () => 0.9)!;
+    const session = createSession('oc_group', 'om_weighted', 'weighted', 'group', 'thread',
+      { source: 'external', cliLaunchSnapshot: resolveEntryAgent(choice, path) });
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [] }));
+    init('weighted-test');
+    const restored = getSession(session.sessionId)!;
+    expect(resolveSessionLaunchModel({ session: restored }, { cliId: 'codex', model: 'model-a' })).toBe('model-b');
+    const expected = { cliId: 'traex', entryAgent: template };
+    expect(composeRowFromPersistedActive(restored, { includeTokenUsage: false })).toMatchObject(expected);
+    expect(composeRowFromClosed({ ...restored, status: 'closed' }, { includeTokenUsage: false })).toMatchObject(expected);
+  });
+
+  it('keeps creation attribution across stale writes, bot config changes and restart, and excludes copied sessions', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('entry-stats-bot');
+    const agent = { kind: 'cli', selectionKey: 'forge-x-traex' } as const;
+    const snapshot = resolveEntryAgent(agent);
+    const hit = { source: 'feishu-mention', groupChatId: 'oc_group', agent, cliId: 'traex', model: 'opening-model' };
+    const session = createSession('oc_group', 'root', 'topic', 'group', 'thread',
+      { source: 'ordinary-feishu', cliLaunchSnapshot: snapshot, entryAgentModel: 'opening-model' });
+    expect(getSessionFresh(session.sessionId)?.entryAgentHit).toEqual(hit);
+    updateSession({ ...session, entryAgentHit: undefined, cliId: 'codex', model: 'changed' });
+    mutateOwnedSessionsAtomically([session.sessionId], fresh => {
+      fresh.get(session.sessionId)!.entryAgentHit!.model = 'overwritten';
+    });
+    init('entry-stats-bot');
+    const restored = getSession(session.sessionId)!;
+    expect(restored.entryAgentHit).toEqual(hit);
+    expect(createSession('oc_group', 'fork', 'child', 'group', 'thread',
+      { source: 'fork', inherit: restored }).entryAgentHit).toBeUndefined();
+    const copy = { ...restored, sessionId: 'copied-projection' };
+    updateSession(copy);
+    expect(getSessionFresh(copy.sessionId)?.entryAgentHit).toBeUndefined();
+    expect(copy.entryAgentHit).toBeUndefined();
+    expect(listSessions().filter(row => row.entryAgentHit)).toHaveLength(1);
+  });
+
+  it('attributes a webhook-created row to its connector and preserves the template opening model', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('webhook-entry-stats');
+    const agent = { kind: 'template', agentId: 'ag_weighted' } as const;
+    const path = join(tempDir, 'agents.json');
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [
+      { id: agent.agentId, name: 'Model B', exec: { cliId: 'traex', model: 'model-b' } },
+    ] }));
+    const cliLaunchSnapshot = resolveEntryAgent(agent, path);
+    const row = createSession('http:virtual', 'root', 'task', 'group', undefined, {
+      source: 'http', cliLaunchSnapshot, webhookEntry: { connectorId: 'hook_2' },
+    });
+    expect(getSessionFresh(row.sessionId)?.entryAgentHit).toEqual({
+      source: 'webhook', connectorId: 'hook_2', agent, cliId: 'traex', model: 'model-b',
+    });
+    const inherited = createSession('oc_group', 'default', 'no selection', 'group', 'thread',
+      { source: 'ordinary-feishu' });
+    expect(getSessionFresh(inherited.sessionId)?.entryAgentHit).toBeUndefined();
+  });
+
+  it('writes the effective entry CLI on the first row and skips the default Codex pool', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('entry-agent-bot');
+    registerCodexInstanceBot({ larkAppId: 'entry-agent-bot', larkAppSecret: 'test', cliId: 'codex', backendType: 'tmux',
+      codexInstancePool: { enabled: true, defaultInstanceId: 'absent', scope: 'ordinary-feishu', strategy: 'random',
+        instances: [{ id: 'absent', codexHome: join(tempDir, 'unavailable-instance') }] },
+      startupCommands: ['echo ready'] });
+    const cliLaunchSnapshot = resolveEntryAgent({ kind: 'cli', selectionKey: 'traex' });
+    const session = createSession('chat', 'root-entry', 'selected', 'group', 'thread',
+      { source: 'ordinary-feishu', cliLaunchSnapshot });
+    const row = getSessionFresh(session.sessionId)!;
+    expect(row).toMatchObject({ cliId: 'traex', cliLaunchSnapshot: { cliId: 'traex', startupCommands: ['echo ready'] } });
+    expect(row.cliInstanceBinding).toBeUndefined();
+    expect(row.sharedThreadOpening).toBeUndefined();
+    expect(row.serviceTier).toBeUndefined();
+  });
+
   it('freezes creation policy only for ordinary Codex topics', () => {
     init('shared-test');
     registerCodexInstanceBot({ larkAppId: 'shared-test', larkAppSecret: 'test', cliId: 'codex',
@@ -318,6 +408,25 @@ afterEach(() => {
 });
 
 describe('native Codex model preference persistence', () => {
+  it('restores inherited protected tool snapshots from SQLite independently of later source changes', () => {
+    const source = createSession('oc_source', 'om_source', 'protected source');
+    source.sandbox = true; source.protectedResults = true;
+    source.protectedResultTools = { 'data-plugin': ['query', 'export'] };
+    updateSession(source);
+    const child = createSession('oc_child', 'om_child', 'protected recovery');
+    inheritSessionLaunchConfiguration(source, child); updateSession(child);
+    source.protectedResultTools['data-plugin'].push('new_source_tool'); updateSession(source);
+    init('test-app');
+    const recovered = getSession(child.sessionId)!;
+    expect(recovered.protectedResults).toBe(true);
+    expect(recovered.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
+    const parent = getSession(source.sessionId)!;
+    expect(parent.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'new_source_tool'] });
+    recovered.protectedResultTools!['data-plugin'].push('recovered_only'); updateSession(recovered);
+    init('test-app');
+    expect(getSession(child.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'recovered_only'] });
+    expect(getSession(source.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export', 'new_source_tool'] });
+  });
   it('keeps a native choice through a real SQLite store reopen', () => {
     const session = createSession('chat-model', 'root-model', 'native model');
     Object.assign(session, { cliId: 'codex', cliSessionId: 'native-1', model: 'A', backendType: 'tmux' });
@@ -852,6 +961,8 @@ describe('principal lane durable store', () => {
     source.sandbox = true;
     source.sandboxNetwork = true;
     source.sandboxWithholdBotSecret = true;
+    source.protectedResults = true;
+    source.protectedResultTools = { 'data-plugin': ['query', 'export'] };
     source.sandboxNetworkPolicy = {
       version: 1, public: { mode: 'allow' },
       private: { mode: 'allowlist', rules: [{ cidr: '10.77.0.1', protocol: 'tcp', ports: [443] }] },
@@ -888,21 +999,26 @@ describe('principal lane durable store', () => {
       sandbox: true,
       sandboxNetwork: true,
       sandboxWithholdBotSecret: true,
+      protectedResults: true,
+      protectedResultTools: { 'data-plugin': ['query', 'export'] },
       sandboxNetworkPolicy: frozen,
       protectedHttpEgressPolicy: frozenProtectedEgress,
     });
     // Mutate the actual stored source, including nested arrays: copying only
     // the outer object must not weaken the child policy.
     const storedSource = getOwnedSession(source.sessionId)!;
+    storedSource.protectedResultTools!['data-plugin'].push('source_only');
     storedSource.sandboxNetworkPolicy!.private.rules![0]!.ports!.push(80);
     storedSource.sandboxNetworkPolicy!.dnsServers!.push('8.8.8.8');
     updateSession(storedSource);
     storedSource.protectedHttpEgressPolicy!.frozenAddresses[0]!.push('10.20.30.41');
     expect(shadow.session.sandboxNetworkPolicy).toEqual(frozen);
     expect(shadow.session.protectedHttpEgressPolicy).toEqual(frozenProtectedEgress);
+    expect(shadow.session.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
     init(appId);
     expect(getOwnedSession(shadow.session.sessionId)?.sandboxNetworkPolicy).toEqual(frozen);
     expect(getOwnedSession(shadow.session.sessionId)?.protectedHttpEgressPolicy).toEqual(frozenProtectedEgress);
+    expect(getOwnedSession(shadow.session.sessionId)?.protectedResultTools).toEqual({ 'data-plugin': ['query', 'export'] });
   });
 
   it('publishes one isolated worktree proof atomically and hydrates only that shadow cwd', async () => {
@@ -2751,6 +2867,38 @@ describe('listSessions()', () => {
   });
 });
 
+describe('entry Agent hit statistics', () => {
+  it('counts retained active and closed sessions by their original bot, entry, group, choice, CLI and model', () => {
+    const hit = { source: 'webhook', connectorId: 'webhook-1', groupChatId: 'oc_team',
+      agent: { kind: 'template', agentId: 'ag_tasks' }, cliId: 'codex', model: 'model-a' };
+    const dimensions = [
+      { ...hit, connectorId: 'webhook-2' }, { ...hit, groupChatId: 'oc_other' },
+      { ...hit, model: 'model-b' }, { ...hit, cliId: 'traex' },
+      { ...hit, agent: { kind: 'cli', selectionKey: 'codex' } },
+      { ...hit, source: 'feishu-mention', connectorId: undefined },
+    ];
+    const rows = Object.fromEntries(dimensions.map((entryAgentHit, i) =>
+      ['variant-' + i, { sessionId: 'variant-' + i, status: 'closed', entryAgentHit }]));
+    seedPersistedSessionRows(tempDir, 'other-bot', { other: { sessionId: 'other', status: 'active', entryAgentHit: hit } });
+    seedPersistedSessionRows(tempDir, 'test-app', { ...rows,
+      active: { sessionId: 'active', status: 'active', cliId: 'traex', model: 'current-model', entryAgentHit: hit },
+      closed: { sessionId: 'closed', status: 'closed', entryAgentHit: hit },
+      legacy: { sessionId: 'legacy', status: 'active', cliId: 'codex', cliLaunchSnapshot: { entryAgent: hit.agent } },
+    });
+    const stats = readEntryAgentStats('test-app');
+    expect(stats).toHaveLength(1 + dimensions.length);
+    expect(stats).toContainEqual({ ...hit, count: 2 });
+    for (const variant of dimensions) expect(stats).toContainEqual({ ...variant, count: 1 });
+    expect(() => readEntryAgentStats('other-bot')).toThrow();
+    init('test-app');
+    expect(readEntryAgentStats('test-app')).toEqual(stats);
+  });
+  it('signals an unreadable store', () => {
+    writeFileSync(join(tempDir, 'sessions-test-app.json'), '{invalid');
+    expect(() => readEntryAgentStats('test-app')).toThrow(SessionStoreUnavailableError);
+  });
+});
+
 describe('listSessionsStrict()', () => {
   it('returns a healthy empty projection when no store exists', () => {
     expect(listSessionsStrict()).toEqual([]);
@@ -3753,6 +3901,71 @@ describe('reactivateClosedSession()', () => {
 
 // ─── updateSession() ─────────────────────────────────────────────────────
 
+describe('sessionTag atomic persistence', () => {
+  const tagAt = (seq: number, submittedSeq = 0): import('../src/services/session-tag-config.js').SessionTagState => ({
+    nonce: 'nonce-one',
+    messageId: 'om_card',
+    options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+    selection: { path: ['proj-a'], toggles: {} },
+    seq,
+    submittedSeq,
+    sentAt: '2026-11-28T00:00:00.000Z',
+  });
+
+  it('keeps a newer tag through stale whole-row updates and deletion attempts', () => {
+    const session = createSession('chat-tag', 'root-tag', 'tag');
+    updateSessionTag(session.sessionId, () => tagAt(5, 4));
+    const stale = structuredClone(session);
+    stale.sessionTag = tagAt(2, 1);
+    stale.title = 'metadata only';
+    updateSession(stale);
+    expect(getSessionFresh(session.sessionId)?.sessionTag).toMatchObject({ seq: 5, submittedSeq: 4 });
+
+    const erased = structuredClone(session);
+    delete erased.sessionTag;
+    updateSession(erased);
+    init('test-app');
+    expect(getSession(session.sessionId)?.sessionTag).toMatchObject({ seq: 5, submittedSeq: 4 });
+  });
+
+  it('mutates the fresh row without rewinding unrelated session fields', () => {
+    const session = createSession('chat-tag-fresh', 'root-tag-fresh', 'before');
+    const staleSnapshot = structuredClone(session);
+    session.title = 'outside writer';
+    session.cliId = 'codex';
+    updateSession(session);
+
+    updateSessionTag(session.sessionId, current => {
+      expect(current).toBeUndefined();
+      expect(getSessionFresh(session.sessionId)).toMatchObject({ title: 'outside writer', cliId: 'codex' });
+      return tagAt(1, 0);
+    });
+    expect(staleSnapshot.title).toBe('before');
+    expect(getSessionFresh(session.sessionId)).toMatchObject({
+      title: 'outside writer', cliId: 'codex', sessionTag: { seq: 1 },
+    });
+  });
+
+  it('does not let an ordinary insert introduce a tag outside the dedicated writer', () => {
+    const session = createSession('chat-tag-insert-source', 'root-tag-insert-source', 'source');
+    const manual = {
+      ...structuredClone(session), sessionId: 'manual-tag-insert',
+      chatId: 'chat-tag-insert', rootMessageId: 'root-tag-insert', sessionTag: tagAt(1, 1),
+    };
+    updateSession(manual);
+    expect(getSessionFresh('manual-tag-insert')?.sessionTag).toBeUndefined();
+  });
+
+  it('rejects sequence regression even on the dedicated writer and allows explicit clear', () => {
+    const session = createSession('chat-tag-clear', 'root-tag-clear', 'tag');
+    updateSessionTag(session.sessionId, () => tagAt(3, 2));
+    expect(() => updateSessionTag(session.sessionId, () => tagAt(2, 1))).toThrow(/sequence regression/);
+    updateSessionTag(session.sessionId, current => ({ ...current!, submittedSeq: 3 }));
+    updateSessionTag(session.sessionId, () => undefined);
+    expect(getSessionFresh(session.sessionId)?.sessionTag).toBeUndefined();
+  });
+});
+
 describe('updateSession()', () => {
   it('should update a session in place', () => {
     const session = createSession('chat1', 'root1', 'Original');
@@ -4511,6 +4724,21 @@ it('deeply snapshots group model and effort without changing runtime identity', 
   expect(getSession(session.sessionId)?.groupDefaultModels?.codex).toEqual({model:'gpt-5.6-sol',reasoningEffort:'ultra'});
 });
 
+it('keeps bot serviceTier snapshot separate from groupDefaultModels at creation so late scope=chat stays isolated', () => {
+  const appId = 'cli_group_tier_snapshot';
+  registerCodexInstanceBot({ larkAppId: appId, cliId: 'codex', serviceTier: 'priority' } as any);
+  init(appId, { groupDefaultModels: chatId => chatId === 'oc_std' ? { codex: { model: 'gpt-6.2-astra', serviceTier: 'default' } } : undefined });
+  const topic = createSession('oc_std', 'root-topic', 'topic', 'group');
+  expect(topic.serviceTier).toBe('priority');
+  expect(topic.groupDefaultModels?.codex).toEqual({ model: 'gpt-6.2-astra', serviceTier: 'default' });
+  const flat = createSession('oc_std', 'root-chat', 'chat', 'group', 'chat');
+  expect(flat.serviceTier).toBe('priority');
+  expect(flat.groupDefaultModels).toBeUndefined();
+  const dm = createSession('oc_std', 'root-dm', 'dm', 'p2p');
+  expect(dm.serviceTier).toBe('priority');
+  expect(dm.groupDefaultModels).toBeUndefined();
+});
+
 
 describe('session prompt injection snapshot', () => {
   it('preserves a frozen mode when a whole-row writer holds a stale snapshot', () => {
@@ -4539,11 +4767,44 @@ describe('session prompt injection snapshot', () => {
     expect(next.promptInjection).toBe('default');
     expect(createSession('oc_snapshot', 'om_fork', 'fork', 'group', 'thread', { inherit: original }).promptInjection).toBe('none');
     bot.promptInjection = 'none';
-    expect(createSession('oc_snapshot', 'om_adopt', 'adopt', 'group', 'thread', { source: 'external' }).promptInjection).toBe('default');
+    expect(createSession('oc_snapshot', 'om_adopt', 'adopt', 'group', 'thread', { source: 'external' }).promptInjection).toBe('none');
     init(appId);
     expect(getSession(original.sessionId)?.promptInjection).toBe('none');
     expect(getSession(next.sessionId)?.promptInjection).toBe('default');
   });
+
+  it.each(['codex', 'claude-code', 'traex'] as const)(
+    '%s: external sessions freeze bot policy across reload, input building and forks', cliId => {
+      const appId = `cli_external_prompt_${cliId}`;
+      const bot = { larkAppId: appId, cliId, promptInjection: 'none' as 'none' | 'default' | undefined };
+      registerCodexInstanceBot(bot as any);
+      init(appId);
+      const adopted = createSession('oc_external', 'om_none', 'adopt', 'group', 'thread', { source: 'external' });
+      expect(adopted.promptInjection).toBe('none');
+
+      bot.promptInjection = 'default';
+      registerCodexInstanceBot(bot as any);
+      const defaultSession = createSession('oc_external', 'om_default', 'adopt', 'group', 'thread', { source: 'external' });
+      bot.promptInjection = undefined;
+      registerCodexInstanceBot(bot as any);
+      const unconfigured = createSession('oc_external', 'om_unconfigured', 'adopt', 'group', 'thread', { source: 'external' });
+      init(appId);
+      const restored = getSession(adopted.sessionId)!;
+      expect(restored).toMatchObject({ creationSource: 'external', promptInjection: 'none' });
+      expect(getSession(defaultSession.sessionId)?.promptInjection).toBe('default');
+      expect(getSession(unconfigured.sessionId)?.promptInjection).toBe('default');
+
+      const task = '检查 <botmux_reminder> 字样，保留用户原文';
+      expect(buildFollowUpCliInput(task, restored.sessionId, {
+        larkAppId: appId, cliId, promptInjection: restored.promptInjection,
+      }).content).toBe(task);
+      expect(createSession('oc_external', 'om_fork', 'fork', 'group', 'thread', { inherit: restored }).promptInjection).toBe('none');
+      // A historical external session has no frozen value to inherit.
+      const historical = { ...restored };
+      delete historical.promptInjection;
+      expect(createSession('oc_external', 'om_old_fork', 'fork', 'group', 'thread', { inherit: historical }).promptInjection).toBe('default');
+    },
+  );
 });
 
 describe('session service tier snapshot', () => {

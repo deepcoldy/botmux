@@ -317,7 +317,34 @@ function codexAsyncQuestionRecord(payload: any): CodexAsyncQuestionRecord | unde
   };
 }
 
+export function isCursorInputMarker(value: string | undefined): value is string {
+  return value !== undefined
+    && /^<botmux_routing>botmux_input_id: [0-9a-f]{32}<\/botmux_routing>$/.test(value);
+}
+
+/** Cursor's raw PTY can leave a backslash on the preceding line. Keep the
+ * correlation block on its own single line so the marker is unchanged.
+ *
+ * Real Cursor transcript user records are wrapped by Cursor itself in a
+ * `<timestamp>…</timestamp>` prefix and a `<user_query>…</user_query>`
+ * envelope whose closing tag is the record's last line (observed on
+ * cursor-agent 2026.08–2026.09 transcripts: every user row has this shape),
+ * so the marker is not the final line of `event.text`. Scan from the last
+ * line and take the last marker-shaped line: the write's own marker is
+ * appended after the prompt and therefore outranks any marker-shaped text
+ * the prompt itself may contain. The raw submitted message passed to
+ * `CodexBridgeQueue.mark` has no envelope and still resolves to its marker. */
+export function readCursorInputMarker(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const candidate = lines[i]!.trim();
+    if (isCursorInputMarker(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export interface CodexBridgeEvent {
+  verifiedCursorHcInput?: true;
   /** Synthetic uuid for dedup: `<absPath>:<byteOffset>` of the line start.
    *  Stable across re-drains because rollout files are append-only. The
    *  cross-generation bridge rewrites this to a content id (see
@@ -373,6 +400,9 @@ export interface CodexBridgeEvent {
    * shares this object with the matching final so an ambiguous turn can be
    * ignored as a unit, including during buffered replay. */
   softNewlineInput?: { candidate: string };
+  /** Managed Cursor correlation. A terminal carries the same user record's
+   * marker and byte position. It identifies the reply route, not exact input. */
+  cursorInputMarker?: { value: string; userUuid: string; jsonlPath: string; userOffset: number };
   /** For kind 'cot': the thinking / tool-call entries parsed from this line. */
   cotEntries?: CodexCotEntry[];
   /** For kind 'async_question': a non-blocking question the model asked. The
@@ -545,6 +575,7 @@ export function codexCotEntriesFromResponseItem(p: any): CodexCotEntry[] {
 export const CODEX_RATE_LIMIT_ERROR_CODE = 'codex_rate_limited';
 export const CODEX_AUTH_ERROR_CODE = 'codex_auth_failed';
 export const CODEX_INVALID_REQUEST_ERROR_CODE = 'codex_invalid_request';
+export const CODEX_MODEL_UNAVAILABLE_ERROR_CODE = 'codex_model_unavailable';
 export const CODEX_CONNECTION_ERROR_CODE = 'codex_connection_failed';
 /** Model gateway / upstream service failure (5xx, gRPC stream cancel, …):
  *  the request reached the model service but the SERVER side failed. Distinct
@@ -788,6 +819,16 @@ export function codexTaskFailureCode(error: unknown): string {
  *  so TRAE / pi keep their taxonomy (TraeX continuation would otherwise start
  *  retrying an exhausted quota as a transient rate limit). */
 export function codexRolloutFailureCode(error: unknown): string {
+  // Only an exact, structured provider code is evidence of model rejection.
+  // Do not classify a transient 503, an arbitrary message, or a tool's output
+  // as a withdrawn model. Keep the shared TraeX classifier unchanged.
+  const leaf = codexFailureLeaf(error);
+  if (leaf && typeof leaf === 'object') {
+    const code = (leaf as Record<string, unknown>).code;
+    if (typeof code === 'string' && /^(model_not_found|model_not_available|model_unavailable)$/.test(code)) {
+      return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
+    }
+  }
   if (isCodexUsageLimitError(error)) return CODEX_RATE_LIMIT_ERROR_CODE;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   return codexTaskFailureCode(error);

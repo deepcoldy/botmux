@@ -16,9 +16,7 @@ import {
 } from '../src/adapters/adopt-route.js';
 
 // queryCliSession 走 fetchDaemonIpc（真实 HTTP），mock 掉以便纯逻辑测试。
-const { fetchDaemonIpcMock } = vi.hoisted(() => ({
-  fetchDaemonIpcMock: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
-}));
+const fetchDaemonIpcMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 vi.mock('../src/core/daemon-ipc-auth.js', () => ({
   fetchDaemonIpc: (...args: unknown[]) => fetchDaemonIpcMock(...args),
 }));

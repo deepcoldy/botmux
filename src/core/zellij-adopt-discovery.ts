@@ -14,16 +14,17 @@
  * better no-adopt than adopting the wrong pane (Codex's guidance).
  */
 import { realpathSync } from 'node:fs';
+import { basename } from 'node:path';
 import type { CliId } from '../adapters/cli/types.js';
 import {
   readComm, readCwd, getChildPids, cliIdFromCommArgv, readCmdline,
-  readProcessStartTime, traexLiveTitle,
+  readProcessStartTime, traexLiveTitle, readLoadedExecutableBasename,
 } from './session-discovery.js';
 import { readClaudeSessionMeta } from '../services/claude-transcript.js';
 import { findCodexRolloutByPid } from '../services/codex-transcript.js';
 import { findCocoSessionByPid } from '../services/coco-transcript.js';
 import { findTraexRolloutByPid } from '../services/traex-transcript.js';
-import { findServerPid } from '../adapters/backend/zellij-backend.js';
+import { findServerPid, ZellijBackend } from '../adapters/backend/zellij-backend.js';
 import {
   listLiveSessions, parseListPanesJson, type ListedPane,
 } from './zellij-session-discovery.js';
@@ -56,8 +57,49 @@ function canonPath(p: string | undefined): string | undefined {
   return out.length > 1 && out.endsWith('/') ? out.slice(0, -1) : out;
 }
 
-function cliIdForProc(pid: number, filterCliId?: CliId, filterExecutable?: string): CliId | undefined {
-  return cliIdFromCommArgv(readComm(pid), readCmdline(pid), filterCliId, filterExecutable);
+/** Shell/runtime interpreter basenames that identify a process running a
+ *  script. A wrapper script whose FILE is named `traex` makes the shebang
+ *  process report comm `traex` on Linux (the kernel names it after the script
+ *  basename — reproduced on kernel 5.15 with a `#!/bin/sh` launcher), while
+ *  its leading argv slot is the interpreter (`/bin/sh`, `/usr/bin/dash`,
+ *  `node`, …). Versioned names such as `python3.11` match the regex below. */
+const INTERPRETER_LAUNCHER_NAMES = new Set([
+  'sh', 'bash', 'dash', 'ash', 'ksh', 'mksh', 'zsh', 'fish', 'tcsh', 'csh',
+  'node', 'nodejs', 'node.exe', 'bun', 'deno', 'python', 'python2', 'python3',
+  'ruby', 'npx', 'tsx',
+]);
+const VERSIONED_INTERPRETER_RE = /^(?:node|nodejs|bun|deno|python|python2|python3|ruby|sh|bash|dash|ash|ksh|mksh|zsh|fish|tcsh|csh)(?:[-_.]?v?\d+(?:\.\d+)*)?(?:\.exe)?$/;
+
+/** True when the leading argv slots prove this comm-`traex` process is an
+ *  interpreter running a same-named wrapper script (e.g.
+ *  `['/bin/sh', '/opt/wrappers/traex']` or `['/usr/bin/env', 'bash', 'traex']`).
+ *  Only the interpreter position is inspected — never later program arguments. */
+function argvProvesInterpreterWrapper(argv: string[]): boolean {
+  if (argv.length === 0) return false;
+  const leading = [basename(argv[0] ?? '')];
+  if (leading[0] === 'env') {
+    // /usr/bin/env bash script  -> interpreter at argv[1]
+    // /usr/bin/env -S bash script -> interpreter at argv[2]
+    const interpreterIndex = argv[1] === '-S' ? 2 : 1;
+    leading.push(basename(argv[interpreterIndex] ?? ''));
+  }
+  return leading.some(name => name !== ''
+    && (INTERPRETER_LAUNCHER_NAMES.has(name) || VERSIONED_INTERPRETER_RE.test(name)));
+}
+
+/** Identity tier for a comm-`traex` candidate, loaded image first and argv
+ *  evidence second. `native` = the loaded TRAE binary is verified; `wrapper`
+ *  = the loaded image is another executable (interpreter) or argv proves an
+ *  interpreter wrapper despite the image being unreadable; `unknown` = neither
+ *  signal is available (degraded inspection), where the caller keeps the
+ *  comm-based shallow-root trust. */
+type TraeRootIdentity = 'native' | 'wrapper' | 'unknown';
+
+function classifyTraeRoot(pid: number, argv: string[]): TraeRootIdentity {
+  const exeName = readLoadedExecutableBasename(pid);
+  if (exeName === 'traex' || exeName === '.traex') return 'native';
+  if (exeName !== undefined) return 'wrapper';
+  return argvProvesInterpreterWrapper(argv) ? 'wrapper' : 'unknown';
 }
 
 /** BFS the process tree under rootPid collecting every known CLI process with
@@ -74,13 +116,40 @@ function findAllClisUnder(
   filterExecutable?: string,
 ): Array<{ pid: number; cliId: CliId; cwd?: string }> {
   const found: Array<{ pid: number; cliId: CliId; cwd?: string }> = [];
+  // Pids treated as TRAE root candidates for subagent pruning: verified-native
+  // roots plus unverified comm-trusted nodes (degraded inspection). Wrapper
+  // evidence (non-TRAE loaded image or interpreter argv) excludes a pid.
+  const traeRootPids = new Set<number>();
+  const verifiedNativeTrae = new Set<number>();
+  const unknownTraePids = new Set<number>();
+  const unresolvedTraeTitles: number[] = [];
   const parentOf = new Map<number, number>();
   let current = [rootPid];
   for (let depth = 0; depth <= maxDepth && current.length > 0; depth++) {
     const next: number[] = [];
     for (const pid of current) {
-      const cliId = cliIdForProc(pid, filterCliId, filterExecutable);
+      const comm = readComm(pid);
+      const argv = readCmdline(pid);
+      const cliId = cliIdFromCommArgv(comm, argv, filterCliId, filterExecutable);
       if (cliId) found.push({ pid, cliId, cwd: canonPath(readCwd(pid)) });
+      if (cliId === 'traex' && (comm === 'traex' || comm === '.traex')) {
+        const identity = classifyTraeRoot(pid, argv);
+        if (identity === 'native') {
+          verifiedNativeTrae.add(pid);
+          traeRootPids.add(pid);
+        } else if (identity === 'unknown') {
+          // No image/argv evidence contradicting the comm. An unknown-only
+          // chain keeps its shallowest candidate; a verified-native descendant
+          // makes the chain ambiguous and is handled fail closed below.
+          traeRootPids.add(pid);
+          unknownTraePids.add(pid);
+        }
+        // identity === 'wrapper': a same-named script/interpreter launcher —
+        // not a root candidate; the final same-cliId collapse folds it onto
+        // the real native process below.
+      }
+      // readComm resolves this CoCo/TRAE alias using the loaded executable when possible.
+      if (comm === 'traecli' || comm === '.traecli') unresolvedTraeTitles.push(pid);
       for (const ch of getChildPids(pid)) { parentOf.set(ch, pid); next.push(ch); }
     }
     current = next;
@@ -92,7 +161,50 @@ function findAllClisUnder(
     while (p !== undefined && parentOf.has(p)) { p = parentOf.get(p); if (p === anc) return true; }
     return false;
   };
-  return found.filter(m => !found.some(n => n.pid !== m.pid && n.cliId === m.cliId && isAncestor(m.pid, n.pid)));
+  // A TRAE root owns the pane; its nested TRAE instances are subagents.
+  // Pruning is identity-aware: a VERIFIED-native candidate is only a subagent
+  // of a VERIFIED-native ancestor. Unknown-only chains retain the shallow-root
+  // fallback, but an unknown ancestor above a verified-native descendant is
+  // ambiguous: it can be either a launcher above the real root or the real root
+  // above a subagent. Refuse that whole subtree instead of guessing either way.
+  const hasRootCandidateAncestor = (m: { pid: number }): boolean =>
+    found.some(n => n.pid !== m.pid && traeRootPids.has(n.pid) && isAncestor(n.pid, m.pid));
+  const hasVerifiedNativeAncestor = (m: { pid: number }): boolean =>
+    found.some(n => n.pid !== m.pid && verifiedNativeTrae.has(n.pid) && isAncestor(n.pid, m.pid));
+  const ambiguousUnknownRoots = [...unknownTraePids].filter(pid =>
+    !hasVerifiedNativeAncestor({ pid })
+    && found.some(n => verifiedNativeTrae.has(n.pid) && isAncestor(pid, n.pid)));
+  const inAmbiguousUnknownSubtree = (m: { pid: number }): boolean =>
+    ambiguousUnknownRoots.some(pid => pid === m.pid || isAncestor(pid, m.pid));
+  // An unresolved traecli title is ambiguous between CoCo and TRAE; a TRAE
+  // candidate on that chain is refused (fail closed), except a root candidate
+  // whose own identity is sure and which merely has an unresolved title as a
+  // descendant (the verified-native-parent case).
+  const onUnresolvedAliasChain = (m: { pid: number }): boolean =>
+    unresolvedTraeTitles.some(pid =>
+      isAncestor(pid, m.pid)
+      || (!traeRootPids.has(m.pid) && isAncestor(m.pid, pid)));
+  const roots = found.filter(m => {
+    if (m.cliId !== 'traex') return true;
+    if (inAmbiguousUnknownSubtree(m)) return false;
+    if (verifiedNativeTrae.has(m.pid)) {
+      if (hasVerifiedNativeAncestor(m)) return false;
+    } else if (hasRootCandidateAncestor(m)) {
+      return false;
+    }
+    if (onUnresolvedAliasChain(m)) return false;
+    return true;
+  });
+  // Do not let a generic/same-named launcher above a refused ambiguity resurface
+  // merely because every candidate below it was removed. An ancestor with an
+  // independent surviving TRAE descendant is left for the normal final fold.
+  const withoutResurfacingLaunchers = roots.filter(m => {
+    if (m.cliId !== 'traex' || verifiedNativeTrae.has(m.pid)) return true;
+    if (!ambiguousUnknownRoots.some(pid => isAncestor(m.pid, pid))) return true;
+    return roots.some(n => n.pid !== m.pid && n.cliId === 'traex' && isAncestor(m.pid, n.pid));
+  });
+  return withoutResurfacingLaunchers.filter(m =>
+    !withoutResurfacingLaunchers.some(n => n.cliId === m.cliId && isAncestor(m.pid, n.pid)));
 }
 
 /** comm values that are never a pane process — transient scan/client tooling
@@ -204,6 +316,27 @@ function resolveSessionId(cliId: CliId, pid: number): { sessionId?: string; titl
   return {};
 }
 
+function makeAdoptableSession(
+  session: string,
+  paneId: string,
+  cli: { pid: number; cliId: CliId; cwd?: string },
+  dims: { cols: number; rows: number },
+): ZellijAdoptableSession {
+  const { sessionId, title, startedAt } = resolveSessionId(cli.cliId, cli.pid);
+  return {
+    zellijSession: session,
+    zellijPaneId: paneId,
+    cliPid: cli.pid,
+    cliId: cli.cliId,
+    sessionId,
+    ...(title ? { title } : {}),
+    cwd: cli.cwd ?? '',
+    startedAt: startedAt ?? readProcessStartTime(cli.pid),
+    paneCols: dims.cols,
+    paneRows: dims.rows,
+  };
+}
+
 /**
  * Scan all live zellij sessions for adoptable CLIs. Skips bmx-* (botmux's own).
  * @param filterCliId only return sessions matching this CLI type.
@@ -255,21 +388,7 @@ export function discoverAdoptableZellijSessions(
       const dims = paneDimensions(session, terminals[i]!.paneId);
       if (!dims) continue;
 
-      const { sessionId, title, startedAt } = resolveSessionId(cli.cliId, cli.pid);
-      results.push({
-        zellijSession: session,
-        zellijPaneId: terminals[i]!.paneId,
-        cliPid: cli.pid,
-        cliId: cli.cliId,
-        sessionId,
-        ...(title ? { title } : {}),
-        cwd: cli.cwd ?? '',
-        // Same uptime fallback as the tmux path: only Claude carries startedAt
-        // from its session JSON, so derive it from the process for everyone else.
-        startedAt: startedAt ?? readProcessStartTime(cli.pid),
-        paneCols: dims.cols,
-        paneRows: dims.rows,
-      });
+      results.push(makeAdoptableSession(session, terminals[i]!.paneId, cli, dims));
     }
   }
 
@@ -293,4 +412,144 @@ export function validateZellijAdoptTarget(
   if (!clis.some(c => c.pid === expectedPid)) return false;
   // And the pane must still exist.
   return paneDimensions(session, paneId) !== undefined;
+}
+
+/** Restore-only pane alignment with an explicit inconclusive state. A valid
+ *  list-panes answer without the target proves the pane is gone; IPC/parse or
+ *  positional-alignment failures do not. */
+type RestorePaneProbe =
+  | { status: 'ok'; rootPid: number; dims: { cols: number; rows: number } }
+  | { status: 'missing' }
+  | { status: 'unknown' };
+
+function probeRestorePane(session: string, paneId: string, serverPid: number): RestorePaneProbe {
+  let out: string;
+  let raw: any;
+  try {
+    out = execFileSync('zellij', ['--session', session, 'action', 'list-panes', '--json'], {
+      encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, env: zellijEnv(),
+    });
+    raw = JSON.parse(out);
+  } catch {
+    return { status: 'unknown' };
+  }
+  if (!Array.isArray(raw) || raw.some(p => typeof p?.id !== 'number')) return { status: 'unknown' };
+  const listed = parseListPanesJson(out);
+  const target = listed.find(p => !p.isPlugin && p.paneId === paneId);
+  if (!target || target.exited) return { status: 'missing' };
+  const terminals = alignmentPanes(listed);
+  const index = terminals.findIndex(p => p.paneId === paneId);
+  const pane = raw.find(p => !p.is_plugin && `terminal_${p.id}` === paneId);
+  if (index < 0 || !pane) return { status: 'unknown' };
+  const cols = Number(pane.pane_content_columns ?? pane.pane_columns);
+  const rows = Number(pane.pane_content_rows ?? pane.pane_rows);
+  if (!Number.isFinite(cols) || !Number.isFinite(rows)) return { status: 'unknown' };
+  const children = paneShellChildren(serverPid);
+  const rootPid = children[index];
+  if (children.length !== terminals.length || rootPid === undefined) return { status: 'unknown' };
+  return { status: 'ok', rootPid, dims: { cols, rows } };
+}
+
+function pidDefinitelyGone(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err: any) {
+    return err?.code === 'ESRCH';
+  }
+}
+
+type UnprunedCliInspection =
+  | { status: 'alive'; parentOf: Map<number, number> }
+  | { status: 'missing' }
+  | { status: 'unknown' };
+
+/** Inspect the expected pid inside ONE pane subtree. Existence elsewhere in the
+ *  server, a denied comm read, or an incomplete process-table snapshot is not
+ *  proof that this pane's old target exited. */
+function inspectUnprunedCliUnder(
+  rootPid: number,
+  expectedPid: number,
+  maxDepth: number,
+  filterCliId?: CliId,
+  filterExecutable?: string,
+): UnprunedCliInspection {
+  let frontier = [rootPid];
+  const seen = new Set<number>();
+  const parentOf = new Map<number, number>();
+  let foundExpected = false;
+  for (let depth = 0; depth <= maxDepth && frontier.length > 0; depth++) {
+    const next: number[] = [];
+    for (const pid of frontier) {
+      if (seen.has(pid)) continue;
+      seen.add(pid);
+      if (pid === expectedPid) {
+        foundExpected = true;
+        const comm = readComm(pid);
+        if (comm === undefined
+          || cliIdFromCommArgv(comm, readCmdline(pid), filterCliId, filterExecutable) === undefined) {
+          return { status: 'unknown' };
+        }
+      }
+      for (const child of getChildPids(pid)) {
+        parentOf.set(child, pid);
+        next.push(child);
+      }
+    }
+    frontier = next;
+  }
+  if (foundExpected) return { status: 'alive', parentOf };
+  // A live pid elsewhere (including another pane) can never authorize migration
+  // to this pane. Only an ESRCH existence check authorizes restore to close.
+  if (readComm(expectedPid) !== undefined || !pidDefinitelyGone(expectedPid)) return { status: 'unknown' };
+  return { status: 'missing' };
+}
+
+function sharesProcessLineage(parentOf: Map<number, number>, a: number, b: number): boolean {
+  if (a === b) return true;
+  const isAncestor = (ancestor: number, descendant: number): boolean => {
+    const seen = new Set<number>();
+    let p = parentOf.get(descendant);
+    while (p !== undefined && !seen.has(p)) {
+      if (p === ancestor) return true;
+      seen.add(p);
+      p = parentOf.get(p);
+    }
+    return false;
+  };
+  return isAncestor(a, b) || isAncestor(b, a);
+}
+
+export type ZellijAdoptRestoreResolution =
+  | { status: 'alive' }
+  | { status: 'migrated'; target: ZellijAdoptableSession }
+  | { status: 'missing' }
+  | { status: 'unknown' };
+
+/** Restore a previously adopted target without weakening the strict pre-adopt
+ *  guard. All liveness and migration evidence is scoped to the persisted pane,
+ *  and the old/new pids must share a process lineage. Any inconclusive probe
+ *  keeps the row quarantined rather than misreporting a live target as exited. */
+export function resolveZellijAdoptTargetForRestore(
+  session: string,
+  paneId: string,
+  expectedPid: number,
+  filterCliId?: CliId,
+  filterExecutable?: string,
+): ZellijAdoptRestoreResolution {
+  const sessionState = ZellijBackend.probeSession(session);
+  if (sessionState !== 'exists') return { status: sessionState };
+  const serverPid = findServerPid(session);
+  if (!serverPid) return { status: 'unknown' };
+  const pane = probeRestorePane(session, paneId, serverPid);
+  if (pane.status !== 'ok') return { status: pane.status };
+  const selected = findAllClisUnder(pane.rootPid, 4, filterCliId, filterExecutable);
+  if (selected.some(c => c.pid === expectedPid)) return { status: 'alive' };
+  const previous = inspectUnprunedCliUnder(pane.rootPid, expectedPid, 4, filterCliId, filterExecutable);
+  if (previous.status !== 'alive') return { status: previous.status };
+  const cli = selected.find(candidate =>
+    sharesProcessLineage(previous.parentOf, expectedPid, candidate.pid));
+  if (!cli) return { status: 'unknown' };
+  return { status: 'migrated', target: makeAdoptableSession(session, paneId, cli, pane.dims) };
 }

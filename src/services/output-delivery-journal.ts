@@ -6,11 +6,25 @@ import { mergeOutputReplay, validateOutputSnapshot, isOutputJournalAppId, type O
 import type { FrozenSessionReplyContext } from '../types.js';
 
 export type OutputSink =
-  | { kind: 'im'; context: FrozenSessionReplyContext; chatId: string; chatType: 'group' | 'p2p'; privateReply?: boolean; answerRequired?: true }
+  | { kind: 'im'; context: FrozenSessionReplyContext; chatId: string; chatType: 'group' | 'p2p'; privateReply?: boolean; answerRequired?: true; recoverEmptyReply?: true; bridgeFinalExcludedTexts?: readonly string[] }
   | { kind: 'http'; mode: 'wait' | 'async' }
   | { kind: 'doc'; context: Record<string, unknown> }
   | { kind: 'managed' }
   | { kind: 'suppressed'; reason: string };
+
+/** Delivery projection of a native terminal whose execution already ended. */
+export interface DeferredImDeliveryTerminal {
+  sessionId: string;
+  turnId: string;
+  dispatchAttempt?: number;
+  senderOpenId: string;
+  chatId: string;
+  completedAtMs?: number;
+  durationMs?: number;
+  historicalUnanswered?: true;
+  historicalWithoutBackground?: true;
+  decidedStatus?: 'completed' | 'failed';
+}
 
 export interface OutputProviderEffectHooks {
   beforeProviderEffect(): void;
@@ -31,6 +45,10 @@ export interface OutputDeliveryRecord extends OutputSnapshot {
   state: 'pending' | 'processing' | 'settled' | 'blocked' | 'rejected';
   receipt?: OutputReceipt;
   reason?: string;
+}
+
+export function nativeFinalPublicationContent(record: OutputDeliveryRecord): string {
+  return JSON.stringify([record.sink, record.fingerprint]);
 }
 
 /** All output adapters retain their native authorization and settlement.
@@ -55,6 +73,10 @@ export class OutputDeliveryJournal {
       ); CREATE INDEX IF NOT EXISTS outputs_pending ON outputs(state,lease_until);
       CREATE INDEX IF NOT EXISTS outputs_turn ON outputs(session_id,turn_id);
       CREATE TABLE IF NOT EXISTS output_sinks(session_id TEXT NOT NULL,turn_id TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(session_id,turn_id));
+      CREATE TABLE IF NOT EXISTS im_reply_recoveries(session_id TEXT NOT NULL,turn_id TEXT NOT NULL,PRIMARY KEY(session_id,turn_id));
+      CREATE TABLE IF NOT EXISTS im_delivery_terminals(session_id TEXT NOT NULL,turn_id TEXT NOT NULL,attempt INTEGER NOT NULL,
+        value TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',PRIMARY KEY(session_id,turn_id,attempt));
+      CREATE INDEX IF NOT EXISTS im_delivery_terminals_pending ON im_delivery_terminals(state) WHERE state='pending';
       CREATE TABLE IF NOT EXISTS output_transports(output_id TEXT NOT NULL,transport_key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(output_id,transport_key));
       CREATE TABLE IF NOT EXISTS output_effects(output_id TEXT NOT NULL,effect_key TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,PRIMARY KEY(output_id,effect_key));`);
     chmodSync(this.filename, 0o600);
@@ -164,6 +186,51 @@ export class OutputDeliveryJournal {
     // arrives with an older timestamp. Expired leases are revisited on wrap.
     return rows.map(row => this.read(row.id)!);
   }
+  /** The original logical request gets one synthesis attempt, including across restarts. */
+  claimEmptyReplyRecovery(sessionId: string, turnId: string): boolean {
+    return Number(this.db.prepare('INSERT OR IGNORE INTO im_reply_recoveries(session_id,turn_id) VALUES(?,?)')
+      .run(sessionId, turnId).changes) === 1;
+  }
+
+  rememberImDeliveryTerminal(terminal: DeferredImDeliveryTerminal): void {
+    this.db.prepare('INSERT OR IGNORE INTO im_delivery_terminals(session_id,turn_id,attempt,value) VALUES(?,?,?,?)')
+      .run(terminal.sessionId, terminal.turnId, terminal.dispatchAttempt ?? -1, JSON.stringify(terminal));
+  }
+
+  ownsImDeliveryTerminal(sessionId: string, turnId: string, attempt?: number): boolean {
+    return !!this.db.prepare('SELECT 1 FROM im_delivery_terminals WHERE session_id=? AND turn_id=? AND attempt=?')
+      .get(sessionId, turnId, attempt ?? -1);
+  }
+
+  pendingImDeliveryTerminals(sessionId?: string, turnId?: string): DeferredImDeliveryTerminal[] {
+    const rows = (sessionId && turnId
+      ? this.db.prepare("SELECT value FROM im_delivery_terminals WHERE state='pending' AND session_id=? AND turn_id=?").all(sessionId, turnId)
+      : this.db.prepare("SELECT value FROM im_delivery_terminals WHERE state='pending'").all()) as Array<{ value: string }>;
+    return rows.map(row => JSON.parse(row.value) as DeferredImDeliveryTerminal);
+  }
+
+  /** Pin the decision when the feedback writer is ready. If it later fails or
+   * dies, the next pump projects the same immutable terminal into both stores. */
+  decideImDeliveryTerminal(terminal: DeferredImDeliveryTerminal, decide: () => DeferredImDeliveryTerminal['decidedStatus']): DeferredImDeliveryTerminal['decidedStatus'] {
+    return this.transaction(() => {
+      const key = [terminal.sessionId, terminal.turnId, terminal.dispatchAttempt ?? -1];
+      const row = this.db.prepare("SELECT value FROM im_delivery_terminals WHERE state='pending' AND session_id=? AND turn_id=? AND attempt=?")
+        .get(...key) as { value: string } | undefined;
+      if (!row) return undefined;
+      const saved: DeferredImDeliveryTerminal = JSON.parse(row.value);
+      if (saved.decidedStatus) return saved.decidedStatus;
+      const status = decide();
+      if (status) this.db.prepare('UPDATE im_delivery_terminals SET value=? WHERE session_id=? AND turn_id=? AND attempt=?')
+        .run(JSON.stringify({ ...saved, decidedStatus: status }), ...key);
+      return status;
+    });
+  }
+
+  finishImDeliveryTerminal(terminal: DeferredImDeliveryTerminal, status: 'completed' | 'failed'): boolean {
+    return Number(this.db.prepare("UPDATE im_delivery_terminals SET state=? WHERE state='pending' AND session_id=? AND turn_id=? AND attempt=?")
+      .run(status, terminal.sessionId, terminal.turnId, terminal.dispatchAttempt ?? -1).changes) === 1;
+  }
+
   rememberSink(sessionId: string, turnId: string, sink: OutputSink): void {
     this.transaction(() => {
       const existing = this.sink(sessionId, turnId);

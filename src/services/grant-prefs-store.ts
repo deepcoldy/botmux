@@ -29,6 +29,7 @@ import { rmwBotEntry } from './config-store.js';
 import { getBot } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import { isGrantDurationOption, MAX_GRANT_QUOTA } from './grant-policy.js';
+import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.js';
 
 export interface BotGrantPrefs {
   /** owner 限制被授权人只能纯对话、拦截一切 slash 命令。默认 false。 */
@@ -47,10 +48,13 @@ export interface BotGrantPrefs {
   trustSameOwnerBots: boolean;
   /** 委托授权的外部 bot 显式名单（ou_ / cli_）。空数组 = 未配置（默认）。 */
   grantDelegateBots: string[];
+  allowArbitraryMention: boolean;
   /** 允许只能对话的真人为自己创建定时任务。默认 false。 */
   scheduleCreateByTalkers: boolean;
   /** 自动批准经过鉴权的新 Saved Workflow 节点 humanGate，默认 false。 */
   workflowAutoApproveHumanGates: boolean;
+  /** bypassPermissions 模式下自动允许 Claude Code 终端权限确认，默认 false。 */
+  autoApprovePermissionRequests: boolean;
 }
 
 /** grantDelegateBots 条目归一化：trim、丢空白项、去重（与 bot-registry 解析同口径）。 */
@@ -79,8 +83,10 @@ export function getBotGrantPrefs(larkAppId: string): BotGrantPrefs {
         : null,
       trustSameOwnerBots: c.trustSameOwnerBots !== false,
       grantDelegateBots: c.grantDelegateBots ?? [],
+      allowArbitraryMention: c.allowArbitraryMention === true,
       scheduleCreateByTalkers: c.scheduleCreateByTalkers === true,
       workflowAutoApproveHumanGates: c.workflowAutoApproveHumanGates === true,
+      autoApprovePermissionRequests: c.autoApprovePermissionRequests === true,
     };
   } catch {
     return {
@@ -92,8 +98,10 @@ export function getBotGrantPrefs(larkAppId: string): BotGrantPrefs {
       grantDefaultDurationMs: null,
       trustSameOwnerBots: true,
       grantDelegateBots: [],
+      allowArbitraryMention: false,
       scheduleCreateByTalkers: false,
       workflowAutoApproveHumanGates: false,
+      autoApprovePermissionRequests: false,
     };
   }
 }
@@ -172,6 +180,10 @@ export async function updateBotGrantPrefs(
       if (list.length > 0) entry.grantDelegateBots = list;
       else delete entry.grantDelegateBots;
     }
+    if (patch.allowArbitraryMention !== undefined) {
+      if (patch.allowArbitraryMention === true) entry.allowArbitraryMention = true;
+      else delete entry.allowArbitraryMention;
+    }
     if (patch.scheduleCreateByTalkers !== undefined) {
       if (patch.scheduleCreateByTalkers) entry.scheduleCreateByTalkers = true;
       else delete entry.scheduleCreateByTalkers;
@@ -179,6 +191,10 @@ export async function updateBotGrantPrefs(
     if (patch.workflowAutoApproveHumanGates !== undefined) {
       if (patch.workflowAutoApproveHumanGates) entry.workflowAutoApproveHumanGates = true;
       else delete entry.workflowAutoApproveHumanGates;
+    }
+    if (patch.autoApprovePermissionRequests !== undefined) {
+      if (patch.autoApprovePermissionRequests) entry.autoApprovePermissionRequests = true;
+      else delete entry.autoApprovePermissionRequests;
     }
     return {
       write: true,
@@ -195,10 +211,22 @@ export async function updateBotGrantPrefs(
         grantDelegateBots: Array.isArray(entry.grantDelegateBots)
           ? normalizeDelegateBots(entry.grantDelegateBots.filter((x: unknown): x is string => typeof x === 'string'))
           : [],
+        allowArbitraryMention: entry.allowArbitraryMention === true,
         scheduleCreateByTalkers: entry.scheduleCreateByTalkers === true,
         workflowAutoApproveHumanGates: entry.workflowAutoApproveHumanGates === true,
+        autoApprovePermissionRequests: entry.autoApprovePermissionRequests === true,
       },
     };
+  }, {
+    onCommitted: () => {
+      if (patch.allowArbitraryMention !== undefined) {
+        bot.config.allowArbitraryMention = patch.allowArbitraryMention === true || undefined;
+      }
+      if (patch.autoApprovePermissionRequests !== undefined) {
+        bumpPermissionAutoApproveEpoch(larkAppId);
+        bot.config.autoApprovePermissionRequests = patch.autoApprovePermissionRequests || undefined;
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
 
@@ -253,6 +281,9 @@ export async function updateBotGrantPrefs(
   if (patch.workflowAutoApproveHumanGates !== undefined) {
     bot.config.workflowAutoApproveHumanGates = patch.workflowAutoApproveHumanGates || undefined;
   }
+  if (patch.autoApprovePermissionRequests !== undefined) {
+    bot.config.autoApprovePermissionRequests = patch.autoApprovePermissionRequests || undefined;
+  }
   logger.info(
     `[grant-prefs:${larkAppId}] restrictGrantCommands=${r.result.restrictGrantCommands} ` +
     `autoGrantRequestCards=${r.result.autoGrantRequestCards} ` +
@@ -262,7 +293,9 @@ export async function updateBotGrantPrefs(
     `grantDefaultDurationMs=${r.result.grantDefaultDurationMs ?? 'default'} ` +
     `trustSameOwnerBots=${r.result.trustSameOwnerBots} ` +
     `grantDelegateBots=${r.result.grantDelegateBots.length > 0 ? r.result.grantDelegateBots.join('/') : 'none'} ` +
-    `scheduleCreateByTalkers=${r.result.scheduleCreateByTalkers}`,
+    `allowArbitraryMention=${r.result.allowArbitraryMention} ` +
+    `scheduleCreateByTalkers=${r.result.scheduleCreateByTalkers} ` +
+    `autoApprovePermissionRequests=${r.result.autoApprovePermissionRequests}`,
   );
   return { ok: true, prefs: r.result };
 }
