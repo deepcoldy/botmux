@@ -673,29 +673,45 @@ export function recoverCursorAllocatedFollowUps(
   let offset = start;
   let next = 0;
   let collecting = cursor?.collecting === true;
+  let settledCount = 0;
+  let unfinishedUserOffset: number | undefined;
+  let blockedAt: number | undefined;
   for (const event of result.events) {
     if (event.kind === 'assistant_final') {
       if (collecting) {
         events.push(event);
         collecting = false;
+        settledCount = events.length;
+        unfinishedUserOffset = undefined;
       }
       continue;
     }
     if (event.kind !== 'user') continue;
+    const userOffset = Number(event.uuid.slice(identity.path.length + 1));
     const owner = pending[next];
     if (wasRetired(event.text)) {
-      if (collecting || events.length > 0 || pending.some(mark => mark.matches(event.text))) return undefined;
+      if (collecting || events.length > 0 || pending.some(mark => mark.matches(event.text))) {
+        blockedAt = unfinishedUserOffset ?? userOffset;
+        break;
+      }
       continue;
     }
-    const userOffset = Number(event.uuid.slice(identity.path.length + 1));
     if (!owner || owner.offsetAtMark === undefined || userOffset < owner.offsetAtMark || collecting
       || userOffset === owner.ambiguousTailOffset || !owner.matches(event.text)
-      || pending.some((mark, ordinal) => ordinal !== next && mark.matches(event.text))) return undefined;
+      || pending.some((mark, ordinal) => ordinal !== next && mark.matches(event.text))) {
+      blockedAt = unfinishedUserOffset ?? userOffset;
+      break;
+    }
     if (events.length === 0) offset = userOffset;
     event.verifiedCursorHcInput = true;
     events.push(event);
     collecting = true;
+    unfinishedUserOffset = userOffset;
     next++;
+  }
+  if (blockedAt !== undefined) {
+    if (settledCount === 0) return undefined;
+    return { offset, snapshot: { events: events.slice(0, settledCount), newOffset: blockedAt, pendingTail: '' } };
   }
   if (events.length === 0) return undefined;
   return { offset, snapshot: { ...result, events } };

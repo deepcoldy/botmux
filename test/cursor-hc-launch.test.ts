@@ -414,6 +414,65 @@ describe('Cursor allocated hc launch binding', () => {
     expect(queue.drainEmittable()).toMatchObject([{ turnId: 'second', finalText: 'next queued reply' }]);
   });
 
+  it.each([false, true])('delivers settled replies around a stopped queued turn (split: %s)', split => {
+    const { tick, path, queue, scope, ingest, stop } = bindingFixture();
+    stop();
+    const history = row('user', 'First\n\nsecond') + row('assistant', 'Retired opening');
+    const activeUser = row('user', 'active prompt');
+    queue.mark('active', 'active prompt', Date.now(), 3, { jsonlPath: path, offsetAtMark: Buffer.byteLength(history) });
+    queue.confirmPendingTurn('active', undefined, 3);
+    writeFileSync(path, history + activeUser);
+    const started = tick()!;
+    queue.ingest(started.events);
+    expect(queue.peek()).toMatchObject([{ turnId: 'active', started: true, exactUserInputMatch: true }]);
+    let offset = started.newOffset;
+    const poll = () => {
+      scope.codexBridgeOffset = offset;
+      const result = ingest(path, offset);
+      offset = result.newOffset;
+      queue.ingest(result.events);
+      return queue.drainEmittable().map(turn => [turn.turnId, turn.finalText]);
+    };
+    const frontier = { jsonlPath: path, offsetAtMark: offset };
+    queue.mark('stopped', 'stopped prompt', Date.now(), 4, frontier);
+    queue.confirmPendingTurn('stopped', undefined, 4);
+    scope.currentBotmuxTurnId = 'stopped';
+    scope.currentBotmuxDispatchAttempt = 4;
+    stop();
+    queue.mark('next', 'next prompt', Date.now(), 5, frontier);
+    queue.confirmPendingTurn('next', undefined, 5);
+    const complete = history + activeUser + row('assistant', 'active reply');
+    const suffix = row('user', 'stopped prompt') + row('assistant', 'late stopped reply')
+      + row('user', 'next prompt') + row('assistant', 'next reply');
+    writeFileSync(path, complete + (split ? '' : suffix));
+    const replies = poll();
+    if (split) writeFileSync(path, complete + suffix);
+    replies.push(...poll(), ...poll());
+    expect(replies).toEqual([['active', 'active reply'], ['next', 'next reply']]);
+    expect(queue.peek()).toEqual([]);
+  });
+
+  it('does not advance past an unverified suffix after an owned reply', () => {
+    const { path, input } = transcriptFixture();
+    const history = row('user', 'First\n\nsecond') + row('assistant', 'old reply');
+    const activeUser = row('user', 'active prompt');
+    const completed = history + activeUser + row('assistant', 'active reply');
+    const next = row('user', 'next prompt');
+    writeFileSync(path, completed + next + row('user', 'unrelated prompt'));
+    const identity = confirmCursorAllocatedTranscript(input)!;
+    const pending = [{ offsetAtMark: Buffer.byteLength(history), matches: (text: string) => text === 'next prompt' }];
+    const result = recoverCursorAllocatedFollowUps(identity, pending, () => false, {
+      offset: Buffer.byteLength(history + activeUser), collecting: true,
+    });
+    expect(result?.snapshot).toMatchObject({
+      events: [expect.objectContaining({ kind: 'assistant_final', text: 'active reply' })],
+      newOffset: Buffer.byteLength(completed),
+    });
+    expect(recoverCursorAllocatedFollowUps(identity, pending, () => false, {
+      offset: Buffer.byteLength(completed), collecting: false,
+    })).toBeUndefined();
+  });
+
   it('does not guess which post-write user record owns the follow-up', () => {
     const { tick, path, persist, queue, stop } = bindingFixture();
     stop();
