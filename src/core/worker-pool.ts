@@ -16354,28 +16354,27 @@ function promptInjectionUpdater(appId: string): SessionPromptInjectionUpdater {
       const worker = ds.worker;
       const generation = ds.workerGeneration;
       const observed = !!(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode);
+      // Cross-tick retirement barrier: a previous tick's killWorker may have
+      // detached the live slot while the old generation's exit is not proven.
+      // The generation-keyed close fence persists until that worker exits;
+      // block the replacement fork on every tick rather than bypassing the
+      // barrier once ds.worker is null.
+      if (!await awaitCloseFenceBarrier(ds.session.sessionId, generation, WORKER_SIGKILL_BACKSTOP_MS + 1000)) {
+        return false;
+      }
       if (worker && !worker.killed) {
         if (!canSafelyReplaceIdleWorker(ds, undefined, true)) return false;
         if (observed || !isSuspendableBackendType(ds.initConfig?.backendType)) {
-          const retiringWorker = worker;
           killWorker(ds);
           ds.session.suspendedColdResume = true;
           sessionStore.updateSession(ds.session);
-          // killWorker sends {type:'close'} and arms the SIGTERM/SIGKILL
-          // backstop but detaches ds.worker immediately. For a local PTY
-          // generation the old worker owns the terminal/CLI process: wait for
-          // its exit before forking the replacement so two CLI generations
-          // never overlap on the same terminal. The wait is bounded just past
-          // the SIGTERM backstop; on timeout we proceed anyway because the
-          // armed backstop still reaps the old generation.
-          if (retiringWorker && !retiringWorker.killed) {
-            // Bound past the SIGTERM (2s) -> SIGKILL (7s) backstop escalation
-            // so the old generation is reaped before the cap is reached; the
-            // wait resolves early on the worker's own exit event.
-            await waitForWorkerExit(
-              retiringWorker as unknown as ChildProcess,
-              WORKER_SIGKILL_BACKSTOP_MS + 1000,
-            );
+          // killWorker armed the generation-keyed close fence (resolved on the
+          // old worker's exit, deleted on settlement). Wait for that precise
+          // generation before commit/fork. On timeout return false without
+          // forking; the fence stays registered and the next tick's
+          // top-of-coldUpdate barrier keeps blocking on the same fence.
+          if (!await awaitCloseFenceBarrier(ds.session.sessionId, generation, WORKER_SIGKILL_BACKSTOP_MS + 1000)) {
+            return false;
           }
         } else if (!await suspendWorkerAsync(ds, 'prompt_injection_update', () =>
           owns() && ds.workerGeneration === generation && (ds.worker === worker || !ds.worker))) return false;
@@ -16581,6 +16580,31 @@ function closeFenceKey(sessionId: string, workerGeneration: number): string {
 function closeFenceFor(sessionId: string, workerGeneration: number | undefined): Promise<void> | undefined {
   if (workerGeneration === undefined) return undefined;
   return closeFences.get(closeFenceKey(sessionId, workerGeneration))?.promise;
+}
+
+/**
+ * Wait for the generation-keyed close fence of a retiring worker. Returns
+ * true when there is no fence (nothing to wait for) or it has settled (the
+ * old generation's exit was observed); false when the bound elapsed while the
+ * fence is still pending. The fence itself stays registered until exit, so a
+ * caller that gets false must NOT fork: the next reconciler tick re-checks
+ * the same fence through this helper.
+ */
+async function awaitCloseFenceBarrier(
+  sessionId: string,
+  workerGeneration: number | undefined,
+  timeoutMs: number,
+): Promise<boolean> {
+  const fencePromise = closeFenceFor(sessionId, workerGeneration);
+  if (!fencePromise) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>(resolve => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+    timer?.unref?.();
+  });
+  const settled = await Promise.race([fencePromise.then(() => true), timeout]);
+  if (timer) clearTimeout(timer);
+  return settled;
 }
 
 function armCloseFence(ds: DaemonSession, worker: ChildProcess): Promise<void> {

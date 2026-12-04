@@ -36,8 +36,13 @@ export function SessionPromptInjectionBulk(props: { bots: { larkAppId: string; b
           const response = await sendJson('GET', `/api/session-prompt-injection?botIds=${encodeURIComponent(statusBotIds.join(','))}`);
           if (generation !== request.current) return;
           if (!response.ok) throw new Error(`http_${response.status}`);
+          const pollResults = response.body.results as Result[];
+          // The dashboard fan-out answers HTTP 200 with per-bot failures
+          // (e.g. a daemon briefly unavailable); treat that as a transient
+          // read failure so the poll retries with backoff instead of freezing.
+          if (pollResults.some(result => result.ok === false)) throw new Error('fanout_unavailable');
           pollErrors.current = 0;
-          const next = (response.body.results as Result[]).map(result => {
+          const next = pollResults.map(result => {
             const submitted = first.find(prior => prior.botId === result.botId);
             if (submitted && !submitted.ok) return submitted;
             return { ...result, items: [...(submitted?.items?.filter(item => item.status === 'unsupported') ?? []),

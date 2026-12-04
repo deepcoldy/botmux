@@ -287,5 +287,33 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       expect(transport.spawn).toHaveBeenCalledTimes(1);
       expect(store.getSessionFresh(f.row.sessionId)?.promptInjectionUpdate).toMatchObject({ state: 'applied', resume: false });
     });
+
+    it('keeps the retirement barrier across reconciler ticks until the old PTY worker exits', async () => {
+      const f = fixture();
+      f.ds.initConfig = { ...f.ds.initConfig!, backendType: 'pty' };
+      f.row.backendType = 'pty';
+      store.updateSession(f.row);
+      const old = f.ds.worker!;
+
+      await pool.updateExistingSessionPromptInjection(appId, 'none');
+      // Drive into the kill branch and park on the close-fence barrier.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(old.send).toHaveBeenCalledWith({ type: 'close' });
+      expect(transport.spawn).toHaveBeenCalledTimes(0);
+
+      // Advance past the 2s SIGTERM / 7s SIGKILL backstops and the 8s barrier
+      // cap without an exit event (the fake kill mocks do not emit exit).
+      await vi.advanceTimersByTimeAsync(9000);
+      // The generation fence must keep blocking replacement across later ticks.
+      await tick();
+      await tick();
+      expect(transport.spawn).toHaveBeenCalledTimes(0);
+
+      // Exit proof for the precise old generation releases the shared fence.
+      old.emit('exit', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
+    });
   });
 });
