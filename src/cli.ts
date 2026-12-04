@@ -8065,14 +8065,32 @@ async function cmdChat(argv: string[]): Promise<void> {
       ? process.env.BOTMUX_TURN_ID
       : resolveSessionContext(resolveDataDir(), sid)?.turnId;
     if (!turnId) throw new Error('chat_turn_unavailable');
-    const { SESSION_CHAT_TOOLS_ROUTE } = await import('./core/session-chat-tools.js');
-    const response = await postCurrentSessionDaemonRoute({
-      path: SESSION_CHAT_TOOLS_ROUTE, sessionId: sid, larkAppId,
-      body: { ...input, turnId }, signal: AbortSignal.timeout(60_000),
-    });
-    const body = await response.json() as { ok?: boolean; error?: string };
-    console.log(JSON.stringify(body));
-    if (!response.ok || !body.ok) process.exitCode = 1;
+    const {
+      SESSION_CHAT_TOOLS_ROUTE, SESSION_CHAT_CREATE_OUTCOME_UNKNOWN, isSessionChatId, isUnconfirmedSessionChatCreateError,
+    } = await import('./core/session-chat-tools.js');
+    const deadline = AbortSignal.timeout(60_000);
+    let response: Response | undefined;
+    try {
+      response = await postCurrentSessionDaemonRoute({
+        path: SESSION_CHAT_TOOLS_ROUTE, sessionId: sid, larkAppId,
+        body: { ...input, turnId }, signal: deadline,
+      });
+      const body = await response.json() as { ok?: boolean; chatId?: string; error?: string };
+      if (input.action === 'create' && (response.ok || response.status >= 500)
+        && !(body?.ok === true && isSessionChatId(body.chatId))
+        && !(body?.ok === false && typeof body.error === 'string')) {
+        throw new Error(SESSION_CHAT_CREATE_OUTCOME_UNKNOWN);
+      }
+      console.log(JSON.stringify(body));
+      if (!response.ok || !body.ok) process.exitCode = 1;
+    } catch (error) {
+      const unconfirmed = response
+        ? response.ok || response.status >= 500
+        : deadline.aborted || isUnconfirmedSessionChatCreateError(error);
+      if (input.action !== 'create' || !unconfirmed) throw error;
+      console.log(JSON.stringify({ ok: false, error: SESSION_CHAT_CREATE_OUTCOME_UNKNOWN }));
+      process.exitCode = 1;
+    }
     return;
   }
   if (sub !== 'rename') {

@@ -12059,7 +12059,7 @@ ipcRoute('POST', SESSION_CHAT_TOOLS_ROUTE, async (req, res) => {
     ? sessionChatAuthority(appId, { chatId: ds.chatId, chatType: ds.chatType }, caller?.requestUserUnionId)
     : undefined;
   const { listChatUserMembers, resolveAllowedUsersWithMap } = await import('./im/lark/client.js');
-  const { createChat } = await import('./services/groups-store.js');
+  const { createChatWithUuid } = await import('./services/groups-store.js');
   try {
     const result = await handleSessionChatTool(body, ctx, {
       route: {
@@ -12073,7 +12073,7 @@ ipcRoute('POST', SESSION_CHAT_TOOLS_ROUTE, async (req, res) => {
       canTalkInNewChat: openId => authority!.canTalkInNewChat(openId),
       resolveMembers: async ids => (await resolveAllowedUsersWithMap(appId!, ids)).map,
       listMembers: id => listChatUserMembers(appId!, id),
-      create: input => createChat(appId!, { ...input, botIds: [] }),
+      create: input => createChatWithUuid(appId!, { ...input, botIds: [] }),
       audit: line => logger.info(`[session-chat] ${line}`),
     });
     return jsonRes(res, result.status, result.body);
