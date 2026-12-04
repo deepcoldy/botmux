@@ -219,6 +219,41 @@ describe('bot workspace AGENTS.md', () => {
     expect(readFileSync(file, 'utf8')).toBe('human edit after save');
   });
 
+  it('R4: max-size BOM-migration save retries idempotently without a re-derived size rejection', () => {
+    // Draft is exactly MAX UTF-8 bytes: one leading U+FEFF (3 bytes) plus
+    // MAX-3 ASCII bytes. The first write stores exactly 256 KiB with a leading
+    // BOM; on retry the re-derived target adds another BOM (262147 bytes), so
+    // the size guard must not run before the expectedContent idempotency match.
+    const { file, config } = workspace();
+    writeFileSync(file, '# rules\n'); // existing no-BOM file
+    const snap = readWorkspaceAgents(config);
+    const draft = '\uFEFF' + 'a'.repeat(MAX_WORKSPACE_AGENTS_BYTES - 3);
+    expect(Buffer.byteLength(draft, 'utf8')).toBe(MAX_WORKSPACE_AGENTS_BYTES);
+    const expectedContent = workspaceAgentsSaveContent(snap.content, draft);
+    expect(Buffer.byteLength(expectedContent, 'utf8')).toBe(MAX_WORKSPACE_AGENTS_BYTES);
+    const edit = { ...snap, content: draft, expectedContent };
+    const first = saveWorkspaceAgents(() => config, edit);
+    expect(Buffer.byteLength(first.content, 'utf8')).toBe(MAX_WORKSPACE_AGENTS_BYTES);
+    const inodeAfterFirst = statSync(file).ino;
+    const retry = saveWorkspaceAgents(() => config, edit);
+    expect(retry.content).toBe(first.content);
+    expect(statSync(file).ino).toBe(inodeAfterFirst);
+    expect(readFileSync(file).length).toBe(MAX_WORKSPACE_AGENTS_BYTES);
+  });
+
+  it('R4: max-size BOM-leading create retries idempotently', () => {
+    const { file, config } = workspace();
+    const snap = readWorkspaceAgents(config); // file does not exist yet
+    const draft = '\uFEFF' + 'a'.repeat(MAX_WORKSPACE_AGENTS_BYTES - 3);
+    const expectedContent = workspaceAgentsSaveContent(snap.content, draft);
+    const edit = { ...snap, content: draft, expectedContent };
+    const first = saveWorkspaceAgents(() => config, edit);
+    expect(first.exists).toBe(true);
+    const retry = saveWorkspaceAgents(() => config, edit);
+    expect(retry.content).toBe(first.content);
+    expect(readFileSync(file).length).toBe(MAX_WORKSPACE_AGENTS_BYTES);
+  });
+
   it('does not confirm another editor\'s post-write replacement as the submitted content', async () => {
     vi.useFakeTimers();
     try {

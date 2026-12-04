@@ -144,7 +144,6 @@ export function saveWorkspaceAgents(getConfig: () => WorkspaceConfig, edit: Work
     if (current.directoryRevision !== edit.directoryRevision) throw new WorkspaceAgentsError('workspace_changed', 409);
     // Keep an existing CRLF convention when a browser textarea normalizes it.
     const content = workspaceAgentsSaveContent(before?.content ?? null, edit.content);
-    if (Buffer.byteLength(content, 'utf8') > MAX_WORKSPACE_AGENTS_BYTES) throw new WorkspaceAgentsError('agents_too_large', 413);
     const verifiedSnapshot = (expected: string = content) => {
       if (directoryFor(getConfig()) !== path || inode(lstatSync(path)) !== inode(directory)) throw new WorkspaceAgentsError('workspace_changed', 409);
       const after = readLeaf(leaf);
@@ -162,6 +161,12 @@ export function saveWorkspaceAgents(getConfig: () => WorkspaceConfig, edit: Work
       if (before?.content === retryTarget) { confirmDurable(leaf, path, directory, fd); return verifiedSnapshot(retryTarget); }
       throw new WorkspaceAgentsError('agents_changed', 409);
     }
+    // The size guard belongs to the revision-matched first-write/no-op paths:
+    // those write `content`. The stale retry above never writes the re-derived
+    // `content`; gating on its size here would reject a legal max-size BOM
+    // migration retry, where re-derivation from the now-BOM-leading current file
+    // adds a BOM the first write already accounted for.
+    if (Buffer.byteLength(content, 'utf8') > MAX_WORKSPACE_AGENTS_BYTES) throw new WorkspaceAgentsError('agents_too_large', 413);
     if (before?.content === content) { confirmDurable(leaf, path, directory, fd); return verifiedSnapshot(); }
     const options = { mode: before?.mode ?? 0o644, durable: true, followTargetSymlink: false };
     if (fd !== undefined) atomicWriteFileAtSync(fd, 'AGENTS.md', content, options);

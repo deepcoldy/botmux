@@ -20,7 +20,7 @@
 
 `GET /api/bots/:appId/workspace-agents` 返回 `{ok,path,directoryRevision,revision,exists,content,maxBytes}`。
 
-`PUT /api/bots/:appId/workspace-agents` 仅接受 `{directoryRevision,revision,content}`；拒绝附加路径或其它字段。
+`PUT /api/bots/:appId/workspace-agents` 接受 `{directoryRevision,revision,content,expectedContent?}`；拒绝附加路径或其它字段。`expectedContent` 是前端按请求所基于的旧快照、经共享 BOM/CRLF 格式函数算出的最终正文，仅用于 stale-revision（丢响应重试）分支把当前文件与首次写入结果做只读幂等核对；正常首次写路径仍由服务端在锁内重读旧文件后自行推导正文，不采信该字段。256 KiB 上限检查只作用于 revision 匹配的写入/无操作路径，stale 重试先完成 `expectedContent` 匹配与持久化确认。
 
 路径只来自实时重读的 Bot 配置：defaultWorkingDir 优先，其次启用的 defaultOncall.workingDir；两者没有时只接受唯一配置候选目录。多候选提示先配置默认目录，无配置不猜测宿主 HOME，不创建目录。
 
