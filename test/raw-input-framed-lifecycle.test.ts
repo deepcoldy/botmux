@@ -91,6 +91,28 @@ describe('runStartupCommands — framed dirty submit fences the generation', () 
 });
 
 describe('deliverRawInput — framed dirty submit fences before any further dispatch', () => {
+  it('returns an already-dequeued raw command to the head while runtime authorization is pending', async () => {
+    const msg = { content: '/goal hi', turnId: 'first', followUpContent: 'follow-up' };
+    const next = { content: '/help', turnId: 'second' };
+    const queued = [next];
+    const writer = vi.fn();
+    const scope: Record<string, unknown> = {
+      workerSessionEventScope: { currentBinding: () => ({ authorizationPending: true }) },
+      freshnessInputQueue: { prependRaw: (item: any) => queued.unshift(item), enqueueRaw: (item: any) => queued.push(item) },
+      sendRawCommandLineWithRecoveryFence: writer,
+      log: vi.fn(),
+      backend: {}, lastInitConfig: { adoptMode: false },
+      activeTurnAuthority: { inheritOrStartControl: () => true },
+      setCaptureIdentity: vi.fn(), markTurnExecutionStart: vi.fn(), stampMojoTurnMark: vi.fn(),
+      writeCliPidMarker: vi.fn(), publishSandboxRelayCapability: vi.fn(), markNewTurn: vi.fn(),
+      usageLimitTracker: { beginTurn: vi.fn() }, finalizeRawCommandDelivery: vi.fn(), flushPending: vi.fn(),
+    };
+    const deliver = loadWorkerFunction<(msg: unknown, requeueAtHead?: boolean) => Promise<void>>('deliverRawInput', scope);
+    await deliver(msg, true);
+    expect(queued).toEqual([msg, next]);
+    expect(writer).not.toHaveBeenCalled();
+  });
+
   it('calls sendFatalWorkerErrorAndExit and stops dispatch before further scheduling', async () => {
     // sendFatalWorkerErrorAndExit ends with process.exit in production; it
     // never returns. Simulate that so code after it cannot run.

@@ -3,11 +3,11 @@ import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLock, withFileLockSync } from '../utils/file-lock.js';
-import { OncallGroupStore, type OncallGroupSource } from './oncall-group-store.js';
-import { loadOncallGroupTarget } from './oncall-group-client.js';
+import { oncallSourceEnabled, OncallGroupStore, sourceGroupChatId, type OncallGroupSource } from './oncall-group-store.js';
+import { resolveOncallGroupTarget, sameOncallGroupTarget } from './oncall-group-client.js';
 import type { NativeOncallResultQuery, NativeOncallScan, OncallChoices } from './oncall-platform.js';
-import { nativeFormPolicyFingerprint, oncallGroupEnabled, type OncallForwardMode, type OncallGroupPolicy } from './oncall-group-policy.js';
-import type { OncallTextField } from './oncall-custom-form.js';
+import { nativeFormPolicyMatches, type OncallForwardMode, type OncallGroupPolicy } from './oncall-group-policy.js';
+import type { OncallCardField } from './oncall-custom-form.js';
 
 const FORM_LIFETIME_MS = 24 * 60 * 60_000;
 
@@ -36,6 +36,8 @@ function normalizeNativeSubmission(draft: any): void {
 export interface OncallFormDraft {
   id: string;
   version: number;
+  /** Bumped only when the custom form field structure changes so priority edits keep user input. */
+  formVersion?: number;
   appId: string;
   ownerOpenId: string;
   source: OncallGroupSource;
@@ -47,7 +49,15 @@ export interface OncallFormDraft {
   /** Prepared before publication, so custom-form confirmation opens the sidebar directly. */
   nativeFormLink?: string;
   /** Published field definition, scoped to this draft and version. */
-  botmuxFields?: OncallTextField[];
+  botmuxFields?: OncallCardField[];
+  /** In-flight submission attempt owning the disabled submitting state on this card. */
+  submittingAttemptId?: string;
+  /** Confirmed creation failure message shown inline on the preserved card. */
+  submitError?: string;
+  /** User-entered Botmux form values retained across submitting/failure renders; cleared on close or field change. */
+  formValues?: Record<string, string>;
+  /** Explains why a preferred card form needs the native sidebar. */
+  nativeFormReason?: string;
   /** Every published selection is retained until the card is retired. */
   nativeSubmission?: OncallNativeSubmission;
   oncallUsername?: string;
@@ -56,6 +66,7 @@ export interface OncallFormDraft {
   /** Read-only native form entry messages are excluded from conversation handoff. */
   nativeMessageIds?: string[];
   targetFingerprint?: string;
+  /** Legacy persisted drafts may carry 'private'; all newly created drafts use 'thread'. */
   visibility?: 'private' | 'thread';
   publishStartedAtMs?: number;
   messageId?: string;
@@ -88,6 +99,7 @@ export class OncallFormStore {
         ?? this.read<{ id: string }>(this.file('index', input.appId, input.source.sessionId ?? input.source.questionId, input.ownerOpenId))?.id;
       const previous = id ? this.read<OncallFormDraft>(this.file(input.appId, id)) : undefined;
       if (previous && previous.source.chatId === input.source.chatId && previous.source.questionId === input.source.questionId
+        && previous.visibility !== 'private'
         && !previous.closed && Date.now() - previous.createdAtMs < FORM_LIFETIME_MS) return previous;
       const draft: OncallFormDraft = { ...input, id: randomUUID(), version: 0, createdAtMs: Date.now() };
       this.write(this.file(input.appId, draft.id), draft);
@@ -98,18 +110,37 @@ export class OncallFormStore {
   /** An issued capability stays bound to its original selection while the card is active. */
   readNativeSidebarLink(appId: string, id: string, token: string, readPolicy: (appId: string) => OncallGroupPolicy | undefined): string | undefined {
     const draft = this.read<OncallFormDraft>(this.file(appId, id));
-    if (!draft || draft.appId !== appId || draft.id !== id || draft.closed
+    if (!draft || draft.closed) return;
+    return this.activeSidebarAttempt(draft, appId, id, token, readPolicy)?.sidebarLink?.href;
+  }
+  private activeSidebarAttempt(draft: OncallFormDraft, appId: string, id: string, token: string,
+    readPolicy: (appId: string) => OncallGroupPolicy | undefined): OncallNativeSubmissionAttempt | undefined {
+    if (draft.appId !== appId || draft.id !== id || draft.nativeSubmission?.completed
       || Date.now() - draft.createdAtMs >= FORM_LIFETIME_MS) return;
     const attempt = draft.nativeSubmission?.attempts.find(item => item.sidebarLink?.token === token);
     if (!attempt?.sidebarLink) return;
     try {
       const policy = readPolicy(appId);
-      if (!oncallGroupEnabled(policy, draft.source.chatId) || nativeFormPolicyFingerprint(policy) !== attempt.policyFingerprint
-        || JSON.stringify(loadOncallGroupTarget(this.dataDir, appId)) !== draft.targetFingerprint) return;
+      const groupChatId = sourceGroupChatId(draft.source);
+      if (!oncallSourceEnabled(policy, draft.source) || !nativeFormPolicyMatches(policy, attempt.policyFingerprint, groupChatId)
+        || !sameOncallGroupTarget(resolveOncallGroupTarget(this.dataDir, appId, policy, groupChatId), draft.targetFingerprint)) return;
       const request = new OncallGroupStore(this.dataDir).getRequest(draft.source);
       if (request && request.status !== 'failed') return;
-      return attempt.sidebarLink.href;
+      return attempt;
     } catch { return; }
+  }
+  async recordSidebarReceipt(appId: string, id: string, token: string, receipt: { flowId: string; openChatId: string },
+    readPolicy: (appId: string) => OncallGroupPolicy | undefined): Promise<boolean> {
+    const draft = this.read<OncallFormDraft>(this.file(appId, id));
+    if (!draft || !this.activeSidebarAttempt(draft, appId, id, token, readPolicy)) return false;
+    return this.use(appId, id, draft.ownerOpenId, async current => {
+      const attempt = this.activeSidebarAttempt(current, appId, id, token, readPolicy);
+      if (!attempt?.hostedSourceLocation) return false;
+      // A client hint is replaceable. Only the later platform read can bind
+      // a group, so a malformed or out-of-date hint cannot lock the form.
+      attempt.receipt = receipt;
+      return true;
+    }, { allowClosed: true });
   }
   publishedMessageIds(source: OncallGroupSource): Set<string> {
     let files: string[];
@@ -143,8 +174,11 @@ export class OncallFormStore {
       const draft = this.read<OncallFormDraft>(file);
       if (!draft || draft.appId !== appId || draft.ownerOpenId !== owner || (draft.closed && !options.allowClosed)
         || (!options.allowExpired && Date.now() - draft.createdAtMs > FORM_LIFETIME_MS)) throw new Error('此表单已失效或不属于当前用户');
-      try { return await operation(draft, () => this.write(file, draft)); }
-      finally { this.write(file, draft); }
+      const before = JSON.stringify(draft);
+      let persisted = false;
+      const persist = () => { persisted = true; this.write(file, draft); };
+      try { return await operation(draft, persist); }
+      finally { if (persisted || JSON.stringify(draft) !== before) this.write(file, draft); }
     }, { maxWaitMs: 30_000 });
   }
 }

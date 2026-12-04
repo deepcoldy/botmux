@@ -23,6 +23,7 @@ import { withFileLockSync } from '../utils/file-lock.js';
 import { fsyncDirectorySyncPortable } from '../utils/fs-durability.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import type { ScheduledTask, ParsedSchedule, ScheduleDeferredTargetState, ScheduleExecutionPosition, ScheduleNotifyEvent, ScheduleRunStats, ScheduledTaskDeferredContext, ScheduledTaskDeferredRun, ScheduleUntilDone } from '../types.js';
+import { normalizeMessageTrigger, normalizeMessageTriggerState } from '../core/schedule-message-trigger-shape.js';
 import { parseScheduleRunAsClaim } from '../core/schedule-run-as.js';
 import {
   absorbLegacyFailureStats,
@@ -622,6 +623,10 @@ function migrate(raw: any): ScheduledTask | null {
     // would mint a fresh run id and re-dispatch a target that already accepted
     // its turn. normalizeDeferredRun drops malformed rows to a plain retry.
     deferredRun: normalizeDeferredRun(raw.deferredRun),
+    // Rebuilt explicitly like the rest: a trigger dropped on reload would turn
+    // a message-fired task back into a plain timed one without telling anyone.
+    messageTrigger: normalizeMessageTrigger(raw.messageTrigger),
+    messageTriggerState: raw.messageTrigger ? normalizeMessageTriggerState(raw.messageTriggerState) : undefined,
   };
 }
 
@@ -697,6 +702,14 @@ export function __setScheduleStoreBeforeRenameTestHook(hook?: () => void): void 
     throw new Error('schedule-store persistence hook is test-only');
   }
   beforeRenameTestHook = hook;
+}
+
+/** Test isolation hook: clear in-memory file snapshots and bound scope. */
+export function __resetScheduleStoreForTest(): void {
+  fileStates.clear();
+  scopeAppId = null;
+  beforeRenameTestHook = undefined;
+  watcherStarted = false;
 }
 
 /**
@@ -1028,7 +1041,7 @@ export function updateTask(
   id: string,
   updates: Partial<Pick<ScheduledTask,
     'calendar' | 'calendarDayType' | 'lastCalendarCheck' | 'manualRunRequested' | 'enabled' | 'disabledReason' | 'lastRunAt' | 'nextRunAt' | 'lastStatus' | 'lastRunId' | 'lastError' | 'lastDeliveryError' | 'failureAlertSent' | 'repeat' | 'rootMessageId' | 'scope' | 'executionPosition' | 'topicTitle' | 'chatType' | 'deliver' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'silent' | 'workingDir' | 'followActive' | 'preconditionRef' | 'chatId' | 'model' | 'reasoningEffort'
-    | 'runStats' | 'untilDone' | 'notify' | 'deferredRun'
+    | 'runStats' | 'untilDone' | 'notify' | 'deferredRun' | 'messageTrigger' | 'messageTriggerState'
   >> & { chatIds?: readonly string[] | null },
   appId?: string,
 ): boolean {
@@ -1069,7 +1082,7 @@ export function updateTask(
 
 export type ScheduleRunClaimResult =
   | { ok: true; task: ScheduledTask }
-  | { ok: false; error: 'not_found' | 'already_running' };
+  | { ok: false; error: 'not_found' | 'already_running' | 'disabled' };
 
 /** Atomically claim a task for dispatch. The file lock makes this the single
  * admission point shared by natural ticks and Dashboard run-now requests. */
@@ -1077,6 +1090,7 @@ export function claimRun(
   id: string,
   claim: Pick<ScheduledTask, 'lastRunAt' | 'nextRunAt' | 'lastRunId'> & Partial<Pick<ScheduledTask, 'untilDone'>>,
   appId?: string,
+  options: { allowDisabled?: boolean } = {},
 ): ScheduleRunClaimResult {
   return mutateTasks<ScheduleRunClaimResult>(working => {
     const task = working.get(id);
@@ -1085,6 +1099,9 @@ export function claimRun(
       return { result: { ok: false, error: 'already_running' } as const, changed: false };
     }
     const manualRunRequested = task.manualRunRequested;
+    if (!task.enabled && !manualRunRequested && !options.allowDisabled) {
+      return { result: { ok: false, error: 'disabled' } as const, changed: false };
+    }
     delete task.manualRunRequested;
     Object.assign(task, claim, {
       lastStatus: 'running' as const,
@@ -1192,7 +1209,7 @@ export function markRun(
   error?: string,
   deliveryError?: string,
   runId?: string,
-  options: { settleParked?: boolean } = {},
+  options: { settleParked?: boolean; retainRepeatTerminal?: boolean } = {},
 ): { removedAfterTimes?: number; crossedFailureThreshold?: boolean; consecutiveFailures?: number } {
   let crossedFailureThreshold = false;
   let consecutiveFailures = 0;
@@ -1248,6 +1265,15 @@ export function markRun(
       task.repeat.completed = (task.repeat.completed ?? 0) + 1;
       const times = task.repeat.times;
       if (times !== null && times !== undefined && times > 0 && task.repeat.completed >= times) {
+        if (options.retainRepeatTerminal) {
+          // Durable coordination needs a restart-recoverable tombstone until the
+          // shared settlement is acknowledged. Non-gated legacy keeps deletion.
+          task.enabled = false;
+          task.disabledReason = 'once_completed';
+          task.nextRunAt = undefined;
+          working.set(id, task);
+          return { result: undefined, changed: true };
+        }
         working.delete(id);
         return { result: times, changed: true };
       }

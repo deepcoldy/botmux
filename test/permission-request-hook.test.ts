@@ -56,13 +56,13 @@ function decisionOf(stdout: string): { behavior: string; message?: string } {
 }
 
 describe('claude adapter — parsePermissionRequest', () => {
-  it('把 Bash 权限确认转成一问两选，正文带工具、说明和命令', () => {
+  it('把 Bash 权限确认转成一问三选，正文带工具、说明和命令', () => {
     const parsed = claudeCodeAdapter.parsePermissionRequest!(dangerousRmPayload);
     expect(parsed).not.toBeNull();
     const [q] = parsed!.questions;
     expect(parsed!.questions).toHaveLength(1);
     expect(q!.multiSelect).toBe(false);
-    expect(q!.options.map((o) => o.key)).toEqual(['allow', 'deny']);
+    expect(q!.options.map((o) => o.key)).toEqual(['allow', 'allow_always', 'deny']);
     expect(q!.prompt).toContain('工具：Bash');
     expect(q!.prompt).toContain('说明：Delete scratch screenshots');
     expect(q!.prompt).toContain('命令：rm -f $SCRATCH_DIR/*.png');
@@ -93,6 +93,18 @@ describe('runHook — PermissionRequest 裁决', () => {
     expect(bodies).toHaveLength(1);
     expect(bodies[0]!.sessionId).toBe('sess_perm_1');
     expect(bodies[0]!.originKind).toBe('hook');
+  });
+
+  it('点「允许，以后本 Bot 自动允许」（allow_always）→ allow directive（不带 message）', async () => {
+    const { stdout, bodies } = await run(answered([['allow_always']]));
+    expect(decisionOf(stdout)).toEqual({ behavior: 'allow' });
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('选 allow_always 但附带文字回复 → deny，并把原话带给模型', async () => {
+    const d = decisionOf((await run(answered([['allow_always']], '先别删'))).stdout);
+    expect(d.behavior).toBe('deny');
+    expect(d.message).toContain('先别删');
   });
 
   it('点「拒绝」→ deny，message 告诉模型别原样重试', async () => {

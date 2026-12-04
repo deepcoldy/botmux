@@ -5,6 +5,7 @@ import { useDashboardStore } from './react-hooks.js';
 import { ui } from './ui.js';
 import { parseWorkbenchHash, type WorkbenchSessionRow } from './agent-workbench-model.js';
 import { AgentWorkbenchDockView } from './agent-workbench-dock-view.js';
+import { useWorkbenchLinkedSession } from './agent-workbench-linked-session.js';
 
 function AgentWorkbenchDockRoutePage(): React.JSX.Element {
   const snapshot = useDashboardStore();
@@ -14,6 +15,8 @@ function AgentWorkbenchDockRoutePage(): React.JSX.Element {
     return () => window.clearInterval(timer);
   }, []);
   const route = parseWorkbenchHash(window.location.hash);
+  const initialSessionId = route?.surface === 'dock' ? route.sessionId : null;
+  const linkedSession = useWorkbenchLinkedSession(initialSessionId, snapshot);
   return (
     <AgentWorkbenchDockView
       sessions={[...snapshot.sessions.values()] as WorkbenchSessionRow[]}
@@ -21,7 +24,8 @@ function AgentWorkbenchDockRoutePage(): React.JSX.Element {
       authenticated={ui.workbenchAuthed}
       // 同完整工作台：常驻链接只对本机完整管理身份可见。
       manageAuthed={ui.authed}
-      initialSessionId={route?.surface === 'dock' ? route.sessionId : null}
+      initialSessionId={initialSessionId}
+      linkedSession={linkedSession}
       locale="zh-CN"
       now={now}
     />

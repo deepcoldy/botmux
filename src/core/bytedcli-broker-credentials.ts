@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants, existsSync, mkdtempSync, openSync, writeFileSync, closeSync, mkdirSync, rmSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { bytedcliHomeFor, bytedcliLoginFingerprint, parseEnvelope, serializedCredentialWork } from '../services/bytedcli-auth.js';
+import { bytedcliHomeFor, bytedcliAccountBindingFingerprint, parseEnvelope, serializedCredentialWork } from '../services/bytedcli-auth.js';
 import { cliAuthEpochAllows, readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
@@ -22,6 +22,8 @@ export interface BytedcliCredentialLease {
   readonly realm?: 'bytecloud' | 'gdpr';
   readonly jwt: string; readonly kind: 'machine' | 'actor'; readonly region: 'cn'; readonly expiresAt: number;
   readonly accountFingerprint: string; readonly source: 'machine' | 'local' | 'platform';
+  /** Obtained from official userinfo for this exact lease, never caller env. */
+  readonly accountUsername?: string;
   readonly stillCurrent: (signal?: AbortSignal) => Promise<BytedcliExecErrorCode | undefined>;
 }
 export interface BytedcliLeaseResolver {
@@ -131,7 +133,7 @@ export class BytedcliCredentialResolver implements BytedcliLeaseResolver {
         return undefined;
       };
       const code = await stillCurrent(); if (code) throw new BytedcliBrokerError(code);
-      return Object.freeze({ jwt: grant.jwt, kind: 'actor', region: 'cn', expiresAt, accountFingerprint: fingerprint, source: 'platform', stillCurrent });
+      return Object.freeze({ jwt: grant.jwt, kind: 'actor', region: 'cn', expiresAt, accountFingerprint: fingerprint, accountUsername: info.username, source: 'platform', stillCurrent });
     }
     const home = this.deps.localHome(actor.credentialOpenId);
     const frozenRequest = actor.source === 'auto' ? { ...request, recheck: async () => {
@@ -166,7 +168,7 @@ export class BytedcliCredentialResolver implements BytedcliLeaseResolver {
     const stillCurrent = (signal?: AbortSignal) => kind === 'machine'
       ? machineQueue(JSON.stringify([home, profile]), () => current(signal))
       : this.deps.localQueue(openId!, () => current(signal));
-    return Object.freeze({ jwt, kind, region: 'cn', expiresAt, accountFingerprint: fingerprint,
+    return Object.freeze({ jwt, kind, region: 'cn', expiresAt, accountFingerprint: fingerprint, accountUsername: info.username,
       source: kind === 'machine' ? 'machine' : 'local', stillCurrent });
   }
 }
@@ -213,7 +215,7 @@ export async function createBytedcliHostCredentialResolver(options: BytedcliHost
       if (envelope?.status !== 'success' || typeof data?.authenticated !== 'boolean' || data.auth_as === 'app' || auth?.authType === 'app') {
         throw new BytedcliBrokerError('executor_unavailable');
       }
-      return { authenticated: data.authenticated, loginFingerprint: bytedcliLoginFingerprint(data, auth) };
+      return { authenticated: data.authenticated, loginFingerprint: bytedcliAccountBindingFingerprint(data, auth) };
     },
     mint: async ({ home, profile, signal }) => (await sdk(['auth', 'get-bytecloud-jwt-token'], signal, home, profile)).trim() || undefined,
     userinfo: async (jwt, signal) => {

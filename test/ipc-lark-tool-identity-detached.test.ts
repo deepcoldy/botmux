@@ -155,7 +155,7 @@ describe.skipIf(process.platform !== 'linux')('detached scheduled user credentia
       expect(result.body).toMatchObject({ issuer: 'machine', credential: 'refreshed-machine-fixture' });
     });
 
-    it.each(['headless-stored', 'withhold-stored', 'protected-stored', 'headless-active', 'foreign-active'])(
+    it.each(['headless-stored', 'withhold-stored', 'headless-active', 'foreign-active'])(
       'refuses a machine token after the detached session changes during refresh (%s)', async change => {
         let enter!: () => void;
         let release!: () => void;
@@ -172,7 +172,6 @@ describe.skipIf(process.platform !== 'linux')('detached scheduled user credentia
         vi.setSystemTime(Date.now() + 1000);
         if (change === 'headless-stored') session.headless = { id: headlessId, source: 'cli' };
         if (change === 'withhold-stored') session.sandboxWithholdBotSecret = true;
-        if (change === 'protected-stored') session.protectedResults = true;
         if (change === 'headless-active') ds = { session: { ...session, headless: { id: headlessId, source: 'cli' } },
           larkAppId: app, chatId: 'oc_bg', workerGeneration: 2, reportedIdentityModel: { model: 'proven' } };
         if (change === 'foreign-active') ds = { session: { ...session, sessionId: 'different-session' },
@@ -184,6 +183,15 @@ describe.skipIf(process.platform !== 'linux')('detached scheduled user credentia
         expect(JSON.stringify(result.body)).not.toContain('machine-access-fixture');
       },
     );
+    it('preserves the detached machine credential when only result protection changes during refresh', async () => {
+      vi.spyOn(machineProbe, 'verifyMachineLarkUser').mockImplementation(async () => {
+        fixture.token.expiresAt = Date.now() + 3_600_000; fixture.writeToken();
+        session.protectedResults = true;
+      });
+      const result = await requestFromRegisteredRoot({ mode: 'user', machineCredential: true });
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({ issuer: 'machine', credential: 'machine-access-fixture' });
+    });
   });
 
   it('allows an unchanged detached target after provider resolution', async () => {

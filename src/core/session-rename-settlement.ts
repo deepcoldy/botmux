@@ -18,13 +18,16 @@ import type { SessionRenameSurface } from '../adapters/cli/types.js';
  *   nothing about this CURRENT input owner, so keep holding during the bounded
  *   confirmation window.
  * - `blocked`: a dialog, confirmation, non-empty draft or paste chip explicitly
- *   owns the input focus. It never fails open, even at the hard cap.
+ *   owns the input focus. It never fails open, even at the hard cap. A
+ *   persistent-reattach caller may instead replace the blocked CLI once, which
+ *   clears the stale surface without typing into it.
  * - A durable record for this exact native thread and title proves this rename
  *   left the composer. It may release an empty (`settled`) or unrecognised
  *   (`unknown`) surface — the latter keeps working across footer redesigns.
  * - At the worker's hard cap, `occupied` and `unknown` may return to the normal
- *   delivery pipeline without forging readiness. `unsubmitted` and `blocked`
- *   stay held and never receive another automatic Enter.
+ *   delivery pipeline without forging readiness. `unsubmitted` never receives
+ *   another automatic Enter; `blocked` never fails open, but a reattach caller
+ *   may replace the CLI instead of typing into it.
  * - An empty composer alone proves nothing: it is also the pre-rename screen
  *   while a stalled TUI has not read the command. Arbitrary terminal output
  *   cannot fill that gap; nor can an ambiguous write failure.
@@ -72,7 +75,10 @@ export function decideSessionRenameSettlement(state: {
 /** Missing a rename receipt must never authorize typing into the old CLI.
  * A private, positively idle CLI can instead be replaced, preserving its
  * native conversation and all inputs that have not yet been submitted.
- * Unknown/occupied surfaces still require the existing manual recovery. */
+ * Unknown/occupied surfaces still require the existing manual recovery.
+ * `allowBlocked` is limited to a blocked surface inherited from persistent
+ * reattach: its stale dialog/draft cannot be confirmed, and replacing the
+ * exact owned CLI clears it without pasting queued input into that surface. */
 export function shouldRecoverUnconfirmedSessionRename(state: {
   surface: SessionRenameSurface | undefined;
   elapsedMs: number;
@@ -80,8 +86,9 @@ export function shouldRecoverUnconfirmedSessionRename(state: {
   hasQueuedInput: boolean;
   alreadyRecovered: boolean;
   mayRestart: boolean;
+  allowBlocked?: boolean;
 }): boolean {
-  return state.surface === 'settled'
+  return (state.surface === 'settled' || (state.allowBlocked === true && state.surface === 'blocked'))
     && state.elapsedMs >= state.timeoutMs
     && state.hasQueuedInput
     && !state.alreadyRecovered
