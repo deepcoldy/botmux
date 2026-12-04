@@ -260,6 +260,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('session-owner-reminder'),
   // Long-running native turns: independent first-reminder and repeat intervals.
   putBotConfig('long-task-reminder'),
+  // sessionTag is deliberately Dashboard-only; the daemon validates commands.
+  putBotConfig('session-tag'),
   // 成员授权 / 黑名单 / 整群授权：管理写路径，不在 PUBLIC_READ_PATHS，非 manager 已在
   // resolveDashboardRequestGate 被 deny401。
   {

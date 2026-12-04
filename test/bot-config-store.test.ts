@@ -908,6 +908,9 @@ describe('bot-config store', () => {
     expect(keys).toContain('showReplyTiming');
     expect(keys).toContain('cardActionAckTimeoutMs');
     expect(keys).toContain('herdr');
+    // Executable sessionTag paths and their switch are Dashboard/bots.json only.
+    expect(keys).not.toContain('sessionTag');
+    expect(store.findConfigField('sessionTag')).toBeUndefined();
   });
 
   it('strictly normalizes the herdr JSON field and clears an empty block', async () => {

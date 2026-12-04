@@ -23,6 +23,7 @@ import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
 import { withFileLockSync } from '../src/utils/file-lock.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { buildSessionChildEnv } from '../src/core/env-policy.js';
+import { applySessionTagPathEnv } from '../src/core/session-tag-env.js';
 import { applyTraexRuntimeOwnershipEnv } from '../src/services/traex-runtime-gate.js';
 import { protectedHttpEgressPolicyDigest } from '../src/core/protected-http-egress.js';
 import {
@@ -531,6 +532,7 @@ describe('worker protected egress observability', () => {
       traexLaunchHelperPath: undefined,
       traexSpawnLeaseContext: undefined,
       applyTraexRuntimeOwnershipEnv,
+      applySessionTagPathEnv,
     });
     expect(env.MIX_AUTH_TOKEN).toBe('local-business-fixture');
     for (const key of ['BOTMUX_PROTECTED_EGRESS_SOCKET', 'BOTMUX_PROTECTED_EGRESS_PROTOCOL', 'BOTMUX_PROTECTED_EGRESS_REQUIRED']) {

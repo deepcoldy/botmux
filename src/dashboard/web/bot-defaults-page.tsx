@@ -1723,6 +1723,7 @@ export function BotDefaultsCard(props: {
           <BdTabGrid filter={filterForTab('cards')}>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('oncall')}><OncallSettingsSection bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('reply-style')}><ReplyStyleSection bot={bot} patchBot={patchBot} /></section>
@@ -2727,6 +2728,57 @@ export function LongTaskReminderSection(props: { bot: BotDefaultsRow; patchBot: 
       <div className="actions">
         <button type="button" className="primary" data-action="save-long-task-reminder" disabled={busy} onClick={() => void save()}>{tr('botDefaults.longTaskReminderSave')}</button>
         <StatusSpan status={status} attr={{ 'data-long-task-reminder-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+/** Explicit opt-in attribution card. Command paths never enter group config. */
+export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const initial = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+  const [enabled, setEnabled] = useState(initial.enabled === true);
+  const [optionsCommand, setOptionsCommand] = useState(initial.optionsCommand);
+  const [submitCommand, setSubmitCommand] = useState(initial.submitCommand);
+  const [timeoutMs, setTimeoutMs] = useState(String(initial.timeoutMs ?? 5000));
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const next = props.bot.sessionTag ?? { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 };
+    setEnabled(next.enabled === true);
+    setOptionsCommand(next.optionsCommand);
+    setSubmitCommand(next.submitCommand);
+    setTimeoutMs(String(next.timeoutMs ?? 5000));
+  }, [props.bot.larkAppId, props.bot.sessionTag]);
+
+  async function save(): Promise<void> {
+    const timeout = Number(timeoutMs);
+    if ((enabled && (!optionsCommand.trim() || !submitCommand.trim()))
+      || !Number.isInteger(timeout) || timeout <= 0 || timeout > 60000) {
+      setStatus({ text: `✗ ${tr('botDefaults.sessionTagInvalid')}` });
+      return;
+    }
+    const payload = { enabled, optionsCommand: optionsCommand.trim(), submitCommand: submitCommand.trim(), timeoutMs: timeout };
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/session-tag`, payload),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      onSaved: body => props.patchBot(props.bot.larkAppId, { sessionTag: body.sessionTag ?? payload }),
+    });
+  }
+
+  return (
+    <section className="bd-section bd-session-tag">
+      <h3 className="bd-section-title"><FieldTitle help={tr('botDefaults.sessionTagHelp')}>{tr('botDefaults.sessionTagTitle')}</FieldTitle></h3>
+      <ToggleRow checked={enabled} disabled={busy} dataAction="toggle-session-tag" title={tr('botDefaults.sessionTagEnabled')} help={tr('botDefaults.sessionTagHelp')} onChange={setEnabled} />
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagOptionsCommand')}</span><input type="text" data-input="sessionTagOptionsCommand" value={optionsCommand} disabled={busy} onChange={event => setOptionsCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagSubmitCommand')}</span><input type="text" data-input="sessionTagSubmitCommand" value={submitCommand} disabled={busy} onChange={event => setSubmitCommand(event.currentTarget.value)} /></label></div>
+      <div className="bd-row"><label><span>{tr('botDefaults.sessionTagTimeout')}</span><input type="number" min={1} max={60000} step={1} data-input="sessionTagTimeout" value={timeoutMs} disabled={busy} onChange={event => setTimeoutMs(event.currentTarget.value)} /></label></div>
+      <div className="actions">
+        <button type="button" className="primary" data-action="save-session-tag" disabled={busy} onClick={() => void save()}>{tr('botDefaults.sessionTagSave')}</button>
+        <StatusSpan status={status} attr={{ 'data-session-tag-status': '' }} />
       </div>
     </section>
   );
@@ -3801,10 +3853,13 @@ export function BotAgentSection(props: {
     ? modelCapabilities.serviceTiers.filter((tier): tier is 'priority' | 'ultrafast' =>
         tier === 'priority' || tier === 'ultrafast')
     : [];
+  // An accelerated tier needs a pinned model. Keep the draft while editing a
+  // custom model so temporarily emptying its input does not discard the tier.
+  const effectiveServiceTier = modelName || serviceTier === 'default' ? serviceTier : '';
   const serviceTierValues = [
     ...serviceTierChoices,
-    ...((serviceTier && serviceTier !== 'default' && !serviceTierChoices.includes(serviceTier))
-      ? [serviceTier]
+    ...((effectiveServiceTier && effectiveServiceTier !== 'default' && !serviceTierChoices.includes(effectiveServiceTier))
+      ? [effectiveServiceTier]
       : []),
   ];
 
@@ -4003,9 +4058,9 @@ export function BotAgentSection(props: {
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
-        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? reasoningEffort : '',
-        ...(serviceTierTouched && (saveCliId === 'codex' || saveCliId === 'codex-app')
-          ? { serviceTier }
+        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? effectiveReasoningEffort : '',
+        ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
+          ? { serviceTier: effectiveServiceTier }
           : {}),
         // Only send a supported budget when edited. For supported runners, the
         // server preserves omitted values; for unsupported CLIs, it deletes them.
@@ -4300,6 +4355,13 @@ export function BotAgentSection(props: {
     },
     [bot.model, bot.reasoningEffort, cliKey, codexProfile, codexProfileTouched, detectedModels, initialKey, isCodexSelection, isTraex, model, modelBackendVariant, runtimeTouched, customLauncherMode, launcherModelConfirmed],
   );
+  // Preserve only the untouched saved default-model pair. A changed effort
+  // draft may have come from a pinned-model round trip and still need clearing.
+  const preserveSavedDefaultEffort = !modelName && (bot.model ?? '').trim() === ''
+    && reasoningEffort === (bot.reasoningEffort ?? '');
+  const effectiveReasoningEffort = !modelName && !preserveSavedDefaultEffort
+    && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
+    ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(
     () => nativeModelMode === 'custom'
       ? reasoningEffortsForCliModel('traex', nativeModel)
@@ -4308,6 +4370,9 @@ export function BotAgentSection(props: {
   );
 
   useEffect(() => {
+    // An empty custom input can be temporary; the effective value above also
+    // covers an intentional reset when saving. Preserve the per-model draft.
+    if (!model.trim()) return;
     // Await positive per-model metadata before clearing a saved TraeX value.
     // A pending or missing live catalog is not evidence that a level is invalid.
     if (isTraex && !detectedModels?.modelCapabilities?.some(entry => entry.slug.toLowerCase() === model.toLowerCase())) return;
@@ -4835,7 +4900,7 @@ export function BotAgentSection(props: {
             <DropdownField
               dataInput="agentReasoningEffort"
               ariaLabel={tr('botDefaults.agentReasoningEffort')}
-              value={reasoningEffort}
+              value={effectiveReasoningEffort}
               disabled={agentBusy}
               options={[
                 {
@@ -4870,7 +4935,7 @@ export function BotAgentSection(props: {
             <DropdownField
               dataInput="agentServiceTier"
               ariaLabel={tr('botDefaults.agentServiceTier')}
-              value={serviceTier}
+              value={effectiveServiceTier}
               disabled={agentBusy}
               options={[
                 { value: '', label: tr('botDefaults.agentServiceTierInherit') },

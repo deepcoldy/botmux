@@ -95,6 +95,26 @@ describe('riff client send preflight', () => {
   });
 });
 
+describe('riff client board receipt preflight (PR #4113)', () => {
+  it('accepts board history --receipt at the client preflight and the host parser', async () => {
+    const argv = ['board', 'history', '5', '已报 owner', '--receipt'];
+    const prepared = await prepareRiffHostRequest(argv, async () => {
+      throw new Error('board commands do not read stdin');
+    });
+    expect(prepared.argv).toEqual(argv);
+    expect(prepared.files ?? []).toHaveLength(0);
+    // 宿主边界用同一份白名单再校验一次
+    expect(parseRiffHostRequest(prepared).argv).toEqual(argv);
+  });
+
+  it('rejects a board flag missing from the Riff whitelist at client preflight', async () => {
+    await expect(prepareRiffHostRequest(
+      ['board', 'history', '5', '已报', '--receipt-bogus'],
+      async () => '',
+    )).rejects.toThrow('riff_host_flag_unsupported:--receipt-bogus');
+  });
+});
+
 describe('riff host request placeholder contract', () => {
   it('accepts canonical indexes and rejects malformed or out-of-range ones', () => {
     const valid = parseRiffHostRequest({
