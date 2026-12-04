@@ -11,6 +11,7 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
+import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, vcMeetingAgentConfigActive, getBotClient, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
@@ -114,7 +115,7 @@ import { resolveRegularGroupMode, resolveGroupMentionMode, isSoloGroupMentionByp
 import { buildSummaryCommandPrompt, type SummaryChatKind, type SummaryCommandMatch, type SummaryCommandRuntimeContext } from './summary-command.js';
 import { DEFAULT_SUMMARY_PROMPT, summaryRangeFromBotConfig } from '../../services/summary-range-store.js';
 import { isSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
-import { oncallPrivateIntakeEnabled } from '../../services/oncall-group-policy.js';
+import { hasOncallGroupChat, oncallPrivateIntakeEnabled } from '../../services/oncall-group-policy.js';
 import { OncallPrivateIntakeStore, privateIntakeDeliveryId, type OncallPrivateIntake } from '../../services/oncall-private-intake.js';
 import { OncallGroupStore } from '../../services/oncall-group-store.js';
 import { evaluatePrivateOncallAccess } from '../../services/oncall-private-access.js';
@@ -726,7 +727,7 @@ async function tryAutoFixScopes(
     if (signal.aborted || !isCurrentOwner()) return true;
     const currentBot = getBot(larkAppId);
     const readback = await readRegistrationScopes({
-      appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand,
+      appId: larkAppId, appSecret: currentBot.config.larkAppSecret, brand, clientAssertion: currentBot.config.clientAssertion,
     }, missing);
     const nextCheck = options.startupSelfCheckBlocked
       ? '此 Bot 下次启动时会重新核验跨 Bot @ 所需权限。如需提前复核，可在维护时运行 `botmux restart`，该命令会重启本机整组 Bot。'
@@ -4811,7 +4812,7 @@ async function dispatchHumanMessageViaHandlers(
         payload.ctx.durablePrimaryDispatch?.signal.throwIfAborted();
         payload.beforeDispatch?.();
         const intake = payload.ctx.oncallPrivateIntake;
-        if (!getBot(appId).config.oncallGroup?.chatIds.includes(intake.groupChatId)) return;
+        if (!hasOncallGroupChat(getBot(appId).config.oncallGroup, intake.groupChatId)) return;
         new OncallPrivateIntakeStore(config.session.dataDir).recordReply(intake, payload.ctx.messageId);
       }
       return ownsSession()
@@ -6436,6 +6437,8 @@ export interface LarkEventDispatcherRuntimeOptions {
   ) => Promise<Session | { kind: 'retry'; reason: string } | undefined>;
   /** Test seam; production defaults to a 2s post-ready REST quiet period. */
   primaryRecoverySettleMs?: number;
+  /** Keyless credential for WS. Production passes this from BotConfig; fallback reads registry. */
+  clientAssertion?: LarkClientAssertionConfig;
 }
 
 interface PrimaryProcessContext {
@@ -6965,7 +6968,7 @@ export function createLarkEventDispatcherRuntime(
           primary?.context.signal.throwIfAborted();
           const confirmed = findPrivateOncallReply(larkAppId, message);
           if (confirmed && primary && intakeStore.isStarting(confirmed)
-            && getBot(larkAppId).config.oncallGroup?.chatIds.includes(confirmed.groupChatId)) {
+            && hasOncallGroupChat(getBot(larkAppId).config.oncallGroup, confirmed.groupChatId)) {
             return { kind: 'retry', reason: 'private Oncall is starting the consultation' };
           }
           if (confirmed === undefined) {
@@ -9919,7 +9922,7 @@ export function createLarkEventDispatcherRuntime(
     if (wsClient) return wsClient;
     const connectionBot = getBot(larkAppId) as BotState | undefined;
     wsClient = startLarkConnection(larkAppId, larkAppSecret, eventDispatcher, brand, {
-      clientAssertion: connectionBot?.config.clientAssertion,
+      clientAssertion: runtimeOptions.clientAssertion ?? connectionBot?.config.clientAssertion,
       onReady: settlePrimaryTransportReady,
       onReconnecting: restartPrimaryTransportRecovery,
       onReconnected: settlePrimaryTransportReady,
@@ -10077,6 +10080,7 @@ export function startLarkEventDispatcher(
   handlers: EventHandlers,
   brand: Brand = 'feishu',
   durableInboxShadow?: DurableInboxStore,
+  clientAssertion?: LarkClientAssertionConfig,
 ): LarkConnection {
   return createLarkEventDispatcherRuntime(
     larkAppId,
@@ -10084,5 +10088,6 @@ export function startLarkEventDispatcher(
     handlers,
     brand,
     durableInboxShadow,
+    { clientAssertion },
   ).connect();
 }

@@ -102,11 +102,29 @@ export async function readOncallChoices(target: OncallGroupTarget, secret: strin
 
 /** Validate the current route and load the current custom-field definition. */
 export async function validateOncallSelection(target: OncallGroupTarget, secret: string, username: string,
-  region: string, typeId: number, fetcher: typeof fetch = fetch): Promise<OncallSelection> {
-  const choices = await readOncallChoices(target, secret, username, fetcher);
+  region: string, typeId: number, fetcher: typeof fetch = fetch,
+  cachedCategory?: OncallCategory): Promise<OncallSelection> {
+  const choicesPromise = readOncallChoices(target, secret, username, fetcher);
+  const workflowHint = cachedCategory && cachedCategory.id === typeId
+    && cachedCategory.tenant_id === target.tenantId && cachedCategory.type_action === 'create_chat'
+    && cachedCategory.workflow_id ? cachedCategory : undefined;
+  const workflowPromise = workflowHint
+    ? readOncallWorkflow(target, secret, workflowHint, fetcher, username).then(
+      value => ({ ok: true as const, value }),
+      error => ({ ok: false as const, error }),
+    )
+    : undefined;
+  const choices = await choicesPromise;
   const category = choices.regions[region]?.find(item => item.id === typeId);
   if (!category || category.type_action !== 'create_chat') throw new Error('请选择可创建工单的有效分类');
-  const workflow = await readOncallWorkflow(target, secret, category, fetcher, username);
+  let workflow: unknown[] | undefined;
+  if (workflowPromise && workflowHint && category.workflow_id === workflowHint.workflow_id) {
+    const settled = await workflowPromise;
+    if (!settled.ok) throw settled.error;
+    workflow = settled.value;
+  } else {
+    workflow = await readOncallWorkflow(target, secret, category, fetcher, username);
+  }
   return { ...category, workflow, requiresNativeForm: workflow === undefined || workflow.length > 0 };
 }
 
@@ -214,19 +232,35 @@ function platformTime(timeMs: number): string {
   return new Date(timeMs + 8 * 60 * 60_000).toISOString().slice(0, 19).replace('T', ' ');
 }
 
+function parsePlatformTimeMs(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const timestamp = String(value);
+  // This platform's unqualified timestamps are China Standard Time, in both
+  // T- and space-separated forms. Qualify them explicitly: an unqualified
+  // string passed to Date.parse is interpreted in the daemon's local timezone,
+  // which silently shifts the result on a host outside UTC+8.
+  const qualified = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?$/.test(timestamp)
+    ? `${timestamp.replace(' ', 'T')}+08:00` : timestamp;
+  const parsed = Date.parse(qualified);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 function nativeSourceMatcher(query: NativeOncallResultQuery) {
   const source = new URL(query.sourceLocation);
   const formId = source.searchParams.get('bm_form');
   const tag = nativeSelectionSourceType(formId);
-  // A reused platform draft can retain the first topic's channel at handoff.
-  // A channel can contradict the marked URL, but cannot establish ownership.
+  // Oncall stamps `source_type` when an unsubmitted platform draft flow is
+  // first opened and keeps it if a later topic or category reuses that flow at
+  // handoff, while `source_location` is captured from the submitting page.
+  // Therefore a stale `source_type` must not veto a self-consistent marked URL.
+  // An origin-stripped source carries no deterministic form identity; such rows
+  // stay unclaimed and are handled manually rather than guessed from a channel.
   const conflictingChannel = (value: unknown) =>
     typeof value === 'string' && /^botmux_[a-f0-9]{24}$/.test(value) && value !== tag;
   return {
     formId,
     matches(value: unknown, channel: unknown): boolean {
-      if (conflictingChannel(channel)) return false;
-      if (!formId) return value === query.sourceLocation;
+      if (!formId) return !conflictingChannel(channel) && value === query.sourceLocation;
       if (typeof value !== 'string') return false;
       let actual: URL;
       try { actual = new URL(value); } catch { return false; }
@@ -290,12 +324,8 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
   function match(row: any, exactSource = false) {
     const matches = sources.map((source, index) => {
       const expectedSource = exactSources[index];
-      const query = queries[index]!;
-      // Count all platform orders bearing this hosted form marker when a
-      // callback is available. The callback must not hide a second order.
-      const inspectMarkedOrder = query.receipt && query.hostedSourceLocation && source.formId;
       return (!exactSource || !expectedSource || row?.source_location === expectedSource)
-        && source.matches(row?.source_location, inspectMarkedOrder ? undefined : row?.source_type);
+        && source.matches(row?.source_location, row?.source_type);
     });
     if (!matches.some(Boolean)) return;
     if (row.tenant_id !== target.tenantId || row.originator_user !== username || row.stage !== 'launch_oncall'
@@ -354,15 +384,8 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
     return [];
   }
   const { row, attempts } = matched;
-  const timestamp = String(handoffTime);
-  // This platform's unqualified timestamps are China Standard Time, in both
-  // T- and space-separated forms. Qualify them explicitly: an unqualified
-  // string passed to Date.parse is interpreted in the daemon's local timezone,
-  // which silently shifts the result on a host outside UTC+8.
-  const qualified = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?$/.test(timestamp)
-    ? `${timestamp.replace(' ', 'T')}+08:00` : timestamp;
-  const handoffAtMs = Date.parse(qualified);
-  if (!Number.isFinite(handoffAtMs)) throw new Error('Oncall 发起人工时间无效');
+  const handoffAtMs = parsePlatformTimeMs(handoffTime);
+  if (handoffAtMs === undefined) throw new Error('Oncall 发起人工时间无效');
   if (verifyFlowId !== undefined && row.id !== verifyFlowId) {
     progress?.save(undefined);
     throw new Error('原生提单复核结果已变化，请管理员核对');
@@ -388,8 +411,10 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
     progress.save({ key, createdThrough: platformTime(Date.now()), afterId: 0, verifyFlowId: row.id, verifyRounds: 0 });
     return [];
   }
-  return attempts.filter(attempt => nativeSourceMatcher(attempt).matches(row.source_location, row.source_type)
-    || (attempt.hostedSourceLocation === row.source_location && attempt.receipt?.flowId === result.flowId
-      && attempt.receipt.openChatId === openChatId))
-    .map(attempt => ({ attempt, result }));
+  return attempts.filter(attempt => {
+    if (attempt.receipt && (attempt.receipt.flowId !== result.flowId || attempt.receipt.openChatId !== openChatId)) {
+      return false;
+    }
+    return nativeSourceMatcher(attempt).matches(row.source_location, row.source_type);
+  }).map(attempt => ({ attempt, result }));
 }

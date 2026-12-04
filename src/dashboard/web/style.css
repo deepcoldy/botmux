@@ -33886,6 +33886,33 @@ a.card-menu-item {
 .bd-oncall-summary-meta { display: inline-block; margin-left: 12px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .bd-oncall-details .actions,
 .bd-oncall-actions { margin-top: 18px; }
+.bd-oncall-rules-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+.bd-oncall-rules-header-left { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.bd-oncall-rules-header > button { font-size: 12px; padding: 4px 12px; height: 28px; min-height: 28px; }
+.bd-oncall-rules-title { font-size: 13px; font-weight: 600; color: var(--fg); }
+.bd-oncall-rules-list { display: flex; flex-direction: column; gap: 14px; margin-top: 12px; }
+.bd-oncall-rule-card { border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--surface-subtle, var(--surface)); overflow: hidden; }
+.bd-oncall-rule-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 14px; border-bottom: 1px solid var(--border-soft); background: var(--surface); }
+.bd-oncall-rule-card[data-collapsed=true] .bd-oncall-rule-head { border-bottom: none; }
+.bd-oncall-rule-head-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.bd-oncall-rule-toggle { border: none; background: transparent; color: var(--muted); cursor: pointer; padding: 2px 4px; font-size: 12px; line-height: 1; }
+.bd-oncall-rule-toggle:hover { color: var(--fg); }
+.bd-oncall-rule-title { font-size: 13px; font-weight: 600; color: var(--fg); }
+.bd-oncall-rule-name-input { width: 180px; max-width: 100%; height: 28px; padding: 0 8px; font-size: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm, 6px); background: var(--surface); color: var(--fg); }
+.bd-oncall-rule-summary { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.bd-oncall-rule-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.bd-oncall-rule-head-actions button { font-size: 12px; padding: 4px 10px; height: 28px; min-height: 28px; }
+.bd-oncall-rule-body { padding: 14px; }
+.bd-oncall-rule-body .bd-oncall-settings > .bd-oncall-grid:first-child { margin-top: 0; }
+.bd-oncall-rule-overrides { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border-soft); }
+.bd-oncall-rule-overrides > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+.bd-oncall-rule-overrides > summary:hover { color: var(--fg); }
+.bd-oncall-subgroup { margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--border-soft); }
+.bd-oncall-subgroup:first-of-type { margin-top: 14px; padding-top: 0; border-top: none; }
+.bd-oncall-subgroup-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 10px; }
+.bd-oncall-subgroup > .bd-oncall-grid,
+.bd-oncall-subgroup > .bd-oncall-fields > .bd-oncall-grid { margin-top: 0; }
+.connector-group-option.disabled { opacity: 0.55; cursor: not-allowed; }
 @container bd-oncall (max-width: 560px) {
   .bd-oncall-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .bd-oncall-summary-meta { margin-left: 6px; }
