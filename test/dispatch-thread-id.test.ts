@@ -700,7 +700,14 @@ describe('kickoff completion protocol placement', () => {
     expect(postText(body.visibleContent)).toContain('完成任务');
     expect(postText(body.visibleContent)).not.toContain('完成回报');
     expect(postText(body.visibleContent)).not.toContain('botmux report');
-    expect(body.completionProtocol).toEqual({ dispatchRoot: h.root, resultDelivery: 'relay', sameTopicSendEnabled: false });
+    expect(body.completionProtocol).toEqual({
+      dispatchRoot: h.root,
+      resultDelivery: 'relay',
+      sameTopicSendEnabled: false,
+      // `--into` a verified bound root pins the exact kickoff generation so a
+      // later redispatch cannot be mistaken for the original task.
+      ...(mode === 'into' ? { reportRequiresExact: true } : {}),
+    });
     // An older source daemon ignores the new fields and posts `content`: the
     // protocol must still be there, so a deploy skew never loses it.
     expect(postText(body.content)).toContain(`botmux report --dispatch-root ${h.root}`);

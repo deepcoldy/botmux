@@ -7103,6 +7103,64 @@ dialog.onboarding-dialog::backdrop {
 .se-badge.is-reserved { color: var(--faint); }
 .se-badge.is-tmux-server, .se-badge.is-other { color: var(--warning); background: var(--warning-soft); }
 .se-badge.is-managed { margin-left: 6px; color: var(--success); background: var(--success-soft); }
+
+/* ─── API Tokens management panel (Settings → API Tokens) ───────────────── */
+.at-root { display: flex; flex-direction: column; gap: 12px; }
+.at-toolbar { margin-bottom: 2px; }
+.at-error, .at-field-error { margin: 4px 0 0; font-size: 12px; }
+.at-table th:first-child, .at-table td:first-child { width: 28%; }
+.at-table th:nth-child(2), .at-table td:nth-child(2) { width: 32%; }
+.at-table th:nth-child(3), .at-table td:nth-child(3) { width: 26%; }
+.at-table .se-actions { width: 14%; text-align: right; }
+.at-name { font-weight: 500; }
+.at-meta { font-size: 12px; margin-top: 2px; }
+.at-scope-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.at-created-banner {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--warning);
+  background: var(--warning-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.at-created-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.at-created-warning { margin: 0; font-size: 12px; color: var(--warning); }
+.at-secret-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.at-secret-row code {
+  flex: 1 1 280px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-soft);
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+.at-curl-example {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-x: auto;
+}
+.at-scopes-fieldset {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+}
+.at-scopes-fieldset legend { padding: 0 6px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.at-scopes-list { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.at-scope-option { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 13px; }
+.at-scope-option input { margin-top: 3px; flex: none; }
+.at-scope-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.at-scope-body code { font-family: var(--mono); font-size: 12px; }
+.at-scope-body .muted { font-size: 12px; line-height: 1.4; }
+.at-scope-option.is-elevated code { color: var(--warning); }
 .se-link {
   min-height: 0;
   padding: 0 4px;
@@ -23553,6 +23611,24 @@ dialog select[multiple]:hover:not(:disabled) {
 .bot-defaults-page .bd-command-rule-editor {
   margin-bottom: 16px;
 }
+.bot-defaults-page .bd-command-policy-search {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.bot-defaults-page .bd-command-policy-search input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.bot-defaults-page .bd-command-policy-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
 .bot-defaults-page .bd-command-declaration-editor {
   display: grid;
   gap: 12px;
@@ -37651,3 +37727,36 @@ dialog.workspace-agents-dialog[open] { display: flex; flex-direction: column; ga
   dialog.workspace-agents-dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); padding: 12px; }
   .workspace-agents-body textarea { font-size: 16px; }
 }
+
+/* Shared by the bot mention settings and the Webhook editor. */
+.entry-agent-field { display: grid; gap: 8px; min-width: 0; }
+.entry-agent-pool {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+}
+.entry-agent-pool legend { padding: 0 4px; color: var(--fg); font-weight: 600; }
+.entry-agent-candidates { display: grid; gap: 8px; min-width: 0; }
+.entry-agent-candidate, .entry-agent-group-id { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.entry-agent-candidate > .bd-field-menu, .entry-agent-group-id > label { flex: 1 1 150px; min-width: 0; }
+.entry-agent-candidate > label { display: grid; gap: 4px; width: 5em; }
+.entry-agent-candidate input { width: 100%; box-sizing: border-box; }
+.entry-agent-candidate small { align-self: end; line-height: var(--button-height); min-width: 4ch; text-align: right; }
+.entry-agent-add-group { justify-self: start; }
+
+.entry-stats { min-width: 0; margin-block: 10px; padding: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); }
+.entry-stats summary { cursor: pointer; color: var(--fg); font-weight: 600; }
+.entry-stats-body { display: grid; gap: 10px; margin-top: 10px; }
+.entry-stats-body p { margin: 0; color: var(--muted); font-size: 12px; }
+.entry-stats-controls { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+.entry-stats-controls label { display: grid; gap: 4px; flex: 1 1 125px; min-width: 0; font-size: 12px; }
+.entry-stats-controls select { min-width: 0; max-width: 100%; }
+.entry-stats-scroll { overflow-x: auto; }
+.entry-stats table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.entry-stats th, .entry-stats td { border-bottom: 1px solid var(--border-soft); padding: 7px 5px; text-align: start; }
+.entry-stats th { color: var(--muted); white-space: nowrap; }
+.entry-stats td:nth-last-child(-n+2), .entry-stats th:nth-last-child(-n+2) { text-align: end; font-variant-numeric: tabular-nums; }

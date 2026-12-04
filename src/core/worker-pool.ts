@@ -1,3 +1,5 @@
+import { withActiveSessionKeyLock } from './active-session-key-lock.js';
+export { withActiveSessionKeyLock };
 import { preflightRequesterAuth } from './requester-auth-preflight.js';
 import { rememberCredentialRevision } from './credential-recovery.js';
 import { guidanceQueueSnapshot } from '../utils/duty-steering.js';
@@ -47,7 +49,7 @@ import {
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
 import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
-import { traexReleaseSignature } from '../services/traex-runtime-snapshot.js';
+import { observeTraexSnapshotSource } from '../services/traex-snapshot-install.js';
 import { handleResumeFallbackReport } from '../services/resume-fallback-notice.js';
 import {
   flushCliLaunchNoticesForVisibleTurn,
@@ -152,7 +154,7 @@ import {
 } from '../services/away-summary-focus-revocation.js';
 import { getMessageDetail as getTopicMessageDetail, patchCardStreamElement, resolveCardKitId, uploadImage, uploadFile } from '../im/lark/client.js';
 import { commitTriggerStreamingCard, discardTriggerStreamingCard, hasPendingTriggerStreamingCard } from './trigger-streaming-card.js';
-import { modelPinView, retainPinEffort, samePinModel, validateModelPin, type ModelPin } from './model-pin.js';
+import { modelPinMatchesCli, modelPinView, retainPinEffort, samePinModel, validateModelPin, type ModelPin } from './model-pin.js';
 import { sessionPromptInjection } from './prompt-injection.js';
 import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
 import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret } from '../adapters/cli/sandbox-mode.js';
@@ -4128,7 +4130,7 @@ function buildSessionTurnFailedCard(
   const offer = directFailure ? 'safe' : policyOffer;
   // 没有真人 footer 收件人时才回退 @ bot 管理员（与失败兜底通知同口径，且
   // 绝不 @ bot——那会触发对方新一轮）。
-  const mentionOpenId = daemonCardFooterRecipientOpenId(ds, effectiveCliId)
+  const mentionOpenId = daemonCardFooterRecipientOpenId(ds)
     ?? failureNoticeFallbackMentionOpenId(ds);
   const card = buildTurnFailedCard({
     rootId: sessionAnchorId(ds),
@@ -4608,8 +4610,11 @@ export function buildOrdinaryRecoveryNoticeCard(
 ): string {
   const botCfg = getBot(ds.larkAppId).config;
   const cliId = sessionCliId(ds, botCfg);
-  const mentionOpenId = record.initiatorOpenId
-    ?? daemonCardFooterRecipientOpenId(ds, cliId)
+  const initiatorOpenId = record.initiatorOpenId
+    && !finalReplyFooterRecipientIsBot(ds, { turnId: record.logicalTurnId }, record.initiatorOpenId)
+    ? record.initiatorOpenId : undefined;
+  const mentionOpenId = initiatorOpenId
+    ?? daemonCardFooterRecipientOpenId(ds)
     ?? failureNoticeFallbackMentionOpenId(ds);
   const retried = record.retried?.state === 'accepted' ? record.retried : undefined;
   return buildRecoveryFailedCard({
@@ -5470,11 +5475,25 @@ export function resetSessionCodexModelSelection(ds: DaemonSession): boolean {
 
 function sessionServiceTier(ds: DaemonSession, cliId: CliId): CodexServiceTier | undefined {
   const tier = ds.session.serviceTier;
-  if (tier === undefined || tier === 'inherit') return undefined;
-  if (isCodexServiceTierCliId(cliId)) return tier;
-  // 有意清除必须落盘 inherit，避免持久层当作陈旧写入复活。
-  ds.session.serviceTier = 'inherit';
-  sessionStore.updateSession(ds.session);
+  // Existing App Server shared-thread attachments own the model/runtime and the
+  // worker attachment guard rejects any explicit serviceTier (worker.ts);
+  // openSharedThread resets the choice to 'inherit'. Never surface a tier here.
+  if (ds.session.existingAppServerEndpoint) return undefined;
+  if (tier === 'inherit') return undefined;
+  if (tier !== undefined) {
+    if (isCodexServiceTierCliId(cliId)) return tier;
+    // 有意清除必须落盘 inherit，避免持久层当作陈旧写入复活。
+    ds.session.serviceTier = 'inherit';
+    sessionStore.updateSession(ds.session);
+    return undefined;
+  }
+  if (cliId !== 'codex') return undefined;
+  const groupTier = resolveSessionGroupSettings(ds, cliId).serviceTier;
+  if (groupTier) {
+    ds.session.serviceTier = groupTier;
+    sessionStore.updateSession(ds.session);
+    return groupTier;
+  }
   return undefined;
 }
 
@@ -5491,24 +5510,33 @@ function sessionAgentConfig(
       ? {} : assertSessionLaunchModelChoiceAllowed(choice);
   };
   const selected = ds.session.cliLaunchSnapshot;
-  const groupEffort = resolveSessionGroupSettings(ds, selected?.cliId ?? ds.session.cliId ?? botCfg.cliId).reasoningEffort;
+  const resolvedGroupSettings = resolveSessionGroupSettings(ds, selected?.cliId ?? ds.session.cliId ?? botCfg.cliId);
+  const groupEffort = resolvedGroupSettings.reasoningEffort;
+  const groupServiceTier = resolvedGroupSettings.serviceTier;
   if (selected) {
     if (ds.session.codexProfile) throw new Error('Codex profile does not support per-session CLI selection');
     if (selected.cliId.toLowerCase() === 'riff') throw new Error('CLI selection rejected: Riff requires bot-level backend configuration and cannot be selected per session');
     // A quota fallback step deliberately launches the stock CLI without the
     // bot's env, which belongs to the bot's own CLI (resolveSessionEnvForSession).
-    if (botCfg.env && Object.keys(botCfg.env).length > 0 && ds.session.quotaFallback?.cliId !== selected.cliId) {
+    if (!selected.entryAgent && botCfg.env && Object.keys(botCfg.env).length > 0 && ds.session.quotaFallback?.cliId !== selected.cliId) {
       throw new Error('CLI selection rejected: bot env is configured');
     }
     if (botCfg.backendType === 'riff' || botCfg.riff !== undefined) throw new Error('CLI selection rejected: Riff is configured');
-    if (botCfg.codexRpcInput === true && !RPC_CAPABLE_CLIS.has(selected.cliId)) {
+    // Entry routes may choose a different CLI on a Codex bot. The launch and
+    // respawn paths resolve RPC against that CLI's actual capability.
+    if (!selected.entryAgent && botCfg.codexRpcInput === true && !RPC_CAPABLE_CLIS.has(selected.cliId)) {
       throw new Error(`CLI selection rejected: ${selected.cliId} cannot use codexRpcInput`);
     }
     const runtime = selected.cliRuntime ?? undefined;
     const legacyPath = selected.cliPathOverride ?? undefined;
     const wrapperCli = selected.wrapperCli ?? undefined;
     const cliLaunchMode = selected.cliLaunchMode ?? undefined;
-    let reasoningEffort = selected.reasoningEffort ?? groupEffort;
+    // Opening headers and trigger options are applied after the entry selection
+    // is persisted. Keep their explicit effort for this launch and later reforks.
+    if (selected.entryAgent && selected.state === 'pending' && ds.session.reasoningEffort) {
+      selected.reasoningEffort = ds.session.reasoningEffort;
+    }
+    let reasoningEffort = selected.reasoningEffort ?? (selected.entryAgent ? undefined : groupEffort);
     const modelBackendVariant = isBackendVariantCliId(selected.cliId)
       ? selected.modelBackendVariant ?? undefined
       : undefined;
@@ -5523,15 +5551,12 @@ function sessionAgentConfig(
       ds.session.cliLaunchMode = cliLaunchMode;
       ds.session.reasoningEffort = reasoningEffort;
       ds.session.modelBackendVariant = modelBackendVariant;
+      if (selected.cliId === 'codex' && groupServiceTier && !ds.session.existingAppServerEndpoint) ds.session.serviceTier = groupServiceTier;
       ds.session.agentFrozen = true;
       sessionStore.updateSession(ds.session);
     }
-    // Model is NOT frozen from the snapshot (which carries none): resolve it live
-    // like every other spawn (#773) AFTER cliId is stamped, so resolveSessionLaunchModel
-    // compares against the selected CLI. Cross-CLI (the /cli use case) → cliMatchesBot
-    // is false → no bot model leaks to a different CLI; same-CLI keeps the bot's model
-    // and stays consistent with in-place restarts (latestModelForRespawn), which never
-    // pass through this snapshot branch. spawnModelOverride is honored automatically.
+    // Resolve all model sources after stamping the actual CLI. Entry snapshots
+    // carry their own default, while historical /cli choices use live settings.
     refreshNativeCodexModel(ds, botCfg);
     const modelChoice = launchModelChoice();
     const model = modelChoice.model;
@@ -5548,10 +5573,7 @@ function sessionAgentConfig(
       reasoningEffort = undefined;
       sessionStore.updateSession(ds.session);
     }
-    // A per-session `/cli` selection launches the stock CLI: like bot env (rejected
-    // above), the bot's config profile belongs to the bot's own CLI, not the
-    // selected one. ds.session.cliConfigDir stays unset for these sessions.
-    return { cliId: selected.cliId, cliRuntime: runtime, cliPathOverride: legacyPath, wrapperCli, cliLaunchMode, model, traexAutoModel: modelChoice.traexAutoModel, modelBackendVariant, reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, reasoningEffort), serviceTier: sessionServiceTier(ds, selected.cliId), launchShell, startupCommands };
+    return { cliId: selected.cliId, cliRuntime: runtime, cliPathOverride: legacyPath, cliConfigDir: selected.cliConfigDir ?? undefined, wrapperCli, cliLaunchMode, model, traexAutoModel: modelChoice.traexAutoModel, modelBackendVariant, reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, reasoningEffort), serviceTier: sessionServiceTier(ds, selected.cliId), launchShell, startupCommands };
   }
   if (groupEffort && !ds.session.reasoningEffort) {
     ds.session.reasoningEffort = groupEffort;
@@ -5611,6 +5633,9 @@ function sessionAgentConfig(
     ds.session.modelBackendVariant = isBackendVariantCliId(ds.session.cliId)
       ? ds.session.modelBackendVariant ?? botCfg.modelBackendVariant
       : undefined;
+    if (ds.session.cliId === 'codex' && groupServiceTier && !ds.session.existingAppServerEndpoint) {
+      ds.session.serviceTier = groupServiceTier;
+    }
     ds.session.agentFrozen = true;
     sessionStore.updateSession(ds.session);
   } else {
@@ -5648,6 +5673,22 @@ function sessionAgentConfig(
       repaired = true;
     }
     if (repaired) sessionStore.updateSession(ds.session);
+  }
+  // Codex instance-pool sessions are born with agentFrozen:true (see
+  // newSessionCodexInstanceState), so the first-freeze group write above never
+  // runs for them. Apply the scope-gated group tier at launch for pool/default
+  // instance-bound Codex topics; chat/p2p scopes resolve no group tier and the
+  // Bot freeze stays. Legacy bindings (source 'legacy') keep the frozen path.
+  const poolBinding = ds.session.cliInstanceBinding;
+  if (
+    ds.session.cliId === 'codex'
+    && poolBinding
+    && poolBinding.source !== 'legacy'
+    && groupServiceTier
+    && !ds.session.existingAppServerEndpoint
+  ) {
+    ds.session.serviceTier = groupServiceTier;
+    sessionStore.updateSession(ds.session);
   }
   // Resolved at EVERY spawn, resume included — see resolveSessionLaunchModel.
   refreshNativeCodexModel(ds, botCfg);
@@ -5940,37 +5981,111 @@ function topicReportsToDispatcher(ds: DaemonSession, dispatchRoot: string | unde
   }
 }
 
-function daemonCardFooterRecipientOpenId(ds: DaemonSession, effectiveCliId?: string): string | undefined {
-  const owner = ds.session.ownerOpenId;
-  if (!owner) {
-    // Mira / Mir run through botmux's stdout-runner and cannot execute
-    // `botmux send` to @-trigger a peer bot. For bot-to-bot handoffs, address
-    // the daemon fallback card back to the original dispatcher so orchestration
-    // resumes (the card's real <at> is what re-wakes the dispatching bot).
-    if (isRunnerDeliveryCli(effectiveCliId) && ds.session.quoteTargetSenderIsBot && ds.session.creatorOpenId
-      && !topicReportsToDispatcher(ds)) {
-      return ds.session.creatorOpenId;
+/**
+ * Evidence about whether a per-turn automatic requester is a Bot.
+ * - `bot`/`human`: a paired sender flag (`requesterIsBot` /
+ *   `replyTargetSenderIsBot` / quote flag) or the app-scoped known-bot
+ *   registry proves it.
+ * - `unknown`: no definitive flag and the registry is unreadable or simply
+ *   lacks the id. The cross-ref registry is a learned-bot store, so absence
+ *   from it is not proof of a human; callers that can place a body mention
+ *   (zero-injection / stdout-runner delivery) use that safe channel instead
+ *   of emitting a footer-only card the new receiver suppresses (review R2 #2).
+ */
+function automaticRequesterEvidence(
+  ds: DaemonSession,
+  msg: { turnId: string; replyTurnId?: string },
+  openId: string,
+  outputControl?: OutputDeliveryControl,
+): 'bot' | 'human' | 'unknown' {
+  const contexts = [
+    ...(outputControl?.record.sink.kind === 'im' ? [outputControl.record.sink.context] : []),
+    ...[msg.turnId, msg.replyTurnId].map(turnId => turnId ? ds.session.turnReplyContexts?.[turnId] : undefined),
+  ];
+  for (const context of contexts) {
+    if (context?.requesterOpenId === openId) {
+      if (context.requesterIsBot === true) return 'bot';
+      if (context.requesterIsBot === false) return 'human';
     }
+    if (context?.replyTargetSenderOpenId === openId) {
+      if (context.replyTargetSenderIsBot === true) return 'bot';
+      if (context.replyTargetSenderIsBot === false) return 'human';
+    }
+  }
+  if (ds.session.quoteTargetSenderOpenId === openId) {
+    if (ds.session.quoteTargetSenderIsBot === true) return 'bot';
+    if (ds.session.quoteTargetSenderIsBot === false) return 'human';
+  }
+  try {
+    return loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId) ? 'bot' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function finalReplyFooterRecipientIsBot(
+  ds: DaemonSession,
+  msg: { turnId: string; replyTurnId?: string },
+  openId: string,
+  outputControl?: OutputDeliveryControl,
+): boolean {
+  return automaticRequesterEvidence(ds, msg, openId, outputControl) === 'bot';
+}
+
+function runnerDeliveryBotRecipientOpenId(
+  ds: DaemonSession,
+  effectiveCliId: string | undefined,
+  automaticBotOpenId: string | undefined,
+  reportBound: boolean,
+): string | undefined {
+  if (!isRunnerDeliveryCli(effectiveCliId) || reportBound) return undefined;
+  // A per-turn outputControl/handoff already proved the automatic requester is
+  // the dispatching bot: its wake belongs in the body prefix (review R1 #2).
+  if (automaticBotOpenId) return automaticBotOpenId;
+  const owner = ds.session.ownerOpenId;
+  const quoteBotOpenId = ds.session.quoteTargetSenderIsBot === true
+    ? ds.session.quoteTargetSenderOpenId
+    : undefined;
+  // Persisted sender evidence stays authoritative even when the cross-ref
+  // registry reads successfully but no longer lists the id (restored session /
+  // lost cross-ref): the flagged quote bot matching owner or creator is the
+  // deliberate dispatcher wake for stdout-runner CLIs (review R1 #3).
+  if (quoteBotOpenId && (quoteBotOpenId === owner || quoteBotOpenId === ds.session.creatorOpenId)) {
+    return quoteBotOpenId;
+  }
+  if (!owner) {
+    return ds.session.quoteTargetSenderIsBot ? ds.session.creatorOpenId : undefined;
+  }
+  // Only explicit human evidence keeps the owner in the footer. A registry miss
+  // is unknown (the registry is learned-bot state), so the runner body remains
+  // the return path for restored sessions and lost cross-ref entries.
+  if (ds.session.quoteTargetSenderOpenId === owner && ds.session.quoteTargetSenderIsBot === false) {
     return undefined;
   }
   try {
-    if (loadKnownBotOpenIdsForApp(ds.larkAppId).has(owner)) {
-      // `/repo`-primed dispatch records the dispatching bot as owner (unlike
-      // the @-mention auto-create path, which nulls ownerOpenId for bot
-      // senders). Same constraint for the stdout-runner CLIs (mira/mir): the
-      // daemon fallback card is their only @-trigger channel, so address the
-      // dispatcher bot here too.
-      return isRunnerDeliveryCli(effectiveCliId) && !topicReportsToDispatcher(ds) ? owner : undefined;
-    }
-    return owner;
+    if (loadKnownBotOpenIdsForApp(ds.larkAppId).has(owner)) return owner;
   } catch {
-    return owner;
+    // Registry unreadable: fall through to the persisted creator/quote evidence.
   }
+  if (ds.session.quoteTargetSenderIsBot && ds.session.creatorOpenId === owner) return owner;
+  return owner;
+}
+
+function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined {
+  const owner = ds.session.ownerOpenId;
+  if (!owner) return undefined;
+  // Paired sender evidence outranks a stale learned-bot registry hit. Otherwise
+  // an exact human owner could lose both the runner body and this human footer.
+  if (ds.session.quoteTargetSenderOpenId === owner && ds.session.quoteTargetSenderIsBot === false) return owner;
+  if (ds.session.quoteTargetSenderOpenId === owner && ds.session.quoteTargetSenderIsBot === true) return undefined;
+  try { return loadKnownBotOpenIdsForApp(ds.larkAppId).has(owner) ? undefined : owner; }
+  catch { return owner; }
 }
 
 interface ZeroPromptFinalInitiator {
   openId: string;
-  isBot: boolean;
+  /** false is explicit human evidence; undefined means bot-ness is unknown. */
+  isBot?: boolean;
 }
 
 /** Zero-injection workers cannot be instructed to choose --mention-back.
@@ -5996,8 +6111,10 @@ function zeroPromptFinalInitiator(
     ?? (ds.session.quoteTargetId === turnId && ds.session.quoteTargetSenderOpenId === openId
       ? ds.session.quoteTargetSenderIsBot : undefined);
   if (isBot !== undefined) return { openId, isBot };
-  try { return { openId, isBot: loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId) }; }
-  catch { return { openId, isBot: false }; }
+  // A learned-bot registry cannot prove a miss is human. Preserve unknown so
+  // direct zero-prompt replies use the body instead of an ignored footer-only @.
+  try { return { openId, isBot: loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId) ? true : undefined }; }
+  catch { return { openId, isBot: undefined }; }
 }
 
 /** Zero-injection workers cannot pass `--mention` either, so a peer bot the
@@ -6006,8 +6123,8 @@ function zeroPromptFinalInitiator(
  * that the named bot never wakes up. Once the body names a bot, the reply is
  * addressed to it, not to a human initiator: the footer @ of the human is
  * dropped, and when the name cannot be resolved nobody is @-ed rather than the
- * wrong person. A bot initiator keeps its @, since that @ is how it receives
- * the result (see the automatic report below). Only full display names count:
+ * wrong person. A bot initiator's wakeup @ goes in the BODY, never the footer
+ * (see the automatic report below). Only full display names count:
  * cliId aliases are gated on the cross-bot session table, which only `botmux
  * send` reads. `dispatcherOpenId` is never @-ed: a dispatched topic reports to
  * its dispatcher instead (#1887). */
@@ -6020,7 +6137,13 @@ function addressZeroPromptReply(
   t: string,
   turnId: string,
 ): { text: string; recipientOpenId: string | undefined } {
-  if (ds.chatType === 'p2p' || !text.includes('@')) return { text, recipientOpenId };
+  const bodyInitiator = ds.chatType !== 'p2p' && initiator && initiator.isBot !== false
+    && initiator.openId !== dispatcherOpenId ? initiator : null;
+  const withBodyInitiator = (value: string, alreadyInline = false) => bodyInitiator && !alreadyInline
+    ? `<at id=${bodyInitiator.openId}></at>${value ? ` ${value}` : ''}`
+    : value;
+  if (ds.chatType === 'p2p') return { text, recipientOpenId };
+  if (!text.includes('@')) return { text: withBodyInitiator(text), recipientOpenId };
   let prose: ReturnType<typeof resolveProseBotMentions>;
   try {
     const dataDir = config.session.dataDir;
@@ -6033,9 +6156,11 @@ function addressZeroPromptReply(
       convoBotAppIds: new Set(),
     });
   } catch {
-    return { text, recipientOpenId };
+    return { text: withBodyInitiator(text), recipientOpenId };
   }
-  if (prose.mentions.length === 0 && prose.unresolved.length === 0) return { text, recipientOpenId };
+  if (prose.mentions.length === 0 && prose.unresolved.length === 0) {
+    return { text: withBodyInitiator(text), recipientOpenId };
+  }
   if (prose.unresolved.length > 0) {
     logger.warn(
       `[${t}] Zero-prompt final names bot(s) with no cross-ref open_id, not @-ing them `
@@ -6043,8 +6168,23 @@ function addressZeroPromptReply(
     );
   }
   const inline = applyInlineMentions(text, prose.mentions.filter(m => m.open_id !== dispatcherOpenId));
-  const keepInitiator = initiator?.isBot === true && !!recipientOpenId && !inline.usedIds.has(recipientOpenId);
-  return { text: inline.text, recipientOpenId: keepInitiator ? recipientOpenId : undefined };
+  return {
+    text: withBodyInitiator(inline.text, !!bodyInitiator && inline.usedIds.has(bodyInitiator.openId)),
+    recipientOpenId: undefined,
+  };
+}
+
+/** The zero-prompt wakeup is a native <at> in a non-footer body element. */
+function replyCardHasBodyMention(cardJson: string, openId: string): boolean {
+  try {
+    const elements = JSON.parse(cardJson)?.body?.elements;
+    if (!Array.isArray(elements)) return false;
+    const needle = `<at id=${openId}></at>`;
+    return elements.some(element => element?.element_id !== REPLY_CARD_FOOTER_ELEMENT_ID
+      && typeof element?.content === 'string' && element.content.includes(needle));
+  } catch {
+    return false;
+  }
 }
 
 /** 失败兜底卡片（turnFailed final_output）的兜底 @ 对象。仅当会话没有任何真人
@@ -11679,7 +11819,7 @@ export function writeSessionModelPin(
     if (!opts.compareAndSet || pin.model === ds.session.modelPin?.model) {
       pin = retainPinEffort(pin, ds.session.modelPin, cliId);
     }
-    if (cfg.cliId && cliId !== cfg.cliId) throw new Error('会话 CLI 与 bot CLI 不匹配，不能设置固定');
+    if (!modelPinMatchesCli({ cliId, cliLaunchSnapshot: ds.session.cliLaunchSnapshot }, cfg)) throw new Error('会话 CLI 与 bot CLI 不匹配，不能设置固定');
     // An effort carried over from the previous pin of this model was judged
     // when it was pinned (possibly against the catalogue); re-judge it by the
     // keep-rule instead of re-asking a writer that may hold no catalogue.
@@ -14854,6 +14994,7 @@ function sameClaudeSettingsTarget(ds: DaemonSession, row: Session): boolean {
 
 function claudeLaunchEffortFallback(ds: DaemonSession): Session['reasoningEffort'] {
   const snapshot = ds.session.cliLaunchSnapshot;
+  if (snapshot?.entryAgent) return snapshot.reasoningEffort ?? undefined;
   return (snapshot ? snapshot.reasoningEffort : ds.session.reasoningEffort)
     ?? resolveSessionGroupSettings(ds, snapshot?.cliId ?? ds.session.cliId).reasoningEffort;
 }
@@ -16027,9 +16168,13 @@ function revalidateInstallChangeClaim(
   // itself would falsely revert every upgrade claim.
   if (claim.sourceReleaseDir !== undefined || claim.sourceSignature !== undefined) {
     if (!claim.sourceReleaseDir || !claim.sourceSignature) return 'unknown';
-    const sourceSignature = traexReleaseSignature(claim.sourceReleaseDir);
-    if (!sourceSignature) return 'unknown';
-    return sourceSignature === claim.sourceSignature ? 'reverted' : 'stale';
+    // Re-validate the exact recorded source directory directly. The manifest
+    // source may belong to the first creator of a shared content snapshot, so
+    // no sibling-current follow or policy re-derivation is allowed here; an
+    // unreadable/half-published source stays unknown and keeps the claim.
+    const source = observeTraexSnapshotSource(claim.sourceReleaseDir, claim.sourceSignature);
+    if (!source) return 'unknown';
+    return source.signature === claim.sourceSignature ? 'reverted' : 'stale';
   }
   const install = resolveInstallIdentity(claim.entry);
   if (!install) return 'unknown';
@@ -17607,38 +17752,6 @@ export type SetActiveSessionResult =
       cleanupSessionId: string;
       error: string;
     };
-
-const activeSessionKeyLocks = new WeakMap<
-  Map<string, DaemonSession>,
-  Map<string, Promise<void>>
->();
-
-/** Serialize asynchronous ownership decisions for one registry key. Ordinary
- * bot turn admissions are intentionally concurrent, so a read/await/set helper
- * is not a CAS unless every contender shares this lock. */
-export async function withActiveSessionKeyLock<T>(
-  map: Map<string, DaemonSession>,
-  key: string,
-  action: () => Promise<T> | T,
-): Promise<T> {
-  let locks = activeSessionKeyLocks.get(map);
-  if (!locks) {
-    locks = new Map();
-    activeSessionKeyLocks.set(map, locks);
-  }
-  const previous = locks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const hold = new Promise<void>(resolve => { release = resolve; });
-  const tail = previous.catch(() => { /* predecessor errors do not poison the lock */ }).then(() => hold);
-  locks.set(key, tail);
-  await previous.catch(() => { /* predecessor already reported its own error */ });
-  try {
-    return await action();
-  } finally {
-    release();
-    if (locks.get(key) === tail) locks.delete(key);
-  }
-}
 
 async function closeUnregisteredCollisionLoser(
   map: Map<string, DaemonSession>,
@@ -24954,9 +25067,11 @@ function forkWorkerPrepared(
     });
     return true;
   }
+  const entrySelection = ds.session.cliLaunchSnapshot?.entryAgent ? ds.session.cliLaunchSnapshot : undefined;
   if (
     botCfg.existingAppServer
     && botCfg.cliId === 'codex'
+    && (!entrySelection || (entrySelection.cliId === 'codex' && !entrySelection.wrapperCli))
     && ds.session.existingAppServerEndpoint === undefined
   ) {
     throw new Error(
@@ -29391,7 +29506,7 @@ function setupWorkerHandlers(
             cb.onTriggerTurnStarted?.(target, title, turnId);
           }
         });
-        if (recordDispatchInputCommit(ds.session, msg.turnId, workerGeneration)) {
+        if (recordDispatchInputCommit(ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt)) {
           sessionStore.updateSession(ds.session);
           if (msg.turnId.startsWith('mlrp_turn_')) {
             markMessageListenerRunPreviewRunning(msg.turnId);
@@ -33813,7 +33928,9 @@ function setupWorkerHandlers(
                 uuid, replyTarget: frozen.target, beforeWrite: assertAuthority,
               }),
               render: (markdown, imageKeys) => buildCanonicalFinalReplyCard({
-                markdown: repairReplyMarkdown(markdown), imageKeys, recipientOpenId: msg.callerOpenId,
+                markdown: repairReplyMarkdown(markdown), imageKeys,
+                recipientOpenId: msg.callerOpenId && !finalReplyFooterRecipientIsBot(ds, msg, msg.callerOpenId)
+                  ? msg.callerOpenId : undefined,
                 brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
                 locale: localeForBot(ds.larkAppId), workingDir: ds.workingDir, localHomeLinkMode: 'disabled',
               }),
@@ -36302,7 +36419,7 @@ function setupWorkerHandlers(
           // user at a terminal that does not contain the full text.
           btwAnswer += `\n\n${tr('card.codex_app_btw_truncated', undefined, loc)}`;
         }
-        const recipientOpenId = codexSide ? undefined : daemonCardFooterRecipientOpenId(ds, effectiveCliId);
+        const recipientOpenId = codexSide ? undefined : daemonCardFooterRecipientOpenId(ds);
         const cardJson = buildBtwReplyCard({
           question: msg.question,
           answer: repairReplyMarkdown(btwAnswer),
@@ -36355,7 +36472,7 @@ function setupWorkerHandlers(
             : msg.source === 'thinking' ? 'card.absorbed_reply_thinking' : 'card.absorbed_reply', undefined, loc),
           assistantText: repairReplyMarkdown(answer),
           assistantLabel: sessionCliDisplayName(ds, botCfg),
-          recipientOpenId: daemonCardFooterRecipientOpenId(ds, effectiveCliId),
+          recipientOpenId: daemonCardFooterRecipientOpenId(ds),
           brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
           locale: loc,
           workingDir: ds.workingDir,
@@ -36445,7 +36562,7 @@ function setupWorkerHandlers(
         if (!msg.userText.trim() && !msg.assistantText.trim()) break;
         const assistantText = await prepareLocalReplyImages(ds, msg.assistantText, { omitImages: false }, ownsLifecycleMutation);
         if (!ownsLifecycleMutation()) break;
-        const recipientOpenId = daemonCardFooterRecipientOpenId(ds, effectiveCliId);
+        const recipientOpenId = daemonCardFooterRecipientOpenId(ds);
         // This is a historical exchange, so carry the current display policy
         // without attributing the active turn's execution timing to it.
         const renderSnapshot = getDaemonReplyCardRenderSnapshot(ds, {}, effectiveCliId);
@@ -38771,6 +38888,9 @@ function deliverFinalOutput(
   const resultBinding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt);
   const resultTarget = frozenReplyTarget ? { ...frozenReplyTarget } : undefined;
   let finalPublication: { output: TurnResult['output']; receipt: Pick<TurnDeliveryReceipt, 'status' | 'messages' | 'reason'> } | undefined;
+  // Legacy outputControl may replay an older frozen body. Capture what actually
+  // entered the journal, not merely the card proposed by this daemon build.
+  let legacyFinalTransportContent: string | undefined;
   const resultReceipt = (status: TurnDeliveryReceipt['status'], messages: TurnDeliveryReceipt['messages'], reason?: string): TurnDeliveryReceipt => ({
     channel: 'im', status, platform: 'lark', chatId: resultBinding?.source.chatId ?? ds.chatId,
     ...(resultTarget && resultTarget.mode !== 'plain' ? { parentMessageId: resultTarget.rootMessageId } : {}),
@@ -38818,6 +38938,7 @@ function deliverFinalOutput(
       const transport = outputControl.freezeTransport(`${msgType ?? 'interactive'}:${providerUuid}:${imageFallback.omitImages ? 'omit-images' : 'images'}`,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
+      legacyFinalTransportContent = transport.content;
       content = transport.content; msgType = transport.msgType;
       opts = { ...opts, uuid: transport.providerUuid };
     }
@@ -39050,30 +39171,109 @@ function deliverFinalOutput(
       const zeroPromptDispatchRoot = frozenReplyTarget?.mode === 'thread' ? frozenReplyTarget.rootMessageId
         : ds.scope === 'chat' ? ds.session.replyTargets?.[msg.turnId]?.rootMessageId
           : ds.session.rootMessageId;
-      // In a dispatched topic a bot initiator is the dispatcher: the automatic
-      // report below returns the result to its own session, so no @ here.
-      const reportInsteadOfAt = zeroPromptReply && initiator?.isBot === true
-        && topicReportsToDispatcher(ds, zeroPromptDispatchRoot);
-      const requesterOpenId = managedReceiver || (zeroPromptReply && reportInsteadOfAt)
+      const automaticRequesterOpenId = handoff?.record.actorOpenId
+        ?? (outputControl?.record.sink.kind === 'im'
+          ? outputControl.record.sink.context.requesterOpenId ?? outputControl.record.sink.context.replyTargetSenderOpenId
+          : undefined)
+        ?? imOrigin?.replyTargetSenderOpenId;
+      // The footer is human-facing context, never a bot wakeup channel. Unlike
+      // daemonCardFooterRecipientOpenId's owner fallback, these per-turn sources
+      // used to bypass both the sender's bot flags and the app-scoped bot map.
+      const requesterEvidence: 'bot' | 'human' | 'unknown' = automaticRequesterOpenId !== undefined
+        ? automaticRequesterEvidence(ds, msg, automaticRequesterOpenId, outputControl)
+        : 'human';
+      // A verified dispatch report is selected by the effective requester, not
+      // only by the legacy direct initiator. Bot and unknown identities both use
+      // that channel; only explicit human evidence keeps an IM mention.
+      const effectiveRequesterOpenId = automaticRequesterOpenId ?? initiator?.openId;
+      const effectiveRequesterEvidence = automaticRequesterOpenId !== undefined
+        ? requesterEvidence
+        : initiator ? (initiator.isBot === true ? 'bot' : initiator.isBot === false ? 'human' : 'unknown')
+          : 'human';
+      const reportInsteadOfAt = zeroPromptReply && effectiveRequesterOpenId !== undefined
+        && effectiveRequesterEvidence !== 'human' && topicReportsToDispatcher(ds, zeroPromptDispatchRoot);
+      // Runner dispatch exclusion must cover the footer fallback too; otherwise
+      // suppressing the body prefix would reintroduce the same dispatcher as a
+      // footer-only mention. Explicit human owner evidence remains the exception.
+      const runnerDispatchReportBound = !managedReceiver && !zeroPromptReply && msg.turnFailed !== true
+        && isRunnerDeliveryCli(effectiveCliId) && topicReportsToDispatcher(ds);
+      const runnerDispatchOwnerIsHuman = ds.session.ownerOpenId !== undefined
+        && ds.session.quoteTargetSenderOpenId === ds.session.ownerOpenId
+        && ds.session.quoteTargetSenderIsBot === false;
+      const automaticRequesterIsBot = requesterEvidence === 'bot';
+      const requesterOpenId = managedReceiver || (zeroPromptReply && reportInsteadOfAt) || automaticRequesterIsBot
+        || (runnerDispatchReportBound && requesterEvidence !== 'human')
         ? undefined
-        : handoff?.record.actorOpenId ?? (outputControl?.record.sink.kind === 'im' ? outputControl.record.sink.context.requesterOpenId ?? outputControl.record.sink.context.replyTargetSenderOpenId : undefined) ?? imOrigin?.replyTargetSenderOpenId
-          ?? (zeroPromptReply
-            ? (reportInsteadOfAt ? undefined : initiator?.openId)
-            : daemonCardFooterRecipientOpenId(ds, effectiveCliId));
-      const zeroPromptAddressed = zeroPromptReply && !imOrigin && msg.turnFailed !== true
-        ? addressZeroPromptReply(ds, renderedAssistantText, initiator, requesterOpenId,
-          reportInsteadOfAt ? initiator?.openId : undefined, t, msg.turnId)
+        : automaticRequesterOpenId ?? (zeroPromptReply
+          ? (reportInsteadOfAt || (initiator && initiator.isBot !== false) ? undefined : initiator?.openId)
+          : runnerDispatchReportBound && !runnerDispatchOwnerIsHuman
+            ? undefined
+            : daemonCardFooterRecipientOpenId(ds));
+      // The zero-prompt card must carry the initiating bot's wakeup in the
+      // body whenever the verified-report path is not the delivery channel.
+      // A per-turn outputControl/handoff requester that is a proven bot — or
+      // whose bot-ness cannot be ruled out because registry evidence is
+      // missing/unreadable (review R2 #2) — supplies the body identity when
+      // initiator lookup only saw the control context. A definitively-human
+      // requester keeps the footer addressing.
+      const zeroPromptBodyInitiator: ZeroPromptFinalInitiator | null = zeroPromptReply && !reportInsteadOfAt
+        ? (initiator && initiator.isBot !== false
+          ? initiator
+          : automaticRequesterOpenId && requesterEvidence !== 'human'
+            ? { openId: automaticRequesterOpenId, isBot: true }
+            : initiator)
+        : null;
+      // In the unknown-evidence case the body prefix carries the wake, so the
+      // same id must not also be rendered in the footer (duplicate @).
+      const zeroPromptFooterRecipient = zeroPromptReply && requesterEvidence === 'unknown'
+        ? undefined
+        : requesterOpenId;
+      const zeroPromptAddressed = zeroPromptReply && msg.turnFailed !== true
+        ? addressZeroPromptReply(ds, renderedAssistantText,
+          zeroPromptBodyInitiator, zeroPromptFooterRecipient,
+          reportInsteadOfAt ? effectiveRequesterOpenId : undefined, t, msg.turnId)
         : undefined;
+      // Suppress the HTTP report only when the card really carries the initiating
+      // bot/unknown wakeup. This covers direct and imOrigin zero-prompt delivery
+      // without either losing the return path or injecting the same result twice.
+      const zeroPromptBodyWakeDelivered = zeroPromptAddressed !== undefined && !reportInsteadOfAt
+        && ds.chatType !== 'p2p' && zeroPromptBodyInitiator !== null
+        && zeroPromptBodyInitiator.isBot !== false;
       const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId : requesterOpenId;
+      // Stdout-runner CLIs cannot issue an explicit `botmux send`. Preserve
+      // their deliberate dispatcher wakeup as a body mention; the signed footer
+      // remains human-only and the receiver can safely reject legacy footer-only
+      // cards. A proven-bot or unprovable automatic requester from
+      // outputControl/handoff is addressed through the same body channel
+      // (review R1 #2, R2 #2); the persisted owner/quote evidence path covers
+      // sessions without a per-turn requester (R1 #3). A definitively-human
+      // requester keeps the footer. Verified dispatch topics are excluded
+      // inside the helper and use `botmux report` instead.
+      const runnerBotRecipientOpenId = !managedReceiver && !zeroPromptReply && msg.turnFailed !== true
+        ? (automaticRequesterOpenId !== undefined
+          ? (requesterEvidence === 'human'
+            ? undefined
+            : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, automaticRequesterOpenId, runnerDispatchReportBound))
+          : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, undefined, runnerDispatchReportBound))
+        : undefined;
+      // When the runner body prefix carries the same automatic requester in the
+      // degraded-evidence case, drop the footer recipient so the card has one @.
+      const cardRecipientOpenId = runnerBotRecipientOpenId
+        && recipientOpenId === runnerBotRecipientOpenId
+        ? undefined
+        : recipientOpenId;
       // 失败兜底通知正文 @ 真人。有 footer 收件人（真人 owner / 触发者）时其 <at>
       // 已经会提醒，不重复；仅当没有任何真人收件人时（bot-to-bot 派发的会话）回退
       // @ bot 管理员，让模型网关类故障有人看见而不是静默滑过。
       const failureMentionOpenId = msg.turnFailed === true && !managedReceiver && !recipientOpenId
         ? failureNoticeFallbackMentionOpenId(ds)
         : undefined;
-      const deliveredAssistantText = failureMentionOpenId
+      const automaticAssistantText = failureMentionOpenId
         ? `<at id=${failureMentionOpenId}></at> ${renderedAssistantText}`
         : zeroPromptAddressed?.text ?? renderedAssistantText;
+      const deliveredAssistantText = runnerBotRecipientOpenId
+        ? `<at id=${runnerBotRecipientOpenId}></at>${automaticAssistantText ? ` ${automaticAssistantText}` : ''}`
+        : automaticAssistantText;
       const localHomeLinkMode = daemonCardLocalHomeLinkMode(ds);
       // forkWorker snapshots the effective policy for this worker lifetime.
       // Keep daemon fallback delivery aligned with the same frozen policy the
@@ -39145,7 +39345,7 @@ function deliverFinalOutput(
             userText: msg.kind === 'local-turn' ? safeUserText ?? '' : undefined,
             assistantText: repairReplyMarkdown(renderedAssistantText),
             assistantLabel: storedSessionCliDisplayName(ds),
-            recipientOpenId,
+            recipientOpenId: cardRecipientOpenId,
             brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
             locale: localeForBot(ds.larkAppId),
             workingDir: ds.workingDir,
@@ -39160,7 +39360,7 @@ function deliverFinalOutput(
               ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${deliveredAssistantText}`
               : deliveredAssistantText),
             ...(feedback ? { feedback } : {}),
-            recipientOpenId,
+            recipientOpenId: cardRecipientOpenId,
             brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
             locale: localeForBot(ds.larkAppId),
             workingDir: ds.workingDir,
@@ -39427,6 +39627,30 @@ function deliverFinalOutput(
       const messageId = durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+      let zeroPromptBodyWakeOnActualCard = zeroPromptBodyWakeDelivered;
+      if (zeroPromptBodyWakeDelivered && legacyFinalTransportContent !== undefined
+        && zeroPromptBodyInitiator
+        && !replyCardHasBodyMention(legacyFinalTransportContent, zeroPromptBodyInitiator.openId)) {
+        // A recovered legacy journal can replay a footer-only card frozen by an
+        // older daemon. Do not suppress every return channel based on the proposed
+        // body: PATCH the actual message through the same durable effect journal.
+        zeroPromptBodyWakeOnActualCard = false;
+        if (messageId && outputControl?.record.sink.kind === 'im') {
+          await outputControl.effect(`im-patch:${messageId}:zero-prompt-body-wake`, async hooks => {
+            await updateMessage(ds.larkAppId, messageId, cardJson, {
+              beforeWrite: async () => {
+                assertProtectedFinalOpen();
+                if (!isStillOwned() || ds.session.status === 'closed') {
+                  throw new Error('Final output no longer owns legacy body-wake patch');
+                }
+                hooks.beforeProviderEffect();
+                hooks.providerRequestStarted();
+              },
+            });
+          });
+          zeroPromptBodyWakeOnActualCard = true;
+        }
+      }
       if (messageId && !managedReceiver && !handoff?.suppressed && !msg.turnFailed && !msg.emptyCompletedNotice) {
         recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, messageId);
       }
@@ -39497,7 +39721,7 @@ function deliverFinalOutput(
         finishVcMeetingImReply(config.session.dataDir, preparedListenerReply.ref, messageId);
       }
       if (!managedReceiver && (!msg.kind || msg.kind === 'bridge')
-        && sessionPromptInjection(ds) === 'none' && !(initiator?.isBot && !explicit && !reportInsteadOfAt)) {
+        && sessionPromptInjection(ds) === 'none' && (!zeroPromptBodyWakeOnActualCard || !!explicit)) {
         // A real @ already returns this result to the initiating bot. Do not
         // also inject an HTTP report and make it process the same result twice.
         // In a dispatched topic that @ was dropped above, so the report is the path.

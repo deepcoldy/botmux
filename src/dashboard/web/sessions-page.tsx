@@ -1707,6 +1707,11 @@ export function SessionDetailsDrawer(props: {
           </header>
           <div className="drawer-body">
             <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}</p>
+            {row.entryAgent && <p><b>{t('sessions.entryAgent')}:</b>{' '}
+              {row.entryAgent.kind === 'template' ? t('entryAgent.template', { name: row.entryAgent.agentId }) : row.entryAgent.selectionKey}
+              {row.entryAgentHit && <> · {row.entryAgentHit.source === 'webhook'
+                ? row.entryAgentHit.connectorId : t('entryAgent.feishu')}{row.entryAgentHit.model && <> · {row.entryAgentHit.model}</>}</>}
+            </p>}
             <p><b>{t('sessions.location')}:</b> {sessionLocationText(row)}</p>
             {!isWecomSource(row) ? <><p><b>chatId:</b> <code>{row.chatId ?? ''}</code> <CopyButton value={row.chatId ?? ''} /></p>
             <p><b>rootMessageId:</b> <code>{row.rootMessageId ?? ''}</code> <CopyButton value={row.rootMessageId ?? ''} /></p></> : null}

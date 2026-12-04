@@ -1,8 +1,9 @@
 import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import type { EntryAgent } from '../core/entry-agent.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
-import { hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
+import { hasTriggerHostOption, hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
 import {
   appendTriggerLog,
   type TriggerLogRequest,
@@ -105,6 +106,7 @@ export async function dispatchTriggerRequest(
   deps: TriggerApiDeps,
   logContext?: TriggerDispatchLogContext,
   webhookUser?: { email: string; credentialProof?: string },
+  connectorAgent?: EntryAgent,
 ): Promise<{ status: number; body: TriggerResponse }> {
   // Both turn and workflow are proxied by botId to the owning daemon. Requests
   // carrying host-only fields use /api/trigger/host, and requests carrying
@@ -125,6 +127,8 @@ export async function dispatchTriggerRequest(
   else if (ownerUnion) daemonPath = '/api/trigger/owner-union';
   else if (hostFields) daemonPath = '/api/trigger/host';
   else if (body.actor === 'owner') daemonPath = '/api/trigger/owner';
+  if (connectorAgent) daemonPath = webhookUser ? '/api/trigger/webhook-user-agent' : '/api/trigger/webhook-agent';
+  const trigger = webhookUser ? { ...body, runAs: webhookUser.email, payloadTrusted: undefined } : body;
   let upstream: Response;
   try {
     upstream = await deps.proxyToDaemon(botId, daemonPath, {
@@ -133,7 +137,8 @@ export async function dispatchTriggerRequest(
         'content-type': 'application/json',
         ...(webhookUser?.credentialProof ? { [webhookCredentialProofHeader]: webhookUser.credentialProof } : {}),
       },
-      body: JSON.stringify(webhookUser ? { ...body, runAs: webhookUser.email, payloadTrusted: undefined } : body),
+      // Connector configuration travels outside the public request and its durable retry hash.
+      body: JSON.stringify(connectorAgent ? { trigger, agent: connectorAgent } : trigger),
     });
   } catch (error: any) {
     upstream = new Response(JSON.stringify({
@@ -156,14 +161,15 @@ export async function dispatchTriggerRequest(
     };
   }
 
-  if ((webhookUser || hostFields || ownerUnion) && upstream.status === 404 && parsed.errorCode === undefined) {
+  if ((connectorAgent || webhookUser || hostFields || ownerUnion) && upstream.status === 404 && parsed.errorCode === undefined) {
     // An older daemon has no such route. Its router 404 carries no
     // errorCode; a current daemon's session_not_found DOES, so do not mask that
     // legitimate target failure as an upgrade problem.
     upstream = new Response(JSON.stringify({
       ok: false,
       errorCode: 'daemon_upgrade_required',
-      error: webhookUser
+      error: connectorAgent ? 'target daemon does not support webhook agent selection; upgrade it before using this connector'
+        : webhookUser
         ? 'target daemon does not support verified user webhooks; upgrade it before sending these requests'
         : 'target daemon does not support runAs/options.workingDir/actorUnionId; upgrade it before using these fields',
     }), { status: 503, headers: { 'content-type': 'application/json' } });
@@ -220,8 +226,8 @@ export async function handleDashboardTriggerApi(
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error });
   }
 
-  if (!allowOwnerActor && hasTriggerIdentityClaim(raw)) {
-    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor and runAs require the local Dashboard administrator token' });
+  if (!allowOwnerActor && (hasTriggerIdentityClaim(raw) || hasTriggerHostOption(raw))) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor, runAs, and options.workingDir require the local Dashboard administrator token or trigger:host scope' });
   }
   const valid = validateTriggerRequest(raw);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);

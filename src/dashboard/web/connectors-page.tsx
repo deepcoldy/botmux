@@ -13,6 +13,9 @@ import {
   isValidConnectorLifecycleGroupNameTemplate,
 } from '../../services/connector-lifecycle-group-name.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
+import type { EntryAgent } from '../../core/entry-agent.js';
+import { EntryAgentField, entryAgentKey } from './entry-agent-field.js';
+import { EntryAgentStats } from './entry-agent-stats.js';
 import { BotPickerChips } from './bot-picker-chips.js';
 
 interface Connector {
@@ -28,6 +31,7 @@ interface Connector {
     chatId?: string;
     allowChats?: string[];
     workflowId?: string;
+    agent?: EntryAgent | null;
   };
   promptEnvelope: { sourceName: string; instruction?: string; trustPayload?: boolean };
   topicMessage?: {
@@ -64,6 +68,7 @@ interface GroupOpt {
 }
 
 interface CreateForm {
+  agent?: EntryAgent | null;
   name: string;
   botId: string;
   additionalBotIds: string[];
@@ -203,9 +208,10 @@ export function additionalConnectorBotIds(triggerBotId: string, botIds: string[]
 }
 
 export function buildConnectorTargetBody(form: Pick<CreateForm,
-  'kind' | 'mode' | 'botId' | 'additionalBotIds' | 'chatId' | 'allowChats' | 'workflowId'
+  'kind' | 'mode' | 'botId' | 'additionalBotIds' | 'chatId' | 'allowChats' | 'workflowId' | 'agent'
 >): Connector['target'] {
   const target: Connector['target'] = { kind: form.kind, mode: form.mode, botId: form.botId };
+  if (form.kind === 'turn' && form.agent !== undefined) target.agent = form.agent;
   if (form.mode === 'fixed' && form.chatId) target.chatId = form.chatId;
   if (form.mode === 'dynamic') target.allowChats = form.allowChats;
   if (form.kind === 'workflow' && form.workflowId) target.workflowId = form.workflowId;
@@ -249,6 +255,7 @@ function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm
   const chatId = connector.target.chatId || '';
   const knownChat = chatId && botGroups(groups, connector.target.botId).some(group => group.chatId === chatId);
   return {
+    agent: connector.target.agent,
     name: connector.name,
     botId: connector.target.botId,
     additionalBotIds: additionalConnectorBotIds(connector.target.botId, connector.target.botIds),
@@ -507,7 +514,9 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     const body: any = {
       name,
       enabled: editingConnector?.enabled ?? true,
-      target: buildConnectorTargetBody({ ...form, chatId }),
+      target: buildConnectorTargetBody({ ...form, chatId,
+        agent: editingConnector && entryAgentKey(form.agent) === entryAgentKey(editingConnector.target.agent) ? undefined : form.agent,
+      }),
       promptEnvelope: { sourceName: name, instruction: form.instruction.trim(), trustPayload: form.trustPayload && trustPayloadAllowed },
       topicMessage: topicMessage.value,
       suppressFinalOutput: form.suppressFinalOutput,
@@ -764,6 +773,14 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               })}
             />
           </div>
+
+          {form.kind === 'turn' && <div className={form.agent?.kind === 'weighted' ? 'cn-field-wide' : 'cn-field'}>
+            <EntryAgentField label={tr('entryAgent.webhook')} dataInput="connectorEntryAgent" menuClassName="connector-form-menu"
+              value={form.agent} onChange={agent => patchForm({ agent })} />
+          </div>}
+
+          {editingConnector?.target.kind === 'turn' && editingConnector.target.botId === form.botId && form.kind === 'turn' &&
+            <div className="cn-field-wide"><EntryAgentStats appId={form.botId} connectorId={editingConnector.id} /></div>}
 
           <div className="cn-field">
             <FieldTitle>{tr('connectors.fKind')}</FieldTitle>
