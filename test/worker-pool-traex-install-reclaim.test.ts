@@ -10,7 +10,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
-  chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -901,7 +901,8 @@ describe('launch provenance', () => {
     expect(ds.worker).toBe(worker);
     await finishSnapshotContentCheck(ds);
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
-    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    // The cash-in checkpoint forces a fresh content hash before suspending.
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
     expect(ds.worker).toBeNull();
     expect(ds.session.suspendedColdResume).toBe(true);
     expect(ds.session.status).toBe('active');
@@ -923,7 +924,7 @@ describe('launch provenance', () => {
     expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
     ds.backgroundTaskCount = 0;
     __testOnly_runPendingSuspendIfSettled(ds);
-    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
   });
 
   it('cancels the reattached reclaim if the operator rolls back before idle', async () => {
@@ -967,6 +968,8 @@ describe('launch provenance', () => {
     claim.snapshotContentKey = 'tampered-content-key';
     ds.lastScreenStatus = 'idle';
     __testOnly_runPendingSuspendIfSettled(ds);
+    // Let the async last-moment proof + re-entrant revalidation settle.
+    await new Promise(resolve => setTimeout(resolve, 100));
     expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
     expect(ds.pendingSuspendReason).toBe('cli_install_changed');
     expect(ds.pendingSuspendInstallClaim).toBe(claim);
@@ -975,8 +978,150 @@ describe('launch provenance', () => {
     // retire the worker, proving the negative result came from the key fence.
     claim.snapshotContentKey = realKey!;
     __testOnly_runPendingSuspendIfSettled(ds);
-    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
     expect(ds.worker).toBeNull();
+  });
+
+  it('re-proves current content at cash-in when a rollback preserves the stat signature', async () => {
+    const fixture = await snapshotUpgrade();
+    const fixed = new Date('2026-01-02T03:04:05.000Z');
+    const selected = [
+      ['traex', 'traex-a'],
+      ['traex-code-mode-host', 'helper-a'],
+      ['trae-installation.json', JSON.stringify({ version: 'a' })],
+    ] as const;
+    const releaseB = dirname(fixture.install.path);
+    // Pin the pre-rewrite timestamps so the stat signature cannot move.
+    for (const [name] of selected) utimesSync(join(releaseB, name), fixed, fixed);
+    const signatureBefore = snapshotModule.traexReleaseSignature(releaseB, join(releaseB, 'traex'));
+    const ds = makeDs({
+      lastScreenStatus: 'working',
+      localProcessAttestation: reattachedSnapshotAttestation(fixture),
+    });
+    const worker = ds.worker as any;
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+
+    // Rewrite the selected B release with the running snapshot's A bytes while
+    // preserving size/inode/mtime: the stat signature stays identical.
+    for (const [name, bytes] of selected) {
+      const path = join(releaseB, name);
+      writeFileSync(path, bytes);
+      utimesSync(path, fixed, fixed);
+      expect(readFileSync(path, 'utf8')).toBe(readFileSync(join(fixture.releaseA, name), 'utf8'));
+    }
+    expect(snapshotModule.traexReleaseSignature(releaseB, join(releaseB, 'traex'))).toBe(signatureBefore);
+
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    // The last-moment fresh hash proves current content equals the running
+    // snapshot: the claim is cancelled and the worker is never suspended.
+    await vi.waitFor(() => expect(ds.pendingSuspendReason).toBeUndefined(), { timeout: 15_000 });
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.worker).toBe(worker);
+  });
+
+  it('fails closed when a snapshot manifest comboKey is inconsistent with its recorded hashes', async () => {
+    const fixture = await snapshotUpgrade();
+    fixture.select(join(fixture.releaseA, 'traex'));
+    const manifestPath = join(dirname(fixture.snapshotPath), 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    const originalKey = manifest.comboKey as string;
+    // Tamper only the semantic content key; every runtime-object binding stays.
+    manifest.comboKey = '0'.repeat(originalKey.length);
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const worker = ds.worker as any;
+
+    expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+    expect(ds.pendingSuspendReason).toBeUndefined();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+  });
+
+  it('keeps the reattached claim when a same-generation attestation resend transiently omits cliExe', async () => {
+    const fixture = await snapshotUpgrade();
+    const ds = makeDs({
+      lastScreenStatus: 'working',
+      localProcessAttestation: reattachedSnapshotAttestation(fixture),
+    });
+    const worker = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    const claim = ds.pendingSuspendInstallClaim!;
+    const att = ds.localProcessAttestation!;
+
+    // The worker re-publishes the same spawn's attestation while the /proc exe
+    // read momentarily fails: the message omits cliExe and replaces the record.
+    worker.emit('message', {
+      type: 'local_process_attestation',
+      backendType: att.backendType,
+      credentialIsolated: att.credentialIsolated,
+      cliInstallEntry: att.cliInstallEntry,
+      cliInstallAtSpawn: att.cliInstallAtSpawn,
+      cliSpawnGeneration: att.cliSpawnGeneration,
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ds.localProcessAttestation?.cliExe).toBeUndefined();
+
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(ds.pendingSuspendInstallClaim).toBe(claim);
+    expect(ds.pendingSuspendReason).toBe('cli_install_changed');
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+
+    // Positive control: a complete identical resend lets the checkpoint settle.
+    worker.emit('message', { type: 'local_process_attestation', ...att });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    __testOnly_runPendingSuspendIfSettled(ds);
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
+  });
+
+  it('treats an unreadable optional release sibling as unknown instead of a content change', async () => {
+    const fixture = await snapshotUpgrade();
+    fixture.select(join(fixture.releaseA, 'traex'));
+    const helper = join(fixture.releaseA, 'traex-code-mode-host');
+    unlinkSync(helper);
+    symlinkSync('traex-code-mode-host', helper); // self-referential loop → ELOOP on stat
+    const ds = makeDs({ localProcessAttestation: reattachedSnapshotAttestation(fixture) });
+    const worker = ds.worker as any;
+
+    expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
+    expect(ds.pendingSuspendReason).toBeUndefined();
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+  });
+
+  it('keeps a claim through a truncated manifest and settles after the manifest is restored', async () => {
+    const fixture = await snapshotUpgrade();
+    const ds = makeDs({
+      lastScreenStatus: 'working',
+      localProcessAttestation: reattachedSnapshotAttestation(fixture),
+    });
+    const worker = ds.worker as any;
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    const claim = ds.pendingSuspendInstallClaim!;
+    const manifestPath = join(dirname(fixture.snapshotPath), 'manifest.json');
+    const validManifest = readFileSync(manifestPath, 'utf8');
+    writeFileSync(manifestPath, validManifest.slice(0, Math.floor(validManifest.length / 2)));
+
+    ds.lastScreenStatus = 'idle';
+    expect(observeTraexInstall(ds, 'traex').state).toBe('unknown');
+    __testOnly_runPendingSuspendIfSettled(ds);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.pendingSuspendInstallClaim).toBe(claim);
+
+    writeFileSync(manifestPath, validManifest);
+    __testOnly_runPendingSuspendIfSettled(ds);
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
   });
 
   it('can retire the reattached snapshot even when the updater removed its old source release', async () => {
@@ -986,7 +1131,7 @@ describe('launch provenance', () => {
     const worker = ds.worker as any;
     await finishSnapshotContentCheck(ds);
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
-    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
   });
 
   it('leaves a reattached snapshot alone when the configured entry is pinned to its original release', async () => {
@@ -1033,7 +1178,7 @@ describe('launch provenance', () => {
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
     expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
     finish();
-    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
     expect(ds.worker).toBeNull();
   });
 
@@ -1122,7 +1267,7 @@ describe('launch provenance', () => {
       expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
       ds.lastScreenStatus = 'idle';
       __testOnly_runPendingSuspendIfSettled(ds);
-      expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+      await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
     } finally { spy.mockRestore(); }
   });
 
@@ -1848,9 +1993,9 @@ describe.skipIf(process.platform !== 'linux' || !sleepBin.path)('launch provenan
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(0);
     await vi.waitFor(() => expect(observeTraexInstall(ds, 'traex').state).toBe('stale'));
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
-    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' }), { timeout: 15_000 });
     expect(ds.worker).toBeNull();
-  });
+  }, 30_000);
 
   it('leaves a wrapper-script entry alone: it never names the running image', async () => {
     const root = tempRoot();

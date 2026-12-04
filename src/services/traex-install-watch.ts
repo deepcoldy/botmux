@@ -9,6 +9,7 @@ import {
   captureTraexReleaseIdentity,
   readTraexSnapshotProvenance,
   releaseDirForExecutable,
+  traexManifestComboIsConsistent,
   traexReleaseSignature,
 } from './traex-runtime-snapshot.js';
 
@@ -96,6 +97,12 @@ export function observeReattachedTraexSnapshot(
   if (!published || published.devIno !== `${running.dev}:${running.ino}`
     || String(published.size) !== running.size || published.mtimeNs !== running.mtimeNs
     || !sameExecutableObject(running, resolveInstallIdentity(running.path))) return undefined;
+  // The stat fields bind the running copy's object; the comboKey must also be
+  // derivable from the hashes the manifest records. A parseable but internally
+  // inconsistent manifest (tampered comboKey) must not forge a stale proof.
+  if (!traexManifestComboIsConsistent(provenance.manifest)) {
+    return { state: 'unknown', reason: 'identity-unprovable', entry };
+  }
   const install = resolveInstallIdentity(entry);
   if (!install) return { state: 'unknown', reason: 'install-entry-missing', entry };
   const releaseDir = releaseDirForExecutable(install.path);
@@ -119,6 +126,61 @@ export function observeReattachedTraexSnapshot(
   if (!check.comboKey) return { state: 'unknown', reason: 'content-identity-pending', entry };
   return {
     state: check.comboKey === provenance.manifest.comboKey ? 'current' : 'stale',
+    entry, running, installAtSpawn: running, launchTargetIdentity: running,
+    snapshotContentKey: provenance.manifest.comboKey, install,
+  };
+}
+
+/**
+ * Last-moment content proof for a queued reclaim claim. The synchronous
+ * observer reuses a completed per-install comboKey while its stat signature
+ * stays equal; a same-size rewrite with restored timestamps can keep that
+ * signature identical (the documented coarse-timestamp collision). Cashing a
+ * destructive suspend on that cached proof is unsafe, so the settlement
+ * checkpoint calls this helper to re-hash the selected install with the
+ * stat-keyed release cache bypassed, publishes the fresh combo into the shared
+ * per-path cache so the synchronous revalidation reads the new proof, and
+ * returns the fresh observation. Any unprovable result is `unknown`: the
+ * caller keeps the claim and retries on a later checkpoint or sweep tick.
+ */
+export async function verifyReattachedTraexSnapshotFresh(
+  running: ExecutableIdentity,
+  entry: string,
+): Promise<TraexInstallObservation | undefined> {
+  const provenance = readTraexSnapshotProvenance(running.path);
+  if (!provenance) return undefined;
+  const published = provenance.manifest.traex;
+  if (!published || published.devIno !== `${running.dev}:${running.ino}`
+    || String(published.size) !== running.size || published.mtimeNs !== running.mtimeNs
+    || !sameExecutableObject(running, resolveInstallIdentity(running.path))) {
+    return undefined;
+  }
+  if (!traexManifestComboIsConsistent(provenance.manifest)) {
+    return { state: 'unknown', reason: 'identity-unprovable', entry };
+  }
+  const install = resolveInstallIdentity(entry);
+  if (!install) return { state: 'unknown', reason: 'install-entry-missing', entry };
+  const releaseDir = releaseDirForExecutable(install.path);
+  const signature = traexReleaseSignature(releaseDir, install.path);
+  if (!signature) return { state: 'unknown', reason: 'identity-unprovable', entry };
+  let content: Awaited<ReturnType<typeof captureTraexReleaseIdentity>>;
+  try {
+    content = await captureTraexReleaseIdentity(releaseDir, install.path, { skipCache: true });
+  } catch {
+    return { state: 'unknown', reason: 'identity-unprovable', entry };
+  }
+  // The source must not have switched while the hashes were being taken.
+  if (content.sourceSignature !== signature
+    || traexReleaseSignature(releaseDir, install.path) !== signature) {
+    return { state: 'unknown', reason: 'content-identity-pending', entry };
+  }
+  installContentChecks.set(install.path, {
+    signature,
+    checkedAt: Date.now(),
+    comboKey: content.comboKey,
+  });
+  return {
+    state: content.comboKey === provenance.manifest.comboKey ? 'current' : 'stale',
     entry, running, installAtSpawn: running, launchTargetIdentity: running,
     snapshotContentKey: provenance.manifest.comboKey, install,
   };

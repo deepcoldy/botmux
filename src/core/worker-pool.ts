@@ -41,7 +41,7 @@ import {
 } from './type-ahead-prompt-queue.js';
 import { sameWorker, sameRuntime, sameExecution, executionObserverSupported, contractTerminalStatus } from '../services/session-contract.js';
 import { runtimeStartRefusal } from '../services/runtime-reservation.js';
-import { observeTraexInstall, observeReattachedTraexSnapshot } from '../services/traex-install-watch.js';
+import { observeTraexInstall, observeReattachedTraexSnapshot, verifyReattachedTraexSnapshotFresh } from '../services/traex-install-watch.js';
 import { traexReleaseSignature } from '../services/traex-runtime-snapshot.js';
 import { handleResumeFallbackReport } from '../services/resume-fallback-notice.js';
 import {
@@ -15936,7 +15936,16 @@ function revalidateInstallChangeClaim(
     if (!sameExecutableObject(actual, claim.running)) return 'replaced';
   }
   if (claim.snapshotContentKey !== undefined) {
-    if (!sameExecutableObject(att.cliExe, claim.running)) return 'replaced';
+    // A re-published attestation can transiently omit cliExe when the worker's
+    // /proc read failed, and the IPC handler replaces the whole attestation.
+    // A missing proof is "unknown" (keep the claim) unless the frozen claim has
+    // no pid block to bind the live process; classifying it as "replaced"
+    // would cancel the reclaim and strand the stale runtime.
+    if (att.cliExe) {
+      if (!sameExecutableObject(att.cliExe, claim.running)) return 'replaced';
+    } else if (claim.cliPid === undefined) {
+      return 'unknown';
+    }
     const observation = observeReattachedTraexSnapshot(claim.running, claim.entry);
     if (!observation || (observation.state !== 'current' && observation.state !== 'stale')
       || observation.snapshotContentKey !== claim.snapshotContentKey) return 'unknown';
@@ -16009,7 +16018,11 @@ function retryPendingSuspendAt(ds: DaemonSession, at: number, ownsGeneration?: (
   pendingSuspendRetryTimers.set(ds, { at, timer });
 }
 
-function runPendingSuspendIfSettled(ds: DaemonSession, ownsGeneration?: () => boolean): void {
+function runPendingSuspendIfSettled(
+  ds: DaemonSession,
+  ownsGeneration?: () => boolean,
+  internal: { snapshotFreshVerified?: boolean } = {},
+): void {
   const reason = ds.pendingSuspendReason;
   if (!reason) return;
   if (ownsGeneration && !ownsGeneration()) return;
@@ -16052,6 +16065,15 @@ function runPendingSuspendIfSettled(ds: DaemonSession, ownsGeneration?: () => bo
     return;
   }
   if (reason === CLI_INSTALL_CHANGED_SUSPEND) {
+    // A TRAE snapshot claim's cached content combo may predate a stat-invisible
+    // install rewrite (same size, restored mtime). Cash the destructive action
+    // only after a fresh content hash; the async gate re-enters this checkpoint
+    // with snapshotFreshVerified and runs the synchronous revalidation below.
+    if (ds.pendingSuspendInstallClaim?.snapshotContentKey !== undefined
+      && !internal.snapshotFreshVerified) {
+      void settleSnapshotClaimWithFreshProof(ds, ownsGeneration);
+      return;
+    }
     // A TRAE reclaim carries an exact running-object claim; re-prove it right
     // before acting. A Pi `cli_install_changed` report has no claim and keeps
     // its historical immediate-suspend behavior (the worker already decided).
@@ -16111,6 +16133,47 @@ function runPendingSuspendIfSettled(ds: DaemonSession, ownsGeneration?: () => bo
 }
 
 export const __testOnly_runPendingSuspendIfSettled = runPendingSuspendIfSettled;
+
+/** Sessions with a last-moment snapshot content re-proof already in flight. */
+const snapshotClaimFreshProofInFlight = new WeakSet<DaemonSession>();
+
+/**
+ * Async last-moment content re-proof for a TRAE snapshot reclaim. The sync
+ * settlement checkpoint defers here for claims carrying `snapshotContentKey`:
+ * the shared per-install combo cache can otherwise reuse a proof captured before
+ * a same-size, timestamp-preserving rewrite. The fresh hash bypasses both
+ * stat-keyed caches and refreshes the shared cache; on a decisive verdict the
+ * checkpoint is re-entered with `snapshotFreshVerified` so the ordinary
+ * synchronous revalidation and safety predicate run against the new proof.
+ * Any unprovable result keeps the claim for the next sweep/lifecycle edge.
+ */
+async function settleSnapshotClaimWithFreshProof(
+  ds: DaemonSession,
+  ownsGeneration?: () => boolean,
+): Promise<void> {
+  if (snapshotClaimFreshProofInFlight.has(ds)) return;
+  snapshotClaimFreshProofInFlight.add(ds);
+  try {
+    const claim = ds.pendingSuspendInstallClaim;
+    if (!claim || claim.snapshotContentKey === undefined) return;
+    if (ownsGeneration && !ownsGeneration()) return;
+    const fresh = await verifyReattachedTraexSnapshotFresh(claim.running, claim.entry);
+    // The claim may have been consumed or replaced while the hash ran.
+    if (ds.pendingSuspendInstallClaim !== claim) return;
+    if (ownsGeneration && !ownsGeneration()) return;
+    if (!fresh
+      || (fresh.state !== 'current' && fresh.state !== 'stale')
+      || fresh.snapshotContentKey !== claim.snapshotContentKey) {
+      return;
+    }
+    runPendingSuspendIfSettled(ds, ownsGeneration, { snapshotFreshVerified: true });
+  } catch {
+    // Filesystem/hash failure: fail closed and keep the claim; the periodic
+    // sweep and settlement edges retry.
+  } finally {
+    snapshotClaimFreshProofInFlight.delete(ds);
+  }
+}
 
 /** What a manual suspend has to wait for so that taking the worker loses
  *  nothing: the CLI is producing a turn ('turn'), input delivered to the
