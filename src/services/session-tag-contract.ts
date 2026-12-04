@@ -3,7 +3,7 @@
  *
  * This module deliberately imports nothing. Keep the configuration contract and
  * constants free of Node-only logging/process imports; runtime normalization
- * lives in session-tag-config.ts, where daemon-side warnings are allowed.
+ * lives in session-tag-config-validation.ts, where daemon-side warnings are allowed.
  */
 
 export interface SessionTagConfig {
