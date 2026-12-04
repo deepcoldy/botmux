@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AppAddons } from '@larksuiteoapi/node-sdk';
-import { larkHosts } from '../im/lark/lark-runtime-hosts.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
+import { assertClientAssertionCustomBaseSupported } from '../im/lark/open-api-base-url.js';
 import { createDetachedLarkClient } from '../bot-registry.js';
 import { raceDeadline, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import {
@@ -122,6 +123,14 @@ async function readGrants(brand: RegistrationIdentity['brand'], token: string, w
 }
 
 export async function readRegistrationScopes(identity: RegistrationIdentity, wanted: ScopeBuckets) {
+  // 组合边界提前呈现明确错误：clientAssertion + 非官方有效域（含 env/用户/平台
+  // 层）当前不支持（oauthBaseUrl/aud 未适配，跟进 #4595）。必须在
+  // registrationToken 的 token 失败 catch 之外抛出，不能被吞成 undefined。
+  const effectiveOpenApi = larkHosts(normalizeBrand(identity.brand), identity.openApiBaseUrl).openApi;
+  assertClientAssertionCustomBaseSupported({
+    clientAssertionActive: !!identity.clientAssertion,
+    openApiBaseUrl: effectiveOpenApi,
+  });
   const token = await registrationToken(identity);
   return token ? (await readGrants(identity.brand, token, wanted, identity.openApiBaseUrl)).grants : undefined;
 }

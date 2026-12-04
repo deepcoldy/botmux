@@ -4,6 +4,7 @@ import { readGlobalOpenApiBaseUrls } from '../../global-config.js';
 import { readPlatformBinding } from '../../platform/binding.js';
 import { readPlatformClientDefaults } from '../../platform/client-defaults.js';
 import {
+  assertClientAssertionCustomBaseSupported,
   normalizeOpenApiBaseUrl,
   openApiBaseUrlEnvVar,
   resolveOpenApiBaseUrl,
@@ -54,4 +55,22 @@ export function larkHosts(brand: Brand = 'feishu', openApiBaseUrl?: string): Lar
 
 export function sdkDomain(brand: Brand = 'feishu', openApiBaseUrl?: string): string {
   return larkHosts(brand, openApiBaseUrl).openApi;
+}
+
+/**
+ * Resolve the FIVE-LAYER effective OpenAPI origin for a bot (bot field > brand
+ * env > user config > bound-platform default > official) and enforce the
+ * clientAssertion combo boundary against that EFFECTIVE origin — not merely the
+ * raw per-bot field, since env/user/platform layers can also point a keyless
+ * assertion bot at a private gateway. Throws the actionable unsupported-combo
+ * error; otherwise returns the effective domain for SDK/WS construction.
+ */
+export function assertEffectiveClientAssertionCombo(
+  brand: Brand = 'feishu',
+  botOpenApiBaseUrl: string | undefined,
+  clientAssertionActive: boolean,
+): string {
+  const effective = larkHosts(brand, botOpenApiBaseUrl).openApi;
+  assertClientAssertionCustomBaseSupported({ clientAssertionActive, openApiBaseUrl: effective });
+  return effective;
 }

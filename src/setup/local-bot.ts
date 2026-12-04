@@ -3,6 +3,7 @@ import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE, isUnsupportedClientAssertionBaseCombo } from '../im/lark/open-api-base-url.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 
 /**
  * Persisted local bots: a fleet entry with no Feishu app.
@@ -173,8 +174,13 @@ export async function findInvalidFleetCredentials(
       continue;
     }
     // clientAssertion 的 OAuth/aud 链仅适配官方域名；自定义 OpenAPI 基址组合
-    // 尚未适配 oauthBaseUrl，启动预检直接拒绝并给出可操作原因（R13）。
-    if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, bot.openApiBaseUrl)) {
+    // （含 brand env / 用户配置 / 平台默认层注入的有效域）尚未适配 oauthBaseUrl，
+    // 启动预检按有效域直接拒绝并给出可操作原因（R13/R14）。
+    const effectiveOpenApiOrigin = larkHosts(
+      normalizeBrand(opts.brandOf(bot)),
+      typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
+    ).openApi;
+    if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin)) {
       invalid.push({ appId: rawAppId.trim(), reason: CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE });
       continue;
     }

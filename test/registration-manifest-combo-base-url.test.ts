@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-// 组合回归（R12，Kimi R11 复审 6195283332 发现）：
-// 同时配置 clientAssertion 与自定义 OpenAPI 基址时，assertion 换 token 的
-// detached client 必须拿到同一个 openApiBaseUrl，否则 token 走官方域、
-// scope 回读走私有网关，组合配置域不匹配。
+// R13/R14 组合边界回归（Kimi R13 review 6195636799 闭合要求 #3）：
+// clientAssertion + 非官方有效 OpenAPI 基址（含 env/用户/平台层）在 setup
+// 回读入口必须抛出明确错误，不能被 registrationToken 的 token 失败
+// catch 吞成 undefined。完整 oauthBaseUrl/aud 支持转 issue #4595。
 const { createDetachedLarkClientMock } = vi.hoisted(() => ({
   createDetachedLarkClientMock: vi.fn(),
 }));
@@ -18,58 +18,50 @@ import { readRegistrationScopes } from '../src/setup/registration-manifest.js';
 afterEach(() => {
   vi.clearAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
-describe('readRegistrationScopes 组合配置：clientAssertion + 自定义 OpenAPI 基址', () => {
-  it('assertion detached client 与 scope 回读走同一自定义域', async () => {
-    const baseUrl = 'https://open-api.example.com';
-    createDetachedLarkClientMock.mockReturnValue({
-      tokenManager: { getTenantAccessToken: vi.fn(async () => 'assert-token') },
-    });
-    const fetcher = vi.fn(async (url: string) => {
-      if (url.includes('/v6/scopes')) {
-        return Response.json({
-          code: 0,
-          data: { scopes: [{ scope_name: 'scope:0', scope_type: 'tenant', grant_status: 1 }] },
-        });
-      }
-      return Response.json({ code: 0 });
-    });
-    vi.stubGlobal('fetch', fetcher);
-
-    const grants = await readRegistrationScopes(
+describe('readRegistrationScopes clientAssertion + custom base combo', () => {
+  it('throws the actionable combo error for an explicit custom base instead of returning undefined', async () => {
+    await expect(readRegistrationScopes(
       {
         appId: 'cli_combo',
         appSecret: 'secret',
         brand: 'feishu',
-        openApiBaseUrl: baseUrl,
+        openApiBaseUrl: 'https://open-api.example.com',
         clientAssertion: { command: 'printf', args: ['assertion'] },
       },
       { tenant: ['scope:0'], user: [] },
-    );
-
-    // ① assertion 换 token 的 detached client 必须收到同一个自定义基址
-    expect(createDetachedLarkClientMock).toHaveBeenCalledTimes(1);
-    const cfg = createDetachedLarkClientMock.mock.calls[0][0] as Record<string, unknown>;
-    expect(cfg).toMatchObject({
-      larkAppId: 'cli_combo',
-      larkAppSecret: 'secret',
-      brand: 'feishu',
-      openApiBaseUrl: baseUrl,
-      clientAssertion: { command: 'printf', args: ['assertion'] },
-    });
-
-    // ② scope 回读打到同一自定义域，且携带 assertion 换来的 token
-    const scopeCall = fetcher.mock.calls.find(([url]) => String(url).includes('/v6/scopes'));
-    expect(scopeCall).toBeDefined();
-    expect(String(scopeCall![0])).toBe(`${baseUrl}/open-apis/application/v6/scopes`);
-    expect(scopeCall![1]?.headers).toMatchObject({ Authorization: 'Bearer assert-token' });
-
-    // ③ 回读结果按授权状态比对齐全
-    expect(grants).toBeDefined();
-    expect((grants as { missing?: { tenant: string[]; user: string[] } }).missing).toEqual({
-      tenant: [],
-      user: [],
-    });
+    )).rejects.toThrow(/clientAssertion.*自定义 OpenAPI 基址/);
+    // 守卫在 token 交换/工厂之前，detached client 不应被构造。
+    expect(createDetachedLarkClientMock).not.toHaveBeenCalled();
   });
+
+  it('rejects an env-only custom origin even without a bot-level base', async () => {
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-custom.example.com');
+    await expect(readRegistrationScopes(
+      {
+        appId: 'cli_env_combo',
+        appSecret: '',
+        brand: 'feishu',
+        clientAssertion: { command: 'printf', args: ['x'] },
+      },
+      { tenant: [], user: [] },
+    )).rejects.toThrow(/clientAssertion.*自定义 OpenAPI 基址/);
+    expect(createDetachedLarkClientMock).not.toHaveBeenCalled();
+  });
+
+  it('still resolves (undefined on token failure) for clientAssertion on the official domain', async () => {
+    // 官方域是受支持路径：前置守卫放行，进入既有 token 交换失败 → undefined。
+    const result = await readRegistrationScopes(
+      {
+        appId: 'cli_official_assert',
+        appSecret: '',
+        brand: 'feishu',
+        clientAssertion: { command: 'printf', args: ['not-a-real-assertion'] },
+      },
+      { tenant: [], user: [] },
+    );
+    expect(result).toBeUndefined();
+  }, 30_000);
 });

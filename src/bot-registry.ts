@@ -73,8 +73,7 @@ import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './
 import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
-import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-runtime-hosts.js';
-import { assertClientAssertionCustomBaseSupported } from './im/lark/open-api-base-url.js';
+import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
 import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
@@ -3089,13 +3088,13 @@ export function registerBot(cfg: BotConfig): BotState {
   }
   registerCodexInstanceBot(cfg);
   const nativeSubagentRuntimeState = settleNativeSubagentRuntimeState(cfg);
-  // clientAssertion 的 SDK OAuth/aud 链仅适配官方域名；自定义基址组合在配置
-  // 边界明确拒绝（见 open-api-base-url.ts），避免运行时 oauthBaseUrl 缺失。
-  assertClientAssertionCustomBaseSupported({
-    clientAssertionActive: !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
-    openApiBaseUrl: cfg.openApiBaseUrl,
-  });
-  const openApiBaseUrl = sdkDomain(normalizeBrand(cfg.brand), cfg.openApiBaseUrl);
+  // 按五层有效域拒绝 clientAssertion + 私有网关组合（env/user/platform 也算），
+  // 守卫先于 SDK Client/WS 构造；返回的有效域直接用于 transport。
+  const openApiBaseUrl = assertEffectiveClientAssertionCombo(
+    normalizeBrand(cfg.brand),
+    cfg.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+  );
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
   const state: BotState = {
     config: cfg,
@@ -3235,7 +3234,13 @@ export function registerLarkDomainConnection(
 export function refreshBotOpenApiTransport(larkAppId: string): boolean {
   const state = bots.get(larkAppId);
   if (!state) return false;
-  const nextDomain = sdkDomain(normalizeBrand(state.config.brand), state.config.openApiBaseUrl);
+  // 热切目标按五层有效域做组合守卫：不支持的组合在替换 Client/WS 之前抛出，
+  // 旧 transport/active 域保持不变，错误经 IPC 回到调用方。
+  const nextDomain = assertEffectiveClientAssertionCombo(
+    normalizeBrand(state.config.brand),
+    state.config.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+  );
   const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
   if (previousDomain === nextDomain) {
     activeOpenApiBaseUrls.set(larkAppId, nextDomain);
@@ -3266,6 +3271,12 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
  *  when the raw Bot value is unchanged, reconciliation picks up lower layers. */
 export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: string | undefined): boolean {
   const state = getBot(larkAppId);
+  // 先按候选值（含 env/user/platform 层）校验；拒绝时不改动 config、不替换 transport。
+  assertEffectiveClientAssertionCombo(
+    normalizeBrand(state.config.brand),
+    openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+  );
   state.config.openApiBaseUrl = openApiBaseUrl;
   return refreshBotOpenApiTransport(larkAppId);
 }
@@ -3370,15 +3381,16 @@ const detachedLarkLogger = {
 };
 
 export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl'>): LarkClient {
-  assertClientAssertionCustomBaseSupported({
-    clientAssertionActive: !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
-    openApiBaseUrl: cfg.openApiBaseUrl,
-  });
+  const domain = assertEffectiveClientAssertionCombo(
+    normalizeBrand(cfg.brand),
+    cfg.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+  );
   const { Client } = larkSdk();
   const client = new Client({
     appId: cfg.larkAppId,
     ...larkCredentialParams(cfg),
-    domain: sdkDomain(normalizeBrand(cfg.brand), cfg.openApiBaseUrl),
+    domain,
     logger: detachedLarkLogger,
   });
   configureLarkClientHttpTimeout(client);

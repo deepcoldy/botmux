@@ -21,7 +21,7 @@ import {
   readPlatformClientDefaults,
   __testOnly_resetPlatformClientDefaultsWarnings,
 } from '../src/platform/client-defaults.js';
-import { larkHosts } from '../src/im/lark/lark-runtime-hosts.js';
+import { assertEffectiveClientAssertionCombo, larkHosts } from '../src/im/lark/lark-runtime-hosts.js';
 import { writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
 
 const FEISHU_CUSTOM = 'https://open-api.example.com';
@@ -61,6 +61,19 @@ describe('lark-runtime-hosts', () => {
     expect(larkHosts('feishu', 'https://open-api.example.com:10443').openApi).toBe('https://open-api.example.com:10443');
     expect(larkHosts('feishu').console).toBe('https://open.feishu.cn');
     expect(larkHosts('lark').console).toBe('https://open.larksuite.com');
+  });
+
+  it('rejects clientAssertion paired with an env-only custom origin via the effective combo guard', () => {
+    // 无 bot 级 base，仅品牌 env 注入私有网关域：守卫必须按五层有效域拒绝（R14 闭合要求 #1）。
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-custom.example.com');
+    expect(() => assertEffectiveClientAssertionCombo('feishu', undefined, true))
+      .toThrow(/clientAssertion.*自定义 OpenAPI 基址/);
+    // 无 assertion 时不拦截，返回有效域供 SDK/WS transport 使用。
+    expect(assertEffectiveClientAssertionCombo('feishu', undefined, false))
+      .toBe('https://env-custom.example.com');
+    // 回到官方默认域 + assertion 放行。
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', '');
+    expect(assertEffectiveClientAssertionCombo('feishu', undefined, true)).toBe('https://open.feishu.cn');
   });
 
   it('uses platform defaults only while bound and clears them on unbind', () => {
