@@ -39,6 +39,7 @@ import {
 } from '../services/queued-activation-reconcile.js';
 import {
   dropTypeAheadPromptTurn,
+  noteTypeAheadDelivery,
   noteTypeAheadPromptTurn,
   promoteTypeAheadPromptTurn,
   reconcileTypeAheadPromptTurns,
@@ -28786,6 +28787,7 @@ function setupWorkerHandlers(
         break;
       }
       case 'type_ahead_queued':
+      case 'type_ahead_delivered':
       case 'type_ahead_turn_dropped':
       case 'type_ahead_queue_snapshot': {
         if (
@@ -28796,9 +28798,16 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored ${msg.type} from stale worker generation`);
           break;
         }
-        if (msg.type === 'type_ahead_queued') noteTypeAheadPromptTurn(ds, msg.turnId);
+        if (msg.type === 'type_ahead_queued') noteTypeAheadPromptTurn(ds, msg.turnId, msg.writeId);
+        else if (msg.type === 'type_ahead_delivered') noteTypeAheadDelivery(ds, msg.turnId, msg.writeId, msg.delivery);
         else if (msg.type === 'type_ahead_turn_dropped') dropTypeAheadPromptTurn(ds, msg.turnId);
         else reconcileTypeAheadPromptTurns(ds, msg.turnIds);
+        // Presentation-only edge: the previous_turn projection moves
+        // Pending → Steer/Queued (or changes on drop/reconcile) without any
+        // screen status edge. Fan out the shared waiting patch and card
+        // repaint so the precise label appears immediately instead of waiting
+        // for the bounded 12s refresh tick. Never affects admission/dispatch.
+        publishWaitingStateChange(ds);
         break;
       }
       case 'direct_submit_started': {

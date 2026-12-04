@@ -20,6 +20,7 @@ import type { SessionTagState } from './services/session-tag-config.js';
 import type { CliRuntimeSnapshot } from './adapters/cli/runtime.js';
 import type { CliLaunchMode } from './core/cli-launch-mode.js';
 import type { TurnTerminalCarrierKind } from './core/types.js';
+import type { TypeAheadDeliveryReceipt } from './core/session-wait-state.js';
 import type { LinkRefTurnEnvelope } from './services/link-ref-types.js';
 import type { TurnSendKind } from './services/turn-send-ledger.js';
 import type { IdentityStorageModel } from './core/lark-tool-binding.js';
@@ -3093,8 +3094,16 @@ export type WorkerToDaemonBase =
   /** The worker is about to type this turn into the CLI behind the running
    * turn (type-ahead). Its UserPromptSubmit hook fires while the running turn
    * is still the managed origin, so the daemon accepts this turn's prompt
-   * context sidecar at claim time as well. */
-  | { type: 'type_ahead_queued'; turnId: string }
+   * context sidecar at claim time as well. Delivery-aware workers include one
+   * opaque `writeId` per physical preparation; legacy observations omit it. */
+  | { type: 'type_ahead_queued'; turnId: string; writeId?: string }
+  /** The type-ahead write completed without an explicit submission failure and
+   * the worker/backend/RPC generation is still current. Adapter success may be
+   * void or `{ submitted: true }`; RPC is sent only after its ACK. `writeId`
+   * matches this physical write's queue observation, so retries and replacement
+   * workers cannot inherit an older turn's delivery evidence. The receipt also
+   * records the actual write channel, never the spawn-time RPC preference. */
+  | { type: 'type_ahead_delivered'; turnId: string; writeId: string; delivery: TypeAheadDeliveryReceipt }
   /** A queued turn was dropped, folded or terminated before its hook claimed. */
   | { type: 'type_ahead_turn_dropped'; turnId: string }
   /** Complete live queue after binding a local CLI PID marker; includes records
