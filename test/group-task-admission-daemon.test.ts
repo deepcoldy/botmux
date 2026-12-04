@@ -109,10 +109,11 @@ vi.mock('../src/services/group-creator.js', async () => {
   return { ...actual, createGroupWithBots: mocks.createGroup };
 });
 
-import { registerBot, getBot } from '../src/bot-registry.js';
+import { registerBot, getBot, loadBotConfigs } from '../src/bot-registry.js';
 import { __testOnly_activeSessions as activeSessions, __testOnly_handleNewTopic as handleNewTopic } from '../src/daemon.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 import { applyPlatformTeamSync } from '../src/services/platform-team-store.js';
+import { addChatGrant, chatQuotaKey } from '../src/services/grant-store.js';
 
 const APP = 'group_task_admission_app';
 const GROUP = 'oc_group_task_source';
@@ -320,5 +321,45 @@ describe('/g task admission through the real new-topic entry', () => {
     expect(payload).toMatchObject({ botSender: true, senderUnionId: 'on_external_sender' });
     expect(mocks.createGroup).toHaveBeenCalledTimes(1);
     expect(mocks.spawn.mock.calls[0][2]).toMatchObject({ ownerOpenId: null, creatorOpenId: BOT });
+  });
+
+  it('releases finite /btw quota when the worker changes during admission', async () => {
+    const grantee = 'ou_btw_quota_guest';
+    writeFileSync(process.env.BOTS_CONFIG!, JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'secret', cliId: 'codex-app', allowedUsers: [OWNER, BOT],
+    }]));
+    loadBotConfigs();
+    expect(await addChatGrant(APP, GROUP, grantee, 1)).toMatchObject({ ok: true });
+    getBot(APP).config.cliId = 'codex-app';
+    const originalWorker = { killed: false, connected: true, send: vi.fn() };
+    const replacementWorker = { killed: false, connected: true, send: vi.fn() };
+    const ds: any = {
+      session: {
+        sessionId: 'sess_btw_quota', larkAppId: APP, chatId: GROUP, rootMessageId: GROUP,
+        title: 'Codex App', status: 'active', createdAt: new Date().toISOString(),
+        cliId: 'codex-app', cliSessionId: 'native-btw-quota', scope: 'chat', chatType: 'group', workerGeneration: 1,
+      },
+      larkAppId: APP, chatId: GROUP, chatType: 'group', scope: 'chat',
+      worker: originalWorker, workerGeneration: 1, workerPort: null, workerToken: null,
+      initConfig: { cliId: 'codex-app', backendType: 'pty' },
+      spawnedAt: Date.now(), cliVersion: '1.0.0', lastMessageAt: Date.now(), hasHistory: true,
+    };
+    activeSessions.set(`${GROUP}::${APP}`, ds);
+    mocks.evaluatePromptGate.mockImplementation(async () => {
+      ds.worker = replacementWorker;
+      return { allowed: true };
+    });
+    const data = event('/btw May I use the inherited context?', { senderOpenId: grantee });
+
+    await handleNewTopic(data, ctx(data));
+
+    expect(mocks.evaluatePromptGate).toHaveBeenCalled();
+    expect(originalWorker.send).not.toHaveBeenCalled();
+    expect(replacementWorker.send).not.toHaveBeenCalled();
+    const quotaKey = chatQuotaKey(GROUP, grantee);
+    expect(getBot(APP).config.quotaState?.[quotaKey]).toEqual({ limit: 1, used: 0 });
+    const receipts = Object.values(getBot(APP).config.dispatchLaunchQuotaReceipts ?? {});
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({ btwState: 'released', quotaKey, used: 1 });
   });
 });

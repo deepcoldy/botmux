@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { findLaunchedCliPid } from '../src/core/session-discovery.js';
-import { shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from '../src/services/cursor-resume-policy.js';
+import { cursorChatIdObserveDelayMs, shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from '../src/services/cursor-resume-policy.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 // Runs the REAL observeCursorCliSessionId and currentCursorObservedPid from
@@ -18,11 +18,13 @@ interface Proc { comm: string; cmdline: string[]; children: number[]; chatId?: s
 
 function makeScheduler() {
   const queue: Array<() => void> = [];
+  const delays: number[] = [];
   return {
-    setTimeout: (fn: () => void) => { queue.push(fn); return 0; },
+    setTimeout: (fn: () => void, ms: number) => { queue.push(fn); delays.push(ms); return 0; },
     runNext: () => { queue.shift()?.(); },
     runAll: (max = 200) => { for (let n = 0; queue.length && n < max; n++) queue.shift()!(); },
     pending: () => queue.length,
+    delays,
   };
 }
 
@@ -38,9 +40,12 @@ function harness(opts: {
     lastSpawnEffectiveCliSessionId: undefined,
     codexAdoptPendingPid: undefined,
     cliSpawnGeneration: 1,
+    cursorChatSpawn: undefined,
+    cursorObservedChat: undefined,
     backend: opts.backend,
     shouldObserveCursorChatId,
     shouldPersistObservedCursorChatId,
+    cursorChatIdObserveDelayMs,
     findLaunchedCliPid: (pid: number, cliId: Parameters<typeof findLaunchedCliPid>[1]) => findLaunchedCliPid(pid, cliId, 6, {
       childrenOf: p => opts.procs[p]?.children ?? [],
       commOf: p => opts.procs[p]?.comm,
@@ -56,6 +61,7 @@ function harness(opts: {
     setTimeout: scheduler.setTimeout,
   };
   scope.currentCursorObservedPid = loadWorkerFunction('currentCursorObservedPid', scope);
+  scope.recordObservedCursorChatId = loadWorkerFunction('recordObservedCursorChatId', scope);
   const observe = loadWorkerFunction<(pid: number, label?: string) => void>('observeCursorCliSessionId', scope);
   return { observe, scheduler, persistCliSessionId, scope };
 }
@@ -179,5 +185,178 @@ describe('observeCursorCliSessionId behind botmux launch layers', () => {
     scheduler.runAll();
 
     expect(persistCliSessionId).toHaveBeenCalledWith(CHAT);
+  });
+});
+
+describe('observeCursorCliSessionId after its first 30 s', () => {
+  it('still persists a chat whose store.db opens only once a typed opening prompt is submitted', () => {
+    const procs = scopedCursorTree();
+    delete procs[CURSOR]!.chatId;
+    const backend = { getChildPid: () => PANE, cliPid: CURSOR };
+    const { observe, scheduler, persistCliSessionId } = harness({ procs, backend });
+
+    observe(PANE);
+    for (let n = 0; n < 100; n++) scheduler.runNext();
+    // Production: typed 85–110 line prompts opened store.db 38–41 s after spawn.
+    expect(scheduler.delays.reduce((a, b) => a + b, 0)).toBeGreaterThan(41_000);
+    expect(persistCliSessionId).not.toHaveBeenCalled();
+    expect(scheduler.pending()).toBe(1);
+
+    procs[CURSOR]!.chatId = CHAT;
+    scheduler.runAll();
+    expect(persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(scheduler.pending()).toBe(0);
+  });
+
+  it('stops polling once the session closes', () => {
+    const procs = scopedCursorTree();
+    delete procs[CURSOR]!.chatId;
+    const backend = { getChildPid: () => PANE, cliPid: CURSOR };
+    const { observe, scheduler, persistCliSessionId, scope } = harness({ procs, backend });
+
+    observe(PANE);
+    for (let n = 0; n < 70; n++) scheduler.runNext();
+    scope.backend = null;
+    procs[CURSOR]!.chatId = CHAT;
+    scheduler.runAll();
+
+    expect(persistCliSessionId).not.toHaveBeenCalled();
+    expect(scheduler.pending()).toBe(0);
+  });
+
+  it('stops without a second persist once the bridge ticker recorded this spawn\'s chat', () => {
+    const procs = scopedCursorTree();
+    delete procs[CURSOR]!.chatId;
+    const backend = { getChildPid: () => PANE, cliPid: CURSOR };
+    const { observe, scheduler, persistCliSessionId, scope } = harness({ procs, backend });
+
+    observe(PANE);
+    for (let n = 0; n < 70; n++) scheduler.runNext();
+    (scope.recordObservedCursorChatId as (chatId: string, source: string) => boolean)(CHAT, 'via bridge pid probe');
+    procs[CURSOR]!.chatId = CHAT;
+    scheduler.runAll();
+
+    expect(persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(scope.ensureCursorCotReader).not.toHaveBeenCalled();
+    expect(scheduler.pending()).toBe(0);
+  });
+});
+
+// Runs the REAL cursorBridgeLateAttach (the bridge ticker's Cursor step) and
+// recordObservedCursorChatId from src/worker.ts. Production 11-29/30: the
+// spawn observer gave up before a typed opening prompt was submitted, the
+// ticker then bound the transcript by pid and started the CoT reader, but the
+// chat id was never persisted, so a closed session could not be resumed.
+function lateAttachHarness(opts: {
+  live?: { path: string; chatId: string };
+  pendingChatId?: string;
+  resume?: { effectiveResume: boolean; effectiveCliSessionId?: string };
+  adoptMode?: boolean;
+}) {
+  const persistCliSessionId = vi.fn();
+  const codexBridgeAttach = vi.fn();
+  const cursorBridgeAttach = vi.fn();
+  const ensureCursorCotReader = vi.fn();
+  const backend = { getChildPid: () => PANE };
+  const scope: Record<string, unknown> = {
+    lastInitConfig: { cliId: 'cursor', adoptMode: opts.adoptMode },
+    lastSpawnEffectiveResume: opts.resume?.effectiveResume ?? false,
+    lastSpawnEffectiveCliSessionId: opts.resume?.effectiveCliSessionId,
+    cliSpawnGeneration: 1,
+    backend,
+    // What observeCursorCliSessionId records when this spawn armed it.
+    cursorChatSpawn: { generation: 1, backend },
+    cursorObservedChat: undefined,
+    codexBridgeRolloutPath: undefined,
+    codexBridgePendingSessionId: opts.pendingChatId,
+    codexAdoptPendingPid: opts.adoptMode ? CURSOR : undefined,
+    currentCursorObservedPid: () => CURSOR,
+    findCursorTranscriptByChatId: (chatId: string) => (chatId === opts.live?.chatId ? opts.live.path : undefined),
+    findCursorTranscriptByPid: (pid: number) => (pid === CURSOR ? opts.live : undefined),
+    shouldPersistObservedCursorChatId,
+    persistCliSessionId,
+    ensureCursorCotReader,
+    codexBridgeAttach,
+    cursorBridgeAttach,
+    cursorLateAttachMode: () => 'baseline-skip-tail',
+    structuredSpawnAttachMode: () => 'fresh-empty',
+    log: vi.fn(),
+  };
+  scope.recordObservedCursorChatId = loadWorkerFunction('recordObservedCursorChatId', scope);
+  const tick = loadWorkerFunction<() => void>('cursorBridgeLateAttach', scope);
+  return { tick, scope, persistCliSessionId, codexBridgeAttach, cursorBridgeAttach, ensureCursorCotReader };
+}
+
+const TRANSCRIPT = `/home/u/.cursor/projects/slug/agent-transcripts/${CHAT}/${CHAT}.jsonl`;
+
+describe('cursorBridgeLateAttach (bridge ticker)', () => {
+  it('persists the chat id its pid probe found, then binds the transcript and the CoT reader', () => {
+    const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT } });
+
+    h.tick();
+
+    expect(h.persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(h.ensureCursorCotReader).toHaveBeenCalledWith(CHAT);
+    expect(h.codexBridgeAttach).toHaveBeenCalledWith(TRANSCRIPT, 'fresh-empty');
+    expect(h.scope.cursorObservedChat).toEqual({ generation: 1, chatId: CHAT });
+  });
+
+  it('persists on a resume launched without a stored id (started fresh)', () => {
+    const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT }, resume: { effectiveResume: true } });
+    h.tick();
+    expect(h.persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+  });
+
+  it('keeps an exact resume target the live process does not hold', () => {
+    const h = lateAttachHarness({
+      live: { path: TRANSCRIPT, chatId: CHAT },
+      resume: { effectiveResume: true, effectiveCliSessionId: 'ffffffff-1111-4222-8333-444455556666' },
+    });
+    h.tick();
+    expect(h.persistCliSessionId).not.toHaveBeenCalled();
+    expect(h.codexBridgeAttach).toHaveBeenCalledWith(TRANSCRIPT, 'fresh-empty');
+  });
+
+  it('leaves persisting to the spawn observer when it already reported the chat', () => {
+    const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT }, pendingChatId: CHAT });
+    h.tick();
+    expect(h.persistCliSessionId).not.toHaveBeenCalled();
+    expect(h.codexBridgeAttach).toHaveBeenCalledWith(TRANSCRIPT, 'fresh-empty');
+  });
+
+  it('persists once while the transcript has not bound yet across ticks', () => {
+    const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT } });
+    // codexBridgeAttach is a stub: the bound path never lands, so every tick
+    // probes the pid again (as when an attach is refused).
+    h.tick();
+    h.tick();
+    h.tick();
+    expect(h.codexBridgeAttach).toHaveBeenCalledTimes(3);
+    expect(h.persistCliSessionId).toHaveBeenCalledExactlyOnceWith(CHAT);
+  });
+
+  it('does not record a chat the outgoing process opens during an owned restart', () => {
+    const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT } });
+    // restartCliProcess bumps the generation before destroySession; the old
+    // backend stays installed and the ticker keeps running until killCli.
+    h.scope.cliSpawnGeneration = 2;
+    h.tick();
+    expect(h.persistCliSessionId).not.toHaveBeenCalled();
+    expect(h.scope.cursorObservedChat).toBeUndefined();
+    expect(h.codexBridgeAttach).toHaveBeenCalledWith(TRANSCRIPT, 'fresh-empty');
+  });
+
+  it('leaves adopted sessions to their own attach path', () => {
+    const h = lateAttachHarness({ live: { path: TRANSCRIPT, chatId: CHAT }, adoptMode: true });
+    h.tick();
+    expect(h.persistCliSessionId).not.toHaveBeenCalled();
+    expect(h.cursorBridgeAttach).toHaveBeenCalledWith(TRANSCRIPT, 'baseline-skip-tail');
+  });
+
+  it('does nothing until the transcript exists', () => {
+    const h = lateAttachHarness({});
+    h.tick();
+    expect(h.persistCliSessionId).not.toHaveBeenCalled();
+    expect(h.codexBridgeAttach).not.toHaveBeenCalled();
   });
 });

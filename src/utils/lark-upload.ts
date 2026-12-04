@@ -1,10 +1,9 @@
 /**
  * Minimal Lark image uploader callable from worker process.
- * Worker doesn't load bot-registry — it gets larkAppId/larkAppSecret/brand from
- * the daemon's init message (see worker-pool.ts forkWorker / worker.ts init).
+ * It authenticates with the app credentials and brand from the daemon's
+ * init message (see worker-pool.ts forkWorker / worker.ts init).
  */
-import { Client, LoggerLevel } from '@larksuiteoapi/node-sdk';
-import * as Lark from '@larksuiteoapi/node-sdk';
+import { larkSdk } from '../im/lark/lark-sdk.js';
 import { type Brand, sdkDomain } from '../im/lark/lark-hosts.js';
 import {
   createLarkUploadHttpPool,
@@ -22,9 +21,10 @@ let cached: { client: any; appId: string; brand: Brand } | null = null;
 function getClient(appId: string, secret: string, brand: Brand) {
   // 缓存 key 含 brand：同 appId 不同 brand 不复用打错域的客户端。
   if (cached && cached.appId === appId && cached.brand === brand) return cached.client;
+  const sdk = larkSdk();
   if (cachedPool === undefined) {
     cachedPool = createLarkUploadHttpPool(
-      Lark as unknown as { defaultHttpInstance?: any },
+      sdk as unknown as { defaultHttpInstance?: any },
       { timeoutMs: UPLOAD_TIMEOUT_MS },
     );
   }
@@ -33,11 +33,11 @@ function getClient(appId: string, secret: string, brand: Brand) {
     brand,
     // brand → 域名。Lark bot 截图上传必须打 larksuite.com，否则 image.create 失败。
     // cachedPool 为 null（SDK 改了导出形态）时回落共享实例。
-    client: new Client({
+    client: new sdk.Client({
       appId,
       appSecret: secret,
       domain: sdkDomain(brand),
-      loggerLevel: LoggerLevel.error,
+      loggerLevel: sdk.LoggerLevel.error,
       ...(cachedPool ? { httpInstance: cachedPool.instance } : {}),
     }),
   };

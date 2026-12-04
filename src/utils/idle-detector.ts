@@ -1,4 +1,5 @@
 import type { CliAdapter } from '../adapters/cli/types.js';
+import { parseTestMsEnv } from './timing.js';
 
 export type IdleEvidenceSource = 'screen' | 'external' | 'program-status';
 
@@ -51,6 +52,8 @@ const RULE_JOINED_CLEAR_CHAR = /[─━]/;
 const QUIESCENCE_MS = 2_000;
 /** Spinner guard — don't declare idle if spinner seen within this window */
 const SPINNER_GUARD_MS = 3_000;
+const effectiveQuiescenceMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_QUIESCENCE_MS') ?? QUIESCENCE_MS;
+const effectiveSpinnerGuardMs = (): number => parseTestMsEnv('BOTMUX_TEST_IDLE_SPINNER_GUARD_MS') ?? SPINNER_GUARD_MS;
 
 /** Strip ANSI escape sequences from a screen/PTY text before running
  *  line-anchored adapter patterns. Shared by the IdleDetector PTY stream path
@@ -366,12 +369,13 @@ export class IdleDetector {
     // couple more cold-start cycles but changes no readiness criterion: the
     // startup hold, spinner guard and static-busy latch all still apply, and
     // the completion branch above keeps its fixed 500ms.
+    const baseQuiescenceMs = effectiveQuiescenceMs();
     const quiescenceMs = !this.firstIdlePublished
       && !this.readyPattern
       && typeof this.firstPromptQuiescenceMs === 'number'
-      && this.firstPromptQuiescenceMs > QUIESCENCE_MS
+      && this.firstPromptQuiescenceMs > baseQuiescenceMs
       ? this.firstPromptQuiescenceMs
-      : QUIESCENCE_MS;
+      : baseQuiescenceMs;
     this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), quiescenceMs);
   }
 
@@ -636,6 +640,22 @@ export class IdleDetector {
     return true;
   }
 
+  /**
+   * Drop a startup-era OSC 7501 `blocked` or `working` hold that outlived the
+   * first-prompt hard cap while OSC and PTY stayed silent and the live screen
+   * positively proved an unblocked, empty composer. Scoped strictly to pre-first-
+   * idle startup so a post-startup `blocked` permission gate is never dropped
+   * here. Leaves authority mode cleanly without firing a synthetic idle edge —
+   * the caller's first-prompt hard-cap path drives readiness from here, and any
+   * later OSC 7501 report re-engages authority as usual.
+   */
+  releaseStaleStartupProgramStatus(): boolean {
+    if (this.firstIdlePublished || !this.programStatusAuthority || !this.hasBusyProgramStatus()) return false;
+    if (this.isStartupPending()) return false;
+    this.dropProgramStatusState();
+    return true;
+  }
+
   /** Latest blocked record, for a later wait-card. Never logged here. */
   programStatusBlock(): ProgramStatusBlock | null {
     return this.programStatusBlockInfo;
@@ -656,10 +676,11 @@ export class IdleDetector {
    * question records after both the transcript and OSC have settled; preserve
    * permission gates, active children and unknown evicted busy records. */
   releaseStaleQuestionStatus(): boolean {
+    const quiescenceMs = effectiveQuiescenceMs();
     if (!this.yieldsToTranscriptTerminal || this.isStartupPending()
       || this.transcriptTerminalObservedAtMs === undefined
-      || Date.now() - this.transcriptTerminalObservedAtMs < QUIESCENCE_MS
-      || this.programStatusQuietMs() < QUIESCENCE_MS
+      || Date.now() - this.transcriptTerminalObservedAtMs < quiescenceMs
+      || this.programStatusQuietMs() < quiescenceMs
       || this.programStatusBlockInfo?.kind !== 'question'
       || this.evictedBusyIds.size > 0) return false;
     for (const [id, record] of this.programStatusRecords) {
@@ -845,11 +866,12 @@ export class IdleDetector {
     // idle and do not re-arm: the latch clears on the composer redraw, whose
     // feed() re-arms quiescence.
     if (this.staticBusyLatch) return;
+    const spinnerGuardMs = effectiveSpinnerGuardMs();
     const sinceSpinner = Date.now() - this.lastSpinnerAt;
-    if (sinceSpinner < SPINNER_GUARD_MS) {
+    if (sinceSpinner < spinnerGuardMs) {
       this.quiescenceTimer = setTimeout(
         () => this.quiescenceCheck(),
-        SPINNER_GUARD_MS - sinceSpinner + 200,
+        spinnerGuardMs - sinceSpinner + 200,
       );
       return;
     }
@@ -1142,7 +1164,7 @@ export class IdleDetector {
     if (!wasActive || this.isIdle) return;
     if (this.readyPattern && !this.readySeen) return;
     this.clearTimer();
-    this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), QUIESCENCE_MS);
+    this.quiescenceTimer = setTimeout(() => this.quiescenceCheck(), effectiveQuiescenceMs());
   }
 
   private clearProgramStatusFallback(): void {

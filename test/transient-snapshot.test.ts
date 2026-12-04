@@ -196,4 +196,25 @@ describe('snapshotToText', () => {
     expect(result!.content).toContain('line two');
     expect(result).toMatchObject({ cols: 200, rows: 60 });
   });
+
+  it('returns filtered text, analyzer text and cells from a single pane capture', async () => {
+    const backend = {
+      getPaneSize: vi.fn(() => ({ cols: 80, rows: 24 })),
+      captureCurrentScreen: vi.fn(),
+      captureViewport: vi.fn()
+        .mockReturnValueOnce('\r\n❯ secret draft\r\n\r\nfirst frame\r\n\r\n>\r\n')
+        .mockReturnValue('later frame'),
+    };
+    const result = await snapshotToText(backend, 80, 24, {
+      filter: true, cells: true, includeUnfiltered: true,
+    });
+
+    expect(backend.captureViewport).toHaveBeenCalledOnce();
+    expect(backend.getPaneSize).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      content: 'first frame',
+      unfilteredContent: '\n❯ secret draft\n\nfirst frame\n\n>',
+    });
+    expect(result?.cells?.length).toBeGreaterThan(0);
+  });
 });
