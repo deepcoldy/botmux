@@ -60,7 +60,7 @@ import { supportsZeroPromptInjection } from './core/prompt-injection.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
 import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
-import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
+import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexDimSuggestionMasksDraft, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
 import { clearBotmuxPromptEnv } from './skills/zero-injection.js';
 import { applySessionTagPathEnv } from './core/session-tag-env.js';
 import {
@@ -8183,13 +8183,33 @@ function sessionRenameSurfaceNow(): SessionRenameSurface | undefined {
 /** Hard input-focus evidence shared by ordinary, adopt, raw and injection
  * writes. Busy/unknown surfaces are NOT blocked here: their real readiness and
  * approval gates decide. Only a dialog, draft, paste chip or visible rename
- * command can prevent every input class from being pasted into the wrong owner. */
+ * command can prevent every input class from being pasted into the wrong owner.
+ * A TRAE composer whose glyphs are entirely SGR 2 ghost text is not a draft. */
 function sessionInputBlocksDeliveryNow(): boolean {
   const adapter = cliAdapter;
   if (!adapter?.sessionRenameSurface) return false;
   const command = adapter.buildSessionRenameCommand?.(lastInitConfig?.nativeSessionTitle ?? '') ?? '/rename ';
   const surface = sessionInputSurfaceNow(command);
-  return surface === 'blocked' || surface === 'unsubmitted';
+  if (surface !== 'blocked' && surface !== 'unsubmitted') return false;
+  // TRAE's placeholder and post-turn prompt suggestion are SGR 2 ghost text.
+  // Stripped, any suggestion outside the static hint list looks like a typed
+  // draft and queues every later message. Dim-only composer text is not input
+  // the user typed. Dialogs, paste chips and normal-intensity glyphs still hold.
+  if (lastInitConfig?.cliId === 'traex' && traexDimComposerAllowsDelivery()) return false;
+  return true;
+}
+
+function traexDimComposerAllowsDelivery(): boolean {
+  const target = backend;
+  if (!target?.captureViewportCells || !target.captureInputState) return false;
+  try {
+    const cells = target.captureViewportCells();
+    const plain = target.captureInputState()?.viewport;
+    if (!cells || !plain?.trim()) return false;
+    return traexDimSuggestionMasksDraft(plain, cells);
+  } catch {
+    return false;
+  }
 }
 
 /** TRAE's native question card owns its dedicated hold/notify/bridge path.
