@@ -91,6 +91,9 @@ export type TurnTerminalCarrier = {
  *  inside LarkImAdapter), NOT on this type. */
 export interface DaemonSession {
   session: Session;
+  /** Last session-tag sequence whose compact related-topic catalog was offered.
+   * In-memory only: a daemon restart may show the catalog once more. */
+  lastInjectedRelatedTopicsTagSeq?: number;
   worker: ChildProcess | null;   // fork'd worker process
   /** User-visible final replies that the daemon accepted from a worker but has
    * not finished delivering yet. Graceful remote shutdown keeps the exact
