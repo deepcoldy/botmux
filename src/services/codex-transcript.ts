@@ -755,29 +755,52 @@ const CODEX_HTTP_FAILURES: Readonly<Record<string, string>> = {
   '504': CODEX_UPSTREAM_ERROR_CODE,
 };
 
+type CodexHttpStatusFields = {
+  status?: unknown;
+  status_code?: unknown;
+  statusCode?: unknown;
+};
+
+function codexMappedHttpFailure(raw: unknown): string | undefined {
+  if ((typeof raw !== 'number' && typeof raw !== 'string') || !/^\d{3}$/.test(String(raw))) return undefined;
+  return CODEX_HTTP_FAILURES[String(raw)];
+}
+
+type CodexHttpEnvelope = CodexHttpStatusFields & {
+  codex_error_info?: { http_connection_failed?: { http_status_code?: unknown } };
+  codexErrorInfo?: { httpConnectionFailed?: { httpStatusCode?: unknown } };
+  response?: unknown;
+};
+
+function codexStructuredHttpFailure(record: CodexHttpEnvelope): string | undefined {
+  const raw = record.codex_error_info?.http_connection_failed?.http_status_code
+    ?? record.codexErrorInfo?.httpConnectionFailed?.httpStatusCode
+    ?? record.status_code ?? record.statusCode ?? record.status;
+  const failure = codexMappedHttpFailure(raw);
+  if (failure) return failure;
+
+  // SDK errors commonly keep the HTTP status on a response wrapper. Read only
+  // its explicit status fields; never descend into request or metadata.
+  const response = record.response;
+  if (!response || typeof response !== 'object') return undefined;
+  const fields = response as CodexHttpStatusFields;
+  return codexMappedHttpFailure(fields.status_code ?? fields.statusCode ?? fields.status);
+}
+
 function codexHttpFailure(error: unknown): string | undefined {
   const envelopes = codexFailureEnvelopes(error);
   for (const item of envelopes) {
     if (!item || typeof item !== 'object') continue;
-    const record = item as {
-      status?: unknown;
-      status_code?: unknown;
-      statusCode?: unknown;
-      codex_error_info?: { http_connection_failed?: { http_status_code?: unknown } };
-    };
-    const raw = record.codex_error_info?.http_connection_failed?.http_status_code ?? record.status_code ?? record.statusCode ?? record.status;
-    if ((typeof raw === 'number' || typeof raw === 'string') && /^\d{3}$/.test(String(raw))) {
-      const failure = CODEX_HTTP_FAILURES[String(raw)];
-      if (failure) return failure;
-    }
+    const failure = codexStructuredHttpFailure(item as CodexHttpEnvelope);
+    if (failure) return failure;
   }
   for (const item of envelopes) {
     const message = typeof item === 'string' ? item : (item as { message?: unknown } | null)?.message;
     if (typeof message !== 'string') continue;
     // Match HTTP diagnostics and SDK status-line/body prefixes, never an array
     // index, duration, or arbitrary numeric fragment elsewhere in a message.
-    const match = /\b(?:http(?:\/\d+(?:\.\d+)?)?(?: status(?: code)?)?|unexpected status(?: code)?|status code)(?:\s*[:=]\s*|\s+)([45]\d\d)\b/i.exec(message)
-      ?? /^\s*([45]\d\d)(?=:|\s*$|\s+[{<]|\s+(?:bad request|unauthorized|forbidden|request entity too large|payload too large|too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b)/i.exec(message);
+    const match = /\b(?:http(?:\/\d+(?:\.\d+)?)?(?: status(?: code)?)?|unexpected status(?: code)?|(?:response )?status(?: code)?)(?:\s*[:=]\s*|\s+)([45]\d\d)\b/i.exec(message)
+      ?? /^\s*([45]\d\d)(?=:|\s*$|\s+[{<]|\s+(?:bad request|unauthorized|forbidden|access denied|request entity too large|payload too large|too many requests|internal server error|server error|bad gateway|service unavailable|gateway timeout)\b)/i.exec(message);
     if (match && CODEX_HTTP_FAILURES[match[1]!]) return CODEX_HTTP_FAILURES[match[1]!];
   }
   return envelopes.some(item => (item as { type?: unknown } | null)?.type === 'request_too_large')
