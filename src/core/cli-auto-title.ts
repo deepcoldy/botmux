@@ -2,7 +2,9 @@ import type { Session } from '../types.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { normalizeSessionTitle } from './session-board.js';
 import { hasManualSessionTitle } from './session-title-content.js';
+import { join } from 'node:path';
 import { readAntigravityConversationTitle } from '../services/antigravity-discovery.js';
+import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { findLatestClaudeTitles } from '../services/resumable-session-discovery.js';
 import { resolveSessionTranscriptPath, type ResolvedTranscriptPath } from '../services/transcript-resolver.js';
 
@@ -142,8 +144,10 @@ export async function readClaudeAutoTitleFromTranscript(
 export async function readLiveCliAutoTitle(query: LiveCliAutoTitleQuery): Promise<string | undefined> {
   if (query.cliId === 'antigravity') {
     if (!query.cliSessionId) return undefined;
+    const dbPath = query.antigravityDbPath
+      ?? join(antigravitySessionStateDir(query.sessionId), 'conversation_summaries.db');
     return normalizeCliAutoTitle(
-      readAntigravityConversationTitle(query.cliSessionId, query.antigravityDbPath),
+      readAntigravityConversationTitle(query.cliSessionId, dbPath),
     );
   }
   if (isClaudeFamilyAutoTitleCli(query.cliId)) {

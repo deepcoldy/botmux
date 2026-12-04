@@ -342,7 +342,7 @@ import { listProjectGroups, type ProjectGroupState } from './services/project-gr
 import { resolveProjectProgressCardConfig } from './services/project-progress-card-config.js';
 import { listTeamReports, readTeamBoard, setTeamBoardEntry } from './services/team-board-store.js';
 import type { CliId } from './adapters/cli/types.js';
-import { ALL_CLI_IDS, CLI_ALIASES, cliAdapterHasReliableTurnTerminal, createCliAdapterSync, rawCliExecutable, resolveCommandReal } from './adapters/cli/registry.js';
+import { ALL_CLI_IDS, CLI_ALIASES, cliAdapterHasReliableTurnTerminal, createCliAdapterSync, rawCliExecutable, resolveCommandEntry } from './adapters/cli/registry.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 import { createDashboardExecutableResolver, resolveDashboardRuntimeUpdateTargets } from './dashboard/cli-executable-resolver.js';
 import type { ConnectorDefinition } from './services/connector-store.js';
@@ -1333,7 +1333,7 @@ function createDshProfile(name: string): string {
   // dashboard POST handler can surface it to the caller.
   const nodeModules = join(profileDir, 'node_modules');
   if (!existsSync(nodeModules)) {
-    const dshBin = resolveCommandReal('dsh');
+    const dshBin = resolveCommandEntry('dsh');
     installDshProfileDeps(name, dshBin);
   }
 
@@ -5179,6 +5179,10 @@ const server = createServer(async (req, res) => {
         const authorityDigest = createHash('sha256').update(currentDashboardToken() || '').digest('hex');
         if (url.pathname === '/api/plugins/market/refresh') return jsonRes(res, 200, await pluginMarket.catalog(true));
         if (url.pathname === '/api/plugins/market/prepare') {
+          if (body.checkInstalled === true) {
+            const result = await pluginMarket.prepare(body.id, requestIdentity.authSessionId, true);
+            return jsonRes(res, 200, 'currentVersion' in result ? result : { plan: result });
+          }
           return jsonRes(res, 200, { plan: await pluginMarket.prepare(body.id, requestIdentity.authSessionId) });
         }
         if (url.pathname === '/api/plugins/market/install') {

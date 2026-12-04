@@ -98,8 +98,14 @@ if (logIdx >= 0) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   fs.appendFileSync(logFile, 'I1124 03:14:51.000001 100 server.go:1] Streaming conversation ${nativeId}\\n');
 }
-const historyPath = ${JSON.stringify(historyPath)};
-const transcriptPath = ${JSON.stringify(transcriptPath)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const resolvedHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const historyPath = path.join(resolvedHome, 'history.jsonl');
+const transcriptDir = path.join(resolvedHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+fs.mkdirSync(transcriptDir, { recursive: true });
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const finishGate = ${JSON.stringify(finishGate)};
 const mixedFinishGate = ${JSON.stringify(mixedFinishGate)};
 const preemptedTimerFinishGate = ${JSON.stringify(preemptedTimerFinishGate)};
@@ -514,8 +520,14 @@ if (logIdx >= 0) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   fs.appendFileSync(logFile, 'I1126 18:40:28.000001 100 server.go:1] Streaming conversation ${nativeId}\\n');
 }
-const historyPath = ${JSON.stringify(historyPath)};
-const transcriptPath = ${JSON.stringify(transcriptPath)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const resolvedHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const historyPath = path.join(resolvedHome, 'history.jsonl');
+const transcriptDir = path.join(resolvedHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+fs.mkdirSync(transcriptDir, { recursive: true });
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const subagentDoneGate = ${JSON.stringify(subagentDoneGate)};
 process.stdin.setRawMode?.(true);
 const drawIdle = (body) => process.stdout.write(
