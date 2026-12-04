@@ -29,15 +29,20 @@ const CONFIG_INVARIANT_TEXT_KEYS: Record<string, string> = {
   zero_prompt_remote_unsupported: 'botDefaults.promptInjectionUnsupportedCli',
   sandbox_network_policy_requires_local_pty_oncall: 'botDefaults.networkPolicyBlocksChange',
   invalid_sandbox_network_policy: 'botDefaults.networkPolicyStoredInvalid',
+  zero_prompt_unsupported: 'botDefaults.promptInjectionUnsupportedScratch',
+  reply_delivery_unsupported: 'botDefaults.replyDeliverySaveUnsupported',
   read_isolation_active_sessions: 'botDefaults.readIsolationClearActiveSessions',
   read_isolation_teardown_unverified: 'botDefaults.readIsolationClearTeardownUnverified',
 };
 
 /** {@link responseErrorText}, with known config-invariant codes translated. */
 export function configErrorText(res: DashboardJsonResponse, tr: (key: string) => string): string {
-  const code = res.body?.reason ?? res.body?.error;
-  const key = typeof code === 'string' ? CONFIG_INVARIANT_TEXT_KEYS[code] : undefined;
-  return key ? tr(key) : responseErrorText(res);
+  const reason = res.body?.reason;
+  const code = typeof reason === 'string' && reason ? reason : res.body?.error;
+  if (typeof code === 'string' && Object.hasOwn(CONFIG_INVARIANT_TEXT_KEYS, code)) {
+    return tr(CONFIG_INVARIANT_TEXT_KEYS[code]);
+  }
+  return responseErrorText(res);
 }
 
 export function caughtErrorText(e: any): string {

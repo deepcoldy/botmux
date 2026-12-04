@@ -56,6 +56,9 @@ const followExclude = { field: 'name', op: 'contains', pattern: '[已关单]' };
 const followConfig = { enabled: true, includeRules: [followInclude], excludeRules: [followExclude] };
 const CASES: readonly Case[] = [
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":true,"excludeChatIds":["oc_skip"]}}', 200, { ok: true, ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }, { ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }],
+  ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"maxOncallChatMembers":25}}', 200, { ok: true, ownerGroupFollow: { maxOncallChatMembers: 25 } }, { ownerGroupFollow: { maxOncallChatMembers: 25 } }],
+  ...[0, -1, 3.5, '25', null, 9007199254740992].map((maxOncallChatMembers): Case =>
+    ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { maxOncallChatMembers } }), 400, { ok: false, error: 'invalid_json' }]),
   ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { ...followConfig, includeRules: [followInclude, { ...followInclude, caseSensitive: false }] } }), 200, { ok: true, ownerGroupFollow: followConfig }, { ownerGroupFollow: followConfig }],
   ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { excludeRules: [{ field: 'any', op: 'regex', pattern: '(a|aa)+' }] } }), 400, { ok: false, error: 'invalid_json' }],
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":false}}', 200, { ok: true, ownerGroupFollow: null }, { ownerGroupFollow: undefined }],
@@ -467,6 +470,31 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('bareRenamePassthrough');
   });
 
+  it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {
+    // 复审 R2 阻断：写路径与 store 投影都有该字段，但在线 GET /api/bot-default-oncall
+    // 的响应对象漏投影，Dashboard 刷新后开关显示回关闭。这里钉住真实 PUT → 落盘 → GET 读回。
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).suppressResumeSuccessNotice;
+    };
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"suppressResumeSuccessNotice":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, suppressResumeSuccessNotice: true });
+    expect(persistedBot().suppressResumeSuccessNotice).toBe(true);
+    expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBe(true);
+    expect(await shown()).toBe(true);
+
+    const off = await put('/api/bot-card-prefs', '{"suppressResumeSuccessNotice":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, suppressResumeSuccessNotice: false });
+    expect(persistedBot()).not.toHaveProperty('suppressResumeSuccessNotice');
+    expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBeUndefined();
+    expect(await shown()).toBe(false);
+  });
+
   it('/api/bot-env merges and removes keys, then clears an empty merge result', async () => {
     const seed = await put('/api/bot-env', JSON.stringify({
       env: JSON.stringify({ KEEP: 'old', DROP: 'delete', UNTOUCHED: 'same' }),
@@ -605,5 +633,136 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     const defaultsRes = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
     expect(defaultsRes.status).toBe(200);
     expect(await defaultsRes.json()).toMatchObject({ envelopeInjection: 'auto' });
+  });
+});
+
+describe('R30 PUT /api/bot-agent 同请求切换 cliConfigDir 与 model 时按最终目标根授权', () => {
+  const APP = 'pr4370_r30_ipc';
+  const RELAY_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'BOTMUX_SANDBOX'] as const;
+  let dir: string;
+  let rootA: string;
+  let rootB: string;
+  let emptyHome: string;
+  let configPath: string;
+  let handle: IpcServerHandle | null = null;
+  let prevBotsConfig: string | undefined;
+  let prevGlobalConfig: string | undefined;
+  let savedEnv: Record<string, string | undefined> = {};
+
+  const putAgent = (body: Record<string, unknown>) => fetch(`http://127.0.0.1:${handle!.port}/api/bot-agent`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    // /api/bot-agent 要求 body.cliId（Dashboard 始终随完整 Agent 表单提交）。
+    body: JSON.stringify({ cliId: 'claude-code', ...body }),
+  });
+  const diskBot = () => JSON.parse(readFileSync(configPath, 'utf8'))[0] as Record<string, unknown>;
+  const writeSettings = (root: string, settings: unknown) =>
+    writeFileSync(join(root, 'settings.json'), JSON.stringify(settings));
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'pr4370-r30-dir-'));
+    rootA = mkdtempSync(join(tmpdir(), 'pr4370-r30-a-'));
+    rootB = mkdtempSync(join(tmpdir(), 'pr4370-r30-b-'));
+    emptyHome = mkdtempSync(join(tmpdir(), 'pr4370-r30-home-'));
+    configPath = join(dir, 'bots.json');
+    savedEnv = {};
+    for (const key of RELAY_KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    prevBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = configPath;
+    prevGlobalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dir, 'global-config.json');
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', cliConfigDir: rootA },
+    ]), null, 2);
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach((c: any) => registerBot(c));
+    setLarkAppId(APP);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+  });
+
+  afterEach(async () => {
+    if (handle) await handle.close();
+    handle = null;
+    setLarkAppId('');
+    __testOnly_resetBotRegistry();
+    for (const key of RELAY_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+    else process.env.BOTS_CONFIG = prevBotsConfig;
+    if (prevGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
+    for (const d of [dir, rootA, rootB, emptyHome]) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('场景1：旧根 A 无 replace、新根 B=replace[b-only]，同请求写 opus+cliConfigDir=B 按目标根拒绝且不落盘', async () => {
+    // Kimi R28/R29 review 6164195656 双向复现之一：旧代码在 cliConfigDir
+    // 落盘前按旧根 A 授权 → 200，最终磁盘 B+opus（名单外模型持久化）。
+    writeSettings(rootA, {});
+    writeSettings(rootB, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'b-only' }] },
+    });
+    const res = await putAgent({ model: 'opus', cliConfigDir: rootB });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: false, error: 'config_selection_changed' });
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootA);
+    expect(disk.model).toBeUndefined();
+  });
+
+  it('场景2：旧根 A=replace[a-only]、新根 B=append，同请求写 opus+cliConfigDir=B 按目标根放行并落盘', async () => {
+    // 双向复现之二：旧代码按旧根 A 误拒合法的 B+opus（400 config_selection_changed）。
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    writeSettings(rootB, {
+      modelPicker: { options: [{ model: 'b-append' }] },
+    });
+    const res = await putAgent({ model: 'opus', cliConfigDir: rootB });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ ok: true });
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootB);
+    expect(disk.model).toBe('opus');
+  });
+
+  it('保留语义：请求不含 cliConfigDir 时沿用当前根并按该根授权（名单外拒、名单内放）', async () => {
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    const denied = await putAgent({ model: 'opus' });
+    expect(denied.status).toBe(400);
+    const deniedBody = await denied.json();
+    expect(deniedBody).toMatchObject({ error: 'config_selection_changed' });
+    expect(diskBot().cliConfigDir).toBe(rootA);
+
+    const allowed = await putAgent({ model: 'a-only' });
+    expect(allowed.status).toBe(200);
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootA);
+    expect(disk.model).toBe('a-only');
+  });
+
+  it('清除语义：cliConfigDir=null 时目标根为空，不被旧 replace 根误拒且字段落盘清除', async () => {
+    const savedHome = process.env.HOME;
+    process.env.HOME = emptyHome;
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    try {
+      const res = await putAgent({ model: 'opus', cliConfigDir: null });
+      expect(res.status).toBe(200);
+      const disk = diskBot();
+      expect(disk.cliConfigDir).toBeUndefined();
+      expect(disk.model).toBe('opus');
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
   });
 });

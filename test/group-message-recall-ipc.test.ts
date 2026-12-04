@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { request } from 'node:http';
-const mocks = vi.hoisted(() => ({ list: vi.fn(), recall: vi.fn() }));
+const mocks = { list: vi.fn(), recall: vi.fn() };
 vi.mock('../src/services/group-message-recall-lark.js', () => ({ createGroupMessageRecallService: vi.fn(() => mocks) }));
 import { createGroupMessageRecallService } from '../src/services/group-message-recall-lark.js';
 import { GroupRecallError } from '../src/services/group-message-recall.js';
