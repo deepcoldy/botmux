@@ -14923,13 +14923,46 @@ async function cmdSend(
     videoCount: videoAttachments.length,
     mentionCount: mentionArgs.length + (mentionBack ? 1 : 0),
   };
+  // Resolve the turn ledger key and settle the send role before ANY attachment
+  // fingerprint is computed. The file-only inspection below rewrites the
+  // identity's content to `file-only:sha256:<hash>` for a durable final, and the
+  // attachment identities use content hashes only for a final; a steer-promoted
+  // auxiliary must already read as final at both points, otherwise its first
+  // record and a later explicit-final retry build different identities for the
+  // same bytes restaged at a new relay path.
+  const appId = s.larkAppId!;
+  const dataDir = resolveDataDir();
+  const turnSendKey = currentTurnId
+    ? {
+        larkAppId: originSession?.larkAppId ?? appId,
+        sessionId: originSessionId ?? sid,
+        turnId: currentTurnId,
+        dispatchAttempt: originDispatchAttempt,
+      }
+    : undefined;
+  if (responseKind === 'auxiliary' && turnSendKey && liveMarkerCtx?.steerPromotedTurn) {
+    const prior = turnSendLedger.read(turnSendKey);
+    if (!prior?.final) {
+      effectiveResponseKind = 'final';
+    }
+  }
   const fileOnlyPrimaryRequested = !customCard && !asChoice && shouldSendAsPureFile(primaryShape);
   // A file-only final intentionally has no card body. Its attachment is the
   // user-visible primary content, so inspect it only when link validation or a
   // durable final-answer fingerprint needs the bytes. The bounded streaming
   // pass avoids materializing either a full UTF-8 string or a second Buffer.
   if (fileOnlyPrimaryRequested) {
-    const needsTurnFingerprint = !!currentTurnId && effectiveResponseKind === 'final';
+    // `--files` is read exactly once, by the upload, and a one-shot FIFO is a
+    // supported shape (see the regular-file gate below, which deliberately
+    // excludes files). Hashing a non-regular file here would consume the
+    // one-shot writer's bytes; the upload's second open would then block with
+    // no writer. Only regular files get the `file-only:sha256:` content
+    // marker; non-regular files keep the stat identity in attachmentIdentity
+    // and take the zero-pre-read path when there are no expected links.
+    const fileOnlyRegular = statSync(files[0]).isFile();
+    const needsTurnFingerprint = !!currentTurnId
+      && effectiveResponseKind === 'final'
+      && fileOnlyRegular;
     if (expectedLinks.length > 0 || needsTurnFingerprint) {
       const inspection = await inspectFileOnlyAttachment(
         files[0],
@@ -15009,16 +15042,20 @@ async function cmdSend(
   });
   if (urgentErr) { console.error(`botmux send: ${urgentErr}`); process.exit(2); }
 
-  const appId = s.larkAppId!;
-  const dataDir = resolveDataDir();
-  const turnSendKey = currentTurnId
-    ? {
-        larkAppId: originSession?.larkAppId ?? appId,
-        sessionId: originSessionId ?? sid,
-        turnId: currentTurnId,
-        dispatchAttempt: originDispatchAttempt,
-      }
-    : undefined;
+  try {
+    await turnSendLedger.pruneCompletedIfDue();
+  } catch (error) {
+    // Retention is maintenance, never part of send correctness. Keep the
+    // completed/in-flight records fail-closed and let this send proceed.
+    // A write-sandboxed CLI is granted only its own session directory, so the
+    // shared root sweep is expected to be refused there; unsandboxed sends and
+    // the operator command still sweep every session. Stay quiet in that case
+    // rather than print a spurious warning on every sandboxed send.
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EROFS') {
+      logger.warn(`[turn-send-ledger] completed-record prune skipped: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   // Relay staging paths and mtimes are attempt-local. Durable final replay must
   // identify attachments by bytes so the same sandbox request can recover after
   // a lost relay response without being rejected as a different attachment.
@@ -15105,26 +15142,6 @@ async function cmdSend(
       videos: durableVideoIdentities,
     },
   });
-  try {
-    await turnSendLedger.pruneCompletedIfDue();
-  } catch (error) {
-    // Retention is maintenance, never part of send correctness. Keep the
-    // completed/in-flight records fail-closed and let this send proceed.
-    // A write-sandboxed CLI is granted only its own session directory, so the
-    // shared root sweep is expected to be refused there; unsandboxed sends and
-    // the operator command still sweep every session. Stay quiet in that case
-    // rather than print a spurious warning on every sandboxed send.
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EROFS') {
-      logger.warn(`[turn-send-ledger] completed-record prune skipped: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  if (responseKind === 'auxiliary' && turnSendKey && liveMarkerCtx?.steerPromotedTurn) {
-    const prior = turnSendLedger.read(turnSendKey);
-    if (!prior?.final) {
-      effectiveResponseKind = 'final';
-    }
-  }
   if (turnSendKey && effectiveResponseKind === 'final'
     && (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined
       || !frozenTurnReplyTarget || turnSendKey.larkAppId !== appId || turnSendKey.sessionId !== sid)

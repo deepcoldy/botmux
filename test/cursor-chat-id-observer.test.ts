@@ -48,6 +48,7 @@ function harness(opts: {
     cursorSpawnDiscovery: undefined,
     cursorChatSpawn: undefined,
     cursorObservedChat: undefined,
+    cursorHcLaunch: undefined,
     backend: opts.backend,
     shouldObserveCursorChatId,
     shouldPersistObservedCursorChatId,
@@ -375,6 +376,7 @@ function lateAttachHarness(opts: {
     // What observeCursorCliSessionId records when this spawn armed it.
     cursorChatSpawn: { generation: 1, backend },
     cursorObservedChat: undefined,
+    cursorHcLaunch: undefined,
     codexBridgeRolloutPath: undefined,
     codexBridgePendingSessionId: opts.pendingChatId,
     codexAdoptPendingPid: opts.adoptMode ? CURSOR : undefined,

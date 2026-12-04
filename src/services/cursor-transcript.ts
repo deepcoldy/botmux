@@ -62,7 +62,7 @@
  *
  * Pure I/O. Attribution belongs in CodexBridgeQueue.
  */
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { isCursorInputMarker, readCursorInputMarker, type CodexBridgeEvent } from './codex-transcript.js';
@@ -75,6 +75,8 @@ import { listProcessOpenFiles } from '../utils/process-open-files.js';
 
 
 const CHAT_ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const ALLOCATED_CHAT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const CURSOR_OPENING_ROW_MAX_BYTES = 512 * 1024;
 const CURSOR_STORE_DB_PATH_RE = new RegExp(`/\\.cursor/chats/[^/]+/(${CHAT_ID_RE})/store\\.db(-wal|-shm)?$`, 'i');
 const CURSOR_TRANSCRIPT_PATH_RE = new RegExp(`/agent-transcripts/(${CHAT_ID_RE})/\\1\\.jsonl$`, 'i');
 const SESSION_ID_LINE_RE = new RegExp(`^<session_id>(${CHAT_ID_RE})<\/session_id>$`, 'i');
@@ -84,6 +86,53 @@ const MARKER_HEAD_BYTES = 256 * 1024;
  *  scan doesn't depend on a real home directory. */
 export function cursorProjectsRoot(): string {
   return join(homedir(), '.cursor', 'projects');
+}
+
+export interface CursorTranscriptIdentity {
+  path: string;
+  device: number;
+  inode: number;
+}
+
+export interface CursorAllocatedTranscript extends CursorTranscriptIdentity {
+  openingEnd: number;
+}
+
+export function confirmCursorAllocatedTranscript(input: {
+  chatId: string;
+  workingDir: string;
+  openingInput: string;
+  projectsRoot?: string;
+}): CursorAllocatedTranscript | undefined {
+  if (!ALLOCATED_CHAT_ID_RE.test(input.chatId)) return undefined;
+  const expected = input.openingInput.replace(/\n{3,}/g, '\n\n').trim();
+  if (!expected) return undefined;
+  try {
+    const slug = realpathSync(input.workingDir).replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '');
+    const root = realpathSync(input.projectsRoot ?? cursorProjectsRoot());
+    const path = join(root, slug, 'agent-transcripts', input.chatId, `${input.chatId}.jsonl`);
+    if (!slug || realpathSync(path) !== path) return undefined;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return undefined;
+      const buffer = Buffer.alloc(Math.min(stat.size, CURSOR_OPENING_ROW_MAX_BYTES));
+      const data = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0));
+      const newline = data.indexOf(0x0a);
+      if (newline < 0) return undefined;
+      const first = eventFromLine(path, 0, parseJsonBytes(data.subarray(0, newline)), Date.now());
+      if (first?.kind !== 'user' || first.text !== expected) return undefined;
+      const current = lstatSync(path);
+      if (current.dev === stat.dev && current.ino === stat.ino && realpathSync(path) === path) {
+        return { path, device: stat.dev, inode: stat.ino, openingEnd: newline + 1 };
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 /** Extract the chatId encoded in a Cursor store.db path of the shape
@@ -659,11 +708,15 @@ function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolea
  *  and drain run synchronously on the worker's event loop. The type check uses
  *  the OPENED fd, so there is no stat→open replacement window. Returns null
  *  (fd closed) for a FIFO / directory / device; open errors propagate. */
-function openRegularFile(path: string): { fd: number; size: number } | null {
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+function openRegularFile(path: string, identity?: CursorTranscriptIdentity): { fd: number; size: number } | null {
+  if (identity && identity.path !== path) return null;
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (identity ? constants.O_NOFOLLOW : 0));
   let st;
   try { st = fstatSync(fd); } catch (err) { closeSync(fd); throw err; }
-  if (!st.isFile()) { closeSync(fd); return null; }
+  if (!st.isFile() || (identity && (st.dev !== identity.device || st.ino !== identity.inode))) {
+    closeSync(fd);
+    return null;
+  }
   return { fd, size: st.size };
 }
 
@@ -680,7 +733,7 @@ function openRegularFile(path: string): { fd: number; size: number } | null {
 export function drainCursorTranscript(
   path: string,
   fromOffset: number,
-  opts: { adoptMode?: boolean } = {},
+  opts: { adoptMode?: boolean; identity?: CursorTranscriptIdentity; recovery?: boolean } = {},
 ): CursorDrainResult {
   // Adopt sessions preserve the sentinel as ordinary content (see
   // stripCursorReasoningLeak); the adapter spec and the adopt attach preamble
@@ -695,11 +748,12 @@ export function drainCursorTranscript(
   // idle tick.)
   const unchanged: CursorDrainResult = { events: [], newOffset: fromOffset, pendingTail: '' };
   let file: { fd: number; size: number } | null;
-  try { file = openRegularFile(path); } catch { return unchanged; }
+  try { file = openRegularFile(path, opts.identity); } catch { return unchanged; }
   if (!file) return unchanged;
   let data: Buffer;
   try {
     if (file.size <= fromOffset) return unchanged;
+    if (opts.recovery && file.size - fromOffset > CURSOR_OPENING_ROW_MAX_BYTES) return unchanged;
     // A short read (the mirror shrank after fstat) yields only the bytes that
     // exist. Read errors propagate.
     const buf = Buffer.alloc(file.size - fromOffset);
@@ -727,10 +781,12 @@ export function drainCursorTranscript(
     } else if (isStatusFooterObject(obj)) {
       footerRunStart ??= scan.completeEnd;
     } else {
-      footerRunStart = undefined;
       const ev = eventFromLine(path, scan.completeEnd, obj, Date.now(), adoptMode);
-      if (ev) events.push(ev);
-      newOffset = fromOffset + data.length;
+      if (!opts.recovery || ev?.kind === 'assistant_final') {
+        footerRunStart = undefined;
+        if (ev) events.push(ev);
+        newOffset = fromOffset + data.length;
+      }
     }
   }
   if (footerRunStart !== undefined) {
@@ -738,6 +794,68 @@ export function drainCursorTranscript(
     pendingTail = '';
   }
   return { events, newOffset, pendingTail };
+}
+
+export function recoverCursorAllocatedFollowUps(
+  identity: CursorAllocatedTranscript,
+  pending: readonly {
+    offsetAtMark?: number;
+    ambiguousTailOffset?: number;
+    matches: (text: string) => boolean;
+  }[],
+  wasRetired: (text: string) => boolean,
+  cursor?: { offset: number; collecting: boolean },
+): { offset: number; snapshot: CursorDrainResult } | undefined {
+  const offsetAtMark = pending[0]?.offsetAtMark;
+  if (!cursor?.collecting && offsetAtMark === undefined) return undefined;
+  const start = Math.max(identity.openingEnd, cursor?.offset ?? 0, cursor?.collecting ? 0 : offsetAtMark ?? 0);
+  const result = drainCursorTranscript(identity.path, start, { identity, recovery: true });
+  const events: CodexBridgeEvent[] = [];
+  let offset = start;
+  let next = 0;
+  let collecting = cursor?.collecting === true;
+  let settledCount = 0;
+  let unfinishedUserOffset: number | undefined;
+  let blockedAt: number | undefined;
+  for (const event of result.events) {
+    if (event.kind === 'assistant_final') {
+      if (collecting) {
+        events.push(event);
+        collecting = false;
+        settledCount = events.length;
+        unfinishedUserOffset = undefined;
+      }
+      continue;
+    }
+    if (event.kind !== 'user') continue;
+    const userOffset = Number(event.uuid.slice(identity.path.length + 1));
+    const owner = pending[next];
+    if (wasRetired(event.text)) {
+      if (collecting || events.length > 0 || pending.some(mark => mark.matches(event.text))) {
+        blockedAt = unfinishedUserOffset ?? userOffset;
+        break;
+      }
+      continue;
+    }
+    if (!owner || owner.offsetAtMark === undefined || userOffset < owner.offsetAtMark || collecting
+      || userOffset === owner.ambiguousTailOffset || !owner.matches(event.text)
+      || pending.some((mark, ordinal) => ordinal !== next && mark.matches(event.text))) {
+      blockedAt = unfinishedUserOffset ?? userOffset;
+      break;
+    }
+    if (events.length === 0) offset = userOffset;
+    event.verifiedCursorHcInput = true;
+    events.push(event);
+    collecting = true;
+    unfinishedUserOffset = userOffset;
+    next++;
+  }
+  if (blockedAt !== undefined) {
+    if (settledCount === 0) return undefined;
+    return { offset, snapshot: { events: events.slice(0, settledCount), newOffset: blockedAt, pendingTail: '' } };
+  }
+  if (events.length === 0) return undefined;
+  return { offset, snapshot: { ...result, events } };
 }
 
 const BASELINE_PROBE_BYTES = 64 * 1024;
@@ -768,12 +886,12 @@ const BASELINE_PROBE_BYTES = 64 * 1024;
  *  shift the result. A non-regular file (FIFO, directory) is opened without
  *  blocking and reported as empty. Returns undefined when the file is
  *  missing/unreadable so the caller keeps its existing degrade path. */
-export function baselineCursorTranscript(path: string, opts: { skipTail?: boolean } = {}): JsonlCursor | undefined {
+export function baselineCursorTranscript(path: string, opts: { skipTail?: boolean; identity?: CursorTranscriptIdentity } = {}): (JsonlCursor & { ambiguousTailOffset?: number }) | undefined {
   let file: { fd: number; size: number } | null;
-  try { file = openRegularFile(path); } catch { return undefined; }
+  try { file = openRegularFile(path, opts.identity); } catch { return undefined; }
   // FIFO / directory / device: no transcript content — the same answer the
   // stat-size baselines give for it (size 0), without blocking in open(2).
-  if (!file) return { newOffset: 0, pendingTail: '' };
+  if (!file) return opts.identity ? undefined : { newOffset: 0, pendingTail: '' };
   const { fd, size } = file;
   try {
     if (size === 0) return { newOffset: 0, pendingTail: '' };
@@ -796,10 +914,16 @@ export function baselineCursorTranscript(path: string, opts: { skipTail?: boolea
     if (scan.tail.length === 0) return { newOffset: footerRunStart ?? tailStart, pendingTail: '' };
 
     const obj = parseJsonBytes(scan.tail);
+    const prefixLength = opts.identity
+      ? Math.min(scan.tail.length, STATUS_FOOTER_PREFIX.length) : STATUS_FOOTER_PREFIX.length;
     const tailIsFooter = obj === PARSE_FAILED
-      ? scan.tail.subarray(0, STATUS_FOOTER_PREFIX.length).equals(STATUS_FOOTER_PREFIX)
+      ? scan.tail.subarray(0, prefixLength).equals(STATUS_FOOTER_PREFIX.subarray(0, prefixLength))
       : isStatusFooterObject(obj);
-    if (tailIsFooter) return { newOffset: footerRunStart ?? tailStart, pendingTail: '' };
+    if (tailIsFooter) return {
+      newOffset: footerRunStart ?? tailStart,
+      pendingTail: '',
+      ...(opts.identity && obj === PARSE_FAILED && prefixLength < 3 ? { ambiguousTailOffset: tailStart } : {}),
+    };
     // Non-footer tail: history (see the doc comment for the three cases).
     if (opts.skipTail || obj !== PARSE_FAILED || data.indexOf(0x0a) < 0) {
       return { newOffset: readEnd, pendingTail: '' };

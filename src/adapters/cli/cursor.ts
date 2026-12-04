@@ -139,7 +139,7 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
     // Adopt mode changes the sentinel contract: the adopted CLI is
     // botmux-unaware and a leading BOTMUX_NOTHING_TO_SEND is content, so the
     // reader must not apply the sentinel-prefix leak strip (rule 1).
-    const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true });
+    const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true, identity: ctx.cursorTranscriptIdentity });
     if (ctx.backendType !== 'pty' || ctx.adoptMode) return result;
     const prior = ctx.state as Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> | undefined;
     let { softNewlineInput, cursorInputMarker } = prior ?? {};
