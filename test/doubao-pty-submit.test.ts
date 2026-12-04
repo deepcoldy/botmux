@@ -212,6 +212,27 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     expect(typeof recheckOf(result)).toBe('function');
   });
 
+  it('withholds the key when a narrow viewport wraps the chip label across rows', async () => {
+    // R4 form 1 end-to-end: the chip marker is split over the ❯ anchor row
+    // (`[Pasted text #2 +3`) and an indented continuation (`lines]`); the
+    // composer reconstruction rejoins them. The chip-marker veto in the
+    // evidence grader must park the draft instead of reading it as `full`.
+    const chipShaped = '[Pasted\ntext\n#2 +3\nlines]\t';
+    const wrappedChipComposer: ComposerFor = (log) => {
+      if (keyAlreadySent(log)) return EMPTY_ROWS;
+      if (!log.includes(pasteFrameFor(chipShaped))) return EMPTY_ROWS;
+      return ['❯ [Pasted text #2 +3', '  lines]'];
+    };
+    const harness = rawHarness(wrappedChipComposer, HINT_ENTER);
+    const adapter = createBoundAdapter();
+
+    const result = await adapter.writeInput(harness.pty, chipShaped);
+
+    expect(harness.log).toEqual([pasteFrameFor(chipShaped)]);
+    expect(result).toMatchObject({ submitted: false });
+    expect(typeof recheckOf(result)).toBe('function');
+  });
+
   it('sends Enter for a 3-line Tab paste once the full draft is visible (control case)', async () => {
     const harness = rawHarness(fullPasteDraftComposer(THREE_LINES_TAB), HINT_ENTER);
     const adapter = createBoundAdapter();

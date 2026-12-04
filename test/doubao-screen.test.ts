@@ -157,6 +157,29 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
     });
   });
 
+  it('fails closed when the chip label wraps across the anchor and a continuation row', () => {
+    // R4 form 1: a narrow viewport wraps the chip label so the anchored ❯ row
+    // is `[Pasted text #2 +3` and the indented continuation is `lines]`.
+    // Reconstruction rejoins them into the canonical marker; the exact-anchor
+    // chip regex misses the split, so a marker veto on the reconstructed text
+    // is required before the full equality can misread it as `full`.
+    const chipShaped = '[Pasted\ntext\n#2 +3\nlines]\t';
+    const wrapped = screenWith({
+      composerRows: ['❯ [Pasted text #2 +3', '  lines]'],
+      hint: enterHint,
+    });
+    expect(doubaoComposerDraftEvidence(wrapped, chipShaped)).toEqual({ kind: 'none' });
+  });
+
+  it('fails closed when a chip marker is embedded with visible prefix/suffix text', () => {
+    // R4 form 2: the composer row mixes visible text with an opaque chip
+    // marker. Even when the delivered content normalizes to the whole row, the
+    // marker denotes hidden/folded content and must veto `full` evidence.
+    const embedded = '请看 [Pasted text #2 +3 lines] 这段说明';
+    const screen = screenWith({ composerRows: [`❯ ${embedded}`], hint: enterHint });
+    expect(doubaoComposerDraftEvidence(screen, embedded)).toEqual({ kind: 'none' });
+  });
+
   it('does not treat the chip text as a suffix match inside a real draft row', () => {
     // The chip must be the ENTIRE composer row; a draft that merely mentions
     // the label shape is a different draft and must not authorize the key.

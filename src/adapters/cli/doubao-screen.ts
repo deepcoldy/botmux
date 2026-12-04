@@ -50,6 +50,15 @@ const DOUBAO_CTRL_SEND_HINT = /Enter\s+newline\s*[·•]\s*Ctrl\+S\s+send/;
  *  is the number of hidden continuation lines, so L delivered lines render as
  *  `+ (L - 1) lines` (modeled on the 2.37 composer source). */
 const DOUBAO_PASTE_CHIP_RE = /^\s*❯\s*\[Pasted text #(\d+)\s*\+\s*(\d+)\s*lines\]\s*$/i;
+/**
+ * Chip marker anywhere in the reconstructed composer text. Unlike the
+ * anchored exact-row chip regex, this also matches a label wrapped across
+ * visual rows (the continuation join + whitespace normalization rejoins it)
+ * or a chip embedded with visible prefix/suffix text. Any such marker
+ * denotes opaque/folded content, so the `full` text-equality path must never
+ * authorize the submit key (#4562 R4).
+ */
+const DOUBAO_PASTE_CHIP_MARKER_RE = /\[Pasted\s+text\s+#\s*\d+\s*\+\s*\d+\s*lines\]/i;
 
 export type DoubaoComposerState = 'empty' | 'draft' | 'unknown';
 
@@ -170,7 +179,15 @@ export function doubaoComposerDraftEvidence(screen: string, content: string): Do
     return { kind: 'none' };
   }
   const text = doubaoComposerText(screen);
-  if (text !== undefined && normalizeDraftText(text) === wanted) return { kind: 'full' };
+  if (text !== undefined) {
+    const normalizedText = normalizeDraftText(text);
+    // A chip marker in the reconstructed text (a label wrapped across rows
+    // or a chip embedded with prefix/suffix) is opaque placeholder content:
+    // never treat the row as exact draft evidence, even when the delivered
+    // content normalizes to the same string.
+    if (DOUBAO_PASTE_CHIP_MARKER_RE.test(normalizedText)) return { kind: 'none' };
+    if (normalizedText === wanted) return { kind: 'full' };
+  }
   return { kind: 'none' };
 }
 
