@@ -68,7 +68,6 @@ import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
-  cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   isBackendVariantCliId,
   isCodexReasoningCliId,
@@ -816,11 +815,9 @@ async function applyConfigFieldInternal(
         && (!nextReasoningEffort || !isConfigurableReasoningCliId(nextCliId))) {
       return { write: false, result: 'reasoning_effort_not_supported' };
     }
-    // Re-saving an unrelated field must not reject a pair config load keeps.
-    if (nextReasoningEffort && isConfigurableReasoningCliId(nextCliId)
-        && !(effortPairWrite
-          ? cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)
-          : cliModelMayKeepReasoningEffort(nextCliId, nextModel, nextReasoningEffort))) {
+    // An unrelated field preserves the raw pair, even if config load filters its effort.
+    if (effortPairWrite && nextReasoningEffort && isConfigurableReasoningCliId(nextCliId)
+        && !cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)) {
       return { write: false, result: 'reasoning_effort_not_supported_by_model' };
     }
     const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'
