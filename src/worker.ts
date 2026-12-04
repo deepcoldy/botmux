@@ -8292,7 +8292,20 @@ function sessionInputSurfaceNow(command: string): SessionRenameSurface | undefin
 }
 
 function sessionRenameSurfaceNow(): SessionRenameSurface | undefined {
-  return sessionRenameCommand ? sessionInputSurfaceNow(sessionRenameCommand) : undefined;
+  const surface = sessionRenameCommand ? sessionInputSurfaceNow(sessionRenameCommand) : undefined;
+  // The TRAE dim-ghost exemption also has to reach the rename lifecycle:
+  // settleSessionRename() and recoverSessionRenameAfterPersistentReattach()
+  // consume this verdict directly, while the plain-text classifier still
+  // reads a version-specific dynamic suggestion as a blocked draft (and the
+  // settlement table holds `blocked` even with a durable receipt). Reuse the
+  // same style-aware, snapshot-order-safe predicate as the delivery gate so a
+  // dim-only ghost is judged `settled` here too. Real typed drafts, mixed
+  // intensity text and paste chips fail the predicate and stay blocked.
+  if ((surface === 'blocked' || surface === 'unsubmitted')
+    && lastInitConfig?.cliId === 'traex' && traexDimComposerAllowsDelivery()) {
+    return 'settled';
+  }
+  return surface;
 }
 
 /** Hard input-focus evidence shared by ordinary, adopt, raw and injection
