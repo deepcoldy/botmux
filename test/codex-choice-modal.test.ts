@@ -110,6 +110,30 @@ describe('Codex choice-surface detection (real 0.164 captures)', () => {
   });
 });
 
+describe('Codex 0.174 bordered backdrop', () => {
+  const dialog = [
+    'Enable full access?',
+    '› 1. Yes, continue anyway',
+    '  2. Cancel',
+    '  enter select · esc back',
+  ];
+  const border = '─'.repeat(80);
+  const backdrop = [border, '› Ask Codex to do anything', border,
+    '  GPT-6.2-Sol xhigh · ~/project', '  ← for agents · ? for shortcuts'];
+
+  it('recognises a selection dialog above an otherwise idle bordered composer', () => {
+    expect(detectCodexChoiceModal([...dialog, '', ...backdrop].join('\n'))?.kind).toBe('choice-list');
+  });
+
+  it('recognises the same dialog when its control footer touches the upper composer rule', () => {
+    expect(detectCodexChoiceModal([...dialog, ...backdrop].join('\n'))?.kind).toBe('choice-list');
+  });
+
+  it('does not mistake a quoted dialog followed by conversation content for a live dialog', () => {
+    expect(detectCodexChoiceModal([...dialog, '', 'The selection was explained above.', ...backdrop].join('\n'))).toBeUndefined();
+  });
+});
+
 /**
  * Baseline for the review record: does the OLD composer-only predicate, on its
  * own, already refuse these screens?

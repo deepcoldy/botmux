@@ -4,6 +4,7 @@ import { stripAnsiScreenText } from '../utils/idle-detector.js';
 import { detectCodexComposerState } from './codex-composer-state.js';
 import { composerTextKey } from '../utils/composer-text-key.js';
 import { detectCodexChoiceModal } from '../utils/codex-choice-modal.js';
+import { hasCodexComposerBorders } from '../utils/codex-composer-border.js';
 
 export const CODEX_ACTIVE_BUSY_PATTERN = /Working[^\r\n]{0,160}esc to interrupt/i;
 
@@ -80,7 +81,8 @@ export function codexEmptyComposerFooter(
     || (opts.allowCodex0146Hints === true && CODEX_0146_COMPOSER_HINTS.has(ghostText));
   if (!nativeGhostText || state.cursor.x !== (prompt[1]?.length ?? 0) + 2) return undefined;
   // Match native state rows, not words inside transcript prose or tool output.
-  const below = lines.slice(state.cursor.y + 1);
+  const borderRows = hasCodexComposerBorders(lines, state.cursor.y) ? 1 : 0;
+  const below = lines.slice(state.cursor.y + 1 + borderRows);
   // Both layouts are native: an inline status/hints row, or a separate status
   // row followed by hints. Stay in the adjacent footer band, never scrollback.
   const footer = below.slice(0, 4).filter(row => row.trim());
@@ -90,7 +92,7 @@ export function codexEmptyComposerFooter(
   // healthy empty composer fail closed forever.
   const composerNeighborhood = lines.slice(
     Math.max(0, state.cursor.y - 3),
-    Math.min(lines.length, state.cursor.y + 5),
+    Math.min(lines.length, state.cursor.y + 5 + borderRows),
   ).join('\n');
   if (footer.length < 1 || footer.length > 2 || below.slice(4).some(row => row.trim())
     || /^\s*(?:(?:[^\w\s]\s+)?(?:Queued for capacity|Resuming session)\b|│\s*(?:model|directory):\s*loading\b)/im.test(composerNeighborhood)) return undefined;
