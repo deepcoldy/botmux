@@ -5481,7 +5481,7 @@ function sessionServiceTier(ds: DaemonSession, cliId: CliId): CodexServiceTier |
     sessionStore.updateSession(ds.session);
     return undefined;
   }
-  if (!isCodexServiceTierCliId(cliId)) return undefined;
+  if (cliId !== 'codex') return undefined;
   const groupTier = resolveSessionGroupSettings(ds, cliId).serviceTier;
   if (groupTier) {
     ds.session.serviceTier = groupTier;
