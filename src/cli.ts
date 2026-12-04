@@ -9707,7 +9707,7 @@ ${SEND_HELP_BODY}
   ask buttons [--multi] --options "a,b" "<问题>"
                                        把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key
                                        （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）
-  skill list                           列出本会话可用的技能（用户自定义 + botmux 内置）及其描述
+  skill list [--json]                  列出本会话可用的技能（用户自定义 + botmux 内置）及其描述
   skill show <name>                    读取某技能的完整 SKILL.md 说明（prompt 注入模式下按需拉取内置技能全文）
 
 编排 / workflow（v3）:

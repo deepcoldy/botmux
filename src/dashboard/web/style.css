@@ -37566,3 +37566,16 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
 
 .oncall-improve-diff .is-added { color: var(--success); }
 .oncall-improve-diff .is-removed { color: var(--danger); }
+
+/* DingTalk's deliberately small, provider-specific host-management profile. */
+.dingtalk-profile { display: grid; gap: 16px; padding: 20px; }
+.dingtalk-profile > .bd-tile { min-width: 0; padding: 18px; }
+.dingtalk-profile fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.dingtalk-profile .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dingtalk-profile select { max-width: 100%; padding: 6px 10px; }
+.dingtalk-profile input[name=logLines] { width: 90px; }
+.dingtalk-profile textarea { width: 100%; box-sizing: border-box; }
+.dingtalk-facts { display: grid; grid-template-columns: minmax(100px, auto) minmax(0, 1fr); gap: 8px 16px; }
+.dingtalk-facts dt { color: var(--muted); }
+.dingtalk-facts dd { margin: 0; overflow-wrap: anywhere; }
+.dingtalk-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; font: 12px/1.6 var(--mono); }
