@@ -19,6 +19,7 @@ import {
   persistentBackendTargetKey,
 } from './persistent-backend.js';
 import { tryWithBotTurnMutation } from './bot-turn-mutation-gate.js';
+import { controllerForSession } from './session-controller.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { logger } from '../utils/logger.js';
 import { hasDurableIngressWaiting } from './durable-ingress-wait.js';
@@ -143,6 +144,8 @@ export interface IdleAgeSweepOptions {
   maxCandidates?: number;
   /** Checked before each candidate (daemon shutdown fence). */
   shouldAbort?: () => boolean;
+  /** Policy-specific live proof checked after the last yield and immediately before suspension. */
+  recheckBeforeSuspend?: (ds: DaemonSession) => boolean;
 }
 
 export interface IdleAgeSweepFailure {
@@ -370,12 +373,12 @@ function expectedReleasedProcessTypes(ds: DaemonSession, backendType: string): s
  * never proposed. Selection uses daemon-owned runtime state, not `botmux list`
  * process guesses.
  */
-function strictIdleCandidateState(ds: DaemonSession, olderThanMs: number, now: number) {
+function strictIdleCandidateState(ds: DaemonSession, olderThanMs: number, now: number, workerReady = ds.workerReady === true) {
   if (!Number.isFinite(olderThanMs) || olderThanMs <= 0 || !Number.isFinite(now) || now <= 0) return;
   if (ds.session.status !== 'active' || ds.adoptedFrom || ds.session.adoptedFrom
     || ds.initConfig?.adoptMode || ds.session.locked === true
     || getSessionPersistentBackendType(ds) === undefined
-    || ds.workerReady !== true || ds.lastScreenStatus !== 'idle'
+    || !workerReady || ds.lastScreenStatus !== 'idle'
     || hasUnsettledIdleSuspendState(ds)) return;
   const lastActivityAt = conservativeIdleActivityAt(ds);
   if (lastActivityAt === undefined || lastActivityAt > now || now - lastActivityAt < olderThanMs) return;
@@ -529,18 +532,33 @@ export async function suspendSelectedIdleCandidatesAsync(
     await yieldBetweenCandidates();
     if (opts.shouldAbort?.()) break;
     const { candidate, ds } = target;
-    const stillEligible = stillOwnsLiveWorker(activeSessions, target)
-      && isUniqueLiveWorkerRepresentative(activeSessions, target)
-      && (selectIds === undefined || selectIds.has(target.sessionId))
-      && strictIdleCandidateState(ds, opts.olderThanMs, opts.now ?? Date.now());
+    const stillEligible = (workerReady?: boolean) => {
+      const current = stillOwnsLiveWorker(activeSessions, target)
+        && isUniqueLiveWorkerRepresentative(activeSessions, target)
+        && (selectIds === undefined || selectIds.has(target.sessionId))
+        && strictIdleCandidateState(ds, opts.olderThanMs, opts.now ?? Date.now(), workerReady);
+      return !!current && isDeepStrictEqual(current.backend, target.backing);
+    };
     // The same worker can publish a new backing address over IPC. Leave it
     // for the next sweep rather than suspend that target with the old preview.
-    if (!stillEligible || !isDeepStrictEqual(stillEligible.backend, target.backing)) {
+    if (!stillEligible()) {
       failures.push({ candidate, error: 'session_changed' });
       continue;
     }
+    const recheck = opts.recheckBeforeSuspend;
+    const ownsAtEffect = recheck && ((operationId?: string) => {
+      if (operationId) {
+        // A primary intent can outlive the turn-drain callback. Its own
+        // operation masks workerReady while the same Worker is still online.
+        const controller = controllerForSession(ds);
+        const state = controller?.store.read(controller.ref);
+        const workerOnline = state?.activeOperationId === operationId && state.workerOnline;
+        if (opts.shouldAbort?.() || !stillEligible(workerOnline)) return false;
+      }
+      return recheck(ds);
+    });
     try {
-      if (suspendWorker(ds, reason)) {
+      if (suspendWorker(ds, reason, ownsAtEffect)) {
         suspended.push({
           ...candidate,
           backingReleased: true,
