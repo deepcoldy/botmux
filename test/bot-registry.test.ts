@@ -284,6 +284,24 @@ describe('registerBot', () => {
     expect(state.config.clientAssertion?.tsp?.psm).toBe('test.service.psm');
   });
 
+  it('rejects hot reload transport identity changes when clientAssertion changes and keeps the old client', () => {
+    const state = mod.registerBot(makeCfg({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-one'] },
+    }));
+    const originalClient = mod.getBotClient('app_test_001');
+
+    expect(() => mod.hotReloadBotConfigSnapshot('app_test_001', {
+      ...state.config,
+      displayName: 'New display name',
+      clientAssertion: { command: 'printf', args: ['assertion-two'] },
+    })).toThrow('bot_config_reload_identity_changed');
+
+    expect(mod.getBotClient('app_test_001')).toBe(originalClient);
+    expect(mod.getBot('app_test_001').config.clientAssertion?.command).toBe('printf');
+    expect(mod.getBot('app_test_001').config.displayName).toBeUndefined();
+  });
+
   it('should set resolvedAllowedUsers from config.allowedUsers', () => {
     const cfg = makeCfg({ allowedUsers: ['u1', 'u2'] });
     const state = mod.registerBot(cfg);

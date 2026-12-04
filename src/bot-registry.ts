@@ -3198,9 +3198,14 @@ export function getBot(larkAppId: string): BotState {
   return state;
 }
 
+function clientAssertionIdentity(config: Pick<BotConfig, 'clientAssertion'>): string {
+  return JSON.stringify(config.clientAssertion ?? null);
+}
+
 function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
   return current.larkAppId === next.larkAppId
     && current.larkAppSecret === next.larkAppSecret
+    && clientAssertionIdentity(current) === clientAssertionIdentity(next)
     && normalizeBrand(current.brand) === normalizeBrand(next.brand)
     && (current.apiOnly === true) === (next.apiOnly === true);
 }
