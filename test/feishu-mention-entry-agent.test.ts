@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { feishuMentionLaunchSnapshot } from '../src/im/lark/mention-entry-agent.js';
 import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
+import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../src/core/session-model.js';
+import { applyTopicModelSpec } from '../src/core/topic-spec.js';
+import type { Session } from '../src/types.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
 const ctx: RoutingContext = { chatId: 'oc_group', chatType: 'group', scope: 'thread', anchor: 'om_root', messageId: 'om_msg', larkAppId: 'cli_test' };
@@ -9,6 +12,17 @@ const sender = { sender_type: 'user', sender_id: { open_id: 'ou_person' } };
 const event = { sender, message: { mentions: [{ id: { open_id: bot.botOpenId } }] } };
 
 describe('Feishu explicit human mention entry Agent', () => {
+  it('honors a topic-header model and effort for the CLI selected by the mention', () => {
+    const config = { cliId: 'claude-code', feishuMentionAgent: { kind: 'cli', selectionKey: 'codex' } } as const;
+    const launch = feishuMentionLaunchSnapshot(ctx, event, false, { config, botOpenId: bot.botOpenId })!;
+    const session: Pick<Session, 'cliId' | 'cliLaunchSnapshot' | 'modelPin'> = { cliId: launch.cliId, cliLaunchSnapshot: launch };
+    applyTopicModelSpec(session, { ok: true, model: 'gpt-5.6-terra', reasoningEffort: 'xhigh' }, 'ou_person', new Date(0).toISOString());
+    expect(resolveSessionLaunchModel({ session }, config)).toBe('gpt-5.6-terra');
+    expect(resolveSessionModelPinView({ session }, config)).toMatchObject({
+      active: true, launchModel: 'gpt-5.6-terra', launchEffort: 'xhigh',
+    });
+  });
+
   it.each(['chat', 'thread'] as const)('selects the requested CLI when a human starts a %s-scope group session', scope => {
     const launch = feishuMentionLaunchSnapshot({ ...ctx, scope }, event, false, bot)!;
     expect(launch).toMatchObject({ state: 'pending', cliId: 'traex' });

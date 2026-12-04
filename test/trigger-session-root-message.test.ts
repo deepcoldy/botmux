@@ -311,6 +311,21 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockBuildNewTopicCliInput.mock.calls.at(-1)?.[11]).toMatchObject({ sessionBackendType: 'tmux' });
   });
 
+  it('keeps the explicitly requested connector effort on first launch and refork', async () => {
+    const bot = { larkAppId: APP, cliId: 'claude-code', workingDir: '/tmp' } as const;
+    mockGetBot.mockReturnValue({ config: bot });
+    const activeSessions = new Map<string, DaemonSession>();
+    const req = request();
+    req.options = { model: 'gpt-5.6-terra', reasoningEffort: 'xhigh' };
+    expect(await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions, connectorAgent: { kind: 'cli', selectionKey: 'codex' },
+    })).toMatchObject({ ok: true });
+    const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+    const expected = { model: req.options.model, reasoningEffort: req.options.reasoningEffort };
+    expect(__testOnly_sessionAgentConfig(ds, bot)).toMatchObject(expected);
+    expect(__testOnly_sessionAgentConfig(ds, bot)).toMatchObject(expected);
+  });
+
   it('refuses a route that would replace the bot backend before opening its topic', async () => {
     mockGetBot.mockReturnValue({ config: { larkAppId: APP, cliId: 'mojo', backendType: 'mojo', workingDir: '/tmp' } });
     const result = await triggerSessionTurn(request({ rootMessageId: undefined }), {

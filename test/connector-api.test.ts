@@ -213,7 +213,7 @@ describe('connector-api write routes', () => {
       method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
     const created = await json(await save(`${baseUrl}/api/connectors`, 'POST', {
-      name: 'Deploy', target: { kind: 'turn', mode: 'dynamic', botId: 'app1', agent },
+      name: 'Deploy', target: { kind: 'turn', mode: 'dynamic', botId: 'app1', agent: { kind: 'cli', selectionKey: ' traecli ' } },
     }));
     expect(created.connector.target.agent).toEqual(agent);
     const url = `${baseUrl}/api/connectors/${created.connector.id}`;

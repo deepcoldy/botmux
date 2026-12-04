@@ -10,8 +10,9 @@ export function parseEntryAgent(value: unknown): EntryAgent | undefined {
   if (value == null) return undefined;
   if (typeof value === 'object') {
     if ('kind' in value && value.kind === 'cli' && 'selectionKey' in value
-      && typeof value.selectionKey === 'string' && lookupCliSelection(value.selectionKey)) {
-      return { kind: 'cli', selectionKey: value.selectionKey };
+      && typeof value.selectionKey === 'string') {
+      const option = lookupCliSelection(value.selectionKey);
+      if (option) return { kind: 'cli', selectionKey: option.key };
     }
     if ('kind' in value && value.kind === 'template' && 'agentId' in value && isAgentId(value.agentId)) {
       return { kind: 'template', agentId: value.agentId };
