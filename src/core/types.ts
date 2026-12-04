@@ -1075,10 +1075,6 @@ export interface DaemonSession {
     /** Legacy snapshot attestation: source release identity frozen at claim time. */
     sourceReleaseDir?: string;
     sourceSignature?: string;
-    /** Selected source entry to recheck after a legacy snapshot's turn drains. */
-    sourceInstallEntry?: string;
-    /** Frozen selection policy; a later operator pin cancels this auto claim. */
-    followSourceCurrent?: boolean;
     workerGeneration: number;
     cliSpawnGeneration?: number;
     cliPid?: number;

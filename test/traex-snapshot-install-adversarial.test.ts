@@ -1,6 +1,6 @@
 /** Independent behavior probes: real release/snapshot files, controlled clocks, fake worker IPC. */
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -203,22 +203,6 @@ function clockAndSweep(ds: DaemonSession) {
 
 describe('independent snapshot handoff adversarial behavior', () => {
 
-  it('rejects a release directory redirected after its first physical containment check', async () => {
-    const f = await fixture();
-    clockAndSweep(f.ds);
-    const outside = join(f.root, 'outside');
-    mkdirSync(outside);
-    writeFileSync(join(outside, 'traex'), 'outside-main');
-    writeFileSync(join(outside, 'traex-code-mode-host'), 'outside-helper');
-    writeFileSync(join(outside, 'trae-installation.json'), '{}');
-    fsRace.afterRealpath = path => {
-      if (path !== f.a) return;
-      fsRace.afterRealpath = undefined;
-      renameSync(f.a, f.a + '-saved');
-      symlinkSync(outside, f.a);
-    };
-    expect(observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true)).toBeUndefined();
-  });
 
 
   it('rejects a sibling rewrite between the first and second three-file signatures', async () => {
@@ -229,117 +213,38 @@ describe('independent snapshot handoff adversarial behavior', () => {
       fsRace.afterStat = undefined;
       writeFileSync(join(f.a, 'traex-code-mode-host'), 'helper-A-replaced-after-first-signature');
     };
-    expect(observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true)).toBeUndefined();
+    expect(observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!)).toBeUndefined();
   });
 
 
-  it('releases a claim after an operator pins a readable new release when the historical source was removed', async () => {
-    const f = await fixture();
-    f.ds.session.queuedActivationTail = [tail('om_pin_after_cleanup')];
-    clockAndSweep(f.ds);
-    f.select(f.b);
-    rmSync(f.a, { recursive: true });
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(f.ds.pendingSuspendInstallClaim).toBeDefined();
-    f.ds.initConfig!.cliPathOverride = join(f.b, 'traex');
-    f.ds.lastScreenStatus = 'idle';
-    __testOnly_runPendingSuspendIfSettled(f.ds);
-    await vi.advanceTimersByTimeAsync(90_000);
-    expect(f.worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
-    expect.soft(f.ds.pendingSuspendReason).toBeUndefined();
-    expect.soft(f.ds.session.queuedActivationTail?.[0]?.ownerRuntime).not.toBe('new');
-    expect.soft(f.worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: 'om_pin_after_cleanup' }));
-  });
 
 
   it('rejects a source signature from an unproven device mapping', async () => {
     const f = await fixture();
     clockAndSweep(f.ds);
     const signature = 'different-device:' + f.snapshot.manifest.sourceSignature!.split(':').slice(1).join(':');
-    expect(observeTraexSnapshotSource(f.a, signature, false)).toBeUndefined();
-  });
-
-  it('rejects a current switch after the first main identity stat and before the release signature', async () => {
-    const f = await fixture();
-    clockAndSweep(f.ds);
-    fsRace.afterStat = path => {
-      if (path !== join(f.a, 'traex')) return;
-      fsRace.afterStat = undefined;
-      f.select(f.b);
-    };
-    expect(observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true)).toBeUndefined();
+    expect(observeTraexSnapshotSource(f.a, signature)).toBeUndefined();
   });
 
 
-  it('rejects a current selection moved outside the own release pool during the readlink validation', async () => {
-    const f = await fixture();
-    clockAndSweep(f.ds);
-    const outside = join(f.root, 'outside');
-    mkdirSync(outside);
-    writeFileSync(join(outside, 'traex'), 'outside-main');
-    fsRace.afterReadlink = path => {
-      if (path !== join(f.root, 'current')) return;
-      fsRace.afterReadlink = undefined;
-      f.select(outside);
-    };
-    const source = observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true);
-    expect(source).toBeUndefined();
-  });
 
-  it('rejects a stable current link outside its own release pool and obeys an explicit pin', async () => {
+
+  it('validates the recorded source directory directly and ignores the current link', async () => {
     const f = await fixture();
     clockAndSweep(f.ds);
-    const outside = join(f.root, 'outside');
-    mkdirSync(outside);
-    writeFileSync(join(outside, 'traex'), 'outside-main');
-    f.select(outside);
-    expect(observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true)).toBeUndefined();
+    // The observer re-validates the exact manifest source directory; a switched
+    // `current` link must not redirect the legacy provenance comparison.
     f.select(f.b);
-    const pinned = observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, false);
-    expect(pinned?.entry).toBe(join(f.a, 'traex'));
-    expect(pinned?.signature).toBe(f.snapshot.manifest.sourceSignature);
-  });
-
-  it('isolates the release-pool containment guard with a complete out-of-pool bundle', async () => {
-    const f = await fixture();
-    clockAndSweep(f.ds);
-    // A fully published bundle outside the install's own releases pool, on the
-    // same filesystem: component-completeness and device checks alone would
-    // accept it, so the pool containment check is the sole remaining guard.
-    const outside = join(f.root, 'outside-complete');
-    mkdirSync(outside, { recursive: true });
-    writeFileSync(join(outside, 'traex'), 'outside-complete-main');
-    writeFileSync(join(outside, 'traex-code-mode-host'), 'outside-complete-helper');
-    writeFileSync(join(outside, 'trae-installation.json'), JSON.stringify({ version: 'outside' }));
-    f.select(outside);
-    expect(observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true)).toBeUndefined();
-    // Positive control: the same complete bundle INSIDE the pool is followed and
-    // reported as a changed selection, so the negative above is not a universal
-    // "this fixture always returns undefined".
-    const inside = release(f.root, 'C-complete');
-    f.select(inside);
-    const source = observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!, true);
+    const source = observeTraexSnapshotSource(f.a, f.snapshot.manifest.sourceSignature!);
     expect(source).toBeDefined();
-    expect(source?.entry).toBe(join(f.root, 'current', 'traex'));
-    expect(source?.signature).not.toBe(f.snapshot.manifest.sourceSignature);
+    expect(source?.entry).toBe(join(f.a, 'traex'));
+    expect(source?.signature).toBe(f.snapshot.manifest.sourceSignature);
+    // A partially published recorded source stays fail-closed.
+    const incomplete = release(f.root, 'Incomplete', false);
+    expect(observeTraexSnapshotSource(incomplete, f.snapshot.manifest.sourceSignature!)).toBeUndefined();
   });
 
-  it('releases replacement-owned input when an operator pins the unchanged old release mid-turn', async () => {
-    const f = await fixture();
-    f.ds.session.queuedActivationTail = [tail('om_pin_during_work')];
-    clockAndSweep(f.ds);
-    f.select(f.b);
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(f.ds.pendingSuspendInstallClaim).toBeDefined();
-    expect(f.ds.session.queuedActivationTail?.[0]?.ownerRuntime).toBe('new');
-    f.ds.initConfig!.cliPathOverride = join(f.a, 'traex');
-    f.ds.lastScreenStatus = 'idle';
-    await vi.advanceTimersByTimeAsync(90_000);
-    expect(f.worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
-    expect.soft(f.ds.pendingSuspendReason).toBeUndefined();
-    expect.soft(f.ds.session.queuedActivationTail?.[0]?.ownerRuntime).not.toBe('new');
-    expect.soft(f.worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: 'om_pin_during_work' }));
-  });
+
 
   it('keeps a modern snapshot pin current when its historical source changes', async () => {
     const f = await fixture();
@@ -368,6 +273,9 @@ describe('independent snapshot handoff adversarial behavior', () => {
     const f = await fixture();
     f.ds.session.queuedActivationTail = [tail('om_failed_transfer')];
     clockAndSweep(f.ds);
+    f.ds.localProcessAttestation!.cliInstallEntry = join(f.root, 'current', 'traex');
+    f.ds.localProcessAttestation!.cliInstallAtSpawn = resolveInstallIdentity(join(f.root, 'current', 'traex'))!;
+    f.ds.localProcessAttestation!.cliLaunchTargetIdentity = f.running;
     f.select(f.b);
     vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => { throw new Error('tail ownership disk failure'); });
     await vi.advanceTimersByTimeAsync(15_000);
@@ -386,6 +294,9 @@ describe('independent snapshot handoff adversarial behavior', () => {
   it('waits across periodic ticks and applies a late rollback before final delivery settles', async () => {
     const f = await fixture();
     clockAndSweep(f.ds);
+    f.ds.localProcessAttestation!.cliInstallEntry = join(f.root, 'current', 'traex');
+    f.ds.localProcessAttestation!.cliInstallAtSpawn = resolveInstallIdentity(join(f.root, 'current', 'traex'))!;
+    f.ds.localProcessAttestation!.cliLaunchTargetIdentity = f.running;
     const delivered = beginFinalOutputDelivery(f.ds, 'om_long_reply');
     f.select(f.b);
     await vi.advanceTimersByTimeAsync(15_000);
@@ -401,22 +312,4 @@ describe('independent snapshot handoff adversarial behavior', () => {
     expect(f.ds.pendingSuspendReason).toBeUndefined();
   });
 
-  it('retains an unknown half-published current link and resumes once its complete bundle lands', async () => {
-    const f = await fixture();
-    const pending = join(f.root, 'releases', 'D');
-    mkdirSync(pending);
-    clockAndSweep(f.ds);
-    f.select(f.b);
-    await vi.advanceTimersByTimeAsync(15_000);
-    f.select(pending);
-    f.ds.lastScreenStatus = 'idle';
-    await vi.advanceTimersByTimeAsync(90_000);
-    expect(f.worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
-    expect(f.ds.pendingSuspendReason).toBe('cli_install_changed');
-    writeFileSync(join(pending, 'traex'), 'release-D');
-    writeFileSync(join(pending, 'traex-code-mode-host'), 'helper-D');
-    writeFileSync(join(pending, 'trae-installation.json'), JSON.stringify({ version: 'D' }));
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(f.worker.send.mock.calls.filter((call: any[]) => call[0]?.type === 'suspend')).toHaveLength(1);
-  });
 });

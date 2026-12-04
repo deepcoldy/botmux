@@ -52,8 +52,6 @@ export type TraexInstallObservation =
       launchTargetIdentity?: ExecutableIdentity;
       sourceReleaseDir?: string;
       sourceSignature?: string;
-      sourceInstallEntry?: string;
-      followSourceCurrent?: boolean;
       install: ExecutableIdentity;
     };
 
@@ -95,16 +93,15 @@ export function observeTraexInstall(
   if (!entry) return { state: 'unknown', reason: 'install-entry-unknown' };
 
   // Legacy attestation: the entry may already point at the snapshot the
-  // process runs. Read the manifest to recover the configured source install.
+  // process runs. Read the manifest to recover the recorded source install.
   const provenance = readTraexSnapshotProvenance(entry);
-  const followCurrent = ds.initConfig?.cliId === 'traex'
-    && !ds.initConfig.cliPathOverride?.trim()
-    && !ds.adoptedFrom && !ds.session?.adoptedFrom && !ds.initConfig.adoptMode;
   // Preferred path: the worker recorded both the configured entry's spawn
-  // identity and the exact object it exec'd.
+  // identity and the exact object it exec'd. The configured entry is this
+  // session's own install path (including any `current` symlink), so resolving
+  // it fresh follows the correct install even when snapshots are shared.
   const installAtSpawn = attestation.cliInstallAtSpawn;
   const launchTargetIdentity = attestation.cliLaunchTargetIdentity;
-  if (installAtSpawn && launchTargetIdentity && (!provenance || !followCurrent)) {
+  if (installAtSpawn && launchTargetIdentity) {
     if (!sameExecutableObject(running, launchTargetIdentity)) {
       return { state: 'unknown', reason: 'launch-unproven', entry };
     }
@@ -124,10 +121,14 @@ export function observeTraexInstall(
     if (!provenance.sourceSignature) {
       return { state: 'unknown', reason: 'identity-unprovable', entry };
     }
-    // Only an explicit managed init with no configured pin may follow current.
-    // A versioned source disappearing alone never proves which install to use.
+    // Legacy attestations name the shared snapshot as their entry; the
+    // manifest's sourceReleaseDir is only the first creator's install and a
+    // content-addressed snapshot may be shared by several installs. Re-validate
+    // that exact recorded directory directly; never chase its sibling current
+    // link, which would follow another install. A missing/half-published source
+    // stays unknown and never authorizes a reclaim.
     const source = observeTraexSnapshotSource(
-      provenance.sourceReleaseDir, provenance.sourceSignature, followCurrent,
+      provenance.sourceReleaseDir, provenance.sourceSignature,
     );
     if (!source) return { state: 'unknown', reason: 'install-entry-missing', entry };
     return {
@@ -135,8 +136,6 @@ export function observeTraexInstall(
       entry, running,
       installAtSpawn: snapshotInstall, launchTargetIdentity: snapshotInstall,
       sourceReleaseDir: provenance.sourceReleaseDir, sourceSignature: provenance.sourceSignature,
-      sourceInstallEntry: source.entry,
-      followSourceCurrent: followCurrent,
       install: source.install,
     };
   }

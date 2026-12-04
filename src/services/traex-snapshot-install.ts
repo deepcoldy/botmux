@@ -1,43 +1,34 @@
-import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { resolveInstallIdentity, type ExecutableIdentity } from './cli-install-identity.js';
 import { traexReleaseSignature } from './traex-runtime-snapshot.js';
 
 /**
- * Legacy snapshots know the versioned source directory, but that directory
- * may be removed by the installer. For a managed, unpinned launch in TRAE's
- * releases/<version> layout, follow its own sibling current link rather than
- * the daemon's PATH. Explicit pins and other layouts keep following the source.
+ * Re-validate the EXACT legacy snapshot source directory recorded in a
+ * snapshot manifest.
+ *
+ * A content-addressed snapshot may be shared by several installs whose release
+ * files are byte-identical; the manifest's `sourceReleaseDir` names only the
+ * first creator. This observer therefore never chases a sibling `current`
+ * link from that recorded path: doing so would follow the snapshot creator's
+ * install instead of the current session's own install, which can either
+ * authorize a reclaim of an unrelated worker (creator upgraded, this session
+ * did not) or mask this session's own upgrade (this session upgraded, the
+ * creator's source still resolves). Sessions that carry a per-session attested
+ * configured entry go through the preferred launched-from-entry path in
+ * traex-install-watch, which resolves that session's own symlink.
+ *
+ * The stat checks below keep the direct comparison fail-closed against a
+ * release directory that is being rewritten or only partially published.
  */
 export function observeTraexSnapshotSource(
   sourceReleaseDir: string,
   sourceSignature: string,
-  followCurrent: boolean,
 ): { entry: string; signature: string; install: ExecutableIdentity } | undefined {
-  let releaseDir = sourceReleaseDir;
-  let entry = join(sourceReleaseDir, 'traex');
-  let currentLink: string | undefined;
-  if (followCurrent && basename(dirname(sourceReleaseDir)) === 'releases') {
-    const releases = dirname(sourceReleaseDir);
-    releaseDir = join(dirname(releases), 'current');
-    try {
-      if (!lstatSync(releaseDir).isSymbolicLink()) return undefined;
-      // The selected release must stay in this install's own releases pool.
-      const target = resolve(dirname(releaseDir), readlinkSync(releaseDir));
-      const physicalTarget = realpathSync(target);
-      if (dirname(target) !== releases || realpathSync(releases) !== dirname(physicalTarget)) return undefined;
-      currentLink = releaseDir;
-      entry = join(currentLink, 'traex');
-      // Stat the same physical path that passed containment. Resolving target
-      // again could follow a replacement symlink created after that check.
-      releaseDir = physicalTarget;
-    } catch { return undefined; }
-  }
-  const physicalEntry = join(releaseDir, 'traex');
-  const before = resolveInstallIdentity(physicalEntry);
-  const signature = traexReleaseSignature(releaseDir);
-  const after = resolveInstallIdentity(physicalEntry);
-  const afterSignature = traexReleaseSignature(releaseDir);
+  const entry = join(sourceReleaseDir, 'traex');
+  const before = resolveInstallIdentity(entry);
+  const signature = traexReleaseSignature(sourceReleaseDir);
+  const after = resolveInstallIdentity(entry);
+  const afterSignature = traexReleaseSignature(sourceReleaseDir);
   if (!before || !after || !signature || signature !== afterSignature) return undefined;
   // Do not retire a working bundle for a release still being extracted:
   // every component present in the admitted source must also be published.
@@ -49,10 +40,5 @@ export function observeTraexSnapshotSource(
   if (before.dev !== after.dev || before.ino !== after.ino
     || before.size !== after.size || before.mtimeNs !== after.mtimeNs
     || after.dev !== sourceSignature.split(':', 1)[0]) return undefined;
-  if (currentLink) {
-    try {
-      if (!lstatSync(currentLink).isSymbolicLink() || realpathSync(currentLink) !== releaseDir) return undefined;
-    } catch { return undefined; }
-  }
   return { entry, signature, install: after };
 }

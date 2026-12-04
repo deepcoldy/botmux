@@ -961,8 +961,12 @@ describe('launch provenance', () => {
       snapshotsRoot: join(root, 'snapshots'),
     });
     const running = resolveInstallIdentity(snapshot.traexPath)!;
+    // The session's own configured entry resolves to A at spawn, before the
+    // helper flips `current` to B. This is the per-session evidence the fixed
+    // observation path anchors on (not the shared snapshot manifest source).
+    const spawnEntry = resolveInstallIdentity(entry)!;
     select(releaseB);
-    return { root, releaseA, releaseB, entry, select, snapshot, running };
+    return { root, releaseA, releaseB, entry, select, snapshot, running, spawnEntry };
   }
 
   function versionedSnapshotDs(fixture: Awaited<ReturnType<typeof versionedSnapshotUpgrade>>) {
@@ -971,8 +975,11 @@ describe('launch provenance', () => {
       initConfig: { type: 'init', cliId: 'traex', backendType: 'tmux' } as DaemonSession['initConfig'],
       localProcessAttestation: {
         backendType: 'tmux', credentialIsolated: false,
-        cliExe: fixture.running, cliInstallEntry: fixture.snapshot.traexPath,
-        cliInstallAtSpawn: fixture.running, cliSpawnGeneration: 1,
+        cliExe: fixture.running,
+        cliInstallEntry: fixture.entry,
+        cliInstallAtSpawn: fixture.spawnEntry,
+        cliLaunchTargetIdentity: fixture.running,
+        cliSpawnGeneration: 1,
       },
     });
   }
@@ -1003,10 +1010,22 @@ describe('launch provenance', () => {
     expect(ds.pendingSuspendReason).toBeUndefined();
   });
 
-  it('does not follow current for an explicitly pinned versioned release', async () => {
+  it('does not redirect an explicitly pinned per-session entry through current', async () => {
     const fixture = await versionedSnapshotUpgrade();
-    const ds = versionedSnapshotDs(fixture);
-    ds.initConfig!.cliPathOverride = join(fixture.releaseA, 'traex');
+    // The operator pinned the exact A release executable; the worker attests
+    // that pinned path as the session's configured entry. The shared `current`
+    // link already points at B and must not redirect this session's comparison.
+    const pinnedEntry = join(fixture.releaseA, 'traex');
+    const pinnedIdentity = resolveInstallIdentity(pinnedEntry)!;
+    const ds = makeDs({
+      lastScreenStatus: 'working',
+      initConfig: { type: 'init', cliId: 'traex', backendType: 'tmux', cliPathOverride: pinnedEntry } as DaemonSession['initConfig'],
+      localProcessAttestation: {
+        backendType: 'tmux', credentialIsolated: false,
+        cliExe: fixture.running, cliInstallEntry: pinnedEntry,
+        cliInstallAtSpawn: pinnedIdentity, cliLaunchTargetIdentity: fixture.running, cliSpawnGeneration: 1,
+      },
+    });
     expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(0);
     expect(ds.pendingSuspendReason).toBeUndefined();
   });

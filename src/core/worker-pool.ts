@@ -16009,18 +16009,12 @@ function revalidateInstallChangeClaim(
   // itself would falsely revert every upgrade claim.
   if (claim.sourceReleaseDir !== undefined || claim.sourceSignature !== undefined) {
     if (!claim.sourceReleaseDir || !claim.sourceSignature) return 'unknown';
-    const followCurrent = ds.initConfig?.cliId === 'traex'
-      && !ds.initConfig.cliPathOverride?.trim()
-      && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig.adoptMode;
-    // Respect an operator's selection change even if the installer already
-    // removed the old source. Its readability cannot trap the transferred tail.
-    if (claim.followSourceCurrent !== undefined && claim.followSourceCurrent !== followCurrent) return 'reverted';
-    const source = observeTraexSnapshotSource(claim.sourceReleaseDir, claim.sourceSignature, followCurrent);
+    // Re-validate the exact recorded source directory directly. The manifest
+    // source may belong to the first creator of a shared content snapshot, so
+    // no sibling-current follow or policy re-derivation is allowed here; an
+    // unreadable/half-published source stays unknown and keeps the claim.
+    const source = observeTraexSnapshotSource(claim.sourceReleaseDir, claim.sourceSignature);
     if (!source) return 'unknown';
-    // An operator pin changes which install this reclaim was following.
-    // Release the old automatic claim and its transferred activation tail,
-    // rather than leaving human input parked behind a claim that cannot match.
-    if (claim.sourceInstallEntry && source.entry !== claim.sourceInstallEntry) return 'reverted';
     return source.signature === claim.sourceSignature ? 'reverted' : 'stale';
   }
   const install = resolveInstallIdentity(claim.entry);
@@ -16298,8 +16292,6 @@ export function requestInstallChangeSuspend(
     launchTargetIdentity?: ExecutableIdentity;
     sourceReleaseDir?: string;
     sourceSignature?: string;
-    sourceInstallEntry?: string;
-    followSourceCurrent?: boolean;
     install: ExecutableIdentity;
   },
   opts: { tryNow?: boolean } = {},
@@ -16323,8 +16315,6 @@ export function requestInstallChangeSuspend(
       ...(detail.launchTargetIdentity ? { launchTargetIdentity: detail.launchTargetIdentity } : {}),
       ...(detail.sourceReleaseDir ? { sourceReleaseDir: detail.sourceReleaseDir } : {}),
       ...(detail.sourceSignature ? { sourceSignature: detail.sourceSignature } : {}),
-      ...(detail.sourceInstallEntry ? { sourceInstallEntry: detail.sourceInstallEntry } : {}),
-      ...(detail.followSourceCurrent !== undefined ? { followSourceCurrent: detail.followSourceCurrent } : {}),
       workerGeneration: ds.workerGeneration ?? 0,
       ...(att?.cliSpawnGeneration !== undefined ? { cliSpawnGeneration: att.cliSpawnGeneration } : {}),
       ...(att?.cliPid !== undefined ? { cliPid: att.cliPid } : {}),
