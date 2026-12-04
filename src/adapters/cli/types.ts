@@ -252,6 +252,8 @@ export interface CliModelDetectionOptions {
 }
 
 export interface CliAdapter {
+  /** A local launcher can delegate execution to an off-host workspace without sharing its cwd. */
+  readonly remoteWorkspace?: boolean;
   /** Unique identifier */
   readonly id: string;
 

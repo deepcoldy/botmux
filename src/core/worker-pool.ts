@@ -196,6 +196,7 @@ import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
 import * as sessionStore from '../services/session-store.js';
+import { nativeStatusRelayProcessRetired, nativeStatusRelayWitnessMatchesTarget } from './native-status-relay-witness.js';
 import * as asyncTriggerStore from '../services/async-trigger-store.js';
 import { noteProjectAssociationChanged, markProjectImportPending } from './project-session-association-events.js';
 import { recordTurnInputCommit } from '../services/idempotency-store.js';
@@ -317,9 +318,11 @@ import { isKimiCacheExpiryAutoCompactEnabled, supportsKimiCacheExpiryAutoCompact
 import { stuckCardFallbackText, stuckCardInitiatorOpenId, stuckCardPostErrorMeansUnsent, stuckKeyResultText } from './stuck-warning-card.js';
 
 import { sandboxNamespaceNotice } from './system-bwrap-notice.js';
+import { settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { claudeJsonlPathForSession } from '../adapters/cli/claude-code.js';
 import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
+  buildBtwReplyCard,
   buildCanonicalFinalReplyCard,
   buildContextualReplyCard,
   type CardUsageSnapshot,
@@ -404,7 +407,7 @@ import {
   isStrongManagedHerdrAgentName,
   managedHerdrAgentName,
 } from '../adapters/backend/session-backend-selector.js';
-import { isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
+import { isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, getSessionPersistentBackendType, persistentBackendTargetForSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentBackendTargets, resolvePairedSpawnBackendType, resolvePersistentBackendTarget, persistentBackendTargetKey } from './persistent-backend.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
@@ -6138,12 +6141,16 @@ export function resetUsageLimitForNewTurn(ds: DaemonSession): void {
 
 /** Schedule a fenced background persistence retry after a caller-side
  *  `persistStreamCardState(ds)` failure (e.g. right after `resetUsageLimitForNewTurn`). */
-export function scheduleUsageLimitPersistenceRetry(ds: DaemonSession): void {
+export function scheduleUsageLimitPersistenceRetry(
+  ds: DaemonSession,
+  opts?: { afterRecovered?: () => void },
+): void {
   const sessionId = ds.session.sessionId;
   retryUsageLimitPersistence(
     ds,
     ds.usageLimit,
     () => findActiveBySessionId(sessionId) === ds && ds.session.status === 'active',
+    opts,
   );
 }
 
@@ -6186,7 +6193,18 @@ function hasNoCliUnderDaemon(ds: DaemonSession): boolean {
 
 function scheduleUsageLimitCardPatch(ds: DaemonSession): void {
   if (ds.lastScreenStatus !== 'limited') return;
-  if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || !workerHasInitialized(ds)) return;
+  // A rebuilt remote provider can be ready before its canonical resume commits.
+  if (ds.suppressRecoveryCard && ds.initConfig?.remoteResumeMode === 'rebuild') return;
+  if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return;
+  // Manual resume may publish a new card before a worker exists. A persisted
+  // predecessor still carries the close action and must never be repainted.
+  if (!workerHasInitialized(ds)) {
+    const cardId = ds.streamCardId;
+    const owns = () => !ds.suppressRecoveryCard && ds.lastScreenStatus === 'limited' && !!ds.usageLimit
+      && ds.lastPublishedStreamingCardIdentity?.messageId === cardId && ownsCurrentStreamingCard(ds, cardId);
+    if (owns()) reconcilePostedStartingCard(ds, undefined, -1, 'limited', { retryOnFailure: true, owns });
+    return;
+  }
 
   const bot = getBot(ds.larkAppId);
   const effectiveCliId = sessionCliId(ds, bot.config);
@@ -6262,6 +6280,7 @@ function armUsageLimitRetryTimer(ds: DaemonSession, previous?: CliUsageLimitStat
       persistStreamCardState(ds);
       ds.usageLimitPersistPending = false;
     } catch (error) {
+      scheduleUsageLimitPersistenceRetry(ds);
       logger.warn(`Usage-limit retry state persistence failed: ${error instanceof Error ? error.message : error}`);
     }
     publishWaitingPatch(ds);
@@ -6394,6 +6413,7 @@ interface UsageLimitPersistRetryEntry {
   owns: () => boolean;
   digest: string;
   provenTurn?: string;
+  afterRecovered?: () => void;
 }
 
 const usageLimitPersistRetries = new WeakMap<DaemonSession, UsageLimitPersistRetryEntry>();
@@ -6411,20 +6431,32 @@ function retryUsageLimitPersistence(
   ds: DaemonSession,
   previous: CliUsageLimitState | undefined,
   owns: () => boolean,
-  opts?: { provenTurn?: string },
+  opts?: { provenTurn?: string; afterRecovered?: () => void },
 ): void {
   const digest = usageLimitPersistenceDigest(ds);
   const existing = usageLimitPersistRetries.get(ds);
   if (existing && existing.digest === digest && existing.owns()) {
     if (opts?.provenTurn) existing.provenTurn = opts.provenTurn;
+    if (opts?.afterRecovered) {
+      const earlier = existing.afterRecovered;
+      const later = opts.afterRecovered;
+      existing.afterRecovered = earlier ? () => { earlier(); later(); } : later;
+    }
     return;
   }
+  // A publication continuation outlives a digest replacement: its own card and
+  // generation fence decides whether cleanup is still valid after this persist.
+  const earlierAfterRecovered = existing?.afterRecovered;
+  const nextAfterRecovered = opts?.afterRecovered;
   cancelUsageLimitPersistRetry(ds);
   const entry: UsageLimitPersistRetryEntry = {
     timer: undefined as unknown as ReturnType<typeof setTimeout>,
     owns,
     digest,
     provenTurn: opts?.provenTurn,
+    afterRecovered: earlierAfterRecovered || nextAfterRecovered
+      ? () => { earlierAfterRecovered?.(); nextAfterRecovered?.(); }
+      : undefined,
   };
   let delayMs = 500;
   const schedule = (): void => {
@@ -6450,6 +6482,11 @@ function retryUsageLimitPersistence(
         persistStreamCardState(ds, { forceWrite: shouldSyncProvisionalProof });
         if (ds.usageLimit) armUsageLimitRetryTimer(ds, previous);
         ds.usageLimitPersistPending = false;
+        if (entry.afterRecovered) {
+          try { entry.afterRecovered(); } catch (error) {
+            logger.warn(`[${tag(ds)}] Usage-limit persistence completion callback failed: ${String(error)}`);
+          }
+        }
       } catch (error) {
         if (shouldSyncProvisionalProof) ds.session.lastFailedTurn = prevFailed;
         ds.usageLimitPersistPending = true;
@@ -10922,6 +10959,8 @@ export function killWorker(
     /** Set by the authoritative mojo close once its cancel is PROVEN, so the
      *  best-effort orphan teardown below does not cancel the same session again. */
     mojoCancelAlreadyProven?: boolean;
+    /** The authoritative close already confirmed the exact tmux route is gone. */
+    nativeRelayAlreadyProven?: boolean;
   } = {},
 ): void {
   const closeFrozenType = ds.initConfig?.backendType ?? ds.session.backendType;
@@ -10987,6 +11026,7 @@ export function killWorker(
     // Destroy the backing session directly here so /close always terminates it.
     destroyOrphanedBackingSession(ds, {
       ...(opts.mojoCancelAlreadyProven ? { skipRemoteCancel: true } : {}),
+      ...(opts.nativeRelayAlreadyProven ? { nativeRelayAlreadyProven: true } : {}),
     });
     // Orphan destroy is best-effort and cannot prove the backing CLI is gone.
     // Leave background state untouched here rather than interrupting live work.
@@ -11294,6 +11334,11 @@ export function destroyLivePaneBeforeRestart(ds: DaemonSession): void {
   if (!shouldDestroyPaneBeforeRestart(ds)) return;
   const target = persistentBackendTargetForSession(ds);
   if (!target) return;
+
+  if (target.backendType === 'tmux' && ds.session.nativeStatusRelayWitness !== undefined) {
+    killOwnedPersistentBackendTarget(target, ds.session);
+    return;
+  }
 
   const killOnce = (): void => {
     try {
@@ -12219,6 +12264,7 @@ function destroyOrphanedBackingSession(
      *  best-effort one again would cancel a second time (and, for an already-gone
      *  session, report a spurious failure). */
     skipRemoteCancel?: boolean;
+    nativeRelayAlreadyProven?: boolean;
   } = {},
 ): void {
   // Traditional `/adopt` observes a user-owned tmux/zellij/Herdr target and
@@ -12296,13 +12342,14 @@ function destroyOrphanedBackingSession(
   if (!backendType) return;
   const target = persistentBackendTargetForSession(ds)!;
   try {
-    killPersistentBackendTarget(target, ds.session.sessionId);
+    if (!opts.nativeRelayAlreadyProven) killOwnedPersistentBackendTarget(target, ds.session);
     logger.info(`[${tag(ds)}] killWorker: no live worker — destroyed orphaned ${backendType} backing session`);
   } catch (err) {
     logger.warn(`[${tag(ds)}] killWorker: failed to destroy orphaned ${backendType} backing session: ${err}`);
     return;
   }
-  retireOrphanedSandboxTree(ds, target);
+  retireOrphanedSandboxTree(ds, target, target.backendType === 'tmux'
+    && ds.session.nativeStatusRelayWitness !== undefined);
 }
 
 /**
@@ -12314,12 +12361,12 @@ function destroyOrphanedBackingSession(
  * Only once the pane is proven gone: a possibly-live pane still runs against
  * the tree, and the periodic sweep reclaims it once the session is inactive.
  */
-function retireOrphanedSandboxTree(ds: DaemonSession, target: PersistentBackendTarget): void {
+function retireOrphanedSandboxTree(ds: DaemonSession, target: PersistentBackendTarget, absenceProven: boolean): void {
   const sessionId = ds.session.sessionId;
   try { lstatSync(join(config.session.dataDir, 'sandboxes', sessionId)); } catch { return; } // never sandboxed
   let probe: string;
   // Right after the kill: the server may still be exiting (see the helper).
-  try { probe = probePersistentBackendTargetAfterKill(target); } catch (err) { probe = `unknown (${err})`; }
+  try { probe = absenceProven ? 'missing' : probePersistentBackendTargetAfterKill(target); } catch (err) { probe = `unknown (${err})`; }
   if (probe !== 'missing') {
     logger.warn(`[${tag(ds)}] killWorker: keeping the sandbox tree — backing session not proven gone (probe: ${probe})`);
     return;
@@ -16552,39 +16599,40 @@ function isLegacyApiDocSubscription(managedBy: 'subscribe-lark-doc' | 'watch-com
  * generation it is about to repopulate. Those paths call this synchronous seam
  * first, while every bit of old-session state is still intact.
  *
- * Other backends, tmux and hc included, retain their worker-side graceful
- * teardown: killing a live worker's pane here races its exit handling. Adopted,
- * queued, and already-closed rows never own a ZMX process to destroy.
+ * A checkpointed tmux pane also requires proof if no worker can tear it down.
+ * A live worker ordinarily retains graceful teardown. Adopted, queued, and
+ * already-closed rows bypass authoritative destruction.
  */
 function teardownAuthoritativePersistentBackingBeforeCloseImpl(
   target: DaemonSession | Session,
   closeWinsTransfer: boolean,
-): void {
+): boolean {
   const ds = 'session' in target ? (target as DaemonSession) : undefined;
   const session = ds?.session ?? (target as Session);
-  if (ds && isSessionTransferring(ds)) {
-    if (!closeWinsTransfer) {
-      throw new Error('session_transferring');
-    }
+  const transferring = ds !== undefined && isSessionTransferring(ds);
+  if (transferring && !closeWinsTransfer) throw new Error('session_transferring');
+  const backendType = ds ? getSessionPersistentBackendType(ds) : session.backendType;
+  const mayDestroy = !(ds && isSharedAdoptSession(ds)) && !isSharedAdoptPersistedSession(session)
+    && !session.queued && session.status !== 'closed';
+  if (mayDestroy && backendType === 'tmux' && session.nativeStatusRelayWitness !== undefined
+    && (transferring || !ds?.worker || ds.worker.killed)) {
+    killOwnedPersistentBackendTarget(
+      resolvePersistentBackendTarget('tmux', session.sessionId, session.persistentBackendTarget), session,
+    );
+    return true;
+  }
+  if (transferring && ds) {
     // Explicit close wins over relay. The old worker may already be handling
-    // detach_for_transfer concurrently, so daemon-side teardown is the only
-    // deterministic way to prevent that detach path from skipping ordinary
-    // close cleanup (notably a surviving tmux/Herdr/ZMX pane or Riff task).
+    // detach_for_transfer and won't necessarily perform ordinary close cleanup.
     destroyOrphanedBackingSession(ds);
   }
-  const backendType = ds ? getSessionPersistentBackendType(ds) : session.backendType;
-  if (
-    backendType !== 'zmx'
-    || (ds && isSharedAdoptSession(ds))
-    || isSharedAdoptPersistedSession(session)
-    || session.queued
-    || session.status === 'closed'
-  ) return;
-
-  killPersistentBackendTarget(
-    resolvePersistentBackendTarget('zmx', session.sessionId, session.persistentBackendTarget),
-    session.sessionId,
-  );
+  if (backendType === 'zmx' && mayDestroy) {
+    killPersistentBackendTarget(
+      resolvePersistentBackendTarget('zmx', session.sessionId, session.persistentBackendTarget),
+      session.sessionId,
+    );
+  }
+  return false;
 }
 
 export function teardownAuthoritativePersistentBackingBeforeClose(
@@ -16848,9 +16896,9 @@ async function closeSessionBody(
     if (!appId || !s.rootMessageId?.startsWith('om_') || !s.chatId) return undefined;
     return { appId, rootId: s.rootMessageId, chatId: s.chatId };
   })();
-  if (teardownTarget) {
-    teardownAuthoritativePersistentBackingBeforeCloseImpl(teardownTarget, true);
-  }
+  const nativeRelayAlreadyProven = teardownTarget
+    ? teardownAuthoritativePersistentBackingBeforeCloseImpl(teardownTarget, true)
+    : false;
   let killedLive = false;
   const hadWorkerReference = !!ds?.worker;
   const hadLiveWorker = !!ds?.worker && !ds.worker.killed;
@@ -16947,7 +16995,7 @@ async function closeSessionBody(
   // Mutations are bot-owner scoped. getSession() has a read-only cross-file
   // fallback for agent CLI discovery, so it must not authorize close.
   if (wasOpen || (stored?.backgroundExecutionCleanupClosedAt && !opts?.backgroundExecutionCleanup)) {
-    if (!ds && stored && !isOwnedRiffClose) destroyUnregisteredPersistentBacking(stored);
+    if (!ds && stored && !isOwnedRiffClose && !nativeRelayAlreadyProven) destroyUnregisteredPersistentBacking(stored);
     try {
       // Parking is handed to the store as part of ITS transaction rather than
       // pre-written here: the runtime object is not always the authoritative row,
@@ -17090,6 +17138,7 @@ async function closeSessionBody(
       // The prepare above already proved this cancel; the durable row cleared the
       // lineage in the same transaction. Suppress the best-effort repeat.
       ...(clearMojoLineage ? { mojoCancelAlreadyProven: true } : {}),
+      ...(nativeRelayAlreadyProven ? { nativeRelayAlreadyProven: true } : {}),
     });
     // A transferred/restored exact object may remain under more than one alias.
     // Remove only identity matches, never a same-key successor.
@@ -17400,7 +17449,11 @@ export function destroyUnregisteredPersistentBacking(
     ? `${target.sessionName}/${target.agentName}`
     : target.sessionName;
   try {
-    kill(target, session.sessionId);
+    if (target.backendType === 'tmux' && session.nativeStatusRelayWitness !== undefined) {
+      killOwnedPersistentBackendTarget(target, session);
+    } else {
+      kill(target, session.sessionId);
+    }
     logger.info(`[${session.sessionId.substring(0, 8)}] Closed unregistered ${backendType} backing ${targetName}`);
     return true;
   } catch (err) {
@@ -18811,6 +18864,27 @@ function assistantTransferInputDeliveryAllowed(
     && message.type !== 'inject_command' && message.type !== 'antigravity_btw') return true;
   return assistantLiveInputAdmission(ds,
     message.type === 'antigravity_btw' ? message.messageId : 'turnId' in message ? message.turnId : undefined, { context });
+}
+
+export function getCodexAppBtwWorker(ds: DaemonSession, messageId: string): DaemonSession['worker'] {
+  const worker = ds.worker;
+  if (!worker || worker.killed || worker.connected === false || ds.session.status !== 'active'
+      || isSessionTransferring(ds) || isSessionRestartInFlight(ds)
+      || (controllerForSession(ds)?.allowsInput() === false)
+      || !assistantLiveInputAdmission(ds, messageId, { context: '/btw', notifyRejection: false })) return null;
+  return worker;
+}
+
+/** A side question belongs to the live runner and its original Feishu message.
+ * It must never enter the business input or transfer queues. */
+export function sendCodexAppBtw(
+  ds: DaemonSession,
+  input: Extract<DaemonToWorker, { type: 'codex_app_btw' }>,
+): boolean {
+  const worker = getCodexAppBtwWorker(ds, input.messageId);
+  if (!worker) return false;
+  worker.send(input);
+  return true;
 }
 
 /** Route user/automation input through the transfer fence. Messages accepted
@@ -25204,6 +25278,7 @@ function forkWorkerPrepared(
     ? randomUUID()
     : undefined;
   if (initStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, initStatuslineLaunchGen);
+  const nativeStatusRelayWitness = ds.session.nativeStatusRelayWitness;
   initMsg = {
     type: 'init',
     sessionId: ds.session.sessionId,
@@ -25372,6 +25447,14 @@ function forkWorkerPrepared(
     // Shared Herdr is not derivable from sessionId: preserve the exact host +
     // managed-agent affinity across daemon/worker replacement.
     persistentBackendTarget: ds.session.persistentBackendTarget,
+    ...(resolvedBackendType === 'tmux' && agentCfg.cliId === 'claude-code'
+      && !ds.adoptedFrom && !ds.session.adoptedFrom
+      && nativeStatusRelayWitnessMatchesTarget(nativeStatusRelayWitness, {
+        larkAppId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        target: ds.session.persistentBackendTarget,
+      })
+      ? { nativeStatusRelayWitness } : {}),
     // One backendConfig channel shared by the remote backends; the selector
     // picks the shape matching backendType. A mojo bot with no `mojo` block is
     // valid (all fields optional), so an undefined here is not an error.
@@ -28369,6 +28452,22 @@ function setupWorkerHandlers(
         break;
       }
       case 'persistent_backend_target': {
+        const prior = ds.session.nativeStatusRelayWitness;
+        if (msg.retiredNativeStatusRelayNonce !== undefined && prior) {
+          if (!ownsLifecycleMutation() || ds.workerGeneration !== workerGeneration
+            || prior.relay.launchNonceDigest !== msg.retiredNativeStatusRelayNonce || !nativeStatusRelayProcessRetired(prior)
+            || !sessionStore.replaceRetiredNativeStatusRelayTarget(ds.session, workerGeneration, msg.retiredNativeStatusRelayNonce, msg.target)) {
+            logger.warn(`[${t}] Refusing to replace an unretired native tmux relay route`);
+          }
+          break;
+        }
+        if (prior && effectiveCliId === 'claude-code' && ds.session.backendType === 'tmux'
+          && !nativeStatusRelayWitnessMatchesTarget(prior, {
+            larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, target: msg.target,
+          })) {
+          logger.warn(`[${t}] Refusing to move a checkpointed native tmux route without retirement`);
+          break;
+        }
         ds.session.persistentBackendTarget = msg.target;
         sessionStore.updateSession(ds.session);
         break;
@@ -28982,6 +29081,29 @@ function setupWorkerHandlers(
             : {}),
           ...(ipcSequence !== undefined ? { ipcSequence } : {}),
         };
+        const witness = msg.nativeStatusRelayWitness;
+        if (witness !== undefined && msg.statuslineReattach !== true
+          && typeof msg.cliSpawnGeneration === 'number'
+          && Number.isSafeInteger(msg.cliSpawnGeneration) && msg.cliSpawnGeneration > 0
+          && typeof msg.cliPid === 'number' && Number.isSafeInteger(msg.cliPid) && msg.cliPid > 1
+          && typeof msg.cliProcStart === 'string' && /^\d+$/.test(msg.cliProcStart)
+          && msg.backendType === 'tmux' && effectiveCliId === 'claude-code'
+          && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
+          && ownsLifecycleMutation()
+          && nativeStatusRelayWitnessMatchesTarget(witness, {
+            larkAppId: ds.larkAppId,
+            sessionId: ds.session.sessionId,
+            target: ds.session.persistentBackendTarget,
+          })
+          && msg.cliPid !== witness.relay.pid) {
+          try {
+            if (!sessionStore.recordNativeStatusRelayWitness(ds.session, workerGeneration, witness)) {
+              logger.warn(`[${t}] Native program-status relay checkpoint was superseded`);
+            }
+          } catch (error) {
+            logger.warn(`[${t}] Native program-status relay checkpoint could not be saved: ${String(error)}`);
+          }
+        }
         const restoreLaunchFence = (): void => {
           const previous = ds.statuslineLaunchFenceRollback;
           if (!previous) return;
@@ -35691,26 +35813,47 @@ function setupWorkerHandlers(
       }
 
       case 'antigravity_btw_result':
+      case 'codex_app_btw_result':
       case 'btw_answer': {
-        // Claude captures its overlay. Antigravity reads a native side
-        // transcript and replies at the exact command message.
-        const side = msg.type === 'antigravity_btw_result' ? msg : undefined;
+        // Native side answers reply at the exact command message.
+        const codexSide = msg.type === 'codex_app_btw_result' ? msg : undefined;
+        if (codexSide) {
+          const outcome = 'reason' in codexSide && (codexSide.reason === 'busy' || codexSide.reason === 'unavailable')
+            ? 'released' : 'answered';
+          // Accounting is independent of whether presentation is later suppressed.
+          void settleCodexAppBtwQuota(ds.larkAppId, codexSide.messageId, outcome)
+            .catch((error: unknown) => logger.error(`[${t}] Failed to settle /btw quota: ${String(error)}`));
+        }
+        const side = msg.type === 'btw_answer' ? undefined : msg;
         const turnId = msg.type === 'btw_answer' ? msg.turnId : msg.messageId;
         if (managedAuxUiSuppressed(turnId)) break;
-        if (side && (effectiveCliId !== 'antigravity' || !ownsLifecycleMutation()
-          || privateReplyEnabled(ds.session) || !side.messageId.startsWith('om_'))) break;
+        // Model-bearing Codex answers are correlated to the exact native
+        // thread that produced them: after a native-session switch a stale
+        // answer must be dropped. Model-free status receipts (busy /
+        // unavailable / unconfirmed) are outcomes for the original Feishu
+        // command message: they must still be delivered when the native
+        // session has since moved on, otherwise a contract/rejection race
+        // leaves the user with no reply at all. Receipts stay behind the
+        // current-worker / active-session lifecycle fence and the om_ id.
+        const codexAnswer = !!codexSide && 'answer' in codexSide;
+        const ownsSideReply = () => ownsLifecycleMutation() && !privateReplyEnabled(ds.session)
+          && (!codexSide || !codexAnswer || (
+            !ds.session.principalLane && !isSessionRestartInFlight(ds)
+            && ds.session.cliSessionId === codexSide.nativeSessionId));
+        if (side && (effectiveCliId !== (codexSide ? 'codex-app' : 'antigravity')
+          || !ownsSideReply() || !side.messageId.startsWith('om_'))) break;
         const loc = localeForBot(ds.larkAppId);
         const sideReplyOptions: Omit<WorkerSessionReplyOptions, 'sourceSessionId'> | undefined = side ? {
           replyTarget: { mode: 'thread', rootMessageId: side.messageId },
           uuid: createHash('sha256')
-            .update(`agy-btw:${ds.larkAppId}:${side.messageId}:${'reason' in side ? side.reason : 'answer'}`)
+            .update(`${codexSide ? 'codex-app-btw' : 'agy-btw'}:${ds.larkAppId}:${side.messageId}:${'reason' in side ? side.reason : 'answer'}`)
             .digest('hex').slice(0, 40),
           beforeWrite: () => {
-            if (!ownsLifecycleMutation() || privateReplyEnabled(ds.session)) throw new Error('Antigravity side reply lost its source session');
+            if (!ownsSideReply()) throw new Error('/btw reply lost its source session');
           },
         } : undefined;
         if ('reason' in msg) {
-          scopedReply(tr(`daemon.antigravity_btw_${msg.reason}`, undefined, loc), 'text', turnId, sideReplyOptions)
+          scopedReply(tr(codexSide ? `daemon.codex_app_btw_${msg.reason}` : `daemon.antigravity_btw_${msg.reason}`, undefined, loc), 'text', turnId, sideReplyOptions)
             .catch((err: unknown) => logger.error(`[${t}] Failed to deliver /btw status: ${String(err)}`));
           break;
         }
@@ -35721,17 +35864,18 @@ function setupWorkerHandlers(
           ? `${truncateUtf16WellFormed(msg.answer, BTW_ANSWER_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : msg.answer;
         if (msg.type === 'btw_answer' && msg.source === 'screen') btwAnswer += `\n\n${tr('card.btw_answer_from_screen', undefined, loc)}`;
-        const recipientOpenId = daemonCardFooterRecipientOpenId(ds, effectiveCliId);
-        const cardJson = buildContextualReplyCard({
-          title: tr('card.btw_answer', undefined, loc),
-          // The complete question is already visible as the topic root.
-          userText: side && msg.question.length > 2_000
-            ? `${truncateUtf16WellFormed(msg.question, 2_000)}…`
-            : msg.question,
-          assistantText: repairReplyMarkdown(btwAnswer),
-          assistantLabel: sessionCliDisplayName(ds, botCfg),
+        if (codexSide && 'answer' in codexSide && codexSide.truncated) {
+          // The Codex side answer lives in an ephemeral fork thread that is
+          // not shown in the main session's web terminal, so do not point the
+          // user at a terminal that does not contain the full text.
+          btwAnswer += `\n\n${tr('card.codex_app_btw_truncated', undefined, loc)}`;
+        }
+        const recipientOpenId = codexSide ? undefined : daemonCardFooterRecipientOpenId(ds, effectiveCliId);
+        const cardJson = buildBtwReplyCard({
+          question: msg.question,
+          answer: repairReplyMarkdown(btwAnswer),
           recipientOpenId,
-          brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+          brand: codexSide ? '' : renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
           locale: loc,
           workingDir: ds.workingDir,
           localHomeLinkMode: daemonCardLocalHomeLinkMode(ds),
@@ -40012,6 +40156,11 @@ function cleanupPersistentBackendSessions(
     ownedIdsByTarget.set(name, ids);
   }
   const ownedTargetKeys = new Set(ownedIdsByTarget.keys());
+  // Namespace enumeration identifies tmux sessions by name alone. A saved
+  // native relay route must be reviewed by its owning row, never by this sweep.
+  const nativeRelaySessionNames = new Set([...ownedSessions, ...runtimeSessionRows]
+    .filter(session => session.nativeStatusRelayWitness !== undefined)
+    .map(session => TmuxBackend.sessionName(session.sessionId)));
   const listBackingTargets = (): PersistentBackendTarget[] => {
     if (backendType === 'tmux') {
       // Managed sessions span the default server (pre-isolation rows / opt-out)
@@ -40158,6 +40307,7 @@ function cleanupPersistentBackendSessions(
     // Legacy per-topic hosts are still enumerable by bmx-* name.
     for (const target of listBackingTargets()) {
       const name = target.sessionName;
+      if (target.backendType === 'tmux' && nativeRelaySessionNames.has(name)) continue;
       const key = targetKey(target);
       if (unsettledTargetKeys.has(key)) {
         logger.warn(`Preserving ${backendType} ${name}: unsettled Codex App dispatch must reconcile first`);
@@ -40179,6 +40329,7 @@ function cleanupPersistentBackendSessions(
   } else {
     for (const target of listBackingTargets()) {
       const name = target.sessionName;
+      if (target.backendType === 'tmux' && nativeRelaySessionNames.has(name)) continue;
       const key = targetKey(target);
       if (ownedTargetKeys.has(key) && !activeTargetKeys.has(key)) {
         logger.info(`Killing orphaned ${backendType} session: ${name}`);
@@ -40216,7 +40367,7 @@ function cleanupPersistentBackendSessions(
           : target.sessionName;
         logger.info(`CLI mismatch for ${session.sessionId.substring(0, 8)} (session=${sessionCliId}, bot=${botCliId}), killing ${backendType} ${label}`);
         try {
-          killPersistentBackendTarget(target, session.sessionId);
+          killOwnedPersistentBackendTarget(target, session);
         } catch (err) {
           // This sweep runs before restore has registered any persisted rows.
           // One inconclusive identity-verified teardown (notably ZMX) must not

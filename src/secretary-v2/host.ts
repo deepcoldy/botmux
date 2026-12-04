@@ -9,8 +9,9 @@
 
 import { containsTraeLoginSecret } from '../services/trae-login-message.js';
 import { randomUUID } from 'node:crypto';
-import { disableBinding, enableBinding, getBinding } from './bindings.js';
-import { nodeIdFor } from './fs-atomic.js';
+import { boardDirFor, disableBinding, enableBinding, getBinding } from './bindings.js';
+import { desiredGroupTitleLabel, groupTitleEnabledFromEnv, loadGroupTitles, mergeGroupTitles, withStatusPrefix } from './group-title.js';
+import { formatBeijingIso, nodeIdFor } from './fs-atomic.js';
 import {
   authorizeOperation,
   canViewNode,
@@ -110,6 +111,11 @@ export interface SecretaryV2HostDeps {
   canOperate(openId: string, unionId: string | undefined): boolean;
   messageText(message: any): string;
   now?(): Date;
+  /**
+   * 群名状态前缀用：只在群名仍是 `expectedOldName` 时改成 `newName`（比较并交换，不覆盖成员刚改的名）。
+   * 未提供时不改群名。
+   */
+  renameChat?(chatId: string, newName: string, expectedOldName: string): Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
 /** daemon 从当前会话读出的、宿主实证的本回合事实。 */
@@ -125,6 +131,8 @@ export interface SecretaryTurnFacts {
     source?: string;
     unionId?: string;
     openId?: string;
+    /** 飞书事件盖章的 bot sender app_id；执行者必须与 unionId 名册映射交叉一致。 */
+    appId?: string;
   };
   /** 入站事件里结构化 @ 的 Bot（app_id + 本 App 视角 open_id，均取自飞书事件）。 */
   mentionedBots?: Array<{ appId: string; openId: string }>;
@@ -205,6 +213,16 @@ function loadStateIfAny(deps: SecretaryV2HostDeps, binding: SecretaryBinding): S
   });
 }
 
+/** Bot 的两个飞书签名身份必须同时成立：app_id 直接给出主体，union_id 只用于查名册并交叉校验。 */
+function verifiedBotAppId(
+  deps: SecretaryV2HostDeps,
+  caller: SecretaryTurnFacts['caller'],
+): string | undefined {
+  if (!caller?.unionId || !caller.appId) return undefined;
+  const mapped = deps.botAppIdForUnionId(caller.unionId);
+  return mapped === caller.appId ? mapped : undefined;
+}
+
 /** 从宿主事实解出活体回合令牌；任何不满足条件的调用者返回 null（零注入、全拒绝）。 */
 export async function resolveSecretaryTurnToken(
   deps: SecretaryV2HostDeps,
@@ -232,8 +250,8 @@ export async function resolveSecretaryTurnToken(
     senderType,
     ...(caller?.source ? { callerSource: caller.source } : {}),
     ...(senderType === 'user' && caller?.unionId ? { senderUnionId: caller.unionId } : {}),
-    ...(senderType === 'bot' && caller?.unionId
-      ? (() => { const appId = deps.botAppIdForUnionId(caller.unionId!); return appId ? { senderBotAppId: appId } : {}; })()
+    ...(senderType === 'bot'
+      ? (() => { const appId = verifiedBotAppId(deps, caller); return appId ? { senderBotAppId: appId } : {}; })()
       : {}),
     ...(caller?.source === 'schedule_creator'
       ? {
@@ -299,6 +317,7 @@ export interface SecretaryInboundRecord {
   senderType?: 'user' | 'bot';
   unionId?: string;
   openId?: string;
+  appId?: string;
 }
 
 const MAX_INBOUND_RECORDS = 2000;
@@ -325,7 +344,7 @@ export function __resetSecretaryInboundForTest(): void {
   learnedBotOpenIds.clear();
 }
 
-// 执行者 Bot 在本 App 视角下的 open_id：只从飞书签名事件学（它自己发来的消息经 union_id 唯一映射到 appId，
+// 执行者 Bot 在本 App 视角下的 open_id：只从飞书签名事件学（事件 app_id 与 union_id 名册映射交叉一致，
 // 或事件里带 app_id 的结构化 @）。nudge 只能 @ 任务的执行者，靠这里把 appId 落到 open_id。
 const learnedBotOpenIds = new Map<string, string>();
 
@@ -373,9 +392,10 @@ export async function secretaryBoardContextForTurn(
     ...(facts.caller?.senderType ? { senderType: facts.caller.senderType } : {}),
     ...(facts.caller?.unionId ? { unionId: facts.caller.unionId } : {}),
     ...(facts.caller?.openId ? { openId: facts.caller.openId } : {}),
+    ...(facts.caller?.appId ? { appId: facts.caller.appId } : {}),
   });
-  if (facts.caller?.senderType === 'bot' && facts.caller.unionId && facts.caller.openId) {
-    const botAppId = deps.botAppIdForUnionId(facts.caller.unionId);
+  if (facts.caller?.senderType === 'bot' && facts.caller.openId) {
+    const botAppId = verifiedBotAppId(deps, facts.caller);
     if (botAppId) learnBotOpenId(deps.appId, botAppId, facts.caller.openId);
   }
   for (const bot of facts.mentionedBots ?? []) learnBotOpenId(deps.appId, bot.appId, bot.openId);
@@ -440,6 +460,82 @@ export function escalationMessageText(intent: EscalationIntent, ownerOpenId: str
   if (intent.reason) lines.push(`最近进展：${safe(intent.reason, 240)}`);
   lines.push(intent.level === 'dm' ? '直接在这里回复我就行。' : '在这里或回到话题里回复都可以。');
   return lines.join('\n');
+}
+
+const groupTitleQueues = new Map<string, Promise<void>>();
+
+function enqueueGroupTitleSync<T>(boardDir: string, task: () => Promise<T>): Promise<T> {
+  const previous = groupTitleQueues.get(boardDir) ?? Promise.resolve();
+  const run = previous.then(() => task());
+  const tail = run.then(() => undefined, () => undefined);
+  groupTitleQueues.set(boardDir, tail);
+  void tail.then(() => { if (groupTitleQueues.get(boardDir) === tail) groupTitleQueues.delete(boardDir); });
+  return run;
+}
+
+/**
+ * 把各任务群的整体状态写进群名前缀（【进行中 n/m】/【等你决定】/【待验收】/【已完成】）。
+ * 同一 board 的命令后同步与巡检串行；异步读群名后重读总账，旧快照不得再改名。
+ */
+export async function syncSecretaryGroupTitles(
+  deps: SecretaryV2HostDeps,
+  opts: { chatIds?: string[]; enabled?: boolean } = {},
+): Promise<{ renamed: string[]; skipped: string[] }> {
+  const empty = { renamed: [] as string[], skipped: [] as string[] };
+  const renameChat = deps.renameChat;
+  if (!(opts.enabled ?? groupTitleEnabledFromEnv()) || !renameChat) return empty;
+  const binding = liveBinding(deps);
+  if (!binding) return empty;
+  const boardDir = boardDirFor(deps.dataDir, binding.secretaryAppId, binding.ownerUnionId);
+  return enqueueGroupTitleSync(boardDir, async () => {
+    const renamed: string[] = [];
+    const skipped: string[] = [];
+    const currentBinding = liveBinding(deps);
+    if (!currentBinding || currentBinding.revision !== binding.revision) return { renamed, skipped };
+    const state = loadStateIfAny(deps, currentBinding);
+    if (!state) return { renamed, skipped };
+    const only = opts.chatIds ? new Set(opts.chatIds) : null;
+    const now = formatBeijingIso(deps.now?.() ?? new Date());
+    const updates = new Map<string, import('./group-title.js').GroupTitleRecord>();
+    for (const node of Object.values(state.nodes)) {
+      if (node.kind !== 'group' || node.archived) continue;
+      if (only && !only.has(node.chatId)) continue;
+      const record = loadGroupTitles(boardDir).groups[node.chatId];
+      const preliminary = desiredGroupTitleLabel(state, node.chatId, record);
+      // 有记录且状态未变时无需网络；无记录时仍要读当前群名，用已有前缀识别损坏前由本功能管理的群。
+      if (!preliminary && record) continue;
+      try {
+        const current = await deps.chatName(node.chatId);
+        if (current === null) { skipped.push(node.chatId); continue; }
+        // chatName 等待期间可能已有新任务回合落盘；改名前以最新 binding/state/record 重新决策。
+        const latestBinding = liveBinding(deps);
+        if (!latestBinding || latestBinding.revision !== binding.revision) break;
+        const latestState = loadStateIfAny(deps, latestBinding);
+        if (!latestState) break;
+        const latestNode = latestState.nodes[node.chatId];
+        if (!latestNode || latestNode.kind !== 'group' || latestNode.archived) continue;
+        const latestRecord = loadGroupTitles(boardDir).groups[node.chatId];
+        const label = desiredGroupTitleLabel(latestState, node.chatId, latestRecord, current);
+        if (!label) continue;
+        const next = withStatusPrefix(current, label);
+        const result = next === current ? { ok: true as const } : await renameChat(node.chatId, next, current);
+        if (result.ok) {
+          updates.set(node.chatId, { title: next, label, updatedAt: now });
+          renamed.push(node.chatId);
+        } else if (result.error === 'permission_denied' || result.error === 'bot_not_in_chat') {
+          // 没权限：同一状态不再反复尝试，状态变了再试。
+          updates.set(node.chatId, { title: latestRecord?.title ?? current, label, updatedAt: now, blocked: true });
+          skipped.push(node.chatId);
+        } else {
+          skipped.push(node.chatId); // name_changed / 限流 / 网络：下轮再试
+        }
+      } catch {
+        skipped.push(node.chatId);
+      }
+    }
+    mergeGroupTitles(boardDir, updates);
+    return { renamed, skipped };
+  });
 }
 
 /**
@@ -700,7 +796,7 @@ class CommandRun {
       if (caller?.senderType !== 'user' || caller.source || caller.unionId !== binding.ownerUnionId) {
         err('secretary_turn_stale', 'live turn is no longer the owner turn');
       }
-    } else if (caller?.senderType !== 'bot' || !caller.unionId || this.deps.botAppIdForUnionId(caller.unionId) !== this.token.principalId) {
+    } else if (caller?.senderType !== 'bot' || verifiedBotAppId(this.deps, caller) !== this.token.principalId) {
       err('secretary_turn_stale', 'live turn is no longer the executor turn');
     }
     return host;

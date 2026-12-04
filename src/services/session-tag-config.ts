@@ -1,22 +1,15 @@
 /**
  * bots.json `sessionTag` 字段（会话归属卡）的配置形状与加载校验。
  *
- * 单独成文件、只依赖 logger：bot-registry 加载时要用它，而运行时逻辑
+ * 单独成文件：bot-registry 加载时要用它，而运行时逻辑
  * （services/session-tag.ts）依赖卡片构建与命令执行，放进 bot-registry 的
- * import 图会绕出循环。协议说明见 docs-site 的 bots-json 页 `sessionTag` 一节。
+ * import 图会绕出循环。浏览器只需 session-tag-contract.ts 中的纯协议，
+ * 不会因此拉到 Node-only logger。协议说明见 docs-site 的 bots-json 页 `sessionTag` 一节。
  */
 import { logger } from '../utils/logger.js';
 
-export interface SessionTagConfig {
-  /** Explicit opt-in. Missing or false keeps the feature completely off. */
-  enabled?: boolean;
-  /** 新会话开始时运行，stdout 回一份选项 JSON。无 shell，按参数切分。 */
-  optionsCommand: string;
-  /** 用户每次改动选择后运行，stdin 带完整的当前选择。 */
-  submitCommand: string;
-  /** 两条命令各自的超时；缺省 5000ms。 */
-  timeoutMs?: number;
-}
+import type { SessionTagConfig } from './session-tag-contract.js';
+export { SESSION_TAG_DEFAULT_TIMEOUT_MS, type SessionTagConfig } from './session-tag-contract.js';
 
 /** 一级下拉里「不选 / 清空」那一项的值；provider 的选项值不得与它相同（解析时已滤掉）。 */
 export const SESSION_TAG_CLEAR_VALUE = '__session_tag_clear__';
@@ -24,7 +17,6 @@ export const SESSION_TAG_PICK_ACTION = 'session_tag_pick';
 export const SESSION_TAG_CHILD_ACTION = 'session_tag_child';
 export const SESSION_TAG_TOGGLE_ACTION = 'session_tag_toggle';
 
-export const SESSION_TAG_DEFAULT_TIMEOUT_MS = 5_000;
 /** 超时上限：options 命令卡在会话开头，等太久卡片就失去意义。 */
 export const SESSION_TAG_MAX_TIMEOUT_MS = 60_000;
 
@@ -48,6 +40,7 @@ export function normalizeSessionTagConfig(raw: unknown, botLabel = ''): SessionT
   if (typeof rec.timeoutMs === 'number' && Number.isFinite(rec.timeoutMs) && rec.timeoutMs > 0) {
     out.timeoutMs = Math.min(Math.round(rec.timeoutMs), SESSION_TAG_MAX_TIMEOUT_MS);
   }
+  if (rec.relatedTopicsHint === true) out.relatedTopicsHint = true;
   return out;
 }
 

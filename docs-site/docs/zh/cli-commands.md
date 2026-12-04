@@ -286,7 +286,7 @@ botmux autostart status   # 查看状态
 | `botmux slash "/命令"` | 等 CLI 空闲后，向本会话的 CLI 注入一条原生斜杠命令（如 `/compact`），见下方说明 |
 | `botmux preview <端口>` | 把会话里启动的本机网页服务登记进来，登录 Dashboard 后即可预览，不暴露本机地址 |
 | `botmux role switch <角色目录>` | 把当前话题切换到某个角色（目录必须在 `~/botmux-roles` 下），见 [角色](/roles) |
-| `botmux skill list` / `skill show <名称>` | 列出 / 读取可用的技能说明 |
+| `botmux skill list [--json]` / `skill show <名称>` | 列出（可输出 JSON）/ 读取可用的技能说明 |
 
 `botmux slash` 默认**全部拒绝**，要先在 [bots.json](/bots-json) 里给该机器人配 `tuiSlashAllow`，列出允许注入的命令名，例如 `["/compact"]`（不区分大小写，可省略开头的 `/`）。另外：
 
