@@ -301,6 +301,7 @@ import { notifySessionClose } from '../features/preview-card/lifecycle-hook.js';
 import { logger } from '../utils/logger.js';
 import { createCliAdapterSync, type CliAdapterOptions } from '../adapters/cli/registry.js';
 import { antigravityTransport } from '../services/antigravity-transport.js';
+import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import {
@@ -24076,6 +24077,93 @@ function replaySharedThreadActivation(
   }
 }
 
+/** Resolve the one-shot import when a replacement generation really starts.
+ * A deferred fork deliberately leaves this untouched: the old worker is still
+ * current and cannot consume the new target. Once a generation is reserved, it
+ * either binds the exact import or cancels an intent superseded by a fresh /
+ * different-target launch, so stale pending state cannot block later native IDs. */
+function resolveSharedResumeImportGeneration(
+  ds: DaemonSession,
+  workerGeneration: number,
+  resume: boolean,
+): void {
+  const target = ds.session.pendingSharedResumeImport;
+  if (target === undefined) return;
+  const bind = resume && !!target && target === ds.session.cliSessionId;
+  if (bind && ds.session.pendingSharedResumeImportGeneration === workerGeneration
+    && !ds.session.pendingForkSession) return;
+  const previousGeneration = ds.session.pendingSharedResumeImportGeneration;
+  const previousFork = ds.session.pendingForkSession;
+  const previousInitFork = ds.initConfig?.forkSession;
+  if (bind) {
+    ds.session.pendingSharedResumeImportGeneration = workerGeneration;
+    // An explicit external import replaces a still-pending native fork. Never
+    // launch with both one-shot capabilities: their receipt ids have different
+    // ownership rules and would otherwise reject each other.
+    ds.session.pendingForkSession = undefined;
+    if (ds.initConfig) ds.initConfig.forkSession = false;
+  } else {
+    ds.session.pendingSharedResumeImport = undefined;
+    ds.session.pendingSharedResumeImportGeneration = undefined;
+  }
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.pendingSharedResumeImport = target;
+    ds.session.pendingSharedResumeImportGeneration = previousGeneration;
+    ds.session.pendingForkSession = previousFork;
+    if (ds.initConfig) ds.initConfig.forkSession = previousInitFork;
+    throw error;
+  }
+}
+
+/** A receipt may consume an import only for the exact replacement that was
+ * granted the one-shot capability. nativeSessionId is supplied by native-id
+ * receipts so a different conversation cannot overwrite the selected target. */
+function sharedResumeImportReceiptAuthorized(
+  ds: DaemonSession,
+  workerGeneration: number,
+  nativeSessionId?: string,
+): boolean {
+  const target = ds.session.pendingSharedResumeImport;
+  return !!target
+    && ds.session.pendingSharedResumeImportGeneration === workerGeneration
+    && ds.workerGeneration === workerGeneration
+    && ds.session.workerGeneration === workerGeneration
+    && ds.initConfig?.allowSharedResumeImport === true
+    && ds.initConfig.cliSessionId === target
+    && (nativeSessionId === undefined || nativeSessionId === target);
+}
+
+interface ClearedSharedResumeImportIntent {
+  target: string;
+  generation?: number;
+  allowSharedResumeImport?: boolean;
+}
+
+function clearSharedResumeImportIntent(ds: DaemonSession): ClearedSharedResumeImportIntent | undefined {
+  const target = ds.session.pendingSharedResumeImport;
+  if (target === undefined) return undefined;
+  const previous: ClearedSharedResumeImportIntent = {
+    target,
+    generation: ds.session.pendingSharedResumeImportGeneration,
+    allowSharedResumeImport: ds.initConfig?.allowSharedResumeImport,
+  };
+  ds.session.pendingSharedResumeImport = undefined;
+  ds.session.pendingSharedResumeImportGeneration = undefined;
+  if (ds.initConfig) ds.initConfig.allowSharedResumeImport = false;
+  return previous;
+}
+
+function restoreSharedResumeImportIntent(
+  ds: DaemonSession,
+  previous: ClearedSharedResumeImportIntent,
+): void {
+  ds.session.pendingSharedResumeImport = previous.target;
+  ds.session.pendingSharedResumeImportGeneration = previous.generation;
+  if (ds.initConfig) ds.initConfig.allowSharedResumeImport = previous.allowSharedResumeImport;
+}
+
 function forkWorkerPrepared(
   ds: DaemonSession,
   promptInput: string | CliTurnPayload,
@@ -25013,6 +25101,7 @@ function forkWorkerPrepared(
   // a successful reservation immediately invalidates any late old-worker ACK.
   // Strict retirement already reserved this generation before its async cleanup.
   const workerGeneration = opts.bytedcliPreparedWorkerGeneration ?? reserveWorkerGeneration(ds);
+  resolveSharedResumeImportGeneration(ds, workerGeneration, resume);
   const bytedcliLayout = ds.session.bytecloudBrokerStrict ? freezeBytedcliHostLayout() : undefined;
   const bytedcliContainment = bytedcliLayout ? {
     workerGeneration,
@@ -25669,6 +25758,14 @@ function forkWorkerPrepared(
     // the worker clears the marker + persists the child's own new id, so a
     // later refork resumes the child normally (pendingForkSession=false).
     forkSession: ds.session.pendingForkSession === true,
+    ...(ds.session.pendingForkSession === true && ds.session.forkedFrom
+      ? { forkSourceSessionId: ds.session.forkedFrom }
+      : {}),
+    ...(resume && ds.session.pendingSharedResumeImport
+      && ds.session.pendingSharedResumeImport === ds.session.cliSessionId
+      && ds.session.pendingSharedResumeImportGeneration === workerGeneration
+      ? { allowSharedResumeImport: true }
+      : {}),
     cliSessionId: ds.session.cliSessionId,
     ownerOpenId: ds.ownerOpenId,
     webPort: ds.session.webPort,
@@ -26455,7 +26552,10 @@ function setupWorkerHandlers(
         if (antigravityTitleLookup === nativeId) antigravityTitleLookup = undefined;
         return;
       }
-      const title = readAntigravityConversationTitle(nativeId);
+      const title = readAntigravityConversationTitle(
+        nativeId,
+        join(antigravitySessionStateDir(ds.session.sessionId), 'conversation_summaries.db'),
+      );
       if (title && applyNativeTitle(title)) return;
       // Titles are generated asynchronously by agy. An exhausted lookup can
       // be retried at the next prompt-ready edge, without starting another CLI.
@@ -27243,11 +27343,16 @@ function setupWorkerHandlers(
     const currentTranscriptProvesDirectFailure = (failedTurn: FailedTurnRecord): boolean => {
       // Strictly query the locally attested CLI PID + birth identity (never worker.pid,
       // never falling back to stored cliSessionId on missing/ambiguous/reused PID).
-      const liveConversationId = findAttestedAntigravityConversationId(ds.localProcessAttestation);
+      const stateDir = antigravitySessionStateDir(ds.session.sessionId);
+      const liveConversationId = findAttestedAntigravityConversationId(ds.localProcessAttestation, {
+        conversationsDir: join(stateDir, 'conversations'),
+      });
       if (!liveConversationId) return false;
       const storedId = ds.session.cliSessionId;
       if (storedId && storedId.toLowerCase() !== liveConversationId.toLowerCase()) return false;
-      const transcriptPath = resolveAntigravityTranscriptPath(liveConversationId);
+      const transcriptPath = resolveAntigravityTranscriptPath(liveConversationId, {
+        brainDir: join(stateDir, 'brain'),
+      });
       if (!transcriptPath) return false;
       return antigravityTurnFailedWithoutOutput(transcriptPath, failedTurn.cliInput, {
         writeBoundary: failedTurn.antigravityWriteBoundary,
@@ -29438,7 +29543,17 @@ function setupWorkerHandlers(
         // 绝不落盘（含凭证）；warm reattach 时 worker 不重算，故为空——这是有意的
         // （reattach 不代表本次新算命令真的执行了）。worker 每次 ready 会重报。
         ds.spawnCommand = msg.spawnCommand;
-        sessionStore.updateSession(ds.session);
+        const sharedImportClear = sharedResumeImportReceiptAuthorized(ds, workerGeneration)
+          ? clearSharedResumeImportIntent(ds)
+          : undefined;
+        try {
+          sessionStore.updateSession(ds.session);
+        } catch (error) {
+          // Keep the exact receipt retryable: durable pending state and the
+          // in-memory one-shot capability must roll back together.
+          if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
+          throw error;
+        }
         const readOnlyUrl = liveReadableTerminalUrlFor(ds);
         if (readOnlyUrl) {
           logger.info(`[${t}] Worker ready, terminal at ${readOnlyUrl.replace(/\?.*$/, '?viewToken=[redacted]')}`);
@@ -30530,6 +30645,11 @@ function setupWorkerHandlers(
       }
 
       case 'cli_session_id': {
+        // While an import awaits its deferred replacement, the old worker can
+        // still emit a native id. Reject it BEFORE writing session state; only
+        // the authorized replacement's exact target may consume the intent.
+        if (ds.session.pendingSharedResumeImport
+          && !sharedResumeImportReceiptAuthorized(ds, workerGeneration, msg.cliSessionId)) break;
         // Interactive fork launches briefly hold the parent's id. Such an
         // observation is not a completed fork and must leave the intent intact.
         if (ds.session.pendingForkSession && msg.cliSessionId === ds.session.cliSessionId) break;
@@ -30562,9 +30682,18 @@ function setupWorkerHandlers(
             ds.session.pendingForkSession = undefined;
             if (ds.initConfig) ds.initConfig.forkSession = false;
           }
+          const sharedImportClear = ds.session.pendingSharedResumeImport
+            && sharedResumeImportReceiptAuthorized(ds, workerGeneration, msg.cliSessionId)
+            ? clearSharedResumeImportIntent(ds)
+            : undefined;
           if (ds.adoptedFrom) ds.adoptedFrom.sessionId = msg.cliSessionId;
           if (ds.session.adoptedFrom) ds.session.adoptedFrom.sessionId = msg.cliSessionId;
-          sessionStore.updateSession(ds.session);
+          try {
+            sessionStore.updateSession(ds.session);
+          } catch (error) {
+            if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
+            throw error;
+          }
           // Hide the previous episode's automatic/CLI-canonical title before the
           // asynchronous read for the new conversation completes.
           if (nativeEpisodeChanged) scheduleStreamingCardTitlePatch(ds);
@@ -39645,6 +39774,10 @@ export function forkAdoptWorker(
   // Reserve before replacing an existing bridge worker for the same reason as
   // forkWorker: persistence failure must leave the old lifetime untouched.
   const workerGeneration = reserveWorkerGeneration(ds);
+  // Adopt is a different launch and supersedes any deferred shared import.
+  // Resolve it here as well as forkWorker so stale pending state cannot reject
+  // the adopted process's native-id receipts (including adopt restoration).
+  resolveSharedResumeImportGeneration(ds, workerGeneration, false);
   bindPreparedGroupContextWorker(ds, opts?.turnId, workerGeneration);
   opts?.onWorkerGenerationReserved?.(workerGeneration);
 

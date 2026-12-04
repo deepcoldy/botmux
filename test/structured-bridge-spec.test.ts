@@ -139,12 +139,30 @@ describe('resolveFileBridgePath delegates to spec.locate (sid first, then pid)',
       expect(pidSpy).not.toHaveBeenCalled();
       bySid.mockReturnValueOnce(undefined);
       expect(resolveFileBridgePath('cursor', { sessionId: 's', pid: 42 })).toBe('/by/pid');
-      expect(pidSpy).toHaveBeenCalledWith(42);
+      // resolveFileBridgePath always forwards opts.nativeSessionDir (undefined
+      // when the caller has no per-topic state root) to the pid locator.
+      expect(pidSpy).toHaveBeenCalledWith(42, undefined);
       // invalid pids never reach the locator
       pidSpy.mockClear();
       expect(resolveFileBridgePath('cursor', { pid: 0 })).toBeUndefined();
       expect(resolveFileBridgePath('cursor', { pid: 1.5 })).toBeUndefined();
       expect(pidSpy).not.toHaveBeenCalled();
+    } finally {
+      bySid.mockRestore();
+      pidSpy.mockRestore();
+    }
+  });
+
+  it('forwards nativeSessionDir to the sid and pid locators for per-topic state roots', () => {
+    const spec = bridgeSpecFor('cursor')!;
+    const bySid = vi.spyOn(spec.locate, 'bySessionId').mockReturnValue(undefined);
+    const pidSpy = vi.spyOn(spec.locate, 'byPid').mockReturnValue('/by/pid-dir');
+    try {
+      expect(resolveFileBridgePath('cursor', {
+        sessionId: 's', pid: 42, nativeSessionDir: '/topic/state',
+      })).toBe('/by/pid-dir');
+      expect(bySid).toHaveBeenCalledWith('s', undefined, '/topic/state');
+      expect(pidSpy).toHaveBeenCalledWith(42, '/topic/state');
     } finally {
       bySid.mockRestore();
       pidSpy.mockRestore();
