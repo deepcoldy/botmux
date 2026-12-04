@@ -1,6 +1,8 @@
-/** ACP has a data-directory option that the native TUI does not expose.
- * Keep its restart recovery database private to one Botmux topic. HOME and
- * ~/.gemini/config (rules, MCP and provider configuration) stay unchanged. */
+/** Keep each Botmux topic's Antigravity restart recovery database private.
+ * ACP accepts `--app-data-dir` and the native TUI accepts `--app_data_dir`;
+ * HOME and ~/.gemini/config (rules, MCP and provider configuration) stay
+ * unchanged while shared auth/settings/onboarding files are linked into the
+ * topic store. */
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
@@ -107,11 +109,83 @@ export function antigravityAcpStateDir(sessionId: string, home = homedir()): str
   return join(home, '.gemini', antigravityAcpStateName(sessionId));
 }
 
+/** Native terminal TUI accepts the same RELATIVE name via `--app_data_dir`. */
+export function antigravityTerminalStateName(sessionId: string): string {
+  if (!SAFE_ID.test(sessionId)) throw new Error('Invalid Antigravity topic identity');
+  return `antigravity-cli/botmux-terminal/${sessionId}`;
+}
+
+export function antigravityTerminalStateDir(sessionId: string, home = homedir()): string {
+  return join(home, '.gemini', antigravityTerminalStateName(sessionId));
+}
+
 /** An isolated store is authoritative once created; never fall back to global
  * history on a missing/corrupt isolated file. Used by host-side readers too. */
 export function antigravitySessionStateDir(sessionId: string, home = homedir(), mapPath = (path: string) => path): string {
-  const isolated = antigravityAcpStateDir(sessionId, home);
-  return existsSync(mapPath(join(isolated, '.store-ready'))) ? isolated : join(home, '.gemini', 'antigravity-cli');
+  if (SAFE_ID.test(sessionId)) {
+    for (const isolated of [antigravityAcpStateDir(sessionId, home), antigravityTerminalStateDir(sessionId, home)]) {
+      if (existsSync(mapPath(join(isolated, '.store-ready')))) return isolated;
+    }
+  }
+  return join(home, '.gemini', 'antigravity-cli');
+}
+
+function lstatExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
+  // The CLI's file-fallback OAuth identity and user settings remain shared;
+  // never link conversations, summaries, presence locks, history or the brain tree.
+  // Relative targets keep links valid across symlinked homes and sandbox overlays.
+  for (const file of ['antigravity-oauth-token', 'settings.json', 'installation_id']) {
+    const source = join(shared, file);
+    const target = join(root, file);
+    if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
+  }
+  if (!includeTuiCache) return;
+  // Native TUI checks cache/onboarding.json on startup; without it every fresh
+  // isolated topic blocks on the interactive onboarding / Terms wizard.
+  for (const file of ['onboarding.json', 'default_project_id.txt']) {
+    const source = join(shared, 'cache', file);
+    const target = join(root, 'cache', file);
+    if (existsSync(source) && !lstatExists(target)) {
+      mkdirSync(join(root, 'cache'), { recursive: true, mode: 0o700 });
+      symlinkSync(join('..', '..', '..', 'cache', file), target);
+    }
+  }
+}
+
+function importExactAntigravityConversation(sourceRoot: string, root: string, id: string): void {
+  const source = join(sourceRoot, 'conversations', `${id}.db`);
+  if (!existsSync(source)) throw new Error('Antigravity saved conversation is unavailable; refusing to start a replacement conversation');
+  const conversations = join(root, 'conversations');
+  const target = join(conversations, `${id}.db`);
+  const stage = join(root, `.import-${randomUUID()}`);
+  mkdirSync(stage, { mode: 0o700 });
+  try {
+    // agy's closed WAL-format snapshots can lack their WAL index. SQLite needs
+    // a normal connection to initialize those read locks (readOnly fails with
+    // SQLITE_CANTOPEN); VACUUM INTO does not mutate the source conversation.
+    const db = openDatabaseSyncOrThrow(source);
+    try { db.exec(`VACUUM INTO '${join(stage, 'conversation.db').replace(/'/g, "''")}'`); }
+    finally { db.close(); }
+    const brain = join(sourceRoot, 'brain', id);
+    if (existsSync(brain)) {
+      cpSync(brain, join(stage, 'brain'), { recursive: true });
+      mkdirSync(join(root, 'brain'), { recursive: true });
+      // A brain without its published DB can only be an unfinished import.
+      rmSync(join(root, 'brain', id), { recursive: true, force: true });
+      renameSync(join(stage, 'brain'), join(root, 'brain', id));
+    }
+    mkdirSync(conversations, { recursive: true });
+    renameSync(join(stage, 'conversation.db'), target);
+  } finally { rmSync(stage, { recursive: true, force: true }); }
 }
 
 /** Called under the topic's process lease. Import only its exact saved native
@@ -130,13 +204,7 @@ export function prepareAntigravityAcpState(input: {
     if (!existsSync(join(root, '.store-ready'))) atomicWriteFileSync(join(root, '.store-ready'), '1\n');
     return root;
   };
-  // The CLI's file-fallback OAuth identity and user settings remain shared;
-  // never link conversations, summaries, presence locks or the brain tree.
-  for (const file of ['antigravity-oauth-token', 'settings.json', 'installation_id']) {
-    const source = join(shared, file);
-    const target = join(root, file);
-    if (existsSync(source) && !existsSync(target)) symlinkSync(source, target);
-  }
+  linkSharedAntigravityFiles(shared, root, false);
   const id = input.nativeSessionId;
   const conversations = join(root, 'conversations');
   if (!id) {
@@ -151,28 +219,53 @@ export function prepareAntigravityAcpState(input: {
   if (existsSync(join(root, '.store-ready'))) {
     throw new Error('Antigravity isolated conversation is unavailable; refusing to restore stale global history');
   }
-  const source = join(shared, 'conversations', `${id}.db`);
-  if (!existsSync(source)) throw new Error('Antigravity saved conversation is unavailable; refusing to start a replacement conversation');
-  const stage = join(root, `.import-${randomUUID()}`);
-  mkdirSync(stage, { mode: 0o700 });
-  try {
-    // agy's closed WAL-format snapshots can lack their WAL index. SQLite needs
-    // a normal connection to initialize those read locks (readOnly fails with
-    // SQLITE_CANTOPEN); VACUUM INTO does not mutate the source conversation.
-    const db = openDatabaseSyncOrThrow(source);
-    try { db.exec(`VACUUM INTO '${join(stage, 'conversation.db').replace(/'/g, "''")}'`); }
-    finally { db.close(); }
-    const brain = join(shared, 'brain', id);
-    if (existsSync(brain)) {
-      cpSync(brain, join(stage, 'brain'), { recursive: true });
-      mkdirSync(join(root, 'brain'), { recursive: true });
-      // A brain without its published DB can only be an unfinished import.
-      rmSync(join(root, 'brain', id), { recursive: true, force: true });
-      renameSync(join(stage, 'brain'), join(root, 'brain', id));
-    }
-    mkdirSync(conversations, { recursive: true });
-    renameSync(join(stage, 'conversation.db'), target);
-  } finally { rmSync(stage, { recursive: true, force: true }); }
+  importExactAntigravityConversation(shared, root, id);
+  return ready();
+}
+
+/** Idempotently link any newly created/restored shared auth/settings/onboarding
+ * files into an already-prepared isolated terminal state store (e.g. after
+ * managed multi-account reconciliation restores a missing live oauth token). */
+export function syncAntigravityTerminalSharedLinks(root: string, home = homedir()): void {
+  const shared = join(home, '.gemini', 'antigravity-cli');
+  linkSharedAntigravityFiles(shared, root, true);
+}
+
+/** Prepare a topic-isolated state store for native terminal Antigravity TUI
+ * (`agy --app_data_dir`). Keeps restart-resumption DBs, history.jsonl, brain
+ * transcripts and presence locks private per topic so another topic's active
+ * conversation or timer can never be resumed into this topic's BOTMUX_SESSION_ID.
+ * On first cold resume of a pre-isolation topic, `/fork` from a parent topic,
+ * or explicit `/adopt` resume-import (`allowSharedImport`), imports only that
+ * exact conversation DB (including committed WAL) and brain. */
+export function prepareAntigravityTerminalState(input: {
+  sessionId: string;
+  nativeSessionId?: string;
+  forkSourceSessionId?: string;
+  allowSharedImport?: boolean;
+  home?: string;
+}): string {
+  const home = input.home ?? homedir();
+  const root = antigravityTerminalStateDir(input.sessionId, home);
+  const shared = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const ready = (): string => {
+    if (!existsSync(join(root, '.store-ready'))) atomicWriteFileSync(join(root, '.store-ready'), '1\n');
+    return root;
+  };
+  linkSharedAntigravityFiles(shared, root, true);
+  const id = input.nativeSessionId;
+  if (!id) return ready();
+  if (!SAFE_ID.test(id)) throw new Error('Invalid Antigravity native session identity');
+  const target = join(root, 'conversations', `${id}.db`);
+  if (existsSync(target)) return ready();
+  if (!input.forkSourceSessionId && !input.allowSharedImport && existsSync(join(root, '.store-ready'))) {
+    throw new Error('Antigravity isolated conversation is unavailable; refusing to restore stale global history');
+  }
+  const sourceRoot = input.forkSourceSessionId
+    ? antigravitySessionStateDir(input.forkSourceSessionId, home)
+    : shared;
+  importExactAntigravityConversation(sourceRoot, root, id);
   return ready();
 }
 
