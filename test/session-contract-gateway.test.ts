@@ -668,6 +668,21 @@ describe('contract gateway and real worker boundaries', () => {
     const forged = { ...report, sessionContract: { ...report.sessionContract, producer: { workerId: 'retired-worker', generation: 0 } } };
     expect(s.controller.ingest(forged, s.worker)).toMatchObject({ kind: 'reject' });
   });
+  it('admits a side answer from the live worker without creating a main-turn execution', () => {
+    const s = fixture();
+    const workerScope = new WorkerSessionEventScope(s.ref, s.worker);
+    const binding = workerScope.beginRuntime();
+    workerScope.assign(binding.bindingId, s.runtime);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: workerScope });
+    const result = workerScope.run(binding, () => metadata({
+      type: 'codex_app_btw_result', messageId: 'om_side', nativeSessionId: 'native1', question: 'Context?', answer: 'Side answer',
+    }));
+    expect(s.controller.ingest(result, s.worker)).toMatchObject({ kind: 'worker' });
+    expect(s.store.executions(s.ref)).toHaveLength(0);
+
+    const replacement = s.controller.bindWorker(2).worker;
+    expect(s.controller.ingest(result, replacement)).toMatchObject({ kind: 'reject' });
+  });
   it.each(['init', 'replacement', 'in-process', 'argv'] as const)('admits durable notices through the current worker channel (%s)', scenario => {
     const s = fixture();
     const execution = s.controller.admitInput('om_turn');
@@ -2624,6 +2639,65 @@ describe('contract gateway and real worker boundaries', () => {
     const controller = controllerForSession(s.ds, true)!;
     expect(controller).toBeDefined(); expect(controller.ingest({ type: 'ready' }, s.worker).kind).toBe('reject');
   });
+});
+
+describe('codex_app_btw contract rejection receipts', () => {
+  // A stale-runtime rejection happens inside dispatchDaemonMessage BEFORE the
+  // codex_app_btw handler establishes its pending/timeout. The unified reject
+  // branch must still emit a codex_app_btw_result so the Feishu user gets a
+  // receipt instead of a silent no-response. Mirrors the two binding shapes:
+  // the old runtime binding is still in the scope, or it has been retired.
+  function btwRejectHarness(mode: 'old-binding-present' | 'old-binding-absent') {
+    const ref = { appId: 'app', sessionId: 'session' };
+    const worker = { workerId: 'worker', generation: 1 };
+    const scope = new WorkerSessionEventScope(ref, worker);
+    const oldRuntime = { runtimeId: 'runtime-old', epoch: 1 };
+    const newRuntime = { runtimeId: 'runtime-new', epoch: 2 };
+    if (mode === 'old-binding-present') {
+      const oldBinding = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(oldBinding.bindingId, oldRuntime);
+      const next = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(next.bindingId, newRuntime);
+    } else {
+      const next = scope.beginRuntime(undefined, 'same-process');
+      scope.assign(next.bindingId, newRuntime);
+    }
+    const sent: any[] = [];
+    const state: any = {
+      workerSessionEventScope: scope,
+      admitSessionCommand,
+      log: vi.fn(),
+      send: (message: any) => { sent.push(message); },
+      handleContractDaemonMessage: vi.fn(),
+      restoreFocusForDaemonMessage: () => {},
+    };
+    state.sendCodexAppBtwResult = loadWorkerFunction('sendCodexAppBtwResult', state);
+    state.dispatchDaemonMessage = loadWorkerFunction<(msg: any) => void>('dispatchDaemonMessage', state);
+    const message = {
+      type: 'codex_app_btw',
+      question: 'What is the label?',
+      messageId: 'om_btw_contract_reject',
+      nativeSessionId: 'native1',
+      sessionCommand: { version: 2 as const, runtime: oldRuntime },
+    };
+    return { state, sent, message };
+  }
+
+  it.each(['old-binding-present', 'old-binding-absent'] as const)(
+    'emits an unavailable btw receipt when the contract fence rejects a stale target (%s)',
+    mode => {
+      const h = btwRejectHarness(mode);
+      h.state.dispatchDaemonMessage(h.message);
+      expect(h.state.handleContractDaemonMessage).not.toHaveBeenCalled();
+      expect(h.sent).toEqual([{
+        type: 'codex_app_btw_result',
+        messageId: 'om_btw_contract_reject',
+        nativeSessionId: 'native1',
+        question: 'What is the label?',
+        reason: 'unavailable',
+      }]);
+    },
+  );
 });
 
 describe('session_ready across a worker-local rebind', () => {

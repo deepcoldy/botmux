@@ -6,6 +6,7 @@ export interface SkillApiDescriptor {
   readonly id: string; readonly effect: 'read' | 'write'; readonly realm: SkillCredentialRealm;
   readonly url: string; readonly method: 'GET' | 'POST' | 'PUT';
   readonly headers: Readonly<Record<string, string>>; readonly body?: unknown;
+  readonly dutyPlan?: { readonly name: string; readonly format: 'results' | 'native' };
 }
 export function rejectSkillApi(): never { throw Object.assign(new Error('Unsupported managed Skill operation'), { code: 'unsupported_operation' }); }
 export function closedRecord(value: unknown, keys: readonly string[], optional: readonly string[] = []): Record<string, any> {
@@ -83,7 +84,9 @@ export function matchSkillApi(rawArgv: readonly string[], inputs: BytedcliExecIn
     else if (argv[root] === '--site') root += 2;
     else break;
   }
-  if (argv[root] !== 'skill-api' && !(argv[root] === 'es' && argv[root+1] === 'search')) return undefined;
+  const duty = argv[root] === 'duty' && argv[root+1] === 'plan' && argv[root+2] === 'get';
+  if (duty && argv.includes('--help')) return undefined;
+  if (argv[root] !== 'skill-api' && !(argv[root] === 'es' && argv[root+1] === 'search') && !duty) return undefined;
   // Decide applicability before closed parsing; unrelated ES remains actor fallback.
   if (argv[root] === 'es' && (argv[argv.indexOf('--psm')+1] !== 'byte.es.market_pick' || argv[argv.indexOf('--index')+1] !== 'udc_picko_record')) return undefined;
   const words: string[] = []; const flags = new Map<string, string>();
@@ -91,7 +94,7 @@ export function matchSkillApi(rawArgv: readonly string[], inputs: BytedcliExecIn
     const arg = argv[i]!;
     if (arg === '--json' || arg === '-j' || arg === '--no-auto-upgrade') continue;
     if (!arg.startsWith('-')) { words.push(arg); continue; }
-    if (!['--request', '--body-file', '--site', '--psm', '--idc', '--index', '--method', '--query', '--size'].includes(arg) || flags.has(arg) || !argv[i + 1]) rejectSkillApi();
+    if (!['--request', '--body-file', '--site', '--psm', '--idc', '--index', '--method', '--query', '--size', '--name'].includes(arg) || flags.has(arg) || !argv[i + 1]) rejectSkillApi();
     flags.set(arg, argv[++i]!);
   }
   if (flags.has('--site') && flags.get('--site') !== 'cn') rejectSkillApi();
@@ -107,6 +110,9 @@ export function matchSkillApi(rawArgv: readonly string[], inputs: BytedcliExecIn
       raw = decodeBytedcliBase64(dataBase64, BYTEDCLI_EXEC_LIMITS.inputBytes).toString('utf8');
       stagedRequest = {id:fileId,dataBase64};
     } else raw = flags.get('--request')!;
+  } else if (duty) {
+    if (words.join(' ') !== 'duty plan get' || flags.size !== 1 || !flags.has('--name')) rejectSkillApi();
+    id = 'duty.plan.get'; raw = JSON.stringify({ name: flags.get('--name') });
   } else {
     if (words.join(' ') !== 'es search') return undefined;
     // Other ES destinations retain unknown/actor. The selected destination is closed.
@@ -117,7 +123,8 @@ export function matchSkillApi(rawArgv: readonly string[], inputs: BytedcliExecIn
   if (!stagedRequest && Object.keys(inputs).length) rejectSkillApi();
   let value: unknown; try { value = JSON.parse(raw); } catch { rejectSkillApi(); }
   const descriptor = describeSkillApi(id, value);
-  const args = id.startsWith('skill-api.') ? ['--json', '--site', 'cn', 'skill-api', id.slice(10), ...(stagedRequest ? ['--body-file',stagedRequest.id] : ['--request', canonicalJson(value)])]
+  const args = duty ? ['--json', '--site', 'cn', 'duty', 'plan', 'get', '--name', flags.get('--name')!]
+    : id.startsWith('skill-api.') ? ['--json', '--site', 'cn', 'skill-api', id.slice(10), ...(stagedRequest ? ['--body-file',stagedRequest.id] : ['--request', canonicalJson(value)])]
     : ['--json', '--site', 'cn', 'es', 'search', '--psm', 'byte.es.market_pick', '--idc', 'lf', '--index', 'udc_picko_record', '--method', 'GET', '--query', canonicalJson(value), '--size', '0'];
   return { descriptor, argv: args, ...(stagedRequest ? {stagedRequest} : {}) };
 }

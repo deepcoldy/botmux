@@ -3856,10 +3856,13 @@ export function BotAgentSection(props: {
     ? modelCapabilities.serviceTiers.filter((tier): tier is 'priority' | 'ultrafast' =>
         tier === 'priority' || tier === 'ultrafast')
     : [];
+  // An accelerated tier needs a pinned model. Keep the draft while editing a
+  // custom model so temporarily emptying its input does not discard the tier.
+  const effectiveServiceTier = modelName || serviceTier === 'default' ? serviceTier : '';
   const serviceTierValues = [
     ...serviceTierChoices,
-    ...((serviceTier && serviceTier !== 'default' && !serviceTierChoices.includes(serviceTier))
-      ? [serviceTier]
+    ...((effectiveServiceTier && effectiveServiceTier !== 'default' && !serviceTierChoices.includes(effectiveServiceTier))
+      ? [effectiveServiceTier]
       : []),
   ];
 
@@ -4058,9 +4061,9 @@ export function BotAgentSection(props: {
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
-        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? reasoningEffort : '',
-        ...(serviceTierTouched && (saveCliId === 'codex' || saveCliId === 'codex-app')
-          ? { serviceTier }
+        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? effectiveReasoningEffort : '',
+        ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
+          ? { serviceTier: effectiveServiceTier }
           : {}),
         // Only send a supported budget when edited. For supported runners, the
         // server preserves omitted values; for unsupported CLIs, it deletes them.
@@ -4355,6 +4358,13 @@ export function BotAgentSection(props: {
     },
     [bot.model, bot.reasoningEffort, cliKey, codexProfile, codexProfileTouched, detectedModels, initialKey, isCodexSelection, isTraex, model, modelBackendVariant, runtimeTouched, customLauncherMode, launcherModelConfirmed],
   );
+  // Preserve only the untouched saved default-model pair. A changed effort
+  // draft may have come from a pinned-model round trip and still need clearing.
+  const preserveSavedDefaultEffort = !modelName && (bot.model ?? '').trim() === ''
+    && reasoningEffort === (bot.reasoningEffort ?? '');
+  const effectiveReasoningEffort = !modelName && !preserveSavedDefaultEffort
+    && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
+    ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(
     () => nativeModelMode === 'custom'
       ? reasoningEffortsForCliModel('traex', nativeModel)
@@ -4363,6 +4373,9 @@ export function BotAgentSection(props: {
   );
 
   useEffect(() => {
+    // An empty custom input can be temporary; the effective value above also
+    // covers an intentional reset when saving. Preserve the per-model draft.
+    if (!model.trim()) return;
     // Await positive per-model metadata before clearing a saved TraeX value.
     // A pending or missing live catalog is not evidence that a level is invalid.
     if (isTraex && !detectedModels?.modelCapabilities?.some(entry => entry.slug.toLowerCase() === model.toLowerCase())) return;
@@ -4890,7 +4903,7 @@ export function BotAgentSection(props: {
             <DropdownField
               dataInput="agentReasoningEffort"
               ariaLabel={tr('botDefaults.agentReasoningEffort')}
-              value={reasoningEffort}
+              value={effectiveReasoningEffort}
               disabled={agentBusy}
               options={[
                 {
@@ -4925,7 +4938,7 @@ export function BotAgentSection(props: {
             <DropdownField
               dataInput="agentServiceTier"
               ariaLabel={tr('botDefaults.agentServiceTier')}
-              value={serviceTier}
+              value={effectiveServiceTier}
               disabled={agentBusy}
               options={[
                 { value: '', label: tr('botDefaults.agentServiceTierInherit') },
