@@ -184,6 +184,7 @@
   "test/listener-merge-forward-wiring.test.ts",
   "test/live-worker-cap-pending-final.integration.test.ts",
   "test/long-task-reminder-adversarial.test.ts",
+  "test/manual-resume-usage-limit.test.ts",
   "test/meego-auth-file-race.test.ts",
   "test/meego-auth.test.ts",
   "test/message-listener-preflight.test.ts",
