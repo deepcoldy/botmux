@@ -14987,6 +14987,15 @@ ipcRoute('POST', '/api/session-group-tag-auth', requireBoundBot(async (_req, res
 // GET /api/session-group-tag-status — 标签授权状态（Dashboard 徽标）+ 标签名。
 // tagName = 用户配置的自定义名（没配就是空串）；defaultTagName = 留空时实际生效的
 // 默认名「<bot 显示名>会话」，Dashboard 拿它做输入框 placeholder。
+ipcRoute('GET', '/api/entry-agent-stats', requireBoundBot(async (_req, res) => {
+  try {
+    jsonRes(res, 200, { rows: sessionStore.readEntryAgentStats(cachedLarkAppId) });
+  } catch (error) {
+    logger.warn(`Cannot read entry Agent statistics for ${cachedLarkAppId}: ${String(error)}`);
+    jsonRes(res, 503, { ok: false, error: 'entry_agent_stats_unavailable' });
+  }
+}));
+
 ipcRoute('GET', '/api/feishu-mention-agent', requireBoundBot(async (_req, res) => {
   const agent = getBot(cachedLarkAppId).config.feishuMentionAgent;
   jsonRes(res, 200, { ok: true, agent: agent ?? null });

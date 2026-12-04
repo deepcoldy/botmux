@@ -252,6 +252,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const result = await triggerSessionTurn(request(), { larkAppId: APP, activeSessions: new Map(), connectorAgent });
     expect(result.ok).toBe(true);
     expect(mockCreateSession.mock.calls[0][5].cliLaunchSnapshot.cliId).toBe('traex');
+    expect(mockCreateSession.mock.calls[0][5].webhookEntry).toEqual({ connectorId: 'conn_1', groupChatId: undefined });
   });
 
   function ownerRequest(): TriggerRequest {
@@ -274,7 +275,11 @@ describe('triggerSessionTurn rootMessageId target', () => {
       candidates: [{ agent: { kind: 'cli' as const, selectionKey: 'traex' }, weight: 1 }],
       groups: [{ chatId: CHAT, candidates: [{ agent, weight: 3 }] }],
     };
-    expect(await triggerSessionTurn(request(), { larkAppId: APP, activeSessions, connectorAgent })).toMatchObject({ ok: true });
+    expect(await triggerSessionTurn({ ...request(), options: { model: 'opening-model' } },
+      { larkAppId: APP, activeSessions, connectorAgent })).toMatchObject({ ok: true });
+    expect(mockCreateSession.mock.calls[0][5]).toMatchObject({
+      webhookEntry: { connectorId: 'conn_1', groupChatId: CHAT }, entryAgentModel: 'opening-model',
+    });
     expect(mockCreateSession.mock.calls[0][5].cliLaunchSnapshot).toMatchObject({ cliId: 'codex', entryAgent: agent });
     expect(mockBuildNewTopicCliInput.mock.calls.at(-1)?.slice(2, 4)).toEqual(['codex', undefined]);
     const ds = activeSessions.get(sessionKey(ROOT, APP))!;

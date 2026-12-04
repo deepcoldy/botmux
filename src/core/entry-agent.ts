@@ -3,6 +3,9 @@ import { lookupCliSelection } from '../setup/cli-selection.js';
 import { isAgentId } from '../dashboard/agent-profiles-model.js';
 import { selectWeighted } from '../utils/weighted-choice.js';
 import { GROUP_CHAT_ID_RE } from './group-ipc-options.js';
+import type { SessionEntryAgentHit } from '../types.js';
+
+export type EntryAgentStatsRow = SessionEntryAgentHit & { count: number };
 
 export type EntryAgentChoice =
   | { kind: 'cli'; selectionKey: string }

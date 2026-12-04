@@ -37599,3 +37599,16 @@ dialog.onboarding-dialog .onboarding-field > input[type="password"] { box-sizing
 .entry-agent-candidate input { width: 100%; box-sizing: border-box; }
 .entry-agent-candidate small { align-self: end; line-height: var(--button-height); min-width: 4ch; text-align: right; }
 .entry-agent-add-group { justify-self: start; }
+
+.entry-stats { min-width: 0; margin-block: 10px; padding: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); }
+.entry-stats summary { cursor: pointer; color: var(--fg); font-weight: 600; }
+.entry-stats-body { display: grid; gap: 10px; margin-top: 10px; }
+.entry-stats-body p { margin: 0; color: var(--muted); font-size: 12px; }
+.entry-stats-controls { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+.entry-stats-controls label { display: grid; gap: 4px; flex: 1 1 125px; min-width: 0; font-size: 12px; }
+.entry-stats-controls select { min-width: 0; max-width: 100%; }
+.entry-stats-scroll { overflow-x: auto; }
+.entry-stats table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.entry-stats th, .entry-stats td { border-bottom: 1px solid var(--border-soft); padding: 7px 5px; text-align: start; }
+.entry-stats th { color: var(--muted); white-space: nowrap; }
+.entry-stats td:nth-last-child(-n+2), .entry-stats th:nth-last-child(-n+2) { text-align: end; font-variant-numeric: tabular-nums; }

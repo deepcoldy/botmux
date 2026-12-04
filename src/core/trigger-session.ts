@@ -2484,9 +2484,17 @@ async function dispatchSessionTurn(
     const opening = seededOpening ?? resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
     if (opening.kind === 'invalid') return opening;
     const { cliLaunchSnapshot, openingCliId, acceptsTaskOverride } = opening;
+    const triggerModelOverride = acceptsTaskOverride
+      && typeof req.options?.model === 'string'
+      && req.options.model.trim()
+      ? req.options.model.trim()
+      : undefined;
     const session = sessionStore.createSession(chatId, anchor, triggerTitle(req), 'group', undefined, {
       source: 'http', messageListenerRun: internal?.messageListenerRun,
-      ...(cliLaunchSnapshot ? { cliLaunchSnapshot } : {}),
+      cliLaunchSnapshot, entryAgentModel: triggerModelOverride,
+      webhookEntry: cliLaunchSnapshot && req.source.type === 'webhook' && req.source.connectorId
+        ? { connectorId: req.source.connectorId, groupChatId: routingChatId }
+        : undefined,
     });
     if (internal?.messageListenerAutoClose) session.messageListenerAutoClose = true;
     const now = Date.now();
@@ -2516,11 +2524,6 @@ async function dispatchSessionTurn(
     // persisted copy used to survive every later resume and outrank the bot's
     // configured model forever (see sessionAgentConfig). reasoningEffort stays
     // persisted with the session (unchanged by that PR).
-    const triggerModelOverride = acceptsTaskOverride
-      && typeof req.options?.model === 'string'
-      && req.options.model.trim()
-      ? req.options.model.trim()
-      : undefined;
     if (acceptsTaskOverride && req.options?.reasoningEffort) {
       session.reasoningEffort = req.options.reasoningEffort;
     }

@@ -15,6 +15,7 @@ import {
 import { SearchableGroupPicker } from './searchable-group-picker.js';
 import type { EntryAgent } from '../../core/entry-agent.js';
 import { EntryAgentField, entryAgentKey } from './entry-agent-field.js';
+import { EntryAgentStats } from './entry-agent-stats.js';
 import { BotPickerChips } from './bot-picker-chips.js';
 
 interface Connector {
@@ -757,6 +758,9 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
             <EntryAgentField label={tr('entryAgent.webhook')} dataInput="connectorEntryAgent" menuClassName="connector-form-menu"
               value={form.agent} onChange={agent => patchForm({ agent })} />
           </div>}
+
+          {editingConnector?.target.kind === 'turn' && editingConnector.target.botId === form.botId && form.kind === 'turn' &&
+            <div className="cn-field-wide"><EntryAgentStats appId={form.botId} connectorId={editingConnector.id} /></div>}
 
           <div className="cn-field">
             <FieldTitle>{tr('connectors.fKind')}</FieldTitle>

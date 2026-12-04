@@ -80,6 +80,7 @@ export interface SessionRow extends SessionMessagePreview {
   runtimeId?: string;
   runtimeDisplayName?: string;
   entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
+  entryAgentHit?: Session['entryAgentHit'];
   status: StreamStatus | 'closed' | 'dormant';
   adopt: boolean;
   spawnedAt: number;
@@ -443,7 +444,8 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
     creationSource: ds.session.creationSource,
-    entryAgent: ds.session.cliLaunchSnapshot?.entryAgent,
+    entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
@@ -540,7 +542,8 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
     creationSource: s.creationSource,
-    entryAgent: s.cliLaunchSnapshot?.entryAgent,
+    entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
     ...modelPinField(s),
     status: 'closed',
@@ -607,7 +610,8 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
     creationSource: s.creationSource,
-    entryAgent: s.cliLaunchSnapshot?.entryAgent,
+    entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
+    entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',

@@ -36,9 +36,11 @@ describe('Dashboard entry Agent settings', () => {
 
   it.each([
     ['bot', 'single'], ['connectors', 'single'], ['bot', 'weighted'], ['connectors', 'weighted'],
-  ] as const)('saves and restores %s %s entry settings', async (surface, mode) => {
+    ['bot', 'statistics'], ['connectors', 'statistics'],
+  ] as const)('supports %s %s entry settings', async (surface, mode) => {
     const page = await browser.newPage({ viewport: { width: 1000, height: 760 } });
     let saved: unknown = null;
+    let statsState: 'ready' | 'error' | 'empty' = 'ready';
     const targetPath = surface === 'bot' ? '/api/bots/cli_demo/feishu-mention-agent' : '/api/connectors/hooks';
     const connector = () => ({ id: 'hooks', name: '代码评审 Webhook', enabled: true,
       verify: { type: 'token' }, target: { kind: 'turn', mode: 'dynamic', botId: 'cli_demo', agent: saved },
@@ -56,6 +58,18 @@ describe('Dashboard entry Agent settings', () => {
           saved = surface === 'bot' ? body.agent : body.target.agent;
           return route.fulfill({ json: { ok: true, agent: saved, connector: connector() } });
         }
+        if (path === '/api/bots/cli_demo/entry-agent-stats') {
+          if (statsState === 'error') return route.fulfill({ status: 503, json: { error: 'store_unavailable' } });
+          const withTemplate = { source: 'webhook', connectorId: 'hooks', agent: { kind: 'template', agentId: template.id },
+            cliId: 'traex', model: 'c' };
+          return route.fulfill({ json: { rows: statsState === 'empty' ? [] : [
+            { ...withTemplate, groupChatId: 'oc_demo', count: 5 },
+            { ...withTemplate, groupChatId: 'oc_support', count: 3 },
+            { source: 'webhook', connectorId: 'hooks', groupChatId: 'oc_demo', agent: { kind: 'cli', selectionKey: 'codex' }, cliId: 'codex', model: 'a', count: 2 },
+            { source: 'feishu-mention', groupChatId: 'oc_demo', agent: { kind: 'cli', selectionKey: 'codex' }, cliId: 'codex', model: 'b', count: 10 },
+            { source: 'webhook', connectorId: 'deleted_hook', agent: { kind: 'template', agentId: 'ag_deleted' }, cliId: 'antigravity', model: null, count: 1 },
+          ] } });
+        }
         if (path === '/api/agents') return route.fulfill({ json: { agents: [template] } });
         if (path === '/api/cli-options') return route.fulfill({ json: { options: clis } });
         if (path === '/api/bots') return route.fulfill({ json: { bots: [{ larkAppId: 'cli_demo', botName: '代码助手' }] } });
@@ -69,6 +83,37 @@ describe('Dashboard entry Agent settings', () => {
       };
       await page.goto(origin + '/#/' + surface);
       await openForm();
+      if (mode === 'statistics') {
+        const panel = page.locator('details.entry-stats');
+        await panel.locator('summary').click();
+        if (surface === 'bot') {
+          await panel.getByText('共 21 个新会话').waitFor();
+          // Different models on the same CLI and old connector/template IDs remain distinguishable.
+          await panel.getByRole('row', { name: 'codex codex a 2 9.5%' }).waitFor();
+          await panel.getByRole('row', { name: 'codex codex b 10 47.6%' }).waitFor();
+          await panel.getByLabel('任务入口').selectOption({ label: 'deleted_hook' });
+          await panel.getByRole('row', { name: 'ag_deleted antigravity CLI 默认 1 100%' }).waitFor();
+          await panel.getByLabel('任务入口').selectOption({ label: '代码评审 Webhook' });
+        }
+        await panel.getByText('共 10 个新会话').waitFor();
+        await panel.getByRole('row', { name: '代码评审 traex c 8 80%' }).waitFor();
+        await panel.getByRole('row', { name: 'codex codex a 2 20%' }).waitFor();
+        if (surface === 'bot' && process.env.BOTMUX_STATS_SCREENSHOTS) {
+          await panel.screenshot({ path: join(process.env.BOTMUX_STATS_SCREENSHOTS, 'stats.png'), animations: 'disabled' });
+        }
+        await panel.getByLabel('飞书群组').selectOption('oc_demo');
+        await panel.getByText('共 7 个新会话').waitFor();
+        await panel.getByRole('row', { name: '代码评审 traex c 5 71.4%' }).waitFor();
+        statsState = 'error';
+        await panel.getByRole('button', { name: '刷新' }).click();
+        await panel.getByRole('alert').waitFor();
+        statsState = 'empty';
+        await panel.getByRole('button', { name: '刷新' }).click();
+        await panel.getByText('共 0 个新会话').waitFor();
+        await panel.getByText('当前范围内暂无命中记录。').waitFor();
+        expect(await panel.getByLabel('飞书群组').inputValue()).toBe('oc_demo');
+        return;
+      }
       const label = surface === 'bot' ? '飞书话题 @ 提问' : 'Webhook Agent';
       const picker = page.getByLabel(label, { exact: true });
       const save = surface === 'bot' ? picker.locator('xpath=ancestor::div[contains(@class,"bd-row")][1]').getByRole('button', { name: '保存', exact: true }) : page.locator('#cn-create');
