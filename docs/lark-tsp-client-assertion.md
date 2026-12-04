@@ -141,14 +141,9 @@ botmux status
 
 状态中对应 bot 的 `LARK WS` 应该为 `connected`。
 
-日志中可搜索：
+如果 App Secret 已经重置或关闭，但 WS 仍能重连成功，并且机器人可以正常收发消息，说明当前机器人已经通过 TSP/clientAssertion 工作。
 
-```text
-successfully retrieved client assertion token
-[ws] <appId> connected
-```
-
-如果 App Secret 已经重置或关闭，但 WS 仍能重连成功，说明当前机器人已经通过 TSP/clientAssertion 工作。
+在 `external-node` 模式下，TSP SDK 的成功日志来自 helper 子进程；botmux 默认只把失败摘要写入主日志，不保证能在 botmux 日志中看到 TSP SDK 的成功字符串。
 
 ## 常见问题
 

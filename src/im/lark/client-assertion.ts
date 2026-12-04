@@ -232,7 +232,7 @@ function shellQuoteDouble(value: string): string {
   return `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('$', '\\$').replaceAll('`', '\\`')}"`;
 }
 
-function externalTspCommand(tsp: NonNullable<LarkClientAssertionConfig['tsp']>): { command: string; args: string[]; env: Record<string, string>; timeoutMs: number } {
+function externalTspCommand(tsp: NonNullable<LarkClientAssertionConfig['tsp']>): { command: string; args: string[]; cwd?: string; env: Record<string, string>; timeoutMs: number } {
   const helperPath = tsp.helperPath;
   const nodeBin = tsp.nodeBin ?? (isBunRuntime() ? 'node' : process.execPath);
   const env: Record<string, string> = {
@@ -268,6 +268,7 @@ function externalTspCommand(tsp: NonNullable<LarkClientAssertionConfig['tsp']>):
   return {
     command: nodeBin,
     args: helperPath ? [helperPath] : ['--input-type=module', '--eval', EXTERNAL_TSP_HELPER_EVAL],
+    cwd: tsp.helperCwd ?? process.cwd(),
     env,
     timeoutMs: tsp.timeoutMs ?? 15_000,
   };
