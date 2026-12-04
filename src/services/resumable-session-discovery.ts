@@ -16,9 +16,10 @@
  * title records (`/rename` customTitle, auto-generated aiTitle). Parsers stop
  * early once metadata is in hand where possible.
  */
-import { promises as fs, createReadStream } from 'node:fs';
+import { promises as fs, constants as fsConstants, createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { basename, join } from 'node:path';
+import { assertOpenedInsideTree } from '../core/context-rewind.js';
 import type { ResumableSession } from '../adapters/cli/types.js';
 import { isInternalCodexSessionMeta } from './codex-session-meta.js';
 import { isBotmuxGoalObjective } from '../workflows/v3/contract.js';
@@ -141,6 +142,10 @@ const BOTMUX_INJECTION_PATTERNS: readonly RegExp[] = [
   /<sender\s+type="(?:user|bot)"\s+open_id="ou_[0-9a-z]{16,}"/i,
   // botmux bot-handoff / quoted-message markers (e.g. antigravity `display`).
   /\[来自[^\]]*?@mention\]|\[用户引用了消息\s*用\s*botmux\s+quoted/,
+  // Cross-chat follow-up header in bare (`transcript + solo`) turns carries no
+  // `<user_message>` wrapper, only `<message_location ... />` immediately
+  // followed by `<cross_chat_reply_hint ...>...</cross_chat_reply_hint>`.
+  /^<message_location\b[^>]*\/>\s*<cross_chat_reply_hint\b[^>]*>[\s\S]*?<\/cross_chat_reply_hint>/,
   // Legacy "用户发送了：---…---" envelope PAIRED with the injected "Session ID:
   // <uuid>" — the combination (not either alone, not anchored at ^) is what's
   // unfakeable, so an optional "你已连接到飞书话题，" preamble doesn't defeat it.
@@ -152,9 +157,13 @@ const BOTMUX_INJECTION_PATTERNS: readonly RegExp[] = [
  *  the prompt opens with, so a new block needs one entry here rather than a new
  *  ordering permutation in BOTMUX_INJECTION_PATTERNS. */
 const BOTMUX_LEADING_BLOCK_TAGS: readonly string[] = [
-  'botmux_routing', 'botmux_builtin_skills', 'identity', 'session_id', 'role',
+  'botmux_routing', 'botmux_builtin_skills', 'botmux_credentials', 'identity', 'session_id', 'role',
   'summary_memory', 'botmux_reminder', 'botmux_formatting', 'whiteboard', 'botmux_group_join', 'chat_context_policy', 'chat_context',
+  'cross_chat_reply_hint',
 ];
+
+/** Self-closing leading tags botmux may emit right before `<user_message>`. */
+const BOTMUX_LEADING_SELF_CLOSING_TAGS: readonly string[] = ['message_location'];
 
 /** True when `text` is an UNBROKEN CHAIN of botmux leading blocks followed by a
  *  complete `<user_message>…</user_message>` envelope — only blocks and
@@ -242,10 +251,21 @@ function startsWithBotmuxLeadingBlock(text: string): boolean {
     let nameEnd = -1;
     for (let j = i + 1; j < text.length; j++) {
       const ch = text[j]!;
-      if (ch === '>' || ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r') { nameEnd = j; break; }
+      if (ch === '>' || ch === '/' || ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r') { nameEnd = j; break; }
     }
     if (nameEnd < i + 2) return false;
     const tag = text.slice(i + 1, nameEnd);
+    if (BOTMUX_LEADING_SELF_CLOSING_TAGS.includes(tag)) {
+      const gt = text.indexOf('>', nameEnd);
+      if (gt === -1 || text[gt - 1] !== '/') return false;
+      const nextLt = text.indexOf('<', nameEnd);
+      if (nextLt !== -1 && nextLt < gt) return false;
+      const nl = text.indexOf('\n', nameEnd);
+      if (nl !== -1 && nl < gt) return false;
+      i = gt + 1;
+      sawBlock = true;
+      continue;
+    }
     if (!BOTMUX_LEADING_BLOCK_TAGS.includes(tag)) return false;
     // An unclosed block is not a structural block — bail rather than scan on.
     const close = text.indexOf(`</${tag}>`, nameEnd);
@@ -313,45 +333,50 @@ async function collectRecentJsonl(
  *  end of the transcript, so a running session in the middle of a single
  *  turn larger than the window may briefly miss them and fall back to the
  *  first prompt. Skip the first line only when the byte boundary cuts
- *  through it. */
-async function findLatestClaudeTitles(path: string): Promise<{ customTitle: string; aiTitle: string }> {
+ *  through it.
+ *
+ *  A CLI-writable tree is untrusted even after the resolver validated its path:
+ *  open the leaf without following links or blocking on special files, prove
+ *  the actual descriptor remains inside that tree, then use the SAME descriptor
+ *  for size, boundary probing and streaming. A post-validation symlink swap can
+ *  therefore never redirect the read outside the authorized tree. */
+export async function findLatestClaudeTitles(
+  path: string,
+  scope: { writableTreeRoot?: string } = {},
+): Promise<{ customTitle: string; aiTitle: string }> {
   const latest = { customTitle: '', aiTitle: '' };
-  let stat;
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+  let stream: ReturnType<typeof createReadStream> | undefined;
+  let rl: ReturnType<typeof createInterface> | undefined;
   try {
-    stat = await fs.stat(path);
-  } catch {
-    return latest;
-  }
-  if (stat.size <= 0) return latest;
+    handle = await fs.open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size <= 0) return latest;
+    if (scope.writableTreeRoot) assertOpenedInsideTree(handle.fd, path, scope.writableTreeRoot);
 
-  const start = Math.max(0, stat.size - CLAUDE_TITLE_TAIL_BYTES);
-  let skipFirstLine = false;
-  if (start > 0) {
-    let handle;
-    try {
-      handle = await fs.open(path, 'r');
+    const start = Math.max(0, stat.size - CLAUDE_TITLE_TAIL_BYTES);
+    let skipFirstLine = false;
+    if (start > 0) {
       const previous = Buffer.alloc(1);
-      const { bytesRead } = await handle.read(previous, 0, 1, start - 1);
-      // If the tail starts immediately after a newline, its first line is
-      // complete. Otherwise it is the residual of a line cut by the byte cap.
-      skipFirstLine = bytesRead !== 1 || previous[0] !== 0x0a;
-    } catch {
-      // Prefer dropping a possibly partial first line if the probe races with
-      // a rotated/unreadable transcript.
-      skipFirstLine = true;
-    } finally {
-      await handle?.close().catch(() => {});
+      try {
+        const { bytesRead } = await handle.read(previous, 0, 1, start - 1);
+        // If the tail starts immediately after a newline, its first line is
+        // complete. Otherwise it is the residual of a line cut by the byte cap.
+        skipFirstLine = bytesRead !== 1 || previous[0] !== 0x0a;
+      } catch {
+        // Prefer dropping a possibly partial first line if the probe races with
+        // a rotated/unreadable transcript.
+        skipFirstLine = true;
+      }
     }
-  }
-  const stream = createReadStream(path, {
-    encoding: 'utf8',
-    start,
-    end: stat.size - 1,
-  });
-  stream.on('error', () => { /* handled via try/catch */ });
-  const rl = createInterface({ input: stream, crlfDelay: Infinity });
-  let first = true;
-  try {
+    stream = handle.createReadStream({
+      encoding: 'utf8',
+      start,
+      end: stat.size - 1,
+      autoClose: false,
+    });
+    rl = createInterface({ input: stream, crlfDelay: Infinity });
+    let first = true;
     for await (const raw of rl) {
       if (first && skipFirstLine) {
         first = false;
@@ -370,10 +395,12 @@ async function findLatestClaudeTitles(path: string): Promise<{ customTitle: stri
       }
     }
   } catch {
-    // Missing, unreadable, or concurrently rotated transcripts return what we have.
+    // Missing, unreadable, replaced, or concurrently rotated transcripts return
+    // whatever was safely parsed from the authorized descriptor.
   } finally {
-    rl.close();
-    stream.destroy();
+    rl?.close();
+    stream?.destroy();
+    await handle?.close().catch(() => {});
   }
   return latest;
 }

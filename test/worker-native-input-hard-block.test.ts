@@ -8,7 +8,10 @@ import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
 import { canStartInjectionFlush } from '../src/core/inject-queue-policy.js';
 import type { DaemonToWorker } from '../src/types.js';
 import { codexEmptyComposerFooter, codexNativeComposerState, codexNativeFooterRows } from '../src/services/codex-terminal-session.js';
+import { prepareCodexTranscriptInput } from '../src/services/codex-transcript-input.js';
 import { detectCodexChoiceModal } from '../src/utils/codex-choice-modal.js';
+import { traexDimSuggestionMasksDraft } from '../src/adapters/cli/traex-footer.js';
+import { parseCapturedScreenRows } from '../src/utils/captured-screen-rows.js';
 import { promptCacheKeepaliveRefusal } from '../src/core/prompt-cache-keepalive-gate.js';
 import { inputForcesSerialTurn, pendingInputAllowsTypeAhead } from '../src/utils/pending-input-queue.js';
 import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
@@ -83,6 +86,12 @@ function inputHarness(cliId: 'codex' | 'traex' | 'kimi', viewport: string, persi
   h.scope.sessionInputSurfaceNow = loadWorkerFunction('sessionInputSurfaceNow', h.scope);
   h.scope.sessionRenameSurfaceNow = loadWorkerFunction('sessionRenameSurfaceNow', h.scope);
   h.scope.sessionInputBlocksDeliveryNow = loadWorkerFunction('sessionInputBlocksDeliveryNow', h.scope);
+  // The TRAE dim-ghost exemption calls a worker-local helper that reads the
+  // backend's cell buffer and the pure cell predicate. Resolve the real chain
+  // so extracted gate tests exercise the production wiring; a backend without
+  // captureViewportCells makes the helper fail closed (returns false).
+  h.scope.traexDimComposerAllowsDelivery = loadWorkerFunction('traexDimComposerAllowsDelivery', h.scope);
+  h.scope.traexDimSuggestionMasksDraft = traexDimSuggestionMasksDraft;
   h.scope.hasPendingInputForFlush = loadWorkerFunction('hasPendingInputForFlush', h.scope);
   h.scope.idleDetector.programStatusBlock = () => null;
   h.scope.traexQuestionBridgeActive = loadWorkerFunction('traexQuestionBridgeActive', h.scope);
@@ -244,7 +253,7 @@ describe('native hard input-focus blocks across real delivery paths', () => {
     h.scope.sessionRenameInFlight = () => true;
     h.scope.sessionInputBlocksDeliveryNow = vi.fn(() => { throw new Error('must not be called during rename hold'); });
     Object.assign(h.scope, {
-      activeTurnAuthority: { snapshot: () => undefined },
+      activeTurnAuthority: { snapshot: () => undefined, identity: () => ({}) },
       inputForcesSerialTurn,
       runAdoptMessageForCapturedGeneration: vi.fn(),
     });
@@ -259,7 +268,7 @@ describe('native hard input-focus blocks across real delivery paths', () => {
     h.scope.lastInitConfig.adoptMode = true;
     const writeDirect = vi.fn();
     Object.assign(h.scope, {
-      activeTurnAuthority: { snapshot: () => undefined },
+      activeTurnAuthority: { snapshot: () => undefined, identity: () => ({}) },
       inputForcesSerialTurn,
       runAdoptMessageForCapturedGeneration: writeDirect,
     });
@@ -323,6 +332,42 @@ describe('native hard input-focus blocks across real delivery paths', () => {
     const state = { viewport: backdropModal, cursor: { x: 2, y: 9 } };
     expect(codexEmptyComposerFooter(state, { allowCodex0146Hints: true })).toBeUndefined();
     expect(codexNativeComposerState(state, { allowCodex0146Hints: true })).not.toBe('empty');
+  });
+
+  it('keeps choice-modal input protection when the backdrop composer has the Codex 0.174 border', async () => {
+    // A centered choice overlay leaves the bordered 0.174 backdrop composer
+    // visible below its control footer. The modal detector's backdrop-chrome
+    // allowlist must recognise the composer's single bottom border; otherwise
+    // the modal is missed and the footer border strip accepts the backdrop as
+    // an empty composer, letting the pre-write settle gate release the write
+    // to a keyboard still owned by the choice surface.
+    const rule = '─'.repeat(80);
+    const borderedBackdropModal = [
+      'Previous conversation lines',
+      '',
+      '  A command needs permission to run',
+      '',
+      '› 1. Yes, proceed (y)',
+      '  2. No, tell Codex what to do differently',
+      '',
+      '  Press enter to confirm or esc to cancel',
+      '',
+      '› ',
+      rule,
+      '  gpt-5.6-sol default · ~/data',
+    ].join('\n');
+    const state = { viewport: borderedBackdropModal, cursor: { x: 2, y: 9 } };
+
+    expect(detectCodexChoiceModal(borderedBackdropModal)?.kind).toBe('choice-list');
+    expect(codexEmptyComposerFooter(state, { allowCodex0146Hints: true })).toBeUndefined();
+    expect(codexNativeComposerState(state, { allowCodex0146Hints: true })).not.toBe('empty');
+    expect(createCodexAdapter().inputBoxReady!(state as never)).toBe(false);
+
+    vi.useFakeTimers();
+    const pty = { cliPid: 4242, captureInputState: () => state } as never;
+    const pending = prepareCodexTranscriptInput(pty);
+    await vi.advanceTimersByTimeAsync(6_000);
+    await expect(pending).resolves.toMatch(/not at an empty input box/);
   });
 
   it('keeps OSC-7501 approval blocks authoritative after the rename-only gate', async () => {
@@ -793,5 +838,85 @@ describe('Codex Turn 2+ untouched refusal recovery', () => {
     expect(h.scope.send.mock.calls.map(([event]) => event.type)).not.toContain('type_ahead_queued');
     expect(h.scope.send.mock.calls.map(([event]) => event.type)).not.toContain('queued_activation_submitted');
     expect(h.scope.acknowledgeQueuedActivation).not.toHaveBeenCalled();
+  });
+});
+
+describe('TRAE dim ghost suggestion opens the hard delivery gate', () => {
+  const suggestion = 'Push the branch and watch CI';
+  const plainComposer = fixture('traex-0.216.0-rename-left-in-composer.txt')
+    .replace(`❯ ${COMMAND}`, `❯ ${suggestion}`);
+  const dimAnsi = plainComposer.replace(
+    `❯ ${suggestion}`,
+    `❯ \x1b[2m${suggestion}\x1b[0m`,
+  );
+  const mixedAnsi = plainComposer.replace(
+    `❯ ${suggestion}`,
+    `❯ \x1b[2mPush\x1b[0m the branch and watch CI`,
+  );
+  const cursorAnsi = plainComposer.replace(
+    `❯ ${suggestion}`,
+    `❯ \x1b[7mP\x1b[27m\x1b[2mush the branch and watch CI\x1b[0m`,
+  );
+
+  function gateHarness(cellCapture: string | null) {
+    const h = inputHarness('traex', plainComposer);
+    if (cellCapture !== null) {
+      Object.assign(h.backend, { captureViewportCells: () => parseCapturedScreenRows(cellCapture) });
+    }
+    return h;
+  }
+
+  it('opens the gate for an all-dim suggestion, including the inverse cursor cell', () => {
+    expect(gateHarness(dimAnsi).scope.sessionInputBlocksDeliveryNow()).toBe(false);
+    expect(gateHarness(cursorAnsi).scope.sessionInputBlocksDeliveryNow()).toBe(false);
+  });
+
+  it('keeps the gate closed for normal-intensity or partially dim drafts', () => {
+    expect(gateHarness(plainComposer).scope.sessionInputBlocksDeliveryNow()).toBe(true);
+    expect(gateHarness(mixedAnsi).scope.sessionInputBlocksDeliveryNow()).toBe(true);
+  });
+
+  it('fails closed when the backend cannot provide viewport cells', () => {
+    expect(inputHarness('traex', plainComposer).scope.sessionInputBlocksDeliveryNow()).toBe(true);
+  });
+
+  it('limits the dim exemption to the traex cli id', () => {
+    const h = gateHarness(dimAnsi);
+    h.scope.lastInitConfig.cliId = 'codex';
+    expect(h.scope.sessionInputBlocksDeliveryNow()).toBe(true);
+  });
+
+  it('flushes the queued message through a dim ghost composer instead of holding it', async () => {
+    const h = gateHarness(dimAnsi);
+    await h.flush();
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(h.scope.pendingMessages).toHaveLength(0);
+    expect(h.backend.write).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when Tab accepts the ghost between the two helper captures (same text, dim to normal)', () => {
+    // Accepting a ghost suggestion with Tab keeps the exact text and only
+    // changes the cell style dim -> normal. The helper takes two separate
+    // backend snapshots; model the Tab landing in the gap by serving the
+    // FIRST helper capture as stale dim cells and the SECOND as fresh normal
+    // cells (the plain text is identical on both reads). Reading cells first
+    // lets the stale dim snapshot decide and wrongly opens the gate; reading
+    // plain first and cells last makes the fresh normal cells decide and hold.
+    const h = inputHarness('traex', plainComposer);
+    let captureOrder = 0;
+    const raceBackend = {
+      write: vi.fn(),
+      captureInputState: vi.fn(() => {
+        captureOrder += 1;
+        return { viewport: plainComposer, cursor: undefined };
+      }),
+      captureViewportCells: vi.fn(() => {
+        const n = captureOrder;
+        captureOrder += 1;
+        return parseCapturedScreenRows(n === 0 ? dimAnsi : plainComposer);
+      }),
+    };
+    Object.assign(h.scope, { backend: raceBackend });
+    expect(h.scope.traexDimComposerAllowsDelivery()).toBe(false);
   });
 });

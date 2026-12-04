@@ -3,7 +3,7 @@ import { handleUsageAnalyticsApi } from '../src/dashboard/usage-analytics-api.js
 import { resolveDashboardRequestGate } from '../src/dashboard/request-identity.js';
 import { UsageQueryError } from '../src/services/usage-analytics.js';
 
-const url = new URL('http://localhost/api/usage/summary?from=2026-11-10T00:00:00Z&to=2026-11-11T00:00:00Z&timeZone=Asia/Shanghai&bot=a');
+const url = new URL('http://localhost/api/usage/summary?from=2026-11-10T00:00:00Z&to=2026-11-11T00:00:00Z&timeZone=Asia/Shanghai&bot=a&cliId=codex&provider=ark-official');
 function response() { return { setHeader: vi.fn(), writeHead: vi.fn(), end: vi.fn() } as any; }
 describe('usage dashboard access', () => {
   it('does not expose host usage through anonymous public read access', async () => {
@@ -20,7 +20,7 @@ describe('usage dashboard access', () => {
     await handleUsageAnalyticsApi({ method: 'POST' } as any, res, url, { canManageHost: true, query });
     expect(query).not.toHaveBeenCalled(); expect(res.writeHead).toHaveBeenCalledWith(405, expect.anything());
     await handleUsageAnalyticsApi({ method: 'GET' } as any, res, url, { canManageHost: true, query });
-    expect(query).toHaveBeenCalledWith({ from: '2026-11-10T00:00:00Z', to: '2026-11-11T00:00:00Z', timeZone: 'Asia/Shanghai', bot: 'a' });
+    expect(query).toHaveBeenCalledWith({ from: '2026-11-10T00:00:00Z', to: '2026-11-11T00:00:00Z', timeZone: 'Asia/Shanghai', bot: 'a', cliId: 'codex', provider: 'ark-official' });
     expect(res.setHeader).toHaveBeenCalledWith('cache-control', 'no-store');
     expect(JSON.parse(res.end.mock.calls.at(-1)[0])).toEqual({ summary: { totalTokens: 123 } });
   });

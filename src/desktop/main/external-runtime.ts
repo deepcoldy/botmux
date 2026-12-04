@@ -216,6 +216,20 @@ const SHELL_PROBE_MISS_TTL_MS = 5_000;
 let shellProbeCache: { at: number; value: { bins: string[]; pathEnv?: string } } | null = null;
 
 /**
+ * Cache TTL for a shell-PATH probe result. A recovered PATH is a successful
+ * repair even when `which -a botmux` found no bin (source checkout or
+ * absolute-path owner). Keying the long TTL on bin discovery alone gave
+ * PATH-only successes the 5s miss TTL, so the Electron fleet-owner resolver's
+ * 5s state poll re-spawned the shell ladder (up to four login shells) every
+ * poll. A result with neither PATH nor bins is a real miss and stays short so
+ * a CLI installed while the app is open is discovered within one refresh.
+ * Exported as a pure seam so the policy is testable without module mocks.
+ */
+export function shellProbeCacheTtlMs(value: { bins: readonly string[]; pathEnv?: string }): number {
+  return value.bins.length || value.pathEnv ? SHELL_PROBE_HIT_TTL_MS : SHELL_PROBE_MISS_TTL_MS;
+}
+
+/**
  * Merged login+interactive shell PATH for GUI-launched processes (darwin only;
  * undefined elsewhere or when probing fails). The bundled-runtime daemon spawn
  * uses this so per-bot CLIs installed via nvm/fnm/homebrew stay findable —
@@ -236,8 +250,7 @@ function cachedShellPathWhich(
   // state between tests, so the cache only serves the production defaults.
   const cacheable = !deps.execFileSync && !deps.env;
   if (cacheable && shellProbeCache) {
-    const ttl = shellProbeCache.value.bins.length ? SHELL_PROBE_HIT_TTL_MS : SHELL_PROBE_MISS_TTL_MS;
-    if (Date.now() - shellProbeCache.at < ttl) return shellProbeCache.value;
+    if (Date.now() - shellProbeCache.at < shellProbeCacheTtlMs(shellProbeCache.value)) return shellProbeCache.value;
   }
   const value = runShellPathWhich(execFile, deps.env ?? process.env);
   if (cacheable) shellProbeCache = { at: Date.now(), value };

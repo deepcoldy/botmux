@@ -10,7 +10,8 @@ const record: FailedTurnRecord = { turnId: 'failed', userPrompt: 'Original promp
     { type: 'file', path: '/fixture/notes.txt', name: 'notes.txt' }] };
 describe('edit failed prompt', () => {
   it('keeps the frozen identity and original image when text is edited', () => {
-    const edited = editFailedPrompt(record, 'New <sender> & text', true)!;
+    const edited = editFailedPrompt({ ...record, isFollowUp: true }, 'New <sender> & text', true)!;
+    expect(edited.isFollowUp).toBe(true);
     expect(edited.content).toContain('<sender>frozen identity</sender>');
     expect(edited.content).toContain('New &lt;sender&gt; &amp; text');
     expect(edited.content).toContain('path="/fixture/photo.png"');

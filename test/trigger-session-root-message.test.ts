@@ -432,6 +432,98 @@ describe('triggerSessionTurn rootMessageId target', () => {
   });
 
   it.each([
+    ['pi', 'history'], ['traex', 'history'], ['grok', 'history'], ['codex-app', 'history'], ['codex-app', 'draft'],
+  ] as const)('queues a dashboard correction in %s (%s) and keeps the directive outside the prompt', async (cliId, mode) => {
+    const owner = 'ou_fixture_owner';
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'fixture', cliId, workingDir: '/tmp',
+      allowedUsers: [owner], ownerOpenId: owner,
+    }]))[0]!);
+    mockGetBot.mockReturnValue(undefined);
+    vi.mocked(resolveSender).mockResolvedValueOnce({ openId: owner, type: 'user' });
+    const send = vi.fn();
+    const ds = existingDs({ worker: { send } as any });
+    ds.session.cliId = cliId;
+    const request = ownerRequest();
+    request.source = { type: 'ui', connectorId: 'duty-sessions' };
+    const clue = 'Use the new reproduction steps.';
+    const draftInstruction = mode === 'draft' ? 'Return a JSON object with answer and draft.' : undefined;
+    if (draftInstruction) {
+      delete request.actor;
+      request.envelope.rawText = clue;
+    }
+    request.instruction = '@steer\n' + (draftInstruction ?? clue);
+    request.presentation = { topicMessage: null, thinking: 'hidden' };
+    request.options = { waitForFinalOutput: true, timeoutMs: 1500 };
+    const turnId = draftInstruction ? 'trg_duty_fixture' : 'trg_duty_history_fixture';
+    const result = triggerSessionTurn(request, {
+      larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+    }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false,
+      operatorMessage: draftInstruction ? clue : undefined });
+
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce(), { timeout: 1000 });
+    ds.pendingWaitPromises!.get(turnId)!.resolve('private answer');
+    await expect(result).resolves.toMatchObject({ ok: true, output: { content: 'private answer' } });
+    const payload = send.mock.calls[0]![0] as PendingCliInput;
+    expect(payload).toMatchObject({ turnId, queueAfterActiveTurn: true });
+    expect(payload.codexAppSteerable).toBeUndefined();
+    expect(payload.content).not.toContain('@steer');
+    if (draftInstruction) {
+      expect(payload.codexAppInput?.text).toBe(clue);
+      expect(payload.content).toContain(draftInstruction);
+    } else {
+      expect(payload.content).toContain('Use the operator’s correction below to continue the same task.');
+      expect(payload.content).toContain(clue);
+    }
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it('starts a duty response budget at worker start and preserves a late-final sink after timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const owner = 'ou_fixture_owner';
+      registerBot(parseBotConfigsFromText(JSON.stringify([{
+        larkAppId: APP, larkAppSecret: 'fixture', cliId: 'codex', workingDir: '/tmp',
+        allowedUsers: [owner], ownerOpenId: owner,
+      }]))[0]!);
+      mockGetBot.mockReturnValue(undefined);
+      vi.mocked(resolveSender).mockResolvedValueOnce({ openId: owner, type: 'user' });
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const request = ownerRequest();
+      request.source = { type: 'ui', connectorId: 'duty-sessions' };
+      request.instruction = 'long queued private task';
+      request.presentation = { topicMessage: null, thinking: 'hidden' };
+      request.options = { waitForFinalOutput: true, timeoutMs: 1500 };
+      const turnId = 'trg_duty_history_queued_budget';
+      const onLateFinalOutput = vi.fn();
+      const result = triggerSessionTurn(request, {
+        larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+      }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false, onLateFinalOutput });
+      await vi.waitFor(() => expect(ds.pendingWaitPromises?.get(turnId)).toBeDefined());
+      const waiter = ds.pendingWaitPromises!.get(turnId)!;
+      let settled = false;
+      void result.then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(settled).toBe(false);
+      expect(waiter.started).toBe(false);
+
+      waiter.start!();
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(result).resolves.toMatchObject({ ok: false, errorCode: 'wait_timeout' });
+      expect(ds.pendingWaitPromises!.get(turnId)).toBe(waiter);
+      expect(waiter).toMatchObject({ started: true, expired: true });
+      expect(onLateFinalOutput).not.toHaveBeenCalled();
+
+      waiter.resolve('late answer');
+      expect(onLateFinalOutput).toHaveBeenCalledWith('late answer');
+      expect(ds.pendingWaitPromises!.has(turnId)).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
     ['claude-code', 'thread', true],
     ['codex', 'chat', false],
     ['codex-app', 'thread', true],
@@ -684,6 +776,44 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(res.triggerId).toMatch(/^trg_runas_/);
       expect(ds.session.replyTargets?.[res.triggerId!]?.senderOpenId).toBe(PERSON);
       expect(mockSendMessage).not.toHaveBeenCalled();
+    });
+
+    it('keeps the verified person and the untrusted webhook event on the same turn', async () => {
+      const req = runAsRequest({ chatId: undefined, sessionId: 'sess_existing' });
+      req.envelope = { format: 'botmux.webhook.v1', sourceName: 'alerts', trusted: false, payload: { event: 'ci-red' } };
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      ds.session.cliId = 'codex-app';
+      const services = { ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true };
+      admit.mockResolvedValueOnce({ ok: false, reason: 'not_allowed' });
+      expect(await triggerSessionTurn(req, services)).toMatchObject({ ok: false, errorCode: 'run_as_not_allowed' });
+      expect(send).not.toHaveBeenCalled();
+      const res = await triggerSessionTurn(req, services);
+      expect(res.ok).toBe(true);
+      expect(admit).toHaveBeenCalledWith(CHAT, 'person@example.com');
+      const turn = send.mock.calls[0]![0] as PendingCliInput;
+      expect(turn.trustedCaller?.requestUserOpenId).toBe(PERSON);
+      expect(turn.content).toContain('ci-red');
+      const contexts = turn.codexAppInput?.additionalContext;
+      expect(contexts?.botmux_application_context).toMatchObject({ kind: 'application', value: expect.stringContaining('Check the build') });
+      expect(contexts?.botmux_application_context?.value).not.toContain('ci-red');
+      expect(contexts?.botmux_message_context).toMatchObject({ kind: 'untrusted', value: expect.stringContaining('ci-red') });
+    });
+
+    it.each(['bot', 'session'] as const)('checks the %s strict policy before redeeming signed webhook credentials', async policySource => {
+      mockGetBot.mockReturnValue({ config: { larkAppId: APP, cliId: 'codex', workingDir: '/tmp', triggerUserAuth: {
+        enabled: true, capabilities: ['bytecloud'], bytecloudExecution: policySource === 'bot' ? 'read-machine-write-actor' : 'trigger-user',
+      } } });
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      ds.session.bytecloudBrokerStrict = policySource === 'session';
+      const req = runAsRequest({ chatId: undefined, sessionId: 'sess_existing' });
+      const result = await triggerSessionTurn(req, {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookCredentialProof: 'fixture-proof',
+      });
+      expect(admit).toHaveBeenCalledWith(CHAT, 'person@example.com');
+      expect(result).toMatchObject({ ok: false, errorCode: 'webhook_tool_credential_unavailable', error: expect.stringContaining('trigger-user') });
+      expect(send).not.toHaveBeenCalled();
     });
 
     it('supports the asyncReturnSessionId mode on a new topic', async () => {

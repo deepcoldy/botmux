@@ -21,6 +21,12 @@ import { promisify } from 'node:util';
  */
 export interface DebugModelCapabilities {
   slug: string;
+  /** Human-readable label; slug remains the authoritative launch value. */
+  displayName?: string;
+  /** Retained name evidence when one launch value has conflicting labels. */
+  aliases?: string[];
+  /** False when named rows lack IDs, so name-to-ID uniqueness is unproven. */
+  nameAliasesComplete?: boolean;
   serviceTiers: string[];
   reasoningEfforts?: string[];
   /** Parsed for future default-selection UX; deliberately not sent to Dashboard clients yet. */
@@ -31,6 +37,39 @@ export interface DebugModelCapabilities {
     contextWindow: number;
     reasoningEfforts?: string[];
   }>;
+  /**
+   * Optional per-variant reasoning effort lists parsed from
+   * `business_metadata.variants` (`standard_key` / `max_key`) for structured
+   * remote runners whose models expose separate backend variants.
+   */
+  backendVariants?: {
+    standard?: { reasoningEfforts: string[] };
+    max?: { reasoningEfforts: string[] };
+  };
+}
+
+function variantEfforts(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value
+      .map(level => (typeof level === 'object' && level !== null ? (level as { effort?: unknown }).effort : level))
+      .filter(isCodexReasoningEffort)
+    : [];
+}
+
+function parseBackendVariants(metadata: unknown): DebugModelCapabilities['backendVariants'] {
+  const variants = typeof metadata === 'object' && metadata !== null
+    ? (metadata as { variants?: unknown }).variants
+    : undefined;
+  if (typeof variants !== 'object' || variants === null) return undefined;
+  const record = variants as Record<string, unknown>;
+  const out: NonNullable<DebugModelCapabilities['backendVariants']> = {};
+  if (typeof record.standard_key === 'string' && record.standard_key) {
+    out.standard = { reasoningEfforts: variantEfforts(record.standard_supported_reasoning_levels) };
+  }
+  if (typeof record.max_key === 'string' && record.max_key) {
+    out.max = { reasoningEfforts: variantEfforts(record.max_supported_reasoning_levels) };
+  }
+  return out.standard || out.max ? out : undefined;
 }
 
 export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapabilities[] {
@@ -88,12 +127,14 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
       contextVariants.push({ id, contextWindow: capacity as number,
         ...(efforts ? { reasoningEfforts: efforts } : {}) });
     }
+    const backendVariants = parseBackendVariants(record.business_metadata);
     capabilities.push({
       slug,
       serviceTiers,
       ...(contextWindow ? { contextWindow } : {}),
       ...(contextVariants.length ? { contextVariants } : {}),
       ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
+      ...(backendVariants ? { backendVariants } : {}),
       ...(isCodexReasoningEffort(record.default_reasoning_level)
         ? { defaultReasoningEffort: record.default_reasoning_level }
         : {}),

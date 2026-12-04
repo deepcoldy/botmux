@@ -1,7 +1,7 @@
 /**
  * Wiring test for the daemon-side editable-suggestion staleness guard.
  *
- * The pure helper editableSuggestionIsCurrent has its own unit tests, but those
+ * The helper editableSuggestionIsCurrentForSession has focused tests, but those
  * cannot prove that worker-pool's `prompt_suggestion` branch actually invokes
  * it. Here the real case clause is extracted from worker-pool.ts and run against
  * the real helper + real noteNextStepSuggestion state machine, so deleting the
@@ -10,13 +10,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import {
-  editableSuggestionIsCurrent,
+  editableSuggestionIsCurrentForSession,
   nextStepIdle,
   noteNextStepCard,
   noteNextStepSuggestion,
   noteNextStepTurnStarted,
   type NextStepIo,
 } from '../src/core/next-step-suggestion.js';
+import { noteReplyCardTurnStarted } from '../src/core/reply-card-turn-start.js';
 import { NEXT_STEP_ELEMENT_ID } from '../src/im/lark/next-step-card.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -65,7 +66,7 @@ function handlerFor(ds: any, io: NextStepIo) {
   const scope: Record<string, unknown> = {
     ds,
     // Real production modules: the extracted clause must resolve to these.
-    editableSuggestionIsCurrent,
+    editableSuggestionIsCurrentForSession,
     noteNextStepSuggestion,
     nextStepIo: io,
     ownsLifecycleMutation: () => true,
@@ -87,6 +88,21 @@ describe('worker-pool prompt_suggestion editable guard wiring', () => {
     expect(insert).toHaveBeenCalledTimes(1);
     const element = insert.mock.calls[0][4] as Record<string, unknown>;
     expect(element.element_id).toBe(NEXT_STEP_ELEMENT_ID);
+  });
+
+  it('uses recovery reply-card ownership while preserving the IM cursor', async () => {
+    const ds = makeDs();
+    const recoveryTurnId = 'bmx-recovery-editable-wiring';
+    ds.lastTurnTerminalTurnId = recoveryTurnId;
+    noteReplyCardTurnStarted(ds, recoveryTurnId);
+    const { io, insert } = makeIo();
+    noteNextStepCard(ds, recoveryTurnId, { kind: 'legacy', messageId: 'om_recovery_answer' }, io, 2);
+    handlerFor(ds, io)({
+      type: 'prompt_suggestion', text: '恢复后的建议', turnId: recoveryTurnId, dispatchAttempt: 2, editable: true,
+    });
+    await nextStepIdle(ds);
+    expect(ds.currentTurnId).toBe(TURN);
+    expect(insert).toHaveBeenCalledTimes(1);
   });
 
   it('drops an editable suggestion from a superseded dispatch attempt without touching the state machine', async () => {
