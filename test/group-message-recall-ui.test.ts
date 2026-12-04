@@ -100,3 +100,90 @@ describe('group recall UI', () => {
     expect(renderer.root.findAllByProps({ 'aria-label': tr('groups.recallSelectMessage', { id: 'om_stale' }) })).toHaveLength(0);
   });
 });
+
+it('returns to the selected topic’s page with freshly checked rows and an empty selection', async () => {
+  const path = '/api/groups/oc_group/messages/cli_bot?';
+  const oldRoot = { ...message('root_2'), hasThread: true };
+  const page = (rows: GroupRecallMessage[], pageToken = '') =>
+    response({ ok: true, messages: rows, hasMore: !!pageToken, pageToken });
+  fetchMock
+    .mockResolvedValueOnce(page([message('recent')], 'p2+/='))
+    .mockResolvedValueOnce(page([oldRoot], 'p3'))
+    .mockResolvedValueOnce(page([message('reply')]))
+    .mockResolvedValueOnce(page([{ ...oldRoot, canRecall: false }], 'p3'))
+    .mockResolvedValueOnce(page([message('recent')]));
+  const click = async (key: string) => {
+    const button = renderer.root.findAllByType('button').find(node => node.children.join('') === tr(key))!;
+    await act(async () => button.props.onClick());
+  };
+  await render();
+  await click('groups.recallMore');
+  await select('root_2');
+  await click('groups.recallThread');
+  await select('reply');
+  await click('groups.recallBack');
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+    path, path + 'pageToken=p2%2B%2F%3D', path + 'threadRootId=root_2', path + 'pageToken=p2%2B%2F%3D',
+  ]);
+  const root = renderer.root.findByProps({ 'aria-label': tr('groups.recallSelectMessage', { id: 'root_2' }) });
+  expect(root.props.checked).toBe(false);
+  expect(root.props.disabled).toBe(true);
+  expect(recallButton().props.disabled).toBe(true);
+  await click('groups.recallRefresh');
+  expect(fetchMock.mock.lastCall?.[0]).toBe(path);
+  expect(fetchMock.mock.calls.every(([, init]) => !init.method)).toBe(true);
+});
+
+it('keeps a removed root absent after returning and ignores its former selection even when another row has the same wording', async () => {
+  const page = (rows: GroupRecallMessage[], token?: string) => response({ ok: true, messages: rows, hasMore: !!token, pageToken: token });
+  fetchMock
+    .mockResolvedValueOnce(page([message('recent')], 'older'))
+    .mockResolvedValueOnce(page([{ ...message('old-root'), hasThread: true, preview: 'Release' }]))
+    .mockResolvedValueOnce(page([message('reply')]))
+    .mockResolvedValueOnce(page([{ ...message('other-id'), hasThread: true, preview: 'Release' }]));
+  await render();
+  const click = async (key: string) => {
+    const button = renderer.root.findAllByType('button').find(node => node.children.join('') === tr(key))!;
+    await act(async () => button.props.onClick());
+  };
+  await click('groups.recallMore');
+  await select('old-root');
+  await click('groups.recallThread');
+  await click('groups.recallBack');
+  expect(fetchMock.mock.lastCall?.[0]).toContain('pageToken=older');
+  expect(renderer.root.findAllByProps({ 'aria-label': tr('groups.recallSelectMessage', { id: 'old-root' }) })).toHaveLength(0);
+  const other = renderer.root.findByProps({ 'aria-label': tr('groups.recallSelectMessage', { id: 'other-id' }) });
+  expect(other.props.checked).toBe(false);
+  expect(recallButton().props.disabled).toBe(true);
+});
+
+it('keeps the origin page cursor across tab hide/show while the thread view stays open', async () => {
+  const path = '/api/groups/oc_group/messages/cli_bot?';
+  const root = { ...message('root_2'), hasThread: true };
+  const page = (rows: GroupRecallMessage[], pageToken = '') =>
+    response({ ok: true, messages: rows, hasMore: !!pageToken, pageToken });
+  fetchMock
+    .mockResolvedValueOnce(page([message('recent')], 'p2+/='))
+    .mockResolvedValueOnce(page([root], 'p3'))
+    .mockResolvedValueOnce(page([message('reply')]))
+    .mockResolvedValueOnce(page([message('reply')]))
+    .mockResolvedValueOnce(page([root], 'p3'));
+  await render();
+  const click = async (key: string) => {
+    const button = renderer.root.findAllByType('button').find(node => node.children.join('') === tr(key))!;
+    await act(async () => button.props.onClick());
+  };
+  await click('groups.recallMore');
+  await click('groups.recallThread');
+  // 父页面用 hidden 属性切换群管理 tab，面板不卸载，只把 active 置 false 再置回 true。
+  await act(async () => renderer.update(React.createElement(GroupMessageRecall, { ...props, active: false })));
+  await act(async () => renderer.update(React.createElement(GroupMessageRecall, { ...props, active: true })));
+  await click('groups.recallBack');
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+    path,
+    path + 'pageToken=p2%2B%2F%3D',
+    path + 'threadRootId=root_2',
+    path + 'threadRootId=root_2',
+    path + 'pageToken=p2%2B%2F%3D',
+  ]);
+});

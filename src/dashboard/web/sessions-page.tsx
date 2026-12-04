@@ -1,4 +1,5 @@
-import { useProviderRoster } from './provider-roster.js';
+import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from './image-upload.js';
+import { deploymentSupports, useProviderRoster } from './provider-roster.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
 import { isWecomSource, providerBotKey, providerOfBotKey, sessionSupports, sessionMutationPayload, sessionWriteHeaders, sessionWritesControlled } from './providers/registry.js';
 import { sessionDisplayTitle, sessionLastActivityAt, sessionSupportReason } from './sessions.js';
@@ -131,7 +132,18 @@ import {
   type UserBridgeOptimisticMessage,
 } from './session-history/UserBridgeComposer.js';
 
-type SessionRow = Record<string, any> & { sessionId: string; status: string };
+import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
+import { AssistantComposer, useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
+
+type SessionRow = Record<string, any> & {
+  sessionId: string;
+  status: string;
+  cliId?: string;
+  chatType?: string;
+  chatId?: string;
+  backendType?: string;
+  privateGuidanceAllowed?: boolean;
+};
 
 type FiltersState = SessionRowFilters;
 
@@ -402,20 +414,6 @@ type CreateSessionImage = {
   data: { dataBase64: string; previewUrl: string } | null;
 };
 type CreateSessionDraft = { content: string; images: CreateSessionImage[] };
-
-const CREATE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const CREATE_IMAGE_MAX_COUNT = 8;
-const CREATE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
-const CREATE_IMAGE_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
-
-function imageFileDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('bad_image_data'));
-    reader.onerror = () => reject(reader.error ?? new Error('image_read_failed'));
-    reader.readAsDataURL(file);
-  });
-}
 
 function createSessionImageMarker(ordinal: number): string {
   return `[${t('sessions.create.imageMarker', { n: String(ordinal) })}]`;
@@ -1293,6 +1291,7 @@ export function HistoryModal(props: {
   onClose: () => void;
   onLoadMore?: () => void;
   footer?: React.ReactNode;
+  messageAction?: (messageId?: string) => React.ReactNode;
 }): React.JSX.Element {
   const row = props.state ? store.sessions.get(props.state.sessionId) : null;
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -1390,6 +1389,7 @@ export function HistoryModal(props: {
                 hasMore={props.state.hasMore}
                 loadingMore={props.state.loadingMore}
                 onLoadMore={props.onLoadMore ? handleLoadMore : undefined}
+                messageAction={props.messageAction}
                 scrollContainerRef={bodyRef}
               />
             ) : null}
@@ -1669,6 +1669,15 @@ export function SessionDetailsDrawer(props: {
   suspendSession?: (row:any,button?:HTMLButtonElement)=>Promise<boolean>;
 }): React.JSX.Element {
   const row = props.row;
+  // A control request may settle after this drawer has been dismissed and
+  // another one opened, even for the same session.
+  const opening = useRef(0);
+  useLayoutEffect(() => () => { opening.current++; }, [row?.sessionId]);
+  async function dismissOnSuccess(operation: Promise<boolean>): Promise<void> {
+    const origin = opening.current;
+    if (await operation && opening.current === origin) props.onClose();
+  }
+
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
   const footActions = row ? drawerFootActions(row) : 'none';
@@ -1698,6 +1707,11 @@ export function SessionDetailsDrawer(props: {
           </header>
           <div className="drawer-body">
             <p><b>{t('sessions.bot')}:</b> {botDisplayName(row)} · <b>{t('sessions.cli')}:</b> {sessionCliDisplayName(row)}</p>
+            {row.entryAgent && <p><b>{t('sessions.entryAgent')}:</b>{' '}
+              {row.entryAgent.kind === 'template' ? t('entryAgent.template', { name: row.entryAgent.agentId }) : row.entryAgent.selectionKey}
+              {row.entryAgentHit && <> · {row.entryAgentHit.source === 'webhook'
+                ? row.entryAgentHit.connectorId : t('entryAgent.feishu')}{row.entryAgentHit.model && <> · {row.entryAgentHit.model}</>}</>}
+            </p>}
             <p><b>{t('sessions.location')}:</b> {sessionLocationText(row)}</p>
             {!isWecomSource(row) ? <><p><b>chatId:</b> <code>{row.chatId ?? ''}</code> <CopyButton value={row.chatId ?? ''} /></p>
             <p><b>rootMessageId:</b> <code>{row.rootMessageId ?? ''}</code> <CopyButton value={row.rootMessageId ?? ''} /></p></> : null}
@@ -1712,7 +1726,7 @@ export function SessionDetailsDrawer(props: {
                   id="resume-btn"
                   type="button"
                   className="primary drawer-btn-primary"
-                  onClick={async event => { if (await props.resumeSession(row, event.currentTarget)) props.onClose(); }}
+                  onClick={event => void dismissOnSuccess(props.resumeSession(row, event.currentTarget))}
                 >
                   {t('sessions.resume')}
                 </button>
@@ -1743,7 +1757,7 @@ export function SessionDetailsDrawer(props: {
                       id="restart-btn"
                       type="button"
                       className="drawer-btn-secondary"
-                      onClick={async event => { if (await props.restartSession(row, event.currentTarget)) props.onClose(); }}
+                      onClick={event => void dismissOnSuccess(props.restartSession(row, event.currentTarget))}
                     >
                       {t('sessions.restart')}
                     </button>
@@ -1752,7 +1766,7 @@ export function SessionDetailsDrawer(props: {
                     id="close-btn"
                     type="button"
                     className="drawer-btn-danger"
-                    onClick={async event => { if (await props.closeSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.closeSession(row, event.currentTarget))}
                   >
                     {t('sessions.close')}
                   </button> : null}
@@ -1818,7 +1832,7 @@ export function SessionDetailsDrawer(props: {
                     id="start-btn"
                     type="button"
                     role="menuitem"
-                    onClick={async event => { if (await props.startSession(row, event.currentTarget)) props.onClose(); }}
+                    onClick={event => void dismissOnSuccess(props.startSession(row, event.currentTarget))}
                   >
                     {t('sessions.create.start')}
                   </button>
@@ -2485,7 +2499,8 @@ export function useSessionCreateEntry(openCreateSession: () => Promise<void>, bl
 
 export function SessionsPage(): React.JSX.Element {
   useT();
-  const { onlyWecom, hasWecomBots } = useProviderRoster();
+  const providerRoster = useProviderRoster();
+  const { onlyWecom, hasWecomBots } = providerRoster;
   const storeRows = useStoreSelector(snapshot => [...snapshot.sessions.values()] as SessionRow[]);
   const showProviderSources = useMemo(
     () => hasWecomBots || storeRows.some(row => isWecomSource(row)),
@@ -2664,6 +2679,16 @@ export function SessionsPage(): React.JSX.Element {
     () => rows.slice(0, tableLimit).filter(row => row.status !== 'closed' && (sessionSupports(row, 'close') || sessionSupports(row, 'lock') || sessionSupports(row, 'monitorRoom'))),
     [rows, tableLimit],
   );
+  const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  const privateHistory = usePrivateHistory(assistantSession);
+  const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
+  const historyWithNotes = historyState && historyNotes.length ? {
+    ...historyState,
+    messages: [...historyState.messages, ...historyNotes].sort((a, b) => (a.createTime ?? 0) - (b.createTime ?? 0)),
+  } : historyState;
+
   const selectedRows = useMemo(
     () => [...selected]
       .map(id => rowsById.get(id))
@@ -2976,12 +3001,20 @@ export function SessionsPage(): React.JSX.Element {
   }, [openTerminalModal]);
 
   const runBulkClose = useCallback(async (): Promise<void> => {
-    const ids = [...selected].filter(id => sessionSupports(rowsById.get(id), 'close'));
+    // Snapshot the rows the user confirmed against. Mutation options for
+    // controlled platforms carry the row's controlGeneration, and the server
+    // rejects a stale generation: the request must use the generation present
+    // when the batch started, not a newer one that arrives while the confirm
+    // modal is open. Live store rows are used only for the closed/capability
+    // gates inside the worker.
+    const targets = selectedRows.filter(row => sessionSupports(row, 'close'));
+    const ids = targets.map(row => row.sessionId);
     if (ids.length === 0) return;
     if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
-    let failed = 0;
+    const confirmed = new Set<string>();
+    const snapshotById = new Map(targets.map(row => [row.sessionId, row]));
     // Counted separately: a residual is NOT a failure (the row closed) but must
     // never be folded into the silent success total.
     const residualIds: string[] = [];
@@ -2990,20 +3023,21 @@ export function SessionsPage(): React.JSX.Element {
     async function worker() {
       while (queue.length) {
         const sid = queue.shift()!;
-        const row = rowsById.get(sid);
-        if (!row || !sessionSupports(row, 'close')) continue;
         try {
-          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(row) });
-          const body = await r.json().catch(() => ({}));
-          if (!r.ok || body?.ok === false) {
-            failed += 1;
-          } else {
+          const live = store.sessions.get(sid);
+          if (!live || live.status === 'closed' || !sessionSupports(live, 'close')) continue;
+          const snapshot = snapshotById.get(sid) ?? live;
+          const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/close`, { method: 'POST', ...providerMutationOptions(snapshot) });
+          const body = await r.json().catch(() => null);
+          if (r.ok && body?.ok === true) {
+            confirmed.add(sid);
             if (body?.archiveError) archiveErrors.push(String(body.archiveError));
             const residual = parseCloseResidual(body);
             if (residual) residualIds.push(describeCloseResidual(residual));
           }
         } catch {
-          failed += 1;
+          // A transport error is not a close acknowledgement. Keep the row
+          // selected if it is still open when the user returns to the list.
         } finally {
           done += 1;
           setBulkCloseProgress({ done, total: ids.length });
@@ -3012,9 +3046,35 @@ export function SessionsPage(): React.JSX.Element {
     }
     await Promise.all(Array.from({ length: Math.min(6, ids.length) }, () => worker()));
     setBulkCloseProgress(null);
-    setSelected(new Set());
+    const batchIds = new Set(ids);
+    // Checkbox pruning is scoped to this batch's own ids: a batch row that
+    // closed, vanished or lost close capability mid-batch is no longer a
+    // retryable close target and is dropped so it cannot flip canClose=false
+    // and hide the bulk-close button for the rows that actually failed.
+    // Selections the user added while the batch was in flight are outside
+    // batchIds and must survive settlement untouched.
+    const isRetryableClose = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed' && sessionSupports(row, 'close');
+    };
+    setSelected(prev => new Set([...prev].filter(id => {
+      if (confirmed.has(id)) return false;
+      if (!batchIds.has(id)) return true;
+      return isRetryableClose(id);
+    })));
     refresh();
-    if (failed > 0) toast(`Failed: ${failed}/${ids.length}`, { kind: 'error' });
+    // The receipt covers every batch row without an explicit ok acknowledgement
+    // that still exists and is open — including a row the worker skipped because
+    // its close capability disappeared while the confirm was open. "Still
+    // retryable" (checkbox retention) and "close unconfirmed" (the receipt) are
+    // different predicates; closed or vanished rows are excluded so they never
+    // produce a false count.
+    const isUnconfirmedOpen = (id: string): boolean => {
+      const row = store.sessions.get(id);
+      return !!row && row.status !== 'closed';
+    };
+    const unconfirmed = ids.filter(id => !confirmed.has(id) && isUnconfirmedOpen(id)).length;
+    if (unconfirmed > 0) toast(t('sessions.closeBulkUnconfirmed', { count: unconfirmed, total: ids.length }), { kind: 'error' });
     if (archiveErrors.length) toast(t('sessions.codexArchiveFailed', { count: archiveErrors.length, detail: archiveErrors.join(', ') }), { kind: 'warning' });
     if (residualIds.length > 0) {
       // Fires even when nothing failed — otherwise an all-residual batch is
@@ -3024,7 +3084,7 @@ export function SessionsPage(): React.JSX.Element {
       toast(`⚠️ ${residualIds.length}/${ids.length} closed locally but left a residual `
         + `requiring manual cleanup: ${residualIds.join(', ')}`, { kind: 'warning' });
     }
-  }, [refresh, selected, rowsById]);
+  }, [refresh, selectedRows]);
 
   const runBulkLock = useCallback(async (locked: boolean): Promise<void> => {
     const targetRows = [...selected]
@@ -3231,6 +3291,7 @@ export function SessionsPage(): React.JSX.Element {
   const kanbanOnOpenTerminal = dashboardShellAllowsWebTerminal() ? takeoverSession : undefined;
 
   const wecomSelected = onlyWecom || filters.adopt === 'wecom' || providerOfBotKey(filters.bot) === 'wecom';
+  const createBlocked = wecomSelected || !deploymentSupports('createSession', providerRoster);
   const monitorAvailable = !wecomSelected || rows.some(row => sessionSupports(row, 'monitorRoom'));
   const closeCreateSession = useCallback(() => {
     createRequestRef.current += 1;
@@ -3239,7 +3300,7 @@ export function SessionsPage(): React.JSX.Element {
   }, []);
 
   const openCreateSession = useCallback(async (): Promise<void> => {
-    if (wecomSelected) return;
+    if (createBlocked) return;
     const requestId = createRequestRef.current + 1;
     createRequestRef.current = requestId;
     setCreateState({ bots: [], loading: true });
@@ -3251,9 +3312,9 @@ export function SessionsPage(): React.JSX.Element {
     } finally {
       if (createRequestRef.current === requestId) setCreateLoading(false);
     }
-  }, [wecomSelected]);
+  }, [createBlocked]);
 
-  useSessionCreateEntry(openCreateSession, wecomSelected);
+  useSessionCreateEntry(openCreateSession, createBlocked);
 
   return (
     <section className="page sessions-page">
@@ -3287,7 +3348,7 @@ export function SessionsPage(): React.JSX.Element {
               {t('sessions.monitorRoom')}
             </button>
           ) : null}
-          {ui.authed && !wecomSelected ? (
+          {ui.authed && !createBlocked ? (
             <CreateActionButton
               className="page-primary-action create-session-btn"
               disabled={createLoading}
@@ -3347,7 +3408,12 @@ export function SessionsPage(): React.JSX.Element {
         </div>
       ) : null}
       <BulkBar
-        canClose={selectedRows.every(row=>sessionSupports(row,'close'))}
+        // The close action operates on the closeable subset (runBulkClose
+        // filters selectedRows by capability), so the button stays available
+        // whenever at least one selected row can close — a preserved
+        // out-of-batch selection that cannot close must not hide the action
+        // and strand a retained failed row's retry (review 6160329546).
+        canClose={selectedRows.some(row=>sessionSupports(row,'close'))}
         canLock={selectedRows.every(row=>sessionSupports(row,'lock'))}
         canMonitor={selectedRows.every(row=>sessionSupports(row,'monitorRoom'))}
         selectedCount={selected.size}
@@ -3445,10 +3511,25 @@ export function SessionsPage(): React.JSX.Element {
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
-        state={historyState}
+        state={historyWithNotes}
+        messageAction={id => {
+          const { view, sending, request } = privateHistory;
+          const turn = view?.turns.find(t => t.history && t.id === id);
+          if (!view || !turn) return null;
+          const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
+          if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
+          return <button className="fh-private-publish" type="button"
+            disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
+              if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
+                await refreshHistoryModal(assistantSession);
+              }
+            }}>发到{target}</button>;
+        }}
         onClose={closeHistoryModal}
         onLoadMore={loadMoreSessionHistory}
-        footer={historyState ? (
+        footer={historyState ? (<>
+          {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
+          {assistantSession && historyRow?.status !== 'closed' && <AssistantComposer key={assistantSession} history={privateHistory} />}
           <UserBridgeComposer
             sessionId={historyState.sessionId}
             open={!!historyState}
@@ -3456,7 +3537,7 @@ export function SessionsPage(): React.JSX.Element {
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}
             onRefreshHistory={() => refreshHistoryModal(historyState.sessionId)}
           />
-        ) : undefined}
+        </>) : undefined}
       />
       {createDialogEl ? createPortal(
         <CreateSessionDialog

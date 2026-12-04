@@ -3,7 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleOwner, ScheduleReasoningEffort } from '../services/schedule-store.js';
-import { removeSchedulePrecondition } from '../services/schedule-precondition-store.js';
+import {
+  rebindSchedulePreconditionForRuntimeRoot,
+  removeSchedulePrecondition,
+  repairAuthoritativeTaskRootPreconditionBinding,
+  resolveSchedulePrecondition,
+  proveSchedulePreconditionRootRollback,
+  SchedulePreconditionStoreError,
+} from '../services/schedule-precondition-store.js';
 import { checkTaskCalendar, manualCalendarCheck, normalizeCalendarBinding, normalizeCalendarDayType } from '../services/work-calendar.js';
 import { appendScheduleRunLog, queryScheduleRunLogs, removeScheduleRunLogs } from '../services/schedule-run-log-store.js';
 import type { ScheduleRunTargetResult } from '../services/schedule-run-log-store.js';
@@ -41,7 +48,10 @@ import {
   untilDoneResumeNextRunAt,
   type UntilDoneConfigInput,
 } from '../services/schedule-until-done.js';
-import type { ScheduleAuthorityStore } from '../services/schedule-authority-store.js';
+import type {
+  ScheduleAuthorityStore,
+  ScheduleRuntimeRootTransitionReason,
+} from '../services/schedule-authority-store.js';
 import type { CommitDelegatedScheduleResult, DelegatedScheduleControl } from '../services/schedule-authority-store.js';
 import { assertScheduleTopicTitleTemplateValid } from './schedule-topic-title.js';
 import { isManualScheduleRun, parseScheduledTurnId } from './scheduled-turn-provenance.js';
@@ -323,6 +333,238 @@ export function updateRuntimeTaskState(
   return !!mutateRuntimeTask(id, task => ({ ...task, ...updates }), appId);
 }
 
+export type RuntimeTaskRootBindReason = ScheduleRuntimeRootTransitionReason;
+
+/** Replay one exact host-written root transition. The authority COMMIT and the
+ * pending intent are atomic; this second step finishes the sidecar and clears
+ * the intent only after the protected record is current (or already was when a
+ * crash happened between sidecar fsync and intent cleanup). */
+export function recoverRuntimeTaskRootBinding(task: ScheduledTask, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId ?? task.larkAppId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, task.id);
+  if (!pending) return false;
+
+  const preconditionAppId = pending.afterTask.larkAppId ?? effectiveAppId;
+  let alreadyBound = false;
+  try {
+    const resolved = resolveSchedulePrecondition(pending.afterTask, preconditionAppId);
+    alreadyBound = pending.transition.preconditionRef
+      ? resolved.kind === 'configured'
+      : resolved.kind === 'none';
+  } catch (error) {
+    if (!(error instanceof SchedulePreconditionStoreError) || error.code !== 'canonical_input_mismatch') {
+      throw error;
+    }
+  }
+  if (!alreadyBound) {
+    if (!pending.transition.preconditionRef) {
+      throw new Error('schedule_runtime_root_transition_precondition_missing');
+    }
+    rebindSchedulePreconditionForRuntimeRoot(pending.beforeTask, pending.afterTask, preconditionAppId);
+  }
+  if (pending.transition.awaitSession) {
+    if (pending.transition.state === 'pending') {
+      authorityStore.markRuntimeRootTransitionAwaitingSession(
+        effectiveAppId,
+        task.id,
+        pending.transition.afterCanonicalInputHash,
+      );
+      return true;
+    }
+    // The sidecar is ready, but the published fresh root must remain pinned
+    // until a real session owns it. Returning false means no NEW recovery was
+    // needed; callers must still honor getRuntimeTaskRootAwaitingSession.
+    return false;
+  }
+  authorityStore.completeRuntimeRootTransition(
+    effectiveAppId,
+    task.id,
+    pending.transition.afterCanonicalInputHash,
+  );
+  return true;
+}
+
+/** A published followActive fresh root remains forced until a session accepts
+ * its first dispatch. This is what prevents a recovered fire with no OPEN
+ * session from resolving as "fresh" a second time. */
+export function getRuntimeTaskRootAwaitingSession(id: string, appId?: string): string | undefined {
+  if (authorityUnavailable || !authorityStore) return;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id);
+  return pending?.transition.awaitSession ? pending.transition.afterRootMessageId : undefined;
+}
+
+export function hasRuntimeTaskRootAwaitingSession(id: string, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  return authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id)?.transition.awaitSession === true;
+}
+
+/** Complete the session half of a fresh-root transition. The caller invokes
+ * this only after a worker accepted the turn; failure is safe to retry on a
+ * later fire because the awaiting intent still pins the same root. */
+export function completeRuntimeTaskRootSession(id: string, rootMessageId: string, appId?: string): boolean {
+  if (authorityUnavailable || !authorityStore) return false;
+  const effectiveAppId = authorityAppId(appId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return false;
+  const pending = authorityStore.getPendingRuntimeRootTransition(effectiveAppId, id);
+  if (!pending?.transition.awaitSession) return false;
+  if (pending.transition.afterRootMessageId !== rootMessageId) {
+    throw new Error('schedule_runtime_root_session_root_mismatch');
+  }
+  authorityStore.completeRuntimeRootSession(effectiveAppId, id, pending.transition.afterCanonicalInputHash);
+  return true;
+}
+
+/** Trusted recovery for a first-JSON-enrollment mismatch. Do not move the
+ * sidecar forward to the imported root. Instead, roll the authority root back
+ * to the exact prior value proved by its protected record, then re-resolve. */
+export function rollbackJsonImportedTaskRootFromPrecondition(
+  task: ScheduledTask,
+  appId?: string,
+): ScheduledTask | undefined {
+  if (authorityUnavailable || !authorityStore) return;
+  const effectiveAppId = authorityAppId(appId ?? task.larkAppId);
+  if (!effectiveAppId || !authorityStore.isInitialized(effectiveAppId)) return;
+  const record = authorityStore.getRecord(effectiveAppId, task.id);
+  if (!record || record.state === 'revoked' || record.runtimeRootRepairProvenance !== 'json-import') return;
+  const proof = proveSchedulePreconditionRootRollback(record.task, effectiveAppId);
+  if (!proof) return;
+
+  const updated = mutateRuntimeTask(task.id, current => (
+    current.rootMessageId === record.task.rootMessageId
+      ? { ...current, rootMessageId: proof.rootMessageId }
+      : undefined
+  ), effectiveAppId);
+  if (!updated || updated.rootMessageId !== proof.rootMessageId) return;
+  // The proof was read under the sidecar lock; verify once more after the
+  // authority CAS so a concurrent protected-record transition cannot be
+  // mistaken for a successful recovery.
+  resolveSchedulePrecondition(updated, updated.larkAppId ?? effectiveAppId);
+  dashboardEventBus.publish({
+    type: 'schedule.updated',
+    body: { id: task.id, patch: { rootMessageId: updated.rootMessageId ?? null } },
+  });
+  return updated;
+}
+
+/**
+ * Host-trusted runtime `rootMessageId` writeback (dedicated per-task topic
+ * first-fire materialization or `followActive` landing-point update).
+ *
+ * With the daemon authority, the root update and a before/after-hash transition
+ * intent commit atomically. Sidecar failure leaves BOTH the published root and
+ * its pending intent in place, so the current/next fire fails closed and can
+ * replay the exact transition without posting a replacement topic seed.
+ */
+export function bindRuntimeTaskRootMessageId(
+  id: string,
+  rootMessageId: string,
+  appId?: string,
+  reason: RuntimeTaskRootBindReason = 'task-materialize',
+  options: { awaitSession?: boolean } = {},
+): boolean {
+  assertScheduleAuthorityAvailable();
+  const normalizedRoot = rootMessageId.trim();
+  if (!normalizedRoot) throw new Error('invalid_runtime_root_message_id');
+
+  const effectiveAppId = authorityAppId(appId);
+  let capturedBefore: ScheduledTask | undefined;
+  let changed = false;
+  const mutate = (current: ScheduledTask): ScheduledTask | undefined => {
+    capturedBefore = structuredClone(current);
+    if (reason === 'task-materialize') {
+      if (current.executionPosition !== 'task') return undefined;
+      if (current.rootMessageId?.trim()) return undefined;
+    } else {
+      if (current.followActive !== true) return undefined;
+      if (current.executionPosition !== undefined && current.executionPosition !== 'topic') return undefined;
+      if (current.rootMessageId === normalizedRoot) return undefined;
+    }
+    changed = true;
+    return { ...current, rootMessageId: normalizedRoot };
+  };
+
+  if (authorityStore && effectiveAppId && authorityStore.isInitialized(effectiveAppId)) {
+    const updated = authorityStore.updateTask(effectiveAppId, id, mutate, {
+      reason,
+      afterRoot: normalizedRoot,
+      awaitSession: options.awaitSession,
+    });
+    if (!updated) return false;
+    project(updated);
+    // Also completes a pending intent when this call was a no-op because the
+    // authority root had already committed before an earlier failure.
+    recoverRuntimeTaskRootBinding(updated, effectiveAppId);
+    return true;
+  }
+
+  // Standalone legacy callers have no host SQLite in which to persist an
+  // intent. Keep the original rollback semantics; daemon runtime paths above
+  // never use this compatibility branch.
+  const updated = mutateRuntimeTask(id, mutate, appId);
+  if (!updated || !capturedBefore) return false;
+  if (!changed) return true;
+
+  const preconditionAppId = updated.larkAppId ?? effectiveAppId;
+  if (preconditionAppId || updated.preconditionRef !== undefined) {
+    try {
+      rebindSchedulePreconditionForRuntimeRoot(capturedBefore, updated, preconditionAppId ?? '');
+    } catch (error) {
+      try {
+        mutateRuntimeTask(id, current => (
+          current.rootMessageId === normalizedRoot
+            ? { ...current, rootMessageId: capturedBefore!.rootMessageId }
+            : undefined
+        ), appId);
+      } catch (rollbackError) {
+        logger.error(
+          `[schedule-precondition] task-root rollback failed for task ${id}: `
+          + `${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+        );
+      }
+      throw error;
+    }
+  }
+  return true;
+}
+
+/** Recover exact pending transitions first. Only rows that were already
+ * authoritative when this migration shipped retain the legacy prior-hash
+ * repair; first-JSON-enrollment rows never gain that privilege on reboot. */
+export function repairAuthoritativePreconditionBindings(
+  appId: string,
+  tasks: readonly ScheduledTask[],
+): number {
+  let repaired = 0;
+  for (const task of tasks) {
+    try {
+      const recovered = recoverRuntimeTaskRootBinding(task, appId);
+      const record = authorityStore?.getRecord(appId, task.id);
+      const legacyRepaired = record && record.state !== 'revoked'
+        && record.runtimeRootRepairProvenance !== 'json-import'
+        ? repairAuthoritativeTaskRootPreconditionBinding(task, appId)
+        : false;
+      if (recovered || legacyRepaired) {
+        repaired += 1;
+        logger.info(
+          `[schedule-precondition] ${recovered ? 'replayed pending' : 'repaired legacy'} runtime root binding for task ${task.id}`,
+        );
+      }
+    } catch (error) {
+      logger.warn(
+        `[schedule-precondition] skipped repair for task ${task.id}: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  return repaired;
+}
+
 export function rollbackUnpublishedRuntimeTask(id: string, appId: string, expectedPreconditionRef?: string): boolean {
   assertScheduleAuthorityAvailable();
   // Creation may commit authority even when its JSON projection fails. Match
@@ -510,6 +752,32 @@ export type ScheduleFailureAlert = (task: ScheduledTask, consecutiveFailures: nu
 let failureAlert: ScheduleFailureAlert | null = null;
 export function setScheduleFailureAlert(cb: ScheduleFailureAlert | null): void {
   failureAlert = cb;
+}
+
+/**
+ * Whether a turn of this task is still inside a model session (accepted by a
+ * live worker, not yet at its terminal). A run is settled here once its
+ * dispatch returns, which for a live session is about two seconds after the
+ * prompt was handed to the worker queue — the model may not have started it.
+ * Message triggers ask this as well, so a burst waits in the task's single
+ * queue slot instead of stacking prompts in the session (a paused task's
+ * run-once permit follows the newest run, so an older stacked prompt would be
+ * refused at its write and never reach the model).
+ */
+export type ScheduledTurnOpenProbe = (task: ScheduledTask) => boolean;
+let turnOpenProbe: ScheduledTurnOpenProbe | null = null;
+export function setScheduledTurnOpenProbe(cb: ScheduledTurnOpenProbe | null): void {
+  turnOpenProbe = cb;
+}
+
+function taskTurnStillOpen(task: ScheduledTask): boolean {
+  if (!turnOpenProbe) return false;
+  try {
+    return turnOpenProbe(task);
+  } catch (err) {
+    logger.warn(`[scheduler] Turn-open check failed for ${task.id}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
 }
 
 export type ParkedRunCancellationHandler = (task: ScheduledTask, runId: string) => void;
@@ -2092,15 +2360,24 @@ async function tick(): Promise<void> {
 
   for (const task of tasks) {
     if (!taskBelongsToThisDaemon(task)) continue;
-    // A message that arrived while a run was in flight fires once that run's
-    // dispatch has settled (see fireTaskByMessage). The timed occurrence below
-    // then waits for this run, exactly as it waits for any running run.
+    // A message that arrived while a run was in flight fires once that run has
+    // settled and its turn has left the model session (see fireTaskByMessage).
+    // The timed occurrence below then waits for this run, exactly as it waits
+    // for any running run.
     const queuedMessage = task.messageTriggerState?.pending;
     if (queuedMessage && task.messageTrigger && task.lastStatus !== 'running' && !task.deferredRun) {
-      fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
-        chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
-        drainPending: true }, task.larkAppId);
-      continue;
+      if (!taskTurnStillOpen(task)) {
+        fireTaskByMessage(task.id, { messageId: queuedMessage.messageId, senderId: queuedMessage.senderId,
+          chatId: queuedMessage.chatId, content: queuedMessage.content, attachments: queuedMessage.attachments,
+          drainPending: true }, task.larkAppId);
+        continue;
+      }
+      // Keep the first due timed occurrence on its existing schedule, but do
+      // not let an unbounded succession of later runs overtake the waiting
+      // message. lastRunAt predates pending.at until one such run has claimed.
+      const pendingAt = Date.parse(queuedMessage.at);
+      const lastRunAt = Date.parse(task.lastRunAt ?? '');
+      if (Number.isFinite(pendingAt) && Number.isFinite(lastRunAt) && lastRunAt >= pendingAt) continue;
     }
     // A parked run is retried on its own clock, independently of enabled /
     // nextRunAt: the occurrence was already consumed and must settle exactly
@@ -3201,8 +3478,10 @@ export function setMessageTrigger(
  * core/schedule-message-trigger.ts). Same claim as runNow — a paused task runs
  * once under a host-issued manual authorization and stays paused — with three
  * differences: the hourly limit / dedupe / one-slot queue are decided in the
- * same authority write as the claim; a run already in flight queues the
- * message instead of failing; and `nextRunAt` is left alone, so a message never
+ * same authority write as the claim; a run already in flight — including one
+ * whose dispatch settled while its turn is still queued or running in the
+ * model session (setScheduledTurnOpenProbe) — queues the message instead of
+ * failing; and `nextRunAt` is left alone, so a message never
  * moves the task's timed occurrence. Tasks whose settlement would consume or
  * re-plan the timed lifecycle (one-shot, finite repeat, until-done) cannot
  * carry a trigger and are refused here too (messageTriggerLifecycleConflict).
@@ -3233,6 +3512,8 @@ export function fireTaskByMessage(
   let decision: ReturnType<typeof decideMessageTrigger> | undefined;
   let ineligible: string | undefined;
   const effectiveAppId = authorityAppId(appId) ?? task.larkAppId ?? appId ?? '';
+  // Read outside the write: it looks at live sessions, not at the task row.
+  const turnOpen = taskTurnStillOpen(task);
   const claimed = mutateRuntimeTask(id, current => {
     if (!current.messageTrigger) return undefined;
     let state = current.messageTriggerState;
@@ -3254,7 +3535,7 @@ export function fireTaskByMessage(
     );
     if (ineligible) return input.drainPending ? { ...current, messageTriggerState: state } : undefined;
     const closingRetryAt = current.untilDone?.status === 'open' ? current.untilDone.finalRetryAt : undefined;
-    const running = current.lastStatus === 'running' || !!current.deferredRun
+    const running = current.lastStatus === 'running' || !!current.deferredRun || turnOpen
       || (!!closingRetryAt && Date.now() < Date.parse(closingRetryAt));
     // A queued message stays queued while the task is still busy.
     if (input.drainPending && running) return undefined;

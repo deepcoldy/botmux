@@ -1,8 +1,24 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { loadShardTimings, planShards } from './duration-shards.mjs';
+
+// The TypeScript compiler API is needed only by the AST batch classifier. It is
+// loaded lazily (via CJS require from this module's URL) so that dependency-free
+// consumers of this module keep working without node_modules: the CI timing-merge
+// gate runs `node scripts/merge-bun-test-timings.mjs` on a checkout with
+// setup-node but NO package install, and that script only uses bunSuiteHash /
+// writeBunTimingReport. A top-level `import ts from 'typescript'` made that
+// aggregator fail with ERR_MODULE_NOT_FOUND (run 46863088367, job 143459883988).
+// Classification itself runs in the bun shard jobs and under vitest, where the
+// frozen install provides typescript.
+const requireFromHere = createRequire(import.meta.url);
+let typescriptModule;
+function loadTypeScript() {
+  return (typescriptModule ??= requireFromHere('typescript'));
+}
 
 export const BUN_SHARD_TIMINGS_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'test', 'bun-shard-timings.json');
 
@@ -114,6 +130,182 @@ export function selectBunTargetFiles(allRunnable, requestedFiles) {
   selected.sort();
   skipped.sort();
   return { selected, skipped };
+}
+
+/**
+ * Additional files that must retain a process boundary even when their source
+ * does not expose a recognisable global mutation. Keep this list small and add a
+ * reason beside every entry; the batch runner fails closed when it discovers a
+ * batch-only failure, rather than silently treating isolated retries as green.
+ */
+export const BUN_ISOLATED_FILES = new Set([
+  // IPC capability/HMAC aperture assertions depend on process-global auth
+  // state; a sibling in the shared batch mutates it (CI run 46794515062
+  // shard 1 + local repro: 200→403 and 4→0 in-batch, green in isolation).
+  'test/vc-meeting-summary-share-ipc.test.ts',
+  // Assistant-mode sandbox proof/session isolation spawns real CLI/daemon
+  // processes and needs clean per-process proof state (batch-only in CI
+  // shard 1; the cross-session borrow assertion fails only in the batch).
+  'test/assistant-cli-session-lookup.test.ts',
+  // v2 plugin + v1 CLI turn-idle version skew spawns real plugin/CLI
+  // processes with lifecycle/afterEach ordering disturbed by batch siblings.
+  'test/turn-idle-version-skew.test.ts',
+  // Redirect whitelist recovery budget/timing test shares process-global
+  // timer/state with batch siblings (R6 run 46811323529 shard 1 batch-only).
+  'test/setup-redirect-recovery.test.ts',
+  // Media relay/outbox serialization spawns relay/media processes and stages
+  // bytes via shared outbox state; the --images/--files assertion fails only
+  // in the shared batch (R6 shard 1).
+  'test/sandbox-relay-media.test.ts',
+  // Riff host boundary tests drive the real card-patch CLI / host send path
+  // and a host-tools IPC endpoint (ECONNREFUSED / session-count drift under
+  // batch co-process interference; R6 shard 2).
+  'test/riff-host-tools.test.ts',
+  // Managed-spawn process-tree cleanup spawns a detached installer whose PID
+  // is read from a marker file; under shared-batch co-process interference a
+  // sibling's leaked child_process/fs mock makes the marker read back 0
+  // (expected > 1 at test/dashboard-managed-spawn-process-tree.test.ts:35;
+  // CI run 47078598379 shard 1 batch-only, isolated retry passed).
+  'test/dashboard-managed-spawn-process-tree.test.ts',
+  // Dispatch binding continuation drives the real `botmux dispatch` CLI in
+  // spawned Bun/Node children against per-case loopback stand-in servers on
+  // fixed ports and resolves the caller session through the pid-marker
+  // ancestor walk. In a shared `bun test` batch the recorded request log
+  // picked up phantom root-path requests and the apply assertion failed
+  // batch-only; every one-file-per-process retry passed. Keep its process
+  // boundary like the other real-CLI subprocess suites above.
+  'test/dispatch-continue-binding-cli.test.ts',
+  // Root-help/send argv suites spawn many real CLI processes with held-open
+  // socket stdin. In the 2026-12-05 scoped-token five-file batch, the bad --as
+  // case hit the 180s timeout only alongside token-store siblings; every file
+  // passed its isolated retry. Keep the process-spawn suite out of shared batches.
+  'test/cli-root-help.test.ts',
+]);
+
+const GLOBAL_ROOTS = new Set([
+  'globalThis', 'global', 'process', 'Bun', 'Date', 'Math', 'console',
+  'window', 'document', 'navigator', 'location', 'fetch', 'crypto',
+  'setTimeout', 'setInterval', 'setImmediate', 'clearTimeout', 'clearInterval',
+  'clearImmediate', 'queueMicrotask',
+]);
+const MUTATING_CALL_NAMES = new Set([
+  // Module mocks and spies can outlive the file that installed them. Restricting
+  // this to vi.spyOn would miss aliases and other test runners; any object's
+  // same-named call is therefore conservatively treated as stateful.
+  'mock', 'doMock', 'unmock', 'doUnmock', 'resetModules', 'spyOn',
+  'useFakeTimers', 'setSystemTime', 'stubGlobal', 'stubEnv',
+  'unstubAllGlobals', 'unstubAllEnvs', 'eval',
+]);
+const PROCESS_MUTATING_CALLS = new Set([
+  'chdir', 'umask', 'setuid', 'setgid', 'seteuid', 'setegid',
+  'setUncaughtExceptionCaptureCallback', 'on', 'once', 'addListener',
+  'prependListener', 'prependOnceListener',
+]);
+const GLOBAL_OBJECT_MUTATORS = new Set(['assign', 'defineProperty', 'defineProperties', 'set']);
+
+function unwrapExpression(node) {
+  const ts = loadTypeScript();
+  let current = node;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current)
+    || ts.isNonNullExpression(current) || ts.isTypeAssertionExpression(current)
+    || ts.isSatisfiesExpression(current)) current = current.expression;
+  return current;
+}
+
+/** Return a stable property path without matching comments or string contents. */
+function accessPath(node) {
+  const ts = loadTypeScript();
+  const expression = unwrapExpression(node);
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) {
+    const parent = accessPath(expression.expression);
+    return parent ? `${parent}.${expression.name.text}` : undefined;
+  }
+  if (ts.isElementAccessExpression(expression)) {
+    const parent = accessPath(expression.expression);
+    if (!parent) return undefined;
+    // Computed keys still mutate the same root (notably process.env[KEY]).
+    // Preserve literal keys for call matching; use a wildcard otherwise so root
+    // extraction remains available to assignment/delete classification.
+    return ts.isStringLiteralLike(expression.argumentExpression)
+      ? `${parent}.${expression.argumentExpression.text}`
+      : `${parent}.*`;
+  }
+  return undefined;
+}
+
+function rootOf(path) {
+  return path?.split('.', 1)[0];
+}
+
+/**
+ * Conservative batch eligibility. This is deliberately an AST walk, not a
+ * regular expression: classifier tests carry examples as strings, and comments
+ * describing vi.mock or process.chdir must not change which files execute.
+ * Unknown syntax is left to Bun itself; recognised process/global mutations
+ * always choose the pre-existing one-file-per-process path.
+ */
+export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_FILES) {
+  const reasons = [];
+  if (/\.integration\.(?:test|spec)\.ts$/.test(file)) reasons.push('integration filename');
+  if (isolatedFiles.has(file)) reasons.push('BUN_ISOLATED_FILES');
+
+  const ts = loadTypeScript();
+  const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const calls = new Set();
+  let globalWrite = false;
+  let importsWorkerHarness = false;
+  const visit = node => {
+    // The worker-function harness spawns real workers/daemons and holds
+    // module-level seam state; co-batching its consumers shares that module
+    // graph and produced random "diagnoseBackendSubmitFailure is undefined"
+    // corruption that polluted sibling tests (CI run 46824500105). Every
+    // consumer therefore keeps its own process boundary.
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)
+      && node.moduleSpecifier.text.includes('worker-function-harness')) {
+      importsWorkerHarness = true;
+    }
+    if (ts.isCallExpression(node)) {
+      const path = accessPath(node.expression);
+      const parts = path?.split('.') ?? [];
+      const name = parts.at(-1);
+      if (path && (MUTATING_CALL_NAMES.has(name)
+        || path.endsWith('mock.module') || path === 'expect.extend'
+        || (rootOf(path) === 'process' && PROCESS_MUTATING_CALLS.has(name)))) {
+        calls.add(`${path}()`);
+      }
+      if ((path === 'Object.assign' || path === 'Object.defineProperty'
+        || path === 'Object.defineProperties' || path === 'Reflect.set')
+        && GLOBAL_OBJECT_MUTATORS.has(name) && node.arguments.length > 0
+        && GLOBAL_ROOTS.has(rootOf(accessPath(node.arguments[0])))) {
+        globalWrite = true;
+      }
+    }
+    if (ts.isBinaryExpression(node)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      && GLOBAL_ROOTS.has(rootOf(accessPath(node.left)))) {
+      globalWrite = true;
+    }
+    if (ts.isDeleteExpression(node) && GLOBAL_ROOTS.has(rootOf(accessPath(node.expression)))) {
+      globalWrite = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  reasons.push(...[...calls].sort().map(call => `stateful call ${call}`));
+  if (globalWrite) reasons.push('global/process write');
+  if (importsWorkerHarness) reasons.push('imports worker-function-harness (process-spawning harness needs its own process)');
+  return { file, batchable: reasons.length === 0, reasons };
+}
+
+export function partitionBunTestFiles(files, readSource = file => readFileSync(file, 'utf8')) {
+  const examined = files.map(file => classifyBunTestFile(file, readSource(file)));
+  return {
+    examined,
+    batchable: examined.filter(result => result.batchable).map(result => result.file),
+    isolated: examined.filter(result => !result.batchable).map(result => result.file),
+  };
 }
 
 /**

@@ -37,6 +37,18 @@ describe('Codex App clean-input protocol mapping', () => {
     expect(result.params.input).toEqual([{ type: 'text', text: 'answer', text_elements: [] }]);
     expect(result.params).not.toHaveProperty('steerTargetTurnId');
   });
+  it('provides a host-bound private destination even on a resumed legacy-input session', () => {
+    const options = { threadId: 'old', cwd: '/repo', legacyContent: 'where does this go?',
+      codexVersion: parseCodexVersion('codex-cli 0.173.0-alpha.4.1') };
+    const priv = buildCodexAppTurnStartParams({ ...options, replyTurnId: 'trg_duty_history_1' });
+    expect(priv.params.additionalContext?.botmux_delivery?.kind).toBe('application');
+    expect(priv.params.input[0].text).toBe(options.legacyContent);
+    // App-server emits changed application context on each follow-up.
+    const next = buildCodexAppTurnStartParams({ ...options, replyTurnId: 'trg_duty_history_2' });
+    expect(next.params.additionalContext).not.toEqual(priv.params.additionalContext);
+    expect(buildCodexAppTurnStartParams({ ...options, replyTurnId: 'om_1' }).params.additionalContext).toBeUndefined();
+  });
+
   it('parses standard and prerelease Codex version banners', () => {
     expect(parseCodexVersion('codex-cli 0.144.1\n')).toEqual({ major: 0, minor: 144, patch: 1 });
     expect(parseCodexVersion('codex-cli 0.136.0-beta.1')).toEqual({ major: 0, minor: 136, patch: 0 });

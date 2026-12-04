@@ -11,6 +11,7 @@ import {
   readSync,
   realpathSync,
 } from 'node:fs';
+import { PROTECTED_SESSION_TOOL_READ_ENV, type ProtectedSessionToolReadAuthority } from './protected-session-tool-read.js';
 import { attachmentsRoot } from '../core/attachment-path.js';
 import { basename, relative, sep } from 'node:path';
 import {
@@ -62,6 +63,7 @@ export interface RemoteRunnerSessionToolHostContext {
   maxAttachmentBytes?: number;
   /** Defaults to `inline` (base64 inside the result line). */
   attachmentTransfer?: RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'];
+  protectedRead?: ProtectedSessionToolReadAuthority;
 }
 
 function fileSha256(path: string, expected: { dev: number; ino: number }): string {
@@ -263,7 +265,7 @@ export function quotedAttachments(
     const path = typeof item.path === 'string' ? item.path : '';
     const name = typeof item.name === 'string' ? basename(item.name).slice(0, 255) : '';
     const type = item.type;
-    if (!path || !name || (type !== 'image' && type !== 'file')) {
+    if (!path || !name || (type !== 'image' && type !== 'file' && type !== 'video')) {
       throw new Error('quoted returned an invalid attachment');
     }
     const info = lstatSync(path);
@@ -290,7 +292,8 @@ export function quotedAttachments(
     const base = {
       placeholder,
       name,
-      type,
+      // Send video bytes as a file for existing runners; the quoted message keeps its video type.
+      type: type === 'video' ? 'file' : type,
       ...(typeof item.mimeType === 'string' && item.mimeType.length <= 256
         ? { mimeType: item.mimeType }
         : {}),
@@ -339,6 +342,14 @@ export async function runRemoteRunnerSessionTool(
   env.BOTMUX_SESSION_ID = context.sessionId;
   env.BOTMUX_TURN_ID = context.turnId;
   env.BOTMUX_CHAT_ID = context.chatId;
+  if (context.protectedRead) {
+    env[PROTECTED_SESSION_TOOL_READ_ENV.enabled] = '1';
+    env[PROTECTED_SESSION_TOOL_READ_ENV.callerOpenId] = context.protectedRead.callerOpenId;
+    env[PROTECTED_SESSION_TOOL_READ_ENV.userUnionId] = context.protectedRead.userUnionId;
+    env[PROTECTED_SESSION_TOOL_READ_ENV.credential] = context.protectedRead.credential;
+    env[PROTECTED_SESSION_TOOL_READ_ENV.channelId] = context.protectedRead.channelId;
+    env[PROTECTED_SESSION_TOOL_READ_ENV.capability] = context.protectedRead.capability;
+  }
   if (context.controllerOpenId) {
     env.BOTMUX_REMOTE_RUNNER_CONTROLLER_OPEN_ID = context.controllerOpenId;
   } else {

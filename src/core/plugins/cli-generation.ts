@@ -10,6 +10,7 @@ import { removeSessionSkillRuntime } from '../skills/snapshot.js';
 import {
   formatUnavailableSkillDiagnostic,
   formatUnavailableSkillsUserWarning,
+  mergeRedactionCandidates,
   mergeUnavailableSkills,
   type UnavailableSkillEntry,
 } from '../skills/source-health.js';
@@ -132,6 +133,10 @@ export function prepareCliPluginGeneration(opts: {
         ...effectiveManifest,
         prioritySkills: remainingSkills,
         diagnostics: [...effectiveManifest.diagnostics, ...extraDiagnostics],
+        redactionCandidates: mergeRedactionCandidates(
+          effectiveManifest.redactionCandidates,
+          delivery.skippedSkills.map(entry => entry.sourcePath),
+        ),
       };
       if (remainingSkills.length > 0) {
         writeSessionSkillManifest(effectiveManifest);

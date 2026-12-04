@@ -125,10 +125,10 @@ describe('prepared native confirmation & entry publication lifecycle', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function draft(visibility: 'thread' | 'private' = 'thread') {
-    mocks.bot.config.oncallGroup.formDisplay = visibility === 'thread' ? 'thread_card' : 'private_card';
+  function draft() {
+    mocks.bot.config.oncallGroup.formDisplay = 'thread_card';
     return new OncallFormStore(dir).open({
-      appId: 'app', ownerOpenId: 'ou_owner', source, visibility,
+      appId: 'app', ownerOpenId: 'ou_owner', source, visibility: 'thread',
       choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2', description: 'synthetic question',
       targetFingerprint: JSON.stringify(loadOncallGroupTarget(dir, 'app')), messageId: 'om_form',
     });
@@ -246,51 +246,19 @@ describe('prepared native confirmation & entry publication lifecycle', () => {
       expect(mocks.reply).not.toHaveBeenCalled();
     });
 
-    it.each(['thread', 'private'] as const)('initial %s publication stops after the destination changes during SDK retry', async visibility => {
+    it('initial thread publication stops after the destination changes during SDK retry', async () => {
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '1');
-      mocks.bot.config.oncallGroup.formDisplay = visibility === 'thread' ? 'thread_card' : 'private_card';
-      mocks.mode.mockResolvedValue(visibility === 'thread' ? 'topic' : 'group');
+      mocks.bot.config.oncallGroup.formDisplay = 'thread_card';
+      mocks.mode.mockResolvedValue('topic');
       const sdk = limitedSDK();
-      if (visibility === 'thread') mocks.reply.mockImplementation(nativeWriter(sdk, 'replyMessage'));
-      else mocks.ephemeral.mockImplementation(nativeWriter(sdk, 'sendEphemeralCard'));
+      mocks.reply.mockImplementation(nativeWriter(sdk, 'replyMessage'));
       const running = handleOncallGroupAction(click(), 'app');
       await reachedSDK(sdk);
       changeTenant();
       await vi.advanceTimersByTimeAsync(1500);
       expect((await running).toast.type).toBe('error');
       expect(sdk).toHaveBeenCalledTimes(1);
-    });
-
-    it('a private selection replacement stops when the feature is disabled during SDK retry', async () => {
-      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-      vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '1');
-      const d = draft('private');
-      const sdk = limitedSDK();
-      mocks.ephemeral.mockImplementation(nativeWriter(sdk, 'sendEphemeralCard'));
-      const running = handleOncallFormAction(event('oncall_group_form_priority', d, 'P1'), 'app');
-      await reachedSDK(sdk);
-      mocks.bot.config.oncallGroup.enabled = false;
-      await vi.advanceTimersByTimeAsync(1500);
-      expect((await running).toast.type).toBe('error');
-      expect(sdk).toHaveBeenCalledTimes(1);
-      expect(await current(d)).toMatchObject({ priority: 'P2', version: d.version });
-    });
-
-    it('retains the issued sidebar if a private replacement reaches Lark but its response is lost', async () => {
-      const d = draft('private');
-      const forms = new OncallFormStore(dir);
-      const policy = () => mocks.bot.config.oncallGroup;
-      let issued: { token: string; href: string } | undefined;
-      mocks.ephemeral.mockImplementationOnce(async () => {
-        issued = forms.pendingNativeSubmissions('app')[0]?.nativeSubmission?.attempts[0]?.sidebarLink;
-        expect(forms.readNativeSidebarLink('app', d.id, issued!.token, policy)).toBe(issued!.href);
-        throw new Error('response lost');
-      });
-      expect((await handleOncallFormAction(event('oncall_group_form_priority', d, 'P1'), 'app')).toast.type).toBe('error');
-      expect(await current(d)).toMatchObject({ priority: 'P2', version: d.version, messageId: d.messageId });
-      expect(forms.readNativeSidebarLink('app', d.id, issued!.token, policy)).toBe(issued!.href);
-      expect(innerPage(issued!.href).searchParams.get('level')).toBe('P1');
     });
 
     it('a public selection ACK stops when another process claims the request during SDK retry', async () => {
@@ -364,29 +332,15 @@ describe('prepared native confirmation & entry publication lifecycle', () => {
       expect(mocks.reply).not.toHaveBeenCalled();
     });
 
-    it('a failed private replacement retains the selected entry and retries from the same source', async () => {
-      mocks.mode.mockResolvedValue('group');
-      const d = draft('private');
-      const ready = await handleOncallFormAction(event('oncall_group_form_submit', d), 'app');
-      mocks.ephemeral.mockRejectedValueOnce(new Error('delivery failed'));
-      await expect(ready.afterAck()).rejects.toThrow('delivery failed');
-      expect((await current(d)).messageId).toBe('om_form');
-      await handleOncallGroupAction(click(), 'app');
-      expect((await current(d)).messageId).toBe('om_replacement');
-      expect(mocks.remove).toHaveBeenCalledWith('app', 'om_form');
-      expect(mocks.reply).not.toHaveBeenCalled();
-    });
-
-    it.each(['thread', 'private'].flatMap(visibility => ['disabled', 'target', 'claim'].map(intervention => [visibility, intervention] as const)))(
-      'the %s writer rechecks authority on rate-limit retry after %s changes',
-      async (visibility, intervention) => {
+    it.each(['disabled', 'target', 'claim'] as const)(
+      'the thread writer rechecks authority on rate-limit retry after %s changes',
+      async intervention => {
         vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
         vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '1');
-        const d = draft(visibility as 'thread' | 'private');
+        const d = draft();
         const ready = await handleOncallFormAction(event('oncall_group_form_submit', d), 'app');
         const sdk = limitedSDK();
-        if (visibility === 'thread') mocks.update.mockImplementation(nativeWriter(sdk, 'updateMessage'));
-        else mocks.ephemeral.mockImplementation(nativeWriter(sdk, 'sendEphemeralCard'));
+        mocks.update.mockImplementation(nativeWriter(sdk, 'updateMessage'));
         const settled = ready.afterAck().then(() => undefined, (error: Error) => error);
         await reachedSDK(sdk);
         if (intervention === 'disabled') mocks.bot.config.oncallGroup.enabled = false;
@@ -514,7 +468,7 @@ describe('native submission snapshot history', () => {
     vi.setSystemTime(now);
     dir = mkdtempSync(join(tmpdir(), 'oncall-native-history-'));
     vi.stubEnv('SESSION_DATA_DIR', dir);
-    mocks.bot.config.oncallGroup = { enabled: true, chatIds: [source.chatId], flowMode: 'classify', formDisplay: 'private_card', forwardMode: 'none' };
+    mocks.bot.config.oncallGroup = { enabled: true, chatIds: [source.chatId], flowMode: 'classify', formDisplay: 'thread_card', forwardMode: 'none' };
     writeFileSync(join(dir, 'oncall-group-targets.json'), JSON.stringify({ app: target }));
     vi.stubEnv('ONCALL_SERVICE_SECRET', 'service-secret');
     mocks.reply.mockResolvedValue('om_form');
@@ -666,24 +620,24 @@ describe('native submission snapshot history', () => {
     expect(request()).toMatchObject({ status: 'succeeded', flowId: '1234' });
   });
 
-  it('keeps private cleanup pending after deletion fails and completes it on retry', async () => {
+  it('keeps thread form cleanup pending after withdrawal fails and completes it on retry', async () => {
     const draft = await openDraft();
     const attempt = draft.nativeSubmission!.attempts[0]!;
     rows = [submitted(attempt, 1234, now + 1000)];
     vi.setSystemTime(now + 5000);
-    mocks.remove.mockResolvedValue(false);
+    mocks.withdraw.mockResolvedValue(false);
     await reconcileNativeOncallSubmissions('app');
-    expect(mocks.remove).toHaveBeenCalledWith('app', 'om_form', { acceptWithdrawn: true });
+    expect(mocks.withdraw).toHaveBeenCalledWith('app', 'om_form', expect.objectContaining({ acceptWithdrawn: true }));
     expect((await current(draft.id)).nativeSubmission?.completed).not.toBe(true);
     const attemptId = request()!.attemptId;
     const queries = listCalls();
-    mocks.remove.mockResolvedValue(true);
+    mocks.withdraw.mockResolvedValue(true);
     vi.setSystemTime(now + 70_000);
     await reconcileNativeOncallSubmissions('app');
     expect((await current(draft.id)).nativeSubmission?.completed).toBe(true);
     expect(request()?.attemptId).toBe(attemptId);
     expect(listCalls()).toBe(queries);
-    expect(mocks.remove).toHaveBeenCalledTimes(2);
+    expect(mocks.withdraw).toHaveBeenCalledTimes(2);
   });
 
   it('migrates the previous single-slot persisted submission without losing its route', async () => {

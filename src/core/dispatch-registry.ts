@@ -32,6 +32,25 @@ export async function updateDispatchRegistry(
   });
 }
 
+/**
+ * The same lock and file as updateDispatchRegistry, for a mutation that has to
+ * decide and write in one synchronous block. updateDispatchRegistry awaits its
+ * callback, which lets other queued work run between a synchronous decision and
+ * the write that depends on it; here the callback is synchronous and the write
+ * follows it in the same block. A thrown error skips the write.
+ */
+export function updateDispatchRegistrySync<T>(
+  path: string,
+  mutate: (registry: DispatchRegistry) => T,
+): Promise<T> {
+  return withFileLock(path, () => {
+    const registry = readDispatchRegistry(path);
+    const result = mutate(registry);
+    atomicWriteFileSync(path, JSON.stringify(registry, null, 2));
+    return Promise.resolve(result);
+  });
+}
+
 export async function recordDispatchRegistryEntry(
   path: string,
   seedId: string,

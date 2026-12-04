@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { isHeldBotInput } from '../src/utils/pending-input-queue.js';
 import {
   UNSENT_INPUT_MAX_AGE_MS,
   appendUnsentInputs,
@@ -87,6 +88,18 @@ describe('unsent input journal', () => {
     writeFileSync(path, '{"version":1,');
     expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
     expect(existsSync(path)).toBe(false);
+  });
+
+  it('hands a held bot→bot input to the next worker still marked as one', () => {
+    const path = join(dir, 'turn-marks', 'held-bot.unsent.json');
+    const bot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    expect(saveUnsentInputs(path, [
+      { content: 'review result', turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: bot },
+      { content: 'group fifo', turnId: 'om_serial', queueAfterActiveTurn: true, trustedCaller: bot },
+    ], 1_000)).toBe(2);
+    const { inputs } = takeUnsentInputs(path, { nowMs: 2_000 });
+    expect(inputs.map(isHeldBotInput)).toEqual([true, false]);
+    settleTakenUnsentInputs(path);
   });
 
   it('writes the message text owner-only (it is chat content)', () => {

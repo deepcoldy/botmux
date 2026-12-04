@@ -68,8 +68,11 @@ export type HistoryMessagePart =
   | { type: 'quote'; parentId: string }
   | { type: 'card'; card?: HistoryCardData; fallbackText?: string }
   | { type: 'merge_forward'; messageId: string; title?: string }
+  | { type: 'vote'; topic: string; options: string[] }
   | { type: 'share_chat'; chatId?: string; name?: string }
   | { type: 'share_user'; userId?: string; name?: string }
+  | { type: 'calendar'; summary: string; startMs?: number; endMs?: number }
+  | { type: 'task'; summary: string; dueMs?: number }
   | { type: 'system'; text: string }
   | { type: 'unsupported'; msgType: string; text: string };
 

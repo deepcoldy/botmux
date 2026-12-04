@@ -78,6 +78,7 @@ vi.mock('../src/core/persistent-backend.js', () => ({
     ? { backendType: backendState.backingType, sessionName: 'bmx-sess-rw' }
     : undefined)),
   killPersistentBackendTarget: vi.fn(() => { if (backendState.killThrows) throw new Error('tmux kill failed'); }),
+  killOwnedPersistentBackendTarget: vi.fn(() => { throw new Error('recorded native relay could not be verified'); }),
   probePersistentBackendTargetAfterKill: vi.fn(() => backendState.probe),
 }));
 vi.mock('../src/im/lark/card-builder.js', () => ({
@@ -839,6 +840,19 @@ describe('/rewind command', () => {
     await run(deps, '/rewind 2 confirm');
     expect(lastReply(deps)).toContain('已回退');
     expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A']);
+  });
+
+  it('uses the saved pane identity before rewinding a workerless native relay session', async () => {
+    rewindState.jsonl = transcript();
+    const ds = makeDs('claude-code', null);
+    ds.session.nativeStatusRelayWitness = { version: 1 } as Session['nativeStatusRelayWitness'];
+    const deps = makeDeps(ds);
+    backendState.backingType = 'tmux';
+    backendState.probe = 'missing';
+    await run(deps, '/rewind 1');
+    await run(deps, '/rewind 1 confirm');
+    expect(lastReply(deps)).toContain('recorded native relay could not be verified');
+    expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A', 'B', 'C']);
   });
 
   it('列表展示上限与可接受序号一致：15 轮只列、只接受 1–10', async () => {

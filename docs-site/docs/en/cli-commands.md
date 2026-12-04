@@ -280,7 +280,7 @@ When run inside a botmux session, these commands detect the current session and 
 | `botmux slash "/command"` | Once the CLI is idle, inject one native slash command (such as `/compact`) into this session's CLI; see the notes below |
 | `botmux preview <port>` | Register a local web service started in the session, so you can preview it after signing in to the Dashboard without exposing the local address |
 | `botmux role switch <role dir>` | Switch the current topic to a role (the directory must be under `~/botmux-roles`); see [Roles](/en/roles) |
-| `botmux skill list` / `skill show <name>` | List / read available skill instructions |
+| `botmux skill list [--json]` / `skill show <name>` | List (optionally as JSON) / read available skill instructions |
 
 `botmux slash` **rejects everything by default**. First set `tuiSlashAllow` for the bot in [bots.json](/en/bots-json), listing the command names allowed, for example `["/compact"]` (case-insensitive; the leading `/` is optional). Also:
 

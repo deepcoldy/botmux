@@ -1441,6 +1441,27 @@ export function drainTraexRollout(
   };
 }
 
+/** Replay history with full final recovery and independent turn deduplication. */
+export function readTraexRolloutEvents(path: string, offset: number): CodexBridgeEvent[] {
+  const caches: Array<Map<string, unknown>> = [
+    traexPendingAgentCache, traexSeenUserTurns, traexSeenUserItems, traexPendingUserMirrors, traexCotProgress,
+  ];
+  const prior = caches.map(cache => {
+    const state = cache.get(path);
+    cache.delete(path);
+    return state;
+  });
+  try {
+    return drainTraexRollout(path, offset).events;
+  } finally {
+    for (const [index, cache] of caches.entries()) {
+      const state = prior[index];
+      if (state === undefined) cache.delete(path);
+      else cache.set(path, state);
+    }
+  }
+}
+
 /** Read the current TRAE runtime from complete rollout records without
  * retaining the full transcript in memory. Each field is latest-wins because
  * `/model` and `/effort` can change independently in a long-lived session.
