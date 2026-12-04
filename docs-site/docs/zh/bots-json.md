@@ -105,7 +105,7 @@
 | `model` | 启动 CLI 用的模型名（比如 `claude --model opus`）；不填就用 CLI 自己的默认值。同一种 CLI 的多个 bot 可以跑不同模型。每次启动或恢复会话时都按当前配置取值，所以改完后，没设群级模型的老会话下次恢复时也会用新模型 |
 | `customModels` | 飞书模型选择器中的额外候选，最多 50 个，例如 `["gateway/model-v2:1"]`。按配置顺序置于目录前，适用于 `/models`、`/models default`、`/botconfig` 和普通回复卡中的模型菜单。ID 区分大小写，最长 64 字符，以 ASCII 字母或数字开头，可包含 `.`、`_`、`:`、`/`、`-`。模型须受当前 CLI 或网关支持 |
 | `customModelsOnly` | 设为 `true` 后，上述飞书菜单只展示当前 Bot 运行时配置的 `customModels`。列表为空时没有具体模型可选。默认将 `customModels` 添加到运行时目录。实际可调用的模型仍由 CLI 或网关校验 |
-| `reasoningEffort` | 新会话默认的思考强度，取值 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。支持的 CLI：Claude Code、Codex、Codex App、TraeX、Grok、Kimi、ZCode、Doubao、`remote-runner`。会按 CLI 和模型的能力校验，不支持的组合会被忽略。例如 Kimi 只在模型是 `kimi-code/k3` 或 `kimi-code/k3-256k` 时生效，且只有 `low` / `high` / `max` 三档；Claude 的 Haiku 模型不支持思考强度 |
+| `reasoningEffort` | 新会话默认的思考强度，取值 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。支持的 CLI：Claude Code、Codex、Codex App、TraeX、Grok、Kimi、ZCode、Doubao、CodeBuddy Code、`remote-runner`。会按 CLI 和模型的能力校验，不支持的组合会被忽略。例如 Kimi 只在模型是 `kimi-code/k3` 或 `kimi-code/k3-256k` 时生效，且只有 `low` / `high` / `max` 三档；Claude 的 Haiku 模型不支持思考强度 |
 | `groupDefaultModels` | 按群设置新话题的默认模型，目前支持 Codex 和 Claude Code。见下方[群级新话题默认模型](#group-default-models) |
 | `serviceTier` | 仅 Codex：新会话的速度档位 `default` / `priority` / `ultrafast`；不填沿用 Codex 自己的配置 |
 | `codexProfile` | 仅 Codex：使用的 Codex 配置 profile 名，可在 Dashboard 扫描选择 |
@@ -562,6 +562,10 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
+| `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
+| `claudeEffortApplyNow` | 仅 Claude Code：实时卡上改思考强度后，空闲会话原地重载（`--resume`，对话保留），新强度马上生效。默认关闭，此时只保存到本会话，下次启动时生效 |
+| `claudeAdvisorButton` | 仅 Claude Code：实时卡上加「🧠 Advisor」按钮，点一下在会话里输入 `/advisor <claudeAdvisorButtonModel>`；Claude Code 回报设置成功后卡片显示「Advisor 已开启」。默认关闭。见[实时流式卡片](/cards#advisor-按钮) |
+| `claudeAdvisorButtonModel` | Advisor 按钮传给 `/advisor` 的模型，比如 `fable`、`opus`、`sonnet` 或完整模型 id，默认 `opus` |
 | `pinStreamingCard` | `true` 时自动置顶当前的实时状态卡，默认关闭。置顶失败不影响其它功能。单个群可以用 `/card pin off` 关掉 |
 | `streamingCardAutoTitle` | 实时卡片标题优先显示手动重命名标题或 CLI 原生自动总结标题（Antigravity、Claude Code / Aiden / Seed / Relay〔暂不含 Genius〕与 Codex），并随 CLI 最新总结动态更新；默认关闭。标题生成前回退为本轮用户输入，只读本地元数据、不产生额外模型调用。Codex adopt / 外部历史会话没有可重放的原生标题事件时继续显示回退标题，不补采既有标题。可在 Dashboard 卡片行为区、`/botconfig set streamingCardAutoTitle on` 或 `botmux setup add/edit --streaming-card-auto-title true` 配置 |
 | `cotEnabled` | 默认开启：用飞书原生「思考过程」消息实时展示模型的思考和工具调用。单个群可用 `/cot off` 关掉 |
@@ -740,6 +744,52 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 - **支持的 CLI**：Claude Code、Codex、TraeX、CoCo、Hermes、MTR、Pi、Oh My Pi、ebsd、Grok、Cursor、Doubao、Antigravity。后端限本机的 tmux / pty / zellij / herdr / zmx / hc（Antigravity 不支持 zmx）；Cursor、Antigravity 不支持 `scratch` 沙盒；Hermes 不支持 `oncall` 沙盒（`~/.hermes/state.db` 未挂载到宿主）。暂不支持远端后端和 v3 工作流。
 
 技术细节见 [`docs/zero-prompt-injection.md`](https://github.com/deepcoldy/botmux/blob/master/docs/zero-prompt-injection.md)。
+
+## 会话归属标签卡（`sessionTag`） {#session-tag}
+
+默认关闭。只有显式写 `"enabled": true`，新会话首次启动 CLI 时才会执行 `optionsCommand`、发送归属标签卡；resume、daemon 重启恢复和 adopt 不会重新取选项。也可以在 Dashboard「Bot 配置 → 消息卡片 → 会话归属标签卡」里编辑开关、命令和超时。群聊 `/config` 不能修改这些可执行命令路径或开关。
+
+```json
+"sessionTag": {
+  "enabled": true,
+  "optionsCommand": "python3 /opt/session_tag.py options",
+  "submitCommand": "python3 /opt/session_tag.py submit",
+  "timeoutMs": 5000
+}
+```
+
+两条命令的执行方式同 [Hooks](/hooks)：不经 shell、只带最小环境变量、不含应用密钥，stdin 是 JSON，超时杀整个进程组。`timeoutMs` 默认 5000，上限 60000。关闭时会保留命令草稿；启用时两条命令都必填。
+
+- `optionsCommand` 的 stdin：`{ "event", "session_id", "lark_app_id", "chat_id", "root_message_id", "scope", "owner_open_id", "working_dir", "title" }`；stdout 必须恰好是一个 JSON 对象。
+- `submitCommand` 另收 `"selection": { "path": ["一级值", "二级值（可选）"], "toggles": { "<key>": true } }` 和递增的 `"seq"`。空 `path` 表示清空；`submittedSeq` 用来记录已送达进度，失败会退避重试，daemon 重启后会补交未送达选择。
+- 卡片最多两级，另有开关按钮；一级推荐项置顶并标 ⭐，末尾固定「不选 / 清空」。最多 60 个一级项、每项 40 个子项、子项总计 400 个、6 个开关。
+- 选项命令失败、超时或输出非法时只记录警告，不发卡，也不阻塞会话启动。提交按会话串行，只保留最新待提交状态。
+- 只有会话发起人或对该群有操作权限的人能改。卡片带会话 id 和 nonce；旧卡或其他会话的回调会被拒绝。
+- 卡片 id、选项快照、选择和提交进度都存在会话记录里，回调不重新执行 `optionsCommand`。
+- 超过 14 天编辑窗口或原卡撤回后会标记 `cardExpired`。发送 `/tag resend` 可用原快照重发新卡并轮换 nonce；`/tag` 或 `/tag status` 查询，`/tag clear` 清空；有提交正在执行时 clear 会提示稍后再试。
+
+选项输出示例：
+
+```json
+{
+  "title": "选择会话归属",
+  "note": "不选可留空",
+  "placeholder": "选一项",
+  "options": [
+    {
+      "value": "proj-a",
+      "text": "核心服务性能优化",
+      "recommended": true,
+      "children": [{ "value": "proj-a-cache", "text": "缓存路径" }]
+    }
+  ],
+  "toggles": [{ "key": "security", "text": "安全检查", "default": false }]
+}
+```
+
+会话内可运行 `botmux tag get` 查看实时只读结果，或 `botmux tag get --json` 取 JSON。CLI 启动环境另有 `BOTMUX_SESSION_TAG_PATH`，值是选择路径的 JSON 数组，例如 `["proj-a","proj-a-cache"]`；它在下一次 CLI 启动时按快照更新，没有选择时不设置，`promptInjection: "none"` 时清空。
+
+已建立的话题索引会同步这个选择路径。`botmux topic search --tag proj-a` 不带关键词时按最近活跃时间列出 `proj-a` 及其子路径下的话题；加 `--exact-tag` 只保留完整路径完全相同的话题，加 `--exclude-anchor <anchor>` 排除当前话题。也可以同时提供正文关键词以及 `--since`、`--until`、`--bot`、`--limit`、`--format`。权限域过滤仍然先生效，标签不会扩大可见范围。
 
 ## 主动开工
 

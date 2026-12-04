@@ -8,6 +8,8 @@ import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createSeedAdapter } from '../src/adapters/cli/seed.js';
 import { createRelayAdapter } from '../src/adapters/cli/relay.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
+import { createAtomcodeAdapter } from '../src/adapters/cli/atomcode.js';
+import { RunnerControlDecoder, RunnerControlWriter } from '../src/adapters/cli/runner-control-channel.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
 
 describe('ProgramStatus pipeline (FramingStream + IdleDetector)', () => {
@@ -155,6 +157,49 @@ describe('ProgramStatus pipeline (FramingStream + IdleDetector)', () => {
     const kimi = createKimiAdapter('/bin/kimi');
     expect(kimi.supportsProgramStatus).toBe(true);
     expect(buildBotmuxEnvAssignments({ ...kimi.spawnEnv })).toContain('PI_PROGRAM_STATUS=1');
+  });
+
+  it('atomcode declares supportsProgramStatus and settles immediately on OSC 7501 after OSC 777 final without 2s quiescence', () => {
+    const atomcode = createAtomcodeAdapter('/bin/atomcode');
+    expect(atomcode.supportsProgramStatus).toBe(true);
+
+    const stream = new ProgramStatusFramingStream();
+    const decoder = new RunnerControlDecoder();
+    const detector = new IdleDetector(atomcode);
+    const events: string[] = [];
+    detector.onIdle((source) => events.push(`idle:${source}`));
+    detector.onBusy(() => events.push('busy'));
+
+    const chunks: string[] = [];
+    const writer = new RunnerControlWriter(c => chunks.push(c), c => chunks.push(c));
+    const feedWire = (raw: string) => {
+      for (const part of stream.feed(raw)) {
+        if (part.type === 'data') {
+          const visible = decoder.push(part.text, true, body => events.push(`marker:${body.split(':')[0]}`));
+          if (visible) detector.feed(visible);
+        } else if (part.type === 'status') {
+          detector.observeProgramStatus(part.event);
+        }
+      }
+    };
+
+    // Boot chunk: prompt + OSC 7501 idle -> immediate idle (0ms).
+    writer.line('AtomCode runner ready (atomcode ACP).');
+    writer.line('›');
+    writer.programStatus('idle', 'atomcode');
+    feedWire(chunks.splice(0).join(''));
+    expect(events).toEqual(['idle:program-status']);
+
+    // Turn chunk: working -> OSC 777 final -> prompt -> OSC 7501 idle in one burst.
+    detector.reset({ inputCycle: true });
+    writer.programStatus('working', 'atomcode');
+    writer.line('[AtomCode] running…');
+    writer.marker('final', { content: 'done', turnId: 't1' });
+    writer.line('›');
+    writer.programStatus('idle', 'atomcode');
+    feedWire(chunks.splice(0).join(''));
+    expect(events).toEqual(['idle:program-status', 'marker:final', 'idle:program-status']);
+    detector.dispose();
   });
 
   it('processes Pi OSC 7501 handshake, working, blocked dialog, and done transitions end-to-end', () => {

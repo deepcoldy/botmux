@@ -16,6 +16,7 @@ import type { AntigravityTranscriptWriteBoundary, CliUsageLimitState } from './u
 import type { VcMeetingActivityType } from './vc-agent/types.js';
 import type { CodexServiceTier, CodexServiceTierPreference, CodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import type { CliId } from './adapters/cli/types.js';
+import type { SessionTagState } from './services/session-tag-config.js';
 import type { CliRuntimeSnapshot } from './adapters/cli/runtime.js';
 import type { CliLaunchMode } from './core/cli-launch-mode.js';
 import type { TurnTerminalCarrierKind } from './core/types.js';
@@ -1110,6 +1111,9 @@ export interface Session {
    *  resolveAssistantOwnerOpenId 定死，worker 生命周期内不变；非助理模式恒 undefined。
    *  与 ownerOpenId 分开：后者是「谁收 owner-only 回复」，群里可能被 @ 自动建会话时清空。 */
   assistantOwnerOpenId?: string;
+  /** Optional session attribution card snapshot. Only the dedicated atomic
+   * session-tag writer may create, advance, replace, or clear this field. */
+  sessionTag?: SessionTagState;
   /** Best-effort human-readable chat name. Group sessions use the Lark group
    *  name when available; p2p sessions fall back to the initiating user name. */
   chatDisplayName?: string;
@@ -1342,6 +1346,8 @@ export interface Session {
   /** Frozen at ordinary-topic creation; input stays in the activation journal. */
   sharedThreadOpening?: {
     endpoint: string;
+    sourceThreadId?: string;
+    sourceLastTurnId?: string;
     cwd?: string;
     title?: string;
     projectRouteRevision?: number;
@@ -2620,6 +2626,7 @@ type DaemonToWorkerBase =
   | { type: 'terminal_effort_writeback_ack'; nonce: string; preference: string }
   | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true }
   | { type: 'antigravity_btw'; question: string; messageId: string; nativeSessionId: string }
+  | { type: 'codex_app_btw'; question: string; messageId: string; nativeSessionId: string }
   /** Rename the current CLI-native interactive session. The worker queues this
    *  administrative slash command until the TUI is idle and does not treat it
    *  as a model turn. Only adapters declaring buildSessionRenameCommand handle
@@ -2773,6 +2780,7 @@ export type DaemonToWorker = DaemonToWorkerTransport & {
 type DaemonToWorkerTransport = DaemonToWorkerBase extends infer Message
   ? Message extends { type: 'init' }
     ? Omit<Message, 'loadedBotsConfigPath' | 'adoptSource'> & {
+        sessionTag?: SessionTagState;
         adoptSource?: 'tmux' | 'herdr' | 'zellij' | 'orca';
         adoptOrcaIdentity?: import('./services/orca-cli.js').OrcaExpectedTerminalIdentity;
         adoptOrcaSizeVerified?: boolean;
@@ -3523,6 +3531,10 @@ export type WorkerToDaemonBase =
   }
   | { type: 'antigravity_btw_result'; messageId: string; question: string } & (
     | { answer: string }
+    | { reason: 'busy' | 'unavailable' | 'unconfirmed' }
+  )
+  | { type: 'codex_app_btw_result'; messageId: string; nativeSessionId: string; question: string } & (
+    | { answer: string; truncated?: true }
     | { reason: 'busy' | 'unavailable' | 'unconfirmed' }
   )
   /** Adopt: the reply to a Lark message Claude Code folded into the running

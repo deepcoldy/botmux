@@ -423,6 +423,34 @@ describe('atomcode-runner', () => {
       { nativeSessionId: 'acp-fixture-session-1', reasoningEffort: 'high' },
     ]);
   });
+  it('emits OSC 7501 idle/working transitions in strict wire order and suppresses intermediate idle for queued turns', async () => {
+    const r = startRunner();
+    const statusSeq = (out: string) => [...out.matchAll(/\x1b\]7501;state=(\w+):app=atomcode\x07/g)].map(m => m[1]);
+
+    // Boot emits prompt `›` followed by OSC 7501 idle.
+    await waitFor(() => statusSeq(r.h.stdout).length >= 1);
+    expect(statusSeq(r.h.stdout)).toEqual(['idle']);
+    expect(r.h.stdout.indexOf('›\n')).toBeGreaterThanOrEqual(0);
+    expect(r.h.stdout.indexOf('\x1b]7501;state=idle:app=atomcode\x07')).toBeGreaterThan(r.h.stdout.indexOf('›\n'));
+
+    // Queue two turns back-to-back in one stdin burst: must emit working -> working -> idle (no premature idle between them).
+    r.send('queued-1', 'turn-q1', 1);
+    r.send('queued-2', 'turn-q2', 1);
+    await waitFor(() => statusSeq(r.h.stdout).length >= 4);
+    expect(statusSeq(r.h.stdout)).toEqual(['idle', 'working', 'working', 'idle']);
+
+    const final2Idx = r.h.stdout.lastIndexOf('\x1b]777;botmux:final:');
+    const lastIdleIdx = r.h.stdout.lastIndexOf('\x1b]7501;state=idle:app=atomcode\x07');
+    expect(final2Idx).toBeGreaterThan(0);
+    expect(lastIdleIdx).toBeGreaterThan(final2Idx);
+
+    // Malformed frame (e.g. flushed by tmux pre-flush Enter before a real submit) must NOT
+    // emit a spurious idle transition that could race an in-flight submission.
+    r.h.child.stdin.write('::botmux-atomcode:not-valid-base64-json!\n');
+    await waitFor(() => r.h.stdout.includes('[AtomCode] invalid input frame'));
+    expect(statusSeq(r.h.stdout)).toEqual(['idle', 'working', 'working', 'idle']);
+  });
+
   it('handles framed effort and config control messages live on the warm ACP session without restarting', async () => {
     const r = startRunner(['--model', 'demo-default', '--effort', 'high']);
     await waitFor(() => /^›$/m.test(r.h.stdout));

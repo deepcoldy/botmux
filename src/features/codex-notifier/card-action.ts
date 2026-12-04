@@ -1,6 +1,8 @@
 import type { CardActionData } from '../../im/lark/card-handler.js';
 import type { CodexAppOpenResult } from './app-opener.js';
 import type { CodexNotifierEventRecord, CodexTaskCompletedEvent } from './types.js';
+import { CodexAppAdoptZeroInjectionError } from '../../core/prompt-injection.js';
+import { t, localeForBot } from '../../i18n/index.js';
 
 const EVENT_ID_PATTERN = /^[a-f0-9]{64}$/;
 const DEFAULT_ADOPTION_TIMEOUT_MS = 2_200;
@@ -133,6 +135,15 @@ export function createCodexNotifierCardActionHandler(
           deps.logError?.(
             `[codex-notifier] adopt failed event=${eventId.slice(0, 12)}: ${detail}`,
           );
+          // A capability rejection is a configuration outcome: show localized,
+          // actionable copy instead of the raw English reason plus a retry
+          // prompt that cannot fix the configuration.
+          if (error instanceof CodexAppAdoptZeroInjectionError) {
+            return toast(
+              'error',
+              t('cmd.codex_app_adopt.zero_injection_unsupported', undefined, localeForBot(larkAppId)),
+            );
+          }
           const timedOut = deps.isAbortDeadlineError(error);
           const reason = timedOut
             ? '接管超时，请再次点击按钮重试'

@@ -179,3 +179,42 @@ describe('strict owner resolution and ownerUnionIdVerdict', () => {
     expect(ownerUnionIdVerdict(APP, OWNER, OWNER_UNION)).toBe('lookup');
   });
 });
+
+describe('live-card command buttons and Claude effort apply-now', () => {
+  const entry = (extra: Record<string, unknown>) => ({
+    larkAppId: 'cli_card_parse', larkAppSecret: 'secret', cliId: 'claude-code', backendType: 'tmux', ...extra,
+  });
+
+  it('keeps well-formed command buttons and the apply-now opt-in', () => {
+    const [cfg] = parseBotConfigsFromText(JSON.stringify([entry({
+      streamingCardCommandButtons: [{ label: ' 🧠 Advisor ', command: ' /advisor fable ' }],
+      claudeEffortApplyNow: true,
+    })]));
+    expect(cfg!.streamingCardCommandButtons).toEqual([{ label: '🧠 Advisor', command: '/advisor fable' }]);
+    expect(cfg!.claudeEffortApplyNow).toBe(true);
+  });
+
+  it('leaves both features off when the keys are absent or malformed', () => {
+    const [plain] = parseBotConfigsFromText(JSON.stringify([entry({})]));
+    expect(plain!.streamingCardCommandButtons).toBeUndefined();
+    expect(plain!.claudeEffortApplyNow).toBeUndefined();
+    const [bad] = parseBotConfigsFromText(JSON.stringify([entry({
+      streamingCardCommandButtons: [{ label: 'x', command: 'rm -rf /' }, 'nope'],
+      claudeEffortApplyNow: 'yes',
+    })]));
+    expect(bad!.streamingCardCommandButtons).toBeUndefined();
+    expect(bad!.claudeEffortApplyNow).toBeUndefined();
+  });
+
+  it('the Advisor button is on only for true; a malformed model falls back to none', () => {
+    const [on] = parseBotConfigsFromText(JSON.stringify([entry({ claudeAdvisorButton: true, claudeAdvisorButtonModel: ' fable ' })]));
+    expect(on!.claudeAdvisorButton).toBe(true);
+    expect(on!.claudeAdvisorButtonModel).toBe('fable');
+    const [plain] = parseBotConfigsFromText(JSON.stringify([entry({})]));
+    expect(plain!.claudeAdvisorButton).toBeUndefined();
+    expect(plain!.claudeAdvisorButtonModel).toBeUndefined();
+    const [bad] = parseBotConfigsFromText(JSON.stringify([entry({ claudeAdvisorButton: 'yes', claudeAdvisorButtonModel: 'fable; /clear' })]));
+    expect(bad!.claudeAdvisorButton).toBeUndefined();
+    expect(bad!.claudeAdvisorButtonModel).toBeUndefined();
+  });
+});

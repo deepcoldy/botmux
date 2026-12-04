@@ -1,3 +1,5 @@
+import { createSafeLogSink, type SafeLogSink } from './logger-sink.js';
+
 /**
  * Daemon logger.
  *
@@ -12,6 +14,18 @@
  *
  * `debug` is gated behind the DEBUG env var (truthy = on). Use it for
  * critical-node instrumentation that you only need while troubleshooting.
+ *
+ * Sink failure containment (issue #4491): every write goes through a
+ * {@link SafeLogSink} (src/utils/logger-sink.ts), which catches synchronous
+ * write throws and contains asynchronous stream 'error' events for the
+ * stdio-sink failure family (EPIPE family + ENOSPC/EDQUOT/EROFS/EIO, shared
+ * classification with installStdioEpipeGuard). A dead sink enters a bounded
+ * backoff so logging cannot storm; the emergency notice uses raw writeSync(2)
+ * and never re-enters the logger. Contained log failures therefore never
+ * escalate to the daemon fatal guard / process.exit(1), even when the disk is
+ * full or stderr is /dev/full. Unexpected non-sink stream errors are still
+ * re-thrown, so the fatal guard's policy for genuine uncaught business
+ * exceptions is unchanged.
  */
 function timestamp(): string {
   return new Date().toISOString();
@@ -29,11 +43,14 @@ function safeJson(v: unknown): string {
 
 const DEBUG_ON = !!process.env.DEBUG;
 
-// Sinks for info/debug. Daemon mode: stdout (pm2 out_file → daemon.log).
-// CLI mode: stderr (so stdout stays pristine for JSON output even under
-// DEBUG=1). warn/error always go to process.stderr.
-let infoSink: NodeJS.WriteStream = process.stdout;
-let debugSink: NodeJS.WriteStream = process.stdout;
+// Safe sinks wrap the real process streams and own their error containment +
+// backoff. Sinks for info/debug. Daemon mode: stdout (pm2 out_file →
+// daemon.log). CLI mode: stderr (so stdout stays pristine for JSON output even
+// under DEBUG=1). warn/error always go to process.stderr.
+const stdoutSink: SafeLogSink = createSafeLogSink(process.stdout, { name: 'stdout' });
+const stderrSink: SafeLogSink = createSafeLogSink(process.stderr, { name: 'stderr' });
+let infoSink: SafeLogSink = stdoutSink;
+let debugSink: SafeLogSink = stdoutSink;
 let silent = false;
 
 export const logger = {
@@ -42,10 +59,10 @@ export const logger = {
     infoSink.write(fmt(`[INFO] ${msg}`, args));
   },
   warn(msg: string, ...args: unknown[]): void {
-    process.stderr.write(fmt(`[WARN] ${msg}`, args));
+    stderrSink.write(fmt(`[WARN] ${msg}`, args));
   },
   error(msg: string, ...args: unknown[]): void {
-    process.stderr.write(fmt(`[ERROR] ${msg}`, args));
+    stderrSink.write(fmt(`[ERROR] ${msg}`, args));
   },
   debug(msg: string, ...args: unknown[]): void {
     if (!DEBUG_ON) return;
@@ -65,11 +82,11 @@ export const logger = {
   setSilent(s: boolean): void {
     silent = s;
     if (s) {
-      infoSink = process.stderr;
-      debugSink = process.stderr;
+      infoSink = stderrSink;
+      debugSink = stderrSink;
     } else {
-      infoSink = process.stdout;
-      debugSink = process.stdout;
+      infoSink = stdoutSink;
+      debugSink = stdoutSink;
     }
   },
 };
