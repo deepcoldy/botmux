@@ -474,6 +474,52 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     expect(renderBody({ maintenance: { notifyOnNewVersion: false }, localDevInstall: true, autoUpdateSupported: false }, true, 'notifyOnNewVersion').renderer.root.findByProps({ 'data-action': 'toggle-new-version-notify' }).props.disabled).toBe(true);
   });
 
+  describe('built-in Codex update source', () => {
+    const sourceInstall = { localDevInstall: true, autoUpdateSupported: false };
+
+    function sourceMenu(renderer: TestRenderer.ReactTestRenderer) {
+      return renderer.root.findAllByType(DropdownMenu).find(menu =>
+        (menu.props.options as DropdownOption<string>[]).some(option => option.value === 'internal'),
+      )!;
+    }
+
+    it('defaults to official releases and saves the source without changing Botmux reminders', () => {
+      const { settings, onSave, renderer } = renderBody({
+        ...sourceInstall,
+        maintenance: { notifyOnNewVersion: true },
+      });
+      const menu = sourceMenu(renderer);
+
+      expect(menu.props.value).toBe('internal');
+      expect(menu.props.disabled).toBe(false);
+      act(() => menu.props.onChange('none'));
+
+      expect(onSave).toHaveBeenCalledWith(
+        'builtinCodexUpdateSource',
+        { maintenance: { builtinCodexUpdateSource: 'none' } },
+        expect.any(Function),
+      );
+      expect(onSave.mock.calls[0][2](settings).maintenance).toEqual({
+        notifyOnNewVersion: true,
+        builtinCodexUpdateSource: 'none',
+      });
+    });
+
+    it.each([[false, null], [true, 'builtinCodexUpdateSource']] as const)(
+      'shows the saved choice and disables writes (canWrite=%s, savingKey=%s)',
+      (canWrite, savingKey) => {
+        const { renderer } = renderBody({
+          ...sourceInstall,
+          maintenance: { notifyOnNewVersion: false, builtinCodexUpdateSource: 'none' },
+        }, canWrite, savingKey);
+        const menu = sourceMenu(renderer);
+
+        expect(menu.props.value).toBe('none');
+        expect(menu.props.disabled).toBe(true);
+      },
+    );
+  });
+
   it('SettingsNav mirrors SettingsBody modules/blocks/order, and stuckCardInitiatorKeys / taskRouting / scheduleChildOneShot save cleanly', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({ error: 'daemon_offline' }) }) as Response));
     const settings = parseSettings({ stuckCardInitiatorKeys: true, workflow: { enabled: true }, hostTimeZone: 'UTC', effectiveScheduleTimeZone: 'UTC' });

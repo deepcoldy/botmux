@@ -6,8 +6,10 @@ import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
 import { canStartInjectionFlush } from '../src/core/inject-queue-policy.js';
+import { decideSessionRenameSettlement } from '../src/core/session-rename-settlement.js';
 import type { DaemonToWorker } from '../src/types.js';
 import { codexEmptyComposerFooter, codexNativeComposerState, codexNativeFooterRows } from '../src/services/codex-terminal-session.js';
+import { prepareCodexTranscriptInput } from '../src/services/codex-transcript-input.js';
 import { detectCodexChoiceModal } from '../src/utils/codex-choice-modal.js';
 import { traexDimSuggestionMasksDraft } from '../src/adapters/cli/traex-footer.js';
 import { parseCapturedScreenRows } from '../src/utils/captured-screen-rows.js';
@@ -331,6 +333,42 @@ describe('native hard input-focus blocks across real delivery paths', () => {
     const state = { viewport: backdropModal, cursor: { x: 2, y: 9 } };
     expect(codexEmptyComposerFooter(state, { allowCodex0146Hints: true })).toBeUndefined();
     expect(codexNativeComposerState(state, { allowCodex0146Hints: true })).not.toBe('empty');
+  });
+
+  it('keeps choice-modal input protection when the backdrop composer has the Codex 0.174 border', async () => {
+    // A centered choice overlay leaves the bordered 0.174 backdrop composer
+    // visible below its control footer. The modal detector's backdrop-chrome
+    // allowlist must recognise the composer's single bottom border; otherwise
+    // the modal is missed and the footer border strip accepts the backdrop as
+    // an empty composer, letting the pre-write settle gate release the write
+    // to a keyboard still owned by the choice surface.
+    const rule = '─'.repeat(80);
+    const borderedBackdropModal = [
+      'Previous conversation lines',
+      '',
+      '  A command needs permission to run',
+      '',
+      '› 1. Yes, proceed (y)',
+      '  2. No, tell Codex what to do differently',
+      '',
+      '  Press enter to confirm or esc to cancel',
+      '',
+      '› ',
+      rule,
+      '  gpt-5.6-sol default · ~/data',
+    ].join('\n');
+    const state = { viewport: borderedBackdropModal, cursor: { x: 2, y: 9 } };
+
+    expect(detectCodexChoiceModal(borderedBackdropModal)?.kind).toBe('choice-list');
+    expect(codexEmptyComposerFooter(state, { allowCodex0146Hints: true })).toBeUndefined();
+    expect(codexNativeComposerState(state, { allowCodex0146Hints: true })).not.toBe('empty');
+    expect(createCodexAdapter().inputBoxReady!(state as never)).toBe(false);
+
+    vi.useFakeTimers();
+    const pty = { cliPid: 4242, captureInputState: () => state } as never;
+    const pending = prepareCodexTranscriptInput(pty);
+    await vi.advanceTimersByTimeAsync(6_000);
+    await expect(pending).resolves.toMatch(/not at an empty input box/);
   });
 
   it('keeps OSC-7501 approval blocks authoritative after the rename-only gate', async () => {
@@ -881,5 +919,118 @@ describe('TRAE dim ghost suggestion opens the hard delivery gate', () => {
     };
     Object.assign(h.scope, { backend: raceBackend });
     expect(h.scope.traexDimComposerAllowsDelivery()).toBe(false);
+  });
+
+  it('upgrades a dim ghost to settled at sessionRenameSurfaceNow for rename settlement and reattach', () => {
+    // The delivery gate already exempts the ghost, but settleSessionRename and
+    // recoverSessionRenameAfterPersistentReattach consume this surface verdict
+    // directly; the plain classifier alone still calls the dynamic suggestion
+    // blocked. The style-aware seam must upgrade only the all-dim ghost.
+    const ghost = gateHarness(dimAnsi);
+    ghost.scope.sessionRenameCommand = COMMAND;
+    expect(ghost.scope.sessionRenameSurfaceNow()).toBe('settled');
+
+    const cursor = gateHarness(cursorAnsi);
+    cursor.scope.sessionRenameCommand = COMMAND;
+    expect(cursor.scope.sessionRenameSurfaceNow()).toBe('settled');
+
+    const plain = gateHarness(plainComposer);
+    plain.scope.sessionRenameCommand = COMMAND;
+    expect(plain.scope.sessionRenameSurfaceNow()).toBe('blocked');
+
+    const mixed = gateHarness(mixedAnsi);
+    mixed.scope.sessionRenameCommand = COMMAND;
+    expect(mixed.scope.sessionRenameSurfaceNow()).toBe('blocked');
+  });
+
+  it('limits the rename-surface dim upgrade to the traex cli id', () => {
+    // Same boundary as sessionInputBlocksDeliveryNow: the style predicate is
+    // TRAE-composer-specific, so another cli id keeps the plain classifier
+    // verdict even when the cell buffer carries all-dim glyphs.
+    const h = gateHarness(dimAnsi);
+    h.scope.sessionRenameCommand = COMMAND;
+    h.scope.lastInitConfig.cliId = 'codex';
+    expect(h.scope.sessionRenameSurfaceNow()).toBe('blocked');
+  });
+
+  it('keeps a dim paste chip blocked at the rename surface even when cells are dim', () => {
+    const chip = '[Pasted Content 12 chars]';
+    const chipScreen = fixture('traex-0.216.0-rename-left-in-composer.txt')
+      .replace(`❯ ${COMMAND}`, `❯ ${chip}`);
+    const dimChip = chipScreen.replace(`❯ ${chip}`, `❯ \x1b[2m${chip}\x1b[0m`);
+    const h = inputHarness('traex', chipScreen);
+    Object.assign(h.backend, { captureViewportCells: () => parseCapturedScreenRows(dimChip) });
+    h.scope.sessionRenameCommand = COMMAND;
+    expect(h.scope.sessionRenameSurfaceNow()).toBe('blocked');
+  });
+
+  it('releases and flushes an in-flight rename with a durable receipt on a dim ghost screen', async () => {
+    const h = gateHarness(dimAnsi);
+    Object.assign(h.scope, {
+      sessionRenamePhase: 'sent',
+      sessionRenameCommand: COMMAND,
+      sessionRenameSentAtMs: Date.now(),
+      sessionRenameRecorded: () => true,
+      sessionRenameHistoricalRecorded: undefined,
+      sessionRenameResubmitted: false,
+      sessionRenameIdleTimer: null,
+      sessionRenameReattachRetryTimer: null,
+      decideSessionRenameSettlement,
+    });
+    h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
+    h.scope.settleSessionRename = loadWorkerFunction('settleSessionRename', h.scope);
+
+    h.scope.settleSessionRename('timer');
+
+    expect(h.scope.sessionRenamePhase).toBe('idle');
+    await vi.waitFor(() => expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledOnce());
+    expect(h.scope.pendingMessages).toHaveLength(0);
+  });
+
+  it('keeps an in-flight rename held on a normal-intensity draft even with a durable receipt', () => {
+    const h = gateHarness(plainComposer);
+    Object.assign(h.scope, {
+      sessionRenamePhase: 'sent',
+      sessionRenameCommand: COMMAND,
+      sessionRenameSentAtMs: Date.now(),
+      sessionRenameRecorded: () => true,
+      sessionRenameHistoricalRecorded: undefined,
+      sessionRenameResubmitted: false,
+      sessionRenameIdleTimer: null,
+      sessionRenameReattachRetryTimer: null,
+      decideSessionRenameSettlement,
+    });
+    h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
+    h.scope.settleSessionRename = loadWorkerFunction('settleSessionRename', h.scope);
+
+    h.scope.settleSessionRename('timer');
+
+    expect(h.scope.sessionRenamePhase).toBe('sent');
+    expect(h.scope.armSessionRenameIdleTimeout).toHaveBeenCalled();
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+  });
+
+  it('does not enter blocked-rename recovery for persistent reattach on a dim ghost', () => {
+    const h = inputHarness('traex', plainComposer, true);
+    Object.assign(h.backend, { captureViewportCells: () => parseCapturedScreenRows(dimAnsi) });
+    h.scope.reattachOpenTurnGate = false;
+
+    const recovered = h.scope.recoverSessionRenameAfterPersistentReattach();
+
+    expect(recovered).toBe(false);
+    expect(h.scope.sessionRenamePhase).toBe('idle');
+    expect(h.scope.armSessionRenameIdleTimeout).not.toHaveBeenCalled();
+  });
+
+  it('still enters blocked-rename recovery for persistent reattach on a normal-intensity draft', () => {
+    const h = inputHarness('traex', plainComposer, true);
+    Object.assign(h.backend, { captureViewportCells: () => parseCapturedScreenRows(plainComposer) });
+    h.scope.reattachOpenTurnGate = false;
+
+    const recovered = h.scope.recoverSessionRenameAfterPersistentReattach();
+
+    expect(recovered).toBe(true);
+    expect(h.scope.sessionRenamePhase).toBe('sent');
+    expect(h.scope.armSessionRenameIdleTimeout).toHaveBeenCalledOnce();
   });
 });

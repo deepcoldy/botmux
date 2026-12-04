@@ -14,6 +14,7 @@ import { stripAnsiScreenText } from '../src/utils/idle-detector.js';
 import { resolveCodexAppFinalTurnIdentity } from '../src/adapters/cli/codex-app-turn.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { normalizeFinalUsage } from '../src/services/codex-app-runner-protocol.js';
+import { cursorChatIdFromTranscriptPath } from '../src/services/cursor-transcript.js';
 import {
   BRIDGE_NO_REPLY_SENTINEL_LEGACY,
   BRIDGE_NOTHING_TO_SEND_SENTINEL,
@@ -377,6 +378,237 @@ describe('Cursor CoT wiring', () => {
 
     const otherCli = run({ lastInitConfig: { cliId: 'codex' }, lastSpawnEffectiveCliSessionId: 'chat-x' });
     expect(otherCli.ensureCursorCotReader).not.toHaveBeenCalled();
+
+    const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+    const fromPath = run({
+      codexBridgeRolloutPath: `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`,
+      cursorChatIdFromTranscriptPath: (transcript: string) => transcript.match(/agent-transcripts\/([0-9a-f-]{36})\//)?.[1],
+    });
+    expect(fromPath.ensureCursorCotReader).toHaveBeenCalledWith(chatId);
+
+    const fromMarker = run({
+      cursorChatFromSessionMarker: () => ({ chatId: 'chat-marker', path: '/tmp/chat.jsonl' }),
+    });
+    expect(fromMarker.ensureCursorCotReader).toHaveBeenCalledWith('chat-marker');
+  });
+
+  it('uses only the current spawn credential in the real per-turn marker arm', () => {
+    const sessionId = '0abd9031-96ef-4cda-8095-1ea4e27df20e';
+    const marker = '<botmux_routing>botmux_input_id: 00000000000000000000000000000001</botmux_routing>';
+    const findCursorChatBySessionMarker = vi.fn(() => ({ chatId: 'chat-current', path: '/tmp/current.jsonl' }));
+    const scope: Record<string, unknown> = {
+      lastInitConfig: { cliId: 'cursor', workingDir: '/work/cursor' },
+      sessionId,
+      cliSpawnGeneration: 2,
+      cursorSpawnDiscovery: { generation: 2, sessionId, marker },
+      lastSpawnEffectiveCliSessionId: undefined,
+      codexBridgeRolloutPath: undefined,
+      backend: null,
+      findLaunchedCliPid: vi.fn(() => undefined),
+      findCursorChatIdByPid: vi.fn(() => undefined),
+      currentCursorObservedPid: () => 100,
+      processOpenFilesDenial: () => ({ code: 'EACCES', stage: 'readlink' }),
+      findCursorChatBySessionMarker,
+      ensureCursorCotReader: vi.fn(),
+      cursorFdDenialLogged: false,
+      cursorMarkerMissLogged: false,
+      log: vi.fn(),
+    };
+    scope.cursorChatFromSessionMarker = loadWorkerFunction('cursorChatFromSessionMarker', scope);
+    const arm = loadWorkerFunction<() => void>('armCursorCotForTurn', scope);
+    arm();
+    expect(findCursorChatBySessionMarker).toHaveBeenCalledExactlyOnceWith(
+      sessionId, '/work/cursor', undefined, { spawnMarker: marker },
+    );
+    expect(scope.ensureCursorCotReader).toHaveBeenCalledExactlyOnceWith('chat-current');
+
+    scope.cursorSpawnDiscovery = { generation: 1, sessionId, marker };
+    findCursorChatBySessionMarker.mockClear();
+    (scope.ensureCursorCotReader as ReturnType<typeof vi.fn>).mockClear();
+    arm();
+    expect(findCursorChatBySessionMarker).not.toHaveBeenCalled();
+    expect(scope.ensureCursorCotReader).not.toHaveBeenCalled();
+  });
+
+  it('starts the Cursor CoT reader in codexBridgeAttach as soon as the path names the chat', () => {
+    const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+    const transcriptPath = `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`;
+    const attachWithCli = (cliId: string) => {
+      const ensureCursorCotReader = vi.fn();
+      const scope: Record<string, unknown> = {
+        nativeSessionForkPending: () => false,
+        structuredBridgeIs: (id: string) => id === cliId,
+        // Real path parser: the hunk must derive the chatId from the wire path.
+        cursorChatIdFromTranscriptPath,
+        ensureCursorCotReader,
+        log: vi.fn(),
+        fsWatch: () => ({ close: vi.fn() }),
+        codexServiceTierTracker: { bind: vi.fn(), observe: vi.fn() },
+        codexSubagentLimitTracker: { clear: vi.fn() },
+        codexBridgeStartTimer: vi.fn(),
+        checkpointStructuredBridgeRecovery: vi.fn(),
+      };
+      const attach = loadWorkerFunction<(path: string, mode: string) => void>('codexBridgeAttach', scope);
+      attach(transcriptPath, 'fresh-empty');
+      return { ensureCursorCotReader };
+    };
+
+    const cursor = attachWithCli('cursor');
+    expect(cursor.ensureCursorCotReader).toHaveBeenCalledExactlyOnceWith(chatId);
+
+    const otherCli = attachWithCli('codex');
+    expect(otherCli.ensureCursorCotReader).not.toHaveBeenCalled();
+  });
+
+  it('stops the previous Cursor reader and fences its late entries after a chat switch', () => {
+    // R2 finding 3: attach(A) -> attach(B) must retire reader A; A's late CoT
+    // entries must not be attributed to B's current turn.
+    const callbacks = new Map<string, (entries: unknown[]) => void>();
+    const observeCotEntries = vi.fn();
+    const stopCursorCot = vi.fn();
+    const scope: Record<string, unknown> = {
+      cursorCotReaderChatId: undefined,
+      startCursorCot: vi.fn((chatId: string, cb: (entries: unknown[]) => void) => {
+        callbacks.set(chatId, cb);
+        return true;
+      }),
+      stopCursorCot,
+      observeCotEntries,
+      currentBotmuxTurnId: 'turn-new',
+      currentBotmuxDispatchAttempt: 7,
+      log: vi.fn(),
+    };
+    const ensure = loadWorkerFunction<(chatId: string) => void>('ensureCursorCotReader', scope);
+
+    ensure('chat-A');
+    expect(scope.cursorCotReaderChatId).toBe('chat-A');
+    ensure('chat-B');
+    expect(scope.cursorCotReaderChatId).toBe('chat-B');
+    expect(stopCursorCot).toHaveBeenCalledExactlyOnceWith('chat-A');
+
+    callbacks.get('chat-A')?.([{ kind: 'thinking', text: 'late A' }]);
+    expect(observeCotEntries).not.toHaveBeenCalled();
+
+    callbacks.get('chat-B')?.([{ kind: 'thinking', text: 'live B' }]);
+    expect(observeCotEntries).toHaveBeenCalledExactlyOnceWith(
+      [{ kind: 'thinking', text: 'live B' }],
+      { turnId: 'turn-new', dispatchAttempt: 7 },
+    );
+  });
+
+  it('fences the first reader incarnation after an A→B→A switch', () => {
+    const callbacks: Array<(entries: unknown[]) => void> = [];
+    const observeCotEntries = vi.fn();
+    const scope: Record<string, unknown> = {
+      cursorCotReaderChatId: undefined,
+      startCursorCot: vi.fn((_chatId: string, cb: (entries: unknown[]) => void) => {
+        callbacks.push(cb);
+        return true;
+      }),
+      stopCursorCot: vi.fn(),
+      observeCotEntries,
+      currentBotmuxTurnId: 'turn-current',
+      currentBotmuxDispatchAttempt: 1,
+      log: vi.fn(),
+    };
+    const ensure = loadWorkerFunction<(chatId: string) => void>('ensureCursorCotReader', scope);
+    ensure('chat-A');
+    const staleA = callbacks[0]!;
+    ensure('chat-B');
+    ensure('chat-A');
+
+    staleA([{ kind: 'thinking', text: 'stale first A' }]);
+    expect(observeCotEntries).not.toHaveBeenCalled();
+    callbacks[2]!([{ kind: 'thinking', text: 'current second A' }]);
+    expect(observeCotEntries).toHaveBeenCalledOnce();
+  });
+
+  it.each(['false', 'throw'] as const)('retires the old reader when attach switches chat and the new startup returns %s', (failure) => {
+    const chatA = 'aaaaaaaa-1111-4222-8333-444455556666';
+    const chatB = 'bbbbbbbb-2222-4333-8444-555566667777';
+    const callbacks = new Map<string, (entries: unknown[]) => void>();
+    const observeCotEntries = vi.fn();
+    const stopCursorCot = vi.fn();
+    const codexBridgeStartTimer = vi.fn();
+    const scope: Record<string, unknown> = {
+      nativeSessionForkPending: () => false,
+      structuredBridgeIs: (id: string) => id === 'cursor',
+      cursorChatIdFromTranscriptPath,
+      cursorCotReaderChatId: undefined,
+      startCursorCot: vi.fn((chatId: string, cb: (entries: unknown[]) => void) => {
+        if (chatId === chatB) {
+          if (failure === 'throw') throw new Error('store not ready');
+          return false;
+        }
+        callbacks.set(chatId, cb);
+        return true;
+      }),
+      stopCursorCot,
+      observeCotEntries,
+      currentBotmuxTurnId: 'turn-B',
+      currentBotmuxDispatchAttempt: 7,
+      log: vi.fn(),
+      fsWatch: () => ({ close: vi.fn() }),
+      codexServiceTierTracker: { bind: vi.fn(), observe: vi.fn() },
+      codexSubagentLimitTracker: { clear: vi.fn() },
+      codexBridgeStartTimer,
+      checkpointStructuredBridgeRecovery: vi.fn(),
+    };
+    scope.ensureCursorCotReader = loadWorkerFunction('ensureCursorCotReader', scope);
+    const attach = loadWorkerFunction<(path: string, mode: string) => void>('codexBridgeAttach', scope);
+    const pathFor = (id: string) => `/home/u/.cursor/projects/slug/agent-transcripts/${id}/${id}.jsonl`;
+
+    attach(pathFor(chatA), 'fresh-empty');
+    attach(pathFor(chatB), 'fresh-empty');
+    expect(stopCursorCot).toHaveBeenCalledExactlyOnceWith(chatA);
+    expect(scope.cursorCotReaderChatId).toBeUndefined();
+    expect(scope.cursorCotAuthorizedChatId).toBe(chatB);
+    expect(codexBridgeStartTimer).toHaveBeenCalledTimes(2);
+
+    callbacks.get(chatA)?.([{ kind: 'thinking', text: 'late A' }]);
+    expect(observeCotEntries).not.toHaveBeenCalled();
+  });
+
+  it('prefers the bridge-bound transcript chat over a stale spawn-time session id', () => {
+    // R2 finding 3 precedence: after the bridge binds path B, a stale
+    // lastSpawnEffectiveCliSessionId=A must not re-arm reader A.
+    const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+    const scope: Record<string, unknown> = {
+      lastInitConfig: { cliId: 'cursor' },
+      lastSpawnEffectiveCliSessionId: 'stale-spawn-chat-A',
+      backend: null,
+      findLaunchedCliPid: vi.fn(() => undefined),
+      findCursorChatIdByPid: vi.fn(() => undefined),
+      ensureCursorCotReader: vi.fn(),
+      codexBridgeRolloutPath: `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`,
+      cursorChatIdFromTranscriptPath: (transcript: string) => transcript.match(/agent-transcripts\/([0-9a-f-]{36})\//)?.[1],
+    };
+    loadWorkerFunction<() => void>('armCursorCotForTurn', scope)();
+    expect(scope.ensureCursorCotReader).toHaveBeenCalledExactlyOnceWith(chatId);
+    expect(scope.findCursorChatIdByPid).not.toHaveBeenCalled();
+  });
+
+  it('continues codexBridgeAttach initialization when the Cursor CoT arm throws', () => {
+    // R2 finding 4 (attach side): the CoT arm sits before baseline/watcher/timer
+    // setup; a throw from the reader arm must be contained and attach must finish.
+    const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+    const transcriptPath = `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`;
+    const codexBridgeStartTimer = vi.fn();
+    const scope: Record<string, unknown> = {
+      nativeSessionForkPending: () => false,
+      structuredBridgeIs: (id: string) => id === 'cursor',
+      cursorChatIdFromTranscriptPath,
+      ensureCursorCotReader: () => { throw new Error('cot arm boom'); },
+      log: vi.fn(),
+      fsWatch: () => ({ close: vi.fn() }),
+      codexServiceTierTracker: { bind: vi.fn(), observe: vi.fn() },
+      codexSubagentLimitTracker: { clear: vi.fn() },
+      codexBridgeStartTimer,
+      checkpointStructuredBridgeRecovery: vi.fn(),
+    };
+    const attach = loadWorkerFunction<(path: string, mode: string) => void>('codexBridgeAttach', scope);
+    expect(() => attach(transcriptPath, 'fresh-empty')).not.toThrow();
+    expect(codexBridgeStartTimer).toHaveBeenCalledOnce();
   });
 });
 
