@@ -38,6 +38,7 @@ import type {
   HumanLanePrincipal,
   InboundPrincipal,
   MessageProvenance,
+  NativeStatusRelayWitness,
   PrincipalLaneBinding,
   PrincipalLaneDisplayTarget,
   PrincipalLaneSourceState,
@@ -72,6 +73,7 @@ import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
+import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -2178,7 +2180,7 @@ export function persistActiveRemoteLineagesExactBatch(
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
  *  state, …) and many of them change nothing. */
-function persistRow(session: Session, modelPinWrite = false, sharedThreadOpeningWrite = false): void {
+function persistRow(session: Session, modelPinWrite = false, sharedThreadOpeningWrite = false, sessionTagWrite = false): void {
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2202,6 +2204,10 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       session = { ...session, cliSessionId: durable.cliSessionId,
         existingAppServerEndpoint: durable.existingAppServerEndpoint };
     }
+    // Session attribution has one dedicated transactional writer. Ordinary
+    // whole-row writers may carry a stale snapshot, so they cannot create,
+    // erase, or rewind either submission counter.
+    if (!sessionTagWrite) session = { ...session, sessionTag: durable.sessionTag };
     // Only explicit pin writers may change intent. Late metadata copies cannot
     // resurrect a cleared pin or erase a newer choice.
     if (!modelPinWrite) session = { ...session, modelPin: durable.modelPin };
@@ -2211,9 +2217,11 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       // be erased by a stale metadata write or by changing workingDir.
       session = { ...session, workspaceRetirement: durable.workspaceRetirement };
     }
-    // Task continuation has its own compare-and-set writer. Metadata writers
-    // holding an old row must neither erase a live task nor resurrect a stop.
-    session = { ...session, deploymentContinuation: durable.deploymentContinuation };
+    // Preserve checkpoints owned by the specific compare-and-set writers.
+    session = {
+      ...session, deploymentContinuation: durable.deploymentContinuation,
+      nativeStatusRelayWitness: durable.nativeStatusRelayWitness,
+    };
     // Pre-migration whole-row writers must not erase the frozen input policy.
     if (session.promptInjection === undefined && durable.promptInjection !== undefined) {
       session = { ...session, promptInjection: durable.promptInjection };
@@ -2249,6 +2257,17 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       session = { ...session, cliInstanceBinding: durable.cliInstanceBinding, creationSource: durable.creationSource,
         cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
         wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
+    }
+  } else {
+    if (session.nativeStatusRelayWitness !== undefined) {
+      // A copied row cannot introduce a local process checkpoint.
+      session = { ...session, nativeStatusRelayWitness: undefined };
+    }
+    if (!sessionTagWrite && session.sessionTag !== undefined) {
+      // updateSession also supports inserting a brand-new row; keep that path
+      // from becoming a second sessionTag writer.
+      session = { ...session };
+      delete session.sessionTag;
     }
   }
   if (ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='contracts'").get()) {
@@ -2299,7 +2318,7 @@ function buildNewSession(
     codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' ? null : bot?.codexProfile ?? null,
     codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
     promptInjection: intent.inherit ? intent.inherit.promptInjection ?? 'default'
-      : source === 'external' ? 'default' : bot?.promptInjection ?? 'default',
+      : bot?.promptInjection ?? 'default',
     ...initial,
   };
   if (!intent.inherit && source === 'ordinary-feishu' && bot?.cliId === 'codex'
@@ -2411,8 +2430,8 @@ export function createDispatchLaunchSession(input: {
   chatType: 'group' | 'p2p';
   workingDir: string;
   larkAppId: string;
-  requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride;
-  effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride;
+  requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | null;
+  effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | null;
   createdAt: string;
   expiresAt: string;
 }): Session {
@@ -2422,13 +2441,15 @@ export function createDispatchLaunchSession(input: {
     chatType: input.chatType, rootMessageId: input.rootMessageId, scope: 'thread',
     title: input.title, status: 'active', createdAt: new Date().toISOString(),
     workingDir: input.workingDir, larkAppId: input.larkAppId,
-    reasoningEffort: input.effectiveOverride.reasoningEffort,
-    dispatchLaunchSpec: {
+  };
+  if (input.effectiveOverride && input.requestedOverride) {
+    session.reasoningEffort = input.effectiveOverride.reasoningEffort;
+    session.dispatchLaunchSpec = {
       version: 1, targetLarkAppId: input.larkAppId, chatId: input.chatId,
       rootMessageId: input.rootMessageId, requested: input.requestedOverride,
       effective: input.effectiveOverride, createdAt: input.createdAt, expiresAt: input.expiresAt,
-    },
-  };
+    };
+  }
   sessions.set(session.sessionId, session);
   persistRow(session);
   logger.info(`Created dispatch launch session ${session.sessionId} (thread: ${input.rootMessageId})`);
@@ -3089,8 +3110,80 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     // in-memory pin explicitly instead of leaving a lingering own `undefined`.
     if (row.modelPin === undefined) delete session.modelPin;
     else session.modelPin = row.modelPin;
+    if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
+    if (row.sessionTag === undefined) delete session.sessionTag;
+    else session.sessionTag = row.sessionTag;
   }
   sessions.set(session.sessionId, session);
+}
+
+/** Record a private worker observation against the live durable routing row. */
+export function recordNativeStatusRelayWitness(
+  session: Session,
+  workerGeneration: number,
+  witness: NativeStatusRelayWitness,
+): boolean {
+  if (!sqliteBootstrapAllowed || !currentAppId || currentAppId !== witness.larkAppId) return false;
+  loadForWrite();
+  const db = ownStore;
+  if (!db) return false;
+  const hit = db.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!hit) return false;
+  const durable = JSON.parse(hit.row) as Session;
+  if (durable.status !== 'active' || durable.adoptedFrom
+    || durable.workerGeneration !== workerGeneration
+    || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)
+    || !nativeStatusRelayWitnessMatchesTarget(witness, {
+      larkAppId: currentAppId,
+      sessionId: durable.sessionId,
+      target: durable.persistentBackendTarget,
+    })) return false;
+
+  if (!isDeepStrictEqual(witness, durable.nativeStatusRelayWitness)) {
+    durable.nativeStatusRelayWitness = witness;
+    const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+    if (Number(result.changes) !== 1) return false;
+  }
+  session.nativeStatusRelayWitness = structuredClone(witness);
+  const cached = sessions.get(session.sessionId);
+  if (cached && cached !== session) cached.nativeStatusRelayWitness = structuredClone(witness);
+  return true;
+}
+
+/** Change the route and retire its previous proof in one owned row write. */
+export function replaceRetiredNativeStatusRelayTarget(
+  session: Session,
+  workerGeneration: number,
+  launchNonceDigest: string,
+  target: Session['persistentBackendTarget'],
+): boolean {
+  if (!sqliteBootstrapAllowed || !currentAppId || target?.backendType !== 'tmux') return false;
+  loadForWrite();
+  const db = ownStore;
+  const hit = db?.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!db || !hit) return false;
+  const durable = JSON.parse(hit.row) as Session;
+  const prior = durable.nativeStatusRelayWitness;
+  if (durable.status !== 'active' || durable.adoptedFrom || durable.workerGeneration !== workerGeneration
+    || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)
+    || !nativeStatusRelayWitnessMatchesTarget(prior, {
+      larkAppId: currentAppId, sessionId: durable.sessionId, target: durable.persistentBackendTarget,
+    }) || prior.relay.launchNonceDigest !== launchNonceDigest || target.sessionName !== prior.route.sessionName) return false;
+
+  delete durable.nativeStatusRelayWitness;
+  durable.persistentBackendTarget = target;
+  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  if (Number(result.changes) !== 1) return false;
+  delete session.nativeStatusRelayWitness;
+  session.persistentBackendTarget = structuredClone(target);
+  const cached = sessions.get(session.sessionId);
+  if (cached && cached !== session) {
+    delete cached.nativeStatusRelayWitness;
+    cached.persistentBackendTarget = structuredClone(target);
+  }
+  return true;
 }
 
 /** Exact task authority mutation; ordinary metadata updates cannot write it. */
@@ -3133,6 +3226,8 @@ export function mutateOwnedSessionsAtomically<T>(
     modelPinWrite?: true;
     /** Creation checkpoints are changed only from fresh transactional rows. */
     sharedThreadOpeningWrite?: true;
+    /** Dedicated sessionTag writer; ordinary atomic mutations stay read-only for it. */
+    sessionTagWrite?: true;
   } = {},
 ): { result: T; rows: Map<string, Session> } {
   loadForWrite();
@@ -3153,7 +3248,7 @@ export function mutateOwnedSessionsAtomically<T>(
       fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
     }
     result = mutate(fresh);
-    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, options.sharedThreadOpeningWrite);
+    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, options.sharedThreadOpeningWrite, options.sessionTagWrite);
   });
   for (const [sessionId, row] of fresh) {
     const cached = sessions.get(sessionId);
@@ -3166,6 +3261,31 @@ export function mutateOwnedSessionsAtomically<T>(
     }
   }
   return { result, rows: fresh };
+}
+
+/** Atomically mutate only the sessionTag projection on a fresh durable row.
+ * Returning undefined deliberately clears it. Other fields are never copied
+ * from a caller's stale Session object. */
+export function updateSessionTag(
+  sessionId: string,
+  mutate: (current: Session['sessionTag']) => Session['sessionTag'],
+): Session {
+  const { rows } = mutateOwnedSessionsAtomically([sessionId], fresh => {
+    const row = fresh.get(sessionId)!;
+    const current = row.sessionTag ? structuredClone(row.sessionTag) : undefined;
+    const next = mutate(current);
+    if (current && next) {
+      if (next.seq < current.seq || (next.submittedSeq ?? 0) < (current.submittedSeq ?? 0)) {
+        throw new Error('session tag sequence regression refused');
+      }
+    }
+    if (next && (next.submittedSeq ?? 0) > next.seq) {
+      throw new Error('session tag submitted sequence exceeds current sequence');
+    }
+    if (next) row.sessionTag = structuredClone(next);
+    else delete row.sessionTag;
+  }, { sessionTagWrite: true });
+  return rows.get(sessionId)!;
 }
 
 export type EnsurePrincipalLaneSourceResult =
@@ -4066,7 +4186,7 @@ const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
-  'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults',
+  'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',
   'protectedHttpEgressPolicy', 'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
 ] as const satisfies readonly (keyof Session)[];
 

@@ -17,7 +17,7 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function run(input: {
   status?: 'pending' | 'unknown' | 'aborted' | 'delivered';
   kind?: 'final' | 'progress' | 'auxiliary'; recordKind?: 'final' | 'auxiliary';
-  recordContext?: Partial<ProtectedResultContext>; hostRelay?: boolean; attachment?: boolean;
+  recordContext?: Partial<ProtectedResultContext>; hostRelay?: boolean; attachment?: boolean; retryCurrentTurn?: boolean;
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'protected-cli-')); roots.push(root);
   const dataDir = join(root, 'data');
@@ -39,6 +39,10 @@ function run(input: {
     store.update(recordContext, 'synthetic_delivery_001', { message: { kind: 'primary', messageId: 'om_existing_primary' } });
   }
   if (status !== 'pending') store.update(recordContext, 'synthetic_delivery_001', { status });
+  if (input.retryCurrentTurn) {
+    expect(store.begin({ ...recordContext, turnId: context.turnId }, 'synthetic_delivery_001',
+      createHash('sha256').update('synthetic').digest('hex')).created).toBe(false);
+  }
   const attachment = join(root, 'synthetic.txt'); writeFileSync(attachment, 'synthetic file');
   const result = spawnSyncTsScript(join(repoRoot, 'test/fixtures/send-reply-card-capture.ts'), [
     'send', '--no-mention', '--response-kind', input.kind ?? 'final',
@@ -61,9 +65,9 @@ describe('protected result replay through the real send CLI', () => {
     expect(result.replies).toEqual([]);
     expect(result.http).toEqual([]);
     const receipt = result.stdout.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
-      .find(value => value.protectedResult === true);
-    expect(receipt).toMatchObject({ success: true, replayed: true, messageId: 'om_existing_primary',
-      attachmentMessageIds: ['om_existing_attachment'], sessionId: context.sessionId });
+      .find(value => value.status === 'submitted');
+    expect(receipt).toEqual({ status: 'submitted' });
+    expect(result.stdout).not.toContain('om_existing');
   }, 40_000);
 
   it.each(['progress', 'auxiliary'] as const)('does not swallow an explicit %s message', kind => {
@@ -82,11 +86,26 @@ describe('protected result replay through the real send CLI', () => {
     }, 40_000,
   );
 
-  it.each(['pending', 'unknown', 'aborted'] as const)('does not report an incomplete %s result as delivered', status => {
+  it.each(['pending', 'unknown'] as const)('returns the same submission receipt without replaying an uncertain %s result', status => {
     const result = run({ status });
     expect(result.code, result.stderr).toBe(0);
+    expect(result.replies).toEqual([]);
+    expect(result.http).toEqual([]);
+    expect(result.stdout.trim()).toBe('{"status":"submitted"}');
+  }, 40_000);
+
+  it.each(['pending', 'unknown'] as const)('suppresses explicit final after a cross-turn uncertain retry (%s)', status => {
+    const result = run({ status, retryCurrentTurn: true, recordContext: { turnId: 'om_previous_uncertain' }, attachment: true });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.replies).toEqual([]);
+    expect(result.http).toEqual([]);
+    expect(result.stdout.trim()).toBe('{"status":"submitted"}');
+  }, 40_000);
+
+  it('does not treat an aborted result as delivered', () => {
+    const result = run({ status: 'aborted' });
+    expect(result.code, result.stderr).toBe(0);
     expect(result.replies).toHaveLength(1);
-    expect(result.stdout).not.toContain('"protectedResult":true');
   }, 40_000);
 
   it('does not let a protected auxiliary delivery claim the final', () => {

@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { SessionContextUsage, SessionTokenUsage, SessionUsageSnapshot } from '../core/cost-calculator.js';
 import type { ModelTokenUsage } from './model-token-usage.js';
 
@@ -13,7 +13,13 @@ const CACHE_TTL_MS = 1_000;
 const CACHE_MAX_ENTRIES = 128;
 const NATIVE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-const usageCache = new Map<string, { at: number; snapshot: SessionUsageSnapshot | null }>();
+interface AtomcodeCachedUsage {
+  at: number;
+  snapshot: SessionUsageSnapshot | null;
+  mtimeMs: number | null;
+}
+
+const usageCache = new Map<string, AtomcodeCachedUsage>();
 
 const emptySnapshot = (): SessionUsageSnapshot => ({ context: null, tokens: null, turnTokens: null });
 const cloneSnapshot = (snapshot: SessionUsageSnapshot | null): SessionUsageSnapshot | null =>
@@ -53,12 +59,36 @@ function isRealDirectory(path: string): boolean {
   }
 }
 
+function validateNoFollowUnderRoot(root: string, candidate: string): boolean {
+  const resolvedRoot = resolve(root);
+  const resolvedCandidate = resolve(candidate);
+  const suffix = relative(resolvedRoot, resolvedCandidate);
+  if (!suffix || suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) return false;
+  if (!isRealDirectory(resolvedRoot)) return false;
+  const components = suffix.split(sep).filter(Boolean);
+  let current = resolvedRoot;
+  for (let i = 0; i < components.length - 1; i++) {
+    current = join(current, components[i]!);
+    if (!isRealDirectory(current)) return false;
+  }
+  return true;
+}
+
 /** Open and read a regular file strictly bounded to `maxBytes` without following
  *  a leaf symlink (closing TOCTOU swaps) or reading past the byte ceiling under
- *  concurrent writes. */
-function readRegularFileBounded(path: string, maxBytes: number): string | null {
+ *  concurrent writes. When `writableTreeRoot` is set (agent-writable BOT_HOME
+ *  or scratch view), every intermediate directory below it is lstat-checked
+ *  without following symlinks. Returns the content and the fd's `mtimeMs`. */
+function readRegularFileBounded(
+  path: string,
+  maxBytes: number,
+  writableTreeRoot?: string,
+): { content: string; mtimeMs: number } | null {
   let fd: number | undefined;
   try {
+    if (writableTreeRoot && !validateNoFollowUnderRoot(writableTreeRoot, path)) {
+      return null;
+    }
     // Reject symlinked bucket/sessions parents under ATOMCODE_HOME while still
     // permitting a symlinked $HOME above ATOMCODE_HOME.
     const bucketDir = dirname(path);
@@ -85,7 +115,8 @@ function readRegularFileBounded(path: string, maxBytes: number): string | null {
       if (total > maxBytes) return null;
       chunks.push(Buffer.from(buf.subarray(0, read)));
     }
-    return total > 0 ? Buffer.concat(chunks, total).toString('utf8') : null;
+    if (total <= 0) return null;
+    return { content: Buffer.concat(chunks, total).toString('utf8'), mtimeMs: stat.mtimeMs };
   } catch {
     return null;
   } finally {
@@ -198,7 +229,7 @@ export function findAtomcodeSessionIndexPath(
 
   let best: AtomcodeDuplicateCandidate | null = null;
   for (const candidate of candidates) {
-    const parsed = parseJsonObject(readRegularFileBounded(candidate.path, MAX_ATOMCODE_INDEX_BYTES));
+    const parsed = parseJsonObject(readRegularFileBounded(candidate.path, MAX_ATOMCODE_INDEX_BYTES)?.content ?? null);
     if (!parsed || parsed.id !== nativeId) continue;
     if (parsed.v !== undefined && (!isNonNegativeInt(parsed.v) || parsed.v > MAX_ATOMCODE_META_VERSION)) continue;
     const wd = typeof parsed.working_dir === 'string' && parsed.working_dir.trim()
@@ -308,40 +339,45 @@ function foldModelUsageList(
   return { ok: true, hadNonZero };
 }
 
-/** Read one frozen native AtomCode usage snapshot from `<nativeId>.index`.
- *  Matches AtomCode's own `aggregate_session_cost` by summing both `turn_stats`
- *  and `detached_model_usage` (preserving monotonic cumulative totals across
- *  compaction/rewind) while keeping latest-turn `turnTokens` and live `context`
- *  (`used_tokens` / `ctx_window`) strictly separate from cumulative totals. */
-export function readAtomcodeUsage(
+/** Read one frozen native AtomCode usage snapshot + its fd-verified `mtimeMs`
+ *  from `<nativeId>.index`. Matches AtomCode's own `aggregate_session_cost` by
+ *  summing both `turn_stats` and `detached_model_usage` (preserving monotonic
+ *  cumulative totals across compaction/rewind) while keeping latest-turn
+ *  `turnTokens` and live `context` (`used_tokens` / `ctx_window`) strictly
+ *  separate from cumulative totals. */
+export function readAtomcodeUsageWithMtime(
   indexPath: string,
   cliSessionId: string | undefined,
   fresh = false,
-): SessionUsageSnapshot | null {
+  writableTreeRoot?: string,
+): { snapshot: SessionUsageSnapshot | null; mtimeMs: number | null } {
   const nativeId = normalizeAtomcodeNativeSessionId(cliSessionId);
-  if (!indexPath || !nativeId) return null;
+  if (!indexPath || !nativeId) return { snapshot: null, mtimeMs: null };
 
-  const key = `${indexPath}\0${nativeId}`;
+  const key = `${indexPath}\0${nativeId}\0${writableTreeRoot ?? ''}`;
   const previous = usageCache.get(key);
   if (!fresh && previous && Date.now() - previous.at < CACHE_TTL_MS) {
-    return cloneSnapshot(previous.snapshot);
+    return { snapshot: cloneSnapshot(previous.snapshot), mtimeMs: previous.mtimeMs };
   }
 
   let snapshot: SessionUsageSnapshot | null = null;
+  let mtimeMs: number | null = null;
   try {
-    const parsed = parseJsonObject(readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES));
-    if (!parsed || parsed.id !== nativeId) return null;
+    const read = readRegularFileBounded(indexPath, MAX_ATOMCODE_INDEX_BYTES, writableTreeRoot);
+    const parsed = parseJsonObject(read?.content ?? null);
+    if (!read || !parsed || parsed.id !== nativeId) return { snapshot: null, mtimeMs: null };
     if (parsed.v !== undefined && (!isNonNegativeInt(parsed.v) || parsed.v > MAX_ATOMCODE_META_VERSION)) {
-      return null;
+      return { snapshot: null, mtimeMs: null };
     }
+    mtimeMs = read.mtimeMs;
 
     const rawTurns = parsed.turn_stats;
     const rawDetached = parsed.detached_model_usage;
     if (rawTurns !== undefined && (!Array.isArray(rawTurns) || rawTurns.length > MAX_ATOMCODE_TURN_STATS)) {
-      return null;
+      return { snapshot: null, mtimeMs: null };
     }
     if (rawDetached !== undefined && (!Array.isArray(rawDetached) || rawDetached.length > MAX_ATOMCODE_TURN_STATS)) {
-      return null;
+      return { snapshot: null, mtimeMs: null };
     }
 
     const turnStats = rawTurns ?? [];
@@ -432,13 +468,22 @@ export function readAtomcodeUsage(
       break;
     }
 
-    return cloneSnapshot(snapshot);
+    return { snapshot: cloneSnapshot(snapshot), mtimeMs };
   } catch {
-    return null;
+    return { snapshot: null, mtimeMs: null };
   } finally {
     if (usageCache.size >= CACHE_MAX_ENTRIES && !usageCache.has(key)) {
       usageCache.delete(usageCache.keys().next().value!);
     }
-    usageCache.set(key, { at: Date.now(), snapshot: cloneSnapshot(snapshot) });
+    usageCache.set(key, { at: Date.now(), snapshot: cloneSnapshot(snapshot), mtimeMs });
   }
+}
+
+export function readAtomcodeUsage(
+  indexPath: string,
+  cliSessionId: string | undefined,
+  fresh = false,
+  writableTreeRoot?: string,
+): SessionUsageSnapshot | null {
+  return readAtomcodeUsageWithMtime(indexPath, cliSessionId, fresh, writableTreeRoot).snapshot;
 }

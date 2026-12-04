@@ -1020,7 +1020,7 @@ description: 把当前任务交棒给团队里另一个机器人时使用（多�
 1. 用 \`botmux bots list\`（见 botmux-bots 技能）查群内协作花名册：
    - 按 \`capability\` 挑**合适**的接手机器人；
    - 确认它 \`mentionable: true\`（若为 false，先让它/用户 \`/introduce\` 一次再点名）。
-2. 如需在当前话题给尚无会话的同机 Bot 指定工作目录，用 \`botmux dispatch --into <当前话题根消息id> --bot-app <目标AppID> --start-in <目标机绝对目录> --brief "首轮任务"\`。目标须支持受管 dispatch launch v1（Codex TUI）、启用 dispatchLaunchPolicy 并授权来源 Bot 选仓。目录须在目标配置的范围内。已有目标会话会返回冲突。
+2. 如需在当前话题给尚无会话的同机 Bot 指定工作目录，用 \`botmux dispatch --into <当前话题根消息id> --bot-app <目标AppID> --repo <目标机绝对目录> --brief "首轮任务"\`。可重复 --bot-app；各目标使用自己的 CLI 配置在已校验的本机目录启动并独立返回结果；远端工作区或仅能接管已有会话的后端会报告原因，需授权来源 Bot 选仓。目录须在目标配置的范围内。已有目标会话会返回冲突。
 3. 其他接力用 \`botmux send --mention\` 发一条**结构化交接**给它。
 
 ## 话题规则

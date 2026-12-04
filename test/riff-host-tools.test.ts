@@ -506,6 +506,22 @@ describe('Riff host boundary', () => {
     expect(() => parseRiffHostRequest(request(['quoted', 'om_one', '--bogus']))).toThrow('riff_host_flag_unsupported');
   });
 
+  it('accepts board history --receipt at the shared Riff whitelist and host parse boundary', () => {
+    // PR #4113 给 board history 增加 --receipt；Riff 会话在 cli.ts 提前改走宿主工具网关，
+    // 客户端 prepareRiffHostRequest 与宿主 parseRiffHostRequest 共用 riffHostFileArguments
+    // 里的 SPECS 白名单。白名单漏项会让 Riff 管家在到达 board parser 之前就被拒。
+    const argv = ['board', 'history', '5', '已报 owner', '--receipt'];
+    expect(riffHostFileArguments(argv)).toEqual([]);
+    const parsed = parseRiffHostRequest(request(argv, 'operation-receipt-1'));
+    expect(parsed.argv).toEqual(argv);
+    // 布尔 flag 不接受内联值，与 board parser 的「--receipt 不接受值」一致
+    expect(() => riffHostFileArguments(['board', 'history', '5', '已报', '--receipt=false']))
+      .toThrow('riff_host_invalid_flag');
+    // 同族未知 flag 仍被拒
+    expect(() => riffHostFileArguments(['board', 'history', '5', 'x', '--receipt-now']))
+      .toThrow('riff_host_flag_unsupported:--receipt-now');
+  });
+
   it('packs nested attachments from batch quoted envelopes and keeps host paths out of stdout', () => {
     const dataDir = root();
     const attachmentDir = join(dataDir, 'attachments');

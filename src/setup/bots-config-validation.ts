@@ -163,6 +163,15 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       if (entry.protectedResults != null && typeof entry.protectedResults !== 'boolean') {
         throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
       }
+      if (entry.protectedResultTools !== undefined) {
+        if (entry.protectedResults !== true || !entry.protectedResultTools
+          || typeof entry.protectedResultTools !== 'object' || Array.isArray(entry.protectedResultTools)
+          || Object.entries(entry.protectedResultTools).some(([pluginId, tools]) =>
+            !/^[a-z0-9][a-z0-9-]{0,99}$/.test(pluginId) || !Array.isArray(tools) || !tools.length
+            || tools.some(tool => typeof tool !== 'string' || !/^[A-Za-z0-9_.-]{1,200}$/.test(tool)))) {
+          throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
+        }
+      }
       if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
         throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
       }

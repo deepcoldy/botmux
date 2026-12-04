@@ -483,6 +483,15 @@ describe('applyBotConfigEdits', () => {
     expect(() => applyBotConfigEdits(base, { foldBackgroundUpdates: 'maybe' })).toThrow();
   });
 
+  it('edits streamingCardAutoTitle as default-OFF sparse boolean (only true persists)', () => {
+    const base = { larkAppId: 'app', larkAppSecret: 'secret', cliId: 'antigravity' };
+    expect(applyBotConfigEdits(base, { streamingCardAutoTitle: 'true' }).streamingCardAutoTitle).toBe(true);
+    expect(applyBotConfigEdits(base, { streamingCardAutoTitle: 'on' }).streamingCardAutoTitle).toBe(true);
+    expect(applyBotConfigEdits({ ...base, streamingCardAutoTitle: true }, { streamingCardAutoTitle: 'false' }).streamingCardAutoTitle).toBeUndefined();
+    expect(applyBotConfigEdits({ ...base, streamingCardAutoTitle: true }, { streamingCardAutoTitle: '-' }).streamingCardAutoTitle).toBeUndefined();
+    expect(() => applyBotConfigEdits(base, { streamingCardAutoTitle: 'maybe' })).toThrow();
+  });
+
   it('rejects bare email prefixes in allowedUsers (only full email or ou_ accepted)', () => {
     expect(() => applyBotConfigEdits({
       larkAppId: 'app', larkAppSecret: 'secret', cliId: 'claude-code',

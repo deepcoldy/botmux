@@ -25,8 +25,8 @@ const BWRAP_SCRIPT_PATH = join(REPO_ROOT, 'scripts/ci-enable-bwrap.sh');
 const SELF_FILE_PATH = resolve(import.meta.dirname, 'ci-runner-routing.test.ts');
 
 const SELF_HOSTED_LABELS = ['self-hosted', 'Linux', 'X64', 'botmux-ci'] as const;
-const SELF_HOSTED_ELIGIBLE_JOBS = ['bun-test-shards', 'test'] as const;
-const HOSTED_ONLY_LINUX_JOBS = ['build', 'test-ok', 'bun-test', 'bun-binary', 'bun-binary-musl'] as const;
+const SELF_HOSTED_ELIGIBLE_JOBS = ['build', 'bun-test', 'bun-test-shards', 'test', 'test-ok'] as const;
+const HOSTED_ONLY_LINUX_JOBS = ['bun-binary', 'bun-binary-musl'] as const;
 const HOSTED_ONLY_DARWIN_JOBS = ['bun-binary-darwin'] as const;
 
 interface WorkflowJob {
@@ -68,13 +68,18 @@ function resolveRunsOn(
   context: {
     vars: Record<string, unknown>;
     github: Record<string, unknown>;
+    inputs?: Record<string, unknown>;
   },
 ): string | string[] {
   if (Array.isArray(rawRunsOn)) return rawRunsOn;
   const trimmed = rawRunsOn.trim();
   const match = /^\$\{\{([\s\S]*)\}\}$/.exec(trimmed);
   if (!match) return rawRunsOn;
-  const evaluated = evaluateExpression(match[1]!, context, { fromjson: fromJSON });
+  const evaluated = evaluateExpression(
+    match[1]!,
+    { inputs: {}, ...context },
+    { fromjson: fromJSON },
+  );
   if (typeof evaluated === 'string' && evaluated.length > 0) return evaluated;
   if (Array.isArray(evaluated) && evaluated.length > 0 && evaluated.every((item): item is string => typeof item === 'string' && item.length > 0)) {
     return evaluated;
@@ -88,9 +93,11 @@ function makeMasterPushContext(overrides: {
   actor?: string;
   repository?: string;
   eventName?: string;
+  inputs?: Record<string, unknown>;
 } = {}) {
   return {
     vars: overrides.vars ?? { SELF_HOSTED_TEST_RUNNERS: 'true' },
+    inputs: overrides.inputs ?? {},
     github: {
       event_name: overrides.eventName ?? 'push',
       ref: overrides.ref ?? 'refs/heads/master',
@@ -109,6 +116,7 @@ function makePrContext(overrides: {
   repository?: string;
   actor?: string;
   eventName?: string;
+  inputs?: Record<string, unknown>;
 } = {}) {
   const repository = overrides.repository ?? 'deepcoldy/botmux';
   const headRepo = overrides.omitHeadRepo
@@ -116,12 +124,42 @@ function makePrContext(overrides: {
     : { full_name: overrides.headRepoFullName === undefined ? repository : overrides.headRepoFullName };
   return {
     vars: overrides.vars ?? { SELF_HOSTED_TEST_RUNNERS: 'true' },
+    inputs: overrides.inputs ?? {},
     github: {
       event_name: overrides.eventName ?? 'pull_request',
       ref: 'refs/pull/9999/merge',
       repository,
       actor: overrides.actor ?? 'deepcoldy',
       event: overrides.omitPullRequest ? {} : { pull_request: { head: { repo: headRepo } } },
+    },
+  };
+}
+
+function makeDispatchContext(overrides: {
+  vars?: Record<string, unknown>;
+  useSelfHosted?: boolean;
+  omitUseSelfHosted?: boolean;
+  actor?: string;
+  repository?: string;
+  eventName?: string;
+} = {}) {
+  return {
+    vars: overrides.vars ?? { SELF_HOSTED_TEST_RUNNERS: 'true' },
+    inputs: overrides.omitUseSelfHosted
+      ? {}
+      : {
+          pr_number: '9999',
+          base_sha: 'a'.repeat(40),
+          base_ref: 'master',
+          head_sha: 'b'.repeat(40),
+          use_self_hosted: overrides.useSelfHosted ?? true,
+        },
+    github: {
+      event_name: overrides.eventName ?? 'issue_comment',
+      ref: 'refs/heads/master',
+      repository: overrides.repository ?? 'deepcoldy/botmux',
+      actor: overrides.actor ?? 'deepcoldy',
+      event: {},
     },
   };
 }
@@ -158,11 +196,13 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
     expect(Object.keys(CI.jobs).sort()).toEqual(allExpected);
   });
 
-  it('routes heavy test legs (test, bun-test-shards) to self-hosted botmux-ci pool on trusted triggers when enabled', () => {
+  it('routes build, unit shards, and aggregators to self-hosted botmux-ci pool on trusted triggers and approved /ci dispatch', () => {
     const trustedContexts = [
       makeMasterPushContext({ actor: 'deepcoldy' }),
       makeMasterPushContext({ actor: 'release-maintainer' }),
       makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
+      makeDispatchContext({ useSelfHosted: true, actor: 'deepcoldy' }),
+      makeDispatchContext({ useSelfHosted: true, actor: 'repo-maintainer' }),
     ];
 
     for (const ctx of trustedContexts) {
@@ -172,14 +212,17 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
     }
   });
 
-  it('always routes external fork PRs to ubuntu-latest even when enabled and even if triggered/re-run by deepcoldy', () => {
+  it('always routes external fork PRs to ubuntu-latest even when enabled, even if re-run by deepcoldy or with forged workflow_call input', () => {
     const forkContexts = [
       makePrContext({ headRepoFullName: 'external-user/botmux', actor: 'external-user' }),
       makePrContext({ headRepoFullName: 'external-user/botmux', actor: 'deepcoldy' }),
+      makePrContext({ headRepoFullName: 'external-user/botmux', actor: 'external-user', inputs: { use_self_hosted: true } }),
       makePrContext({ headRepoFullName: 'deepcoldy/botmux-fork', actor: 'deepcoldy' }),
       makePrContext({ headRepoFullName: null, actor: 'deepcoldy' }),
       makePrContext({ omitHeadRepo: true, actor: 'deepcoldy' }),
       makePrContext({ omitPullRequest: true, actor: 'deepcoldy' }),
+      makeDispatchContext({ useSelfHosted: false }),
+      makeDispatchContext({ omitUseSelfHosted: true }),
     ];
 
     for (const ctx of forkContexts) {
@@ -192,16 +235,17 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
     }
   });
 
-  it('keeps untrusted same-repo actors, non-master pushes, and unknown events on ubuntu-latest', () => {
+  it('keeps untrusted same-repo actors, non-master pushes, and unknown events on ubuntu-latest even with use_self_hosted=true', () => {
     const untrustedContexts = [
       makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'other-collaborator' }),
       makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'dependabot[bot]' }),
+      makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'other-collaborator', inputs: { use_self_hosted: true } }),
       makeMasterPushContext({ ref: 'refs/heads/feature/test', actor: 'deepcoldy' }),
       makeMasterPushContext({ ref: 'refs/tags/v1.0.0', actor: 'deepcoldy' }),
-      makePrContext({ eventName: 'pull_request_target', headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
-      makeMasterPushContext({ eventName: 'workflow_dispatch', ref: 'refs/heads/master', actor: 'deepcoldy' }),
-      makeMasterPushContext({ eventName: 'schedule', ref: 'refs/heads/master', actor: 'deepcoldy' }),
-      makeMasterPushContext({ eventName: 'merge_group', ref: 'refs/heads/master', actor: 'deepcoldy' }),
+      makePrContext({ eventName: 'pull_request_target', headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy', inputs: { use_self_hosted: true } }),
+      makeMasterPushContext({ eventName: 'workflow_dispatch', ref: 'refs/heads/master', actor: 'deepcoldy', inputs: { use_self_hosted: true } }),
+      makeMasterPushContext({ eventName: 'schedule', ref: 'refs/heads/master', actor: 'deepcoldy', inputs: { use_self_hosted: true } }),
+      makeMasterPushContext({ eventName: 'merge_group', ref: 'refs/heads/master', actor: 'deepcoldy', inputs: { use_self_hosted: true } }),
     ];
 
     for (const ctx of untrustedContexts) {
@@ -225,6 +269,7 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
       for (const ctx of [
         makeMasterPushContext({ vars }),
         makePrContext({ vars, headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
+        makeDispatchContext({ vars, useSelfHosted: true }),
       ]) {
         for (const jobId of [...SELF_HOSTED_ELIGIBLE_JOBS, ...HOSTED_ONLY_LINUX_JOBS]) {
           expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('ubuntu-latest');
@@ -236,10 +281,11 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
     }
   });
 
-  it('keeps build, aggregators, and bun-binary* strictly on GitHub-hosted runners even when self-hosted pool is active', () => {
+  it('keeps bun-binary* strictly on GitHub-hosted runners even when self-hosted pool is active', () => {
     const activeContexts = [
       makeMasterPushContext(),
       makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
+      makeDispatchContext({ useSelfHosted: true }),
     ];
 
     for (const ctx of activeContexts) {
@@ -698,5 +744,78 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Vitest shard worker cap on
     expect(unset.error).toBeUndefined();
     expect(unset.status).toBe(0);
     expect(readFileSync(unsetLog, 'utf8').trim()).not.toContain('--maxWorkers');
+  });
+});
+
+describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard step keeps the runner default concurrency', () => {
+  interface CiStep {
+    name?: string;
+    run?: string;
+  }
+  const bunJob = CI.jobs['bun-test-shards'] as unknown as {
+    strategy?: { matrix?: { shard?: unknown[] } };
+    steps?: CiStep[];
+  };
+  const shardCount = Array.isArray(bunJob.strategy?.matrix?.shard) ? bunJob.strategy.matrix.shard.length : 0;
+  const shardStep = bunJob.steps?.find(step => step.name?.startsWith('Bun tests (shard'));
+
+  it('does not override BOTMUX_BUN_TEST_CONCURRENCY for any runner environment', () => {
+    expect(shardStep?.run).toBeTruthy();
+    expect(shardCount).toBe(3);
+    // The step must stay a single bun invocation. Re-adding a conditional
+    // export of BOTMUX_BUN_TEST_CONCURRENCY=6 recreates the first-wave
+    // contention that lost heavy Traex/Grok/AGY integration files in run
+    // 47111895453 (7 files across shards 1/2); the runner default (4 on the
+    // 8-core affinity slots) is the proven setting.
+    expect(shardStep!.run).not.toContain('BOTMUX_BUN_TEST_CONCURRENCY');
+    const sandbox = makeTempDir('botmux-ci-bun-concurrency-');
+    const fakeBin = join(sandbox, 'bin');
+    mkdirSync(fakeBin);
+    writeExecutable(
+      join(fakeBin, 'bun'),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "$BUN_ARGS_LOG"\nprintf '%s\\n' "\${BOTMUX_BUN_TEST_CONCURRENCY-<unset>}" >> "$BUN_CONCURRENCY_LOG"\nexit 0\n`,
+    );
+    // Simulate GitHub's matrix interpolation; the rest is real shell.
+    const script = shardStep!.run!.replaceAll('${{ matrix.shard }}', '1');
+    const pathEnv = `${fakeBin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`;
+    const {
+      RUNNER_ENVIRONMENT: _inheritedRunnerEnv,
+      BOTMUX_BUN_TEST_CONCURRENCY: _inheritedBunConcurrency,
+      ...baseEnv
+    } = process.env;
+
+    const probe = (runnerEnv: string | undefined, argsLog: string, concurrencyLog: string) =>
+      spawnSync('bash', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...baseEnv,
+          ...(runnerEnv === undefined ? {} : { RUNNER_ENVIRONMENT: runnerEnv }),
+          BUN_ARGS_LOG: argsLog,
+          BUN_CONCURRENCY_LOG: concurrencyLog,
+          PATH: pathEnv,
+        },
+        timeout: 10_000,
+      });
+
+    const runProbe = (runnerEnv: string | undefined, label: string) => {
+      const argsLog = join(sandbox, `bun-${label}-args.log`);
+      const concurrencyLog = join(sandbox, `bun-${label}-concurrency.log`);
+      const result = probe(runnerEnv, argsLog, concurrencyLog);
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      return {
+        args: readFileSync(argsLog, 'utf8').trim(),
+        concurrency: readFileSync(concurrencyLog, 'utf8').trim(),
+      };
+    };
+
+    const expectedArgs = `run test:bun -- --shard=1/${shardCount} --timings-output=artifacts/bun-shard-1.json`;
+    for (const [label, runnerEnv] of [['self', 'self-hosted'], ['hosted', 'github-hosted'], ['unset', undefined]] as const) {
+      const probed = runProbe(runnerEnv, label);
+      expect(probed.args).toBe(expectedArgs);
+      // No workflow-level override: the runner's own concurrency formula
+      // decides (default 4 on the self-hosted 8-core affinity slots).
+      expect(probed.concurrency).toBe('<unset>');
+    }
   });
 });

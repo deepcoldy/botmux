@@ -19,6 +19,21 @@ import { readJsonLines } from './helpers/read-json-lines.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
+// The DSH initialize-timeout retry case drives a real worker.ts subprocess plus
+// two DSH runner processes. The fake first-initialize timeout is deliberately
+// short (250ms in test/fixtures/dsh-initialize-timeout-runner.ts; the resumed
+// retry generation keeps the production deadline), and this scenario shortens
+// the two real idle-quiet edges via BOTMUX_TEST_IDLE_QUIESCENCE_MS. Process
+// boot and the restart chain still contend with the rest of the Bun full shard:
+// under self-hosted-pool oversubscription the old 20s assertion window
+// saturated at ~20.1s on two different runners (issues #4423/#4430, same
+// prompt_ready timeout recurring in PRs #4400/#4418/#4424, always with
+// 1555/1556 files green). The larger caps only bound slow CI — waitFor resolves
+// as soon as the chain settles — and the per-case timeout stays below the Bun
+// runner --timeout=180s and works under a direct vitest run.
+const DSH_RETRY_CHAIN_WAIT_MS = 60_000;
+const DSH_RETRY_CASE_TIMEOUT_MS = 90_000;
+
 // ─── Mocks (mirror worker-ready-display-mode.test.ts harness) ────────────────
 
 vi.mock('../src/im/lark/client.js', () => {
@@ -231,6 +246,10 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
         HOME: root,
         DSH_HOME: join(root, '.dsh'),
         NODE_ENV: 'test',
+        // This scenario still crosses both real idle edges (before the queued
+        // prompt and after its final), but need not pay the production 2s
+        // quiet window twice on an already CPU-saturated CI runner.
+        BOTMUX_TEST_IDLE_QUIESCENCE_MS: '100',
         NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx'].filter(Boolean).join(' '),
         BOTMUX_TEST_DSH_RUNNER_PATH: resolve('test/fixtures/dsh-initialize-timeout-runner.ts'),
         BOTMUX_WORKER_HTTP_HOST: '127.0.0.1',
@@ -277,16 +296,23 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
           .toEqual([{ turnId, content: '你好，我是 dsh。' }]);
         const finalIndex = events.findIndex(event => event.type === 'final_output');
         expect(events.slice(finalIndex + 1).some(event => event.type === 'prompt_ready')).toBe(true);
-      }, { timeout: 20_000 });
+      }, { timeout: DSH_RETRY_CHAIN_WAIT_MS });
 
       const requests = readJsonLines(sdkLog);
-      expect(requests.flatMap((row) => {
+      const timeline = requests.flatMap((row) => {
         if (row.initialize) return ['initialize'];
         if (row.rpcTimedOut) return [`timeout:${row.rpcTimedOut}`];
         if (row.resume) return ['resume'];
         if (row.prompt) return ['prompt'];
         return [];
-      })).toEqual(['initialize', 'timeout:initialize', 'initialize', 'resume', 'prompt']);
+      });
+      // The short transport timer starts when initialize is queued. Under CPU
+      // starvation the fake server's receive log can therefore land just after
+      // the timeout log. Preserve the protocol requirement: exactly one timed-
+      // out first attempt, then one fresh initialize → resume → prompt sequence.
+      expect(timeline).toHaveLength(5);
+      expect(timeline.slice(0, 2)).toEqual(expect.arrayContaining(['initialize', 'timeout:initialize']));
+      expect(timeline.slice(-3)).toEqual(['initialize', 'resume', 'prompt']);
       expect(requests.filter(row => row.resume)).toEqual([{ resume: { sessionId: `session-${sid}` } }]);
       const sentPrompt = requests.find(row => row.prompt)?.prompt;
       expect(sentPrompt.sessionId).toBe(`session-${sid}`);
@@ -306,7 +332,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
       }
       rmSync(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, DSH_RETRY_CASE_TIMEOUT_MS);
 
   it('does not duplicate recovery guidance while an explicit Riff close owns the exit', async () => {
     const worker = makeFakeWorker();
@@ -359,6 +385,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
     expect(worker.send).toHaveBeenCalledWith({
       type: 'restart', attemptId: expect.any(String), reason: 'cli_crash',
       env: null, envUnset: null, envFingerprint: expect.any(String), model: null, larkToolBinding: true,
+      codexModelPinApply: null,
       replyDelivery: 'send',
       triggerUserAuth: null,
       codexRpcInput: false, traexAutoModel: null, startupCommands: null, launchShell: null,

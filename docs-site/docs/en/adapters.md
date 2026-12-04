@@ -56,6 +56,7 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `doubao` | Doubao CLI (see [Doubao guide](https://github.com/deepcoldy/botmux/blob/master/docs/doubao.en.md)) | `doubao` | local process | ✅ |
 | `nca` | NCA | `nca` | local process | ✅ |
 | `atomcode` | AtomCode (via long-lived `atomcode acp` runner) | `atomcode` | local process | ✅ |
+| `codebuddy` | CodeBuddy Code (npm `@tencent-ai/codebuddy-code`) | `codebuddy` | local process | ✅ |
 | `pi` | Pi | `pi` | local process | ✅ |
 | `oh-my-pi` | Oh My Pi (Pi fork) | `omp` | local process | ✅ |
 | `aiden` | Aiden (native agent) | `aiden` | local process | |
@@ -292,7 +293,7 @@ Remote Runner connects any remote agent platform over a JSONL protocol. botmux s
 
 ### Using the newly added CLIs {#new-clis}
 
-Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code (mcode), MiMoCode, CodeM, ZCode, Doubao, NCA and AtomCode are all built-in adapters with no extra switch. Turning one on works like switching to any other CLI (see [Switching a bot's CLI](#switching-a-bots-cli) above): install the command and log in under the daemon's system user, then set the bot's `cliId` to the value below.
+Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code (mcode), MiMoCode, CodeM, ZCode, Doubao, NCA, AtomCode and CodeBuddy Code are all built-in adapters with no extra switch. Turning one on works like switching to any other CLI (see [Switching a bot's CLI](#switching-a-bots-cli) above): install the command and log in under the daemon's system user, then set the bot's `cliId` to the value below.
 
 | CLI | `cliId` | Default command |
 |---|---|---|
@@ -307,6 +308,7 @@ Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code
 | Doubao | `doubao` | `doubao` |
 | NCA | `nca` | `nca` |
 | AtomCode | `atomcode` | `atomcode` |
+| CodeBuddy Code | `codebuddy` | `codebuddy` |
 
 **Forge × TraeX**: to start TraeX through Forge, pick **Forge x TraeX** in the CLI menu of `botmux setup` or the Dashboard, or write `"cliId": "traex", "cliLaunchMode": "forge-traex"` in `bots.json`. botmux then launches `forge run --agent traex --agent-args ...`, so `forge` must be on PATH. This launch mode only works with `cliId: "traex"` and can't be combined with `wrapperCli`, `cliRuntime`, `cliPathOverride`, the file sandbox or `readIsolation`; such configs are rejected.
 
@@ -433,6 +435,16 @@ Install and configure the local `atomcode` CLI under the account running the Bot
 - **Models and reasoning effort**: Model choices are detected dynamically from `[models.*]` and `[providers.*]` in `~/.atomcode/config.toml` (or `$ATOMCODE_HOME/config.toml`). Reasoning effort supports AtomCode ACP's `high` and `max` tiers (leave unset for AtomCode's default).
 - **Permissions and interactive forms**: When `disableCliBypass: true`, ACP `session/request_permission` and `elicitation/create` requests bridge to interactive Lark cards, and any configured turn execution budget pauses while waiting for a human answer.
 - **Compaction and workflows**: Supports the Lark card `/compact` button and `workflows/v3` execution nodes.
+
+### CodeBuddy Code {#codebuddy}
+
+Install CodeBuddy Code under the account running the BotMux daemon (`npm i -g @tencent-ai/codebuddy-code`), run `codebuddy` once in a terminal to sign in (or give the daemon environment a `CODEBUDDY_API_KEY` as described in the CodeBuddy docs), then choose CodeBuddy in Setup (option `38`) or set `cliId: "codebuddy"`. In Lark, `/cli codebuddy` or `/cli cbc` switches a session that has not started yet. PTY and tmux sessions have been tested with CodeBuddy Code 2.188.0.
+
+- **Sessions and resume**: a new session pins CodeBuddy's session ID to the BotMux session ID with `--session-id`, and resume uses `--resume` on that exact session. The local-terminal resume command is `codebuddy --resume <id>`. Transcripts live under `~/.codebuddy/projects/` (or under `CODEBUDDY_CONFIG_DIR` when set).
+- **Launch flags**: `--dangerously-skip-permissions` is passed by default; with `disableCliBypass: true` approvals stay on and only `botmux send` is pre-allowed. BotMux also passes a process-scoped `--settings` that trusts the working directory (skipping the "trust this folder" dialog without touching your user settings), turns off the composer's next-prompt suggestion, and turns on turn-duration records (`showTurnDuration`, which BotMux uses to see a turn end).
+- **Models and reasoning effort**: set `model` to an ID listed by `codebuddy --help`, or to a tier alias such as `default-model` / `deep-model`. `reasoningEffort` supports `low` / `medium` / `high` / `xhigh` / `max`.
+- **Replies and interrupting**: BotMux reads the final answer from CodeBuddy's session transcript. By default the model still replies with `botmux send`, and the transcript answer is posted if it forgets; auto-forwarding the final reply (`replyDelivery: "transcript"`) is supported too, and sessions with no Lark channel (WeCom, the HTTP API) get their answer from the transcript as well. The card's stop button sends Esc to interrupt the current turn (Ctrl+C does not interrupt a CodeBuddy turn). Messages that arrive while the CLI is busy are queued by BotMux and written after the current turn ends.
+- **Skills and file sandbox**: BotMux's built-in skills can be installed into `~/.codebuddy/skills` per `skillInjection`. With the file sandbox on, the whole CodeBuddy data directory is bound to the host so sign-in state and transcripts persist.
 
 ### NCA
 
