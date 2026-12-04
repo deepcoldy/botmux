@@ -580,10 +580,16 @@ async function v3UnsettledControl(mode: 'unknown' | 'finalize-pending') {
   assert(queryBeforeRecovery, 'unsettled v3 subject must remain queryable, including a SQL-released finalization tail');
   const pendingHeld = held();
   drainStatus = 'closed'; failFinalize = false;
-  // Fresh adapter resumes the original durable tuple; no synthetic ACK or clock
-  // manipulation, and no original input/attempt reservation is replayed.
+  // A fresh port shares the durable retry queue. Its complete call may execute
+  // synchronously or enqueue behind the original failed observation; both are
+  // valid. Require the exact durable outcome, not one particular boolean timing.
   const fresh = createBotmuxExecutionCapacityPort(APP, { leaseProvider: provider });
-  assert.equal(fresh.complete(exact, proof, () => callerFinalized++), true);
+  fresh.complete(exact, proof, () => callerFinalized++);
+  const recoveryDeadline = Date.now() + 10_000;
+  while (readExecutionCapacitySettlement(genuine.binding)?.status !== 'finalized' && Date.now() < recoveryDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(readExecutionCapacitySettlement(genuine.binding)?.status, 'finalized', 'fresh/shared retry must durably finalize the original receipt');
   assert.equal(record(exact.subjectId).token, undefined);
   assert.equal(providerFinalized, 1); assert.equal(callerFinalized, 1);
   assert.equal(readExecutionCapacitySettlement(genuine.binding)?.status, 'finalized');

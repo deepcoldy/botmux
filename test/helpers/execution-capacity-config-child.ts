@@ -32,7 +32,10 @@ export function configChildHome(label: string): { root: string; env: NodeJS.Proc
 
 export function runConfigChild(helper: 'reader' | 'startup', args: string[], env: NodeJS.ProcessEnv, label: string) {
   const script = fileURLToPath(new URL(`./execution-capacity-config-${helper}-child.ts`, import.meta.url));
-  const options = { cwd: process.cwd(), env, encoding: 'utf8' as const, timeout: 25_000, maxBuffer: 8 * 1024 * 1024 };
+  // Startup children load Node module.registerHooks plus tsx and crossed the
+  // shared 25s bound on saturated hosted shards. Keep readers at 25s, while the
+  // heavier startup probe remains independently bounded at 60s.
+  const options = { cwd: process.cwd(), env, encoding: 'utf8' as const, timeout: helper === 'startup' ? 60_000 : 25_000, maxBuffer: 8 * 1024 * 1024 };
   // The startup observation loader is a real Node-22 module.registerHooks port.
   // Select Node with the existing runtime helper even when the parent is Bun;
   // ordinary reader children continue to use the parent's actual runtime.
