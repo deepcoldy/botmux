@@ -17162,6 +17162,20 @@ async function cmdSend(
       const inlineResult = applyInlineMentionsToCard(customCard, mentions);
       customCardUsedIds = inlineResult.usedIds;
       customCard = inlineResult.card;
+      // A known bot's explicit --mention is an executable dispatch, not footer
+      // chrome. Put any not already named in the prose at the start of the body;
+      // receivers can then distinguish it from an automatic reply's implicit
+      // footer recipient. Invalid custom-card shapes keep the old footer path,
+      // whose validation below still reports the schema error.
+      const bodyBotMentions = mentions.filter(mention =>
+        knownBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id));
+      const customBody = customCard.body as { elements?: unknown } | undefined;
+      if (bodyBotMentions.length > 0 && customCard.schema === '2.0' && Array.isArray(customBody?.elements)) {
+        const content = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
+        customCard = { ...customCard, body: { ...customBody,
+          elements: [{ tag: 'markdown', content }, ...customBody.elements as unknown[]] } };
+        for (const mention of bodyBotMentions) customCardUsedIds.add(mention.open_id);
+      }
       const mentionFooter = orderedFooterRecipients({
         sendTo: footerAddressing.sendTo,
         mentionIds: mentions.map(m => m.open_id),
@@ -17331,12 +17345,22 @@ async function cmdSend(
       const layoutHeader = replyLayout
         ? buildReplyLayoutHeader(replyLayout, layoutBody.heading, replyStyle)
         : undefined;
-      const { text: md, usedIds } = customCard
+      const inlineLayoutMentions = customCard
         ? { text: '', usedIds: customCardUsedIds }
         : applyInlineMentions(layoutBody.markdown, mentions);
-      // Non-inlined mentions are no longer dangled as a trailing @ block at the
-      // body bottom — they're consolidated onto the footer `发送给：` line below
-      // (human addressee first, then explicit targets). See orderedFooterRecipients.
+      const bodyBotMentions = customCard ? [] : mentions.filter(mention =>
+        knownBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id));
+      const bodyBotPrefix = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
+      const md = bodyBotPrefix
+        ? `${bodyBotPrefix}${inlineLayoutMentions.text ? ` ${inlineLayoutMentions.text}` : ''}`
+        : inlineLayoutMentions.text;
+      const usedIds = new Set(inlineLayoutMentions.usedIds);
+      for (const mention of bodyBotMentions) usedIds.add(mention.open_id);
+      // Explicit bot targets stay in the body; `usedIds` removes them from the
+      // footer whether they were named in prose or prefixed above. Human
+      // addressees retain the existing footer rendering.
+      // Non-inlined human mentions remain consolidated on the footer `发送给：`
+      // line below. See orderedFooterRecipients.
 
       // Resolve image placeholders into card elements. A single-index
       // `![alt](img:N)` inlines a full-width image; a grouped `![](img:0,1[,2…])`
@@ -17369,9 +17393,9 @@ async function cmdSend(
       // default botmux, '' → suppressed, else custom). Only attached to final
       // replies (or top-level broadcasts); interim sends (progress / auxiliary)
       // omit brand to avoid noisy repeated signatures across turns.
-      // All real mentions land on one footer line: human addressee first, then
-      // explicit @ targets (incl. handoff bots), then cc. Ids already inlined in
-      // the body prose are skipped. Top-level publish keeps sendTo empty.
+      // All remaining real mentions land on one footer line. Explicit bot
+      // targets were already rendered in the body above; human addressees and
+      // other non-inlined recipients keep the existing footer presentation.
       const footerRecipients = orderedFooterRecipients({
         sendTo: footerAddressing.sendTo,
         mentionIds: mentions.map(m => m.open_id),

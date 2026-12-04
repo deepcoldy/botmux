@@ -32,7 +32,7 @@ import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
@@ -7070,6 +7070,15 @@ export function createLarkEventDispatcherRuntime(
           void serializeByAnchor(ctx.anchor, () => handlers.handleThreadReply(data, routedCtx), 0)
             .catch(err => logger.error(`Error handling message event: ${err}`));
           return;
+        }
+        // A reply card's signed footer is informational chrome, not an explicit
+        // dispatch. Lark nevertheless turns its <at> into message.mentions[].
+        // Drop it before listeners, schedules and topic auto-start can turn that
+        // synthetic mention into a new session. Human senders never enter this
+        // branch, and a native body mention fails open in the detector.
+        if (isBotMentioned(larkAppId, message, senderOpenId) && isFooterOnlyBotCardMention(message)) {
+          logger.info(`[${larkAppId}] Ignoring bot card with only a signed reply-footer mention msg=${messageId.substring(0, 12)}`);
+          return primary ? { kind: 'ignored', reason: 'bot card contains only a reply-footer mention' } : undefined;
         }
         // Learn teammate identity from LEGACY federation 拉群 groups (the trust
         // root there): a bot talking in one is a vouched teammate, so capture its

@@ -263,6 +263,15 @@ function finalOutputMsg(): Extract<WorkerToDaemon, { type: 'final_output' }> {
   return { type: 'final_output', content: 'final answer', lastUuid: 'uuid-1', turnId: 'turn-1' };
 }
 
+function expectBodyOnlyMention(cardJson: string, openId: string): void {
+  const card = JSON.parse(cardJson);
+  const elements = card.body.elements as Array<any>;
+  const footer = elements.find(element => element.element_id === 'botmux_reply_footer');
+  expect(footer?.content ?? '').not.toContain(openId);
+  expect(elements.some(element => element.element_id !== 'botmux_reply_footer'
+    && typeof element.content === 'string' && element.content.includes(`<at id=${openId}></at>`))).toBe(true);
+}
+
 function listenerFinalOutputMsg(
   content = 'final answer',
 ): Extract<WorkerToDaemon, { type: 'final_output' }> {
@@ -3754,6 +3763,145 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(cardJson).not.toContain('<at id=ou_foreign_bot></at>');
   });
 
+  describe('automatic reply footer recipients across delivery sources', () => {
+    const target = { mode: 'thread', rootMessageId: 'om_root' } as const;
+
+    it.each([
+      { source: 'bot handoff actor', isBot: true },
+      { source: 'human handoff actor', isBot: false },
+    ])('filters only bot recipients for a $source', async ({ isBot }) => {
+      const actorOpenId = isBot ? 'ou_handoff_bot' : 'ou_handoff_human';
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.larkAppId = 'cli_test';
+      ds.scope = 'thread';
+      ds.session.turnReplyContexts = { om_handoff: {
+        target, requesterOpenId: actorOpenId, requesterIsBot: isBot,
+      } };
+      const output = { sessionId: ds.session.sessionId, turnId: 'om_handoff', lastUuid: 'handoff-native', content: 'final answer' };
+      const store = new FinalOutputHandoffStore(config.session.dataDir, ds.larkAppId);
+      try {
+        store.accept(finalOutputSnapshot(ds.larkAppId, output), target, actorOpenId);
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+        const host = new FinalOutputHandoffHost(store, {
+          available: () => 'ready', error: vi.fn(), knownReceipt: () => undefined,
+          deliver: (record, control) => {
+            const handoff: any = { record, store, control, suppressed: false };
+            return new Promise((resolve, reject) => deliver(ds, { type: 'final_output', ...output }, 'tag', 0,
+              (ok, messageId) => ok && messageId ? resolve({ messageId }) : reject(new Error('unconfirmed')),
+              control.owns, record.target, undefined, undefined, { omitImages: true }, handoff));
+          },
+        });
+        const run = host.pump();
+        await vi.advanceTimersByTimeAsync(100);
+        await run;
+
+        expect(sessionReply).toHaveBeenCalledOnce();
+        const card = String(sessionReply.mock.calls[0][1]);
+        expect(card).toContain('final answer');
+        expect(card.includes(`<at id=${actorOpenId}></at>`)).toBe(!isBot);
+      } finally { store.close(); }
+    });
+
+    it('suppresses a bot owner from its sender flag even without a registry entry', async () => {
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.ownerOpenId = 'ou_flagged_bot_owner';
+      ds.session.quoteTargetSenderOpenId = 'ou_flagged_bot_owner';
+      ds.session.quoteTargetSenderIsBot = true;
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(String(sessionReply.mock.calls[0][1])).not.toContain('<at id=ou_flagged_bot_owner></at>');
+    });
+
+    it.each([
+      {
+        name: 'requester bot flag',
+        context: { target, requesterOpenId: 'ou_output_bot', requesterIsBot: true },
+      },
+      {
+        name: 'reply-target bot flag',
+        context: { target, replyTargetSenderOpenId: 'ou_output_bot', replyTargetSenderIsBot: true },
+      },
+      {
+        name: 'app-scoped known-bot registry fallback',
+        context: { target, requesterOpenId: 'ou_output_bot' },
+        registerBot: true,
+      },
+      {
+        name: 'human requester',
+        context: { target, requesterOpenId: 'ou_output_human', requesterIsBot: false },
+        human: true,
+      },
+    ])('applies bot filtering to outputControl: $name', async ({ context, registerBot, human }) => {
+      const openId = context.requesterOpenId ?? context.replyTargetSenderOpenId!;
+      if (registerBot) {
+        writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), JSON.stringify({ Caller: openId }));
+      }
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      const control = {
+        record: { sink: { kind: 'im', context, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: vi.fn(),
+      };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+        undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card).toContain('final answer');
+      expect(card.includes(`<at id=${openId}></at>`)).toBe(human === true);
+    });
+
+    it.each([
+      { source: 'bot imOrigin sender', isBot: true },
+      { source: 'human imOrigin sender', isBot: false },
+    ])('filters only bot recipients for a $source', async ({ isBot }) => {
+      const replyTargetSenderOpenId = isBot ? 'ou_origin_bot' : 'ou_origin_human';
+      if (isBot) {
+        writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), JSON.stringify({ Caller: replyTargetSenderOpenId }));
+      }
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'chat';
+      ds.session.scope = 'chat';
+      const origin = {
+        listenerAppId: 'listener-app', meetingId: 'meeting-footer', memberId: 'member-footer', memberEpoch: 1,
+        agentAppId: 'app_test', ownerBootId: 'owner-boot', ownerEpoch: 1,
+        membershipGeneration: 1, sinkOwnerGeneration: 1,
+        receiverSessionId: ds.session.sessionId, larkMessageId: 'om_origin_turn', replyTargetSenderOpenId,
+      };
+      expect(applyVcMeetingMemberProjection(config.session.dataDir, {
+        ...origin, role: 'minutes', status: 'active', responseMode: 'silent',
+        capabilities: ['meeting.read'], ownedSinks: [], joinedAtIngestSeq: 0, outputChatId: ds.chatId,
+      })).toMatchObject({ ok: true });
+      ds.session.vcMeetingImTurnOrigins = { om_origin_turn: origin };
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_origin_turn' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledOnce();
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card).toContain('final answer');
+      expect(card.includes(`<at id=${replyTargetSenderOpenId}></at>`)).toBe(!isBot);
+    });
+  });
+
   it.each(['claude-code', 'codex', 'hermes'] as const)(
     'zero-prompt %s terminal finals inherit the initiator at start and use fresh normal cards through retries', async cliId => {
       const sessionReply = vi.fn().mockRejectedValueOnce(new Error('network error')).mockResolvedValue('om_reply');
@@ -3848,6 +3996,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       await vi.advanceTimersByTimeAsync(10);
       const card = String(sessionReply.mock.calls[0][1]);
       expect(card.match(/<at id=ou_initiating_bot><\/at>/g)).toHaveLength(1);
+      expectBodyOnlyMention(card, 'ou_initiating_bot');
       for (const id of ['ou_owner', 'ou_new_sender', 'ou_other']) expect(card).not.toContain(`<at id=${id}>`);
       expect(onZeroPromptFinal).not.toHaveBeenCalled();
     },
@@ -4066,6 +4215,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).toHaveBeenCalledTimes(1);
     const cardJson = sessionReply.mock.calls[0][1] as string;
     expect(cardJson).toContain('<at id=ou_dispatcher_bot></at>');
+    expectBodyOnlyMention(cardJson, 'ou_dispatcher_bot');
   });
 
   it.each(['mira', 'mir', 'dsh'] as const)('addresses %s daemon fallback output back to the bot dispatcher', async (cliId) => {
@@ -4092,6 +4242,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).toHaveBeenCalledTimes(1);
     const cardJson = sessionReply.mock.calls[0][1] as string;
     expect(cardJson).toContain('<at id=ou_dispatcher_bot></at>');
+    expectBodyOnlyMention(cardJson, 'ou_dispatcher_bot');
   });
 
   it('addresses Mira fallback output to a known-bot owner (/repo-primed dispatch)', async () => {
@@ -4126,6 +4277,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).toHaveBeenCalledTimes(1);
     const cardJson = sessionReply.mock.calls[0][1] as string;
     expect(cardJson).toContain('<at id=ou_orch_bot></at>');
+    expectBodyOnlyMention(cardJson, 'ou_orch_bot');
   });
 
   describe('in a topic opened by botmux dispatch', () => {

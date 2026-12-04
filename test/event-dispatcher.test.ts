@@ -25,6 +25,7 @@ import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-c
 import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.js';
 import { serializeByAnchor } from '../src/utils/anchor-serializer.js';
 import * as Lark from '@larksuiteoapi/node-sdk';
+import { buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 
 // ─── Mock external modules ──────────────────────────────────────────────────
 
@@ -6579,6 +6580,82 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       scope: 'thread',
       larkAppId: MY_APP_ID,
     }));
+  });
+
+  describe('interactive cards with signed reply footers', () => {
+    const mentions = [{ key: '@_user_1', name: 'Receiver', id: { open_id: MY_OPEN_ID } }];
+    const footerOnlyCard = (format: 'a' | 'b', explicitBodyMention = false) => {
+      if (format === 'a') return {
+        elements: [
+          [
+            ...(explicitBodyMention ? [{ tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Receiver' }] : []),
+            { tag: 'text', text: explicitBodyMention ? ' please review' : 'Task complete' },
+          ],
+          [
+            { tag: 'text', text: `botmux ·${REPLY_CARD_FOOTER_MARKER} Sent to: ` },
+            { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+          ],
+        ],
+      };
+      return {
+        schema: '2.0',
+        body: { elements: [
+          { tag: 'markdown', content: explicitBodyMention
+            ? '<at id="ou_sender_scoped"></at> please review'
+            : 'Task complete' },
+          { tag: 'hr' },
+          buildReplyCardFooter({ brand: 'botmux', recipientOpenIds: ['ou_sender_scoped'], locale: 'en' })!.element,
+        ] },
+      };
+    };
+    const botCardEvent = (format: 'a' | 'b', explicitBodyMention = false) => makeBotMessageEvent({
+      senderOpenId: OTHER_BOT_OPEN_ID,
+      senderType: 'bot',
+      messageType: 'interactive',
+      content: JSON.stringify(footerOnlyCard(format, explicitBodyMention)),
+      rootId: 'root-card-footer',
+      chatId: 'chat-bot-card-footer',
+      mentions,
+    });
+
+    it.each(['a', 'b'] as const)('ignores a bot card whose only mention is in the footer (Format %s)', async format => {
+      const event = botCardEvent(format);
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(mockReplyMessage).not.toHaveBeenCalled();
+    });
+
+    it.each(['a', 'b'] as const)('routes a bot card with an explicit body mention and a footer (Format %s)', async format => {
+      const event = botCardEvent(format, true);
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+        anchor: 'root-card-footer', scope: 'thread', larkAppId: MY_APP_ID,
+      }));
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    });
+
+    it('keeps routing a human interactive-card mention even with the same signed footer', async () => {
+      handlers.isSessionOwner.mockReturnValue(true);
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID,
+        messageType: 'interactive',
+        content: JSON.stringify(footerOnlyCard('b')),
+        rootId: 'root-human-card',
+        chatId: 'chat-human-card-footer',
+        mentions,
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+        anchor: 'root-human-card', scope: 'thread', larkAppId: MY_APP_ID,
+      }));
+    });
   });
 
   it('ignores bot message that does not @mention this bot', async () => {

@@ -100,6 +100,19 @@ describe('botmux send --mention handoff', () => {
     expect(result.out).toContain('CAPTURE_MESSAGE=');
   });
 
+  it('puts an explicit bot dispatch in the body instead of the signed reply footer', async () => {
+    const peer = 'ou_69e9ce5ba90525d3f70e5b318403bd18';
+    const result = await send(['send', '--mention', `${peer}:Peer`, '请接手这一步']);
+    expect(result.code, result.err + result.out).toBe(0);
+    const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+    expect(raw).toBeDefined();
+    const card = JSON.parse(JSON.parse(raw!).content);
+    const elements = card.body.elements as Array<any>;
+    expect(elements[0]?.content).toContain(`<at id=${peer}></at>`);
+    const footer = elements.find(element => element.element_id === 'botmux_reply_footer');
+    expect(footer?.content ?? '').not.toContain(peer);
+  });
+
   it('a bot woken by an @ written in the text is a handoff target too', async () => {
     const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '请 @Peer 接手这一步']);
     expect(result.code, result.err + result.out).toBe(0);

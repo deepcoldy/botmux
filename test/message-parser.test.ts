@@ -7,7 +7,7 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { buildMarkdownCard, buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
@@ -1016,6 +1016,105 @@ describe('Interactive card parsing: botmux footer is stripped from prompt', () =
     expect(result.content).toContain(
       '项目地址：[botmux](https://github.com/deepcoldy/botmux)，请查看 README。',
     );
+  });
+});
+
+describe('Interactive card routing: footer-only bot mentions', () => {
+  const receiverMention = { key: '@_user_1', name: 'Receiver', id: { open_id: 'ou_receiver_scoped' } };
+  const footerOnlyFormatA = {
+    elements: [
+      [{ tag: 'text', text: 'Task complete' }],
+      [
+        { tag: 'text', text: `botmux ·${REPLY_CARD_FOOTER_MARKER} Sent to: ` },
+        { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+      ],
+    ],
+  };
+  const footerOnlyFormatB = {
+    schema: '2.0',
+    body: { elements: [
+      { tag: 'markdown', content: 'Task complete' },
+      { tag: 'hr' },
+      buildReplyCardFooter({ brand: 'botmux', recipientOpenIds: ['ou_sender_scoped'], locale: 'en' })!.element,
+    ] },
+  };
+  const message = (card: unknown) => ({
+    message_type: 'interactive', content: JSON.stringify(card), mentions: [receiverMention],
+  });
+
+  it.each([
+    ['Format A simplified API', footerOnlyFormatA],
+    ['Format B schema 2.0', footerOnlyFormatB],
+  ])('recognizes a signed footer-only mention without comparing cross-app open_ids (%s)', (_name, card) => {
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
+  });
+
+  it.each([
+    ['Format A simplified API', {
+      ...footerOnlyFormatA,
+      elements: [[
+        { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Receiver' },
+        { tag: 'text', text: ' please review' },
+      ], ...footerOnlyFormatA.elements],
+    }],
+    ['Format B schema 2.0', {
+      ...footerOnlyFormatB,
+      body: { elements: [
+        { tag: 'markdown', content: '<at id="ou_sender_scoped"></at> please review' },
+        ...footerOnlyFormatB.body.elements.slice(1),
+      ] },
+    }],
+  ])('fails open when the body also has an explicit mention (%s)', (_name, card) => {
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(false);
+  });
+
+  it('recognizes a body placeholder only when it corresponds to an event mention', () => {
+    const withBodyPlaceholder = {
+      ...footerOnlyFormatB,
+      body: { elements: [
+        { tag: 'markdown', content: '@_user_1 please review' },
+        ...footerOnlyFormatB.body.elements.slice(1),
+      ] },
+    };
+    expect(isFooterOnlyBotCardMention(message(withBodyPlaceholder))).toBe(false);
+    expect(isFooterOnlyBotCardMention({
+      ...message(withBodyPlaceholder),
+      content: JSON.stringify({ ...withBodyPlaceholder, body: { elements: [
+        { tag: 'markdown', content: '@_user_9 is not a delivered mention' },
+        ...footerOnlyFormatB.body.elements.slice(1),
+      ] } }),
+    })).toBe(true);
+  });
+
+  it('keeps legacy footer-shaped mentions in the middle of a card fail-open', () => {
+    const legacyLine = "<font color='grey'>[botmux](https://github.com/deepcoldy/botmux) · Sent to: <at id=ou_sender_scoped></at></font>";
+    const formatA = {
+      elements: [
+        [
+          { tag: 'a', text: 'botmux', href: 'https://github.com/deepcoldy/botmux' },
+          { tag: 'text', text: ' · Sent to: ' },
+          { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+        ],
+        [{ tag: 'text', text: 'Real content follows' }],
+      ],
+    };
+    const formatB = {
+      body: { elements: [
+        { tag: 'markdown', content: legacyLine },
+        { tag: 'markdown', content: 'Real content follows' },
+      ] },
+    };
+    expect(isFooterOnlyBotCardMention(message(formatA))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message(formatB))).toBe(false);
+  });
+
+  it('fails open for unsigned, malformed, and non-interactive content', () => {
+    const unsigned = {
+      body: { elements: [{ tag: 'markdown', content: '<at id="ou_sender_scoped"></at> ordinary card' }] },
+    };
+    expect(isFooterOnlyBotCardMention(message(unsigned))).toBe(false);
+    expect(isFooterOnlyBotCardMention({ ...message({}), content: '{broken' })).toBe(false);
+    expect(isFooterOnlyBotCardMention({ ...message(footerOnlyFormatB), message_type: 'text' })).toBe(false);
   });
 });
 

@@ -395,7 +395,13 @@ export function buildV3HandoffCard(input: V3HandoffCardInput): string {
     );
     return JSON.stringify(card);
   }
-  const withFooter = appendReplyCardFooterToV2Card(card, { recipientOpenIds: [input.target.openId], locale: 'zh' });
+  // A workflow handoff deliberately wakes the target bot. Keep that executable
+  // mention in the body so it is distinguishable from an automatic reply's
+  // informational footer recipient (and survives footer-only loop suppression).
+  (card.body as { elements: unknown[] }).elements.unshift({
+    tag: 'markdown', content: `<at id=${input.target.openId}></at>`,
+  });
+  const withFooter = appendReplyCardFooterToV2Card(card, { locale: 'zh' });
   if (!withFooter) throw new Error('v3 handoff card: cannot attach the mention footer');
   return attachWorkflowSidebarEntry(JSON.stringify(withFooter), input.entry);
 }
