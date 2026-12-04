@@ -372,6 +372,7 @@ import { DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISP
 import { SANDBOX_RELAY_ROUTE_GATE_ENV, SANDBOX_SEND_ROUTE_AUTHORIZE_ROUTE } from './core/sandbox-send-route.js';
 import { scheduleIpcErrorMessage } from './core/schedule-ipc-errors.js';
 import {
+  DISPATCH_REPORT_CONTINUE_ROUTE,
   DISPATCH_REPORT_REGISTER_ROUTE,
   hasVerifiedDispatchReportBindingForCaller,
   readDispatchReportBindingSecret,
@@ -4729,9 +4730,13 @@ async function cmdLogs(): Promise<void> {
   // Support --bot <0-based-index|name|appId> to filter one bot's logs; otherwise
   // tail every bot's files. The supervisor writes daemon-<index>-out/err.log
   // (see fleet-supervisor spawnBot), replacing pm2's out_file/error_file.
-  const botArg = process.argv.includes('--bot')
-    ? process.argv[process.argv.indexOf('--bot') + 1]
-    : undefined;
+  const args = process.argv.slice(3);
+  const selectors = args.filter(arg => arg === '--bot' || arg.startsWith('--bot='));
+  if (selectors.length > 1 || flagPresentButValueMissing(args, '--bot')) {
+    console.error('❌ 请提供一个 --bot <序号、名称或 appId> 选择。');
+    process.exit(1);
+  }
+  const botArg = argValue(args, '--bot');
 
   const { fleetLogDir } = await import('./core/fleet-runtime.js');
   const logDir = fleetLogDir();
@@ -8061,14 +8066,32 @@ async function cmdChat(argv: string[]): Promise<void> {
       ? process.env.BOTMUX_TURN_ID
       : resolveSessionContext(resolveDataDir(), sid)?.turnId;
     if (!turnId) throw new Error('chat_turn_unavailable');
-    const { SESSION_CHAT_TOOLS_ROUTE } = await import('./core/session-chat-tools.js');
-    const response = await postCurrentSessionDaemonRoute({
-      path: SESSION_CHAT_TOOLS_ROUTE, sessionId: sid, larkAppId,
-      body: { ...input, turnId }, signal: AbortSignal.timeout(60_000),
-    });
-    const body = await response.json() as { ok?: boolean; error?: string };
-    console.log(JSON.stringify(body));
-    if (!response.ok || !body.ok) process.exitCode = 1;
+    const {
+      SESSION_CHAT_TOOLS_ROUTE, SESSION_CHAT_CREATE_OUTCOME_UNKNOWN, isSessionChatId, isUnconfirmedSessionChatCreateError,
+    } = await import('./core/session-chat-tools.js');
+    const deadline = AbortSignal.timeout(60_000);
+    let response: Response | undefined;
+    try {
+      response = await postCurrentSessionDaemonRoute({
+        path: SESSION_CHAT_TOOLS_ROUTE, sessionId: sid, larkAppId,
+        body: { ...input, turnId }, signal: deadline,
+      });
+      const body = await response.json() as { ok?: boolean; chatId?: string; error?: string };
+      if (input.action === 'create' && (response.ok || response.status >= 500)
+        && !(body?.ok === true && isSessionChatId(body.chatId))
+        && !(body?.ok === false && typeof body.error === 'string')) {
+        throw new Error(SESSION_CHAT_CREATE_OUTCOME_UNKNOWN);
+      }
+      console.log(JSON.stringify(body));
+      if (!response.ok || !body.ok) process.exitCode = 1;
+    } catch (error) {
+      const unconfirmed = response
+        ? response.ok || response.status >= 500
+        : deadline.aborted || isUnconfirmedSessionChatCreateError(error);
+      if (input.action !== 'create' || !unconfirmed) throw error;
+      console.log(JSON.stringify({ ok: false, error: SESSION_CHAT_CREATE_OUTCOME_UNKNOWN }));
+      process.exitCode = 1;
+    }
     return;
   }
   if (sub !== 'rename') {
@@ -14904,13 +14927,46 @@ async function cmdSend(
     videoCount: videoAttachments.length,
     mentionCount: mentionArgs.length + (mentionBack ? 1 : 0),
   };
+  // Resolve the turn ledger key and settle the send role before ANY attachment
+  // fingerprint is computed. The file-only inspection below rewrites the
+  // identity's content to `file-only:sha256:<hash>` for a durable final, and the
+  // attachment identities use content hashes only for a final; a steer-promoted
+  // auxiliary must already read as final at both points, otherwise its first
+  // record and a later explicit-final retry build different identities for the
+  // same bytes restaged at a new relay path.
+  const appId = s.larkAppId!;
+  const dataDir = resolveDataDir();
+  const turnSendKey = currentTurnId
+    ? {
+        larkAppId: originSession?.larkAppId ?? appId,
+        sessionId: originSessionId ?? sid,
+        turnId: currentTurnId,
+        dispatchAttempt: originDispatchAttempt,
+      }
+    : undefined;
+  if (responseKind === 'auxiliary' && turnSendKey && liveMarkerCtx?.steerPromotedTurn) {
+    const prior = turnSendLedger.read(turnSendKey);
+    if (!prior?.final) {
+      effectiveResponseKind = 'final';
+    }
+  }
   const fileOnlyPrimaryRequested = !customCard && !asChoice && shouldSendAsPureFile(primaryShape);
   // A file-only final intentionally has no card body. Its attachment is the
   // user-visible primary content, so inspect it only when link validation or a
   // durable final-answer fingerprint needs the bytes. The bounded streaming
   // pass avoids materializing either a full UTF-8 string or a second Buffer.
   if (fileOnlyPrimaryRequested) {
-    const needsTurnFingerprint = !!currentTurnId && effectiveResponseKind === 'final';
+    // `--files` is read exactly once, by the upload, and a one-shot FIFO is a
+    // supported shape (see the regular-file gate below, which deliberately
+    // excludes files). Hashing a non-regular file here would consume the
+    // one-shot writer's bytes; the upload's second open would then block with
+    // no writer. Only regular files get the `file-only:sha256:` content
+    // marker; non-regular files keep the stat identity in attachmentIdentity
+    // and take the zero-pre-read path when there are no expected links.
+    const fileOnlyRegular = statSync(files[0]).isFile();
+    const needsTurnFingerprint = !!currentTurnId
+      && effectiveResponseKind === 'final'
+      && fileOnlyRegular;
     if (expectedLinks.length > 0 || needsTurnFingerprint) {
       const inspection = await inspectFileOnlyAttachment(
         files[0],
@@ -14990,16 +15046,20 @@ async function cmdSend(
   });
   if (urgentErr) { console.error(`botmux send: ${urgentErr}`); process.exit(2); }
 
-  const appId = s.larkAppId!;
-  const dataDir = resolveDataDir();
-  const turnSendKey = currentTurnId
-    ? {
-        larkAppId: originSession?.larkAppId ?? appId,
-        sessionId: originSessionId ?? sid,
-        turnId: currentTurnId,
-        dispatchAttempt: originDispatchAttempt,
-      }
-    : undefined;
+  try {
+    await turnSendLedger.pruneCompletedIfDue();
+  } catch (error) {
+    // Retention is maintenance, never part of send correctness. Keep the
+    // completed/in-flight records fail-closed and let this send proceed.
+    // A write-sandboxed CLI is granted only its own session directory, so the
+    // shared root sweep is expected to be refused there; unsandboxed sends and
+    // the operator command still sweep every session. Stay quiet in that case
+    // rather than print a spurious warning on every sandboxed send.
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EROFS') {
+      logger.warn(`[turn-send-ledger] completed-record prune skipped: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   // Relay staging paths and mtimes are attempt-local. Durable final replay must
   // identify attachments by bytes so the same sandbox request can recover after
   // a lost relay response without being rejected as a different attachment.
@@ -15086,26 +15146,6 @@ async function cmdSend(
       videos: durableVideoIdentities,
     },
   });
-  try {
-    await turnSendLedger.pruneCompletedIfDue();
-  } catch (error) {
-    // Retention is maintenance, never part of send correctness. Keep the
-    // completed/in-flight records fail-closed and let this send proceed.
-    // A write-sandboxed CLI is granted only its own session directory, so the
-    // shared root sweep is expected to be refused there; unsandboxed sends and
-    // the operator command still sweep every session. Stay quiet in that case
-    // rather than print a spurious warning on every sandboxed send.
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EROFS') {
-      logger.warn(`[turn-send-ledger] completed-record prune skipped: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  if (responseKind === 'auxiliary' && turnSendKey && liveMarkerCtx?.steerPromotedTurn) {
-    const prior = turnSendLedger.read(turnSendKey);
-    if (!prior?.final) {
-      effectiveResponseKind = 'final';
-    }
-  }
   if (turnSendKey && effectiveResponseKind === 'final'
     && (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined
       || !frozenTurnReplyTarget || turnSendKey.larkAppId !== appId || turnSendKey.sessionId !== sid)
@@ -18967,6 +19007,34 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   console.log(result.messageId ? `\n卡片: ${result.messageId}` : '\n还没有派发记录，没有发卡片。');
 }
 
+/** `botmux dispatch --continue-binding <root> [--apply]`: ask the host to move a
+ * thread-scoped report binding to this live session. Without --apply the host
+ * only reports whether it would; the CLI never reads the signing secret. */
+async function continueDispatchReportBinding(dispatchRoot: string, apply: boolean, sessionIdArg?: string): Promise<void> {
+  if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(dispatchRoot)) {
+    console.error('--continue-binding 需要派单根消息 id（om_...）。');
+    process.exit(1);
+  }
+  const sid = sessionIdArg ?? resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
+  if (!sid) {
+    console.error('无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
+    process.exit(1);
+  }
+  const s = await requireSessionById(sid);
+  if (!s.larkAppId) { console.error(`session ${sid} 缺少 larkAppId`); process.exit(1); }
+  const response = await postCurrentSessionDaemonRoute({
+    path: DISPATCH_REPORT_CONTINUE_ROUTE, sessionId: sid, larkAppId: s.larkAppId,
+    originClaim: freezeDispatchOriginClaim(sid),
+    body: { dispatchRoot, ...(apply ? { apply: true } : {}) },
+  });
+  const result: any = await response.json().catch(() => ({}));
+  if (!response.ok || result?.ok !== true) {
+    console.error(`${dispatchRoot} 的回报绑定未能接续：${result?.error ?? response.status}`);
+    process.exit(1);
+  }
+  console.log(JSON.stringify(result));
+}
+
 async function cmdDispatch(rest: string[]): Promise<void> {
   if (rest[0] === 'tree') return cmdDispatchTree(rest.slice(1));
   const parsedArgs = parseDispatchArgs(rest);
@@ -19038,6 +19106,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   --reasoning-effort <level>  low|medium|high|xhigh|max|ultra（按模型校验）
   --standby             仅 --repo 待命，不派简报
   --into <root_id>      回到已有话题线程追加（与 --title/种子互斥）
+  --continue-binding <root_id>  单独使用：把该派单根的回报绑定从已关闭的来源会话接到当前会话。
+                        默认只预检（宿主会给出能否接续及原/新目标会话），加 --apply 才真正改写；
+                        只改签名绑定里的目标会话，派单根、群、任务与历史回报都不动
+  --apply               仅配合 --continue-binding：执行接续（不加则只预检）
   --chat-id <id>        覆盖目标群（默认当前会话所在群）
   --session-id <id>     指定来源会话（默认自动推断）
   --kind <task|review>  任务树里把这个子话题标成「任务」或「审查」（默认 task）
@@ -19048,6 +19120,22 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   首次派发后，本会话所在话题会出现一张任务树卡片（每个子话题一行：状态、最后一句进展、话题链接）；
   子话题接手、回报、完成、失败时原地更新。手动刷新: botmux dispatch tree`);
     return;
+  }
+  if (dispatchArgs.continueBinding !== undefined) {
+    // Standalone: every other dispatch option must be at its default, so nothing
+    // is silently dropped beside it — including options added after this one.
+    const { continueBinding: _continueBinding, apply: _apply, sessionId: _sessionId,
+      help, standby, steer, bots, botApps, ...otherOptions } = dispatchArgs;
+    if (help || standby || steer || bots.length > 0 || botApps.length > 0
+      || Object.values(otherOptions).some(option => option !== undefined)) {
+      console.error('--continue-binding 只单独使用（可加 --apply / --session-id），不能与其它派发选项同时给出。');
+      process.exit(1);
+    }
+    return continueDispatchReportBinding(dispatchArgs.continueBinding, dispatchArgs.apply === true, dispatchArgs.sessionId);
+  }
+  if (dispatchArgs.apply) {
+    console.error('--apply 仅配合 --continue-binding 使用。');
+    process.exit(1);
   }
   if (!dispatchArgs.into && !isMultiTopicOrchestrationEnabled()) {
     console.error(JSON.stringify({

@@ -36,7 +36,7 @@ function harness(delivered = true, interruptKey?: 'ctrlc' | 'esc', cliId = 'code
   const control = vi.fn(async () => delivered);
   const controlKey = vi.fn(async (_key: string, action: () => unknown) => action());
   const retireDoubaoBridgeTurnOnInterrupt = vi.fn(() => false);
-  const submitCursorParkedFollowUpAfterStop = vi.fn();
+  const handleCursorStopDelivered = vi.fn();
   const context = createContext({
     activeTranscriptImagePurge: undefined,
     modelRemovalReceipts: new Map(),
@@ -57,7 +57,7 @@ function harness(delivered = true, interruptKey?: 'ctrlc' | 'esc', cliId = 'code
     sendTermActionOnce: control,
     retireDoubaoBridgeTurnOnInterrupt,
     prepareDoubaoStopBarrier: vi.fn(),
-    submitCursorParkedFollowUpAfterStop,
+    handleCursorStopDelivered,
   });
   context.nativeSessionForkPending = loadWorkerFunction('nativeSessionForkPending', context);
   context.waitForDoubaoSubmissionBeforeStop = loadWorkerFunction('waitForDoubaoSubmissionBeforeStop', context);
@@ -72,7 +72,7 @@ function harness(delivered = true, interruptKey?: 'ctrlc' | 'esc', cliId = 'code
     }),
   ) as Promise<void>;
   const replay = () => { inflightInputs.onCliExit(); return inflightInputs.takeCarryOver().map(item => item.turnId); };
-  return { context, pendingMessages, send, control, controlKey, retireDoubaoBridgeTurnOnInterrupt, submitCursorParkedFollowUpAfterStop, interrupt, interruptRemoved, replay, inflightInputs };
+  return { context, pendingMessages, send, control, controlKey, retireDoubaoBridgeTurnOnInterrupt, handleCursorStopDelivered, interrupt, interruptRemoved, replay, inflightInputs };
 }
 
 describe('worker exact interrupt acknowledgement and crash replay', () => {
@@ -295,19 +295,19 @@ describe('worker exact interrupt for Cursor', () => {
   it('hands the delivered stop to the parked follow-up submitter', async () => {
     const h = harness(true, 'ctrlc', 'cursor');
     await h.interrupt();
-    expect(h.submitCursorParkedFollowUpAfterStop).toHaveBeenCalledExactlyOnceWith(h.context.backend, 1);
+    expect(h.handleCursorStopDelivered).toHaveBeenCalledExactlyOnceWith(h.context.backend, 1);
   });
 
   it('does not when the interrupt was not delivered', async () => {
     const h = harness(false, 'ctrlc', 'cursor');
     await h.interrupt();
-    expect(h.submitCursorParkedFollowUpAfterStop).not.toHaveBeenCalled();
+    expect(h.handleCursorStopDelivered).not.toHaveBeenCalled();
   });
 
   it('leaves other CLIs alone', async () => {
     const h = harness(true, 'ctrlc', 'codex');
     await h.interrupt();
-    expect(h.submitCursorParkedFollowUpAfterStop).not.toHaveBeenCalled();
+    expect(h.handleCursorStopDelivered).not.toHaveBeenCalled();
   });
 });
 

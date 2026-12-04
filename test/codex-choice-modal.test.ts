@@ -273,4 +273,23 @@ describe('Codex choice-surface detection (structure, not substrings)', () => {
     expect(detectCodexChoiceModal('  Meet GPT-6 Sol\n\n› 1. Try new model\n  2. Use existing model\n\n  enter/esc confirm · ^c quit')?.kind)
       .toBe('model-migration');
   });
+
+  it('still detects a centered dialog above a Codex 0.174+ bordered backdrop composer', () => {
+    const rule = '─'.repeat(80);
+    const resizedBordered = [
+      '        Enable full access?',
+      '› 1. Yes, continue anyway  Apply full access for this session',
+      '  2. Cancel                Go back without enabling full access',
+      '',
+      'enter select · esc back',
+      rule,
+      '› Ask Codex to do anything',
+      rule,
+      '  GPT-6.2-Sol xhigh · Context 100% left · weekly 97% left',
+      '  ← for agents · ? for shortcuts · ⚠ 3 warnings · f2 to view',
+    ].join('\n');
+    const modal = detectCodexChoiceModal(resizedBordered);
+    expect(modal?.kind).toBe('choice-list');
+    expect(modal?.selected).toContain('Yes, continue anyway');
+  });
 });

@@ -112,7 +112,7 @@ import { V3_SESSION_RUN_MUTATION_ROUTE_PREFIX } from '../workflows/v3/session-re
 import { REPORT_SESSION_RELAY_ROUTE } from './report-session-relay.js';
 import { WORKFLOW_NODE_REPORT_ROUTE } from './workflow-node-report.js';
 import { DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
-import { DISPATCH_REPORT_REGISTER_ROUTE } from './dispatch-report-binding.js';
+import { DISPATCH_REPORT_CONTINUE_ROUTE, DISPATCH_REPORT_REGISTER_ROUTE } from './dispatch-report-binding.js';
 import { listenWithProbe } from '../utils/listen-with-probe.js';
 import { dashboardSecretPath } from './dashboard-secret.js';
 import {
@@ -522,7 +522,11 @@ import {
   readRoleProfileEntry,
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
-import { settleFreshAsyncMemoryRejection, triggerSessionTurn } from './trigger-session.js';
+import {
+  settleAsyncDeferredLaunchFailure,
+  settleFreshAsyncMemoryRejection,
+  triggerSessionTurn,
+} from './trigger-session.js';
 import { validateTriggerRequest, type TriggerResponse } from '../services/trigger-types.js';
 import {
   listHeadlessSessions,
@@ -1688,6 +1692,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // verifies the session's rotating capability and the signed handoff binding.
   if (method === 'POST' && pathname === WORKFLOW_NODE_REPORT_ROUTE) return true;
   if (method === 'POST' && pathname === DISPATCH_REPORT_REGISTER_ROUTE) return true;
+  if (method === 'POST' && pathname === DISPATCH_REPORT_CONTINUE_ROUTE) return true;
   if (method === 'POST' && pathname === DISPATCH_USER_DELIVERY_ROUTE) return true;
   // `botmux send --mention` handoff: an isolated CLI (macOS read isolation)
   // has no host secret either; both handlers verify the live turn capability.
@@ -8352,10 +8357,15 @@ function buildAsyncTriggerLookupResponse(
   }
 
   const exactTriggerId = triggerId || ds?.latestAsyncTriggerId;
-  if (ds && ds.larkAppId === cachedLarkAppId && exactTriggerId
-    && ds.asyncTriggerResults?.get(exactTriggerId)?.hostMemoryRejectedAt !== undefined) {
-    const admission = settleFreshAsyncMemoryRejection(ds, exactTriggerId);
-    if (admission) return admission;
+  if (ds && ds.larkAppId === cachedLarkAppId && exactTriggerId) {
+    const pendingEntry = ds.asyncTriggerResults?.get(exactTriggerId);
+    if (pendingEntry?.hostMemoryRejectedAt !== undefined) {
+      const admission = settleFreshAsyncMemoryRejection(ds, exactTriggerId);
+      if (admission) return admission;
+    } else if (pendingEntry?.deferredLaunchFailedAt !== undefined) {
+      const failed = settleAsyncDeferredLaunchFailure(ds, exactTriggerId);
+      if (failed) return failed;
+    }
   }
 
   // HTTP steer-group restart insurance (options.steer; codex-app turn/steer): a
