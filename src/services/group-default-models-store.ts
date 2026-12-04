@@ -11,6 +11,24 @@ import { authorizeClaudeModelWrite } from './claude-replace-policy.js';
 
 const configWrites = new AsyncSerialQueue();
 
+function codexTierProbeFingerprint(
+  entry: Partial<BotConfig>,
+  setting: ReturnType<typeof groupModelSettings>,
+): string {
+  const effectiveModel = setting.model ?? (entry.cliId === 'codex' ? entry.model : undefined);
+  const cliPath = entry.cliRuntime?.executable
+    ?? (entry.cliRuntime ? undefined : entry.cliPathOverride);
+  return JSON.stringify({
+    cliId: entry.cliId ?? null,
+    effectiveModel: effectiveModel ?? null,
+    cliPath: cliPath ?? null,
+    wrapperCli: entry.wrapperCli ?? null,
+    env: entry.env ?? null,
+    envPolicy: entry.envPolicy ?? null,
+    codexProfile: entry.codexProfile ?? null,
+  });
+}
+
 export async function setGroupDefaultModels(appId: string, chatId: string, raw: unknown) {
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(chatId)) throw new Error('invalid_chat_id');
   const models = parseGroupDefaultModels(raw);
@@ -19,7 +37,12 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
     const nextCodex = groupModelSettings(models.codex);
     const prevCodex = groupModelSettings(bot.config.groupDefaultModels?.[chatId]?.codex);
     const codexTierChanged = nextCodex.model !== prevCodex.model || nextCodex.serviceTier !== prevCodex.serviceTier;
+    let probedFingerprint: string | null = null;
     if (codexTierChanged && nextCodex.serviceTier && nextCodex.serviceTier !== 'default') {
+      if (bot.config.codexProfile) {
+        return { ok: false as const, reason: 'unsupported_service_tier' };
+      }
+      probedFingerprint = codexTierProbeFingerprint(bot.config, nextCodex);
       const effectiveModel = nextCodex.model ?? (bot.config.cliId === 'codex' ? bot.config.model : undefined);
       const cliPath = bot.config.cliRuntime?.executable
         ?? (bot.config.cliRuntime ? undefined : bot.config.cliPathOverride);
@@ -40,6 +63,7 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
       | 'model_not_in_custom_picker'
       | 'config_selection_changed'
       | 'unsupported_reasoning_effort'
+      | 'unsupported_service_tier'
     >(appId, entry => {
       // R24/R26：锁内对 fresh entry 做最终校验（模型策略 + 推理强度）。
       // Dashboard 提交整个 per-chat map，先与已持久化条目逐字段 diff：
@@ -55,6 +79,14 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
           && prev.reasoningEffort === setting.reasoningEffort
           && prev.serviceTier === setting.serviceTier;
         if (unchanged) continue;
+        if (cli === 'codex' && setting.serviceTier && setting.serviceTier !== 'default') {
+          if (entry.codexProfile) {
+            return { write: false, result: 'unsupported_service_tier' };
+          }
+          if (!probedFingerprint || codexTierProbeFingerprint(entry as BotConfig, setting) !== probedFingerprint) {
+            return { write: false, result: 'config_selection_changed' };
+          }
+        }
         // 推理强度预检只针对实际变更条目；回退模型用锁内 fresh entry 的
         // cliId/model（不再用锁外 bot.config 快照）。
         const effectiveModel = setting.model ?? (cli === entry.cliId ? entry.model : undefined);
@@ -82,6 +114,7 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
       result.result === 'model_not_in_custom_picker'
       || result.result === 'config_selection_changed'
       || result.result === 'unsupported_reasoning_effort'
+      || result.result === 'unsupported_service_tier'
     ) {
       return { ok: false as const, reason: result.result };
     }

@@ -4605,18 +4605,19 @@ it('deeply snapshots group model and effort without changing runtime identity', 
   expect(getSession(session.sessionId)?.groupDefaultModels?.codex).toEqual({model:'gpt-5.6-sol',reasoningEffort:'ultra'});
 });
 
-it('snapshots group Codex serviceTier ahead of bot serviceTier for topic sessions only', () => {
+it('keeps bot serviceTier snapshot separate from groupDefaultModels at creation so late scope=chat stays isolated', () => {
   const appId = 'cli_group_tier_snapshot';
   registerCodexInstanceBot({ larkAppId: appId, cliId: 'codex', serviceTier: 'priority' } as any);
   init(appId, { groupDefaultModels: chatId => chatId === 'oc_std' ? { codex: { model: 'gpt-6.2-astra', serviceTier: 'default' } } : undefined });
   const topic = createSession('oc_std', 'root-topic', 'topic', 'group');
-  expect(topic.serviceTier).toBe('default');
+  expect(topic.serviceTier).toBe('priority');
+  expect(topic.groupDefaultModels?.codex).toEqual({ model: 'gpt-6.2-astra', serviceTier: 'default' });
   const flat = createSession('oc_std', 'root-chat', 'chat', 'group', 'chat');
   expect(flat.serviceTier).toBe('priority');
+  expect(flat.groupDefaultModels).toBeUndefined();
   const dm = createSession('oc_std', 'root-dm', 'dm', 'p2p');
   expect(dm.serviceTier).toBe('priority');
-  const other = createSession('oc_other', 'root-other', 'other', 'group');
-  expect(other.serviceTier).toBe('priority');
+  expect(dm.groupDefaultModels).toBeUndefined();
 });
 
 

@@ -69,7 +69,6 @@ import {
 } from '../core/principal-workspace-admission.js';
 import { configuredCodexInstanceBot, newSessionCodexInstanceState, legacyCodexInstanceBinding, type SessionCreationSource } from './codex-instance-pool.js';
 import { isCodexServiceTierCliId } from './codex-service-tier.js';
-import { groupModelSettings } from '../core/group-default-models.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
 import type { HolderReason } from './session-store-copy.js';
@@ -2327,15 +2326,14 @@ function buildNewSession(
     session.cliId = 'codex';
     session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
   }
+  if (source !== 'external' && isCodexServiceTierCliId(bot?.cliId)) {
+    session.serviceTier = bot?.serviceTier ?? 'inherit';
+  } else {
+    delete session.serviceTier;
+  }
   if (chatType !== 'p2p' && scope !== 'chat') {
     const models = resolveGroupDefaultModels?.(chatId);
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
-  }
-  if (source !== 'external' && isCodexServiceTierCliId(bot?.cliId)) {
-    const groupServiceTier = groupModelSettings(session.groupDefaultModels?.codex).serviceTier;
-    session.serviceTier = groupServiceTier ?? bot?.serviceTier ?? 'inherit';
-  } else {
-    delete session.serviceTier;
   }
   return session;
 }

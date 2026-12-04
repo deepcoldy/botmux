@@ -947,22 +947,36 @@ describe('sessionAgentConfig — group defaults', () => {
     expect(sessionAgentConfig(topic({ reasoningEffort: 'high' }), bot).reasoningEffort).toBe('high');
   });
 
-  it('ignores captured group settings when session becomes chat scope', () => {
-    const ds = topic({ groupDefaultModels: { codex: { model: 'gpt-5.6-sol', reasoningEffort: 'ultra', serviceTier: 'default' } } });
+  it('ignores captured group settings when session becomes chat scope after creation', () => {
+    const ds = topic({
+      scope: undefined,
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-5.6-sol', reasoningEffort: 'ultra', serviceTier: 'ultrafast' } },
+    });
     ds.session.scope = 'chat';
     const cfg = sessionAgentConfig(ds, bot);
     expect(cfg.model).toBe('gpt-5.5');
     expect(cfg.reasoningEffort).toBe('medium');
-    expect(cfg.serviceTier).toBeUndefined();
+    expect(cfg.serviceTier).toBe('priority');
+    expect(ds.session.serviceTier).toBe('priority');
   });
 
-  it('applies group serviceTier when session serviceTier is unset and preserves explicit session tier', () => {
-    const ds = topic({ groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
+  it('applies group serviceTier on first freeze, preserves explicit frozen tier, and excludes codex-app', () => {
+    const ds = topic({ serviceTier: 'priority', groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
     expect(sessionAgentConfig(ds, bot).serviceTier).toBe('default');
     expect(ds.session.serviceTier).toBe('default');
 
-    const explicit = topic({ serviceTier: 'priority', groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
-    expect(sessionAgentConfig(explicit, bot).serviceTier).toBe('priority');
+    const frozen = topic({ agentFrozen: true, serviceTier: 'priority', groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
+    expect(sessionAgentConfig(frozen, bot).serviceTier).toBe('priority');
+
+    const codexApp = topic({
+      cliId: 'codex-app',
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } },
+    });
+    const appCfg = sessionAgentConfig(codexApp, { cliId: 'codex-app', model: 'gpt-bot' });
+    expect(appCfg.model).toBe('gpt-bot');
+    expect(appCfg.serviceTier).toBe('priority');
   });
 });
 

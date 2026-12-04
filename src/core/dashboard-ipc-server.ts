@@ -11546,6 +11546,7 @@ ipcRoute('PUT', '/api/group-default-models/:chatId', requireBoundBot(async (req,
   const result = await setGroupDefaultModels(cachedLarkAppId, p.chatId, models);
   const badRequest = !result.ok && (
     result.reason === 'unsupported_reasoning_effort'
+    || result.reason === 'unsupported_service_tier'
     || result.reason === 'model_not_in_custom_picker'
     || result.reason === 'config_selection_changed'
     || result.reason?.startsWith('service_tier_') === true
