@@ -11,7 +11,7 @@ import type { DaemonToWorker } from '../src/types.js';
 import { codexEmptyComposerFooter, codexNativeComposerState, codexNativeFooterRows } from '../src/services/codex-terminal-session.js';
 import { prepareCodexTranscriptInput } from '../src/services/codex-transcript-input.js';
 import { detectCodexChoiceModal } from '../src/utils/codex-choice-modal.js';
-import { traexDimSuggestionMasksDraft } from '../src/adapters/cli/traex-footer.js';
+import { traexDimSuggestionMasksDraft, traexDimSuggestionMayExist } from '../src/adapters/cli/traex-footer.js';
 import { parseCapturedScreenRows } from '../src/utils/captured-screen-rows.js';
 import { promptCacheKeepaliveRefusal } from '../src/core/prompt-cache-keepalive-gate.js';
 import { inputForcesSerialTurn, pendingInputAllowsTypeAhead } from '../src/utils/pending-input-queue.js';
@@ -83,11 +83,13 @@ function inputHarness(cliId: 'codex' | 'traex' | 'kimi', viewport: string, persi
     sessionRenameHoldTimeoutLogged: false,
     sessionRenameHoldTimeoutNoticeSent: false,
     armSessionRenameIdleTimeout: vi.fn(),
+    armSessionRenameReattachRecoveryRetry: vi.fn(),
     notifySessionRenameInputHeld: vi.fn(),
     notifySessionRenameInputTimeout: vi.fn(),
   });
   h.scope.sessionInputSurfaceSnapshotNow = loadWorkerFunction('sessionInputSurfaceSnapshotNow', h.scope);
   h.scope.sessionInputSurfaceNow = loadWorkerFunction('sessionInputSurfaceNow', h.scope);
+  h.scope.traexDimComposerDeliveryState = loadWorkerFunction('traexDimComposerDeliveryState', h.scope);
   h.scope.sessionRenameSurfaceSnapshotNow = loadWorkerFunction('sessionRenameSurfaceSnapshotNow', h.scope);
   h.scope.sessionRenameBlockedReattachRecoveryAllowed = loadWorkerFunction('sessionRenameBlockedReattachRecoveryAllowed', h.scope);
   h.scope.sessionInputBlocksDeliveryNow = loadWorkerFunction('sessionInputBlocksDeliveryNow', h.scope);
@@ -97,6 +99,7 @@ function inputHarness(cliId: 'codex' | 'traex' | 'kimi', viewport: string, persi
   // captureViewportCells makes the helper fail closed (returns false).
   h.scope.traexDimComposerAllowsDelivery = loadWorkerFunction('traexDimComposerAllowsDelivery', h.scope);
   h.scope.traexDimSuggestionMasksDraft = traexDimSuggestionMasksDraft;
+  h.scope.traexDimSuggestionMayExist = traexDimSuggestionMayExist;
   h.scope.hasPendingInputForFlush = loadWorkerFunction('hasPendingInputForFlush', h.scope);
   h.scope.idleDetector.programStatusBlock = () => null;
   h.scope.traexQuestionBridgeActive = loadWorkerFunction('traexQuestionBridgeActive', h.scope);
@@ -961,6 +964,77 @@ describe('TRAE dim ghost suggestion opens the hard delivery gate', () => {
     });
     // The ghost check must not pair a second text read with the first snapshot.
     expect(captureInputState).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('retries transient missing cells and later releases a ghost for ready=%s reattach', ready => {
+    const h = inputHarness('traex', plainComposer, true);
+    let cellCapture: string | null = null;
+    Object.assign(h.backend, {
+      captureViewportCells: () => cellCapture === null ? null : parseCapturedScreenRows(cellCapture),
+    });
+    Object.assign(h.scope, {
+      isPromptReady: ready, reattachOpenTurnGate: !ready,
+      armSessionRenameReattachRecoveryRetry: vi.fn(),
+    });
+
+    expect(h.scope.recoverSessionRenameAfterPersistentReattach()).toBe(true);
+    expect(h.scope.sessionRenamePhase).toBe('idle');
+    expect(h.scope.sessionRenameBlockedReattachRecovery).toBeUndefined();
+    expect(h.scope.armSessionRenameReattachRecoveryRetry).toHaveBeenCalledOnce();
+
+    cellCapture = dimAnsi;
+    expect(h.scope.recoverSessionRenameAfterPersistentReattach()).toBe(false);
+    expect(h.scope.sessionRenamePhase).toBe('idle');
+    expect(h.scope.sessionRenameBlockedReattachRecovery).toBeUndefined();
+    expect(h.scope.sessionInputBlocksDeliveryNow()).toBe(false);
+    expect(h.scope.armSessionRenameIdleTimeout).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('arms only after missing cells resolve to a real draft for ready=%s reattach', ready => {
+    const h = inputHarness('traex', plainComposer, true);
+    let cellCapture: string | null = null;
+    Object.assign(h.backend, {
+      captureViewportCells: () => cellCapture === null ? null : parseCapturedScreenRows(cellCapture),
+    });
+    Object.assign(h.scope, {
+      isPromptReady: ready, reattachOpenTurnGate: !ready,
+      armSessionRenameReattachRecoveryRetry: vi.fn(),
+    });
+
+    expect(h.scope.recoverSessionRenameAfterPersistentReattach()).toBe(true);
+    expect(h.scope.sessionRenameBlockedReattachRecovery).toBeUndefined();
+
+    cellCapture = mixedAnsi;
+    expect(h.scope.recoverSessionRenameAfterPersistentReattach()).toBe(true);
+    expect(h.scope.sessionRenamePhase).toBe('sent');
+    expect(h.scope.sessionRenamePreserveReattachReadiness).toBe(!ready);
+    expect(h.scope.sessionRenameBlockedReattachRecovery).toMatchObject({
+      webInputGeneration: 0, surfaceFingerprint: plainComposer,
+    });
+    expect(h.scope.armSessionRenameIdleTimeout).toHaveBeenCalledOnce();
+  });
+
+  it('keeps an ordinary in-flight rename blocked while style evidence is unavailable', () => {
+    const h = gateHarness(null);
+    Object.assign(h.scope, {
+      sessionRenamePhase: 'sent',
+      sessionRenameCommand: COMMAND,
+      sessionRenameSentAtMs: Date.now(),
+      sessionRenameRecorded: () => true,
+      sessionRenameHistoricalRecorded: undefined,
+      sessionRenameResubmitted: false,
+      sessionRenameIdleTimer: null,
+      sessionRenameReattachRetryTimer: null,
+      decideSessionRenameSettlement,
+    });
+    h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
+    h.scope.settleSessionRename = loadWorkerFunction('settleSessionRename', h.scope);
+
+    h.scope.settleSessionRename('timer');
+
+    expect(h.scope.sessionRenamePhase).toBe('sent');
+    expect(h.scope.armSessionRenameIdleTimeout).toHaveBeenCalled();
+    expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
   });
 
   it('limits the rename-surface dim upgrade to the traex cli id', () => {

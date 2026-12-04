@@ -63,7 +63,7 @@ import { supportsZeroPromptInjection } from './core/prompt-injection.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
 import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
-import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexDimSuggestionMasksDraft, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
+import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexDimSuggestionMasksDraft, traexDimSuggestionMayExist, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
 import { clearBotmuxPromptEnv } from './skills/zero-injection.js';
 import { applySessionTagPathEnv } from './core/session-tag-env.js';
 import {
@@ -8315,7 +8315,7 @@ function sessionInputSurfaceNow(command: string): SessionRenameSurface | undefin
   return sessionInputSurfaceSnapshotNow(command).surface;
 }
 
-function sessionRenameSurfaceSnapshotNow(): SessionRenameSurfaceSnapshot | undefined {
+function sessionRenameSurfaceSnapshotNow(allowStyleEvidenceRetry = false): SessionRenameSurfaceSnapshot | undefined {
   const snapshot = sessionRenameCommand ? sessionInputSurfaceSnapshotNow(sessionRenameCommand) : undefined;
   // The TRAE dim-ghost exemption must upgrade the same snapshot consumed by
   // rename settlement and persistent reattach. Reuse its plain viewport for the
@@ -8323,8 +8323,13 @@ function sessionRenameSurfaceSnapshotNow(): SessionRenameSurfaceSnapshot | undef
   // separate text reads. Real drafts, mixed-intensity text and paste chips stay
   // blocked; only an all-dim ghost becomes settled.
   if (snapshot && (snapshot.surface === 'blocked' || snapshot.surface === 'unsubmitted')
-    && lastInitConfig?.cliId === 'traex' && traexDimComposerAllowsDelivery(snapshot.fingerprint)) {
-    return { ...snapshot, surface: 'settled' };
+    && lastInitConfig?.cliId === 'traex') {
+    const verdict = traexDimComposerDeliveryState(snapshot.fingerprint);
+    if (verdict === 'allows') return { ...snapshot, surface: 'settled' };
+    // Only the pre-arm persistent-reattach read may retry missing style evidence.
+    // Ordinary rename settlement keeps the original blocked verdict and cannot
+    // time out into release merely because cells are temporarily unavailable.
+    if (verdict === 'unknown' && allowStyleEvidenceRetry) return { ...snapshot, surface: 'unknown' };
   }
   return snapshot;
 }
@@ -8348,9 +8353,9 @@ function sessionInputBlocksDeliveryNow(): boolean {
   return true;
 }
 
-function traexDimComposerAllowsDelivery(plainSnapshot?: string): boolean {
+function traexDimComposerDeliveryState(plainSnapshot?: string): 'allows' | 'holds' | 'unknown' {
   const target = backend;
-  if (!target?.captureViewportCells || !target.captureInputState) return false;
+  if (!target?.captureInputState) return 'unknown';
   try {
     // Read the plain text first and the style-bearing cells last. A rename
     // snapshot supplies that already-read plain text; the delivery gate reads
@@ -8359,12 +8364,20 @@ function traexDimComposerAllowsDelivery(plainSnapshot?: string): boolean {
     // first, a Tab landing in the gap would pair stale dim cells with the
     // current plain text and mask a real draft. The fresher cells must decide.
     const plain = plainSnapshot ?? target.captureInputState()?.viewport;
+    if (!plain?.trim()) return 'unknown';
+    if (!traexDimSuggestionMayExist(plain)) return 'holds';
+    if (!target.captureViewportCells) return 'unknown';
     const cells = target.captureViewportCells();
-    if (!cells || !plain?.trim()) return false;
-    return traexDimSuggestionMasksDraft(plain, cells);
+    if (!cells) return 'unknown';
+    return traexDimSuggestionMasksDraft(plain, cells) ? 'allows' : 'holds';
   } catch {
-    return false;
+    return 'unknown';
   }
+}
+
+function traexDimComposerAllowsDelivery(plainSnapshot?: string): boolean {
+  // Delivery remains fail-closed when style evidence is absent or unreadable.
+  return traexDimComposerDeliveryState(plainSnapshot) === 'allows';
 }
 
 /** TRAE's native question card owns its dedicated hold/notify/bridge path.
@@ -8951,7 +8964,7 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
   // Preserve this provenance beyond the first surface read. A recovered draft
   // may be cleared by a human before the ordinary rename timer releases it.
   sessionRenamePreserveReattachReadiness = reattachOpenTurnGate || !isPromptReady;
-  const surfaceSnapshot = sessionRenameSurfaceSnapshotNow();
+  const surfaceSnapshot = sessionRenameSurfaceSnapshotNow(true);
   const surface = surfaceSnapshot?.surface;
   if (surface === 'unknown') {
     sessionRenameCommand = undefined;
