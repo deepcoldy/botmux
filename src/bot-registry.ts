@@ -47,6 +47,7 @@ import {
   type CliLaunchMode,
 } from './core/cli-launch-mode.js';
 import { logger } from './utils/logger.js';
+import { parseEntryAgent, type EntryAgent } from './core/entry-agent.js';
 import { LARK_UNION_ID_PATTERN } from './services/trigger-types.js';
 import { isLocalBotId } from './setup/local-bot.js';
 import {
@@ -1519,6 +1520,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * re-read through this target App before a human credential is selected.
    */
   botActorOwnerBindings?: BotActorOwnerBinding[];
+  /** Agent for new Feishu topics started by a human mentioning this bot. */
+  feishuMentionAgent?: EntryAgent;
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
   /**
@@ -4944,6 +4947,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // upload etc. already degrade gracefully on an empty secret.
       larkAppSecret: entry.larkAppSecret ?? '',
       botActorOwnerBindings,
+      feishuMentionAgent: parseEntryAgent(entry.feishuMentionAgent),
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,
       localIdentity: entry.localIdentity === true || undefined,

@@ -207,6 +207,14 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
     decodeAppId: 'on-path-match',
   },
   {
+    method: 'GET', path: botPath('feishu-mention-agent'),
+    upstream: '/api/feishu-mention-agent', body: { kind: 'none' },
+  },
+  {
+    method: 'PUT', path: botPath('feishu-mention-agent'),
+    upstream: '/api/feishu-mention-agent', body: RAW,
+  },
+  {
     method: 'GET', path: botPath('session-group-naming-config'),
     upstream: '/api/session-group-naming-config', body: { kind: 'none' },
   },

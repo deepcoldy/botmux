@@ -169,6 +169,7 @@ vi.mock('../src/im/lark/card-handler.js', () => ({
 import { buildExternalEventTopicMessage, triggerSessionTurn } from '../src/core/trigger-session.js';
 import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry, LarkTransportDisabledError } from '../src/bot-registry.js';
 import { sessionKey } from '../src/core/types.js';
+import { entryCreationKey } from '../src/core/thread-delivery-key.js';
 import { admitQueuedActivationTail, withActiveSessionKeyLock, __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
 import { frozenReplyContextForTurn, resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import { hasPendingTriggerStreamingCard } from '../src/core/trigger-streaming-card.js';
@@ -249,8 +250,9 @@ describe('triggerSessionTurn rootMessageId target', () => {
       });
       return true;
     });
-    mockCreateSession.mockImplementation((chatId: string, rootMessageId: string, title: string, chatType: 'group' | 'p2p') => ({
+    mockCreateSession.mockImplementation((chatId: string, rootMessageId: string, title: string, chatType: 'group' | 'p2p', _id: unknown, intent: any) => ({
       sessionId: 'sess_new',
+      cliLaunchSnapshot: intent?.cliLaunchSnapshot,
       chatId,
       rootMessageId,
       title,
@@ -269,6 +271,55 @@ describe('triggerSessionTurn rootMessageId target', () => {
       envelope: { format: 'text', sourceName: 'Example client', trusted: false },
     };
   }
+
+  it('commits the selected connector agent before building the opening input and keeps it on follow-up', async () => {
+    const activeSessions = new Map<string, DaemonSession>();
+    const agent = { kind: 'cli', selectionKey: 'codex' } as const;
+    mockGetBot.mockReturnValue({ config: {
+      larkAppId: APP, cliId: 'claude-code', cliPathOverride: '/fixture/bot-claude', workingDir: '/tmp',
+    } });
+    expect(await triggerSessionTurn(request(), { larkAppId: APP, activeSessions, connectorAgent: agent })).toMatchObject({ ok: true });
+    expect(mockCreateSession.mock.calls[0][5].cliLaunchSnapshot).toMatchObject({ cliId: 'codex', entryAgent: agent });
+    expect(mockBuildNewTopicCliInput.mock.calls.at(-1)?.slice(2, 4)).toEqual(['codex', undefined]);
+    const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+    expect(ds.session.cliId).toBe('codex');
+    ds.worker = { killed: false, send: vi.fn() } as any;
+    expect(await triggerSessionTurn(request(), {
+      larkAppId: APP, activeSessions, connectorAgent: { kind: 'template', agentId: 'deleted-template' },
+    })).toMatchObject({ ok: true });
+    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+    expect(mockBuildFollowUpCliInput.mock.calls.at(-1)?.[2]).toMatchObject({ cliId: 'codex', cliPathOverride: undefined });
+  });
+
+  it('fails before creating a topic or session if its configured agent template is gone', async () => {
+    const result = await triggerSessionTurn(request({ rootMessageId: undefined }), {
+      larkAppId: APP, activeSessions: new Map(), connectorAgent: { kind: 'template', agentId: 'deleted-template' },
+    });
+    expect(result).toMatchObject({ ok: false, errorCode: 'bad_request', error: expect.stringContaining('deleted-template') });
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(mockCreateSession).not.toHaveBeenCalled();
+  });
+
+  it('runs Antigravity on a Codex RPC bot while retaining the bot backend', async () => {
+    const bot = { larkAppId: APP, cliId: 'codex', backendType: 'tmux', workingDir: '/tmp', codexRpcInput: true } as const;
+    mockGetBot.mockReturnValue({ config: bot });
+    const activeSessions = new Map<string, DaemonSession>();
+    const deps = { larkAppId: APP, activeSessions, connectorAgent: { kind: 'cli', selectionKey: 'antigravity' } as const };
+    expect(await triggerSessionTurn(request(), deps)).toMatchObject({ ok: true });
+    const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+    expect(__testOnly_sessionAgentConfig(ds, bot)).toMatchObject({ cliId: 'antigravity' });
+    expect(mockBuildNewTopicCliInput.mock.calls.at(-1)?.[11]).toMatchObject({ sessionBackendType: 'tmux' });
+  });
+
+  it('refuses a route that would replace the bot backend before opening its topic', async () => {
+    mockGetBot.mockReturnValue({ config: { larkAppId: APP, cliId: 'mojo', backendType: 'mojo', workingDir: '/tmp' } });
+    const result = await triggerSessionTurn(request({ rootMessageId: undefined }), {
+      larkAppId: APP, activeSessions: new Map(), connectorAgent: { kind: 'cli', selectionKey: 'codex' },
+    });
+    expect(result).toMatchObject({ ok: false, errorCode: 'bad_request', error: expect.stringContaining('backend') });
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+  });
 
   it.each([
     ['a configured owner who left the allowlist', { allowedUsers: ['ou_other'], ownerOpenId: 'ou_removed' }],
@@ -2669,7 +2720,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockCreateSession).not.toHaveBeenCalled();
   });
 
-  it('shares first-owner locking with a paused resume claim and reuses the resume winner', async () => {
+  it.each(['resume', 'human opening', 'human reply to newly posted seed'])('reuses a concurrent %s owner at the same anchor', async (source) => {
     const activeSessions = new Map<string, DaemonSession>();
     const key = sessionKey(ROOT, APP);
     const resumed = existingDs();
@@ -2679,7 +2730,8 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const entered = new Promise<void>(resolve => { resumeEntered = resolve; });
     const paused = new Promise<void>(resolve => { releaseResume = resolve; });
 
-    const resumeClaim = withActiveSessionKeyLock(activeSessions, key, async () => {
+    const heldKey = source === 'resume' ? key : entryCreationKey(APP, ROOT);
+    const resumeClaim = withActiveSessionKeyLock(activeSessions, heldKey, async () => {
       expect(activeSessions.has(key)).toBe(false);
       resumeEntered();
       await paused;
@@ -2687,7 +2739,12 @@ describe('triggerSessionTurn rootMessageId target', () => {
     });
     await entered;
 
-    const triggering = triggerSessionTurn(request(), { larkAppId: APP, activeSessions });
+    const newSeed = source === 'human reply to newly posted seed';
+    if (newSeed) mockSendMessage.mockResolvedValueOnce(ROOT);
+    const triggering = triggerSessionTurn(newSeed ? request({ rootMessageId: undefined }) : request(), {
+      larkAppId: APP, activeSessions, connectorAgent: newSeed
+        ? { kind: 'cli', selectionKey: 'traex' } : { kind: 'template', agentId: 'deleted-template' },
+    });
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(mockCreateSession).not.toHaveBeenCalled();
 

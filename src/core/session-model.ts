@@ -16,6 +16,7 @@ import type { QuotaFallbackSessionState } from '../services/quota-fallback-chain
 export type LaunchModelSession = {
   session: {
     cliId?: CliId;
+    cliLaunchSnapshot?: import('../types.js').SessionCliLaunchSnapshotV1;
     model?: string;
     codexModelSelection?: import('../services/codex-model-selection.js').CodexModelSelection;
     modelPin?: ModelPin;
@@ -105,6 +106,8 @@ export function resolveSessionLaunchModelChoice(
     logicalModel = ds.session.codexModelSelection.override;
   } else if (ds.session.modelPin && cliMatchesBot(ds.session, botCfg) && !isPinSuspendedForAdopt(ds)) {
     logicalModel = ds.session.modelPin.model;
+  } else if (ds.session.cliLaunchSnapshot?.entryAgent) {
+    logicalModel = ds.session.cliLaunchSnapshot.model ?? undefined;
   } else {
     const groupModel = resolveSessionGroupSettings(ds, cliId).model;
     if (groupModel) {
