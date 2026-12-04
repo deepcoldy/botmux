@@ -1557,6 +1557,71 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(created.modelPin?.model).toBe('gpt-5.6-terra');
   });
 
+  it('keeps the entry Agent when an explicit `/cli riff` is rejected by the handler', async () => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'traex' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r5_cli_riff';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli riff' });
+    await handleNewTopic(data, makeCtx(id, id));
+    // The gate may predict a selectable CLI, but the handler hard-rejects Riff;
+    // the successfully resolved entry snapshot must remain on the session.
+    const intent = mocks.createSession.mock.calls.at(-1)?.[5] as
+      { cliLaunchSnapshot?: { cliId?: string } } | undefined;
+    expect(intent?.cliLaunchSnapshot?.cliId).toBe('traex');
+    expect(repliedText()).toContain('Riff');
+  });
+
+  it('keeps the entry Agent when `/cli codex` is rejected by bot-env security policy', async () => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER],
+      env: { REVIEW_TEST_VAR: '1' },
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'traex' },
+    } as Parameters<typeof registerBot>[0]);
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r5_cli_env';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli codex' });
+    await handleNewTopic(data, makeCtx(id, id));
+    const intent = mocks.createSession.mock.calls.at(-1)?.[5] as
+      { cliLaunchSnapshot?: { cliId?: string } } | undefined;
+    expect(intent?.cliLaunchSnapshot?.cliId).toBe('traex');
+    expect(repliedText()).toContain('bot env');
+  });
+
+  it('bare `/th` with a removed entry template returns ready using the current chat dir without a Session', async () => {
+    const currentDir = makeRepoFixtureDir();
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      workingDirs: ['/tmp'],
+      disableStreamingCard: true,
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    const existing = seedLiveChatSession();
+    existing.workingDir = currentDir;
+    existing.session.workingDir = currentDir;
+    mocks.sessions.set(existing.session.sessionId, existing.session);
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r5_bare_th';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /th' });
+    await handleNewTopic(data, makeCtx(id, id));
+    expect(String(mocks.replyMessage.mock.calls[0]?.[2] ?? '')).toContain('新话题已创建');
+    expect(mocks.createSession).not.toHaveBeenCalled();
+  });
+
   it('serializes pool creation before drawing or persisting a second same-topic binding', async () => {
     mkdirSync(mocks.dataDir, { recursive: true });
     const home = mkdtempSync(join(mocks.dataDir, 'instance-'));

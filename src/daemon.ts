@@ -779,7 +779,7 @@ import {
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
-import { classifySlash, isCliIndependentNoSessionCommand, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
+import { classifySlash, isCliIndependentNoSessionCommand, isExplicitCliSelectionText, isCommandDecision, type CascadeItem, type SlashRouteDecision } from './core/command-router.js';
 import { collabGateAdmissionDecision, buildCollabRoutingEvent } from './core/collab-gate-admission.js';
 import { commandSpec } from './core/command-schema.js';
 import { groupCommandStartsTaskForRouting, isGroupCommandText, type GroupRoutingBotDefaults } from './services/group-creation-options.js';
@@ -30053,25 +30053,42 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     logger.info(`[/t] Rejected topic header: ${headerParse.kind}`);
     return;
   }
-  const openingSnapshot = (text: string) =>
-    selfBotForHeader.config.feishuMentionAgent && !isCliIndependentNoSessionCommand(text, multilineCommandsForRouting(larkAppId, text, parsed.mentions))
-      ? feishuMentionLaunchSnapshot(ctx, data, isForeignBotSender, selfBotForHeader)
-      : undefined;
+  const openingSnapshot = (text: string) => {
+    if (!selfBotForHeader.config.feishuMentionAgent
+      || isCliIndependentNoSessionCommand(text, multilineCommandsForRouting(larkAppId, text, parsed.mentions))) {
+      return undefined;
+    }
+    try {
+      return feishuMentionLaunchSnapshot(ctx, data, isForeignBotSender, selfBotForHeader);
+    } catch (error) {
+      // An explicit `/cli <resolvable CLI>` replaces the snapshot in the command
+      // handler, so a dead/unusable entry template must not block that override.
+      // For every other command the entry Agent is consumed and the error stays
+      // fail-closed. If the later `/cli` selection is rejected (Riff / bot env /
+      // security), a successfully resolved entry snapshot was already attached.
+      if (error instanceof EntryAgentConfigError && isExplicitCliSelectionText(text)) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
   let cliLaunchSnapshot: Session['cliLaunchSnapshot'];
   if (forceTopic) {
-    // Only the argument-free bare sentinel (`/t`, `/topic`) is pure setup that
-    // may take a no-Session ready return and must not parse the entry Agent
-    // (a deleted template would block the ready reply). A header carrying a
-    // task prompt, directives (`/model` `/effort` `/repo`), a worktree or a
-    // lifecycle variant (`/th` `/tw`) owns session state: the entry snapshot
-    // must be resolved BEFORE resolveTopicSpec so model/effort capability
-    // validation runs against the entry-selected CLI, not the bot default.
-    // Minimal bare headers that nonetheless create a Session (repo picker)
-    // resolve lazily on the creation path after the ready-only returns.
+    // Only the argument-free bare sentinel (`/t`, `/topic`) and the bare
+    // `/th` / `/t here` lifecycle variant (which reuses the current chat dir
+    // and answers ready without a Session) are pure setup that may take a
+    // no-Session ready return and must not parse the entry Agent (a deleted
+    // template would block the ready reply). `/tw` (lifecycle 'worktree')
+    // creates a worktree Session and stays eager. A header carrying a task
+    // prompt, directives (`/model` `/effort` `/repo`) or a title owns session
+    // state: the entry snapshot must be resolved BEFORE resolveTopicSpec so
+    // model/effort capability validation runs against the entry-selected CLI,
+    // not the bot default. Minimal bare headers that nonetheless create a
+    // Session (repo picker) resolve lazily on the creation path below.
     const minimalBareTopic = forceTopic.prompt.trim() === ''
       && Object.keys(forceTopic.directives).length === 0
       && forceTopic.worktree === undefined
-      && forceTopic.lifecycle === undefined
+      && (forceTopic.lifecycle === undefined || forceTopic.lifecycle === 'here')
       && forceTopic.title === undefined;
     cliLaunchSnapshot = minimalBareTopic ? undefined : openingSnapshot(forceTopic.prompt);
     const resolved = await resolveTopicSpec(forceTopic, {
@@ -35355,8 +35372,22 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // `/botconfig cli` cannot make an old Codex App session receive raw_input
   // (or make an old interactive TUI lose its native slash commands).
   const multilineCommands = multilineCommandsForRouting(larkAppId, cmdContent, parsed.mentions);
-  const cliLaunchSnapshot = !existingDs && cmdContent.startsWith('/') && !isCliIndependentNoSessionCommand(cmdContent, multilineCommands)
-    ? slash.getOpeningSnapshot?.() : undefined;
+  let cliLaunchSnapshot: Session['cliLaunchSnapshot'] | undefined;
+  if (!existingDs && cmdContent.startsWith('/') && !isCliIndependentNoSessionCommand(cmdContent, multilineCommands)) {
+    try {
+      cliLaunchSnapshot = slash.getOpeningSnapshot?.();
+    } catch (error) {
+      // Mirror the new-topic boundary: a dead entry template must not block an
+      // explicit `/cli <resolvable CLI>` override; every other command keeps the
+      // fail-closed resolution error. A successfully resolved entry snapshot is
+      // already attached when a later `/cli` selection is rejected.
+      if (error instanceof EntryAgentConfigError && isExplicitCliSelectionText(cmdContent, multilineCommands)) {
+        cliLaunchSnapshot = undefined;
+      } else {
+        throw error;
+      }
+    }
+  }
   const botCfg = mentionOpeningBotConfig(getBot(larkAppId).config, cliLaunchSnapshot);
   const passthroughCliId = existingDs?.session.cliLaunchSnapshot?.cliId
     ?? existingDs?.session.cliId

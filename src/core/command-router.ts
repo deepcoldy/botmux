@@ -104,10 +104,14 @@ export function isSessionlessCommandInvocation(cmd: string, content: string): bo
 }
 
 /**
- * `/cli <唯一可解析 CLI>` 在命令处理器里会用用户的显式选择替换入口快照，因此全新
- * 话题不必先解析入口 Agent（失效模板不得阻断显式选择）。裸 `/cli`、多参数、未知或
- * 歧义名称只回 usage/错误、不替换快照，必须继续保留入口 Agent。判定与
- * `command-handler` 的 `/cli` 分支使用同一个 `resolveCliName`。
+ * `/cli <唯一可解析 CLI>` is the only `/cli` shape whose handler replaces the
+ * entry snapshot (and even that replacement can still be rejected by Riff /
+ * bot-env / security checks). The routing gate therefore does NOT skip entry
+ * resolution for `/cli`; call sites use {@link isExplicitCliSelectionText} to
+ * make a dead entry template non-fatal for that explicit-override shape, while
+ * a successfully resolved entry snapshot stays attached if the handler rejects.
+ * The resolution check mirrors `command-handler`'s `/cli` branch via the same
+ * `resolveCliName`.
  */
 function isExplicitCliSelection(cmd: string, fullText: string): boolean {
   if (cmd !== '/cli') return false;
@@ -118,10 +122,20 @@ function isExplicitCliSelection(cmd: string, fullText: string): boolean {
   return resolveCliName(args[0]!)?.kind === 'cli';
 }
 
+/** Text-level form of {@link isExplicitCliSelection} for call sites that only
+ * have the raw slash text (e.g. the daemon snapshot-resolution boundary). */
+export function isExplicitCliSelectionText(text: string, multilineCommands?: ReadonlySet<string>): boolean {
+  const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
+  if (!invocation) return false;
+  return isExplicitCliSelection(invocation.cmd, invocation.content);
+}
+
 /** Commands that a fresh topic can handle before selecting an Agent. CLI-specific
  * commands still need the prospective CLI to decide between handling and passthrough.
- * `entryAgentIndependent` commands (`/adopt`) never consume the entry snapshot;
- * `/cli` only skips it for a confirmed explicit CLI selection. */
+ * `entryAgentIndependent` commands (`/adopt`) never consume the entry snapshot.
+ * `/cli` is intentionally NOT gated here: bare/unknown/rejected shapes must keep
+ * the entry Agent, and the explicit-selection dead-template tolerance is handled
+ * at the snapshot-resolution call sites via {@link isExplicitCliSelectionText}. */
 export function isCliIndependentNoSessionCommand(text: string, multilineCommands?: ReadonlySet<string>): boolean {
   const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
   if (!invocation) return false;
@@ -129,7 +143,6 @@ export function isCliIndependentNoSessionCommand(text: string, multilineCommands
   if (!spec || spec.cliId) return false;
   return !!spec.special || !!spec.claimWithoutSessionOnly || spec.sessionPolicy === 'existingOnly'
     || !!spec.entryAgentIndependent
-    || isExplicitCliSelection(invocation.cmd, invocation.content)
     || isSessionlessCommandInvocation(invocation.cmd, invocation.content);
 }
 
