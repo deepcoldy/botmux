@@ -120,6 +120,7 @@ import {
 import { getBot } from '../src/bot-registry.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { sessionKey } from '../src/core/types.js';
+import { resolveSessionGroupSettings } from '../src/core/session-model.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
 
@@ -947,12 +948,109 @@ describe('sessionAgentConfig — group defaults', () => {
     expect(sessionAgentConfig(topic({ reasoningEffort: 'high' }), bot).reasoningEffort).toBe('high');
   });
 
-  it('ignores captured group settings when session becomes chat scope', () => {
-    const ds = topic();
+  it('ignores captured group settings when session becomes chat scope after creation', () => {
+    const ds = topic({
+      scope: undefined,
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-5.6-sol', reasoningEffort: 'ultra', serviceTier: 'ultrafast' } },
+    });
     ds.session.scope = 'chat';
     const cfg = sessionAgentConfig(ds, bot);
     expect(cfg.model).toBe('gpt-5.5');
     expect(cfg.reasoningEffort).toBe('medium');
+    expect(cfg.serviceTier).toBe('priority');
+    expect(ds.session.serviceTier).toBe('priority');
+  });
+
+  it('applies group serviceTier on first freeze, preserves explicit frozen tier, and excludes codex-app', () => {
+    const ds = topic({ serviceTier: 'priority', groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
+    expect(sessionAgentConfig(ds, bot).serviceTier).toBe('default');
+    expect(ds.session.serviceTier).toBe('default');
+
+    const frozen = topic({ agentFrozen: true, serviceTier: 'priority', groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
+    expect(sessionAgentConfig(frozen, bot).serviceTier).toBe('priority');
+
+    const codexApp = topic({
+      cliId: 'codex-app',
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } },
+    });
+    const appCfg = sessionAgentConfig(codexApp, { cliId: 'codex-app', model: 'gpt-bot' });
+    expect(appCfg.model).toBe('gpt-bot');
+    expect(appCfg.serviceTier).toBe('priority');
+  });
+
+  it('R1 follow-up P2-1: promotion re-arm resolves the thread group tier after a transient chat first launch', () => {
+    // The schedule task-position path first forks under a transient chat scope
+    // and promotes the same session to thread when the topic root materializes
+    // (session-manager/daemon promotion sites re-arm serviceTier from the frozen
+    // group snapshot). This locks the resolver contract that re-arm relies on.
+    const ds = topic({
+      serviceTier: 'priority',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const botWithTier = { cliId: 'codex', model: 'gpt-bot', serviceTier: 'priority' };
+    ds.session.scope = 'chat';
+    expect(sessionAgentConfig(ds, botWithTier as any).serviceTier).toBe('priority');
+    // Promotion boundary action (mirrors the two promotion sites).
+    ds.session.scope = 'thread';
+    const promotedTier = resolveSessionGroupSettings(ds, 'codex').serviceTier;
+    expect(promotedTier).toBe('ultrafast');
+    ds.session.serviceTier = promotedTier;
+    expect(sessionAgentConfig(ds, botWithTier as any).serviceTier).toBe('ultrafast');
+  });
+
+  it('R2 P1: does not write a group tier back onto a bound App Server attachment', () => {
+    // openSharedThread resets serviceTier to 'inherit' and binds
+    // existingAppServerEndpoint before the first fork; the first-freeze group
+    // write must not undo that, or worker.ts attachment guard rejects the launch.
+    const ds = topic({
+      agentFrozen: false,
+      serviceTier: 'inherit',
+      existingAppServerEndpoint: 'ws://127.0.0.1:47321',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const cfg = sessionAgentConfig(ds, bot);
+    expect(cfg.serviceTier).toBeUndefined();
+    expect(ds.session.serviceTier).toBe('inherit');
+  });
+
+  it('R2 P1 defense: an App Server attachment launch never carries an explicit tier', () => {
+    const ds = topic({
+      agentFrozen: true,
+      serviceTier: 'ultrafast',
+      existingAppServerEndpoint: 'ws://127.0.0.1:47321',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const cfg = sessionAgentConfig(ds, bot);
+    expect(cfg.serviceTier).toBeUndefined();
+  });
+
+  it('R2 P2: applies the group tier for Codex instance-pool sessions born agentFrozen', () => {
+    const binding = { version: 1 as const, source: 'pool' as const, instanceId: 'a', cliId: 'codex' as const, codexHome: '/tmp/codex-a', authMode: 'isolated' as const };
+    const ds = topic({
+      agentFrozen: true,
+      serviceTier: 'priority',
+      cliInstanceBinding: binding as any,
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', model: 'gpt-bot', serviceTier: 'priority' } as any);
+    expect(cfg.model).toBe('gpt-group');
+    expect(cfg.serviceTier).toBe('ultrafast');
+    expect(ds.session.serviceTier).toBe('ultrafast');
+  });
+
+  it('R2 P2 control: a pool session in chat scope keeps the Bot tier', () => {
+    const binding = { version: 1 as const, source: 'pool' as const, instanceId: 'a', cliId: 'codex' as const, codexHome: '/tmp/codex-a', authMode: 'isolated' as const };
+    const ds = topic({
+      agentFrozen: true,
+      serviceTier: 'priority',
+      cliInstanceBinding: binding as any,
+      scope: 'chat',
+      groupDefaultModels: { codex: { model: 'gpt-group', serviceTier: 'ultrafast' } },
+    });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', model: 'gpt-bot', serviceTier: 'priority' } as any);
+    expect(cfg.serviceTier).toBe('priority');
   });
 });
 

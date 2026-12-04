@@ -795,9 +795,11 @@ describe('the handoff card with the sidebar entry (#2750)', () => {
     expect(withNote).not.toContain('/workflow/');
   });
 
-  it('the signature row (the @ that wakes the bot, and the entry) is untouched by the note', () => {
+  it('keeps the bot-waking @ in the body and leaves the footer untouched by the note', () => {
     const footer = (card: string) => JSON.stringify(JSON.parse(card).body.elements.at(-1));
     expect(footer(buildV3HandoffCard({ ...input, identityNote: NOTE }))).toBe(footer(buildV3HandoffCard(input)));
-    expect(footer(buildV3HandoffCard(input))).toContain('<at id=ou_bot_a>');
+    expect(footer(buildV3HandoffCard(input))).not.toContain('<at id=ou_bot_a>');
+    const body = JSON.parse(buildV3HandoffCard(input)).body.elements;
+    expect(body[0]).toMatchObject({ tag: 'markdown', content: '<at id=ou_bot_a></at>' });
   });
 });

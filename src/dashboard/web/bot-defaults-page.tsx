@@ -36,6 +36,8 @@ import type { OncallPresetOptions } from '../../services/oncall-preset-options.j
 import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../core/passthrough-commands.js';
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
 import type { OncallCustomFormMode, OncallFlowMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides, OncallRouteRule } from '../../services/oncall-group-policy.js';
+import { FeishuMentionAgentRow } from './entry-agent-field.js';
+import { EntryAgentStats } from './entry-agent-stats.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
@@ -1720,6 +1722,9 @@ export function BotDefaultsCard(props: {
           <BdTabGrid filter={filterForTab('common')}>
             {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
               <BotAgentSection {...sectionProps.agent} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
+              {(!bot.provider || bot.provider === 'lark') && !bot.apiOnly ?
+                <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} /> : null}
+              {(!bot.provider || bot.provider === 'lark') && <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />}
             </section>:null}
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
               <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent} />

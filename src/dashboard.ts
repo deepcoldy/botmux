@@ -131,6 +131,14 @@ import {
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
 import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
+import {
+  apiTokenAuthSessionId,
+  handleDashboardApiTokensRoute,
+  isApiTokenLive,
+  parseApiTokenAuthSessionId,
+  resolveApiTokenRequestGate,
+  resolveApiTokensPath,
+} from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
@@ -402,7 +410,7 @@ import type { BotSkillPolicy, SkillPack, SkillPackage, SkillSelector } from './c
 import { discoverNativeCliSkillGroups } from './core/skills/discovery.js';
 import { analyzeSkillReferences, packsContainingSkill, type SkillReferenceBot, type SkillReferenceSummary } from './core/skills/references.js';
 import { discoverDashboardSkills, installDashboardSkill, parseDashboardSkillInstallRequest, parseInstallLocalLinksMode, parseInstallLocalLinksSources, MAX_LOCAL_LINK_SOURCES } from './dashboard/skill-install-request.js';
-import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig, withConfiguredCliId, type ConfiguredBotAgentFields } from './dashboard/bot-payload.js';
+import { botDefaultsPayload, botStatusPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallFields, sparseOverridesFromRawBotConfig, withConfiguredCliId, type ConfiguredBotAgentFields } from './dashboard/bot-payload.js';
 import {
   handleVcMeetingConsumerProfilesGet,
   handleVcMeetingConsumerProfilesPut,
@@ -499,6 +507,7 @@ scrubWorkflowWorkerEnv(process.env);
 
 const SECRET_PATH = dashboardSecretPath();
 const TOKEN_PATH = join(homedir(), '.botmux', '.dashboard-token');
+const API_TOKENS_PATH = resolveApiTokensPath(join(homedir(), '.botmux'));
 const AUTOSTART_CONFIG_DIR = join(homedir(), '.botmux');
 const dashboardAutostart = createDashboardAutostartController({
   opts: {
@@ -637,6 +646,8 @@ function platformDashboardActorScope(machineId: string): string {
  * though its signature/expiry would still verify at the worker.
  */
 function terminalAuthSessionLive(authSessionId: string): boolean {
+  const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
+  if (apiTokenId) return isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH });
   if (dashboardSessions.liveAuthSession(authSessionId)) return true;
   const activeToken = currentDashboardToken();
   if (activeToken && authSessionId === legacyDashboardAuthSessionId(activeToken)) return true;
@@ -3927,7 +3938,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
         }
         const {
           oncallChat,
-          defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort,
+          defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           firstSeenAt,
           hasRole,
           hasMessageListener,
@@ -3961,7 +3972,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           serialInput: serialInput === true,
           idleClose,
           ...(replyMode ? { replyMode } : {}),
-          agentCliId, agentModel, agentReasoningEffort,
+          agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           hasRole: hasRole ?? false,
           hasMessageListener: hasMessageListener ?? false,
           hasMessageListenerConfig: hasMessageListenerConfig ?? hasMessageListener ?? false,
@@ -4833,8 +4844,49 @@ const server = createServer(async (req, res) => {
       return jsonRes(res, 200, { ok: true });
     }
 
+    if (req.method === 'POST' && url.pathname === '/__cli/sync-api-tokens') {
+      const gate = verifyCliRequest(req, url.pathname);
+      if (!gate.ok) return jsonRes(res, gate.status, gate.body);
+      for (const authSessionId of authSessionConnections.authSessionIds()) {
+        const apiTokenId = parseApiTokenAuthSessionId(authSessionId);
+        if (apiTokenId && !isApiTokenLive(apiTokenId, { tokensPath: API_TOKENS_PATH })) {
+          endDashboardAuthSession(authSessionId);
+        }
+      }
+      return jsonRes(res, 200, { ok: true });
+    }
+
+    const apiTokenGate = resolveApiTokenRequestGate({
+      method: req.method ?? 'GET',
+      pathname: url.pathname,
+      authorizationHeader: req.headers.authorization,
+      tokensPath: API_TOKENS_PATH,
+    });
+    if (apiTokenGate.kind === 'deny401') {
+      res.writeHead(401, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'www-authenticate': 'Bearer realm="botmux"',
+      });
+      res.end(JSON.stringify({ ok: false, error: apiTokenGate.error }));
+      return;
+    }
+    if (apiTokenGate.kind === 'deny403') {
+      res.writeHead(403, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+      res.end(JSON.stringify({
+        ok: false,
+        error: apiTokenGate.error,
+        ...(apiTokenGate.requiredScopes ? { requiredScopes: apiTokenGate.requiredScopes } : {}),
+      }));
+      return;
+    }
+
+    const isApiTokenRequest = apiTokenGate.kind === 'allow';
     const activeToken = currentDashboardToken();
-    const requestIdentity = dashboardRequestIdentity(req);
+    const requestIdentity = isApiTokenRequest ? null : dashboardRequestIdentity(req);
     const globalDashboardConfig = readGlobalConfig().dashboard;
     const publicReadOnly = globalDashboardConfig?.publicReadOnly
       ?? config.dashboard.publicReadOnly;
@@ -4844,15 +4896,24 @@ const server = createServer(async (req, res) => {
     // Only the local legacy Dashboard cookie is management authority. Platform
     // identities — owner included — retain terminal/preview capability through
     // signed proxy grants, but cannot cross into host administration APIs.
-    const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = resolveDashboardRequestGate({
-      method: req.method ?? 'GET',
-      pathname: url.pathname,
-      hasTokenParam: url.searchParams.has('t'),
-      identity: requestIdentity,
-      tokenFromRequest: authedToken(req, url, activeToken),
-      activeToken,
-      publicReadOnly,
-    });
+    const gateResult = isApiTokenRequest
+      ? {
+          legacyAuthed: false,
+          allowOwnerActor: apiTokenGate.allowOwnerActor,
+          canManageHost: false,
+          workbenchOnlyIdentity: false,
+          decision: { kind: 'allow' as const },
+        }
+      : resolveDashboardRequestGate({
+          method: req.method ?? 'GET',
+          pathname: url.pathname,
+          hasTokenParam: url.searchParams.has('t'),
+          identity: requestIdentity,
+          tokenFromRequest: authedToken(req, url, activeToken),
+          activeToken,
+          publicReadOnly,
+        });
+    const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
     // Private platform diagnostics have a JSON 403 gate even when the generic
     // Dashboard would redirect/401 a public or Workbench-only viewer.
     if (url.pathname.startsWith('/api/dingtalk/')
@@ -4931,12 +4992,22 @@ const server = createServer(async (req, res) => {
     }
 
     // 写接口的跨站门禁（cookie 是 Lax，跨站 POST 仍会带上）。放在鉴权判决之后、
-    // 所有 /api/ 路由之前，对 /api/ 下的非读方法拦截。
-    if (!sessionWriteOriginAllowed(req, url.pathname)) {
+    // 所有 /api/ 路由之前，对 /api/ 下的非读方法拦截。Bearer API Token 不走
+    // 浏览器 cookie 机制，不受跨站 cookie CSRF 影响。
+    if (!isApiTokenRequest && !sessionWriteOriginAllowed(req, url.pathname)) {
       return dashboardControlJson(res, 403, { ok: false, error: 'control_origin_forbidden' });
     }
 
-    if (await pluginServiceProxy.handle(req, res, url, { identity: requestIdentity, activeToken })) {
+    if (await handleDashboardApiTokensRoute(req, res, url, {
+      legacyOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      tokensPath: API_TOKENS_PATH,
+      onRevoked: (tokenId) => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
+    })) {
+      return;
+    }
+
+    if (!isApiTokenRequest && await pluginServiceProxy.handle(req, res, url, { identity: requestIdentity, activeToken })) {
       return;
     }
 
@@ -5328,7 +5399,7 @@ const server = createServer(async (req, res) => {
     // ─── Public API (cookie/token already validated above) ──────────────────
 
     if (req.method === 'GET' && url.pathname === '/api/dashboard/v1/summary') {
-      const result = await dashboardSummaryEndpoint.get({ authenticated: authed });
+      const result = await dashboardSummaryEndpoint.get({ authenticated: authed || isApiTokenRequest });
       for (const [name, value] of Object.entries(result.headers)) res.setHeader(name, value);
       return jsonRes(res, result.status, result.body);
     }
@@ -8713,7 +8784,10 @@ const server = createServer(async (req, res) => {
       );
       const out = [...onlineOut, ...recoveryRows]
         .sort((a, b) => Number(a.botIndex ?? Number.MAX_SAFE_INTEGER) - Number(b.botIndex ?? Number.MAX_SAFE_INTEGER));
-      return jsonRes(res, 200, { bots: out });
+      // A scoped status token gets a positive-allow-list projection of the FINAL
+      // aggregate, covering both online daemon rows and offline recovery rows.
+      // Every legacy/platform identity keeps the pre-existing full payload.
+      return jsonRes(res, 200, { bots: isApiTokenRequest ? out.map(botStatusPayload) : out });
     }
 
     let mBotQuotaFallback: RegExpMatchArray | null;
@@ -9203,7 +9277,9 @@ const server = createServer(async (req, res) => {
         : workbenchOnlyIdentity ? 'workbench' : 'anonymous';
       const stream = createDashboardEventsStream({
         res,
-        authSessionId: requestIdentity?.authSessionId ?? null,
+        authSessionId: apiTokenGate.kind === 'allow'
+          ? apiTokenGate.authSessionId
+          : (requestIdentity?.authSessionId ?? null),
         audience: eventsAudience,
         isAuthSessionLive: terminalAuthSessionLive,
         bind: (authSessionId, close) => authSessionConnections.register(authSessionId, close),

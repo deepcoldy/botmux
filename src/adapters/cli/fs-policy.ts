@@ -1500,6 +1500,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/bots.json`) : null,
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.dashboard-secret`) : null,
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.dashboard-token`) : null,
+    ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.api-tokens.json`) : null,
   ].filter((p): p is string => !!p);
   const outsideAssistantAllowedRoots = (p: string): boolean => {
     if (assistantAllowedRoots.some(root => coversPath(root, p))) return false;
@@ -1656,6 +1657,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
           `${ctx.botmuxHome}/bots.json`,
           `${ctx.botmuxHome}/.dashboard-secret`,
           `${ctx.botmuxHome}/.dashboard-token`,
+          `${ctx.botmuxHome}/.api-tokens.json`,
         ] : []),
       ] : []),
     ]

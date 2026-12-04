@@ -1,3 +1,4 @@
+import { resolveEntryAgent, validateEntryAgent } from './resolve-entry-agent.js';
 import { getOncallImprovementRuntime, saveOncallImprovementConfig } from '../services/oncall-improvement/runtime.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
@@ -750,6 +751,8 @@ import { missingManagedToolsAdvisory, recallProvenIdentityContent, recallProvenI
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
+import { parseEntryAgent, type EntryAgent } from './entry-agent.js';
+import { assertEntryAgentBackend } from './opening-backend.js';
 import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import {
   decideOwnerFallback,
@@ -11146,13 +11149,14 @@ ipcRoute('DELETE', '/api/schedules/:id', requireBoundBot((_req, res, p) => {
   }
 }, NOT_BOUND_BODY.okFalse));
 
-async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user'): Promise<void> {
+async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user' | 'webhook-agent' | 'webhook-user-agent'): Promise<void> {
   const ownerActorEndpoint = endpoint === 'owner';
   // owner-union carries `actorUnionId`, plus any host field the request also needs.
   const ownerUnionEndpoint = endpoint === 'owner-union';
-  const webhookUser = endpoint === 'webhook-user';
+  const webhookUser = endpoint === 'webhook-user' || endpoint === 'webhook-user-agent';
+  const connectorAgentEndpoint = endpoint === 'webhook-agent' || endpoint === 'webhook-user-agent';
   const hostFieldsEndpoint = endpoint === 'host' || ownerUnionEndpoint || webhookUser;
-  if ((ownerActorEndpoint || hostFieldsEndpoint) && !isTrustedHostIpcRequest(req)) {
+  if ((ownerActorEndpoint || hostFieldsEndpoint || connectorAgentEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
   const activeSessions = getActiveSessionsRegistry();
@@ -11163,8 +11167,22 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   } catch {
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error: 'invalid JSON body' });
   }
+  let connectorAgent: EntryAgent | undefined;
+  if (connectorAgentEndpoint) {
+    try {
+      if (!body || typeof body !== 'object' || !('agent' in body) || !('trigger' in body)) throw new Error('configured webhook agent required');
+      connectorAgent = parseEntryAgent(body.agent);
+      if (!connectorAgent) throw new Error('configured webhook agent required');
+      body = body.trigger;
+    } catch (error) {
+      return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: String(error) });
+    }
+  }
   const valid = validateTriggerRequest(body, webhookUser);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
+  if (connectorAgentEndpoint && (valid.request.source.type !== 'webhook' || !valid.request.source.connectorId || valid.request.target.kind !== 'turn')) {
+    return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: 'webhook agent requires a turn from a configured connector' });
+  }
   if (!hostFieldsEndpoint && ownerActorEndpoint !== (valid.request.actor === 'owner')) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
@@ -11213,6 +11231,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       larkAppId: cachedLarkAppId, activeSessions,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
       verifiedUserWebhook: webhookUser,
+      connectorAgent,
       webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
         ? req.headers[webhookCredentialProofHeader] : undefined,
       resolveRunAs: (chatId: string, runAs: string) => resolveRunAs(cachedLarkAppId, chatId, runAs),
@@ -11252,6 +11271,8 @@ ipcRoute('POST', '/api/trigger/owner', requireBoundBot((req, res) => handleTrigg
 ipcRoute('POST', '/api/trigger/host', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'host'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner-union', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner-union'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/webhook-user', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-agent', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-agent'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-user-agent', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user-agent'), unboundTriggerResponse));
 
 // ─── Exact chat grants (talk-only) ─────────────────────────────────────────
 
@@ -11546,13 +11567,20 @@ ipcRoute('PUT', '/api/group-default-models/:chatId', requireBoundBot(async (req,
   try { models = parseGroupDefaultModels(await readJsonBody(req)); }
   catch (e) { return jsonRes(res, 400, { ok: false, error: e instanceof Error ? e.message : 'bad_json' }); }
   const result = await setGroupDefaultModels(cachedLarkAppId, p.chatId, models);
-  return jsonRes(res, result.ok ? 200 : result.reason === 'unsupported_reasoning_effort' ? 400 : 500, result);
+  const badRequest = !result.ok && (
+    result.reason === 'unsupported_reasoning_effort'
+    || result.reason === 'unsupported_service_tier'
+    || result.reason === 'model_not_in_custom_picker'
+    || result.reason === 'config_selection_changed'
+    || result.reason?.startsWith('service_tier_') === true
+  );
+  return jsonRes(res, result.ok ? 200 : badRequest ? 400 : 500, result);
 }, NOT_BOUND_BODY.okFalse));
 
 ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
   try {
     const chats = await groupsStore.listChats(cachedLarkAppId);
-    let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string } = {};
+    let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string; agentServiceTier?: string } = {};
     let groupDefaultModels: Record<string, import('./group-default-models.js').GroupDefaultModels> = {};
     let groupSerialInput: Record<string, boolean> = {};
     let groupIdleClose: Record<string, GroupIdleCloseSettings> = {};
@@ -11564,7 +11592,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
     try {
       const botState = getBot(cachedLarkAppId);
       const botConfig = botState.config;
-      agentDefaults = { agentCliId: botConfig.cliId, agentModel: botConfig.model, agentReasoningEffort: botConfig.reasoningEffort };
+      agentDefaults = { agentCliId: botConfig.cliId, agentModel: botConfig.model, agentReasoningEffort: botConfig.reasoningEffort, agentServiceTier: botConfig.serviceTier };
       groupDefaultModels = botConfig.groupDefaultModels ?? {};
       groupSerialInput = botConfig.groupSerialInput ?? {};
       groupIdleClose = botConfig.groupIdleClose ?? {};
@@ -15031,6 +15059,62 @@ ipcRoute('POST', '/api/session-group-tag-auth', requireBoundBot(async (_req, res
 // GET /api/session-group-tag-status — 标签授权状态（Dashboard 徽标）+ 标签名。
 // tagName = 用户配置的自定义名（没配就是空串）；defaultTagName = 留空时实际生效的
 // 默认名「<bot 显示名>会话」，Dashboard 拿它做输入框 placeholder。
+ipcRoute('GET', '/api/entry-agent-stats', requireBoundBot(async (_req, res) => {
+  try {
+    jsonRes(res, 200, { rows: sessionStore.readEntryAgentStats(cachedLarkAppId) });
+  } catch (error) {
+    logger.warn(`Cannot read entry Agent statistics for ${cachedLarkAppId}: ${String(error)}`);
+    jsonRes(res, 503, { ok: false, error: 'entry_agent_stats_unavailable' });
+  }
+}));
+
+ipcRoute('GET', '/api/feishu-mention-agent', requireBoundBot(async (_req, res) => {
+  const agent = getBot(cachedLarkAppId).config.feishuMentionAgent;
+  jsonRes(res, 200, { ok: true, agent: agent ?? null });
+}));
+
+ipcRoute('PUT', '/api/feishu-mention-agent', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{ agent?: unknown }>(req, res);
+  if (body === BAD_JSON) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_entry_agent' });
+  }
+  const bot = getBot(cachedLarkAppId);
+  if (!Object.hasOwn(body, 'agent')) {
+    return jsonRes(res, 200, { ok: true, agent: bot.config.feishuMentionAgent ?? null });
+  }
+  let agent: EntryAgent | undefined;
+  try {
+    agent = parseEntryAgent(body.agent);
+    if (agent) {
+      // Weighted-aware validation: every candidate's template/effort/config dir.
+      validateEntryAgent(agent);
+      // Preserve the save-time backend/prompt-policy compatibility check for
+      // every selectable choice (the runtime assert remains the later guard).
+      const backendChoices = agent.kind === 'weighted'
+        ? [...agent.candidates, ...(agent.groups ?? []).flatMap(group => group.candidates)].map(candidate => candidate.agent)
+        : [agent];
+      for (const choice of backendChoices) {
+        assertEntryAgentBackend(bot.config, resolveEntryAgent(choice).cliId);
+      }
+    }
+  } catch (error) {
+    return jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' });
+  }
+  try {
+    const saved = await rmwBotEntry(cachedLarkAppId, entry => {
+      if (agent) entry.feishuMentionAgent = agent;
+      else delete entry.feishuMentionAgent;
+      return { write: true, result: agent };
+    });
+    if (!saved.ok) return jsonRes(res, 400, { ok: false, error: saved.reason });
+    bot.config.feishuMentionAgent = saved.result;
+    jsonRes(res, 200, { ok: true, agent: saved.result ?? null });
+  } catch (error) {
+    jsonRes(res, 500, { ok: false, error: error instanceof Error ? error.message : 'save_failed' });
+  }
+}));
+
 /** Read the per-bot group naming policy; absence retains the existing AI-summary default. */
 ipcRoute('GET', '/api/session-group-naming-config', requireBoundBot(async (_req, res) => {
   const naming = getBot(cachedLarkAppId).config.sessionGroup?.naming;

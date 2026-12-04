@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { parseEntryAgent } from '../core/entry-agent.js';
+import { validateEntryAgent } from '../core/resolve-entry-agent.js';
 import {
   deleteConnector,
   getConnector,
@@ -300,6 +302,16 @@ function normalizeConnectorInput(
   if (!['turn', 'workflow'].includes(targetKind)) return { ok: false, error: 'bad_target_kind' };
   const botId = typeof target.botId === 'string' && target.botId.trim() ? target.botId.trim() : prior?.target.botId;
   if (!botId) return { ok: false, error: 'target_bot_required' };
+  let agent = prior?.target.agent;
+  if (targetProvided && hasOwn(target, 'agent')) {
+    try {
+      agent = parseEntryAgent(target.agent);
+      if (agent && targetKind !== 'turn') return { ok: false, error: 'agent_requires_turn_target' };
+      if (agent && JSON.stringify(agent) !== JSON.stringify(prior?.target.agent)) validateEntryAgent(agent);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' };
+    }
+  }
   const botIds = hasOwn(target, 'botIds')
     ? Array.from(new Set(stringList(target.botIds).map(x => x.trim()).filter(Boolean)))
     : prior?.target.botIds;
@@ -364,6 +376,7 @@ function normalizeConnectorInput(
       mode: targetMode as ConnectorDefinition['target']['mode'],
       kind: targetKind as ConnectorDefinition['target']['kind'],
       botId,
+      ...(agent && targetKind === 'turn' ? { agent } : {}),
       ...(botIds && botIds.length > 0 ? { botIds: botIds.includes(botId) ? botIds : [botId, ...botIds] } : {}),
       ...(chatId ? { chatId } : {}),
       ...(targetMode === 'dynamic'
