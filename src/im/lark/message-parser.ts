@@ -1518,6 +1518,27 @@ function isLegacyFormatAFooterParagraph(paragraph: unknown[]): boolean {
   return sawAt && /^\s*·\s*(?:发送给：|Sent to:)\s*$/i.test(label);
 }
 
+/** A brand-empty Format A recipient paragraph can put the reserved marker AFTER
+ * its structured at nodes. Accept only an exact recipient label, at nodes, and
+ * one marker in the last meaningful paragraph; any prose or other node fails open. */
+function isRecipientOnlySignedFormatAFooterParagraph(paragraph: unknown[]): boolean {
+  const nodes = paragraph.filter(isMeaningfulFormatANode) as any[];
+  let label = '';
+  let sawAt = false;
+  let markerCount = 0;
+  for (const node of nodes) {
+    if (node?.tag === 'at') {
+      sawAt = true;
+      continue;
+    }
+    if (node?.tag !== 'text' || typeof node.text !== 'string') return false;
+    const parts = node.text.split(REPLY_CARD_FOOTER_MARKER);
+    markerCount += parts.length - 1;
+    label += parts.join('');
+  }
+  return sawAt && markerCount === 1 && /^\s*(?:发送给：|Sent to:)\s*$/i.test(label);
+}
+
 /** Strict compatibility recognizer for an old original-format footer line.
  * Grey styling plus exact default brand, locale label, and one or more native
  * mentions are all required; styling or the canonical URL alone proves
@@ -1661,7 +1682,18 @@ export function isFooterOnlyBotCardMention(message: {
         visit(paragraph);
         continue;
       }
-      if (paragraphIndex === lastMeaningfulParagraphIndex && isLegacyFormatAFooterParagraph(paragraph)) {
+      // Multiple reserved markers make the paragraph's signed span ambiguous.
+      // Fail open for the WHOLE paragraph; otherwise the legacy scan below can
+      // re-sign a trailing at even after the strict recognizer rejected it.
+      const markerCount = paragraph.reduce((count, node) => count + (
+        typeof node?.text === 'string' ? node.text.split(REPLY_CARD_FOOTER_MARKER).length - 1 : 0
+      ), 0);
+      if (markerCount > 1) {
+        visit(paragraph);
+        continue;
+      }
+      if (paragraphIndex === lastMeaningfulParagraphIndex
+        && (isLegacyFormatAFooterParagraph(paragraph) || isRecipientOnlySignedFormatAFooterParagraph(paragraph))) {
         visit(paragraph, true);
         continue;
       }

@@ -1181,6 +1181,57 @@ describe('Interactive card routing: footer-only bot mentions', () => {
     });
     expect(isFooterOnlyBotCardMention(eventMessage(defaultBrandCard))).toBe(true);
   });
+
+  it('recognizes Format A trailing-marker recipient footers without hiding body at nodes (review R3 #5)', () => {
+    const trailingFooter = [
+      { tag: 'text', text: 'Sent to: ' },
+      { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+      { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+    ];
+    const footerOnly = { elements: [
+      [{ tag: 'text', text: 'Task complete' }],
+      trailingFooter,
+    ] };
+    expect(isFooterOnlyBotCardMention(message(footerOnly))).toBe(true);
+
+    const withBodyAt = { elements: [
+      [
+        { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Receiver' },
+        { tag: 'text', text: ' please review' },
+      ],
+      trailingFooter,
+    ] };
+    expect(isFooterOnlyBotCardMention(message(withBodyAt))).toBe(false);
+
+    const proseWithMarker = { elements: [[
+      { tag: 'text', text: 'Please review ' },
+      { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Receiver' },
+      { tag: 'text', text: ` ${REPLY_CARD_FOOTER_MARKER}` },
+    ]] };
+    expect(isFooterOnlyBotCardMention(message(proseWithMarker))).toBe(false);
+  });
+
+  it('fails open on multiple Format A markers regardless of their position around at (review R3 #5)', () => {
+    const at = { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' };
+    const paragraphs = [
+      [
+        { tag: 'text', text: `Sent to: ${REPLY_CARD_FOOTER_MARKER}` },
+        at,
+        { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+      ],
+      [
+        { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+        { tag: 'text', text: 'Sent to: ' },
+        at,
+        { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+      ],
+    ];
+    for (const paragraph of paragraphs) {
+      expect(isFooterOnlyBotCardMention(message({
+        elements: [[{ tag: 'text', text: 'Task complete' }], paragraph],
+      }))).toBe(false);
+    }
+  });
 });
 
 // ─── Structural footer strip (brand-agnostic, for per-bot custom brands) ──

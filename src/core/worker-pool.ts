@@ -5995,10 +5995,11 @@ function finalReplyFooterRecipientIsBot(
 
 function runnerDeliveryBotRecipientOpenId(
   ds: DaemonSession,
-  effectiveCliId?: string,
-  automaticBotOpenId?: string,
+  effectiveCliId: string | undefined,
+  automaticBotOpenId: string | undefined,
+  reportBound: boolean,
 ): string | undefined {
-  if (!isRunnerDeliveryCli(effectiveCliId) || topicReportsToDispatcher(ds)) return undefined;
+  if (!isRunnerDeliveryCli(effectiveCliId) || reportBound) return undefined;
   // A per-turn outputControl/handoff already proved the automatic requester is
   // the dispatching bot: its wake belongs in the body prefix (review R1 #2).
   if (automaticBotOpenId) return automaticBotOpenId;
@@ -6016,18 +6017,27 @@ function runnerDeliveryBotRecipientOpenId(
   if (!owner) {
     return ds.session.quoteTargetSenderIsBot ? ds.session.creatorOpenId : undefined;
   }
+  // Only explicit human evidence keeps the owner in the footer. A registry miss
+  // is unknown (the registry is learned-bot state), so the runner body remains
+  // the return path for restored sessions and lost cross-ref entries.
+  if (ds.session.quoteTargetSenderOpenId === owner && ds.session.quoteTargetSenderIsBot === false) {
+    return undefined;
+  }
   try {
     if (loadKnownBotOpenIdsForApp(ds.larkAppId).has(owner)) return owner;
   } catch {
     // Registry unreadable: fall through to the persisted creator/quote evidence.
   }
   if (ds.session.quoteTargetSenderIsBot && ds.session.creatorOpenId === owner) return owner;
-  return undefined;
+  return owner;
 }
 
 function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined {
   const owner = ds.session.ownerOpenId;
   if (!owner) return undefined;
+  // Paired sender evidence outranks a stale learned-bot registry hit. Otherwise
+  // an exact human owner could lose both the runner body and this human footer.
+  if (ds.session.quoteTargetSenderOpenId === owner && ds.session.quoteTargetSenderIsBot === false) return owner;
   if (ds.session.quoteTargetSenderOpenId === owner && ds.session.quoteTargetSenderIsBot === true) return undefined;
   try { return loadKnownBotOpenIdsForApp(ds.larkAppId).has(owner) ? undefined : owner; }
   catch { return owner; }
@@ -6035,7 +6045,8 @@ function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined 
 
 interface ZeroPromptFinalInitiator {
   openId: string;
-  isBot: boolean;
+  /** false is explicit human evidence; undefined means bot-ness is unknown. */
+  isBot?: boolean;
 }
 
 /** Zero-injection workers cannot be instructed to choose --mention-back.
@@ -6061,8 +6072,10 @@ function zeroPromptFinalInitiator(
     ?? (ds.session.quoteTargetId === turnId && ds.session.quoteTargetSenderOpenId === openId
       ? ds.session.quoteTargetSenderIsBot : undefined);
   if (isBot !== undefined) return { openId, isBot };
-  try { return { openId, isBot: loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId) }; }
-  catch { return { openId, isBot: false }; }
+  // A learned-bot registry cannot prove a miss is human. Preserve unknown so
+  // direct zero-prompt replies use the body instead of an ignored footer-only @.
+  try { return { openId, isBot: loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId) ? true : undefined }; }
+  catch { return { openId, isBot: undefined }; }
 }
 
 /** Zero-injection workers cannot pass `--mention` either, so a peer bot the
@@ -6085,7 +6098,7 @@ function addressZeroPromptReply(
   t: string,
   turnId: string,
 ): { text: string; recipientOpenId: string | undefined } {
-  const bodyInitiator = ds.chatType !== 'p2p' && initiator?.isBot === true
+  const bodyInitiator = ds.chatType !== 'p2p' && initiator && initiator.isBot !== false
     && initiator.openId !== dispatcherOpenId ? initiator : null;
   const withBodyInitiator = (value: string, alreadyInline = false) => bodyInitiator && !alreadyInline
     ? `<at id=${bodyInitiator.openId}></at>${value ? ` ${value}` : ''}`
@@ -6120,6 +6133,19 @@ function addressZeroPromptReply(
     text: withBodyInitiator(inline.text, !!bodyInitiator && inline.usedIds.has(bodyInitiator.openId)),
     recipientOpenId: undefined,
   };
+}
+
+/** The zero-prompt wakeup is a native <at> in a non-footer body element. */
+function replyCardHasBodyMention(cardJson: string, openId: string): boolean {
+  try {
+    const elements = JSON.parse(cardJson)?.body?.elements;
+    if (!Array.isArray(elements)) return false;
+    const needle = `<at id=${openId}></at>`;
+    return elements.some(element => element?.element_id !== REPLY_CARD_FOOTER_ELEMENT_ID
+      && typeof element?.content === 'string' && element.content.includes(needle));
+  } catch {
+    return false;
+  }
 }
 
 /** 失败兜底卡片（turnFailed final_output）的兜底 @ 对象。仅当会话没有任何真人
@@ -38614,6 +38640,9 @@ function deliverFinalOutput(
   const resultBinding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt);
   const resultTarget = frozenReplyTarget ? { ...frozenReplyTarget } : undefined;
   let finalPublication: { output: TurnResult['output']; receipt: Pick<TurnDeliveryReceipt, 'status' | 'messages' | 'reason'> } | undefined;
+  // Legacy outputControl may replay an older frozen body. Capture what actually
+  // entered the journal, not merely the card proposed by this daemon build.
+  let legacyFinalTransportContent: string | undefined;
   const resultReceipt = (status: TurnDeliveryReceipt['status'], messages: TurnDeliveryReceipt['messages'], reason?: string): TurnDeliveryReceipt => ({
     channel: 'im', status, platform: 'lark', chatId: resultBinding?.source.chatId ?? ds.chatId,
     ...(resultTarget && resultTarget.mode !== 'plain' ? { parentMessageId: resultTarget.rootMessageId } : {}),
@@ -38661,6 +38690,7 @@ function deliverFinalOutput(
       const transport = outputControl.freezeTransport(`${msgType ?? 'interactive'}:${providerUuid}:${imageFallback.omitImages ? 'omit-images' : 'images'}`,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
+      legacyFinalTransportContent = transport.content;
       content = transport.content; msgType = transport.msgType;
       opts = { ...opts, uuid: transport.providerUuid };
     }
@@ -38893,10 +38923,6 @@ function deliverFinalOutput(
       const zeroPromptDispatchRoot = frozenReplyTarget?.mode === 'thread' ? frozenReplyTarget.rootMessageId
         : ds.scope === 'chat' ? ds.session.replyTargets?.[msg.turnId]?.rootMessageId
           : ds.session.rootMessageId;
-      // In a dispatched topic a bot initiator is the dispatcher: the automatic
-      // report below returns the result to its own session, so no @ here.
-      const reportInsteadOfAt = zeroPromptReply && initiator?.isBot === true
-        && topicReportsToDispatcher(ds, zeroPromptDispatchRoot);
       const automaticRequesterOpenId = handoff?.record.actorOpenId
         ?? (outputControl?.record.sink.kind === 'im'
           ? outputControl.record.sink.context.requesterOpenId ?? outputControl.record.sink.context.replyTargetSenderOpenId
@@ -38908,12 +38934,33 @@ function deliverFinalOutput(
       const requesterEvidence: 'bot' | 'human' | 'unknown' = automaticRequesterOpenId !== undefined
         ? automaticRequesterEvidence(ds, msg, automaticRequesterOpenId, outputControl)
         : 'human';
+      // A verified dispatch report is selected by the effective requester, not
+      // only by the legacy direct initiator. Bot and unknown identities both use
+      // that channel; only explicit human evidence keeps an IM mention.
+      const effectiveRequesterOpenId = automaticRequesterOpenId ?? initiator?.openId;
+      const effectiveRequesterEvidence = automaticRequesterOpenId !== undefined
+        ? requesterEvidence
+        : initiator ? (initiator.isBot === true ? 'bot' : initiator.isBot === false ? 'human' : 'unknown')
+          : 'human';
+      const reportInsteadOfAt = zeroPromptReply && effectiveRequesterOpenId !== undefined
+        && effectiveRequesterEvidence !== 'human' && topicReportsToDispatcher(ds, zeroPromptDispatchRoot);
+      // Runner dispatch exclusion must cover the footer fallback too; otherwise
+      // suppressing the body prefix would reintroduce the same dispatcher as a
+      // footer-only mention. Explicit human owner evidence remains the exception.
+      const runnerDispatchReportBound = !managedReceiver && !zeroPromptReply && msg.turnFailed !== true
+        && isRunnerDeliveryCli(effectiveCliId) && topicReportsToDispatcher(ds);
+      const runnerDispatchOwnerIsHuman = ds.session.ownerOpenId !== undefined
+        && ds.session.quoteTargetSenderOpenId === ds.session.ownerOpenId
+        && ds.session.quoteTargetSenderIsBot === false;
       const automaticRequesterIsBot = requesterEvidence === 'bot';
       const requesterOpenId = managedReceiver || (zeroPromptReply && reportInsteadOfAt) || automaticRequesterIsBot
+        || (runnerDispatchReportBound && requesterEvidence !== 'human')
         ? undefined
         : automaticRequesterOpenId ?? (zeroPromptReply
-          ? (reportInsteadOfAt || initiator?.isBot === true ? undefined : initiator?.openId)
-          : daemonCardFooterRecipientOpenId(ds));
+          ? (reportInsteadOfAt || (initiator && initiator.isBot !== false) ? undefined : initiator?.openId)
+          : runnerDispatchReportBound && !runnerDispatchOwnerIsHuman
+            ? undefined
+            : daemonCardFooterRecipientOpenId(ds));
       // The zero-prompt card must carry the initiating bot's wakeup in the
       // body whenever the verified-report path is not the delivery channel.
       // A per-turn outputControl/handoff requester that is a proven bot — or
@@ -38922,7 +38969,7 @@ function deliverFinalOutput(
       // initiator lookup only saw the control context. A definitively-human
       // requester keeps the footer addressing.
       const zeroPromptBodyInitiator: ZeroPromptFinalInitiator | null = zeroPromptReply && !reportInsteadOfAt
-        ? (initiator?.isBot === true
+        ? (initiator && initiator.isBot !== false
           ? initiator
           : automaticRequesterOpenId && requesterEvidence !== 'human'
             ? { openId: automaticRequesterOpenId, isBot: true }
@@ -38933,11 +38980,17 @@ function deliverFinalOutput(
       const zeroPromptFooterRecipient = zeroPromptReply && requesterEvidence === 'unknown'
         ? undefined
         : requesterOpenId;
-      const zeroPromptAddressed = zeroPromptReply && !imOrigin && msg.turnFailed !== true
+      const zeroPromptAddressed = zeroPromptReply && msg.turnFailed !== true
         ? addressZeroPromptReply(ds, renderedAssistantText,
           zeroPromptBodyInitiator, zeroPromptFooterRecipient,
-          reportInsteadOfAt ? initiator?.openId : undefined, t, msg.turnId)
+          reportInsteadOfAt ? effectiveRequesterOpenId : undefined, t, msg.turnId)
         : undefined;
+      // Suppress the HTTP report only when the card really carries the initiating
+      // bot/unknown wakeup. This covers direct and imOrigin zero-prompt delivery
+      // without either losing the return path or injecting the same result twice.
+      const zeroPromptBodyWakeDelivered = zeroPromptAddressed !== undefined && !reportInsteadOfAt
+        && ds.chatType !== 'p2p' && zeroPromptBodyInitiator !== null
+        && zeroPromptBodyInitiator.isBot !== false;
       const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId : requesterOpenId;
       // Stdout-runner CLIs cannot issue an explicit `botmux send`. Preserve
       // their deliberate dispatcher wakeup as a body mention; the signed footer
@@ -38952,8 +39005,8 @@ function deliverFinalOutput(
         ? (automaticRequesterOpenId !== undefined
           ? (requesterEvidence === 'human'
             ? undefined
-            : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, automaticRequesterOpenId))
-          : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId))
+            : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, automaticRequesterOpenId, runnerDispatchReportBound))
+          : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, undefined, runnerDispatchReportBound))
         : undefined;
       // When the runner body prefix carries the same automatic requester in the
       // degraded-evidence case, drop the footer recipient so the card has one @.
@@ -39326,6 +39379,30 @@ function deliverFinalOutput(
       const messageId = durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+      let zeroPromptBodyWakeOnActualCard = zeroPromptBodyWakeDelivered;
+      if (zeroPromptBodyWakeDelivered && legacyFinalTransportContent !== undefined
+        && zeroPromptBodyInitiator
+        && !replyCardHasBodyMention(legacyFinalTransportContent, zeroPromptBodyInitiator.openId)) {
+        // A recovered legacy journal can replay a footer-only card frozen by an
+        // older daemon. Do not suppress every return channel based on the proposed
+        // body: PATCH the actual message through the same durable effect journal.
+        zeroPromptBodyWakeOnActualCard = false;
+        if (messageId && outputControl?.record.sink.kind === 'im') {
+          await outputControl.effect(`im-patch:${messageId}:zero-prompt-body-wake`, async hooks => {
+            await updateMessage(ds.larkAppId, messageId, cardJson, {
+              beforeWrite: async () => {
+                assertProtectedFinalOpen();
+                if (!isStillOwned() || ds.session.status === 'closed') {
+                  throw new Error('Final output no longer owns legacy body-wake patch');
+                }
+                hooks.beforeProviderEffect();
+                hooks.providerRequestStarted();
+              },
+            });
+          });
+          zeroPromptBodyWakeOnActualCard = true;
+        }
+      }
       if (messageId && !managedReceiver && !handoff?.suppressed && !msg.turnFailed && !msg.emptyCompletedNotice) {
         recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, messageId);
       }
@@ -39396,7 +39473,7 @@ function deliverFinalOutput(
         finishVcMeetingImReply(config.session.dataDir, preparedListenerReply.ref, messageId);
       }
       if (!managedReceiver && (!msg.kind || msg.kind === 'bridge')
-        && sessionPromptInjection(ds) === 'none' && !(initiator?.isBot && !explicit && !reportInsteadOfAt)) {
+        && sessionPromptInjection(ds) === 'none' && (!zeroPromptBodyWakeOnActualCard || !!explicit)) {
         // A real @ already returns this result to the initiating bot. Do not
         // also inject an HTTP report and make it process the same result twice.
         // In a dispatched topic that @ was dropped above, so the report is the path.

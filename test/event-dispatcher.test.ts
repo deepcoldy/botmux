@@ -6737,6 +6737,33 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       expect(handlers.handleThreadReply).not.toHaveBeenCalled();
       expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     });
+
+    it('ignores a Format A recipient-only footer when its marker trails the at node (review R3 #5)', async () => {
+      const card = {
+        elements: [
+          [{ tag: 'text', text: 'Task complete' }],
+          [
+            { tag: 'text', text: 'Sent to: ' },
+            { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+            { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+          ],
+        ],
+      };
+      const event = makeBotMessageEvent({
+        senderOpenId: OTHER_BOT_OPEN_ID,
+        senderType: 'bot',
+        messageType: 'interactive',
+        content: JSON.stringify(card),
+        rootId: 'root-r3-format-a-trailing',
+        chatId: 'chat-r3-format-a-trailing',
+        mentions,
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    });
   });
 
   it('ignores bot message that does not @mention this bot', async () => {

@@ -46,7 +46,14 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function send(args: string[]): Promise<{ code: number | null; out: string; err: string }> {
+async function send(
+  args: string[],
+  options: {
+    memberMode?: 'success' | 'fail' | 'success-failure' | 'failure-success';
+    coordinator?: boolean;
+    dispatchBinding?: boolean;
+  } = {},
+): Promise<{ code: number | null; out: string; err: string }> {
   const dataDir = join(dir, 'data');
   mkdirSync(dataDir, { recursive: true });
   const botsPath = join(dir, 'bots.json');
@@ -62,15 +69,51 @@ async function send(args: string[]): Promise<{ code: number | null; out: string;
   seedPersistedSessionRows(dataDir, 'cli_test', {
     'test-handoff': {
       sessionId: 'test-handoff', larkAppId: 'cli_test', chatId: 'oc_test',
-      scope: 'chat', status: 'active', cliId: 'claude-code', workingDir: dir,
-      ownerOpenId: 'ou_owner', createdAt: new Date(0).toISOString(),
+      scope: options.coordinator || options.dispatchBinding ? 'thread' : 'chat', status: 'active', cliId: 'claude-code', workingDir: dir,
+      rootMessageId: options.coordinator || options.dispatchBinding ? 'om_topic' : undefined,
+      // The legacy no-turn send path reads this exact sender for both explicit
+      // --mention and --mention-back; leave bot-ness unknown on purpose.
+      quoteTargetSenderOpenId: options.dispatchBinding ? 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90' : undefined,
+      turnReplyContexts: options.dispatchBinding ? {
+        om_dispatch_turn: {
+          target: { mode: 'thread', rootMessageId: 'om_topic' },
+          replyTargetSenderOpenId: 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90',
+        },
+      } : undefined,
+      replyTargets: options.dispatchBinding ? {
+        om_dispatch_turn: {
+          updatedAt: new Date().toISOString(),
+          senderOpenId: 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90',
+          participants: [{ openId: 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90' }],
+        },
+      } : undefined,
+      ownerOpenId: options.dispatchBinding ? undefined : 'ou_owner', createdAt: new Date(0).toISOString(),
     },
   });
+  if (options.coordinator) {
+    writeFileSync(join(dataDir, 'orchestrate-dispatch.json'), JSON.stringify({
+      om_topic: { orchAppId: 'cli_test', orchChatId: 'oc_test', targetChatId: 'oc_test' },
+    }));
+  }
+  if (options.dispatchBinding) {
+    const { createDispatchReportBinding, loadOrCreateDispatchReportBindingSecret } = await import('../src/core/dispatch-report-binding.js');
+    const reportBinding = createDispatchReportBinding(loadOrCreateDispatchReportBindingSecret(dataDir), {
+      dispatchRoot: 'om_topic', targetLarkAppId: 'cli_orchestrator', targetSessionId: 'session-orchestrator',
+      targetChatId: 'oc_orchestrator', targetScope: 'chat', sourceName: 'review', issuedAt: new Date().toISOString(),
+    });
+    writeFileSync(join(dataDir, 'orchestrate-dispatch.json'), JSON.stringify({ om_topic: { reportBinding } }));
+    mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+    writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+      sessionId: 'test-handoff', turnId: 'om_dispatch_turn',
+    }));
+  }
   const child = spawnTsScript(fileURLToPath(new URL('./fixtures/send-mention-handoff-capture.ts', import.meta.url)), args, {
     env: {
       PATH: process.env.PATH, HOME: dir, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: botsPath,
+      BOTMUX_TEST_BOT_MEMBER_MODE: options.memberMode ?? 'success',
       BOTMUX_LARK_APP_ID: 'cli_test', BOTMUX_SESSION_ID: 'test-handoff', BOTMUX_CHAT_ID: 'oc_test',
-      BOTMUX_SESSION_SCOPE: 'chat', BOTMUX_DAEMON_IPC_PORT: String(port),
+      BOTMUX_SESSION_SCOPE: options.coordinator || options.dispatchBinding ? 'thread' : 'chat', BOTMUX_DAEMON_IPC_PORT: String(port),
+      ...(options.dispatchBinding ? { BOTMUX_TURN_ID: 'om_dispatch_turn' } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -186,6 +229,67 @@ describe('botmux send --mention handoff', () => {
     expect(customElements.some(element => element.content === '自定义卡片正文')).toBe(true);
     expect(footerHas(customElements, peer)).toBe(false);
   });
+
+  it('keeps an explicit target in the body when live membership is unavailable (review R3 #1)', async () => {
+    const peer = 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const result = await send(['send', '--response-kind', 'final', '--mention', `${peer}:Peer`, '请接手这一步'], {
+      memberMode: 'fail',
+    });
+    expect(result.code, result.err + result.out).toBe(0);
+    expect(result.out.match(/^BOT_MEMBER_CALL=/gm)).toHaveLength(1);
+    const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+    expect(raw).toBeDefined();
+    const card = JSON.parse(JSON.parse(raw!).content);
+    expect(card.body.elements[0]?.content).toContain(`<at id=${peer}></at>`);
+    const footer = card.body.elements.find((element: any) => element.element_id === 'botmux_reply_footer');
+    expect(footer?.content ?? '').not.toContain(peer);
+  });
+
+  it.each(['success-failure', 'failure-success'] as const)(
+    'uses one membership snapshot for body and coordinator routing (%s, review R3 #2)', async memberMode => {
+      const peer = 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90';
+      const result = await send(['send', '--response-kind', 'final', '--mention', `${peer}:Peer`, '请接手这一步'], {
+        memberMode, coordinator: true,
+      });
+      // The second scripted answer must never be observed: one authoritative
+      // lookup decides both body placement and coordinator filtering.
+      expect(result.out.match(/^BOT_MEMBER_CALL=/gm)).toHaveLength(1);
+      if (memberMode === 'success-failure') {
+        expect(result.code, result.err + result.out).toBe(0);
+        const raw = result.out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+        expect(raw).toBeDefined();
+        const card = JSON.parse(JSON.parse(raw!).content);
+        expect(card.body.elements[0]?.content).toContain(`<at id=${peer}></at>`);
+        const footer = card.body.elements.find((element: any) => element.element_id === 'botmux_reply_footer');
+        expect(footer?.content ?? '').not.toContain(peer);
+      } else {
+        // The chosen fail-closed policy: an explicit target with no cross-ref
+        // proof and no live snapshot is an error, never a footer-only success.
+        expect(result.code).not.toBe(0);
+        expect(result.out).not.toContain('CAPTURE_MESSAGE=');
+      }
+    },
+  );
+
+  it.each([
+    { flag: '--mention', memberMode: 'fail' },
+    { flag: '--mention-back', memberMode: 'fail' },
+    { flag: '--mention', memberMode: 'success' },
+    { flag: '--mention-back', memberMode: 'success' },
+  ] as const)(
+    'fails closed for an unproven explicit target in a verified dispatch topic ($flag/$memberMode, review R3 boundary)', async ({ flag, memberMode }) => {
+      const dispatcher = 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90';
+      const args = flag === '--mention'
+        ? ['send', '--response-kind', 'final', flag, `${dispatcher}:Dispatcher`, '请接手这一步']
+        : ['send', '--response-kind', 'final', flag, '请接手这一步'];
+      const result = await send(args, { memberMode, dispatchBinding: true });
+      expect(result.code).not.toBe(0);
+      expect(result.out.match(/^BOT_MEMBER_CALL=/gm)).toHaveLength(1);
+      // No provider message is allowed, whether the live member list is absent
+      // or merely proves that the target is some bot in the chat.
+      expect(result.out).not.toContain('CAPTURE_MESSAGE=');
+    },
+  );
 
   it('a bot woken by an @ written in the text is a handoff target too', async () => {
     const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '请 @Peer 接手这一步']);
