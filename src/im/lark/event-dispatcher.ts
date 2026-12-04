@@ -7071,6 +7071,16 @@ export function createLarkEventDispatcherRuntime(
             .catch(err => logger.error(`Error handling message event: ${err}`));
           return;
         }
+        // Learn teammate identity from LEGACY federation 拉群 groups (the trust
+        // root there): a bot talking in one is a vouched teammate, so capture its
+        // tenant-stable union_id — we then honour it as a teammate in ANY chat
+        // (see team-bots-store). Platform team groups are excluded: platform bot
+        // identity comes from the roster (see learnTeamBotFromGroupMessage).
+        // Done BEFORE every routing early-return — including the footer-only
+        // card suppression below — so a card that is not routed still teaches
+        // the teammate. Cheap + idempotent (review R2 #3).
+        const senderUnionId = sender.sender_id?.union_id as string | undefined;
+        learnTeamBotFromGroupMessage(config.session.dataDir, chatId, senderUnionId);
         // A reply card's signed footer is informational chrome, not an explicit
         // dispatch. Lark nevertheless turns its <at> into message.mentions[].
         // Drop it before listeners, schedules and topic auto-start can turn that
@@ -7080,15 +7090,6 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[${larkAppId}] Ignoring bot card with only a signed reply-footer mention msg=${messageId.substring(0, 12)}`);
           return primary ? { kind: 'ignored', reason: 'bot card contains only a reply-footer mention' } : undefined;
         }
-        // Learn teammate identity from LEGACY federation 拉群 groups (the trust
-        // root there): a bot talking in one is a vouched teammate, so capture its
-        // tenant-stable union_id — we then honour it as a teammate in ANY chat
-        // (see team-bots-store). Platform team groups are excluded: platform bot
-        // identity comes from the roster (see learnTeamBotFromGroupMessage).
-        // Done BEFORE the @mention gate so even a non-@ message teaches us the
-        // teammate. Cheap + idempotent.
-        const senderUnionId = sender.sender_id?.union_id as string | undefined;
-        learnTeamBotFromGroupMessage(config.session.dataDir, chatId, senderUnionId);
         // 机器人大厅：bot 消息只用于身份登记（上面已学 sender union / mentions
         // 自学），绝不当任务路由——平台 bot 会 @ 新 bot 教它 union，不吞掉的话
         // 接收 bot 会把这类消息当任务拉起会话在大厅里回话（实测）。只吞 bot 发送方：

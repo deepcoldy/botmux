@@ -8,7 +8,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
-import { buildMarkdownCard, buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
+import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
 
@@ -1157,6 +1157,29 @@ describe('Interactive card routing: footer-only bot mentions', () => {
     // Numeric key token boundaries stay exact: @_user_1 must not match inside @_user_10.
     const prefixKey = customKeyMessage('@_user_10 done', '@_user_1');
     expect(isFooterOnlyBotCardMention(prefixKey)).toBe(true);
+  });
+
+  it('recognizes the recipient-only signed footer when the marker trails the @ (brand empty, review R2 #4)', () => {
+    // brandLabel='' yields a recipient-only footer: `Sent to: <at …>` followed
+    // by the invisible marker (marker AFTER the recipient mention).
+    const emptyBrandCard = buildCanonicalFinalReplyCard({
+      markdown: '任务已完成', recipientOpenId: 'ou_footer_bot', brand: '', locale: 'zh',
+    });
+    const parsed = JSON.parse(emptyBrandCard);
+    const footer = parsed.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    expect(footer?.content).toContain(`<at id=ou_footer_bot></at>`);
+    expect(footer?.content.indexOf(REPLY_CARD_FOOTER_MARKER)).toBeGreaterThan(footer?.content.indexOf('ou_footer_bot'));
+    // buildCanonicalFinalReplyCard returns a JSON string; the event's content
+    // carries that string directly (the `message()` helper stringifies objects).
+    const eventMessage = (cardJson: string) => ({
+      message_type: 'interactive' as const, content: cardJson, mentions: [receiverMention],
+    });
+    expect(isFooterOnlyBotCardMention(eventMessage(emptyBrandCard))).toBe(true);
+    // The default-brand (marker before recipients) shape stays recognized too.
+    const defaultBrandCard = buildCanonicalFinalReplyCard({
+      markdown: '任务已完成', recipientOpenId: 'ou_footer_bot', brand: 'botmux', locale: 'zh',
+    });
+    expect(isFooterOnlyBotCardMention(eventMessage(defaultBrandCard))).toBe(true);
   });
 });
 

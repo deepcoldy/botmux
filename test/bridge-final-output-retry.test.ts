@@ -4020,6 +4020,79 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       expect(card.match(new RegExp(`<at id=${flagged}></at>`, 'g'))).toHaveLength(1);
       expectBodyOnlyMention(card, flagged);
     });
+
+    it.each([
+      { registry: 'empty' },
+      { registry: 'corrupt' },
+    ])('runner Mira keeps an openId-only requester in the body when bot registry evidence is $registry (review R2 #2)', async ({ registry }) => {
+      const botOpenId = 'ou_r2_unknown_registry_bot';
+      const dataDir = mkdtempSync(join(tmpdir(), 'botmux-pr4584-r2-'));
+      const previousDataDir = config.session.dataDir;
+      try {
+        config.session.dataDir = dataDir;
+        writeFileSync(join(dataDir, 'bots-info.json'), registry === 'corrupt' ? '{not valid json' : '[]');
+        writeFileSync(join(dataDir, 'bot-openids-app_test.json'), JSON.stringify({}));
+        const sessionReply = vi.fn(async () => 'om_reply');
+        initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        const ds = makeDs();
+        ds.session.cliId = 'mira';
+        ds.session.ownerOpenId = undefined;
+        ds.ownerOpenId = undefined;
+        const control = {
+          record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId }, chatId: ds.chatId, chatType: ds.chatType } },
+          owns: () => true,
+          freezeTransport: (_key: string, proposed: unknown) => proposed,
+          effect: vi.fn(),
+        };
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+        deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+          undefined, undefined, undefined, undefined, control);
+        await vi.advanceTimersByTimeAsync(10);
+
+        expect(sessionReply).toHaveBeenCalledOnce();
+        const card = String(sessionReply.mock.calls[0][1]);
+        expect(card.match(new RegExp(`<at id=${botOpenId}></at>`, 'g'))).toHaveLength(1);
+        expectBodyOnlyMention(card, botOpenId);
+      } finally {
+        config.session.dataDir = previousDataDir;
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    it('zero-prompt keeps an openId-only requester in the body when registry evidence is missing (review R2 #2)', async () => {
+      const botOpenId = 'ou_r2_zero_unknown_bot';
+      const dataDir = mkdtempSync(join(tmpdir(), 'botmux-pr4584-r2-'));
+      const previousDataDir = config.session.dataDir;
+      try {
+        config.session.dataDir = dataDir;
+        writeFileSync(join(dataDir, 'bots-info.json'), '[]');
+        writeFileSync(join(dataDir, 'bot-openids-app_test.json'), JSON.stringify({}));
+        const onZeroPromptFinal = vi.fn(async () => {});
+        const sessionReply = vi.fn(async () => 'om_reply');
+        initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+        const ds = makeDs();
+        ds.adoptedFrom = undefined;
+        ds.session.promptInjection = 'none';
+        const control = {
+          record: { sink: { kind: 'im', context: { target, requesterOpenId: botOpenId }, chatId: ds.chatId, chatType: ds.chatType } },
+          owns: () => true,
+          freezeTransport: (_key: string, proposed: unknown) => proposed,
+          effect: vi.fn(),
+        };
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js') as any;
+        deliver(ds, finalOutputMsg(), 'tag', 0, undefined, control.owns, target,
+          undefined, undefined, undefined, undefined, control);
+        await vi.advanceTimersByTimeAsync(10);
+
+        expect(sessionReply).toHaveBeenCalledOnce();
+        const card = String(sessionReply.mock.calls[0][1]);
+        expect(card.match(new RegExp(`<at id=${botOpenId}></at>`, 'g'))).toHaveLength(1);
+        expectBodyOnlyMention(card, botOpenId);
+      } finally {
+        config.session.dataDir = previousDataDir;
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
   });
 
   it.each(['claude-code', 'codex', 'hermes'] as const)(

@@ -10,6 +10,12 @@ import { defaultHttpInstance } from '@larksuiteoapi/node-sdk';
   } else if (url.endsWith('/im/v1/messages') || /\/im\/v1\/messages\/[^/]+\/reply$/.test(url)) {
     console.log('CAPTURE_MESSAGE=' + config.data);
     data = { code: 0, data: { message_id: 'om_handoff_sent' } };
+  } else if (url.includes('/members/bots')) {
+    // Live group bot membership discovery (review R2 #1): includes a bot that
+    // is deliberately absent from the local cross-ref fixture.
+    data = { code: 0, data: { items: [
+      { bot_id: 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90', bot_name: 'R2UnregisteredBot' },
+    ] } };
   } else if (url.includes('/im/v1/chats/oc_test')) {
     data = { code: 0, data: { chat_mode: 'group', chat_type: 'private' } };
   } else {

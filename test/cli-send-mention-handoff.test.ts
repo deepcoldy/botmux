@@ -156,6 +156,37 @@ describe('botmux send --mention handoff', () => {
     expect(atCount(customResult.out)).toBe(1);
   });
 
+  it('moves an explicit --mention of a cross-ref-unknown bot to the body using live chat bot members (review R2 #1)', async () => {
+    // This id is NOT in the seeded bot-openids cross-ref; the capture fixture's
+    // /members/bots response lists it as a bot in the target chat.
+    const peer = 'ou_a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const elementsOf = (out: string): Array<any> => {
+      const raw = out.match(/^CAPTURE_MESSAGE=(.+)$/m)?.[1];
+      expect(raw).toBeDefined();
+      const card = JSON.parse(JSON.parse(raw!).content);
+      return card.body.elements as Array<any>;
+    };
+    const footerHas = (elements: Array<any>, id: string): boolean =>
+      Boolean(elements.find(element => element.element_id === 'botmux_reply_footer')?.content?.includes(id));
+
+    const defaultResult = await send(['send', '--mention', `${peer}:R2Peer`, '请接手这一步']);
+    expect(defaultResult.code, defaultResult.err + defaultResult.out).toBe(0);
+    const defaultElements = elementsOf(defaultResult.out);
+    expect(defaultElements[0]?.content).toContain(`<at id=${peer}></at>`);
+    expect(footerHas(defaultElements, peer)).toBe(false);
+
+    const customCard = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '自定义卡片正文' }] },
+    });
+    const customResult = await send(['send', '--mention', `${peer}:R2Peer`, '--card-json', customCard]);
+    expect(customResult.code, customResult.err + customResult.out).toBe(0);
+    const customElements = elementsOf(customResult.out);
+    expect(customElements[0]).toMatchObject({ tag: 'markdown', content: `<at id=${peer}></at>` });
+    expect(customElements.some(element => element.content === '自定义卡片正文')).toBe(true);
+    expect(footerHas(customElements, peer)).toBe(false);
+  });
+
   it('a bot woken by an @ written in the text is a handoff target too', async () => {
     const result = await send(['send', '--mention', 'ou_323704099e07e1f3291c92166ee5a9a8:Someone', '请 @Peer 接手这一步']);
     expect(result.code, result.err + result.out).toBe(0);

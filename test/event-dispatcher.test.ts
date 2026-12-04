@@ -25,7 +25,8 @@ import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-c
 import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.js';
 import { serializeByAnchor } from '../src/utils/anchor-serializer.js';
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
+import { buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
+import { listTeamBots } from '../src/services/team-bots-store.js';
 
 // ─── Mock external modules ──────────────────────────────────────────────────
 
@@ -1177,6 +1178,8 @@ function makeBotMessageEvent(opts: {
   /** Override `sender.sender_type`. Defaults to `'app'`. Use `'bot'` to model
    *  飞书在跨 bot 卡片消息场景实测投递的值。 */
   senderType?: string;
+  /** Set `sender.sender_id.union_id` (team identity learning probes). */
+  senderUnionId?: string;
 }) {
   const rootId = opts.rootId ?? 'root-001';
   const threadId = opts.threadId === null ? undefined : (opts.threadId ?? rootId);
@@ -1194,8 +1197,9 @@ function makeBotMessageEvent(opts: {
     sender: {
       sender_type: opts.senderType ?? 'app',
       sender_id: opts.senderOpenId
-        ? { open_id: opts.senderOpenId, ...(opts.senderAppId ? { app_id: opts.senderAppId } : {}) }
-        : { app_id: opts.senderAppId },
+        ? { open_id: opts.senderOpenId, ...(opts.senderAppId ? { app_id: opts.senderAppId } : {}),
+            ...(opts.senderUnionId ? { union_id: opts.senderUnionId } : {}) }
+        : { app_id: opts.senderAppId, ...(opts.senderUnionId ? { union_id: opts.senderUnionId } : {}) },
     },
   };
 }
@@ -6681,6 +6685,57 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
         anchor: 'root-card-userid-body', scope: 'thread', larkAppId: MY_APP_ID,
       }));
+    });
+
+    it('learns teammate union_id from a footer-only legacy team card before suppressing routing (review R2 #3)', async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), SUBST_TEST_TMP_PREFIX));
+      const previousDataDir = config.session.dataDir;
+      const legacyChat = 'chat-r2-legacy-team';
+      const unionId = 'on_footer_teammate_r2';
+      try {
+        config.session.dataDir = dataDir;
+        writeFileSync(join(dataDir, 'team-groups.json'),
+          JSON.stringify([{ teamId: 'legacy-federation-team', chatId: legacyChat, createdAt: 0 }]));
+        const event = makeBotMessageEvent({
+          senderOpenId: OTHER_BOT_OPEN_ID,
+          senderType: 'bot',
+          senderUnionId: unionId,
+          messageType: 'interactive',
+          content: JSON.stringify(footerOnlyCard('b')),
+          rootId: 'root-r2-legacy-footer',
+          chatId: legacyChat,
+          mentions,
+        });
+        await capturedHandlers['im.message.receive_v1'](event);
+        await flushEventWork();
+
+        expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+        expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+        expect(listTeamBots(dataDir).map(b => b.unionId)).toContain(unionId);
+      } finally {
+        config.session.dataDir = previousDataDir;
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    it('ignores a brand-empty canonical reply card whose trailing-marker footer mention is the only mention (review R2 #4)', async () => {
+      const card = buildCanonicalFinalReplyCard({
+        markdown: '任务已完成', recipientOpenId: 'ou_sender_scoped', brand: '', locale: 'zh',
+      });
+      const event = makeBotMessageEvent({
+        senderOpenId: OTHER_BOT_OPEN_ID,
+        senderType: 'bot',
+        messageType: 'interactive',
+        content: card,
+        rootId: 'root-r2-empty-brand',
+        chatId: 'chat-r2-empty-brand',
+        mentions,
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     });
   });
 

@@ -1626,16 +1626,15 @@ export function isFooterOnlyBotCardMention(message: {
       return;
     }
     if (isSignedReplyCardFooterElement(element)) {
-      const content = element.text?.content ?? element.content;
-      if (typeof content === 'string' && hasCurrentFooterMarker(content)) {
-        // A body mention embedded before the marker is still explicit. Normal
-        // footer recipients occur after it; never hide one merely because the
-        // enclosing element carries the public footer id.
-        noteString(content.slice(0, content.indexOf(REPLY_CARD_FOOTER_MARKER)), false);
-        noteString(content.slice(content.indexOf(REPLY_CARD_FOOTER_MARKER) + REPLY_CARD_FOOTER_MARKER.length), true);
-      } else {
-        noteString(typeof content === 'string' ? content : '', true);
-      }
+      // The signed footer element is wholly botmux footer chrome: the exact
+      // element id plus the reserved marker and notation text size are the same
+      // proof the prompt-strip path uses. The marker position varies with the
+      // footer parts — brand+recipients puts it before the recipients, while a
+      // brand-empty recipient-only footer renders `Sent to: <at…>` followed by
+      // the marker. Splitting at the marker would count that trailing recipient
+      // <at> as a body mention and bypass footer-only suppression (review R2 #4).
+      const footerContent = element.text?.content ?? element.content;
+      noteString(typeof footerContent === 'string' ? footerContent : '', true);
       for (const [key, child] of Object.entries(element)) {
         if (key !== 'content' && key !== 'text') visit(child, true);
       }

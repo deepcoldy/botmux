@@ -5942,23 +5942,55 @@ function topicReportsToDispatcher(ds: DaemonSession, dispatchRoot: string | unde
   }
 }
 
+/**
+ * Evidence about whether a per-turn automatic requester is a Bot.
+ * - `bot`/`human`: a paired sender flag (`requesterIsBot` /
+ *   `replyTargetSenderIsBot` / quote flag) or the app-scoped known-bot
+ *   registry proves it.
+ * - `unknown`: no definitive flag and the registry is unreadable or simply
+ *   lacks the id. The cross-ref registry is a learned-bot store, so absence
+ *   from it is not proof of a human; callers that can place a body mention
+ *   (zero-injection / stdout-runner delivery) use that safe channel instead
+ *   of emitting a footer-only card the new receiver suppresses (review R2 #2).
+ */
+function automaticRequesterEvidence(
+  ds: DaemonSession,
+  msg: { turnId: string; replyTurnId?: string },
+  openId: string,
+  outputControl?: OutputDeliveryControl,
+): 'bot' | 'human' | 'unknown' {
+  const contexts = [
+    ...(outputControl?.record.sink.kind === 'im' ? [outputControl.record.sink.context] : []),
+    ...[msg.turnId, msg.replyTurnId].map(turnId => turnId ? ds.session.turnReplyContexts?.[turnId] : undefined),
+  ];
+  for (const context of contexts) {
+    if (context?.requesterOpenId === openId) {
+      if (context.requesterIsBot === true) return 'bot';
+      if (context.requesterIsBot === false) return 'human';
+    }
+    if (context?.replyTargetSenderOpenId === openId) {
+      if (context.replyTargetSenderIsBot === true) return 'bot';
+      if (context.replyTargetSenderIsBot === false) return 'human';
+    }
+  }
+  if (ds.session.quoteTargetSenderOpenId === openId) {
+    if (ds.session.quoteTargetSenderIsBot === true) return 'bot';
+    if (ds.session.quoteTargetSenderIsBot === false) return 'human';
+  }
+  try {
+    return loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId) ? 'bot' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 function finalReplyFooterRecipientIsBot(
   ds: DaemonSession,
   msg: { turnId: string; replyTurnId?: string },
   openId: string,
   outputControl?: OutputDeliveryControl,
 ): boolean {
-  const contexts = [
-    ...(outputControl?.record.sink.kind === 'im' ? [outputControl.record.sink.context] : []),
-    ...[msg.turnId, msg.replyTurnId].map(turnId => turnId ? ds.session.turnReplyContexts?.[turnId] : undefined),
-  ];
-  for (const context of contexts) {
-    if (context?.requesterOpenId === openId && context.requesterIsBot === true) return true;
-    if (context?.replyTargetSenderOpenId === openId && context.replyTargetSenderIsBot === true) return true;
-  }
-  if (ds.session.quoteTargetSenderOpenId === openId && ds.session.quoteTargetSenderIsBot === true) return true;
-  try { return loadKnownBotOpenIdsForApp(ds.larkAppId).has(openId); }
-  catch { return false; }
+  return automaticRequesterEvidence(ds, msg, openId, outputControl) === 'bot';
 }
 
 function runnerDeliveryBotRecipientOpenId(
@@ -38873,8 +38905,10 @@ function deliverFinalOutput(
       // The footer is human-facing context, never a bot wakeup channel. Unlike
       // daemonCardFooterRecipientOpenId's owner fallback, these per-turn sources
       // used to bypass both the sender's bot flags and the app-scoped bot map.
-      const automaticRequesterIsBot = automaticRequesterOpenId !== undefined
-        && finalReplyFooterRecipientIsBot(ds, msg, automaticRequesterOpenId, outputControl);
+      const requesterEvidence: 'bot' | 'human' | 'unknown' = automaticRequesterOpenId !== undefined
+        ? automaticRequesterEvidence(ds, msg, automaticRequesterOpenId, outputControl)
+        : 'human';
+      const automaticRequesterIsBot = requesterEvidence === 'bot';
       const requesterOpenId = managedReceiver || (zeroPromptReply && reportInsteadOfAt) || automaticRequesterIsBot
         ? undefined
         : automaticRequesterOpenId ?? (zeroPromptReply
@@ -38882,39 +38916,51 @@ function deliverFinalOutput(
           : daemonCardFooterRecipientOpenId(ds));
       // The zero-prompt card must carry the initiating bot's wakeup in the
       // body whenever the verified-report path is not the delivery channel.
-      // A per-turn outputControl/handoff requester that is itself a proven bot
-      // supplies the same identity when initiator lookup only saw the control
-      // context. Passing null here used to drop the body @ while the
-      // report-suppression invariant below still assumed the card addressed the
-      // bot, so both channels went empty (review R1 #1).
+      // A per-turn outputControl/handoff requester that is a proven bot — or
+      // whose bot-ness cannot be ruled out because registry evidence is
+      // missing/unreadable (review R2 #2) — supplies the body identity when
+      // initiator lookup only saw the control context. A definitively-human
+      // requester keeps the footer addressing.
       const zeroPromptBodyInitiator: ZeroPromptFinalInitiator | null = zeroPromptReply && !reportInsteadOfAt
         ? (initiator?.isBot === true
           ? initiator
-          : automaticRequesterIsBot && automaticRequesterOpenId
+          : automaticRequesterOpenId && requesterEvidence !== 'human'
             ? { openId: automaticRequesterOpenId, isBot: true }
             : initiator)
         : null;
+      // In the unknown-evidence case the body prefix carries the wake, so the
+      // same id must not also be rendered in the footer (duplicate @).
+      const zeroPromptFooterRecipient = zeroPromptReply && requesterEvidence === 'unknown'
+        ? undefined
+        : requesterOpenId;
       const zeroPromptAddressed = zeroPromptReply && !imOrigin && msg.turnFailed !== true
         ? addressZeroPromptReply(ds, renderedAssistantText,
-          zeroPromptBodyInitiator, requesterOpenId,
+          zeroPromptBodyInitiator, zeroPromptFooterRecipient,
           reportInsteadOfAt ? initiator?.openId : undefined, t, msg.turnId)
         : undefined;
       const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId : requesterOpenId;
       // Stdout-runner CLIs cannot issue an explicit `botmux send`. Preserve
       // their deliberate dispatcher wakeup as a body mention; the signed footer
       // remains human-only and the receiver can safely reject legacy footer-only
-      // cards. A proven-bot automatic requester from outputControl/handoff is
-      // the same dispatcher wake (review R1 #2); the persisted owner/quote
-      // evidence path covers sessions without a per-turn requester (R1 #3).
-      // Verified dispatch topics are excluded inside the helper and use
-      // `botmux report` instead.
+      // cards. A proven-bot or unprovable automatic requester from
+      // outputControl/handoff is addressed through the same body channel
+      // (review R1 #2, R2 #2); the persisted owner/quote evidence path covers
+      // sessions without a per-turn requester (R1 #3). A definitively-human
+      // requester keeps the footer. Verified dispatch topics are excluded
+      // inside the helper and use `botmux report` instead.
       const runnerBotRecipientOpenId = !managedReceiver && !zeroPromptReply && msg.turnFailed !== true
-        ? (automaticRequesterIsBot
-          ? runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, automaticRequesterOpenId)
-          : automaticRequesterOpenId === undefined
-            ? runnerDeliveryBotRecipientOpenId(ds, effectiveCliId)
-            : undefined)
+        ? (automaticRequesterOpenId !== undefined
+          ? (requesterEvidence === 'human'
+            ? undefined
+            : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId, automaticRequesterOpenId))
+          : runnerDeliveryBotRecipientOpenId(ds, effectiveCliId))
         : undefined;
+      // When the runner body prefix carries the same automatic requester in the
+      // degraded-evidence case, drop the footer recipient so the card has one @.
+      const cardRecipientOpenId = runnerBotRecipientOpenId
+        && recipientOpenId === runnerBotRecipientOpenId
+        ? undefined
+        : recipientOpenId;
       // 失败兜底通知正文 @ 真人。有 footer 收件人（真人 owner / 触发者）时其 <at>
       // 已经会提醒，不重复；仅当没有任何真人收件人时（bot-to-bot 派发的会话）回退
       // @ bot 管理员，让模型网关类故障有人看见而不是静默滑过。
@@ -38998,7 +39044,7 @@ function deliverFinalOutput(
             userText: msg.kind === 'local-turn' ? safeUserText ?? '' : undefined,
             assistantText: repairReplyMarkdown(renderedAssistantText),
             assistantLabel: storedSessionCliDisplayName(ds),
-            recipientOpenId,
+            recipientOpenId: cardRecipientOpenId,
             brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
             locale: localeForBot(ds.larkAppId),
             workingDir: ds.workingDir,
@@ -39013,7 +39059,7 @@ function deliverFinalOutput(
               ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${deliveredAssistantText}`
               : deliveredAssistantText),
             ...(feedback ? { feedback } : {}),
-            recipientOpenId,
+            recipientOpenId: cardRecipientOpenId,
             brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
             locale: localeForBot(ds.larkAppId),
             workingDir: ds.workingDir,

@@ -17059,6 +17059,18 @@ async function cmdSend(
     } catch { /* best-effort */ }
 
     const knownBotOpenIds = knownBotOpenIdsFromCrossRef(crossRef, botEntries, appId);
+    // Explicit --mention targets are executable dispatches and must render in
+    // the body even when the local cross-ref is incomplete (a freshly seen peer
+    // bot, a restored session, or a cross-machine bot). The authoritative live
+    // group bot-member list supplements the cross-ref; any failure degrades to
+    // the cross-ref set (review R2 #1).
+    const bodyBotOpenIds = new Set(knownBotOpenIds);
+    try {
+      const { listCurrentChatBotMembers } = await import('./im/lark/client.js');
+      for (const botMember of await listCurrentChatBotMembers(appId, targetChatId)) {
+        if (botMember.openId) bodyBotOpenIds.add(botMember.openId);
+      }
+    } catch { /* live membership unavailable: cross-ref only */ }
     const topicRoot = threadRootForReachability(reachabilityTarget);
     const coordinator = !!topicRoot && dispatchReg[topicRoot]?.orchAppId === appId && dispatchReg[topicRoot]?.targetChatId === targetChatId;
     const allowedHumanOpenIds = new Set<string>();
@@ -17170,7 +17182,7 @@ async function cmdSend(
       // --mention args for the same open_id render exactly one body @.
       const bodyBotMentions = [...new Map(mentions
         .filter(mention =>
-          knownBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id))
+          bodyBotOpenIds.has(mention.open_id) && !customCardUsedIds.has(mention.open_id))
         .map(mention => [mention.open_id, mention] as const))
         .values()];
       const customBody = customCard.body as { elements?: unknown } | undefined;
@@ -17356,7 +17368,7 @@ async function cmdSend(
       // do not render the same bot @ twice in the body prefix.
       const bodyBotMentions = customCard ? [] : [...new Map(mentions
         .filter(mention =>
-          knownBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
+          bodyBotOpenIds.has(mention.open_id) && !inlineLayoutMentions.usedIds.has(mention.open_id))
         .map(mention => [mention.open_id, mention] as const))
         .values()];
       const bodyBotPrefix = bodyBotMentions.map(mention => `<at id=${mention.open_id}></at>`).join(' ');
