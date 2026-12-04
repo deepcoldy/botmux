@@ -947,6 +947,38 @@ describe('launch provenance', () => {
     expect(ds.pendingSuspendReason).toBeUndefined();
   });
 
+  it('rejects a reattached claim whose frozen content key disagrees with the observed manifest', async () => {
+    const fixture = await snapshotUpgrade();
+    const ds = makeDs({
+      lastScreenStatus: 'working',
+      localProcessAttestation: reattachedSnapshotAttestation(fixture),
+    });
+    const worker = ds.worker as any;
+    await finishSnapshotContentCheck(ds);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' })).toBe(1);
+    const claim = ds.pendingSuspendInstallClaim!;
+    const observation = observeTraexInstall(ds, 'traex') as { state: string; snapshotContentKey?: string };
+    expect(observation.state).toBe('stale');
+    const realKey = observation.snapshotContentKey;
+    expect(realKey).toBeTruthy();
+
+    // A claim frozen with a content key that no longer matches the manifest
+    // the revalidation reads must fail closed: no suspend, claim retained.
+    claim.snapshotContentKey = 'tampered-content-key';
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.pendingSuspendReason).toBe('cli_install_changed');
+    expect(ds.pendingSuspendInstallClaim).toBe(claim);
+
+    // Positive control: restoring the consistent key lets the same checkpoint
+    // retire the worker, proving the negative result came from the key fence.
+    claim.snapshotContentKey = realKey!;
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.worker).toBeNull();
+  });
+
   it('can retire the reattached snapshot even when the updater removed its old source release', async () => {
     const fixture = await snapshotUpgrade();
     rmSync(fixture.releaseA, { recursive: true });
