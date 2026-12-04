@@ -13,8 +13,15 @@ export async function handleUsageAnalyticsApi(req: IncomingMessage, res: ServerR
   if (req.method !== 'GET') { res.setHeader('allow', 'GET'); jsonRes(res, 405, { error: 'method_not_allowed' }); return true; }
   try {
     const p = url.searchParams;
-    const report = await deps.query({ from: p.get('from') ?? '', to: p.get('to') ?? '', timeZone: p.get('timeZone') ?? 'UTC',
-      ...(p.get('bot') ? { bot: p.get('bot')! } : {}), ...(p.get('model') ? { model: p.get('model')! } : {}) });
+    const report = await deps.query({
+      from: p.get('from') ?? '',
+      to: p.get('to') ?? '',
+      timeZone: p.get('timeZone') ?? 'UTC',
+      ...(p.get('bot') ? { bot: p.get('bot')! } : {}),
+      ...(p.get('cliId') ? { cliId: p.get('cliId')! } : {}),
+      ...(p.get('provider') ? { provider: p.get('provider')! } : {}),
+      ...(p.get('model') ? { model: p.get('model')! } : {}),
+    });
     jsonRes(res, 200, report);
   } catch (error) {
     jsonRes(res, error instanceof UsageQueryError ? error.status : 503,

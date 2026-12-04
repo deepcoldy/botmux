@@ -18,6 +18,8 @@ import { validateBotConfigEntries } from './bots-config-validation.js';
 export interface BotsJsonMutation<T> {
   bots: any[];
   result: T;
+  /** Optional: pass false to skip rewriting bots.json (e.g. idempotent no-op or aborted mutation). */
+  write?: boolean;
 }
 
 export interface BotsJsonMutationContext {
@@ -79,7 +81,10 @@ export function mutateBotsJsonAtomic<T>(
       throw new Error(`${botsJsonPath} must contain a JSON array`);
     }
     const previous = parsedPrevious as any[];
-    const { bots, result } = mutation(previous, { revision });
+    const { bots, result, write = true } = mutation(previous, { revision });
+    if (write === false) {
+      return result;
+    }
     if (!Array.isArray(bots)) {
       throw new Error(`bots.json mutation must return a JSON array: ${botsJsonPath}`);
     }
@@ -157,5 +162,28 @@ export function readConfiguredBotCount(botsJsonPath: string): number | null {
     return validation.ok ? validation.count : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Read a single bot's `autoApprovePermissionRequests` flag directly from disk.
+ * Strictly fail-closed: missing/unreadable/malformed files, non-array payloads,
+ * unknown bots, or non-`true` values all return `false`.
+ */
+export function readBotAutoApprovePermissionRequests(
+  botsJsonPath: string,
+  larkAppId: string,
+): boolean {
+  if (!botsJsonPath || !larkAppId) return false;
+  try {
+    if (!existsSync(botsJsonPath)) return false;
+    const parsed = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
+    if (!Array.isArray(parsed)) return false;
+    const entry = parsed.find((b: unknown) =>
+      b !== null && typeof b === 'object' && !Array.isArray(b)
+      && (b as Record<string, unknown>).larkAppId === larkAppId);
+    return (entry as Record<string, unknown> | undefined)?.autoApprovePermissionRequests === true;
+  } catch {
+    return false;
   }
 }

@@ -28,7 +28,7 @@
 | 查群里有哪些机器人和它们的 open_id（给 `--mention` 用） | `botmux bots list` |
 | 做成按钮卡片让人选 | `botmux ask buttons --options "a,b" "<问题>"` |
 | 建 / 改 / 删定时任务 | `botmux schedule ...`，见[定时任务](/schedule) |
-| 看本会话有哪些 Skill、读某个 Skill 全文 | `botmux skill list` / `botmux skill show <名称>` |
+| 看本会话有哪些 Skill（可输出 JSON）、读某个 Skill 全文 | `botmux skill list [--json]` / `botmux skill show <名称>` |
 
 完整清单见 [CLI 命令](/cli-commands)，或在会话里执行 `botmux --help`。大多数子命令都支持 `botmux <子命令> --help`。
 

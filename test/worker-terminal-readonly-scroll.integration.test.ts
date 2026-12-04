@@ -44,6 +44,22 @@ describe('worker read-only terminal remote scroll', () => {
     closeWorker(harness.child);
   }, 25_000);
 
+  it('forwards one legal read-only scroll frame to CodeM alternate-screen mode', async () => {
+    const harness = await startReadOnlyScrollWorker('codem');
+    const ws = await openViewSocket(harness);
+
+    writeFileSync(harness.inputLog, '');
+    sendScroll(ws);
+    ws.send(JSON.stringify({ type: 'input', data: FORGED_INPUT }));
+
+    const count = await waitForStableOccurrenceCount(harness.inputLog, WHEEL_UP_HEX, { minimumCount: 1 });
+    expect(count).toBe(1);
+    expect(readTextIfPresent(harness.inputLog)).not.toContain(FORGED_INPUT_HEX);
+
+    closeSocket(ws);
+    closeWorker(harness.child);
+  }, 25_000);
+
   it('bounds repeated read-only scroll frames from one view socket by the session budget', async () => {
     const harness = await startReadOnlyScrollWorker('opencode');
     const ws = await openViewSocket(harness);

@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const { loadBotConfigs } = vi.hoisted(() => ({ loadBotConfigs: vi.fn() }));
+const loadBotConfigs = vi.fn();
 vi.mock('../src/global-config.js', () => ({
   isWorkflowFeatureEnabled: () => false,
   isMultiTopicOrchestrationEnabled: () => false,
 }));
-vi.mock('../src/bot-registry.js', () => ({ loadBotConfigs }));
+vi.mock('../src/bot-registry.js', () => ({ loadBotConfigs: (...a: any[]) => loadBotConfigs(...a) }));
 
 import { builtinSkillEntries, chatManagerEnabledForApp } from '../src/skills/injection-mode.js';
 import { CHAT_MANAGER_SKILL_NAME } from '../src/skills/definitions.js';

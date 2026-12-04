@@ -2,15 +2,18 @@ import { createHash } from 'node:crypto';
 
 import type { BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
-import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
+import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
+import { rawCliExecutable, createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
+  dispatchLaunchIdentityDigest,
   dispatchLaunchPolicyDigest,
   type DispatchLaunchBackendType,
   type DispatchLaunchIdentityV1,
+  type DispatchLaunchOperationV1,
 } from './dispatch-launch-contract.js';
 
 function digest(value: unknown): string {
@@ -18,36 +21,79 @@ function digest(value: unknown): string {
 }
 
 /** Freeze exactly the target-controlled launch inputs supported by dispatch launch v1. */
-export function resolveDispatchLaunchIdentity(bot: BotConfig): DispatchLaunchIdentityV1 {
+export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = false): DispatchLaunchIdentityV1 {
   const policy = bot.dispatchLaunchPolicy;
-  if (!policy) throw new Error('dispatch launch policy is unavailable');
-  if (bot.cliId !== 'codex' || resolveCodexRpcInput(bot.cliId, bot.codexRpcInput, config.codexRpcInputDefault)
-    || bot.existingAppServer !== undefined) {
+  if (!targetDefaults && !policy?.enabled) throw new Error('dispatch launch policy is unavailable');
+  const codexRpcInput = resolveBotCodexRpcInput(bot, config.codexRpcInputDefault);
+  if (!targetDefaults && (bot.cliId !== 'codex' || codexRpcInput || bot.existingAppServer !== undefined)) {
     throw new Error('dispatch launch v1 supports only the official Codex TUI');
+  }
+  if (bot.existingAppServer !== undefined) {
+    throw new Error('existing app server cannot attest the requested host directory for a fresh session');
   }
   const runtime = resolveCliRuntime({
     cliId: bot.cliId, cliRuntime: bot.cliRuntime, cliPathOverride: bot.cliPathOverride,
     context: 'dispatch launch target',
   });
+  const effectiveCliId = resolveEffectiveCliId(bot.cliId, bot.dshRuntime);
   const backendType = resolvePairedSpawnBackendType(
     bot.cliId, undefined, bot.backendType, config.daemon.backendType,
   );
   if (!(DISPATCH_LAUNCH_BACKEND_TYPES as readonly string[]).includes(backendType)) {
-    throw new Error('dispatch launch v1 requires a supported local session backend');
+    throw new Error(`backend ${backendType} cannot start a fresh worker in the verified host directory`);
   }
+  if (targetDefaults && createCliAdapterSync(effectiveCliId, bot.cliPathOverride, {
+    configDir: bot.cliConfigDir,
+  }).remoteWorkspace) {
+    throw new Error(`adapter ${effectiveCliId} runs tasks in a remote workspace, outside the verified host directory`);
+  }
+  const executable = bot.cliLaunchMode === 'forge-traex'
+    ? 'forge'
+    : runtime?.executable ?? rawCliExecutable(effectiveCliId, bot.cliPathOverride);
+  if (!executable) throw new Error(`no local executable for adapter ${effectiveCliId}`);
   return {
-    cliId: 'codex',
-    cliRuntimeDigest: digest(snapshotCliRuntime(runtime)),
-    executable: runtime?.executable ?? bot.cliPathOverride ?? 'codex',
+    cliId: effectiveCliId,
+    // A default Claude Code bot has no structured runtime descriptor (the
+    // adapter resolves its bin at spawn); hash the absent snapshot as null so
+    // the identity freeze does not throw on canonicalJson(undefined).
+    cliRuntimeDigest: digest(snapshotCliRuntime(runtime) ?? null),
+    executable,
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
     backendType: backendType as DispatchLaunchBackendType,
-    codexRpcInput: false,
+    codexRpcInput,
     existingAppServer: false,
     botConfigDigest: digest({
-      cliId: bot.cliId, cliRuntime: snapshotCliRuntime(runtime), wrapperCli: bot.wrapperCli ?? null,
+      cliId: bot.cliId,
+      effectiveCliId,
+      cliRuntime: snapshotCliRuntime(runtime),
+      cliConfigDir: bot.cliConfigDir ?? null,
+      wrapperCli: bot.wrapperCli ?? null,
+      cliLaunchMode: bot.cliLaunchMode ?? null,
+      dshRuntime: bot.cliId === 'dsh' ? bot.dshRuntime ?? 'official' : null,
+      modelBackendVariant: bot.modelBackendVariant ?? null,
       backendType, model: bot.model ?? null, reasoningEffort: bot.reasoningEffort ?? null,
       workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
     }),
-    policyDigest: dispatchLaunchPolicyDigest(policy),
+    policyDigest: policy ? dispatchLaunchPolicyDigest(policy) : digest('target-default-topic-start'),
   };
+}
+
+/** Only a synchronously accepted fork is proof of a launch; deferred/rejected is not. */
+export function isDispatchLaunchWorkerForkAccepted(
+  forkAccepted: boolean,
+  admission: 'accepted' | 'deferred' | 'rejected' | undefined,
+  workerGeneration: number | undefined,
+): workerGeneration is number {
+  return forkAccepted && admission === 'accepted' && typeof workerGeneration === 'number' && workerGeneration > 0;
+}
+
+/** Final synchronous fence used after all async worker preparation and before fork. */
+export function assertDispatchLaunchWorkerIdentity(
+  operation: Extract<DispatchLaunchOperationV1, { state: 'starting' }>,
+  bot: BotConfig,
+): void {
+  const current = resolveDispatchLaunchIdentity(bot, operation.requestedOverride === null);
+  if (dispatchLaunchIdentityDigest(current) !== dispatchLaunchIdentityDigest(operation.launchIdentity)) {
+    throw new Error('target launch identity changed before worker fork');
+  }
 }

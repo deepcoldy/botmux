@@ -17,6 +17,11 @@ export function GroupMessageRecall(props: { chatId: string; bots: GroupBot[]; ac
   const [results, setResults] = useState<GroupRecallResult[]>([]);
   const [refresh, setRefresh] = useState(0);
   const generation = useRef(0);
+  const groupPageByMessage = useRef(new Map<string, string>());
+  const topicOrigin = useRef<{ chatId: string; appId: string; token: string; messageId: string } | null>(null);
+  const returnToOrigin = useRef(false);
+  const list = useRef<HTMLUListElement>(null);
+  const [returnedMessage, setReturnedMessage] = useState('');
   const busyRef = useRef(false);
   const request = useRef<AbortController | null>(null);
   const botAvailable = props.bots.some(bot => bot.larkAppId === appId);
@@ -28,14 +33,14 @@ export function GroupMessageRecall(props: { chatId: string; bots: GroupBot[]; ac
     if (!botAvailable) { setAppId(props.bots[0]?.larkAppId ?? ''); setThreadRootId(''); }
   }, [botAvailable, props.bots]);
 
-  async function load(append: boolean, token = '') {
+  async function load(append: boolean, token = '', anchor = '') {
     if (!availableRef.current || busyRef.current) return;
     const version = ++generation.current;
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     setLoading(true); setError('');
-    if (!append) { setMessages([]); setSelected(new Set()); setNextToken(''); setResults([]); }
+    if (!append) { groupPageByMessage.current.clear(); setReturnedMessage(''); setMessages([]); setSelected(new Set()); setNextToken(''); setResults([]); }
     const query = new URLSearchParams();
     if (token) query.set('pageToken', token);
     if (threadRootId) query.set('threadRootId', threadRootId);
@@ -44,6 +49,12 @@ export function GroupMessageRecall(props: { chatId: string; bots: GroupBot[]; ac
       const body = await response.json();
       if (version !== generation.current) return;
       if (!response.ok || body.ok !== true) throw new Error(body.error || `HTTP ${response.status}`);
+      if (!threadRootId) {
+        for (const message of body.messages as GroupRecallMessage[]) {
+          if (!groupPageByMessage.current.has(message.messageId)) groupPageByMessage.current.set(message.messageId, token);
+        }
+      }
+      setReturnedMessage(anchor);
       setMessages(previous => {
         const merged = new Map((append ? previous : []).map(message => [message.messageId, message]));
         for (const message of body.messages as GroupRecallMessage[]) merged.set(message.messageId, message);
@@ -55,9 +66,22 @@ export function GroupMessageRecall(props: { chatId: string; bots: GroupBot[]; ac
     } finally { if (version === generation.current) setLoading(false); }
   }
   useEffect(() => {
-    void load(false);
+    const origin = topicOrigin.current;
+    const returning = returnToOrigin.current && !threadRootId && available && origin?.chatId === props.chatId && origin.appId === appId;
+    returnToOrigin.current = false;
+    // tab 切换只通过 hidden 隐藏面板、不卸载组件，active 变 false 时不能丢掉返回游标；
+    // 只有真正离开话题视图（threadRootId 清空）后才清理 origin。
+    if (!threadRootId) topicOrigin.current = null;
+    void load(false, returning ? origin.token : '', returning ? origin.messageId : '');
     return () => { generation.current++; request.current?.abort(); };
   }, [props.chatId, appId, threadRootId, props.active, props.disabled, botAvailable, refresh]);
+
+  useEffect(() => {
+    if (!returnedMessage) return;
+    const root = Array.from(list.current?.children ?? []).find(row => row.getAttribute('data-message-id') === returnedMessage);
+    root?.querySelector<HTMLButtonElement>('.group-recall-thread')?.focus({ preventScroll: true });
+    root?.scrollIntoView({ block: 'nearest' });
+  }, [returnedMessage]);
 
   async function recall() {
     if (!availableRef.current || busyRef.current || selected.size === 0) return;
@@ -102,7 +126,7 @@ export function GroupMessageRecall(props: { chatId: string; bots: GroupBot[]; ac
         {props.bots.map(bot => <option value={bot.larkAppId} key={bot.larkAppId}>{bot.botName ?? bot.larkAppId}</option>)}
       </select></label>
       <button type="button" className="group-recall-refresh" disabled={locked} onClick={() => setRefresh(value => value + 1)}>{tr('groups.recallRefresh')}</button>
-      {threadRootId ? <button type="button" disabled={locked} onClick={() => setThreadRootId('')}>{tr('groups.recallBack')}</button> : null}
+      {threadRootId ? <button type="button" disabled={locked} onClick={() => { returnToOrigin.current = true; setThreadRootId(''); }}>{tr('groups.recallBack')}</button> : null}
     </div>
     {error ? <p role="alert" className="hint-warn">{error}</p> : null}
     {results.length ? <div role="status" className="group-recall-results">
@@ -114,8 +138,8 @@ export function GroupMessageRecall(props: { chatId: string; bots: GroupBot[]; ac
       <button type="button" className="contrast group-recall-submit" disabled={locked || !selected.size} onClick={() => void recall()}>{busy ? tr('groups.recallBusy') : tr('groups.recallSelected', { n: selected.size })}</button>
     </div>
     {!messages.length && !loading ? <p className="empty">{tr('groups.recallEmpty')}</p> : null}
-    <ul className="group-recall-list">
-      {messages.map(message => <li key={message.messageId} className={[message.deleted ? 'recalled' : '', selected.has(message.messageId) ? 'selected' : ''].filter(Boolean).join(' ')}>
+    <ul className="group-recall-list" ref={list}>
+      {messages.map(message => <li key={message.messageId} data-message-id={message.messageId} className={[message.deleted ? 'recalled' : '', selected.has(message.messageId) ? 'selected' : ''].filter(Boolean).join(' ')}>
         <input type="checkbox" aria-label={tr('groups.recallSelectMessage', { id: message.messageId })} checked={selected.has(message.messageId)} disabled={locked || !message.canRecall || (!selected.has(message.messageId) && selected.size >= 50)} onChange={event => {
           const checked = event.currentTarget.checked;
           setSelected(previous => { const next = new Set(previous); if (checked) next.add(message.messageId); else next.delete(message.messageId); return next; });
@@ -125,7 +149,10 @@ export function GroupMessageRecall(props: { chatId: string; bots: GroupBot[]; ac
             <strong>{message.senderName || tr('groups.recallUnknownSender')}</strong>
             <time>{Number.isFinite(Number(message.createTime)) && message.createTime ? new Date(Number(message.createTime)).toLocaleString() : ''}</time>
             {message.deleted ? <span className="group-recall-badge">{tr('groups.recallDone')}</span> : null}
-            {!threadRootId && message.hasThread ? <button type="button" className="group-recall-thread" disabled={locked} onClick={() => setThreadRootId(message.messageId)}>{tr('groups.recallThread')}</button> : null}
+            {!threadRootId && message.hasThread ? <button type="button" className="group-recall-thread" disabled={locked} onClick={() => {
+              topicOrigin.current = { chatId: props.chatId, appId, token: groupPageByMessage.current.get(message.messageId) ?? '', messageId: message.messageId };
+              setThreadRootId(message.messageId);
+            }}>{tr('groups.recallThread')}</button> : null}
           </div>
           {!message.deleted ? <pre>{message.preview}</pre> : null}
         </div>
