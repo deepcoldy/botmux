@@ -1431,10 +1431,13 @@ describe('codex-app buildArgs', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const binIdx = args.indexOf('--codex-bin');
       expect(binIdx).toBeGreaterThanOrEqual(0);
-      expect(args[binIdx + 1]).toBe(canonicalReal);
-      // Must equal the argv exactly — the sandbox authorizes from THIS list while
-      // the runner spawns the argv; any divergence is the bug.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
+      // and handed to executableLinks for topology reconstruction; the worker
+      // canonicalizes this same list for the sandbox grants.
+      expect(args[binIdx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      // The argv and the declared exec entry stay identical.
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1658,8 +1661,11 @@ describe('dsh buildArgs (runner model)', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const binIdx = args.indexOf('--dsh-bin');
       expect(binIdx).toBeGreaterThanOrEqual(0);
-      expect(args[binIdx + 1]).toBe(canonicalReal);
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): keep the named symlink entry for
+      // spawn + link reconstruction; the worker canonicalizes for sandbox grants.
+      expect(args[binIdx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -2061,10 +2067,12 @@ describe('mir buildArgs (runner model)', () => {
       const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
       const idx = args.indexOf('--mircli-bin');
       expect(idx).toBeGreaterThanOrEqual(0);
-      expect(args[idx + 1]).toBe(canonicalReal);
-      // The sandbox authorizes from this list while the runner spawns the argv —
-      // any divergence between the two IS the bug.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([canonicalReal]);
+      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
+      // and used for link topology; the worker canonicalizes for sandbox grants.
+      expect(args[idx + 1]).toBe(linkBin);
+      expect(realpathSync(linkBin)).toBe(canonicalReal);
+      // The argv and the declared exec entry stay identical.
+      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
