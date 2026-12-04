@@ -532,6 +532,46 @@ function handle(request) {
     respond(request.id, { thread: { id: 'thread-fake' }, model: 'gpt-6-astra' });
     return;
   }
+  if (behavior === 'side-question') {
+    const sideThreadId = 'thread-side';
+    const sideTurnId = 'turn-side';
+    if (request.method === 'config/read') {
+      respond(request.id, { config: { mcp_servers: { example: { enabled: true } } } });
+      return;
+    }
+    if (request.method === 'thread/fork') {
+      if (!activeTurn) { reject(request.id, -32602, 'The main turn should still be running'); return; }
+      respond(request.id, { thread: { id: sideThreadId, ephemeral: true, forkedFromId: 'thread-fake' },
+        sandbox: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never' });
+      return;
+    }
+    if (request.method === 'turn/start') {
+      if (request.params.threadId === sideThreadId) {
+        const completeItem = (turnId, phase, text) => notify('item/completed', { threadId: sideThreadId, turnId,
+          item: { type: 'agentMessage', id: text, phase, text } });
+        write({ id: 9455, method: 'item/tool/call',
+          params: { threadId: sideThreadId, turnId: sideTurnId, tool: 'forbidden-side-tool' } });
+        completeItem(sideTurnId, 'final_answer', 'Side answer using inherited context');
+        completeItem('foreign-turn', 'final_answer', 'Other turn');
+        completeItem(sideTurnId, 'commentary', 'Side commentary');
+        notify('turn/completed', { threadId: sideThreadId, turn: { id: sideTurnId, status: 'completed' } });
+        // A fast server can deliver both completion notifications before the ACK.
+        setTimeout(() => respond(request.id, { turn: { id: sideTurnId } }), 75);
+      } else {
+        activeTurn = { threadId: request.params.threadId, turnId: 'turn-main' };
+        respond(request.id, { turn: { id: activeTurn.turnId } });
+        notify('turn/started', { threadId: activeTurn.threadId, turn: { id: activeTurn.turnId } });
+      }
+      return;
+    }
+    if (request.method === 'thread/unsubscribe' && request.params.threadId === sideThreadId) {
+      respond(request.id, { status: 'unsubscribed' });
+      const main = activeTurn;
+      activeTurn = undefined;
+      setTimeout(() => emitTurnCompletion(main.threadId, main.turnId), 250);
+      return;
+    }
+  }
   if (request.method === 'model/list') {
     if (behavior === 'effort-paginated' && !request.params.cursor) {
       respond(request.id, { data: [], nextCursor: 'next-model-page' });

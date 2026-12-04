@@ -43,6 +43,7 @@ import {
   encodeCodexAppControlChallenge,
   encodeCodexAppControlGuide,
   encodeCodexAppControlInterrupt,
+  encodeCodexAppControlSideQuestion,
   ensureCodexAppControlDirectory,
   generateCodexAppControlChallenge,
   generateCodexAppControlEpoch,
@@ -269,6 +270,16 @@ class ControlCollector {
     const connection = this.interruptConnection!;
     connection.socket.write(encodeCodexAppControlGuide({ sessionId: SESSION_ID,
       generation: this.bootstrap.identity.generation, challenge: connection.challenge, requestId, turnEpoch, tailId }) + '\n');
+  }
+
+  askSideQuestion(requestId: string, threadId: string, question: string): void {
+    const connection = this.interruptConnection;
+    if (!connection) throw new Error('No authenticated control connection');
+    const record = encodeCodexAppControlSideQuestion({
+      sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
+      challenge: connection.challenge, requestId, threadId, question,
+    });
+    connection.socket.write(record + '\n');
   }
 
   listen(): Promise<void> {
@@ -1057,6 +1068,59 @@ Headless request received from the local Botmux CLI.
 // not a mask: a real regression fails all three attempts deterministically.
 // Root-causing the runner/fixture protocol race is tracked as separate work.
 describeBatched('codex-app-runner app-server protocol integration', 2, it => {
+  it('answers a side question on an ephemeral fork while the main turn keeps running', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-side-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.173.0', 'side-question', control.bootstrap.path);
+    const question = 'What does <ref> refer to?\n/compact is part of this question.';
+    try {
+      await waitFor(harness, () => control.states.some(state => state.acceptingInput && state.sideQuestionThreadId === 'thread-fake'));
+      harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
+        'main task', { text: 'main task', clientUserMessageId: 'om_main' }, 'om_main',
+      ) + '\r');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+
+      control.askSideQuestion('wrong-parent', 'thread-stale', question);
+      control.askSideQuestion('right-parent', 'thread-fake', question);
+      control.askSideQuestion('concurrent', 'thread-fake', 'A second side question');
+      await waitFor(harness, () => control.markers.filter(m => m.kind === 'btw_result').length === 3);
+      expect(control.markers.filter(m => m.kind === 'btw_result').map(m => m.payload)).toEqual([
+        { requestId: 'wrong-parent', reason: 'unavailable' },
+        { requestId: 'concurrent', reason: 'busy' },
+        { requestId: 'right-parent', answer: 'Side answer using inherited context' },
+      ]);
+
+      await waitFor(harness, () => control.finals.length === 1);
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'thread/fork')).toEqual([expect.objectContaining({
+        params: expect.objectContaining({
+          threadId: 'thread-fake', ephemeral: true, excludeTurns: true, sandbox: 'read-only', approvalPolicy: 'never',
+          config: expect.objectContaining({ mcp_servers: { example: { enabled: false } }, web_search: 'disabled' }),
+        }),
+      })]);
+      expect(requests.filter(r => r.method === 'turn/start').map(r => r.params.threadId)).toEqual(['thread-fake', 'thread-side']);
+      expect(requests.find(r => r.method === 'turn/start' && r.params.threadId === 'thread-side')?.params).toMatchObject({
+        environments: [], input: [{ type: 'text', text: question }],
+      });
+      expect(requests.find(r => r.id === 9455)?.error).toBeDefined();
+      expect(requests.filter(r => r.method === 'thread/unsubscribe').map(r => r.params.threadId)).toEqual(['thread-side']);
+      expect(requests.filter(r => r.method === 'turn/steer' || r.method === 'turn/interrupt')).toEqual([]);
+      expect(control.finals[0]).toMatchObject({ replyTurnId: 'om_main', content: 'fake answer 0' });
+      const kinds = control.markers.map(m => m.kind);
+      expect(kinds.lastIndexOf('btw_result')).toBeLessThan(kinds.indexOf('final-end'));
+      expect(harness.stdout).not.toContain('Side answer using inherited context');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('publishes capacity failure as a signed structured terminal rather than a successful reply', async () => {
     const result = await exerciseRunner({ version: '0.162.1', behavior: 'capacity-error' });
     expect(result.final.errorCode).toBe('codex_capacity_exceeded');

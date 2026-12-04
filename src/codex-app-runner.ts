@@ -53,6 +53,7 @@ import {
 } from './services/codex-reasoning-effort.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { CodexAppCotCollector, prepareCodexAppCotMarker } from './services/codex-app-cot.js';
+import { CodexAppSideQuestion } from './services/codex-app-side-question.js';
 
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
 import { parseCodexAsyncQuestions, parseCodexAsyncUserInput, codexAsyncSteerTargetMatches } from './services/codex-async-user-input.js';
@@ -720,6 +721,8 @@ function connectControlSocket(): void {
         void guide.then(ok => emitMarker('interrupt_result', { requestId: action.requestId, status: ok ? 'delivered' : 'stale_turn' }));
       } else if (action.type === 'interrupt' && controlSupportsTurnInterrupt) {
         void interruptTurn(action.requestId, action.turnEpoch);
+      } else if (action.type === 'side-question' && controlAccepted) {
+        void runSideQuestion(action);
       } else {
         socket.destroy(new Error('out-of-order Codex App control response'));
         return;
@@ -920,6 +923,7 @@ function emitRunnerState(
     // signed state. The worker uses this field as a runtime type-ahead gate;
     // authentication alone never releases a prompt.
     acceptingInput: runnerReady,
+    ...(runnerReady && threadId ? { sideQuestionThreadId: threadId } : {}),
     ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
     // This process owns tool execution. The outer runner owns reply routing;
@@ -1218,8 +1222,37 @@ function handleNativeUserInput(msg: JsonObject): void {
   });
 }
 
+const sideQuestion = new CodexAppSideQuestion();
+
+async function runSideQuestion(action: { requestId: string; threadId: string; question: string }): Promise<void> {
+  const current = client;
+  const socket = controlSocket;
+  if (!socket) return;
+  const owner = new AbortController();
+  const onClose = () => owner.abort();
+  socket.once('close', onClose);
+  try {
+    const result = runnerReady && !generationFenced && action.threadId === threadId && !current.hasExited
+      ? await sideQuestion.ask(current, {
+        parentId: action.threadId, question: action.question, cwd: args.cwd, model: currentModel, signal: owner.signal,
+      })
+      : { reason: 'unavailable' };
+    if (client === current && controlSocket === socket && controlAccepted && !generationFenced) {
+      emitMarker('btw_result', { requestId: action.requestId, ...result });
+    }
+  } finally {
+    socket.off('close', onClose);
+  }
+}
+
 function handleServerRequest(msg: JsonObject): boolean {
   const method = msg.method;
+  const requestThread = msg.params?.threadId ?? msg.params?.conversationId;
+  // A side thread cannot acquire the main thread's approvals or browser tool.
+  if (sideQuestion.ownsThread(requestThread) || (sideQuestion.running && requestThread == null)) {
+    client.respondError(msg.id, 'Tool requests are unavailable in a side question');
+    return true;
+  }
   if (method === 'item/commandExecution/requestApproval') {
     client.respond(msg.id, { decision: 'acceptForSession' });
     return true;
@@ -1464,7 +1497,10 @@ async function reconcileCompletedTurn(
 
 function handleNotification(msg: JsonObject, replayedAfterResponse = false): void {
   const params = msg.params ?? {};
-  if (params.threadId !== threadId) return;
+  if (params.threadId !== threadId) {
+    sideQuestion.observe(msg.method, params);
+    return;
+  }
   if (msg.method === 'thread/settings/updated') {
     if (typeof params.threadSettings?.model === 'string') currentModel = params.threadSettings.model;
     return;

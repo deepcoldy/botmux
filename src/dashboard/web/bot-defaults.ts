@@ -14,7 +14,7 @@ import type { ProviderId } from './providers/types.js';
 import { REPLY_FOOTER_KEYS } from '../../services/reply-footer.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-policy.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
-import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-config.js';
+import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
 export type BotDefaultsTab = 'common' | 'sessions' | 'security' | 'cards' | 'advanced';
@@ -765,7 +765,7 @@ export type BotDefaultsRow = {
   /** Per-bot native execution reminder preferences; absent means opt-in defaults. */
   longTaskReminder?: import('../../services/long-task-reminder-policy.js').LongTaskReminderConfig | null;
   /** Explicit opt-in attribution card and Dashboard-managed command drafts. */
-  sessionTag?: import('../../services/session-tag-config.js').SessionTagConfig | null;
+  sessionTag?: import('../../services/session-tag-contract.js').SessionTagConfig | null;
   sessionOwnerReminder?: import('../../core/session-owner-reminder.js').SessionOwnerReminderConfig | null;
   startupCommands?: string;
   customPassthroughCommands?: string;
