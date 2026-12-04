@@ -1,6 +1,7 @@
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
+import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 
 /**
  * Persisted local bots: a fleet entry with no Feishu app.
@@ -17,8 +18,8 @@ export function isLocalBotId(id: unknown): id is string {
 }
 
 /** Fleet `botmux start` must not call Feishu for these bots. */
-export function botSkipsFeishuCredentialCheck(bot: { apiOnly?: unknown } | null | undefined): boolean {
-  return bot?.apiOnly === true;
+export function botSkipsFeishuCredentialCheck(bot: { apiOnly?: unknown; clientAssertion?: LarkClientAssertionConfig | null } | null | undefined): boolean {
+  return bot?.apiOnly === true || !!bot?.clientAssertion;
 }
 
 export function allocateLocalBotId(displayName: string | undefined, taken: Iterable<string>): string {
@@ -108,11 +109,12 @@ export interface FleetCredentialBot {
   larkAppId?: string;
   larkAppSecret?: string;
   apiOnly?: boolean;
+  clientAssertion?: LarkClientAssertionConfig | null;
 }
 
 /**
- * The credential half of `botmux start`. Local / apiOnly bots are skipped
- * before any secret check or `tenant_access_token` call. A normal Feishu bot
+ * The credential half of `botmux start`. Local / apiOnly / keyless clientAssertion bots are skipped
+ * before any appSecret check or `tenant_access_token` call. A normal Feishu bot
  * with a missing secret still fails closed. Network/unknown validation errors
  * stay warnings (the daemon retries) and do not land in the returned list.
  */

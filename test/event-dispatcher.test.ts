@@ -1070,6 +1070,7 @@ function setupBotState(opts?: {
 	  summaryMemory?: boolean;
 	  summaryMemoryPath?: string;
 	  cardActionAckTimeoutMs?: number;
+	  clientAssertion?: { command: string; args?: string[] };
 	  substituteIntentPlugin?: string;
   substituteTopicSessions?: boolean;
   substituteMode?: {
@@ -1120,6 +1121,7 @@ function setupBotState(opts?: {
 	      summaryMemory: opts?.summaryMemory,
 	      summaryMemoryPath: opts?.summaryMemoryPath,
 	      cardActionAckTimeoutMs: opts?.cardActionAckTimeoutMs,
+	      clientAssertion: opts?.clientAssertion,
 	      substituteIntentPlugin: opts?.substituteIntentPlugin,
       substituteTopicSessions: opts?.substituteTopicSessions,
       substituteMode: opts?.substituteMode,
@@ -1295,6 +1297,21 @@ describe('startLarkEventDispatcher — connection wiring', () => {
     client.close();
     expect(capturedHandlers['im.message.receive_v1']).toBeTypeOf('function');
     expect(capturedHandlers['card.action.trigger']).toBeTypeOf('function');
+  });
+
+  it('passes clientAssertion to WS and omits appSecret for keyless bots', () => {
+    setupBotState({ clientAssertion: { command: 'printf', args: ['assertion-token'] } });
+    const client = startLarkEventDispatcher(
+      MY_APP_ID,
+      'stale-secret',
+      makeHandlers(),
+      'feishu',
+      undefined,
+      { command: 'printf', args: ['assertion-token'] },
+    );
+    expect(capturedWsClientOptions?.appSecret).toBeUndefined();
+    expect(capturedWsClientOptions?.clientAssertionProvider).toBeDefined();
+    client.close();
   });
 });
 

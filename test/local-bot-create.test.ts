@@ -50,6 +50,7 @@ describe('fleet credential preflight', () => {
     const calls: string[] = [];
     const invalid = await findInvalidFleetCredentials([
       { larkAppId: 'local_lab', apiOnly: true, localIdentity: true },
+      { larkAppId: 'cli_keyless', larkAppSecret: 'stale-secret', clientAssertion: { command: 'printf', args: ['assertion-token'] } },
       { larkAppId: 'cli_missing' },
       { larkAppId: 'cli_ok', larkAppSecret: 'secret-ok' },
       { larkAppId: 'cli_bad', larkAppSecret: 'secret-bad' },

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { AppAddons } from '@larksuiteoapi/node-sdk';
-import { larkHosts } from '../im/lark/lark-hosts.js';
+import { Client, type AppAddons } from '@larksuiteoapi/node-sdk';
+import { larkHosts, sdkDomain } from '../im/lark/lark-hosts.js';
 import {
   BOT_BASELINE_APP_EVENTS,
   BOT_BASELINE_CALLBACKS,
@@ -14,11 +14,12 @@ import {
   type OpenPlatformAutomationResult,
   type ScopeManifest,
 } from './open-platform-automation.js';
+import { larkCredentialParams, type LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import type { RegisterAppOk, RegisterAppOptions } from './register-app.js';
 
 type ScopeBuckets = { tenant: string[]; user: string[] };
 type ScopeGrant = { scope_name?: string; scope_type?: string; grant_status?: number };
-type RegistrationIdentity = Pick<RegisterAppOk, 'appId' | 'appSecret' | 'brand'>;
+type RegistrationIdentity = Pick<RegisterAppOk, 'appId' | 'appSecret' | 'brand'> & { clientAssertion?: LarkClientAssertionConfig };
 
 // 已在 PersonalAgent 确认页验证无法授予。清单已有细分 base:*；旧总权限仅保留给手动导入。
 const WEB_ONLY_SCOPES = new Set(['bitable:app']);
@@ -78,7 +79,16 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T | undef
 }
 
 async function registrationToken(identity: RegistrationIdentity): Promise<string | undefined> {
-  const { appId, appSecret, brand } = identity;
+  const { appId, appSecret, brand, clientAssertion } = identity;
+  if (clientAssertion) {
+    try {
+      return await new Client({
+        appId,
+        ...larkCredentialParams({ larkAppSecret: appSecret, clientAssertion }),
+        domain: sdkDomain(brand),
+      }).tokenManager.getTenantAccessToken();
+    } catch { return undefined; }
+  }
   const body = await requestJson<{ code?: number; tenant_access_token?: string }>(
     `${larkHosts(brand).openApi}/open-apis/auth/v3/tenant_access_token/internal`,
     {
