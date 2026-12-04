@@ -323,6 +323,190 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     ]);
   });
 
+  const claudeLaunch = (id = "tu-agent", name = "Agent", timestamp = "2026-12-04T00:00:00.000Z") => ({
+    type: "assistant", timestamp,
+    message: { role: "assistant", content: [{ type: "tool_use", id, name, input: { description: `任务 ${id}` } }] },
+  });
+  const claudeAsyncAck = (id = "tu-agent", agentId = "ag-1", timestamp = "2026-12-04T00:00:01.000Z") => ({
+    type: "user", timestamp,
+    toolUseResult: { isAsync: true, status: "async_launched", agentId },
+    message: { role: "user", content: [{
+      type: "tool_result", tool_use_id: id,
+      content: `Async agent launched successfully.\nagentId: ${agentId}`,
+    }] },
+  });
+  const claudeNotice = (opts: {
+    status?: string; id?: string; agentId?: string; timestamp?: string | null; withToolUseId?: boolean; result?: string;
+  } = {}) => ({
+    type: "queue-operation", operation: "enqueue",
+    ...(opts.timestamp === null ? {} : { timestamp: opts.timestamp ?? "2026-12-04T01:00:00.000Z" }),
+    content: `<task-notification>\n<task-id>${opts.agentId ?? "ag-1"}</task-id>\n`
+      + (opts.withToolUseId === false ? "" : `<tool-use-id>${opts.id ?? "tu-agent"}</tool-use-id>\n`)
+      + `<status>${opts.status ?? "completed"}</status>\n`
+      + (opts.result === undefined ? "" : `<result>${opts.result}</result>\n`)
+      + `</task-notification>`,
+  });
+  const claudeResume = (timestamp?: string) => ({
+    type: "user", ...(timestamp ? { timestamp } : {}),
+    toolUseResult: { success: true, resumedAgentId: "ag-1", revivedAgentId: "ag-1" },
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-resume", content: "resumed" }] },
+  });
+  const claudeState = (entries: any[], id = "tu-agent") =>
+    parseNativeSubagents(entries, "claude").find(child => child.id === id)?.state;
+
+  it("ignores api-request-blob copies in both the notification and async-ack directions", () => {
+    const copiedLaunch = { ...claudeLaunch(), type: "api-request-blob" };
+    expect(parseNativeSubagents([copiedLaunch], "claude")).toEqual([]);
+
+    const copiedAck = { ...claudeAsyncAck(), type: "api-request-blob" };
+    // No real completion exists at this point, so a wrong done cannot hide
+    // behind an already-settled row (a single-layer guard regression must bite).
+    expect(claudeState([claudeLaunch(), copiedAck])).toBe("running");
+
+    const copiedNotice = {
+      type: "api-request-blob",
+      message: { role: "user", content: claudeNotice().content },
+    };
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), copiedNotice])).toBe("running");
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), claudeNotice(), copiedAck])).toBe("done");
+  });
+
+  it("reopens a resumed Agent and rejects the previous generation's notification", () => {
+    const resumed = claudeResume("2026-12-04T02:00:00.000Z");
+    const prefix = [claudeLaunch(), claudeAsyncAck(), claudeNotice(), resumed];
+    expect(claudeState(prefix)).toBe("running");
+
+    const oldNotice = claudeNotice({ timestamp: "2026-12-04T01:00:00.000Z" });
+    expect(claudeState([...prefix, oldNotice])).toBe("running");
+    const newNotice = claudeNotice({ timestamp: "2026-12-04T03:00:00.000Z", result: "new-generation-result" });
+    expect(claudeState([...prefix, oldNotice, newNotice])).toBe("done");
+  });
+
+  it("rejects a first-seen notification timestamped before the resume generation", () => {
+    const firstQueue = claudeNotice({ result: "first-generation-result" });
+    const prefix = [claudeLaunch(), claudeAsyncAck(), firstQueue, claudeResume("2026-12-04T02:00:00.000Z")];
+    const staleButFirstSeen = claudeNotice({
+      timestamp: "2026-12-04T01:30:00.000Z", result: "not-previously-observed",
+    });
+    expect(claudeState([...prefix, staleButFirstSeen])).toBe("running");
+  });
+
+  it("does not let old delivered/attachment copies settle a resumed generation", () => {
+    const oldQueue = claudeNotice({ timestamp: "2026-12-04T01:00:00.000Z" });
+    const prefix = [claudeLaunch(), claudeAsyncAck(), oldQueue, claudeResume("2026-12-04T02:00:00.000Z")];
+    const deliveredCopy = {
+      type: "user", turnOrigin: "task_notification", promptSource: "system",
+      timestamp: "2026-12-04T02:30:00.000Z",
+      message: { role: "user", content: oldQueue.content },
+    };
+    expect(claudeState([...prefix, deliveredCopy])).toBe("running");
+
+    const attachmentCopy = {
+      type: "attachment",
+      attachment: { type: "queued_command", commandMode: "task-notification", prompt: oldQueue.content },
+    };
+    expect(claudeState([...prefix, attachmentCopy])).toBe("running");
+
+    // A new payload proves a new notification even with identical task/status;
+    // it must not be suppressed by the old payload's generation.
+    const newQueue = claudeNotice({ timestamp: "2026-12-04T03:00:00.000Z", result: "second-generation-result" });
+    expect(claudeState([...prefix, deliveredCopy, newQueue])).toBe("done");
+
+    const untimestampedQueue = claudeNotice({ timestamp: null });
+    const untimestampedPrefix = [claudeLaunch(), claudeAsyncAck(), untimestampedQueue, claudeResume()];
+    const untimestampedCopy = {
+      type: "user", turnOrigin: "task_notification", promptSource: "system",
+      message: { role: "user", content: untimestampedQueue.content },
+    };
+    expect(claudeState([...untimestampedPrefix, untimestampedCopy])).toBe("running");
+  });
+
+  it("accepts fresh delivered/attachment-only notifications with the same status but a new result", () => {
+    const oldQueue = claudeNotice({ result: "first-generation-result" });
+    const prefix = [claudeLaunch(), claudeAsyncAck(), oldQueue, claudeResume("2026-12-04T02:00:00.000Z")];
+    const fresh = claudeNotice({ timestamp: "2026-12-04T03:00:00.000Z", result: "second-generation-result" });
+    const delivered = {
+      type: "user", turnOrigin: "task_notification", promptSource: "system", timestamp: fresh.timestamp,
+      message: { role: "user", content: fresh.content },
+    };
+    expect(claudeState([...prefix, delivered])).toBe("done");
+
+    const attachment = {
+      type: "attachment",
+      attachment: { type: "queued_command", commandMode: "task-notification", prompt: fresh.content },
+    };
+    expect(claudeState([...prefix, attachment])).toBe("done");
+  });
+
+  it("does not let an already-observed queue payload replay into a resumed generation", () => {
+    const oldQueue = claudeNotice({ timestamp: null });
+    const timestampedResume = claudeResume("2026-12-04T02:00:00.000Z");
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), oldQueue, timestampedResume, oldQueue])).toBe("running");
+
+    const sameTimeQueue = claudeNotice({ timestamp: "2026-12-04T01:00:00.000Z" });
+    expect(claudeState([
+      claudeLaunch(), claudeAsyncAck(), sameTimeQueue, claudeResume(), sameTimeQueue,
+    ])).toBe("running");
+  });
+
+  it("accepts a legitimate completion recorded in the same millisecond as launch", () => {
+    const at = "2026-12-04T01:00:00.000Z";
+    expect(claudeState([
+      claudeLaunch("tu-agent", "Agent", at), claudeAsyncAck("tu-agent", "ag-1", at),
+      claudeNotice({ timestamp: at }),
+    ])).toBe("done");
+  });
+
+  it("preserves the progress reader's legacy terminal-status aliases", () => {
+    for (const [status, expected] of [
+      ["success", "done"], ["done", "done"], ["errored", "failed"],
+      ["aborted", "closed"], ["closed", "closed"],
+    ] as const) {
+      expect(claudeState([claudeLaunch(), claudeAsyncAck(), claudeNotice({ status })])).toBe(expected);
+    }
+  });
+
+  it("settles a task-id-only notification through the async ack's agentId mapping", () => {
+    expect(claudeState([
+      claudeLaunch(), claudeAsyncAck(), claudeNotice({ withToolUseId: false }),
+    ])).toBe("done");
+  });
+
+  it("settles a task-notification delivered only as a queued_command attachment", () => {
+    const attachment = {
+      type: "attachment",
+      attachment: {
+        type: "queued_command", commandMode: "task-notification",
+        prompt: claudeNotice({ status: "failed" }).content,
+      },
+    };
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), attachment])).toBe("failed");
+  });
+
+  it("maps the existing cancelled terminal status to closed", () => {
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), claudeNotice({ status: "cancelled" })])).toBe("closed");
+  });
+
+  it("does not treat a synchronous Task answer merely quoting async launch text as an ack", () => {
+    const result = {
+      type: "user", message: { role: "user", content: [{
+        type: "tool_result", tool_use_id: "tu-agent",
+        content: "The worker reported: Async agent launched successfully. Its own final answer is complete.",
+      }] },
+    };
+    expect(claudeState([claudeLaunch(), result])).toBe("done");
+  });
+
+  it("keeps entry-level async metadata from contaminating a sibling synchronous tool_result", () => {
+    const combined = claudeAsyncAck();
+    combined.message.content.push({ type: "tool_result", tool_use_id: "tu-sync", content: "final answer" });
+    const states = parseNativeSubagents([
+      claudeLaunch(), claudeLaunch("tu-sync", "Task"), combined,
+    ], "claude");
+    expect(states.find(child => child.id === "tu-agent")?.state).toBe("running");
+    expect(states.find(child => child.id === "tu-sync")?.state).toBe("done");
+  });
+
   it("combines parent steps with dispatched child topics (including child openTodos & threadAppLink)", () => {
     const dataDir = join(root, "data");
     mkdirSync(dataDir, { recursive: true });

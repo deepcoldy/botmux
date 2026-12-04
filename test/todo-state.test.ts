@@ -364,6 +364,20 @@ describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
   })}\n`;
   const footerLine = () => `${JSON.stringify({ type: 'turn_ended', status: 'success' })}\n`;
 
+  function expectFooterRunRewrite(name: string, trailingRun: string): void {
+    const path = join(dir, `${name}.jsonl`);
+    const firstTurn = cursorTodoLine(['pending', 'pending', 'pending']);
+    writeFileSync(path, firstTurn + trailingRun);
+    expect(readOpenTodosFromPath(path, 'claude', { cursorFooter: true }))
+      .toMatchObject({ total: 3, done: 0, remaining: 3 });
+
+    // scanCursorWindow treats this whole trailing run as mutable. Rewrite from
+    // its FIRST byte, not from the last footer/blank line.
+    writeFileSync(path, firstTurn + cursorTodoLine(['completed', 'completed', 'completed']) + footerLine());
+    expect(readOpenTodosFromPath(path, 'claude', { cursorFooter: true }))
+      .toMatchObject({ total: 3, done: 3, remaining: 0 });
+  }
+
   it('两轮 footer truncate-rewrite 后增量缓存读到最新 TODO（不越过 footer 提交 offset）', () => {
     const path = join(dir, 'cursor-chat.jsonl');
 
@@ -390,6 +404,14 @@ describe('readOpenTodosFromPath (Cursor turn_ended footer 回写)', () => {
     __resetTodoStateCacheForTest();
     const cold = readOpenTodosFromPath(path, 'claude', { cursorFooter: true });
     expect(cold).toMatchObject({ total: 3, done: 3, remaining: 0 });
+  });
+
+  it('连续两个 trailing footer 时从整段 run 的起点提交前沿', () => {
+    expectFooterRunRewrite('double-footer', footerLine() + footerLine());
+  });
+
+  it('trailing footer 后的空行不打断 footer run', () => {
+    expectFooterRunRewrite('footer-blank', footerLine() + '\n');
   });
 
   it('非 Cursor 调用方不传 cursorFooter 时保持 append-only 前沿语义', () => {

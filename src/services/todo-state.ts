@@ -14,6 +14,7 @@
 import { statSync, type Stats } from 'node:fs';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import { resolveSessionTranscriptPath } from './transcript-resolver.js';
+import { CursorFooterRunTracker } from './cursor-footer-run.js';
 import type { CliId } from '../adapters/cli/types.js';
 
 export type TodoStatus = 'pending' | 'in_progress' | 'completed';
@@ -113,20 +114,6 @@ function claudeContentBlocks(entry: any): any[] | null {
   const inner = outer?.message;
   if (inner && typeof inner === 'object' && Array.isArray(inner.content)) return inner.content;
   return null;
-}
-
-/** Cursor 每轮末尾追加的 role-less 状态 footer：`{"type":"turn_ended",...}`。
- *  下一轮会截掉该 footer 并从它的旧字节起点重写新记录（契约见
- *  src/services/cursor-transcript.ts 头部与 scanCursorWindow），
- *  所以 TODO 增量缓存的提交前沿不能越过 trailing footer。 */
-function isCursorTurnEndedFooter(line: string): boolean {
-  if (!line.includes('"turn_ended"')) return false;
-  try {
-    const parsed = JSON.parse(line);
-    return !!parsed && typeof parsed === 'object' && (parsed as { type?: unknown }).type === 'turn_ended';
-  } catch {
-    return false;
-  }
 }
 
 /** 从单条已解析的 transcript 记录里取 todo 快照；不是 todo 记录返回 null。
@@ -406,14 +393,12 @@ function readIncremental(
   opts: { cursorFooter?: boolean } = {},
 ): OpenTodos | null {
   let scanError = false;
-  let lastLineStart = cached.offset;
-  let lastLineIsFooter = false;
+  const footerRun = new CursorFooterRunTracker();
   const cursor = scanJsonlFromOffset(path, cached.offset, {
     endOffset: st.size,
     onLine: (line, lineStart) => {
       foldJsonLine(cached.fold, line);
-      lastLineStart = lineStart;
-      lastLineIsFooter = isCursorTurnEndedFooter(line);
+      if (opts.cursorFooter) footerRun.observeLine(line, lineStart);
     },
     onError: () => { scanError = true; },
   });
@@ -423,7 +408,7 @@ function readIncremental(
   }
   cached.dev = st.dev;
   cached.ino = st.ino;
-  cached.offset = opts.cursorFooter && lastLineIsFooter ? lastLineStart : cursor.newOffset;
+  cached.offset = opts.cursorFooter ? (footerRun.start ?? cursor.newOffset) : cursor.newOffset;
   cached.todos = finalizeTodoFold(cached.fold);
   return cached.todos;
 }
@@ -436,14 +421,12 @@ function readCold(
 ): OpenTodos | null {
   const fold = newTodoFoldState(kind);
   let scanError = false;
-  let lastLineStart = 0;
-  let lastLineIsFooter = false;
+  const footerRun = new CursorFooterRunTracker();
   const cursor = scanJsonlFromOffset(path, 0, {
     endOffset: st.size,
     onLine: (line, lineStart) => {
       foldJsonLine(fold, line);
-      lastLineStart = lineStart;
-      lastLineIsFooter = isCursorTurnEndedFooter(line);
+      if (opts.cursorFooter) footerRun.observeLine(line, lineStart);
     },
     onError: () => { scanError = true; },
   });
@@ -456,7 +439,7 @@ function readCold(
     const oldest = todoFileCache.keys().next().value;
     if (oldest !== undefined) todoFileCache.delete(oldest);
   }
-  const offset = opts.cursorFooter && lastLineIsFooter ? lastLineStart : cursor.newOffset;
+  const offset = opts.cursorFooter ? (footerRun.start ?? cursor.newOffset) : cursor.newOffset;
   todoFileCache.set(path, { dev: st.dev, ino: st.ino, offset, fold, todos });
   return todos;
 }

@@ -24,6 +24,13 @@ import {
   type TodoDialect,
 } from './todo-state.js';
 import { resolveSessionTranscriptPath } from './transcript-resolver.js';
+import {
+  backgroundTaskDispatchAcks,
+  backgroundTaskLaunches,
+  eventTimeMs,
+  isClaudeApiRequestBlob,
+  parseAnyTaskNotification,
+} from './claude-transcript.js';
 
 export const DEFAULT_TASK_PROGRESS_MIN_STEPS = 3;
 export const MIN_TASK_PROGRESS_STEPS = 2;
@@ -121,60 +128,6 @@ function decodeMaybeJson(value: unknown): unknown {
   }
 }
 
-const TASK_NOTIFICATION_TOOL_USE_RE = /<tool-use-id>\s*([^<]+?)\s*<\/tool-use-id>/;
-const TASK_NOTIFICATION_STATUS_RE = /<status>\s*([^<]+?)\s*<\/status>/;
-
-/** 从一条 Claude transcript 记录取出 `<task-notification>` 文本。后台任务完成
- *  通知有两种落点：`queue-operation` 记录的顶层字符串 `content`（enqueue），
- *  以及 `turnOrigin: 'task_notification'` 的 user 记录，其 `message.content`
- *  是整段 XML 字符串（真实夹具 test/fixtures/claude-background-tasks/）。 */
-function extractClaudeTaskNotification(entry: any): string | null {
-  const candidates: unknown[] = [entry?.content, entry?.message?.content];
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.includes('<task-notification>')) return candidate;
-  }
-  return null;
-}
-
-/** 用 task-notification 里的 tool-use-id/status 结算对应的 Task/Agent 子代理。
- *  通知里的 tool-use-id 与派发时 tool_use 块的 id 一致（折叠器以此为 key）。 */
-function settleClaudeTaskNotification(state: NativeSubagentFoldState, text: string): void {
-  const toolUseId = TASK_NOTIFICATION_TOOL_USE_RE.exec(text)?.[1]?.trim();
-  if (!toolUseId) return;
-  const item = state.items.get(toolUseId);
-  if (!item) return;
-  const status = TASK_NOTIFICATION_STATUS_RE.exec(text)?.[1]?.trim().toLowerCase() ?? '';
-  if (status === 'completed' || status === 'success' || status === 'done') {
-    item.state = 'done';
-  } else if (status === 'failed' || status === 'error' || status === 'errored') {
-    item.state = 'failed';
-  } else if (status === 'killed' || status === 'stopped' || status === 'aborted' || status === 'closed') {
-    item.state = 'closed';
-  }
-}
-
-/** 识别异步后台 Agent 的派发确认结果。真实形态是记录顶层
- *  `toolUseResult: { isAsync: true, status: 'async_launched', agentId }`
- *  （见 claude-background-tasks/before-clear.jsonl 第 4 条）；部分版本把
- *  说明放在 tool_result 文本里（"Async agent launched successfully"）。
- *  这只是派发成功，子代理仍在运行，不能据此记 done。 */
-function isAsyncAgentLaunchResult(entry: any, block: any): boolean {
-  const toolUseResult = entry?.toolUseResult;
-  if (toolUseResult && typeof toolUseResult === 'object') {
-    if ((toolUseResult as { isAsync?: unknown }).isAsync === true
-      || (toolUseResult as { status?: unknown }).status === 'async_launched') {
-      return true;
-    }
-  }
-  const blockContent = block?.content;
-  const text = typeof blockContent === 'string'
-    ? blockContent
-    : Array.isArray(blockContent)
-      ? blockContent.map((b: any) => (typeof b?.text === 'string' ? b.text : '')).join('\n')
-      : '';
-  return /async agent launched/i.test(text);
-}
-
 function parseArgsObject(raw: unknown): Record<string, unknown> | null {
   const decoded = decodeMaybeJson(raw);
   return decoded && typeof decoded === 'object' && !Array.isArray(decoded)
@@ -187,11 +140,23 @@ interface SubagentRecord {
   title: string;
   assignee?: string;
   state: TaskTreeNodeState;
+  /** Durable id emitted by the async launch ack and later <task-id>. */
+  agentId?: string;
+  /** Timestamp lower bound for the current launch/resume generation. */
+  generationStartedAtMs?: number;
+  /** Lets an untimestamped resume still reject the previous generation's notice. */
+  lastSettledAtMs?: number;
+  /** One-based launch/resume generation; internal to Claude folding. */
+  generation?: number;
+  /** Full notification payload fingerprint → last observed generation. All
+   *  queue/delivered/attachment shapes share the same replay guard. */
+  notificationGenerations?: Map<string, number>;
 }
 
 interface NativeSubagentFoldState {
   kind: TodoDialect;
   items: Map<string, SubagentRecord>;
+  byAgentId: Map<string, SubagentRecord>;
   codexPendingCalls: Map<string, { title: string; assignee?: string }>;
   agyPendingLaunches: Array<{ title: string; assignee?: string; stepIndex?: number }>;
 }
@@ -200,22 +165,105 @@ function newSubagentFoldState(kind: TodoDialect): NativeSubagentFoldState {
   return {
     kind,
     items: new Map(),
+    byAgentId: new Map(),
     codexPendingCalls: new Map(),
     agyPendingLaunches: [],
   };
+}
+
+function rememberClaudeAgentId(
+  state: NativeSubagentFoldState,
+  item: SubagentRecord,
+  agentId: string,
+): void {
+  if (item.agentId && item.agentId !== agentId && state.byAgentId.get(item.agentId) === item) {
+    state.byAgentId.delete(item.agentId);
+  }
+  item.agentId = agentId;
+  state.byAgentId.set(agentId, item);
+}
+
+const LEGACY_NOTIFICATION_STATUS: Partial<Record<string, 'completed' | 'failed' | 'closed'>> = {
+  success: 'completed',
+  done: 'completed',
+  errored: 'failed',
+  aborted: 'closed',
+  closed: 'closed',
+};
+
+/** Settle only the currently-running generation. A copied request blob is
+ *  rejected by parseAnyTaskNotification itself. Notification identity is tracked
+ *  across generations because a delayed delivered copy can carry a NEWER record
+ *  timestamp than the resume which precedes it in the logical task lifecycle. */
+function settleClaudeTaskNotification(state: NativeSubagentFoldState, entry: any): void {
+  const notice = parseAnyTaskNotification(entry);
+  if (!notice) return;
+  const rawStatus = notice.status?.toLowerCase();
+  if (!rawStatus || (!notice.hasTerminalStatus && !LEGACY_NOTIFICATION_STATUS[rawStatus])) return;
+  let item: SubagentRecord | undefined;
+  if (notice.toolUseId) {
+    item = state.items.get(notice.toolUseId);
+    if (!item || (item.agentId && item.agentId !== notice.taskId)) return;
+  } else {
+    item = state.byAgentId.get(notice.taskId);
+  }
+  if (!item) return;
+  const status = LEGACY_NOTIFICATION_STATUS[rawStatus] ?? rawStatus;
+  const outcome = status === 'completed' ? 'done'
+    : status === 'failed' || status === 'error' ? 'failed' : 'closed';
+  const generation = item.generation ?? 1;
+  const observations = item.notificationGenerations ??= new Map<string, number>();
+  const observedGeneration = observations.get(notice.fingerprint);
+  // All three on-disk shapes share the same full-payload replay guard. A new
+  // result/runId changes the fingerprint and may settle the current generation;
+  // an exact byte-identical new notice without a runId is intrinsically
+  // indistinguishable from a delayed old copy, so fail toward running.
+  if (observedGeneration !== undefined && observedGeneration !== generation) return;
+  if (item.state !== 'running') return;
+  const notifiedAtMs = eventTimeMs(entry);
+  if (notifiedAtMs !== undefined && item.generationStartedAtMs !== undefined
+    && notifiedAtMs < item.generationStartedAtMs) return;
+  item.state = outcome;
+  observations.set(notice.fingerprint, generation);
+  if (notifiedAtMs !== undefined) item.lastSettledAtMs = notifiedAtMs;
+}
+
+/** SendMessage can revive a stopped Agent under its durable agentId. Reopen the
+ *  existing display row instead of adding a duplicate, and advance its time
+ *  boundary so a replayed old completion cannot settle the new run. */
+function resumeClaudeAgents(state: NativeSubagentFoldState, entry: any): void {
+  for (const launch of backgroundTaskLaunches(entry)) {
+    if (launch.kind !== 'agent' || !launch.resumed) continue;
+    const item = state.byAgentId.get(launch.taskId);
+    if (!item) continue;
+    item.state = 'running';
+    item.generation = (item.generation ?? 1) + 1;
+    item.generationStartedAtMs = eventTimeMs(entry) ?? item.lastSettledAtMs;
+  }
 }
 
 function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
   if (!entry || typeof entry !== 'object') return;
 
   if (state.kind === 'claude') {
-    // 先结算后台任务完成通知（queue-operation / task_notification user 记录
-    // 的字符串 XML）；它与下面的 content blocks 互斥或共存都安全（幂等）。
-    const notification = extractClaudeTaskNotification(entry);
-    if (notification) settleClaudeTaskNotification(state, notification);
+    // Wire request copies are not conversation events and may contain old
+    // launches, results or notifications with otherwise-valid-looking ids.
+    if (isClaudeApiRequestBlob(entry)) return;
+    settleClaudeTaskNotification(state, entry);
+    resumeClaudeAgents(state, entry);
 
     const content = entry?.message?.content;
     if (!Array.isArray(content)) return;
+    // Text acks are block-scoped by the existing parser and require BOTH launch
+    // wording and agentId. Structured toolUseResult is entry-level, so it is a
+    // fallback only when the record contains exactly one tool_result block.
+    const ackAgentIds = new Map(
+      backgroundTaskDispatchAcks(entry).map(ack => [ack.toolUseId, ack.agentId]),
+    );
+    const resultBlockCount = content.filter(block => block?.type === 'tool_result').length;
+    const structuredAgentId = resultBlockCount === 1
+      ? backgroundTaskLaunches(entry).find(launch => launch.kind === 'agent' && !launch.resumed)?.taskId
+      : undefined;
     for (const block of content) {
       if (block?.type === 'tool_use') {
         const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
@@ -225,18 +273,29 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         const input = block.input && typeof block.input === 'object' ? block.input : {};
         const title = cleanLabel(input.description ?? input.prompt ?? '子会话任务');
         const assignee = cleanLabel(input.subagent_type ?? input.name ?? '', 32) || undefined;
-        state.items.set(id, { id, title: title || '子会话任务', ...(assignee ? { assignee } : {}), state: 'running' });
+        const startedAtMs = eventTimeMs(entry);
+        state.items.set(id, {
+          id, title: title || '子会话任务', ...(assignee ? { assignee } : {}), state: 'running',
+          generation: 1,
+          ...(startedAtMs !== undefined ? { generationStartedAtMs: startedAtMs } : {}),
+        });
       } else if (block?.type === 'tool_result') {
         const id = typeof block.tool_use_id === 'string' ? block.tool_use_id.trim() : '';
         const existing = id ? state.items.get(id) : undefined;
         if (!existing) continue;
-        // 异步后台 Agent 的首个 tool_result 是 async_launched 派发确认，
-        // 保持 running，等 <task-notification> 结算；同步 tool_result 才直接完成。
-        if (isAsyncAgentLaunchResult(entry, block)) {
-          existing.state = 'running';
+        if (block.is_error === true) {
+          existing.state = 'failed';
           continue;
         }
-        existing.state = block.is_error === true ? 'failed' : 'done';
+        const agentId = ackAgentIds.get(id) ?? structuredAgentId;
+        if (agentId) {
+          rememberClaudeAgentId(state, existing, agentId);
+          existing.generationStartedAtMs ??= eventTimeMs(entry);
+          // Async launch is only an acknowledgement. Keep the initial running
+          // state, and never let a duplicated/old ack reopen a settled row.
+          continue;
+        }
+        existing.state = 'done';
       }
     }
     return;
