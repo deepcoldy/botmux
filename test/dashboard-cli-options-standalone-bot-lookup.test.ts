@@ -42,6 +42,17 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
     for (const key of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CONFIG_DIR', 'BOTMUX_SANDBOX']) {
       delete childEnv[key];
     }
+    // The fake upstream gateways are loopback-only. The self-hosted CI runner
+    // exports a corporate HTTP(S) proxy; Bun's fetch honors proxy env (unlike
+    // Node's global fetch), so without isolation the dashboard's live catalogue
+    // probe would send the 127.0.0.1 request through the proxy and fall back to
+    // static (observed as bun-test shard failure on cn3-slot-3). The child needs
+    // no external network in this test: strip proxy vars and pin loopback bypass.
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+      delete childEnv[key];
+    }
+    childEnv.NO_PROXY = '127.0.0.1,localhost,::1';
+    childEnv.no_proxy = '127.0.0.1,localhost,::1';
     childEnv.HOME = home;
     childEnv.SESSION_DATA_DIR = join(dir, 'data');
     childEnv.BOTMUX_BOTS_CONFIG = join(dir, 'bots.json');
