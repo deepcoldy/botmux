@@ -6133,12 +6133,16 @@ export function resetUsageLimitForNewTurn(ds: DaemonSession): void {
 
 /** Schedule a fenced background persistence retry after a caller-side
  *  `persistStreamCardState(ds)` failure (e.g. right after `resetUsageLimitForNewTurn`). */
-export function scheduleUsageLimitPersistenceRetry(ds: DaemonSession): void {
+export function scheduleUsageLimitPersistenceRetry(
+  ds: DaemonSession,
+  opts?: { afterRecovered?: () => void },
+): void {
   const sessionId = ds.session.sessionId;
   retryUsageLimitPersistence(
     ds,
     ds.usageLimit,
     () => findActiveBySessionId(sessionId) === ds && ds.session.status === 'active',
+    opts,
   );
 }
 
@@ -6181,7 +6185,18 @@ function hasNoCliUnderDaemon(ds: DaemonSession): boolean {
 
 function scheduleUsageLimitCardPatch(ds: DaemonSession): void {
   if (ds.lastScreenStatus !== 'limited') return;
-  if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || !workerHasInitialized(ds)) return;
+  // A rebuilt remote provider can be ready before its canonical resume commits.
+  if (ds.suppressRecoveryCard && ds.initConfig?.remoteResumeMode === 'rebuild') return;
+  if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return;
+  // Manual resume may publish a new card before a worker exists. A persisted
+  // predecessor still carries the close action and must never be repainted.
+  if (!workerHasInitialized(ds)) {
+    const cardId = ds.streamCardId;
+    const owns = () => !ds.suppressRecoveryCard && ds.lastScreenStatus === 'limited' && !!ds.usageLimit
+      && ds.lastPublishedStreamingCardIdentity?.messageId === cardId && ownsCurrentStreamingCard(ds, cardId);
+    if (owns()) reconcilePostedStartingCard(ds, undefined, -1, 'limited', { retryOnFailure: true, owns });
+    return;
+  }
 
   const bot = getBot(ds.larkAppId);
   const effectiveCliId = sessionCliId(ds, bot.config);
@@ -6257,6 +6272,7 @@ function armUsageLimitRetryTimer(ds: DaemonSession, previous?: CliUsageLimitStat
       persistStreamCardState(ds);
       ds.usageLimitPersistPending = false;
     } catch (error) {
+      scheduleUsageLimitPersistenceRetry(ds);
       logger.warn(`Usage-limit retry state persistence failed: ${error instanceof Error ? error.message : error}`);
     }
     publishWaitingPatch(ds);
@@ -6389,6 +6405,7 @@ interface UsageLimitPersistRetryEntry {
   owns: () => boolean;
   digest: string;
   provenTurn?: string;
+  afterRecovered?: () => void;
 }
 
 const usageLimitPersistRetries = new WeakMap<DaemonSession, UsageLimitPersistRetryEntry>();
@@ -6406,20 +6423,32 @@ function retryUsageLimitPersistence(
   ds: DaemonSession,
   previous: CliUsageLimitState | undefined,
   owns: () => boolean,
-  opts?: { provenTurn?: string },
+  opts?: { provenTurn?: string; afterRecovered?: () => void },
 ): void {
   const digest = usageLimitPersistenceDigest(ds);
   const existing = usageLimitPersistRetries.get(ds);
   if (existing && existing.digest === digest && existing.owns()) {
     if (opts?.provenTurn) existing.provenTurn = opts.provenTurn;
+    if (opts?.afterRecovered) {
+      const earlier = existing.afterRecovered;
+      const later = opts.afterRecovered;
+      existing.afterRecovered = earlier ? () => { earlier(); later(); } : later;
+    }
     return;
   }
+  // A publication continuation outlives a digest replacement: its own card and
+  // generation fence decides whether cleanup is still valid after this persist.
+  const earlierAfterRecovered = existing?.afterRecovered;
+  const nextAfterRecovered = opts?.afterRecovered;
   cancelUsageLimitPersistRetry(ds);
   const entry: UsageLimitPersistRetryEntry = {
     timer: undefined as unknown as ReturnType<typeof setTimeout>,
     owns,
     digest,
     provenTurn: opts?.provenTurn,
+    afterRecovered: earlierAfterRecovered || nextAfterRecovered
+      ? () => { earlierAfterRecovered?.(); nextAfterRecovered?.(); }
+      : undefined,
   };
   let delayMs = 500;
   const schedule = (): void => {
@@ -6445,6 +6474,11 @@ function retryUsageLimitPersistence(
         persistStreamCardState(ds, { forceWrite: shouldSyncProvisionalProof });
         if (ds.usageLimit) armUsageLimitRetryTimer(ds, previous);
         ds.usageLimitPersistPending = false;
+        if (entry.afterRecovered) {
+          try { entry.afterRecovered(); } catch (error) {
+            logger.warn(`[${tag(ds)}] Usage-limit persistence completion callback failed: ${String(error)}`);
+          }
+        }
       } catch (error) {
         if (shouldSyncProvisionalProof) ds.session.lastFailedTurn = prevFailed;
         ds.usageLimitPersistPending = true;
