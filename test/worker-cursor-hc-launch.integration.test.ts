@@ -38,10 +38,16 @@ with open(path, 'w') as transcript:
  while not os.path.exists('finish'): time.sleep(0.02)
  transcript.write(row('assistant', 'PRIVATE_HC_FIXTURE_REPLY')); transcript.flush()
 sys.stdout.write('→ Add a follow-up\\r\\n'); sys.stdout.flush()
+for line in sys.stdin:
+ text = line.strip().replace('\\x1b[200~', '').replace('\\x1b[201~', '')
+ if not text: continue
+ with open(path, 'a') as transcript:
+  transcript.write(row('user', text) + row('assistant', 'PRIVATE_HC_FOLLOWUP_REPLY'))
+ sys.stdout.write('→ Add a follow-up\\r\\n'); sys.stdout.flush()
 while True: time.sleep(1)
 `, { mode: 0o755 });
     const sessionId = randomUUID();
-    const prompt = `<session_id>${sessionId}</session_id>\n<user_message>isolated fixture input</user_message>`;
+    const prompt = 'isolated fixture input';
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, SHELL: '/bin/sh', SESSION_DATA_DIR: data, BOTS_CONFIG: bots, BOTMUX_NO_CLAIM: '1' };
@@ -59,7 +65,7 @@ while True: time.sleep(1)
     try {
       child.send({ type: 'init', sessionId, chatId: 'oc_fixture', rootMessageId: 'om_fixture',
         workingDir, cliId: 'cursor', cliPathOverride: bin, backendType: 'hc',
-        sandbox: false, apiOnly: true, loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded',
+        sandbox: false, apiOnly: true, promptInjection: 'none', loadedBotsConfigPath: bots, loadedBotsConfigProvenance: 'loaded',
         prompt, turnId: 'om_input', larkAppId: 'app_fixture', larkAppSecret: '',
       } satisfies DaemonToWorker);
       await vi.waitFor(() => expect(() => report(), logs.join('')).not.toThrow(), { timeout: 25_000, interval: 100 });
@@ -82,6 +88,14 @@ while True: time.sleep(1)
         await vi.waitFor(() => expect(readFileSync(report().path, 'utf8')).toContain('PRIVATE_HC_FIXTURE_REPLY'), { timeout: 5_000 });
         await new Promise(done => setTimeout(done, 2_500));
         expect(messages.filter(message => message.type === 'cli_session_id' || message.type === 'final_output'), logs.join('')).toEqual([]);
+        child.send({ type: 'message', turnId: 'om_followup', content: prompt } satisfies DaemonToWorker);
+        await vi.waitFor(() => expect(readFileSync(report().path, 'utf8')).toContain('PRIVATE_HC_FOLLOWUP_REPLY'), { timeout: 12_000 });
+        await vi.waitFor(() => expect(messages.filter(message => message.type === 'final_output'), logs.join('')).toEqual([
+          expect.objectContaining({ turnId: 'om_followup', content: 'PRIVATE_HC_FOLLOWUP_REPLY' }),
+        ]), { timeout: 12_000, interval: 100 });
+        expect(messages.filter(message => message.type === 'cli_session_id'), logs.join('')).toEqual([
+          expect.objectContaining({ cliSessionId: report().chatId, turnId: 'om_followup' }),
+        ]);
         return;
       }
       writeFileSync(join(workingDir, 'open'), 'go');

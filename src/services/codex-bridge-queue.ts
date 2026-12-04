@@ -421,6 +421,7 @@ export class CodexBridgeQueue {
   constructor(
     private readonly now: () => number = Date.now,
     private readonly onLocalTurnStarted?: (turn: CodexPendingTurn) => void,
+    private readonly onUnstartedTurnDropped?: (turn: CodexPendingTurn, hashes: readonly string[]) => void,
   ) {}
 
   private matchesUserInput(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
@@ -992,6 +993,7 @@ export class CodexBridgeQueue {
       // its whole-input digests as short-lived conflict evidence only.
       const hashes = dropped.wholeInputHash === undefined ? [] : [dropped.wholeInputHash];
       if (dropped.submittedInputText) hashes.push(wholeInputHash(dropped.submittedInputText));
+      this.onUnstartedTurnDropped?.(dropped, hashes);
       if (hashes.length > 0) {
         this.recentlyDroppedInputs.push({ hashes, droppedAtMs: this.now() });
         if (this.recentlyDroppedInputs.length > MAX_BUFFERED_UNMATCHED_EVENTS) this.recentlyDroppedInputs.shift();

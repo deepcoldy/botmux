@@ -521,7 +521,7 @@ import {
   SESSION_ID_FILENAME_RE,
   type PidFollowResult,
 } from './services/bridge-rotation-policy.js';
-import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, type CodexPendingTurn } from './services/codex-bridge-queue.js';
+import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexPendingTurn } from './services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from './services/structured-uncollected-notice.js';
 import { StructuredMissingFinalWatchdog } from './services/structured-missing-final.js';
 import {
@@ -620,7 +620,7 @@ import {
   isStructuredBridgeLifecycleBlockingCli,
 } from './services/structured-bridge-clis.js';
 import { hasAppRunnerOscControlChannel, hasStructuredBridgeTurnTerminal } from './services/turn-terminal-capability.js';
-import { baselineCursorTranscript, confirmCursorAllocatedTranscript, drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, type CursorTranscriptIdentity } from './services/cursor-transcript.js';
+import { baselineCursorTranscript, confirmCursorAllocatedTranscript, cursorAllocatedFollowUpOffset, drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, type CursorAllocatedTranscript, type CursorTranscriptIdentity } from './services/cursor-transcript.js';
 import { prepareCursorHcLaunch } from './services/cursor-hc-launch.js';
 import { startCursorCot, stopAllCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
@@ -5951,6 +5951,8 @@ function uncollectedStructuredTurnNotice(): string {
   if (blocked) {
     return t('worker.structured_turn_not_started_blocked', { cliName: cliName(), blocker: startupBlockerLabel(blocked) });
   }
+  if (cursorHcLaunch && cursorHcLaunch.phase !== 'bound' && cursorHcLaunch.backend === backend
+    && cursorHcLaunch.generation === cliSpawnGeneration) return t('worker.cursor_hc_transcript_unproven');
   const fdDenied = uncollectedTranscriptFdDenial();
   if (fdDenied) {
     const bwrap = setuidRootBwrap();
@@ -16008,7 +16010,9 @@ let cursorHcLaunch: ({
   openingInput: string;
   turnId: string | undefined;
   dispatchAttempt: number | undefined;
-} & ({ phase: 'pending' | 'retired' } | { phase: 'bound'; identity: CursorTranscriptIdentity })) | undefined;
+} & ({ phase: 'pending' | 'retired'; verified?: CursorAllocatedTranscript; retiredInputs?: Set<string> }
+  | { phase: 'bound'; identity: CursorTranscriptIdentity })) | undefined;
+const CURSOR_HC_RETIRED_INPUT_LIMIT = 128;
 /** Same-process marker evidence; never populated by a cold --resume spawn. */
 let doubaoRestoredExecution: { turnId: string; dispatchAttempt?: number } | undefined;
 let doubaoRestoredRuntimeIdentity: { pid: number; procStart: string; nativeSessionId: string } | undefined;
@@ -16034,7 +16038,7 @@ let publishedActiveRuntime: TraexRuntimeSnapshot = {};
 let activeRuntimePublished = false;
 let publishedAutoModelVariant: 'standard' | 'max' | null | undefined;
 let publishedAutoModelStateKey: string | undefined;
-const codexBridgeQueue = new CodexBridgeQueue(Date.now, notifyTerminalTurnStarted);
+const codexBridgeQueue = new CodexBridgeQueue(Date.now, notifyTerminalTurnStarted, recordDroppedCursorHcTurn);
 // Structured rollout CoT: Codex/Pi messages and TraeX history mutations emit
 // rollout reasoning/tool events attributed to the collecting turn, feeding
 // the same thinking channel as Claude's transcript attribution. The observer
@@ -21631,17 +21635,36 @@ function cursorBridgeLateAttach(): void {
   if (codexBridgeRolloutPath) return;
   const launch = cursorHcLaunch;
   if (launch) {
-    if (launch.phase !== 'pending' || launch.generation !== cliSpawnGeneration || launch.backend !== backend || closeRequested) return;
-    if (!launch.turnId || !codexBridgeQueue.hasPendingTurn(launch.turnId, launch.dispatchAttempt)) return;
-    const identity = confirmCursorAllocatedTranscript(launch);
+    if (launch.phase === 'bound' || launch.generation !== cliSpawnGeneration || launch.backend !== backend || closeRequested) return;
+    if (!launch.turnId) return;
+    const opening = launch.phase === 'pending' && codexBridgeQueue.hasPendingTurn(launch.turnId, launch.dispatchAttempt);
+    const [successor, later] = opening ? [] : codexBridgeQueue.peek();
+    if (successor && (later || successor.started || successor.finalText !== undefined || successor.passedBySuccessor
+      || (successor.turnId === launch.turnId && successor.dispatchAttempt === launch.dispatchAttempt))) return;
+    if (!opening && !successor) return;
+    const identity = launch.verified ?? confirmCursorAllocatedTranscript(launch);
     if (!identity) return;
+    let offset = 0;
+    if (successor) {
+      if (successor.writeSettledAtMs === undefined && successor.cliQueuedAtMs === undefined) return;
+      if (successor.recoveryJsonlPathAtMark !== identity.path || successor.recoveryOffsetAtMark === undefined) return;
+      if (launch.retiredInputs && launch.retiredInputs.size >= CURSOR_HC_RETIRED_INPUT_LIMIT) return;
+      const laterOffset = cursorAllocatedFollowUpOffset(identity, successor.recoveryOffsetAtMark, text => {
+        const input = normaliseForFingerprint(text);
+        return (input === successor.nativeInputText || input === successor.submittedInputText)
+          && !launch.retiredInputs?.has(wholeInputHash(input));
+      });
+      if (laterOffset === undefined) return;
+      offset = laterOffset;
+    }
     cursorHcLaunch = { ...launch, phase: 'bound', identity };
-    codexBridgeAttach(identity.path, 'fresh-empty');
+    codexBridgeAttach(identity.path, 'fresh-empty', offset);
     if (codexBridgeRolloutPath !== identity.path) {
       cursorHcLaunch = launch;
       return;
     }
-    persistCliSessionId(launch.chatId, launch);
+    const owner = successor ?? launch;
+    persistCliSessionId(launch.chatId, { turnId: owner.turnId, dispatchAttempt: owner.dispatchAttempt });
     return;
   }
   let path: string | undefined = codexBridgePendingSessionId
@@ -21670,6 +21693,20 @@ function cursorBridgeLateAttach(): void {
   if (liveChatId) recordObservedCursorChatId(liveChatId, 'via bridge pid probe');
   ensureCursorCotReader(path.split('/').slice(-2, -1)[0]);
   codexBridgeAttach(path, structuredSpawnAttachMode());
+}
+
+function recordDroppedCursorHcTurn(turn: CodexPendingTurn, hashes: readonly string[]): void {
+  const launch = cursorHcLaunch;
+  if (!launch || launch.phase === 'bound' || launch.generation !== cliSpawnGeneration || launch.backend !== backend) return;
+  if (turn.turnId === launch.turnId && turn.dispatchAttempt === launch.dispatchAttempt) {
+    cursorHcLaunch = { ...launch, phase: 'retired' };
+    return;
+  }
+  const retired = launch.retiredInputs ??= new Set();
+  for (const hash of hashes) {
+    if (retired.size >= CURSOR_HC_RETIRED_INPUT_LIMIT) break;
+    retired.add(hash);
+  }
 }
 
 function codexBridgeStartTimer(): void {
@@ -22087,7 +22124,7 @@ function mtrBridgeIngest(): void {
   }
 }
 
-function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live'): void {
+function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'baseline-existing-skip-tail' | 'fresh-empty' | 'split-live', freshOffset = 0): void {
   if (nativeSessionForkPending()) return;
   structuredBridgeDriverState = undefined;
   ompQuietCandidateKey = undefined;
@@ -22108,7 +22145,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     // way we want to ingest from offset 0 — pending turns marked before
     // attach are still in the queue, so the user_message that just landed
     // (or is about to land) will fingerprint-match them.
-    codexBridgeOffset = 0;
+    codexBridgeOffset = freshOffset;
     codexBridgePendingTail = '';
     codexBridgeBaselineDone = true;
     structuredBridgeRecoveryAttempted = true;
@@ -24348,6 +24385,15 @@ function structuredBridgeRecoveryCursorAtMark(): { jsonlPath: string; offsetAtMa
   if (codexBridgeRolloutPath) {
     return { jsonlPath: codexBridgeRolloutPath, offsetAtMark: codexBridgeOffset };
   }
+  const launch = cursorHcLaunch;
+  if (launch && launch.phase !== 'bound' && launch.turnId
+    && launch.generation === cliSpawnGeneration && launch.backend === backend) {
+    const identity = launch.verified ?? confirmCursorAllocatedTranscript(launch);
+    if (!identity) return undefined;
+    launch.verified = identity;
+    const cursor = baselineCursorTranscript(identity.path, { skipTail: true, identity });
+    return cursor && { jsonlPath: identity.path, offsetAtMark: cursor.newOffset };
+  }
   const cliId = lastInitConfig?.cliId;
   const spec = bridgeSpecFor(cliId);
   const sessionIdAtMark = codexBridgePendingSessionId
@@ -24381,8 +24427,12 @@ function codexBridgeMarkPendingTurn(
   // submission and recovery ordering unchanged.
   if (structuredBridgeIs('doubao')) codexBridgeIngest();
   const turnId = preferredTurnId ?? `codex-${randomBytes(8).toString('hex')}`;
+  const launch = structuredBridgeIs('cursor') ? cursorHcLaunch : undefined;
+  const opening = launch && launch.phase !== 'bound' && launch.backend === backend
+    && launch.generation === cliSpawnGeneration && launch.turnId === turnId && launch.dispatchAttempt === dispatchAttempt;
+  if (opening && launch.phase === 'retired') return undefined;
   structuredTurnsWithSubmitNotice.delete(turnId);
-  const recoveryCursorAtMark = structuredBridgeRecoveryCursorAtMark();
+  const recoveryCursorAtMark = opening ? undefined : structuredBridgeRecoveryCursorAtMark();
   const requireExactInput = lastInitConfig?.adoptMode === true && structuredBridgeIs('antigravity');
   codexBridgeQueue.mark(
     turnId,
@@ -28489,10 +28539,12 @@ let cursorParkedFollowUpTimer: ReturnType<typeof setTimeout> | undefined;
  *  into it, and on a non-empty composer it would submit something else. */
 function handleCursorStopDelivered(target: SessionBackend, lifetime: number): void {
   const launch = cursorHcLaunch;
-  if (launch?.phase === 'pending' && launch.backend === target && launch.generation === cliSpawnGeneration
-    && launch.turnId && launch.turnId === currentBotmuxTurnId && launch.dispatchAttempt === currentBotmuxDispatchAttempt) {
-    cursorHcLaunch = { ...launch, phase: 'retired' };
-    codexBridgeQueue.dropPendingTurn(launch.turnId, launch.dispatchAttempt);
+  if (launch && launch.phase !== 'bound' && launch.backend === target && launch.generation === cliSpawnGeneration
+    && currentBotmuxTurnId) {
+    if (launch.phase === 'pending' && launch.turnId === currentBotmuxTurnId && launch.dispatchAttempt === currentBotmuxDispatchAttempt) {
+      cursorHcLaunch = { ...launch, phase: 'retired' };
+    }
+    codexBridgeQueue.dropPendingTurn(currentBotmuxTurnId, currentBotmuxDispatchAttempt);
   }
   if (!backendScreenEvidenceIsAuthoritativeForMutation()) return;
   clearTimeout(cursorParkedFollowUpTimer);
@@ -55539,6 +55591,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // bufferedUnmatched transcript record replayed inside mark() is not
           // overwritten by a later start() call.
           const preArgvTurnId = msg.turnId ?? `codex-${randomBytes(8).toString('hex')}`;
+          if (cursorHcLaunch?.phase === 'pending' && cursorHcLaunch.backend === backend
+            && cursorHcLaunch.generation === cliSpawnGeneration && cursorHcLaunch.turnId === undefined) {
+            cursorHcLaunch.turnId = preArgvTurnId;
+          }
           inputDeliveryEvidence.start(
             { turnId: preArgvTurnId, dispatchAttempt: msg.dispatchAttempt, cliGeneration: cliSpawnGeneration },
             argvEvidenceStartedAtMs,
@@ -55553,9 +55609,6 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // transcript file.
           argvBridgeTurnId = codexBridgeMarkPendingTurn(effectiveInitialPrompt, preArgvTurnId, msg.dispatchAttempt);
           if (argvBridgeTurnId) codexBridgeQueue.confirmPendingTurn(argvBridgeTurnId, undefined, msg.dispatchAttempt);
-          if (argvBridgeTurnId && cursorHcLaunch?.phase === 'pending' && cursorHcLaunch.generation === cliSpawnGeneration) {
-            cursorHcLaunch.turnId = argvBridgeTurnId;
-          }
         }
         // Queue the initial prompt for flushPending (pure decision, unit-tested):
         //  - paste (no engine): normal queue.

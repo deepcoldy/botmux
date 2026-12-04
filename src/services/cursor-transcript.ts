@@ -91,12 +91,16 @@ export interface CursorTranscriptIdentity {
   inode: number;
 }
 
+export interface CursorAllocatedTranscript extends CursorTranscriptIdentity {
+  openingEnd: number;
+}
+
 export function confirmCursorAllocatedTranscript(input: {
   chatId: string;
   workingDir: string;
   openingInput: string;
   projectsRoot?: string;
-}): CursorTranscriptIdentity | undefined {
+}): CursorAllocatedTranscript | undefined {
   if (!ALLOCATED_CHAT_ID_RE.test(input.chatId)) return undefined;
   const expected = input.openingInput.replace(/\n{3,}/g, '\n\n').trim();
   if (!expected) return undefined;
@@ -117,7 +121,7 @@ export function confirmCursorAllocatedTranscript(input: {
       if (first?.kind !== 'user' || first.text !== expected) return undefined;
       const current = lstatSync(path);
       if (current.dev === stat.dev && current.ino === stat.ino && realpathSync(path) === path) {
-        return { path, device: stat.dev, inode: stat.ino };
+        return { path, device: stat.dev, inode: stat.ino, openingEnd: newline + 1 };
       }
     } finally {
       closeSync(fd);
@@ -588,7 +592,7 @@ function openRegularFile(path: string, identity?: CursorTranscriptIdentity): { f
 export function drainCursorTranscript(
   path: string,
   fromOffset: number,
-  opts: { adoptMode?: boolean; identity?: CursorTranscriptIdentity } = {},
+  opts: { adoptMode?: boolean; identity?: CursorTranscriptIdentity; completeLinesOnly?: boolean } = {},
 ): CursorDrainResult {
   // Adopt sessions preserve the sentinel as ordinary content (see
   // stripCursorReasoningLeak); the adapter spec and the adopt attach preamble
@@ -608,6 +612,7 @@ export function drainCursorTranscript(
   let data: Buffer;
   try {
     if (file.size <= fromOffset) return unchanged;
+    if (opts.completeLinesOnly && file.size - fromOffset > CURSOR_OPENING_ROW_MAX_BYTES) return unchanged;
     // A short read (the mirror shrank after fstat) yields only the bytes that
     // exist. Read errors propagate.
     const buf = Buffer.alloc(file.size - fromOffset);
@@ -628,7 +633,7 @@ export function drainCursorTranscript(
   // is consumed now, a complete footer tail joins the footer run, and an
   // unparseable tail is still being written: it stays pending (never
   // committed), so it does not end the run either.
-  if (scan.tail.length > 0) {
+  if (scan.tail.length > 0 && !opts.completeLinesOnly) {
     const obj = parseJsonBytes(scan.tail);
     if (obj === PARSE_FAILED) {
       pendingTail = scan.tail.toString('utf8');
@@ -646,6 +651,18 @@ export function drainCursorTranscript(
     pendingTail = '';
   }
   return { events, newOffset, pendingTail };
+}
+
+export function cursorAllocatedFollowUpOffset(
+  identity: CursorAllocatedTranscript,
+  offsetAtMark: number,
+  matches: (text: string) => boolean,
+): number | undefined {
+  const start = Math.max(identity.openingEnd, offsetAtMark);
+  const result = drainCursorTranscript(identity.path, start, { identity, completeLinesOnly: true });
+  const [user, other] = result.events.filter(event => event.kind === 'user');
+  if (!user || other || !matches(user.text)) return undefined;
+  return Number(user.uuid.slice(identity.path.length + 1));
 }
 
 const BASELINE_PROBE_BYTES = 64 * 1024;
@@ -676,12 +693,12 @@ const BASELINE_PROBE_BYTES = 64 * 1024;
  *  shift the result. A non-regular file (FIFO, directory) is opened without
  *  blocking and reported as empty. Returns undefined when the file is
  *  missing/unreadable so the caller keeps its existing degrade path. */
-export function baselineCursorTranscript(path: string, opts: { skipTail?: boolean } = {}): JsonlCursor | undefined {
+export function baselineCursorTranscript(path: string, opts: { skipTail?: boolean; identity?: CursorTranscriptIdentity } = {}): JsonlCursor | undefined {
   let file: { fd: number; size: number } | null;
-  try { file = openRegularFile(path); } catch { return undefined; }
+  try { file = openRegularFile(path, opts.identity); } catch { return undefined; }
   // FIFO / directory / device: no transcript content — the same answer the
   // stat-size baselines give for it (size 0), without blocking in open(2).
-  if (!file) return { newOffset: 0, pendingTail: '' };
+  if (!file) return opts.identity ? undefined : { newOffset: 0, pendingTail: '' };
   const { fd, size } = file;
   try {
     if (size === 0) return { newOffset: 0, pendingTail: '' };
@@ -704,8 +721,10 @@ export function baselineCursorTranscript(path: string, opts: { skipTail?: boolea
     if (scan.tail.length === 0) return { newOffset: footerRunStart ?? tailStart, pendingTail: '' };
 
     const obj = parseJsonBytes(scan.tail);
+    const prefixLength = opts.identity && scan.tail.length >= 8
+      ? Math.min(scan.tail.length, STATUS_FOOTER_PREFIX.length) : STATUS_FOOTER_PREFIX.length;
     const tailIsFooter = obj === PARSE_FAILED
-      ? scan.tail.subarray(0, STATUS_FOOTER_PREFIX.length).equals(STATUS_FOOTER_PREFIX)
+      ? scan.tail.subarray(0, prefixLength).equals(STATUS_FOOTER_PREFIX.subarray(0, prefixLength))
       : isStatusFooterObject(obj);
     if (tailIsFooter) return { newOffset: footerRunStart ?? tailStart, pendingTail: '' };
     // Non-footer tail: history (see the doc comment for the three cases).
