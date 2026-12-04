@@ -102,6 +102,33 @@ function parseArray(raw: unknown): unknown[] | null {
   }
 }
 
+/** 取 Claude/Cursor/Coco 方言的 content blocks。CoCo 的 events.jsonl 比
+ *  Claude 多包一层 envelope：真实结构是 `entry.message.message.content`
+ *  （见 src/services/coco-transcript.ts parseCocoBridgeEvent 与
+ *  test/coco-transcript.test.ts 夹具）；只读 `entry.message.content`
+ *  会让 CoCo 的 todo_write 永远解析为 null。 */
+function claudeContentBlocks(entry: any): any[] | null {
+  const outer = entry?.message;
+  if (Array.isArray(outer?.content)) return outer.content;
+  const inner = outer?.message;
+  if (inner && typeof inner === 'object' && Array.isArray(inner.content)) return inner.content;
+  return null;
+}
+
+/** Cursor 每轮末尾追加的 role-less 状态 footer：`{"type":"turn_ended",...}`。
+ *  下一轮会截掉该 footer 并从它的旧字节起点重写新记录（契约见
+ *  src/services/cursor-transcript.ts 头部与 scanCursorWindow），
+ *  所以 TODO 增量缓存的提交前沿不能越过 trailing footer。 */
+function isCursorTurnEndedFooter(line: string): boolean {
+  if (!line.includes('"turn_ended"')) return false;
+  try {
+    const parsed = JSON.parse(line);
+    return !!parsed && typeof parsed === 'object' && (parsed as { type?: unknown }).type === 'turn_ended';
+  } catch {
+    return false;
+  }
+}
+
 /** 从单条已解析的 transcript 记录里取 todo 快照；不是 todo 记录返回 null。
  *  Claude / Cursor / Coco：assistant 消息里 name==='TodoWrite' / 'todo_write' 的 tool_use，input.todos[]。
  *  Codex / TraeX：response_item 里 payload.type==='function_call' 且 name==='update_plan'，arguments.plan[]。
@@ -110,8 +137,8 @@ export function todoSnapshotFromEntry(entry: any, kind: TodoDialect): OpenTodos 
   if (!entry || typeof entry !== 'object') return null;
 
   if (kind === 'claude') {
-    const content = entry?.message?.content;
-    if (!Array.isArray(content)) return null;
+    const content = claudeContentBlocks(entry);
+    if (!content) return null;
     let latest: OpenTodos | null = null;
     for (const block of content) {
       if (block?.type !== 'tool_use') continue;
@@ -202,8 +229,8 @@ export function parseOpenTodos(entries: any[], kind: TodoDialect): OpenTodos | n
 
 // ── Claude Code 内建 Task* 工具（本 botmux 环境）的增量重放 ────────────────────
 function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): void {
-  const content = entry?.message?.content;
-  if (!Array.isArray(content)) return;
+  const content = claudeContentBlocks(entry);
+  if (!content) return;
   for (const block of content) {
     if (block?.type === 'tool_use') {
       const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
@@ -305,8 +332,15 @@ export function todoKindForCli(cliId: CliId | 'unknown' | undefined): TodoDialec
   }
 }
 
-/** 直接按已知文件路径 + 方言增量读取 OpenTodos（供子会话 transcript 复用同一游标缓存）。 */
-export function readOpenTodosFromPath(path: string, kind: TodoDialect): OpenTodos | null {
+/** 直接按已知文件路径 + 方言增量读取 OpenTodos（供子会话 transcript 复用同一游标缓存）。
+ *  `cursorFooter` 仅 Cursor 主会话使用：Cursor 下一轮会截掉并重写末尾
+ *  turn_ended footer，缓存 offset 必须钳在 trailing footer 起点，否则重写后
+ *  旧 offset 落在新行中间，增量折叠永久漏掉新快照。 */
+export function readOpenTodosFromPath(
+  path: string,
+  kind: TodoDialect,
+  opts: { cursorFooter?: boolean } = {},
+): OpenTodos | null {
   let st: Stats | null = null;
   try {
     st = statSync(path);
@@ -329,10 +363,10 @@ export function readOpenTodosFromPath(path: string, kind: TodoDialect): OpenTodo
 
   if (sameFile && st.size >= cached!.offset) {
     if (st.size === cached!.offset) return cached!.todos;
-    return readIncremental(path, st, cached!);
+    return readIncremental(path, st, cached!, opts);
   }
 
-  return readCold(path, st, kind);
+  return readCold(path, st, kind, opts);
 }
 
 export function readSessionOpenTodos(q: {
@@ -362,33 +396,55 @@ export function readSessionOpenTodos(q: {
           : null;
   if (resolvedKind !== kind) return null;
 
-  return readOpenTodosFromPath(resolved.path, kind);
+  return readOpenTodosFromPath(resolved.path, kind, { cursorFooter: resolved.kind === 'cursor' });
 }
 
-function readIncremental(path: string, st: Stats, cached: TodoCacheEntry): OpenTodos | null {
+function readIncremental(
+  path: string,
+  st: Stats,
+  cached: TodoCacheEntry,
+  opts: { cursorFooter?: boolean } = {},
+): OpenTodos | null {
   let scanError = false;
+  let lastLineStart = cached.offset;
+  let lastLineIsFooter = false;
   const cursor = scanJsonlFromOffset(path, cached.offset, {
     endOffset: st.size,
-    onLine: (line) => foldJsonLine(cached.fold, line),
+    onLine: (line, lineStart) => {
+      foldJsonLine(cached.fold, line);
+      lastLineStart = lineStart;
+      lastLineIsFooter = isCursorTurnEndedFooter(line);
+    },
     onError: () => { scanError = true; },
   });
   if (!cursor || scanError) {
     todoFileCache.delete(path);
-    return readCold(path, st, cached.fold.kind);
+    return readCold(path, st, cached.fold.kind, opts);
   }
   cached.dev = st.dev;
   cached.ino = st.ino;
-  cached.offset = cursor.newOffset;
+  cached.offset = opts.cursorFooter && lastLineIsFooter ? lastLineStart : cursor.newOffset;
   cached.todos = finalizeTodoFold(cached.fold);
   return cached.todos;
 }
 
-function readCold(path: string, st: Stats, kind: TodoDialect): OpenTodos | null {
+function readCold(
+  path: string,
+  st: Stats,
+  kind: TodoDialect,
+  opts: { cursorFooter?: boolean } = {},
+): OpenTodos | null {
   const fold = newTodoFoldState(kind);
   let scanError = false;
+  let lastLineStart = 0;
+  let lastLineIsFooter = false;
   const cursor = scanJsonlFromOffset(path, 0, {
     endOffset: st.size,
-    onLine: (line) => foldJsonLine(fold, line),
+    onLine: (line, lineStart) => {
+      foldJsonLine(fold, line);
+      lastLineStart = lineStart;
+      lastLineIsFooter = isCursorTurnEndedFooter(line);
+    },
     onError: () => { scanError = true; },
   });
   if (!cursor || scanError) {
@@ -400,7 +456,8 @@ function readCold(path: string, st: Stats, kind: TodoDialect): OpenTodos | null 
     const oldest = todoFileCache.keys().next().value;
     if (oldest !== undefined) todoFileCache.delete(oldest);
   }
-  todoFileCache.set(path, { dev: st.dev, ino: st.ino, offset: cursor.newOffset, fold, todos });
+  const offset = opts.cursorFooter && lastLineIsFooter ? lastLineStart : cursor.newOffset;
+  todoFileCache.set(path, { dev: st.dev, ino: st.ino, offset, fold, todos });
   return todos;
 }
 

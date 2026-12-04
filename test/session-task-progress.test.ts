@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { __resetTodoStateCacheForTest, parseOpenTodos } from "../src/services/todo-state.js";
@@ -74,6 +74,38 @@ describe("todo-state Antigravity & Cursor dialects", () => {
         { status: "pending", text: "第三步" },
       ],
     });
+  });
+
+  it("parses CoCo todo_write records behind the real double envelope (entry.message.message.content)", () => {
+    // CoCo's events.jsonl wraps the Claude-shaped message one level deeper
+    // than Claude/Cursor (see src/services/coco-transcript.ts
+    // parseCocoBridgeEvent and test/coco-transcript.test.ts fixtures).
+    const cocoEntry = {
+      id: "coco-evt-1",
+      created_at: "2026-04-30T02:33:13.000+08:00",
+      message: {
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "coco_todo_1",
+              name: "todo_write",
+              input: {
+                todos: [
+                  { content: "CoCo 第一步", status: "completed" },
+                  { content: "CoCo 第二步", status: "in_progress" },
+                  { content: "CoCo 第三步", status: "pending" },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    };
+    const parsed = parseOpenTodos([cocoEntry], "claude");
+    expect(parsed).toMatchObject({ total: 3, done: 1, remaining: 2, hasInProgress: true });
+    expect(parsed?.items.map(i => i.text)).toEqual(["CoCo 第一步", "CoCo 第二步", "CoCo 第三步"]);
   });
 });
 
@@ -238,6 +270,56 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(parseNativeSubagents(entries, "antigravity")).toEqual([
       { kind: "subagent", id: conv1, title: "Codebase Researcher", assignee: "research", state: "done" },
       { kind: "subagent", id: conv2, title: "Test Runner", assignee: "self", state: "closed" },
+    ]);
+  });
+
+  it("keeps an async-launched Claude Agent running until its task-notification settles it (real fixture time points)", () => {
+    // Real transcript fixture: test/fixtures/claude-background-tasks/before-clear.jsonl
+    // record 4 is the Agent tool_result with toolUseResult
+    // { isAsync: true, status: 'async_launched', agentId } — dispatch ack only;
+    // records 16/18 carry the <task-notification> with <tool-use-id> and
+    // <status>completed</status> when the agent actually finishes.
+    const raw = readFileSync(
+      new URL("./fixtures/claude-background-tasks/before-clear.jsonl", import.meta.url),
+      "utf8",
+    );
+    const entries = raw.split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as any);
+    const agentToolUseId = "toolu_012vZJZUqHW5g3d9WTuC8gNf";
+
+    // Time point 1: fold only through the async_launched tool_result (records 1-4).
+    const atLaunch = parseNativeSubagents(entries.slice(0, 4), "claude");
+    const launched = atLaunch.find(child => child.id === agentToolUseId);
+    expect(launched).toBeDefined();
+    expect(launched?.state).toBe("running");
+
+    // Time point 2: fold the whole fixture, including the enqueue queue-operation
+    // and the turnOrigin=task_notification user record with the completion XML.
+    const settled = parseNativeSubagents(entries, "claude");
+    const finished = settled.find(child => child.id === agentToolUseId);
+    expect(finished).toBeDefined();
+    expect(finished?.state).toBe("done");
+  });
+
+  it("marks a synchronously-returned Claude Task tool_result done (no async marker)", () => {
+    // Guard against over-correction: the existing sync lifecycle must keep working.
+    const entries = [
+      {
+        message: {
+          content: [
+            { type: "tool_use", id: "tu_sync", name: "Task", input: { description: "同步子任务" } },
+          ],
+        },
+      },
+      {
+        message: {
+          content: [
+            { type: "tool_result", tool_use_id: "tu_sync", content: "final result" },
+          ],
+        },
+      },
+    ];
+    expect(parseNativeSubagents(entries, "claude")).toEqual([
+      { kind: "subagent", id: "tu_sync", title: "同步子任务", state: "done" },
     ]);
   });
 

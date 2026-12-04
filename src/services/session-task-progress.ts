@@ -121,6 +121,60 @@ function decodeMaybeJson(value: unknown): unknown {
   }
 }
 
+const TASK_NOTIFICATION_TOOL_USE_RE = /<tool-use-id>\s*([^<]+?)\s*<\/tool-use-id>/;
+const TASK_NOTIFICATION_STATUS_RE = /<status>\s*([^<]+?)\s*<\/status>/;
+
+/** 从一条 Claude transcript 记录取出 `<task-notification>` 文本。后台任务完成
+ *  通知有两种落点：`queue-operation` 记录的顶层字符串 `content`（enqueue），
+ *  以及 `turnOrigin: 'task_notification'` 的 user 记录，其 `message.content`
+ *  是整段 XML 字符串（真实夹具 test/fixtures/claude-background-tasks/）。 */
+function extractClaudeTaskNotification(entry: any): string | null {
+  const candidates: unknown[] = [entry?.content, entry?.message?.content];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.includes('<task-notification>')) return candidate;
+  }
+  return null;
+}
+
+/** 用 task-notification 里的 tool-use-id/status 结算对应的 Task/Agent 子代理。
+ *  通知里的 tool-use-id 与派发时 tool_use 块的 id 一致（折叠器以此为 key）。 */
+function settleClaudeTaskNotification(state: NativeSubagentFoldState, text: string): void {
+  const toolUseId = TASK_NOTIFICATION_TOOL_USE_RE.exec(text)?.[1]?.trim();
+  if (!toolUseId) return;
+  const item = state.items.get(toolUseId);
+  if (!item) return;
+  const status = TASK_NOTIFICATION_STATUS_RE.exec(text)?.[1]?.trim().toLowerCase() ?? '';
+  if (status === 'completed' || status === 'success' || status === 'done') {
+    item.state = 'done';
+  } else if (status === 'failed' || status === 'error' || status === 'errored') {
+    item.state = 'failed';
+  } else if (status === 'killed' || status === 'stopped' || status === 'aborted' || status === 'closed') {
+    item.state = 'closed';
+  }
+}
+
+/** 识别异步后台 Agent 的派发确认结果。真实形态是记录顶层
+ *  `toolUseResult: { isAsync: true, status: 'async_launched', agentId }`
+ *  （见 claude-background-tasks/before-clear.jsonl 第 4 条）；部分版本把
+ *  说明放在 tool_result 文本里（"Async agent launched successfully"）。
+ *  这只是派发成功，子代理仍在运行，不能据此记 done。 */
+function isAsyncAgentLaunchResult(entry: any, block: any): boolean {
+  const toolUseResult = entry?.toolUseResult;
+  if (toolUseResult && typeof toolUseResult === 'object') {
+    if ((toolUseResult as { isAsync?: unknown }).isAsync === true
+      || (toolUseResult as { status?: unknown }).status === 'async_launched') {
+      return true;
+    }
+  }
+  const blockContent = block?.content;
+  const text = typeof blockContent === 'string'
+    ? blockContent
+    : Array.isArray(blockContent)
+      ? blockContent.map((b: any) => (typeof b?.text === 'string' ? b.text : '')).join('\n')
+      : '';
+  return /async agent launched/i.test(text);
+}
+
 function parseArgsObject(raw: unknown): Record<string, unknown> | null {
   const decoded = decodeMaybeJson(raw);
   return decoded && typeof decoded === 'object' && !Array.isArray(decoded)
@@ -155,6 +209,11 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
   if (!entry || typeof entry !== 'object') return;
 
   if (state.kind === 'claude') {
+    // 先结算后台任务完成通知（queue-operation / task_notification user 记录
+    // 的字符串 XML）；它与下面的 content blocks 互斥或共存都安全（幂等）。
+    const notification = extractClaudeTaskNotification(entry);
+    if (notification) settleClaudeTaskNotification(state, notification);
+
     const content = entry?.message?.content;
     if (!Array.isArray(content)) return;
     for (const block of content) {
@@ -171,6 +230,12 @@ function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
         const id = typeof block.tool_use_id === 'string' ? block.tool_use_id.trim() : '';
         const existing = id ? state.items.get(id) : undefined;
         if (!existing) continue;
+        // 异步后台 Agent 的首个 tool_result 是 async_launched 派发确认，
+        // 保持 running，等 <task-notification> 结算；同步 tool_result 才直接完成。
+        if (isAsyncAgentLaunchResult(entry, block)) {
+          existing.state = 'running';
+          continue;
+        }
         existing.state = block.is_error === true ? 'failed' : 'done';
       }
     }
