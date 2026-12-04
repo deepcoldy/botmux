@@ -848,4 +848,86 @@ describe('cross-consumer half-persisted nudge keeps downstream turn state open (
       expect((tracker as unknown as { promptSeq: number }).promptSeq).toBe(1);
     }
   });
+
+  it('claudeInterruptedWork does not reopen after an authoritative turn_duration for a late nudge; an orphan tail nudge stays open', () => {
+    for (const isMeta of [false, true]) {
+      const events = [
+        mkUser('u1', '回合已被 turn_duration 收尾后的迟到 nudge', ts(0.5)),
+        mkEmptyEndTurnAssistant('a_empty', 'u1', ts(10)),
+        mkTurnDuration('td1', 'a_empty', ts(10.5)),
+        mkNudge('n_late', 'td1', ts(11), { isMeta }),
+      ];
+      // The authoritative duration closes the turn; a late/replayed nudge after
+      // it must not fabricate interrupted work.
+      const work = claudeInterruptedWork(events, T0_MS + 120_000);
+      expect(work.turnOpen).toBe(false);
+    }
+    // A tail-truncated scan that only sees the orphan nudge (no duration or
+    // terminal in the window) conservatively reads the turn as open.
+    const orphan = claudeInterruptedWork([mkNudge('n_orphan', 'a_missing', ts(5))], T0_MS + 120_000);
+    expect(orphan.turnOpen).toBe(true);
+  });
+
+  it('BackgroundTaskTracker keeps backgroundWait=1 when a late nudge arrives after turn_duration', () => {
+    const agentDispatch = (uuid: string, toolUseId: string): TranscriptEvent => ({
+      type: 'assistant',
+      uuid,
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', id: toolUseId, name: 'Agent', input: { description: 'review', prompt: 'run' } }],
+      },
+    } as TranscriptEvent);
+    const agentLaunchAck = (uuid: string, toolUseId: string, agentId: string): TranscriptEvent => ({
+      type: 'user',
+      uuid,
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          content: `Async agent launched successfully.\nagentId: ${agentId} (internal ID)\nThe agent is working in the background.`,
+        }],
+      },
+    } as TranscriptEvent);
+    for (const isMeta of [false, true]) {
+      const tracker = new BackgroundTaskTracker();
+      tracker.observe(mkUser('u1', '后台 Agent 回合已收尾后的迟到 nudge', ts(0.5)));
+      tracker.observe(agentDispatch('a_dispatch', 'tu-agent'));
+      tracker.observe(agentLaunchAck('ack', 'tu-agent', 'agent-bg-1'));
+      tracker.observe(mkEmptyEndTurnAssistant('a_empty', 'ack', ts(10)));
+      tracker.observe(mkTurnDuration('td1', 'a_empty', ts(10.5)));
+      expect(tracker.pending()).toBe(1);
+      expect(tracker.backgroundWait()).toBe(1);
+      tracker.observe(mkNudge('n_late', 'td1', ts(11), { isMeta }));
+      // The duration-closed main turn must stay ended: the background-wait
+      // indicator remains and the live agent is still tracked.
+      expect(tracker.pending()).toBe(1);
+      expect(tracker.backgroundWait()).toBe(1);
+      expect((tracker as unknown as { promptSeq: number }).promptSeq).toBe(1);
+    }
+  });
+
+  it('BackgroundTurnAuthorityHold stays IDLE when a late nudge arrives after turn_duration', () => {
+    for (const isMeta of [false, true]) {
+      const hold = new BackgroundTurnAuthorityHold();
+      const pairer = new LegacyAgentAckPairer();
+      hold.onForegroundTurnStarted({
+        turnId: 'om_r3_late',
+        caller: { senderType: 'user', requestUserOpenId: 'ou_fixture', requestLarkAppId: 'app_fixture' },
+      });
+      applyClaudeTranscriptEventToAuthorityHold(hold, mkEmptyEndTurnAssistant('a_empty', 'u1', ts(10)), pairer, T0_MS + 10_000);
+      applyClaudeTranscriptEventToAuthorityHold(hold, mkTurnDuration('td1', 'a_empty', ts(10.5)), pairer, T0_MS + 10_500);
+      expect(hold.phase()).toBe('IDLE');
+      const transition = applyClaudeTranscriptEventToAuthorityHold(
+        hold,
+        mkNudge('n_late', 'td1', ts(11), { isMeta }),
+        pairer,
+        T0_MS + 11_000,
+      );
+      expect(transition.action).toBe('none');
+      expect(hold.phase()).toBe('IDLE');
+    }
+  });
 });

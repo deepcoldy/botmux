@@ -1244,21 +1244,33 @@ export class BackgroundTaskTracker {
   /** Launches stamped earlier than this belong to a CLI process that is gone. */
   private liveSinceMs = 0;
   private mainTurnOpen = false;
+  /** Authoritative turn boundary (turn_duration / interrupt / worker final)
+   *  seen for the current segment. The provisional assistant end_turn does
+   *  not set it, so the empty-output nudge can still reopen the main turn in
+   *  the nudge-only window; a late nudge after a duration must not. */
+  private mainTurnAuthoritativelyClosed = false;
 
   observe(ev: TranscriptEvent): void {
     if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       this.mainTurnOpen = false;
+      this.mainTurnAuthoritativelyClosed = true;
       return;
     }
-    if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)
-      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)
-      // Empty-output auto-continuation nudge keeps the main turn open for the
-      // background-wait card even in the nudge-only half-persisted window.
-      || isClaudeEmptyOutputContinuationEvent(ev)) {
+    if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)) {
       this.mainTurnOpen = true;
+      this.mainTurnAuthoritativelyClosed = false;
+    } else if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      this.mainTurnOpen = true;
+    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
+      // Reopen only from a provisional end_turn. After an authoritative
+      // turn_duration a late nudge is replayed/late and must not clear
+      // backgroundWait; a tail orphan with no boundary in window keeps the
+      // flag false and stays open.
+      if (!this.mainTurnAuthoritativelyClosed) this.mainTurnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       this.mainTurnOpen = false;
+      if (isClaudeTurnDurationEvent(ev)) this.mainTurnAuthoritativelyClosed = true;
     } else if (hasTranscriptRole(ev, 'assistant')) {
       this.mainTurnOpen = true;
     }
@@ -1382,6 +1394,7 @@ export class BackgroundTaskTracker {
    *  transcript: input the worker is submitting, or another CLI's turn records. */
   noteMainTurn(open: boolean): void {
     this.mainTurnOpen = open;
+    this.mainTurnAuthoritativelyClosed = !open;
   }
 
   /** Background tasks still running after the main turn has ended; 0 while
@@ -1410,6 +1423,7 @@ export class BackgroundTaskTracker {
     this.promptSeq = 0;
     this.liveSinceMs = liveSinceMs;
     this.mainTurnOpen = false;
+    this.mainTurnAuthoritativelyClosed = false;
   }
 }
 
