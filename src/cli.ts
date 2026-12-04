@@ -23726,6 +23726,7 @@ if (process.env.BOTMUX_WORKFLOW === '1') {
     // branch's plugin lookup can never match it.
     '__turn-idle-v2',
     '__cursor-usage-v1', // local, session-scoped usage callback; no messaging
+    '__cursor-session-v1', // local, session-scoped chat identity; no messaging
     // Claude StopFailure hook client: forwards the failed turn's error type to
     // this session's worker. Local and session-scoped like `session-ready`; the
     // worker decides whether the turn still needs a terminal.
@@ -25231,6 +25232,11 @@ switch (command) {
   case '__cursor-usage-v1': {
     const { runCursorUsageHook } = await import('./services/cursor-usage-hook.js');
     await runCursorUsageHook();
+    break;
+  }
+  case '__cursor-session-v1': {
+    const { runCursorSessionHook } = await import('./services/cursor-usage-hook.js');
+    await runCursorSessionHook();
     break;
   }
   case 'statusline': {

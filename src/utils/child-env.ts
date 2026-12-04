@@ -693,6 +693,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // session's identity file.
   'BOTMUX_AIDEN_CODEX_SHELL_CONFIG_FILE',
   'SESSION_DATA_DIR',
+  'BOTMUX_CURSOR_LAUNCH_ID',
   // Inert marker that this session's SESSION_DATA_DIR is a core-only service's
   // dedicated store (pinCoreOnlyServiceDataDir). Must travel with it into panes:
   // BOTMUX_CORE_ONLY itself never reaches one, and a fleet started from such a
@@ -922,6 +923,7 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   'TRAEX_CODE_MODE_HOST_PATH',
   // Turn/session routing identity (worker-injected per pane/turn).
   'BOTMUX_SESSION_ID',
+  'BOTMUX_CURSOR_LAUNCH_ID',
   'BOTMUX_CHAT_ID',
   'BOTMUX_CHAT_TYPE',
   'BOTMUX_ROOT_MESSAGE_ID',

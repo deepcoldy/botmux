@@ -251,3 +251,10 @@ export function cursorUsageHookCommand(platform: NodeJS.Platform = process.platf
     ? `if defined BOTMUX_SESSION_ID if defined SESSION_DATA_DIR ${command}`
     : `[ -z "$BOTMUX_SESSION_ID" ] || [ -z "$SESSION_DATA_DIR" ] || ${command}`;
 }
+
+export function cursorSessionHookCommand(platform: NodeJS.Platform = process.platform): string {
+  const command = renderShellCommand(undefined, '__cursor-session-v1');
+  return platform === 'win32'
+    ? `if defined BOTMUX_CURSOR_LAUNCH_ID ${command}`
+    : `[ -z "$BOTMUX_CURSOR_LAUNCH_ID" ] || ${command}`;
+}

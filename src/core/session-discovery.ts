@@ -330,6 +330,12 @@ function hasCursorAgentLocalExecutableArgv(comm: string, argv: string[]): boolea
   return processExecutableArgvSlots(comm, argv).some(isCursorAgentLocalExecutable);
 }
 
+export function isCursorProcess(comm: string | undefined, argv: string[]): boolean {
+  if (!comm || isElectronHelperProcessArgv(argv)) return false;
+  return cliIdForComm(comm, 'cursor') === 'cursor'
+    || processExecutableArgvSlots(comm, argv).some(arg => cliIdForComm(executableBasename(arg), 'cursor') === 'cursor');
+}
+
 export function cliIdForComm(
   comm: string,
   filterCliId?: CliId,
@@ -886,9 +892,8 @@ function findLaunchedCliPidWithUnknownState(
       const comm = commOf(pid);
       const cursorArgv = targetCliId === 'cursor' && comm ? cmdlineOf(pid) : undefined;
       const matchesByComm = !!comm && cliIdForComm(comm, targetCliId, filterExecutable) === targetCliId;
-      const matchesCursorLocalArgv = targetCliId === 'cursor' && comm === 'MainThread'
-        && cursorArgv !== undefined && hasCursorAgentLocalExecutableArgv(comm, cursorArgv);
-      if (comm && (matchesByComm || matchesCursorLocalArgv)
+      const matchesCursorArgv = targetCliId === 'cursor' && cursorArgv !== undefined && isCursorProcess(comm, cursorArgv);
+      if (comm && (matchesByComm || matchesCursorArgv)
         && !(cursorArgv && isElectronHelperProcessArgv(cursorArgv))) {
         if (targetCliId === 'codex'
           && (isZombie(pid) || isNonInteractiveCodexArgv(cmdlineOf(pid)))) continue;

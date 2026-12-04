@@ -186,7 +186,7 @@ import { IDLE_AUTO_COMPACT_MAX_ATTEMPTS, IDLE_AUTO_COMPACT_TURN_PREFIX, clearIdl
 import { parseUnattendedInputRefusal } from './unattended-input-refusal.js';
 import { getCardFooterExtensionSegments } from '../services/card-footer-extension.js';
 import { cleanupTraexAskHooks, installHook } from '../adapters/hook-installer.js';
-import { cursorUsageHookCommand, hookCommandFor } from '../adapters/hook-command.js';
+import { cursorSessionHookCommand, cursorUsageHookCommand, hookCommandFor } from '../adapters/hook-command.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mayRestoreWriteAdmission } from '../adapters/backend/destroy-result.js';
 import { config } from '../config.js';
@@ -10799,7 +10799,7 @@ const skillsInstalledCliIds = new Set<string>();
 export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: CliAdapterOptions): void {
   const adapter = createCliAdapterSync(cliId, cliPathOverride, opts);
   if (cliId === 'cursor') {
-    try { installCursorUsageHook(join(homedir(), '.cursor', 'hooks.json'), cursorUsageHookCommand()); }
+    try { installCursorUsageHook(join(homedir(), '.cursor', 'hooks.json'), cursorUsageHookCommand(), cursorSessionHookCommand()); }
     catch (err) { logger.warn(`[cursor] usage hook install failed: ${String(err)}`); }
   }
   // Hooks land in the adapter's data root, so each config profile is its own

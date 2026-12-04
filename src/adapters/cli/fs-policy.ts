@@ -129,6 +129,8 @@ export interface FsPolicyContext {
    *  session's markers. Optional: when absent, no turn-sends grant is emitted
    *  (a non-session policy has no marker to write). */
   sessionId?: string;
+  /** A managed Cursor launch can write only its own pre-created hook journal. */
+  cursorSessionJournal?: boolean;
   /** This bot's BOT_HOME (`<botmuxHome>/bots/<appId>`) — always readWrite.
    *  个人助理模式下 worker 传的是 owner 的 USER_HOME（`<BOT_HOME>/users/<open_id>`）：
    *  真正的 BOT_HOME 留在 botmux 根的 deny 里，别的 owner 的目录与 bot 级 claude/
@@ -1317,6 +1319,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   if (ctx.sessionId) push([`${sd}/ready-signal/${ctx.sessionId}.log`], 'readWrite', 'internal');
   // Cursor stop hook appends only its own usage journal (no sibling writes).
   if (ctx.sessionId) push([`${sd}/cursor-usage/${ctx.sessionId}.jsonl`], 'readWrite', 'internal');
+  if (ctx.cursorSessionJournal && ctx.sessionId) push([`${sd}/cursor-session/${ctx.sessionId}.jsonl`], 'readWrite', 'internal');
   // statusline: `botmux statusline` (Claude's statusLine.command, run INSIDE the
   // sandbox) atomically writes `statusline/<sessionId>/latest.json`. Atomic
   // write = tmp + rename in the parent dir, so a single-file grant (as for
@@ -1551,6 +1554,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ], 'readOnly', 'internal');
     if (ctx.sessionId) push([`${ctx.sessionDataDir}/turn-sends/${ctx.sessionId}.jsonl`], 'readWrite', 'internal');
     if (ctx.sessionId) push([`${ctx.sessionDataDir}/cursor-usage/${ctx.sessionId}.jsonl`], 'readWrite', 'internal');
+    if (ctx.cursorSessionJournal && ctx.sessionId) push([`${ctx.sessionDataDir}/cursor-session/${ctx.sessionId}.jsonl`], 'readWrite', 'internal');
     // statusline snapshot dir (see the larkTransport branch for why a dir, not a file).
     if (ctx.sessionId) push([`${ctx.sessionDataDir}/statusline/${ctx.sessionId}`], 'readWrite', 'internal');
     // Own turn-send-ledger session dir (see the larkTransport branch).

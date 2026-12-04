@@ -82,12 +82,17 @@ describe('observeCursorCliSessionId behind botmux launch layers', () => {
     const { observe, scheduler, persistCliSessionId } = harness({ procs: scopedCursorTree(), backend });
 
     observe(PANE);
-    scheduler.runNext(); // the scope payload is not resolved yet
-    expect(persistCliSessionId).not.toHaveBeenCalled();
+    // The Cursor argv identity match resolves the real leaf below the
+    // session-scope sh on the first probe even while comm is MainThread and
+    // argv[0] is the versioned `cursor-agent` binary (the live 2026.11 shape),
+    // so the chat is bound before the cliPid rewire.
+    scheduler.runNext();
+    expect(persistCliSessionId).toHaveBeenCalledWith(CHAT);
     backend.cliPid = CURSOR; // what applyResolvedCliPid does for the session-scope layer
     scheduler.runAll();
 
-    expect(persistCliSessionId).toHaveBeenCalledWith(CHAT);
+    // The cliPid rewire must not publish the same chat a second time.
+    expect(persistCliSessionId).toHaveBeenCalledTimes(1);
   });
 
   it('keeps polling on a backend whose getChildPid aliases the rewired cliPid (Herdr/ZMX shape)', () => {
@@ -163,13 +168,19 @@ describe('observeCursorCliSessionId behind botmux launch layers', () => {
   });
 
   it('stops once a later spawn supersedes this one', () => {
+    const procs = scopedCursorTree();
+    // No chat is visible on the first probe, so the old spawn's tick is still
+    // pending when the generation bumps.
+    delete procs[CURSOR]!.chatId;
     const backend: { getChildPid: () => number; cliPid?: number } = { getChildPid: () => PANE };
-    const { observe, scheduler, persistCliSessionId, scope } = harness({ procs: scopedCursorTree(), backend });
+    const { observe, scheduler, persistCliSessionId, scope } = harness({ procs, backend });
 
     observe(PANE);
     scheduler.runNext();
+    expect(persistCliSessionId).not.toHaveBeenCalled();
     scope.cliSpawnGeneration = 2;
     backend.cliPid = CURSOR;
+    procs[CURSOR]!.chatId = CHAT;
     scheduler.runAll();
 
     expect(persistCliSessionId).not.toHaveBeenCalled();

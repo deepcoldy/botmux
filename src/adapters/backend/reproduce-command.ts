@@ -95,7 +95,9 @@ export function buildReproduceCommand(input: ReproduceCommandInput): string | nu
   if (!input.bin) return null;
 
   const assignments: string[] = [];
-  const removals: string[] = [];
+  // Do not inherit a managed Cursor hook binding from the calling terminal.
+  const removals: string[] = input.env?.BOTMUX_CURSOR_LAUNCH_ID !== undefined
+    || input.injectEnv?.BOTMUX_CURSOR_LAUNCH_ID !== undefined ? ['BOTMUX_CURSOR_LAUNCH_ID'] : [];
   // buildBotmuxEnvAssignments is the single source of truth for WHICH keys are
   // removable (it applies the same session-env lock rule as the panes).
   const tokens = buildBotmuxEnvAssignments(input.env, input.injectEnv, input.unsetEnv, input.gitConfigPairs);
@@ -104,12 +106,17 @@ export function buildReproduceCommand(input: ReproduceCommandInput): string | nu
     if (token === '-u') {
       const key = tokens[i + 1];
       i += 1;
-      if (key) removals.push(key);
+      if (key && !removals.includes(key)) removals.push(key);
       continue;
     }
     const eq = token.indexOf('=');
     if (eq <= 0) continue;
     const key = token.slice(0, eq);
+    // A copied launch must not report a chat ID to the original worker.
+    if (key === 'BOTMUX_CURSOR_LAUNCH_ID') {
+      if (!removals.includes(key)) removals.push(key);
+      continue;
+    }
     // A runtime binding proves the worker-launched process, not a second CLI
     // started by this reproduce command. Keep it in the pane allowlist, but never
     // copy that authority to another process whose SessionStart hook could
