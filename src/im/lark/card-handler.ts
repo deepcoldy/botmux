@@ -1,3 +1,4 @@
+import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { getOncallImprovementRuntime } from '../../services/oncall-improvement/runtime.js';
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
@@ -922,7 +923,7 @@ export async function commitRepoSelection(
             pendingPrompt,
             ds.session.sessionId,
             effectiveCliId,
-            botCfg.cliPathOverride,
+            sessionCliPathOverride(ds.session, botCfg),
             ds.pendingAttachments,
             ds.pendingMentions,
             availableBots,

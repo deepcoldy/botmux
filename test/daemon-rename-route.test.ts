@@ -225,6 +225,7 @@ vi.mock('../src/services/grant-store.js', async () => {
 });
 
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionAnchorId, sessionKey } from '../src/core/types.js';
 import { __testOnly_setCascadeTiming } from '../src/core/cli-idle-wait.js';
@@ -2780,7 +2781,7 @@ describe('/rename production routing — must not pre-create a session (review P
     );
   });
 
-  it('routes a colliding daemon command to the canonical pending owner and closes only the loser', async () => {
+  it('routes a colliding daemon command to the canonical pending owner without creating a loser', async () => {
     const anchor = 'om_pending_owner';
     const incumbent = seedThreadSession(anchor, 'durable owner');
     incumbent.session.codexAppDispatchLedger = [{
@@ -2795,10 +2796,11 @@ describe('/rename production routing — must not pre-create a session (review P
     await handleNewTopic(makeEventData(anchor, '/status'), makeCtx(anchor, anchor));
 
     expect(activeSessions.get(sessionKey(anchor, APP))).toBe(incumbent);
-    expect(mocks.createSession).toHaveBeenCalledTimes(1);
-    const incomingId = mocks.createSession.mock.results[0]!.value.sessionId;
-    expect(mocks.closeSession).toHaveBeenCalledWith(incomingId);
-    expect(mocks.closeSession).not.toHaveBeenCalledWith(incumbent.session.sessionId);
+    // The entry-creation lock makes the incumbent check authoritative before
+    // any session row is built: the colliding command is delivered to the
+    // owner directly, so no loser session is created or closed.
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
     expect(repliedText()).toContain(`Session: ${incumbent.session.sessionId}`);
   });
 
@@ -3036,7 +3038,7 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.getChatNameAndMode).toHaveBeenCalledTimes(2);
   });
 
-  it('delivers an ordinary loser turn to the canonical owner exactly once', async () => {
+  it('delivers an ordinary colliding turn to the canonical owner exactly once without a loser row', async () => {
     const anchor = 'om_collision_delivery';
     const incumbent = seedThreadSession(anchor, 'canonical owner');
     const send = vi.fn();
@@ -3048,13 +3050,109 @@ describe('/rename production routing — must not pre-create a session (review P
     );
 
     expect(activeSessions.get(sessionKey(anchor, APP))).toBe(incumbent);
-    expect(mocks.createSession).toHaveBeenCalledTimes(1);
-    expect(mocks.closeSession).toHaveBeenCalledWith(
-      mocks.createSession.mock.results[0]!.value.sessionId,
-    );
+    // Direct reuse under the entry-creation lock: no loser row is created and
+    // therefore none is closed; the turn reaches the incumbent worker once.
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
     const inputCalls = send.mock.calls.filter(call => call[0]?.type === 'message');
     expect(inputCalls).toHaveLength(1);
     expect(JSON.stringify(inputCalls[0]![0])).toContain('deliver this once');
+  });
+
+  it('surfaces the entry Agent backend incompatibility reason in the topic notice and creates no session', async () => {
+    const anchor = 'om_entry_backend_mismatch';
+    const badBot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'mojo',
+      backendType: 'mojo',
+      allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'codex' },
+    } as any);
+    badBot.botOpenId = 'ou_bot';
+
+    // Mention targets the bot's open_id; the configured entry CLI (codex)
+    // cannot run on the bot's mojo backend. The failure is a configuration
+    // error whose concrete reason must reach the topic reply instead of the
+    // generic "please resend" notice.
+    const data = makeMentionOnlyEventData(anchor);
+    await expect(handleNewTopic(data, makeCtx(anchor, anchor))).rejects.toThrow(/requires backend/);
+    const text = repliedText();
+    expect(text).toContain('requires backend');
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('uses the launch-consistent terminal transport for an entry Antigravity bare selector despite bot ACP env', async () => {
+    // Cross-PR P2 (#4556 entry env contract x #4426 transport guards): the
+    // bot env opts Antigravity ACP for the bot's own CLI, but an entry
+    // snapshot session skips the bot env set at launch (sessionSkipsBotEnvSet),
+    // so the actual opening transports terminal. Routing guards must classify
+    // with that same terminal transport and block bare /model before creation.
+    const anchor = 'om_entry_agy_terminal';
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'antigravity',
+      allowedUsers: [OWNER],
+      env: { AGY_BOTMUX_TRANSPORT: 'acp' },
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'antigravity' },
+    } as any);
+    bot.botOpenId = 'ou_bot';
+
+    const data = makeEventData(anchor, '/model');
+    data.message.mentions = [{ key: '@_user_1', name: 'TestBot', id: { open_id: 'ou_bot' } }];
+    await handleNewTopic(data, makeCtx(anchor, anchor));
+
+    // The launch-consistent terminal transport fires the #4426 bare-selector
+    // interception (not the generic session-required / ingress reply).
+    const text = repliedText();
+    expect(text).toContain('不带参数');
+    expect(text).toContain('已拦截');
+    expect(text).toContain('/model');
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('allows a bare entry Antigravity selector when the inherited global env resolves ACP', async () => {
+    // Positive control: ACP transport that survives the snapshot env contract
+    // (the global session env layer is still composed) must let bare /model
+    // through the guards into the cold-start opening.
+    const anchor = 'om_entry_agy_acp';
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const globalConfig = join(mocks.dataDir, 'global-config-entry-agy.json');
+    writeFileSync(globalConfig, JSON.stringify({ sessionEnv: { set: { AGY_BOTMUX_TRANSPORT: 'acp' } } }));
+    const prevGlobalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = globalConfig;
+    invalidateGlobalConfigCache();
+    try {
+      const bot = registerBot({
+        larkAppId: APP,
+        larkAppSecret: 's',
+        cliId: 'antigravity',
+        allowedUsers: [OWNER],
+        feishuMentionAgent: { kind: 'cli', selectionKey: 'antigravity' },
+      } as any);
+      bot.botOpenId = 'ou_bot';
+
+      const data = makeEventData(anchor, '/model');
+      data.message.mentions = [{ key: '@_user_1', name: 'TestBot', id: { open_id: 'ou_bot' } }];
+      await handleNewTopic(data, makeCtx(anchor, anchor));
+
+      // The inherited global env resolves the opening transport to ACP, so the
+      // terminal modal-args guard must NOT fire: the bare selector passes the
+      // transport guard and reaches the delivery gate (in this unit catalog
+      // Antigravity has no adapter-scoped cold-start defaults, so the gate
+      // replies that an existing session is required). The ACP allow-to-spawn
+      // path itself is covered by antigravity-passthrough-guard.test.ts.
+      const text = repliedText();
+      expect(text).toContain('需要在已有会话内使用');
+      expect(text).not.toContain('不带参数');
+    } finally {
+      if (prevGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
+      invalidateGlobalConfigCache();
+    }
   });
 
   it('buffers a later turn while the winning initial start is paused, then forks once in input order', async () => {
