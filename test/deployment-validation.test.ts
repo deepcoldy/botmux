@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { tsEvalArgs, spawnTsScript, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -7,6 +7,33 @@ import { verifyDeploymentValidation } from '../src/core/deployment-validation.js
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+// Plain deadline polling works on both the Vitest (Node) leg and the Bun leg's
+// vitest shim, whose `expect` is bun:test and has no `expect.poll` (the repo
+// guard test/bun-runner-selectors.test.ts forbids expect.poll in Bun-leg files).
+async function pollUntil(predicate: () => boolean, timeoutMs = 8_000, intervalMs = 50): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() >= deadline) throw new Error(`pollUntil condition not met within ${timeoutMs}ms`);
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+}
+async function waitForFile(path: string, timeoutMs = 5_000): Promise<void> {
+  await pollUntil(() => existsSync(path), timeoutMs);
+}
+/** True when the pid is gone (ESRCH) or a Linux zombie awaiting reaping. */
+function processReaped(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true;
+  }
+  if (process.platform === 'linux') {
+    return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.[0] === 'Z';
+  }
+  return false;
+}
 
 function fixture(parameters: Record<string, unknown> = {}, body?: string) {
   const root = mkdtempSync(join(tmpdir(), 'deployment-validation-')); roots.push(root);
@@ -148,10 +175,7 @@ writeFileSync(x.parameters.pidFile,String(child.pid));process.on('SIGTERM',()=>{
     writeFileSync(f.configFile,JSON.stringify(f.config));
     await expect(verifyDeploymentValidation({...f,phase:'verify'})).rejects.toThrow('deployment_validation_timeout');
     const pid = Number(readFileSync(pidFile,'utf8'));
-    await expect.poll(() => {
-      try { process.kill(pid,0); if(process.platform==='linux') return readFileSync(`/proc/${pid}/stat`,'utf8').split(') ')[1]?.startsWith('Z') ?? false; return false; }
-      catch { return true; }
-    }).toBe(true);
+    await pollUntil(() => processReaped(pid));
     const loud = fixture({}, "process.stdout.write('x'.repeat(300000));setInterval(()=>{},1000);");
     await expect(verifyDeploymentValidation({...loud,phase:'verify'})).rejects.toThrow('deployment_validation_output_limit');
   }, 20_000);
@@ -198,10 +222,10 @@ try{await verifyDeploymentValidation(${JSON.stringify({...f,phase:'verify'})});p
     const child=spawnTsEvalWithRepoImports(code,{env:process.env,stdio:['ignore','pipe','pipe']});let output='';child.stdout?.on('data',b=>{output+=String(b);});
     const closed=new Promise<number|null>((yes,no)=>{child.once('error',no);child.once('close',yes);});
     try{
-      await expect.poll(()=>{try{return !!readFileSync(pidFile);}catch{return false;}},{timeout:5000}).toBe(true);
+      await waitForFile(pidFile);
       child.kill('SIGTERM');expect(await closed).toBe(0);expect(output).toContain('deployment_validation_cancelled');
-      const pids=JSON.parse(readFileSync(pidFile,'utf8'));
-      await expect.poll(()=>Object.values(pids).every(raw=>{const pid=Number(raw);try{process.kill(pid,0);return process.platform==='linux' && readFileSync(`/proc/${pid}/stat`,'utf8').split(') ')[1]?.startsWith('Z');}catch{return true;}})).toBe(true);
+      const pids=JSON.parse(readFileSync(pidFile,'utf8')) as Record<string,string>;
+      await pollUntil(()=>Object.values(pids).every(raw=>processReaped(Number(raw))));
     }finally{if(child.exitCode===null)child.kill('SIGKILL');}
   },15_000);
 });
