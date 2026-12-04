@@ -3987,8 +3987,8 @@ describe('handleCommand', () => {
 
     function proveGroupRetained(groups: typeof import('../src/services/groups-store.js')): () => void {
       const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue(undefined);
-      const inChat = vi.spyOn(groups, 'botInChat').mockResolvedValue(true);
-      return () => { gone.mockRestore(); inChat.mockRestore(); };
+      const retainedProbe = vi.spyOn(groups, 'probeChatRetained').mockResolvedValue(true);
+      return () => { gone.mockRestore(); retainedProbe.mockRestore(); };
     }
 
     async function forkCreate(): Promise<DaemonSession> {
@@ -4338,27 +4338,28 @@ describe('handleCommand', () => {
       const groups = await import('../src/services/groups-store.js');
       const disband = vi.spyOn(groups, 'disbandChat').mockRejectedValueOnce(new Error('timeout after server commit'));
       const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue('disbanded');
-      const inChat = vi.spyOn(groups, 'botInChat').mockResolvedValue(undefined);
+      const retainedProbe = vi.spyOn(groups, 'probeChatRetained').mockResolvedValue(undefined);
       vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
       try {
         await forkCreate();
         expect(disband).toHaveBeenCalledOnce();
         expect(gone).toHaveBeenCalledOnce();
-        expect(inChat).not.toHaveBeenCalled();
+        expect(retainedProbe).not.toHaveBeenCalled();
         expect(storedOverrides()).toBeUndefined();
         expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
           .toThrow(ChatDeletionInProgressError);
-      } finally { gone.mockRestore(); inChat.mockRestore(); disband.mockRestore(); }
+      } finally { gone.mockRestore(); retainedProbe.mockRestore(); disband.mockRestore(); }
     });
 
-    it('keeps the pending fence and reports unverified when delete and read-back are inconclusive', async () => {
+    it('does not treat membership alone as retention proof when read-back is inconclusive', async () => {
       useBotDefault('new-topic');
       const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
         await import('../src/services/chat-deletion-guard.js');
       const groups = await import('../src/services/groups-store.js');
       const disband = vi.spyOn(groups, 'disbandChat').mockRejectedValueOnce(new Error('network timeout'));
       const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue(undefined);
-      const inChat = vi.spyOn(groups, 'botInChat').mockResolvedValue(undefined);
+      const retainedProbe = vi.spyOn(groups, 'probeChatRetained').mockResolvedValue(undefined);
+      const inChat = vi.spyOn(groups, 'botInChat').mockResolvedValue(true);
       const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
         session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
       const deps = makeDeps(ds);
@@ -4366,11 +4367,13 @@ describe('handleCommand', () => {
       try {
         await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
         expect(disband).toHaveBeenCalledOnce();
+        expect(retainedProbe).toHaveBeenCalledOnce();
+        expect(inChat).not.toHaveBeenCalled();
         expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
         expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
         expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
           .toThrow(ChatDeletionInProgressError);
-      } finally { gone.mockRestore(); inChat.mockRestore(); disband.mockRestore(); }
+      } finally { gone.mockRestore(); retainedProbe.mockRestore(); inChat.mockRestore(); disband.mockRestore(); }
     });
 
     it('refuses automatic disband when durable primary is outside the local fence', async () => {

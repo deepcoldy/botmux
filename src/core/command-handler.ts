@@ -2399,7 +2399,7 @@ async function cleanupFailedForkGroup(
       logger.warn(`[fork] Durable-primary inventory is outside the local deletion fence for ${chatId}`);
       return 'unverified';
     }
-    const { disbandChat, probeChatGone, botInChat } = await import('../services/groups-store.js');
+    const { disbandChat, probeChatGone, probeChatRetained } = await import('../services/groups-store.js');
     let guard: ReturnType<typeof acquireChatDeletionGuardSync>;
     try {
       guard = acquireChatDeletionGuardSync(config.session.dataDir, chatId, () => {
@@ -2430,7 +2430,7 @@ async function cleanupFailedForkGroup(
           disbanded = true;
           logger.info(`[fork] Group ${chatId} deletion confirmed by read-back after an uncertain reply`);
         } else {
-          retained = gone === 'bot_removed' || await botInChat(appId, chatId) === true;
+          retained = gone === 'bot_removed' || await probeChatRetained(appId, chatId) === true;
         }
       } catch (error) {
         logger.warn(`[fork] Cannot verify retained group ${chatId}: ${String(error)}`);

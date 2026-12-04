@@ -186,6 +186,7 @@ describe('chat deletion creation fence', () => {
     const appId = 'shared-restart-app';
     const chatId = 'chat-restart-overlap';
     store.init(appId);
+    expect(store.listSessionsStrict()).toEqual([]);
     const childSource = `
       import { init, createSession } from './src/services/session-store.js';
       init(${JSON.stringify(appId)});
@@ -198,8 +199,8 @@ describe('chat deletion creation fence', () => {
     expect(created.status, created.stdout + created.stderr).toBe(0);
     const sessionId = created.stdout.match(/ROW_ID=([^\s]+)/)?.[1];
     expect(sessionId).toBeDefined();
-    expect(store.getSessionFresh(sessionId!)?.status).toBe('active');
     expect(store.findActiveSessionsByChatStrict(chatId)).toHaveLength(1);
+    expect(store.getSessionFresh(sessionId!)?.status).toBe('active');
     expect(acquireChatDeletionGuardSync(dataDir, chatId, () =>
       store.findActiveSessionsByChatStrict(chatId).length === 0)).toBeUndefined();
 
@@ -213,8 +214,8 @@ describe('chat deletion creation fence', () => {
       encoding: 'utf-8', env: { ...process.env, SESSION_DATA_DIR: dataDir }, timeout: 10_000,
     });
     expect(closed.status, closed.stdout + closed.stderr).toBe(0);
-    expect(store.getSessionFresh(sessionId!)?.status).toBe('closed');
     expect(store.findActiveSessionsByChatStrict(chatId)).toEqual([]);
+    expect(store.getSessionFresh(sessionId!)?.status).toBe('closed');
     const guard = acquireChatDeletionGuardSync(dataDir, chatId, () =>
       store.findActiveSessionsByChatStrict(chatId).length === 0);
     expect(guard).toBeDefined();
