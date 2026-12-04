@@ -503,7 +503,7 @@ To test: in a normal Codex App session, ask the model to use `request_user_input
 
 Only for `cliId: "codex-app"` sessions; on by default with nothing to configure on the Lark side. While Codex App is running a turn, a new message you send in the topic is injected into **the current turn** (Codex turn/steer) instead of waiting in the queue. When it lands, the bot replies "Got it — guidance accepted". Handy for "also handle X" or "stop that, do Y instead" mid-task.
 
-- Only messages sent directly by people steer. Messages from other bots queue as usual unless `@steer` is the first semantic line of the body (it may follow the line that @mentions the recipient).
+- Only messages sent directly by people steer. Messages from other bots queue until the turn ends (other CLIs do the same) unless `@steer` is the first semantic line of the body (it may follow the recipient @mention, on the same line or the next).
 - If it can't be injected (for example, the turn is wrapping up), the message is queued like a normal one; nothing is lost.
 - Tasks triggered through the HTTP API must pass `steer: true` in `options` explicitly, starting with the first turn; see [API task trigger](/en/api-task-trigger).
 

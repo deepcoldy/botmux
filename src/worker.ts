@@ -316,6 +316,8 @@ import {
   pendingInputMayFlush,
   promoteInteractiveInputPastSchedules,
   promoteInteractiveInputPastQuotaSchedules,
+  heldBotInputAllowsTypeAhead,
+  isHeldBotInput,
   pendingInputAllowsTypeAhead,
   resolveInitialPromptDelivery,
   resolveInitEffectivePrompt,
@@ -12443,6 +12445,23 @@ function hasAntigravityFoldedLiveHoldEvidence(): boolean {
   }
 }
 
+/** An authoritative screen shows Antigravity's idle composer: the foreground
+ *  is done even if footer background tasks still run. Inconclusive capture or
+ *  non-authoritative screen evidence is never idle (see the live-evidence check above). */
+function antigravityFoldedForegroundIdle(): boolean {
+  if (!backend || typeof backendScreenEvidenceIsAuthoritativeForMutation !== 'function'
+    || !backendScreenEvidenceIsAuthoritativeForMutation()) return false;
+  try {
+    const screen = typeof captureAntigravityFooterScreen === 'function'
+      ? captureAntigravityFooterScreen(backend)
+      : captureBackendScreen(backend);
+    observeAntigravityFooterBackgroundTasks(screen);
+    return isAntigravityIdleComposerScreen(screen);
+  } catch {
+    return false;
+  }
+}
+
 function armAntigravityFoldedBackgroundHold(
   pending: AntigravityFoldedReconcilePending,
   promotedTurnId: string,
@@ -12472,20 +12491,41 @@ function retainAntigravityFoldedBackgroundHold(quiet = false): boolean {
   const hold = antigravityFoldedBackgroundHold;
   if (!hold) return false;
   const active = activeTurnAuthority.snapshot();
-  if (
-    cliSpawnGeneration !== hold.cliSpawnGeneration
-    || cliRestartInProgress
-    || webTerminalSubmitGeneration !== hold.webTerminalSubmitGeneration
-    || currentBotmuxTurnId !== hold.turnId
-    || currentBotmuxDispatchAttempt !== hold.dispatchAttempt
-    || active?.turnId !== hold.turnId
-    || active.dispatchAttempt !== hold.dispatchAttempt
-    || active.started !== true
-    || durableTurnInFlight
-    || pendingMessages.length > 0
-    || pendingRawInputs.length > 0
-    || isFlushing
-  ) {
+  const sameHeldTurn = cliSpawnGeneration === hold.cliSpawnGeneration
+    && !cliRestartInProgress
+    && webTerminalSubmitGeneration === hold.webTerminalSubmitGeneration
+    && currentBotmuxTurnId === hold.turnId
+    && currentBotmuxDispatchAttempt === hold.dispatchAttempt
+    && active?.turnId === hold.turnId
+    && active.dispatchAttempt === hold.dispatchAttempt
+    && active.started === true
+    && !durableTurnInFlight
+    && pendingRawInputs.length === 0
+    && !isFlushing;
+  // The held turn already completed; only its background work is live. A held
+  // bot→bot input waits for that visible boundary, not for the background
+  // work: settle through the full ready path (which releases the authority)
+  // so the queue drains it, instead of leaving it behind a dropped hold with
+  // no prompt-ready edge to come.
+  if (sameHeldTurn && pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)) {
+    // Same live evidence as the ready path: settle only on an authoritative
+    // idle composer. Otherwise keep the hold (as for live evidence below) so
+    // its recheck or the next idle edge looks again — foreground work may
+    // have resumed under this turn.
+    if (antigravityFoldedForegroundIdle()) {
+      cancelAntigravityFoldedReconcilePending();
+      revokePromptReadiness();
+      return false;
+    }
+    if (!quiet) {
+      if (isPromptReady) revokePromptReadiness();
+      idleDetector?.reset();
+      refreshBackgroundWait();
+      publishScreenStatus('working');
+    }
+    return true;
+  }
+  if (!sameHeldTurn || pendingMessages.length > 0) {
     cancelAntigravityFoldedReconcilePending();
     return true;
   }
@@ -14765,7 +14805,13 @@ function refreshBackgroundWait(): void {
   const footerTasks = typeof antigravityFooterBackgroundTasks === 'number' ? antigravityFooterBackgroundTasks : 0;
   const next = Math.max(backgroundTaskTracker.backgroundWait(), footerTasks);
   const prevCotHold = backgroundCotHold;
+  const prevBackgroundWaitTasks = backgroundWaitTasks;
   backgroundWaitTasks = next;
+  // The transcript / footer just showed the main turn ended with background
+  // work running: the boundary a held bot input waits for.
+  if (next > 0 && prevBackgroundWaitTasks === 0 && typeof redriveHeldBotInputAtTurnBoundary === 'function') {
+    redriveHeldBotInputAtTurnBoundary();
+  }
   const nextHold = next > 0 ? false : computeBackgroundCotHold();
   // Flush any buffered anchor CoT BEFORE clearing `backgroundCotHold`, so the
   // daemon receives trailing entries before the releasing `screen_update` closes
@@ -36367,15 +36413,78 @@ function promotePendingHumanInterruption(): boolean {
   // authority OR by a non-ready CLI (e.g., OSC 7501 working held by a
   // background shell or a local/wake turn after authority was released).
   // When the CLI is idle and no authority blocks the schedule, preserve FIFO.
+  // A held bot input at a closed visible turn is admissible, not blocked: it
+  // goes first, in arrival order, and a human behind it follows normally.
   const scheduleHeadBlocked = !!pendingHead
+    && !heldBotHeadAdmissible(pendingHead, effectiveSupportsTypeAhead)
     && (activeTurnBlocks(pendingHead) || (!isPromptReady && !startupBooting));
   if (effectiveSupportsTypeAhead && !programStatusBlockedHoldsTypeAhead()
     && !isRemoteBackendType(effectiveBackendType)
     && !isCodexAppCliId(lastInitConfig?.cliId) && scheduleHeadBlocked) {
+    // Held bot→bot inputs may sit in the same prefix: a bot-only prefix admits
+    // the human exactly when the ordinary type-ahead gate would (it must not
+    // change a human's delivery); any schedule in it keeps the principal gate.
     return promoteInteractiveInputPastSchedules(pendingMessages, input =>
-      !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
+      !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
+    input => !activeTurnBlocks(input));
   }
   return false;
+}
+
+/** The CLI's visible turn has closed and only background work may keep it
+ *  busy: the background authority hold waits in HELD_WAITING_BG (not
+ *  WAKE_PENDING: a wake notice is about to start a turn, and its ≤10s watchdog
+ *  ends in HELD_WAITING_BG or a release that re-drives the queue), or the
+ *  transcript / footer reports the main turn ended with background work still
+ *  running.
+ *  Claude Code keeps OSC 7501 at `working` through a background Bash / Agent /
+ *  Monitor, so no prompt-ready edge comes until all of it ends — a held bot
+ *  input must not wait for that (heldBotInputAllowsTypeAhead). Callers still
+ *  apply the authority gate (activeTurnBlocks); outside an idle hold a turn
+ *  that holds authority is still running (the Antigravity footer counts
+ *  background work during a turn too), so it is not a boundary — and the
+ *  queued-message idle probe in sendToPty stays armed. Without such evidence
+ *  (e.g. a reattached mid-turn CLI with no restored authority) it keeps
+ *  waiting for prompt-ready. */
+function heldBotVisibleTurnClosed(): boolean {
+  if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.phase() === 'HELD_WAITING_BG') return true;
+  if (activeTurnAuthority.snapshot()) return false;
+  return (typeof backgroundWaitTasks === 'number' && backgroundWaitTasks > 0)
+    || (typeof backgroundTaskTracker !== 'undefined' && backgroundTaskTracker.backgroundWait() > 0);
+}
+
+/** flushPending would write this held bot head now: the visible turn closed,
+ *  the ordinary type-ahead gates pass, and either no turn authority blocks it
+ *  or the only authority is a HELD_WAITING_BG background hold it may supersede
+ *  (the cross-principal gate still applies when isolation is on). */
+function heldBotHeadAdmissible(item: PendingCliInput, adapterSupportsTypeAhead: boolean): boolean {
+  if (!isHeldBotInput(item) || !heldBotInputAllowsTypeAhead(
+    adapterSupportsTypeAhead,
+    durableTurnInFlight,
+    item,
+    directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+    heldBotVisibleTurnClosed(),
+  )) return false;
+  if (!activeTurnBlocks(item)) return true;
+  return typeof backgroundAuthorityHold !== 'undefined'
+    && backgroundAuthorityHold.phase() === 'HELD_WAITING_BG'
+    && typeof supersedeBackgroundAuthorityHold === 'function'
+    && (!crossPrincipalIsolationOn() || !activeTurnAuthority.blocks(turnAuthorityIdentity({
+      turnId: item.turnId,
+      dispatchAttempt: item.dispatchAttempt,
+      trustedCaller: item.trustedCaller,
+      trustedController: item.trustedController,
+    })));
+}
+
+/** Nothing else re-drives a held bot input when the visible turn closes while
+ *  background work keeps the CLI busy (no prompt-ready edge follows). Kick the
+ *  queue once at that boundary; flushPending re-checks every gate. */
+function redriveHeldBotInputAtTurnBoundary(): void {
+  const head = pendingMessages[0];
+  if (!head || !isHeldBotInput(head) || !backend || cliRestartInProgress) return;
+  if (!heldBotVisibleTurnClosed()) return;
+  queueMicrotask(() => { void flushPending(); });
 }
 
 async function flushPending(): Promise<void> {
@@ -36607,6 +36716,17 @@ async function flushPending(): Promise<void> {
         runtimeSupportsTypeAhead,
       )
     : runtimeSupportsTypeAhead;
+  // Read before an idle hold is superseded below: the supersede itself ends
+  // the hold, and the held bot input must still see the boundary it met.
+  const heldBotTurnClosed = pendingMessages.length > 0 && isHeldBotInput(pendingMessages[0]!)
+    && heldBotVisibleTurnClosed();
+  const heldBotMayTypeAhead = (candidate: PendingCliInput | undefined): boolean => heldBotInputAllowsTypeAhead(
+    effectiveSupportsTypeAhead,
+    durableTurnInFlight,
+    candidate,
+    directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+    heldBotTurnClosed,
+  );
   const canSupersedeIdleHoldFor = (candidate: PendingCliInput): boolean => (
     typeof backgroundAuthorityHold !== 'undefined'
     && backgroundAuthorityHold.isIdleWaiting()
@@ -36638,17 +36758,18 @@ async function flushPending(): Promise<void> {
         nextMsg,
         directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
       )
+      || heldBotMayTypeAhead(nextMsg)
     );
     if (nextMsgCanDrain) {
       supersedeBackgroundAuthorityHold('superseded_by_message');
     }
   }
-  const typeAheadAllowed = pendingInputAllowsTypeAhead(
+  const typeAheadAllowed = (pendingInputAllowsTypeAhead(
     effectiveSupportsTypeAhead,
     durableTurnInFlight,
     pendingMessages[0],
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-  ) && !activeTurnBlocks(pendingMessages[0] ?? {});
+  ) || heldBotMayTypeAhead(pendingMessages[0])) && !activeTurnBlocks(pendingMessages[0] ?? {});
   // Native /rename is an administrative command, not a steer/queued model
   // message. It must wait for a real prompt even on type-ahead CLIs. Normal
   // pending messages can still drain while busy; the rename stays queued.
@@ -37002,7 +37123,9 @@ async function flushPending(): Promise<void> {
           durableTurnInFlight,
           pendingMessages[0],
           directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-        )) {
+        )
+        // A held bot input at a closed visible turn goes first and alone.
+        && !(itemsWrittenInThisFlush === 0 && heldBotMayTypeAhead(pendingMessages[0]))) {
         break;
       }
       // The previous adapter can await while another human correction arrives.
@@ -39093,6 +39216,7 @@ function sendToPty(
   opts: {
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
+    foreignBotInput?: true;
     codexAppInput?: CodexAppTurnInput;
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
@@ -39143,6 +39267,7 @@ function sendToPty(
     ...((queueAfterActiveTurn || (traexAutoModelRuntimeEligible()
       && traexAutoModelController?.capacityCurrentlyBlocking()))
       ? { queueAfterActiveTurn: true } : {}),
+    ...(opts.foreignBotInput ? { foreignBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
     ...(opts.codexAppDispatchId ? { codexAppDispatchId: opts.codexAppDispatchId } : {}),
     ...(opts.codexAppSteerable ? { codexAppSteerable: true } : {}),
@@ -39199,12 +39324,20 @@ function sendToPty(
         runtimePtyInputPolicy().supportsTypeAhead,
       )
     : runtimePtyInputPolicy().supportsTypeAhead;
-  const supportsTypeAhead = pendingInputAllowsTypeAhead(
+  const supportsTypeAhead = (pendingInputAllowsTypeAhead(
     sendSupportsTypeAhead,
     durableTurnInFlight,
     next,
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
-  ) && !activeTurnBlocks(next);
+  ) && !activeTurnBlocks(next))
+    // flushPending supersedes an idle background hold before writing it.
+    || (isHeldBotInput(next) && heldBotInputAllowsTypeAhead(
+      sendSupportsTypeAhead,
+      durableTurnInFlight,
+      next,
+      directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+      heldBotVisibleTurnClosed(),
+    ));
   const reattachSteerReady = lastSpawnPersistentReattach && lastInitConfig?.cliId === 'traex'
     && traexPersistentReattachSteeringFence(next) !== undefined;
   const shouldMergeQueued = !traexAutoModelRuntimeEligible()
@@ -54816,6 +54949,9 @@ function emitTurnTerminal(
   // After the terminal is on the wire, re-drive the exact attempt's busy
   // deferral through the fenced readiness probe. Never force a live composer.
   recoverDeferredPromptReadyAtTurnTerminal({ turnId, dispatchAttempt });
+  // A held bot input waits for exactly this boundary, even when background
+  // work keeps the CLI from reporting prompt-ready afterwards.
+  if (typeof redriveHeldBotInputAtTurnBoundary === 'function') redriveHeldBotInputAtTurnBoundary();
   let wakePending = false;
   if (terminalReleasesDurableTurn(
     { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt },
@@ -57701,6 +57837,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           const inputCommitted = sendToPty(content, msg.turnId, {
             scheduledRun: msg.scheduledRun,
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
+            ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
             codexAppInput,
             dispatchAttempt: msg.dispatchAttempt,
             durablePrimaryInbox: msg.durablePrimaryInbox,

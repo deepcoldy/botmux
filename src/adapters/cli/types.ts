@@ -1003,10 +1003,15 @@ export interface CliAdapter {
   readonly injectsSessionContext?: boolean;
 
   /** When true, the CLI accepts input while busy (type-ahead). Worker writes
-   *  queued messages immediately instead of waiting for idle detection.
+   *  queued messages immediately instead of waiting for idle detection, so a
+   *  type-ahead write can JOIN the running turn. Inputs that must start a turn
+   *  of their own (`queueAfterActiveTurn`: group serial input, schedules,
+   *  bot→bot messages without `@steer`) are never typed ahead
+   *  (`pendingInputAllowsTypeAhead`).
    *  Only set for CLIs whose input handling is known to tolerate this —
-   *  Claude Code buffers input internally and processes it after the current
-   *  turn; CoCo (0.120.32+) parks it in its TUI queue and writes the transcript
+   *  Claude Code (2.1+) either runs it as the next turn or absorbs it into the
+   *  running turn ("The user sent a new message while you were working"; see
+   *  `isMidTurnAbsorbedQueuedCommand`); CoCo (0.120.32+) parks it in its TUI queue and writes the transcript
    *  user event only at dequeue time (transcript stays interleaved); Codex
    *  (0.134.0+) parks it too but STEERS it into the active turn — a tool-running
    *  turn can merge the queued input into one final (rollout: user1 → user2 →

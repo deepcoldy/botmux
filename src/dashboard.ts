@@ -35,6 +35,7 @@ import { gracefulProcessExitCode } from './pm2-graceful-exit.js';
 import { config, isWildcardBindHost } from './config.js';
 import { createCompanionApi, loadCompanionSecret, type CompanionRuntime } from './dashboard/companion-api.js';
 import { handleOncallServiceSecret } from './dashboard/oncall-service-secret.js';
+import { handleBotWorkspaceAgentsApi } from './dashboard/bot-workspace-agents-api.js';
 import {
   readTeamRoleForDisplay,
   withTeamRoleLock,
@@ -1143,7 +1144,8 @@ const sessionPresentation = createSessionPresentationCoordinator(aggregator, asy
       `/api/sessions/${encodeURIComponent(String(row.sessionId))}/workspace${options.force ? '?force=1' : ''}`,
       { signal: AbortSignal.timeout(10_000) });
     if (!response.ok) return null; // Older daemons remain usable without metadata.
-    const body = await response.json() as { workingDir?: string; workspace?: WorkspaceMetadata };
+    const body = await response.json() as { workingDir?: string; backendType?: string | null; workspace?: WorkspaceMetadata };
+    if (body.backendType !== undefined && body.backendType !== (row.backendType ?? null)) return null;
     return body.workingDir === row.workingDir ? body.workspace ?? null : null;
   });
 const groupsMatrixSnapshot = createGroupsMatrixSnapshot(buildGroupsMatrix, {
@@ -8797,6 +8799,12 @@ const server = createServer(async (req, res) => {
       jsonRes,
     })) return;
 
+    if (await handleBotWorkspaceAgentsApi(req, res, url, {
+      hostAdmin: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      getBot: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
+    })) return;
     if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
 
