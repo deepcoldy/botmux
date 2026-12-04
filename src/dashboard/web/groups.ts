@@ -222,6 +222,9 @@ export interface CopyChatRolesResult {
 /** 角色正文连同它在源群的注入/回报/私聊设置一起复制，新群行为与源群一致。 */
 function roleCopyPayload(content: string, source: any): Record<string, unknown> {
   const payload: Record<string, unknown> = { content };
+  const mode: unknown = source?.compositionMode;
+  if (mode === 'replace' || mode === 'append') payload.compositionMode = mode;
+  else if (mode !== undefined) throw new Error('source_role_unconfirmed');
   if (source?.injectMode === 'once' || source?.injectMode === 'every') payload.injectMode = source.injectMode;
   if (typeof source?.dispatchCompletionEnabled === 'boolean') payload.dispatchCompletionEnabled = source.dispatchCompletionEnabled;
   if (typeof source?.replyPrivately === 'boolean') payload.replyPrivately = source.replyPrivately;
@@ -243,7 +246,9 @@ export async function copyChatRoles(
       const body = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(String(body?.error ?? `HTTP ${r.status}`));
       const content = typeof body?.content === 'string' ? body.content : '';
-      if (!body?.hasRole || !content.trim()) {
+      if (body?.ok === false || typeof body?.hasRole !== 'boolean' || (body.chatId !== undefined && body.chatId !== sourceChatId)
+        || (body.hasRole && !content.trim())) throw new Error('source_role_unconfirmed');
+      if (!body.hasRole) {
         result.skipped.push(larkAppId);
         return;
       }
@@ -253,7 +258,14 @@ export async function copyChatRoles(
         body: JSON.stringify(roleCopyPayload(content, body)),
       });
       const putBody = await put.json().catch(() => ({}));
-      if (!put.ok || putBody?.ok === false) throw new Error(String(putBody?.error ?? `HTTP ${put.status}`));
+      if (!put.ok) throw new Error(String(putBody?.error ?? `HTTP ${put.status}`));
+      // 后端 PUT 成功回执的 changed 表示角色文件是否真的写入（metadata-only 更新为 false）。
+      // 本流程的 PUT 始终携带非空 content，出现 changed:false 说明正文未落盘，不能计复制成功；
+      // 旧版回执没有 changed 字段，只在显式 === false 时拒绝，保持兼容。
+      if (putBody?.ok !== true || putBody?.changed === false
+        || (putBody.chatId !== undefined && putBody.chatId !== targetChatId)) {
+        throw new Error(String(putBody?.error ?? 'role_copy_unconfirmed'));
+      }
       result.copied.push(larkAppId);
     } catch (error) {
       result.failed.push({ larkAppId, error: error instanceof Error ? error.message : String(error) });
@@ -329,6 +341,9 @@ export function markBotsInChat(
   const botMetaById = new Map(snapshot.bots.map(bot => [bot.larkAppId, bot]));
   return {
     bots: snapshot.bots,
+    // Coverage state describes the last full roster read; an optimistic member
+    // flip does not change which bots were unreadable, so carry it forward.
+    ...(snapshot.unavailableBotIds ? { unavailableBotIds: snapshot.unavailableBotIds } : {}),
     chats: snapshot.chats.map(chat => {
       if (chat.chatId !== chatId) return chat;
       const seen = new Set<string>();
@@ -372,9 +387,17 @@ export interface AddBotsReconcilerDeps {
  * This is the cross-chat safety valve: the add-bots reconciler's guards are per-chat, but a
  * server snapshot fetched while reconciling chat-X still carries chat-Y's not-yet-propagated
  * (missing) membership. Committing the whole snapshot would roll Y back; merging just X's row
- * keeps Y optimistic until its own poll converges. The available-bot roster is refreshed from
- * `source` (it carries no per-chat membership, so it cannot cause a rollback). If `source` has
- * no row for `chatId`, `base` is returned unchanged.
+ * keeps Y optimistic until its own poll converges. The merge adopts ONLY the target
+ * chat's row from `source`; the top-level `bots` roster is kept from `base` too
+ * (a stale source roster can omit a bot the newer live roster contains, which would
+ * empty the page's bots ∩ coverage warning). If `source` has no row for `chatId`,
+ * `base` is returned unchanged.
+ *
+ * The global fields `bots` and `unavailableBotIds` are deliberately NOT merged from
+ * `source`: reconciler polls and manual full refreshes are independent requests, and
+ * a late reconciler response can predate a newer full refresh. Both stay on the live
+ * `base` snapshot and are updated only by the monotonic-generation-guarded full
+ * refresh commit path.
  */
 export function mergeReconciledChat(
   base: GroupsSnapshot,
@@ -384,7 +407,18 @@ export function mergeReconciledChat(
   const sourceRow = (source.chats ?? []).find(chat => chat.chatId === chatId);
   if (!sourceRow) return base;
   return {
-    bots: source.bots ?? base.bots,
+    bots: base.bots,
+    // `bots` (global roster) and `unavailableBotIds` (global coverage) are both
+    // owned by the monotonic-generation-guarded full-refresh entry
+    // (reloadGroups / refreshUntilSeen) and stay on the live `base` here. This
+    // per-chat merge adopts ONLY the target chat row from `source`: a reconciler
+    // poll can be an older in-flight response than a newer full refresh, and its
+    // stale global fields would roll the warning backward — stale coverage revives
+    // a cleared warning or clears a newer failure; a stale roster can omit the
+    // failing bot so the page's `bots ∩ unavailableBotIds` warning becomes empty
+    // even though coverage still lists it. Optimistic transforms carry both fields
+    // forward synchronously; the next full refresh updates them from the latest matrix.
+    ...(base.unavailableBotIds ? { unavailableBotIds: base.unavailableBotIds } : {}),
     chats: (base.chats ?? []).map(chat => (chat.chatId === chatId ? sourceRow : chat)),
   };
 }
@@ -535,6 +569,9 @@ export function injectOptimisticChat(
   };
   return {
     bots: snapshot.bots,
+    // The optimistic chat insertion does not re-read any bot roster; keep the
+    // existing partial-read warning until a fresh full snapshot says otherwise.
+    ...(snapshot.unavailableBotIds ? { unavailableBotIds: snapshot.unavailableBotIds } : {}),
     chats: [optimistic, ...snapshot.chats.filter(chat => chat.chatId !== chatId)],
   };
 }

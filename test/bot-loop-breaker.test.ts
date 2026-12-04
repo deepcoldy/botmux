@@ -1,12 +1,12 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BOT_LOOP_LIMIT, BOT_LOOP_WINDOW_MS, BotLoopBreaker, botLoopKey, isProgramStructuredMessage } from '../src/services/bot-loop-breaker.js';
+import { BOT_LOOP_LIMIT, BOT_LOOP_WINDOW_MS, BotLoopBreaker, botLoopKey, isProgramStructuredMessage, resolveBotLoopLimit } from '../src/services/bot-loop-breaker.js';
 
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'loop-breaker-')); });
-afterEach(() => { rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { rmSync(directory, { recursive: true, force: true }); vi.unstubAllEnvs(); });
 const T0 = 1_800_000_000_000;
 const key = botLoopKey('oc_g', 'om_t');
 
@@ -45,4 +45,46 @@ it('recognizes program follow-ups and stop notices as structured traffic', () =>
   expect(isProgramStructuredMessage('post', JSON.stringify({ zh_cn: { title: '收编已有话题', content: [] } }))).toBe(true);
   expect(isProgramStructuredMessage('post', JSON.stringify({ zh_cn: { title: '随便聊聊', content: [] } }))).toBe(false);
   expect(isProgramStructuredMessage('text', JSON.stringify({ text: '补充要求' }))).toBe(false);
+});
+
+it('admits up to the configured limit and falls back to the default on an invalid value', () => {
+  const raised = BOT_LOOP_LIMIT + 4;
+  vi.stubEnv('BOTMUX_BOT_LOOP_LIMIT', String(raised));
+  const breaker = BotLoopBreaker.open(directory, 'cli_me');
+  const admitted = Array.from({ length: raised + 2 }, (_, i) => breaker.admitBotMessage(key, `om_${i}`, T0 + i));
+  expect(admitted.filter(Boolean)).toHaveLength(raised);
+  for (const invalid of ['0', '-3', '2.5', 'many', '1001', '']) {
+    expect(resolveBotLoopLimit({ BOTMUX_BOT_LOOP_LIMIT: invalid })).toBe(BOT_LOOP_LIMIT);
+  }
+});
+
+it('claims the drop notice once per window, again after the window or a human message, surviving a restart', () => {
+  const breaker = BotLoopBreaker.open(directory, 'cli_me');
+  for (let i = 0; i <= BOT_LOOP_LIMIT; i++) breaker.admitBotMessage(key, `om_${i}`, T0);
+  expect(breaker.claimDropNotice(key, T0 + 1)).toBe(true);
+  expect(BotLoopBreaker.open(directory, 'cli_me').claimDropNotice(key, T0 + 2)).toBe(false);
+  // 提示不占放行额度，也不影响别的话题。
+  expect(breaker.admitBotMessage(key, 'om_0', T0 + 3)).toBe(true);
+  expect(breaker.claimDropNotice(botLoopKey('oc_g', 'om_other'), T0 + 3)).toBe(false);
+  // 持续循环让计数一直不清空时，过一个窗口再提示一次。
+  for (let i = 0; i <= BOT_LOOP_LIMIT; i++) breaker.admitBotMessage(key, `om_b${i}`, T0 + BOT_LOOP_WINDOW_MS - 5);
+  expect(breaker.claimDropNotice(key, T0 + BOT_LOOP_WINDOW_MS - 4)).toBe(false);
+  expect(breaker.claimDropNotice(key, T0 + BOT_LOOP_WINDOW_MS + 1)).toBe(true);
+  breaker.humanMessage(key, T0 + BOT_LOOP_WINDOW_MS + 2);
+  for (let i = 0; i <= BOT_LOOP_LIMIT; i++) breaker.admitBotMessage(key, `om_c${i}`, T0 + BOT_LOOP_WINDOW_MS + 3);
+  expect(breaker.claimDropNotice(key, T0 + BOT_LOOP_WINDOW_MS + 4)).toBe(true);
+});
+
+it('keeps the notice cooldown when the counts expire and another topic triggers cleanup', () => {
+  const breaker = BotLoopBreaker.open(directory, 'cli_me');
+  const fill = (prefix: string, at: number) => { for (let i = 0; i <= BOT_LOOP_LIMIT; i++) breaker.admitBotMessage(key, `${prefix}${i}`, at); };
+  fill('om_a', T0);
+  const noticedAt = T0 + BOT_LOOP_WINDOW_MS - 60_000;
+  expect(breaker.claimDropNotice(key, noticedAt)).toBe(true);
+  // 第一轮计数全部过期后，别的话题的消息触发全表清理。
+  const later = T0 + BOT_LOOP_WINDOW_MS + 1;
+  expect(breaker.admitBotMessage(botLoopKey('oc_g', 'om_other'), 'om_x', later)).toBe(true);
+  fill('om_b', later + 1);
+  expect(breaker.claimDropNotice(key, later + 2)).toBe(false);
+  expect(breaker.claimDropNotice(key, noticedAt + BOT_LOOP_WINDOW_MS)).toBe(true);
 });

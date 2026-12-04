@@ -1,30 +1,132 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
-import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type PtyHandle, type StructuredBridgeSpec } from './types.js';
+import type { CliAdapter, PtyHandle, StructuredBridgeSpec } from './types.js';
 
 import { busyProbeRegion } from '../../utils/busy-probe.js';
 import { stripAnsiScreenText } from '../../utils/idle-detector.js';
 import { delay } from '../../utils/timing.js';
 import { normaliseTranscriptFingerprintCandidates } from '../../services/claude-transcript.js';
 import { drainCursorTranscript, findCursorTranscriptByChatId, findCursorTranscriptByPid } from '../../services/cursor-transcript.js';
-import type { CodexBridgeEvent } from '../../services/codex-transcript.js';
+import { readCursorInputMarker, type CodexBridgeEvent } from '../../services/codex-transcript.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered } from '../../skills/injection-mode.js';
 
-/** PTYs that have already received a writeInput. The first write lands while
- *  cursor-agent's TUI is still doing its startup render, so it needs a longer
+/** PTYs that have already received a writeInput. A first write that may land
+ *  while cursor-agent's TUI is still doing its startup render needs a longer
  *  settle + throttle than later writes. Tracked by identity so the warmup state
  *  is shared across adapter instances. Mirrors claude-code's first-write guard. */
 const cursorFirstWriteSeen = new WeakSet<PtyHandle>();
+
+/** Does the backend's own screen show Cursor's composer (idle, or busy with an
+ *  argv-baked opening turn) right now, i.e. is the startup render over? The
+ *  worker normally flushes the opening input only after this readyPattern,
+ *  but its first-prompt hard timeout writes regardless; only such an
+ *  unconfirmed first write still needs the startup settle. Backends without
+ *  a screen capture (raw PTY) count as unconfirmed. */
+async function cursorComposerOnScreen(pty: PtyHandle): Promise<boolean> {
+  let screen: string | undefined;
+  try {
+    screen = pty.captureViewportAsync ? await pty.captureViewportAsync() : pty.captureCurrentScreen?.();
+  } catch {
+    return false;
+  }
+  return !!screen && CURSOR_READY_COMPOSER.test(busyProbeRegion(screen, 'cursor'));
+}
+
+/** UTF-8 budget for an opening prompt baked into cursor-agent's launch argv.
+ *  The shared `TMUX_INITIAL_PROMPT_ARG_BUDGET` (8 KB) was sized for the
+ *  old inline tmux command; botmux's Lark envelope alone (routing, skill
+ *  catalog, sender/attachments blocks; mostly CJK at 3 bytes a character)
+ *  already puts ordinary opening prompts at 10–19 KB, so under it every one
+ *  of them was typed. Every launch layer — the private pane-launch file,
+ *  `/usr/bin/env`, the session-scope `sh` and `systemd-run --scope` (which
+ *  also copies the command line into the scope's description), bwrap, the
+ *  cursor-agent shell wrappers — hands the prompt on as its own argv element,
+ *  so the binding limit is Linux's MAX_ARG_STRLEN: through that chain a
+ *  131071-byte argument still arrives intact and 131072 fails to exec.
+ *  64 KiB keeps half of it in reserve. */
+export const CURSOR_INITIAL_PROMPT_ARG_BUDGET = 64 * 1024;
 
 /** botmux ships its built-in skills as a plugin here and injects it per-session via
  *  `--plugin-dir` (see buildArgs). Kept out of the global `~/.cursor/skills` so a
  *  user's standalone `cursor-agent` does not see (and mis-fire) them. Single source
  *  of truth for both the adapter's `pluginDir` field and the spawn-time flag. */
 export const CURSOR_PLUGIN_DIR = join(homedir(), '.botmux', 'cursor-plugin');
+
+export function createCursorInputMarker(): string {
+  return `<botmux_routing>botmux_input_id: ${randomBytes(16).toString('hex')}</botmux_routing>`;
+}
+
+export function appendCursorInputMarker(content: string, marker: string): string {
+  return `${content}\n\n${marker}`;
+}
+
+/** A fresh Cursor process gets its own opening-input nonce. Unlike the stable
+ * botmux session id, this marker proves which physical spawn wrote the first
+ * user record. Precise resume, persistent reattach, adopt and zero-injection
+ * launches must not mint one: none has a new botmux-owned opening envelope. */
+export function createCursorOpeningPromptMarker(opts: {
+  cliId: string;
+  prompt?: string;
+  promptInjection?: string;
+  adoptMode?: boolean;
+  resume?: boolean;
+  reattach?: boolean;
+}): string | undefined {
+  if (opts.cliId !== 'cursor' || !opts.prompt || opts.promptInjection === 'none'
+    || opts.adoptMode || opts.resume || opts.reattach) return undefined;
+  return createCursorInputMarker();
+}
+
+/** Mark both physical opening-prompt transports with the same spawn nonce.
+ * logicalContent deliberately stays untouched for turn attribution. */
+export function applyCursorOpeningPromptMarker(
+  delivery: { argvPrompt?: string; queuedContent?: string; logicalContent?: string },
+  marker: string | undefined,
+): { argvPrompt?: string; queuedContent?: string; logicalContent?: string } {
+  if (!marker) return delivery;
+  return {
+    ...delivery,
+    ...(delivery.argvPrompt ? { argvPrompt: appendCursorInputMarker(delivery.argvPrompt, marker) } : {}),
+    ...(delivery.queuedContent ? { queuedContent: appendCursorInputMarker(delivery.queuedContent, marker) } : {}),
+  };
+}
+
+/** The queued opening prompt already carries its spawn nonce. Reuse that exact
+ * marker for the first managed write instead of appending a second input id;
+ * ordinary follow-ups (and marker-shaped user text) still get a fresh id. */
+export function prepareCursorManagedWrite(opts: {
+  content: string;
+  eligible: boolean;
+  currentSpawnMarker?: string;
+}): { content: string; marker?: string } {
+  if (!opts.eligible) return { content: opts.content };
+  if (opts.currentSpawnMarker && readCursorInputMarker(opts.content) === opts.currentSpawnMarker) {
+    return { content: opts.content, marker: opts.currentSpawnMarker };
+  }
+  const marker = createCursorInputMarker();
+  return { content: appendCursorInputMarker(opts.content, marker), marker };
+}
+
+/** Physical argv text is needed for whole-input proof on every backend. Only
+ * raw PTY attaches marker identity to drained events; tmux keeps its literal-
+ * marker behavior and uses the unchanged text-fingerprint matching path. */
+export function cursorOpeningBridgeMarkInput(opts: {
+  logicalPrompt: string;
+  physicalPrompt: string;
+  spawnMarker?: string;
+  backendType?: string;
+}): { submittedMessage?: string; cursorInputMarker?: string } {
+  if (!opts.spawnMarker || opts.physicalPrompt === opts.logicalPrompt) return {};
+  return {
+    submittedMessage: opts.physicalPrompt,
+    ...(opts.backendType === 'pty' ? { cursorInputMarker: opts.spawnMarker } : {}),
+  };
+}
 
 /** Cursor agent-transcripts JSONL. Always-on structured fallback (adopt,
  *  ordinary spawns and zero-prompt spawns share the same send-marker-gated
@@ -39,18 +141,27 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
     // reader must not apply the sentinel-prefix leak strip (rule 1).
     const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true });
     if (ctx.backendType !== 'pty' || ctx.adoptMode) return result;
-    let input = (ctx.state as { input?: CodexBridgeEvent['softNewlineInput'] } | undefined)?.input;
+    const prior = ctx.state as Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> | undefined;
+    let { softNewlineInput, cursorInputMarker } = prior ?? {};
+    if (!ctx.cursorInputMarkers) cursorInputMarker = undefined;
     for (const event of result.events) {
       if (event.kind === 'user') {
-        const [, candidate] = normaliseTranscriptFingerprintCandidates(event.text);
-        input = candidate === undefined ? undefined : { candidate };
-        if (input) event.softNewlineInput = input;
+        const marker = ctx.cursorInputMarkers ? readCursorInputMarker(event.text) : undefined;
+        const userOffset = Number(event.uuid.slice(path.length + 1));
+        cursorInputMarker = marker === undefined ? undefined : { value: marker, userUuid: event.uuid, jsonlPath: path, userOffset };
+        const [, candidate] = cursorInputMarker ? [] : normaliseTranscriptFingerprintCandidates(event.text);
+        softNewlineInput = candidate === undefined ? undefined : { candidate };
+        if (cursorInputMarker) event.cursorInputMarker = cursorInputMarker;
+        if (softNewlineInput) event.softNewlineInput = softNewlineInput;
       } else if (event.kind === 'assistant_final') {
-        if (input) event.softNewlineInput = input;
-        input = undefined;
+        if (cursorInputMarker) event.cursorInputMarker = cursorInputMarker;
+        if (softNewlineInput) event.softNewlineInput = softNewlineInput;
+        softNewlineInput = undefined;
+        // Agent Local can emit multiple text-only rows after the same user
+        // record. Keep their route even if the first row was unclaimed.
       }
     }
-    return { ...result, state: { input } };
+    return { ...result, state: { softNewlineInput, cursorInputMarker } };
   },
   stateCommit: 'ingest',
   locate: {
@@ -203,13 +314,14 @@ export function createCursorAdapter(pathOverride?: string): CliAdapter {
     },
 
     // Cursor accepts a positional prompt and does not hand it to the TUI until
-    // authentication and startup have completed. Keep short opening turns on
-    // that path: writing them to the PTY after the worker's bounded startup
+    // authentication and startup have completed. Keep opening turns on that
+    // path: writing them to the PTY after the worker's bounded startup
     // timeout can otherwise feed the prompt into a still-active browser-login
-    // flow. Over-limit prompts defer to the post-start queue, which waits for
-    // readyPattern (composer mounted) before typing.
+    // flow, and typing a ~100-line prompt line by line takes 15–30 s before
+    // Cursor even opens the chat. Over-budget prompts defer to the post-start
+    // queue, which waits for readyPattern (composer mounted) before typing.
     passesInitialPromptViaArgs: true,
-    maxInitialPromptArgBytes: TMUX_INITIAL_PROMPT_ARG_BUDGET,
+    maxInitialPromptArgBytes: CURSOR_INITIAL_PROMPT_ARG_BUDGET,
 
     buildSessionRenameCommand: (title) => `/rename ${title}`,
 
@@ -257,12 +369,17 @@ export function createCursorAdapter(pathOverride?: string): CliAdapter {
       };
       const emitEnter = () => (useKeys ? pty.sendSpecialKeys!('Enter') : pty.write('\r'));
 
-      const isFirstWrite = !cursorFirstWriteSeen.has(pty);
-      if (isFirstWrite) {
+      // Typing pace is 30 ms a line once Cursor's composer is up: 80 ms on a
+      // ~100-line opening prompt cost 13–17 s of pure waiting. A first write
+      // whose composer is not confirmed on screen keeps the startup settle and
+      // the slower pace.
+      let warmup = false;
+      if (!cursorFirstWriteSeen.has(pty)) {
         cursorFirstWriteSeen.add(pty);
-        await delay(200);
+        warmup = !(await cursorComposerOnScreen(pty));
+        if (warmup) await delay(200);
       }
-      const throttleMs = isFirstWrite ? 80 : 30;
+      const throttleMs = warmup ? 80 : 30;
       const tick = () => delay(throttleMs);
 
       const lines = content.split('\n');

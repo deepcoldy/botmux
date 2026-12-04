@@ -116,3 +116,32 @@ describe('normalizeCardUsageSnapshot — tokens 缓存字段', () => {
     })).toEqual({ context: null, tokens: { in: 100, out: 2 } });
   });
 });
+
+describe('normalizeCardUsageSnapshot — credits 字段', () => {
+  it('放行正有限 credits 并保留比例上下文（Qoder 托管模型 IPC 透传）', () => {
+    expect(normalizeCardUsageSnapshot({
+      context: { usedTokens: 0, percentUsed: 11 },
+      tokens: null,
+      credits: 0.4852,
+      model: 'fast',
+    })).toEqual({
+      context: { usedTokens: 0, percentUsed: 11 },
+      tokens: null,
+      credits: 0.4852,
+      model: 'fast',
+    });
+  });
+
+  it('0 / 负数 / NaN / Infinity / 非数字 credits 单独丢弃，不污染其它字段', () => {
+    for (const invalid of [0, -0.5, Number.NaN, Number.POSITIVE_INFINITY, '0.49', null, {}]) {
+      expect(normalizeCardUsageSnapshot({
+        context: { usedTokens: 0, percentUsed: 11 },
+        tokens: null,
+        credits: invalid,
+      })).toEqual({
+        context: { usedTokens: 0, percentUsed: 11 },
+        tokens: null,
+      });
+    }
+  });
+});

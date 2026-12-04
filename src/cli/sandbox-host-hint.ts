@@ -37,7 +37,8 @@ export function detectSandboxContext(
 
 export type FleetCommand =
   | 'status' | 'logs' | 'start' | 'stop' | 'restart' | 'start-bot' | 'stop-bot'
-  | 'wecom start' | 'wecom stop' | 'wecom restart';
+  | 'wecom start' | 'wecom stop' | 'wecom restart' | 'dingtalk';
+// Native gateway launch/identity operations share the same host-process gate.
 
 /** Refusal shown instead of running a fleet command whose answer (status) or
  *  effect (start/stop/restart) would be wrong because host processes are not

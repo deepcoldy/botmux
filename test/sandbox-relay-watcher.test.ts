@@ -554,7 +554,7 @@ describe('sandbox relay watcher host handoff', () => {
       expect(response.code).toBe(2);
       expect(response.stdout).toBe('');
       expect(response.stderr).toContain('relay rejected');
-      expect(authorize).toHaveBeenCalledWith({ capability: 'deadbeef'.repeat(4) });
+      expect(authorize).toHaveBeenCalledWith({ capability: 'deadbeef'.repeat(4), command: 'send' });
     } finally {
       stop();
     }

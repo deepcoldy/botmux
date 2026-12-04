@@ -88,6 +88,40 @@ describe('Bot settings summaries', () => {
     expect(botModifiedSectionIds(offline).has('owner-reminder')).toBe(true);
   });
 
+  it('treats the session-tag default timeout as unmodified but custom values as changed', () => {
+    // N1 regression: the section predicate used `timeoutMs != null`, so a saved
+    // config carrying the built-in default 5000ms was always flagged modified.
+    const pristine = {
+      larkAppId: 'tag-default',
+      sessionTag: { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 5000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(pristine).has('session-tag')).toBe(false);
+
+    const customTimeout = {
+      larkAppId: 'tag-custom-timeout',
+      sessionTag: { enabled: false, optionsCommand: '', submitCommand: '', timeoutMs: 12000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(customTimeout).has('session-tag')).toBe(true);
+
+    const enabled = {
+      larkAppId: 'tag-enabled',
+      sessionTag: { enabled: true, optionsCommand: 'opts', submitCommand: 'submit', timeoutMs: 5000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(enabled).has('session-tag')).toBe(true);
+
+    // Unconfigured row (no sessionTag block) is never modified.
+    const unconfigured = { larkAppId: 'tag-none' } as BotDefaultsRow;
+    expect(botModifiedSectionIds(unconfigured).has('session-tag')).toBe(false);
+
+    // A saved command draft (commands present, switch off, default timeout) is a
+    // real customization because the command paths differ from the empty default.
+    const commandDraft = {
+      larkAppId: 'tag-draft',
+      sessionTag: { enabled: false, optionsCommand: 'sh /opt/opts.sh', submitCommand: '', timeoutMs: 5000 },
+    } as BotDefaultsRow;
+    expect(botModifiedSectionIds(commandDraft).has('session-tag')).toBe(true);
+  });
+
   it('recognizes explicit standard, topic stop, and a preserved oncall directory as customized', () => {
     expect(botModifiedSectionIds({ ...maple, modelBackendVariant: 'standard' }), 'explicit Standard')
       .toContain('agent');
