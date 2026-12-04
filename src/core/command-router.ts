@@ -103,13 +103,16 @@ export function isSessionlessCommandInvocation(cmd: string, content: string): bo
 }
 
 /** Commands that a fresh topic can handle before selecting an Agent. CLI-specific
- * commands still need the prospective CLI to decide between handling and passthrough. */
+ * commands still need the prospective CLI to decide between handling and passthrough.
+ * `entryAgentIndependent` commands (`/adopt`, `/cli`) bring their own session/CLI
+ * decision and must not be blocked by an invalid configured entry template. */
 export function isCliIndependentNoSessionCommand(text: string, multilineCommands?: ReadonlySet<string>): boolean {
   const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
   if (!invocation) return false;
   const spec = commandSpec(invocation.cmd);
   if (!spec || spec.cliId) return false;
   return !!spec.special || !!spec.claimWithoutSessionOnly || spec.sessionPolicy === 'existingOnly'
+    || !!spec.entryAgentIndependent
     || isSessionlessCommandInvocation(invocation.cmd, invocation.content);
 }
 

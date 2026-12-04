@@ -30059,7 +30059,12 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       : undefined;
   let cliLaunchSnapshot: Session['cliLaunchSnapshot'];
   if (forceTopic) {
-    cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
+    // A bare `/t` (empty prompt) is topic setup: its ready-only early returns
+    // below create no Session and must not parse the entry Agent (a deleted
+    // template would otherwise block the setup reply). Real `/t <task>` prompts
+    // resolve here as before; bare headers that do start a Session resolve
+    // lazily on the creation path after the ready-only returns.
+    cliLaunchSnapshot = forceTopic.prompt.trim() ? openingSnapshot(forceTopic.prompt) : undefined;
     const resolved = await resolveTopicSpec(forceTopic, {
       botCfg: mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot),
       scanDirs: getProjectScanDirsForBot(larkAppId),
@@ -30506,6 +30511,13 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       + 'handed the message back to its owner instead of opening another',
     );
     return;
+  }
+  // Bare `/t` headers skipped eager resolution above; reaching here means this
+  // path creates the Session (repo picker with projects, or a header carrying
+  // session state), so resolve the entry Agent exactly once now. The ready-only
+  // bare-`/t` returns (pinned cwd / no project) already exited without parsing it.
+  if (forceTopic && cliLaunchSnapshot === undefined && selfBotForHeader.config.feishuMentionAgent) {
+    cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
   }
   const rootIdForStore = scope === 'thread' ? anchor : replyAnchorId;
   const initialTurnTitle = (messageListener?.replyCardTitle ?? (ctx.forwardSeedData ? followupContent : content)).substring(0, 50);

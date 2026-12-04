@@ -64,6 +64,13 @@ export interface CommandSpec {
    * 恒不相交，先后不可观测，故不再区分位置）。
    */
   readonly special?: CommandSpecialHandler;
+  /**
+   * 命令自身决定会话的 Agent/后端，或建会话时丢弃入口快照：`/adopt` 接管既有外部
+   * 会话（新会话行用 `source: 'external'`，不带 `cliLaunchSnapshot`），`/cli` 用用户
+   * 显式选择替换入口快照。全新话题在解析入口 Agent 之前即可放行这些命令——已删除或
+   * 失效的入口模板不得阻断它们（R2 P2-1）。
+   */
+  readonly entryAgentIndependent?: true;
   /** 允许多行正文（`parseSlashCommandInvocation` 的多行豁免）。 */
   readonly multiline?: boolean;
   /** `/help` 组装用的 i18n 键；空数组 = `/help` 不展示（今天只有 `/cli`）。 */
@@ -139,7 +146,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     help: ['help.logout'],
     notes: '只撤销发送者自己的触发人凭据；撤销他人走 dashboard IPC',
   },
-  { name: '/adopt', sessionPolicy: 'default', help: ['help.adopt', 'help.adopt_pane', 'help.adopt_orca'] },
+  { name: '/adopt', sessionPolicy: 'default', entryAgentIndependent: true, help: ['help.adopt', 'help.adopt_pane', 'help.adopt_orca'] },
   {
     name: '/oncall', sessionPolicy: 'default',
     help: ['help.oncall_bind', 'help.oncall_unbind', 'help.oncall_status'],
@@ -207,7 +214,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: '/cleanup-wt', sessionPolicy: 'sessionless', help: ['help.cleanup_wt'],
     notes: '恰好 1 个 token（清理任务 ID）；主干 #956 引入，rebase 时与 oracle 同步登记',
   },
-  { name: '/cli', sessionPolicy: 'default', help: [], notes: '恰好 1 个 token；`/help` 不展示' },
+  { name: '/cli', sessionPolicy: 'default', entryAgentIndependent: true, help: [], notes: '恰好 1 个 token；`/help` 不展示' },
   { name: '/effort', cliId: ['codex-app', 'codex', 'atomcode'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
   { name: '/btw', cliId: 'codex-app', permission: 'talk', sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['help.codex_app_btw'] },
   {

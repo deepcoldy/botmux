@@ -1426,6 +1426,77 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(repliedText()).toContain('没有活跃的会话');
   });
 
+  it.each(['new-topic', 'thread'] as const)('explicit `/cli codex` reaches selection when the entry template was removed at %s', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = `om_p2_cli_${entry}`;
+    const root = entry === 'thread' ? `om_p2_cli_root_${entry}` : undefined;
+    const data = makeMentionOnlyEventData(id, root);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli codex' });
+    if (entry === 'thread') await handleThreadReply(data, makeCtx(root!, id));
+    else await handleNewTopic(data, makeCtx(id, id));
+    const text = repliedText();
+    expect(text).not.toContain('ag_deleted');
+    expect(text).not.toContain('missing or has no execution configuration');
+    // Positive control: the explicit CLI choice runs and replaces the selection.
+    expect(text).toContain('CLI selected: codex');
+  });
+
+  it.each(['new-topic', 'thread'] as const)('`/adopt` reaches adoption discovery when the entry template was removed at %s', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mocks.discoverAdoptableSessions.mockReturnValue([]);
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = `om_p2_adopt_${entry}`;
+    const root = entry === 'thread' ? `om_p2_adopt_root_${entry}` : undefined;
+    const data = makeMentionOnlyEventData(id, root);
+    data.message.content = JSON.stringify({ text: '@_user_1 /adopt' });
+    if (entry === 'thread') await handleThreadReply(data, makeCtx(root!, id));
+    else await handleNewTopic(data, makeCtx(id, id));
+    const text = repliedText();
+    expect(text).not.toContain('ag_deleted');
+    expect(text).not.toContain('missing or has no execution configuration');
+    // Positive control: the adopt handler ran its discovery instead of the
+    // entry-template resolution throwing before command dispatch.
+    expect(mocks.discoverAdoptableSessions).toHaveBeenCalled();
+  });
+
+  it('pinned bare `/t` with a removed entry template still returns ready without parsing the template', async () => {
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      defaultWorkingDir: '/tmp',
+      disableStreamingCard: true,
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    const id = 'om_p2_bare_t_bad_template';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /t' });
+    await handleNewTopic(data, makeCtx(id, id));
+    expect(mocks.replyMessage.mock.calls[0]?.slice(0, 5)).toEqual([
+      APP,
+      id,
+      '💬 新话题已创建。请在话题内发送任务，也可以先用 /repo 选择项目。',
+      'text',
+      true,
+    ]);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(activeSessions.size).toBe(0);
+  });
+
   it('serializes pool creation before drawing or persisting a second same-topic binding', async () => {
     mkdirSync(mocks.dataDir, { recursive: true });
     const home = mkdtempSync(join(mocks.dataDir, 'instance-'));
