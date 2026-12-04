@@ -20,6 +20,7 @@ vi.mock('../src/services/session-store.js', () => ({
 
 import {
   normalizeSessionTagConfig,
+  sessionTagSyncStatus,
   SESSION_TAG_CHILD_ACTION,
   SESSION_TAG_CLEAR_VALUE,
   SESSION_TAG_PICK_ACTION,
@@ -28,6 +29,8 @@ import {
 } from '../src/services/session-tag-config.js';
 import {
   handleSessionTagCardAction,
+  clearSessionTag,
+  clearSessionTagViaSubmit,
   offerSessionTagOnSpawn,
   resendSessionTagCard,
   resubmitPendingSessionTag,
@@ -741,6 +744,105 @@ describe('review regressions', () => {
       expect(session.sessionTag!.submittedSeq).toBe(1);
     });
 
+    it('does not retry a submit whose process group survived SIGKILL', async () => {
+      const session = baseSession({ sessionTag: stateFor() });
+      const run = vi.fn(async () => ({
+        ok: false,
+        timedOut: true,
+        processGroupStillAlive: true,
+        error: 'hook timed out; process group still alive after SIGKILL',
+      }));
+      const sleep = vi.fn(async () => {});
+      const patchCard = vi.fn(async () => {});
+      clickOn(session, deps(session, { run, submitEnv: { sleep, patchCard } }), { action: SESSION_TAG_PICK_ACTION }, 'recA');
+      await tick();
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1 });
+      expect(currentLine((patchCard.mock.calls.at(-1) as unknown as string[])[2])).toContain('同步失败');
+    });
+
+    it('does not start a queued newer submit when the old process group survived SIGKILL', async () => {
+      // R4 lane-overlap regression (review 6171720193): seq=1 is in flight;
+      // a second click queues seq=2 as lane.pending; seq=1 then reports its group
+      // survived SIGKILL. The lane must stop instead of racing the surviving group
+      // by launching seq=2, and the latest seq must not be marked delivered.
+      const session = baseSession({ sessionTag: stateFor() });
+      let releaseFirst: (result: unknown) => void = () => {};
+      const run = vi.fn(() => new Promise(resolve => { releaseFirst = resolve; }));
+      const sleep = vi.fn(async () => {});
+      const patchCard = vi.fn(async () => {});
+      const persist = vi.fn();
+      const d = deps(session, { run, persist, submitEnv: { sleep, patchCard } });
+      clickOn(session, d, { action: SESSION_TAG_PICK_ACTION }, 'recA');
+      clickOn(session, d, { action: SESSION_TAG_PICK_ACTION }, 'recB');
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(session.sessionTag).toMatchObject({ seq: 2 });
+
+      releaseFirst({
+        ok: false,
+        timedOut: true,
+        processGroupStillAlive: true,
+        error: 'hook timed out; process group still alive after SIGKILL',
+      });
+      await tick();
+
+      // The queued seq=2 submit never started: only the old job's single attempt ran.
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+      // The latest selection is settled as failed/needs-recovery, not delivered.
+      expect(session.sessionTag).toMatchObject({ seq: 2, failedSeq: 2 });
+      expect(session.sessionTag!.submittedSeq).toBeUndefined();
+      expect(currentLine((patchCard.mock.calls.at(-1) as unknown as string[])[2])).toContain('同步失败');
+    });
+
+    it('drains a click queued while the group-alive failure card patch is in flight', async () => {
+      // P2 regression (PR #4482 review 6172044257): the stop branch settles seq1
+      // as failed; a second click landing in that window enqueues seq2 and must
+      // not be dropped. Card PATCHes are now serialized in their own lane, so the
+      // click can land after the degraded submit lane has already detached. The
+      // session quarantine gate is what keeps it from racing the surviving group:
+      // the new lane waits for group exit and, when the group is still alive,
+      // fails seq2 without a provider run. The newer selection is never lost.
+      const session = baseSession({ sessionId: 'sess-r7-drain', sessionTag: stateFor() });
+      let releaseRun!: (value: unknown) => void;
+      const runPending = new Promise<unknown>(resolve => { releaseRun = resolve; });
+      const submitSeqCalls: number[] = [];
+      const run = vi.fn((_command: string, payload: { seq?: number }) => {
+        submitSeqCalls.push(payload.seq ?? -1);
+        return runPending;
+      });
+      let releasePatch!: () => void;
+      const patchGate = new Promise<void>(resolve => { releasePatch = resolve; });
+      const patchCard = vi.fn(() => patchGate);
+      const sleep = vi.fn(async () => {});
+      const persisted: Array<Record<string, unknown>> = [];
+      const persist = vi.fn((s: Session) => { persisted.push(JSON.parse(JSON.stringify(s.sessionTag))); });
+      const waitGroupGone = vi.fn(async () => false);
+      const d = deps(session, { run, persist, submitEnv: { sleep, patchCard, waitGroupGone } });
+
+      clickOn(session, d, { action: SESSION_TAG_PICK_ACTION }, 'recA');
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      releaseRun({
+        ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: 4242, error: 'group alive',
+      });
+      // The lane settles seq1 failed and enqueues its card PATCH.
+      await vi.waitFor(() => expect(patchCard).toHaveBeenCalled());
+      // Second click arrives while the failure card patch is still pending.
+      clickOn(session, d, { action: SESSION_TAG_PICK_ACTION }, 'recB');
+      expect(session.sessionTag).toMatchObject({ seq: 2 });
+      releasePatch();
+      await vi.waitFor(() => expect(session.sessionTag).toMatchObject({ seq: 2, failedSeq: 2 }));
+      await tick();
+
+      expect(waitGroupGone).toHaveBeenCalledWith(4242);
+      expect(run).toHaveBeenCalledOnce();
+      expect(submitSeqCalls).toEqual([1]);
+      expect(session.sessionTag!.submittedSeq).toBeUndefined();
+      expect(persisted.at(-1)).toMatchObject({ seq: 2, failedSeq: 2 });
+      expect(currentLine((patchCard.mock.calls.at(-1) as unknown as string[])[2])).toContain('同步失败');
+    });
+
     it('a superseded submit is neither retried nor shown as failed', async () => {
       const session = baseSession({ sessionTag: stateFor() });
       let first = true;
@@ -1240,6 +1342,71 @@ describe('sessionTag adversarial timing regressions', () => {
     pending.resolve({ ok: true });
     await tick();
     expect(session.sessionTag).toMatchObject({ seq: 1, submittedSeq: 1, messageId: 'om_new' });
+  });
+
+  // R1 回归：resend 轮换 nonce 时旧代际提交仍在途；它结算成功后必须把「已同步」
+  // 刷到替换卡（当前 messageId），否则新卡会永久停在「同步中」。
+  it('patches the replacement card to the terminal sync state when the old-generation submit settles after resend', async () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    const pending = deferred<{ ok: boolean }>();
+    const run = vi.fn(() => pending.promise);
+    const patchCard = vi.fn(async () => {});
+    const persist = vi.fn();
+    click(session, 'recA', { run, persist, submitEnv: { sleep: async () => {}, patchCard } });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    const oldNonce = session.sessionTag!.nonce;
+
+    const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const resent = await resendSessionTagCard(ds, { sessionReply: async () => 'om_new' }, {
+      persist, submitEnv: { patchCard },
+    });
+    expect(resent.ok).toBe(true);
+    expect(session.sessionTag!.nonce).not.toBe(oldNonce);
+
+    pending.resolve({ ok: true });
+    await tick();
+
+    const newCardPatches = patchCard.mock.calls
+      .filter(call => call[1] === 'om_new')
+      .map(call => String(call[2]));
+    expect(newCardPatches.length).toBeGreaterThanOrEqual(2);
+    expect(newCardPatches.at(-1)).toContain('已同步');
+    expect(session.sessionTag).toMatchObject({ seq: 1, submittedSeq: 1, messageId: 'om_new' });
+  });
+
+  it('records a failed old-generation submit onto the replacement card after resend', async () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    const pending = deferred<{ ok: boolean }>();
+    const run = vi.fn(() => pending.promise);
+    const patchCard = vi.fn(async () => {});
+    const persist = vi.fn();
+    click(session, 'recA', {
+      run, persist,
+      submitEnv: { sleep: async () => {}, patchCard },
+    });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    const oldNonce = session.sessionTag!.nonce;
+
+    // 旧代际提交仍在途时 /tag resend：轮换卡片，seq 与选择不变。
+    const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const resent = await resendSessionTagCard(ds, { sessionReply: async () => 'om_new2' }, {
+      persist, submitEnv: { patchCard },
+    });
+    expect(resent.ok).toBe(true);
+    expect(session.sessionTag!.nonce).not.toBe(oldNonce);
+    expect(session.sessionTag!.failedSeq).toBeUndefined();
+
+    // 旧代际提交在 resend 之后才重试用尽：失败终态必须刷到替换卡。
+    pending.resolve({ ok: false });
+    await tick();
+
+    expect(run).toHaveBeenCalledTimes(SESSION_TAG_SUBMIT_ATTEMPTS);
+    const newCardPatches = patchCard.mock.calls
+      .filter(call => call[1] === 'om_new2')
+      .map(call => String(call[2]));
+    expect(newCardPatches.length).toBeGreaterThanOrEqual(2);
+    expect(newCardPatches.at(-1)).toContain('同步失败');
+    expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1, messageId: 'om_new2' });
   });
 
   it('does not call the provider when the durable selection write fails', () => {
@@ -1923,4 +2090,444 @@ describe('R4 review regressions', () => {
     await vi.waitFor(() => expect(calls.some(c => c.sessionId === 'sess-r4-after')).toBe(true));
     for (const call of calls) if (!call.released) call.release();
   });
+});
+
+describe('persistence failure keeps in-memory state consistent with the durable row', () => {
+  const cfg = { optionsCommand: 'opts', submitCommand: 'submit', timeoutMs: 1000 };
+
+  it('clear restores the tag and rethrows when the atomic delete write fails', () => {
+    const session = baseSession({ sessionTag: stateFor() });
+    expect(() => clearSessionTag(session, () => { throw new Error('disk full'); })).toThrow('disk full');
+    expect(session.sessionTag).toMatchObject({ nonce: 'n1', messageId: 'om_card', seq: 0 });
+  });
+
+  it('resend rolls the rotated draft back when its persist fails and never sends a card', async () => {
+    const session = baseSession({ sessionTag: stateFor({ seq: 2, submittedSeq: 2 }) });
+    const reply = vi.fn(async () => 'om_should_not_send');
+    const ds = { session, scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const result = await resendSessionTagCard(ds, { sessionReply: reply }, {
+      persist: () => { throw new Error('disk full'); },
+    });
+    expect(result).toEqual({ ok: false, reason: 'publish_failed' });
+    expect(reply).not.toHaveBeenCalled();
+    expect(session.sessionTag).toMatchObject({ nonce: 'n1', messageId: 'om_card', seq: 2, submittedSeq: 2 });
+  });
+
+  it('initial offer rolls the first draft back when persist fails and sends no card', async () => {
+    const ds = { session: baseSession(), scope: 'thread' as const, chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget;
+    const reply = vi.fn(async () => 'om_card');
+    await offerSessionTagOnSpawn(ds, { resume: false, workingDir: () => '/repo', sessionReply: reply }, {
+      getConfig: () => cfg,
+      run: async () => ({ ok: true, stdout: JSON.stringify(PROVIDER) }),
+      persist: () => { throw new Error('disk full'); },
+    });
+    expect(reply).not.toHaveBeenCalled();
+    expect(ds.session.sessionTag).toBeUndefined();
+  });
+});
+
+describe('command /tag clear via durable submit lane (stack P2 fixes)', () => {
+  const cfg = { optionsCommand: 'opts-cmd', submitCommand: 'submit-cmd', timeoutMs: 1000 };
+  const tick = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 0)); };
+
+  it('delivers an empty-path submit and removes the local tag only after success', async () => {
+    const session = baseSession({
+      sessionTag: stateFor({ seq: 2, submittedSeq: 1, selection: { path: ['proj-a'], toggles: {} }, workingDir: '/snap' }),
+    });
+    const run = vi.fn(async () => ({ ok: true }));
+    const patchCard = vi.fn(async () => {});
+    const sleep = vi.fn(async () => {});
+    const result = await clearSessionTagViaSubmit(session, 'app_1', {
+      getConfig: () => cfg,
+      submitEnv: { run, patchCard, sleep },
+    });
+    expect(result).toBe('cleared');
+    expect(run).toHaveBeenCalledTimes(1);
+    const payload = run.mock.calls[0]![1] as Record<string, unknown>;
+    expect(payload.event).toBe('submit');
+    expect(payload.selection).toEqual({ path: [], toggles: {} });
+    expect(payload.seq).toBe(3);
+    expect(payload.working_dir).toBe('/snap');
+    // Local projection removed only after the Provider accepted the empty path.
+    expect(session.sessionTag).toBeUndefined();
+  });
+
+  it('keeps the empty tombstone and reports failed when the clear submit does not deliver', async () => {
+    const session = baseSession({ sessionTag: stateFor({ seq: 1, selection: { path: ['proj-a'], toggles: {} } }) });
+    const run = vi.fn(async () => ({ ok: false, error: 'boom' }));
+    const patchCard = vi.fn(async () => {});
+    const sleep = vi.fn(async () => {});
+    const result = await clearSessionTagViaSubmit(session, 'app_1', {
+      getConfig: () => cfg,
+      submitEnv: { run, patchCard, sleep },
+    });
+    expect(result).toBe('failed');
+    expect(session.sessionTag).toBeDefined();
+    expect(session.sessionTag!.selection.path).toEqual([]);
+    expect(session.sessionTag!.seq).toBe(2);
+    expect(session.sessionTag!.failedSeq).toBe(2);
+    expect(session.sessionTag!.submittedSeq).toBeUndefined();
+    // Bounded retries with the mocked backoff.
+    expect(run).toHaveBeenCalledTimes(SESSION_TAG_SUBMIT_ATTEMPTS);
+  });
+
+  it('returns missing without a tag and falls back to local delete without config', async () => {
+    const empty = baseSession();
+    expect(await clearSessionTagViaSubmit(empty, 'app_1', { getConfig: () => cfg })).toBe('missing');
+    const tagged = baseSession({ sessionTag: stateFor() });
+    expect(await clearSessionTagViaSubmit(tagged, 'app_1', { getConfig: () => undefined })).toBe('cleared');
+    expect(tagged.sessionTag).toBeUndefined();
+  });
+
+  it('snapshots the spawn-resolved working dir and uses it for the submit payload', async () => {
+    // P2-2: options uses the resolver result; the persisted snapshot must be the
+    // submit payload source even when the raw session.workingDir is unset.
+    const session = baseSession({ workingDir: '' });
+    const reply = vi.fn(async () => 'om_card');
+    const optionsRun = vi.fn(async () => ({ ok: true, stdout: JSON.stringify(PROVIDER) }));
+    await offerSessionTagOnSpawn(
+      { session, scope: 'thread', chatId: 'oc_chat', larkAppId: 'app_1' } as SessionTagSpawnTarget,
+      { resume: false, workingDir: () => '/resolved/ladder', sessionReply: reply },
+      { getConfig: () => ({ optionsCommand: 'o', submitCommand: 's' }), run: optionsRun, persist: vi.fn() },
+    );
+    expect(session.sessionTag?.workingDir).toBe('/resolved/ladder');
+
+    const submitRun = vi.fn(async () => ({ ok: true }));
+    const patchCard = vi.fn(async () => {});
+    const d = {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: () => true,
+      getConfig: () => ({ optionsCommand: 'o', submitCommand: 'submit-cmd' }),
+      persist: vi.fn(),
+      run: submitRun,
+      submitEnv: { sleep: async () => {}, patchCard },
+    };
+    handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: session.sessionTag!.nonce, action: SESSION_TAG_PICK_ACTION },
+      option: 'recA', operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, d as never);
+    await tick();
+    const submitPayload = submitRun.mock.calls.at(-1)![1] as Record<string, unknown>;
+    expect(submitPayload.event).toBe('submit');
+    expect(submitPayload.working_dir).toBe('/resolved/ladder');
+  });
+});
+
+// R6（Kimi R5 review 6172001765，方案①）：降级 lane 拆除后，session 级
+// quarantine 必须拦住后续人工点击创建的新 lane，直到旧进程组有退出证据。
+describe('R6 session quarantine gates post-degradation clicks on group exit', () => {
+  const cfg = { optionsCommand: 'opts', submitCommand: 'submit', timeoutMs: 1000 };
+  const tick = async (n = 12) => { for (let i = 0; i < n; i++) await new Promise(r => setTimeout(r, 0)); };
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(r => { resolve = r; });
+    return { promise, resolve };
+  }
+
+  function currentLine(card: string): string {
+    const md = JSON.parse(card).body.elements.filter((e: any) => e.tag === 'markdown');
+    return md.at(-1).content as string;
+  }
+
+  function setup(waitGroupGone: (pgid: number) => Promise<boolean>, sessionId = 'sess-1234567890') {
+    const session = baseSession({ sessionId, sessionTag: stateFor() });
+    const first = deferred<{ ok: boolean; timedOut?: boolean; processGroupStillAlive?: boolean; processGroupId?: number }>();
+    const secondRun = vi.fn(async () => ({ ok: true }));
+    const run = vi.fn((_command: string, payload: { seq?: number }) =>
+      (payload.seq === 1 ? first.promise : secondRun()));
+    const patchCard = vi.fn(async () => {});
+    const persist = vi.fn();
+    const deps = {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: () => false,
+      getConfig: () => cfg,
+      persist,
+      run,
+      submitEnv: { sleep: async () => {}, patchCard, waitGroupGone },
+    };
+    const click = (option: string) => handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: session.sessionTag!.nonce, action: SESSION_TAG_PICK_ACTION },
+      option, operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, deps);
+    return { session, first, run, secondRun, patchCard, waitGroupGone: deps.submitEnv.waitGroupGone, click };
+  }
+
+  it('waits for group-exit evidence before starting the post-degradation submit, then delivers it', async () => {
+    let releaseWait!: (gone: boolean) => void;
+    const groupWait = new Promise<boolean>(r => { releaseWait = r; });
+    const ctx = setup(vi.fn(async (_pgid: number) => groupWait));
+
+    ctx.click('recA'); // seq=1 在途
+    await vi.waitFor(() => expect(ctx.run).toHaveBeenCalledOnce());
+    ctx.click('recB'); // seq=2 排队
+    await tick();
+    ctx.first.resolve({ ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: 424242 });
+    await tick();
+    // R5 降级结算完成、lane 拆除；seq=2 标记 failed。
+    expect(ctx.run).toHaveBeenCalledTimes(1);
+    expect(ctx.session.sessionTag).toMatchObject({ seq: 2, failedSeq: 2 });
+
+    // 降级结算后的再次点击 → seq=3，新 lane 必须被 quarantine 门拦住。
+    ctx.click('recA');
+    await tick();
+    expect(ctx.session.sessionTag!.seq).toBe(3);
+    expect(ctx.waitGroupGone).toHaveBeenCalledWith(424242);
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+
+    // 旧组退出证据到达 → 门放行，seq=3 提交启动并成功送达。
+    releaseWait(true);
+    await tick();
+    expect(ctx.secondRun).toHaveBeenCalledOnce();
+    expect(ctx.session.sessionTag!.submittedSeq).toBe(3);
+  });
+
+  it('fails the new submit without starting it when the quarantined group is still alive', async () => {
+    const ctx = setup(vi.fn(async () => false));
+    ctx.click('recA');
+    await vi.waitFor(() => expect(ctx.run).toHaveBeenCalledOnce());
+    ctx.click('recB');
+    await tick();
+    ctx.first.resolve({ ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: 424243 });
+    await tick();
+    expect(ctx.run).toHaveBeenCalledTimes(1);
+
+    ctx.click('recA'); // seq=3
+    await tick();
+    expect(ctx.waitGroupGone).toHaveBeenCalledWith(424243);
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+    expect(ctx.session.sessionTag).toMatchObject({ seq: 3, failedSeq: 3 });
+    expect(ctx.session.sessionTag!.submittedSeq).toBeUndefined();
+  });
+
+  it('drains a click that lands while the quarantined wait is pending, settling the newest seq failed', async () => {
+    let releaseWait!: (gone: boolean) => void;
+    let waitCalls = 0;
+    const waitGroupGone = vi.fn(async (_pgid: number) => {
+      waitCalls += 1;
+      if (waitCalls === 1) return new Promise<boolean>(r => { releaseWait = r; });
+      return false;
+    });
+    const ctx = setup(waitGroupGone, 'sess-r6-drain');
+
+    ctx.click('recA'); // seq=1 在途
+    await vi.waitFor(() => expect(ctx.run).toHaveBeenCalledOnce());
+    ctx.first.resolve({ ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: 4242 });
+    await tick();
+    // R5 降级结算完成、lane 拆除；quarantine 建立。
+    expect(ctx.run).toHaveBeenCalledOnce();
+    expect(ctx.session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1 });
+    expect(ctx.session.sessionTag!.submittedSeq).toBeUndefined();
+
+    ctx.click('recB'); // seq=2：新 lane 进入 deferred waitGroupGone
+    await tick();
+    expect(ctx.session.sessionTag!.seq).toBe(2);
+    expect(ctx.waitGroupGone).toHaveBeenCalledWith(4242);
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+
+    ctx.click('recA'); // seq=3：等待期间进入 lane.pending
+    await tick();
+    expect(ctx.session.sessionTag!.seq).toBe(3);
+
+    releaseWait(false);
+    await tick();
+
+    // 等待超时后不得启动 seq=2/seq=3；最新选择直接 failed 而非停在 pending。
+    expect(ctx.run).toHaveBeenCalledOnce();
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+    expect(ctx.session.sessionTag).toMatchObject({ seq: 3, failedSeq: 3 });
+    expect(ctx.session.sessionTag!.submittedSeq).not.toBe(3);
+    expect(sessionTagSyncStatus(ctx.session.sessionTag!)).toBe('failed');
+    const cardPatches = ctx.patchCard.mock.calls
+      .filter(call => call[1] === 'om_card')
+      .map(call => String(call[2]));
+    expect(currentLine(cardPatches.at(-1))).toContain('同步失败');
+
+    // quarantine 保留：下一次点击仍先等待旧组退出证据。
+    ctx.click('recB'); // seq=4
+    await tick();
+    expect(ctx.waitGroupGone).toHaveBeenCalledTimes(2);
+    expect(ctx.waitGroupGone).toHaveBeenLastCalledWith(4242);
+    expect(ctx.secondRun).not.toHaveBeenCalled();
+    expect(ctx.session.sessionTag!.failedSeq).toBe(4);
+  });
+});
+
+describe('P2 acceptance matrix: clear durability and workingDir sources', () => {
+  const cfg = { optionsCommand: 'opts-cmd', submitCommand: 'submit-cmd', timeoutMs: 1000 };
+  const tick = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 0)); };
+
+  it('restart/backlog resubmits an empty-path clear tombstone', async () => {
+    const session = baseSession({ sessionTag: stateFor({ seq: 2, submittedSeq: 1, selection: { path: [], toggles: {} } }) });
+    const run = vi.fn(async () => ({ ok: true }));
+    const ok = resubmitPendingSessionTag(session, {
+      getConfig: () => cfg, run, sleep: async () => {}, patchCard: vi.fn(async () => {}), persist: vi.fn(),
+    });
+    expect(ok).toBe(true);
+    await tick();
+    expect(run).toHaveBeenCalledTimes(1);
+    const payload = run.mock.calls[0]![1] as Record<string, unknown>;
+    expect(payload.selection).toEqual({ path: [], toggles: {} });
+    expect(payload.seq).toBe(2);
+  });
+
+  it('reports busy while a lane is active for the session', async () => {
+    const session = baseSession({ sessionId: 'sess-clear-busy', sessionTag: stateFor({ seq: 1, selection: { path: ['a'], toggles: {} } }) });
+    let release!: (v: unknown) => void;
+    const run = vi.fn(() => new Promise(resolve => { release = resolve; }));
+    const d = {
+      activeSessions: new Map([['k', { session }]]), canOperate: () => true, getConfig: () => cfg, persist: vi.fn(),
+      run, submitEnv: { sleep: async () => {}, patchCard: vi.fn(async () => {}) },
+    };
+    handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: 'n1', action: SESSION_TAG_PICK_ACTION },
+      option: 'recA', operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, d as never);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    const result = await clearSessionTagViaSubmit(session, 'app_1', {
+      getConfig: () => cfg, submitEnv: { run: vi.fn(), patchCard: vi.fn(), sleep: async () => {} },
+    });
+    expect(result).toBe('busy');
+    release({ ok: true });
+    await tick();
+  });
+
+  it('returns failed and rolls the live state back when the clear-seq persist throws', async () => {
+    const session = baseSession({ sessionTag: stateFor({ seq: 1, selection: { path: ['proj-a'], toggles: {} } }) });
+    const original = session.sessionTag;
+    const result = await clearSessionTagViaSubmit(session, 'app_1', {
+      getConfig: () => cfg,
+      persist: () => { throw new Error('disk full'); },
+      submitEnv: { run: vi.fn(), patchCard: vi.fn(), sleep: async () => {} },
+    });
+    expect(result).toBe('failed');
+    expect(session.sessionTag).toBe(original);
+  });
+
+  it('submit payload uses an explicit pinned workingDir when no snapshot exists', async () => {
+    const session = baseSession({ workingDir: '/pin/dir', sessionTag: stateFor() });
+    const submitRun = vi.fn(async () => ({ ok: true }));
+    const patchCard = vi.fn(async () => {});
+    const d = {
+      activeSessions: new Map([['k', { session }]]), canOperate: () => true, getConfig: () => cfg, persist: vi.fn(),
+      run: submitRun, submitEnv: { sleep: async () => {}, patchCard },
+    };
+    handleSessionTagCardAction({
+      value: { session_id: session.sessionId, nonce: 'n1', action: SESSION_TAG_PICK_ACTION },
+      option: 'recA', operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, d as never);
+    await tick();
+    expect((submitRun.mock.calls.at(-1)![1] as Record<string, unknown>).working_dir).toBe('/pin/dir');
+  });
+
+  it('restore/backlog falls back to session.workingDir for old states without a snapshot', async () => {
+    const session = baseSession({ workingDir: '/restored/cwd', sessionTag: stateFor({ seq: 1, selection: { path: ['a'], toggles: {} } }) });
+    const run = vi.fn(async () => ({ ok: true }));
+    resubmitPendingSessionTag(session, {
+      getConfig: () => cfg, run, sleep: async () => {}, patchCard: vi.fn(async () => {}), persist: vi.fn(),
+    });
+    await tick();
+    expect((run.mock.calls[0]![1] as Record<string, unknown>).working_dir).toBe('/restored/cwd');
+  });
+
+  it('restore/backlog prefers the persisted workingDir snapshot', async () => {
+    const session = baseSession({
+      workingDir: '/raw',
+      sessionTag: stateFor({ seq: 1, selection: { path: ['a'], toggles: {} }, workingDir: '/snapshot/cwd' }),
+    });
+    const run = vi.fn(async () => ({ ok: true }));
+    resubmitPendingSessionTag(session, {
+      getConfig: () => cfg, run, sleep: async () => {}, patchCard: vi.fn(async () => {}), persist: vi.fn(),
+    });
+    await tick();
+    expect((run.mock.calls[0]![1] as Record<string, unknown>).working_dir).toBe('/snapshot/cwd');
+  });
+
+  it('restore/backlog uses the injected resolver when snapshot and raw workingDir are empty', async () => {
+    // P2 boundary (PR #4482 review 6173881101): pre-snapshot states with
+    // session.workingDir='' must not send working_dir:'' on restore; the daemon
+    // injects the same getSessionWorkingDir layering used by the options payload.
+    const session = baseSession({
+      workingDir: '',
+      sessionTag: stateFor({ seq: 1, selection: { path: ['a'], toggles: {} } }),
+    });
+    const run = vi.fn(async () => ({ ok: true }));
+    resubmitPendingSessionTag(session, {
+      getConfig: () => cfg, run, sleep: async () => {}, patchCard: vi.fn(async () => {}), persist: vi.fn(),
+      workingDir: () => '/bot/default/ladder',
+    });
+    await tick();
+    expect((run.mock.calls[0]![1] as Record<string, unknown>).working_dir).toBe('/bot/default/ladder');
+  });
+
+  it('notifies the running clear when quarantine drain settles a queued click (P3 6174337617)', async () => {
+    // Kimi P3 (review 6174337617 @66d2): failDrainQuarantinedLane drains a
+    // queued click instead of the lane's running /tag clear job. The clear's
+    // onSettled must still fire once, otherwise clearSessionTagViaSubmit waits
+    // out the full 240s CLEAR_COMMAND_WAIT_MS. Prescribed sequence: a prior
+    // degraded submit seeds the session quarantine -> clear enters a deferred
+    // waitGroupGone -> a new card click queues during the wait -> the wait
+    // resolves false -> the clear returns 'failed' promptly, no Provider run
+    // happens for the clear/queued jobs, and the newest seq is failed.
+    const sessionId = 'sess-p3-clear-on-settled';
+    const session = baseSession({ sessionId, sessionTag: stateFor() });
+    const PGID = 555017;
+    const flush = async (rounds = 12) => { for (let i = 0; i < rounds; i++) await new Promise(r => setTimeout(r, 0)); };
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>(r => { resolve = r; });
+      return { promise, resolve };
+    }
+
+    // Seed the quarantine entry: the seq=1 card submit's group survives SIGKILL.
+    const seedFirst = deferred<{ ok: boolean; timedOut?: boolean; processGroupStillAlive?: boolean; processGroupId?: number }>();
+    const seedRun = vi.fn(() => seedFirst.promise);
+    const patchCard = vi.fn(async () => {});
+    const cardDeps = {
+      activeSessions: new Map([['k', { session }]]),
+      canOperate: () => true,
+      getConfig: () => cfg,
+      persist: vi.fn(),
+      run: seedRun,
+      submitEnv: { sleep: async () => {}, patchCard, waitGroupGone: vi.fn(async () => false) },
+    };
+    const clickCard = (option: string) => handleSessionTagCardAction({
+      value: { session_id: sessionId, nonce: session.sessionTag!.nonce, action: SESSION_TAG_PICK_ACTION },
+      option, operatorOpenId: 'ou_owner', larkAppId: 'app_1', cardMessageId: 'om_card',
+    }, cardDeps as never);
+
+    clickCard('recA'); // seq=1 seed submit in flight
+    await vi.waitFor(() => expect(seedRun).toHaveBeenCalledOnce());
+    seedFirst.resolve({ ok: false, timedOut: true, processGroupStillAlive: true, processGroupId: PGID });
+    await flush();
+    expect(seedRun).toHaveBeenCalledTimes(1);
+    expect(session.sessionTag).toMatchObject({ seq: 1, failedSeq: 1 });
+
+    // /tag clear bumps to seq=2 (empty path) and blocks at the quarantine gate.
+    let releaseClearWait!: (gone: boolean) => void;
+    const clearWait = vi.fn((_pgid: number) => new Promise<boolean>(r => { releaseClearWait = r; }));
+    const clearRun = vi.fn(async () => ({ ok: true }));
+    const clearPromise = clearSessionTagViaSubmit(session, 'app_1', {
+      getConfig: () => cfg,
+      persist: vi.fn(),
+      submitEnv: { waitGroupGone: clearWait, run: clearRun, patchCard, sleep: async () => {} },
+    });
+    await vi.waitFor(() => expect(clearWait).toHaveBeenCalledWith(PGID));
+    expect(clearRun).not.toHaveBeenCalled();
+
+    // A card click landing during the wait becomes the lane's pending job (seq=3).
+    clickCard('recB');
+    await flush();
+    expect(session.sessionTag!.seq).toBe(3);
+
+    // Group still alive: the drain settles the queued click failed and must
+    // notify the running clear exactly once; the command resolves without the
+    // 240s cap (Vitest's per-test timeout would otherwise bite).
+    releaseClearWait(false);
+    const result = await clearPromise;
+    expect(result).toBe('failed');
+    expect(clearRun).not.toHaveBeenCalled();
+    expect(seedRun).toHaveBeenCalledTimes(1);
+    expect(session.sessionTag).toMatchObject({ seq: 3, failedSeq: 3 });
+    expect(sessionTagSyncStatus(session.sessionTag!)).toBe('failed');
+  }, 15_000);
 });

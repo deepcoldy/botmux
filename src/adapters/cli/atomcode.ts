@@ -131,6 +131,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     runnerFramedInput: true,
     reliableTurnTerminal: true,
     supportsTypeAhead: false,
+    supportsProgramStatus: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[AtomCode\] running…/,
     staticBusyClearPattern: /^›\r?$/m,

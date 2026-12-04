@@ -1123,6 +1123,7 @@ export const messages: Record<string, string> = {
   'cmd.codex_app_adopt.thread_not_found': 'Codex App conversation not found: {threadId}',
   'cmd.codex_app_adopt.list_failed': 'Failed to read Codex App conversations: {error}',
   'cmd.codex_app_adopt.success': '📱 Resumed Codex App conversation: {title}',
+  'cmd.codex_app_adopt.zero_injection_unsupported': 'This Codex App transport does not support zero prompt injection (it needs a CLI that captures the final reply automatically). The takeover was not performed; the session and pending input are unchanged. Set this bot’s prompt injection back to default or configure a shared App Server endpoint, and close any session already frozen to zero injection before taking over.',
   'cmd.codex_existing_app_server_adopt.success': '🔗 Shared the existing Codex App conversation: {title}. Lark and Codex App connect to the same thread; BotMux does not start or stop the development-machine App Server.\n\nIf the remote terminal first shows “Hooks need review”, choose “Continue without trusting” in Web Terminal. BotMux never auto-trusts all hooks.',
   'cmd.codex_existing_app_server_adopt.already_attached': 'This topic is already sharing a Codex App conversation. Run `/detach` to disconnect BotMux’s client before choosing another thread, and avoid submitting different tasks from both clients at once.',
   'cmd.oncall.need_group': '/oncall must be used in a group chat (as a new topic).',
@@ -1453,6 +1454,7 @@ export const messages: Record<string, string> = {
   'cmd.tag.resend_failed': 'Could not resend the tag card: {reason}. If no tag exists, wait for the automatic card on a new session.',
   'cmd.tag.operator_only': 'Only the session starter or an operator can clear or resend its tag card.',
   'cmd.tag.clear_busy': 'A tag submission is still running. Wait for it to finish before clearing.',
+  'cmd.tag.clear_failed': 'The clear could not be delivered to the attribution provider; the tag is kept and the card shows sync failure. You can retry from the card.',
   'card.fork_panel.col_link': 'Open',
   'card.fork_panel.empty': 'This session has no forked tasks yet. Use `/fork <task>` to create one.',
 

@@ -28,11 +28,24 @@ export interface DispatchArgs {
   botApps: string[];
 }
 
+/** A stable app target and existing root distinguish an atomic repo launch
+ * from the legacy --bot text command and the standby/new-topic paths. */
+export function topicDispatchDirectory(args: DispatchArgs): string | undefined {
+  return args.startIn ?? (args.into && args.botApps.length > 0 && !args.standby ? args.repo : undefined);
+}
+
+export function dispatchRelayTimeoutMs(args: DispatchArgs): number {
+  const targets = new Set(args.botApps.map(spec => spec.split(':', 1)[0]?.trim()));
+  const count = topicDispatchDirectory(args) === undefined ? 1 : Math.max(1, targets.size);
+  return count * 120_000;
+}
+
 export type DispatchArgsErrorCode =
   | 'UNKNOWN_OPTION'
   | 'UNEXPECTED_ARGUMENT'
   | 'OPTION_VALUE_REQUIRED'
-  | 'DUPLICATE_OPTION';
+  | 'DUPLICATE_OPTION'
+  | 'CONFLICTING_OPTIONS';
 
 export type DispatchArgsResult =
   | { ok: true; value: DispatchArgs }
@@ -132,7 +145,7 @@ export function parseDispatchArgs(args: readonly string[]): DispatchArgsResult {
       }
       if (equals < 0) index += 1;
       if (singletonKey) {
-        if ((singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
+        if ((singletonKey === 'repo' || singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
             && value[singletonKey] !== undefined) {
           return fail('DUPLICATE_OPTION', `${flag} may only be specified once`, flag);
         }
@@ -157,5 +170,8 @@ export function parseDispatchArgs(args: readonly string[]): DispatchArgsResult {
     return fail('UNEXPECTED_ARGUMENT', `unexpected positional argument: ${token}`);
   }
 
+  if (value.repo !== undefined && value.startIn !== undefined) {
+    return fail('CONFLICTING_OPTIONS', '--repo 和 --start-in 只能指定一个目录。');
+  }
   return { ok: true, value };
 }

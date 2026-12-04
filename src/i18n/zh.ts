@@ -1120,6 +1120,7 @@ export const messages: Record<string, string> = {
   'cmd.codex_app_adopt.thread_not_found': '未找到 Codex App 对话 {threadId}',
   'cmd.codex_app_adopt.list_failed': '读取 Codex App 对话失败：{error}',
   'cmd.codex_app_adopt.success': '📱 已继续 Codex App 对话：{title}',
+  'cmd.codex_app_adopt.zero_injection_unsupported': '该 Codex App 接入方式不支持零提示词注入（需要能自动回传最终回复的 CLI），接管未执行，原会话与待发送输入均未改动。请把该 Bot 的提示词注入改回默认，或配置共享 App Server endpoint 后重试；已冻结为零注入的会话请先关闭再发起接管。',
   'cmd.codex_existing_app_server_adopt.success': '🔗 已共享接入现有 Codex App 对话：{title}。飞书与 Codex App 连接同一条 thread；BotMux 不会新建或停止开发机 App Server。\n\n若远程终端首次显示 “Hooks need review”，请在 Web Terminal 中选择 “Continue without trusting”；BotMux 不会自动信任全部 Hook。',
   'cmd.codex_existing_app_server_adopt.already_attached': '本话题已共享接入一条 Codex App 对话。请先 `/detach` 断开 BotMux 侧客户端，再选择另一条 thread；请避免两端同时提交不同任务。',
   'cmd.oncall.need_group': '/oncall 需要在群聊中、以新话题方式使用。',
@@ -1450,6 +1451,7 @@ export const messages: Record<string, string> = {
   'cmd.tag.resend_failed': '重发归属卡失败：{reason}。没有标签时请先等待新会话自动发卡。',
   'cmd.tag.operator_only': '只有会话发起人或管理员可以清空或重发归属卡。',
   'cmd.tag.clear_busy': '当前有标签提交正在执行，请等它结束后再清空。',
+  'cmd.tag.clear_failed': '清空指令未能送达归属 Provider，标签仍保留；卡片显示同步失败，可在卡片上重试。',
   'card.fork_panel.col_link': '跳转',
   'card.fork_panel.empty': '本会话还没有分身任务。用 `/fork <任务>` 创建第一个分身。',
 
