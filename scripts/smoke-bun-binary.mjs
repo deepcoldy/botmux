@@ -14,6 +14,8 @@
  *
  *   0. screenshot     — the real terminal renderer encodes a PNG without an
  *                       external native library or node_modules in its cwd.
+ *      statusline     — the short-lived hook writes a snapshot and forwards
+ *                       the original pipe bytes with the user command's exit.
  *   1. capabilities   — CLI graph loads at all (cheap canary, kept).
  *   1b. version       — the binary reports its own version rather than the
  *                       `unknown` sentinel. Compiled mode has no package.json on
@@ -224,6 +226,42 @@ try {
   console.log(`smoke: ✅ screenshot — ${png.readUInt32BE(16)}×${png.readUInt32BE(20)} PNG (${png.length} bytes), no external native override`);
 } catch (error) {
   fail('screenshot', `compiled terminal PNG rendering failed: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+try {
+  const dataDir = join(home, '.botmux', 'data');
+  const input = Buffer.from(JSON.stringify({
+    session_id: 'claude-smoke',
+    context_window: { used_percentage: 27, context_window_size: 200_000 },
+    model: { id: 'smoke-model' },
+    message: '原始输入',
+  }) + '\n');
+  const hook = spawnSync(binary, ['statusline'], {
+    cwd: home,
+    env: {
+      ...childEnv,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'compiled-smoke',
+      BOTMUX_STATUSLINE_GEN: 'compiled-smoke-generation',
+      BOTMUX_STATUSLINE_CHAIN: 'cat; printf "%s" "${BUN_JSC_numberOfGCMarkers-}${BUN_JSC_useConcurrentJIT-}"; exit 3',
+      BUN_JSC_numberOfGCMarkers: '1',
+      BUN_JSC_useConcurrentJIT: 'false',
+    },
+    input,
+    timeout: 20_000,
+  });
+  if (hook.error || hook.status !== 3 || !hook.stdout?.equals(input)) {
+    fail('statusline', `input or exit changed (status=${hook.status}, error=${hook.error?.message ?? ''}, stderr=${hook.stderr ?? ''})`);
+  }
+  const snapshot = JSON.parse(readFileSync(join(dataDir, 'statusline', 'compiled-smoke', 'latest.json'), 'utf8'));
+  if (snapshot.claudeSessionId !== 'claude-smoke' || snapshot.contextPercent !== 27
+      || snapshot.contextWindowTokens !== 200_000 || snapshot.model !== 'smoke-model'
+      || snapshot.launchGen !== 'compiled-smoke-generation') {
+    fail('statusline', 'compiled statusline wrote an unexpected snapshot');
+  }
+  console.log('smoke: ✅ statusline — exact incoming bytes, chain exit code, snapshot and launch generation');
+} catch (error) {
+  fail('statusline', error instanceof Error ? error.message : String(error));
 }
 
 // ── 1. capabilities: the CLI graph loads ─────────────────────────────────────

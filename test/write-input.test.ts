@@ -2549,6 +2549,29 @@ describe('coco writeInput submission confirmation', () => {
     expect(enterCalls).toBe(1);
   });
 
+  it('does not falsely confirm legacy coco submit when a sibling shares the first 40-char reminder prefix', async () => {
+    resetCocoHistory();
+    appendCocoHistory('seed prior submit so file exists');
+    const sharedPrefix = '<botmux_reminder>需要回复的请求，结束前必须用 botmux send 发结论。</botmux_reminder>\n\n';
+    const promptA = `${sharedPrefix}<user_message>\nsession A\n</user_message>`;
+    const promptB = `${sharedPrefix}<user_message>\nsession B\n</user_message>`;
+    let appendedSibling = false;
+    const pty: PtyHandle = {
+      write: vi.fn(),
+      sendText: vi.fn(),
+      sendSpecialKeys: vi.fn((key: string) => {
+        if (key === 'Enter' && !appendedSibling) {
+          appendedSibling = true;
+          appendCocoHistory(promptB);
+        }
+      }),
+      pasteText: vi.fn(),
+    };
+    const adapter = createCocoAdapter('/bin/coco');
+    const result = await adapter.writeInput(pty, promptA);
+    expect(result).toMatchObject({ submitted: false });
+  });
+
   // ── Dual-path submit confirmation (traecli 0.201.5 migration) ────────────
   // traecli 0.201.5 moved the submit log from ~/.cache/coco/history.jsonl
   // ({content,mode:"user"}) to $TRAE_HOME/cli/history.jsonl

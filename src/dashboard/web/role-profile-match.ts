@@ -1,3 +1,5 @@
+import type { RoleCompositionMode } from '../../core/role-resolver.js';
+
 export type RoleProfileSummaryLike = {
   profileId: string;
   entryCount?: number;
@@ -15,6 +17,7 @@ export type EffectiveRoleSource = 'chat' | 'team' | 'none' | string;
 export type EffectiveRoleValue = string | null | {
   content: string | null;
   source?: EffectiveRoleSource | null;
+  compositionMode?: RoleCompositionMode | null;
 };
 
 export type GroupProfileMatch = {
@@ -62,7 +65,10 @@ export function summarizeGroupProfileMatches(
     let matched = 0;
     let chatMatched = 0;
     for (const entry of entries) {
-      const role = normalizeEffectiveRole(rolesByBot.get(entry.larkAppId));
+      const value = rolesByBot.get(entry.larkAppId);
+      // Profile 是静态覆盖快照，即使碰巧同文也不匹配动态追加。
+      if (value && typeof value === 'object' && value.compositionMode !== undefined && value.compositionMode !== 'replace') continue;
+      const role = normalizeEffectiveRole(value);
       if (role.source !== 'chat') continue;
       if (role.content !== entry.content) continue;
       matched++;

@@ -13,24 +13,25 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
-import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { join, dirname } from 'node:path';
 import { config } from '../config.js';
 import { formatUrlHost } from '../core/dashboard-url.js';
 import { jsonRes } from './http.js';
 import { buildTeamRoster, type LiveBot } from '../services/team-roster.js';
 import { buildFederatedRoster } from '../services/federation-roster.js';
+import { advertisedBotAdminUnions, advertisedDispatchAdminUnions } from '../services/federated-bot-admins.js';
 import { getDeploymentIdentity, setDeploymentName } from '../services/deployment-identity.js';
 import { addMembership, listMemberships, removeMembership } from '../services/federation-membership-store.js';
+import { refreshFederationHubRosters } from '../services/federation-hub-roster.js';
+import { getBotUnionId } from '../services/bot-union-ids-store.js';
 import type { FederatedBot } from '../services/federation-store.js';
 import { ensureDefaultTeam, DEFAULT_TEAM_ID, listTeams, createTeam, deleteTeam, getTeam, setTeamFeedbackPolicy } from '../services/team-store.js';
 import { listTeamGroups, recordTeamGroup } from '../services/team-groups-store.js';
 import { createInvite, deleteInvitesForTeam } from '../services/invite-store.js';
 import { removeTeamFederation, removeDeployment } from '../services/federation-store.js';
-import { loadBotConfigs, registerBot, getBot, type BotConfig } from '../bot-registry.js';
+import { loadBotConfigs, getBot, type BotConfig } from '../bot-registry.js';
+import { ensureDashboardLarkClient } from './lark-client.js';
 import { setBotCapability, clearBotCapability } from '../services/bot-profile-store.js';
-import { readTeamRoleInjectMode, readTeamRoleInjectModeStrict, writeTeamRoleInjectMode, type RoleInjectMode } from '../core/role-resolver.js';
+import { MAX_ROLE_BYTES, TeamRoleReadError, readTeamRoleInjectMode, readTeamRoleForDisplay, updateTeamRole, withTeamRoleLock } from '../core/role-resolver.js';
 import { setBotOwner } from '../services/bot-owner-store.js';
 import { setDeploymentOwner } from '../services/deployment-identity.js';
 import { createPairing, getPairingStatus, consumePairing } from '../services/pairing-store.js';
@@ -47,6 +48,10 @@ import {
 
 export interface OwnerCandidate { unionId: string; name: string }
 
+/** A contact response that crossed a registry client generation cannot establish
+ * an owner: open_id is app-scoped, and a removed/apiOnly bot has no current app. */
+class StaleOwnerCandidateGenerationError extends Error {}
+
 /** Injectable seams for the owner resolver (defaults hit Feishu via the bot's
  *  own credentials). Lets the resolver's registry/iteration logic be unit-tested
  *  without network. */
@@ -55,10 +60,10 @@ interface OwnerResolveDeps {
   /** Auth-only callers only need union_id membership and should not pay a
    *  best-effort contact lookup just to decorate direct `on_` candidates. */
   skipNames?: boolean;
-  /** Ensure a usable Lark client exists for cfg. The DASHBOARD process has no bot
-   *  registry (it proxies to daemons), so getBotClient() would throw — register
-   *  the cfg on demand (it carries the app secret from bots.json). */
-  ensureClient?: (cfg: BotConfig) => void;
+  /** Ensure a usable Lark client and return its generation token. The DASHBOARD
+   * process has no boot-time registry, so this lazily registers cfg and lets the
+   * resolver reject results if a later await observes a different client. */
+  ensureClient?: (cfg: BotConfig) => unknown;
   resolveAllowed?: (larkAppId: string, allowed: string[]) => Promise<string[]>;
   resolveUnion?: (larkAppId: string, openId: string) => Promise<{ unionId?: string; name?: string }>;
 }
@@ -77,7 +82,7 @@ interface OwnerResolveDeps {
  *  - `ou_xxx` (open_id)   — 仅对签发该 open_id 的同一应用有效；跨应用会报 99992361 */
 export async function resolveOwnerCandidatesFromAllowedUsers(d: OwnerResolveDeps = {}): Promise<OwnerCandidate[]> {
   const loadConfigs = d.configs ?? loadBotConfigs;
-  const ensureClient = d.ensureClient ?? ((cfg: BotConfig) => { try { getBot(cfg.larkAppId); } catch { registerBot(cfg); } });
+  const ensureClient = d.ensureClient ?? ((cfg: BotConfig) => ensureDashboardLarkClient(cfg.larkAppId));
   const resolveAllowed = d.resolveAllowed ?? (async (id, a) => (await resolveAllowedUsersWithMap(id, a)).resolved);
   const resolveUnion = d.resolveUnion ?? resolveUserUnionId;
   const skipNames = d.skipNames === true;
@@ -88,61 +93,91 @@ export async function resolveOwnerCandidatesFromAllowedUsers(d: OwnerResolveDeps
     const allowed = cfg.allowedUsers ?? [];
     if (allowed.length === 0) continue;
 
-    // on_ union_id: 跨应用稳定，直接加入候选列表，无需 bot 凭证（best-effort 补名字）
-    for (const v of allowed) {
-      if (!v.startsWith('on_') || byUnion.has(v)) continue;
-      let name = '';
-      if (!skipNames) {
-        try {
-          ensureClient(cfg);
-          const res = await (getBot(cfg.larkAppId).client as any).contact.v3.user.get({
-            path: { user_id: v }, params: { user_id_type: 'union_id' },
-          });
-          if (res.code === 0) name = res.data?.user?.name ?? '';
-        } catch { /* best-effort */ }
+    // Buffer the whole bot until every contact await has been revalidated. Both
+    // email/open_id resolution and union-id name decoration can otherwise mix
+    // app identity domains when another request rotates the shared registry.
+    const botCandidates = new Map<string, OwnerCandidate>();
+    let lookupClient: unknown;
+    let lookupStarted = false;
+    const validateClientGeneration = (): void => {
+      let current: unknown;
+      try { current = ensureClient(cfg); } catch { throw new StaleOwnerCandidateGenerationError(); }
+      if (current !== lookupClient) throw new StaleOwnerCandidateGenerationError();
+    };
+    const startOrValidateClient = (): void => {
+      if (lookupStarted) { validateClientGeneration(); return; }
+      lookupClient = ensureClient(cfg);
+      lookupStarted = true;
+    };
+    const validateAfterAwait = (): void => { if (lookupStarted) validateClientGeneration(); };
+    const commitBotCandidates = (): void => {
+      for (const [unionId, candidate] of botCandidates) {
+        if (!byUnion.has(unionId)) byUnion.set(unionId, candidate);
       }
-      byUnion.set(v, { unionId: v, name });
-    }
+    };
 
-    // 邮箱 / ou_ open_id: 通过 bot 自身凭证解析
-    const nonUnion = allowed.filter(v => !v.startsWith('on_'));
-    if (nonUnion.length === 0) continue;
-    try { ensureClient(cfg); } catch { continue; }
-    let openIds: string[] = [];
-    try { openIds = await resolveAllowed(cfg.larkAppId, nonUnion); } catch {
-      logger.warn(`resolveOwnerCandidates [${cfg.larkAppId}]: resolveAllowed 失败，跳过该 bot`);
-      continue;
-    }
-    for (const oid of openIds) {
-      if (!oid.startsWith('ou_')) continue;
-      const u = await resolveUnion(cfg.larkAppId, oid);
-      if (u.unionId && !byUnion.has(u.unionId)) {
-        byUnion.set(u.unionId, { unionId: u.unionId, name: u.name ?? '' });
+    try {
+      // on_ union_id: 跨应用稳定，直接加入候选列表，无需 bot 凭证（best-effort 补名字）。
+      // A name response that crossed a client generation invalidates the buffer too.
+      for (const v of allowed) {
+        if (!v.startsWith('on_') || byUnion.has(v) || botCandidates.has(v)) continue;
+        let name = '';
+        if (!skipNames) {
+          let attemptedLookup = false;
+          try {
+            startOrValidateClient();
+            attemptedLookup = true;
+            const res = await (getBot(cfg.larkAppId).client as any).contact.v3.user.get({
+              path: { user_id: v }, params: { user_id_type: 'union_id' },
+            });
+            if (res.code === 0) name = res.data?.user?.name ?? '';
+          } catch (error) {
+            if (error instanceof StaleOwnerCandidateGenerationError) throw error;
+            // Initial registration/contact failures remain best-effort nameless.
+          }
+          if (attemptedLookup) validateAfterAwait();
+        }
+        botCandidates.set(v, { unionId: v, name });
       }
+
+      // 邮箱 / ou_ open_id: 通过 bot 自身凭证解析。Do not expose any candidate
+      // from this bot until every open_id → union_id stage has kept one client.
+      const nonUnion = allowed.filter(v => !v.startsWith('on_'));
+      if (nonUnion.length > 0) {
+        try { startOrValidateClient(); } catch (error) {
+          if (error instanceof StaleOwnerCandidateGenerationError) throw error;
+          commitBotCandidates();
+          continue;
+        }
+        let openIds: string[] = [];
+        try { openIds = await resolveAllowed(cfg.larkAppId, nonUnion); } catch (error) {
+          // A contact outage keeps prior best-effort behavior; a config generation
+          // failure must instead discard every buffered candidate from this bot.
+          validateAfterAwait();
+          logger.warn(`resolveOwnerCandidates [${cfg.larkAppId}]: resolveAllowed 失败，跳过该 bot`);
+          commitBotCandidates();
+          continue;
+        }
+        validateAfterAwait();
+        for (const oid of openIds) {
+          if (!oid.startsWith('ou_')) continue;
+          const u = await resolveUnion(cfg.larkAppId, oid);
+          validateAfterAwait();
+          if (u.unionId && !byUnion.has(u.unionId) && !botCandidates.has(u.unionId)) {
+            botCandidates.set(u.unionId, { unionId: u.unionId, name: u.name ?? '' });
+          }
+        }
+      }
+      commitBotCandidates();
+    } catch (error) {
+      if (!(error instanceof StaleOwnerCandidateGenerationError)) throw error;
+      logger.warn(`resolveOwnerCandidates [${cfg.larkAppId}]: client generation changed or became unavailable; discarding stale owner candidates`);
     }
   }
   return [...byUnion.values()];
 }
 
-// Keep in sync with MAX_ROLE_BYTES in core/role-resolver.ts.
-const MAX_ROLE_BYTES = 32 * 1024;
-/** Team-level role file at {dataDir}/team-roles/{larkAppId}.md (matches role-resolver). */
-function teamRolePath(dataDir: string, larkAppId: string): string {
-  return join(dataDir, 'team-roles', `${larkAppId}.md`);
-}
-function writeTeamRole(dataDir: string, larkAppId: string, content: string): string {
-  const fp = teamRolePath(dataDir, larkAppId);
-  mkdirSync(dirname(fp), { recursive: true });
-  let out = content.trim();
-  const buf = Buffer.from(out, 'utf-8');
-  if (buf.length > MAX_ROLE_BYTES) {
-    let end = MAX_ROLE_BYTES;
-    while (end > 0 && (buf[end] & 0xc0) === 0x80) end--; // don't split a codepoint
-    out = buf.subarray(0, end).toString('utf-8');
-  }
-  atomicWriteFileSync(fp, out);
-  return out;
-}
+
 
 async function readBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<any> {
   const chunks: Buffer[] = [];
@@ -194,7 +229,9 @@ function localBots(dataDir: string, live?: LiveBot[]): FederatedBot[] {
     // owner (union_id+name) federated so the hub can pull owners into 拉群
     ownerUnionId: b.owner?.unionId,
     ownerName: b.owner?.name,
-    // botUnionId: not needed — 拉群 adds bots by app_id (larkAppId), see docs
+    botUnionId: getBotUnionId(dataDir, b.larkAppId),
+    adminUnionIds: advertisedBotAdminUnions(dataDir, b.larkAppId),
+    dispatchAdminUnionIds: advertisedDispatchAdminUnions(dataDir, b.larkAppId),
   }));
 }
 
@@ -342,7 +379,7 @@ export async function handleFederationSpokeApi(
 ): Promise<boolean> {
   const path = url.pathname;
   const LOCAL = new Set(['/api/team/local', '/api/team/local-invite', '/api/team/rename-deployment', '/api/team/federated-group',
-    '/api/team/identity/start', '/api/team/identity/status', '/api/team/identity/consume', '/api/team/identity/auto-bind',
+    '/api/team/identity/start', '/api/team/identity/status', '/api/team/identity/consume', '/api/team/identity/auto-bind', '/api/team/federation-status',
     '/api/team/hosted']);
   const REMOTE = new Set(['/api/team/join-remote', '/api/team/remote-roster', '/api/team/sync-remote', '/api/team/leave-remote', '/api/team/remote-group',
     '/api/team/remote-board', '/api/team/remote-board-move']);
@@ -356,6 +393,14 @@ export async function handleFederationSpokeApi(
   const method = req.method ?? 'GET';
   const live = deps.liveBots?.(); // live registry bots (authoritative over bots-info.json)
 
+  if (path === '/api/team/federation-status' && method === 'GET') {
+    jsonRes(res, 200, { ok: true, memberships: listMemberships(dataDir).map(member => ({
+      teamId: member.teamId, teamName: member.teamName, hubDeploymentId: member.hubDeploymentId,
+      hubIdentityConflict: member.hubIdentityConflict === true,
+    })) });
+    return true;
+  }
+
   // Edit a LOCAL bot's capability label / team role (federated bots are read-only
   // — they're owned by another deployment and synced over). Local bots only.
   if (localBotEdit) {
@@ -364,12 +409,12 @@ export async function handleFederationSpokeApi(
     const localIds = new Set(buildTeamRoster(dataDir, undefined, undefined, live).bots.map(b => b.larkAppId));
     if (!localIds.has(larkAppId)) { jsonRes(res, 404, { ok: false, error: 'not_a_local_bot' }); return true; }
     if (field === 'role' && method === 'GET') {
-      const fp = teamRolePath(dataDir, larkAppId);
-      jsonRes(res, 200, {
-        ok: true,
-        role: existsSync(fp) ? readFileSync(fp, 'utf-8') : '',
-        injectMode: readTeamRoleInjectMode(larkAppId),
-      });
+      try {
+        const value = withTeamRoleLock(larkAppId, () => readTeamRoleForDisplay(larkAppId, dataDir), dataDir);
+        jsonRes(res, 200, { ok: true, ...value });
+      } catch {
+        jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+      }
       return true;
     }
     if (method === 'PUT') {
@@ -378,44 +423,34 @@ export async function handleFederationSpokeApi(
       // byte as six characters. Keep the persisted role's own limit unchanged.
       const bodyLimit = field === 'role' ? 2 * MAX_ROLE_BYTES * 6 + 1024 : undefined;
       try { body = await readBody(req, bodyLimit); } catch { jsonRes(res, 400, { ok: false, error: 'bad_json' }); return true; }
-      let storedRole: string | undefined;
       if (field === 'capability') {
         const cap = String(body?.capability ?? '').trim();
         if (cap) setBotCapability(dataDir, larkAppId, cap); else clearBotCapability(dataDir, larkAppId);
       } else {
-        // Compare after reading the request, with no await before the write.
-        // Legacy callers omit both expectations and retain their existing API.
-        if (body?.expectedRole !== undefined || body?.expectedInjectMode !== undefined) {
-          const fp = teamRolePath(dataDir, larkAppId);
-          let current: string;
-          let currentInjectMode: RoleInjectMode;
-          try {
-            current = existsSync(fp) ? readFileSync(fp, 'utf-8') : '';
-            currentInjectMode = readTeamRoleInjectModeStrict(larkAppId);
-          } catch {
-            jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
-            return true;
-          }
-          if (body.expectedRole !== current || body.expectedInjectMode !== currentInjectMode) {
+        const conditional = body?.expectedRole !== undefined || body?.expectedInjectMode !== undefined;
+        const mode = body?.injectMode;
+        const expectedMode = body?.expectedInjectMode;
+        if (conditional && (typeof body.expectedRole !== 'string' || (expectedMode !== 'once' && expectedMode !== 'every'))) {
+          jsonRes(res, 409, { ok: false, error: 'role_changed' });
+          return true;
+        }
+        try {
+          const value = updateTeamRole(larkAppId, {
+            role: String(body?.role ?? ''), ...(mode === 'once' || mode === 'every' ? { injectMode: mode } : {}),
+          }, conditional ? { role: body.expectedRole, injectMode: expectedMode } : undefined, dataDir);
+          if (!value) {
             jsonRes(res, 409, { ok: false, error: 'role_changed' });
             return true;
           }
-        }
-        const role = String(body?.role ?? '').trim();
-        storedRole = '';
-        if (role) storedRole = writeTeamRole(dataDir, larkAppId, role);
-        else { try { unlinkSync(teamRolePath(dataDir, larkAppId)); } catch { /* already gone */ } }
-        // Bot-level default injection mode travels with the team role. Only
-        // persist when the caller sends it (older clients omit the field).
-        if (body?.injectMode === 'once' || body?.injectMode === 'every') {
-          writeTeamRoleInjectMode(larkAppId, body.injectMode as RoleInjectMode);
+          jsonRes(res, 200, { ok: true, role: value.role, injectMode: value.injectMode });
+          return true;
+        } catch (error) {
+          if (!(error instanceof TeamRoleReadError)) throw error;
+          jsonRes(res, 500, { ok: false, error: 'role_read_failed' });
+          return true;
         }
       }
-      jsonRes(res, 200, {
-        ok: true,
-        ...(storedRole !== undefined ? { role: storedRole } : {}),
-        injectMode: readTeamRoleInjectMode(larkAppId),
-      });
+      jsonRes(res, 200, { ok: true, injectMode: readTeamRoleInjectMode(larkAppId, dataDir) });
       return true;
     }
     jsonRes(res, 405, { ok: false, error: 'method_not_allowed' });
@@ -661,6 +696,7 @@ export async function handleFederationSpokeApi(
       return true;
     }
     addMembership(dataDir, { hubUrl, teamId: j.teamId, teamName: j.teamName, syncToken: j.syncToken, deploymentId: me.deploymentId, delegationToken });
+    await refreshFederationHubRosters(dataDir, fetcher as typeof fetch);
     jsonRes(res, 200, { ok: true, hubUrl, teamId: j.teamId, teamName: j.teamName });
     return true;
   }

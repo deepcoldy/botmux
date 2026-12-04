@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import type { DurableJson } from './durable-coordination.js';
+import { canonicalJsonStringify } from '../utils/canonical-json.js';
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -169,6 +171,58 @@ function receivePayloadsAreEquivalent(
     && mentionsCompatible(leftMentions, rightMentions);
 }
 
+const LARK_MESSAGE_EVENT_TYPES = new Set([
+  'lark.im.message.receive_v1',
+  'lark.im.message.updated_v1',
+  'lark.im.message.recalled_v1',
+]);
+
+/** A Lark message event row (not a session control or other lane). */
+export function isLarkMessageInboxEvent(input: { lane?: string; payload: DurableJson }): boolean {
+  const payload = record(input.payload);
+  return (input.lane ?? 'lark-message') === 'lark-message'
+    && payload?.version === 1
+    && typeof payload.type === 'string'
+    && LARK_MESSAGE_EVENT_TYPES.has(payload.type);
+}
+
+/**
+ * Content-free fingerprint of the fields the receive equivalence compares, for
+ * logging a conflict: which field moved can be read off two of these without
+ * printing message text, names, or full ids.
+ */
+export function describeLarkMessageForDiagnostics(
+  payload: DurableJson,
+): Record<string, string | number | boolean | null> {
+  const envelope = record(payload);
+  const event = record(envelope?.event);
+  const nested = record(event?.event);
+  const message = record(event?.message ?? nested?.message);
+  const sender = record(event?.sender ?? nested?.sender);
+  const senderId = record(sender?.sender_id);
+  const content = text(message?.content) ?? text(record(message?.body)?.content);
+  const tail = (value: unknown): string | null => {
+    const id = text(value);
+    return id ? id.slice(-6) : null;
+  };
+  return {
+    type: text(envelope?.type) ?? null,
+    messageType: text(message?.message_type) ?? text(message?.msg_type) ?? null,
+    chatType: text(message?.chat_type) ?? null,
+    rootId: tail(message?.root_id),
+    threadId: tail(message?.thread_id),
+    parentId: tail(message?.parent_id),
+    createTime: text(message?.create_time) ?? null,
+    senderType: text(sender?.sender_type) ?? null,
+    senderIds: ['open_id', 'union_id', 'user_id', 'app_id'].filter(key => text(senderId?.[key])).join(',') || null,
+    mentions: Array.isArray(message?.mentions) ? message.mentions.length : 0,
+    contentLength: content?.length ?? 0,
+    contentSha: content ? createHash('sha256').update(content).digest('hex').slice(0, 8) : null,
+    cardFallback: content?.includes(LARK_CARD_UPGRADE_FALLBACK) === true,
+    recovered: !!record(event?.__durableRecovery ?? nested?.__durableRecovery),
+  };
+}
+
 /**
  * Lark message receive events have two authoritative representations: the
  * realtime WS event and the REST history row used for failover reconciliation.
@@ -195,6 +249,11 @@ export function durableInboxPayloadsAreEquivalent(
   if (existing.eventId !== incoming.eventId
       || (existing.lane ?? 'lark-message') !== (incoming.lane ?? 'lark-message')
       || existing.partitionKey !== incoming.partitionKey) return false;
+  // Replicas may disagree on the ordering key (chat mode not cached on one of
+  // them); it only narrows FIFO and never changes what the event is.
+  if (canonicalJsonStringify(withoutOrderingKey(existing.payload))
+      === canonicalJsonStringify(withoutOrderingKey(incoming.payload))) return true;
+  if (orphanControlsDifferOnlyInCard(existing.payload, incoming.payload)) return true;
   const existingKey = durableInboxSemanticKey(existing);
   const existingCanonical = canonicalLarkReceive(existing);
   const incomingCanonical = canonicalLarkReceive(incoming);
@@ -202,4 +261,30 @@ export function durableInboxPayloadsAreEquivalent(
     && incomingCanonical !== undefined
     && existingCanonical !== undefined
     && receivePayloadsAreEquivalent(existingCanonical, incomingCanonical);
+}
+
+/**
+ * Orphan scans rebuild the payload from the canonical Session while keeping a
+ * stable event id per Session, generation, and scan epoch. `cardMessageId` is
+ * only the card hint to update when the control is applied and may drift after
+ * a takeover or resume; treat payloads differing only in `cardMessageId` as
+ * duplicates rather than conflicts.
+ */
+function orphanControlsDifferOnlyInCard(existing: DurableJson, incoming: DurableJson): boolean {
+  const isTrustedOrphanControl = (payload: DurableJson): payload is Record<string, DurableJson> =>
+    payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+    && payload.type === 'botmux.session.control'
+    && payload.source === 'trusted-host'
+    && payload.action === 'terminalize_orphan';
+  if (!isTrustedOrphanControl(existing) || !isTrustedOrphanControl(incoming)) return false;
+  const { cardMessageId: _existingCard, ...existingRest } = existing;
+  const { cardMessageId: _incomingCard, ...incomingRest } = incoming;
+  return canonicalJsonStringify(existingRest as DurableJson)
+    === canonicalJsonStringify(incomingRest as DurableJson);
+}
+
+function withoutOrderingKey(payload: DurableJson): DurableJson {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const { orderingKey: _orderingKey, ...rest } = payload as Record<string, DurableJson>;
+  return rest as DurableJson;
 }

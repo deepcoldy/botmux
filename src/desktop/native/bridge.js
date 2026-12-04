@@ -1,6 +1,6 @@
 // Injected at document start into every main-frame page, but it only exposes
 // anything on the bundled status page (file://). The dashboard is HTTP content
-// and gets nothing; the native handler re-checks the origin as well.
+// and gets nothing; the native handler re-checks the origin and path boundary as well.
 (() => {
   if (location.protocol !== 'file:') return;
   const handlers = window.webkit && window.webkit.messageHandlers;
@@ -20,5 +20,7 @@
     openBotmuxHome: () => call('openBotmuxHome'),
     getLoginItem: () => call('getLoginItem'),
     setLoginItem: enabled => call('setLoginItem', Boolean(enabled)),
+    getLanguage: () => call('getLanguage'),
+    setLanguage: lang => call('setLanguage', String(lang)),
   });
 })();

@@ -20,9 +20,13 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate {
     override init() {
         super.init()
         center.delegate = self
-        let update = UNNotificationAction(identifier: Action.updateRuntime.rawValue, title: "立即更新")
-        let download = UNNotificationAction(identifier: Action.downloadShell.rawValue, title: "下载")
-        let restart = UNNotificationAction(identifier: Action.restartFleet.rawValue, title: "重启 fleet")
+        refreshCategories()
+    }
+
+    func refreshCategories() {
+        let update = UNNotificationAction(identifier: Action.updateRuntime.rawValue, title: L10n.t("立即更新", "Update Now"))
+        let download = UNNotificationAction(identifier: Action.downloadShell.rawValue, title: L10n.t("下载", "Download"))
+        let restart = UNNotificationAction(identifier: Action.restartFleet.rawValue, title: L10n.t("重启 fleet", "Restart Fleet"))
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "runtime-update", actions: [update], intentIdentifiers: []),
             UNNotificationCategory(identifier: "shell-update", actions: [download], intentIdentifiers: []),

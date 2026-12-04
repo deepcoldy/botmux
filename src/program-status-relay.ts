@@ -17,9 +17,10 @@
 import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { consumeProgramStatusRelayPlan, relayChildLaunch } from './core/program-status-relay-launch.js';
+import { tryExecNativeStatusRelay } from './core/native-program-status-relay.js';
 import { isStandaloneBinary } from './core/self-spawn.js';
 import { ProgramStatusProbeRelay, writeProbeReplySync } from './utils/program-status-probe-relay.js';
-import * as pty from './utils/pty.js';
+import type { IPty } from './utils/pty.js';
 
 /** A lone trailing ESC (or partial probe) is held at most this long. */
 const HELD_FLUSH_MS = 15;
@@ -33,6 +34,13 @@ const STTY = ['/bin/stty', '/usr/bin/stty'].find(p => existsSync(p)) ?? '/bin/st
 
 const [planDigestArg, planPathArg] = process.argv.slice(isStandaloneBinary() ? 3 : 2);
 const plan = consumeProgramStatusRelayPlan(planDigestArg, planPathArg);
+// The launch shim parked interpreter loader options and moved us to `/` so no
+// bot- or workdir-configured preload runs in this unconfined process. Restore
+// that launch context only for the authorized CLI wrapper.
+const child = relayChildLaunch(process.env, process.cwd());
+tryExecNativeStatusRelay(plan, child, planDigestArg, planPathArg);
+const { env: childEnv, cwd: childCwd } = child;
+const pty = await import('./utils/pty.js');
 const stdin = process.stdin;
 const stdout = process.stdout;
 // Create the stderr stream NOW, while the pane is alive. It is lazy, and once
@@ -42,10 +50,6 @@ const stdout = process.stdout;
 // SIGHUP handler's escalation could run, leaking the relay, the CLI and their
 // three ptys per closed session until tmux could no longer fork a pane.
 void process.stderr;
-// The launch shim parked interpreter loader options and moved us to `/` so no
-// bot- or workdir-configured preload runs in this unconfined process; the CLI
-// gets its options and working directory back.
-const { env: childEnv, cwd: childCwd } = relayChildLaunch(process.env, process.cwd());
 
 function exitWithChildStatus(code: number | null | undefined, signal: number | NodeJS.Signals | null | undefined): void {
   const signo = typeof signal === 'number' ? signal : 0;
@@ -72,7 +76,7 @@ function signalNumber(sig: NodeJS.Signals): number | undefined {
   return ({ SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[sig];
 }
 
-function spawnInner(): pty.IPty | null {
+function spawnInner(): IPty | null {
   try {
     return pty.spawn(plan.bin, plan.args, {
       name: process.env.TERM || 'xterm-256color',
@@ -110,7 +114,7 @@ makePaneRaw();
 const inner = spawnInner();
 if (inner) relayThrough(inner);
 
-function relayThrough(term: pty.IPty): void {
+function relayThrough(term: IPty): void {
   const relay = new ProgramStatusProbeRelay();
   let heldTimer: ReturnType<typeof setTimeout> | null = null;
 

@@ -2,30 +2,30 @@
  * Unit tests for the per-bot session-backend override store: set / clear
  * round-trips through bots.json + the in-memory registry (no daemon restart),
  * plus the editable-backend validation used by the dashboard IPC route.
- *
- * Run: pnpm vitest run test/backend-type-store.test.ts
  */
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-
-async function freshModules() {
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/backend-type-store.js');
-  return { registry, store };
-}
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/backend-type-store.js';
 
 describe('backend-type store', () => {
+  let dir: string;
   let configPath: string;
 
   beforeEach(() => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-backendtype-'));
+    registry.__testOnly_resetBotRegistry();
+    dir = mkdtempSync(join(tmpdir(), 'botmux-backendtype-'));
     configPath = join(dir, 'bots.json');
-    process.env.BOTS_CONFIG = configPath;
+    vi.stubEnv('BOTS_CONFIG', configPath);
   });
-  afterEach(() => { delete process.env.BOTS_CONFIG; });
+
+  afterEach(() => {
+    registry.__testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   function writeConfig(entry: Record<string, unknown> = {}) {
     writeFileSync(configPath, JSON.stringify([{
@@ -33,15 +33,13 @@ describe('backend-type store', () => {
     }], null, 2), 'utf-8');
   }
   function readConfig(): any { return JSON.parse(readFileSync(configPath, 'utf-8'))[0]; }
-  async function loaded(entry: Record<string, unknown> = {}) {
+  function loaded(entry: Record<string, unknown> = {}) {
+    registry.__testOnly_resetBotRegistry();
     writeConfig(entry);
-    const { registry, store } = await freshModules();
     registry.loadBotConfigs().forEach((c: any) => registry.registerBot(c));
-    return { registry, store };
   }
 
-  it('isEditableBackendType accepts every editable backend and rejects junk', async () => {
-    const { store } = await freshModules();
+  it('isEditableBackendType accepts every editable backend and rejects junk', () => {
     for (const v of ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']) expect(store.isEditableBackendType(v)).toBe(true);
     for (const v of ['auto', '', 'foo', 'HC', null, 3, undefined]) expect(store.isEditableBackendType(v)).toBe(false);
     expect(store.EDITABLE_BACKEND_TYPES).toContain('herdr');
@@ -50,7 +48,7 @@ describe('backend-type store', () => {
   });
 
   it('sets and persists an hc override for one bot', async () => {
-    const { registry, store } = await loaded();
+    loaded();
     const r = await store.updateBotBackendType('app_default', 'hc');
     expect(r).toMatchObject({ ok: true, backendType: 'hc' });
     expect(readConfig().backendType).toBe('hc');
@@ -58,7 +56,7 @@ describe('backend-type store', () => {
   });
 
   it('sets a per-bot backend override, round-tripping to disk and registry', async () => {
-    const { registry, store } = await loaded();
+    loaded();
     const r = await store.updateBotBackendType('app_default', 'herdr');
     expect(r).toMatchObject({ ok: true, backendType: 'herdr' });
     expect(readConfig().backendType).toBe('herdr');
@@ -67,15 +65,15 @@ describe('backend-type store', () => {
   });
 
   it('clears the override (null) — removes the key so the daemon default applies', async () => {
-    const { registry, store } = await loaded({ backendType: 'herdr' });
+    loaded({ backendType: 'herdr' });
     const r = await store.updateBotBackendType('app_default', null);
     expect(r).toMatchObject({ ok: true, backendType: null });
-    expect('backendType' in readConfig()).toBe(false); // key omitted, not persisted as null
+    expect('backendType' in readConfig()).toBe(false);
     expect(registry.getBot('app_default').config.backendType).toBeUndefined();
   });
 
   it('rejects an unregistered bot without touching disk', async () => {
-    const { store } = await loaded();
+    loaded();
     const r = await store.updateBotBackendType('app_missing', 'tmux');
     expect(r).toMatchObject({ ok: false, reason: 'bot_not_registered' });
     expect('backendType' in readConfig()).toBe(false);

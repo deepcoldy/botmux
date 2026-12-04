@@ -123,7 +123,10 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
     appId, dataDir,
     context: () => {
       const cfg = getBot(appId).config;
-      return { ownerOpenId: getOwnerOpenId(appId), brand: normalizeBrand(cfg.brand), config: cfg.apiOnly ? undefined : cfg.ownerGroupFollow };
+      return {
+        ownerOpenId: getOwnerOpenId(appId), brand: normalizeBrand(cfg.brand),
+        config: cfg.apiOnly ? undefined : cfg.ownerGroupFollow, defaultOncallEnabled: cfg.defaultOncall?.enabled === true,
+      };
     },
     token: async (ownerOpenId, signal) => {
       const cfg = getBot(appId).config;
@@ -168,6 +171,16 @@ export function startOwnerGroupFollow(appId: string, dataDir: string): { stop():
         }
         throw normalized;
       }
+    },
+    getChatUserCount: async (chatId, token, signal) => {
+      const host = larkHosts(normalizeBrand(getBot(appId).config.brand)).openApi;
+      const json = await userApi(host, token, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, signal);
+      const rawCount: unknown = json.data?.user_count;
+      const count = typeof rawCount === 'string' && /^\d+$/.test(rawCount) ? Number(rawCount) : rawCount;
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+        throw new Error('owner group follow invalid chat user count');
+      }
+      return count;
     },
     invite: async (chatId, token, signal) => {
       const host = larkHosts(normalizeBrand(getBot(appId).config.brand)).openApi;

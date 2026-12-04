@@ -29,6 +29,7 @@ export function SearchableGroupPicker(props: {
   value: string | string[];
   multiple?: boolean;
   disabled?: boolean;
+  disabledGroups?: Record<string, string>;
   allLabel?: string;
   placeholder: string;
   selectedContent?: React.ReactNode;
@@ -77,7 +78,7 @@ export function SearchableGroupPicker(props: {
     }
     const list = Array.isArray(next) ? next : [];
     const pickedAll = list.includes(ALL_VALUE) && !comboValue?.includes(ALL_VALUE);
-    props.onChange(pickedAll ? [] : list.filter(id => id !== ALL_VALUE));
+    props.onChange(pickedAll ? [] : list.filter(id => id !== ALL_VALUE && !props.disabledGroups?.[id]));
   }
 
   return (
@@ -150,16 +151,20 @@ export function SearchableGroupPicker(props: {
                   <span><b>{props.allLabel}</b><small>{props.placeholder}</small></span>
                 </Combobox.Item>
               ) : null}
-              {filteredGroups.map(group => (
-                <Combobox.Item
-                  key={group.chatId}
-                  value={group.chatId}
-                  className={`connector-group-option${valueSet.has(group.chatId) ? ' selected' : ''}`}
-                >
-                  <span className="connector-group-check" aria-hidden="true" />
-                  <span><b>{group.name || group.chatId}</b>{group.name ? <small>{group.chatId}</small> : null}</span>
-                </Combobox.Item>
-              ))}
+              {filteredGroups.map(group => {
+                const disabledReason = props.disabledGroups?.[group.chatId];
+                return (
+                  <Combobox.Item
+                    key={group.chatId}
+                    value={group.chatId}
+                    disabled={Boolean(disabledReason)}
+                    className={`connector-group-option${valueSet.has(group.chatId) ? ' selected' : ''}${disabledReason ? ' disabled' : ''}`}
+                  >
+                    <span className="connector-group-check" aria-hidden="true" />
+                    <span><b>{group.name || group.chatId}</b>{disabledReason ? <small>{disabledReason}</small> : (group.name ? <small>{group.chatId}</small> : null)}</span>
+                  </Combobox.Item>
+                );
+              })}
             </Combobox.List>
             {!filteredGroups.length ? <p className="connector-group-empty">{props.emptyLabel}</p> : null}
           </Combobox.Popup>

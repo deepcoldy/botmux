@@ -4,23 +4,32 @@ import { join } from 'node:path';
 import { GROUP_SEND_UUID_REUSE_MS, sendRequestBoundMessage } from '../src/services/request-bound-group-send.js';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   config: { topicUnavailablePolicy: 'stop' as 'stop' | 'legacy', apiOnly: false },
   request: vi.fn(), create: vi.fn(), reply: vi.fn(), patch: vi.fn(), forward: vi.fn(),
   settings: vi.fn(), content: vi.fn(), element: vi.fn(), cardUpdate: vi.fn(), convert: vi.fn(), hook: vi.fn(),
   reaction: vi.fn(), removeReaction: vi.fn(), pin: vi.fn(), unpin: vi.fn(),
-}));
+};
 vi.mock('../src/bot-registry.js', () => ({
   getBot: () => ({ config: mocks.config }), getAllBots: () => [], loadBotConfigs: () => [],
+  getBotUploadClient: vi.fn(),
   formatLarkError: (value: unknown) => String(value),
-  getBotClient: () => ({ request: mocks.request,
-    im: { v1: { message: { create: mocks.create, reply: mocks.reply, patch: mocks.patch, forward: mocks.forward },
-      messageReaction: { create: mocks.reaction, delete: mocks.removeReaction }, pin: { create: mocks.pin, delete: mocks.unpin } } },
-    cardkit: { v1: { card: { settings: mocks.settings, idConvert: mocks.convert, update: mocks.cardUpdate },
-      cardElement: { content: mocks.content, patch: mocks.element } } },
+  LarkTransportDisabledError: class extends Error {},
+  LARK_REQUEST_TIMEOUT_MS: 10_000,
+  getBotClient: () => ({
+    request: (...a: any[]) => mocks.request(...a),
+    im: { v1: {
+      message: { create: (...a: any[]) => mocks.create(...a), reply: (...a: any[]) => mocks.reply(...a), patch: (...a: any[]) => mocks.patch(...a), forward: (...a: any[]) => mocks.forward(...a) },
+      messageReaction: { create: (...a: any[]) => mocks.reaction(...a), delete: (...a: any[]) => mocks.removeReaction(...a) },
+      pin: { create: (...a: any[]) => mocks.pin(...a), delete: (...a: any[]) => mocks.unpin(...a) },
+    } },
+    cardkit: { v1: {
+      card: { settings: (...a: any[]) => mocks.settings(...a), idConvert: (...a: any[]) => mocks.convert(...a), update: (...a: any[]) => mocks.cardUpdate(...a) },
+      cardElement: { content: (...a: any[]) => mocks.content(...a), patch: (...a: any[]) => mocks.element(...a) },
+    } },
   }),
 }));
-vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: mocks.hook }));
+vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: (...a: any[]) => mocks.hook(...a) }));
 import { sendMessage, replyMessage, updateMessage, forwardMessage, urgentMessage,
   updateCardStreamingSettings, updateCardStreamElementContent, patchCardStreamElement,
   resolveCardKitId, updateCardJson, MessageWithdrawnError, addReaction, removeReaction, pinMessage, unpinMessage } from '../src/im/lark/client.js';
@@ -249,5 +258,90 @@ describe('stop policy at the actual Lark write boundary', () => {
     rootDeleted = true;
     await expect(urgentMessage('app', 'om_card', ['ou_user'])).rejects.toMatchObject({ code: 'TOPIC_SEND_BLOCKED' });
     expect(mocks.request.mock.calls.every(([input]) => input.method === 'GET')).toBe(true);
+  });
+});
+
+describe('reply rejection callbacks at the SDK boundary', () => {
+  it('reports each SDK 429 before the next real gate attempt and does not report the successful reply', async () => {
+    const onReplyRejected = vi.fn();
+    const errors = ['first', 'second'].map(label => Object.assign(new Error(label), {
+      isAxiosError: true, response: { status: 429 },
+    }));
+    errors.forEach((error, index) => mocks.reply.mockImplementationOnce(async () => {
+      expect(onReplyRejected).toHaveBeenCalledTimes(index);
+      throw error;
+    }));
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .resolves.toBe('om_sent');
+    expect(mocks.reply).toHaveBeenCalledTimes(3);
+    expect(onReplyRejected.mock.calls).toEqual(errors.map(error => [error]));
+    expect(mocks.hook).toHaveBeenCalledOnce();
+  });
+
+  it('does not report beforeWrite refusals as SDK rejections', async () => {
+    const onReplyRejected = vi.fn();
+    const error = new Error('origin revoked');
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, {
+      beforeWrite: () => { throw error; }, onReplyRejected,
+    })).rejects.toBe(error);
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(onReplyRejected).not.toHaveBeenCalled();
+  });
+
+  it('does not report topic guard refusals as SDK rejections', async () => {
+    const onReplyRejected = vi.fn();
+    rootDeleted = true;
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .rejects.toMatchObject({ code: 'TOPIC_SEND_BLOCKED' });
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(onReplyRejected).not.toHaveBeenCalled();
+  });
+
+  it('does not report successful SDK replies', async () => {
+    const onReplyRejected = vi.fn();
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .resolves.toBe('om_sent');
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(onReplyRejected).not.toHaveBeenCalled();
+  });
+
+  it.each(['SDK throw', 'business response'] as const)('preserves business 230049 for caller-side unknown classification after %s', async source => {
+    vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '0');
+    const onReplyRejected = vi.fn();
+    const sdkError = Object.assign(new Error('message being sent'), {
+      isAxiosError: true, response: { status: 400, data: { code: 230049 } },
+    });
+    if (source === 'SDK throw') mocks.reply.mockRejectedValueOnce(sdkError);
+    else mocks.reply.mockResolvedValueOnce({ code: 230049, msg: 'message being sent' });
+    const error = await replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected })
+      .then(() => undefined, error => error);
+    expect(error).toBeDefined();
+    expect(onReplyRejected).toHaveBeenCalledExactlyOnceWith(error);
+    if (source === 'SDK throw') expect(error).toBe(sdkError);
+    else expect(error).toMatchObject({ code: 230049 });
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(mocks.hook).not.toHaveBeenCalled();
+  });
+
+  it('preserves an SDK 503 without classifying it as definitely not sent', async () => {
+    vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '0');
+    const onReplyRejected = vi.fn();
+    const error = Object.assign(new Error('unavailable'), { isAxiosError: true, response: { status: 503 } });
+    mocks.reply.mockRejectedValueOnce(error);
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .rejects.toBe(error);
+    expect(onReplyRejected).toHaveBeenCalledExactlyOnceWith(error);
+  });
+
+  it.each(['ordinary', 'retryable'] as const)('propagates a %s callback failure without making another SDK attempt', async kind => {
+    const callbackError = kind === 'ordinary' ? new Error('callback failed')
+      : Object.assign(new Error('callback failed'), { isAxiosError: true, response: { status: 429 } });
+    const onReplyRejected = vi.fn(() => { throw callbackError; });
+    mocks.reply.mockRejectedValueOnce({ isAxiosError: true, response: { status: 429 } });
+    await expect(replyMessage('app', 'om_root', 'answer', 'text', true, 'stable', undefined, { onReplyRejected }))
+      .rejects.toBe(callbackError);
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    expect(onReplyRejected).toHaveBeenCalledOnce();
+    expect(mocks.hook).not.toHaveBeenCalled();
   });
 });

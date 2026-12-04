@@ -24,7 +24,7 @@ import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-f
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 
 let directory: string;
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return directory; } } } }));
+vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return directory; } }, daemon: {} } }));
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionTokenUsage: vi.fn(() => null) }));
 import * as store from '../src/services/session-store.js';

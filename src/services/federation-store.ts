@@ -27,6 +27,8 @@ export interface FederatedBot {
   larkTransportEnabled?: boolean;
   /** Tenant-stable bot id (used by P2 拉群 to add the bot cross-app). */
   botUnionId?: string;
+  adminUnionIds?: string[];
+  dispatchAdminUnionIds?: string[];
   capability?: string | null;
   hasTeamRole?: boolean;
   /** Owner (the person) of this bot, tenant-stable union_id — so 拉群 can pull

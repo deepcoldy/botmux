@@ -31,6 +31,7 @@ describe('botmux root help workflow surface', () => {
       expect(stdout).toContain('workflow save [last|runId] [名称]');
       expect(stdout).toContain('goal run <goal> [--run-id <id>]');
       expect(stdout).toContain('actor current --json');
+      expect(stdout).toContain('token create|list|revoke');
       expect(stdout).toContain('auth request [--scope "<scope1 scope2,...>"] [--json]');
       expect(stdout).toContain('auth wait --request-id <id> [--json]');
       expect(stdout).toContain('同一 run-id 可安全重放终态或接续崩溃运行');

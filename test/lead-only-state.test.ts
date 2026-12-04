@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 
-const remote = vi.hoisted(() => ({ name: 'Project', description: 'Human notes\n' }));
+const remote = { name: 'Project', description: 'Human notes\n' };
 vi.mock('@larksuiteoapi/node-sdk', () => ({
   Client: class {
     request = async () => ({ code: 0, data: { name: remote.name, description: remote.description, chat_mode: 'group', is_in_chat: true } });

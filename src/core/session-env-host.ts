@@ -21,7 +21,7 @@ import { readSessionEnvStamp } from '../services/session-env-stamp.js';
 import { tmuxEnv } from '../setup/ensure-tmux.js';
 import { readProcessStartIdentity } from '../utils/process-identity.js';
 import { buildSessionChildEnv, buildBotWorkerEnv, inheritBotEnv, type EnvPolicy } from './env-policy.js';
-import { identityWrapperEnvKeys, reservedSessionEnvKeys, sessionEnvLock, type SessionEnvLockContext } from './per-bot-env.js';
+import { identityWrapperEnvKeys, reservedSessionEnvKeys, sessionEnvLock } from './per-bot-env.js';
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
 import {
@@ -37,7 +37,7 @@ import {
   type MaskedEnvValue,
   type SessionEnvRow,
 } from './session-env.js';
-import { sessionEnvLockContextForBot, sessionEnvOverlayApplies } from './session-env-resolve.js';
+import { sessionEnvLockContextForBot, sessionEnvOverlayApplies, sessionSkipsBotEnvSet } from './session-env-resolve.js';
 import type { DaemonSession } from './types.js';
 import { listActiveSessions, resolveSessionEnvForSession, sessionEnvWorkerBase } from './worker-pool.js';
 
@@ -443,19 +443,21 @@ export function liveSessionEnvView(ds: DaemonSession, opts: SessionEnvViewOption
   if (!read.ok) return read;
   let bot: BotConfig | undefined;
   try { bot = getBot(ds.larkAppId).config; } catch { bot = undefined; }
-  const ctx: SessionEnvLockContext = bot ? sessionEnvLockContextForBot(bot) : {};
-  const composed = bot ? resolveSessionEnvForSession(ds, bot).composed : { set: {}, unset: [] };
+  const resolved = bot ? resolveSessionEnvForSession(ds, bot) : undefined;
+  const ctx = resolved?.lockContext ?? {};
+  const composed = resolved?.composed ?? { set: {}, unset: [] };
   const botLayer = bot ? botEnvLayer(bot) : { set: {}, unset: [] };
   const { baseline } = sessionEnvBaseline(bot?.envPolicy);
   const target = ds.session.persistentBackendTarget;
   const tmuxSocket = target?.backendType === 'tmux' ? target.socketName ?? null : undefined;
   const serverVars = tmuxSocket !== undefined ? readTmuxServerGlobalEnv(tmuxSocket).vars : {};
   const mask = masker(opts);
+  const appliedBotSet = sessionSkipsBotEnvSet(ds.session) ? {} : botLayer.set;
   const rows: LiveSessionEnvRow[] = Object.keys(read.env).sort().map(key => {
     const value = read.env[key]!;
     const lock = sessionEnvLock(key, ctx);
     const source: LiveSessionEnvSource = lock === 'reserved' || lock === 'identity' ? 'reserved'
-      : composed.set[key] === value ? (botLayer.set[key] === value ? 'bot' : 'global')
+      : composed.set[key] === value ? (appliedBotSet[key] === value ? 'bot' : 'global')
         : baseline[key] === value ? 'host'
           : serverVars[key] === value ? 'tmux-server'
             : 'other';
@@ -472,7 +474,7 @@ export function liveSessionEnvView(ds: DaemonSession, opts: SessionEnvViewOption
     pid: read.pid,
     backendType: sessionBackendType(ds),
     ...(tmuxSocket !== undefined ? { tmuxSocket } : {}),
-    stale: stamp === undefined || !bot ? null : stamp !== resolveSessionEnvForSession(ds, bot).fingerprint,
+    stale: stamp === undefined || !resolved ? null : stamp !== resolved.fingerprint,
     rows,
     missingSetKeys: Object.keys(composed.set).filter(k => !(k in read.env)).sort(),
   };

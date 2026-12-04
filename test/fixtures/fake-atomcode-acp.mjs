@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, openSync, unlinkSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, openSync, unlinkSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
@@ -49,19 +49,19 @@ const control = {
       ],
     },
     {
-      id: 'reasoning_effort',
+      id: scenario === 'category-fallback' ? 'custom_effort_id' : 'reasoning_effort',
       name: 'Reasoning effort',
       category: 'thought_level',
       type: 'select',
-      currentValue: 'off',
+      currentValue: scenario === 'category-fallback' || scenario === 'resume-clears-runtime' ? 'high' : 'off',
       options: [
         { value: 'off', name: 'Off (API default)' },
         { value: 'high', name: 'High' },
         { value: 'max', name: 'Max' },
       ],
     },
-    {
-      id: 'model',
+    ...(scenario === 'no-model-config' ? [] : [{
+      id: scenario === 'category-fallback' ? 'custom_model_id' : 'model',
       name: 'Model',
       category: 'model',
       type: 'select',
@@ -70,7 +70,7 @@ const control = {
         { value: 'demo-default', name: 'demo-default' },
         { value: 'codingplan/glm-5', name: 'codingplan/glm-5' },
       ],
-    },
+    }]),
   ],
 };
 
@@ -108,7 +108,31 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === 'session/new') {
     acquireLease();
     sessionId = 'acp-fixture-session-1';
-    send({ id, result: { sessionId, ...control } });
+    if (scenario === 'early-runtime') {
+      const updated = structuredClone(control);
+      updated.configOptions.find(o => o.id === 'model').currentValue = 'codingplan/glm-5';
+      updated.configOptions.find(o => o.id === 'reasoning_effort').currentValue = 'high';
+      const foreign = structuredClone(control);
+      foreign.configOptions.find(o => o.id === 'model').currentValue = 'foreign-model';
+      // Emit response + notifications in a single stdout write so they share one chunk.
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: '2.0', id, result: { sessionId, ...control } }) + '\n'
+        + JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-foreign', update: { sessionUpdate: 'config_option_update', configOptions: foreign.configOptions } } }) + '\n'
+        + JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: updated.configOptions } } }) + '\n',
+      );
+      control.configOptions = updated.configOptions;
+    } else if (scenario === 'pre-response-early-update') {
+      const older = structuredClone(control);
+      older.configOptions.find(o => o.id === 'model').currentValue = 'older-pre-response-model';
+      older.configOptions.find(o => o.id === 'reasoning_effort').currentValue = 'high';
+      // Notification arrives BEFORE session/new response: response must win in wire order.
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: older.configOptions } } }) + '\n'
+        + JSON.stringify({ jsonrpc: '2.0', id, result: { sessionId, ...control } }) + '\n',
+      );
+    } else {
+      send({ id, result: { sessionId, ...control } });
+    }
     update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact' }] });
   } else if (method === 'session/resume' || method === 'session/load') {
     if (scenario === 'unknown-session') {
@@ -142,19 +166,55 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     sessionId = params.sessionId;
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STALE REPLAY MUST BE IGNORED' } });
-    send({ id, result: { ...(scenario === 'resume-mismatch' ? { sessionId: 'acp-other' } : {}), ...control } });
+    if (scenario === 'resume-coalesced-update') {
+      const updated = structuredClone(control);
+      updated.configOptions.find(o => o.id === 'model').currentValue = 'codingplan/glm-5';
+      updated.configOptions.find(o => o.id === 'reasoning_effort').currentValue = 'high';
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: '2.0', id, result: control }) + '\n'
+        + JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: updated.configOptions } } }) + '\n',
+      );
+      control.configOptions = updated.configOptions;
+    } else if (scenario === 'resume-clears-runtime') {
+      // Simulate resumed connection exposing only mode (model & reasoning_effort omitted).
+      const modeOnly = { configOptions: control.configOptions.filter(o => o.id === 'mode') };
+      send({ id, result: modeOnly });
+    } else {
+      send({ id, result: { ...(scenario === 'resume-mismatch' ? { sessionId: 'acp-other' } : {}), ...control } });
+    }
   } else if (method === 'session/set_config_option') {
     const opt = control.configOptions.find(o => o.id === params.configId);
     if (!opt || !opt.options.some(o => o.value === params.value)) {
       send({ id, error: { code: -32602, message: 'Invalid params', data: `invalid ${params.configId}=${params.value}` } });
     } else {
-      opt.currentValue = params.value;
-      send({ id, result: control });
+      opt.currentValue = scenario === 'server-clamp-effort' && params.configId === 'reasoning_effort'
+        ? 'high'
+        : params.value;
+      if (scenario === 'set-option-post-update') {
+        const after = structuredClone(control);
+        after.configOptions.find(o => o.id === 'model').currentValue = 'codingplan/glm-5';
+        after.configOptions.find(o => o.id === 'reasoning_effort').currentValue = 'max';
+        // Response carries `{}` (empty) on model or older state on effort, followed in the SAME stdout chunk by a newer update.
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: '2.0', id, result: params.configId === 'model' ? {} : control }) + '\n'
+          + JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: after.configOptions } } }) + '\n',
+        );
+        control.configOptions = after.configOptions;
+      } else {
+        update({ sessionUpdate: 'config_option_update', configOptions: control.configOptions });
+        send({ id, result: control });
+      }
     }
   } else if (method === 'session/close') {
     const closeDelay = Number(process.env.ATOMCODE_ACP_CLOSE_DELAY_MS ?? '0');
     if (closeDelay > 0) {
       await new Promise(resolve => setTimeout(resolve, closeDelay));
+    }
+    if (scenario === 'close-late-update') {
+      const stale = structuredClone(control);
+      const modelOpt = stale.configOptions.find(o => o.id === 'model');
+      if (modelOpt) modelOpt.currentValue = 'late-close-model';
+      update({ sessionUpdate: 'config_option_update', configOptions: stale.configOptions });
     }
     releaseLease();
     log({ event: 'close_done', pid: process.pid });
@@ -175,6 +235,16 @@ for await (const line of createInterface({ input: process.stdin })) {
     promptId = id;
     promptText = params.prompt[0].text;
     if (promptText === 'hang') continue;
+    if (promptText.startsWith('wait-file:')) {
+      const target = promptText.slice('wait-file:'.length);
+      const timer = setInterval(() => {
+        if (existsSync(target)) {
+          clearInterval(timer);
+          complete('wait-file-released');
+        }
+      }, 20);
+      continue;
+    }
     if (promptText === 'hang-with-cot') {
       // Emit an unclosed tool call plus a boundary-less thought stuck in the
       // buffer, then hang until the runner cancels: a cancelled turn must not
@@ -343,9 +413,35 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ id: promptId, result: { stopReason: 'end_turn' } });
       continue;
     }
-    const mode = control.configOptions.find(o => o.id === 'mode').currentValue;
-    const model = control.configOptions.find(o => o.id === 'model').currentValue;
-    const effort = control.configOptions.find(o => o.id === 'reasoning_effort').currentValue;
+    if (promptText === 'runtime-update') {
+      const modelOpt = control.configOptions.find(o => o.id === 'model');
+      const effortOpt = control.configOptions.find(o => o.id === 'reasoning_effort');
+      if (modelOpt) modelOpt.currentValue = 'codingplan/glm-5';
+      if (effortOpt) effortOpt.currentValue = 'max';
+      update({ sessionUpdate: 'config_option_update', configOptions: structuredClone(control.configOptions) });
+      if (effortOpt) effortOpt.currentValue = 'off';
+      update({ sessionUpdate: 'config_option_update', configOptions: structuredClone(control.configOptions) });
+      complete('runtime-updated');
+      continue;
+    }
+    if (promptText === 'runtime-edge-values') {
+      const modelOpt = control.configOptions.find(o => o.category === 'model');
+      const effortOpt = control.configOptions.find(o => o.category === 'thought_level');
+      // 1. Oversized model (>256 chars) must clear model instead of forwarding invalid string.
+      if (modelOpt) modelOpt.currentValue = 'm'.repeat(300);
+      if (effortOpt) effortOpt.currentValue = 'off';
+      update({ sessionUpdate: 'config_option_update', configOptions: structuredClone(control.configOptions) });
+      // 2. Valid model restored, then cleared by empty string.
+      if (modelOpt) modelOpt.currentValue = 'codingplan/glm-5';
+      update({ sessionUpdate: 'config_option_update', configOptions: structuredClone(control.configOptions) });
+      if (modelOpt) modelOpt.currentValue = '   ';
+      update({ sessionUpdate: 'config_option_update', configOptions: structuredClone(control.configOptions) });
+      complete('runtime-edge-done');
+      continue;
+    }
+    const mode = control.configOptions.find(o => o.id === 'mode')?.currentValue ?? 'unknown';
+    const model = control.configOptions.find(o => o.id === 'model')?.currentValue ?? 'none';
+    const effort = control.configOptions.find(o => o.id === 'reasoning_effort')?.currentValue ?? 'none';
     complete(`echo:${promptText}|mode=${mode}|model=${model}|effort=${effort}`);
   } else if (id === 'form-1') {
     if (message.result?.action === 'cancel') {
