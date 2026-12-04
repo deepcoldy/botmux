@@ -155,15 +155,22 @@ function doubaoComposerPasteChip(screen: string): { pasteNumber: number; hiddenL
  */
 export function doubaoComposerDraftEvidence(screen: string, content: string): DoubaoDraftEvidence {
   const wanted = normalizeDraftText(content.replace(/\r\n?/g, '\n'));
-  const text = doubaoComposerText(screen);
-  if (text !== undefined && normalizeDraftText(text) === wanted) return { kind: 'full' };
+  // Classify the anchored ❯ row as an opaque collapse chip BEFORE the full
+  // text comparison. The chip label is placeholder rendering, not draft
+  // text: if the delivered content itself normalizes to the chip label (a
+  // chip-shaped payload), full-first equality would misread the chip as
+  // exact `full` evidence and authorize the key for a replaced draft (#4562
+  // R3). A chip row is never `full`; a count mismatch is `none`.
   const chip = doubaoComposerPasteChip(screen);
   if (chip) {
     const lineCount = content.replace(/\r\n?/g, '\n').split('\n').length;
     if (chip.hiddenLines === lineCount - 1) {
       return { kind: 'collapsed', pasteNumber: chip.pasteNumber, hiddenLines: chip.hiddenLines };
     }
+    return { kind: 'none' };
   }
+  const text = doubaoComposerText(screen);
+  if (text !== undefined && normalizeDraftText(text) === wanted) return { kind: 'full' };
   return { kind: 'none' };
 }
 

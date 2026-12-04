@@ -143,6 +143,20 @@ describe('doubaoComposerDraftEvidence (issue #4550 long multiline confirmation)'
     expect(doubaoComposerDraftEvidence(tooMany, fourLines)).toEqual({ kind: 'none' });
   });
 
+  it('classifies an anchored chip row before full-text equality (chip-shaped payload)', () => {
+    // R3 ordering regression: the delivered content can itself normalize to
+    // the chip label text (a chip-shaped 4-line Tab payload). The anchored ❯
+    // row is then an opaque chip placeholder, not draft text. Running the
+    // full comparison first would misread the chip as exact `full` evidence
+    // and authorize the submit key for a replaced draft; chip classification
+    // must win.
+    const chipShaped = '[Pasted\ntext\n#2 +3\nlines]\t';
+    const screen = screenWith({ composerRows: ['❯ [Pasted text #2 +3 lines]'], hint: enterHint });
+    expect(doubaoComposerDraftEvidence(screen, chipShaped)).toEqual({
+      kind: 'collapsed', pasteNumber: 2, hiddenLines: 3,
+    });
+  });
+
   it('does not treat the chip text as a suffix match inside a real draft row', () => {
     // The chip must be the ENTIRE composer row; a draft that merely mentions
     // the label shape is a different draft and must not authorize the key.

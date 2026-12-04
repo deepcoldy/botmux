@@ -194,6 +194,24 @@ describe('doubao raw PTY submit choreography (#4550)', () => {
     expect(typeof recheckOf(result)).toBe('function');
   });
 
+  it('does not let a chip-shaped payload be read as full evidence (chip-first ordering)', async () => {
+    // R3 ordering regression: the delivered content itself normalizes to the
+    // chip label (`[Pasted text #2 +3 lines]`) and the screen shows the stable
+    // `#2 +3` chip. Grading full-text equality before chip classification
+    // would return `full` and send CR for the opaque chip row; chip-first
+    // classification must park it and withhold the key.
+    const chipShaped = '[Pasted\ntext\n#2 +3\nlines]\t';
+    const harness = rawHarness(chipComposer(chipShaped, { fixedNumber: 2, hiddenLines: 3 }), HINT_ENTER);
+    const adapter = createBoundAdapter();
+
+    const result = await adapter.writeInput(harness.pty, chipShaped);
+
+    expect(harness.log).toEqual([pasteFrameFor(chipShaped)]);
+    expect(harness.log[0]).toContain('\t');
+    expect(result).toMatchObject({ submitted: false });
+    expect(typeof recheckOf(result)).toBe('function');
+  });
+
   it('sends Enter for a 3-line Tab paste once the full draft is visible (control case)', async () => {
     const harness = rawHarness(fullPasteDraftComposer(THREE_LINES_TAB), HINT_ENTER);
     const adapter = createBoundAdapter();
