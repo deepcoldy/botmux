@@ -3,9 +3,9 @@
  * —— 与 owner 在授权卡上点「本群」同效（talk-only，额度/有效期取 /grant 的默认值），省掉
  * 「被点名的人 @ 本 bot → 弹申请卡 → 等 owner 手点」这一轮。
  *
- * 谁算委托方只在 {@link resolveGrantDelegator} 里判定，按来源逐条分支。目前两种来源：
- * 与本 bot 同一个 owner 的同机 Bot（isTrustedSameOwnerSiblingBot，受 trustSameOwnerBots
- * 开关控制，默认开）——同一个人的 bot 视同 owner 本人在点名；以及 owner 在
+ * 谁算委托方只在 {@link resolveGrantDelegator} 里判定，按来源逐条分支。目前三种来源：
+ * 与本 bot 同一个 owner 的同机或联邦 Bot（完整管理员 union 证明，受 trustSameOwnerBots
+ * 开关控制，默认开；联邦来源只进 talk，不进 operate）；以及 owner 在
  * grantDelegateBots 里显式列出的外部 bot（按发送方 open_id / app_id 命中，默认空名单）
  * ——典型是外部平台用自己的 bot 建群、发开场卡点名要本 bot 服务的人。落库、跳过规则、
  * 结果卡与 dispatcher 接线对所有来源共用，新增来源不用改它们。
@@ -20,10 +20,12 @@ import { evaluateTalk, isTrustedSameOwnerSiblingBot } from './event-dispatcher.j
 import { extractMentionIdentities, messageMentionsBot } from './message-parser.js';
 import { buildGrantResultCard } from './card-builder.js';
 import { isHumanOpenId, replyMessage } from './client.js';
-import { addChatGrant } from '../../services/grant-store.js';
+import { addChatGrant, chatQuotaKey } from '../../services/grant-store.js';
+import type { GrantTx } from '../../services/grant-state.js';
 import { DEFAULT_GRANT_DURATION_MS, DEFAULT_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { localeForBot } from '../../i18n/index.js';
 import { logger } from '../../utils/logger.js';
+import { trustsFederatedSameOwnerBot } from '../../services/federated-bot-trust.js';
 
 export interface DelegatedGrantSender {
   /**
@@ -39,6 +41,7 @@ export interface DelegatedGrantSender {
 export type GrantDelegatorKind =
   /** 与本 bot 同一个 owner 的同机 Bot（trustSameOwnerBots，默认开）。 */
   | 'sameOwnerBot'
+  | 'federatedSameOwnerBot'
   /** owner 在 grantDelegateBots 里显式列出的外部 bot（按 open_id / app_id 命中，默认空）。 */
   | 'configuredExternalBot';
 
@@ -46,13 +49,25 @@ export type GrantDelegatorKind =
  * 发送方能不能替本 bot 点名授权；能的话返回命中的委托来源（用于日志），否则 undefined。
  *
  * 按来源逐条分支，命中第一条即返回。各来源互相独立：每条分支只看自己的信任依据和自己的
- * 开关（例如 trustSameOwnerBots 只管同机 Bot，不影响 owner 显式列出的外部 bot 名单）。
+ * 开关（例如 trustSameOwnerBots 只管同主人 Bot，不影响 owner 显式列出的外部 bot 名单）。
  * 黑名单否决、非群聊、没 @ 本 bot 等通用前置条件由 {@link applyDelegatedGrants} 统一处理，
  * 分支里不用重复。
  */
+/** union_id 是否属于本 bot 已经互信的同主人 Bot（同机或联邦）；是的话返回哪一种。 */
+function trustedSameOwnerBotKind(larkAppId: string, unionId: string | undefined): 'sameOwnerBot' | 'federatedSameOwnerBot' | undefined {
+  if (!unionId) return undefined;
+  if (isTrustedSameOwnerSiblingBot(config.session.dataDir, larkAppId, unionId)) return 'sameOwnerBot';
+  const bot = getBot(larkAppId);
+  if (bot.config.trustSameOwnerBots !== false && trustsFederatedSameOwnerBot(
+    config.session.dataDir, larkAppId, bot.config.allowedUsers, unionId,
+  )) return 'federatedSameOwnerBot';
+  return undefined;
+}
+
 export function resolveGrantDelegator(larkAppId: string, sender: DelegatedGrantSender): GrantDelegatorKind | undefined {
-  // 来源：与本 bot 同一个 owner 的同机 Bot。
-  if (isTrustedSameOwnerSiblingBot(config.session.dataDir, larkAppId, sender.senderUnionId)) return 'sameOwnerBot';
+  // 来源：与本 bot 同一个 owner 的同机或联邦 Bot。
+  const sameOwner = trustedSameOwnerBotKind(larkAppId, sender.senderUnionId);
+  if (sameOwner) return sameOwner;
   // 来源：owner 显式列出的外部 bot（grantDelegateBots，默认空）。信任依据是 owner 亲手
   // 写进名单的发送方身份——open_id（ou_，本 bot 视角）或 app_id（cli_）命中即算。
   const configured = getBot(larkAppId).config.grantDelegateBots;
@@ -73,8 +88,8 @@ function delegatedGrantTargets(
   selfOpenId: string | undefined,
   selfAppId: string,
   senderIds: Set<string>,
-): Array<{ openId: string; name?: string }> {
-  const out: Array<{ openId: string; name?: string }> = [];
+): Array<{ openId: string; name?: string; unionId?: string }> {
+  const out: Array<{ openId: string; name?: string; unionId?: string }> = [];
   const seen = new Set<string>();
   for (const m of extractMentionIdentities(message)) {
     const oid = m.openId;
@@ -84,7 +99,7 @@ function delegatedGrantTargets(
     if (senderIds.has(oid) || (m.appId && senderIds.has(m.appId))) continue;
     if (seen.has(oid)) continue;
     seen.add(oid);
-    out.push({ openId: oid, name: m.name });
+    out.push({ openId: oid, name: m.name, ...(m.unionId ? { unionId: m.unionId } : {}) });
   }
   return out;
 }
@@ -122,7 +137,10 @@ export async function applyDelegatedGrants(
   // evaluateTalk 而不是 canTalk：黑名单腿排在 chatGrant 之前，被黑用户 canTalk=false
   // 但绝不能给 ta 落授权、更不能回「已获授权」卡（与 maybeSendGrantRequestCard 的
   // blocked 短路一致）。其余「已能对话」（owner/oncall/peer/已有授权/开放模式）跳过。
+  // 被点名的若是本 bot 已互信的同主人 Bot，它直接 @ 本 bot 就走 bot 互信放行，不需要
+  // chatGrant；evaluateTalk 按人的规则查不到这条互信，不跳过就会白发一张「已获授权」卡。
   const targets = mentioned.filter((tgt) => {
+    if (trustedSameOwnerBotKind(larkAppId, tgt.unionId)) return false;
     const r = evaluateTalk(larkAppId, chatId, tgt.openId);
     return !r.allowed && r.reason !== 'blocked';
   });
@@ -139,7 +157,16 @@ export async function applyDelegatedGrants(
   const granted: Array<{ openId: string; name?: string }> = [];
   for (const tgt of targets) {
     try {
-      const r = await addChatGrant(larkAppId, chatId, tgt.openId, quota, expiresAt);
+      const beforeWrite = delegator === 'federatedSameOwnerBot' ? (tx: GrantTx) => {
+        if (resolveGrantDelegator(larkAppId, opts) !== delegator
+          || [...senders].some(id => getBot(larkAppId).resolvedBlockedUsers.includes(id))
+          || evaluateTalk(larkAppId, chatId, tgt.openId).reason === 'blocked') throw new Error('delegation_revoked');
+        const existingExpiry = tx.expiryGet(chatQuotaKey(chatId, tgt.openId));
+        if (tx.chatHas(chatId, tgt.openId) && (existingExpiry === undefined || existingExpiry > Date.now())) {
+          throw new Error('delegation_already_granted');
+        }
+      } : undefined;
+      const r = await addChatGrant(larkAppId, chatId, tgt.openId, quota, expiresAt, beforeWrite);
       if (!r.ok) {
         logger.warn(`[grant:${larkAppId}] delegated grant failed for ${tgt.openId}: ${r.reason}`);
         continue;

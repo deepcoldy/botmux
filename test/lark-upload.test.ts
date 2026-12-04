@@ -183,6 +183,18 @@ describe('uploadImageBuffer — keep-alive pool resilience', () => {
     expect(httpsAgentRec?.cfg.timeout as number).toBeLessThanOrEqual(30_000);
   });
 
+  it('shares one client and pool across concurrent first uploads', async () => {
+    const { uploadImageBuffer } = await fresh();
+    const uploaded = Promise.withResolvers<{ image_key: string }>();
+    setUploadCreate(() => uploaded.promise);
+    const first = uploadImageBuffer('app', 'sec', Buffer.from('first'), 'lark');
+    const second = uploadImageBuffer('app', 'sec', Buffer.from('second'), 'lark');
+    uploaded.resolve({ image_key: 'img_concurrent' });
+    await expect(Promise.all([first, second])).resolves.toEqual(['img_concurrent', 'img_concurrent']);
+    expect(constructed).toHaveLength(1);
+    expect(createdAgents.filter((agent) => agent.kind === 'https')).toHaveLength(1);
+  });
+
   it('destroys pooled agents and rebuilds the client after a transport failure', async () => {
     const { uploadImageBuffer } = await fresh();
     // A network/timeout error has no HTTP response attached.

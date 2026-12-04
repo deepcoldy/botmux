@@ -1,4 +1,4 @@
-import { CODEX_CAPACITY_ERROR_CODE } from './codex-transcript.js';
+import { isCodexRecoverableErrorCode } from './codex-app-failure.js';
 import { isBridgeNothingToSendFinal } from './bridge-fallback-gate.js';
 
 /** Interpret only the runner-specific structured error field, never prose. */
@@ -8,8 +8,11 @@ export function runnerFinalOutcome(cliId: string | undefined, errorCode: unknown
 } {
   if (cliId === 'codex-app' && errorCode === 'cancelled') return { status: 'cancelled', errorCode };
   if (cliId === 'codex-app' && errorCode !== undefined) {
-    return { status: 'failed', errorCode: errorCode === CODEX_CAPACITY_ERROR_CODE
-      ? CODEX_CAPACITY_ERROR_CODE : 'codex_app_turn_failed' };
+    // The Codex recovery codes (capacity + gateway/connection transient) must
+    // survive final/settlement convergence so the recovery coordinator can
+    // claim them; every other App failure collapses to the generic code.
+    return { status: 'failed', errorCode: typeof errorCode === 'string' && isCodexRecoverableErrorCode(errorCode)
+      ? errorCode : 'codex_app_turn_failed' };
   }
   if (!['minimax', 'antigravity', 'atomcode'].includes(cliId ?? '') || errorCode === undefined) return { status: 'completed' };
   if (errorCode === 'cancelled') return { status: 'cancelled', errorCode };

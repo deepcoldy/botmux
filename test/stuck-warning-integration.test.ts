@@ -26,6 +26,7 @@ import {
   __testOnly_setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { botLocale, localeForBot, t as tr } from '../src/i18n/index.js';
 import { stuckCardFallbackText, stuckKeyResultText } from '../src/core/stuck-warning-card.js';
 import { config } from '../src/config.js';
@@ -91,6 +92,7 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   persistStreamCardState: vi.fn(),
   ensureSessionWhiteboard: vi.fn(),
   rememberLastCliInput: vi.fn(),
@@ -166,6 +168,17 @@ function makeDs(overrides?: Partial<DaemonSession>): DaemonSession {
 
 function flush(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+/** Latest SSE attention patch carrying tuiPromptActive (the dashboard's
+ *  derived "a terminal prompt/stuck card is open" signal). */
+function lastTuiPromptActivePatch(): boolean | undefined {
+  const calls = vi.mocked(dashboardEventBus.publish).mock.calls;
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const patch = (calls[i]?.[0] as { body?: { patch?: Record<string, unknown> } } | undefined)?.body?.patch;
+    if (patch && typeof patch.tuiPromptActive === 'boolean') return patch.tuiPromptActive as boolean;
+  }
+  return undefined;
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
@@ -283,6 +296,8 @@ describe('stuck-warning state machine (integration)', () => {
     expect(ds.stuckWarningNonce).toBeUndefined();
     // Counter preserved
     expect(ds.stuckWarningNonceCounter).toBe(1);
+    // The dashboard projection must drop tuiPromptActive with the nonce.
+    expect(lastTuiPromptActivePatch()).toBe(false);
   });
 
   it('stuck_warning_expired with matching nonce resolves card and clears authority', async () => {
@@ -313,6 +328,8 @@ describe('stuck-warning state machine (integration)', () => {
     expect(updateMessageMock).toHaveBeenCalledTimes(1);
     expect(ds.stuckWarningCardId).toBeUndefined();
     expect(ds.stuckWarningNonce).toBeUndefined();
+    // The dashboard projection must drop tuiPromptActive with the nonce.
+    expect(lastTuiPromptActivePatch()).toBe(false);
   });
 
   it('backend delivery failure renders a failure state and clears stuck-card authority', async () => {
@@ -684,6 +701,56 @@ describe('stuck-page card content and result reporting (integration)', () => {
   function postedCard(call = 0): Record<string, any> {
     return JSON.parse(sessionReplyMock.mock.calls[call][1] as string);
   }
+
+  it('publishes Claude blocking attention before card delivery and clears it on recovery', async () => {
+    const { ds, fakeWorker } = setup();
+    sessionReplyMock.mockImplementationOnce(() => new Promise(() => {}));
+    fakeWorker.emit('message', {
+      type: 'stuck_warning', elapsedMs: 15000, snapshot: '',
+      matchedPattern: 'claude auto mode billing', turnId: 'turn_1', cliLifetime: 1,
+    });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    expect(ds.agentAttention?.reason).toContain('Claude Code');
+    expect(ds.stuckWarningNonce).toBe(1);
+    const { publishAttentionPatch } = await import('../src/core/session-activity.js');
+    const { dashboardEventBus } = await import('../src/core/dashboard-events.js');
+    publishAttentionPatch(ds);
+    expect(vi.mocked(dashboardEventBus.publish).mock.calls.at(-1)?.[0]).toMatchObject({
+      body: { patch: { tuiPromptActive: true } },
+    });
+    const { invalidateStuckWarning } = await import('../src/core/worker-pool.js');
+    invalidateStuckWarning(ds, 'prompt_ready');
+    expect(ds.agentAttention).toBeUndefined();
+    expect(ds.stuckWarningNonce).toBeUndefined();
+  });
+
+  it('keeps blocking attention after a refused card until a fresh viewport proves recovery', async () => {
+    vi.mocked(getBot).mockReturnValueOnce({ config: { cliId: 'claude-code' } } as any);
+    const { ds, fakeWorker } = setup();
+    sessionReplyMock.mockRejectedValue(new Error('card delivery failed'));
+    fakeWorker.emit('message', {
+      type: 'stuck_warning', elapsedMs: 15000, snapshot: '',
+      matchedPattern: 'claude auto mode billing', turnId: 'turn_1', cliLifetime: 1,
+    });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    expect(ds.stuckWarningNonce).toBeUndefined();
+    fakeWorker.emit('message', { type: 'screen_update', content: 'working', status: 'working' });
+    await flush();
+    expect(ds.agentAttention?.kind).toBe('blocked');
+    fakeWorker.emit('message', { type: 'screen_update', content: 'working', status: 'working', claudeBillingPromptActive: false });
+    await flush();
+    expect(ds.agentAttention).toBeUndefined();
+  });
+
+  it('keeps unrelated attention when clearing a stuck page', async () => {
+    const { ds } = setup({ agentAttention: { kind: 'blocked', reason: 'independent delivery failure', at: 10 } });
+    ds.stuckWarningPageType = 'claude auto mode billing';
+    const { clearStuckWarningAuthority } = await import('../src/core/worker-pool.js');
+    clearStuckWarningAuthority(ds);
+    expect(ds.agentAttention?.reason).toBe('independent delivery failure');
+  });
 
   it('posts the keyed card for the classified page with notice, screen tail and nonce', async () => {
     const { ds, fakeWorker } = setup();

@@ -6,6 +6,11 @@ import {
   signCliAuth,
 } from '../dashboard/auth.js';
 import { loopbackFetch, type LoopbackFetchInit } from './loopback-fetch.js';
+import {
+  CONFIG_ACTOR_HEADER,
+  currentConfigActor,
+  encodeConfigActorHeader,
+} from '../services/durable-config-mutation.js';
 
 const DEFAULT_SECRET_PATH = join(homedir(), '.botmux', '.dashboard-secret');
 
@@ -32,6 +37,9 @@ export function daemonIpcAuthHeaders(input: {
   headers.set('X-Botmux-Cli-Ts', auth.ts);
   headers.set('X-Botmux-Cli-Nonce', auth.nonce);
   headers.set('X-Botmux-Cli-Auth', auth.sig);
+  const actor = encodeConfigActorHeader(currentConfigActor());
+  if (actor) headers.set(CONFIG_ACTOR_HEADER, actor);
+  else headers.delete(CONFIG_ACTOR_HEADER);
   return headers;
 }
 

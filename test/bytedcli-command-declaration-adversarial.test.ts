@@ -126,6 +126,31 @@ async function fixture() {
 }
 
 describe('manual command classification independent adversarial sequences', () => {
+  it('the real HTTP client executes a versioned ByteConf machine read and enforces later policy restrictions', async () => {
+    const s = await fixture();
+    const row = { path: ['byteconf', 'conf', 'get'], rule: 'machine', effect: 'read', parameters: {
+      flags: [{ name: '--id', type: 'string', required: true }, { name: '--version', type: 'string' }], positionals: [],
+    } };
+    s.setBotCommand(row);
+    const send = await s.startHttp();
+    const invocation = ['--json', 'byteconf', 'conf', 'get', '--id', '123', '--version', '7'];
+    expect(await send('byteconf-version', invocation)).toMatchObject({ exitCode: 0, stdout: 'business-result', stderr: '' });
+    expect(s.mints).toEqual(['machine']);
+    expect(s.runs).toHaveLength(1);
+    expect(s.runs[0]!.argv).toEqual(expect.arrayContaining(['byteconf', 'conf', 'get', '--version', '7']));
+    expect(s.recorded.map(record => [record.effect, record.source])).toEqual([['read', 'machine']]);
+    s.setGlobalCommand({ path: row.path, rule: 'actor' });
+    expect(await send('byteconf-actor', invocation)).toMatchObject({ exitCode: 0, stdout: 'business-result' });
+    expect(s.mints).toEqual(['machine', 'actor']);
+    s.setGlobalCommand({ path: row.path, rule: 'deny' });
+    expect(await send('byteconf-denied', invocation)).toMatchObject({ exitCode: 77, stdout: '' });
+    expect(s.runs).toHaveLength(2);
+    s.setGlobalCommand({ path: row.path, rule: 'machine' });
+    s.setBotCommand({ ...row, parameters: { flags: [row.parameters.flags[0]], positionals: [] } });
+    expect(await send('byteconf-undeclared-version', invocation)).toMatchObject({ exitCode: 77, stdout: '' });
+    expect(s.runs).toHaveLength(2);
+  });
+
   it('a completed fallback read cannot redispatch the same ID after its declaration becomes write', async () => {
     vi.useFakeTimers();
     const s = await fixture(); s.setBot('read');

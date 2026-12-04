@@ -2,6 +2,7 @@ import type { BotConfig } from '../../bot-registry.js';
 import type { CotEntry } from '../../types.js';
 import { t } from '../../i18n/index.js';
 import { subjectFromArgsString } from '../../services/cot-subject.js';
+import { resolveReplyFooterPolicy } from '../../services/reply-footer.js';
 import {
   collapseThinkingActivity, replyCardAskSnapshotMatches, replyCardIsTerminal,
   type ReplyCardTool, type TurnReplyCardRecord, type ReplyCardActivity,
@@ -24,6 +25,7 @@ export interface TurnReplyCardPresentation {
   canStop: boolean;
   workingDir?: string;
   showLiveUsage?: boolean;
+  showModelInfo?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
    *  footer instead of dropping its live-only owner hint. Recovery never opts in. */
   preserveStoredAskFooter?: boolean;
@@ -277,6 +279,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         ? stripCardMarkdownImages(prepareCardMarkdown(bounded(latest, 6000), presentation.workingDir, 'disabled'))
         : terminal && externallyDelivered ? ''
         : terminal && record.silentTurn ? t('worker.turn_terminal_receipt.silent_superseded', undefined, en ? 'en' : 'zh')
+        : terminal && record.phase === 'superseded' ? ''
         : terminal ? (en ? 'No final answer was provided. See the turn record below.' : '本轮没有提供最终答复，可查看下方过程记录。')
           : (en ? 'Working on your request…' : '正在处理你的请求…');
     card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
@@ -378,7 +381,8 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   const usage = presentation.showLiveUsage && record.usage
     ? cardUsageFooterSegment(record.usage, presentation.locale, 'streaming') : null;
   // Final cards already carry their frozen runtime identity in the footer.
-  const runtime = !record.finalCard && record.usage ? cardUsageRuntimeSegment(record.usage, presentation.locale) : null;
+  const runtime = !record.finalCard && presentation.showModelInfo !== false && record.usage
+    ? cardUsageRuntimeSegment(record.usage, presentation.locale) : null;
   const usageLine = [usage, runtime].filter(Boolean).join(' · ');
   if (usageLine && !compactRuntime && !simpleFinal) card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_usage', text_size: 'notation', content: usageLine });
   if (!terminal && !record.finalCard && ['working', 'waiting'].includes(record.phase) && presentation.canStop) {
@@ -471,11 +475,16 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   return serialized;
 }
 
-export function replyCardPresentation(config: Pick<BotConfig, 'cotEnabled' | 'thinkingCardToolResult' | 'replyCardShowTools' | 'noCotChats' | 'hiddenStreamingCardButtons'>, chatId: string): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop'> {
+export function replyCardPresentation(
+  config: Pick<BotConfig, 'cotEnabled' | 'thinkingCardToolResult' | 'replyCardShowTools' | 'noCotChats'
+    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel'>,
+  chatId: string,
+): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo'> {
   return {
     showProcess: config.cotEnabled !== false && !config.noCotChats?.includes(chatId),
     showTools: config.replyCardShowTools !== false,
     showToolResults: config.thinkingCardToolResult !== false,
     canStop: !config.hiddenStreamingCardButtons?.includes('stop'),
+    showModelInfo: resolveReplyFooterPolicy(config).model,
   };
 }

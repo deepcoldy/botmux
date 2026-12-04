@@ -88,11 +88,20 @@ const FOOTER_TAIL_LINES = 20;
 /** Backdrop chrome that may legitimately follow a mid-screen dialog footer. */
 const STATUS_ROW = /^\s*\S[^\r\n]*·[^\r\n]*$/;
 const BACKDROP_HINT_ROW = /^\s*(?:← for agents|\? for shortcuts|esc to interrupt|tab to queue|⚠\s*\d+\b)/;
+/** Codex 0.174+ frames the backdrop composer with one pure horizontal rule
+ * directly below its prompt. It is legitimate backdrop chrome in the bounded
+ * tail after a positively identified dialog footer; arbitrary rules inside the
+ * dialog itself still fail the structural modal evidence. */
+const BACKDROP_COMPOSER_BORDER_ROW = /^\s*─{8,}\s*$/;
 
 function backdropChromeOnly(lines: string[]): boolean {
   return lines.every(line => {
     const text = line.trim();
-    return !text || COMPOSER_ROW.test(line) || STATUS_ROW.test(text) || BACKDROP_HINT_ROW.test(text);
+    return !text
+      || COMPOSER_ROW.test(line)
+      || BACKDROP_COMPOSER_BORDER_ROW.test(text)
+      || STATUS_ROW.test(text)
+      || BACKDROP_HINT_ROW.test(text);
   });
 }
 

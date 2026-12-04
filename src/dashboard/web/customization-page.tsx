@@ -338,24 +338,66 @@ function SkillRowView(props: {
 function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (snap: CustomizationSnapshotPayload) => void; onError: (m: string) => void }) {
   const [json, setJson] = useState('');
   const [preview, setPreview] = useState<any>(null);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<'preview' | 'apply' | 'file' | null>(null);
+  const revision = useRef(0);
+  const fileReadSeq = useRef(0);
+  useEffect(() => () => { revision.current += 1; }, []);
+  const edit = (value: string) => {
+    revision.current += 1;
+    setJson(value);
+    setPreview(null);
+    setPending(null);
+  };
 
   const doPreview = async (apply: boolean) => {
-    setBusy(true);
+    if (pending || (apply && !preview)) return;
+    const version = revision.current;
+    setPending(apply ? 'apply' : 'preview');
     try {
       const res = await requestJson(czPath('/api/customization/import', props.scope), {
         method: 'POST', headers: czJsonHeaders(props.scope),
         body: JSON.stringify({ json, apply }),
       });
-      if (apply && res.applied) { props.onApplied(res.snapshot); props.onClose(); return; }
-      setPreview(res.preview);
-    } catch (e: any) { props.onError(e?.message ?? '导入失败'); }
-    finally { setBusy(false); }
+      if (apply) {
+        if (res?.applied !== true) throw new Error('服务端未确认导入，请核对当前配置');
+        props.onApplied(res.snapshot);
+        if (version === revision.current) props.onClose();
+      } else if (version === revision.current) {
+        setPreview(res.preview);
+      }
+    } catch (e: any) {
+      // 过期预览响应属于已被替换的输入，必须静默；确认导入是已发出的写操作，
+      // 弹窗即使已关闭（卸载 cleanup 会递增 revision），失败结果也要交给页面提示。
+      if (apply || version === revision.current) props.onError(e?.message ?? '导入失败');
+    } finally {
+      if (version === revision.current) setPending(null);
+    }
   };
 
   const onFile = (f: File) => {
+    if (pending === 'apply') return;
+    const seq = ++fileReadSeq.current;
+    const baseRevision = revision.current + 1;
+    // 选择文件的瞬间作废旧差异与在途预览代际；输入文本暂留，读取成功后才替换，
+    // 读取失败时恢复已审差异并提示，不清空用户已粘贴的内容。
+    revision.current = baseRevision;
+    const previousPreview = preview;
+    // file-read pending 是写请求 single-flight 的一部分：读取结束前预览/确认按钮
+    // 与 doPreview 入口都被 pending 锁住；读取成功经 edit()、失败经 onerror 结束本状态。
+    // 选择文件时若 apply 在途已在函数开头早退，因此迟到的 onload 不会清掉在途 apply。
+    setPreview(null);
+    setPending('file');
     const reader = new FileReader();
-    reader.onload = () => { setJson(String(reader.result ?? '')); setPreview(null); };
+    reader.onload = () => {
+      if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
+      edit(String(reader.result ?? ''));
+    };
+    reader.onerror = () => {
+      if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
+      setPreview(previousPreview);
+      setPending(null);
+      props.onError('文件读取失败，请重新选择文件或直接粘贴 bundle JSON');
+    };
     reader.readAsText(f);
   };
 
@@ -370,9 +412,9 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
             onDrop={e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) onFile(f); }}
           >
             拖入 .json 文件，或点此选择
-            <input type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
+            <input type="file" disabled={pending === 'apply'} accept=".json,application/json" style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
           </label>
-          <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} onChange={e => { setJson(e.target.value); setPreview(null); }} />
+          <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} disabled={pending === 'apply'} onChange={e => edit(e.target.value)} />
           {preview ? (
             <div className="cz-diff">
               <div className="cz-diff-sum">新增 {preview.summary.adds} · 替换 {preview.summary.replaces} · 停用 {preview.summary.disables} · 无变化 {preview.summary.unchanged}</div>
@@ -389,8 +431,8 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
         <footer>
           <button className="cz-btn cz-btn-ghost" onClick={props.onClose}>取消</button>
           {preview
-            ? <button className="cz-btn cz-btn-primary" disabled={busy} onClick={() => void doPreview(true)}>确认导入（先存快照）</button>
-            : <button className="cz-btn cz-btn-primary" disabled={busy || !json.trim()} onClick={() => void doPreview(false)}>预览差异</button>}
+            ? <button className="cz-btn cz-btn-primary" disabled={!!pending} onClick={() => void doPreview(true)}>确认导入（先存快照）</button>
+            : <button className="cz-btn cz-btn-primary" disabled={!!pending || !json.trim()} onClick={() => void doPreview(false)}>预览差异</button>}
         </footer>
       </div>
     </div>

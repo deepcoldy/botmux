@@ -555,6 +555,10 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
       existsSync,
       statSync,
       fsWatch: () => ({ close: () => {} }),
+      // The tick path resolves session-id persistence through the worker
+      // harness's real recursive load (which pulls the daemon IPC publisher);
+      // these rebind-ticker cases exercise the rebind decision, not publishing.
+      persistCliSessionId: vi.fn(),
       setInterval: (callback: () => void, interval: number) => {
         expect(interval).toBe(1_000);
         tickCallback = callback;
@@ -932,7 +936,7 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
     ) => ReturnType<typeof drainAntigravityTranscript>>('structuredBridgeIngestPath', scope);
     const retired = ingest(path, first.newOffset);
     expect(retired.events.map(event => event.kind)).toEqual(['turn_aborted', 'user']);
-    expect(retired.events[0]).toMatchObject({ text: '' });
+    expect(retired.events[0]).toMatchObject({ text: '', terminalErrorCode: 'antigravity_turn_superseded' });
     expect(retired.events[1]).toMatchObject({ text: 'Intermediate request' });
   });
 

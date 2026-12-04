@@ -218,3 +218,35 @@ describe('generation-scoped retirement',()=>{
   expect(oldAborted).toBe(true);expect(newAborted).toBe(false);expect(premature).toBe(false);expect(fresh.outcome).toBe('completed');expect(later.outcome).toBe('completed');
  });
 });
+
+describe('injected private-root barrier', () => {
+  const trustedCli = async () => ({ executable: '/trusted/node', prefixArgs: ['/trusted/cli.js'], path: '/usr/bin:/bin', version: '0.199.0', stillCurrent: () => true });
+  const lease = { jwt: 'fake-only', kind: 'machine' as const, region: 'cn' as const, expiresAt: Date.now() + 60_000,
+    accountFingerprint: 'sha256:machine', source: 'machine' as const, stillCurrent: async () => undefined };
+  const authority = { daemonBootId: 'boot', botAppId: 'app', sessionId: 'session', turnId: 'turn', workerGeneration: 1,
+    dispatchAttempt: 1, policyFingerprint: 'policy', recheck: async () => undefined,
+    actor: { verifiedEmail: 'person@example.test', credentialOpenId: 'ou_person', unionId: 'on_person', source: 'platform' as const } };
+  it('drives every cache-miss barrier through the injected sync function', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'broker-sync-count-')); roots.push(root);
+    let barrierCalls = 0;
+    const executor = new BytedcliExecutor({ privateRoot: root, sync: () => { barrierCalls++; },
+      leases: { machine: async () => lease, actor: async () => { throw new Error('unexpected actor'); } },
+      run: async () => empty, trustedCli, audit: { append: async () => undefined } });
+    const result = await executor.execute({ authority, operation: read(), requestId: 'barrier-count' });
+    await executor.close();
+    expect(result.outcome).toBe('completed');
+    expect(barrierCalls).toBeGreaterThan(0);
+  });
+  it('rejects a request before dispatch when the injected barrier throws', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'broker-sync-throw-')); roots.push(root);
+    let dispatches = 0;
+    const executor = new BytedcliExecutor({ privateRoot: root, sync: () => { throw new Error('barrier failed'); },
+      leases: { machine: async () => lease, actor: async () => { throw new Error('unexpected actor'); } },
+      run: async () => { dispatches++; return empty; }, trustedCli, audit: { append: async () => undefined } });
+    const result = await executor.execute({ authority, operation: read(), requestId: 'barrier-throw' });
+    await executor.close();
+    expect(result.outcome).toBe('rejected');
+    expect(result.errorCode).toBe('internal_error');
+    expect(dispatches).toBe(0);
+  });
+});
