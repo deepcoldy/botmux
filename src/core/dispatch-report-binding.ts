@@ -331,6 +331,52 @@ export function hasVerifiedDispatchReportBindingForCaller(input: {
     && binding.targetChatId === input.callerChatId;
 }
 
+interface DispatchContinuationSession {
+  sessionId: string;
+  larkAppId?: string;
+  chatId: string;
+  chatType?: 'p2p' | 'group';
+  scope?: 'thread' | 'chat';
+  rootMessageId: string;
+  ownerOpenId?: string;
+  status: string;
+}
+
+/** Called under the registry lock with the daemon's own session records. */
+export function continueDispatchReportBinding(input: {
+  registry: Record<string, unknown>;
+  secret: string;
+  dispatchRoot: string;
+  source: DispatchContinuationSession;
+  original?: DispatchContinuationSession;
+  targetChatId: string;
+  targetAppId: string;
+}): 'rebound' | 'current' | 'denied' {
+  const { source, original, dispatchRoot, registry, secret } = input;
+  const verified = resolveVerifiedDispatchReportTarget({ registry, secret, dispatchRoot });
+  if (!verified.ok) return 'denied';
+  const { binding } = verified;
+  const entry = registry[dispatchRoot] as Record<string, unknown>;
+  if (binding.attachment || binding.reply || binding.taskOwner
+    || source.chatType !== 'p2p' || source.scope !== 'thread' || source.status !== 'active'
+    || !source.ownerOpenId || !validDispatchRoot(source.rootMessageId)
+    || binding.targetLarkAppId !== source.larkAppId || binding.targetScope !== 'thread'
+    || binding.targetChatId !== source.chatId
+    || entry.orchSessionId !== binding.targetSessionId || entry.orchAppId !== source.larkAppId
+    || entry.orchChatId !== source.chatId || entry.orchRoot !== source.rootMessageId || entry.orchScope !== 'thread'
+    || entry.targetChatId !== input.targetChatId || !Array.isArray(entry.targetAppIds)
+    || !entry.targetAppIds.includes(input.targetAppId)) return 'denied';
+  if (binding.targetSessionId === source.sessionId) return 'current';
+  if (!original || original.sessionId !== binding.targetSessionId || original.status !== 'closed'
+    || original.larkAppId !== source.larkAppId || original.chatId !== source.chatId
+    || original.rootMessageId !== source.rootMessageId || original.ownerOpenId !== source.ownerOpenId
+    || original.chatType !== 'p2p' || original.scope !== 'thread') return 'denied';
+
+  entry.reportBinding = createDispatchReportBinding(secret, { ...binding, targetSessionId: source.sessionId });
+  entry.orchSessionId = source.sessionId;
+  return 'rebound';
+}
+
 /**
  * Whether `dispatchRoot` is a registered dispatch in `<dataDir>/orchestrate-dispatch.json`.
  *

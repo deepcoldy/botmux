@@ -748,11 +748,13 @@ import {
   type UndeliveredReportRelayReason,
 } from './core/report-session-relay.js';
 import {
+  continueDispatchReportBinding,
   createDispatchReportBinding,
   resolveVerifiedDispatchReportTarget,
   verifyDispatchReportBinding,
   dispatchRootRegistration,
   loadOrCreateDispatchReportBindingSecret,
+  readDispatchReportBindingSecret,
   DISPATCH_REPORT_REGISTER_MAX_BYTES,
   DISPATCH_REPORT_REGISTER_ROUTE,
 } from './core/dispatch-report-binding.js';
@@ -10420,7 +10422,8 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   const title = typeof body?.title === 'string' ? body.title.trim().slice(0, 200) : '';
   const purpose = typeof body?.purpose === 'string' ? body.purpose.trim().slice(0, 500) : '';
   if (!sessionId) return jsonRes(res, 400, { ok: false, error: 'missing_session_id' });
-  if (!seedText) {
+  const continuation = body?.continueDispatchRoot;
+  if (continuation === undefined && !seedText) {
     return jsonRes(res, 400, { ok: false, error: 'missing_seed_text' });
   }
   if (!/^oc_[A-Za-z0-9_-]{1,128}$/.test(targetChatId)) {
@@ -10445,6 +10448,100 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   if (!verified.ok) return jsonRes(res, 403, { ok: false, error: verified.error });
   if (!ds || !ds.larkAppId || ds.larkAppId !== selfDaemonLarkAppId) {
     return jsonRes(res, 403, { ok: false, error: 'session_identity_incomplete' });
+  }
+
+  // An existing topic has its own authenticated anchor. This branch never
+  // creates a seed or delivers a task.
+  if (continuation !== undefined) {
+    const targetAppId = body?.continuationTargetAppId;
+    if (seedText || typeof continuation !== 'string' || !/^om_[A-Za-z0-9_-]{1,128}$/.test(continuation)
+      || typeof targetAppId !== 'string' || !/^cli_[A-Za-z0-9_-]{1,128}$/.test(targetAppId)
+      || targetAppId === ds.larkAppId) {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_dispatch_continuation' });
+    }
+    const origin = ds.managedTurnOrigin ? { ...ds.managedTurnOrigin } : undefined;
+    const turnId = origin?.turnId;
+    const originChanged = () => {
+      const current = ds.managedTurnOrigin;
+      return !current || findActiveBySessionId(sessionId) !== ds
+        || current.capability !== origin?.capability || current.turnId !== turnId
+        || current.identityTurnId !== origin?.identityTurnId || current.dispatchAttempt !== origin?.dispatchAttempt;
+    };
+    const callerIsCurrentOwner = () => {
+      const current = ds.managedTurnOrigin;
+      if (!turnId || !current || originChanged() || ds.chatType !== 'p2p'
+        || !ds.session.ownerOpenId || current.provenanceIncomplete || !isolatedDispatchOutputSinkAllowed(ds)) return false;
+      if (current.trustedCaller !== undefined) {
+        const caller = current.trustedCaller;
+        return caller?.senderType === 'user' && !caller.source
+          && caller.requestLarkAppId === ds.larkAppId && caller.requestUserOpenId === ds.session.ownerOpenId;
+      }
+      const active = ds.activeInteractiveTurn;
+      const caller = active?.turnId === turnId ? active?.caller
+        : dispatchCallerFromReply(ds.larkAppId, pickTurnReplyTarget(ds.session, turnId));
+      return ds.session.ownerOpenId === caller?.requestUserOpenId
+        && directHumanForDispatchOnly({ sourceAppId: ds.larkAppId, turnId, session: ds.session, activeTurn: active });
+    };
+    if (!origin?.capability || !callerIsCurrentOwner()) {
+      return jsonRes(res, 403, { ok: false, error: 'dispatch_continuation_owner_unproven' });
+    }
+    try {
+      const claim = authorizeSessionScopedIpc({
+        trustedHost: false, sessionExists: true, receiverSession: !!ds.session.vcMeetingReceiver,
+        allowReceiver: false, sessionId, liveOrigin: origin,
+        claimedCapability: typeof body?.originCapability === 'string' ? body.originCapability : undefined,
+        claimedTurnId: typeof body?.originTurnId === 'string' ? body.originTurnId : undefined,
+        claimedDispatchAttempt: typeof body?.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined,
+      });
+      if (claim.ok && (body?.originTurnId !== turnId || body?.originDispatchAttempt !== origin.dispatchAttempt)) {
+        return jsonRes(res, 403, { ok: false, error: 'dispatch_continuation_owner_unproven' });
+      }
+      if (!claim.ok) {
+        if (!isTrustedHostIpcRequest(req) || body?.originCapability !== undefined) {
+          return jsonRes(res, 403, { ok: false, error: 'dispatch_continuation_owner_unproven' });
+        }
+        const peer = await resolveLoopbackPeerProcesses({
+          remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort, localPort: req.socket.localPort,
+        });
+        const proof = peer.ok ? attestCurrentExecutionLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : null;
+        if (!proof || proof.ds !== ds || proof.capability !== origin.capability
+          || proof.turnId !== turnId || proof.dispatchAttempt !== origin.dispatchAttempt || originChanged()) {
+          return jsonRes(res, 403, { ok: false, error: 'dispatch_continuation_owner_unproven' });
+        }
+      }
+      const policy = evaluateProjectDispatchPolicy({
+        config: readGroupCollaborationMode(config.session.dataDir, ds.chatId),
+        sourceAppId: ds.larkAppId, sourceChatId: ds.chatId, targetChatId,
+        targetAppIds: [targetAppId], hasLegacyBots: false, title: '', existingDispatch: true,
+      });
+      if (!policy.ok) return jsonRes(res, 403, policy);
+      if (await lookupMessageChatId(ds.larkAppId, continuation) !== targetChatId) {
+        return jsonRes(res, 403, { ok: false, error: 'dispatch_chat_mismatch' });
+      }
+      const secret = readDispatchReportBindingSecret(config.session.dataDir);
+      if (!secret) return jsonRes(res, 409, { ok: false, error: 'dispatch_binding_unproven' });
+      let bindingStatus: 'rebound' | 'current' = 'current';
+      await updateDispatchRegistry(join(config.session.dataDir, 'orchestrate-dispatch.json'), registry => {
+        if (!callerIsCurrentOwner()) throw new Error('dispatch_continuation_owner_unproven');
+        const verified = resolveVerifiedDispatchReportTarget({ registry, secret, dispatchRoot: continuation });
+        if (!verified.ok) throw new Error('dispatch_binding_unproven');
+        const originalId = verified.binding.targetSessionId;
+        const original = findActiveBySessionId(originalId) ? undefined : sessionStore.getOwnedSession(originalId);
+        const result = continueDispatchReportBinding({
+          registry, secret, dispatchRoot: continuation, source: ds.session, original, targetChatId, targetAppId,
+        });
+        if (result === 'denied') throw new Error('dispatch_continuation_binding_mismatch');
+        bindingStatus = result;
+      });
+      return jsonRes(res, 200, { ok: true, dispatchRoot: continuation, bindingStatus });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : '';
+      if (reason === 'dispatch_binding_unproven' || reason === 'dispatch_continuation_binding_mismatch') {
+        return jsonRes(res, 409, { ok: false, error: reason });
+      }
+      if (reason === 'dispatch_continuation_owner_unproven') return jsonRes(res, 403, { ok: false, error: reason });
+      return jsonRes(res, 503, { ok: false, error: 'dispatch_continuation_unavailable' });
+    }
   }
 
   // Machine-wide multi-topic orchestration kill-switch. This daemon route is
