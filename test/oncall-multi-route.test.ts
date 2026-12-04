@@ -108,6 +108,28 @@ describe('oncall multi-route policy & target resolution', () => {
     })).toThrow('仅私聊处理群必须属于 Oncall 适用群');
   });
 
+  it('enforces the global limit on derived route unions and keeps accepted policies reloadable', () => {
+    const routes = (perRoute: number, privateIntake = false) => [0, 1].map(route => {
+      const chatIds = Array.from({ length: perRoute }, (_, index) => `oc_r${route}g${index}`);
+      return {
+        id: `rule_${route}`, chatIds, target: { tenantId: route + 1 }, flowMode: 'classify',
+        ...(privateIntake ? { privateIntakeChatIds: chatIds } : {}),
+      };
+    });
+    const atLimit = normalizeOncallGroupPolicy({
+      enabled: true, chatIds: [], privateIntakeChatIds: [], routes: routes(250, true),
+    });
+    expect(atLimit.chatIds).toHaveLength(500);
+    expect(atLimit.privateIntakeChatIds).toHaveLength(500);
+    expect(normalizeOncallGroupPolicy(atLimit)).toEqual(atLimit);
+
+    // A legacy top-level empty array must not let an oversized derived union be
+    // persisted successfully and rejected only after the next daemon restart.
+    expect(() => normalizeOncallGroupPolicy({
+      enabled: true, chatIds: [], privateIntakeChatIds: [], routes: routes(300),
+    })).toThrow();
+  });
+
   it('isolates policy snapshots and native form fingerprints across routes', () => {
     const base: OncallGroupPolicy = normalizeOncallGroupPolicy({
       enabled: true,
@@ -259,5 +281,51 @@ describe('OncallGroupSettings multi-rule UI', () => {
     const restored = JSON.parse(restorePut[1].body as string).oncallGroup as OncallGroupPolicy;
     expect(restored.routes).toBeUndefined();
     expect(restored.chatIds).toEqual(['oc_group1']);
+  });
+
+  it('shows and edits overrides on a single persisted route without requiring a legacy target', async () => {
+    const initial = normalizeOncallGroupPolicy({
+      enabled: true, chatIds: [], forwardMode: 'individual', formDisplay: 'thread_card',
+      routes: [{ id: 'rule_1', chatIds: ['oc_group1'], target: { tenantId: 12 }, flowMode: 'classify', overrides: { forwardMode: 'none' } }],
+    });
+    const respond = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url: string, options?: RequestInit) => {
+      if (url.endsWith('/oncall-target') && (options?.method ?? 'GET') === 'GET') return response({
+        target: null, connectionReady: true, credentialActive: true,
+        routeTargets: { '12': { tenantName: '核心业务线', connectionOk: true } },
+      });
+      return respond(url, options);
+    });
+    await renderUI(initial);
+
+    expect(renderer.root.findByProps({ dataInput: 'oncallForwardMode' }).props.value).toBe('individual');
+    const advanced = renderer.root.findByProps({ className: 'bd-oncall-rule-overrides' });
+    expect(advanced.findByProps({ className: 'bd-oncall-summary-meta' }).children.join('')).not.toBe('默认');
+    const override = renderer.root.findByProps({ dataInput: 'oncallRuleForwardMode-rule_1' });
+    expect(override.props.value).toBe('none');
+    const check = renderer.root.findAllByType('button').find(button => button.props.children === '检测连接')!;
+    expect(check.props.disabled).toBe(false);
+    await act(async () => { check.props.onClick(); });
+    const checkCall = fetcher.mock.calls.filter(([url]) => url.endsWith('/check')).at(-1)!;
+    expect(JSON.parse(checkCall[1].body as string)).toEqual({ tenantId: 12 });
+
+    act(() => override.props.onChange('merge'));
+    let save = renderer.root.findAllByType('button').find(button => button.props.className === 'primary')!;
+    expect(save.props.disabled).toBe(false);
+    await act(async () => { save.props.onClick(); });
+    let put = fetcher.mock.calls.filter(([url, options]) => options?.method === 'PUT' && url.endsWith('/oncall-group')).at(-1)!;
+    const saved = JSON.parse(put[1].body as string).oncallGroup as OncallGroupPolicy;
+    expect(saved.routes).toHaveLength(1);
+    expect(saved.routes![0].overrides?.forwardMode).toBe('merge');
+    expect(resolveEffectiveOncallPolicy(saved, 'oc_group1')?.forwardMode).toBe('merge');
+
+    // Removing the last override deliberately returns to the old flat shape.
+    act(() => renderer.root.findByProps({ dataInput: 'oncallRuleForwardMode-rule_1' }).props.onChange(''));
+    save = renderer.root.findAllByType('button').find(button => button.props.className === 'primary')!;
+    await act(async () => { save.props.onClick(); });
+    put = fetcher.mock.calls.filter(([url, options]) => options?.method === 'PUT' && url.endsWith('/oncall-group')).at(-1)!;
+    const flattened = JSON.parse(put[1].body as string).oncallGroup as OncallGroupPolicy;
+    expect(flattened.routes).toBeUndefined();
+    expect(flattened.forwardMode).toBe('individual');
   });
 });

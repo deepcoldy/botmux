@@ -30,7 +30,7 @@ import {
   PRIVATE_ONCALL_DESCRIPTION,
   readOncallRoutePolicy,
 } from './oncall-context.js';
-import { buildOncallFormCard, ONCALL_FORM_CARD_MAX_BYTES } from './oncall-form-card.js';
+import { buildOncallFormCard, oncallFormCardFitsLifecycle } from './oncall-form-card.js';
 import {
   handoffOutcomeToast,
   refreshOncallSessionCard,
@@ -170,16 +170,9 @@ function selectedBotmuxForm(
     reason = detail;
     fallback = info;
   });
-  if (fields && Buffer.byteLength(buildOncallFormCard({
-    ...draft,
-    botmuxFields: fields,
-    nativeEntry: undefined,
-    submittingAttemptId: undefined,
-    submitError: undefined,
-    formValues: undefined,
-  }), 'utf8') > ONCALL_FORM_CARD_MAX_BYTES) {
+  if (fields && !oncallFormCardFitsLifecycle({ ...draft, botmuxFields: fields })) {
     logger.info(`[oncall-group] Botmux form fell back to native sidebar typeId=${draft.typeId ?? 'none'} region=${draft.region || 'none'} priority=${draft.priority} field=none code=card_too_large`);
-    return { reason: '表单选项较多，超出分类卡容量，需要在 Oncall 侧栏填写。' };
+    return { reason: '表单内容较复杂，超出分类卡容量，需要在 Oncall 侧栏填写。' };
   }
   if (!fields && reason && fallback) {
     logger.info(`[oncall-group] Botmux form fell back to native sidebar typeId=${draft.typeId ?? 'none'} region=${draft.region || 'none'} priority=${draft.priority} field=${fallback.fieldKey ?? 'none'} code=${fallback.code}`);

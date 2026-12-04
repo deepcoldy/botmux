@@ -195,9 +195,15 @@ export function normalizeOncallGroupPolicy(value: unknown): OncallGroupPolicy {
   if (input.routes !== undefined) {
     const routes = normalizeRoutes(input.routes);
     if (routes.length) {
-      result.routes = routes;
-      result.chatIds = [...new Set(routes.flatMap(route => route.chatIds))];
+      const allChatIds = [...new Set(routes.flatMap(route => route.chatIds))];
       const allPrivate = [...new Set(routes.flatMap(route => route.privateIntakeChatIds ?? []))];
+      // These derived unions are persisted and parsed again on the next load.
+      // Enforce the same global bound now so normalization never emits a value
+      // that its own input validation would reject.
+      if (allChatIds.length > 500) throw new Error('chatIds must contain group chat IDs');
+      if (allPrivate.length > 500) throw new Error('仅私聊处理群必须属于 Oncall 适用群');
+      result.routes = routes;
+      result.chatIds = allChatIds;
       if (allPrivate.length) result.privateIntakeChatIds = allPrivate;
       else delete result.privateIntakeChatIds;
     }

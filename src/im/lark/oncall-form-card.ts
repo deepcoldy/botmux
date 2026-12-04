@@ -7,6 +7,35 @@ import { buildOncallGroupColumn } from './oncall-card-actions.js';
 // Leave room for the outbound callback stamp and request envelope, as other pickers do.
 export const ONCALL_FORM_CARD_MAX_BYTES = 80_000;
 
+/**
+ * Check the complete lifecycle before publishing an inline form. Retained input
+ * is added only after the user submits, so measuring just the initial card can
+ * strand submitting/failed recovery in permanently oversized PATCH attempts.
+ */
+export function oncallFormCardFitsLifecycle(draft: OncallFormDraft): boolean {
+  const base: OncallFormDraft = {
+    ...draft,
+    nativeEntry: undefined,
+    submittingAttemptId: undefined,
+    submitError: undefined,
+    formValues: undefined,
+  };
+  const fields = draft.botmuxFields ?? [];
+  const formValues = Object.fromEntries(fields.map((field, index) => [
+    oncallFieldName(index),
+    field.type === 'radio' || field.type === 'select'
+      ? oncallOptionValue(Math.max(0, (field.options?.length ?? 1) - 1))
+      // JSON turns a legal U+0001 control character into six ASCII bytes.
+      : '\u0001'.repeat(ONCALL_FIELD_LIMIT),
+  ]));
+  const submitting: OncallFormDraft = { ...base, submittingAttemptId: 'capacity-check', formValues };
+  // Creation errors use bounded, known UI messages. Keep a generous reserve for
+  // the message and its markdown envelope instead of sizing only today's copy.
+  const failed: OncallFormDraft = { ...base, submitError: '错'.repeat(512), formValues };
+  return [base, submitting, failed].every(state =>
+    Buffer.byteLength(buildOncallFormCard(state), 'utf8') <= ONCALL_FORM_CARD_MAX_BYTES);
+}
+
 export function buildOncallFormCard(draft: OncallFormDraft): string {
   const privateIntake = !!draft.source.privateIntake;
   const submitting = Boolean(draft.submittingAttemptId);

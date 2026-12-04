@@ -28,6 +28,8 @@ import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.
 import { larkApiError } from '../src/im/lark/lark-errors.js';
 import { TopicSendError } from '../src/cli/topic-send-guard.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { botmuxOncallFields, ONCALL_FIELD_LIMIT } from '../src/services/oncall-custom-form.js';
+import { buildOncallFormCard, ONCALL_FORM_CARD_MAX_BYTES } from '../src/im/lark/oncall-form-card.js';
 vi.mock('@larksuiteoapi/node-sdk', () => ({ DefaultCache: class {}, Client: class { request = mocks.identityRequest; } }));
 let dir: string; let fetcher: ReturnType<typeof vi.fn>;
 const source: OncallGroupSource = { appId: 'app', sessionId: 'session', chatId: 'oc_source', rootId: 'om_root', messageId: 'om_reply', questionId: 'om_question', answer: 'answer' };
@@ -1395,6 +1397,28 @@ describe('Botmux custom Oncall form', () => {
       base: { key: `field_${index}`, label: `选项 ${index}`, type: 'select' },
       custom: { customOptions: Array.from({ length: 100 }, (_, value) => ({ value, displayName: '选项'.repeat(30) })) },
     }));
+    const d = await open(workflow);
+    expect(d.botmuxFields).toBeUndefined();
+    expect(d.nativeFormReason).toBeTruthy();
+    expect(d.nativeFormLink).toContain('/client/web_url/open');
+    expect(creates()).toHaveLength(0);
+  });
+  it('falls back before retained submitting and failed cards exceed the capacity budget', async () => {
+    const workflow = Array.from({ length: 20 }, (_, index) => ({
+      base: { key: `field_${index}`, label: `字段 ${index}`, type: 'input' },
+      ...(index === 0 ? { validations: [{ type: 'required', message: 'p'.repeat(72_000) }] } : {}),
+    }));
+    const botmuxFields = botmuxOncallFields(workflow)!;
+    const base = {
+      id: 'capacity', version: 0, formVersion: 0, appId: 'app', ownerOpenId: 'ou_owner', source,
+      choices: { regions: { cn: [category] } }, region: 'cn', typeId: 34, priority: 'P2',
+      description: 'question', createdAtMs: Date.now(), visibility: 'thread', botmuxFields,
+    } as any;
+    expect(Buffer.byteLength(buildOncallFormCard(base), 'utf8')).toBeLessThanOrEqual(ONCALL_FORM_CARD_MAX_BYTES);
+    base.submittingAttemptId = 'attempt';
+    base.formValues = Object.fromEntries(botmuxFields.map((_, index) => [`oncall_field_${index}`, '\u0001'.repeat(ONCALL_FIELD_LIMIT)]));
+    expect(Buffer.byteLength(buildOncallFormCard(base), 'utf8')).toBeGreaterThan(ONCALL_FORM_CARD_MAX_BYTES);
+
     const d = await open(workflow);
     expect(d.botmuxFields).toBeUndefined();
     expect(d.nativeFormReason).toBeTruthy();

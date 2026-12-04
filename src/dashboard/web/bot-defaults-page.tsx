@@ -2109,6 +2109,9 @@ function OncallRuleCard(props: {
   const { rule, index, totalRules, busy } = props;
   const fieldPrefix = useId();
   const multi = totalRules > 1;
+  // A persisted single route may already carry overrides. Keep those settings
+  // visible and editable; clearing the last one still returns to legacy format.
+  const showOverrides = multi || hasRuleOverrides(rule.overrides);
   const defaultTitle = `规则 ${index + 1}`;
   const displayTitle = rule.name.trim() || defaultTitle;
   const meta = props.meta;
@@ -2125,7 +2128,7 @@ function OncallRuleCard(props: {
       : meta?.tenantName || (rule.target.tenantId > 0 ? `业务线 ${rule.target.tenantId}` : '未设置业务线');
   const canCheck = !busy && !props.connectionPending && !props.targetDirty && !props.secretDirty
     && props.connectionReady && props.credentialActive && rule.target.tenantId > 0
-    && (multi || props.savedTargetExists);
+    && (showOverrides || props.savedTargetExists);
   const overrideCount = countRuleOverrides(rule.overrides);
   const forwardLabels: Record<OncallForwardMode, string> = { none: '无', individual: '逐条消息', merge: '聊天记录' };
   const formLabels: Record<OncallFormDisplay, string> = { thread_card: '群内分类卡', native: '直接打开 Oncall 侧栏' };
@@ -2206,7 +2209,7 @@ function OncallRuleCard(props: {
         <details className="bd-oncall-rule-overrides">
           <summary>高级选项<span className="bd-oncall-summary-meta">{[
             rule.privateIntakeChatIds.length ? `仅私聊 ${rule.privateIntakeChatIds.length} 个群` : null,
-            multi && overrideCount ? `覆盖 ${overrideCount} 项交接` : null,
+            showOverrides && overrideCount ? `覆盖 ${overrideCount} 项交接` : null,
           ].filter(Boolean).join(' · ') || '默认'}</span></summary>
           <div className="bd-oncall-subgroup">
             <div className="bd-oncall-grid">
@@ -2220,7 +2223,7 @@ function OncallRuleCard(props: {
               </div>
             </div>
           </div>
-          {multi && <div className="bd-oncall-subgroup">
+          {showOverrides && <div className="bd-oncall-subgroup">
             <div className="bd-oncall-subgroup-title">覆盖默认交接与按钮设置</div>
             <div className="bd-oncall-grid">
               <div className="bd-oncall-field">

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { botmuxOncallFields, botmuxOncallFieldsStructureEqual, oncallOptionValue, serializeBotmuxOncallForm } from '../src/services/oncall-custom-form.js';
-import { buildOncallFormCard } from '../src/im/lark/oncall-form-card.js';
+import { botmuxOncallFields, botmuxOncallFieldsStructureEqual, ONCALL_FIELD_LIMIT, oncallOptionValue, serializeBotmuxOncallForm } from '../src/services/oncall-custom-form.js';
+import { buildOncallFormCard, oncallFormCardFitsLifecycle, ONCALL_FORM_CARD_MAX_BYTES } from '../src/im/lark/oncall-form-card.js';
 import type { OncallFormDraft } from '../src/services/oncall-form-store.js';
 
 const text = (key = 'reference', type = 'input') => ({
@@ -318,5 +318,36 @@ describe('Oncall card field mapping', () => {
       behaviors: [{ type: 'callback', value: { action: 'oncall_group_form_botmux_submit', draftId: baseDraft.id, version: 3 } }],
     });
     expect(retryForm.elements.at(-1).columns[0].elements[0].disabled).toBeUndefined();
+  });
+
+  it('checks escaped control input and failure restoration independently of the submitting size', () => {
+    const values = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [
+      `oncall_field_${index}`, '\u0001'.repeat(ONCALL_FIELD_LIMIT),
+    ]));
+    const withPadding = (padding: number) => {
+      const d = draft(Array.from({ length: 12 }, (_, index) => ({
+        ...text(`field_${index}`),
+        ...(index === 0 ? { validations: [{ type: 'required', message: 'p'.repeat(padding) }] } : {}),
+      })));
+      d.submittingAttemptId = 'attempt';
+      d.formValues = values;
+      return d;
+    };
+    const submittingBytes = (padding: number) => Buffer.byteLength(buildOncallFormCard(withPadding(padding)), 'utf8');
+    let low = 0;
+    let high = 5_000;
+    expect(submittingBytes(high)).toBeGreaterThan(ONCALL_FORM_CARD_MAX_BYTES);
+    while (low + 1 < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (submittingBytes(middle) <= ONCALL_FORM_CARD_MAX_BYTES) low = middle;
+      else high = middle;
+    }
+    const boundary = withPadding(low);
+    expect(submittingBytes(low)).toBeLessThanOrEqual(ONCALL_FORM_CARD_MAX_BYTES);
+    const failed = { ...boundary, submittingAttemptId: undefined, submitError: '错'.repeat(512) };
+    expect(Buffer.byteLength(buildOncallFormCard(failed), 'utf8')).toBeGreaterThan(ONCALL_FORM_CARD_MAX_BYTES);
+    // The real lifecycle guard must reject this even though its submitting card
+    // fits; using an emoji-only estimate would also miss the JSON escape growth.
+    expect(oncallFormCardFitsLifecycle(boundary)).toBe(false);
   });
 });
