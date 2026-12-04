@@ -67,7 +67,8 @@ function reattachHarness() {
   h.scope.activeTurnBlocks = loadWorkerFunction('activeTurnBlocks', h.scope);
   h.scope.requeueUnsubmittedQueuedActivation = loadWorkerFunction('requeueUnsubmittedQueuedActivation', h.scope);
   h.scope.runAmbiguousSubmissionTransaction = async (_backend: unknown, write: () => Promise<unknown>, _accepted: unknown, prepare?: () => void) => { prepare?.(); return { result: await write() }; };
-  h.scope.sessionRenameSurfaceNow = loadWorkerFunction('sessionRenameSurfaceNow', h.scope);
+  h.scope.sessionInputSurfaceSnapshotNow = loadWorkerFunction('sessionInputSurfaceSnapshotNow', h.scope);
+  h.scope.sessionRenameSurfaceSnapshotNow = loadWorkerFunction('sessionRenameSurfaceSnapshotNow', h.scope);
   h.scope.sessionInputSurfaceNow = loadWorkerFunction('sessionInputSurfaceNow', h.scope);
   h.scope.traexPersistentReattachBusyComposerFence = loadWorkerFunction('traexPersistentReattachBusyComposerFence', h.scope);
   h.scope.traexPersistentReattachSteeringFence = loadWorkerFunction('traexPersistentReattachSteeringFence', h.scope);

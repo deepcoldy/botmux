@@ -82,8 +82,9 @@ function inputHarness(cliId: 'codex' | 'traex' | 'kimi', viewport: string, persi
     notifySessionRenameInputHeld: vi.fn(),
     notifySessionRenameInputTimeout: vi.fn(),
   });
+  h.scope.sessionInputSurfaceSnapshotNow = loadWorkerFunction('sessionInputSurfaceSnapshotNow', h.scope);
   h.scope.sessionInputSurfaceNow = loadWorkerFunction('sessionInputSurfaceNow', h.scope);
-  h.scope.sessionRenameSurfaceNow = loadWorkerFunction('sessionRenameSurfaceNow', h.scope);
+  h.scope.sessionRenameSurfaceSnapshotNow = loadWorkerFunction('sessionRenameSurfaceSnapshotNow', h.scope);
   h.scope.sessionInputBlocksDeliveryNow = loadWorkerFunction('sessionInputBlocksDeliveryNow', h.scope);
   // The TRAE dim-ghost exemption calls a worker-local helper that reads the
   // backend's cell buffer and the pure cell predicate. Resolve the real chain

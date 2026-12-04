@@ -151,9 +151,13 @@ function settleBlockedWiringHarness(reattachProvenance: boolean, elapsedMs = 100
     backend: {}, lastInitConfig: { cliId: 'traex' }, effectiveBackendType: 'tmux',
     cliRestartInProgress: false, rawInputRestartGate: false, codexAutoUpgrade: undefined,
     closeRequested: false, pendingWebTerminalInput: () => false, commandLineWritesPending: 0,
-    isFlushing: false, injectionFlushing: false, pendingMessages: [followUp], pendingRawInputs: [],
+    isFlushing: false, injectionFlushing: false, pendingMessages: [followUp], pendingRawInputs: [], pendingAdoptMessages: [],
+    webTerminalInputGeneration: 0,
     sessionRenamePhase: 'sent',
     sessionRenamePreserveReattachReadiness: reattachProvenance,
+    sessionRenameBlockedReattachRecovery: reattachProvenance ? {
+      webInputGeneration: 0, surfaceFingerprint: 'inherited-blocked', cancelNoticeSent: false,
+    } : undefined,
     sessionRenameSentAtMs: 100_000 - elapsedMs,
     SESSION_RENAME_IDLE_TIMEOUT_MS: 5_000,
     SESSION_RENAME_RECHECK_MS: 2_000,
@@ -163,7 +167,9 @@ function settleBlockedWiringHarness(reattachProvenance: boolean, elapsedMs = 100
     SESSION_RENAME_RECOVERY_AFTER_MS: 60_000,
     sessionRenameRecoveryUsed: false, abandonedAutomaticRenameCommand: undefined,
     sessionRenameCommand: '/rename expected-title',
-    sessionRenameSurfaceNow: () => 'blocked',
+    sessionRenameSurfaceSnapshotNow: () => ({
+      surface: scope.currentSurface ?? 'blocked', fingerprint: scope.currentFingerprint ?? 'inherited-blocked',
+    }),
     sessionRenameRecorded: () => false,
     sessionRenameHistoricalRecorded: undefined,
     sessionRenameResubmitted: false,
@@ -183,11 +189,40 @@ function settleBlockedWiringHarness(reattachProvenance: boolean, elapsedMs = 100
   };
   scope.sessionRenameRecoveryRuntimeAllowed = loadWorkerFunction('sessionRenameRecoveryRuntimeAllowed', scope);
   scope.sessionRenameOwnedRecoverySessionId = loadWorkerFunction('sessionRenameOwnedRecoverySessionId', scope);
+  scope.sessionRenameBlockedReattachRecoveryAllowed = loadWorkerFunction('sessionRenameBlockedReattachRecoveryAllowed', scope);
+  scope.notifySessionRenameBlockedRecoveryCancelled = loadWorkerFunction('notifySessionRenameBlockedRecoveryCancelled', scope);
   scope.recoverUnconfirmedSessionRename = loadWorkerFunction<
     (surface: string, opts?: { allowBlocked?: boolean; timeoutMs?: number }) => boolean
   >('recoverUnconfirmedSessionRename', scope);
   const settle = loadWorkerFunction<(source: 'prompt' | 'timer') => void>('settleSessionRename', scope);
   return { scope, settle, followUp };
+}
+
+function armPersistentBlockedReattach(
+  h: ReturnType<typeof settleBlockedWiringHarness>, ready: boolean,
+): void {
+  Object.assign(h.scope, {
+    sessionRenamePhase: 'idle', sessionRenameSentAtMs: 0,
+    sessionRenameCommand: undefined, sessionRenameRecorded: undefined, sessionRenameHistoricalRecorded: undefined,
+    sessionRenamePreserveReattachReadiness: false, sessionRenameBlockedReattachRecovery: undefined,
+    sessionRenameReattachRecoveryGeneration: -1, cliSpawnGeneration: 7,
+    lastSpawnPersistentReattach: true,
+    lastInitConfig: { cliId: 'traex', nativeSessionTitle: 'expected-title' },
+    cliAdapter: {
+      buildSessionRenameCommand: (title: string) => `/rename ${title}`,
+      sessionRenameSurface: () => 'blocked', watchSessionRename: () => () => false,
+    },
+    backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+    traexPersistentReattachBusyComposerFence: () => false,
+    cliSubmissionInFlight: false, sessionRenameReattachRetryTimer: null,
+    armSessionRenameReattachRecoveryRetry: vi.fn(),
+    sessionRenameHoldLogged: false, sessionRenameHoldNoticeSent: false,
+    sessionRenameHoldTimeoutLogged: false, sessionRenameHoldTimeoutNoticeSent: false,
+    isPromptReady: ready, reattachOpenTurnGate: !ready,
+  });
+  const recover = loadWorkerFunction<() => boolean>('recoverSessionRenameAfterPersistentReattach', h.scope);
+  expect(recover()).toBe(true);
+  expect(h.scope.sessionRenamePhase).toBe('sent');
 }
 
 describe('settleSessionRename blocked recovery wiring', () => {
@@ -225,6 +260,69 @@ describe('settleSessionRename blocked recovery wiring', () => {
     h.settle('timer');
     expect(h.scope.restartCliProcess).not.toHaveBeenCalled();
     expect(h.scope.notifySessionRenameInputHeld).toHaveBeenCalled();
+  });
+
+  it.each([false, true])('recovers an inherited blocked surface after a ready=%s persistent reattach', ready => {
+    const h = settleBlockedWiringHarness(false);
+    armPersistentBlockedReattach(h, ready);
+    expect(h.scope.sessionRenamePreserveReattachReadiness).toBe(!ready);
+    expect(h.scope.sessionRenameBlockedReattachRecovery).toMatchObject({
+      webInputGeneration: 0, surfaceFingerprint: 'inherited-blocked',
+    });
+
+    vi.setSystemTime(145_000);
+    h.settle('timer');
+
+    expect(h.scope.restartCliProcess).toHaveBeenCalledOnce();
+    expect(h.scope.restartCliProcess).toHaveBeenCalledWith('native session rename receipt timeout', {
+      immediate: true, preservePending: true, skipRestartBudget: true, exactResumeSessionId: 'live-native-thread',
+    });
+    expect(h.scope.pendingMessages).toEqual([h.followUp]);
+  });
+
+  it('permanently cancels blocked recovery after new human Web input, even when no input remains pending', () => {
+    const h = settleBlockedWiringHarness(true);
+    Object.assign(h.scope, {
+      cliSpawnGeneration: 7, cliLifetimeNonce: 11,
+      lastWebTerminalInputAtMs: 0, webTerminalInputBackendScreenRevision: 0, backendScreenRevision: 0,
+      traexNativeViewportEvidence: { clear: vi.fn() },
+      webTerminalInputControllers: new Set(), webTerminalAttachInputs: new Set(), webTerminalDirtyTarget: undefined,
+    });
+    h.scope.noteWebTerminalInput = loadWorkerFunction('noteWebTerminalInput', h.scope);
+    h.scope.webTerminalInputWireDirty = loadWorkerFunction('webTerminalInputWireDirty', h.scope);
+    h.scope.pendingWebTerminalInput = loadWorkerFunction('pendingWebTerminalInput', h.scope);
+
+    h.scope.noteWebTerminalInput('x', false);
+    expect(h.scope.webTerminalInputGeneration).toBe(1);
+    expect(h.scope.pendingWebTerminalInput()).toBe(false);
+    h.settle('timer');
+    h.settle('timer');
+
+    expect(h.scope.restartCliProcess).not.toHaveBeenCalled();
+    expect(h.scope.sessionRenameBlockedReattachRecovery.cancelReason).toBe('web-input');
+    expect(h.scope.pendingMessages).toEqual([h.followUp]);
+    expect(h.scope.notifySessionRenameInputTimeout).not.toHaveBeenCalled();
+    expect(h.scope.send).toHaveBeenCalledOnce();
+    expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'worker.session_rename_recovery_cancelled', turnId: 'next',
+    }));
+  });
+
+  it('keeps recovery cancelled when an inherited blocked surface changes and later becomes textually identical', () => {
+    const h = settleBlockedWiringHarness(true);
+    h.scope.currentFingerprint = 'a draft edited outside Web input';
+    h.settle('timer');
+    h.scope.currentFingerprint = 'inherited-blocked';
+    h.settle('timer');
+
+    expect(h.scope.restartCliProcess).not.toHaveBeenCalled();
+    expect(h.scope.sessionRenameBlockedReattachRecovery.cancelReason).toBe('surface-changed');
+    expect(h.scope.pendingMessages).toEqual([h.followUp]);
+    expect(h.scope.notifySessionRenameInputTimeout).not.toHaveBeenCalled();
+    expect(h.scope.send).toHaveBeenCalledOnce();
+    expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'worker.session_rename_recovery_cancelled', turnId: 'next',
+    }));
   });
 });
 
