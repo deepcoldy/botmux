@@ -22,6 +22,7 @@ import {
   pinCoreOnlyServiceDataDir,
   scrubClaudeSessionMarkerEnv,
   scrubSessionCliHomeEnv,
+  scrubSessionTurnMarkerEnv,
 } from './utils/child-env.js';
 import { isNativeGatewayCoreEnv } from './core/runtime-mode.js';
 import { takeNativeGatewayCoreCredential } from './core/native-gateway-credential.js';
@@ -29,6 +30,13 @@ import { syncNativeGatewayDataDirMark } from './core/native-gateway-session.js';
 
 installDaemonFatalErrorGuard();
 installStdioEpipeGuard();
+
+// Same pre-dotenv ordering as index-daemon: strip session markers inherited
+// from a parent botmux session (e.g. a pane that spawned `botmux serve
+// --api-only`) before the trusted .env is loaded, so the marker-driven
+// ATOMCODE_HOME cleanup cannot delete a value freshly loaded from .env
+// (review #6147295874 findings 2 and 4).
+scrubSessionTurnMarkerEnv(process.env);
 
 const globalEnv = join(homedir(), '.botmux', '.env');
 // Managed gateways already construct a scrubbed child environment. Reloading
@@ -43,6 +51,10 @@ if (process.env.BOTMUX_CORE_SKIP_DOTENV !== '1') {
 for (const k of ['BOTMUX_SESSION_ID', 'BOTMUX_LARK_APP_ID', 'BOTMUX_CHAT_ID', 'BOTMUX_CHAT_TYPE', 'BOTMUX_ROOT_MESSAGE_ID', 'BOTMUX_OWNER_OPEN_ID', '__OWNER_OPEN_ID']) {
   delete process.env[k];
 }
+// Marker-driven cleanup of pane-inherited ATOMCODE_HOME (BOTMUX=1 is not in
+// the hardcoded list above); the pre-dotenv call already removed inherited
+// markers, this covers markers carried by the .env itself.
+scrubSessionTurnMarkerEnv(process.env);
 scrubSessionCliHomeEnv(process.env);
 scrubClaudeSessionMarkerEnv(process.env);
 

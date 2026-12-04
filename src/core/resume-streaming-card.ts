@@ -10,6 +10,7 @@ import { privateReplyEnabled } from './private-reply.js';
  */
 
 import { getBot } from '../bot-registry.js';
+import { logger } from '../utils/logger.js';
 import { deleteMessage } from '../im/lark/client.js';
 import type { DaemonSession } from './types.js';
 import { activeSessionKey, sessionAnchorId } from './types.js';
@@ -34,6 +35,7 @@ import {
   continuePublishedStreamingCardPinChain,
   rememberPublishedStreamingCardIdentity,
   scheduleCardPatch,
+  scheduleUsageLimitPersistenceRetry,
 } from './worker-pool.js';
 
 export type ResumeStreamingCardReconcileResult =
@@ -143,16 +145,60 @@ export async function reconcileResumedStreamingCard(
     invalidateTurnStreamingCardPostSlot(ds);
   }
 
-  persistStreamCardState(ds);
-  if (freshCardId) {
+  const patchPublishedSuccessor = (): void => {
+    if (!freshCardId) return;
     const latestCardJson = buildStreamingCardJson(ds, cachedStreamingCardStatus(ds));
     if (dedupStale || hashStreamingCardBody(latestCardJson) !== bodyHash) {
       scheduleCardPatch(ds, latestCardJson, undefined, { dedupRetry: { retryIndex: 0 } });
     }
-    continuePublishedStreamingCardPinChain(ds, freshCardId, priorCardId ? [priorCardId] : []);
+  };
+  const committedFence = {
+    session: ds.session,
+    larkAppId: ds.larkAppId,
+    runtimeKey: activeSessionKey(ds),
+    anchorId: sessionAnchorId(ds),
+    expectedPriorCardId: ds.streamCardId,
+    expectedPriorNonce: ds.streamCardNonce,
+    expectedTurnGeneration: priorGeneration,
+  };
+  const finishCommittedPublication = async (): Promise<void> => {
+    // A persistence retry can run after a close, transfer, or newer turn. Never
+    // continue Pin work or withdraw a predecessor unless the exact committed
+    // publication still owns the active route and card generation.
+    if (!canCommitStreamingCardPublication(ds, committedFence)) return;
+    if (freshCardId) {
+      continuePublishedStreamingCardPinChain(ds, freshCardId, priorCardId ? [priorCardId] : []);
+    }
+    if (staleCardId !== freshCardId) {
+      await deleteMessage(ds.larkAppId, staleCardId).catch(() => { /* already withdrawn/expired */ });
+    }
+  };
+  try {
+    persistStreamCardState(ds);
+  } catch (error) {
+    // The successor POST and publication fence already committed. Retry the
+    // durable identity even when no future quota deadline remains, and finish
+    // predecessor cleanup only after that write has recovered.
+    scheduleUsageLimitPersistenceRetry(ds, {
+      afterRecovered: () => {
+        void finishCommittedPublication().catch(completionError => {
+          logger.warn(`[resume] Failed to finish persisted successor publication: ${
+            completionError instanceof Error ? completionError.message : String(completionError)
+          }`);
+        });
+      },
+    });
+    // Do not strand the successor's older body (for example a retry-ready
+    // deadline that landed during the POST) until another worker frame arrives.
+    // The normal fenced retry owns delivery if this immediate PATCH fails.
+    try { patchPublishedSuccessor(); } catch (patchError) {
+      logger.warn(`[resume] Failed to reconcile published successor after persistence error: ${
+        patchError instanceof Error ? patchError.message : String(patchError)
+      }`);
+    }
+    throw error;
   }
-  if (staleCardId !== freshCardId) {
-    await deleteMessage(ds.larkAppId, staleCardId).catch(() => { /* already withdrawn/expired */ });
-  }
+  patchPublishedSuccessor();
+  await finishCommittedPublication();
   return { status: 'committed', reposted: shouldRepost, ...(freshCardId ? { messageId: freshCardId } : {}) };
 }

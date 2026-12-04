@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ recall: vi.fn(), read: vi.fn(), list: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ getBotClient: () => ({ im: { v1: { message: { delete: mocks.recall } } } }) }));
-vi.mock('../src/im/lark/client.js', () => ({ assertLarkTransport: vi.fn(), getMessageDetail: mocks.read, larkGet: mocks.list }));
+const mocks = { recall: vi.fn(), read: vi.fn(), list: vi.fn() };
+vi.mock('../src/bot-registry.js', () => ({ getBotClient: () => ({ im: { v1: { message: { delete: (...a: any[]) => mocks.recall(...a) } } } }) }));
+vi.mock('../src/im/lark/client.js', () => ({ assertLarkTransport: vi.fn(), getMessageDetail: (...a: any[]) => mocks.read(...a), larkGet: (...a: any[]) => mocks.list(...a) }));
 vi.mock('../src/services/groups-store.js', () => ({ isInChat: async () => true }));
 import { createGroupMessageRecallService } from '../src/services/group-message-recall-lark.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
@@ -14,7 +14,10 @@ afterEach(() => { vi.useRealTimers(); __testOnly_resetLarkGate(); });
 it('preserves transient Lark business codes so the real shared gate retries before reporting failure', async () => {
   mocks.recall.mockResolvedValueOnce({ code: 230020, msg: 'per-chat rate limit' }).mockResolvedValue({ code: 0 });
   const result = createGroupMessageRecallService('cli_bot').recall('oc_group', { messageIds: ['om_message'] });
-  await vi.advanceTimersByTimeAsync(60_000);
+  for (let i = 0; i < 6; i += 1) {
+    await vi.advanceTimersByTimeAsync(1_000);
+    await Promise.resolve();
+  }
   expect((await result).results).toEqual([{ messageId: 'om_message', ok: true }]);
   expect(mocks.recall).toHaveBeenCalledTimes(2);
 });

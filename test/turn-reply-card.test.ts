@@ -1807,6 +1807,22 @@ describe('public process and fallback compatibility', () => {
     expect(history).toContain('bun run test\n🔧');
   });
 
+  it('keeps live usage when the unified card hides model information', () => {
+    const card = JSON.parse(buildTurnReplyCard({
+      ...key, ...input, version: 1, phase: 'working', createdAtMs: 0, progress: [], tools: [],
+      usage: {
+        context: { usedTokens: 6200, windowTokens: 128000, percentUsed: 4.8 },
+        tokens: { in: 1100, out: 220 },
+        model: 'kimi-k2.5',
+        reasoningEffort: 'high',
+      },
+    }, { ...presentation, locale: 'en', showLiveUsage: true, showModelInfo: false }));
+    const usage = card.body.elements.find((element: any) => element.element_id === 'botmux_turn_usage');
+    expect(usage?.content).toContain('6.2K/128K');
+    expect(usage?.content).not.toContain('kimi-k2.5');
+    expect(usage?.content).not.toContain('high');
+  });
+
   it('keeps final runtime identity in the footer without duplicating or replacing it on refresh', () => {
     const finalCard = buildCanonicalFinalReplyCard({ markdown: 'Answer',
       usage: { context: null, tokens: null, model: 'original-model', reasoningEffort: 'high' },

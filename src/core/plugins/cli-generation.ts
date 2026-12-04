@@ -10,6 +10,7 @@ import { removeSessionSkillRuntime } from '../skills/snapshot.js';
 import {
   formatUnavailableSkillDiagnostic,
   formatUnavailableSkillsUserWarning,
+  mergeRedactionCandidates,
   mergeUnavailableSkills,
   type UnavailableSkillEntry,
 } from '../skills/source-health.js';
@@ -60,9 +61,10 @@ export function prepareCliPluginGeneration(opts: {
   turnId?: string;
   replacesPriorGeneration: boolean;
   promptInjection?: 'default' | 'none';
-  /** Strict ByteCloud sessions retain skills; host MCP requires audited read-only tool grants. */
+  /** Strict ByteCloud sessions admit audited reads and configured protected stdio. */
   hostMcpEnabled?: boolean;
   hostReadOnlyMcpTools?: import('./mcp/read-only-policy.js').HostReadOnlyMcpTools;
+  protectedMcpPolicy?: import('../protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy;
   compactCatalog?: boolean;
   deferCatalogToContextManager?: boolean;
   /** Only the host's admitted Auto resume passes its last delivered catalog. */
@@ -83,6 +85,7 @@ export function prepareCliPluginGeneration(opts: {
     pluginRuntime: opts.bot.pluginRuntime,
     hostMcpEnabled: opts.hostMcpEnabled,
     hostReadOnlyMcpTools: opts.hostReadOnlyMcpTools,
+    protectedMcpPolicy: opts.protectedMcpPolicy,
     maxToolTimeoutMs: opts.global?.mcpGatewayMaxToolTimeoutMs,
     dataDir: opts.dataDir,
     now: opts.now,
@@ -130,6 +133,10 @@ export function prepareCliPluginGeneration(opts: {
         ...effectiveManifest,
         prioritySkills: remainingSkills,
         diagnostics: [...effectiveManifest.diagnostics, ...extraDiagnostics],
+        redactionCandidates: mergeRedactionCandidates(
+          effectiveManifest.redactionCandidates,
+          delivery.skippedSkills.map(entry => entry.sourcePath),
+        ),
       };
       if (remainingSkills.length > 0) {
         writeSessionSkillManifest(effectiveManifest);

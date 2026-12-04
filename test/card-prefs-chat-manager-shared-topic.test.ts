@@ -3,7 +3,7 @@
  * 关回去即删掉键（等于默认不写盘）。Dashboard（card-prefs）与 /botconfig 两条写入路径同一套语义。
  * 开关对路由的效果由 test/event-dispatcher.test.ts 的「shared + group manager」用例覆盖。
  */
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -18,27 +18,30 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as botConfigStore from '../src/services/bot-config-store.js';
+import * as store from '../src/services/card-prefs-store.js';
+
 async function freshModules() {
-  vi.resetModules();
-  vi.doUnmock('../src/services/config-store.js');
-  const registry = await import('../src/bot-registry.js');
-  const botConfigStore = await import('../src/services/bot-config-store.js');
-  const store = await import('../src/services/card-prefs-store.js');
+  registry.__testOnly_resetBotRegistry();
   return { registry, botConfigStore, store };
 }
 
 describe('card-prefs store — chatManagerSharedTopic', () => {
+  let dir: string;
   let configPath: string;
 
   beforeEach(() => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-cardprefs-manager-topic-'));
+    registry.__testOnly_resetBotRegistry();
+    dir = mkdtempSync(join(tmpdir(), 'botmux-cardprefs-manager-topic-'));
     configPath = join(dir, 'bots.json');
-    process.env.BOTS_CONFIG = configPath;
+    vi.stubEnv('BOTS_CONFIG', configPath);
   });
 
   afterEach(() => {
-    delete process.env.BOTS_CONFIG;
-    vi.doUnmock('../src/services/config-store.js');
+    registry.__testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   function writeConfig(entry: Record<string, unknown> = {}) {

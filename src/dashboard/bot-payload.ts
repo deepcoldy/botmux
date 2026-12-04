@@ -1,3 +1,9 @@
+import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
+
+function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | null {
+  try { return normalizeOncallSelfImprovementConfig(raw) ?? null; }
+  catch { return null; }
+}
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
@@ -13,6 +19,7 @@ import type { NativeSubagentRuntimePolicy } from '../services/native-subagent-ru
 import type { CodexServiceTier } from '../services/codex-service-tier.js';
 import { normalizeQuotaFallbackBotConfig } from '../services/quota-fallback.js';
 import { normalizeLongTaskReminderConfig } from '../services/long-task-reminder-policy.js';
+import { normalizeSessionTagConfig } from '../services/session-tag-config-validation.js';
 import { normalizeEnvPolicy, type EnvPolicy } from '../core/env-policy.js';
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -109,6 +116,36 @@ export function botSummaryPayload(bot: DashboardBotDescriptor) {
     ...(bot.botAvatarUrl ? { botAvatarUrl: bot.botAvatarUrl } : {}),
     ...(bot.cliId ? { cliId: bot.cliId } : {}),
     ...(bot.brand ? { brand: bot.brand } : {}),
+  };
+}
+
+/**
+ * Positive allow-list for the scoped `status:read` `/api/bots` projection.
+ * Applied to the ALREADY-AGGREGATED online + offline rows so neither path can
+ * leak Bot Defaults. Keep this to identity/roster and runtime counts: working
+ * directories, prompts, startup commands, sandbox/network rules and env key
+ * names all remain in the legacy management payload below.
+ */
+export function botStatusPayload(bot: DashboardBotDescriptor & {
+  botIndex?: number;
+  online?: boolean;
+  logicalSessionCount?: number;
+  residentSessionCount?: number;
+  dormantSessionCount?: number;
+}) {
+  const count = (value: number | undefined): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const logicalSessionCount = count(bot.logicalSessionCount);
+  const residentSessionCount = count(bot.residentSessionCount);
+  const dormantSessionCount = count(bot.dormantSessionCount);
+  return {
+    ...botSummaryPayload(bot),
+    apiOnly: bot.apiOnly === true,
+    online: bot.online === true,
+    ...(typeof bot.botIndex === 'number' && Number.isFinite(bot.botIndex) ? { botIndex: bot.botIndex } : {}),
+    ...(logicalSessionCount !== undefined ? { logicalSessionCount } : {}),
+    ...(residentSessionCount !== undefined ? { residentSessionCount } : {}),
+    ...(dormantSessionCount !== undefined ? { dormantSessionCount } : {}),
   };
 }
 
@@ -245,8 +282,12 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
+    claudeEffortApplyNow: j?.claudeEffortApplyNow === true,
+    claudeAdvisorButton: j?.claudeAdvisorButton === true,
+    streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
+    suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
     codexAppCleanInput: j?.codexAppCleanInput === true,
     codexBrowser: j?.codexBrowser === true
       || (typeof j?.codexBrowser === 'object' && j.codexBrowser?.enabled === true),
@@ -293,6 +334,10 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       : 'always',
     docSubscribeDefaultMode: j?.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
     substituteMode: j?.substituteMode && typeof j.substituteMode === 'object' ? j.substituteMode : null,
+    substituteIntentPlugin: typeof j?.substituteIntentPlugin === 'string' && j.substituteIntentPlugin.trim()
+      ? j.substituteIntentPlugin
+      : null,
+    substituteTopicSessions: j?.substituteTopicSessions === true,
     feedback: j?.feedback && typeof j.feedback === 'object' ? j.feedback : null,
     oncallGroup: j?.oncallGroup && typeof j.oncallGroup === 'object' ? j.oncallGroup : null,
     steward: j?.steward && typeof j.steward === 'object' ? j.steward : null,
@@ -300,6 +345,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       const parsed = normalizeBotTaskRoutingConfig(j?.taskRouting);
       return parsed.ok ? parsed.value : null;
     })(),
+    oncallSelfImprovement: oncallImprovementConfig(j?.oncallSelfImprovement),
     ownerGroupFollow: j?.ownerGroupFollow && typeof j.ownerGroupFollow === 'object' ? j.ownerGroupFollow : null,
     noProgressNotify: j?.noProgressNotify && typeof j.noProgressNotify === 'object' ? j.noProgressNotify : null,
     promptCache: j?.promptCache && typeof j.promptCache === 'object' ? j.promptCache : null,
@@ -307,7 +353,10 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
+    allowArbitraryMention: j?.allowArbitraryMention === true,
     scheduleCreateByTalkers: j?.scheduleCreateByTalkers === true,
+    workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
+    autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
     grantRequestToOwnerDm: j?.grantRequestToOwnerDm === true,
     trustSameOwnerBots: j?.trustSameOwnerBots !== false,
     grantDelegateBots: Array.isArray(j?.grantDelegateBots)
@@ -352,8 +401,10 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       ? j.sessionOwnerReminder
       : null,
     longTaskReminder: normalizeLongTaskReminderConfig(j?.longTaskReminder) ?? null,
+    sessionTag: normalizeSessionTagConfig(j?.sessionTag) ?? null,
     startupCommands: typeof j?.startupCommands === 'string' ? j.startupCommands : '',
     customPassthroughCommands: typeof j?.customPassthroughCommands === 'string' ? j.customPassthroughCommands : '',
+    disabledPassthroughCommands: typeof j?.disabledPassthroughCommands === 'string' ? j.disabledPassthroughCommands : '',
     defaultPassthroughCommands: Array.isArray(j?.defaultPassthroughCommands)
       ? j.defaultPassthroughCommands.filter((command: unknown): command is string => typeof command === 'string' && command.startsWith('/'))
       : undefined,
@@ -390,14 +441,20 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   larkToolBinding: boolean | undefined;
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
+  allowArbitraryMention: boolean;
+  autoApprovePermissionRequests: boolean | undefined;
   streamingCardFoldedLayout: boolean | undefined;
+  streamingCardAutoTitle: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
+  suppressResumeSuccessNotice: boolean | undefined;
   askOptionLayout: any;
   trustSameOwnerBots: boolean | undefined;
   grantDelegateBots: string[] | undefined;
   archiveCodex: boolean | undefined;
   taskRouting: unknown;
+  oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
+  sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
 } {
   return {
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
@@ -407,10 +464,19 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
+    allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
+    autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
+      ? rawEntry.autoApprovePermissionRequests : undefined,
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
+    streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
+      ? rawEntry.streamingCardAutoTitle : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
+    // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true
+    // 在 Dashboard 离线行/读回里被显示成关闭（复审 R2 阻断）。
+    suppressResumeSuccessNotice: typeof rawEntry?.suppressResumeSuccessNotice === 'boolean'
+      ? rawEntry.suppressResumeSuccessNotice : undefined,
     askOptionLayout: rawEntry?.askOptionLayout,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的同机信任显示成开启。
     trustSameOwnerBots: typeof rawEntry?.trustSameOwnerBots === 'boolean' ? rawEntry.trustSameOwnerBots : undefined,
@@ -422,8 +488,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     archiveCodex: typeof rawEntry?.archiveCodex === 'boolean' ? rawEntry.archiveCodex : undefined,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
+    oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
+    sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
   };
 }
 

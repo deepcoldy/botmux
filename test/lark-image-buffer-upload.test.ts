@@ -1,9 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
-  // uploadFile hands the SDK a file stream (a Buffer part has no filename and
-  // Feishu rejects it past ~26MiB) and removes any temp file once the call
-  // returns, so drain the stream while the request is in flight.
+const mocks = {
   sent: [] as Buffer[],
   file: vi.fn(async (request: { data: { file_type: string; file_name: string; file: AsyncIterable<Buffer> } }) => {
     const chunks: Buffer[] = [];
@@ -12,13 +9,15 @@ const mocks = vi.hoisted(() => ({
     return { file_key: 'file_reply' };
   }),
   create: vi.fn(async () => ({ image_key: 'img_v3_uploaded' })),
-}));
+};
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: () => ({ config: { apiOnly: false } }),
-  getBotUploadClient: () => ({ im: { v1: { image: { create: mocks.create }, file: { create: mocks.file } } } }),
+  getBotUploadClient: () => ({ im: { v1: { image: { create: (...a: any[]) => mocks.create(...a) }, file: { create: (...a: any[]) => mocks.file(...a) } } } }),
   getBotClient: vi.fn(), getAllBots: () => [], loadBotConfigs: () => [],
   formatLarkError: (value: unknown) => String(value),
+  LarkTransportDisabledError: class LarkTransportDisabledError extends Error {},
+  LARK_REQUEST_TIMEOUT_MS: 10_000,
 }));
 
 import { uploadFile, uploadImage } from '../src/im/lark/client.js';
@@ -42,4 +41,10 @@ it('uploads the full in-memory Markdown answer with its filename and stream type
   expect(metadata).toEqual({ file_type: 'stream', file_name: 'reply.md' });
   expect(file).toHaveProperty('path', expect.stringMatching(/reply\.md$/));
   expect(mocks.sent[0]!.equals(Buffer.from(answer))).toBe(true);
+});
+
+it('uses a fixed failure message for sensitive image uploads', async () => {
+  mocks.create.mockResolvedValueOnce({ providerDiagnostic: 'SYNTHETIC_PRIVATE_CANARY' } as any);
+  await expect(uploadImage('app', Buffer.from('private-image'), { sensitive: true }))
+    .rejects.toMatchObject({ message: 'Protected result image upload failed' });
 });

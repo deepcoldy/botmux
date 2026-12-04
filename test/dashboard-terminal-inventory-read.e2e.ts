@@ -34,6 +34,10 @@ async function openTerminal(page: Page) {
       if (route.request().method() === 'GET') { reads.push(route); return; }
       writes.push(route.request().method());
     }
+    // #4191 起关闭标签要等 POST /close 返回 {ok:true} 才移除标签；夹具按成功确认。
+    if (route.request().method() === 'POST' && new URL(route.request().url()).pathname.endsWith('/close')) {
+      return route.fulfill({ json: { ok: true } });
+    }
     return route.fulfill({ status: 404 });
   });
   await page.goto('http://terminal.test/');

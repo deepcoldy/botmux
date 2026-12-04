@@ -108,6 +108,12 @@ export type HookRunResult = {
    *  Async hooks keep stdio[1]='ignore' so a chatty hook cannot fill a pipe
    *  nobody drains and wedge itself. */
   stdout?: string;
+  /** `settleAfterExit` only: the process group was still alive after the SIGKILL
+   *  grace and the safety cap, so the timed-out command may still be writing.
+   *  Callers that rely on strict serialization must not automatically retry. */
+  processGroupStillAlive?: boolean;
+  /** `settleAfterExit` cap branch only: pgid of the group that survived. */
+  processGroupId?: number;
 };
 
 type RunHookCommandOptions = {
@@ -115,7 +121,53 @@ type RunHookCommandOptions = {
   captureStdout?: boolean;
   /** Extra non-secret env merged over the allowlist (never overrides BOTMUX_HOOK_EVENT). */
   extraEnv?: Record<string, string>;
+  /** On timeout, resolve only once the hook's whole process group is gone —
+   *  not just the direct child, which may be a wrapper shell that dies on
+   *  SIGTERM while what it launched keeps running. The group SIGKILL after the
+   *  grace period usually bounds this to ~250ms past the timeout, but a group
+   *  that survives SIGKILL (e.g. uninterruptible sleep) is capped at 5s and then
+   *  reported with `processGroupStillAlive: true`; callers must treat that as a
+   *  degraded guarantee and not retry as if the old command had stopped writing.
+   *  Default: resolve at the timeout. */
+  settleAfterExit?: boolean;
+  /** Max characters of stdout buffered for a captureStdout caller. Defaults to
+   *  STDOUT_CAPTURE_LIMIT (small sync verdicts). Callers whose stdout is a
+   *  bounded-but-large protocol document (e.g. session-tag options JSON covering
+   *  the declared option maxima) pass a larger explicit bound so a legal
+   *  document is not truncated depending on pipe chunk boundaries. */
+  stdoutLimit?: number;
 };
+
+/** SIGTERM → SIGKILL grace for a timed-out hook's process group. */
+const HOOK_KILL_GRACE_MS = 250;
+/** `settleAfterExit` safety cap: never wait forever for a group that does not
+ *  go away (e.g. a process stuck in uninterruptible sleep after SIGKILL). */
+const SETTLE_AFTER_EXIT_CAP_MS = 5_000;
+const GROUP_GONE_POLL_MS = 25;
+
+/** True once no process is left in process group `pgid` (kill(-pgid, 0) → ESRCH). */
+function processGroupGone(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (err: any) {
+    return err?.code === 'ESRCH';
+  }
+}
+
+/** Poll until the process group `pgid` is observed gone; resolves false on timeout. */
+export async function waitForProcessGroupGone(
+  pgid: number,
+  timeoutMs = 20_000,
+  intervalMs = 25,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (processGroupGone(pgid)) return true;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  return processGroupGone(pgid);
+}
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 /** Sync gate hooks answer with a small JSON verdict; anything past this is
@@ -376,6 +428,13 @@ async function runHookCommand(
   return new Promise<HookRunResult>((resolve) => {
     let settled = false;
     let timedOut = false;
+    // Latched once the child's process group is observed empty. After that the
+    // pgid is free for the kernel to reuse, so no later kill/poll may touch it.
+    // Numeric IDs alone cannot close the smaller pre-observation reuse window:
+    // an exit event can arrive after the kernel has already recycled the pgid.
+    // Eliminating that residual race needs an OS lifecycle handle/supervisor,
+    // not another kill(-pgid, 0) check against the same reusable number.
+    let groupGone = false;
     let stderr = '';
     let stdout = '';
     const child = spawn(parsed.file, parsed.args, {
@@ -422,18 +481,47 @@ async function runHookCommand(
       try {
         if (child.pid !== undefined) {
           try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+          // Unconditional, and aimed at the group: neither `settled` (flips at the
+          // timeout) nor the direct child's exit says anything about what it
+          // spawned — a wrapper shell dies on SIGTERM while a child that traps
+          // it keeps running. ESRCH (group already gone) is the normal case.
+          const pgid = child.pid;
           setTimeout(() => {
-            if (!settled && child.pid !== undefined) {
-              try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
-            }
-          }, 250).unref();
+            if (groupGone || processGroupGone(pgid)) { groupGone = true; return; }
+            try { process.kill(-pgid, 'SIGKILL'); } catch { /* ESRCH: nothing left */ }
+          }, HOOK_KILL_GRACE_MS).unref();
         } else {
           child.kill('SIGTERM');
         }
       } catch { /* process may already be gone */ }
       // Actively settle — don't wait for 'close' which may never fire if a
-      // grandchild process holds the stderr pipe open.
-      settle({ ok: false, timedOut: true, code: null, signal: null, error: 'hook timed out', stdout });
+      // grandchild process holds the stderr pipe open. With settleAfterExit,
+      // wait until the whole process group is gone instead.
+      const timeoutResult: HookRunResult = { ok: false, timedOut: true, code: null, signal: null, error: 'hook timed out' };
+      const pgid = child.pid;
+      if (!options.settleAfterExit || pgid === undefined) {
+        settle({ ...timeoutResult, stdout });
+        return;
+      }
+      // Wait for the whole group, not the 'exit' of the direct child.
+      const deadline = Date.now() + SETTLE_AFTER_EXIT_CAP_MS;
+      const poll = setInterval(() => {
+        if (groupGone || processGroupGone(pgid)) {
+          groupGone = true;
+          clearInterval(poll);
+          settle({ ...timeoutResult, stdout });
+        } else if (Date.now() >= deadline) {
+          clearInterval(poll);
+          settle({
+            ...timeoutResult,
+            stdout,
+            error: 'hook timed out; process group still alive after SIGKILL',
+            processGroupStillAlive: true,
+            processGroupId: pgid,
+          });
+        }
+      }, GROUP_GONE_POLL_MS);
+      if (options.fireAndForget) poll.unref();
     }, timeoutFor(hook));
     if (options.fireAndForget) timer.unref();
 
@@ -451,14 +539,24 @@ async function runHookCommand(
     // there the last error is what matters.)
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', chunk => {
-      if (stdout.length < STDOUT_CAPTURE_LIMIT) stdout += String(chunk);
+      if (stdout.length < (options.stdoutLimit ?? STDOUT_CAPTURE_LIMIT)) stdout += String(chunk);
     });
 
     child.on('error', (err) => {
       settle({ ok: false, timedOut, error: err.message, stdout });
     });
 
+
+    // Probe right away when the direct child exits: if that emptied the group,
+    // latch it so the pending SIGKILL / poll never signal a recycled pgid.
+    child.on('exit', () => {
+      if (child.pid !== undefined && processGroupGone(child.pid)) groupGone = true;
+    });
+
     child.on('close', (code, signal) => {
+      // After a timeout with settleAfterExit, only the group poll decides: the
+      // direct child's pipes can close while a detached-stdio grandchild lives.
+      if (timedOut && options.settleAfterExit) return;
       settle({
         ok: code === 0 && !timedOut,
         code,
@@ -620,6 +718,26 @@ export function runGroupJoinCommand(
   } catch (err: any) {
     logger.warn(`${tag} failed to start: ${err?.message ?? String(err)}`);
   }
+}
+
+/**
+ * 用 hook 同一套执行契约（无 shell、最小 env 白名单、payload JSON 走 stdin、
+ * 超时杀整个进程组）跑一条 bot 配置的命令。给不属于 hooks.json 事件、但要同款
+ * 隔离的调用方用（会话归属卡 services/session-tag.ts）。`event` 只进 stdin
+ * payload 与 BOTMUX_HOOK_EVENT。不抛：失败折进返回值。
+ */
+export function runJsonStdinCommand(
+  command: string,
+  payload: Record<string, unknown> & { event: string },
+  options: { timeoutMs?: number; captureStdout?: boolean; fireAndForget?: boolean; settleAfterExit?: boolean; stdoutLimit?: number } = {},
+): Promise<HookRunResult> {
+  const hook = { event: payload.event, command, timeoutMs: options.timeoutMs } as unknown as HookConfig;
+  return runHookCommand(hook, payload as unknown as HookPayload, {
+    captureStdout: options.captureStdout,
+    fireAndForget: options.fireAndForget,
+    settleAfterExit: options.settleAfterExit,
+    stdoutLimit: options.stdoutLimit,
+  });
 }
 
 export function runHookCommandForTest(

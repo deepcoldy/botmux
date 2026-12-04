@@ -383,7 +383,24 @@ describe('v3 session relay authorization', () => {
         body: {},
         runDir: join(baseDir, 'sched-ok'),
         larkAppId: 'cli_owner',
+        workflowGateOrigin: {
+          kind: 'scheduled', turnId: SCHED_TURN_ID, taskId: SCHED_TASK_ID, ownerOpenId: SCHED_BINDING.ownerOpenId,
+          larkAppId: SCHED_BINDING.larkAppId, chatId: SCHED_BINDING.chatId, sessionId: 'sess-1',
+        },
       });
+    });
+
+    it('ignores a forged origin in the IPC body and derives the owner from host authority', () => {
+      writeEnvelope('sched-ok', SCHED_BINDING);
+      writeScheduledTask();
+      const result = authorizeScheduled({ raw: {
+        sessionId: 'sess-1', originCapability: CAPABILITY,
+        workflowGateOrigin: { ownerOpenId: 'ou_attacker', turnId: 'om_forged' },
+      } });
+      expect(result).toMatchObject({ ok: true, workflowGateOrigin: {
+        ownerOpenId: SCHED_BINDING.ownerOpenId, turnId: SCHED_TURN_ID,
+      } });
+      expect(result.ok && result.body).toEqual({});
     });
 
     it('rejects a scheduled turn when the creator was removed from allowedUsers', () => {

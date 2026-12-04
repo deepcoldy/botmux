@@ -1,4 +1,6 @@
 import { getBot } from '../bot-registry.js';
+import { config } from '../config.js';
+import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { withResumeCommandEnv } from '../adapters/cli/resume-command-env.js';
 import { resolveCliRuntime, runtimePathOverride } from '../adapters/cli/runtime.js';
@@ -8,6 +10,8 @@ import { buildSessionClosedCard } from '../im/lark/card-builder.js';
 import type { Session } from '../types.js';
 import { sessionAnchorId, storedSessionAnchorId, type DaemonSession } from './types.js';
 import { resumeStartsFresh } from '../services/resume-fresh-policy.js';
+import { resolveAtomcodeDataDirForLocalResume } from '../services/transcript-resolver.js';
+import { remoteContextRetentionSeconds } from './remote-runner-reopen.js';
 import { resolveSessionLaunchModel } from './session-model.js';
 import type { Locale } from '../i18n/index.js';
 import { sessionWorktreeOffer } from './session-worktree-cleanup.js';
@@ -99,8 +103,27 @@ export function buildClosedSessionCard(
           ? replaceResumeExecutable(raw, frozenPath)
           : raw;
       const skipBotSet = !!(session.cliLaunchSnapshot || session.cliInstanceBinding);
+      const configuredEnv = live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env);
+      const localResumeDataDir = closedCliId === 'atomcode'
+        ? resolveAtomcodeDataDirForLocalResume({
+            cliId: 'atomcode',
+            sessionId: closedSessionId,
+            cliSessionId: session.cliSessionId,
+            cwd: session.workingDir,
+            larkAppId,
+          }, isolatedAtomcodeHomeForSession({
+            larkAppId,
+            session,
+            initConfig: live?.initConfig,
+            cliId: closedCliId,
+            botWrapperCli: botCfg.wrapperCli,
+            sessionDataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+          }))
+        : null;
       const envOpts = {
-        env: live?.initConfig?.env ?? (skipBotSet ? undefined : botCfg.env),
+        env: localResumeDataDir
+          ? { ...configuredEnv, ATOMCODE_HOME: localResumeDataDir }
+          : configuredEnv,
         envUnset: live?.initConfig?.envUnset ?? botCfg.envUnset,
       };
       return withResumeCommandEnv(
@@ -136,5 +159,12 @@ export function buildClosedSessionCard(
       !worktreeCleanupState && sessionWorktreeOffer(session) !== undefined,
       locale,
     ),
+    closedCliId === 'remote-runner'
+      ? {
+          scope: live?.scope ?? session.scope,
+          chatType: live?.chatType ?? session.chatType,
+          retentionSeconds: remoteContextRetentionSeconds(),
+        }
+      : undefined,
   );
 }

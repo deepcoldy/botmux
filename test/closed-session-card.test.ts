@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const botConfig = vi.hoisted(() => ({
+const botConfig = {
   cliId: 'codex' as const,
   cliRuntime: {
     id: 'current-codex',
@@ -14,7 +14,7 @@ const botConfig = vi.hoisted(() => ({
   model: undefined as string | undefined,
   env: undefined as Record<string, string> | undefined,
   envUnset: undefined as string[] | undefined,
-}));
+};
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({

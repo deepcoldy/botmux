@@ -33,6 +33,8 @@ function mockTransport() {
     send: vi.spyOn(lark, 'sendMessage').mockResolvedValue('om_group_sent'),
     reply: vi.spyOn(lark, 'replyMessage').mockResolvedValue('om_topic_sent'),
     dm: vi.spyOn(lark, 'sendUserMessage').mockResolvedValue('om_dm_sent'),
+    urgent: vi.spyOn(lark, 'urgentMessage').mockResolvedValue(undefined),
+    del: vi.spyOn(lark, 'deleteMessage').mockResolvedValue(true),
   };
 }
 
@@ -274,3 +276,69 @@ it('blocks a delayed provider retry after the UUID window on every transport', a
   }
   expect(writes).toHaveLength(3);
 });
+
+it('sends DM urgent buzz without re-buzzing on replay and schedules auto-recall', async () => {
+  publishDaemonDescriptor();
+  const first = await runCli(['--request-id', 'urgent_dm_1', '--user-open-id', USER, '--text', 'Wake up', '--urgent', 'phone', '--recall-after', '90']);
+  expect(first).toMatchObject({ code: 0, stderr: '' });
+  expect(JSON.parse(first.stdout)).toEqual({
+    ok: true,
+    larkAppId: APP,
+    userOpenId: USER,
+    requestId: 'urgent_dm_1',
+    replayed: false,
+    messageId: 'om_dm_sent',
+    urgent: { mode: 'phone', sent: true },
+    recallScheduledSec: 90,
+  });
+  expect(transport.urgent).toHaveBeenCalledExactlyOnceWith(APP, 'om_dm_sent', [USER], 'phone');
+
+  // Replay with same requestId must not re-buzz
+  const replay = await runCli(['--request-id', 'urgent_dm_1', '--user-open-id', USER, '--text', 'Wake up', '--urgent', 'phone']);
+  expect(replay).toMatchObject({ code: 0, stderr: '' });
+  expect(JSON.parse(replay.stdout)).toMatchObject({
+    ok: true,
+    replayed: true,
+    messageId: 'om_dm_sent',
+    urgent: { mode: 'phone', sent: false, skippedReplay: true },
+  });
+  expect(transport.urgent).toHaveBeenCalledTimes(1);
+}, 30_000);
+
+it('reports urgent failure without failing primary delivery and validates group urgent recipients', async () => {
+  publishDaemonDescriptor();
+  // Group urgent without --urgent-user is rejected with exit 2
+  const missingUser = await runCli(['--chat-id', CHAT, '--text', 'Alert', '--urgent', 'app']);
+  expect(missingUser.code).toBe(2);
+
+  // Urgent API failure still returns primary message ok:true with urgent.sent=false
+  transport.urgent.mockRejectedValueOnce(new Error('quota exceeded'));
+  const groupOk = await runCli(['--request-id', 'urgent_grp_1', '--chat-id', CHAT, '--text', 'Alert', '--urgent', 'sms', '--urgent-user', USER]);
+  expect(groupOk).toMatchObject({ code: 0, stderr: '' });
+  expect(JSON.parse(groupOk.stdout)).toMatchObject({
+    ok: true,
+    messageId: 'om_group_sent',
+    urgent: { mode: 'sms', sent: false, error: 'quota exceeded' },
+  });
+}, 30_000);
+
+it('fires the scheduled recall once after recallAfterSec and does not re-arm on replay', async () => {
+  const request = { ...groupRequest, requestId: 'recall_fires_once', recallAfterSec: 1 };
+  const first = await post(request);
+  expect(first.status).toBe(200);
+  expect(await first.json()).toMatchObject({ ok: true, messageId: 'om_group_sent', recallScheduledSec: 1 });
+
+  // The daemon-side timer reaches the Lark delete wrapper with the
+  // acceptWithdrawn option; the mock transport records the call.
+  await new Promise(resolve => setTimeout(resolve, 1_800));
+  expect(transport.del).toHaveBeenCalledExactlyOnceWith(APP, 'om_group_sent', { acceptWithdrawn: true });
+
+  // A replay with the same requestId returns the stored receipt and must not
+  // schedule a second recall timer.
+  const replay = await post(request);
+  const replayJson = await replay.json();
+  expect(replayJson).toMatchObject({ ok: true, replayed: true, messageId: 'om_group_sent' });
+  expect(replayJson).not.toHaveProperty('recallScheduledSec');
+  await new Promise(resolve => setTimeout(resolve, 1_800));
+  expect(transport.del).toHaveBeenCalledTimes(1);
+}, 15_000);

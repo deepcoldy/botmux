@@ -21,12 +21,13 @@
  * shared store with the receiver and keep the visible footer.
  */
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { updateDispatchRegistry } from './dispatch-registry.js';
 import { buildDispatchCompletionBrief, type DispatchResultDelivery } from './dispatch.js';
+import { isProvablyUnsentWriteFailure } from './report-publication.js';
 
 const DOMAIN = 'botmux.dispatch-turn-protocol.v1';
 const identity = (prefix: string) => z.string().regex(new RegExp(`^${prefix}[A-Za-z0-9_-]{1,128}$`));
@@ -36,6 +37,8 @@ const dispatchTurnProtocolRequestObject = z.object({
   dispatchRoot: z.string().regex(/^(?:om_|oc_)[A-Za-z0-9_-]{1,128}$/),
   resultDelivery: z.enum(['relay', 'publish', 'publish-and-relay', 'reply']),
   sameTopicSendEnabled: z.boolean(),
+  // --into can replace a kickoff from before retained protocol history.
+  reportRequiresExact: z.literal(true).optional(),
 }).strict();
 export const dispatchTurnProtocolRequestSchema = dispatchTurnProtocolRequestObject.refine(value =>
   value.dispatchRoot.startsWith('om_'));
@@ -50,6 +53,7 @@ const payloadSchema = dispatchTurnProtocolRequestObject.extend({
   rootId: z.string().regex(/^(?:om_|oc_)[A-Za-z0-9_-]{1,128}$/),
   targetAppIds: z.array(identity('cli_')).min(1).max(64),
   messageId: identity('om_').optional(),
+  reportEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
 }).strict().refine(value => value.dispatchRoot.startsWith('om_') && value.rootId.startsWith('om_'));
 export type DispatchTurnProtocolPayload = z.infer<typeof payloadSchema>;
 interface SignedDispatchTurnProtocol { payload: DispatchTurnProtocolPayload; signature: string }
@@ -79,38 +83,119 @@ function verify(secret: string, raw: unknown): DispatchTurnProtocolPayload | und
   } catch { /* malformed or forged records carry no protocol */ }
 }
 
-function readStore(dataDir: string): Record<string, unknown> {
-  const path = dispatchTurnProtocolStorePath(dataDir);
-  if (!existsSync(path)) return {};
+function readReportStore(dataDir: string): Record<string, unknown> | undefined {
   try {
-    const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  } catch { return {}; }
-}
-
-function prune(store: Record<string, unknown>, now: number): void {
-  for (const [key, raw] of Object.entries(store)) {
-    const issuedAt = (raw as { payload?: { issuedAt?: unknown } } | null)?.payload?.issuedAt;
-    const ttl = key.startsWith('pending:') ? PENDING_TTL_MS * 4 : BOUND_TTL_MS;
-    if (typeof issuedAt !== 'number' || now - issuedAt > ttl) delete store[key];
+    const value: unknown = JSON.parse(readFileSync(dispatchTurnProtocolStorePath(dataDir), 'utf8'));
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? {} : undefined;
   }
 }
 
+function readStore(dataDir: string): Record<string, unknown> {
+  return readReportStore(dataDir) ?? {};
+}
+
+function reportOrder(a: DispatchTurnProtocolPayload, b: DispatchTurnProtocolPayload): number {
+  return (a.reportEpoch ?? 0) - (b.reportEpoch ?? 0) || a.issuedAt - b.issuedAt;
+}
+
+/**
+ * Whether an unresolved pending record fences the current bound head.
+ * New-format records carry a monotonic reportEpoch and order by epoch first.
+ * Legacy pendings (written before reportEpoch existed) have no epoch: the
+ * missing field must not sort as generation 0 against an epoch-bearing head,
+ * so for those compare issuedAt directly — a later pending is a possible
+ * replacement kickoff and stays fail-closed in both the read path and prune.
+ */
+function pendingFencesHead(
+  pending: DispatchTurnProtocolPayload,
+  head: DispatchTurnProtocolPayload | undefined,
+): boolean {
+  if (!head) return true;
+  if (pending.reportEpoch === undefined) return pending.issuedAt >= head.issuedAt;
+  return reportOrder(pending, head) >= 0;
+}
+
+function reportRecords(store: Record<string, unknown>, secret: string): DispatchTurnProtocolPayload[] {
+  return Object.entries(store).flatMap(([key, raw]) => {
+    const p = verify(secret, raw);
+    return p && p.dispatchRoot === p.rootId && key === (p.messageId ?? `pending:${p.deliveryId}`) ? [p] : [];
+  });
+}
+
+function prune(store: Record<string, unknown>, now: number, secret: string): void {
+  // A redispatch can change the receiving bots. Keep one bound high-water mark
+  // per root, plus unresolved successors; never revive a removed recipient.
+  const heads = new Map<string, DispatchTurnProtocolPayload>();
+  const records = reportRecords(store, secret);
+  for (const p of records) {
+    if (!p.messageId) continue;
+    const head = heads.get(p.rootId);
+    if (!head || reportOrder(p, head) > 0) heads.set(p.rootId, p);
+  }
+  const keep = new Set(records.filter(p => {
+    const head = heads.get(p.rootId);
+    // Bound heads keep only the high-water mark itself; unresolved successors
+    // that fence the head (including cross-format legacy pendings) stay as
+    // fences; older stale pendings age out with TTL.
+    return p.messageId ? !!head && reportOrder(p, head) === 0
+      : pendingFencesHead(p, head);
+  }).map(p => p.messageId ?? `pending:${p.deliveryId}`));
+  for (const [key, raw] of Object.entries(store)) {
+    const issuedAt = (raw as { payload?: { issuedAt?: unknown } } | null)?.payload?.issuedAt;
+    const ttl = key.startsWith('pending:') ? PENDING_TTL_MS * 4 : BOUND_TTL_MS;
+    if (!keep.has(key) && (typeof issuedAt !== 'number' || now - issuedAt > ttl)) delete store[key];
+  }
+}
+
+/** A report must name the current signed kickoff, not select a newer one by
+ * receipt time. A pending replacement blocks new effects until it settles. */
+export function readDispatchReportKickoff(input: {
+  dataDir: string; secret: string; appId: string; chatId: string; rootId: string;
+}): { kind: 'none' | 'unavailable' } | {
+  kind: 'bound'; messageId: string; deliveryId: string; sourceAppId: string; requiresExact: boolean;
+} {
+  const store = readReportStore(input.dataDir);
+  if (!store) return { kind: 'unavailable' };
+  const records: DispatchTurnProtocolPayload[] = [];
+  for (const [key, raw] of Object.entries(store)) {
+    if ((raw as Partial<SignedDispatchTurnProtocol> | null)?.payload?.rootId !== input.rootId) continue;
+    const p = verify(input.secret, raw);
+    if (!p || p.dispatchRoot !== p.rootId || key !== (p.messageId ?? `pending:${p.deliveryId}`)) {
+      return { kind: 'unavailable' };
+    }
+    records.push(p);
+  }
+  const bound = records.filter(p => p.messageId).sort((a, b) => reportOrder(b, a));
+  const [head, prior] = bound;
+  // Any unresolved pending that fences the current head is a possible
+  // replacement kickoff whose post never bound — including legacy records
+  // without reportEpoch compared by issuedAt across mixed-format stores.
+  if (records.some(p => !p.messageId && pendingFencesHead(p, head))
+    || (head && prior && reportOrder(head, prior) === 0)) return { kind: 'unavailable' };
+  if (!head) return { kind: 'none' };
+  if (head.chatId !== input.chatId || !head.targetAppIds.includes(input.appId)) return { kind: 'unavailable' };
+  return { kind: 'bound', messageId: head.messageId!, deliveryId: head.deliveryId, sourceAppId: head.sourceAppId,
+    requiresExact: !!head.reportRequiresExact || (head.reportEpoch ?? 0) > 1 || !!prior };
+}
+
 /** Render the protocol exactly as the inline footer read, minus the brief. */
-export function renderDispatchTurnProtocol(protocol: DispatchTurnProtocolRequest): string {
+export function renderDispatchTurnProtocol(protocol: DispatchTurnProtocolRequest, kickoffId?: string): string {
   return buildDispatchCompletionBrief({
     brief: '',
     dispatchRootId: protocol.dispatchRoot,
     exactReportRootEnabled: true,
     sameTopicSendEnabled: protocol.sameTopicSendEnabled,
     resultDelivery: protocol.resultDelivery as DispatchResultDelivery,
+    kickoffId,
   }).trim();
 }
 
 /** The hidden-context block a receiving turn gets (trailing newline included). */
-export function dispatchTurnProtocolContext(protocol: DispatchTurnProtocolRequest): string {
+function dispatchTurnProtocolContext(protocol: DispatchTurnProtocolRequest, kickoffId: string): string {
   return '[派单完成约定] 以下约定由 botmux 随本条派单注入，话题中不显示：\n'
-    + renderDispatchTurnProtocol(protocol) + '\n';
+    + renderDispatchTurnProtocol(protocol, kickoffId) + '\n';
 }
 
 /**
@@ -152,7 +237,8 @@ export function selectDispatchKickoffContent(body: {
 /**
  * Post a kickoff whose completion protocol rides as hidden context. The
  * pending record is written before `send` because the receiver can observe the
- * Lark event before `send` resolves; on any failure the record is dropped.
+ * Lark event before `send` resolves. An ambiguous post retains its fence: the
+ * provider may have delivered a replacement even if we did not get its ID.
  */
 export async function deliverWithDispatchTurnProtocol(input: {
   dataDir: string;
@@ -167,25 +253,38 @@ export async function deliverWithDispatchTurnProtocol(input: {
 }): Promise<string> {
   const now = input.now ?? Date.now;
   const path = dispatchTurnProtocolStorePath(input.dataDir);
-  const pending = sign(input.secret, {
-    ...dispatchTurnProtocolRequestSchema.parse(input.protocol),
-    domain: DOMAIN, deliveryId: randomUUID(), issuedAt: now(),
-    sourceAppId: input.sourceAppId, chatId: input.chatId, rootId: input.rootId,
-    targetAppIds: [...new Set(input.targetAppIds)],
+  let pending!: SignedDispatchTurnProtocol;
+  await updateDispatchRegistry(path, store => {
+    prune(store, now(), input.secret);
+    const targetAppIds = [...new Set(input.targetAppIds)];
+    const previous = reportRecords(store, input.secret).filter(p => p.rootId === input.rootId);
+    const reportEpoch = 1 + previous.reduce((n, p) => Math.max(n, p.reportEpoch ?? 1), 0);
+    pending = sign(input.secret, {
+      ...dispatchTurnProtocolRequestSchema.parse(input.protocol),
+      domain: DOMAIN, deliveryId: randomUUID(), issuedAt: now(), reportEpoch,
+      sourceAppId: input.sourceAppId, chatId: input.chatId, rootId: input.rootId, targetAppIds,
+    });
+    store[`pending:${pending.payload.deliveryId}`] = pending;
   });
   const key = `pending:${pending.payload.deliveryId}`;
-  await updateDispatchRegistry(path, store => { prune(store, now()); store[key] = pending; });
   const drop = () => updateDispatchRegistry(path, store => { delete store[key]; });
   let messageId: string;
   try {
     messageId = await input.send();
   } catch (error) {
-    await drop().catch(() => {});
+    // A definite provider rejection or a local pre-provider fence proves the
+    // kickoff was never posted: drop the pending so the previous bound kickoff
+    // stays usable. Commit-unknown failures keep the fence (the message may
+    // already exist) and block attribution until the successor settles.
+    if (isProvablyUnsentWriteFailure(error)) await drop().catch(() => {});
     throw error;
   }
   try {
     await updateDispatchRegistry(path, store => {
-      if (!verify(input.secret, store[key])) throw new Error('dispatch protocol registration is missing');
+      const registered = verify(input.secret, store[key]);
+      if (registered?.deliveryId !== pending.payload.deliveryId || registered.messageId) {
+        throw new Error('dispatch protocol registration is missing');
+      }
       if (store[messageId] !== undefined) throw new Error('duplicate dispatch protocol message identity');
       store[messageId] = sign(input.secret, { ...pending.payload, messageId });
       delete store[key];
@@ -193,8 +292,8 @@ export async function deliverWithDispatchTurnProtocol(input: {
   } catch {
     // The message is already posted. Losing the hidden protocol must not turn
     // a delivered task into a reported transport failure (the sender would
-    // retry and duplicate it); the receiver simply gets no protocol block.
-    await drop().catch(() => {});
+    // retry and duplicate it). Leave the pending report fence in place; do not
+    // revive a previous kickoff when this one may already be in the session.
   }
   return messageId;
 }
@@ -279,7 +378,7 @@ export async function dispatchTurnProtocolContextForInbound(input: {
       dataDir: input.dataDir, secret: input.loadSecret(), appId: input.appId, chatId: input.chatId,
       rootId: input.rootId, messageId: input.messageId, waitMs: input.waitMs,
     });
-    return protocol ? dispatchTurnProtocolContext(protocol) : '';
+    return protocol ? dispatchTurnProtocolContext(protocol, input.messageId) : '';
   } catch {
     return '';
   }
