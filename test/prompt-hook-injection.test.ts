@@ -519,15 +519,55 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     }
   });
 
-  it('auto + transcript 无 whiteboard：envelope 只剩 sender，仍走 hook（reminder 两边都没有）', () => {
+  it('auto + transcript 无 whiteboard：envelope 只剩 sender，跳过同群 message_location（reminder/formatting 两边都没有）', () => {
     replyDeliveryMock.mockReturnValue('transcript');
     try {
-      const result = buildFollowUpCliInput('帮我修个 bug', SESSION_ID, followUpOpts({ whiteboardId: undefined }));
+      const result = buildFollowUpCliInput('帮我修个 bug', SESSION_ID, followUpOpts({
+        whiteboardId: undefined,
+        messageLocation: { messageId: 'om_same_chat', rootMessageId: 'om_root' },
+      }));
       expect(result.content).toBe('帮我修个 bug');
       expect(result.content).not.toContain('<botmux_reminder>');
+      expect(result.content).not.toContain('<botmux_formatting>');
+      expect(result.content).not.toContain('<message_location');
       const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content);
       expect(envelope).toContain('<sender ');
       expect(envelope).not.toContain('<botmux_reminder>');
+      expect(envelope).not.toContain('<botmux_formatting>');
+      expect(envelope).not.toContain('<message_location');
+    } finally {
+      replyDeliveryMock.mockReturnValue('send');
+    }
+  });
+
+  it('auto + transcript 跨群（crossChatOrigin）：非 solo 与 solo bare 均保留 message_location 与 cross_chat_reply_hint', () => {
+    replyDeliveryMock.mockReturnValue('transcript');
+    const crossLocation = {
+      messageId: 'om_cross_hook',
+      rootMessageId: 'om_followed_root',
+      crossChatOrigin: {
+        sourceChatId: 'oc_source',
+        followedChatId: 'oc_followed',
+        followedRootMessageId: 'om_followed_root',
+      },
+    };
+    try {
+      for (const solo of [false, true]) {
+        const turnId = `turn-cross-${solo}`;
+        const result = buildFollowUpCliInput('跨群追问', SESSION_ID, followUpOpts({
+          turnId,
+          solo,
+          whiteboardId: undefined,
+          mentions: undefined,
+          messageLocation: crossLocation,
+        }));
+        expect(result.content).toBe('跨群追问');
+        const envelope = claimByPrompt(SESSION_ID, turnId, result.content);
+        expect(envelope, `solo=${solo}`).toContain('<message_location message_id="om_cross_hook"');
+        expect(envelope, `solo=${solo}`).toContain('<cross_chat_reply_hint ');
+        expect(envelope, `solo=${solo}`).not.toContain('<botmux_formatting>');
+        expect(envelope, `solo=${solo}`).not.toContain('<botmux_reminder>');
+      }
     } finally {
       replyDeliveryMock.mockReturnValue('send');
     }

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveCommandEntry, resolveCommandReal } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
@@ -55,9 +55,9 @@ export function createMinimaxAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   let dataDir = minimaxDataDir();
   let nodeBin: string | undefined;
-  const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
+  const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
   const installRoot = () => {
-    const root = dirname(dirname(nativeBin()));
+    const root = dirname(dirname(resolveCommandReal(nativeBin())));
     return existsSync(join(root, 'install.json')) ? root : undefined;
   };
   return {
@@ -78,7 +78,7 @@ export function createMinimaxAdapter(pathOverride?: string): CliAdapter {
       // Official launchers in <install>/bin read sibling current/releases and
       // the managed Node runtime; the bin directory alone is insufficient.
       const root = installRoot();
-      const npmRoot = root ? undefined : npmPackageRoot(nativeBin());
+      const npmRoot = root ? undefined : npmPackageRoot(resolveCommandReal(nativeBin()));
       return root ? [root] : npmRoot ? [npmRoot] : [];
     },
     buildArgs({ resume, resumeSessionId, workingDir, model, reasoningEffort, disableCliBypass, turnTimeoutMs, forkSession, env }) {
@@ -90,10 +90,10 @@ export function createMinimaxAdapter(pathOverride?: string): CliAdapter {
       const root = installRoot();
       prepareNativeDirectories(dataDir, root);
       nodeBin = undefined;
-      if (!root && npmPackageRoot(nativeBin())) {
+      if (!root && npmPackageRoot(resolveCommandReal(nativeBin()))) {
         const node = locateExecutable('node', nativeEnv);
         if (!node) throw new Error('MiniMax Code npm installation requires node on PATH.');
-        nodeBin = realpathSync(node);
+        nodeBin = node;
       }
       const args = [runnerArgv0('minimax-runner', resolveRunnerPath('minimax-runner.js', { fallback: 'dist' })), '--mcode-bin', nativeBin(), '--data-dir', dataDir];
       if (nodeBin) args.push('--node-bin', nodeBin);

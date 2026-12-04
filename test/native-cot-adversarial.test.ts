@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setImmediate as nextImmediate } from 'node:timers/promises';
@@ -131,6 +131,122 @@ describe('independent native CoT adversarial lifecycle', () => {
     expect(entities.get('cot1')!.events.filter(e => e.type === 'RUN_FINISHED')).toHaveLength(1);
     expect(entities.get('cot2')!.events.filter(e => e.type === 'RUN_FINISHED')).toHaveLength(1);
     expect(markers()).toEqual([]);
+  });
+
+  it.each(['accepted', 'rejected'] as const)('closes a retired publisher when the pending append is %s', async result => {
+    let owned = true;
+    let appendStarted = false;
+    const append = deferred<void>();
+    intercept = req => {
+      if (req.method !== 'PUT' || !req.data.events.some((e: any) => e.event_type === 'REASONING_MESSAGE_CONTENT')) return;
+      appendStarted = true;
+      return append.promise.then(() => {
+        if (result === 'rejected') throw new Error('append unavailable');
+        return deliver(req);
+      });
+    };
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'thinking', text: 'pending' }],
+    }, 'unified', () => owned);
+    await until(() => appendStarted);
+
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    owned = false;
+    append.resolve();
+    await until(() => markers().length === 0);
+    expect(entities.get('cot1')?.status).toBe('error');
+    expect(request.mock.calls.filter(([req]) => req.url.includes('/complete/'))).toHaveLength(1);
+  });
+
+  it.each([false, true] as const)('closes a disabled-then-retired publisher as error at finalize (recovery binding=%s)', async withRecovery => {
+    if (withRecovery) ds.session.cliSessionId = 'native-sess-1';
+    let owned = true;
+    let appendStarted = false;
+    let rejectAppend!: (error: Error) => void;
+    const failingAppend = new Promise<never>((_, reject) => { rejectAppend = reject; });
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'thinking', text: 'first' }],
+    }, 'unified', () => owned);
+    await until(() => entities.get('cot1')!.events.some(e => e.type === 'REASONING_MESSAGE_CONTENT'));
+
+    // The next cumulative progress batch is rejected: the pump catches it,
+    // disables the turn and exits while no terminal status is recorded.
+    intercept = req => {
+      if (req.method !== 'PUT' || !req.data.events.some((e: any) => e.event_type === 'REASONING_MESSAGE_CONTENT')) return;
+      appendStarted = true;
+      return failingAppend;
+    };
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [{ kind: 'thinking', text: 'first' }, { kind: 'thinking', text: 'second' }],
+    }, 'unified', () => owned);
+    await until(() => appendStarted);
+    rejectAppend(new Error('progress unavailable'));
+    await flush(); await nextImmediate(); await flush();
+
+    // The failed mid-turn batch must not have closed the bubble yet.
+    expect(request.mock.calls.filter(([req]) => req.url.includes('/complete/'))).toHaveLength(0);
+
+    // Authority is revoked only after the pump has exited; finalize then
+    // reports the turn completed. A retired publisher closes its own entity
+    // through the interrupt rule, never inheriting the turn's success outcome.
+    owned = false;
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await until(() => markers().length === 0);
+    const completes = request.mock.calls.filter(([req]) => req.url.includes('/complete/'));
+    expect(completes).toHaveLength(1);
+    expect(completes[0][0].params.reason).toBe('error');
+    expect(entities.get('cot1')?.status).toBe('error');
+  });
+
+  it('routes the checkpoint-retry disabled close through the retirement guard after a failed marker write', async () => {
+    // Recovery binding is required: only recovery states arm the 1s terminal
+    // checkpoint retry when the marker write fails.
+    ds.session.cliSessionId = 'native-sess-1';
+    let owned = true;
+    let appendStarted = false;
+    let rejectAppend!: (error: Error) => void;
+    const failingAppend = new Promise<never>((_, reject) => { rejectAppend = reject; });
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'thinking', text: 'first' }],
+    }, 'unified', () => owned);
+    await until(() => entities.get('cot1')!.events.some(e => e.type === 'REASONING_MESSAGE_CONTENT'));
+
+    intercept = req => {
+      if (req.method !== 'PUT' || !req.data.events.some((e: any) => e.event_type === 'REASONING_MESSAGE_CONTENT')) return;
+      appendStarted = true;
+      return failingAppend;
+    };
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [{ kind: 'thinking', text: 'first' }, { kind: 'thinking', text: 'second' }],
+    }, 'unified', () => owned);
+    await until(() => appendStarted);
+    rejectAppend(new Error('progress unavailable'));
+    await flush(); await nextImmediate(); await flush();
+
+    // Occupy the atomic-write temp path with a directory so the first
+    // terminal checkpoint in finalize fails (EISDIR) and arms the retry.
+    const orphanDir = join(dir, 'cot-orphans');
+    const tmpPath = join(orphanDir, `cot1.json.${process.pid}.tmp`);
+    mkdirSync(tmpPath, { recursive: true });
+
+    owned = false;
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await flush();
+    // The failed checkpoint must have armed the 1s retry without closing.
+    expect(request.mock.calls.filter(([req]) => req.url.includes('/complete/'))).toHaveLength(0);
+
+    // Disk recovers: remove the occupying directory and advance the fake clock
+    // past the checkpoint retry delay.
+    rmSync(tmpPath, { recursive: true, force: true });
+    await vi.advanceTimersByTimeAsync(1001);
+    await until(() => markers().length === 0);
+
+    const completes = request.mock.calls.filter(([req]) => req.url.includes('/complete/'));
+    expect(completes).toHaveLength(1);
+    expect(completes[0][0].params.reason).toBe('error');
+    expect(entities.get('cot1')?.status).toBe('error');
   });
 
   it('does not resurrect a pending native bubble when cancellation wins the starting-card wait', async () => {

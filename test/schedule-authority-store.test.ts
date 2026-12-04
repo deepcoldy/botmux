@@ -282,7 +282,17 @@ describe('host-only schedule authority store', () => {
       const rows = verified.prepare('SELECT * FROM schedule_authority_tasks').all();
       verified.close();
       for (const row of originalRows) {
-        expect(rows).toContainEqual({ credential_open_id: null, self_manage: 0, ...row });
+        // root_repair_provenance is added with DEFAULT 'authority'; the startup
+        // migration reclassifies pre-existing kind='legacy' rows to 'json-import'.
+        const expectedProvenance = (row as { kind?: string }).kind === 'legacy'
+          ? 'json-import'
+          : 'authority';
+        expect(rows).toContainEqual({
+          credential_open_id: null,
+          self_manage: 0,
+          root_repair_provenance: expectedProvenance,
+          ...row,
+        });
       }
       expect(schema.sql).toMatch(/PRIMARY KEY\s*\(app_id, task_id\)/i);
       expect(schema.sql).toMatch(/UNIQUE\s*\(grant_id, request_hash\)/i);

@@ -1,5 +1,5 @@
 import { config } from '../config.js';
-import { getBot } from '../bot-registry.js';
+import { effectiveBotDisplayName, getBot } from '../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../core/bot-allowlist.js';
 import type { DaemonSession } from '../core/types.js';
 import * as sessionStore from './session-store.js';
@@ -251,7 +251,8 @@ export function canHumanOperateBot(larkAppId: string, humanOpenId: string | unde
 }
 
 export function resolveSourceBotDisplayName(appId: string, dataDir = config.session.dataDir): string {
-  const local = tryGetBot(appId)?.botName?.trim();
+  const bot = tryGetBot(appId);
+  const local = bot && effectiveBotDisplayName(bot, '').trim();
   if (local) return local;
   const peer = findOnlineDaemon(appId, dataDir)?.botName?.trim();
   return peer || appId;

@@ -1,7 +1,7 @@
 // test/platform-http-family.test.ts
 // 平台 HTTP 助手的 IP 协议族强制路由——family 6 只走 IPv6、family 4 只走 IPv4。
-import { describe, it, expect, afterAll } from 'vitest';
-import { createServer, type Server } from 'node:http';
+import { describe, it, expect, afterAll, vi } from 'vitest';
+import { createServer, globalAgent, type Server } from 'node:http';
 import { getDefaultResultOrder, setDefaultResultOrder } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import { getJson, postJson } from '../src/platform/platform-http.js';
@@ -67,6 +67,23 @@ async function expectFamily6Route(
 }
 
 describe('platform HTTP IP 协议族', () => {
+  it('keeps authorization out of connection diagnostics while sending it to the platform', async () => {
+    const srv = await listen('127.0.0.1');
+    expect(srv).not.toBeNull();
+    servers.push(srv!.server);
+    let authorization: string | undefined;
+    srv!.server.once('request', req => { authorization = req.headers.authorization; });
+    const dial = vi.spyOn(globalAgent, 'createConnection');
+    try {
+      const res = await postJson(`http://127.0.0.1:${srv!.port}/api/bind`, {}, { headers: { authorization: 'test-auth-value' } });
+      expect(res.status).toBe(200);
+      expect(authorization).toBe('test-auth-value');
+      for (const [options] of dial.mock.calls) expect(options).not.toHaveProperty('headers.authorization');
+    } finally {
+      dial.mockRestore();
+    }
+  });
+
   it('基本收发：POST JSON 并解析响应', async () => {
     const srv = await listen('127.0.0.1');
     expect(srv).not.toBeNull();

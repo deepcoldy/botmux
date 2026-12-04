@@ -32,6 +32,8 @@ const record = (id: string, contributions?: unknown): InstalledPluginRecord => (
   ...(contributions === undefined ? {} : { contributions }),
 } as InstalledPluginRecord);
 
+const rootIgnoresWritePermissionBits = process.geteuid?.() === 0;
+
 describe('plugin registry reads survive a read-only ~/.botmux (sandboxed bot)', () => {
   let home: string;
   let botmuxHome: string;
@@ -54,7 +56,7 @@ describe('plugin registry reads survive a read-only ~/.botmux (sandboxed bot)', 
   /** Freeze `~/.botmux` the way the sandbox does: readable + traversable, not writable. */
   const freezeBotmuxHome = () => chmodSync(botmuxHome, 0o500);
 
-  it('lists installed plugins when the lock file cannot be created', () => {
+  it.skipIf(rootIgnoresWritePermissionBits)('lists installed plugins when the lock file cannot be created', () => {
     upsertInstalledPlugin(record('data-mcp'));
     freezeBotmuxHome();
 
@@ -70,7 +72,7 @@ describe('plugin registry reads survive a read-only ~/.botmux (sandboxed bot)', 
     expect(readPluginRegistry().plugins).toEqual({});
   });
 
-  it('never answers "no plugins installed" for an UNREADABLE registry', () => {
+  it.skipIf(rootIgnoresWritePermissionBits)('never answers "no plugins installed" for an UNREADABLE registry', () => {
     upsertInstalledPlugin(record('data-mcp'));
     chmodSync(pluginRegistryPath(), 0o000);
     freezeBotmuxHome();
@@ -79,7 +81,7 @@ describe('plugin registry reads survive a read-only ~/.botmux (sandboxed bot)', 
     expect(() => readPluginRegistry()).toThrow(/EACCES|EPERM/);
   });
 
-  it('projects a legacy inline MCP descriptor to its public shape, leaking no command/env', () => {
+  it.skipIf(rootIgnoresWritePermissionBits)('projects a legacy inline MCP descriptor to its public shape, leaking no command/env', () => {
     upsertInstalledPlugin(record('data-mcp'));
     // Hand-write the pre-migration shape: the whole server descriptor inline.
     writeFileSync(pluginRegistryPath(), JSON.stringify({
@@ -126,7 +128,7 @@ describe('plugin registry reads survive a read-only ~/.botmux (sandboxed bot)', 
     expect(() => readPluginRegistry()).toThrow(/invalid_plugin_mcp_contribution/);
   });
 
-  it('degrades when the lock is fine but the MIGRATION cannot write (bwrap shape)', () => {
+  it.skipIf(rootIgnoresWritePermissionBits)('degrades when the lock is fine but the MIGRATION cannot write (bwrap shape)', () => {
     // Linux/bwrap: `~/.botmux` is writable (the ro-bind auto-creates it), so the lock
     // IS created and the migrating path runs — then the WRITE fails. Reproduced by
     // leaving `~/.botmux` writable and freezing the plugin dir so the migration cannot
@@ -199,7 +201,7 @@ describe('plugin registry reads survive a read-only ~/.botmux (sandboxed bot)', 
     expect(() => readPluginRegistry()).toThrow(/unsafe_plugin_private_dir/);
   });
 
-  it('keeps writers fail-loud under the same condition', () => {
+  it.skipIf(rootIgnoresWritePermissionBits)('keeps writers fail-loud under the same condition', () => {
     upsertInstalledPlugin(record('data-mcp'));
     freezeBotmuxHome();
 

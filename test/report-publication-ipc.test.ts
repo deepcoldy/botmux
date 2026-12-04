@@ -14,13 +14,14 @@ const mocks = vi.hoisted(() => {
   return {
     dataDir, reply: vi.fn(async (..._args: unknown[]) => 'om_reply'),
     send: vi.fn(async (..._args: unknown[]) => 'om_top'),
+    dm: vi.fn(async (..._args: unknown[]) => 'om_private'),
     online: vi.fn(), fetch: vi.fn(),
   };
 });
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
 vi.mock('../src/im/lark/client.js', async () => ({
   ...await vi.importActual<any>('../src/im/lark/client.js'),
-  replyMessage: mocks.reply, sendMessage: mocks.send,
+  replyMessage: mocks.reply, sendMessage: mocks.send, sendUserMessage: mocks.dm,
 }));
 vi.mock('../src/utils/daemon-discovery.js', async () => ({
   ...await vi.importActual<any>('../src/utils/daemon-discovery.js'), findOnlineDaemon: mocks.online,
@@ -40,6 +41,8 @@ import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { REPORT_SOURCE_REPLY_ROUTE, buildReportReplyContext } from '../src/core/report-source-reply.js';
 import { authorizeReportSessionRelayRequest, deliverReportSessionRelay } from '../src/core/report-session-relay.js';
+import { deliverWithDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
+import { recordDispatchInputCommit } from '../src/core/dispatch.js';
 import {
   UNDELIVERED_REPORT_RELAY_REASON_TEXT,
   type UndeliveredReportRelayReason,
@@ -61,6 +64,7 @@ beforeEach(async () => {
   config.session.dataDir = root;
   mocks.reply.mockReset().mockResolvedValue('om_reply');
   mocks.send.mockReset().mockResolvedValue('om_top');
+  mocks.dm.mockReset().mockResolvedValue('om_private');
   mocks.online.mockReset().mockReturnValue({ ipcPort: 19999 });
   mocks.fetch.mockReset().mockImplementation(async (_port: number, path: string) => new Response(JSON.stringify(
     path === '/api/trigger' ? { ok: true, triggerId: 'trigger-report' } : { ok: true },
@@ -89,14 +93,151 @@ afterEach(async () => {
   sessions.clear(); setActiveSessionsRegistry(undefined); config.session.dataDir = originalDataDir;
   rmSync(sandbox, { recursive: true, force: true });
 });
-async function report(overrides: Record<string, unknown> = {}) {
-  const response = await fetch(`http://127.0.0.1:${server.port}/api/report-relay`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
+async function report(overrides: Record<string, unknown> = {}, trusted = false) {
+  const path = '/api/report-relay';
+  const headers = { 'content-type': 'application/json' };
+  const response = await fetch(`http://127.0.0.1:${server.port}${path}`, {
+    method: 'POST', headers: trusted ? daemonIpcAuthHeaders({ secret: 'test-ipc-secret', port: server.port,
+      method: 'POST', path, headers }) : headers,
     body: JSON.stringify({ sessionId: 'source', dispatchRoot: 'om_dispatch', content: '## Result\nDone',
       originCapability: CAP, delivery: 'publish', ...overrides }),
   });
   return { status: response.status, body: await response.json() as any };
 }
+async function kickoff(messageId: string, targetAppId = APP, send = async () => messageId) {
+  await deliverWithDispatchTurnProtocol({ dataDir: root,
+    secret: loadOrCreateDashboardSecret(dispatchReportBindingSecretPath(root)),
+    sourceAppId: 'cli_lead', chatId: CHAT, rootId: 'om_dispatch', targetAppIds: [targetAppId],
+    protocol: { dispatchRoot: 'om_dispatch', resultDelivery: 'relay', sameTopicSendEnabled: false },
+    send,
+  });
+}
+function acceptKickoff(messageId: string, attempt?: number) {
+  ds.session.workerGeneration = 1;
+  expect(recordDispatchInputCommit(ds.session, messageId, 1, undefined, attempt)).toBe(true);
+}
+
+describe('dispatch report continuity IPC', () => {
+  it('relays after the live origin is cleared, using the exact accepted signed kickoff', async () => {
+    await kickoff('om_kickoff');
+    acceptKickoff('om_kickoff');
+    ds.managedTurnOrigin = undefined;
+    expect(await report({ delivery: 'relay', originCapability: undefined }, true)).toMatchObject({
+      status: 200, body: { reportTarget: { sessionId: 'lead', larkAppId: 'cli_lead' } },
+    });
+    expect(mocks.fetch.mock.calls.filter(([, path]) => path === '/api/trigger')).toHaveLength(1);
+    expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
+  it('authenticates a restored wake but reuses the original turn’s publication receipt', async () => {
+    await kickoff('om_kickoff');
+    acceptKickoff('om_kickoff', 2);
+    ds.managedTurnOrigin = { capability: CAP, turnId: 'om_kickoff', dispatchAttempt: 2 };
+    const live = await report();
+    expect(live).toMatchObject({ status: 200, body: { publishedMessageId: 'om_reply' } });
+    sessionStore.init(APP);
+    sessionStore.updateSession(ds.session);
+    sessions.clear();
+    sessionStore.init(APP);
+    const session = sessionStore.getSession('source')!;
+    const wakeCap = 'd'.repeat(64);
+    ds = { ...ds, session, managedTurnOrigin: { capability: wakeCap, turnId: 'schedule:wake', dispatchAttempt: 1 } };
+    sessions.set(activeSessionKey(ds), ds);
+    expect((await report({ dispatchKickoffId: 'om_kickoff' })).status).toBe(403);
+    expect(await report({ originCapability: wakeCap, dispatchKickoffId: 'om_kickoff' })).toMatchObject({
+      status: 200, body: { publishedMessageId: 'om_reply', deliveryKey: live.body.deliveryKey,
+        reportOrigin: { turnId: 'om_kickoff', dispatchAttempt: 2 } },
+    });
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a selector alone, an unrelated session, and a mismatched topic', async () => {
+    await kickoff('om_kickoff');
+    const selection = { dispatchKickoffId: 'om_kickoff' };
+    expect(await report(selection)).toMatchObject({ status: 403, body: { error: 'turn_provenance_stale' } });
+    acceptKickoff('om_kickoff');
+    expect((await report({ ...selection, sessionId: 'unrelated' })).status).toBe(403);
+    expect(await report({ ...selection, dispatchRoot: 'om_elsewhere' })).toMatchObject({
+      status: 403, body: { error: 'dispatch_route_mismatch' },
+    });
+    expect((await report({ dispatchKickoffId: 'om_unproven' })).status).toBe(403);
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it('requires an exact selector after redispatch, even if both kickoffs were accepted', async () => {
+    await kickoff('om_kickoff');
+    acceptKickoff('om_kickoff');
+    await kickoff('om_replacement');
+    acceptKickoff('om_replacement');
+    expect(await report()).toMatchObject({ status: 403, body: { error: 'turn_provenance_stale' } });
+    expect((await report({ dispatchKickoffId: 'om_kickoff' })).status).toBe(403);
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect((await report({ dispatchKickoffId: 'om_replacement' })).status).toBe(200);
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['missing', 'human', 'bot', 'dm-rejected'] as const)(
+    'routes historical publication under a private reply policy: %s', async kind => {
+      await kickoff('om_kickoff');
+      acceptKickoff('om_kickoff');
+      const roles = join(root, 'roles', APP);
+      mkdirSync(roles, { recursive: true });
+      writeFileSync(join(roles, `${CHAT}.meta.json`), JSON.stringify({ replyPrivately: true }));
+      ds.session.chatType = 'group';
+      ds.session.turnReplyContexts = {
+        'turn-report': { target: { mode: 'thread', rootMessageId: 'om_dispatch' }, requesterOpenId: 'ou_wake' },
+        ...(kind === 'missing' ? {} : {
+          om_kickoff: { target: { mode: 'thread' as const, rootMessageId: 'om_dispatch' },
+            ...(kind === 'bot' ? { requesterIsBot: true } : { requesterOpenId: 'ou_original' }) },
+        }),
+      };
+      if (kind === 'dm-rejected') mocks.dm.mockRejectedValueOnce({ response: { status: 403 } });
+      const delivered = await report({ dispatchKickoffId: 'om_kickoff' });
+      if (kind === 'missing') {
+        expect(delivered).toMatchObject({ status: 403, body: { error: 'turn_provenance_stale' } });
+        expect(journals()).toEqual([]);
+      } else if (kind === 'dm-rejected') {
+        expect(delivered).toMatchObject({ status: 422, body: { error: 'report_publication_rejected' } });
+      } else {
+        expect(delivered).toMatchObject({ status: 200, body: { publishedMessageId: kind === 'bot' ? 'om_reply' : 'om_private' } });
+      }
+      expect(mocks.reply.mock.calls.map(([, target]) => target)).toEqual(kind === 'bot' ? ['om_dispatch'] : []);
+      expect(mocks.dm.mock.calls.map(([, target]) => target)).toEqual(
+        kind === 'human' || kind === 'dm-rejected' ? ['ou_original'] : [],
+      );
+      expect(mocks.send).not.toHaveBeenCalled();
+    },
+  );
+
+  it('blocks a write when a pending redispatch now targets another bot', async () => {
+    await kickoff('om_kickoff');
+    acceptKickoff('om_kickoff');
+    let release!: (id: string) => void;
+    const outcome = new Promise<string>(resolve => { release = resolve; });
+    const provider = vi.fn(async () => 'om_reply');
+    let replacement: Promise<void> | undefined;
+    mocks.reply.mockImplementationOnce(async (...args) => {
+      let entered!: () => void;
+      const pending = new Promise<void>(resolve => { entered = resolve; });
+      replacement = kickoff('om_replacement', 'cli_other', () => { entered(); return outcome; });
+      await Promise.race([pending, replacement]);
+      await (args.at(-1) as { beforeWrite: () => Promise<void> }).beforeWrite();
+      return provider();
+    });
+    try {
+      expect(await report({ dispatchKickoffId: 'om_kickoff' })).toMatchObject({
+        status: 403, body: { error: 'turn_provenance_stale' },
+      });
+      expect(provider).not.toHaveBeenCalled();
+      expect(journals()).toEqual([]);
+    } finally {
+      release('om_replacement');
+      await replacement;
+    }
+  });
+});
+
 function journals() {
   const dir = join(root, 'report-deliveries');
   return existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.json')) : [];
@@ -279,14 +420,16 @@ describe('report publication IPC', () => {
     expect(result).toMatchObject({ status: 200, body: { publishedMessageId: 'om_reply',
       publicationTarget: { mode: 'thread', rootMessageId: 'om_dispatch', chatId: CHAT } } });
     expect(mocks.reply).toHaveBeenCalledWith(APP, 'om_dispatch', expect.any(String), 'interactive', true,
-      expect.any(String), expect.objectContaining({ sessionId: 'source' }));
+      expect.any(String), expect.objectContaining({ sessionId: 'source' }),
+      expect.objectContaining({ beforeWrite: expect.any(Function) }));
     expect(mocks.send).not.toHaveBeenCalled();
   });
   it('publishes at the authenticated task chat top level', async () => {
     expect(await report({ publishTo: 'chat' })).toMatchObject({ status: 200, body: {
       publishedMessageId: 'om_top', publicationTarget: { mode: 'top-level', chatId: CHAT },
     } });
-    expect(mocks.send).toHaveBeenCalledWith(APP, CHAT, expect.any(String), 'interactive', expect.any(String), expect.any(Object));
+    expect(mocks.send).toHaveBeenCalledWith(APP, CHAT, expect.any(String), 'interactive', expect.any(String), expect.any(Object),
+      expect.objectContaining({ beforeWrite: expect.any(Function) }));
     expect(mocks.reply).not.toHaveBeenCalled();
   });
   it.each(['privateCard', 'apiOnly'] as const)('refuses %s before publishing or journaling', async flag => {
@@ -365,7 +508,8 @@ describe('relay fallback publication (#2262)', () => {
     } });
     expect(mocks.reply).toHaveBeenCalledTimes(1);
     expect(mocks.reply).toHaveBeenCalledWith(APP, 'om_dispatch', expect.any(String), 'interactive', true,
-      expect.any(String), expect.objectContaining({ sessionId: 'source' }));
+      expect.any(String), expect.objectContaining({ sessionId: 'source' }),
+      expect.objectContaining({ beforeWrite: expect.any(Function) }));
     // The notice leads the card; the original report follows it unchanged.
     const [notice, ...rest] = publishedCardBlocks();
     expect(notice).toContain(`未送达主编排：${UNDELIVERED_REPORT_RELAY_REASON_TEXT[reason]}`);

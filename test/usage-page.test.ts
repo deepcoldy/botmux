@@ -10,8 +10,8 @@ import type { UsageReport } from '../src/dashboard/usage-types.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 const body = (totalTokens = 100): UsageReport => ({ query: { from: '2026-11-01T00:00:00Z', to: '2026-11-14T00:00:00Z', timeZone: 'Asia/Shanghai' },
-  generatedAt: '2026-11-13T12:00:00Z', summary: { ...emptyUsageTotals(), totalTokens, records: 1 }, metrics: { ...emptyUsageMetrics('2026-11-13T12:00:00Z'), averageTpm: totalTokens / 2 }, trend: [], bots: [], models: [], sessions: [], sessionCount: 0,
-  options: { bots: ['bot-a'], models: ['model-a'] }, coverage: { ledgerMissing: false, filesRead: 1, invalidRecords: 0, duplicateRecords: 0, futureRecords: 0, firstRecordAt: null, lastRecordAt: null } });
+  generatedAt: '2026-11-13T12:00:00Z', summary: { ...emptyUsageTotals(), totalTokens, records: 1 }, metrics: { ...emptyUsageMetrics('2026-11-13T12:00:00Z'), averageTpm: totalTokens / 2 }, trend: [], bots: [], clis: [], providers: [], botProviders: [], models: [], sessions: [], sessionCount: 0,
+  options: { bots: ['bot-a'], clis: ['codex'], providers: ['ark-official'], models: ['model-a'] }, coverage: { ledgerMissing: false, filesRead: 1, invalidRecords: 0, duplicateRecords: 0, futureRecords: 0, firstRecordAt: null, lastRecordAt: null } });
 // 直接 createElement(UsagePage, { initialData }) 在 tsc 下报 TS2769（本文件不在 typecheck 范围，运行时不受影响）；显式标注 props 类型。
 const page = (initialData: UsageReport) => React.createElement(UsagePage as React.FC<{ initialData?: UsageReport }>, { initialData });
 const response = (report: unknown, ok = true) => ({ ok, status: ok ? 200 : 503, json: async () => report, text: async () => 'error' }) as Response;
@@ -32,13 +32,17 @@ describe('token usage page', () => {
   beforeEach(() => { requests.length = 0; vi.stubEnv('TZ', 'Asia/Shanghai'); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-13T12:00:00+08:00')); });
   afterEach(async () => { if (renderer) await act(async () => renderer!.unmount()); renderer = undefined; vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
-  it('queries inclusive calendar days and applies bot/model to all panels in one response', async () => {
+  it('queries inclusive calendar days and applies bot/cli/provider/model to all panels in one response', async () => {
     api(); await act(async () => { renderer = TestRenderer.create(React.createElement(UsagePage)); });
     expect(total()).toBe('100'); requests.length = 0;
-    change('usage-from', '2026-11-10'); change('usage-to', '2026-11-10'); change('usage-bot', 'bot-a'); change('usage-model', 'model-a');
+    change('usage-from', '2026-11-10'); change('usage-to', '2026-11-10');
+    change('usage-bot', 'bot-a'); change('usage-cli', 'codex'); change('usage-provider', 'ark-official'); change('usage-model', 'model-a');
     expect(requests).toHaveLength(0); await submit();
     expect(requests).toHaveLength(1);
-    expect(Object.fromEntries(requests[0]!.url.searchParams)).toEqual({ from: '2026-11-09T16:00:00.000Z', to: '2026-11-10T16:00:00.000Z', timeZone: 'Asia/Shanghai', bot: 'bot-a', model: 'model-a' });
+    expect(Object.fromEntries(requests[0]!.url.searchParams)).toEqual({
+      from: '2026-11-09T16:00:00.000Z', to: '2026-11-10T16:00:00.000Z', timeZone: 'Asia/Shanghai',
+      bot: 'bot-a', cliId: 'codex', provider: 'ark-official', model: 'model-a',
+    });
     expect(total()).toBe('5');
     expect(renderer!.root.findByProps({ 'data-usage-metric': 'average-tpm' }).findByType('strong').children.join('')).toBe('2.5');
   });
@@ -52,6 +56,21 @@ describe('token usage page', () => {
     change('usage-bot', 'bot-a'); await submit(); expect(first.signal?.aborted).toBe(true); expect(total()).toBe('5');
     await act(async () => resolve(response(body(999)))); expect(total()).toBe('5');
     expect(renderer!.root.findByProps({ 'data-usage-metric': 'average-tpm' }).findByType('strong').children.join('')).toBe('2.5');
+  });
+
+  it('keeps a seeded initialData report usable when applying a different filter scope', async () => {
+    // initialData 种子路径下 apply() 会在同一事件里直接 load(新快照) 并 setQuery；
+    // 加载 effect 的 cleanup 不得 abort 这次刚启动的请求，否则新范围报表永不结算、loading 卡死。
+    api();
+    await act(async () => { renderer = TestRenderer.create(page(body(100))); });
+    expect(total()).toBe('100');
+    change('usage-bot', 'bot-a');
+    await submit();
+    const usage = requests.filter(r => r.url.pathname === '/api/usage/summary');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]!.url.searchParams.get('bot')).toBe('bot-a');
+    expect(usage[0]!.signal?.aborted).toBe(false);
+    expect(total()).toBe('5');
   });
 
   it('does not replace a failed or missing read with a zero consumption claim', async () => {
@@ -104,5 +123,26 @@ describe('token usage page', () => {
     const dst = usageAnalyticsQuery({ fromDate: '2026-11-01', toDate: '2026-11-01', bot: '', model: '' });
     expect(dst.get('from')).toBe('2026-11-01T04:00:00.000Z');
     expect(dst.get('to')).toBe('2026-11-02T05:00:00.000Z');
+  });
+
+  it('renders agent × provider breakdown rows with resolved bot names and fallback labels', async () => {
+    const report = body(300);
+    report.botProviders = [
+      { id: '["bot-a","codex","ark-official"]', bot: 'bot-a', cliId: 'codex', provider: 'ark-official', ...emptyUsageTotals(), inputTokens: 120, outputTokens: 80, totalTokens: 200, records: 2, averageTpm: 100, cacheReadShare: null },
+      { id: '["","",""]', bot: '', cliId: '', provider: '', ...emptyUsageTotals(), inputTokens: 60, outputTokens: 40, totalTokens: 100, records: 1, averageTpm: 50, cacheReadShare: null },
+    ];
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(UsagePage as React.FC<{ initialData?: UsageReport; initialBots?: { larkAppId: string; botName?: string }[] }>, {
+        initialData: report,
+        initialBots: [{ larkAppId: 'bot-a', botName: 'Alpha Bot' }],
+      }));
+    });
+    const text = (node: TestRenderer.ReactTestInstance): string => node.children.map(c => typeof c === 'string' ? c : text(c)).join('');
+    const panel = renderer!.root.findByProps({ 'data-usage-breakdown': 'agent-provider' });
+    const rows = panel.findByType('tbody').findAllByType('tr');
+    expect(rows).toHaveLength(2);
+    expect(text(rows[0]!.findByType('th'))).toBe('Alpha Bot');
+    expect(rows[0]!.findAllByType('td').slice(0, 2).map(text)).toEqual(['codex', 'ark-official']);
+    expect(rows[1]!.findAllByType('td').slice(0, 2).map(text).every(cell => cell.length > 0)).toBe(true);
   });
 });

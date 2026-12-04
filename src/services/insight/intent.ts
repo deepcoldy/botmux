@@ -105,7 +105,9 @@ export function intentForCodexArguments(tool: string, args: unknown): SafeSpanIn
 }
 
 export function resultForToolOutput(span: RawInsightSpan, output: string | undefined, errored: boolean, exitCode?: number): SafeSpanResult {
-  if (!errored && exitCode === undefined) return { category: output ? 'ok' : 'no_output' };
+  if (!errored && (exitCode === undefined || exitCode === 0)) {
+    return { category: output ? 'ok' : 'no_output', ...(exitCode !== undefined ? { exitCode } : {}) };
+  }
   const out = output ?? '';
   if (/timed?\s*out|timeout/i.test(out)) return { category: 'timeout', ...(exitCode !== undefined ? { exitCode } : {}) };
   if (span.intent?.kind === 'test') return { category: 'test_failed', ...(exitCode !== undefined ? { exitCode } : {}) };

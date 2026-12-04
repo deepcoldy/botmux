@@ -5,6 +5,20 @@ import { authorizeSessionScopedIpc } from './daemon-ipc-session-auth.js';
 import { resolveVerifiedDispatchReportTarget, type SignedDispatchReportBinding } from './dispatch-report-binding.js';
 import { REPORT_SOURCE_REPLY_ROUTE } from './report-source-reply.js';
 import type { ProjectWorkstreamStatus } from '../services/project-group-store.js';
+import { readDispatchReportKickoff } from './dispatch-turn-protocol.js';
+import type { DispatchAcceptanceSession } from './dispatch.js';
+
+export type ReportProvenance =
+  | { kind: 'live'; turnId: string; attempt?: number; capability?: string; kickoffDeliveryId?: string; sourceAppId?: string }
+  | { kind: 'kickoff'; turnId: string; attempt?: number; kickoffDeliveryId: string; sourceAppId: string };
+
+export function sameReportProvenance(a: ReportProvenance, b: ReportProvenance | undefined): boolean {
+  if (!b || a.turnId !== b.turnId || a.attempt !== b.attempt || a.kickoffDeliveryId !== b.kickoffDeliveryId) return false;
+  // Authentication is checked separately on every read. A signed kickoff may
+  // move from live to persisted proof without changing the admitted dispatch.
+  if (a.kickoffDeliveryId) return a.sourceAppId === b.sourceAppId;
+  return a.kind === 'live' && b.kind === 'live' && a.capability === b.capability;
+}
 
 export const REPORT_SESSION_RELAY_ROUTE = '/api/report-relay';
 export const REPORT_SESSION_RELAY_MAX_BYTES = 256 * 1024;
@@ -25,6 +39,7 @@ export interface ReportSessionRelaySessionView {
   /** Host-monotonic route epoch, distinct from worker/native restarts. */
   routeRevision?: number;
   liveOrigin?: VcMeetingLiveManagedOrigin;
+  dispatchInputReceipts?: DispatchAcceptanceSession['dispatchInputReceipts'];
   quoteTargetId?: string;
   currentReplyTarget?: { rootMessageId?: string; turnId?: string };
   replyTargets?: Record<string, { rootMessageId?: string; turnId?: string }>;
@@ -66,6 +81,8 @@ export type ReportSessionRelayDecision =
       targetChatId?: string;
       targetScope?: 'thread' | 'chat';
       dispatchRoot: string;
+      /** Host-only proof, never copied from the request or onto the relay envelope. */
+      provenance?: ReportProvenance;
       sourceName: string;
       content: string;
       delivery?: ReportDeliveryMode;
@@ -127,12 +144,14 @@ export interface ReportSessionRelayAuthorizationInput {
   selfLarkAppId: string | undefined;
   registry: Record<string, unknown>;
   bindingSecret: string;
+  /** Host store of signed kickoff records, not a path supplied by the caller. */
+  dataDir?: string;
 }
 
 interface VerifiedReportRelaySource {
   ok: true;
   current: ReportSessionRelaySessionView & { larkAppId: string };
-  liveTurnId: string;
+  provenance: ReportProvenance;
   dispatchRoot: string;
   content: string;
   delivery: ReportDeliveryMode;
@@ -148,7 +167,7 @@ interface VerifiedReportRelaySource {
 /** Everything except the registry: request shape, live turn capability and the
  * dispatch root bound to that turn. A visible relay fallback needs exactly this
  * proof, because it only writes into the caller's own dispatch thread. */
-function verifyReportRelaySource(
+export function verifyReportRelaySource(
   input: ReportSessionRelayAuthorizationInput,
 ): VerifiedReportRelaySource | { ok: false; status: number; error: string } {
   const body = input.raw && typeof input.raw === 'object' && !Array.isArray(input.raw)
@@ -220,30 +239,58 @@ function verifyReportRelaySource(
     return { ok: false, status: 403, error: 'session_identity_incomplete' };
   }
 
-  const liveTurnId = current.liveOrigin?.turnId;
-  if (!liveTurnId) {
-    return { ok: false, status: 403, error: 'turn_provenance_stale' };
+  if (body.dispatchKickoffId !== undefined && (typeof body.dispatchKickoffId !== 'string'
+    || !/^om_[A-Za-z0-9_-]{1,128}$/.test(body.dispatchKickoffId))) {
+    return { ok: false, status: 400, error: 'bad_dispatch_kickoff' };
   }
-  if (current.scope === 'chat') {
-    const exactTurnTarget = current.replyTargets?.[liveTurnId];
-    const compatibleSingleTarget = current.currentReplyTarget?.turnId === liveTurnId
-      ? current.currentReplyTarget
-      : undefined;
-    const liveReplyTarget = exactTurnTarget ?? compatibleSingleTarget;
-    if (!liveReplyTarget) {
-      return { ok: false, status: 403, error: 'turn_provenance_stale' };
-    }
-    if (liveReplyTarget.rootMessageId !== dispatchRoot) {
-      return { ok: false, status: 403, error: 'dispatch_route_mismatch' };
-    }
-  } else if (current.rootMessageId !== dispatchRoot) {
+  if (current.scope !== 'chat' && current.rootMessageId !== dispatchRoot) {
     return { ok: false, status: 403, error: 'dispatch_route_mismatch' };
+  }
+
+  const live = current.liveOrigin;
+  const liveTurnId = live?.turnId;
+  const liveTarget = liveTurnId
+    ? current.replyTargets?.[liveTurnId]
+      ?? (current.currentReplyTarget?.turnId === liveTurnId ? current.currentReplyTarget : undefined)
+    : undefined;
+  const liveRoot = current.scope === 'chat' ? liveTarget?.rootMessageId : current.rootMessageId;
+  const kickoff = input.dataDir && current.chatId ? readDispatchReportKickoff({
+    dataDir: input.dataDir, secret: input.bindingSecret,
+    appId: current.larkAppId, chatId: current.chatId, rootId: dispatchRoot,
+  }) : { kind: 'none' as const };
+  const stale = { ok: false, status: 403, error: 'turn_provenance_stale' } as const;
+  if (kickoff.kind === 'unavailable' || (body.dispatchKickoffId !== undefined
+    && (kickoff.kind !== 'bound' || kickoff.messageId !== body.dispatchKickoffId))) return stale;
+
+  let provenance: ReportProvenance;
+  if (kickoff.kind === 'bound') {
+    // A root can be reused. An old command that only names that root must
+    // never be interpreted as a report for its replacement.
+    if (kickoff.requiresExact && body.dispatchKickoffId !== kickoff.messageId) return stale;
+    if (liveTurnId === kickoff.messageId && liveRoot === dispatchRoot) {
+      provenance = { kind: 'live', turnId: liveTurnId, attempt: live?.dispatchAttempt,
+        capability: live?.capability, kickoffDeliveryId: kickoff.deliveryId, sourceAppId: kickoff.sourceAppId };
+    } else {
+      // The signed kickoff names the receiving app/chat/root, not the session.
+      // Only this exact session's host-recorded queue commit completes the proof.
+      const receipt = current.dispatchInputReceipts?.[kickoff.messageId];
+      if (current.receiver || receipt?.rootMessageId !== dispatchRoot
+        || !Number.isSafeInteger(receipt.workerGeneration) || (receipt.workerGeneration ?? 0) < 1
+        || !Number.isFinite(Date.parse(receipt.committedAt ?? ''))) return stale;
+      provenance = { kind: 'kickoff', turnId: kickoff.messageId, attempt: receipt.dispatchAttempt,
+        kickoffDeliveryId: kickoff.deliveryId, sourceAppId: kickoff.sourceAppId };
+    }
+  } else {
+    // Legacy dispatches and ordinary Feishu reports retain the live-turn path.
+    if (!liveTurnId || (current.scope === 'chat' && !liveTarget)) return stale;
+    if (liveRoot !== dispatchRoot) return { ok: false, status: 403, error: 'dispatch_route_mismatch' };
+    provenance = { kind: 'live', turnId: liveTurnId, attempt: live?.dispatchAttempt, capability: live?.capability };
   }
 
   return {
     ok: true,
     current: { ...current, larkAppId: current.larkAppId },
-    liveTurnId,
+    provenance,
     dispatchRoot,
     content,
     delivery,
@@ -263,7 +310,7 @@ export function authorizeReportSessionRelayRequest(
   const verified = verifyReportRelaySource(input);
   if (!verified.ok) return verified;
   const {
-    current, liveTurnId, dispatchRoot, content, delivery, publishTo,
+    current, provenance, dispatchRoot, content, delivery, publishTo,
     projectStatus, progress, remaining, milestone,
   } = verified;
 
@@ -280,6 +327,9 @@ export function authorizeReportSessionRelayRequest(
     };
   }
 
+  if (provenance.sourceAppId && provenance.sourceAppId !== resolved.binding.targetLarkAppId) {
+    return { ok: false, status: 403, error: 'dispatch_binding_unproven' };
+  }
   if (resolved.binding.reply && current.larkAppId !== resolved.binding.reply.reporterLarkAppId) {
     return { ok: false, status: 403, error: 'report_reply_reporter_mismatch' };
   }
@@ -301,6 +351,7 @@ export function authorizeReportSessionRelayRequest(
     ...(resolved.binding.targetChatId ? { targetChatId: resolved.binding.targetChatId } : {}),
     ...(resolved.binding.targetScope ? { targetScope: resolved.binding.targetScope } : {}),
     dispatchRoot,
+    ...(input.dataDir ? { provenance } : {}),
     sourceName: resolved.binding.sourceName,
     content,
     delivery,
@@ -310,8 +361,8 @@ export function authorizeReportSessionRelayRequest(
     ...(delivery !== 'relay' ? {
       publishTo,
       deliveryKey: createHash('sha256').update(JSON.stringify([
-        current.larkAppId, current.sessionId, current.chatId, liveTurnId,
-        current.liveOrigin?.dispatchAttempt, dispatchRoot, content, delivery, publishTo,
+        current.larkAppId, current.sessionId, current.chatId, provenance.turnId,
+        provenance.attempt, dispatchRoot, content, delivery, publishTo,
         projectStatus, progress, remaining, milestone,
       ])).digest('hex'),
     } : {}),
@@ -376,7 +427,7 @@ export function isReportRelayConnectionRefused(error: unknown): boolean {
 }
 
 export type ReportRelayFallbackPublicationDecision =
-  | { ok: true; dispatchRoot: string; content: string; chatId: string; deliveryKey: string }
+  | { ok: true; dispatchRoot: string; content: string; chatId: string; deliveryKey: string; provenance?: ReportProvenance }
   | { ok: false; status: number; error: string; blockedBy?: 'prompt_injection' };
 
 /** Authorize the visible fallback for a relay the caller explicitly allowed to
@@ -398,23 +449,31 @@ export function authorizeReportRelayFallbackPublication(
     dispatchRoot: verified.dispatchRoot,
     content: verified.content,
     chatId: current.chatId,
-    // Keyed on the report itself, not the failure reason: retrying the same
-    // report in the same turn replays the first fallback instead of reposting.
+    ...(input.dataDir ? { provenance: verified.provenance } : {}),
+    // Retry the same report against the same attempt, not the wake turn.
     deliveryKey: createHash('sha256').update(JSON.stringify([
-      'relay-fallback', current.larkAppId, current.sessionId, current.chatId, verified.liveTurnId,
-      current.liveOrigin?.dispatchAttempt, verified.dispatchRoot, verified.content,
+      'relay-fallback', current.larkAppId, current.sessionId, current.chatId, verified.provenance.turnId,
+      verified.provenance.attempt, verified.dispatchRoot, verified.content,
       verified.projectStatus, verified.progress, verified.remaining, verified.milestone,
     ])).digest('hex'),
   };
 }
 
-/** Whether a registry miss should publish instead of failing: only when the
- * caller named the dispatch root. An implicit candidate miss is an ordinary
- * report, which the CLI places itself. */
-export function wantsReportRelayFallbackOnMissingTarget(raw: unknown): boolean {
+/** Whether a registry miss should publish the marked card instead of failing.
+ *
+ * The topic is a dispatch topic when the caller named the root (`--dispatch-root`,
+ * copied from a dispatch brief) OR the daemon holds a signed kickoff bound into
+ * this exact topic for this bot. The second leg makes an auto-inferred root
+ * behave exactly like a named one. A miss with neither is an ordinary topic
+ * (e.g. a same-topic handoff), which the CLI reports there itself. */
+export function wantsReportRelayFallbackOnMissingTarget(
+  raw: unknown,
+  evidence: { dispatchKickoffBound: boolean },
+): boolean {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const body = raw as Record<string, unknown>;
-  return body.relayFallback === 'publish' && body.explicitDispatchRoot === true;
+  return body.relayFallback === 'publish'
+    && (body.explicitDispatchRoot === true || evidence.dispatchKickoffBound);
 }
 
 export function buildRelayFallbackReportMarkdown(

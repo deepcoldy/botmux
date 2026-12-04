@@ -2,15 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-const network = vi.hoisted(() => ({ history: vi.fn(), thread: vi.fn(), threadContext: vi.fn(), byThreadId: vi.fn(), download: vi.fn(), detail: vi.fn(), update: vi.fn() }));
+const network = { history: vi.fn(), thread: vi.fn(), threadContext: vi.fn(), byThreadId: vi.fn(), download: vi.fn(), detail: vi.fn(), update: vi.fn() };
 vi.mock('../src/im/lark/client.js', () => ({
-  listChatMessagesUntil: network.history,
-  listThreadMessages: network.thread,
-  listThreadMessagesWithContext: network.threadContext,
-  listMessagesByThreadId: network.byThreadId,
-  downloadMessageResource: network.download,
-  getMessageDetail: network.detail,
-  updateMessage: network.update,
+  listChatMessagesUntil: (...a: any[]) => network.history(...a),
+  listThreadMessages: (...a: any[]) => network.thread(...a),
+  listThreadMessagesWithContext: (...a: any[]) => network.threadContext(...a),
+  listMessagesByThreadId: (...a: any[]) => network.byThreadId(...a),
+  downloadMessageResource: (...a: any[]) => network.download(...a),
+  getMessageDetail: (...a: any[]) => network.detail(...a),
+  updateMessage: (...a: any[]) => network.update(...a),
 }));
 import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import { _resetGroupContextStoreForTest, getGroupContextMessage, groupContextDbPath, upsertGroupContextMessage } from '../src/services/group-context-store.js';
@@ -505,6 +505,7 @@ describe('group context platform integration', () => {
     ]);
     network.detail.mockImplementation(() => new Promise(() => {}));
     const preparing = prepareGroupContextForTurn({ appId: 'cli_b', chatId: 'oc_room', turnId: 'om_next', createTime: now, query: '总结' });
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
     await vi.advanceTimersByTimeAsync(3100);
     const value = await preparing;
     expect(value?.body).toContain('latest user decision');

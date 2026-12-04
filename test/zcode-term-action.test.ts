@@ -80,6 +80,7 @@ function harness(
     commandLineWritesPending: 0,
     sessionRenameInFlight: () => false,
     cursorStopLeftParkedFollowUp,
+    cursorHcLaunch: undefined,
     promptReadinessRevision: 0,
   };
   state.invalidatePromptReadinessEvidence = loadWorkerFunction('invalidatePromptReadinessEvidence', state);

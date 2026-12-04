@@ -1,3 +1,5 @@
+import { isZombieProcess } from './session-scope.js';
+import { readAttestedProcessStartIdentity } from '../utils/process-identity.js';
 import {
   cliIdForComm,
   findLaunchedCliPid,
@@ -40,11 +42,18 @@ const TRAEX_LEAF_RETRY_MAX_ATTEMPTS = 600;
 export interface TraexLeafProbes {
   childrenOf?: (pid: number) => number[];
   commOf?: (pid: number) => string | undefined;
+  cmdlineOf?: (pid: number) => string[];
+  isZombie?: (pid: number) => boolean;
+  processStartOf?: (pid: number) => string | undefined;
 }
 
-export function isTraexProcess(pid: number, commOf: TraexLeafProbes['commOf'] = readComm): boolean {
+export function isTraexProcess(
+  pid: number,
+  commOf: TraexLeafProbes['commOf'] = readComm,
+  isZombie: NonNullable<TraexLeafProbes['isZombie']> = isZombieProcess,
+): boolean {
   const comm = commOf(pid);
-  return comm !== undefined && cliIdForComm(comm, 'traex') === 'traex';
+  return comm !== undefined && cliIdForComm(comm, 'traex') === 'traex' && !isZombie(pid);
 }
 
 /** Shallowest `traex` descendant of `launcherPid` (null until it is forked).
@@ -53,7 +62,35 @@ export function findTraexLeafPid(launcherPid: number, probes: TraexLeafProbes = 
   return findLaunchedCliPid(launcherPid, 'traex', TRAEX_LEAF_SEARCH_DEPTH, {
     childrenOf: probes.childrenOf ?? snapshotChildPids(),
     ...(probes.commOf ? { commOf: probes.commOf } : {}),
+    ...(probes.cmdlineOf ? { cmdlineOf: probes.cmdlineOf } : {}),
+    ...(probes.isZombie ? { isZombie: probes.isZombie } : {}),
   });
+}
+
+/** Fallback for a live candidate whose birth cannot be read on both sides.
+ * A PID recycled by another session is outside this launcher's tree. */
+function traexLaunchTreeContains(
+  launcherPid: number,
+  targetPid: number,
+  probes: TraexLeafProbes,
+): boolean {
+  if (targetPid === launcherPid) return true;
+  const childrenOf = probes.childrenOf ?? snapshotChildPids();
+  const seen = new Set<number>([launcherPid]);
+  let frontier = [launcherPid];
+  for (let depth = 0; depth < TRAEX_LEAF_SEARCH_DEPTH && frontier.length > 0; depth++) {
+    const next: number[] = [];
+    for (const pid of frontier) {
+      for (const child of childrenOf(pid)) {
+        if (child === targetPid) return true;
+        if (seen.has(child)) continue;
+        seen.add(child);
+        next.push(child);
+      }
+    }
+    frontier = next;
+  }
+  return false;
 }
 
 /** The pid the TRAE ownership gate must read. Outside launcher shapes the
@@ -66,29 +103,62 @@ export function resolveTraexOwnershipPid(
   probes: TraexLeafProbes = {},
 ): number {
   if (!launcherActive || !candidatePid) return candidatePid;
-  if (isTraexProcess(candidatePid, probes.commOf)) return candidatePid;
+  if (isTraexProcess(candidatePid, probes.commOf, probes.isZombie)) return candidatePid;
   const leaf = findTraexLeafPid(candidatePid, probes);
   // exec is independent of this JS walk. A launcher may have become the
   // native root while its now-visible subagent was being discovered.
-  return isTraexProcess(candidatePid, probes.commOf) ? candidatePid : leaf ?? candidatePid;
+  return isTraexProcess(candidatePid, probes.commOf, probes.isZombie) ? candidatePid : leaf ?? candidatePid;
 }
 
 export type TraexLeafResolveDeps = Omit<WrapperRealPidResolveDeps, 'findRealPid' | 'intervalMs' | 'maxAttempts'> & {
   probes?: TraexLeafProbes;
+  /** Ownership PID wired by synchronous resolution before this timer starts. */
+  initialAppliedPid?: number;
+  /** Birth captured at that synchronous selection, before PID reuse can win. */
+  initialAppliedProcStart?: string;
 };
 
 /** Retry loop binding the TRAE leaf under `launcherPid` (see the budget note). */
 export function scheduleTraexLeafPidResolve(launcherPid: number, deps: TraexLeafResolveDeps): void {
-  const { probes, ...rest } = deps;
+  const { probes, initialAppliedPid = launcherPid, initialAppliedProcStart, ...rest } = deps;
+  const processStartOf = probes?.processStartOf ?? readAttestedProcessStartIdentity;
+  let appliedPid = initialAppliedPid;
+  let appliedProcStart = initialAppliedProcStart
+    ?? (initialAppliedPid === launcherPid ? processStartOf(initialAppliedPid) : undefined);
+  const applyRealPid = (pid: number): unknown => {
+    const procStart = processStartOf(pid);
+    const result = rest.applyRealPid(pid);
+    if (result !== false) {
+      appliedPid = pid;
+      appliedProcStart = procStart;
+    }
+    return result;
+  };
   scheduleWrapperRealCliPid(launcherPid, {
     ...rest,
+    applyRealPid,
+    // macOS may not expose exact argv, so a metadata probe can still match.
+    // Keep watching it until the bounded startup loop ends or the root execs.
+    isAppliedPidValid: rest.isAppliedPidValid ?? (pid => {
+      if (pid !== appliedPid || !isTraexProcess(pid, probes?.commOf, probes?.isZombie)) return false;
+      const currentProcStart = processStartOf(pid);
+      if (appliedProcStart && currentProcStart) return currentProcStart === appliedProcStart;
+      // Procfs-denied Linux cannot always read a birth. Do not reapply on every
+      // tick in that shape; lineage still rejects a PID reused by another tree.
+      return traexLaunchTreeContains(launcherPid, pid, probes ?? {});
+    }),
     findRealPid: lp => {
       const leaf = findTraexLeafPid(lp, probes);
-      return isTraexProcess(lp, probes?.commOf) ? lp : leaf;
+      return isTraexProcess(lp, probes?.commOf, probes?.isZombie) ? lp : leaf;
     },
     // A direct install (or launcher which exec'd TRAE) already is the owned
     // root. A descendant may be a subagent, not a more authoritative CLI.
-    isDirectLeaf: lp => isTraexProcess(lp, probes?.commOf),
+    isDirectLeaf: lp => {
+      if (!isTraexProcess(lp, probes?.commOf, probes?.isZombie)) return false;
+      // A shell can run a short-lived traex probe before exec'ing the TUI at
+      // the original PID. Publish that root before stopping discovery.
+      return appliedPid === lp || applyRealPid(lp) !== false;
+    },
     intervalMs: TRAEX_LEAF_RETRY_INTERVAL_MS,
     maxAttempts: TRAEX_LEAF_RETRY_MAX_ATTEMPTS,
   });
