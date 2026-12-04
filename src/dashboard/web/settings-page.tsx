@@ -17,6 +17,7 @@ import {
 } from './update-action.js';
 import { ui } from './ui.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
+import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
@@ -1438,6 +1439,9 @@ export function SettingsBody(props: {
       <SettingsGroup className="settings-group-session-env">
         <SettingsBlock id="settings-session-env" title={tr('sessionEnv.sectionTitle')}>
           <SessionEnvEditor scope={GLOBAL_SESSION_ENV_SCOPE} />
+        </SettingsBlock>
+        <SettingsBlock id="settings-api-tokens" title={tr('apiTokens.sectionTitle')}>
+          <ApiTokensSection />
         </SettingsBlock>
       </SettingsGroup>
       </SettingsModule>

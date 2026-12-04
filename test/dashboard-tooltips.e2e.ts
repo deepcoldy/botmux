@@ -19,7 +19,8 @@ describe('dashboard tips and pickers on Base UI', () => {
         contents: `
           import React, { useState } from 'react';
           import { createRoot } from 'react-dom/client';
-          import { FieldTitle, IconTip, InfoTip, OverflowText } from './src/dashboard/web/dashboard-components.tsx';
+          import { FieldTitle, IconTip, InfoTip, OverflowText, ToggleRow } from './src/dashboard/web/dashboard-components.tsx';
+          import { BotFieldTitle } from './src/dashboard/web/bot-profile-ui.tsx';
           import { FeedGroupPicker } from './src/dashboard/web/feed-group-picker.tsx';
 
           window.events = [];
@@ -34,6 +35,7 @@ describe('dashboard tips and pickers on Base UI', () => {
           }
 
           function Fixture() {
+            const [checked, setChecked] = useState(false);
             return <>
               <span id="top-tip" style={{ position: 'absolute', top: 6, left: 320 }}>
                 <InfoTip label="Top help">Shown below the mark</InfoTip>
@@ -66,6 +68,14 @@ describe('dashboard tips and pickers on Base UI', () => {
                   <button type="submit">Create</button>
                 </form>
                 <div id="picker-off" style={{ width: 320 }}><Picker id="picker-off" disabled /></div>
+                <section id="quota-row">
+                  <ToggleRow checked={checked} title="Account quota" description="Show rolling usage" help="Quota details"
+                    onChange={setChecked} />
+                </section>
+                <section id="custom-quota-row">
+                  <ToggleRow checked={false} onChange={() => {}} TitleComponent={BotFieldTitle} title={<>Account <em>quota</em></>}
+                    help="Account defaults" />
+                </section>
                 <button id="open-dialog" type="button" onClick={() => document.getElementById('modal').showModal()}>Open dialog</button>
               </main>
               <dialog id="modal" style={{ width: 380 }}>
@@ -141,6 +151,36 @@ describe('dashboard tips and pickers on Base UI', () => {
     const rect = el.getBoundingClientRect();
     const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
     return !!hit && el.contains(hit);
+  });
+
+  it('names the checkbox once and keeps its description, label and help independently usable', async () => {
+    const row = page.locator('#quota-row');
+    const checkbox = row.getByRole('checkbox', { name: 'Account quota', exact: true });
+    const help = row.getByRole('button', { name: 'Account quota', exact: true });
+    expect(await checkbox.count()).toBe(1);
+    const session = await page.context().newCDPSession(page);
+    const { nodes } = await session.send('Accessibility.getFullAXTree');
+    const controls = nodes.filter(n => n.role?.value === 'checkbox' && n.name?.value === 'Account quota');
+    expect(controls.map(n => n.description?.value)).toEqual(['Show rolling usage', undefined]);
+    const other = page.locator('#custom-quota-row').getByRole('checkbox', { name: 'Account quota', exact: true });
+    expect(await other.getAttribute('aria-labelledby')).not.toBe(await checkbox.getAttribute('aria-labelledby'));
+    expect(await other.getAttribute('aria-describedby')).toBeNull();
+    expect(await page.locator('#custom-quota-row').getByRole('button', { name: 'Account defaults' }).count()).toBe(1);
+
+    await row.getByText('Account quota', { exact: true }).click();
+    expect(await checkbox.isChecked()).toBe(true);
+    await checkbox.focus();
+    await page.keyboard.press('Space');
+    expect(await checkbox.isChecked()).toBe(false);
+    await page.keyboard.press('Tab');
+    expect(await focused(help)).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect.poll(() => page.locator('.ui-info-pop', { hasText: 'Quota details' }).isVisible()).toBe(true);
+    expect(await checkbox.isChecked()).toBe(false);
+    await page.keyboard.press('Escape');
+    await help.click();
+    await expect.poll(() => page.locator('.ui-info-pop', { hasText: 'Quota details' }).isVisible()).toBe(true);
+    expect(await checkbox.isChecked()).toBe(false);
   });
 
   describe('InfoTip', () => {

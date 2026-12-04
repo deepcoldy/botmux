@@ -160,6 +160,23 @@ function makeTempDir(): string {
 }
 
 describe('shared new topic persistence', () => {
+  it('writes the effective entry CLI on the first row and skips the default Codex pool', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('entry-agent-bot');
+    registerCodexInstanceBot({ larkAppId: 'entry-agent-bot', larkAppSecret: 'test', cliId: 'codex', backendType: 'tmux',
+      codexInstancePool: { enabled: true, defaultInstanceId: 'absent', scope: 'ordinary-feishu', strategy: 'random',
+        instances: [{ id: 'absent', codexHome: join(tempDir, 'unavailable-instance') }] },
+      startupCommands: ['echo ready'] });
+    const cliLaunchSnapshot = resolveEntryAgent({ kind: 'cli', selectionKey: 'traex' });
+    const session = createSession('chat', 'root-entry', 'selected', 'group', 'thread',
+      { source: 'ordinary-feishu', cliLaunchSnapshot });
+    const row = getSessionFresh(session.sessionId)!;
+    expect(row).toMatchObject({ cliId: 'traex', cliLaunchSnapshot: { cliId: 'traex', startupCommands: ['echo ready'] } });
+    expect(row.cliInstanceBinding).toBeUndefined();
+    expect(row.sharedThreadOpening).toBeUndefined();
+    expect(row.serviceTier).toBeUndefined();
+  });
+
   it('freezes creation policy only for ordinary Codex topics', () => {
     init('shared-test');
     registerCodexInstanceBot({ larkAppId: 'shared-test', larkAppSecret: 'test', cliId: 'codex',
@@ -4603,6 +4620,21 @@ it('deeply snapshots group model and effort without changing runtime identity', 
   expect(session.groupDefaultModels?.codex).toEqual({model:'gpt-5.6-sol',reasoningEffort:'ultra'});
   init('effort-test');
   expect(getSession(session.sessionId)?.groupDefaultModels?.codex).toEqual({model:'gpt-5.6-sol',reasoningEffort:'ultra'});
+});
+
+it('keeps bot serviceTier snapshot separate from groupDefaultModels at creation so late scope=chat stays isolated', () => {
+  const appId = 'cli_group_tier_snapshot';
+  registerCodexInstanceBot({ larkAppId: appId, cliId: 'codex', serviceTier: 'priority' } as any);
+  init(appId, { groupDefaultModels: chatId => chatId === 'oc_std' ? { codex: { model: 'gpt-6.2-astra', serviceTier: 'default' } } : undefined });
+  const topic = createSession('oc_std', 'root-topic', 'topic', 'group');
+  expect(topic.serviceTier).toBe('priority');
+  expect(topic.groupDefaultModels?.codex).toEqual({ model: 'gpt-6.2-astra', serviceTier: 'default' });
+  const flat = createSession('oc_std', 'root-chat', 'chat', 'group', 'chat');
+  expect(flat.serviceTier).toBe('priority');
+  expect(flat.groupDefaultModels).toBeUndefined();
+  const dm = createSession('oc_std', 'root-dm', 'dm', 'p2p');
+  expect(dm.serviceTier).toBe('priority');
+  expect(dm.groupDefaultModels).toBeUndefined();
 });
 
 

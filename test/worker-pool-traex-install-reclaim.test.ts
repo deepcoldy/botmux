@@ -1565,6 +1565,113 @@ describe('launch provenance', () => {
     expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
   });
 
+  async function versionedSnapshotUpgrade() {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-traex-versioned-reclaim-'));
+    dirs.push(root);
+    const releaseA = join(root, 'releases', '0.218.0');
+    const releaseB = join(root, 'releases', '0.219.0');
+    for (const [dir, value] of [[releaseA, 'a'], [releaseB, 'b']] as const) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'traex'), 'traex-' + value);
+      writeFileSync(join(dir, 'traex-code-mode-host'), 'helper-' + value);
+      writeFileSync(join(dir, 'trae-installation.json'), JSON.stringify({ version: value }));
+    }
+    const entry = join(root, 'current', 'traex');
+    const select = (target: string) => {
+      try { unlinkSync(join(root, 'current')); } catch { /* first publication */ }
+      symlinkSync(target, join(root, 'current'));
+    };
+    select(releaseA);
+    const snapshot = await materializeTraexSnapshot({
+      releaseDir: releaseA,
+      executablePath: join(releaseA, 'traex'),
+      snapshotsRoot: join(root, 'snapshots'),
+    });
+    const running = resolveInstallIdentity(snapshot.traexPath)!;
+    // The session's own configured entry resolves to A at spawn, before the
+    // helper flips `current` to B. This is the per-session evidence the fixed
+    // observation path anchors on (not the shared snapshot manifest source).
+    const spawnEntry = resolveInstallIdentity(entry)!;
+    select(releaseB);
+    return { root, releaseA, releaseB, entry, select, snapshot, running, spawnEntry };
+  }
+
+  // Models the NEW-shape per-session attestation: the worker recorded the
+  // session's own configured entry (`<install>/current/traex`), its spawn
+  // identity and the exact snapshot object exec'd, so observation takes the
+  // preferred launched-from-entry path (not pure-legacy provenance/reattach).
+  function versionedPreferredDs(fixture: Awaited<ReturnType<typeof versionedSnapshotUpgrade>>) {
+    return makeDs({
+      lastScreenStatus: 'working',
+      initConfig: { type: 'init', cliId: 'traex', backendType: 'tmux' } as DaemonSession['initConfig'],
+      localProcessAttestation: {
+        backendType: 'tmux', credentialIsolated: false,
+        cliExe: fixture.running,
+        cliInstallEntry: fixture.entry,
+        cliInstallAtSpawn: fixture.spawnEntry,
+        cliLaunchTargetIdentity: fixture.running,
+        cliSpawnGeneration: 1,
+      },
+    });
+  }
+
+  it('reclaims every managed snapshot session through its per-session current entry after upgrade and old release removal', async () => {
+    const fixture = await versionedSnapshotUpgrade();
+    rmSync(fixture.releaseA, { recursive: true });
+    const sessions = Array.from({ length: 6 }, () => versionedPreferredDs(fixture));
+    expect(sweepTraexInstallChanges(sessions, { cliId: 'traex' }, 1_000)).toBe(6);
+    for (const ds of sessions) {
+      const worker = ds.worker as any;
+      expect(ds.pendingSuspendInstallClaim).toBeDefined();
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+      ds.lastScreenStatus = 'idle';
+      __testOnly_runPendingSuspendIfSettled(ds);
+      expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    }
+  });
+
+  it('cancels a per-session current-entry claim when the entry reverts to the spawn release', async () => {
+    const fixture = await versionedSnapshotUpgrade();
+    const ds = versionedPreferredDs(fixture);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(1);
+    fixture.select(fixture.releaseA);
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect((ds.worker as any).send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.pendingSuspendReason).toBeUndefined();
+  });
+
+  it('does not redirect an explicitly pinned per-session entry through current', async () => {
+    const fixture = await versionedSnapshotUpgrade();
+    // The operator pinned the exact A release executable; the worker attests
+    // that pinned path as the session's configured entry. The shared `current`
+    // link already points at B and must not redirect this session's comparison.
+    const pinnedEntry = join(fixture.releaseA, 'traex');
+    const pinnedIdentity = resolveInstallIdentity(pinnedEntry)!;
+    const ds = makeDs({
+      lastScreenStatus: 'working',
+      initConfig: { type: 'init', cliId: 'traex', backendType: 'tmux', cliPathOverride: pinnedEntry } as DaemonSession['initConfig'],
+      localProcessAttestation: {
+        backendType: 'tmux', credentialIsolated: false,
+        cliExe: fixture.running, cliInstallEntry: pinnedEntry,
+        cliInstallAtSpawn: pinnedIdentity, cliLaunchTargetIdentity: fixture.running, cliSpawnGeneration: 1,
+      },
+    });
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(0);
+    expect(ds.pendingSuspendReason).toBeUndefined();
+  });
+
+  it('keeps the per-session claim pending when its current entry becomes unresolvable before idle', async () => {
+    const fixture = await versionedSnapshotUpgrade();
+    const ds = versionedPreferredDs(fixture);
+    expect(sweepTraexInstallChanges([ds], { cliId: 'traex' }, 1_000)).toBe(1);
+    unlinkSync(join(fixture.root, 'current'));
+    ds.lastScreenStatus = 'idle';
+    __testOnly_runPendingSuspendIfSettled(ds);
+    expect((ds.worker as any).send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(ds.pendingSuspendReason).toBe('cli_install_changed');
+  });
+
   it('cancels a legacy snapshot claim only when the source signature really reverts', async () => {
     const fixture = await snapshotUpgrade();
     fixture.upgradeSource();

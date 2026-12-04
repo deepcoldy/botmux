@@ -231,6 +231,26 @@ describe('IPC group idle-close, reply-mode, and session-group naming config', ()
     expect(larkClient.getChatModeStrict).toHaveBeenCalledTimes(2);
   });
 
+  it('saves and clears the Feishu entry independently of the bot default, preserving runtime on errors', async () => {
+    const path = '/api/feishu-mention-agent';
+    const agent = { kind: 'cli', selectionKey: 'traex' };
+    expect((await request(path)).body.agent).toBeNull();
+    expect(await request(path, { agent })).toEqual({ status: 200, body: { ok: true, agent } });
+    expect(entry.feishuMentionAgent).toEqual(agent);
+    expect(botConfig.feishuMentionAgent).toEqual(agent);
+    expect(botConfig.cliId).toBe('codex');
+    expect((await request(path, {})).body.agent).toEqual(agent);
+    for (const invalid of [{ kind: 'cli', selectionKey: 'missing-cli' }, { kind: 'template', agentId: 'ag_deleted' }, []]) {
+      expect((await request(path, { agent: invalid })).status).toBe(400);
+    }
+    expect((await request(path)).body.agent).toEqual(agent);
+    vi.mocked(configStore.rmwBotEntry).mockRejectedValueOnce(new Error('disk full'));
+    expect((await request(path, { agent: null })).status).toBe(500);
+    expect(botConfig.feishuMentionAgent).toEqual(agent);
+    expect((await request(path, { agent: null })).body.agent).toBeNull();
+    expect(entry).not.toHaveProperty('feishuMentionAgent');
+  });
+
   it('session-group-naming-config defaults, persists without clobbering siblings, rejects invalid input, and preserves runtime on error', async () => {
     expect(await request('/api/session-group-naming-config')).toEqual({ status: 200, body: { ok: true, mode: 'ai-summary', model: '' } });
 

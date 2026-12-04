@@ -917,7 +917,8 @@ function RolesPage(props: { tab: RolesTab }) {
                   key={`${selectedGroupId}:${selectedBotId}`}
                   chatId={selectedGroupId} appId={selectedBotId} botName={selectedBot.botName}
                   cliId={selectedBot.agentCliId} botModel={selectedBot.agentModel}
-                  botEffort={selectedBot.agentReasoningEffort} models={selectedBot.defaultModels}
+                  botEffort={selectedBot.agentReasoningEffort} botServiceTier={selectedBot.agentServiceTier}
+                  models={selectedBot.defaultModels}
                   disabled={!selectedBot.inChat} onSaved={refreshGroups}
                 />
                 <small>仅对该群新建话题生效；留空继承 Agent 配置。</small>
