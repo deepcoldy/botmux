@@ -38,6 +38,7 @@ import type {
   HumanLanePrincipal,
   InboundPrincipal,
   MessageProvenance,
+  NativeStatusRelayWitness,
   PrincipalLaneBinding,
   PrincipalLaneDisplayTarget,
   PrincipalLaneSourceState,
@@ -72,6 +73,7 @@ import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
+import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
 export type { HolderReason } from './session-store-copy.js';
 
 let sessions: Map<string, Session> = new Map();
@@ -2215,9 +2217,11 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
       // be erased by a stale metadata write or by changing workingDir.
       session = { ...session, workspaceRetirement: durable.workspaceRetirement };
     }
-    // Task continuation has its own compare-and-set writer. Metadata writers
-    // holding an old row must neither erase a live task nor resurrect a stop.
-    session = { ...session, deploymentContinuation: durable.deploymentContinuation };
+    // Preserve checkpoints owned by the specific compare-and-set writers.
+    session = {
+      ...session, deploymentContinuation: durable.deploymentContinuation,
+      nativeStatusRelayWitness: durable.nativeStatusRelayWitness,
+    };
     // Pre-migration whole-row writers must not erase the frozen input policy.
     if (session.promptInjection === undefined && durable.promptInjection !== undefined) {
       session = { ...session, promptInjection: durable.promptInjection };
@@ -2254,11 +2258,17 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
         cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
         wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
     }
-  } else if (!sessionTagWrite && session.sessionTag !== undefined) {
-    // updateSession also supports inserting a brand-new row; keep that path
-    // from becoming a second sessionTag writer.
-    session = { ...session };
-    delete session.sessionTag;
+  } else {
+    if (session.nativeStatusRelayWitness !== undefined) {
+      // A copied row cannot introduce a local process checkpoint.
+      session = { ...session, nativeStatusRelayWitness: undefined };
+    }
+    if (!sessionTagWrite && session.sessionTag !== undefined) {
+      // updateSession also supports inserting a brand-new row; keep that path
+      // from becoming a second sessionTag writer.
+      session = { ...session };
+      delete session.sessionTag;
+    }
   }
   if (ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='contracts'").get()) {
     const hit = ownStore.db.prepare('SELECT value,revision FROM contracts WHERE session_key=?').get(JSON.stringify([currentAppId, session.sessionId])) as { value: string; revision: number } | undefined;
@@ -3100,10 +3110,80 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     // in-memory pin explicitly instead of leaving a lingering own `undefined`.
     if (row.modelPin === undefined) delete session.modelPin;
     else session.modelPin = row.modelPin;
+    if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
     if (row.sessionTag === undefined) delete session.sessionTag;
     else session.sessionTag = row.sessionTag;
   }
   sessions.set(session.sessionId, session);
+}
+
+/** Record a private worker observation against the live durable routing row. */
+export function recordNativeStatusRelayWitness(
+  session: Session,
+  workerGeneration: number,
+  witness: NativeStatusRelayWitness,
+): boolean {
+  if (!sqliteBootstrapAllowed || !currentAppId || currentAppId !== witness.larkAppId) return false;
+  loadForWrite();
+  const db = ownStore;
+  if (!db) return false;
+  const hit = db.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!hit) return false;
+  const durable = JSON.parse(hit.row) as Session;
+  if (durable.status !== 'active' || durable.adoptedFrom
+    || durable.workerGeneration !== workerGeneration
+    || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)
+    || !nativeStatusRelayWitnessMatchesTarget(witness, {
+      larkAppId: currentAppId,
+      sessionId: durable.sessionId,
+      target: durable.persistentBackendTarget,
+    })) return false;
+
+  if (!isDeepStrictEqual(witness, durable.nativeStatusRelayWitness)) {
+    durable.nativeStatusRelayWitness = witness;
+    const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+    if (Number(result.changes) !== 1) return false;
+  }
+  session.nativeStatusRelayWitness = structuredClone(witness);
+  const cached = sessions.get(session.sessionId);
+  if (cached && cached !== session) cached.nativeStatusRelayWitness = structuredClone(witness);
+  return true;
+}
+
+/** Change the route and retire its previous proof in one owned row write. */
+export function replaceRetiredNativeStatusRelayTarget(
+  session: Session,
+  workerGeneration: number,
+  launchNonceDigest: string,
+  target: Session['persistentBackendTarget'],
+): boolean {
+  if (!sqliteBootstrapAllowed || !currentAppId || target?.backendType !== 'tmux') return false;
+  loadForWrite();
+  const db = ownStore;
+  const hit = db?.selectRow.get(session.sessionId) as { row: string } | undefined;
+  if (!db || !hit) return false;
+  const durable = JSON.parse(hit.row) as Session;
+  const prior = durable.nativeStatusRelayWitness;
+  if (durable.status !== 'active' || durable.adoptedFrom || durable.workerGeneration !== workerGeneration
+    || durable.backendType !== 'tmux' || durable.cliId !== 'claude-code'
+    || (durable.larkAppId !== undefined && durable.larkAppId !== currentAppId)
+    || !nativeStatusRelayWitnessMatchesTarget(prior, {
+      larkAppId: currentAppId, sessionId: durable.sessionId, target: durable.persistentBackendTarget,
+    }) || prior.relay.launchNonceDigest !== launchNonceDigest || target.sessionName !== prior.route.sessionName) return false;
+
+  delete durable.nativeStatusRelayWitness;
+  durable.persistentBackendTarget = target;
+  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  if (Number(result.changes) !== 1) return false;
+  delete session.nativeStatusRelayWitness;
+  session.persistentBackendTarget = structuredClone(target);
+  const cached = sessions.get(session.sessionId);
+  if (cached && cached !== session) {
+    delete cached.nativeStatusRelayWitness;
+    cached.persistentBackendTarget = structuredClone(target);
+  }
+  return true;
 }
 
 /** Exact task authority mutation; ordinary metadata updates cannot write it. */
