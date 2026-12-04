@@ -8,6 +8,7 @@ import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
 import { canStartInjectionFlush } from '../src/core/inject-queue-policy.js';
 import type { DaemonToWorker } from '../src/types.js';
 import { codexEmptyComposerFooter, codexNativeComposerState, codexNativeFooterRows } from '../src/services/codex-terminal-session.js';
+import { prepareCodexTranscriptInput } from '../src/services/codex-transcript-input.js';
 import { detectCodexChoiceModal } from '../src/utils/codex-choice-modal.js';
 import { traexDimSuggestionMasksDraft } from '../src/adapters/cli/traex-footer.js';
 import { parseCapturedScreenRows } from '../src/utils/captured-screen-rows.js';
@@ -331,6 +332,42 @@ describe('native hard input-focus blocks across real delivery paths', () => {
     const state = { viewport: backdropModal, cursor: { x: 2, y: 9 } };
     expect(codexEmptyComposerFooter(state, { allowCodex0146Hints: true })).toBeUndefined();
     expect(codexNativeComposerState(state, { allowCodex0146Hints: true })).not.toBe('empty');
+  });
+
+  it('keeps choice-modal input protection when the backdrop composer has the Codex 0.174 border', async () => {
+    // A centered choice overlay leaves the bordered 0.174 backdrop composer
+    // visible below its control footer. The modal detector's backdrop-chrome
+    // allowlist must recognise the composer's single bottom border; otherwise
+    // the modal is missed and the footer border strip accepts the backdrop as
+    // an empty composer, letting the pre-write settle gate release the write
+    // to a keyboard still owned by the choice surface.
+    const rule = '─'.repeat(80);
+    const borderedBackdropModal = [
+      'Previous conversation lines',
+      '',
+      '  A command needs permission to run',
+      '',
+      '› 1. Yes, proceed (y)',
+      '  2. No, tell Codex what to do differently',
+      '',
+      '  Press enter to confirm or esc to cancel',
+      '',
+      '› ',
+      rule,
+      '  gpt-5.6-sol default · ~/data',
+    ].join('\n');
+    const state = { viewport: borderedBackdropModal, cursor: { x: 2, y: 9 } };
+
+    expect(detectCodexChoiceModal(borderedBackdropModal)?.kind).toBe('choice-list');
+    expect(codexEmptyComposerFooter(state, { allowCodex0146Hints: true })).toBeUndefined();
+    expect(codexNativeComposerState(state, { allowCodex0146Hints: true })).not.toBe('empty');
+    expect(createCodexAdapter().inputBoxReady!(state as never)).toBe(false);
+
+    vi.useFakeTimers();
+    const pty = { cliPid: 4242, captureInputState: () => state } as never;
+    const pending = prepareCodexTranscriptInput(pty);
+    await vi.advanceTimersByTimeAsync(6_000);
+    await expect(pending).resolves.toMatch(/not at an empty input box/);
   });
 
   it('keeps OSC-7501 approval blocks authoritative after the rename-only gate', async () => {

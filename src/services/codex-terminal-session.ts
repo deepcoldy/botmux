@@ -58,6 +58,19 @@ function isCodexNativeComposerHint(body: string): boolean {
   return normalized === 'Ask Codex to do anything' || CODEX_0146_COMPOSER_HINTS.has(normalized);
 }
 
+/** Codex 0.174+ frames the composer with horizontal box-drawing rules (`─{8,}`).
+ * Strip at most one leading bottom-border row before validating the native
+ * 1-2 row footer; never strip rules inside or after the footer so bordered
+ * dialogs/cards still fail closed. */
+const CODEX_COMPOSER_BORDER_ROW = /^\s*─{8,}\s*$/;
+
+export function codexComposerFooterRows(below: string[]): string[] {
+  const nonEmpty = below.filter(row => row.trim());
+  return nonEmpty.length > 1 && CODEX_COMPOSER_BORDER_ROW.test(nonEmpty[0]!)
+    ? nonEmpty.slice(1)
+    : nonEmpty;
+}
+
 export function codexEmptyComposerFooter(
   state: ReturnType<NonNullable<PtyHandle['captureInputState']>> | undefined,
   opts: CodexNativeComposerOptions = {},
@@ -81,10 +94,13 @@ export function codexEmptyComposerFooter(
     || (opts.allowCodex0146Hints === true && CODEX_0146_COMPOSER_HINTS.has(ghostText));
   if (!nativeGhostText || state.cursor.x !== (prompt[1]?.length ?? 0) + 2) return undefined;
   // Match native state rows, not words inside transcript prose or tool output.
+  // The 0.174 pair is skipped ONLY when the upper/lower rules are strictly
+  // equal and adjacent (hasCodexComposerBorders); a lone or mismatched rule
+  // stays in the footer band and fails the 1-2 row shape below. The broader
+  // codexComposerFooterRows strip remains used by the restored/resumed and
+  // rename fallback paths, which lack this cursor-relative pair geometry.
   const borderRows = hasCodexComposerBorders(lines, state.cursor.y) ? 1 : 0;
   const below = lines.slice(state.cursor.y + 1 + borderRows);
-  // Both layouts are native: an inline status/hints row, or a separate status
-  // row followed by hints. Stay in the adjacent footer band, never scrollback.
   const footer = below.slice(0, 4).filter(row => row.trim());
   // Busy/loading evidence is meaningful only next to the live composer. The
   // same words can remain in scrollback after capacity recovers (or appear in
@@ -183,7 +199,7 @@ export function codexSessionRenameSurface(
   }
   const wanted = composerTextKey(command);
   for (let end = composer + 1; end < rows.length; end++) {
-    if (codexNativeFooterRows(rows.slice(end).filter(row => row.trim())) === undefined) continue;
+    if (codexNativeFooterRows(codexComposerFooterRows(rows.slice(end))) === undefined) continue;
     const composerText = rows[composer]!.replace(/^\s*[›»]/, '').trim();
     // With the cursor still at Home, unfamiliar continuation rows may be new
     // native chrome. Once the cursor proves multiline input, judge those rows.
