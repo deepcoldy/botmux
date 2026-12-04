@@ -2807,7 +2807,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/workspace', async (req, res, params) =
   const backend = persisted.backendType;
   const force = new URL(req.url!, 'http://localhost').searchParams.get('force') === '1';
   const workspace = await resolveWorkspace(workingDir ?? '', backend, force);
-  jsonRes(res, 200, { workingDir, workspace });
+  jsonRes(res, 200, { workingDir, backendType: backend ?? null, workspace });
 });
 
 // Separate from the dashboard/session-row routes: neither dashboard nor the

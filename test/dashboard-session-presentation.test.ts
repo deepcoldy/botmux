@@ -160,3 +160,76 @@ describe('dashboard session presentation coordinator', () => {
     expect(aggregator.getSession('s1')?.gitBranch).toBe('feat/new-branch');
   });
 });
+
+describe('workspace IPC scheduling', () => {
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const workspace = (sourceId: string) => ({
+    sourceId, kind: 'git' as const, state: 'resolved' as const, displayName: sourceId,
+  });
+
+  it('shares a snapshot and an overlapping reconnect by directory, with a separate limit per daemon', async () => {
+    const aggregator = new Aggregator();
+    const calls: string[] = [];
+    const releases: Array<() => void> = [];
+    const coordinator = createSessionPresentationCoordinator(aggregator, async () => null, async (app, row) => {
+      const key = [app, row.backendType, row.workingDir].join(':');
+      calls.push(key);
+      await new Promise<void>(resolve => releases.push(resolve));
+      return workspace(key);
+    });
+    const rows = Array.from({ length: 3000 }, (_, i) => ({
+      sessionId: String(i), larkAppId: 'A', backendType: 'tmux', workingDir: '/repo/' + (i % 12),
+    }));
+    const otherBackend = { ...rows[0], sessionId: 'remote', backendType: 'riff' };
+    const otherBot = { ...rows[0], sessionId: 'another-bot', larkAppId: 'B' };
+    aggregator.hydrateSessions('A', [...rows, otherBackend]);
+    aggregator.hydrateSessions('B', [otherBot]);
+    for (const row of [...rows, otherBackend, otherBot]) coordinator.schedule(row.larkAppId, row);
+    await flush();
+    for (const row of rows) coordinator.schedule('A', row);
+    await flush();
+    expect(calls).toHaveLength(5);
+    expect(calls).toContain('B:tmux:/repo/0');
+    while (releases.length) {
+      const batch = releases.splice(0);
+      batch.forEach(done => done());
+      await flush();
+      expect(releases.length).toBeLessThanOrEqual(4);
+    }
+    expect(calls).toHaveLength(14);
+    expect(new Set(calls).size).toBe(14);
+    for (const row of [...rows, otherBackend, otherBot]) {
+      expect(aggregator.getSession(row.sessionId)?.repoName)
+        .toBe([row.larkAppId, row.backendType, row.workingDir].join(':'));
+    }
+  });
+
+  it('runs a fresh turn-boundary probe after an older lookup and retries after failure', async () => {
+    const aggregator = new Aggregator();
+    const row = { larkAppId: 'A', sessionId: 'session', backendType: 'pty', workingDir: '/dir' };
+    aggregator.hydrateSessions('A', [row]);
+    const calls: boolean[] = [];
+    let finish!: () => void;
+    const coordinator = createSessionPresentationCoordinator(aggregator, async () => null, async (_app, _row, options) => {
+      calls.push(!!options.force);
+      if (calls.length === 1) {
+        await new Promise<void>(resolve => { finish = resolve; });
+        throw new Error('daemon disconnected');
+      }
+      return workspace('fresh');
+    });
+    coordinator.schedule('A', row);
+    await flush();
+    coordinator.schedule('A', row, { force: true });
+    coordinator.schedule('A', row);
+    await flush();
+    expect(calls).toEqual([false]);
+    finish();
+    await flush();
+    expect(calls).toEqual([false, true]);
+    expect(aggregator.getSession('session')?.repoName).toBe('fresh');
+    coordinator.schedule('A', row);
+    await flush();
+    expect(calls).toEqual([false, true, false]);
+  });
+});
