@@ -679,27 +679,41 @@ export interface DefaultModelPickerData {
   cliConfigDir: string;
   /** Claude settings replaceBuiltInOptions 严格目录代际（与 models 同源）。 */
   replaceBuiltIn: boolean;
+  /** 完整查询/装配代际签名（启动器身份/配置目录/环境指纹/严格轴/自定义列表/当前默认模型）。 */
+  generation: string;
 }
 
 /** defaultModelPickerData 内层配置稳定重试上限；耗尽返回 null 由外层处理。 */
 const DEFAULT_PICKER_DATA_MAX_ATTEMPTS = 4;
 
-/** 默认菜单稳定性快照：严格轴/自定义列表/配置目录代际 + 探测环境指纹
- * （Bot env 如 TRAE_HOME、网关地址变化会改变 fingerprint），避免把不同
- * 环境代际的 live 候选与负载拼在一起。 */
-function defaultPickerSnapshot(appId: string, cfg: BotConfig): string {
+/**
+ * 默认菜单的完整代际签名，与会话路径 pickerSource 的 queryKey/choiceKey
+ * 同源覆盖：CLI 选择键、配置目录、probe 的运行时上下文/可执行文件/环境指纹、
+ * 严格轴、自定义模型列表与实际参与装配的当前默认模型。查询/负载在途期间
+ * 任一输入变化都会让外层四轮重试判定代际不一致，避免跨代拼接候选
+ * （Kimi R2 review 6190984956 P1/P2）。
+ */
+export function defaultPickerGeneration(appId: string, cfg: BotConfig): string {
   const key = defaultModelSelectionKey(appId);
-  let envFingerprint = '';
+  let probe: ModelCatalogProbeContext | undefined;
   try {
-    envFingerprint = modelCatalogProbeContext(key, cfg, process.env).fingerprint ?? '';
+    const context = modelCatalogProbeContext(key, cfg, process.env);
+    if (context.canProbe) probe = context;
   } catch {
-    envFingerprint = '';
+    probe = undefined;
   }
+  const useConfigured = pickerUsesBotModels(cfg, true);
+  const customModelsOnly = useConfigured && cfg.customModelsOnly === true;
   return JSON.stringify([
-    cfg.customModelsOnly === true && pickerUsesBotModels(cfg, true),
-    cfg.customModels,
+    key,
     cfg.cliConfigDir ?? '',
-    envFingerprint,
+    probe?.runtimeContext,
+    probe?.runtimeExecutable,
+    probe?.fingerprint,
+    probe?.configDir,
+    customModelsOnly,
+    useConfigured && cfg.customModels,
+    useConfigured && cfg.model,
   ]);
 }
 
@@ -707,23 +721,23 @@ export async function defaultModelPickerData(appId: string): Promise<DefaultMode
   for (let attempt = 0; attempt < DEFAULT_PICKER_DATA_MAX_ATTEMPTS; attempt++) {
     const cfg = getBot(appId).config;
     const key = defaultModelSelectionKey(appId);
-    const pickerSnapshot = defaultPickerSnapshot(appId, cfg);
+    const generation = defaultPickerGeneration(appId, cfg);
     const [catalogue, load] = await Promise.all([
       resolvedPickerCatalogue(appId),
       pickerLoad(key, cfg),
     ]);
     const current = getBot(appId).config;
     const customModelsOnly = current.customModelsOnly === true && pickerUsesBotModels(current, true);
-    // A strict-to-append flip, a cliConfigDir switch or an env-generation change
-    // during the load may pair choices from one profile generation with another;
-    // retry until the picker configuration is stable.
-    if (pickerSnapshot === defaultPickerSnapshot(appId, current)) {
+    // 查询/负载在途期间启动器身份、配置目录、环境、严格轴、自定义列表或当前
+    // 默认模型任一变化，都按新代际重试（最多四轮）；耗尽返回 null 由外层提示。
+    if (generation === defaultPickerGeneration(appId, current)) {
       return {
         models: customModelsOnly ? current.customModels ?? [] : catalogue.models,
         load,
         customModelsOnly,
         cliConfigDir: current.cliConfigDir ?? '',
         replaceBuiltIn: catalogue.replaceBuiltIn,
+        generation,
       };
     }
   }
@@ -838,6 +852,12 @@ export async function showDefaultModelPicker(
   // helper 收敛后、建卡前最后一次 bot read 仍可能切目录；再比对一次数据代际
   // 与当前目录，不一致则提示卡片已变更，不发出代际不一致的卡片。
   if (cliConfigDir !== (current.config.cliConfigDir ?? '')) {
+    await reply(rootId, t('card.models.changed', undefined, loc), 'text');
+    return;
+  }
+  // 完整代际（启动器身份/默认模型/自定义列表/环境指纹等）在 helper 收敛后、
+  // 建卡前再次变化时，同样不发出跨代卡片。
+  if (data.generation !== defaultPickerGeneration(appId, current.config)) {
     await reply(rootId, t('card.models.changed', undefined, loc), 'text');
     return;
   }

@@ -234,6 +234,50 @@ it.each([
   expect(readTraexModelLoadsMock).not.toHaveBeenCalled();
 });
 
+// Kimi R2（review 6190984956 P1）：默认菜单路径的快照必须包含启动器可执行
+// 身份；查询在途切换 cliPathOverride 时要重查，不能发出旧 executable 的候选。
+it('default menu rechecks the launcher executable during selection (P1 regression)', async () => {
+  bot.cliId = 'codex';
+  Object.assign(bot, { cliPathOverride: '/launchers/first' });
+  const catalogue = deferred<string[]>();
+  detectModelsMock.mockReturnValueOnce(catalogue.promise).mockResolvedValueOnce(['second-only']);
+
+  const pending = defaultModelPickerData(app);
+  expect(detectModelsMock).toHaveBeenCalledTimes(1);
+  Object.assign(bot, { cliPathOverride: '/launchers/second' });
+  catalogue.resolve(['first-only']);
+
+  const result = await pending;
+  expect(result).not.toBeNull();
+  expect(result!.models).toContain('second-only');
+  expect(result!.models).not.toContain('first-only');
+});
+
+// Kimi R2（review 6190984956 P2）：默认模型值参与装配代际；负载查询窗口内
+// 切换 config.model 后，不得把旧默认模型留在候选里。
+it('default menu does not keep the old default model when config.model changes in the load window (P2 regression)', async () => {
+  bot.cliId = 'traex';
+  bot.model = 'old-default';
+  const catalogueGate = deferred<string[]>();
+  detectModelsMock.mockReturnValueOnce(catalogueGate.promise).mockResolvedValue(['live-only']);
+  const load = deferred<Map<string, number>>();
+  readTraexModelLoadsMock.mockReturnValueOnce(load.promise);
+
+  const pending = defaultModelPickerData(app);
+  expect(readTraexModelLoadsMock).toHaveBeenCalledTimes(1);
+  // 先让目录分支完成探测与装配（此刻 config.model 仍是 old-default），
+  // 负载查询继续挂起，再切换默认模型并释放旧负载。
+  catalogueGate.resolve(['live-only']);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  bot.model = 'new-default';
+  load.resolve(new Map());
+
+  const result = await pending;
+  expect(result).not.toBeNull();
+  expect(result!.models).toContain('new-default');
+  expect(result!.models).not.toContain('old-default');
+});
+
 it('discards both obsolete session replies when the retry also overlaps a runtime change', async () => {
   bot.cliId = 'traex';
   let revision = 0;

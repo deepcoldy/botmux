@@ -10,7 +10,7 @@ import { forkManualTurn } from '../../core/manual-turn-dispatch.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, readSessionStrictModels } from './session-model-picker.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels } from './session-model-picker.js';
 import { canSaveClaudeSessionSettings, sessionUsesClaudeCode, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
 /**
  * Lark card action handler — processes button clicks and dropdown selections
@@ -2960,6 +2960,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // 数据代际与当前配置目录不一致（加载返回后目录又被切换）时不重渲染卡片，
         // 避免旧目录选项盖上新目录的 cli_config_dir。
         if (dataCliConfigDir !== (current.config.cliConfigDir ?? '')) return {};
+        // 完整代际（启动器身份/当前默认模型/自定义列表/环境指纹等）在数据返回后
+        // 又变化时同样不重渲染，避免把跨代候选盖到新卡片上（Kimi R2 P1/P2）。
+        if (pickerData.generation !== defaultPickerGeneration(larkAppId, current.config)) return {};
         return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
           refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
           current.config.cliConfigDir ?? '', replaceBuiltIn)) } };
