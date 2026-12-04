@@ -17,8 +17,14 @@ const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 type EntryKind = 'direct' | 'name-sensitive' | 'relative-chain' | 'sibling-resource';
 
 describe('Codex launch entries through real worker IPC', () => {
-  it('RPC preserves the named entry and invokes managed and ordinary tools before the viewer starts',
-    () => launch('name-sensitive', 'tmux', true), 90_000);
+  it.skipIf(!tmuxAvailable)(
+    'RPC preserves the named entry and invokes managed and ordinary tools before the viewer starts',
+    () => launch('name-sensitive', 'tmux', true), 90_000,
+  );
+  it.skipIf(!tmuxAvailable)(
+    'RPC anchors a relative cliPathOverride to the worker cwd (no session-cwd drift)',
+    () => launch('name-sensitive', 'tmux', true, true), 90_000,
+  );
   for (const backendType of ['pty', 'tmux'] as const) {
     for (const kind of ['direct', 'name-sensitive', 'relative-chain', 'sibling-resource'] as const) {
       it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
@@ -29,9 +35,19 @@ describe('Codex launch entries through real worker IPC', () => {
   }
 });
 
-async function launch(kind: EntryKind, backendType: 'pty' | 'tmux', rpc = false): Promise<void> {
+async function launch(kind: EntryKind, backendType: 'pty' | 'tmux', rpc = false, relativeEntry = false): Promise<void> {
   // Short private socket path, isolated HOME/data, no live daemon or model calls.
-  const root = realpathSync(mkdtempSync('/tmp/bmx-entry-'));
+  // The relative-entry regression roots the fixture under the worker cwd (repo
+  // root) so a relative cliPathOverride is anchored exactly like production.
+  const root = realpathSync(relativeEntry
+    ? mkdtempSync(join(resolve('.'), '.pr4544-rpc-'))
+    : mkdtempSync('/tmp/bmx-entry-'));
+  if (relativeEntry) {
+    // The fixture lives inside the ESM repo tree ("type": "module"); force
+    // CommonJS so the extensionless Node tool dispatchers (which use require)
+    // load as they do under /tmp, where no ancestor package.json applies.
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+  }
   const sessionId = randomUUID();
   const dataDir = join(root, 'data');
   const binDir = join(root, 'bin with spaces');
@@ -42,6 +58,7 @@ async function launch(kind: EntryKind, backendType: 'pty' | 'tmux', rpc = false)
   const observation = join(root, 'observed.json');
   const pidFile = join(root, 'cli.pid');
   const cli = join(binDir, 'codex');
+  const cliOverride = relativeEntry ? relative(resolve('.'), cli) : cli;
   const target = kind === 'direct' ? cli : join(targetDir, 'dispatcher');
   const recorder = join(root, 'record.cjs');
   const rpcThread = join(root, 'rpc-thread.json');
@@ -114,8 +131,8 @@ process.send?.({ type: 'worker_ipc_ready' });
     await waitForWorkerMessage(child, messages, 'worker_ipc_ready', logs, 60_000);
     child.send({
       type: 'init', sessionId, chatId: 'oc_fixture', rootMessageId: 'om_fixture',
-      workingDir: dataDir, cliId: 'codex', cliPathOverride: cli, backendType, prompt: rpc ? 'fixture prompt' : '',
-      ...(rpc ? { codexRpcInput: true, cliRuntime: { id: 'fixture', displayName: 'Fixture', source: 'configured', executable: cli, update: { provider: 'none' } } } : {}),
+      workingDir: dataDir, cliId: 'codex', cliPathOverride: cliOverride, backendType, prompt: rpc ? 'fixture prompt' : '',
+      ...(rpc ? { codexRpcInput: true, cliRuntime: { id: 'fixture', displayName: 'Fixture', source: 'configured', executable: cliOverride, update: { provider: 'none' } } } : {}),
       model: 'fixture-model', env: { FIXTURE_FORWARDED: 'value with spaces', PATH: `${tools}:${process.env.PATH}`, FAKE_THREAD_CONFIG_FILE: rpcThread },
       larkAppId: 'cli_test', larkAppSecret: 'fixture-only',
     } satisfies DaemonToWorker);
