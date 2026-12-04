@@ -84,11 +84,11 @@ async function allocate(runId: string, reference: ExecutionCreatorBirthReference
   expect(row.inFlight[0].payload.content).toBe('external authenticated service work');
   return row;
 }
-beforeEach(async context => {
-  // Vitest exposes the current task on the hook context; Bun's native hook
-  // context has no `task`. diagnosticName only labels optional evidence dumps
-  // (env-gated), so fall back to a stable name on the Bun leg.
-  diagnosticName = context?.task?.name ?? 'birth-correlation';
+beforeEach(async () => {
+  // Zero arity is required for Bun: one parameter means a done callback, not
+  // Vitest's task context. The optional evidence label does not justify making
+  // Bun wait forever for a callback this async hook never receives or invokes.
+  diagnosticName = 'birth-correlation';
   dataDir = '';
   if (!root || process.env.BOTMUX_FENCED_RUN !== '1') throw new Error('owned test fence required');
   if (evidence) mkdirSync(evidence, { recursive: true });
