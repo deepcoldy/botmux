@@ -68,7 +68,6 @@ import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
-  cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   isBackendVariantCliId,
   isCodexReasoningCliId,
@@ -241,6 +240,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'idleSuspendMinutes', configKey: 'idleSuspendMinutes', kind: 'number', effect: 'immediate', clearable: true, hint: '空闲会话自动休眠超时（分钟，正整数）；会话持续空闲超过该时长即自动休眠回收内存，与最大常驻会话数互不影响；unset=关闭（默认，空闲不超时，仅受数量上限约束）' },
   { key: 'idleSpinSuspend', configKey: 'idleSpinSuspend', kind: 'json', effect: 'immediate', clearable: true, hint: 'CPU 空闲自旋回收 JSON：{"enabled":true,"cliIds":["traex"],"cpuPercent":20,"consecutiveSamples":3,"sampleIntervalSeconds":30,"minIdleMinutes":5,"maxSuspendsPerSample":8,"hostPressure":{"enabled":true,"afterSamples":3,"cooldownMinutes":10,"maxSuspendsPerPass":16,"enterCpuPercent":85,"exitCpuPercent":70}}；cpuPercent 是单核百分比（20=0.2 核）；两层都只作用于 cliIds 内的 CLI（默认只有 traex），CLI 下仍有后台任务等子进程的会话不会被挂起；unset 用保守默认值' },
   { key: 'customPassthroughCommands', configKey: 'customPassthroughCommands', kind: 'stringList', effect: 'immediate', clearable: true, hint: '额外放行透传给 CLI 的 slash 命令（逗号/换行分隔，或“空格+/”分隔，如 /goal /export；名字内空格归一为连字符，/Ultra Goal → /ultra-goal）；unset 回仅内置白名单' },
+  { key: 'disabledPassthroughCommands', configKey: 'disabledPassthroughCommands', kind: 'stringList', effect: 'immediate', clearable: true, hint: '禁用透传给 CLI 的 slash 命令（逗号/换行分隔，或“空格+/”分隔，如 /usage /diff；与 customPassthroughCommands 同名时禁用优先；daemon 命令不可禁用）；unset 恢复默认' },
   { key: 'bareRenamePassthrough', configKey: 'bareRenamePassthrough', kind: 'boolean', effect: 'immediate', clearable: false, hint: '不带标题的 /rename 交给 CLI 自己起名 on|off（默认 off）：目前只对 Claude Code 生效（含 adopt 会话），把 /rename 原样送进 CLI，由它根据对话起名，Botmux 会话标题不变；off 时只回用法提示。带标题的 /rename 不受影响' },
   { key: 'canTalkDaemonCommands', configKey: 'canTalkDaemonCommands', kind: 'stringList', effect: 'immediate', clearable: true, parseList: parseCanTalkDaemonCommandsInput, hint: '把列出的 daemon 命令权限从 canOperate（仅管理员）降到 canTalk（对话放行即可用），如 /status /help；仅认 daemon 命令，透传命令无效；unset 回全部仅管理员' },
   { key: 'startupCommands', configKey: 'startupCommands', kind: 'stringList', effect: 'next-session', clearable: true, parseList: parseStartupCommandsInput, hint: '开会话后、首条消息前自动发给 CLI 的命令（逗号/换行分隔，可带参数，如 /effort ultracode）；unset 回不发' },
@@ -816,11 +816,9 @@ async function applyConfigFieldInternal(
         && (!nextReasoningEffort || !isConfigurableReasoningCliId(nextCliId))) {
       return { write: false, result: 'reasoning_effort_not_supported' };
     }
-    // Re-saving an unrelated field must not reject a pair config load keeps.
-    if (nextReasoningEffort && isConfigurableReasoningCliId(nextCliId)
-        && !(effortPairWrite
-          ? cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)
-          : cliModelMayKeepReasoningEffort(nextCliId, nextModel, nextReasoningEffort))) {
+    // An unrelated field preserves the raw pair, even if config load filters its effort.
+    if (effortPairWrite && nextReasoningEffort && isConfigurableReasoningCliId(nextCliId)
+        && !cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)) {
       return { write: false, result: 'reasoning_effort_not_supported_by_model' };
     }
     const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'

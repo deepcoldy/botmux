@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { traexActiveEmptyComposerReady, traexSessionRenameSurface } from '../src/adapters/cli/traex-footer.js';
+import { traexActiveEmptyComposerReady, traexDimSuggestionMayExist, traexSessionRenameSurface } from '../src/adapters/cli/traex-footer.js';
 import { pendingInputAllowsTypeAhead, pendingInputMayFlush, inputForcesSerialTurn, shouldStopPendingBatch } from '../src/utils/pending-input-queue.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
@@ -67,9 +67,12 @@ function reattachHarness() {
   h.scope.activeTurnBlocks = loadWorkerFunction('activeTurnBlocks', h.scope);
   h.scope.requeueUnsubmittedQueuedActivation = loadWorkerFunction('requeueUnsubmittedQueuedActivation', h.scope);
   h.scope.runAmbiguousSubmissionTransaction = async (_backend: unknown, write: () => Promise<unknown>, _accepted: unknown, prepare?: () => void) => { prepare?.(); return { result: await write() }; };
-  h.scope.sessionRenameSurfaceNow = loadWorkerFunction('sessionRenameSurfaceNow', h.scope);
+  h.scope.sessionInputSurfaceSnapshotNow = loadWorkerFunction('sessionInputSurfaceSnapshotNow', h.scope);
+  h.scope.traexDimComposerDeliveryState = loadWorkerFunction('traexDimComposerDeliveryState', h.scope);
+  h.scope.traexDimSuggestionMayExist = traexDimSuggestionMayExist;
+  h.scope.sessionRenameSurfaceSnapshotNow = loadWorkerFunction('sessionRenameSurfaceSnapshotNow', h.scope);
   h.scope.sessionInputSurfaceNow = loadWorkerFunction('sessionInputSurfaceNow', h.scope);
-  // sessionRenameSurfaceNow's TRAE dim-ghost seam calls this worker-local
+  // sessionRenameSurfaceSnapshotNow's TRAE dim-ghost seam calls this worker-local
   // predicate; the extracted-function scope must resolve the real function.
   // This harness backend has no captureViewportCells, so it fail-closes false.
   h.scope.traexDimComposerAllowsDelivery = loadWorkerFunction('traexDimComposerAllowsDelivery', h.scope);

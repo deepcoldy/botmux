@@ -3620,6 +3620,9 @@ async function cmdStart(): Promise<void> {
       process.exit(1);
     }
   }
+  const deploymentPermit = !watchdogStart && !bootHookStart
+    ? await (await import('./cli/deployment-command.js')).verifyCurrentDeployment('start', join(PKG_ROOT, 'dist', 'cli.js'))
+    : undefined;
   ensureConfigDir();
   await (await import('./setup/feedback-storage.js')).configureFeedbackStorage(resolveDataDir());
   if (watchdogStart) {
@@ -3654,7 +3657,8 @@ async function cmdStart(): Promise<void> {
   const botsForCheck = await preflightConfiguredBotCredentials();
   // The boot hook marks itself so purely presentational waiting can be skipped
   // there (see startConfiguredFleet).
-  await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty });
+  await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
+    assertDeploymentCurrent: deploymentPermit?.assertCurrent });
 }
 
 async function cmdWatchdog(): Promise<void> {
@@ -3695,7 +3699,7 @@ async function preflightConfiguredBotCredentials() {
 
 async function startConfiguredFleet(
   botsForCheck: ReturnType<typeof loadBotsJson>,
-  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean } = {},
+  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void } = {},
 ): Promise<void> {
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
@@ -3708,6 +3712,7 @@ async function startConfiguredFleet(
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
+      options.assertDeploymentCurrent?.();
       // Re-check under the fleet mutation lock. This closes the race where an
       // operator runs `botmux stop` after the watchdog's initial cheap check but
       // before it reaches the actual spawn.
@@ -4105,6 +4110,8 @@ async function cmdRestart(): Promise<void> {
     console.error(`❌ ${initialValidation.message}`);
     process.exit(1);
   }
+  const deploymentPermit = await (await import('./cli/deployment-command.js'))
+    .verifyCurrentDeployment('restart', join(PKG_ROOT, 'dist', 'cli.js'));
   ensureConfigDir();
   clearWatchdogStopped(CONFIG_DIR);
   // Resolved BEFORE taking the fleet mutation lock so probing never stalls a
@@ -4116,6 +4123,7 @@ async function cmdRestart(): Promise<void> {
   const restartLoginShellPath = resolveFleetLoginShellPath();
   let restartedEmptyOnboarding = false;
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
+    deploymentPermit.assertCurrent();
     // Report recovery guidance before any live-fleet mutation. The locked
     // check below repeats against the exact generation used for restart.
     const botsBeforeRestart = loadBotsJson();
@@ -4143,6 +4151,7 @@ async function cmdRestart(): Promise<void> {
     cleanupStaleDaemonDescriptors();
 
     await withFileLock(BOTS_JSON_FILE, async () => {
+      deploymentPermit.assertCurrent();
       const restartBots = loadBotsJson();
       const lockedValidation = validateBotConfigEntries(restartBots);
       if (!lockedValidation.ok) {
@@ -9547,8 +9556,9 @@ const SEND_HELP_BODY = [
   '    @ 硬门：每条回复须三选一 --mention/--mention-back/--no-mention，否则报错不发。',
   '    按内容价值选：有实质结论要对方看/确认/决策→--mention-back(或--mention点名)；',
   '    纯记录/低优先级进度/简短确认→--no-mention；没信息量的"收到"不如不发。',
-  '    Bot→Bot 默认进入 Queue；要显式调整对方活跃的 Codex App turn，把 @steer 写成',
-  '    正文首个语义行（可放在收件人 @ 行之后）。接收端会消费该指令，不交给模型。',
+  '    Bot→Bot 默认进入 Queue：对方正在跑一轮时，消息等这一轮结束再输入，不插进去。',
+  '    要让它进入对方正在跑的这一轮，把 @steer 写成正文首个语义行（可跟在收件人 @',
+  '    之后，同一行或下一行都行）。接收端会消费该指令，不交给模型。',
   '    （可设 BOTMUX_REQUIRE_MENTION_DECISION=false 关闭硬门）',
 ].join('\n');
 
@@ -9565,6 +9575,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               可用 --companion-secret-file <绝对路径> --companion-bot <appId> 开启封闭本机 Companion API
   stop        停止 daemon（默认不停止插件 service；--with-plugin 显式停止 mode=auto 的插件 service）
   restart     重启 daemon（同样接受 --companion-secret-file / --companion-bot；--with-plugin 显式先停再启动 auto service）
+  deployment identity|verify --json
+              查询构建身份或执行本机配置的部署前验证；必选测试失败时拒绝启动、重启或切换全局命令
   logs        查看/跟随 daemon 日志（--lines N, --bot <0-based-index|name|appId>, --no-follow 只打印不跟随）
   sandbox-network-policy check <JSON文件> | set <appId> <JSON文件> | clear <appId>
               配置 Linux 本地 PTY oncall 公网/内网目标 IP 策略，下个新会话生效
@@ -19088,10 +19100,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
                         派单前按双方 receiver 视角建立并回读 talk-only exact chatGrant，
                         发送后等待目标 session 接单确认；已有话题可用 --repo 启动首轮任务，选仓权限由目标端验证
   --bot <spec>          兼容外部/旧链路；spec = open_id[:名字[:角色]]，不保证本机双向授权
-  --brief <text>        子项目简报 / 追加内容；首个语义行写 @steer 可显式调整活跃 Codex App turn
+  --brief <text>        子项目简报 / 追加内容；首个语义行写 @steer 可让它进入对方正在跑的这一轮
   --brief-file <path|-> 从文件读取简报；- 读标准输入（正文含反引号、路径、多行时配单引号 heredoc）
   --result-delivery <mode>  结果投递：relay（默认）|publish|publish-and-relay|reply（原话题直回）
-  --steer               在简报前注入通用 @steer 指令；普通 dispatch 默认仍进入 Queue
+  --steer               在简报前注入通用 @steer 指令；不带时对方正忙就排队，等当前这一轮结束再输入
   --session-mode <m>    resume|fresh，仅配合 --into，见上方说明
   --delegate schedule:create
                         请求把当前真人回合的 schedule 创建权限委托给目标 Bot 当前派发 turn（需宿主策略开启）
@@ -24793,6 +24805,11 @@ switch (command) {
     process.stdout.write(`${JSON.stringify(botmuxCapabilities())}\n`);
     break;
   }
+  case 'deployment': {
+    const { cmdDeployment } = await import('./cli/deployment-command.js');
+    process.exitCode = await cmdDeployment(process.argv.slice(3), join(PKG_ROOT, 'dist', 'cli.js'));
+    break;
+  }
   case 'execution': {
     const { parseBackgroundExecutionArgs, launchBackgroundExecution, revokeBackgroundExecution } = await import('./cli/background-execution.js');
     const background = parseBackgroundExecutionArgs(process.argv.slice(3));
@@ -24972,6 +24989,18 @@ switch (command) {
       if (!response.ok) process.exitCode = 1;
     } catch (error) {
       console.error(`botmux config-cas: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 2;
+    }
+    break;
+  }
+  case 'replicas': {
+    try {
+      const { runDurableReplicasCommand } = await import('./cli/durable-replicas.js');
+      process.exitCode = await runDurableReplicasCommand(process.argv.slice(3), {
+        isBlockedInSession: isolatedCliProcess() || isSessionScopedCliProcess(),
+      });
+    } catch (error) {
+      console.error(`botmux replicas: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 2;
     }
     break;
