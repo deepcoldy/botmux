@@ -2,11 +2,11 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const namesSnapshot = vi.hoisted(() => vi.fn(async () => ({
+const namesSnapshot = vi.fn(async () => ({
   bots: [{ larkAppId: 'cli_lark', botName: '飞书助理', cliId: 'claude' }],
   chats: [],
-})));
-vi.mock('../src/dashboard/web/groups-api.js', () => ({ fetchGroupsNamesSnapshot: namesSnapshot }));
+}));
+vi.mock('../src/dashboard/web/groups-api.js', () => ({ fetchGroupsNamesSnapshot: (...a: any[]) => namesSnapshot(...a) }));
 
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
 import { BotRosterRow } from '../src/dashboard/web/bot-profile-ui.js';

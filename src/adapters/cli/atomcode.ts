@@ -1,12 +1,12 @@
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
-import { atomcodeDataDir, detectAtomcodeModels } from '../../services/atomcode-models.js';
+import { atomcodeDataDir, atomcodeMcpConfigPath, detectAtomcodeModelCapabilities, detectAtomcodeModels } from '../../services/atomcode-models.js';
 import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
 import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import type { CliAdapter } from './types.js';
@@ -33,17 +33,25 @@ function resolveAtomcodeDataDir(
 export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride?.trim() || 'atomcode';
   let cachedBin: string | undefined;
-  let dataDir = atomcodeDataDir();
-  const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
+  let pinnedDataDir: string | undefined;
+  const currentDataDir = () => pinnedDataDir ?? atomcodeDataDir();
+  const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
 
   return {
     id: 'atomcode',
+    mcpGateway: {
+      get configPath(): string {
+        return pinnedDataDir ? join(pinnedDataDir, 'mcp.json') : atomcodeMcpConfigPath();
+      },
+      format: 'atomcode-json',
+    },
     resolvedBin: process.execPath,
+    supportsReadIsolation: true,
     get authPaths() {
-      return [dataDir];
+      return [currentDataDir()];
     },
     get skillsDir() {
-      return join(dataDir, 'skills');
+      return join(currentDataDir(), 'skills');
     },
     resolveSkillsDir({ baseEnv, env, envUnset }) {
       return join(resolveAtomcodeDataDir(env, envUnset, baseEnv), 'skills');
@@ -69,18 +77,25 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       env,
       envUnset,
     }) {
+      pinnedDataDir = undefined;
       if (resume && forkSession) {
         throw new Error('AtomCode ACP does not support session forks; create a new topic instead.');
       }
+      // Resolve through the same env boundary as the worker child (baseEnv
+      // carries envPolicy filtering; envUnset removes inherited values; an
+      // explicit per-session/bot `env` entry wins). The zero-injection guard
+      // runs before spawn on the effective skills dir; the resolved dir is then
+      // pinned for authPaths / mcpGateway / skillsDir via pinnedDataDir.
       const nextDataDir = resolveAtomcodeDataDir(env, envUnset, baseEnv);
       if (promptInjection === 'none') {
         assertNoGlobalBotmuxSkills(join(nextDataDir, 'skills'));
       }
-      dataDir = nextDataDir;
+      let dataDir = nextDataDir;
       mkdirSync(dataDir, { recursive: true });
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
       // canonical path to --data-dir ensures ATOMCODE_HOME resolves on symlinked homes.
       try { dataDir = realpathSync(dataDir); } catch { /* keep resolved path */ }
+      pinnedDataDir = dataDir;
       const args = [
         runnerArgv0('atomcode-runner', resolveRunnerPath('atomcode-runner.js', {
           testOverrideEnv: 'BOTMUX_TEST_ATOMCODE_RUNNER_PATH',
@@ -140,6 +155,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     runnerFramedInput: true,
     reliableTurnTerminal: true,
     supportsTypeAhead: false,
+    supportsProgramStatus: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[AtomCode\] running…/,
     staticBusyClearPattern: /^›\r?$/m,
@@ -147,6 +163,9 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     systemHints: BOTMUX_SHELL_HINTS,
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.atomcode,
+    detectModelCapabilities(options) {
+      return detectAtomcodeModelCapabilities(options);
+    },
     detectModels(options) {
       return detectAtomcodeModels(options);
     },

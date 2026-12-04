@@ -88,6 +88,12 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
   }, 80_000);
 
   it('never treats an opaque collapsed control-bearing paste as proof of the complete draft', async () => {
+    // A >=4-line Tab paste folds to `[Pasted text #1 +3 lines]`. The chip is
+    // opaque: its line count and paste number do not prove ownership (a
+    // settled same-line-count human replacement renders an equally stable
+    // chip), so the adapter withholds the submit key and the draft is
+    // quarantined for a manual submit. The stable same-size replacement race
+    // is pinned deterministically in test/doubao-pty-submit.test.ts.
     const s = startScenario({ fresh: true, exportOnly: true });
     await finishFirstTurn(s);
     s.sendMessage('om_turn_2', 'opaque paste\t\nsecond line\nthird line\nfourth line');

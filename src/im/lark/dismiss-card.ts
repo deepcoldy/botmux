@@ -107,13 +107,23 @@ function safetyLine(safety: WorktreeSafetyStatus, loc: Locale): string {
 /** 私聊回执（被解散的群收不到）：列出 worktree 与安全检查，按钮只带清理任务 id。 */
 export function buildDismissReceiptCard(args: {
   offers: readonly WorktreeCleanupOffer[];
+  closedSessionCount: number;
   invokerOpenId: string;
   ordinaryGroup?: boolean;
   loc: Locale;
 }): string {
-  const { loc, offers } = args;
+  const { loc, offers, closedSessionCount } = args;
   const ready = offers.filter((o): o is Extract<WorktreeCleanupOffer, { status: 'ready' }> => o.status === 'ready');
-  const elements: unknown[] = [{ tag: 'markdown', content: t('cmd.dismiss.receipt_body', undefined, loc) }];
+  const body = closedSessionCount > 0
+    ? t('cmd.dismiss.receipt_body_sessions', { count: String(closedSessionCount) }, loc)
+    : t('cmd.dismiss.receipt_body', undefined, loc);
+  // The one-click cleanup button is rendered only for `ready` offers below.
+  // The action hint must make that promise only when at least one offer is
+  // cleanable; busy/unchecked offers are still listed with their own reasons.
+  const content = ready.length > 0
+    ? `${body} ${t('cmd.dismiss.receipt_worktrees_kept', undefined, loc)}`
+    : body;
+  const elements: unknown[] = [{ tag: 'markdown', content }];
   if (offers.length > 0) {
     const lines = offers.map(o => o.status === 'ready'
       ? `\`${o.dir}\`\n${safetyLine(o.safety, loc)}`

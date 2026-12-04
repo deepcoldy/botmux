@@ -125,7 +125,7 @@ const turnDuration: Row = { type: 'system', subtype: 'turn_duration', uuid: 'd1'
  *  - [answer, duration] is the positive control: a normally finished turn whose
  *    terminal must carry NO boundary label.
  */
-function startWorker(opts: { beforePrompt: Row[] }) {
+function startWorker(opts: { beforePrompt: Row[]; apiOnly?: boolean }) {
   root = mkdtempSync(join(tmpdir(), 'botmux-unobserved-boundary-'));
   const workDir = join(root, 'work');
   const dataDir = join(root, 'data');
@@ -168,6 +168,7 @@ process.stdin.on('data', chunk => {
   // Fixed sid prefix plus UUID: the launch/stop unit name must not collide with
   // another concurrent run of this file on the same host.
   const sid = `sid-unobserved-boundary-${randomUUID()}`;
+  const chatId = opts.apiOnly ? 'http_async_fixture' : 'oc_test';
   child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
     env: {
@@ -180,11 +181,12 @@ process.stdin.on('data', chunk => {
   child.stdout?.on('data', chunk => logs.push(chunk.toString()));
   child.stderr?.on('data', chunk => logs.push(chunk.toString()));
   child.send({
-    type: 'init', sessionId: sid, chatId: 'oc_test', rootMessageId: 'om_root',
+    type: 'init', sessionId: sid, chatId, rootMessageId: 'om_root',
     workingDir: workDir, cliId: 'claude-code', cliPathOverride: fakeClaude, cliSessionId,
     backendType: 'pty', prompt: '', resume: true, larkAppId: 'app_test', larkAppSecret: 'test-only', locale: 'zh',
+    ...(opts.apiOnly ? { apiOnly: true, replyDelivery: 'transcript' } : {}),
   } satisfies DaemonToWorker);
-  return { sid, transcript, messages, logs };
+  return { sid, chatId, transcript, messages, logs };
 }
 
 /** Send one Lark turn, wait for the idle edge that follows it, then return the
@@ -370,10 +372,12 @@ process.stdin.on('data', chunk => {
   return { sid, transcript, messages, logs, markerPath: join(dataDir, 'turn-sends', `${sid}.jsonl`) };
 }
 
-describe('claude bridge terminal at a screen-idle boundary without transcript terminal (real worker)', () => {
-  it('labels the no-terminal pop boundary_unobserved and emits no final_output', async () => {
-    const w = startWorker({ beforePrompt: [] });
-    const turnId = 'om_unobserved';
+describe('Claude transcript without a captured answer (real worker)', () => {
+  it.each([
+    { name: 'screen-idle fallback without a native terminal', beforePrompt: [], apiOnly: false, turnId: 'om_unobserved' },
+    { name: 'API-only HTTP turn with a native duration record', beforePrompt: [turnDuration], apiOnly: true, turnId: 'trg_bodyless' },
+  ])('durably fails on $name', async ({ beforePrompt, apiOnly, turnId }) => {
+    const w = startWorker({ beforePrompt, apiOnly });
     const messages = await runTurn(w, turnId);
 
     const terminals = terminalsOf(messages, turnId);
@@ -396,10 +400,10 @@ describe('claude bridge terminal at a screen-idle boundary without transcript te
     Object.assign(worker, { killed: false, send: vi.fn(), kill: vi.fn(), pid: 99999, stdout: new EventEmitter(), stderr: new EventEmitter() });
     const ds = {
       session: {
-        sessionId: w.sid, rootMessageId: 'om_root', chatId: 'oc_test', title: 'fixture', status: 'active',
+        sessionId: w.sid, rootMessageId: 'om_root', chatId: w.chatId, title: 'fixture', status: 'active',
         createdAt: Date.now(), updatedAt: Date.now(), pid: null, chatType: 'group', cliId: 'claude-code',
       },
-      worker, workerPort: 0, workerToken: 'tok', larkAppId: 'app_test', chatId: 'oc_test', chatType: 'group',
+      worker, workerPort: 0, workerToken: 'tok', larkAppId: 'app_test', chatId: w.chatId, chatType: 'group',
       spawnedAt: Date.now(), cliVersion: '1', lastMessageAt: Date.now(), hasHistory: false, currentTurnId: turnId,
       asyncTriggerResults: new Map([[turnId, { status: 'pending', createdAt: Date.now() }]]),
       latestAsyncTriggerId: turnId,

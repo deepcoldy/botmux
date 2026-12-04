@@ -16,6 +16,12 @@ import { advertisedBotAdminUnions, advertisedDispatchAdminUnions } from './feder
 /** A federated deployment is considered stale (likely offline) if it hasn't
  *  synced within this window — its bots are flagged so the UI can de-emphasize them. */
 export const FEDERATION_STALE_MS = 5 * 60 * 1000;
+/**
+ * 同主人跨机 Bot 互信可接受的名单年龄。daemon 每 60 秒刷新一次；hub 一时连不上（超时、断网、5xx）时
+ * 沿用最后一份验证过的名单，宽限到这个时长，免得一次抖动就把同主人的 Bot 当成陌生 Bot 弹授权卡。
+ * hub 明确拒绝（4xx、名单无效、身份不符）时立即作废，不走宽限。
+ */
+export const FEDERATION_TRUST_ROSTER_GRACE_MS = 10 * 60_000;
 
 export interface AggregatedRosterBot {
   larkAppId: string;

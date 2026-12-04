@@ -8,6 +8,7 @@ export interface GroupMatrixChat {
 export interface GroupsMatrix {
   chats: GroupMatrixChat[];
   bots: unknown[];
+  unavailableBotIds?: string[];
 }
 
 export interface GroupPresentation {

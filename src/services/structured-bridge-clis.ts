@@ -43,6 +43,10 @@ export const STRUCTURED_BRIDGE_ALWAYS_CLI_IDS = [
   // and stays OUT of the lifecycle-blocking list.
   'doubao',
   'nca',
+  // CodeBuddy Code: user / final records in its session JSONL; a turn ends on
+  // `turn-metrics` or an incomplete assistant record. No complete terminal
+  // contract for every abort shape, so it stays out of the lifecycle-blocking list.
+  'codebuddy',
 ] as const satisfies readonly CliId[];
 
 /** Adopt must forward pid/cwd/cliSessionId for these (CLIs whose worker

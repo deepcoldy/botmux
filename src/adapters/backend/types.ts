@@ -452,6 +452,18 @@ export interface SessionBackend {
    * Returns plain text; rejects or returns empty when the viewport is unknown. */
   captureViewportAsync?(): Promise<string>;
   /**
+   * Fresh, bounded read of the pane's RECENT text (the last `lines` rows of
+   * scrollback plus the visible viewport) for diagnostic surfaces. One native
+   * async read constrained by timeout + maxBuffer — never a full-history
+   * dump and never blocking the Worker event loop. The returned row array is
+   * already sanitized (control sequences stripped, secrets/env values
+   * masked) by `sanitizeObserveTerminalTail`; sanitizing happens before the
+   * line window is applied. `undefined` means no readable tail right now
+   * (backend exited, native read failed, or empty output) — the method never
+   * throws. Only backends with an authoritative multiplexer read implement it.
+   */
+  captureRecentText?(lines: number, env?: NodeJS.ProcessEnv): Promise<string[] | undefined>;
+  /**
    * Plain current viewport plus the real terminal cursor. Adopt-mode input
    * guards use this to detect an unsubmitted local composer draft before a
    * remote message is written into the same TUI.

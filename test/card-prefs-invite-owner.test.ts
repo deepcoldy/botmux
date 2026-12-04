@@ -5,7 +5,7 @@
  *
  * Run: bunx vitest run test/card-prefs-invite-owner.test.ts
  */
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -20,28 +20,31 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as botConfigStore from '../src/services/bot-config-store.js';
+import * as store from '../src/services/card-prefs-store.js';
+import * as pinStreamingCardChange from '../src/services/pin-streaming-card-change.js';
+
 async function freshModules() {
-  vi.resetModules();
-  vi.doUnmock('../src/services/config-store.js');
-  const registry = await import('../src/bot-registry.js');
-  const botConfigStore = await import('../src/services/bot-config-store.js');
-  const store = await import('../src/services/card-prefs-store.js');
-  const pinStreamingCardChange = await import('../src/services/pin-streaming-card-change.js');
+  registry.__testOnly_resetBotRegistry();
   return { registry, botConfigStore, store, pinStreamingCardChange };
 }
 
 describe('card-prefs store — autoInviteOwnerOnGroupAdd', () => {
+  let dir: string;
   let configPath: string;
 
   beforeEach(() => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-cardprefs-inviteowner-'));
+    registry.__testOnly_resetBotRegistry();
+    dir = mkdtempSync(join(tmpdir(), 'botmux-cardprefs-inviteowner-'));
     configPath = join(dir, 'bots.json');
-    process.env.BOTS_CONFIG = configPath;
+    vi.stubEnv('BOTS_CONFIG', configPath);
   });
 
   afterEach(() => {
-    delete process.env.BOTS_CONFIG;
-    vi.doUnmock('../src/services/config-store.js');
+    registry.__testOnly_resetBotRegistry();
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   function writeConfig(entry: Record<string, unknown> = {}) {
