@@ -1705,6 +1705,29 @@ describe('Post message parsing', () => {
     expect(steerDirectiveMentionNames([{ name: '   ' }], null)).toEqual([]);
   });
 
+  it('steerDirectiveMentionNames covers every post locale and interactive card at nodes', () => {
+    const atNode = { tag: 'at', user_id: 'ou_target', user_name: 'Claude Code' };
+    const steerNode = { tag: 'text', text: ' @steer fix it' };
+    // Non zh_cn/en_us post wrappers use the same renderer view.
+    const jaPost = { content: JSON.stringify({ ja_jp: { title: '', content: [[atNode, steerNode]] } }) };
+    expect(steerDirectiveMentionNames(undefined, jaPost)).toContain('Claude Code');
+    const koPost = { content: JSON.stringify({ ko_kr: { content: [[atNode, steerNode]] } }) };
+    expect(steerDirectiveMentionNames(undefined, koPost)).toContain('Claude Code');
+    // Interactive card Format A (simplified elements as paragraph arrays).
+    const simplifiedCard = { content: JSON.stringify({ title: '', elements: [[atNode, steerNode]] }) };
+    expect(steerDirectiveMentionNames(undefined, simplifiedCard)).toContain('Claude Code');
+    // v2 card nests elements under body.
+    const v2Card = { content: JSON.stringify({ schema: '2.0', body: { elements: [[atNode, steerNode]] } }) };
+    expect(steerDirectiveMentionNames(undefined, v2Card)).toContain('Claude Code');
+    // Structured at nodes nested inside v2 component trees are still walked.
+    const nestedCard = {
+      content: JSON.stringify({ schema: '2.0', body: { elements: [
+        { tag: 'column_set', columns: [{ elements: [{ tag: 'markdown', content: 'x' }, atNode] }] },
+      ] } }),
+    };
+    expect(steerDirectiveMentionNames(undefined, nestedCard)).toContain('Claude Code');
+  });
+
   it.each([
     { name: 'URL label', node: { text: 'https://example.com/mr/123', href: 'https://example.com/mr/123' }, expected: 'https://example.com/mr/123' },
     { name: 'missing label', node: { href: 'https://example.com/mr/123' }, expected: 'https://example.com/mr/123' },

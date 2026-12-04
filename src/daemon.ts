@@ -30659,6 +30659,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
         senderResolved: true,
         sender: newTopicSender,
         postParticipantMentions: newTopicPostAt,
+        botSteerRequested: botSteerDirective.requested,
       });
     }
     return;
@@ -32114,6 +32115,11 @@ interface PreparedThreadReply {
    *  and a "seed post @OtherBot + follow-up @self only" turn fails open. Pre-
    *  extracted (not raw messages) so this never re-depends on ctx.forwardSeedData. */
   postParticipantMentions?: LarkMention[];
+  /** The `@steer` directive was already consumed and authenticated by an earlier
+   *  routing pass (the new-topic first pass or a prior prepared reroute) whose
+   *  `parsed.content` was already stripped. The thread entry must honor this
+   *  fact instead of re-parsing the stripped body and losing the steer. */
+  botSteerRequested?: boolean;
 }
 
 function activePrincipalLaneSessionById(
@@ -32664,6 +32670,11 @@ async function handleThreadReplyAdmittedInner(
     ? parseBotSteerDirective(parsed.content, steerDirectiveMentionNames(parsed.mentions, data.message))
     : { requested: false, content: parsed.content };
   if (botSteerDirective.requested) parsed.content = botSteerDirective.content;
+  // A prepared reroute (registration-race handoff) may arrive with the directive
+  // already consumed and `parsed.content` stripped by the first pass; carry that
+  // authenticated fact so the downstream steer gates do not re-parse the stripped
+  // body and drop `botSteerRequested` (R4 blocker 3).
+  const botSteerRequested = botSteerDirective.requested || prepared?.botSteerRequested === true;
   // `@session resume|fresh` (botmux dispatch --into … --session-mode): a peer
   // bot's explicit choice for a topic whose session may have been closed.
   // Transport-only like @steer; a human's text is left as written.
@@ -33255,7 +33266,7 @@ async function handleThreadReplyAdmittedInner(
     steerTrustedCaller = durablePrimaryActiveTurnSteerCaller(
       dsPre,
       threadTrustedCaller,
-      { explicitBotSteer: botSteerDirective.requested, turnId: parsed.messageId },
+      { explicitBotSteer: botSteerRequested, turnId: parsed.messageId },
     );
     durablePrimaryActiveTurnSteer = !!steerTrustedCaller
       && !dsPre.adoptedFrom
@@ -33709,7 +33720,7 @@ async function handleThreadReplyAdmittedInner(
     adopted: !!ds?.adoptedFrom,
     isForeignBot,
     isBotSenderType,
-    explicitBotSteer: botSteerDirective.requested,
+    explicitBotSteer: botSteerRequested,
     substituteTrigger: !!substituteTrigger,
     controlRewrite: !!threadGrill || !!ctx.completionProposalContinuation,
     messageListener: !!ctx.messageListener,
@@ -34232,6 +34243,7 @@ async function handleThreadReplyAdmittedInner(
           senderResolved: true,
           sender: autoCreateSender,
           postParticipantMentions: autoCreatePostAt,
+          botSteerRequested,
         });
       }
       return;
@@ -34624,7 +34636,7 @@ async function handleThreadReplyAdmittedInner(
           // Bot→bot input waits for the running turn unless it opened with
           // `@steer`; a human's message keeps the CLI's busy-input behavior.
           ...(isForeignBot ? { foreignBotSender: true as const } : {}),
-          ...(botSteerDirective.requested ? { botSteerRequested: true as const } : {}),
+          ...(botSteerRequested ? { botSteerRequested: true as const } : {}),
           // Design §5.5: a main-topic handoff lands in this bot's ordinary
           // session there, which may be busy with someone else's turn. It
           // must start as a turn of its own (its node deadline counts from

@@ -2270,6 +2270,77 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(steered.content).not.toContain('@steer');
     expect(steered.content).toContain('@Claude Code');
   });
+
+  it('recognizes same-line @steer in non-zh post locales and interactive cards', async () => {
+    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
+    const rawReply = async (id: string, messageType: string, payload: unknown) => {
+      await modules.daemon.__testOnly_handleThreadReply({
+        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: messageType,
+          content: JSON.stringify(payload), create_time: String(Date.now()) },
+      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+        anchor: chatId, replyRootId: id, larkAppId: appId });
+      return vi.mocked(ds.worker!.send).mock.calls
+        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+    };
+    const atNode = { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' };
+    const steerNode = { tag: 'text', text: ' @steer fix the locale and card shapes' };
+
+    const ja = await rawReply('om_ja_steer', 'post', { ja_jp: { title: '', content: [[atNode, steerNode]] } });
+    expect(ja).toBeDefined();
+    expect(ja).not.toHaveProperty('queueAfterActiveTurn');
+    expect(ja).not.toHaveProperty('foreignBotInput');
+    expect(ja.content).toContain('fix the locale and card shapes');
+    expect(ja.content).not.toContain('@steer');
+
+    const cardA = await rawReply('om_card_a_steer', 'interactive', { title: '', elements: [[atNode, steerNode]] });
+    expect(cardA).toBeDefined();
+    expect(cardA).not.toHaveProperty('queueAfterActiveTurn');
+    expect(cardA.content).toContain('fix the locale and card shapes');
+    expect(cardA.content).not.toContain('@steer');
+
+    const cardV2 = await rawReply('om_card_v2_steer', 'interactive',
+      { schema: '2.0', body: { elements: [[atNode, steerNode]] } });
+    expect(cardV2).toBeDefined();
+    expect(cardV2).not.toHaveProperty('queueAfterActiveTurn');
+    expect(cardV2.content).toContain('fix the locale and card shapes');
+    expect(cardV2.content).not.toContain('@steer');
+  });
+
+  it('carries the consumed @steer through the new-topic registration-race reroute', async () => {
+    // New-topic first pass consumes @steer and strips parsed.content; when the
+    // CAS loses to the canonical owner, the prepared reply re-enters the thread
+    // handler. The steer fact must survive that handoff (R4 blocker 3).
+    const { daemon, registry, types } = modules;
+    const appId = 'app_bot_queue_race_steer';
+    const chatId = 'oc_bot_queue_race_steer';
+    const key = types.sessionKey(chatId, appId);
+    mocks.forkWorker.mockImplementation((ds: any) => { ds.worker = { killed: false, send: vi.fn() }; });
+    registry.registerBot({ larkAppId: appId, larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: ['ou_owner', 'ou_peer_bot'], autoStartOnGroupJoin: true,
+      autoStartOnGroupJoinPrompt: 'Investigate the shared incident',
+      defaultWorkingDir: tempDir('bot-queue-race-steer'), regularGroupReplyMode: 'shared' });
+    await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
+    const winner = daemon.__testOnly_activeSessions.get(key)!;
+    const winnerSend = vi.mocked(winner.worker!.send);
+    winnerSend.mockClear();
+
+    const id = 'om_race_steer';
+    await daemon.__testOnly_handleNewTopic({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
+        content: JSON.stringify({ text: '@TargetBot @steer fix it' }), create_time: String(Date.now()) },
+    }, { chatId, messageId: id, chatType: 'group', scope: 'chat', anchor: chatId,
+      replyRootId: id, larkAppId: appId } as any);
+
+    const routed = winnerSend.mock.calls.map(c => c[0] as any)
+      .find(m => m.type === 'message' && m.turnId === id);
+    expect(routed).toBeDefined();
+    expect(routed).not.toHaveProperty('queueAfterActiveTurn');
+    expect(routed).not.toHaveProperty('foreignBotInput');
+    expect(routed.content).toContain('fix it');
+    expect(routed.content).not.toContain('@steer');
+  });
 });
 
 describe('confirmation delivery failure', () => {
