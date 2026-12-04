@@ -1,5 +1,8 @@
 import { cliModelSupportsReasoningEffort } from './codex-reasoning-effort.js';
+import { validateCodexServiceTier } from './codex-service-tier-catalog.js';
 import { groupModelSettings } from '../core/group-default-models.js';
+import { botOneShotEnv } from '../core/session-env-resolve.js';
+import { checkCliAvailability } from '../setup/cli-availability.js';
 import { AsyncSerialQueue } from '../utils/async-serial-queue.js';
 import { getBot, type BotConfig } from '../bot-registry.js';
 import { normalizeGroupDefaultModels, parseGroupDefaultModels } from '../core/group-default-models.js';
@@ -13,6 +16,25 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
   const models = parseGroupDefaultModels(raw);
   return configWrites.run(async () => {
     const bot = getBot(appId);
+    const nextCodex = groupModelSettings(models.codex);
+    const prevCodex = groupModelSettings(bot.config.groupDefaultModels?.[chatId]?.codex);
+    const codexTierChanged = nextCodex.model !== prevCodex.model || nextCodex.serviceTier !== prevCodex.serviceTier;
+    if (codexTierChanged && nextCodex.serviceTier && nextCodex.serviceTier !== 'default') {
+      const effectiveModel = nextCodex.model ?? (bot.config.cliId === 'codex' ? bot.config.model : undefined);
+      const cliPath = bot.config.cliRuntime?.executable
+        ?? (bot.config.cliRuntime ? undefined : bot.config.cliPathOverride);
+      const availability = checkCliAvailability({ cliId: 'codex', cliPathOverride: cliPath });
+      const tierCheck = await validateCodexServiceTier({
+        cliBin: availability.resolvedPath ?? availability.command ?? '',
+        env: botOneShotEnv(process.env, bot.config),
+        model: effectiveModel,
+        serviceTier: nextCodex.serviceTier,
+        wrapperCli: bot.config.wrapperCli,
+      });
+      if (!tierCheck.ok) {
+        return { ok: false as const, reason: `service_tier_${tierCheck.error}` };
+      }
+    }
     const result = await rmwBotEntry<
       ReturnType<typeof normalizeGroupDefaultModels>
       | 'model_not_in_custom_picker'
@@ -29,7 +51,9 @@ export async function setGroupDefaultModels(appId: string, chatId: string, raw: 
       for (const [cli, value] of Object.entries(models)) {
         const setting = groupModelSettings(value);
         const prev = groupModelSettings((existingChat as Record<string, unknown>)[cli] as Parameters<typeof groupModelSettings>[0]);
-        const unchanged = prev.model === setting.model && prev.reasoningEffort === setting.reasoningEffort;
+        const unchanged = prev.model === setting.model
+          && prev.reasoningEffort === setting.reasoningEffort
+          && prev.serviceTier === setting.serviceTier;
         if (unchanged) continue;
         // 推理强度预检只针对实际变更条目；回退模型用锁内 fresh entry 的
         // cliId/model（不再用锁外 bot.config 快照）。

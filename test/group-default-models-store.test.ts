@@ -239,3 +239,41 @@ it('R26: 未变更条目的推理强度预检不阻断无关 CLI 更新（effort
   expect(r2).toEqual({ ok: false, reason: 'unsupported_reasoning_effort' });
   expect(readFileSync(customConfig, 'utf8')).toBe(diskBeforeReject);
 });
+
+it('persists Codex group serviceTier default and validates non-default tiers against catalog', async () => {
+  const customConfig = join(dir, 'bots-tier.json');
+  writeFileSync(customConfig, JSON.stringify([
+    { larkAppId: 'app-tier', larkAppSecret: 'test-secret', cliId: 'codex', model: 'gpt-6.2-astra', serviceTier: 'priority' },
+  ]));
+  vi.stubEnv('BOTS_CONFIG', customConfig);
+  registry.__testOnly_resetBotRegistry();
+  registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
+
+  const resDefault = await setGroupDefaultModels('app-tier', 'oc_tier', {
+    codex: { model: 'gpt-6.2-astra', reasoningEffort: 'low', serviceTier: 'default' },
+  });
+  expect(resDefault).toEqual({
+    ok: true,
+    models: { codex: { model: 'gpt-6.2-astra', reasoningEffort: 'low', serviceTier: 'default' } },
+  });
+  expect(JSON.parse(readFileSync(customConfig, 'utf8'))[0].groupDefaultModels.oc_tier.codex)
+    .toEqual({ model: 'gpt-6.2-astra', reasoningEffort: 'low', serviceTier: 'default' });
+
+  const tierCatalog = await import('../src/services/codex-service-tier-catalog.js');
+  const spy = vi.spyOn(tierCatalog, 'validateCodexServiceTier');
+  try {
+    spy.mockResolvedValueOnce({ ok: false, error: 'not_supported_by_model' });
+    const rejected = await setGroupDefaultModels('app-tier', 'oc_tier', {
+      codex: { model: 'gpt-6.2-astra', serviceTier: 'ultrafast' },
+    });
+    expect(rejected).toEqual({ ok: false, reason: 'service_tier_not_supported_by_model' });
+
+    spy.mockResolvedValueOnce({ ok: true });
+    const accepted = await setGroupDefaultModels('app-tier', 'oc_tier', {
+      codex: { model: 'gpt-6.2-astra', serviceTier: 'priority' },
+    });
+    expect(accepted).toEqual({ ok: true, models: { codex: { model: 'gpt-6.2-astra', serviceTier: 'priority' } } });
+  } finally {
+    spy.mockRestore();
+  }
+});

@@ -4605,6 +4605,20 @@ it('deeply snapshots group model and effort without changing runtime identity', 
   expect(getSession(session.sessionId)?.groupDefaultModels?.codex).toEqual({model:'gpt-5.6-sol',reasoningEffort:'ultra'});
 });
 
+it('snapshots group Codex serviceTier ahead of bot serviceTier for topic sessions only', () => {
+  const appId = 'cli_group_tier_snapshot';
+  registerCodexInstanceBot({ larkAppId: appId, cliId: 'codex', serviceTier: 'priority' } as any);
+  init(appId, { groupDefaultModels: chatId => chatId === 'oc_std' ? { codex: { model: 'gpt-6.2-astra', serviceTier: 'default' } } : undefined });
+  const topic = createSession('oc_std', 'root-topic', 'topic', 'group');
+  expect(topic.serviceTier).toBe('default');
+  const flat = createSession('oc_std', 'root-chat', 'chat', 'group', 'chat');
+  expect(flat.serviceTier).toBe('priority');
+  const dm = createSession('oc_std', 'root-dm', 'dm', 'p2p');
+  expect(dm.serviceTier).toBe('priority');
+  const other = createSession('oc_other', 'root-other', 'other', 'group');
+  expect(other.serviceTier).toBe('priority');
+});
+
 
 describe('session prompt injection snapshot', () => {
   it('preserves a frozen mode when a whole-row writer holds a stale snapshot', () => {

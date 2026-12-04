@@ -11544,13 +11544,19 @@ ipcRoute('PUT', '/api/group-default-models/:chatId', requireBoundBot(async (req,
   try { models = parseGroupDefaultModels(await readJsonBody(req)); }
   catch (e) { return jsonRes(res, 400, { ok: false, error: e instanceof Error ? e.message : 'bad_json' }); }
   const result = await setGroupDefaultModels(cachedLarkAppId, p.chatId, models);
-  return jsonRes(res, result.ok ? 200 : result.reason === 'unsupported_reasoning_effort' ? 400 : 500, result);
+  const badRequest = !result.ok && (
+    result.reason === 'unsupported_reasoning_effort'
+    || result.reason === 'model_not_in_custom_picker'
+    || result.reason === 'config_selection_changed'
+    || result.reason?.startsWith('service_tier_') === true
+  );
+  return jsonRes(res, result.ok ? 200 : badRequest ? 400 : 500, result);
 }, NOT_BOUND_BODY.okFalse));
 
 ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
   try {
     const chats = await groupsStore.listChats(cachedLarkAppId);
-    let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string } = {};
+    let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string; agentServiceTier?: string } = {};
     let groupDefaultModels: Record<string, import('./group-default-models.js').GroupDefaultModels> = {};
     let groupSerialInput: Record<string, boolean> = {};
     let groupIdleClose: Record<string, GroupIdleCloseSettings> = {};
@@ -11562,7 +11568,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
     try {
       const botState = getBot(cachedLarkAppId);
       const botConfig = botState.config;
-      agentDefaults = { agentCliId: botConfig.cliId, agentModel: botConfig.model, agentReasoningEffort: botConfig.reasoningEffort };
+      agentDefaults = { agentCliId: botConfig.cliId, agentModel: botConfig.model, agentReasoningEffort: botConfig.reasoningEffort, agentServiceTier: botConfig.serviceTier };
       groupDefaultModels = botConfig.groupDefaultModels ?? {};
       groupSerialInput = botConfig.groupSerialInput ?? {};
       groupIdleClose = botConfig.groupIdleClose ?? {};

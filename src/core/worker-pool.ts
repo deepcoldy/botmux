@@ -5469,11 +5469,21 @@ export function resetSessionCodexModelSelection(ds: DaemonSession): boolean {
 
 function sessionServiceTier(ds: DaemonSession, cliId: CliId): CodexServiceTier | undefined {
   const tier = ds.session.serviceTier;
-  if (tier === undefined || tier === 'inherit') return undefined;
-  if (isCodexServiceTierCliId(cliId)) return tier;
-  // 有意清除必须落盘 inherit，避免持久层当作陈旧写入复活。
-  ds.session.serviceTier = 'inherit';
-  sessionStore.updateSession(ds.session);
+  if (tier === 'inherit') return undefined;
+  if (tier !== undefined) {
+    if (isCodexServiceTierCliId(cliId)) return tier;
+    // 有意清除必须落盘 inherit，避免持久层当作陈旧写入复活。
+    ds.session.serviceTier = 'inherit';
+    sessionStore.updateSession(ds.session);
+    return undefined;
+  }
+  if (!isCodexServiceTierCliId(cliId)) return undefined;
+  const groupTier = resolveSessionGroupSettings(ds, cliId).serviceTier;
+  if (groupTier) {
+    ds.session.serviceTier = groupTier;
+    sessionStore.updateSession(ds.session);
+    return groupTier;
+  }
   return undefined;
 }
 

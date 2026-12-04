@@ -948,11 +948,21 @@ describe('sessionAgentConfig — group defaults', () => {
   });
 
   it('ignores captured group settings when session becomes chat scope', () => {
-    const ds = topic();
+    const ds = topic({ groupDefaultModels: { codex: { model: 'gpt-5.6-sol', reasoningEffort: 'ultra', serviceTier: 'default' } } });
     ds.session.scope = 'chat';
     const cfg = sessionAgentConfig(ds, bot);
     expect(cfg.model).toBe('gpt-5.5');
     expect(cfg.reasoningEffort).toBe('medium');
+    expect(cfg.serviceTier).toBeUndefined();
+  });
+
+  it('applies group serviceTier when session serviceTier is unset and preserves explicit session tier', () => {
+    const ds = topic({ groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
+    expect(sessionAgentConfig(ds, bot).serviceTier).toBe('default');
+    expect(ds.session.serviceTier).toBe('default');
+
+    const explicit = topic({ serviceTier: 'priority', groupDefaultModels: { codex: { model: 'gpt-5.6-sol', serviceTier: 'default' } } });
+    expect(sessionAgentConfig(explicit, bot).serviceTier).toBe('priority');
   });
 });
 
