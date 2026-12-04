@@ -71,15 +71,16 @@ export function parseSlashCommandInvocation(
   // Explicit payload commands keep their entire body, including examples.
   const spec = commandSpec(cmd);
   const cliPayload = !!spec?.cliId && commandCliIdMatches(spec.cliId, cliId) && spec.multiline === true
-    && /^\/effort\s+(?:low|medium|high|xhigh|max|ultra)(?:\s|$)/i.test(trimmed);
+    && (spec.name !== '/effort' || /^\/effort\s+(?:low|medium|high|xhigh|max|ultra)(?:\s|$)/i.test(trimmed));
   // Antigravity sends the entire side question to a separate native
   // conversation. Splitting later lines into a cascade would send that part
   // of the question into the main conversation instead.
   const antigravityBtw = cliId === 'antigravity' && cmd === '/btw';
   const literalBody = antigravityBtw || (spec?.literalBody === true && (!spec.cliId || cliPayload));
   // Treat angle-bracket placeholders as documentation, not an invocation.
-  const invocationPrefix = cliPayload ? firstLine.split(/\s+/).slice(0, 2).join(' ') : firstLine;
-  if ((!literalBody || cliPayload) && /<[^>\r\n]+>/.test(invocationPrefix)) return null;
+  const effortPayload = cliPayload && spec?.name === '/effort';
+  const invocationPrefix = effortPayload ? firstLine.split(/\s+/).slice(0, 2).join(' ') : firstLine;
+  if ((!literalBody || effortPayload) && /<[^>\r\n]+>/.test(invocationPrefix)) return null;
 
   const restNonBlank = lines.slice(1).map(l => l.trim()).filter(Boolean);
   if (restNonBlank.length > 0) {
