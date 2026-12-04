@@ -1,16 +1,21 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
+import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
+import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { cursorBridgeSpec } from '../src/adapters/cli/cursor.js';
+import { appendCursorInputMarker, createCursorInputMarker, cursorBridgeSpec } from '../src/adapters/cli/cursor.js';
 import {
   baselineCursorTranscript,
   drainCursorTranscript,
   cursorChatIdFromStoreDbPath,
+  findCursorChatIdByPid,
   findCursorTranscriptByChatId,
+  findCursorTranscriptByPid,
+  unwrapCursorUserInput,
 } from '../src/services/cursor-transcript.js';
+import { readCursorInputMarker } from '../src/services/codex-transcript.js';
 import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
 import { CodexBridgeQueue, CURSOR_BUSY_REFRESH_MAX_MS, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -93,6 +98,71 @@ describe('findCursorTranscriptByChatId', () => {
 
   it('returns undefined when the projects root is missing', () => {
     expect(findCursorTranscriptByChatId('x', join(dir, 'nope'))).toBeUndefined();
+  });
+});
+
+describe('findCursorChatIdByPid', () => {
+  const chatA = 'c8c78608-0eef-4930-8007-c41ba71ba05d';
+  const chatB = '331a727b-acab-4f8d-8f92-c5b925241747';
+
+  function storePath(project: string, chatId: string): string {
+    return join(dir, '.cursor', 'chats', project, chatId, 'store.db');
+  }
+
+  function withOpenFiles<T>(files: string[], probe: () => T): T {
+    const fds: number[] = [];
+    try {
+      for (const file of files) {
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, '');
+        fds.push(openSync(file, 'r'));
+      }
+      return probe();
+    } finally {
+      for (const fd of fds) closeSync(fd);
+    }
+  }
+
+  function probeOpenFiles(...files: string[]): string | undefined {
+    return withOpenFiles(files, () => findCursorChatIdByPid(process.pid));
+  }
+
+  it('counts a database and its SQLite sidecars as one store', () => {
+    const store = storePath('project', chatA);
+    expect(probeOpenFiles(store, `${store}-wal`, `${store}-shm`)).toBe(chatA);
+    expect(probeOpenFiles(`${store}-wal`)).toBe(chatA);
+  });
+
+  it('leaves two different open chats unresolved in either descriptor order', () => {
+    const first = storePath('first-project', chatA);
+    const second = `${storePath('second-project', chatB)}-shm`;
+    expect(probeOpenFiles(first, second)).toBeUndefined();
+    expect(probeOpenFiles(second, first)).toBeUndefined();
+  });
+
+  it('leaves two open stores with the same chat ID unresolved', () => {
+    expect(probeOpenFiles(storePath('first-project', chatA), storePath('second-project', chatA))).toBeUndefined();
+  });
+
+  it('preserves the unknown result if there is no matching descriptor', () => {
+    expect(probeOpenFiles(path)).toBeUndefined();
+    expect(findCursorChatIdByPid(0)).toBeUndefined();
+  });
+
+  it('only resolves a transcript for the single open store even when other transcripts exist', () => {
+    const projectsRoot = join(dir, 'projects');
+    const firstStore = storePath('first-project', chatA);
+    const secondStore = storePath('second-project', chatB);
+    const firstTranscript = join(projectsRoot, 'first-project', 'agent-transcripts', chatA, `${chatA}.jsonl`);
+    const secondTranscript = join(projectsRoot, 'second-project', 'agent-transcripts', chatB, `${chatB}.jsonl`);
+    for (const transcript of [firstTranscript, secondTranscript]) {
+      mkdirSync(dirname(transcript), { recursive: true });
+      writeFileSync(transcript, '');
+    }
+    const locate = () => findCursorTranscriptByPid(process.pid, projectsRoot);
+    expect(withOpenFiles([firstStore], locate)).toEqual({ path: firstTranscript, chatId: chatA });
+    expect(withOpenFiles([firstStore, secondStore], locate)).toBeUndefined();
+    expect(locate()).toBeUndefined();
   });
 });
 
@@ -179,6 +249,230 @@ describe('drainCursorTranscript', () => {
     const r = drainCursorTranscript(path, 0);
     expect(r.events).toHaveLength(1);
     expect(r.events[0].text).toBe('Hi, received.');
+  });
+
+  it('strips Gemini/Cursor reasoning summaries appended after BOTMUX_NOTHING_TO_SEND so silence still suppresses', () => {
+    const leakedFinals = [
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Delivering Final Adaptation**',
+        '',
+        'My latest progress has successfully delivered the final poster.',
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Examining Sent Lark Card**',
+        '',
+        "I'm reviewing the footer of a Sent Lark card.",
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Processing Intentual Kills**',
+        '',
+        "I'm reflecting on the recent intentional termination of a background process.",
+      ].join('\n'),
+      [
+        'BOTMUX_NOTHING_TO_SEND',
+        '',
+        '**Discovered Key Insight**',
+        '',
+        "I've unearthed a significant detail in the transcript.",
+      ].join('\r\n'),
+      [
+        'BOTMUX_NO_REPLY',
+        '',
+        '**Final Check**',
+        '',
+        'My latest progress is complete.',
+      ].join('\n'),
+    ];
+    for (const raw of leakedFinals) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
+  it('strips reasoning summary joined across 2 or 3 text blocks after BOTMUX_NOTHING_TO_SEND', () => {
+    const multiBlockCases = [
+      [
+        { type: 'text', text: 'BOTMUX_NOTHING_TO_SEND' },
+        { type: 'text', text: '**Delivering Final Adaptation**\n\nMy latest progress has delivered the summary.' },
+      ],
+      [
+        { type: 'text', text: 'BOTMUX_NOTHING_TO_SEND' },
+        { type: 'text', text: '**Final Check**' },
+        { type: 'text', text: 'My latest progress is complete.' },
+      ],
+    ];
+    for (const content of multiBlockCases) {
+      writeFileSync(path, line({ role: 'assistant', message: { content } }));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(true);
+    }
+  });
+
+  it('keeps sentinel-prefixed real delivery/status answers visible in non-adopt and adopt post text', () => {
+    // R2/R3 review findings: a genuine delivery or status report that happens
+    // to use a Title Case bold heading plus first-person outcome / ongoing
+    // prose must not be classified as the Cursor/Gemini reasoning mirror and
+    // silenced. Covers perfect-tense delivery verbs, confirmed/checked
+    // synonyms, and present-continuous execution prose.
+    const texts = [
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
+      // R4 review (6137329690): generic task-status / next-step / key-finding
+      // headings are ordinary replies and must stay fail-open on rule 1.
+      'BOTMUX_NOTHING_TO_SEND\n\n**Task Summary**\n\nThis task is complete.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Next Steps**\n\nI\'ll check the deployment and report back.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
+    ];
+    for (const text of texts) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+      expect(isBridgeNothingToSendFinal(r.events[0].text)).toBe(false);
+      expect(bridgePostText(r.events[0].text, false)).toContain(text.split('\n\n').slice(2).join('\n\n'));
+      expect(bridgePostText(r.events[0].text, true)).toContain(text.split('\n\n').slice(2).join('\n\n'));
+    }
+  });
+
+  it('bypasses sentinel-prefix rule 1 under adoptMode but keeps rule 2 cleanup', () => {
+    // Review correction (review 6138530846): in /adopt the CLI is
+    // botmux-unaware and a leading sentinel is content, so rule 1 must not
+    // delete the post-sentinel block. The same input on the default
+    // (spawned/non-adopt) path still strips to the bare sentinel.
+    const adoptPlan = 'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy plan is to deploy at noon.';
+    writeFileSync(path, line(assistantFinal(adoptPlan)));
+    const adopted = drainCursorTranscript(path, 0, { adoptMode: true });
+    expect(adopted.events).toHaveLength(1);
+    expect(adopted.events[0].text).toBe(adoptPlan);
+    expect(isBridgeNothingToSendFinal(adopted.events[0].text)).toBe(false);
+    expect(bridgePostText(adopted.events[0].text, true)).toContain('My plan is to deploy at noon.');
+
+    const live = drainCursorTranscript(path, 0);
+    expect(live.events[0].text).toBe('BOTMUX_NOTHING_TO_SEND');
+    expect(isBridgeNothingToSendFinal(live.events[0].text)).toBe(true);
+
+    // Rule 2 (reasoning suffix after a real reply) still applies in adopt.
+    const rule2 = '已完成交付。\n\n**Considering user response**\n\nThis paragraph is internal reasoning from the Cursor transcript mirror.';
+    writeFileSync(path, line(assistantFinal(rule2)));
+    const adoptedRule2 = drainCursorTranscript(path, 0, { adoptMode: true });
+    expect(adoptedRule2.events[0].text).toBe('已完成交付。');
+  });
+
+  it('keeps open-ended -ing sections after a real reply (rule 2 stays on the fixed reasoning-heading vocabulary)', () => {
+    // The broad open-ended gerund heading regex is only used on the
+    // sentinel-prefixed path. In a normal reply, headings like
+    // "**Acquiring New Assets**" / "**Verifying Delivery**" are ordinary
+    // answer sections and must be preserved even when the body matches a
+    // first-person narration pattern. The same shapes after a sentinel are
+    // covered by the rule-1 strip tests above.
+    const cases = [
+      [
+        '已完成交付。',
+        '',
+        '**Acquiring New Assets**',
+        '',
+        "I've just received the latest batch of image files.",
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Acquiring New Assets**',
+        '',
+        'Okay,I should check the transcript offset before replying.',
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Examining Sent Lark Card**',
+        '',
+        'I’m reviewing the footer of a Sent Lark card.',
+      ].join('\n'),
+      [
+        '已完成交付。',
+        '',
+        '**Verifying Delivery**',
+        '',
+        'Wait, let me verify the footer line.',
+      ].join('\n'),
+      'Here is the rollout plan.\n\n**Updating the Configuration**\n\nI\'ll update the configuration file and restart the service.',
+    ];
+    for (const raw of cases) {
+      writeFileSync(path, line(assistantFinal(raw)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(raw);
+    }
+  });
+
+  it('preserves ordinary prose/docs after sentinel, mixed-language headings, normal first-person prose, and fenced or indented code blocks', () => {
+    const cases = [
+      'BOTMUX_NOTHING_TO_SEND\n\nActually here is the real answer.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Getting Started**\n\nInstall the CLI with bun.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Reading the documentation**\n\nInstall the CLI with bun.',
+      '操作手册：\n\n**Reviewing 配置**\n\n编辑配置后重启。',
+      '操作手册：\n\n**Updating 配置**\n\n编辑配置后重启。',
+      'Here is the guide:\n\n**Getting Started**\n\nI have just used bun for this guide.',
+      'Example:\n\n```md\nHi\n\n**Considering options**\n\nThis paragraph is internal reasoning.\n```\n\nDone.',
+      'Example:\n\n    **Reading input**\n\n    I\'m reviewing this code sample.\n\nDone.',
+      'Transcript example:\n\n**Building a reply**\n\n    I\'m reviewing this code sample.\n\nThis is a literal example, not internal reasoning.',
+      // 作用域边界（变异 M5 钉住）：非 sentinel 前缀的普通回复不得走规则 1 的
+      // 宽标题路径；非 -ing 的纯英文 Title Case 粗体标题即使配内部叙述体也原样保留。
+      'Done.\n\n**Discovered Key Insight**\n\nI\'ve unearthed a detail in the transcript.',
+      '报告已完成：\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
+      // R2 复审反例（review 6136214081）：sentinel 后接真实交付答复、普通回复中的
+      // 开放式 -ing 交付章节，都必须原样保留，不得从标题起截断或把整轮判静默。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve updated the service and verified the release.',
+      'Here is the documentation update:\n\n**Writing Documentation**\n\nI\'ve reviewed the draft and updated the installation steps.',
+      'The fix is ready.\n\n**Verifying the Fix**\n\nI\'ve verified the behavior with unit tests and a live session.',
+      // R3 复审反例（review 6136491816）：confirmed/checked 完成时同义词、
+      // 进行时执行句、I'll 计划句同样不得穿过正文门。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment Complete**\n\nI\'ve confirmed the service update and checked the release.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Deployment in Progress**\n\nI\'m updating the service now.',
+      'Here is the rollout plan.\n\n**Updating the Configuration**\n\nI\'ll update the configuration file and restart the service.',
+      // R4 复审反例（review 6137329690）：规则 1 也不得吞掉常见任务状态/计划/
+      // 根因结论答复；标题不在已观察镜像集合时一律 fail-open。
+      'BOTMUX_NOTHING_TO_SEND\n\n**Task Summary**\n\nThis task is complete.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Next Steps**\n\nI\'ll check the deployment and report back.',
+      'BOTMUX_NOTHING_TO_SEND\n\n**Key Findings**\n\nI\'ve identified the root cause and fixed it.',
+    ];
+    for (const text of cases) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+    }
+  });
+
+  it('stays linear-time on adversarial long newline runs and thousands of fenced headings', () => {
+    const manyNewlines = 'BOTMUX_NOTHING_TO_SEND' + '\n'.repeat(32_000) + 'tail';
+    const manyFencedHeadings = [
+      'Header',
+      '',
+      '```md',
+      ...Array.from({ length: 4_000 }, (_, i) => `**Considering item ${i}**\n\nBody ${i}\n`),
+      '```',
+      '',
+      'Done.',
+    ].join('\n');
+    const started = performance.now();
+    for (const text of [manyNewlines, manyFencedHeadings]) {
+      writeFileSync(path, line(assistantFinal(text)));
+      const r = drainCursorTranscript(path, 0);
+      expect(r.events).toHaveLength(1);
+      expect(r.events[0].text).toBe(text);
+    }
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it('skips assistant lines with no visible text (tool_use only)', () => {
@@ -544,16 +838,173 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     return q.drainEmittable().map(t => `${t.turnId}:${t.finalText}`);
   }
 
-  function ingestRawPty(q: CodexBridgeQueue): () => void {
+  function ingestRawPty(q: CodexBridgeQueue, cursorInputMarkers = false): () => void {
     let offset = 0;
     let state: unknown;
     return () => {
-      const result = cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, state });
+      const result = cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, state, cursorInputMarkers });
       offset = result.newOffset;
       state = result.state;
       q.ingest(result.events);
     };
   }
+
+  function markManagedCursor(q: CodexBridgeQueue, turnId: string, prompt: string, offsetAtMark = 0): string {
+    const marker = createCursorInputMarker();
+    q.mark(turnId, prompt, undefined, undefined, { jsonlPath: path, offsetAtMark },
+      undefined, false, appendCursorInputMarker(prompt, marker), marker);
+    return marker;
+  }
+
+  it('correlates rewritten raw-PTY input without claiming exact input consumption', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = '<task>\nRead the example project and summarize the README.';
+    const marker = markManagedCursor(q, 'first', prompt);
+    const recorded = appendCursorInputMarker('<task>\\\nRead the example project and summarize the extracted attachment.', marker);
+
+    writeFileSync(path, line(cursorUser(recorded)));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({ started: true, exactUserInputMatch: false });
+    expect(q.peek()[0]?.nativeUserProof).toBeUndefined();
+
+    appendFileSync(path, line(assistantFinal('response to first')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['first:response to first']);
+
+    const exactMarker = markManagedCursor(q, 'exact', prompt, statSync(path).size);
+    appendFileSync(path, line(cursorUser(appendCursorInputMarker(prompt, exactMarker))));
+    ingest();
+    expect(q.peek()[0]?.exactUserInputMatch).toBe(true);
+    expect(q.peek()[0]?.nativeUserProof).toBeDefined();
+  });
+
+  it('never assigns a matching text prefix to another marked turn', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prefix = 'An identical managed prompt prefix long enough for a weak match.';
+    const first = markManagedCursor(q, 'first', prefix + ' First request.');
+    const second = markManagedCursor(q, 'second', prefix + ' Second request.');
+    expect(second).not.toBe(first);
+
+    writeFileSync(path, turnBody(prefix + ' A bare record with no marker.', 'unmarked reply'));
+    ingest();
+    appendFileSync(path, turnBody(appendCursorInputMarker(prefix + ' Second request.', second), 'real second reply'));
+    ingest();
+    expect(q.peek().map(turn => [turn.turnId, turn.started])).toEqual([['first', false], ['second', false]]);
+    expect(emittedFinals(q)).toEqual([]);
+
+    q.dropPendingTurn('first');
+    expect(emittedFinals(q)).toEqual(['second:real second reply']);
+  });
+
+  it('rejects finals associated with an unknown or copied marker across multiple drains', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = 'A live marked turn.';
+    const marker = markManagedCursor(q, 'live', prompt);
+    writeFileSync(path, line(cursorUser(appendCursorInputMarker(prompt, marker))));
+    ingest();
+    expect(q.peek()[0]?.started).toBe(true);
+
+    for (const unrelated of [createCursorInputMarker(), marker]) {
+      appendFileSync(path, line(cursorUser(appendCursorInputMarker('A different record.', unrelated))));
+      ingest();
+      for (const text of ['unowned first assistant row', 'unowned second assistant row']) {
+        appendFileSync(path, line(assistantFinal(text)));
+        ingest();
+      }
+    }
+    const offset = statSync(path).size;
+    appendFileSync(path, line(assistantFinal('a final without a remembered user')));
+    q.ingest(cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, cursorInputMarkers: true }).events);
+    expect(emittedFinals(q)).toEqual([]);
+    expect(q.peek()[0]).toMatchObject({ turnId: 'live', started: true });
+  });
+
+  it('preserves the full marker on journal restore and rejects its stale physical row', () => {
+    const q = new CodexBridgeQueue();
+    const now = Date.now();
+    const prompt = 'Mark a user bound to the current transcript.';
+    const marker = createCursorInputMarker();
+    const submitted = appendCursorInputMarker(prompt, marker);
+    const oldRow = turnBody(submitted, 'stale answer');
+    writeFileSync(path, oldRow);
+    const offsetAtMark = Buffer.byteLength(oldRow);
+    q.mark('restored', prompt, now, undefined, { jsonlPath: path, offsetAtMark }, undefined, false, submitted, marker);
+    const stored = q.peek()[0]!;
+    const resumed = new CodexBridgeQueue();
+    resumed.restorePendingTurns([{
+      turnId: stored.turnId, fingerprint: stored.contentFingerprint!, wholeInputHash: stored.wholeInputHash,
+      markTimeMs: now, jsonlPath: path, offsetAtMark,
+    }]);
+    const ingest = ingestRawPty(resumed, true);
+    ingest();
+    expect(resumed.peek()[0]?.started).toBe(false);
+
+    appendFileSync(path, turnBody(submitted, 'live answer'));
+    ingest();
+    expect(emittedFinals(resumed)).toEqual(['restored:live answer']);
+  });
+
+  it('leaves marker-shaped user text literal in an untagged raw PTY session', () => {
+    const q = new CodexBridgeQueue();
+    const text = appendCursorInputMarker('A literal example string.', createCursorInputMarker());
+    q.mark('literal', text);
+    writeFileSync(path, turnBody(text, 'literal answer'));
+    ingestRawPty(q)();
+    expect(emittedFinals(q)).toEqual(['literal:literal answer']);
+  });
+
+  it('reads the managed marker and preserves whole-input proof through the real timestamp/user_query envelope', () => {
+    // Real cursor-agent transcripts (2026.08–2026.09 fleet artifacts): every
+    // user record is `<timestamp>…</timestamp>\n<user_query>\n<submitted>\n</user_query>`,
+    // so the marker is an inner line and the envelope must be normalised away
+    // before whole-input proof matching (R2 #4390 P2).
+    const marker = createCursorInputMarker();
+    const inner = appendCursorInputMarker('plain prompt', marker);
+    const enveloped = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${inner}\n</user_query>`;
+    expect(readCursorInputMarker(enveloped)).toBe(marker);
+    expect(unwrapCursorUserInput(enveloped)).toBe(inner);
+
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = 'Read the example project and summarize the README.';
+    const managedMarker = markManagedCursor(q, 'enveloped', prompt);
+    const submitted = appendCursorInputMarker(prompt, managedMarker);
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${submitted}\n</user_query>`;
+    writeFileSync(path, line({ role: 'user', message: { content: [{ type: 'text', text: recorded }] } }));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'enveloped', started: true, exactUserInputMatch: true,
+    });
+    expect(q.peek()[0]?.nativeUserProof).toBeDefined();
+
+    appendFileSync(path, line(assistantFinal('enveloped reply')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['enveloped:enveloped reply']);
+  });
+
+  it('keeps marker routing but not exact proof when the enveloped record has soft-newline rewrite', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = '<task>\nRead the example project and summarize the README.';
+    const managedMarker = markManagedCursor(q, 'rewritten', prompt);
+    // Raw PTY soft-newline backslash residue plus altered trailing wording.
+    const rewritten = appendCursorInputMarker(
+      '<task>\\\nRead the example project and summarize the extracted attachment.',
+      managedMarker,
+    );
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${rewritten}\n</user_query>`;
+    writeFileSync(path, line({ role: 'user', message: { content: [{ type: 'text', text: recorded }] } }));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({ turnId: 'rewritten', started: true, exactUserInputMatch: false });
+    expect(q.peek()[0]?.nativeUserProof).toBeUndefined();
+
+    appendFileSync(path, line(assistantFinal('rewritten reply')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['rewritten:rewritten reply']);
+  });
 
   it('zero-prompt fresh spawn: every turn starts and closes, not just the first', () => {
     const q = new CodexBridgeQueue();
@@ -771,6 +1222,35 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     const r = drainCursorTranscript(path, base.newOffset);
     q.ingest(r.events);
     expect(emittedFinals(q)).toEqual(['live:新回答']);
+  });
+});
+
+describe('cursorBridgeSpec.drain adopt-mode sentinel contract (review 6138530846)', () => {
+  const adoptCase = 'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy plan is to deploy at noon.';
+
+  function specDrain(text: string, adoptMode: boolean) {
+    writeFileSync(path, line(assistantFinal(text)));
+    // The Cursor spec drain only reads ctx.adoptMode / ctx.backendType /
+    // ctx.state on this path; a minimal context exercises the real adapter
+    // wiring (cursor.ts passes ctx.adoptMode into drainCursorTranscript).
+    return cursorBridgeSpec.drain(path, 0, { adoptMode, backendType: 'pty', state: {} } as any);
+  }
+
+  it('adopt: passes the sentinel-prefixed block through verbatim so the plan body is delivered', () => {
+    const r = specDrain(adoptCase, true);
+    const ev = r.events.find(e => e.kind === 'assistant_final');
+    expect(ev).toBeDefined();
+    expect(ev!.text).toBe(adoptCase);
+    expect(isBridgeNothingToSendFinal(ev!.text)).toBe(false);
+    expect(bridgePostText(ev!.text, true)).toContain('My plan is to deploy at noon.');
+  });
+
+  it('non-adopt: keeps rule-1 stripping to the bare sentinel (silence contract)', () => {
+    const r = specDrain(adoptCase, false);
+    const ev = r.events.find(e => e.kind === 'assistant_final');
+    expect(ev).toBeDefined();
+    expect(ev!.text).toBe('BOTMUX_NOTHING_TO_SEND');
+    expect(isBridgeNothingToSendFinal(ev!.text)).toBe(true);
   });
 });
 

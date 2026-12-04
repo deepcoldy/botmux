@@ -35,6 +35,7 @@ import {
   structuredMentionRefs,
   unwrapUserDslContent,
 } from '../im/lark/message-parser.js';
+import { extractFeishuCardMarkdownImageKeys } from '../im/lark/card-markdown-image-references.js';
 import { fetchMergeForwardItems } from '../im/lark/merge-forward.js';
 import { ResourceTooLargeError } from '../im/lark/resource-range-download.js';
 import { stripTrailingGroupContextCardPurposeMarker } from '../im/lark/group-context-card.js';
@@ -77,11 +78,17 @@ export interface HistoryCardHeader {
   textTags?: Array<{ text: string; color?: string }>;
 }
 
+export interface HistoryLocalizedCardText {
+  title?: string;
+  blocks: Array<{ kind: 'plain' | 'markdown'; text: string }>;
+}
+
 export interface HistoryCardData {
   schema: '2.0' | '1.0' | 'simplified';
   header?: HistoryCardHeader;
   elements: Record<string, unknown>[];
   source?: 'cache' | 'live' | 'merged';
+  localizedText?: { default: HistoryLocalizedCardText; en?: HistoryLocalizedCardText };
   fallbackText?: string;
 }
 
@@ -106,6 +113,8 @@ export type HistoryMessagePart =
   | { type: 'merge_forward'; messageId: string; title?: string }
   | { type: 'share_chat'; chatId?: string; name?: string }
   | { type: 'share_user'; userId?: string; name?: string }
+  | { type: 'calendar'; summary: string; startMs?: number; endMs?: number }
+  | { type: 'task'; summary: string; dueMs?: number }
   | { type: 'system'; text: string }
   | { type: 'unsupported'; msgType: string; text: string };
 
@@ -628,7 +637,18 @@ export function parsePostParts(rawContent: string, mentions: readonly HistoryMen
     return rawContent ? parseInlineTextParts(rawContent, mentions) : [];
   }
   if (!isPlainObject(parsed)) return [];
-  const { title, content } = resolvePostBody(parsed);
+  const legacy = resolvePostBody(parsed);
+  const { title } = legacy;
+  // Feishu GET flattens Markdown tables and lists into legacy text paragraphs.
+  // Keep the typed projection for mentions, links and media with download keys.
+  const rich = parsed.content_v2;
+  const textOnly = mentions.length === 0 && legacy.content.length > 0 && legacy.content.every(row =>
+    Array.isArray(row) && row.every(node => isPlainObject(node) && node.tag === 'text'
+      && (node.style === undefined || (Array.isArray(node.style) && node.style.length === 0))));
+  const originalMarkdown = Array.isArray(parsed.content) && textOnly && Array.isArray(rich) && rich.length > 0
+    && rich.every(row => Array.isArray(row) && row.length === 1 && isPlainObject(row[0])
+      && row[0].tag === 'md' && typeof row[0].text === 'string' && row[0].text.trim());
+  const content = originalMarkdown ? rich : legacy.content;
   const parts: HistoryMessagePart[] = [];
   if (typeof title === 'string' && title.trim()) {
     parts.push({ type: 'title', text: title.trim() });
@@ -821,6 +841,88 @@ function extractCardHeader(card: Record<string, unknown>): HistoryCardHeader | u
   };
 }
 
+// Schema 1.0 global translations replace the body with a locale-keyed list.
+// Keep at most the two readable summaries the Dashboard can display.
+const CARD_LOCALES = ['en_us', 'zh_cn', 'zh_hk', 'zh_tw', 'ja_jp', 'id_id', 'vi_vn', 'th_th',
+  'pt_br', 'es_es', 'ko_kr', 'de_de', 'fr_fr', 'it_it', 'ru_ru', 'ms_my'];
+
+// Code points with the Unicode Default_Ignorable property: zero-width
+// spaces/joiners/marks, bidi controls and isolates (U+202E, U+2066-U+2069),
+// soft hyphen (U+00AD), standalone variation selectors (U+FE0F), BOM and
+// other format characters. A translation body made only of these has no
+// visible glyph and must count as unreadable, matching the blank output the
+// Markdown renderer produces after stripping zero-width characters. The
+// property covers the full set instead of a hand-maintained range list.
+const INVISIBLE_CARD_CHARS_RE = /\p{Default_Ignorable_Code_Point}/gu;
+
+function hasVisibleCardText(text: string): boolean {
+  return text.replace(INVISIBLE_CARD_CHARS_RE, '').trim().length > 0;
+}
+
+// Extract a localized block's text while preserving the original outer
+// whitespace: a leading run of four spaces is the Markdown indented-code-block
+// marker; trimming the whole body strips it and changes the rendered
+// semantics. Internal botmux markers are still removed.
+// Returns undefined when the field has no visible content, including a body
+// that only contains zero-width characters.
+function extractLocalizedBlockText(field: unknown): string | undefined {
+  let raw: string | undefined;
+  if (typeof field === 'string') {
+    raw = field;
+  } else if (isPlainObject(field) && typeof field.content === 'string') {
+    raw = field.content;
+  }
+  if (raw === undefined) return undefined;
+  const cleaned = stripBotmuxInternalMarkersFromString(raw);
+  return hasVisibleCardText(cleaned) ? cleaned : undefined;
+}
+
+function visibleLocaleBlocks(elements: unknown): HistoryLocalizedCardText['blocks'] {
+  const blocks: HistoryLocalizedCardText['blocks'] = [];
+  if (!Array.isArray(elements)) return blocks;
+  function add(node: unknown): void {
+    if (!isPlainObject(node) || (node.tag !== 'plain_text' && node.tag !== 'markdown' && node.tag !== 'lark_md')) return;
+    const text = extractLocalizedBlockText(node);
+    if (text) blocks.push({ kind: node.tag === 'plain_text' ? 'plain' : 'markdown', text });
+  }
+  for (const element of elements) {
+    if (!isPlainObject(element)) continue;
+    if (element.tag === 'div') {
+      add(element.text);
+      if (Array.isArray(element.fields)) {
+        for (const field of element.fields) if (isPlainObject(field)) add(field.text);
+      }
+    } else if (element.tag === 'action' && Array.isArray(element.actions)) {
+      for (const action of element.actions) if (isPlainObject(action) && action.tag === 'button') add(action.text);
+    } else {
+      add(element);
+    }
+  }
+  return blocks;
+}
+
+function localizedCardText(card: Record<string, unknown>): HistoryCardData['localizedText'] {
+  if ((card.schema != null && card.schema !== '1.0') || !isPlainObject(card.i18n_elements)) return undefined;
+  const bodies = card.i18n_elements;
+  const header = isPlainObject(card.header) ? card.header : undefined;
+  const title = isPlainObject(header?.title) ? header.title : undefined;
+  const titles = isPlainObject(title?.i18n) ? title.i18n : undefined;
+  const cache = new Map<string, HistoryLocalizedCardText | undefined>();
+  function read(locale: string): HistoryLocalizedCardText | undefined {
+    if (!cache.has(locale)) {
+      const blocks = visibleLocaleBlocks(bodies[locale]);
+      const label = extractCardTextField(titles?.[locale]) ?? extractCardTextField(title);
+      cache.set(locale, blocks.length ? { blocks, ...(label ? { title: label } : {}) } : undefined);
+    }
+    return cache.get(locale);
+  }
+  const fallback = CARD_LOCALES.find(locale => read(locale));
+  if (!fallback) return undefined;
+  const en = read('en_us') ?? read(fallback)!;
+  const zh = read('zh_cn') ?? read('zh_hk') ?? read('zh_tw') ?? en;
+  return { default: zh, ...(en !== zh ? { en } : {}) };
+}
+
 export function normalizeCardData(
   rawCard: Record<string, unknown>,
   source: 'cache' | 'live' | 'merged',
@@ -849,6 +951,13 @@ export function normalizeCardData(
       source,
       ...(fallbackText ? { fallbackText } : {}),
     };
+  }
+
+  if (!Array.isArray(rawCard.elements) || rawCard.elements.length === 0) {
+    const localizedText = localizedCardText(rawCard);
+    if (localizedText) {
+      return { schema: '1.0', ...(header ? { header } : {}), elements: [], source, localizedText };
+    }
   }
 
   if (Array.isArray(rawCard.elements)) {
@@ -925,6 +1034,55 @@ function isCardSnapshotStale(updateTime: number | undefined, snapshot: CardSnaps
     && Number.isFinite(updateTime)
     && updateTime > snapshot.updatedAt + CARD_CACHE_STALE_SKEW_MS,
   );
+}
+
+// Resolve an `at` node inside a task title. The platform post shape often puts
+// only the mention placeholder key (`@_user_N`) in `node.user_id` and leaves
+// `user_name` empty; the display name is carried by the message-level mentions
+// list. Unresolved targets are omitted so placeholder keys or open_ids never
+// reach the projected title.
+function taskTitleMention(node: Record<string, unknown>, mentions: readonly HistoryMention[]): string {
+  const inlineName = typeof node.user_name === 'string' ? node.user_name.trim() : '';
+  if (inlineName) return `@${inlineName}`;
+  const target = typeof node.user_id === 'string' ? node.user_id.trim() : '';
+  if (!target) return '';
+  if (target.toLowerCase() === 'all') return '@所有人';
+  const known = mentions.find(m => m.key === target
+    || m.id === target || m.openId === target || m.appId === target
+    || m.userId === target || m.unionId === target);
+  return known?.name.trim() ? `@${known.name.trim()}` : '';
+}
+
+// Only project the visible task title. Media keys, unlabelled mentions and
+// unrelated task fields do not belong in the history bubble or quote preview.
+function historyTaskSummary(summary: unknown, mentions: readonly HistoryMention[] = []): string {
+  if (!isPlainObject(summary)) return '';
+  const { title, content } = resolvePostBody(summary);
+  const lines = content.map(paragraph => {
+    const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
+    return nodes.map(node => {
+      if (!isPlainObject(node)) return '';
+      switch (node.tag) {
+        case 'text':
+        case 'a':
+        case 'md':
+        case 'code_block':
+          return typeof node.text === 'string' ? node.text : '';
+        case 'at':
+          return taskTitleMention(node, mentions);
+        default:
+          return '';
+      }
+    }).join('').trim();
+  });
+  return [typeof title === 'string' ? title.trim() : '', ...lines].filter(Boolean).join('\n');
+}
+
+// Calendar and task message dates from IM are Unix milliseconds encoded as strings.
+function historyAgendaTime(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) return undefined;
+  const ms = Number(value);
+  return ms > 0 && Number.isFinite(new Date(ms).getTime()) ? ms : undefined;
 }
 
 export interface BuildStructuredMessageOptions {
@@ -1074,6 +1232,19 @@ export function buildStructuredHistoryMessage(
       }];
     } catch {
       parts = [{ type: 'share_user' }];
+    }
+  } else if (msgType === 'calendar' || msgType === 'share_calendar_event' || msgType === 'general_calendar' || msgType === 'todo') {
+    let body: Record<string, unknown> = {};
+    try {
+      const value: unknown = JSON.parse(rawContent);
+      if (isPlainObject(value)) body = value;
+    } catch { /* Render just the message kind if the body is unavailable. */ }
+    if (msgType === 'todo') {
+      content = historyTaskSummary(body.summary, mentions);
+      parts = [{ type: 'task', summary: content, dueMs: historyAgendaTime(body.due_time) }];
+    } else {
+      content = typeof body.summary === 'string' ? body.summary.trim() : '';
+      parts = [{ type: 'calendar', summary: content, startMs: historyAgendaTime(body.start_time), endMs: historyAgendaTime(body.end_time) }];
     }
   } else if (msgType === 'system') {
     parts = [{ type: 'system', text: content }];
@@ -1530,6 +1701,8 @@ function collectPartResourceKeys(parts: readonly HistoryMessagePart[] | undefine
   for (const part of parts) {
     if (part.type === 'paragraph') {
       keys.push(...collectPartResourceKeys(part.children));
+    } else if (part.type === 'markdown') {
+      keys.push(...extractFeishuCardMarkdownImageKeys(part.text));
     } else if (part.type === 'image') {
       keys.push(part.imageKey);
     } else if (part.type === 'file' || part.type === 'audio' || part.type === 'sticker') {
