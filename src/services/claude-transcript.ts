@@ -1252,7 +1252,10 @@ export class BackgroundTaskTracker {
       return;
     }
     if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)
-      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)
+      // Empty-output auto-continuation nudge keeps the main turn open for the
+      // background-wait card even in the nudge-only half-persisted window.
+      || isClaudeEmptyOutputContinuationEvent(ev)) {
       this.mainTurnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       this.mainTurnOpen = false;

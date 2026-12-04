@@ -22,6 +22,7 @@ import {
   backgroundTaskSettledIds,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeEmptyOutputContinuationEvent,
   isClaudeStopHookContinuationEvent,
   isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnTerminalEvent,
@@ -255,7 +256,10 @@ export function claudeInterruptedWork(
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       turnOpen = false;
     } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
-      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+      || isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)
+      // The built-in empty-output nudge continues the same turn even when it is
+      // the last record on disk (CLI exit / restart scan / split batch).
+      || isClaudeEmptyOutputContinuationEvent(ev)) {
       turnOpen = true;
     } else if (isClaudeTurnTerminalEvent(ev)) {
       turnOpen = false;

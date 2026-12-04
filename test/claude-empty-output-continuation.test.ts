@@ -42,6 +42,7 @@ import {
   shouldSuppressBridgeEmit,
 } from '../src/services/bridge-fallback-gate.js';
 import {
+  BackgroundTaskTracker,
   drainTranscript,
   isClaudeEmptyOutputContinuationEvent,
   isClaudeMemoryToolUse,
@@ -55,6 +56,7 @@ import {
   LegacyAgentAckPairer,
   applyClaudeTranscriptEventToAuthorityHold,
 } from '../src/core/background-turn-authority.js';
+import { claudeInterruptedWork } from '../src/services/restart-interruption.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
@@ -743,14 +745,19 @@ describe('worker integration: empty-output continuation preserves turn authority
     const plainTransition = applyClaudeTranscriptEventToAuthorityHold(hold, plainNudge, pairer, T0_MS + 10_200);
     expect(plainTransition.action).toBe('none');
     expect(hold.phase()).toBe('FOREGROUND');
+    // The nudge is itself same-turn continuation activity: it clears the
+    // provisional end even when the next api-request/assistant has not landed
+    // yet (the half-persisted cutoff).
+    expect(hold.isForegroundProvisionalEndObserved()).toBe(false);
 
     // The isMeta shape is absorbed the same way.
     const metaNudge = mkNudge('n_meta', 'a_empty', ts(10.3), { isMeta: true });
     expect(applyClaudeTranscriptEventToAuthorityHold(hold, metaNudge, pairer, T0_MS + 10_300).action).toBe('none');
     expect(hold.phase()).toBe('FOREGROUND');
+    expect(hold.isForegroundProvisionalEndObserved()).toBe(false);
 
-    // The continuation api-request clears the provisional end, exactly like a
-    // Stop-hook continuation activity.
+    // The continuation api-request keeps the provisional end cleared, exactly
+    // like a Stop-hook continuation activity.
     applyClaudeTranscriptEventToAuthorityHold(hold, mkApiRequest(ts(10.4), 'req-cont'), pairer, T0_MS + 10_400);
     expect(hold.isForegroundProvisionalEndObserved()).toBe(false);
 
@@ -762,5 +769,83 @@ describe('worker integration: empty-output continuation preserves turn authority
       T0_MS + 20_100,
     );
     expect(hold.phase()).toBe('IDLE');
+  });
+});
+
+describe('cross-consumer half-persisted nudge keeps downstream turn state open (#4566 R2)', () => {
+  // The nudge can be the LAST record on disk: the CLI exits, a worker starts a
+  // restart scan, or a poll batch is split before the next api-request /
+  // assistant record lands. Every turn-state consumer must read the nudge as
+  // same-turn continuation (main turn still open), never as a closed turn and
+  // never as a new human prompt (no promptSeq advance).
+  function agentDispatch(uuid: string, toolUseId: string): TranscriptEvent {
+    return {
+      type: 'assistant',
+      uuid,
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', id: toolUseId, name: 'Agent', input: { description: 'review', prompt: 'run a background review' } }],
+      },
+    } as TranscriptEvent;
+  }
+
+  function agentLaunchAck(uuid: string, toolUseId: string, agentId: string): TranscriptEvent {
+    return {
+      type: 'user',
+      uuid,
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          content: `Async agent launched successfully.\nagentId: ${agentId} (internal ID)\nThe agent is working in the background.`,
+        }],
+      },
+    } as TranscriptEvent;
+  }
+
+  it('claudeInterruptedWork reads the turn as open when the nudge is the last record (plain and isMeta)', () => {
+    for (const isMeta of [false, true]) {
+      const events = [
+        mkUser('u1', '长任务中空输出续推后 CLI 退出的重启扫描', ts(0.5)),
+        mkEmptyEndTurnAssistant('a_empty', 'u1', ts(10)),
+        mkNudge('n1', 'a_empty', ts(10.2), { isMeta }),
+      ];
+      // Positive control: the same prefix ending at the empty end_turn has the
+      // main turn closed (the terminal record wins before the nudge arrives).
+      const closedAtEmptyEnd = claudeInterruptedWork(events.slice(0, 2), T0_MS + 120_000);
+      expect(closedAtEmptyEnd.turnOpen).toBe(false);
+      // The nudge-only cutoff must look like interrupted work in progress so the
+      // restart path emits its recovery note instead of treating the turn as
+      // finished.
+      const interrupted = claudeInterruptedWork(events, T0_MS + 120_000);
+      expect(interrupted.turnOpen).toBe(true);
+    }
+  });
+
+  it('BackgroundTaskTracker clears backgroundWait while keeping the live agent and not advancing promptSeq', () => {
+    for (const isMeta of [false, true]) {
+      const tracker = new BackgroundTaskTracker();
+      tracker.observe(mkUser('u1', '启动后台 Agent 后主回合空输出续推', ts(0.5)));
+      tracker.observe(agentDispatch('a_dispatch', 'tu-agent'));
+      tracker.observe(agentLaunchAck('ack', 'tu-agent', 'agent-bg-1'));
+      tracker.observe(mkEmptyEndTurnAssistant('a_empty', 'ack', ts(10)));
+      // Precondition / positive control: the agent is live and the empty end
+      // closed the main turn -> the card's background-wait count is 1.
+      expect(tracker.pending()).toBe(1);
+      expect(tracker.backgroundWait()).toBe(1);
+
+      tracker.observe(mkNudge('n1', 'a_empty', ts(10.2), { isMeta }));
+
+      // The nudge continues the main turn: the waiting indicator clears while
+      // the background agent itself stays tracked.
+      expect(tracker.pending()).toBe(1);
+      expect(tracker.backgroundWait()).toBe(0);
+      // The internal continuation record must not move the genuine-prompt
+      // boundary that gates pendingTurnAgents.
+      expect((tracker as unknown as { promptSeq: number }).promptSeq).toBe(1);
+    }
   });
 });
