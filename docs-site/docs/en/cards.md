@@ -68,7 +68,7 @@ You can hide buttons you don't need in the Dashboard (see "Hiding card buttons" 
 **You don't have to wait for it to finish.** With output shown, tap "⌨️ Terminal Keys ▾" and a set of terminal keys appears at the bottom of the card: × (Esc), ^C, ⇥ (Tab), ␣ (Space), ↵ (Enter), arrow keys, ▲ half page up, ▼ half page down. Tapping × presses Esc in the terminal; after interrupting, just send a new instruction.
 
 - The terminal keys are only available when **output is shown**, and remote backends (Riff / Mojo) don't have them. They start hidden; once you show them, later cards of the same session keep them shown until you hide them again.
-- By default, messages you send while a turn is running are queued and fed in after it ends. To correct course immediately, tap × (Esc) or ⏹ Stop first.
+- A message you send while a turn is running: CLIs that accept input while busy (such as Claude Code and Codex) may fold it into that turn, ZCode switches to the new message, and other CLIs feed it in after the turn ends; messages from other bots always wait for the turn to end. To correct course immediately, tap × (Esc) or ⏹ Stop first.
 
 ### Card lifecycle
 

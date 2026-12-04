@@ -27,6 +27,8 @@ export class ProtectedMcpTurnLifetime {
   constructor(private readonly options: {
     currentIdentity: () => GatewayTrustedTurnIdentity | undefined;
     now?: () => number;
+    /** Reclaim-only observation; never grants turn or delivery authority. */
+    onChange?: (deadlineMs: number | undefined) => void;
     onStop?: (event: { turnId: string; dispatchAttempt?: number; reason: 'settled' | 'timeout' | 'cancelled' | 'revoked' }) => void;
   }) {}
 
@@ -45,6 +47,7 @@ export class ProtectedMcpTurnLifetime {
       if (!this.calls.delete(entry)) return;
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
+      this.publishHold();
       this.options.onStop?.({ turnId, dispatchAttempt: identity.dispatchAttempt, reason });
       if ([...this.calls].some(other => other.key === key)) return;
       const terminal = this.terminals.get(key);
@@ -71,10 +74,16 @@ export class ProtectedMcpTurnLifetime {
     timer = setTimeout(() => entry.stop('timeout'), deadlineMs - now());
     timer.unref?.();
     signal.addEventListener('abort', abort, { once: true });
+    this.publishHold();
     return Object.assign(() => entry.stop('settled'), {
       isCurrent: (requested: GatewayTrustedTurnIdentity | undefined) => this.calls.has(entry)
         && scope === resultAuthorityScope(requested) && entry.current(),
     });
+  }
+
+  private publishHold(): void {
+    const deadlines = [...this.calls].filter(call => call.current()).map(call => call.deadlineMs);
+    this.options.onChange?.(deadlines.length ? Math.max(...deadlines) : undefined);
   }
 
   holds(turnId: string | undefined, dispatchAttempt?: number): boolean {

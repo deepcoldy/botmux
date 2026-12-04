@@ -167,6 +167,14 @@ export const BUN_ISOLATED_FILES = new Set([
   // (expected > 1 at test/dashboard-managed-spawn-process-tree.test.ts:35;
   // CI run 47078598379 shard 1 batch-only, isolated retry passed).
   'test/dashboard-managed-spawn-process-tree.test.ts',
+  // Dispatch binding continuation drives the real `botmux dispatch` CLI in
+  // spawned Bun/Node children against per-case loopback stand-in servers on
+  // fixed ports and resolves the caller session through the pid-marker
+  // ancestor walk. In a shared `bun test` batch the recorded request log
+  // picked up phantom root-path requests and the apply assertion failed
+  // batch-only; every one-file-per-process retry passed. Keep its process
+  // boundary like the other real-CLI subprocess suites above.
+  'test/dispatch-continue-binding-cli.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

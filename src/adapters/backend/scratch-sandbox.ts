@@ -78,6 +78,7 @@ import {
   MCP_GATEWAY_SOCKET_ENV,
 } from '../../core/plugins/mcp/environment.js';
 import { scratchInstallHint, type ScratchFailure } from './scratch-capability.js';
+import { executableLinks } from '../../utils/executable-links.js';
 
 /** Scratch upper storage selection. */
 export type ScratchStorage = 'tmpfs' | 'disk';
@@ -954,14 +955,29 @@ export function prepareScratchSandboxDetailed(opts: PrepareScratchOpts): Scratch
   for (const rawTarget of [...new Set(opts.shimBindTargets ?? [])]) {
     if (typeof rawTarget !== 'string' || !isAbsolute(rawTarget)) continue;
     const target = resolve(rawTarget);
+    let resolvedTarget: string;
     try {
-      const resolvedTarget = realpathSync(target);
+      resolvedTarget = realpathSync(target);
       if (!statSync(resolvedTarget).isFile()) continue;
-      if (selfExec !== undefined && resolvedTarget === selfExec) continue;
-      if (boundShimTargets.has(resolvedTarget)) continue;
-      boundShimTargets.add(resolvedTarget);
-      args.push('--ro-bind', shim, resolvedTarget);
-    } catch { /* missing/stale target */ }
+    } catch { continue; /* missing/stale target */ }
+    if (selfExec !== undefined && resolvedTarget === selfExec) continue;
+    // The canonical bind follows a symlink and therefore cannot pin the
+    // configured lexical entry. The merged root is writable COW by default;
+    // only a read-only fallback submount over a link's parent prevents the
+    // confined process from replacing that link with an untrusted target.
+    // The guard/fail rollback stays outside the realpath catch so an error
+    // cannot turn a refused trusted entry into an unsandboxed shim bypass.
+    const replaceableLink = executableLinks([target]).find(link =>
+      !roFallbackPoints.some(mp => isWithin(mp, dirname(link.path))));
+    if (replaceableLink) {
+      return fail('trusted-command-alias', {
+        reason: 'trusted-command-writable-alias',
+        detail: `${target}: replaceable symlink ${replaceableLink.path}`,
+      });
+    }
+    if (boundShimTargets.has(resolvedTarget)) continue;
+    boundShimTargets.add(resolvedTarget);
+    args.push('--ro-bind', shim, resolvedTarget);
   }
   let sandboxMcpSocket: string | undefined;
   if (opts.mcpGatewaySocketPath) {

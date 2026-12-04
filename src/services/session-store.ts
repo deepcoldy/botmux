@@ -5962,6 +5962,16 @@ export function listSessionsStrict(): Session[] {
   return [...sessions.values()];
 }
 
+/**
+ * Rows of the store this process already holds in memory, and nothing more.
+ * Unlike the list/get readers this never loads, bootstraps, recovers or
+ * migrates. Undefined when nothing was loaded here or that load failed, so a
+ * caller that must not write host state fails closed instead of reading.
+ */
+export function peekLoadedSessions(): Session[] | undefined {
+  return loaded && !loadFailure ? [...sessions.values()] : undefined;
+}
+
 /** Read-only configuration-change guard; unlike display snapshots, malformed rows fail closed. */
 export function readBotSessionsStrict(appId: string, dataDir = config.session.dataDir): Session[] {
   if (classifyStorePresence(appId, dataDir) === 'unmigrated') {

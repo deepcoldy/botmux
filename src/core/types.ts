@@ -189,7 +189,7 @@ export interface DaemonSession {
    *  fail closed。`parsed` / `resources` 是首过 preamble（parse、merge_forward 展开、语音转写）
    *  之后的快照，重入用它代替重新 parse。In-memory only. */
   cascadeInFlight?: boolean;
-  cascadeDeferred?: Array<{ data: unknown; ctx: unknown; parsed?: unknown; resources?: unknown }>;
+  cascadeDeferred?: Array<{ data: unknown; ctx: unknown; parsed?: unknown; resources?: unknown; botSteerRequested?: boolean }>;
   workerPort: number | null;     // HTTP port for xterm.js
   workerToken: string | null;    // write token for xterm.js
   /** Independent read-only xterm capability. Optional for hydrated/legacy
@@ -1076,6 +1076,8 @@ export interface DaemonSession {
     /** Legacy snapshot attestation: source release identity frozen at claim time. */
     sourceReleaseDir?: string;
     sourceSignature?: string;
+    /** Reattached managed snapshot whose selected content must be re-proven. */
+    snapshotContentKey?: string;
     workerGeneration: number;
     cliSpawnGeneration?: number;
     cliPid?: number;
