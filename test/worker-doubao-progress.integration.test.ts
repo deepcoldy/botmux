@@ -270,8 +270,12 @@ setInterval(() => {
       expect(logs.some(line => line.includes('Writing to PTY (flush)'))).toBe(false);
       writeFileSync(readyPaint, 'paint');
       await waitUntil(() => logs.some(line => line.includes('Writing to PTY (flush)')), logs);
-      await waitUntil(() => existsSync(inputFile) && readFileSync(inputFile, 'utf8').endsWith('\x13'), logs);
-      const nativePrompt = readFileSync(inputFile, 'utf8').replace(/\x13$/, '');
+      // The fixture paints the `Enter send · Ctrl+J newline` hint, so the
+      // adapter detects the Enter-send layout and finishes the write with CR
+      // (as a separate key event on the raw PTY path / a named Enter key on
+      // tmux), not the legacy hardcoded Ctrl+S byte.
+      await waitUntil(() => existsSync(inputFile) && /[\r\x13]$/.test(readFileSync(inputFile, 'utf8')), logs);
+      const nativePrompt = readFileSync(inputFile, 'utf8').replace(/[\r\x13]$/, '');
       writeFileSync(join(systemDir, 'assignment.md'), `## [${new Date().toISOString()}] 需求\n${nativePrompt}\n`, { flag: 'a' });
       if (resumed) appendFileSync(trajectory, oldTool.slice(split) + '\n');
       appendFileSync(trajectory, JSON.stringify({ role: 'assistant', tool_calls: [{ id: 'read-1',

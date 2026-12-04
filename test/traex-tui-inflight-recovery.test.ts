@@ -69,6 +69,10 @@ function reattachHarness() {
   h.scope.runAmbiguousSubmissionTransaction = async (_backend: unknown, write: () => Promise<unknown>, _accepted: unknown, prepare?: () => void) => { prepare?.(); return { result: await write() }; };
   h.scope.sessionRenameSurfaceNow = loadWorkerFunction('sessionRenameSurfaceNow', h.scope);
   h.scope.sessionInputSurfaceNow = loadWorkerFunction('sessionInputSurfaceNow', h.scope);
+  // sessionRenameSurfaceNow's TRAE dim-ghost seam calls this worker-local
+  // predicate; the extracted-function scope must resolve the real function.
+  // This harness backend has no captureViewportCells, so it fail-closes false.
+  h.scope.traexDimComposerAllowsDelivery = loadWorkerFunction('traexDimComposerAllowsDelivery', h.scope);
   h.scope.traexPersistentReattachBusyComposerFence = loadWorkerFunction('traexPersistentReattachBusyComposerFence', h.scope);
   h.scope.traexPersistentReattachSteeringFence = loadWorkerFunction('traexPersistentReattachSteeringFence', h.scope);
   h.scope.recoverSessionRenameAfterPersistentReattach = loadWorkerFunction('recoverSessionRenameAfterPersistentReattach', h.scope);

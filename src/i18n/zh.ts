@@ -508,6 +508,9 @@ export const messages: Record<string, string> = {
   // 被授权人命令限制（restrictGrantCommands 开启时）
   'cmd.grant_restricted': '⚠️ 当前授权仅允许普通对话，不能使用 {cmd} 等命令。如需放开请联系 owner。',
 
+  // Bot↔Bot 熔断丢弃消息时的话题内提示（每个窗口一次）
+  'bot_loop.dropped_notice': '⚠️ 这个话题 {minutes} 分钟内点名我的机器人消息已超过 {limit} 条，为防止机器人互相循环，后面的机器人消息暂不处理。真人在话题里发一条消息即可恢复。',
+
   // /grant、/revoke 命令回执
   'cmd.grant.owner_only': '仅 Bot 管理员可使用 /grant。',
   'cmd.grant.usage': '用法：@机器人 /grant @某人 [条数]（授权 ta 在本群与我对话，可一次 @ 多人/多 bot；带数字则给 N 条消息额度）｜@机器人 /grant（授权本群所有成员对话）。仅授对话权，敏感操作仍由 allowedUsers 控制。',
@@ -3105,6 +3108,7 @@ export const messages: Record<string, string> = {
   'worker.traex_resume_target_in_default_home': '⚠️ 这个话题上次的 TRAE 会话（{sessionId}）记在默认目录 {defaultHome} 里，但这个 bot 现在的 TRAE_HOME 是 {traeHome}，TRAE 在新目录里找不到这个会话，这次可能接不上之前的上下文。botmux 不会去读旧目录（在那里找到的会话，TRAE 也恢复不了）。要继续旧会话，可以把那条会话的记录迁到新目录，或者去掉这个 bot 的 TRAE_HOME；不需要的话直接继续用即可。',
   'worker.doubao_reply_not_collected': '⚠️ Doubao 已回到空闲状态，但 botmux 未能在等待窗口内安全回收这一轮的最终回答。请在 Web 终端查看结果；不要仅因未收到正文就重复执行任务。',
   'worker.structured_turn_not_collected': '⚠️ 这条消息已经发给 {cliName}，但它的会话记录（transcript）里一直没出现这一轮，botmux 采集不到本轮回复，结论不会自动转发到群里。{cliName} 若已在终端里作答，请打开 Web 终端查看；确认没被处理再重发。',
+  'worker.cursor_hc_transcript_unproven': '⚠️ BotMux 无法确认哪条 Cursor 回复属于本轮，因此没有自动转发。请先打开 Web 终端查看；如果后续仍无法转发，请在新会话中发送后续消息。已被 Cursor 处理的消息请勿重发。',
   'worker.structured_final_not_collected': '⚠️ 这一轮已在 {cliName} 的会话记录中开始，但持续等待后仍没拿到最终回答，botmux 已结束本轮等待，不会自动转发其它内容。请在 Web 终端查看本轮最终回答；确认没被处理再重发。',
   'worker.structured_turn_not_collected_fd_denied': '⚠️ 这条消息已经发给 {cliName}，但系统拒绝 botmux 读取 {cliName} 进程（pid {pid}）打开的文件（权限被拒，{code}），定位不到它的会话记录（transcript），采集不到本轮回复，结论不会自动转发到群里。{hint}{cliName} 若已在终端里作答，请打开 Web 终端查看；确认没被处理再重发。',
   'worker.fd_denied_setuid_bwrap_hint': '原因：沙盒用的 {path} 带 setuid root，它建出的沙盒归 root 所有，以普通用户运行的 botmux 无权读取其中进程的 /proc/<pid>/fd。',
