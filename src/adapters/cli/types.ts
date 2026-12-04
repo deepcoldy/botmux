@@ -483,6 +483,12 @@ export interface CliAdapter {
     trustOverride?: boolean;
     /** Project trust state from session context if resolved. */
     projectTrusted?: boolean;
+    /** Antigravity terminal only: relative `--app_data_dir` name under `~/.gemini`
+     *  for per-topic state isolation on fresh/cold spawns. */
+    antigravityStateName?: string;
+    /** Antigravity terminal only: resolved host path to the topic's authoritative
+     *  state root (isolated topic dir when prepared, else shared `~/.gemini/antigravity-cli`). */
+    antigravityStateDir?: string;
   }): string[];
 
   /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
@@ -1570,7 +1576,7 @@ export interface StructuredBridgeSpec {
   readonly locate: {
     bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
-    byPid?(pid: number): string | undefined;
+    byPid?(pid: number, nativeSessionDir?: string): string | undefined;
   };
   /** Spawn-time attach policy (botmux-spawned session). Absent = this CLI keeps
    *  a dedicated spawn branch in the worker (coco: deterministic path + stale-dir

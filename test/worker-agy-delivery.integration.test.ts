@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { antigravityTerminalStateDir } from '../src/services/antigravity-acp-state.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { extractAntigravityErrorComposerKey } from '../src/adapters/cli/antigravity.js';
 import { detectCliUsageLimit } from '../src/utils/cli-usage-limit.js';
@@ -87,7 +88,8 @@ function startWorker(
   const root = mkdtempSync(join(tmpdir(), 'botmux-agy-delivery-'));
   roots.add(root);
   const dataDir = join(root, 'session');
-  const cliHome = join(root, '.gemini', 'antigravity-cli');
+  const sharedCliHome = join(root, '.gemini', 'antigravity-cli');
+  const cliHome = cliId === 'antigravity' ? antigravityTerminalStateDir(sessionId, root) : sharedCliHome;
   const nativeId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
   const transcriptDir = join(cliHome, 'brain', nativeId, '.system_generated', 'logs');
   const truncatedLong = mode === 'truncated-long';
@@ -109,7 +111,7 @@ function startWorker(
     }) + '\n');
   }
   if (isQuotaWithFooter) {
-    const botmuxLogDir = join(cliHome, 'botmux');
+    const botmuxLogDir = join(sharedCliHome, 'botmux');
     mkdirSync(botmuxLogDir, { recursive: true });
     const nativeLogPath = join(botmuxLogDir, `${encodeURIComponent(sessionId)}.log`);
     writeFileSync(nativeLogPath, [
@@ -142,10 +144,19 @@ function startWorker(
   const initialScreenGate = passive ? join(root, 'worker-ready') : '';
   writeFileSync(fakeCli, `#!${tsRunnerPrefix().command}
 const fs = require('node:fs');
+const path = require('node:path');
 fs.writeFileSync(${JSON.stringify(cliPidFile + '.tmp')}, String(process.pid));
 fs.renameSync(${JSON.stringify(cliPidFile + '.tmp')}, ${JSON.stringify(cliPidFile)});
 const inputLog = ${JSON.stringify(inputLog)};
-const history = ${JSON.stringify(history)};
+const appDataAt = process.argv.indexOf('--app_data_dir');
+const resolvedAgyHome = appDataAt >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', process.argv[appDataAt + 1])
+  : ${JSON.stringify(sharedCliHome)};
+const history = ${JSON.stringify(cliId)} === 'antigravity'
+  ? path.join(resolvedAgyHome, 'history.jsonl')
+  : ${JSON.stringify(history)};
+const transcriptDir = path.join(resolvedAgyHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const ready = ${JSON.stringify(ready)};
 const screen = ${JSON.stringify(screen)};
 const delayed = ${mode === 'delayed'};
@@ -153,7 +164,7 @@ const manual = ${mode === 'manual'};
 const foregroundTool = ${mode === 'foreground-tool'};
 const truncatedLong = ${truncatedLong};
 const ownTranscript = ${opts.ownTranscript === true};
-const fullTranscript = ${JSON.stringify(join(transcriptDir, 'transcript_full.jsonl'))};
+const fullTranscript = path.join(transcriptDir, 'transcript_full.jsonl');
 const logFileAt = process.argv.indexOf('--log-file');
 const logFile = logFileAt >= 0 ? process.argv[logFileAt + 1] : '';
 // Real agy writes its --log-file from startup, then names the conversation it streams.
@@ -198,7 +209,8 @@ process.stdin.on('data', chunk => {
         { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: marker },
         { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command' }] },
       ];
-      fs.appendFileSync(${JSON.stringify(transcript)}, steps.map(step => JSON.stringify(step)).join('\\n') + '\\n');
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      fs.appendFileSync(transcriptPath, steps.map(step => JSON.stringify(step)).join('\\n') + '\\n');
       drawInitialScreen();
     }
     if (!manual) setTimeout(() => {
@@ -208,12 +220,13 @@ process.stdin.on('data', chunk => {
       const row = ${JSON.stringify(cliId)} === 'antigravity'
         ? { display, workspace: ${JSON.stringify(dataDir)}, timestamp: Date.now() }
         : { text: marker, session_id: ${JSON.stringify(nativeId)}, ts: Date.now() };
+      fs.mkdirSync(path.dirname(history), { recursive: true });
       fs.appendFileSync(history, JSON.stringify(row) + '\\n');
       // Real agy names the conversation it streams in its own --log-file.
       if (logFile) fs.appendFileSync(logFile, 'I1127 00:00:01.000000 1 x.go:1] Streaming conversation ' + ${JSON.stringify(nativeId)} + '\\n');
       if (ownTranscript || truncatedLong) setTimeout(() => {
         // agy feeds the full input to its model even though history display is capped.
-        fs.mkdirSync(${JSON.stringify(transcriptDir)}, { recursive: true });
+        fs.mkdirSync(transcriptDir, { recursive: true });
         fs.appendFileSync(fullTranscript, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
           content: '<USER_REQUEST>\\n' + submitted + '\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nnow\\n</ADDITIONAL_METADATA>' }) + '\\n');
       }, marker === 'FOLLOWUP_UNIQUE_MARKER' ? ${opts.followupTranscriptLagMs ?? opts.transcriptLagMs ?? 0} : ${opts.transcriptLagMs ?? 0});
@@ -276,7 +289,7 @@ setInterval(() => {}, 1_000);
     larkAppId: 'app_test', larkAppSecret: 'secret',
   } satisfies DaemonToWorker);
   return {
-    child, messages, logs, root, cliPidFile, sessionId, transcript,
+    child, messages, logs, root, cliPidFile, sessionId, transcript, historyPath: history,
     recordReceipt: () => writeFileSync(history, JSON.stringify({
       display: 'ACTIVATION_UNIQUE_MARKER', workspace: dataDir, timestamp: Date.now(),
     }) + '\n'),
@@ -362,9 +375,10 @@ describe('worker delayed activation and interrupted Antigravity delivery', () =>
     await new Promise(resolve => setTimeout(resolve, 100));
     expect(worker.messages.filter(m => m.type === 'user_notify')).toEqual([]);
     expect(worker.input().match(/ACTIVATION_UNIQUE_MARKER/g)).toHaveLength(1);
-    const history = readFileSync(join(worker.root, '.gemini', 'antigravity-cli', 'history.jsonl'), 'utf8');
+    const history = readFileSync(worker.historyPath, 'utf8');
     expect(history).toContain('…');
     expect(history).not.toContain('ACTIVATION_UNIQUE_MARKER');
+    expect(existsSync(join(worker.root, '.gemini', 'antigravity-cli', 'history.jsonl'))).toBe(false);
   }, 60_000);
 
   it('acknowledges native consumption of a follow-up whose receipt only the deferred recheck sees', async () => {
