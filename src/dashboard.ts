@@ -5179,6 +5179,10 @@ const server = createServer(async (req, res) => {
         const authorityDigest = createHash('sha256').update(currentDashboardToken() || '').digest('hex');
         if (url.pathname === '/api/plugins/market/refresh') return jsonRes(res, 200, await pluginMarket.catalog(true));
         if (url.pathname === '/api/plugins/market/prepare') {
+          if (body.checkInstalled === true) {
+            const result = await pluginMarket.prepare(body.id, requestIdentity.authSessionId, true);
+            return jsonRes(res, 200, 'currentVersion' in result ? result : { plan: result });
+          }
           return jsonRes(res, 200, { plan: await pluginMarket.prepare(body.id, requestIdentity.authSessionId) });
         }
         if (url.pathname === '/api/plugins/market/install') {
