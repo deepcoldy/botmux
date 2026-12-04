@@ -299,13 +299,15 @@ async function runDowngrade(
   });
 
   const switchCancelled = (): boolean => state.terminalSettled === true || state.modelPinChanged === true || ds.codexCapacityFallback !== state;
-  const cancelledOutcome = (): DowngradeOutcome => switchCancelled() ? 'gone' : 'declined';
+  const registered = (): boolean => findActive(ds.session.sessionId) === ds && ds.session.status === 'active';
+  const ownsSourceTurn = (): boolean => registered() && ds.worker === trigger.worker && !trigger.worker.killed
+    && ds.lastCliInputTurnId === plan.sourceTurnId;
+  // Only used before the switch retires its worker. If it disappeared while
+  // admission was draining, the old fallback state has no live source.
+  const cancelledOutcome = (): DowngradeOutcome => switchCancelled() || !ownsSourceTurn() ? 'gone' : 'declined';
 
   const gate = await withMutation(ds.larkAppId, MUTATION_ACQUIRE_TIMEOUT_MS, async (): Promise<DowngradeOutcome> => {
-    const registered = (): boolean => findActive(ds.session.sessionId) === ds && ds.session.status === 'active';
-    const owned = (): boolean => !switchCancelled() && registered() && ds.worker === trigger.worker && !trigger.worker.killed
-      && ds.lastCliInputTurnId === plan.sourceTurnId && !hasNewerInput(ds)
-      && Boolean(ds.session.cliSessionId);
+    const owned = (): boolean => !switchCancelled() && ownsSourceTurn() && !hasNewerInput(ds) && Boolean(ds.session.cliSessionId);
     if (!owned()) return cancelledOutcome();
 
     const botCfg = getBotConfig(ds.larkAppId);
