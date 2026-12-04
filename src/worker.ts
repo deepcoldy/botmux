@@ -43737,29 +43737,30 @@ async function spawnCliBody(
   if (cfg.cliId === 'traex' && !cfg.adoptMode && effectiveResume && effectiveCliSessionId) {
     noteTraexResumeTargetLeftInDefaultHome(effectiveCliSessionId);
   }
-  const antigravityReattachCliVersion = cfg.cliId === 'antigravity'
+  const antigravityVersionFenceEnabled = cfg.cliId === 'antigravity'
     && !cliAdapter.runnerFramedInput
     && !cfg.adoptMode
-    && willReattachPersistent
     && !isRemoteBackendType(effectiveBackendType)
-    && typeof antigravityPersistentCliVersion === 'function'
+    && typeof antigravityPersistentCliVersion === 'function';
+  // Read the committed version of the predicted surviving pane BEFORE the
+  // fence invalidates the record; buildArgs needs it to retain the proven
+  // paste contract for a true reattach.
+  const antigravityReattachCliVersion = antigravityVersionFenceEnabled && willReattachPersistent
     ? antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, undefined, true)
     : undefined;
-  // A predicted fresh launch starts a new generation: invalidate the previous
-  // generation's version record BEFORE spawn. If the worker crashes before the
-  // new version is committed (post-spawn write), the next reattach reads no
-  // record and fails closed to the legacy input path instead of trusting the
-  // old version for the replaced pane.
-  if (cfg.cliId === 'antigravity'
-    && !cliAdapter.runnerFramedInput
-    && !cfg.adoptMode
-    && !willReattachPersistent
-    && !isRemoteBackendType(effectiveBackendType)
-    && typeof invalidateAntigravityPersistentCliVersion === 'function') {
+  // Generation fence: remove the committed version record before EVERY local
+  // Antigravity spawn, predicted reattach included. The record is
+  // re-committed only after the actual spawn outcome is known — restored
+  // with the read version on a true reattach, committed with the launched
+  // version on a fresh process (including a predicted-reattach downgrade).
+  // A deletion failure must abort the launch fail-closed: continuing would
+  // let a replaced pane be reattached under the previous generation's
+  // version (e.g. EACCES on the record directory).
+  if (antigravityVersionFenceEnabled && typeof invalidateAntigravityPersistentCliVersion === 'function') {
     try {
       invalidateAntigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId);
     } catch (err) {
-      log(`WARN Antigravity CLI version record not invalidated before fresh launch: ${String(err)}`);
+      throw new Error(`Antigravity CLI version generation fence failed: cannot invalidate the previous version record: ${String(err)}`);
     }
   }
   const args = cliAdapter.buildArgs({
@@ -46724,19 +46725,27 @@ async function spawnCliBody(
   }
   lastSpawnPersistentReattach = actuallyReattachedPersistent;
   if (cfg.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput && !cfg.adoptMode
-    && !isRemoteBackendType(effectiveBackendType) && !actuallyReattachedPersistent
+    && !isRemoteBackendType(effectiveBackendType)
     && typeof antigravityPersistentCliVersion === 'function') {
     try {
-      // Drop any stale predecessor record first (covers a predicted-reattach
-      // that the backend downgraded to fresh, e.g. a missing Zellij session),
-      // then atomically commit this generation's version. A failure leaves no
-      // record, so the next reattach fails closed.
-      if (typeof invalidateAntigravityPersistentCliVersion === 'function') {
-        invalidateAntigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId);
+      if (actuallyReattachedPersistent) {
+        // True reattach to the same surviving pane: restore the version read
+        // before the pre-spawn fence invalidation. A missing prior record
+        // stays absent, so the next reattach fails closed to legacy input.
+        if (antigravityReattachCliVersion) {
+          antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, antigravityReattachCliVersion, false);
+        }
+      } else {
+        // Actual fresh process (also covers a predicted-reattach downgrade
+        // such as a missing Zellij session): commit the version that launched
+        // this generation. The pre-spawn fence already removed the old record.
+        antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, cfg.cliVersion, false);
       }
-      antigravityPersistentCliVersion(config.session.dataDir, cfg.sessionId, cfg.cliVersion, false);
     } catch (err) {
-      log(`WARN Antigravity CLI version not saved for reattach: ${String(err)}`);
+      // The pane is up and applySpawnOutcome already corrected the in-memory
+      // capability; a commit failure leaves the record absent, so the next
+      // reattach fails closed instead of trusting a stale version.
+      log(`WARN Antigravity CLI version record not recommitted after spawn: ${String(err)}`);
     }
   }
   prepareDeploymentContinuationForSpawn(cfg, actuallyReattachedPersistent);

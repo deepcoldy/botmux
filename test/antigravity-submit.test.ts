@@ -1054,6 +1054,27 @@ describe('unconfirmed-submit grace hardening — attribution, I/O fence, screen 
     expect(result?.submitted).toBe(false);
     expect(selected.isSessionBusy!({ cliSessionId: undefined, getCurrentScreen: () => freshError })).toBe(false);
   });
+
+  it('confirmed grace still expires at the 10s cap despite repeated unattributed growth', async () => {
+    resetHistory();
+    const cid = 'dddddddd-0000-4000-8000-000000000005';
+    writeTranscript(cid, 'transcript.jsonl', [plannerDone]);
+    const selected = createAntigravityAdapter('/usr/local/bin/agy');
+    selected.buildArgs({ sessionId: 'r5-growth-cap', resume: true, resumeSessionId: cid, reattach: true, cliVersion: '1.5.23' });
+    const fake = makePty();
+    const content = 'r5 growth cap timeout';
+    const result = await selected.writeInput(fake.pty, content);
+    expect(result?.submitted).toBe(false);
+    // Promote via late history plus one background-only growth (no own USER_INPUT).
+    appendHistory(content);
+    appendTranscript(cid, 'transcript.jsonl', taskNotification);
+    expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(true);
+    // The confirmed 10s grace is scaled to 500ms under BOTMUX_TIME_SCALE=0.05.
+    // Repeated probes with the same growth must still hit the time cap and
+    // release instead of holding forever on the unchanged baseline.
+    await new Promise((resolve) => setTimeout(resolve, Math.round(10_000 * SCALE) + 150));
+    expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleComposerScreen })).toBe(false);
+  });
 });
 
 });

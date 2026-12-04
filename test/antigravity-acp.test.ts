@@ -310,4 +310,14 @@ describe('Antigravity ACP opt-in', () => {
     // Invalidation respects the UUID session-id guard (no path traversal).
     expect(() => invalidateAntigravityPersistentCliVersion(root, '../escape')).not.toThrow();
   });
+
+  it('propagates invalidation I/O failures instead of swallowing them (fail-closed fence)', () => {
+    const { root } = fixture();
+    const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    // Make `sessions` a regular file so removing `<sessions>/<sid>.record`
+    // fails with ENOTDIR: the fence must surface the error to the worker,
+    // which aborts the launch rather than trusting the stale record.
+    writeFileSync(join(root, 'sessions'), 'not-a-directory');
+    expect(() => invalidateAntigravityPersistentCliVersion(root, sid)).toThrow();
+  });
 });

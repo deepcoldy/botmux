@@ -1470,17 +1470,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         if (lastConfirmedSubmitAtMs > 0) {
           const grew = !!baselinePath && preSubmitTranscriptSize !== null
             && currentFileSize(baselinePath) > preSubmitTranscriptSize;
-          if (grew) {
-            // Drop the time grace only when the appended bytes contain a new
-            // USER_INPUT turn. Growth from background notifications or the
-            // previous turn's terminal records must not hand the probe to a
-            // lifecycle reader that sees the old turn closed.
-            if (baselinePath && preSubmitTranscriptSize !== null
-              && transcriptDeltaStartsNewTurn(baselinePath, preSubmitTranscriptSize)) {
-              lastConfirmedSubmitAtMs = 0;
-            }
-            // Unattributed growth keeps the confirmed grace and holds below.
-          } else if (elapsed >= scaleMs(10_000)) {
+          const newTurnInDelta = grew && baselinePath !== null && preSubmitTranscriptSize !== null
+            && transcriptDeltaStartsNewTurn(baselinePath, preSubmitTranscriptSize);
+          // The time cap applies independently of growth: a single burst of
+          // unattributed growth must not pin the grace open forever because
+          // the baseline never advances while the same growth stays visible.
+          if (newTurnInDelta || elapsed >= scaleMs(10_000)) {
+            // New-turn evidence defers to the authoritative lifecycle reader;
+            // the cap bounds how long unrelated growth can hold the grace.
             lastConfirmedSubmitAtMs = 0;
           }
           if (lastConfirmedSubmitAtMs > 0) {
