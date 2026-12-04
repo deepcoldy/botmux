@@ -38,16 +38,18 @@ import {
 export const TRAEX_RUNTIME_REGISTRY_VERSION = 1;
 const TRAEX_LEGACY_MIRROR_RETRY_MS = 100;
 /**
- * In-critical-section retries for restoring the legacy mirror after a primary
- * removal failure that followed the mirror-first delete. The mirror row is
- * already gone on disk, but this callback still holds the legacy flock, so
- * old-protocol workers cannot enter the legacy registry while the repair runs;
- * retrying here rides out transient write faults and closes the first-failure
- * window. The bound keeps a permanently broken disk from pinning both locks;
- * the next release's drift reconciliation then repairs the residue fail-closed.
+ * Backoff for in-critical-section retries that restore the legacy mirror after
+ * a primary removal failure which followed the mirror-first delete. The mirror
+ * row is already gone on disk, but this callback still holds the legacy flock,
+ * so old-protocol workers cannot enter the legacy registry while the repair
+ * runs. The retry is UNBOUNDED (capped per-attempt delay): ending the call and
+ * releasing the locks while the barrier is still missing would reopen the
+ * first-failure window, and a bounded attempt count only delays it. The call
+ * stays fail-closed until the barrier is durably restored; the next release's
+ * drift reconciliation additionally covers crash/persistent residue.
  */
-const TRAEX_RELEASE_ROLLBACK_ATTEMPTS = 10;
 const TRAEX_RELEASE_ROLLBACK_RETRY_BASE_MS = 25;
+const TRAEX_RELEASE_ROLLBACK_RETRY_MAX_MS = 1_000;
 /** A starting/running occupant renews this lease. It is only used where the
  *  process-birth source is unavailable; on Linux pid+starttime is authoritative. */
 export const TRAEX_RUNTIME_LEASE_MS = 60_000;
@@ -1176,25 +1178,21 @@ export async function releaseTraexRuntime(
           // and the primary removal did not commit. Restore the complete legacy
           // barrier INSIDE this dual-lock critical section before surfacing the
           // failure: the held legacy flock excludes old-protocol workers for the
-          // whole repair window, and bounded retries ride out transient write
-          // faults. Only after the barrier is durably restored do we throw the
-          // original primary error and release the locks.
-          let restored = false;
-          for (let attempt = 1; attempt <= TRAEX_RELEASE_ROLLBACK_ATTEMPTS; attempt += 1) {
-            if (syncMirror(read.registry.occupants)) {
-              restored = true;
-              break;
-            }
-            if (attempt < TRAEX_RELEASE_ROLLBACK_ATTEMPTS) {
-              await new Promise<void>((resolve) => {
-                setTimeout(resolve, TRAEX_RELEASE_ROLLBACK_RETRY_BASE_MS * attempt);
-              });
-            }
-          }
-          if (!restored) {
-            throw new Error(
-              `TRAE release rollback could not restore its legacy blocker after ${TRAEX_RELEASE_ROLLBACK_ATTEMPTS} attempts: ${errorText(error)}`,
-            );
+          // whole repair window. Retry until the barrier is durably restored
+          // (capped backoff); we must not throw and unlock while it is missing,
+          // or the first-failure window reopens for as long as the storage fault
+          // lasts. Only after restoration do we throw the original primary
+          // error and release the locks.
+          let attempt = 0;
+          for (;;) {
+            if (syncMirror(read.registry.occupants)) break;
+            attempt += 1;
+            await new Promise<void>((resolve) => {
+              setTimeout(
+                resolve,
+                Math.min(TRAEX_RELEASE_ROLLBACK_RETRY_BASE_MS * attempt, TRAEX_RELEASE_ROLLBACK_RETRY_MAX_MS),
+              );
+            });
           }
           throw error;
         }

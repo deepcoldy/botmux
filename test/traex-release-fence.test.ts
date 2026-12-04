@@ -318,17 +318,19 @@ describe.skipIf(process.platform === 'win32')('TRAE release settlement fence', (
     expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'peer')).toBe(true);
   });
 
-  it('holds the legacy lock and stays fail-closed while rollback cannot restore the barrier', async () => {
-    // Persistent rollback fault: the in-call retry loop keeps the dual locks
-    // held for its whole repair window, so an old-protocol lock taker cannot
-    // enter the legacy registry mid-call. The call eventually rejects (never
-    // reports success); after it unlocks, a fresh legacy lock is acquirable and
-    // subsequent drift-repair retries stay non-success while the fault persists.
+  it('keeps the legacy lock held and the release pending until the barrier is restored', async () => {
+    // R5 regression for the exhaustion window: with a persistent rollback fault
+    // the in-call retry is unbounded (capped backoff). Past the old bounded
+    // exhaustion (~1.1s) the same call must still be pending and still hold the
+    // legacy flock, so an old-protocol lock taker cannot enter. Once the fault
+    // clears, the same call restores the barrier and surfaces the original
+    // primary error, unlocking only afterwards.
     vi.useRealTimers();
     const domain = await fixture(true);
     const actual = atomicWrite.atomicWriteFileSync;
-    const rollbackAttempted = deferred();
+    const firstRollback = deferred();
     let rollbackAttempts = 0;
+    let rollbackFaultActive = true;
     const fault = vi.spyOn(atomicWrite, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
       const rows = JSON.parse(String(data)).occupants as Array<{ occupantId: string }>;
       if (path === domain.registryPath && !rows.some(row => row.occupantId === 'subject')) {
@@ -336,32 +338,66 @@ describe.skipIf(process.platform === 'win32')('TRAE release settlement fence', (
       }
       if (path === domain.legacyRegistryPath && rows.some(row => row.occupantId === '.botmux-relocated:subject')) {
         rollbackAttempts += 1;
-        if (rollbackAttempts === 1) rollbackAttempted.resolve();
-        throw Error('injected persistent mirror rollback failure');
+        if (rollbackAttempts === 1) firstRollback.resolve();
+        if (rollbackFaultActive) throw Error('injected persistent mirror rollback failure');
       }
       return actual(path, data, options);
     });
     const onReleased = vi.fn();
     const options = { requireCliGone: true, isCurrent: () => true, onReleased };
     const releasePromise = releaseTraexRuntime(domain, 'subject', options);
-    await rollbackAttempted.promise;
-    // The release call is still inside its locked rollback-retry window.
-    const lockProbe = await fileLock.withExclusiveFileLockAsync(domain.legacyLockPath, 500, async () => true);
-    expect(lockProbe.acquired).toBe(false);
+    await firstRollback.promise;
+    const probeEarly = await fileLock.withExclusiveFileLockAsync(domain.legacyLockPath, 400, async () => true);
+    expect(probeEarly.acquired).toBe(false);
 
-    await expect(releasePromise).rejects.toThrow('rollback could not restore');
+    // Wait beyond the previous 10-attempt bound (~1.1s). The unbounded loop is
+    // still in flight, still holds the lock, and the barrier is still absent.
+    await new Promise((resolve) => setTimeout(resolve, 1_800));
+    const pendingAfterBound = await Promise.race([
+      releasePromise.then(() => 'settled' as const),
+      new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 200)),
+    ]);
+    expect(pendingAfterBound).toBe('pending');
+    const probeLate = await fileLock.withExclusiveFileLockAsync(domain.legacyLockPath, 400, async () => true);
+    expect(probeLate.acquired).toBe(false);
+    expect(mirrorIds(domain)).not.toContain('.botmux-relocated:subject');
+
+    // Storage recovers: the next in-lock retry restores the barrier; the call
+    // then throws the original primary error and releases the locks.
+    rollbackFaultActive = false;
+    await expect(releasePromise).rejects.toThrow('injected primary removal failure');
+    expect(mirrorIds(domain)).toContain('.botmux-relocated:subject');
     expect(readTraexRuntimeOccupants(domain)?.some(row => row.occupantId === 'subject')).toBe(true);
     expect(onReleased).not.toHaveBeenCalled();
-
-    // Locks are released after the call: a fresh legacy lock acquisition succeeds.
     const afterLock = await fileLock.withExclusiveFileLockAsync(domain.legacyLockPath, 1000, async () => true);
     expect(afterLock.acquired).toBe(true);
-
-    // Subsequent unlocked calls hit drift repair and stay non-success while the
-    // rollback write fault persists.
-    expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(false);
-    expect(onReleased).not.toHaveBeenCalled();
     fault.mockRestore();
+
+    // Convergence: barrier present, so the next call removes both stores.
+    expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(true);
+    expect(onReleased).toHaveBeenCalledTimes(1);
+    expect(mirrorIds(domain)).not.toContain('.botmux-relocated:subject');
+  });
+
+  it('repairs a legacy mirror missing its row at a later release entry (crash residue)', async () => {
+    // The drift reconciliation stays for residue a live in-call retry cannot
+    // cover (e.g. a crash after the mirror-first delete). A later release entry
+    // detects primary-only drift, republishes the barrier and re-enters.
+    vi.useRealTimers();
+    const domain = await fixture(true);
+    const legacy = JSON.parse(readFileSync(domain.legacyRegistryPath, 'utf8')) as {
+      occupants: Array<Record<string, unknown>>;
+    };
+    legacy.occupants = legacy.occupants.filter((row) => row.occupantId !== '.botmux-relocated:subject');
+    writeFileSync(domain.legacyRegistryPath, JSON.stringify(legacy));
+    expect(mirrorIds(domain)).not.toContain('.botmux-relocated:subject');
+    const onReleased = vi.fn();
+    const options = { requireCliGone: true, isCurrent: () => true, onReleased };
+    expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(false);
+    expect(mirrorIds(domain)).toContain('.botmux-relocated:subject');
+    expect(await releaseTraexRuntime(domain, 'subject', options)).toBe(true);
+    expect(onReleased).toHaveBeenCalledTimes(1);
+    expect(mirrorIds(domain)).not.toContain('.botmux-relocated:subject');
   });
 });
 
