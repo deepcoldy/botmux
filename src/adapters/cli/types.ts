@@ -410,6 +410,11 @@ export interface CliAdapter {
     cliVersion?: string;
     /** True when attaching to an existing process; its version may differ from the installation. */
     reattach?: boolean;
+    /** CLI version recorded when the surviving persistent pane was originally launched.
+     *  Distinct from `cliVersion` (the currently installed binary on disk), so adapters
+     *  can safely keep capabilities proven for the running process across worker reattaches
+     *  without assuming an upgraded installation applies to an older surviving pane. */
+    reattachCliVersion?: string;
     /** Codex App only: restricted local browser extension bridge. */
     codexBrowser?: import('../../core/codex-browser-config.js').CodexBrowserConfig;
     /** Codex-family only: when true (default from the global `bypassCodexHookTrust`
@@ -485,6 +490,22 @@ export interface CliAdapter {
      *  state root (isolated topic dir when prepared, else shared `~/.gemini/antigravity-cli`). */
     antigravityStateDir?: string;
   }): string[];
+
+  /** Re-derive launch-dependent capabilities after the backend's ACTUAL spawn
+   *  outcome is known. buildArgs() runs before the backend spawn and decides
+   *  from the predicted reattach flag; a backend may downgrade a predicted
+   *  reattach to a fresh spawn (e.g. a missing Zellij session), in which case
+   *  the live process runs the on-disk CLI version rather than the persisted
+   *  launch version. The worker calls this with the real `isReattach` result
+   *  before any input is written. Adapters without launch-capability caching
+   *  omit it. */
+  applySpawnOutcome?(outcome: {
+    reattach: boolean;
+    /** Currently installed/probed CLI version of the freshly spawned process. */
+    cliVersion?: string;
+    /** Persisted version of the originally launched surviving pane (reattach). */
+    reattachCliVersion?: string;
+  }): void;
 
   /** Adapter-specific chance to rewrite the first prompt before buildArgs sees
    *  it. Used for CLIs that support file positional args for long prompts: the

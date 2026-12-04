@@ -23160,6 +23160,9 @@ export type ForkWorkerOptions = {
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
   /** Report a final host-memory refusal for this exact input before worker startup. */
   onHostMemoryAdmissionRejected?: (turnId: string) => void;
+  /** Report a deferred launch failure for this exact turn (e.g., marginal
+   *  re-entry threw or returned false/rejected without a host-memory refusal). */
+  onDeferredLaunchFailed?: (turnId: string, error?: unknown) => void;
   /** Called once when an admitted worker exits before its ready boundary. */
   onPreReadyExit?: () => void;
   /** Called once after this exact fork reaches its process-level ready IPC. */
@@ -23598,6 +23601,96 @@ function queueBehindPendingProtectedHttpEgressFork(
   return true;
 }
 
+function extractForkTurnId(resumeOrTurnId: ForkResumeOrTurnId): string | undefined {
+  if (typeof resumeOrTurnId === 'string') return resumeOrTurnId;
+  if (typeof resumeOrTurnId === 'object' && resumeOrTurnId !== null) return resumeOrTurnId.turnId;
+  return undefined;
+}
+
+function deferForkBehindDeviceIsolationFreeze(
+  ds: DaemonSession,
+  promptInput: string | CliTurnPayload,
+  resumeOrTurnId: ForkResumeOrTurnId,
+  opts: ForkWorkerOptions,
+  reportAdmission: (admission: WorkerForkAdmission) => void,
+): boolean {
+  let skipped = false;
+  const turnId = extractForkTurnId(resumeOrTurnId);
+  const deferred = deferWorkerSpawnDuringDeviceIsolation(ds.session.sessionId, () => {
+    if (findActiveBySessionId(ds.session.sessionId) !== ds) return;
+    let replaying = true;
+    let replayAdmission: WorkerForkAdmission | undefined;
+    let replayMemoryRejected = false;
+    let replayFailureReported = false;
+    const reportReplayFailure = (error?: unknown): void => {
+      if (replayFailureReported || !turnId || replayMemoryRejected) return;
+      replayFailureReported = true;
+      opts.onDeferredLaunchFailed?.(turnId, error);
+    };
+    try {
+      // Deliberately do not replay opts.deploymentContinuation: a deferred
+      // device-isolation spawn cannot carry an earlier claim into a new owner.
+      const replayed = forkWorker(ds, promptInput, resumeOrTurnId, {
+        ...opts,
+        onAdmission: value => {
+          if (replaying) replayAdmission = value;
+          opts.onAdmission?.(value);
+          // Late async rejection from a nested deferral after the replay's
+          // synchronous window closed: route it through replay failure
+          // convergence (same gap as the marginal re-entry wrapper, R11
+          // adversarial finding 1). Guards dedupe with the sync post-call
+          // check and the precise host-memory rejection terminal.
+          if (value === 'rejected' && !replaying) {
+            reportReplayFailure();
+          }
+        },
+        ...(opts.onHostMemoryAdmissionRejected ? {
+          onHostMemoryAdmissionRejected: (rejectedTurnId: string) => {
+            if (replaying) replayMemoryRejected = true;
+            opts.onHostMemoryAdmissionRejected!(rejectedTurnId);
+          },
+        } : {}),
+        ...(opts.onDeferredLaunchFailed ? {
+          onDeferredLaunchFailed: (_failedTurnId: string, error?: unknown) => {
+            reportReplayFailure(error);
+          },
+        } : {}),
+      });
+      if (!replayed || (replayAdmission === 'rejected' && !replayMemoryRejected)) {
+        reportReplayFailure();
+      }
+    } catch (error) {
+      logger.error(
+        `[${tag(ds)}] Deferred device-isolation worker replay failed: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+      if (findActiveBySessionId(ds.session.sessionId) === ds) {
+        if (replayAdmission !== 'accepted') {
+          reportReplayFailure(error);
+        }
+        if (replayAdmission !== 'rejected') opts.onAdmission?.('rejected');
+      }
+    } finally {
+      replaying = false;
+    }
+  }, undefined, () => {
+    skipped = true;
+  });
+  if (!deferred) return false;
+  if (skipped && opts.onDeferredLaunchFailed && turnId) {
+    logger.warn(
+      `[${tag(ds)}] worker spawn skipped behind existing device-isolation deferral `
+      + `for turn ${turnId.slice(0, 12)}`,
+    );
+    opts.onDeferredLaunchFailed(turnId);
+    reportAdmission('rejected');
+    return true;
+  }
+  logger.info(`[${tag(ds)}] worker spawn deferred during device credential activation`);
+  reportAdmission('deferred');
+  return true;
+}
+
 export function forkWorker(
   ds: DaemonSession,
   promptInput: string | CliTurnPayload,
@@ -23623,13 +23716,13 @@ export function forkWorker(
     opts.onAdmission?.('rejected');
     return true;
   }
-  if (deferWorkerSpawnDuringDeviceIsolation(ds.session.sessionId, () => {
-    if (findActiveBySessionId(ds.session.sessionId) === ds) {
-      forkWorker(ds, promptInput, resumeOrTurnId, opts);
-    }
-  })) {
-    logger.info(`[${tag(ds)}] worker spawn deferred during device credential activation`);
-    opts.onAdmission?.('deferred');
+  if (deferForkBehindDeviceIsolationFreeze(
+    ds,
+    promptInput,
+    resumeOrTurnId,
+    opts,
+    admission => opts.onAdmission?.(admission),
+  )) {
     return true;
   }
 
@@ -24210,15 +24303,7 @@ function forkWorkerPrepared(
     reportAdmission('rejected');
     return true;
   }
-  if (deferWorkerSpawnDuringDeviceIsolation(ds.session.sessionId, () => {
-    if (findActiveBySessionId(ds.session.sessionId) === ds) {
-      // Deliberately do not replay opts.deploymentContinuation: a deferred
-      // device-isolation spawn cannot carry an earlier claim into a new owner.
-      forkWorker(ds, promptInput, resumeOrTurnId, opts);
-    }
-  })) {
-    logger.info(`[${tag(ds)}] worker spawn deferred during device credential activation`);
-    reportAdmission('deferred');
+  if (deferForkBehindDeviceIsolationFreeze(ds, promptInput, resumeOrTurnId, opts, reportAdmission)) {
     return true;
   }
 
@@ -24498,6 +24583,14 @@ function forkWorkerPrepared(
         && findActiveBySessionId(sessionId) === ds;
       opts.marginalReclaimScheduled = true;
       reportAdmission('deferred');
+      let reenteredAdmission: WorkerForkAdmission | undefined;
+      let reenteredMemoryRejected = false;
+      let deferredLaunchReported = false;
+      const reportDeferredLaunchFailed = (error?: unknown): void => {
+        if (deferredLaunchReported || !initTurnId || reenteredMemoryRejected) return;
+        deferredLaunchReported = true;
+        opts.onDeferredLaunchFailed?.(initTurnId, error);
+      };
       void marginalAdmissionRescue.retry(larkAppId, { sessionId, isCurrent }, {
         reclaim: ({ excludedSessionIds, hasCurrentWaiter }) => {
           const sessions = getActiveSessionsRegistry();
@@ -24512,7 +24605,12 @@ function forkWorkerPrepared(
         // The session may have been closed, moved, or replaced while waiting.
         if (!isCurrent()) return;
         if (outcome.result !== 'allowed') {
-          if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
+          if (opts.onHostMemoryAdmissionRejected) {
+            reenteredMemoryRejected = true;
+            if (initTurnId) opts.onHostMemoryAdmissionRejected(initTurnId);
+          } else {
+            reportDeferredLaunchFailed();
+          }
           notifyBlocked(outcome.decision, outcome.reclaimed);
           opts.onAdmission?.('rejected');
           return;
@@ -24544,8 +24642,15 @@ function forkWorkerPrepared(
               ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
               ...(initAtMostOnce ? { atMostOnce: true as const } : {}),
             });
-            opts.onAdmission?.(routed ? 'accepted' : 'rejected');
+            if (routed) {
+              reenteredAdmission = 'accepted';
+              opts.onAdmission?.('accepted');
+            } else {
+              reportDeferredLaunchFailed();
+              opts.onAdmission?.('rejected');
+            }
           } else {
+            reenteredAdmission = 'accepted';
             opts.onAdmission?.('accepted');
           }
           return;
@@ -24553,14 +24658,48 @@ function forkWorkerPrepared(
         // Re-enter through the full fork pipeline. The recursive call has no
         // throwing caller above it, so surface its rejection with the same
         // user-visible blocked notice instead of letting the turn vanish.
-        const reentered = forkWorker(ds, promptInput, resumeOrTurnId, {
-          ...opts,
-          admissionReclaimAttempt: true,
-          admissionReclaimedCount: outcome.reclaimed,
-        });
+        let reentering = true;
+        let reentered: boolean;
+        try {
+          reentered = forkWorker(ds, promptInput, resumeOrTurnId, {
+            ...opts,
+            admissionReclaimAttempt: true,
+            admissionReclaimedCount: outcome.reclaimed,
+        onAdmission: value => {
+          if (reentering) reenteredAdmission = value;
+          opts.onAdmission?.(value);
+          // A 'rejected' arriving AFTER the synchronous re-entry window closed
+          // is a late async rejection from a nested deferral (strict broker
+          // retirement / protected-egress / another freeze replay) whose own
+          // failure path only forwards admission. The post-call checks below
+          // have already run, so drive deferred-launch convergence here; the
+          // reporter guards dedupe against the synchronous rejection path and
+          // against a precise host-memory terminal (R11 adversarial finding 1).
+          if (value === 'rejected' && !reentering) {
+            reportDeferredLaunchFailed();
+          }
+        },
+            ...(opts.onHostMemoryAdmissionRejected ? {
+              onHostMemoryAdmissionRejected: (turnId: string) => {
+                if (reentering) reenteredMemoryRejected = true;
+                opts.onHostMemoryAdmissionRejected!(turnId);
+              },
+            } : {}),
+            ...(opts.onDeferredLaunchFailed ? {
+              onDeferredLaunchFailed: (_turnId: string, error?: unknown) => {
+                reportDeferredLaunchFailed(error);
+              },
+            } : {}),
+          });
+        } finally {
+          reentering = false;
+        }
         if (!reentered) {
+          reportDeferredLaunchFailed();
           notifyBlocked(outcome.decision, outcome.reclaimed);
-          opts.onAdmission?.('rejected');
+          if (reenteredAdmission !== 'rejected') opts.onAdmission?.('rejected');
+        } else if (reenteredAdmission === 'rejected' && !reenteredMemoryRejected) {
+          reportDeferredLaunchFailed();
         }
       }).catch(error => {
         logger.error(
@@ -24568,8 +24707,11 @@ function forkWorkerPrepared(
           + `${error instanceof Error ? error.message : String(error)}`,
         );
         if (isCurrent()) {
+          if (reenteredAdmission !== 'accepted') {
+            reportDeferredLaunchFailed(error);
+          }
           notifyBlocked(admission, 0);
-          opts.onAdmission?.('rejected');
+          if (reenteredAdmission !== 'rejected') opts.onAdmission?.('rejected');
         }
       });
       return true;

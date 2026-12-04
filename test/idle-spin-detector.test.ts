@@ -17,7 +17,9 @@ vi.mock('../src/utils/logger.js', () => ({
 import { createIdleSpinDetector } from '../src/core/idle-spin-detector.js';
 import { resolveIdleSpinSuspendConfig } from '../src/core/idle-spin-config.js';
 import type { IdleSpinSampler, IdleSpinSample } from '../src/core/idle-spin-sampler.js';
-import { __testOnly_resetBotTurnMutationGates } from '../src/core/bot-turn-mutation-gate.js';
+import { __testOnly_resetBotTurnMutationGates, withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
+import { controllerForSession } from '../src/core/session-controller.js';
+import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
 import { __testOnly_setSuspendBackingVerifier } from '../src/core/worker-pool.js';
 
 const now = Date.UTC(2026, 10, 10, 9, 0, 0);
@@ -559,6 +561,94 @@ describe('idle-spin detector', () => {
     });
     for (let i = 0; i < 4; i++) await detector.tick(config());
     expect(ds.worker).not.toBeNull();
+  });
+
+  it.each([
+    ['idle spin', 1], ['idle spin', null], ['idle spin', 0],
+    ['host pressure', 1], ['host pressure', null], ['host pressure', 0],
+  ] as const)('revalidates %s after the bot admission drains (live children %s)', async (policy, lateChildren) => {
+    const ds = makeDs('gate-child');
+    const originalWorker = ds.worker;
+    let childCount: number | null = 0;
+    let childChecks = 0;
+    let checked!: () => void;
+    const initialCheck = new Promise<void>(resolve => { checked = resolve; });
+    const detector = createIdleSpinDetector({
+      larkAppId: ds.larkAppId,
+      activeSessions: new Map([['gate-child', ds]]),
+      defaultCliId: 'traex',
+      sampler: fakeSampler(() => ({ 'gate-child': 200 }), () => {
+        childChecks++;
+        checked();
+        return { 'gate-child': childCount };
+      }),
+      observeInstall: () => ({ state: 'current' }),
+      now: () => now,
+    });
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const admission = withBotTurnAdmission(ds.larkAppId, async () => {
+      enter();
+      await held;
+    });
+    const resolved = config({ consecutiveSamples: 1 });
+    await entered;
+    const reclaims = policy === 'idle spin'
+      ? detector.tick(resolved).then(result => result.suspended)
+      : detector.reclaimHostPressure(resolved);
+    try {
+      await initialCheck;
+      // Native work changes while the same idle Worker and CLI birth remain.
+      childCount = lateChildren;
+      expect(ds.worker).toBe(originalWorker);
+    } finally { release(); }
+    await admission;
+    expect(await reclaims).toBe(lateChildren === 0 ? 1 : 0);
+    expect(ds.worker).toBe(lateChildren === 0 ? null : originalWorker);
+    expect(detector.streaks().has('gate-child')).toBe(false);
+    expect(childChecks).toBe(2);
+  });
+
+  it.each([1, 0])('checks native children again after a primary suspend intent is flushed (%s children)', async lateChildren => {
+    const ds = makeDs('primary-child', {
+      larkAppId: `cli_primary_idle_spin_child_${lateChildren}`, initConfig: { sessionContract: {} },
+    });
+    const originalWorker = ds.worker;
+    const controller = controllerForSession(ds, true)!;
+    const { worker } = controller.bindWorker(ds.workerGeneration);
+    controller.reserveBinding('binding', worker);
+    controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: '5000:123', proof: 'process_start' });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker });
+    registerSessionContractPrimary(ds.larkAppId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    const allowFlush = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary')
+      .mockImplementationOnce(() => allowFlush.promise)
+      .mockImplementationOnce(async () => {});
+    let childCount = 0;
+    const detector = createIdleSpinDetector({
+      larkAppId: ds.larkAppId,
+      activeSessions: new Map([['primary-child', ds]]),
+      defaultCliId: 'traex',
+      sampler: fakeSampler(() => ({ 'primary-child': 200 }), () => ({ 'primary-child': childCount })),
+      observeInstall: () => ({ state: 'current' }),
+      now: () => now,
+    });
+    try {
+      const initial = await detector.tick(config({ consecutiveSamples: 1 }));
+      expect(initial.suspended).toBe(0);
+      expect(flush).toHaveBeenCalledTimes(1);
+      const operationId = controller.operation()!.operationId;
+      childCount = lateChildren;
+      allowFlush.resolve();
+      await vi.waitFor(() => expect(flush).toHaveBeenCalledTimes(2));
+      expect(controller.operation(operationId)?.phase).toBe(lateChildren ? 'failed_before_effect' : 'confirmed');
+      expect(ds.worker).toBe(lateChildren ? originalWorker : null);
+    } finally {
+      allowFlush.resolve();
+      flush.mockRestore();
+    }
   });
 
   it('host-pressure reclaim parks only the sessions Layer 1 may act on', async () => {
