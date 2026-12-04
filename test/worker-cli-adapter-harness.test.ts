@@ -14,6 +14,7 @@ import { stripAnsiScreenText } from '../src/utils/idle-detector.js';
 import { resolveCodexAppFinalTurnIdentity } from '../src/adapters/cli/codex-app-turn.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { normalizeFinalUsage } from '../src/services/codex-app-runner-protocol.js';
+import { cursorChatIdFromTranscriptPath } from '../src/services/cursor-transcript.js';
 import {
   BRIDGE_NO_REPLY_SENTINEL_LEGACY,
   BRIDGE_NOTHING_TO_SEND_SENTINEL,
@@ -389,6 +390,36 @@ describe('Cursor CoT wiring', () => {
       cursorChatFromSessionMarker: () => ({ chatId: 'chat-marker', path: '/tmp/chat.jsonl' }),
     });
     expect(fromMarker.ensureCursorCotReader).toHaveBeenCalledWith('chat-marker');
+  });
+
+  it('starts the Cursor CoT reader in codexBridgeAttach as soon as the path names the chat', () => {
+    const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+    const transcriptPath = `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`;
+    const attachWithCli = (cliId: string) => {
+      const ensureCursorCotReader = vi.fn();
+      const scope: Record<string, unknown> = {
+        nativeSessionForkPending: () => false,
+        structuredBridgeIs: (id: string) => id === cliId,
+        // Real path parser: the hunk must derive the chatId from the wire path.
+        cursorChatIdFromTranscriptPath,
+        ensureCursorCotReader,
+        log: vi.fn(),
+        fsWatch: () => ({ close: vi.fn() }),
+        codexServiceTierTracker: { bind: vi.fn(), observe: vi.fn() },
+        codexSubagentLimitTracker: { clear: vi.fn() },
+        codexBridgeStartTimer: vi.fn(),
+        checkpointStructuredBridgeRecovery: vi.fn(),
+      };
+      const attach = loadWorkerFunction<(path: string, mode: string) => void>('codexBridgeAttach', scope);
+      attach(transcriptPath, 'fresh-empty');
+      return { ensureCursorCotReader };
+    };
+
+    const cursor = attachWithCli('cursor');
+    expect(cursor.ensureCursorCotReader).toHaveBeenCalledExactlyOnceWith(chatId);
+
+    const otherCli = attachWithCli('codex');
+    expect(otherCli.ensureCursorCotReader).not.toHaveBeenCalled();
   });
 });
 

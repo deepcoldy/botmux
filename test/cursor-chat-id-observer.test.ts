@@ -295,6 +295,30 @@ describe('observeCursorCliSessionId after its first 30 s', () => {
     expect(findCursorChatBySessionMarker).toHaveBeenCalledOnce();
     expect(scheduler.pending()).toBe(1);
   });
+
+  it('does not run the session-marker scan when the fd probe recorded no denial', () => {
+    const findCursorChatBySessionMarker = vi.fn(() => undefined);
+    const log = vi.fn();
+    const scope: Record<string, unknown> = {
+      currentCursorObservedPid: () => CURSOR,
+      // Readable fd table (or no probe record): the pid path owns discovery.
+      processOpenFilesDenial: () => undefined,
+      sessionId: '0abd9031-96ef-4cda-8095-1ea4e27df20e',
+      lastInitConfig: { cliId: 'cursor', workingDir: '/data00/home/boming.zhang/botmux-cursor' },
+      findCursorChatBySessionMarker,
+      log,
+      cursorFdDenialLogged: false,
+      cursorMarkerMissLogged: false,
+    };
+    const cursorChatFromSessionMarker = loadWorkerFunction<() => { chatId: string; path: string } | undefined>(
+      'cursorChatFromSessionMarker',
+      scope,
+    );
+
+    expect(cursorChatFromSessionMarker()).toBeUndefined();
+    expect(findCursorChatBySessionMarker).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+  });
 });
 
 // Runs the REAL cursorBridgeLateAttach (the bridge ticker's Cursor step) and
