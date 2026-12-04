@@ -28,6 +28,7 @@ import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInput
  *  adapter's supportsProgramStatus note). */
 export const CODEX_PROGRAM_STATUS_MIN_VERSION = '0.163.0';
 const CODEX_STARTUP_READY_PATTERN = /│[ \t]+model:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│[ \t\r\n]*│[ \t]+directory:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│/;
+const CODEX_CONTEXT_FOOTER_PATTERN = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/;
 
 /**
  * Pre-trust the session cwd so Codex's startup folder-trust screen never
@@ -88,7 +89,7 @@ function restoredCodexHistoryReady(history: string): boolean {
   // Codex 0.154 can resume straight into the composer without repainting the
   // banner or restoration marker. Its bottom Context footer is the positive
   // initialization evidence in that layout; the loading skeleton never has it.
-  const contextReady = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/.test(footer[0]!);
+  const contextReady = CODEX_CONTEXT_FOOTER_PATTERN.test(footer[0]!);
   // A custom status_line may omit both directory and Context. The complete
   // native thread-id is also initialization evidence; reuse the same segment
   // parser as terminal identity binding (no truncated/path/ambiguous UUIDs).
@@ -109,11 +110,12 @@ function resumedCodexPromptReady(screen: string): boolean {
   const prompt = lines.length - 1 - fromBottom;
   if (!/^\s*[›»]\s*(?:Ask Codex to do anything)?\s*$/.test(lines[prompt])) return false;
   // The composer must be the bottom input surface, followed only by its
-  // initialized model/path or thread-id footer. Pickers, dialogs and history alone
-  // cannot satisfy this shape. Do not depend on a particular model name.
+  // initialized model/path, Context, or thread-id footer. Pickers, dialogs and
+  // history alone cannot satisfy this shape. Do not depend on a particular model name.
   const footer = codexComposerFooterRows(lines.slice(prompt + 1));
   const nativeFooter = codexNativeFooterRows(footer);
-  return nativeFooter !== undefined && (/^\s*\S[^\n]* · (?:\/|~)\S*/.test(footer[0])
+  return nativeFooter !== undefined && (/^\s*\S[^\n]* · (?:\/|~)\S*/.test(footer[0]!)
+    || CODEX_CONTEXT_FOOTER_PATTERN.test(footer[0]!)
     || codexFooterSessionId(nativeFooter) !== undefined);
 }
 

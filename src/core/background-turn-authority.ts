@@ -41,6 +41,7 @@ import {
   extractTaskNotificationParts,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeEmptyOutputContinuationEvent,
   isClaudeStopHookContinuationEvent,
   isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnDurationEvent,
@@ -1002,7 +1003,8 @@ export function applyClaudeTranscriptEventToAuthorityHold(
     }
     return transition;
   }
-  if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+  if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)
+    || isClaudeEmptyOutputContinuationEvent(ev)) {
     if (hold.phase() === 'FOREGROUND') hold.onForegroundActivity();
     else if (hold.phase() === 'WAKE_ACTIVE') hold.onWakeTurnActivity();
     return transition;
