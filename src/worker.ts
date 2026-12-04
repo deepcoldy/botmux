@@ -762,7 +762,7 @@ import { isNativeReasoningEffort, type NativeReasoningObservation, type AppliedR
 import { readGrokRuntimeObservation } from './services/grok-runtime-observer.js';
 import { readNativeReasoningFooter } from './utils/native-reasoning-footer.js';
 import { turnSendLedgerSessionDir } from './services/turn-send-ledger.js';
-import { prepareCursorSessionJournal, prepareCursorUsageJournal, readCursorSessionChatId } from './services/cursor-usage-hook.js';
+import { prepareCursorUsageJournal } from './services/cursor-usage-hook.js';
 import { readySignalLogDir, readySignalLogPath } from './services/ready-signal-log.js';
 import { mtrSessionIdForBotmuxSession } from './adapters/cli/mtr.js';
 import { ompSessionDir } from './adapters/cli/oh-my-pi.js';
@@ -34221,15 +34221,9 @@ function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
     // store.db. Probe the pid the transcript bridge uses: launch-layer
     // resolution rewires backend.cliPid to the payload.
     const realPid = currentCursorObservedPid() ?? pid;
-    const fdChatId = findCursorChatIdByPid(realPid);
-    const launchId = statuslineLaunchGenAtSpawn?.generation === generationAtSpawn
-      ? statuslineLaunchGenAtSpawn.token : undefined;
-    const chatId = fdChatId ?? (launchId && lastInitConfig?.sessionId && processOpenFilesDenial(realPid)
-      ? readCursorSessionChatId(config.session.dataDir, lastInitConfig.sessionId, launchId)
-      : undefined);
+    const chatId = findCursorChatIdByPid(realPid);
     if (chatId) {
-      const source = fdChatId ? `via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`}` : 'via native launch receipt';
-      if (!recordObservedCursorChatId(chatId, `${source} (${label})`)) return;
+      if (!recordObservedCursorChatId(chatId, `via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label})`)) return;
       // The chat's store exists now: start the session-long thinking reader,
       // covering the argv-baked first turn (which never enters flushPending).
       ensureCursorCotReader(chatId);
@@ -44745,7 +44739,6 @@ async function spawnCliBody(
     } catch { /* */ }
     if (cliAdapter.id === 'cursor') {
       try { prepareCursorUsageJournal(dataDir, cfg.sessionId); } catch { /* optional telemetry */ }
-      try { prepareCursorSessionJournal(dataDir, cfg.sessionId); } catch {}
     }
     // dsh-tui ready 通道诊断轨迹：fs-policy 只授本会话的
     // ready-signal/<sessionId>.log 单个文件（append-only，写满时 in-place 截断保 inode），
