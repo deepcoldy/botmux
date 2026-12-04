@@ -515,3 +515,68 @@ export function resolveKickoff(
 
   return { ok: true, targetLarkAppId, prompt };
 }
+
+export interface TeamDirectoryEntryForResolve {
+  larkAppId: string;
+  botName: string;
+  source: string;
+}
+
+export interface ResolvedTeamBots {
+  /** Remote (other-deployment) bots matched in the team directory, in ref order. */
+  matched: TeamDirectoryEntryForResolve[];
+  /** Refs whose name matched several different apps — never guessed. */
+  ambiguous: Array<{ ref: string; candidates: TeamDirectoryEntryForResolve[] }>;
+  /** Refs found neither locally nor in the team directory. */
+  invalid: string[];
+}
+
+/**
+ * Second pass for `create-group --bot` refs the local bots.json could not
+ * resolve: look them up in the team bot directory (the same one in-group
+ * `/invite` uses — platform team roster + federation rosters). Exact larkAppId
+ * first, then case-insensitive bot name; a name shared by several apps is
+ * reported as ambiguous instead of picking one.
+ */
+export function resolveTeamBotRefs(refs: string[], directory: TeamDirectoryEntryForResolve[]): ResolvedTeamBots {
+  const matched: TeamDirectoryEntryForResolve[] = [];
+  const ambiguous: ResolvedTeamBots['ambiguous'] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of refs) {
+    const ref = raw.trim();
+    if (!ref) continue;
+    let hits = directory.filter(d => d.larkAppId === ref);
+    if (hits.length === 0) {
+      const lower = ref.toLowerCase();
+      hits = directory.filter(d => d.botName.trim().toLowerCase() === lower);
+    }
+    const apps = [...new Map(hits.map(h => [h.larkAppId, h])).values()];
+    if (apps.length === 0) invalid.push(ref);
+    else if (apps.length > 1) ambiguous.push({ ref, candidates: apps });
+    else if (!seen.has(apps[0].larkAppId)) {
+      seen.add(apps[0].larkAppId);
+      matched.push(apps[0]);
+    }
+  }
+  return { matched, ambiguous, invalid };
+}
+
+/** 团队名册也可能含本部署 bot：本机身份以 bots.json/已选 local appId 为准，两路统一按 appId 去重。 */
+export function mergeTeamBotMatches(
+  selectedLocalAppIds: readonly string[],
+  teamMatches: readonly TeamDirectoryEntryForResolve[],
+  botConfigs: ReadonlyArray<{ larkAppId: string }>,
+): { localLarkAppIds: string[]; remoteBots: TeamDirectoryEntryForResolve[] } {
+  const configuredLocal = new Set(botConfigs.map(bot => bot.larkAppId));
+  const localLarkAppIds = [...selectedLocalAppIds];
+  const remoteBots: TeamDirectoryEntryForResolve[] = [];
+  const seen = new Set(localLarkAppIds);
+  for (const match of teamMatches) {
+    if (seen.has(match.larkAppId)) continue;
+    seen.add(match.larkAppId);
+    if (configuredLocal.has(match.larkAppId)) localLarkAppIds.push(match.larkAppId);
+    else remoteBots.push(match);
+  }
+  return { localLarkAppIds, remoteBots };
+}

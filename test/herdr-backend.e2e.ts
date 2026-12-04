@@ -20,6 +20,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { HerdrBackend } from '../src/adapters/backend/herdr-backend.js';
+import { OBSERVE_TAIL_MAX_LINES } from '../src/services/observe-terminal-tail.js';
 
 // Unique enough to never collide with anything the user has running.
 const TEST_SESSION = 'bmx-e2e7777';
@@ -112,10 +113,20 @@ describe('HerdrBackend (e2e)', () => {
     const output: string[] = [];
     backend.onData(d => output.push(d));
 
-    backend.spawn(FAKE_MANAGED_AGENT, ['-lc', 'echo HELLO_HERDR; sleep 30'], spawnOpts());
+    backend.spawn(FAKE_MANAGED_AGENT, ['-lc',
+      String.raw`printf 'OLD_HERDR_ROW\nHELLO_HERDR\n\033[32mAPI_TOKEN=synthetic-herdr-fixture-value\033[0m\n'; sleep 30`,
+    ], spawnOpts());
 
-    await waitFor(() => output.join('').includes('HELLO_HERDR'), 10_000, 'HELLO_HERDR in output');
+    await waitFor(() => output.join('').includes('synthetic-herdr-fixture-value'), 10_000, 'fixture output');
     expect(output.join('')).toContain('HELLO_HERDR');
+    const tail = await backend.captureRecentText(2);
+    expect(tail).toHaveLength(2);
+    expect(tail?.[0]).toBe('HELLO_HERDR');
+    expect(tail?.[1]).toMatch(/^API_TOKEN=/);
+    expect(tail?.join('\n')).not.toMatch(/synthetic-herdr-fixture-value|\x1b|OLD_HERDR_ROW/);
+    const widestTail = await backend.captureRecentText(OBSERVE_TAIL_MAX_LINES);
+    expect(widestTail).toContain('OLD_HERDR_ROW');
+    expect(widestTail?.slice(-2)).toEqual(tail);
     expect(HerdrBackend.hasSession(TEST_SESSION)).toBe(true);
     expect(backend.isReattach).toBe(false);
 

@@ -4,7 +4,7 @@ import type { Session } from '../../types.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
 import { chatAppLink, threadAppLink } from '../../im/lark/lark-hosts.js';
 import { docSchema, entryKindSchema, kindPriority, timeMs, type TopicDocument } from './documents.js';
-import { openTopicIndex, TopicIndexError } from './index-store.js';
+import { openTopicIndex, TopicIndexError, normalizeTopicTagPath, topicTagPrefixes } from './index-store.js';
 import { readTopicSessions, sessionQueueAnchor } from './sources.js';
 import type { DatabaseSyncLike } from '../sqlite-compat.js';
 
@@ -12,7 +12,9 @@ export class TopicQueryError extends Error {
   readonly exitCode = 2;
   constructor(message: string) { super(message); this.name = 'TopicQueryError'; }
 }
-const requestSchema = z.object({ query: z.union([z.string(),z.array(z.string())]), limit: z.number().int().min(1).max(100).default(20),
+const requestSchema = z.object({ query: z.union([z.string(),z.array(z.string())]).optional(),
+  tag: z.string().optional(), exactTag: z.boolean().optional(), excludeAnchor: z.string().optional(),
+  limit: z.number().int().min(1).max(100).default(20),
   hits: z.number().int().min(1).max(20).default(3), since: z.union([z.string(),z.number().finite()]).optional(),
   until: z.union([z.string(),z.number().finite()]).optional(), bot: z.string().optional() }).strict();
 export type SearchRequest = z.input<typeof requestSchema>;
@@ -24,6 +26,7 @@ export interface TopicSummary {
   /** Sessions that delivered the message into this topic from another anchor. */
   relatedSessions?: { sessionId: string; bot: string; cliId: string | null; status: Session['status'] }[];
   notes: string[];
+  tag?: { path: string[]; normalizedPath: string };
 }
 export interface TopicHit {
   kind: TopicDocument['kind']; messageId?: string; senderType?: string; time: number | null; snippet: string; bot?: string;
@@ -31,19 +34,29 @@ export interface TopicHit {
 export interface TopicResult extends TopicSummary { hits: { count: number; items: TopicHit[] } }
 
 export function parseTopicQuery(input: SearchRequest): {
-  query: string; terms: string[]; limit: number; hits: number; since?: number; until?: number; bot?: string;
+  query: string; terms: string[]; tag?: string; exactTag: boolean; excludeAnchor?: string;
+  limit: number; hits: number; since?: number; until?: number; bot?: string;
 } {
   const parsed = requestSchema.safeParse(input);
   if (!parsed.success) throw new TopicQueryError('invalid_topic_search_arguments');
   const value = parsed.data;
-  const raw = Array.isArray(value.query) ? value.query.join(' ') : value.query;
+  const raw = Array.isArray(value.query) ? value.query.join(' ') : value.query ?? '';
   if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) throw new TopicQueryError('invalid_topic_query_control_character');
   const query = raw.trim().replace(/\s+/g,' ');
-  if (!query || query.length > 200) throw new TopicQueryError('invalid_topic_query_length');
+  if (query.length > 200) throw new TopicQueryError('invalid_topic_query_length');
+  const tag = value.tag === undefined ? undefined : normalizeTopicTagPath(value.tag);
+  if (value.tag !== undefined && !tag) throw new TopicQueryError('invalid_topic_tag');
+  if (!query && !tag) throw new TopicQueryError('topic_search_requires_query_or_tag');
+  if (value.exactTag && !tag) throw new TopicQueryError('exact_tag_requires_tag');
+  const excludeAnchor = value.excludeAnchor?.trim();
+  if (value.excludeAnchor !== undefined && (!excludeAnchor || /[\u0000-\u001f\u007f-\u009f]/.test(excludeAnchor))) {
+    throw new TopicQueryError('invalid_topic_exclude_anchor');
+  }
   const since = value.since === undefined ? undefined : timeMs(value.since);
   const until = value.until === undefined ? undefined : timeMs(value.until);
   if (since === null || until === null || (since !== undefined && until !== undefined && since > until)) throw new TopicQueryError('invalid_topic_time_range');
-  return { query, terms: [...new Set(query.split(' '))], limit: value.limit, hits: value.hits, since, until, bot: value.bot };
+  return { query, terms: query ? [...new Set(query.split(' '))] : [], tag, exactTag: value.exactTag === true,
+    excludeAnchor, limit: value.limit, hits: value.hits, since, until, bot: value.bot };
 }
 export function topicSnippet(text: string, terms: readonly string[]): string {
   const compact = text.replace(/\s+/g,' ').trim();
@@ -119,7 +132,7 @@ function missingHitSession(hit: Pick<TopicDocument, 'kind' | 'session_id'>, sess
     && (hit.session_id === null || !sessions.ids.has(hit.session_id));
 }
 function summary(db: DatabaseSyncLike, anchor: string, sessionIndex: SessionIndex, bots: readonly BotDisplay[], hitNotes: HitNotes,
-  documents: readonly TopicDocument[]): TopicSummary {
+  documents: readonly TopicDocument[], preferredTag?: { tag: string; exact: boolean }): TopicSummary {
   const sessions = sessionIndex.byAnchor.get(anchor) ?? [];
   const physicalIds = new Set(sessions.map(session => session.sessionId));
   const relatedIds = new Set(documents.flatMap(doc => doc.related_session_ids ?? []));
@@ -144,13 +157,25 @@ function summary(db: DatabaseSyncLike, anchor: string, sessionIndex: SessionInde
   const view = (session: Session) => ({ sessionId: session.sessionId,
     bot: bots.find(item => item.larkAppId === session.larkAppId)?.name ?? session.larkAppId ?? '',
     cliId: session.cliId ?? null,status: session.status });
+  // When the result came from a tag query, prefer the tag that actually matched
+  // this anchor: one anchor can hold several sessions with different tags (e.g.
+  // a thread reused after an old session closed), and the representative tag
+  // must not contradict the filter the user queried with.
+  const tagPaths = sessions
+    .map(session => normalizeTopicTagPath(session.sessionTag?.selection?.path))
+    .filter((path): path is string => !!path);
+  const matchedTag = preferredTag
+    ? tagPaths.find(path => preferredTag.exact ? path === preferredTag.tag : topicTagPrefixes(path).includes(preferredTag.tag))
+    : undefined;
+  const tagged = matchedTag ?? tagPaths[0];
   return { anchor,scope,chatId,chatName: representative?.chatDisplayName ?? null,title,
     link: !chatId ? null : scope === 'thread' && isNativeTopicId(threadId)
       ? threadAppLink(chatId,threadId,bot?.brand) : chatAppLink(chatId,bot?.brand),
     lastActiveAt: lastActiveAt(displaySessions),
     status: closed ? 'closed' : 'open',
     sessions: sessions.map(view),
-    ...(relatedSessions.length ? { relatedSessions: relatedSessions.map(view) } : {}),notes };
+    ...(relatedSessions.length ? { relatedSessions: relatedSessions.map(view) } : {}),
+    ...(tagged ? { tag: { path: tagged.split('/'), normalizedPath: tagged } } : {}),notes };
 }
 
 export interface TopicSearchOptions {
@@ -161,7 +186,38 @@ export interface TopicSearchOptions {
   candidateLimit?: number;
   /** Read/filter session stores in the caller (the Dashboard query child). */
   visibleSessionIds?: ReadonlySet<string>;
+  /** Personal-assistant visibility is an additional mandatory intersection. */
+  assistantMode?: boolean;
+  assistantOwnerOpenId?: string;
+  /** Newer active-session rows win over their persisted counterparts. */
+  liveSessions?: readonly Session[];
   busyTimeoutMs?: number;
+}
+
+export function resolveTagAnchors(db: DatabaseSyncLike, tag: string, exactTag = false,
+  visibleSessionIds?: ReadonlySet<string>, liveSessions: readonly Session[] = []): Set<string> {
+  if (visibleSessionIds?.size === 0) return new Set();
+  const params: unknown[] = [tag];
+  let sql = `SELECT DISTINCT anchor,session_id FROM topic_tags WHERE ${exactTag ? 'tag_path' : 'tag_prefix'}=?`;
+  if (visibleSessionIds) {
+    sql += ' AND session_id IN (SELECT value FROM json_each(?))';
+    params.push(JSON.stringify([...visibleSessionIds]));
+  }
+  const liveById = new Map(liveSessions.map(session => [session.sessionId, session]));
+  const anchors = new Set<string>();
+  for (const raw of db.prepare(sql).all(...params)) {
+    const row = z.object({ anchor: z.string(), session_id: z.string() }).parse(raw);
+    // A live row supersedes every persisted tag and anchor for the same session.
+    if (!liveById.has(row.session_id)) anchors.add(row.anchor);
+  }
+  for (const session of liveSessions) {
+    if (visibleSessionIds && !visibleSessionIds.has(session.sessionId)) continue;
+    const path = normalizeTopicTagPath(session.sessionTag?.selection?.path);
+    if (!path) continue;
+    const matches = exactTag ? path === tag : topicTagPrefixes(path).includes(tag);
+    if (matches) anchors.add(sessionQueueAnchor(session));
+  }
+  return anchors;
 }
 
 export function searchTopics(dataDir: string, input: SearchRequest, providedBots?: readonly BotDisplay[], options: TopicSearchOptions = {}): {
@@ -172,31 +228,55 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
   if (!Number.isInteger(candidateLimit) || candidateLimit < 1 || candidateLimit > 100_000) {
     throw new TopicQueryError('invalid_topic_candidate_limit');
   }
-  if (options.anchors?.size === 0 || (options.visibleSessionIds?.size === 0 && !options.sessions)) {
+  if (options.anchors?.size === 0 || options.visibleSessionIds?.size === 0) {
     return { query: request.query,results: [],truncated: false };
   }
-  const allSessions = options.sessions ?? readTopicSessions(dataDir).sessions;
-  const scopedSessions = options.visibleSessionIds
-    ? allSessions.filter(session => options.visibleSessionIds!.has(session.sessionId))
+  const mergedSessions = new Map((options.sessions ?? readTopicSessions(dataDir).sessions)
+    .map(session => [session.sessionId, session]));
+  for (const session of options.liveSessions ?? []) mergedSessions.set(session.sessionId, session);
+  const allSessions = [...mergedSessions.values()];
+  let visibleSessionIds = options.visibleSessionIds ? new Set(options.visibleSessionIds) : undefined;
+  if (options.assistantMode) {
+    if (!options.assistantOwnerOpenId) return { query: request.query,results: [],truncated: false };
+    const ownerIds = new Set(allSessions.filter(session => session.assistantOwnerOpenId === options.assistantOwnerOpenId)
+      .map(session => session.sessionId));
+    visibleSessionIds = visibleSessionIds
+      ? new Set([...visibleSessionIds].filter(id => ownerIds.has(id)))
+      : ownerIds;
+  }
+  if (visibleSessionIds?.size === 0) return { query: request.query,results: [],truncated: false };
+  const scopedSessions = visibleSessionIds
+    ? allSessions.filter(session => visibleSessionIds!.has(session.sessionId))
     : allSessions;
-  const effectiveAnchors = options.anchors ? new Set(options.anchors) : (options.visibleSessionIds
-    ? new Set((scopedSessions ?? []).map(sessionQueueAnchor)) : undefined);
+  let effectiveAnchors = options.anchors ? new Set(options.anchors) : (visibleSessionIds
+    ? new Set(scopedSessions.map(sessionQueueAnchor)) : undefined);
   if (effectiveAnchors?.size === 0) return { query: request.query,results: [],truncated: false };
   let candidateTruncated = false;
   const db = openTopicIndex(dataDir,{ readOnly: true, busyTimeoutMs: options.busyTimeoutMs });
   try {
-    if (options.visibleSessionIds?.size && options.anchors === undefined) {
-      const visibleIds = JSON.stringify([...options.visibleSessionIds]);
+    if (!request.tag && visibleSessionIds?.size && options.anchors === undefined) {
+      const visibleIds = JSON.stringify([...visibleSessionIds]);
       const related = db.prepare(`SELECT DISTINCT anchor FROM entries
         WHERE session_id IN (SELECT value FROM json_each(?))
         OR EXISTS (SELECT 1 FROM json_each(entries.related_session_ids)
           WHERE value IN (SELECT value FROM json_each(?)))`).all(visibleIds,visibleIds);
       for (const row of related) effectiveAnchors!.add(z.object({ anchor: z.string() }).parse(row).anchor);
     }
+    if (request.tag) {
+      const tagAnchors = resolveTagAnchors(db, request.tag, request.exactTag, visibleSessionIds, options.liveSessions);
+      effectiveAnchors = effectiveAnchors
+        ? new Set([...effectiveAnchors].filter(anchor => tagAnchors.has(anchor)))
+        : tagAnchors;
+    }
+    if (request.excludeAnchor) effectiveAnchors?.delete(request.excludeAnchor);
+    if (effectiveAnchors?.size === 0) return { query: request.query,results: [],truncated: false };
     const allowedAnchors = effectiveAnchors ? JSON.stringify([...effectiveAnchors]) : undefined;
     const long = request.terms.filter(term => Array.from(term).length >= 3);
     const short = request.terms.filter(term => Array.from(term).length < 3);
     const matching = new Map<string, { terms: Set<string>; docs: Map<number, MatchingHit> }>();
+    if (!request.terms.length) {
+      for (const anchor of effectiveAnchors ?? []) matching.set(anchor, { terms: new Set(), docs: new Map() });
+    }
     let candidates: Set<string> | undefined;
     // Byte suffix comparison preserves endsWith semantics even with embedded NULs.
     const columns = `d.id,d.anchor,d.kind,d.time_ms,d.session_id,
@@ -207,6 +287,7 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       let sql = isLong ? `SELECT ${columns} FROM docs d JOIN docs_fts ON docs_fts.rowid=d.id WHERE docs_fts MATCH ?`
         : `SELECT ${columns} FROM docs d WHERE d.text LIKE ? ESCAPE '\\'`;
       if (allowedAnchors) { sql += ' AND d.anchor IN (SELECT value FROM json_each(?))'; params.push(allowedAnchors); }
+      if (request.excludeAnchor) { sql += ' AND d.anchor <> ?'; params.push(request.excludeAnchor); }
       if (request.since !== undefined) { sql += ' AND d.time_ms>=?'; params.push(request.since); }
       if (request.until !== undefined) { sql += ' AND d.time_ms<=?'; params.push(request.until); }
       if (!isLong && candidates) { sql += ' AND d.anchor IN (SELECT value FROM json_each(?))'; params.push(JSON.stringify([...candidates])); }
@@ -225,14 +306,22 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       }
       if (isLong) candidates = candidates ? new Set([...candidates].filter(anchor => anchors.has(anchor))) : anchors;
     }
-    const sessions = indexSessions(allSessions);
+    const sessions = indexSessions(request.tag ? scopedSessions : allSessions);
     const bots = configuredBots(providedBots);
     const botApps = new Set(bots.filter(bot => bot.name === request.bot).map(bot => bot.larkAppId));
     const ranked: Array<{ anchor: string; docs: MatchingHit[]; lastActiveAt: number; notes: HitNotes }> = [];
     for (const [anchor,group] of matching) {
       if (effectiveAnchors && !effectiveAnchors.has(anchor)) continue;
+      // Final gate for every query shape (notably keyword-only searches, where
+      // effectiveAnchors is undefined and the SQL clause above is the other half).
+      if (request.excludeAnchor && anchor === request.excludeAnchor) continue;
       if (group.terms.size !== request.terms.length) continue;
       const topicSessions = sessions.byAnchor.get(anchor) ?? [];
+      if (!request.terms.length) {
+        const activeAt = lastActiveAt(topicSessions);
+        if ((request.since !== undefined && activeAt < request.since)
+          || (request.until !== undefined && activeAt > request.until)) continue;
+      }
       if (request.bot && !topicSessions.some(session => session.larkAppId === request.bot
         || (session.larkAppId !== undefined && botApps.has(session.larkAppId)))) continue;
       const docs = [...group.docs.values()].sort(compareHits);
@@ -254,7 +343,8 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
       }
     }
     const results: TopicResult[] = selected.map(({ anchor, docs, notes }) => {
-      const topic = summary(db,anchor,sessions,bots,notes,fullByAnchor.get(anchor) ?? []);
+      const topic = summary(db,anchor,sessions,bots,notes,fullByAnchor.get(anchor) ?? [],
+        request.tag ? { tag: request.tag, exact: request.exactTag } : undefined);
       const hits = (fullByAnchor.get(anchor) ?? []).sort(compareHits);
       return { ...topic,hits: { count: docs.length,items: hits.map(doc => ({
         kind: doc.kind,messageId: doc.message_id ?? undefined,senderType: doc.sender_type ?? undefined,time: doc.time_ms,
@@ -264,6 +354,14 @@ export function searchTopics(dataDir: string, input: SearchRequest, providedBots
     });
     return { query: request.query,results,truncated: candidateTruncated || ranked.length > request.limit };
   } finally { db.close(); }
+}
+
+export function listRelatedTopicsByTag(dataDir: string, input: Omit<SearchRequest, 'query'>,
+  providedBots?: readonly BotDisplay[], options: TopicSearchOptions = {}): TopicSummary[] {
+  return searchTopics(dataDir, { ...input, query: '' }, providedBots, options).results.map(result => {
+    const { hits: _hits, ...topic } = result;
+    return topic;
+  });
 }
 
 export function showTopic(dataDir: string, target: string, limit = 200, providedBots?: readonly BotDisplay[]): {

@@ -43,6 +43,7 @@ import { createMinimaxAdapter } from './minimax.js';
 import { createRemoteRunnerAdapter } from './remote-runner.js';
 import { createZcodeAdapter } from './zcode.js';
 import { createDoubaoAdapter, doubaoBridgeSpec } from './doubao.js';
+import { codebuddyBridgeSpec, createCodebuddyAdapter } from './codebuddy.js';
 import { createNcaAdapter, ncaBridgeSpec } from './nca.js';
 import { createAtomcodeAdapter } from './atomcode.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
@@ -108,6 +109,8 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   nca: 'nca',
   // AtomCode — native ACP over stdio, wrapped by atomcode-runner.
   atomcode: 'atomcode',
+  // npm `@tencent-ai/codebuddy-code`; `cbc` is the same binary's short name.
+  codebuddy: 'codebuddy',
 };
 
 /**
@@ -179,6 +182,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   doubao: [],
   nca: [],
   atomcode: [],
+  codebuddy: ['cbc'],
 };
 
 /** Every non-id name of each CLI: its program name, then its short aliases. */
@@ -439,7 +443,7 @@ export async function createCliAdapter(id: CliId, pathOverride?: string, opts?: 
   return adapter;
 }
 
-export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createNcaAdapter };
+export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createNcaAdapter, createCodebuddyAdapter };
 
 /** The CLI id a session actually runs with.
  *
@@ -497,6 +501,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'doubao': return createDoubaoAdapter(pathOverride);
     case 'nca': return createNcaAdapter(pathOverride);
     case 'atomcode': return createAtomcodeAdapter(pathOverride);
+    case 'codebuddy': return createCodebuddyAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".
@@ -552,6 +557,7 @@ export function bridgeSpecFor(cliId: string | undefined): StructuredBridgeSpec |
     case 'grok': return grokBridgeSpec;
     case 'doubao': return doubaoBridgeSpec;
     case 'nca': return ncaBridgeSpec;
+    case 'codebuddy': return codebuddyBridgeSpec;
     default: return undefined;
   }
 }

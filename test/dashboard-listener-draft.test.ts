@@ -175,4 +175,16 @@ describe('describeListenerWidening', () => {
     expect(widen(invalid, identity)).toEqual(['keywords']);
     expect(widen(identity, invalid)).toEqual([]);
   });
+
+  it('reports removed hard exclusions but not added exclusions or exclusion-only match modes', () => {
+    const excluded = { ...base, contentPolicy: { excludeKeywords: ['test', 'recovered'] } };
+    expect(widen(excluded, patchListenerContentPolicy(excluded, { excludeKeywords: ['test'] }))).toEqual(['keywords']);
+    expect(widen(excluded, { ...base, contentPolicy: undefined })).toEqual(['keywords']);
+    expect(widen(excluded, patchListenerContentPolicy(excluded, { excludeKeywords: ['TEST', 'RECOVERED', 'spam'] }))).toEqual([]);
+    expect(widen(excluded, patchListenerContentPolicy(excluded, { matchMode: 'all' }))).toEqual([]);
+    expect(widen(excluded, patchListenerContentPolicy(excluded, { includeKeywords: ['bug'] }))).toEqual([]);
+    const both = patchListenerContentPolicy(excluded, { includeKeywords: ['bug'] });
+    expect(widen(both, excluded)).toEqual(['keywords']);
+    expect(widen(base, patchListenerContentPolicy(base, { excludeKeywords: ['test'] }))).toEqual([]);
+  });
 });

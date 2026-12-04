@@ -22,10 +22,17 @@ vi.mock('../src/config.js', () => ({
   },
 }));
 
-const loggerMock = vi.hoisted(() => ({
+const loggerMock = {
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
+};
+vi.mock('../src/utils/logger.js', () => ({
+  logger: {
+    info: (...a: any[]) => loggerMock.logger.info(...a),
+    error: (...a: any[]) => loggerMock.logger.error(...a),
+    debug: (...a: any[]) => loggerMock.logger.debug(...a),
+    warn: (...a: any[]) => loggerMock.logger.warn(...a),
+  },
 }));
-vi.mock('../src/utils/logger.js', () => loggerMock);
 
 import {
   init,
