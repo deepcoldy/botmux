@@ -38,13 +38,17 @@ interface Run {
   posts: Array<{ url: string; body: any }>;
 }
 
-async function run(args: string[], data: string, home: string, bots: string, port: number): Promise<Run> {
+async function run(args: string[], data: string, home: string, bots: string): Promise<Run> {
   const posts: Run['posts'] = [];
   const server = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : {};
-    posts.push({ url: req.url!, body });
+    // The stand-in emulates the daemon IPC API. On a shared host an external
+    // loopback prober (observed Go-http-client GET / scans) can reach the
+    // listening port during the short run; such non-API noise is not the CLI
+    // behaviour under test and must not pollute the recorded route calls.
+    if (req.url?.startsWith('/api/')) posts.push({ url: req.url, body });
     if (req.url === '/api/report-relay/continue') {
       // Stand-in for the daemon route (covered by dispatch-report-continuation-route.test.ts).
       const registryPath = join(data, 'orchestrate-dispatch.json');
@@ -67,7 +71,11 @@ async function run(args: string[], data: string, home: string, bots: string, por
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: true, messageId: 'om_kickoff' }));
   });
-  await new Promise<void>(done => server.listen(port, '127.0.0.1', done));
+  // Ephemeral port: hardcoded ports can be crossed by unrelated processes on a
+  // shared host (observed phantom root-path requests in batch runs); the child
+  // learns the assigned port through BOTMUX_DAEMON_IPC_PORT below.
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const port = (server.address() as AddressInfo).port;
   const code = `
     import { registerBot } from ${JSON.stringify(pathToFileURL(resolve('src/bot-registry.ts')).href)};
     const state = registerBot({ larkAppId: ${JSON.stringify(APP)}, larkAppSecret: 'fake', cliId: 'claude-code', allowedUsers: [], topicUnavailablePolicy: 'stop' });
@@ -133,7 +141,7 @@ describe('dispatch --continue-binding', () => {
   it('prechecks by default: asks the host and leaves the binding alone', async () => {
     const f = fixture();
     try {
-      const result = await run(['--continue-binding', ROOT], f.data, f.home, f.bots, 19471);
+      const result = await run(['--continue-binding', ROOT], f.data, f.home, f.bots);
       expect(result.status, result.stderr).toBe(0);
       expect(result.posts).toEqual([{ url: '/api/report-relay/continue', body: { dispatchRoot: ROOT, sessionId: CURRENT } }]);
       expect(result.json).toMatchObject({ ok: true, applied: false, previousTargetSessionId: ORIGINAL, targetSessionId: CURRENT });
@@ -145,12 +153,12 @@ describe('dispatch --continue-binding', () => {
     const f = fixture();
     try {
       const into = ['--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'do task', '--result-delivery', 'publish-and-relay'];
-      const before = await run(into, f.data, f.home, f.bots, 19472);
+      const before = await run(into, f.data, f.home, f.bots);
       expect(before.status).toBe(1);
       expect(before.stderr).toContain('没有指向本会话的有效派单绑定');
       expect(before.posts).toEqual([]);
 
-      const applied = await run(['--continue-binding', ROOT, '--apply'], f.data, f.home, f.bots, 19473);
+      const applied = await run(['--continue-binding', ROOT, '--apply'], f.data, f.home, f.bots);
       expect(applied.status, applied.stderr).toBe(0);
       expect(applied.posts).toEqual([{ url: '/api/report-relay/continue', body: { dispatchRoot: ROOT, apply: true, sessionId: CURRENT } }]);
       expect(applied.json).toMatchObject({ ok: true, applied: true });
@@ -159,7 +167,7 @@ describe('dispatch --continue-binding', () => {
       // The binding gate now lets the same dispatch through to daemon admission.
       // Later --bot-app steps need live Lark membership, which this fixture does
       // not serve, so the run is pinned to how far it gets, not its exit status.
-      const after = await run(into, f.data, f.home, f.bots, 19474);
+      const after = await run(into, f.data, f.home, f.bots);
       expect(after.stderr).not.toContain('没有指向本会话的有效派单绑定');
       expect(after.posts.some(post => post.url.endsWith('/project-dispatch-policy'))).toBe(true);
     } finally { f.cleanup(); }
@@ -173,7 +181,7 @@ describe('dispatch --continue-binding', () => {
       registry[ROOT].reportBinding.payload.targetSessionId = 'session_forged';
       writeFileSync(registryPath, JSON.stringify(registry));
       const before = readFileSync(registryPath, 'utf8');
-      const result = await run(['--continue-binding', ROOT, '--apply'], f.data, f.home, f.bots, 19475);
+      const result = await run(['--continue-binding', ROOT, '--apply'], f.data, f.home, f.bots);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain('dispatch_binding_unproven');
       expect(readFileSync(registryPath, 'utf8')).toBe(before);
@@ -191,7 +199,7 @@ describe('dispatch --continue-binding', () => {
   ])('refuses %s', async (_name, args) => {
     const f = fixture();
     try {
-      const result = await run(args, f.data, f.home, f.bots, 19476);
+      const result = await run(args, f.data, f.home, f.bots);
       expect(result.status).toBe(1);
       expect(result.posts).toEqual([]);
     } finally { f.cleanup(); }
