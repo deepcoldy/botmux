@@ -13347,6 +13347,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       grantRequestToOwnerDm?: boolean;
       restrictGrantCommands?: boolean;
       p2pOpen?: boolean;
+      allowArbitraryMention?: boolean;
       scheduleCreateByTalkers?: boolean;
       workflowAutoApproveHumanGates?: boolean;
       autoApprovePermissionRequests?: boolean;
@@ -13393,6 +13394,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           grantRequestToOwnerDm: body.grantRequestToOwnerDm === true,
           restrictGrantCommands: body.restrictGrantCommands === true,
           p2pOpen: body.p2pOpen === true,
+          allowArbitraryMention: body.allowArbitraryMention === true,
           scheduleCreateByTalkers: body.scheduleCreateByTalkers === true,
           workflowAutoApproveHumanGates: body.workflowAutoApproveHumanGates === true,
           autoApprovePermissionRequests: body.autoApprovePermissionRequests === true,
@@ -13584,6 +13586,14 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             setAutoApprovePermission(checked);
             void savePatch({ autoApprovePermissionRequests: checked }, 'autoApprovePermission', () => setAutoApprovePermission(previous));
           }}
+        />
+        <ToggleRow
+          checked={props.bot.allowArbitraryMention === true}
+          disabled={busy !== null}
+          dataAction="toggle-allow-arbitrary-mention"
+          title={tr('botDefaults.allowArbitraryMention')}
+          help={tr('botDefaults.allowArbitraryMentionHelp')}
+          onChange={checked => void savePatch({ allowArbitraryMention: checked }, 'allowArbitraryMention')}
         />
         <ToggleRow
           checked={trustSameOwner}
