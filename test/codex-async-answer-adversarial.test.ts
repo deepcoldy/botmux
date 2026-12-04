@@ -1,3 +1,5 @@
+import { dutySteerBatch, isHistoryInput } from '../src/utils/duty-steering.js';
+import { isDutyTurn } from '../src/utils/duty-turn.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable, codexAsyncSteerTargetMatches } from '../src/services/codex-async-user-input.js';
 import { buildCodexAppTurnStartParams, supportsClientUserMessageId } from '../src/adapters/cli/codex-app-turn.js';
@@ -31,7 +33,7 @@ function runnerScope(): Record<string, any> {
   const scope: Record<string, any> = {
     generationFenced: false, cleanInputUnsupported: false,
     detectedCodexVersion: () => ({ major: 0, minor: 162, patch: 1 }),
-    supportsClientUserMessageId,
+    isDutyTurn, isHistoryInput, dutySteerBatch, supportsClientUserMessageId,
     codexAsyncSteerTargetMatches, steerAdmitting: false,
     // Runner marker sink extracted out of the steer-driver functions under test.
     publishInterruptTarget: vi.fn(),
@@ -110,6 +112,41 @@ describe('correlated async answer adversarial production probes', () => {
       if (mode === 'missing-root-id') delete (turn.accepted[0] as any).clientUserMessageId;
       expect(scope.canSteer(turn, input)).toBe(false);
     });
+  it.each([
+    ['om_public', 'trg_duty_private', false],
+    ['trg_duty_private', 'om_public', false],
+    ['trg_duty_one', 'trg_duty_two', true],
+  ] as const)('keeps native reply visibility when steering %s with %s', (first, next, allowed) => {
+    const turn = root();
+    Object.assign(turn.accepted[0], { replyTurnId: first });
+    expect(runnerScope().canSteer(turn, { codexAppSteerable: true, replyTurnId: next })).toBe(allowed);
+  });
+  it('keeps guided thinking and native questions off the public message bridge', () => {
+    const file = 'src/codex-app-runner.ts';
+    const activeTurn = { dutyGuided: true, accepted: [
+      { replyTurnId: 'trg_duty_history_root' }, { replyTurnId: 'om_public' },
+    ] };
+    const client = { respondError: vi.fn() };
+    const scope = { ...runnerScope(), activeTurn, client, generationFenced: false,
+      userInputRequests: new Map(), cotCollector: { observe: vi.fn(() => []) },
+      parseCodexAsyncUserInput: vi.fn(() => undefined) };
+    Object.assign(scope, { replyOwner: productionFunction(file, 'replyOwner', scope) });
+    Object.assign(scope, { privateIntermediateOutput: productionFunction(file, 'privateIntermediateOutput', scope) });
+    productionFunction(file, 'handleNativeUserInput', scope)({ id: 1, params: {} });
+    productionFunction(file, 'handleAsyncUserInput', scope)({ id: 2 }, 'native', activeTurn);
+    productionFunction(file, 'publishTurnThinking', scope)(activeTurn, 'item/completed', {});
+    expect(client.respondError).toHaveBeenCalledOnce();
+    expect(scope.parseCodexAsyncUserInput).not.toHaveBeenCalled();
+    expect(scope.cotCollector.observe).not.toHaveBeenCalled();
+    expect(productionFunction(file, 'replyOwner', scope)(activeTurn).replyTurnId).toBe('trg_duty_history_root');
+  });
+  it('queues a private correction while an autonomous Goal is active', async () => {
+    const scope = runnerScope();
+    Object.assign(scope, { nativeActiveTurnId: 'goal', queue: [], ensureThread: async () => 'thread' });
+    const input = { codexAppSteerable: true, replyTurnId: 'trg_duty_private' };
+    await productionFunction('src/codex-app-runner.ts', 'runTurn', scope)(input);
+    expect(scope.queue).toEqual([input]);
+  });
   it('permits exactly the matching attributed live group', () => {
     expect(runnerScope().canSteer(root(), answer())).toBe(true);
   });

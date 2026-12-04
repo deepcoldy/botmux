@@ -75,10 +75,10 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-const breakerAdmit = vi.hoisted(() => ({ fn: vi.fn((_key: string, _id: string) => true) }));
+const breakerAdmit = vi.hoisted(() => ({ fn: vi.fn((_key: string, _id: string) => true), notice: vi.fn((_key: string) => false) }));
 vi.mock('../src/services/bot-loop-breaker.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/bot-loop-breaker.js')>();
-  return { ...actual, BotLoopBreaker: { open: () => ({ admitBotMessage: breakerAdmit.fn, humanMessage: vi.fn() }) } };
+  return { ...actual, BotLoopBreaker: { open: () => ({ admitBotMessage: breakerAdmit.fn, claimDropNotice: breakerAdmit.notice, humanMessage: vi.fn() }) } };
 });
 vi.mock('node-pty', () => ({
   spawn: vi.fn(() => ({
@@ -8371,8 +8371,9 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
 
   describe('receiver-side bot loop breaker', () => {
     const atMe = (title?: string) => JSON.stringify({ zh_cn: { ...(title ? { title } : {}), content: [[{ tag: 'at', user_id: MY_OPEN_ID }, { tag: 'text', text: ' hi' }]] } });
-    beforeEach(() => { breakerAdmit.fn.mockReset(); breakerAdmit.fn.mockReturnValue(true); });
-    afterEach(() => { breakerAdmit.fn.mockReset(); breakerAdmit.fn.mockReturnValue(true); });
+    const resetBreaker = () => { breakerAdmit.fn.mockReset(); breakerAdmit.fn.mockReturnValue(true); breakerAdmit.notice.mockReset(); breakerAdmit.notice.mockReturnValue(false); };
+    beforeEach(resetBreaker);
+    afterEach(resetBreaker);
 
     it('does not spend the budget on an unauthorized bot', async () => {
       setupBotState({ allowedUsers: ['ou_owner'], autoGrantRequestCards: true });
@@ -8398,6 +8399,23 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       await flushEventWork();
       expect(breakerAdmit.fn).toHaveBeenCalledWith(expect.stringContaining('om_loop_root'), 'om_authorized');
       expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    });
+
+    it('tells the topic once when the breaker drops a message, and stays quiet for later drops in the window', async () => {
+      setupBotState({ chatReplyModes: { 'chat-loop': 'shared' } });
+      mockGetChatMode.mockResolvedValue('group');
+      mockReadFileSync.mockReturnValue(JSON.stringify({ BotB: OTHER_BOT_OPEN_ID }));
+      handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'chat-loop');
+      breakerAdmit.fn.mockReturnValue(false);
+      breakerAdmit.notice.mockReturnValueOnce(true);
+      mockReplyMessage.mockClear();
+      for (const messageId of ['om_dropped_1', 'om_dropped_2']) {
+        await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ senderOpenId: OTHER_BOT_OPEN_ID, senderType: 'bot',
+          chatId: 'chat-loop', rootId: 'om_loop_root', messageId, content: atMe(), messageType: 'post', chatType: 'group' }));
+        await flushEventWork();
+      }
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(mockReplyMessage.mock.calls.map(call => call.slice(0, 2))).toEqual([[MY_APP_ID, 'om_dropped_1']]);
     });
 
     it('does not exempt a program-looking title from the bot loop breaker', async () => {
