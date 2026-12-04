@@ -630,6 +630,11 @@ import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota, type Antigrav
 import { createAntigravityQuotaStateMachine } from './services/antigravity-quota-state.js';
 import { antigravityTransport, verifyAntigravityTransport } from './services/antigravity-transport.js';
 import {
+  antigravitySessionStateDir,
+  antigravityTerminalStateName,
+  prepareAntigravityTerminalState,
+} from './services/antigravity-acp-state.js';
+import {
   inspectAntigravityAccounts,
   reconcileActiveAntigravityToken,
   resolveAntigravitySpawnStoreOptions,
@@ -4156,6 +4161,40 @@ let lastSpawnEffectiveResume = false;
  * fresh CLI. Native rename drafts may have survived the previous worker too. */
 let lastSpawnPersistentReattach = false;
 let lastSpawnEffectiveCliSessionId: string | undefined;
+/** Active per-topic isolated state root for native terminal Antigravity
+ * (`~/.gemini/antigravity-cli/botmux-terminal/<sessionId>`), or undefined when
+ * adopt/wrapper/pre-isolation warm-reattach uses the shared store. */
+let antigravityTerminalActiveStateDir: string | undefined;
+
+function currentAntigravityStateDir(): string | undefined {
+  if (
+    lastInitConfig?.cliId !== 'antigravity'
+    || lastInitConfig.adoptMode
+    || cliAdapter?.runnerFramedInput
+    || !!lastInitConfig.wrapperCli?.trim()
+    || isRemoteBackendType(lastInitConfig.backendType)
+    || lastResolvedSandboxMode === 'scratch'
+  ) return undefined;
+  if (antigravityTerminalActiveStateDir) return antigravityTerminalActiveStateDir;
+  const home = lastInitConfig.env?.HOME;
+  const dir = antigravitySessionStateDir(lastInitConfig.sessionId, home);
+  return dir === join(home ?? homedir(), '.gemini', 'antigravity-cli') ? undefined : dir;
+}
+
+function currentAntigravityBrainDir(): string | undefined {
+  const dir = currentAntigravityStateDir();
+  return dir ? join(dir, 'brain') : undefined;
+}
+
+function currentAntigravityConversationsDir(): string | undefined {
+  const dir = currentAntigravityStateDir();
+  return dir ? join(dir, 'conversations') : undefined;
+}
+
+function bridgeNativeSessionDir(cliId: string | undefined): string | undefined {
+  if (cliId === 'antigravity') return currentAntigravityStateDir();
+  return piBridgeSessionDir;
+}
 /** Current native identity used by input-delivery recovery. Seeded from the
  * spawn's ACTUAL effective target (undefined after fresh demotion or while a
  * persistent reattach still lacks live proof), then moved forward by
@@ -9547,7 +9586,8 @@ function rememberSubmittedTurnText(
   let skipPriorMatches = 0;
   if (lastInitConfig?.cliId === 'antigravity' && !isRemoteBackendType(effectiveBackendType)) {
     const cid = inputDeliveryObservedCliSessionId ?? lastSpawnEffectiveCliSessionId ?? lastInitConfig?.cliSessionId;
-    const transcriptPath = cid ? resolveAntigravityTranscriptPath(cid) : null;
+    const agyBrainDir = typeof currentAntigravityBrainDir === 'function' ? currentAntigravityBrainDir() : undefined;
+    const transcriptPath = cid ? resolveAntigravityTranscriptPath(cid, agyBrainDir ? { brainDir: agyBrainDir } : {}) : null;
     if (transcriptPath) {
       sampledTranscriptPath = transcriptPath;
       try {
@@ -11985,7 +12025,8 @@ function reconcileCompletedAntigravityTurnsAtPromptReady(
     return empty;
   }
 
-  const transcriptPath = resolveAntigravityTranscriptPath(cliSessionId);
+  const agyBrainDir = typeof currentAntigravityBrainDir === 'function' ? currentAntigravityBrainDir() : undefined;
+  const transcriptPath = resolveAntigravityTranscriptPath(cliSessionId, agyBrainDir ? { brainDir: agyBrainDir } : {});
   if (!transcriptPath) return empty;
 
   const candidateIds = new Set<string>();
@@ -13692,13 +13733,18 @@ function resolveAntigravityProofTranscriptPath(): string | undefined {
   }
   const attested = localAttestedCliProcess;
   if (!attested || attested.cliSpawnGeneration !== cliSpawnGeneration) return undefined;
-  const liveConversationId = findAttestedAntigravityConversationId(attested);
+  const agyConversationsDir = typeof currentAntigravityConversationsDir === 'function' ? currentAntigravityConversationsDir() : undefined;
+  const liveConversationId = findAttestedAntigravityConversationId(
+    attested,
+    agyConversationsDir ? { conversationsDir: agyConversationsDir } : undefined,
+  );
   if (!liveConversationId) return undefined;
   const storedId = inputDeliveryObservedCliSessionId
     ?? lastSpawnEffectiveCliSessionId
     ?? lastInitConfig?.cliSessionId;
   if (storedId && storedId.toLowerCase() !== liveConversationId.toLowerCase()) return undefined;
-  return resolveAntigravityTranscriptPath(liveConversationId) ?? undefined;
+  const agyBrainDir = typeof currentAntigravityBrainDir === 'function' ? currentAntigravityBrainDir() : undefined;
+  return resolveAntigravityTranscriptPath(liveConversationId, agyBrainDir ? { brainDir: agyBrainDir } : {}) ?? undefined;
 }
 
 function withAntigravityDirectFailureProof(limit: CliUsageLimitState): CliUsageLimitState {
@@ -21291,7 +21337,8 @@ function resolveAcceptedCurrentAntigravitySessionId(pty: {
   } else if (cliAdapter?.resolveActiveSessionId) {
     discoveredSessionId = cliAdapter.resolveActiveSessionId(pty);
   } else {
-    discoveredSessionId = pty.cliPid ? (findAntigravityConversationIdByPid(pty.cliPid) ?? undefined) : undefined;
+    const agyConversationsDir = typeof currentAntigravityConversationsDir === 'function' ? currentAntigravityConversationsDir() : undefined;
+    discoveredSessionId = pty.cliPid ? (findAntigravityConversationIdByPid(pty.cliPid, agyConversationsDir) ?? undefined) : undefined;
   }
   if (!discoveredSessionId) return undefined;
   if (!shouldAcceptAntigravityDiscoveredSessionId({
@@ -21329,6 +21376,10 @@ function resolveLiveAntigravityTranscriptPath(): string | undefined {
   // transcript has not been created yet) by falling back to locate.byPid.
   const canonicalCid = cid?.toLowerCase();
   if (!canonicalCid) return undefined;
+  const agyStateDir = typeof currentAntigravityStateDir === 'function' ? currentAntigravityStateDir() : undefined;
+  if (agyStateDir) {
+    return resolveFileBridgePath('antigravity', { sessionId: canonicalCid, nativeSessionDir: agyStateDir });
+  }
   const relocatedHome = lastInitConfig.env?.HOME;
   if (relocatedHome) {
     const relocated = resolveAntigravityTranscriptPath(canonicalCid, {
@@ -21792,10 +21843,11 @@ function codexBridgeStartTimer(): void {
           // A managed process can announce a new ID before its transcript
           // exists, while the previous conversation remains bound.
           let tickerDiscoveredCid: string | undefined;
+          const agyNativeDir = typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir('antigravity') : undefined;
           const action = decideAntigravityTickerAction({
             boundPath: codexBridgeRolloutPath,
             pendingSid: codexBridgePendingSessionId,
-            resolveBySid: sid => resolveFileBridgePath('antigravity', { sessionId: sid }),
+            resolveBySid: sid => resolveFileBridgePath('antigravity', { sessionId: sid, ...(agyNativeDir ? { nativeSessionDir: agyNativeDir } : {}) }),
             resolveByPid: () => {
               const pid = currentAntigravityObservedPid();
               // Honor the adapter's atomic identity + provenance: on a fresh
@@ -21807,7 +21859,7 @@ function codexBridgeStartTimer(): void {
                 cliCwd: lastInitConfig?.workingDir,
               });
               tickerDiscoveredCid = activeId;
-              return activeId ? resolveFileBridgePath('antigravity', { sessionId: activeId }) : undefined;
+              return activeId ? resolveFileBridgePath('antigravity', { sessionId: activeId, ...(agyNativeDir ? { nativeSessionDir: agyNativeDir } : {}) }) : undefined;
             },
           });
           if (action.kind === 'rotate') {
@@ -21894,7 +21946,7 @@ function codexBridgeStartTimer(): void {
         // new local/App-side turns after it available for forwarding.
         const path = resolveFileBridgePath(lastInitConfig?.cliId, {
           sessionId: codexBridgePendingSessionId,
-          nativeSessionDir: piBridgeSessionDir,
+          nativeSessionDir: typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir(lastInitConfig?.cliId) : piBridgeSessionDir,
           cwd: lastInitConfig?.workingDir,
           pid: lastInitConfig?.adoptMode ? codexAdoptPendingPid : undefined,
         });
@@ -22599,6 +22651,7 @@ function ensureAntigravityCotReader(cliSessionId: string): void {
   const boundSessionId = cliSessionId;
   // A native /new must not keep the retired conversation's footer identity.
   publishActiveRuntime({});
+  const agyCotBrainDir = typeof currentAntigravityBrainDir === 'function' ? currentAntigravityBrainDir() : undefined;
   const ok = startAntigravityCot(cliSessionId, (entries, turnInput) => {
     if (antigravityCotReaderSessionId !== boundSessionId) return;
     if (!currentBotmuxTurnId) return;
@@ -22615,6 +22668,7 @@ function ensureAntigravityCotReader(cliSessionId: string): void {
     }
     observeCotEntries(entries, { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt });
   }, {
+    ...(agyCotBrainDir ? { brainDir: agyCotBrainDir } : {}),
     onRuntime: (runtime, info) => {
       if (antigravityCotReaderSessionId !== boundSessionId || lastInitConfig?.cliId !== 'antigravity') return;
       publishActiveRuntime(runtime, info?.seeded ? { seeded: true } : undefined);
@@ -22659,7 +22713,8 @@ function applyAuthoritativeAntigravitySessionId(
   // genuinely different C still rotates and supersedes the pending ID.
   if (codexBridgeRolloutPath && codexBridgePendingSessionId
     && codexBridgePendingSessionId.toLowerCase() !== cliSessionId.toLowerCase()) {
-    const reportedPath = resolveFileBridgePath('antigravity', { sessionId: cliSessionId });
+    const agyNativeDir = typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir('antigravity') : undefined;
+    const reportedPath = resolveFileBridgePath('antigravity', { sessionId: cliSessionId, ...(agyNativeDir ? { nativeSessionDir: agyNativeDir } : {}) });
     if (decideAntigravityNotifyAction(codexBridgeRolloutPath, reportedPath).kind === 'same') return;
   }
   persistCliSessionId(cliSessionId);
@@ -23429,7 +23484,8 @@ function codexBridgeNotifyCliSessionId(
     // and `codexBridgeRolloutPath` above falls through for Antigravity so this
     // handles both initial attach and in-binding rotation/rebind (e.g. `/new`,
     // `/fork`, or correcting an early misbound transcript).
-    const agyPath = resolveFileBridgePath('antigravity', { sessionId: cliSessionId });
+    const agyNativeDir = typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir('antigravity') : undefined;
+    const agyPath = resolveFileBridgePath('antigravity', { sessionId: cliSessionId, ...(agyNativeDir ? { nativeSessionDir: agyNativeDir } : {}) });
     // Compared by conversation, not path: a compact-log bind resolves to the
     // full log here once agy has created it, and that is NOT a /new. The
     // ticker moves the bind over at a turn boundary.
@@ -23549,7 +23605,7 @@ function codexBridgeNotifyCliSessionId(
   const path = resolveFileBridgePath(lastInitConfig?.cliId, {
     sessionId: cliSessionId,
     cwd: lastInitConfig?.workingDir,
-    nativeSessionDir: piBridgeSessionDir,
+    nativeSessionDir: typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir(lastInitConfig?.cliId) : piBridgeSessionDir,
   });
   if (path) {
     codexBridgePendingSessionId = undefined;
@@ -24369,7 +24425,7 @@ function structuredBridgeRecoveryCursorAtMark(): { jsonlPath: string; offsetAtMa
     ?? lastInitConfig?.cliSessionId;
   const jsonlPath = (sessionIdAtMark ? resolveFileBridgePath(cliId, {
     sessionId: sessionIdAtMark,
-    nativeSessionDir: piBridgeSessionDir,
+    nativeSessionDir: typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir(cliId) : piBridgeSessionDir,
     cwd: lastInitConfig?.workingDir,
   }) : undefined) ?? (cliId === 'traex' && currentTraexObservedPid()
     ? findTraexRolloutByPid(currentTraexObservedPid()!)?.path : undefined);
@@ -30448,7 +30504,8 @@ async function handleAntigravitySideQuestion(
       const receipt = state.sideQuestion;
       if (receipt && receipt !== previous && receipt.conversationId !== msg.nativeSessionId) {
         if (receipt.outcome !== 'answered') break;
-        const answer = readAntigravitySideAnswer(receipt.conversationId, msg.question);
+        const agyBrainDir = typeof currentAntigravityBrainDir === 'function' ? currentAntigravityBrainDir() : undefined;
+        const answer = readAntigravitySideAnswer(receipt.conversationId, msg.question, agyBrainDir);
         if (answer) {
           send({ ...result, answer });
           return;
@@ -36971,7 +37028,8 @@ async function flushPending(): Promise<void> {
             };
           } else {
             const cid = inputDeliveryObservedCliSessionId ?? lastSpawnEffectiveCliSessionId ?? lastInitConfig?.cliSessionId;
-            const path = resolveAntigravityProofTranscriptPath() ?? (cid ? resolveAntigravityTranscriptPath(cid) : undefined);
+            const agyBrainDir = typeof currentAntigravityBrainDir === 'function' ? currentAntigravityBrainDir() : undefined;
+            const path = resolveAntigravityProofTranscriptPath() ?? (cid ? resolveAntigravityTranscriptPath(cid, agyBrainDir ? { brainDir: agyBrainDir } : {}) : undefined);
             if (path && existsSync(path)) {
               try {
                 antigravityWriteAnchor = { sampledTranscriptPath: path, minByteOffset: statSync(path).size };
@@ -43853,10 +43911,45 @@ async function spawnCliBody(
   if (cfg.cliId === 'traex' && !cfg.adoptMode && effectiveResume && effectiveCliSessionId) {
     noteTraexResumeTargetLeftInDefaultHome(effectiveCliSessionId);
   }
+  if (agyTransport === 'terminal') verifyAntigravityTransport({
+    dataDir: config.session.dataDir, sessionId: cfg.sessionId,
+    transport: agyTransport, reattach: willReattachPersistent,
+    nativeSessionId: effectiveCliSessionId,
+  });
+  let antigravityStateName: string | undefined;
+  let antigravityStateDir: string | undefined;
+  antigravityTerminalActiveStateDir = undefined;
+  if (
+    effectiveCliId === 'antigravity'
+    && agyTransport === 'terminal'
+    && !cfg.adoptMode
+    && !scratchRequested
+    && !isRemoteBackendType(cfg.backendType)
+    && !cfg.wrapperCli?.trim()
+  ) {
+    const agyHome = perBotInjectEnv.HOME ?? process.env.HOME ?? homedir();
+    if (willReattachPersistent) {
+      const existingDir = antigravitySessionStateDir(cfg.sessionId, agyHome);
+      if (existingDir !== join(agyHome, '.gemini', 'antigravity-cli')) {
+        antigravityStateDir = existingDir;
+      }
+    } else {
+      antigravityStateDir = prepareAntigravityTerminalState({
+        sessionId: cfg.sessionId,
+        nativeSessionId: effectiveResume ? effectiveCliSessionId : undefined,
+        forkSourceSessionId: cfg.forkSession === true && effectiveResume ? cfg.forkSourceSessionId : undefined,
+        home: agyHome,
+      });
+      antigravityStateName = antigravityTerminalStateName(cfg.sessionId);
+    }
+    antigravityTerminalActiveStateDir = antigravityStateDir;
+  }
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
     reattach: willReattachPersistent,
+    ...(antigravityStateName ? { antigravityStateName } : {}),
+    ...(antigravityStateDir ? { antigravityStateDir } : {}),
     workingDir: buildArgsWorkingDir,
     resumeSessionId: effectiveCliSessionId,
     quietResume: codexAutoUpgrade?.stage === 'restoring',
@@ -43947,7 +44040,7 @@ async function spawnCliBody(
       ? nativeSubagentRuntimeHookCommand()
       : undefined,
   });
-  if (agyTransport) verifyAntigravityTransport({
+  if (agyTransport === 'acp') verifyAntigravityTransport({
     dataDir: config.session.dataDir, sessionId: cfg.sessionId,
     transport: agyTransport, reattach: willReattachPersistent,
     nativeSessionId: effectiveCliSessionId,

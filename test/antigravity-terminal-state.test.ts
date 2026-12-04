@@ -1,0 +1,255 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import {
+  antigravitySessionStateDir,
+  antigravityTerminalStateDir,
+  antigravityTerminalStateName,
+  prepareAntigravityTerminalState,
+} from '../src/services/antigravity-acp-state.js';
+import { antigravityBridgeSpec, createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
+import { readLiveCliAutoTitle } from '../src/core/cli-auto-title.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+
+const roots: string[] = [];
+const savedHomes: Array<string | undefined> = [];
+
+afterEach(() => {
+  while (savedHomes.length > 0) {
+    const prev = savedHomes.pop();
+    if (prev === undefined) delete process.env.HOME;
+    else process.env.HOME = prev;
+  }
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function fixture() {
+  const home = mkdtempSync(join(tmpdir(), 'agy-term-state-'));
+  roots.push(home);
+  const shared = join(home, '.gemini', 'antigravity-cli');
+  mkdirSync(join(shared, 'conversations'), { recursive: true });
+  mkdirSync(join(shared, 'cache'), { recursive: true });
+  return { home, shared };
+}
+
+function createConversation(path: string, initial = 'first') {
+  const db = openDatabaseSyncOrThrow(path);
+  db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE steps (text TEXT); INSERT INTO steps VALUES ('${initial}')`);
+  return db;
+}
+
+describe('Antigravity terminal topic state isolation', () => {
+  it('isolates restart-recovery state and history while sharing auth, settings and TUI onboarding via relative links', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'settings.json'), '{"trustedWorkspaces":["/repo"]}');
+    writeFileSync(join(shared, 'antigravity-oauth-token'), 'token-v1');
+    writeFileSync(join(shared, 'installation_id'), 'install-1');
+    writeFileSync(join(shared, 'cache', 'onboarding.json'), '{"onboardingComplete":true}');
+    writeFileSync(join(shared, 'cache', 'default_project_id.txt'), 'default-cli-project');
+    writeFileSync(join(shared, 'cache', 'last_conversations.json'), '{"foreign":true}');
+    writeFileSync(join(shared, 'conversation_summaries.db'), 'foreign active tasks');
+    writeFileSync(join(shared, 'history.jsonl'), '{"display":"foreign prompt"}\n');
+
+    const a = prepareAntigravityTerminalState({ home, sessionId: 'topic-a' });
+    const b = prepareAntigravityTerminalState({ home, sessionId: 'topic-b' });
+    expect(a).toBe(antigravityTerminalStateDir('topic-a', home));
+    expect(b).toBe(antigravityTerminalStateDir('topic-b', home));
+    expect(a).not.toBe(b);
+
+    // Relative symlinks keep links valid across symlinked homes and sandbox overlays.
+    for (const rel of ['settings.json', 'antigravity-oauth-token', 'installation_id', join('cache', 'onboarding.json'), join('cache', 'default_project_id.txt')]) {
+      const target = join(b, rel);
+      expect(lstatSync(target).isSymbolicLink()).toBe(true);
+      expect(isAbsolute(readlinkSync(target))).toBe(false);
+    }
+    expect(readFileSync(join(b, 'settings.json'), 'utf8')).toContain('/repo');
+    expect(readFileSync(join(b, 'cache', 'onboarding.json'), 'utf8')).toContain('"onboardingComplete":true');
+    expect(readFileSync(join(b, 'cache', 'default_project_id.txt'), 'utf8')).toBe('default-cli-project');
+
+    // Token rotation in shared store is visible immediately through the link.
+    writeFileSync(join(shared, 'antigravity-oauth-token'), 'token-v2');
+    expect(readFileSync(join(b, 'antigravity-oauth-token'), 'utf8')).toBe('token-v2');
+
+    // Never share restart-recovery databases, history or per-topic conversation caches.
+    mkdirSync(join(a, 'conversations'));
+    writeFileSync(join(a, 'conversations', 'active-a.db'), 'active');
+    expect(existsSync(join(b, 'conversations', 'active-a.db'))).toBe(false);
+    expect(existsSync(join(b, 'conversation_summaries.db'))).toBe(false);
+    expect(existsSync(join(b, 'history.jsonl'))).toBe(false);
+    expect(existsSync(join(b, 'cache', 'last_conversations.json'))).toBe(false);
+  });
+
+  it('imports only the exact legacy conversation with committed WAL on first cold resume and never resurrects stale global state', () => {
+    const { home, shared } = fixture();
+    const source = createConversation(join(shared, 'conversations', 'native-a.db'));
+    try {
+      source.exec("INSERT INTO steps VALUES ('committed in WAL')");
+      writeFileSync(join(shared, 'conversations', 'native-b.db'), 'sibling active task');
+      const logs = join(shared, 'brain', 'native-a', '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(join(logs, 'transcript_full.jsonl'), 'legacy-history\n');
+
+      const root = prepareAntigravityTerminalState({ home, sessionId: 'topic-a', nativeSessionId: 'native-a' });
+      expect(readdirSync(join(root, 'conversations'))).toEqual(['native-a.db']);
+      const targetPath = join(root, 'conversations', 'native-a.db');
+      const target = openDatabaseSyncOrThrow(targetPath);
+      try {
+        expect(target.prepare('SELECT text FROM steps').all()).toEqual([{ text: 'first' }, { text: 'committed in WAL' }]);
+        target.exec("INSERT INTO steps VALUES ('isolated progress')");
+      } finally { target.close(); }
+      expect(readFileSync(join(root, 'brain', 'native-a', '.system_generated', 'logs', 'transcript_full.jsonl'), 'utf8')).toBe('legacy-history\n');
+
+      // Re-running prepare keeps the isolated progress and leaves source untouched.
+      prepareAntigravityTerminalState({ home, sessionId: 'topic-a', nativeSessionId: 'native-a' });
+      const reopened = openDatabaseSyncOrThrow(targetPath, { readOnly: true });
+      try { expect(reopened.prepare('SELECT COUNT(*) AS count FROM steps').get()).toEqual({ count: 3 }); }
+      finally { reopened.close(); }
+      expect(source.prepare('SELECT COUNT(*) AS count FROM steps').get()).toEqual({ count: 2 });
+
+      // Losing the authoritative isolated DB must fail closed, never re-import stale global copy.
+      rmSync(targetPath);
+      expect(() => prepareAntigravityTerminalState({ home, sessionId: 'topic-a', nativeSessionId: 'native-a' }))
+        .toThrow(/stale global history/);
+      expect(existsSync(targetPath)).toBe(false);
+      expect(antigravitySessionStateDir('topic-a', home)).toBe(root);
+    } finally { source.close(); }
+  });
+
+  it('imports from an isolated parent store during /fork without mutating the parent', () => {
+    const { home } = fixture();
+    const parentRoot = prepareAntigravityTerminalState({ home, sessionId: 'parent-topic' });
+    mkdirSync(join(parentRoot, 'conversations'), { recursive: true });
+    const parentDb = createConversation(join(parentRoot, 'conversations', 'parent-conv.db'), 'parent-step-1');
+    try {
+      parentDb.exec("INSERT INTO steps VALUES ('parent-wal-step-2')");
+      const parentBrain = join(parentRoot, 'brain', 'parent-conv', '.system_generated', 'logs');
+      mkdirSync(parentBrain, { recursive: true });
+      writeFileSync(join(parentBrain, 'transcript_full.jsonl'), 'parent-transcript\n');
+
+      const childRoot = prepareAntigravityTerminalState({
+        home,
+        sessionId: 'child-topic',
+        nativeSessionId: 'parent-conv',
+        forkSourceSessionId: 'parent-topic',
+      });
+      expect(childRoot).toBe(antigravityTerminalStateDir('child-topic', home));
+      const childDb = openDatabaseSyncOrThrow(join(childRoot, 'conversations', 'parent-conv.db'));
+      try {
+        expect(childDb.prepare('SELECT text FROM steps').all()).toEqual([
+          { text: 'parent-step-1' },
+          { text: 'parent-wal-step-2' },
+        ]);
+        childDb.exec("INSERT INTO steps VALUES ('child-only')");
+      } finally { childDb.close(); }
+      expect(parentDb.prepare('SELECT COUNT(*) AS count FROM steps').get()).toEqual({ count: 2 });
+      expect(readFileSync(join(childRoot, 'brain', 'parent-conv', '.system_generated', 'logs', 'transcript_full.jsonl'), 'utf8'))
+        .toBe('parent-transcript\n');
+    } finally { parentDb.close(); }
+  });
+
+  it('cleans failed imports and refuses missing conversations', () => {
+    const { home, shared } = fixture();
+    const corrupt = join(shared, 'conversations', 'broken.db');
+    writeFileSync(corrupt, 'not-sqlite');
+    expect(() => prepareAntigravityTerminalState({ home, sessionId: 'topic-c', nativeSessionId: 'broken' })).toThrow();
+    const root = antigravityTerminalStateDir('topic-c', home);
+    expect(readdirSync(root).some(name => name.startsWith('.import-'))).toBe(false);
+    expect(antigravitySessionStateDir('topic-c', home)).toBe(shared);
+
+    expect(() => prepareAntigravityTerminalState({ home, sessionId: 'topic-d', nativeSessionId: 'missing' }))
+      .toThrow(/unavailable/);
+  });
+
+  it('resolves host readers, bridge spec, adapter buildArgs/writeInput/buildResumeCommand, and auto-title against the isolated store', async () => {
+    const { home, shared } = fixture();
+    savedHomes.push(process.env.HOME);
+    process.env.HOME = home;
+
+    // Warm-reattach / legacy topic without .store-ready stays on shared store.
+    expect(antigravitySessionStateDir('legacy-topic', home)).toBe(shared);
+
+    const isolated = prepareAntigravityTerminalState({ home, sessionId: 'isolated-topic' });
+    expect(antigravitySessionStateDir('isolated-topic', home)).toBe(isolated);
+
+    // Scratch view checks .store-ready through mapPath before picking isolated root.
+    const scratchHome = join(home, 'scratch');
+    mkdirSync(scratchHome, { recursive: true });
+    prepareAntigravityTerminalState({ home: scratchHome, sessionId: 'scratch-topic' });
+    const mapPath = (p: string) => p.replace(`${home}/`, `${scratchHome}/`);
+    expect(antigravitySessionStateDir('scratch-topic', home)).toBe(shared);
+    expect(antigravitySessionStateDir('scratch-topic', home, mapPath))
+      .toBe(antigravityTerminalStateDir('scratch-topic', home));
+
+    // Adapter emits --app_data_dir on fresh spawn, omits it on warm reattach.
+    const adapter = createAntigravityAdapter('/usr/local/bin/agy');
+    const freshArgs = adapter.buildArgs({
+      sessionId: 'isolated-topic',
+      resume: false,
+      reattach: false,
+      antigravityStateName: antigravityTerminalStateName('isolated-topic'),
+      antigravityStateDir: isolated,
+    });
+    const appDirIdx = freshArgs.indexOf('--app_data_dir');
+    expect(appDirIdx).toBeGreaterThan(-1);
+    expect(freshArgs[appDirIdx + 1]).toBe('antigravity-cli/botmux-terminal/isolated-topic');
+
+    const reattachArgs = adapter.buildArgs({
+      sessionId: 'isolated-topic',
+      resume: true,
+      resumeSessionId: '11111111-1111-4111-8111-111111111111',
+      reattach: true,
+      antigravityStateName: antigravityTerminalStateName('isolated-topic'),
+      antigravityStateDir: isolated,
+    });
+    expect(reattachArgs).not.toContain('--app_data_dir');
+
+    // buildResumeCommand includes --app_data_dir only for isolated topics.
+    expect(adapter.buildResumeCommand!({ sessionId: 'isolated-topic', cliSessionId: '11111111-1111-4111-8111-111111111111' }))
+      .toBe('agy --app_data_dir antigravity-cli/botmux-terminal/isolated-topic --conversation 11111111-1111-4111-8111-111111111111');
+    expect(adapter.buildResumeCommand!({ sessionId: 'legacy-topic', cliSessionId: '11111111-1111-4111-8111-111111111111' }))
+      .toBe('agy --conversation 11111111-1111-4111-8111-111111111111');
+
+    // Bridge spec locates transcript inside nativeSessionDir, not shared brain.
+    const cid = '22222222-2222-4222-8222-222222222222';
+    const isoLogs = join(isolated, 'brain', cid, '.system_generated', 'logs');
+    mkdirSync(isoLogs, { recursive: true });
+    const isoTranscript = join(isoLogs, 'transcript_full.jsonl');
+    writeFileSync(isoTranscript, '');
+    expect(antigravityBridgeSpec.locate.bySessionId(cid, undefined, isolated)).toBe(isoTranscript);
+    expect(antigravityBridgeSpec.locate.bySessionId(cid)).toBeUndefined();
+
+    // Auto-title reads isolated conversation_summaries.db rather than shared store.
+    const sharedSummaries = openDatabaseSyncOrThrow(join(shared, 'conversation_summaries.db'));
+    sharedSummaries.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
+      INSERT INTO conversation_summaries VALUES ('${cid}', 'Wrong Foreign Title')`);
+    sharedSummaries.close();
+    const isoSummaries = openDatabaseSyncOrThrow(join(isolated, 'conversation_summaries.db'));
+    isoSummaries.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
+      INSERT INTO conversation_summaries VALUES ('${cid}', 'Isolated Topic Title')`);
+    isoSummaries.close();
+    expect(await readLiveCliAutoTitle({ cliId: 'antigravity', sessionId: 'isolated-topic', cliSessionId: cid }))
+      .toBe('Isolated Topic Title');
+
+    // writeInput watches isolated history.jsonl, ignoring writes to shared history.jsonl.
+    const isolatedAdapter = createAntigravityAdapter('/usr/local/bin/agy');
+    isolatedAdapter.buildArgs({
+      sessionId: 'isolated-topic',
+      resume: false,
+      reattach: false,
+      antigravityStateName: antigravityTerminalStateName('isolated-topic'),
+      antigravityStateDir: isolated,
+    });
+    const result = await isolatedAdapter.writeInput({
+      write: () => {
+        writeFileSync(join(shared, 'history.jsonl'), JSON.stringify({ display: 'wrong-shared-only', timestamp: Date.now() }) + '\n');
+        writeFileSync(join(isolated, 'history.jsonl'), JSON.stringify({ display: 'isolated submit ok', timestamp: Date.now() }) + '\n');
+      },
+    }, 'isolated submit ok');
+    expect(result).toMatchObject({ submitted: true });
+  });
+
+  it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {
+    expect(() => antigravityTerminalStateName(id)).toThrow();
+  });
+});
