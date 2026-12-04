@@ -1131,6 +1131,24 @@ function waitingCardLabel(status: StreamStatus, label: boolean | StreamCardLabel
   return waiting;
 }
 
+/** Header i18n key for a waiting fact: the precise previous_turn dispatch
+ *  state (Pending / Steer / Queued) when the daemon projected it, otherwise the
+ *  generic reason label — this keeps older cross-process payloads readable. */
+function waitingHeaderKey(waiting: SessionWaiting): string {
+  return waiting.reason === 'previous_turn' && waiting.dispatch?.state
+    ? `card.wait.dispatch.${waiting.dispatch.state}`
+    : `card.wait.${waiting.reason}`;
+}
+
+/** Body hint key + interpolation for a waiting fact. previous_turn dispatch
+ *  hints name the target CLI; every other reason uses its static hint. */
+function waitingHintRender(waiting: SessionWaiting, cliName: string, locale?: Locale): string {
+  if (waiting.reason === 'previous_turn' && waiting.dispatch?.state) {
+    return t(`card.wait.hint.dispatch.${waiting.dispatch.state}`, { cliName: escapeMd(cliName) }, locale);
+  }
+  return t(`card.wait.hint.${waiting.reason}`, undefined, locale);
+}
+
 /** 续跑等待标签；仅当状态为 idle 时有值。 */
 function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): RecoveryWaitCardLabel | undefined {
   if (status !== 'idle' || !label || typeof label !== 'object' || !('recoveryAt' in label)) return undefined;
@@ -1169,7 +1187,7 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
   if (waiting && waiting.reason !== 'cli_start'
     && !(idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel
       && (waiting.reason === 'tool' || waiting.reason === 'model_capacity'))) {
-    return t(`card.wait.${waiting.reason}`, undefined, locale);
+    return t(waitingHeaderKey(waiting), undefined, locale);
   }
   const backgroundTasks = backgroundWaitCount(status, idleLabel);
   if (backgroundTasks !== undefined) return t('card.status.background_wait', { count: backgroundTasks }, locale);
@@ -1238,8 +1256,17 @@ function pushStreamBody(
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
   const waiting = waitingCardLabel(status, activity);
-  if (waiting) elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
-      content: `${t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)} · ${t(`card.wait.hint.${waiting.reason}`, undefined, locale)}` });
+  if (waiting) {
+    // The first observation of a wait can land on elapsedSeconds === 0; never
+    // render the translationese "已等待 0 秒 ·" prefix — the hint alone is the
+    // useful content until at least one second has elapsed.
+    const elapsed = waiting.elapsedSeconds > 0
+      ? t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)
+      : undefined;
+    const hint = waitingHintRender(waiting, cliName, locale);
+    elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
+      content: elapsed ? `${elapsed} · ${hint}` : hint });
+  }
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const progress = activity.progressAgeSeconds === undefined ? ''

@@ -13,6 +13,7 @@
   "test/ask-topic-isolation-restart-e2e.test.ts",
   "test/assistant-spawn.test.ts",
   "test/async-terminal-settle.test.ts",
+  "test/atomcode-usage-racy-guard.test.ts",
   "test/audio-transcribe.test.ts",
   "test/background-wait-card.test.ts",
   "test/blocked-users-ipc.test.ts",
@@ -55,6 +56,7 @@
   "test/cli-setup-existing-app-session-expired.test.ts",
   "test/cli-setup-extra-scopes.test.ts",
   "test/cli-startup-circuit.integration.test.ts",
+  "test/client-assertion.test.ts",
   "test/close-command-card-delivery.test.ts",
   "test/close-stream-card-untouched.test.ts",
   "test/codex-app-clean-prompt.test.ts",
@@ -377,6 +379,7 @@
   "test/workflow-v3-ephemeral-pool.test.ts",
   "test/working-dir-recovery.test.ts",
   "test/workspace-recycle-session-group.test.ts",
+  "test/zellij-adopt-traex-root.test.ts",
   "test/zellij-server-pid-compiled.test.ts",
   "test/zero-prompt-relay-integration.test.ts",
   "test/zmx-backend-recovery.test.ts"
