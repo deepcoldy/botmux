@@ -16,14 +16,6 @@ import {
   BOT_OPTIONAL_APP_EVENTS,
   collectBotmuxRedirectUrls,
 } from '../src/setup/open-platform-automation.js';
-import { createDetachedLarkClient } from '../src/bot-registry.js';
-
-// 只把 createDetachedLarkClient 包成可按用例替换返回值的 vi.fn，其余导出保持
-// 真实（脱敏 logger 等行为仍走真实实现）。
-vi.mock('../src/bot-registry.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/bot-registry.js')>();
-  return { ...actual, createDetachedLarkClient: vi.fn(actual.createDetachedLarkClient) };
-});
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -286,24 +278,23 @@ describe('readRegistrationScopes clientAssertion paths', () => {
     expect(captured).not.toContain(MARKER);
   }, 30_000);
 
-  it('assertion token 获取受 8s 期限约束，停滞时回读返回 undefined', async () => {
-    // 用永不结算的 tokenManager 模拟停滞 provider/HTTP；createDetachedLarkClient
-    // 被替换为返回该假 client，因此本用例不依赖网络或子进程。
-    vi.mocked(createDetachedLarkClient).mockReturnValueOnce({
-      tokenManager: { getTenantAccessToken: () => new Promise<string>(() => {}) },
-    } as unknown as ReturnType<typeof createDetachedLarkClient>);
+  it('assertion token 获取受 8s 期限约束，停滞 provider 时回读返回 undefined', async () => {
+    // 真实停滞 provider：sleep 30 不输出；provider 自身 timeoutMs=15000 会回收
+    // 子进程，而调用方 raceDeadline 的 8s 先到（与复审探针同形，且不依赖
+    // vi.mock/importOriginal，保持本文件在 Bun 腿运行）。
     const started = Date.now();
     const pending = readRegistrationScopes(
       {
         appId: 'cli_keyless_deadline',
         appSecret: '',
         brand: 'feishu',
-        clientAssertion: { command: 'printf', args: ['deadline-marker'] },
+        clientAssertion: { command: 'sleep', args: ['30'], timeoutMs: 15_000 },
       },
       { tenant: [], user: [] },
     );
     await expect(pending).resolves.toBeUndefined();
-    // 8s deadline 竞速生效（留 4s 调度余量）；无 race 包装时该用例会挂到超时。
+    // 8s deadline 竞速生效（留 4s 调度余量）；race 被摘掉时会等到 provider 的
+    // 15s 自身超时，本断言随之变红。
     expect(Date.now() - started).toBeLessThan(12_000);
   }, 20_000);
 });
