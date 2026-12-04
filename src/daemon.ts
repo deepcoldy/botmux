@@ -387,7 +387,7 @@ import { setTurnResultRuntime } from './core/turn-result-runtime.js';
 import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsageLedgerRecordSink } from './services/usage-ledger.js';
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
-import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, stripBotMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
+import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, steerDirectiveMentionNames, stripBotMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
 import { getGroupContextSettings } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn, captureNativeGroupContextInput } from './services/group-context-runtime.js';
@@ -29986,7 +29986,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Consume it only from a positively classified bot sender; a human writing
   // the same text keeps the literal body (human turns are already steerable).
   const botSteerDirective = isForeignBotSender
-    ? parseBotSteerDirective(parsed.content, parsed.mentions?.map(mention => mention.name))
+    ? parseBotSteerDirective(parsed.content, steerDirectiveMentionNames(parsed.mentions, data.message))
     : { requested: false, content: parsed.content };
   if (botSteerDirective.requested) parsed.content = botSteerDirective.content;
 
@@ -32661,7 +32661,7 @@ async function handleThreadReplyAdmittedInner(
   // Cross-chat follow-ups are literal conversational text even when a bot sent
   // them: their transport directives must not steer or replace the origin session.
   const botSteerDirective = isForeignBot && !ctx.crossChatThreadFollowUp
-    ? parseBotSteerDirective(parsed.content, parsed.mentions?.map(mention => mention.name))
+    ? parseBotSteerDirective(parsed.content, steerDirectiveMentionNames(parsed.mentions, data.message))
     : { requested: false, content: parsed.content };
   if (botSteerDirective.requested) parsed.content = botSteerDirective.content;
   // `@session resume|fresh` (botmux dispatch --into … --session-mode): a peer

@@ -2160,7 +2160,7 @@ async function busyOrdinarySession(cliId: 'claude-code' | 'codex', opts: { seria
     return vi.mocked(ds.worker!.send).mock.calls.map(c => c[0] as any)
       .find(m => m.type === 'message' && m.turnId === id);
   };
-  return { ds, send };
+  return { ds, send, appId, chatId };
 }
 
 describe('bot→bot input on a session with a running turn', () => {
@@ -2230,6 +2230,45 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(policy({ ...ds, initConfig: undefined, session: { ...ds.session, backendType: 'remote-runner' } }, bot)).toBe(false);
     expect(policy({ ...ds, session: { ...ds.session, cliLaunchSnapshot: undefined, cliId: 'remote-runner' } }, bot)).toBe(false);
     expect(policy({ ...ds, adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0' } } as typeof ds, bot)).toBe(false);
+  });
+
+  it('recognizes same-line @steer after a spaced post-at name when message.mentions is absent', async () => {
+    // Post rich-text often carries @s only as inline `at` nodes while
+    // `message.mentions` is empty; the daemon must merge post-at display names
+    // into the steer parser, otherwise a spaced recipient name hides @steer and
+    // an explicit steer is wrongly queued (review blocker on 096b55f).
+    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
+    const postEvent = (id: string, nodes: unknown[]) => ({
+      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'post',
+        content: JSON.stringify({ zh_cn: { title: '', content: [nodes] } }), create_time: String(Date.now()) },
+    });
+    const ctxFor = (id: string) => ({ chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+      anchor: chatId, replyRootId: id, larkAppId: appId });
+    const captured = (id: string) => vi.mocked(ds.worker!.send).mock.calls
+      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+
+    // Positive control: the same post shape without @steer is still held as a bot input.
+    await modules.daemon.__testOnly_handleThreadReply(postEvent('om_post_plain', [
+      { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' },
+      { tag: 'text', text: ' here is the review result' },
+    ]), ctxFor('om_post_plain'));
+    const plain = captured('om_post_plain');
+    expect(plain).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+    expect(plain.content).toContain('here is the review result');
+
+    // The spaced display name is rendered from the inline at node; same-line @steer is consumed.
+    await modules.daemon.__testOnly_handleThreadReply(postEvent('om_post_steer', [
+      { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' },
+      { tag: 'text', text: ' @steer fix the rebase first' },
+    ]), ctxFor('om_post_steer'));
+    const steered = captured('om_post_steer');
+    expect(steered).toBeDefined();
+    expect(steered).not.toHaveProperty('queueAfterActiveTurn');
+    expect(steered).not.toHaveProperty('foreignBotInput');
+    expect(steered.content).toContain('fix the rebase first');
+    expect(steered.content).not.toContain('@steer');
+    expect(steered.content).toContain('@Claude Code');
   });
 });
 

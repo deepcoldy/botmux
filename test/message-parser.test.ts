@@ -7,7 +7,7 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, steerDirectiveMentionNames, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { buildMarkdownCard, buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
@@ -1686,6 +1686,23 @@ describe('Post message parsing', () => {
 
     expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
     expect(parsePostEvent(post)).toBe(expected);
+  });
+
+  it('steerDirectiveMentionNames merges structured mentions and post inline-at names, deduped', () => {
+    const postMessage = {
+      content: JSON.stringify({
+        zh_cn: { content: [[
+          { tag: 'at', user_id: 'ou_a', user_name: 'Claude Code' },
+          { tag: 'at', user_id: 'ou_b', user_name: 'Code Review Bot' },
+        ]] },
+      }),
+    };
+    expect(steerDirectiveMentionNames([{ name: 'Claude Code' }, { name: 'Owner' }], postMessage))
+      .toEqual(['Claude Code', 'Owner', 'Code Review Bot']);
+    // A plain text message has no post at nodes; the structured list is absent too.
+    expect(steerDirectiveMentionNames(undefined, { content: JSON.stringify({ text: '@_user_1 hi' }) })).toEqual([]);
+    // Blank names and missing messages are filtered instead of producing empty tokens.
+    expect(steerDirectiveMentionNames([{ name: '   ' }], null)).toEqual([]);
   });
 
   it.each([

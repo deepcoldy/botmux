@@ -206,6 +206,25 @@ export function extractPostAtParticipants(message: { content?: string } | null |
 }
 
 /**
+ * Display names to feed the transport-only `@steer` same-line parser at an
+ * inbound IM entry: structured `message.mentions[]` names PLUS the inline `at`
+ * node names of post rich-text messages (post `message.mentions` is often empty;
+ * see {@link extractPostAtParticipants}). This only assembles a name list for
+ * the directive parser — post participants are deliberately NOT folded into
+ * `parsed.mentions`, whose routing / prompt-rendering lanes keep their shape.
+ */
+export function steerDirectiveMentionNames(
+  parsedMentions: ReadonlyArray<{ name?: string | null }> | undefined,
+  message: { content?: string } | null | undefined,
+): string[] {
+  const names = [
+    ...(parsedMentions ?? []).map(m => m?.name),
+    ...extractPostAtParticipants(message).map(m => m.name),
+  ];
+  return [...new Set(names.map(name => (typeof name === 'string' ? name.trim() : '')).filter(Boolean))];
+}
+
+/**
  * truth for the @-gate across every consumer (realtime routing's isBotMentioned,
  * the 30s poll backfill, and the dashboard preview/run-preview collector) so the
  * "explicit @ hands off to normal routing, not the listener" rule can never
