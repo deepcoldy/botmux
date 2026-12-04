@@ -72,7 +72,7 @@ The content is an array; each item is one hook. You can attach several hooks to 
 |-------|----------|-------------|
 | `event` | Yes | Event to subscribe to; see "Events" below. Entries with an unknown event are ignored |
 | `command` | Yes | Command to run, with arguments (quotes supported). **No shell**; see "Execution environment" below |
-| `timeoutMs` | No | Timeout in ms, default `5000`. On timeout botmux sends `SIGTERM`, then `SIGKILL`, to the whole process group |
+| `timeoutMs` | No | Timeout in ms, default `5000`. On timeout botmux sends `SIGTERM` to the whole process group, then unconditionally sends `SIGKILL` to that group 250ms later (including when a wrapper already exited; children ignoring `SIGTERM` are killed too) |
 | `mode` | No | `async` (default, notification) or `sync` (gate). `sync` only works on `prompt.submit` and `chat.bot_added`; on other events it is treated as `async` with a warning in the log |
 | `onError` | No | Only for `sync`: what to do when the hook itself breaks (timeout, command not found, crash). Default `allow`; can be `deny` |
 | `filter.larkAppId` | No | Only for one (or several) Bot apps. String or array |

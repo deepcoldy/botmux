@@ -1433,6 +1433,48 @@ describe('Codex App worker replacement durable handoff', () => {
   }, 45_000);
 });
 
+it('correlates Codex App side answers to the exact Feishu message while the business turn stays live', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-worker-btw-'));
+  tempDirs.add(root);
+  const fakeCodex = join(root, 'fake-codex');
+  const requestLog = join(root, 'requests.jsonl');
+  copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+  chmodSync(fakeCodex, 0o755);
+  const sessionId = replacementSessionId('side');
+  const logs: string[] = [];
+  const messages: WorkerToDaemon[] = [];
+  const worker = spawnWorker(root, sessionId, fakeCodex, requestLog, 'side-question', logs, messages,
+    (message, child) => {
+      const requestId = message.type === 'codex_app_dispatch_transition' ? message.requestId
+        : message.type === 'final_output' ? message.codexAppSettlement?.requestId : undefined;
+      if (requestId) child.send({ type: 'codex_app_dispatch_persisted', requestId, ok: true } satisfies DaemonToWorker);
+    }, { BOTMUX_TEST_CODEX_APP_RUNNER_PATH: resolve('src/codex-app-runner.ts') });
+  try {
+    worker.send(replacementInit(sessionId, fakeCodex, 'business task', {
+      backendType: 'pty', env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_BEHAVIOR: 'side-question' },
+      turnId: 'om_business', codexAppDispatchId: 'dispatch-business',
+      promptCodexAppInput: { text: 'business task', clientUserMessageId: 'om_business' },
+    }));
+    await waitFor(worker, logs, () => readRequests(requestLog).some(r => r.method === 'turn/start'));
+    const input = { type: 'codex_app_btw', question: 'What is the side context?', messageId: 'om_side_command',
+      nativeSessionId: 'thread-fake' } satisfies DaemonToWorker;
+    worker.send(input);
+    worker.send({ ...input, messageId: 'om_parallel_side' } satisfies DaemonToWorker);
+    await waitFor(worker, logs, () => messages.some(m => m.type === 'final_output' && m.turnId === 'om_business')
+      && messages.filter(m => m.type === 'codex_app_btw_result').length === 2);
+
+    expect(messages.filter(m => m.type === 'codex_app_btw_result')).toEqual([
+      { ...input, type: 'codex_app_btw_result', messageId: 'om_parallel_side', reason: 'busy' },
+      { ...input, type: 'codex_app_btw_result', answer: 'Side answer using inherited context' },
+    ]);
+    expect(messages.filter(m => m.type === 'final_output')).toEqual([
+      expect.objectContaining({ turnId: 'om_business', content: 'fake answer 0' }),
+    ]);
+  } finally {
+    await stopChild(worker);
+  }
+}, 45_000);
+
 describe('Codex App worker native stop', () => {
   it('settles the exact interrupted dispatch and accepts another turn on the same thread', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-interrupt-'));

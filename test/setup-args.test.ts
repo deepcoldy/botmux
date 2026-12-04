@@ -352,6 +352,17 @@ describe('buildBotFromAddFlags', () => {
     expect(SETUP_CLI_USAGE).toContain('--fold-background-updates');
   });
 
+  it('parses --streaming-card-auto-title, stores only explicit true, and keeps default false unstored', () => {
+    expect(parseSetupCommand(['add', '--app-id', 'cli_1', '--app-secret', 'sec', '--allowed-users', 'a@b.com', '--streaming-card-auto-title', 'true']))
+      .toMatchObject({ action: 'add', flags: { streamingCardAutoTitle: 'true' } });
+    expect(parseSetupCommand(['edit', 'cli_1', '--streaming-card-auto-title', 'false']))
+      .toMatchObject({ action: 'edit', flags: { streamingCardAutoTitle: 'false' } });
+    expect(buildBotFromAddFlags({ ...REQUIRED, streamingCardAutoTitle: 'true' }).streamingCardAutoTitle).toBe(true);
+    expect(buildBotFromAddFlags({ ...REQUIRED, streamingCardAutoTitle: 'false' }).streamingCardAutoTitle).toBeUndefined();
+    expect(editInputFromFlags({ streamingCardAutoTitle: 'true' })).toEqual({ streamingCardAutoTitle: 'true' });
+    expect(SETUP_CLI_USAGE).toContain('--streaming-card-auto-title');
+  });
+
   it('stores lang when specified', () => {
     expect(buildBotFromAddFlags({ ...REQUIRED, lang: 'en' }).lang).toBe('en');
     expect(buildBotFromAddFlags({ ...REQUIRED, lang: 'zh' }).lang).toBe('zh');

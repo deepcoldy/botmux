@@ -19,6 +19,7 @@ import { tmpdir } from 'os';
 import { readCodexModelLaunchReceipt, recordCodexModelLaunch, refreshCodexModelSelection, spawnWithCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
 import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
+import { buildFollowUpCliInput } from '../src/core/session-manager.js';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────
 
@@ -99,6 +100,7 @@ import {
   registerSessionBridgeSendMarkerCleanupFence,
   reactivateClosedSession,
   updateSession,
+  updateSessionTag,
   updateSessionPid,
   persistActiveRemoteLineageExact,
   persistActiveRemoteLineagesExactBatch,
@@ -3780,6 +3782,71 @@ describe('reactivateClosedSession()', () => {
 
 // ─── updateSession() ─────────────────────────────────────────────────────
 
+describe('sessionTag atomic persistence', () => {
+  const tagAt = (seq: number, submittedSeq = 0): import('../src/services/session-tag-config.js').SessionTagState => ({
+    nonce: 'nonce-one',
+    messageId: 'om_card',
+    options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+    selection: { path: ['proj-a'], toggles: {} },
+    seq,
+    submittedSeq,
+    sentAt: '2026-11-28T00:00:00.000Z',
+  });
+
+  it('keeps a newer tag through stale whole-row updates and deletion attempts', () => {
+    const session = createSession('chat-tag', 'root-tag', 'tag');
+    updateSessionTag(session.sessionId, () => tagAt(5, 4));
+    const stale = structuredClone(session);
+    stale.sessionTag = tagAt(2, 1);
+    stale.title = 'metadata only';
+    updateSession(stale);
+    expect(getSessionFresh(session.sessionId)?.sessionTag).toMatchObject({ seq: 5, submittedSeq: 4 });
+
+    const erased = structuredClone(session);
+    delete erased.sessionTag;
+    updateSession(erased);
+    init('test-app');
+    expect(getSession(session.sessionId)?.sessionTag).toMatchObject({ seq: 5, submittedSeq: 4 });
+  });
+
+  it('mutates the fresh row without rewinding unrelated session fields', () => {
+    const session = createSession('chat-tag-fresh', 'root-tag-fresh', 'before');
+    const staleSnapshot = structuredClone(session);
+    session.title = 'outside writer';
+    session.cliId = 'codex';
+    updateSession(session);
+
+    updateSessionTag(session.sessionId, current => {
+      expect(current).toBeUndefined();
+      expect(getSessionFresh(session.sessionId)).toMatchObject({ title: 'outside writer', cliId: 'codex' });
+      return tagAt(1, 0);
+    });
+    expect(staleSnapshot.title).toBe('before');
+    expect(getSessionFresh(session.sessionId)).toMatchObject({
+      title: 'outside writer', cliId: 'codex', sessionTag: { seq: 1 },
+    });
+  });
+
+  it('does not let an ordinary insert introduce a tag outside the dedicated writer', () => {
+    const session = createSession('chat-tag-insert-source', 'root-tag-insert-source', 'source');
+    const manual = {
+      ...structuredClone(session), sessionId: 'manual-tag-insert',
+      chatId: 'chat-tag-insert', rootMessageId: 'root-tag-insert', sessionTag: tagAt(1, 1),
+    };
+    updateSession(manual);
+    expect(getSessionFresh('manual-tag-insert')?.sessionTag).toBeUndefined();
+  });
+
+  it('rejects sequence regression even on the dedicated writer and allows explicit clear', () => {
+    const session = createSession('chat-tag-clear', 'root-tag-clear', 'tag');
+    updateSessionTag(session.sessionId, () => tagAt(3, 2));
+    expect(() => updateSessionTag(session.sessionId, () => tagAt(2, 1))).toThrow(/sequence regression/);
+    updateSessionTag(session.sessionId, current => ({ ...current!, submittedSeq: 3 }));
+    updateSessionTag(session.sessionId, () => undefined);
+    expect(getSessionFresh(session.sessionId)?.sessionTag).toBeUndefined();
+  });
+});
+
 describe('updateSession()', () => {
   it('should update a session in place', () => {
     const session = createSession('chat1', 'root1', 'Original');
@@ -4566,11 +4633,44 @@ describe('session prompt injection snapshot', () => {
     expect(next.promptInjection).toBe('default');
     expect(createSession('oc_snapshot', 'om_fork', 'fork', 'group', 'thread', { inherit: original }).promptInjection).toBe('none');
     bot.promptInjection = 'none';
-    expect(createSession('oc_snapshot', 'om_adopt', 'adopt', 'group', 'thread', { source: 'external' }).promptInjection).toBe('default');
+    expect(createSession('oc_snapshot', 'om_adopt', 'adopt', 'group', 'thread', { source: 'external' }).promptInjection).toBe('none');
     init(appId);
     expect(getSession(original.sessionId)?.promptInjection).toBe('none');
     expect(getSession(next.sessionId)?.promptInjection).toBe('default');
   });
+
+  it.each(['codex', 'claude-code', 'traex'] as const)(
+    '%s: external sessions freeze bot policy across reload, input building and forks', cliId => {
+      const appId = `cli_external_prompt_${cliId}`;
+      const bot = { larkAppId: appId, cliId, promptInjection: 'none' as 'none' | 'default' | undefined };
+      registerCodexInstanceBot(bot as any);
+      init(appId);
+      const adopted = createSession('oc_external', 'om_none', 'adopt', 'group', 'thread', { source: 'external' });
+      expect(adopted.promptInjection).toBe('none');
+
+      bot.promptInjection = 'default';
+      registerCodexInstanceBot(bot as any);
+      const defaultSession = createSession('oc_external', 'om_default', 'adopt', 'group', 'thread', { source: 'external' });
+      bot.promptInjection = undefined;
+      registerCodexInstanceBot(bot as any);
+      const unconfigured = createSession('oc_external', 'om_unconfigured', 'adopt', 'group', 'thread', { source: 'external' });
+      init(appId);
+      const restored = getSession(adopted.sessionId)!;
+      expect(restored).toMatchObject({ creationSource: 'external', promptInjection: 'none' });
+      expect(getSession(defaultSession.sessionId)?.promptInjection).toBe('default');
+      expect(getSession(unconfigured.sessionId)?.promptInjection).toBe('default');
+
+      const task = '检查 <botmux_reminder> 字样，保留用户原文';
+      expect(buildFollowUpCliInput(task, restored.sessionId, {
+        larkAppId: appId, cliId, promptInjection: restored.promptInjection,
+      }).content).toBe(task);
+      expect(createSession('oc_external', 'om_fork', 'fork', 'group', 'thread', { inherit: restored }).promptInjection).toBe('none');
+      // A historical external session has no frozen value to inherit.
+      const historical = { ...restored };
+      delete historical.promptInjection;
+      expect(createSession('oc_external', 'om_old_fork', 'fork', 'group', 'thread', { inherit: historical }).promptInjection).toBe('default');
+    },
+  );
 });
 
 describe('session service tier snapshot', () => {

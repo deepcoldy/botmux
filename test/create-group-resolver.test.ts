@@ -22,6 +22,7 @@ import {
 import { config } from '../src/config.js';
 import {
   createGroupCompletionStatus,
+  mergeTeamBotMatches,
   parseCreateGroupCliArgs,
   parseOwnerNoticeCommand,
   runOwnerNoticeCommand,
@@ -559,5 +560,52 @@ describe('createGroupCompletionStatus', () => {
     // non-zero result must leave stdout as the single early chatId line.
     expect(shouldWriteCreateGroupCompletionStatus(partial, false)).toBe(false);
     expect(shouldWriteCreateGroupCompletionStatus(partial, true)).toBe(true);
+  });
+});
+
+describe('resolveTeamBotRefs (bots on other deployments)', () => {
+  const dir = [
+    { larkAppId: 'cli_alex', botName: 'Alex', source: 'http://hub:7891/mac' },
+    { larkAppId: 'cli_fox', botName: 'fox', source: 'federation:default/maxsvr' },
+    { larkAppId: 'cli_twin_a', botName: 'Twin', source: 'federation:default/a' },
+    { larkAppId: 'cli_twin_b', botName: 'Twin', source: 'federation:default/b' },
+  ];
+
+  it('matches by exact app id or case-insensitive name, deduped', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const r = resolveTeamBotRefs(['alex', 'cli_fox', 'cli_alex'], dir);
+    expect(r.matched.map(m => m.larkAppId)).toEqual(['cli_alex', 'cli_fox']);
+    expect(r.ambiguous).toEqual([]);
+    expect(r.invalid).toEqual([]);
+  });
+
+  it('reports names shared by several apps as ambiguous and unknown refs as invalid', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const r = resolveTeamBotRefs(['twin', 'nobody'], dir);
+    expect(r.matched).toEqual([]);
+    expect(r.ambiguous.map(a => [a.ref, a.candidates.map(c => c.larkAppId)])).toEqual([['twin', ['cli_twin_a', 'cli_twin_b']]]);
+    expect(r.invalid).toEqual(['nobody']);
+  });
+
+  it('reclassifies team hits configured locally and never lets an alias duplicate a selected local app', async () => {
+    const { resolveTeamBotRefs } = await import('../src/cli/create-group-resolver.js');
+    const configs = [{ larkAppId: 'cli_creator', cliId: 'claude-code' }, { larkAppId: 'cli_local', cliId: 'codex' }];
+    const resolved = resolveBotRefs(
+      ['cli_creator', 'cli_local', 'Hub alias', 'Remote'],
+      configs,
+      [{ larkAppId: 'cli_creator', botName: 'Creator' }],
+    );
+    expect(resolved.larkAppIds).toEqual(['cli_creator', 'cli_local']);
+    expect(resolved.invalid).toEqual(['Hub alias', 'Remote']);
+    const team = resolveTeamBotRefs(resolved.invalid, [
+      { larkAppId: 'cli_local', botName: 'Hub alias', source: 'platform:default' },
+      { larkAppId: 'cli_remote', botName: 'Remote', source: 'federation:default/remote' },
+    ]);
+    const merged = mergeTeamBotMatches(resolved.larkAppIds, team.matched, configs);
+    expect(merged.localLarkAppIds).toEqual(['cli_creator', 'cli_local']);
+    expect(merged.remoteBots.map(bot => bot.larkAppId)).toEqual(['cli_remote']);
+
+    // 只写团队别名时也应认出它其实是本机 bot，不能误报“至少要有一个本机 bot”。
+    expect(mergeTeamBotMatches([], team.matched, configs)).toMatchObject({ localLarkAppIds: ['cli_local'] });
   });
 });

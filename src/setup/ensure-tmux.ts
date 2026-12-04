@@ -25,6 +25,7 @@ import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { detectPlatform, type PackageManager, type PlatformInfo } from './detect-platform.js';
+import { tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
 import { managedTmuxBinDir, managedTmuxBinDirIfInstalled } from './tmux-managed-path.js';
 import {
@@ -253,27 +254,36 @@ function readTmuxServerVersion(socketArgs: readonly string[], timeout: number): 
   });
 }
 
+export interface LiveTmuxServerVersion {
+  readonly socketPath: string;
+  readonly version: TmuxVersion;
+}
+
+function liveTmuxServerSocketPath(socketName?: string): string | undefined {
+  const uid = process.getuid?.();
+  const root = process.env.TMUX_TMPDIR;
+  // The launch resolves a relative TMUX_TMPDIR against the child cwd.
+  if (uid === undefined || (root && !isAbsolute(root))) return;
+  return tmuxSocketPathIn(resolveTmuxSocketRoot(), uid, socketName);
+}
+
 /**
  * Positive evidence for the worker's selected socket, with no client-version
  * fallback. Only a clean reply from a modern running server can replace the
  * disposable startup probe. The actual pane launch still checks ownership
  * and observes real new-session failures.
  */
-export function probeLiveTmuxServerVersion(socketName?: string): TmuxVersion | null {
-  const uid = process.getuid?.();
-  const root = process.env.TMUX_TMPDIR;
-  // The launch resolves a relative TMUX_TMPDIR against the child cwd.
-  if (uid === undefined || (root && !isAbsolute(root))) return null;
-  const socket = tmuxSocketPathIn(resolveTmuxSocketRoot(), uid, socketName);
+export function probeLiveTmuxServerVersion(socketName?: string): LiveTmuxServerVersion | null {
   try {
+    const socketPath = liveTmuxServerSocketPath(socketName);
     // Skip even the read-only CLI round trip on a genuinely cold socket.
-    if (!lstatSync(socket).isSocket()) return null;
+    if (!socketPath || !lstatSync(socketPath).isSocket()) return null;
     // This can only save work. Give a busy server a short chance to answer
     // before proceeding with the full probe and its own existing budgets.
-    const reply = readTmuxServerVersion(['-S', socket], 200).trim();
+    const reply = readTmuxServerVersion(['-S', socketPath], 200).trim();
     if (!/^\d+\.\d+[a-z]?$/.test(reply)) return null;
     const version = parseTmuxVersion(reply);
-    return tmuxVersionAtLeast(version, 3, 2) ? version : null;
+    return version && tmuxVersionAtLeast(version, 3, 2) ? { socketPath, version } : null;
   } catch {
     return null;
   }
@@ -320,6 +330,23 @@ export function serverTmuxVersion(socketArgs: readonly string[], clientVersion: 
     // Fast failure with no server: the next server comes from this client.
     return clientVersion;
   }
+}
+
+/** Reuse a live reply only for the same socket pathname. A native relay can
+ * reattach to an absolute socket that differs from its ambient named server. */
+export function resolveTmuxStartupServerVersion({
+  socketName, exactSocketPath, observed, clientVersion,
+}: {
+  socketName?: string;
+  exactSocketPath?: string;
+  observed: LiveTmuxServerVersion | null;
+  clientVersion: TmuxVersion | null;
+}): TmuxVersion | null {
+  if (observed && observed.socketPath === (exactSocketPath ?? liveTmuxServerSocketPath(socketName))) {
+    return observed.version;
+  }
+  const socketArgs = exactSocketPath ? ['-S', exactSocketPath] : tmuxSocketArgs(socketName);
+  return serverTmuxVersion(socketArgs, clientVersion);
 }
 
 /**

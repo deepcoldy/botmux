@@ -32,6 +32,7 @@ import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/
 import * as pinStreamingCardModeStore from '../src/services/pin-streaming-card-mode-store.js';
 import * as followUpReplyChange from '../src/services/follow-up-reply-change.js';
 import * as foldBackgroundUpdatesChange from '../src/services/fold-background-updates-change.js';
+import * as streamingCardAutoTitleChange from '../src/services/streaming-card-auto-title-change.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import { resolveScheduleModelOverride } from '../src/core/schedule-model-override.js';
 import {
@@ -72,7 +73,7 @@ import { createTurnResultRuntime, setTurnResultRuntime } from '../src/core/turn-
 import { TurnResultStore } from '../src/services/turn-result-store.js';
 import { setDeploymentOwner } from '../src/services/deployment-identity.js';
 import { sessionKey } from '../src/core/types.js';
-import { writeRoleFile, writeTeamRoleFile } from '../src/core/role-resolver.js';
+import { writeRoleComposition, writeRoleFile, writeTeamRoleFile } from '../src/core/role-resolver.js';
 import {
   _allAskIds,
   _resetForTest as resetAskBrokerForTest,
@@ -2762,6 +2763,72 @@ describe('PUT /api/bot-card-prefs — fold background updates (foldBackgroundUpd
   });
 });
 
+describe('PUT /api/bot-card-prefs — streaming card auto title (streamingCardAutoTitle)', () => {
+  it('is default-off, persists only true, and rejects non-booleans with 400', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-auto-title-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-auto-title-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const own = { larkAppId: appId, cliAutoTitleControl: { trigger: vi.fn() }, session: { sessionId: 's-title-own' } };
+    const other = { larkAppId: 'some-other-app', cliAutoTitleControl: { trigger: vi.fn() }, session: { sessionId: 's-title-other' } };
+    const repaint = vi.fn();
+    const unregister = streamingCardAutoTitleChange.registerStreamingCardAutoTitleChangeHandler(app => {
+      streamingCardAutoTitleChange.broadcastStreamingCardAutoTitleChange(
+        workerPool.getActiveSessionsRegistry()?.values() ?? [], app, repaint,
+      );
+    });
+    workerPool.setActiveSessionsRegistry(new Map<string, any>([
+      ['s-title-own', own], ['s-title-own-alias', own], ['s-title-other', other],
+    ]));
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'secret', cliId: 'antigravity' }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).streamingCardAutoTitle).toBe(false);
+
+      const bad = await put({ streamingCardAutoTitle: 'yes' });
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toMatchObject({ ok: false, error: 'invalid_streaming_card_auto_title' });
+
+      const on = await put({ streamingCardAutoTitle: true });
+      expect(on.status).toBe(200);
+      expect(await on.json()).toMatchObject({ ok: true, streamingCardAutoTitle: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].streamingCardAutoTitle).toBe(true);
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).streamingCardAutoTitle).toBe(true);
+
+      const off = await put({ streamingCardAutoTitle: false });
+      expect(off.status).toBe(200);
+      expect(await off.json()).toMatchObject({ ok: true, streamingCardAutoTitle: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty('streamingCardAutoTitle');
+
+      // ON starts a read and OFF invalidates it; both directions repaint the
+      // same active session once despite duplicate registry aliases.
+      expect(own.cliAutoTitleControl.trigger).toHaveBeenCalledTimes(2);
+      expect(other.cliAutoTitleControl.trigger).not.toHaveBeenCalled();
+      expect(repaint.mock.calls).toEqual([[own], [own]]);
+      expect((await put({ goalStatusCard: true })).status).toBe(200);
+      expect(own.cliAutoTitleControl.trigger).toHaveBeenCalledTimes(2);
+      expect(repaint).toHaveBeenCalledTimes(2);
+    } finally {
+      unregister();
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PUT /api/bot-card-prefs — goal status card', () => {
   it('is default-off and persists only the explicit on value', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-goal-card-'));
@@ -2830,6 +2897,47 @@ describe('PUT /api/bot-card-prefs — folded layout', () => {
       const on = await put({ streamingCardFoldedLayout: true });
       expect(await on.json()).toMatchObject({ ok: true, streamingCardFoldedLayout: true });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty('streamingCardFoldedLayout');
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe.each(['claudeEffortApplyNow', 'claudeAdvisorButton'] as const)('PUT /api/bot-card-prefs — %s', (key) => {
+  it('is off by default, persists only on, and reaches the live bot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), `dashboard-ipc-${key}-`));
+    const configPath = join(dir, 'bots.json');
+    const appId = `test-${key}-app`;
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code' }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const shown = async () => (await (await fetch(`${base}/api/bot-default-oncall`)).json())[key];
+
+      expect(await shown()).toBe(false);
+      const on = await put({ [key]: true });
+      expect(on.status).toBe(200);
+      expect(await on.json()).toMatchObject({ ok: true, [key]: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0][key]).toBe(true);
+      expect(getBot(appId).config[key]).toBe(true);
+      expect(await shown()).toBe(true);
+
+      const off = await put({ [key]: false });
+      expect(await off.json()).toMatchObject({ ok: true, [key]: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty(key);
+      expect(getBot(appId).config[key]).toBeUndefined();
+      expect(await shown()).toBe(false);
     } finally {
       if (handle) await handle.close();
       handle = null;
@@ -6001,6 +6109,68 @@ describe('GET /api/sessions', () => {
       config.session.dataDir = prevConfigDataDir;
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('GET /api/session-tag', () => {
+  it('returns an owned read-only snapshot to trusted host IPC without leaking nonce', async () => {
+    const appId = 'cli_session_tag_ipc';
+    sessionStore.init(appId);
+    setLarkAppId(appId);
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const session = sessionStore.createSession('oc_tag_ipc', 'om_tag_ipc', 'Tag IPC');
+    session.larkAppId = appId;
+    sessionStore.updateSession(session);
+    sessionStore.updateSessionTag(session.sessionId, () => ({
+      nonce: 'never-expose-me', messageId: 'om_card',
+      options: { options: [{ value: 'proj-a', text: 'Core service' }], toggles: [] },
+      selection: { path: ['proj-a'], toggles: { security: true } },
+      seq: 2, submittedSeq: 2, sentAt: '2026-11-28T00:00:00.000Z',
+    }));
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const path = '/api/session-tag';
+    const response = await requestJson(handle.port, `${path}?sessionId=${encodeURIComponent(session.sessionId)}`, {
+      headers: trustedHostHeaders('GET', path, handle.port),
+    });
+    expect(response.status).toBe(200);
+    expect(response.json).toEqual({ ok: true, sessionId: session.sessionId, sessionTag: {
+      selection: { path: ['proj-a'], toggles: { security: true } },
+      seq: 2, submittedSeq: 2, sync: 'ok', cardExpired: false,
+      sentAt: '2026-11-28T00:00:00.000Z',
+    } });
+    expect(response.bodyText).not.toContain('never-expose-me');
+    expect(response.bodyText).not.toContain('om_card');
+    sessionStore.init('test-app');
+  });
+
+  it('uses session-scoped auth for untrusted callers and rejects a missing claim', async () => {
+    const session = {
+      sessionId: 'sid_tag_claim', larkAppId: 'cli_tag_claim', chatId: 'oc_tag', rootMessageId: 'om_tag',
+      status: 'active', sessionTag: {
+        nonce: 'private-nonce', messageId: 'om_private', options: { options: [], toggles: [] },
+        selection: { path: ['proj-b'], toggles: {} }, seq: 1, submittedSeq: 0,
+        sentAt: '2026-11-28T00:00:00.000Z',
+      },
+    };
+    const ds = { session, managedTurnOrigin: { capability: 'current-capability', turnId: 'om_turn', dispatchAttempt: 2 } } as any;
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    setLarkAppId('cli_tag_claim');
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const url = `/api/session-tag?sessionId=${session.sessionId}`;
+      const denied = await requestJson(handle.port, url);
+      expect(denied.status).toBe(403);
+      expect(denied.bodyText).not.toContain('proj-b');
+      const allowed = await requestJson(handle.port, url, { headers: {
+        'x-botmux-origin-capability': 'current-capability',
+        'x-botmux-origin-turn-id': 'om_turn',
+        'x-botmux-origin-attempt': '2',
+      } });
+      expect(allowed.status).toBe(200);
+      expect(allowed.json.sessionTag.selection.path).toEqual(['proj-b']);
+      expect(allowed.bodyText).not.toContain('private-nonce');
+    } finally { findSpy.mockRestore(); }
   });
 });
 
@@ -10697,10 +10867,13 @@ esac
     }
   });
 
-  it('rejects switching a zero-injection scratch bot to a CLI that loses zero injection under scratch', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-zero-prompt-scratch-cli-'));
+  it.each([
+    ['zero injection', { promptInjection: 'none' }, 'zero_prompt_unsupported'],
+    ['reply forwarding', { replyDelivery: 'transcript' }, 'reply_delivery_unsupported'],
+  ])('rejects a scratch CLI switch that would break %s without writing to disk', async (_name, preference, error) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-scratch-cli-'));
     const configPath = join(dir, 'bots.json');
-    const appId = 'test-zero-prompt-scratch-cli-app';
+    const appId = 'test-scratch-cli-switch-app';
     const prevBotsConfig = process.env.BOTS_CONFIG;
     try {
       process.env.BOTS_CONFIG = configPath;
@@ -10708,9 +10881,10 @@ esac
         larkAppId: appId,
         larkAppSecret: 'secret',
         cliId: 'codex',
-        promptInjection: 'none',
+        ...preference,
         sandbox: 'scratch',
       }], null, 2));
+      const before = readFileSync(configPath, 'utf8');
       loadBotConfigs().forEach((config: any) => registerBot(config));
       setLarkAppId(appId);
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
@@ -10722,12 +10896,8 @@ esac
       });
 
       expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({ error: 'zero_prompt_unsupported' });
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({
-        cliId: 'codex',
-        promptInjection: 'none',
-        sandbox: 'scratch',
-      });
+      expect(await response.json()).toMatchObject({ ok: false, error });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
     } finally {
       if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = prevBotsConfig;
@@ -14371,10 +14541,19 @@ describe('role profile IPC routes', () => {
         content: '# Reviewer\nBe strict.',
       });
 
-      const apply = await fetch(`${base}/api/role-profiles/collab-main/apply`, {
+      writeTeamRoleFile('cli_profile', '# Default');
+      writeRoleComposition('cli_profile', 'oc_role', 'append', '# Supplement');
+      const refused = await fetch(`${base}/api/role-profiles/collab-main/apply`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ chatId: 'oc_role', larkAppId: 'cli_profile' }),
+      });
+      expect(refused.status).toBe(409);
+
+      const apply = await fetch(`${base}/api/role-profiles/collab-main/apply`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chatId: 'oc_role', larkAppId: 'cli_profile', force: true }),
       });
       expect(apply.status).toBe(200);
       expect((await apply.json()).changed).toBe(true);
@@ -14385,6 +14564,8 @@ describe('role profile IPC routes', () => {
         chatId: 'oc_role',
         content: '# Reviewer\nBe strict.',
         hasRole: true,
+        compositionMode: 'replace',
+        effectiveContent: '# Reviewer\nBe strict.',
       });
     } finally {
       if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -300,5 +300,33 @@ describe('task-tree card service', () => {
     expect(isTaskTreeCardGone(new TopicSendError('TOPIC_SEND_BLOCKED', 'x'))).toBe(true);
     expect(isTaskTreeCardGone(new TopicSendError('TOPIC_SEND_CHECK_FAILED', 'x'))).toBe(false);
     expect(isTaskTreeCardGone(new Error('rate limited'))).toBe(false);
+  });
+
+  it('read builds the same tree without posting, updating or writing card state', async () => {
+    const s = setup();
+    const cards = createDispatchTaskTreeCards(s.deps);
+    const read = await cards.read(ORCH);
+    expect(read.tree.nodes[0]).toMatchObject({ dispatchRoot: 'om_a', state: 'running', threadId: 'omt_a' });
+    expect(read.text).toContain('om_a');
+    expect(s.posts).toEqual([]);
+    expect(s.updates).toEqual([]);
+    expect(existsSync(join(s.dataDir, DISPATCH_TASK_TREE_CARDS_FILE))).toBe(false);
+    // The read-only view leaves the normal refresh path intact.
+    expect(await cards.refresh(ORCH)).toMatchObject({ posted: true, messageId: 'om_card_1' });
+  });
+
+  it('read tolerates an unreadable card store and keeps a stored requirement', async () => {
+    const s = setup();
+    writeFileSync(join(s.dataDir, DISPATCH_TASK_TREE_CARDS_FILE), '{not json');
+    const read = await createDispatchTaskTreeCards(s.deps).read(ORCH);
+    expect(read.tree.nodes).toHaveLength(1);
+
+    const withRequirement = setup();
+    writeFileSync(join(withRequirement.dataDir, DISPATCH_TASK_TREE_CARDS_FILE), JSON.stringify({
+      orch: { requirement: { id: 'REQ-7', url: 'https://example.com/7' } },
+    }));
+    const required = await createDispatchTaskTreeCards(withRequirement.deps).read(ORCH);
+    expect(required.tree.requirement).toEqual({ id: 'REQ-7', url: 'https://example.com/7' });
+    expect(withRequirement.posts).toEqual([]);
   });
 });

@@ -1,10 +1,10 @@
-// 部署里各平台机器人的数量（飞书 / 企业微信），决定导航、创建入口和企业微信相关请求要不要出现。
+// 部署里各平台机器人的数量，决定导航、创建入口和按需平台请求。
 import { useSyncExternalStore } from 'react';
 import { providerDescriptor } from './providers/registry.js';
 import type { ProviderDeploymentCapabilities, ProviderId } from './providers/types.js';
 
 export interface ProviderRosterSnapshot {
-  /** 两个平台的数量都已知。 */
+  /** 已知飞书与至少一个外接平台的数量，兼容旧的双平台发布者。 */
   loaded: boolean;
   /** 企业微信的数量已知（来自看板快照或企业微信名单）。 */
   wecomKnown: boolean;
@@ -12,6 +12,10 @@ export interface ProviderRosterSnapshot {
   hasWecomBots: boolean;
   /** 已确认只有企业微信机器人：隐藏飞书专属的入口。 */
   onlyWecom: boolean;
+  /** Optional for callers supplying the legacy two-provider snapshot. */
+  dingtalkKnown?: boolean;
+  hasDingtalkBots?: boolean;
+  onlyDingtalk?: boolean;
 }
 
 const counts: Partial<Record<ProviderId, number>> = {};
@@ -21,6 +25,9 @@ let snapshot: ProviderRosterSnapshot = {
   hasLarkBots: false,
   hasWecomBots: false,
   onlyWecom: false,
+  dingtalkKnown: false,
+  hasDingtalkBots: false,
+  onlyDingtalk: false,
 };
 const listeners = new Set<() => void>();
 
@@ -29,17 +36,28 @@ const listeners = new Set<() => void>();
  * 企业微信名单与看板快照里的连接数；从会话行推不出来，也不该推。
  */
 export function publishProviderRoster(provider: ProviderId, count: number): void {
-  if (!Number.isSafeInteger(count) || count < 0) return;
-  counts[provider] = count;
+  publishProviderRosters({ [provider]: count });
+}
+
+/** One board snapshot is one publication, never an intermediate platform mix. */
+export function publishProviderRosters(nextCounts: Partial<Record<ProviderId, number>>): void {
+  for (const provider of ['lark', 'wecom', 'dingtalk'] as const) {
+    const count = nextCounts[provider];
+    if (count !== undefined && Number.isSafeInteger(count) && count >= 0) counts[provider] = count;
+  }
   const larkCount = counts.lark;
   const wecomCount = counts.wecom;
-  const loaded = larkCount !== undefined && wecomCount !== undefined;
+  const dingtalkCount = counts.dingtalk;
+  const loaded = larkCount !== undefined && (wecomCount !== undefined || dingtalkCount !== undefined);
   const next: ProviderRosterSnapshot = {
     loaded,
     wecomKnown: wecomCount !== undefined,
     hasLarkBots: !!larkCount,
     hasWecomBots: !!wecomCount,
-    onlyWecom: loaded && larkCount === 0 && !!wecomCount,
+    onlyWecom: loaded && larkCount === 0 && !!wecomCount && !dingtalkCount,
+    dingtalkKnown: dingtalkCount !== undefined,
+    hasDingtalkBots: !!dingtalkCount,
+    onlyDingtalk: loaded && larkCount === 0 && !wecomCount && !!dingtalkCount,
   };
   const unchanged = (Object.keys(next) as Array<keyof ProviderRosterSnapshot>)
     .every(key => next[key] === snapshot[key]);
@@ -57,30 +75,37 @@ export function wecomConnectionCountFromSnapshot(body: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
+export function dingtalkConnectionCountFromSnapshot(body: unknown): number {
+  const value = (body as { dingtalkConnectionCount?: unknown } | null)?.dingtalkConnectionCount;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
 export function providerRosterSnapshot(): ProviderRosterSnapshot {
   return snapshot;
 }
 
-function subscribe(listener: () => void): () => void {
+export function subscribeProviderRoster(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 
 export function useProviderRoster(): ProviderRosterSnapshot {
-  return useSyncExternalStore(subscribe, providerRosterSnapshot, providerRosterSnapshot);
+  return useSyncExternalStore(subscribeProviderRoster, providerRosterSnapshot, providerRosterSnapshot);
 }
 
 /**
- * 部署级入口按哪个平台的能力表走：已确认只有企业微信时按企业微信；没加载完、混合部署、
- * 纯飞书都按飞书（与企业微信接入前一致）。
+ * 已知无飞书时按现有外接平台的能力；含飞书或尚未加载时保持飞书入口。
  */
 export function deploymentProvider(state = providerRosterSnapshot()): ProviderId {
-  return state.onlyWecom ? 'wecom' : 'lark';
+  if (state.loaded && !state.hasLarkBots) {
+    if (state.hasWecomBots) return 'wecom';
+    if (state.hasDingtalkBots) return 'dingtalk';
+  }
+  return 'lark';
 }
 
 /**
- * 混合部署里，部署级入口所按的平台（见 deploymentProvider）之外、也有机器人的平台。两个平台的数量都
- * 知道了才算；⌘K 为它们另列平台自己的配置条目。
+ * 已知部署里主平台之外的其它平台；⌘K 仅列出它们声明支持的配置条目。
  */
 export function deploymentAdditionalProviders(state = providerRosterSnapshot()): ProviderId[] {
   if (!state.loaded) return [];
@@ -88,6 +113,7 @@ export function deploymentAdditionalProviders(state = providerRosterSnapshot()):
   const present: ProviderId[] = [];
   if (state.hasLarkBots) present.push('lark');
   if (state.hasWecomBots) present.push('wecom');
+  if (state.hasDingtalkBots) present.push('dingtalk');
   return present.filter(provider => provider !== primary);
 }
 
@@ -103,7 +129,7 @@ export function deploymentSupports(
   return providerDescriptor(deploymentProvider(state)).deployment[feature];
 }
 
-/** 部署不支持「群组」页（已确认只有企业微信）时，导航里不放它。 */
+/** 已确认部署不支持「群组」页时，导航里不放它。 */
 export function providerNavigationItems<T extends { id: string }>(
   items: readonly T[],
   state = providerRosterSnapshot(),
