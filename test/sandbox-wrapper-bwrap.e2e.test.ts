@@ -88,7 +88,7 @@ function launchFor(f: Fixture): SandboxWrapperLaunch {
   return { wrapperCli: `${f.wrapper} fakecli`, bin: launch.bin, args: launch.args, cliBin: f.cliBin };
 }
 
-function run(f: Fixture, launch: SandboxWrapperLaunch, opts: { alias?: boolean; extraRules?: FsPolicy['rules']; env?: Record<string, string> } = {}) {
+function run(f: Fixture, launch: SandboxWrapperLaunch, opts: { entries?: string[]; alias?: boolean; extraRules?: FsPolicy['rules']; env?: Record<string, string> } = {}) {
   const io = defaultWrapperFsIo(() => undefined);
   const policy: FsPolicy = {
     ...f.policy,
@@ -103,6 +103,7 @@ function run(f: Fixture, launch: SandboxWrapperLaunch, opts: { alias?: boolean; 
     plan = prepareDirectSandbox({
       sessionId: 'session', dataDir: f.dataDir, policy, chdir: f.workspace, home: f.home,
       cliBin: launch.bin, cliArgs: launch.args,
+      extraExecEntries: opts.entries,
       effectivePath: '/usr/bin:/bin',
       ...(opts.alias === false ? {} : { cliNameLink: cliNameLink(launch.cliBin, io) }),
     });
@@ -160,6 +161,27 @@ describe.skipIf(!canRunBwrap)('wrapperCli inside the file sandbox (real bwrap)',
     const r = run(f, launch);
     expect(r.status, r.out).not.toBe(0);
     expect(r.out).not.toContain('CLI-RAN');
+  });
+
+  it('runs a named dispatcher via parent and leaf symlinks without exposing sibling secrets', () => {
+    const install = join(f.root, 'dispatch'); mkdirSync(install);
+    const alias = join(f.root, 'dispatch-alias'); symlinkSync('dispatch', alias);
+    const dispatcher = join(install, 'dispatcher');
+    writeFileSync(dispatcher, '#!/bin/sh\n[ "${0##*/}" = codex ] || exit 126\n'
+      + 'cat "${0%/*}/config"\n'
+      + 'if cat "${0%/*}/secret" 2>/dev/null; then exit 19; fi\n', { mode: 0o755 });
+    symlinkSync('dispatcher', join(install, 'hop'));
+    symlinkSync('hop', join(install, 'codex'));
+    writeFileSync(join(install, 'config'), 'ENTRY-CONFIG');
+    writeFileSync(join(install, 'secret'), 'MUST-STAY-HIDDEN');
+    const entry = join(alias, 'codex');
+    const result = run(f, { wrapperCli: '/bin/sh', bin: '/bin/sh', args: ['-c', 'exec "$@"', 'runner', entry], cliBin: f.cliBin }, {
+      entries: [entry],
+      extraRules: [dispatcher, join(install, 'config')].map(path => ({ path, access: 'readOnly', source: 'adapter' })),
+    });
+    expect(result.status, result.out).toBe(0);
+    expect(result.out).toContain('ENTRY-CONFIG');
+    expect(result.out).not.toContain('MUST-STAY-HIDDEN');
   });
 
   it('runs the aiden x codex shim chain from a symlinked install dir and data dir', () => {

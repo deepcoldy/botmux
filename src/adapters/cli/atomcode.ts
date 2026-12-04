@@ -1,7 +1,7 @@
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
@@ -21,7 +21,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   let pinnedDataDir: string | undefined;
   const currentDataDir = () => pinnedDataDir ?? atomcodeDataDir();
-  const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
+  const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
 
   return {
     id: 'atomcode',

@@ -52,7 +52,7 @@ describe('AtomCode CLI adapter', () => {
       env: { ATOMCODE_HOME: dataDir },
     });
 
-    expect(args[args.indexOf('--atomcode-bin') + 1]).toBe(realpathSync('/bin/true'));
+    expect(args[args.indexOf('--atomcode-bin') + 1]).toBe('/bin/true');
     expect(args[args.indexOf('--data-dir') + 1]).toBe(realpathSync(dataDir));
     expect(args[args.indexOf('--cwd') + 1]).toBe(dir);
     expect(args[args.indexOf('--native-session-id') + 1]).toBe('acp-uuid-1');
@@ -222,7 +222,7 @@ context_window = 512000
     const adapter = createAtomcodeAdapter(linkBin);
     expect(adapter.resolvedBin).toBe(process.execPath);
     const cmd = adapter.versionCommand?.();
-    expect(cmd).toEqual({ bin: realpathSync(fakeBin), args: ['--version'] });
+    expect(cmd).toEqual({ bin: linkBin, args: ['--version'] });
     const raw = execFileSync(cmd!.bin, cmd!.args, { encoding: 'utf8', timeout: 5_000 }).trim();
     expect(raw.replace(/^[^0-9]*/, '')).toBe('5.2.9 (test-build)');
   });

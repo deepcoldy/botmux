@@ -1,3 +1,4 @@
+import { executableLinks } from '../../utils/executable-links.js';
 /**
  * Linux file sandbox: bwrap DIRECT mode (fs-policy three-tier whitelist).
  *
@@ -1267,6 +1268,8 @@ export function prepareDirectSandbox(opts: {
   home: string;
   cliBin: string;
   cliArgs: string[];
+  /** Named second-stage entries; link topology only, no additional grants. */
+  extraExecEntries?: readonly string[];
   /** Host-backed, per-session scratch directory already admitted by policy. */
   tempDir?: string;
   /** Final per-bot PATH; the session identity wrapper must precede real tools. */
@@ -1402,6 +1405,9 @@ export function prepareDirectSandbox(opts: {
   }
   const usrmergePaths = new Set(symlinks.map(link => link.path));
   for (const link of relocated.symlinks) if (!usrmergePaths.has(link.path)) symlinks.push(link);
+  for (const link of executableLinks([...(opts.extraExecEntries ?? []), ...(opts.trustedBotmuxCommandPaths ?? [])])) {
+    if (!symlinks.some(existing => existing.path === link.path)) symlinks.push(link);
+  }
   const policy: FsPolicy = { ...opts.policy, rules: relocated.rules };
   if (opts.bytedcliBroker) {
     policy.rules = policy.rules.filter(rule => {
