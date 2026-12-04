@@ -49,6 +49,7 @@ import {
   reconcileTraexStartingOrphans,
   releaseTraexRuntime,
   type TraexRuntimeBlocker,
+  type TraexReleaseFence,
   type TraexStartRequest,
 } from './traex-runtime-registry.js';
 export type { TraexRuntimeBlocker } from './traex-runtime-registry.js';
@@ -304,7 +305,7 @@ export interface TraexRuntimeLease {
   heartbeat(): Promise<void>;
   /** Only call once the CLI this lease started is provably gone. A CLI that
    *  cannot be proven gone is marked `draining` and keeps occupying. */
-  release(): Promise<void>;
+  release(fence?: TraexReleaseFence): Promise<void>;
   /** Spawn failed before any CLI existed. Explicit owner assertion. */
   abandon(): Promise<void>;
 }
@@ -421,14 +422,22 @@ function leaseFor(
           ? { installSignature: identity.installSignature } : {}),
         ...(identity?.validateContent ? { validateContent: identity.validateContent } : {}),
       });
+      // false can mean either rejected content proof OR a failed persistence
+      // attempt. Confirm the selected PID durably as unknown in either case;
+      // never let settlement silently fall back to an older PID.
+      if (!marked && !await markTraexRuntimeUnknown(domain, occupantId, {
+        cliPid, ...(cliStart ? { cliStart } : {}),
+        ...(snapshot.dir ? { snapshotDir: snapshot.dir } : {}),
+      })) throw new Error(`TRAE runtime ${occupantId} could not persist its PID identity`);
       if (marked && identity?.comboKey && snapshot.comboKey === '') snapshot.comboKey = identity.comboKey;
     },
     async markUnknown(cliPid?: number, cliStart?: string): Promise<void> {
-      await markTraexRuntimeUnknown(domain, occupantId, {
+      const marked = await markTraexRuntimeUnknown(domain, occupantId, {
         ...(cliPid !== undefined ? { cliPid } : {}),
         ...(cliStart ? { cliStart } : {}),
         ...(snapshot.dir ? { snapshotDir: snapshot.dir } : {}),
       });
+      if (!marked) throw new Error(`TRAE runtime ${occupantId} could not persist its PID identity`);
     },
     async markDeathUnproven(cliPid: number): Promise<void> {
       await markTraexRuntimeDeathUnproven(domain, occupantId, cliPid);
@@ -436,14 +445,16 @@ function leaseFor(
     async heartbeat(): Promise<void> {
       await heartbeatTraexRuntime(domain, occupantId);
     },
-    async release(): Promise<void> {
-      if (releaseCalled) return;
+    async release(fence?: TraexReleaseFence): Promise<void> {
+      if (fence?.isCurrent?.() === false) throw new Error('TRAE attachment changed during lease settlement');
+      if (releaseCalled) { fence?.onReleased?.(); return; }
       // A release may run before the kernel has reaped the CLI (exit handlers
       // fire in the same tick). Retry a bounded number of times; only a
       // proven release stops the lease. Otherwise the record stays and keeps
       // the domain, which is the fail-closed outcome.
       for (let attempt = 0; attempt < 5; attempt += 1) {
-        if (await releaseTraexRuntime(domain, occupantId, { requireCliGone: true })) {
+        if (fence?.isCurrent?.() === false) throw new Error('TRAE attachment changed during lease settlement');
+        if (await releaseTraexRuntime(domain, occupantId, { requireCliGone: true, ...fence })) {
           releaseCalled = true;
           return;
         }

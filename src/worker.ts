@@ -4510,6 +4510,9 @@ interface TraexSpawnLeaseContext {
   /** Monotonic ownership selection and its ordered persistent write chain. */
   attachRevision?: number;
   attachWriteChain?: Promise<void>;
+  retryAttachWrite?: () => void;
+  /** The registry removal committed; later callbacks belong to a retired attachment. */
+  attachmentsRetired?: boolean;
   /** Exact detach operation shared by inner/outer exits and shutdown. */
   settlement?: Promise<void>;
   settlementRetry?: ReturnType<typeof setTimeout>;
@@ -4531,8 +4534,29 @@ function settleTraexSpawnLease(context: TraexSpawnLeaseContext, abandonAfterDeat
   if (context.settled) return context.settlement ?? Promise.resolve();
   if (context.settlement) return context.settlement;
   const operation = (async () => {
+    // Flush PID persistence before release, including close-during-reattach.
+    // This chain must not wait for the asynchronous content hash.
+    while (context.attachWriteChain) {
+      const tail = context.attachWriteChain;
+      try {
+        await tail;
+      } catch (error) {
+        if (context.attachWriteChain !== tail) continue;
+        // Replaying the write, not the rejected promise, lets the existing
+        // settlement retry recover from a transient persistence failure.
+        context.retryAttachWrite?.();
+        throw error;
+      }
+      if (context.attachWriteChain === tail) break;
+    }
+    const tail = context.attachWriteChain;
+    const revision = context.attachRevision;
     if (abandonAfterDeathProof) await context.lease.abandon();
-    else await (context.running ? context.lease.release() : context.lease.abandon());
+    else await (context.running ? context.lease.release({
+      isCurrent: () => context.attachWriteChain === tail && context.attachRevision === revision,
+      onReleased: () => { context.attachmentsRetired = true; },
+    }) : context.lease.abandon());
+    context.attachmentsRetired = true;
     context.settled = true;
     if (context.settlementRetry) clearTimeout(context.settlementRetry);
     context.settlementRetry = undefined;
@@ -43514,7 +43538,7 @@ async function spawnCliBody(
   };
   const attachTraexLeaseCli = (pid: number): void => {
     const context = traexSpawnLeaseContext;
-    if (!context || context.settled) return;
+    if (!context || context.settled || context.attachmentsRetired) return;
     const cliStart = readProcessStartIdentity(pid);
     const sameProcessAttachment = context.cliPid === pid && context.cliStart === cliStart;
     context.cliPid = pid;
@@ -43525,17 +43549,26 @@ async function spawnCliBody(
     context.attachRevision = revision;
     const lease = context.lease;
     const commitAttach = (write: () => Promise<void>): void => {
-      const prior = context.attachWriteChain ?? Promise.resolve();
-      const operation = prior.catch(() => {}).then(async () => {
-        if (context.settled || context.attachRevision !== revision || context.cliPid !== pid) return;
+      const perform = async (): Promise<void> => {
+        if (context.settled || context.attachmentsRetired || context.attachRevision !== revision || context.cliPid !== pid) return;
         // A same-numbered PID may have been recycled while this write waited.
-        if (cliStart && readProcessStartIdentity(pid) !== cliStart) return;
+        const observedBirth = cliStart ? readProcessStartIdentity(pid) : undefined;
+        if (cliStart && observedBirth !== undefined && observedBirth !== cliStart) return;
+        // If it exited before this queued write, still persist the selected
+        // birth so release can prove death. An unreadable live PID stays
+        // unknown at the registry's liveness check; it is not a death proof.
         await write();
-      });
-      context.attachWriteChain = operation;
-      void operation.catch((err) => {
-        log(`[traex-runtime] failed to record CLI identity ${pid}: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      };
+      const enqueue = (): void => {
+        const prior = context.attachWriteChain ?? Promise.resolve();
+        const operation = prior.catch(() => {}).then(perform);
+        context.attachWriteChain = operation;
+        void operation.catch((err) => {
+          log(`[traex-runtime] failed to record CLI identity ${pid}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      };
+      context.retryAttachWrite = enqueue;
+      enqueue();
     };
     // Prove the leaf really runs the frozen object this lease registered. A
     // path that was swapped after materialisation would otherwise be recorded
@@ -43562,6 +43595,8 @@ async function spawnCliBody(
     const backfill = proven && lease.snapshot.comboKey === '' && isTraexProcess(pid);
     const captureKey = `${pid}:${cliStart ?? 'unknown'}`;
     if (backfill) {
+      // Retain liveness even if this worker closes before hashing finishes.
+      if (!sameProcessAttachment) commitAttach(() => lease.markUnknown(pid, cliStart ?? undefined));
       let capture = traexContentKeyInFlight.get(captureKey);
       if (!capture) {
         const created = captureRunningContentKey(pid, cliStart ?? undefined);
@@ -43578,7 +43613,14 @@ async function spawnCliBody(
       // Reuse an in-flight capture across A→B→A: the old revision's subscriber
       // is fenced, while this latest subscriber still receives the identity.
       void capture.then(identity => {
-        if (context.settled) return;
+        // A content proof can arrive while settlement is already draining or
+        // waiting on the registry. Do not drop it: enqueue the write anyway.
+        // Extending the attach chain changes the drain snapshot tail, so the
+        // in-flight release's fence goes stale and the 5s retry drains this
+        // write before releasing the current generation. Only drop the proof
+        // once settlement finished or the removal already committed (the
+        // occupant is gone and this callback belongs to a retired attachment).
+        if (context.settled || context.attachmentsRetired) return;
         commitAttach(() => identity
           ? lease.markRunning(pid, cliStart ?? undefined, identity)
           : lease.markUnknown(pid, cliStart ?? undefined));
