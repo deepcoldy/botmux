@@ -1572,15 +1572,33 @@ export function prepareDirectSandbox(opts: {
   for (const rawTarget of [...new Set(opts.trustedBotmuxCommandPaths ?? [])]) {
     if (typeof rawTarget !== 'string' || !isAbsolute(rawTarget)) continue;
     const target = resolve(rawTarget);
+    let resolvedTarget: string;
     try {
-      const resolvedTarget = realpathSync(target);
+      resolvedTarget = realpathSync(target);
       if (!statSync(resolvedTarget).isFile()) continue;
-      // Compare resolved paths: either side may be reached through a symlink.
-      if (selfExec !== undefined && resolvedTarget === selfExec) continue;
-      if (boundTargets.has(resolvedTarget)) continue;
-      boundTargets.add(resolvedTarget);
-      args.push('--ro-bind', shim, resolvedTarget);
-    } catch { /* missing/stale config target — PATH shim remains available */ }
+    } catch { continue; /* missing/stale config target — PATH shim remains available */ }
+    // Compare resolved paths: either side may be reached through a symlink.
+    if (selfExec !== undefined && resolvedTarget === selfExec) continue;
+    // A bind onto a symlink follows its target, so the canonical overlay above
+    // does NOT pin the lexical entry. If any link in that entry has a writable
+    // parent, the confined process can replace it and the next launch executes
+    // an untrusted file instead of this shim. `none` is writable here too:
+    // executableLinks materializes such links in the fresh tmpfs namespace.
+    // Keep this OUTSIDE the realpath catch: a failed guard/rollback must never
+    // be mistaken for a stale target and fall through to an untrusted launch.
+    const replaceableLink = executableLinks([target]).find(link => {
+      const access = accessForPath(opts.policy.rules, dirname(link.path)).access;
+      return access !== 'readOnly' && access !== 'deny';
+    });
+    if (replaceableLink) {
+      rollbackSandboxSetup(sessionRoot, createdMasks);
+      console.error(`[sandbox] trusted Botmux command ${target} contains replaceable symlink ${replaceableLink.path}; `
+        + 'use a non-symlink absolute path or keep every link parent read-only — aborting spawn');
+      return null;
+    }
+    if (boundTargets.has(resolvedTarget)) continue;
+    boundTargets.add(resolvedTarget);
+    args.push('--ro-bind', shim, resolvedTarget);
   }
 
   let sandboxMcpGatewaySocketPath: string | undefined;

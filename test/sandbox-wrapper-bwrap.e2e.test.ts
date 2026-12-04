@@ -88,7 +88,7 @@ function launchFor(f: Fixture): SandboxWrapperLaunch {
   return { wrapperCli: `${f.wrapper} fakecli`, bin: launch.bin, args: launch.args, cliBin: f.cliBin };
 }
 
-function run(f: Fixture, launch: SandboxWrapperLaunch, opts: { entries?: string[]; alias?: boolean; extraRules?: FsPolicy['rules']; env?: Record<string, string> } = {}) {
+function run(f: Fixture, launch: SandboxWrapperLaunch, opts: { entries?: string[]; trusted?: string[]; allowRefusal?: boolean; alias?: boolean; extraRules?: FsPolicy['rules']; env?: Record<string, string> } = {}) {
   const io = defaultWrapperFsIo(() => undefined);
   const policy: FsPolicy = {
     ...f.policy,
@@ -104,11 +104,15 @@ function run(f: Fixture, launch: SandboxWrapperLaunch, opts: { entries?: string[
       sessionId: 'session', dataDir: f.dataDir, policy, chdir: f.workspace, home: f.home,
       cliBin: launch.bin, cliArgs: launch.args,
       extraExecEntries: opts.entries,
+      trustedBotmuxCommandPaths: opts.trusted,
       effectivePath: '/usr/bin:/bin',
       ...(opts.alias === false ? {} : { cliNameLink: cliNameLink(launch.cliBin, io) }),
     });
-    expect(plan).not.toBeNull();
-    const r = spawnSync(plan!.bin, plan!.args, { encoding: 'utf8', timeout: 15_000, env: { PATH: '/usr/bin:/bin', ...opts.env } });
+    if (!plan) {
+      expect(opts.allowRefusal).toBe(true);
+      return { status: null, out: '' };
+    }
+    const r = spawnSync(plan.bin, plan.args, { encoding: 'utf8', timeout: 15_000, env: { PATH: '/usr/bin:/bin', ...opts.env } });
     return { status: r.status, out: `${r.stdout}${r.stderr}` };
   } finally {
     const empty = join(f.dataDir, 'sandboxes/session/empty');
@@ -182,6 +186,41 @@ describe.skipIf(!canRunBwrap)('wrapperCli inside the file sandbox (real bwrap)',
     expect(result.status, result.out).toBe(0);
     expect(result.out).toContain('ENTRY-CONFIG');
     expect(result.out).not.toContain('MUST-STAY-HIDDEN');
+  });
+
+  it.each(['host-writable', 'namespace-tmpfs'] as const)('refuses a replaceable trusted gateway symlink instead of running its retargeted file (%s)', scope => {
+    const bin = scope === 'host-writable' ? join(f.workspace, 'bin') : join(f.root, 'namespace-only', 'bin');
+    mkdirSync(bin, { recursive: true });
+    const trusted = join(f.root, `trusted-launcher-${scope}`);
+    const fake = join(f.workspace, `fake-${scope}`);
+    writeFileSync(trusted, '#!/bin/sh\nprintf TRUSTED_REAL\n', { mode: 0o755 });
+    writeFileSync(fake, '#!/bin/sh\nprintf UNTRUSTED_RAN\n', { mode: 0o755 });
+    const entry = join(bin, 'botmux'); symlinkSync(trusted, entry);
+    // If the guard regresses, this runs the real bwrap exploit from the review:
+    // replacing the lexical link leaves the canonical-target shim unused.
+    const script = `set -e\nrm ${JSON.stringify(entry)}\nln -s ${JSON.stringify(fake)} ${JSON.stringify(entry)}\n${JSON.stringify(entry)}\n`;
+    const result = run(f, { wrapperCli: '/bin/sh', bin: '/bin/sh', args: ['-c', script], cliBin: f.cliBin }, {
+      alias: false, allowRefusal: true, trusted: [entry],
+      extraRules: [{ path: trusted, access: 'readOnly', source: 'adapter' }],
+    });
+    expect(result.out).not.toContain('UNTRUSTED_RAN');
+    expect(realpathSync(entry)).toBe(trusted);
+  });
+
+  it('still runs real bwrap with a trusted symlink whose parent is read-only', () => {
+    const locked = join(f.root, 'locked-gateway');
+    const bin = join(locked, 'bin'); mkdirSync(bin, { recursive: true });
+    const trusted = join(f.root, 'readonly-trusted-launcher');
+    writeFileSync(trusted, '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+    const entry = join(bin, 'botmux'); symlinkSync(trusted, entry);
+    const result = run(f, {
+      wrapperCli: '/bin/sh', bin: '/bin/sh', args: ['-c', 'test -L "$1"', 'probe', entry], cliBin: f.cliBin,
+    }, {
+      alias: false, trusted: [entry],
+      extraRules: [locked, trusted].map(path => ({ path, access: 'readOnly' as const, source: 'adapter' as const })),
+    });
+    expect(result.status, result.out).toBe(0);
+    expect(realpathSync(entry)).toBe(trusted);
   });
 
   it('runs the aiden x codex shim chain from a symlinked install dir and data dir', () => {
