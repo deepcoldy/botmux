@@ -14,12 +14,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-
 jobs:
   integration:
     name: PostgreSQL ${{ matrix.postgres }}

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { DesktopPaths } from '../shared/types.js';
+import type { DesktopPaths } from './types.js';
 import type { FleetAppSummary } from './runtime-source.js';
 import { readFleetState } from '../../core/fleet-state-store.js';
 import { pidAlive } from '../../core/fleet-supervisor.js';

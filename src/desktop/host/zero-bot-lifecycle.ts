@@ -4,7 +4,7 @@ import { parseStopIfEmptyCliOutcome } from '../../core/desktop-host-leases.js';
 import { inspectSupervisorState } from '../../core/fleet-process-identity.js';
 import { readFleetState } from '../../core/fleet-state-store.js';
 import { pidAlive } from '../../core/fleet-supervisor.js';
-import type { DesktopRuntimeState } from '../shared/types.js';
+import type { DesktopRuntimeState } from './types.js';
 import type { BotConfigStatus, BundledRuntimeCandidate, createRuntimeService, RunResult } from './runtime-service.js';
 
 export interface LiveSupervisorSnapshot {
@@ -287,8 +287,7 @@ function sleepUnref(ms: number): Promise<void> {
  * configuring any bot cleanly reaps the background service, while leaving 1+ bot
  * fleets and externally-started services completely untouched.
  *
- * Electron-free: shared by Electron (`src/desktop/main.ts`) and the native Swift
- * host (`src/desktop/host/desktop-host.ts`).
+ * Used by the native Swift host (`src/desktop/host/desktop-host.ts`).
  */
 export function createZeroBotLifecycle<TRuntime extends ZeroBotLifecycleRuntime>(
   deps: ZeroBotLifecycleDeps<TRuntime>,

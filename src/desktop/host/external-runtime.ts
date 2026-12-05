@@ -1,8 +1,8 @@
 import { execFileSync as defaultExecFileSync } from 'node:child_process';
 import { existsSync as defaultExistsSync, readFileSync as defaultReadFileSync, realpathSync as defaultRealpathSync, statSync as defaultStatSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
-import type { DesktopPaths } from '../shared/types.js';
-import { shellPathProbes } from '../shared/shell-path-probes.js';
+import type { DesktopPaths } from './types.js';
+import { shellPathProbes } from './shell-path-probes.js';
 import type { ExternalRuntimeCandidate } from './runtime-service.js';
 import { resolveEffectiveBotmuxVersion } from '../../utils/version-info.js';
 
@@ -219,7 +219,7 @@ let shellProbeCache: { at: number; value: { bins: string[]; pathEnv?: string } }
  * Cache TTL for a shell-PATH probe result. A recovered PATH is a successful
  * repair even when `which -a botmux` found no bin (source checkout or
  * absolute-path owner). Keying the long TTL on bin discovery alone gave
- * PATH-only successes the 5s miss TTL, so the Electron fleet-owner resolver's
+ * PATH-only successes the 5s miss TTL, so the desktop host's 5s state poll
  * 5s state poll re-spawned the shell ladder (up to four login shells) every
  * poll. A result with neither PATH nor bins is a real miss and stays short so
  * a CLI installed while the app is open is discovered within one refresh.

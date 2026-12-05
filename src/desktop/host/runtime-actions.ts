@@ -1,12 +1,11 @@
 import { closeSync, existsSync, openSync, readSync, readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
-import type { DashboardLocateResult, DesktopPaths, DesktopRuntimeState, LogTail } from '../shared/types.js';
+import type { DashboardLocateResult, DesktopPaths, DesktopRuntimeState, LogTail } from './types.js';
 import { listLogTargets, tailLogText } from './log-service.js';
 import { validateDashboardCompat } from './dashboard-compat.js';
 import type { createRuntimeService } from './runtime-service.js';
 
-// Electron-free half of the desktop main process. Both the Electron IPC layer and
-// the native-shell host (`botmux __desktop-host`) call these, so they must not
-// import electron.
+// Runtime actions shared by the native Swift shell through `botmux __desktop-host`.
+// Keep this module independent of any windowing toolkit.
 type RuntimeService = ReturnType<typeof createRuntimeService>;
 type DashboardLocateFailureReason = Extract<DashboardLocateResult, { ok: false }>['reason'];
 
@@ -90,7 +89,7 @@ export function createRuntimeStateMonitor(args: {
         ensureWatcher();
         const state = await args.runtime.getState();
         if (stopped) return;
-        // Push complete state snapshots; the renderer validates the IPC payload
+        // Push complete state snapshots; the native host validates the response
         // before trusting it to drive controls or dashboard navigation.
         args.sendState(state);
       } catch (error) {
@@ -136,7 +135,7 @@ export async function runRuntimeAction(
 ) {
   const result = await action();
   // Action output returns immediately; the monitor refresh runs beside it so a
-  // slow PM2/dashboard status path cannot keep renderer buttons disabled.
+  // slow PM2/dashboard status path cannot keep native controls disabled.
   void monitor?.refresh();
   return result;
 }
@@ -238,7 +237,6 @@ function isNoActiveDashboardToken(result: { stderr: string; stdout: string }): b
 function classifyDashboardLocateFailure(message: string): DashboardLocateFailureReason {
   const normalized = message.toLowerCase();
   if (
-    normalized.includes('src/desktop/install-local.sh') ||
     normalized.includes('desktop 兼容') ||
     normalized.includes('兼容')
   ) return 'incompatible';
@@ -273,7 +271,7 @@ export function listTargets(paths: DesktopPaths) {
 
 export function tailLogTarget(paths: DesktopPaths, targetId: unknown): LogTail {
   // targetId is selected from a generated list, but validate again at the
-  // bridge boundary because renderer state is not trusted.
+  // host bridge boundary because shell input is not trusted.
   if (typeof targetId !== 'string') return { targetId: '', text: '', truncated: false };
   const target = listTargets(paths).find(candidate => candidate.id === targetId);
   if (!target) return { targetId, text: '', truncated: false };
