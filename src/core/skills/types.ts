@@ -79,4 +79,8 @@ export interface SessionSkillManifest {
   prioritySkills: ResolvedSkill[];
   diagnostics: SkillDiagnostic[];
   generatedAt: string;
+  /** Internal-only exact source paths of unavailable/removed skills. Used to
+   *  redact diagnostics before generic path rules. Never serialized into
+   *  public views (`skill list --json`, prompt injection, text output). */
+  redactionCandidates?: string[];
 }

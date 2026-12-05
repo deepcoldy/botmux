@@ -15,9 +15,10 @@ export interface TraeLoginTarget { bin: string; root: string; env: NodeJS.Proces
 export interface TraeLoginOwner { appId: string; openId: string }
 export type TraeLoginState = 'starting' | 'pending' | 'verifying' | 'succeeded' | 'failed' | 'cancelled';
 export interface TraeLoginView { id: string; state: TraeLoginState; expiresAt: number; url?: string }
+export interface TraeAuthenticatedEvent { appId: string; openId: string; root: string; bin: string; loginId: string; at: number }
 type SpawnLogin = (bin: string, args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
 interface Attempt extends TraeLoginView {
-  owner: TraeLoginOwner; target: TraeLoginTarget; callback?: URL; output: string;
+  owner: TraeLoginOwner; target: TraeLoginTarget; requestedRoot: string; callback?: URL; output: string;
   child?: ChildProcess; timer?: NodeJS.Timeout; done?: Promise<void>;
   ready: (view: TraeLoginView) => void; readyPromise: Promise<TraeLoginView>;
   valid?: () => Promise<boolean>; validating?: boolean; validationTimer?: NodeJS.Timeout;
@@ -59,6 +60,11 @@ export function validateTraeLoginCallback(raw: string, expected: URL): boolean {
 
 export class TraeLoginManager {
   private attempts = new Map<string, Attempt>();
+  private authenticatedListeners = new Set<(event: TraeAuthenticatedEvent) => void | Promise<void>>();
+  onAuthenticated(listener: (event: TraeAuthenticatedEvent) => void | Promise<void>): () => void {
+    this.authenticatedListeners.add(listener);
+    return () => { this.authenticatedListeners.delete(listener); };
+  }
   constructor(private opts: { spawn?: SpawnLogin; ttlMs?: number; now?: () => number } = {}) {}
   private now(): number { return (this.opts.now ?? Date.now)(); }
   private key(target: TraeLoginTarget): string {
@@ -84,7 +90,7 @@ export class TraeLoginManager {
     let ready!: Attempt['ready'];
     const readyPromise = new Promise<TraeLoginView>(r => { ready = r; });
     const a: Attempt = { id: randomUUID(), state: 'starting', owner,
-      target, expiresAt: this.now() + (this.opts.ttlMs ?? 10 * 60_000),
+      target: { ...target, root: key, env: { ...target.env, TRAE_HOME: key } }, requestedRoot: target.root, expiresAt: this.now() + (this.opts.ttlMs ?? 10 * 60_000),
       output: '', ready, readyPromise, valid };
     this.attempts.set(key, a);
     // The same TRAE_HOME can be shared by several bots/daemons. Hold the
@@ -94,11 +100,16 @@ export class TraeLoginManager {
       .catch(() => { this.finish(a, 'failed'); });
     return readyPromise;
   }
-  private finish(a: Attempt, state: TraeLoginState): void {
+  private finish(a: Attempt, state: TraeLoginState, verifiedCallback = false): void {
+    const authenticated = state === 'succeeded' && verifiedCallback && a.state !== 'succeeded';
     a.state = state; a.url = undefined; a.callback = undefined; a.output = '';
     if (a.timer) clearTimeout(a.timer);
     if (a.validationTimer) clearInterval(a.validationTimer);
     a.ready(this.view(a));
+    if (authenticated) {
+      const event = { appId: a.owner.appId, openId: a.owner.openId, root: a.target.root, bin: a.target.bin, loginId: a.id, at: this.now() };
+      for (const listener of this.authenticatedListeners) void Promise.resolve().then(() => listener(event)).catch(() => {});
+    }
   }
   private run(a: Attempt): Promise<void> {
     return new Promise(resolveDone => {
@@ -116,10 +127,10 @@ export class TraeLoginManager {
       } catch { this.finish(a, 'failed'); resolveDone(); return; }
       a.child = child;
       let settled = false;
-      const settle = (state: TraeLoginState) => {
+      const settle = (state: TraeLoginState, verifiedCallback = false) => {
         if (settled) return;
         settled = true;
-        this.finish(a, state); resolveDone();
+        this.finish(a, state, verifiedCallback); resolveDone();
       };
       const capture = (chunk: string) => {
         if (a.state !== 'starting') return;
@@ -150,7 +161,7 @@ export class TraeLoginManager {
         // observed. A status/file existence check cannot prove new login.
         const valid = await this.validate(a);
         settle(a.state === 'cancelled' || !valid || this.now() >= a.expiresAt ? 'cancelled'
-          : code === 0 && ['pending', 'verifying'].includes(state) ? 'succeeded' : 'failed');
+          : code === 0 && ['pending', 'verifying'].includes(state) ? 'succeeded' : 'failed', state === 'verifying' && code === 0);
       });
       a.timer = setTimeout(() => {
         a.state = 'cancelled'; this.stop(a);
@@ -171,7 +182,7 @@ export class TraeLoginManager {
     });
   }
   private async validate(a: Attempt): Promise<boolean> {
-    try { return !a.valid || await a.valid(); } catch { return false; }
+    try { return realpathSync(resolve(a.requestedRoot)) === a.target.root && (!a.valid || await a.valid()); } catch { return false; }
   }
   private stop(a: Attempt): void {
     if (this.opts.spawn) a.child?.kill('SIGKILL');

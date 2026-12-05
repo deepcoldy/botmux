@@ -266,7 +266,7 @@ describe('stable releases — Developer ID identity survives CLI binary replacem
     // and `set-key-partition-list` resolve the imported key through that search
     // domain, so without this step the stable sign job dies with
     // errSecItemNotFound ("The specified item could not be found in the
-    // keychain") before any binary is signed. electron-builder performs this
+    // keychain") before any binary is signed. The native desktop pipeline performs this
     // registration internally for the desktop job; this CLI script must do it
     // explicitly.
     const register = STABLE_SIGN.indexOf('security list-keychain -d user -s "$KEYCHAIN_PATH"');

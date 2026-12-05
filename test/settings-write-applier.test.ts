@@ -28,6 +28,7 @@ import {
 } from '../src/global-config.js';
 import { config } from '../src/config.js';
 import { validateGlobalTaskRoutingConfig } from '../src/core/task-routing/model.js';
+import { normalizeOpenApiBaseUrl } from '../src/im/lark/open-api-base-url.js';
 import {
   applySettingsWrite,
   resolveGroupCreationSettings,
@@ -107,6 +108,17 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
       if (!validated.ok) return validated;
       storedGlobal.taskRouting = validated.value ?? undefined;
       return { ok: true as const, value: storedGlobal.taskRouting };
+    }),
+    writeGlobalLarkOpenApiBaseUrls: vi.fn((patch) => {
+      const next = { ...(storedGlobal.larkOpenApiBaseUrls ?? {}) } as Record<string, unknown>;
+      for (const brand of ['feishu', 'lark'] as const) {
+        if (!Object.hasOwn(patch, brand)) continue;
+        const value = patch[brand];
+        if (value === null || value === '') delete next[brand];
+        else next[brand] = value;
+      }
+      storedGlobal.larkOpenApiBaseUrls = next;
+      return next;
     }),
     mergeMaintenanceConfig: vi.fn((patch) => {
       Object.assign(storedMaintenance, patch);
@@ -1221,6 +1233,35 @@ describe('applySettingsWrite — oauthRedirectBase', () => {
       expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
     });
   }
+});
+
+describe('applySettingsWrite — larkOpenApiBaseUrls', () => {
+  it('writes and clears brand-scoped origins through the locked writer', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: { feishu: 'https://open-api.example.com/' } }, deps)).toMatchObject({ ok: true });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).toHaveBeenCalledWith({ feishu: 'https://open-api.example.com/' });
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: { lark: '' } }, deps)).toMatchObject({ ok: true });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).toHaveBeenLastCalledWith({ lark: '' });
+  });
+
+  it.each(['feishu', 'lark'] as const)('rejects an invalid %s origin without writing', async brand => {
+    const write = vi.fn((patch: { feishu?: unknown; lark?: unknown }) => {
+      try { normalizeOpenApiBaseUrl(patch[brand]); }
+      catch { throw new Error(`invalid_larkOpenApiBaseUrls_${brand}`); }
+      return {};
+    });
+    const deps = makeDeps({ writeGlobalLarkOpenApiBaseUrls: write });
+    const result = await applySettingsWrite({ larkOpenApiBaseUrls: { [brand]: 'https://open-api.example.com/path' } }, deps);
+    expect(result).toEqual({ ok: false, error: `invalid_larkOpenApiBaseUrls_${brand}` });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('rejects a non-object settings block', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: 'https://open-api.example.com' }, deps))
+      .toEqual({ ok: false, error: 'invalid_larkOpenApiBaseUrls' });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).not.toHaveBeenCalled();
+  });
 });
 
 // httpProxy 是二进制自更新从 GitHub Releases 下载时的出站代理（release-download 用它建

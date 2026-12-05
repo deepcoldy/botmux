@@ -1,3 +1,4 @@
+import { hasDutyPublishPermission } from './duty-turn.js';
 import type {
   CodexAppDispatchLedgerEntry,
   CodexAppGenerationCommit,
@@ -36,6 +37,7 @@ export function validateCodexAppManagedSendOrigin(
   ledger: readonly CodexAppDispatchLedgerEntry[] | undefined,
   origin: { turnId?: string; dispatchAttempt?: number },
   requireExact: boolean,
+  allowDutyPublication = false,
 ): { ok: true; requiresLedger: boolean } | { ok: false; error: string } {
   const entries = ledger ?? [];
   if (!requireExact && entries.length === 0) {
@@ -55,7 +57,8 @@ export function validateCodexAppManagedSendOrigin(
     };
   }
   const sink = exact[0]!.deliverySink ?? 'lark';
-  if (sink === 'http_wait' || sink === 'http_async' || sink === 'suppressed') {
+  const dutyPublish = sink === 'http_wait' && allowDutyPublication && hasDutyPublishPermission(origin.turnId);
+  if (!dutyPublish && (sink === 'http_wait' || sink === 'http_async' || sink === 'suppressed')) {
     return { ok: false, error: `Codex App output is bound to ${sink}` };
   }
   return { ok: true, requiresLedger: true };

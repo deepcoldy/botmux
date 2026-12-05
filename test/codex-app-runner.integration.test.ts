@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -14,8 +14,9 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isBunRuntime, resolveBunExecutable, resolveNodeExecutable, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity } from '../src/services/codex-app-process-attestation.js';
 import { parseCodexAppEngineIdentityClaim, verifyCodexAppEngineIdentity } from '../src/services/codex-app-engine-identity.js';
@@ -40,7 +41,9 @@ import {
   encodeCodexAppControlAck,
   encodeCodexAppControlAccepted,
   encodeCodexAppControlChallenge,
+  encodeCodexAppControlGuide,
   encodeCodexAppControlInterrupt,
+  encodeCodexAppControlSideQuestion,
   ensureCodexAppControlDirectory,
   generateCodexAppControlChallenge,
   generateCodexAppControlEpoch,
@@ -83,6 +86,134 @@ interface RunResult {
 const liveChildren = new Set<ChildProcessWithoutNullStreams>();
 const liveCollectors = new Set<ControlCollector>();
 const liveLocatorCollectors = new Set<LocatorControlCollector>();
+
+// Precompile src/ once under Node (Vitest) so ~148 runner spawns skip cold
+// `node --import tsx` transforms; Bun runs src/codex-app-runner.ts natively.
+let runnerModules: ReturnType<typeof workerTestModules> | undefined;
+let nodeExecutable: string | undefined;
+let cachedCompiledFakeServerDir: string | undefined;
+let cachedCompiledFakeServerPromise: Promise<{ outFile: string; status: number | null; stderr: string }> | undefined;
+
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!isBunRuntime() && !process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY) {
+    runnerModules = workerTestModules();
+    nodeExecutable = resolveNodeExecutable();
+  }
+}, 60_000);
+
+async function ensureCompiledFakeServer(): Promise<{ outFile: string; status: number | null; stderr: string }> {
+  if (!cachedCompiledFakeServerPromise) {
+    cachedCompiledFakeServerPromise = (async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-fake-codex-bin-'));
+      cachedCompiledFakeServerDir = dir;
+      const outFile = join(dir, 'codex');
+      return new Promise<{ outFile: string; status: number | null; stderr: string }>((resolveBuild, rejectBuild) => {
+        const child = spawn(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', outFile], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr?.on('data', chunk => { stderr += chunk; });
+        const timer = setTimeout(() => { child.kill('SIGKILL'); rejectBuild(new Error('bun build --compile timed out')); }, 60_000);
+        child.once('error', err => { clearTimeout(timer); rejectBuild(err); });
+        child.once('close', status => {
+          clearTimeout(timer);
+          resolveBuild({ outFile, status, stderr });
+        });
+      });
+    })();
+  }
+  return cachedCompiledFakeServerPromise;
+}
+
+// Batch concurrent tests into pairs behind an afterAll hook barrier so bare
+// `bun test` (default --max-concurrency=20) never starts later batches'
+// per-test timeouts while earlier batches are running — zero semaphore queueing.
+type BatchedEachFn<T> = T extends readonly unknown[] ? (...args: T) => unknown : (arg: T) => unknown;
+interface BatchedIt {
+  (name: string, fn: () => unknown, timeout?: number): void;
+  each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  skipIf(condition: boolean): {
+    (name: string, fn: () => unknown, timeout?: number): void;
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+  sequential: {
+    each<const T>(rows: readonly T[]): (name: string, fn: BatchedEachFn<T>, timeout?: number) => void;
+  };
+}
+function describeBatched(
+  title: string,
+  batchSize: number,
+  body: (test: BatchedIt) => void,
+  options?: { timeout?: number; retry?: number },
+): void {
+  const entries: Array<{ kind: 'concurrent' | 'sequential'; add: () => void }> = [];
+  const makeEach = (skip: boolean) => <const T>(rows: readonly T[]) =>
+    (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+      for (const row of rows) {
+        entries.push({
+          kind: 'concurrent',
+          add: () => {
+            const target = skip ? it.skipIf(true) : it;
+            target.concurrent.each([row] as readonly T[])(name, fn as (...args: any[]) => unknown, timeout);
+          },
+        });
+      }
+    };
+  const batchedIt: BatchedIt = Object.assign(
+    (name: string, fn: () => unknown, timeout?: number) => {
+      entries.push({ kind: 'concurrent', add: () => { it.concurrent(name, fn as () => Promise<void> | void, timeout); } });
+    },
+    {
+      each: makeEach(false),
+      skipIf: (condition: boolean) => Object.assign(
+        (name: string, fn: () => unknown, timeout?: number) => {
+          entries.push({ kind: 'concurrent', add: () => { it.skipIf(condition).concurrent(name, fn as () => Promise<void> | void, timeout); } });
+        },
+        { each: makeEach(condition) },
+      ),
+      sequential: {
+        each: <const T>(rows: readonly T[]) => (name: string, fn: BatchedEachFn<T>, timeout?: number) => {
+          entries.push({
+            kind: 'sequential',
+            add: () => { it.each(rows)(name, fn as (...args: any[]) => unknown, timeout); },
+          });
+        },
+      },
+    },
+  );
+  body(batchedIt);
+  const register = () => {
+    let pending: Array<() => void> = [];
+    let batchNum = 0;
+    const flushPending = () => {
+      for (let i = 0; i < pending.length; i += batchSize) {
+        const slice = pending.slice(i, i + batchSize);
+        const num = ++batchNum;
+        describe(`batch ${num}`, () => {
+          afterAll(() => {});
+          for (const add of slice) add();
+        });
+      }
+      pending = [];
+    };
+    for (const entry of entries) {
+      if (entry.kind === 'sequential') {
+        flushPending();
+        const num = ++batchNum;
+        describe(`sequential ${num}`, () => {
+          afterAll(() => {});
+          entry.add();
+        });
+      } else {
+        pending.push(entry.add);
+      }
+    }
+    flushPending();
+  };
+  if (options) describe(title, options, register);
+  else describe(title, register);
+}
 
 class ControlCollector {
   readonly bootstrap;
@@ -133,6 +264,22 @@ class ControlCollector {
       sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
       challenge: connection.challenge, requestId, turnEpoch,
     })}\n`);
+  }
+
+  guide(requestId: string, turnEpoch: number, tailId: string): void {
+    const connection = this.interruptConnection!;
+    connection.socket.write(encodeCodexAppControlGuide({ sessionId: SESSION_ID,
+      generation: this.bootstrap.identity.generation, challenge: connection.challenge, requestId, turnEpoch, tailId }) + '\n');
+  }
+
+  askSideQuestion(requestId: string, threadId: string, question: string): void {
+    const connection = this.interruptConnection;
+    if (!connection) throw new Error('No authenticated control connection');
+    const record = encodeCodexAppControlSideQuestion({
+      sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
+      challenge: connection.challenge, requestId, threadId, question,
+    });
+    connection.socket.write(record + '\n');
   }
 
   listen(): Promise<void> {
@@ -515,9 +662,12 @@ function startRunner(
   const compiledRunner = process.env.BOTMUX_TEST_CODEX_APP_RUNNER_BINARY;
   const { command: runnerCommand, prefixArgs } = compiledRunner
     ? { command: compiledRunner, prefixArgs: ['__codex-app-runner'] }
-    : tsRunnerPrefix();
+    : runnerModules && nodeExecutable
+      ? { command: nodeExecutable, prefixArgs: [] }
+      : tsRunnerPrefix();
+  const runnerEntry = runnerModules ? runnerModules.path('codex-app-runner.ts') : RUNNER_PATH;
   const runnerArgs = [
-    ...prefixArgs, ...(compiledRunner ? [] : [RUNNER_PATH]),
+    ...prefixArgs, ...(compiledRunner ? [] : [runnerEntry]),
     '--session-id', SESSION_ID,
     '--codex-bin', fakeCodex,
     '--cwd', cwd,
@@ -680,13 +830,18 @@ async function exerciseRunner(opts: {
   }
 }
 
-afterEach(async () => {
+afterAll(async () => {
   await Promise.all([...liveChildren].map(stopChild));
   await Promise.all([...liveCollectors].map(collector => collector.close()));
   await Promise.all([...liveLocatorCollectors].map(collector => collector.close()));
+  if (cachedCompiledFakeServerDir) {
+    rmSync(cachedCompiledFakeServerDir, { recursive: true, force: true });
+    cachedCompiledFakeServerDir = undefined;
+  }
+  cachedCompiledFakeServerPromise = undefined;
 });
 
-describe('codex-app-runner native thread titles', { timeout: 20_000 }, () => {
+describeBatched('codex-app-runner native thread titles', 2, it => {
   it.each([
     { scenario: 'structured input wins over the legacy wrapper' },
     { scenario: 'first metadata read precedes persistence', notLoadedReads: '1' },
@@ -900,7 +1055,7 @@ Headless request received from the local Botmux CLI.
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 60_000 });
 
 // Per-test budget matches the widened waitFor budget: a test performs several
 // sequential progress waits, so the vitest cap must not undercut them and
@@ -912,7 +1067,60 @@ Headless request received from the local Botmux CLI.
 // repo's PR CI). Retrying is an honest mitigation for a nondeterministic race,
 // not a mask: a real regression fails all three attempts deterministically.
 // Root-causing the runner/fixture protocol race is tracked as separate work.
-describe('codex-app-runner app-server protocol integration', { timeout: 120_000, retry: 2 }, () => {
+describeBatched('codex-app-runner app-server protocol integration', 2, it => {
+  it('answers a side question on an ephemeral fork while the main turn keeps running', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-side-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.173.0', 'side-question', control.bootstrap.path);
+    const question = 'What does <ref> refer to?\n/compact is part of this question.';
+    try {
+      await waitFor(harness, () => control.states.some(state => state.acceptingInput && state.sideQuestionThreadId === 'thread-fake'));
+      harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
+        'main task', { text: 'main task', clientUserMessageId: 'om_main' }, 'om_main',
+      ) + '\r');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+
+      control.askSideQuestion('wrong-parent', 'thread-stale', question);
+      control.askSideQuestion('right-parent', 'thread-fake', question);
+      control.askSideQuestion('concurrent', 'thread-fake', 'A second side question');
+      await waitFor(harness, () => control.markers.filter(m => m.kind === 'btw_result').length === 3);
+      expect(control.markers.filter(m => m.kind === 'btw_result').map(m => m.payload)).toEqual([
+        { requestId: 'wrong-parent', reason: 'unavailable' },
+        { requestId: 'concurrent', reason: 'busy' },
+        { requestId: 'right-parent', answer: 'Side answer using inherited context' },
+      ]);
+
+      await waitFor(harness, () => control.finals.length === 1);
+      const requests = readRequests(logPath);
+      expect(requests.filter(r => r.method === 'thread/fork')).toEqual([expect.objectContaining({
+        params: expect.objectContaining({
+          threadId: 'thread-fake', ephemeral: true, excludeTurns: true, sandbox: 'read-only', approvalPolicy: 'never',
+          config: expect.objectContaining({ mcp_servers: { example: { enabled: false } }, web_search: 'disabled' }),
+        }),
+      })]);
+      expect(requests.filter(r => r.method === 'turn/start').map(r => r.params.threadId)).toEqual(['thread-fake', 'thread-side']);
+      expect(requests.find(r => r.method === 'turn/start' && r.params.threadId === 'thread-side')?.params).toMatchObject({
+        environments: [], input: [{ type: 'text', text: question }],
+      });
+      expect(requests.find(r => r.id === 9455)?.error).toBeDefined();
+      expect(requests.filter(r => r.method === 'thread/unsubscribe').map(r => r.params.threadId)).toEqual(['thread-side']);
+      expect(requests.filter(r => r.method === 'turn/steer' || r.method === 'turn/interrupt')).toEqual([]);
+      expect(control.finals[0]).toMatchObject({ replyTurnId: 'om_main', content: 'fake answer 0' });
+      const kinds = control.markers.map(m => m.kind);
+      expect(kinds.lastIndexOf('btw_result')).toBeLessThan(kinds.indexOf('final-end'));
+      expect(harness.stdout).not.toContain('Side answer using inherited context');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('publishes capacity failure as a signed structured terminal rather than a successful reply', async () => {
     const result = await exerciseRunner({ version: '0.162.1', behavior: 'capacity-error' });
     expect(result.final.errorCode).toBe('codex_capacity_exceeded');
@@ -1023,7 +1231,7 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
+  it.sequential.each(['selected', 'text', 'duplicate', 'early', 'malformed', 'foreign', 'interrupted', 'exit', 'workflow', 'timedOut', 'refused', 'no-start', 'limit', 'corrected', 'overlap', 'live-steer', 'plain', 'plain-null'] as const)(
     'routes async messages without blocking the turn, through the real runner: %s', async outcome => {
       resetAskBroker();
       setCanTalkChecker(() => true);
@@ -1828,7 +2036,11 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     }
   });
 
-  it.each(['om_sr_root', 'codex-async-answer-legacy'])('steers a human follow-up into %s before the start response returns', async rootTurnId => {
+  it.each([
+    ['om_sr_root', 'om_sr_follow'],
+    ['codex-async-answer-legacy', 'om_sr_follow'],
+    ['om_sr_root', 'trg_duty_original'],
+  ])('steers a human follow-up into %s before the start response returns (%s)', async (rootTurnId, followId) => {
     // B1: the app-server may publish an exact-client `turn/started` before it
     // replies to `turn/start`. That exact match proves the canonical native id,
     // so a follow-up must be able to steer into the SAME turn during the pending
@@ -1845,7 +2057,8 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     chmodSync(fakeCodex, 0o755);
     const control = new ControlCollector(dir);
     await control.listen();
-    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'steer-started-first', control.bootstrap.path);
+    const legacyDraft = followId === 'trg_duty_original';
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', legacyDraft ? 'delayed-first' : 'steer-started-first', control.bootstrap.path);
 
     const send = (text: string, replyTurnId: string) => {
       const encoded = encodeRunnerInput(
@@ -1867,30 +2080,115 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       send('root', rootTurnId);
       await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
       // Follow-up arrives while the root start response is STILL pending.
-      send('follow', 'om_sr_follow');
+      send('follow', followId);
 
       // One native completion → two finals (root superseded + follow-up real).
       await waitFor(harness, () => control.finals.length === 2
         && control.states.filter(state => state.busy === false).length >= 2);
 
       const requests = readRequests(logPath);
+      if (legacyDraft) {
+        expect(requests.filter(r => r.method === 'turn/steer')).toHaveLength(0);
+        expect(control.finals.map(f => [f.turnId, f.content])).toEqual([[rootTurnId, 'fake answer 1'], [followId, 'fake answer 2']]);
+        return;
+      }
       // The follow-up steered into the pending-response turn: 1 start + 1 steer.
       expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
       const steers = requests.filter(r => r.method === 'turn/steer');
       expect(steers).toHaveLength(1);
       expect(steers[0].params).toMatchObject({
         expectedTurnId: 'turn-fake-1',
-        clientUserMessageId: 'om_sr_follow',
+        clientUserMessageId: followId,
       });
       expect(control.finals).toEqual([
         expect.objectContaining({ turnId: rootTurnId, content: '', disposition: 'steer_superseded' }),
-        expect.objectContaining({ turnId: 'om_sr_follow', content: 'fake answer 1' }),
+        expect.objectContaining({ turnId: followId, content: 'fake answer 1' }),
       ]);
       // steer lifecycle emitted for the follow-up.
       const accepted = control.markers
         .filter(m => m.kind === 'lifecycle' && m.payload.kind === 'steer_accepted')
         .map(m => m.payload.replyTurnId);
-      expect(accepted).toEqual(['om_sr_follow']);
+      expect(accepted).toEqual([followId]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { mode: 'public', root: 'om_A', prefix: ['om_B', 'om_C', 'om_D'], waiting: [] },
+    { mode: 'mixed public', root: 'om_A', prefix: ['om_B', 'om_C'], waiting: ['trg_duty_history_D', 'om_E'] },
+    { mode: 'mixed private', root: 'trg_duty_history_A', prefix: ['trg_duty_history_B', 'trg_duty_history_C'], waiting: ['om_D'] },
+    { mode: 'finished public', root: 'om_A', prefix: ['om_B', 'om_C'], waiting: ['trg_duty_history_D'] },
+    { mode: 'private queue head', root: 'om_A', prefix: [], waiting: ['trg_duty_history_D', 'om_E'] },
+    { mode: 'public queue head', root: 'trg_duty_history_A', prefix: [], waiting: ['om_D'] },
+  ])('keeps the $mode duty queue within the active reply audience and in FIFO order', async ({ mode, root, prefix, waiting }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-duty-steer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
+    await control.listen();
+    const finishGate = join(dir, 'finish');
+    const finished = mode === 'finished public';
+    const behavior = !prefix.length ? 'success' : finished ? 'steer-admit-reject-buffered' : 'steer-started-first';
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path, {
+      env: prefix.length ? { FAKE_CODEX_STEER_FIRST_TURN_ONLY: '1' } : { FAKE_CODEX_FINISH_GATE: finishGate },
+    });
+    const write = (id: string, substitute = false) => {
+      const encoded = encodeRunnerInput(id, { text: id, clientUserMessageId: id,
+        ...(substitute ? { additionalContext: { botmux_substitute_policy: { kind: 'application' as const, value: 'substitute' } } } : {}) },
+        id, !substitute && id.startsWith('om_'));
+      harness.child.stdin.write(CONTROL_PREFIX + encoded + '\r');
+    };
+    const allQueued = [...prefix, ...waiting];
+    const tail = allQueued.at(-1)!;
+    const targets = () => control.markers.filter(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === root);
+    const text = (request: any) => request.params.input.map((item: { text?: string }) => item.text ?? '').join('\n');
+    try {
+      await waitFor(harness, () => control.states.some(state => !state.busy));
+      write(root, mode === 'mixed public' || finished);
+      await waitFor(harness, () => targets().length > 0);
+      for (const id of allQueued) {
+        const previous = targets().length;
+        write(id, id === 'om_B');
+        await waitFor(harness, () => targets().length > previous);
+      }
+      const target = targets().at(-1)!;
+      expect(target.payload.queueCount).toBe(prefix.length || undefined);
+      expect(target.payload.queueTail).toBe(prefix.length ? tail : undefined);
+      expect(readRequests(logPath).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+
+      const staleTail = prefix.length ? 'om_stale' : tail;
+      control.guide('stale-click', target.payload.turnEpoch, staleTail);
+      await waitFor(harness, () => control.markers.some(m => m.payload.requestId === 'stale-click' && m.payload.status === 'stale_turn'));
+      if (prefix.length) control.guide('click', target.payload.turnEpoch, tail);
+      else writeFileSync(finishGate, '');
+
+      await waitFor(harness, () => control.finals.length === 1 + allQueued.length);
+      const reqs = readRequests(logPath);
+      const starts = reqs.filter(r => r.method === 'turn/start');
+      const steers = reqs.filter(r => r.method === 'turn/steer');
+      expect(starts.map(r => r.params.clientUserMessageId)).toEqual([root, ...(finished ? prefix.slice(0, 1) : []), ...waiting]);
+      expect(steers).toHaveLength(prefix.length ? 1 : 0);
+      if (prefix.length) {
+        expect(steers[0].params.input.map((i: { text: string }) => i.text).slice(0, -1)).toEqual(prefix);
+        if (finished) for (const id of prefix) expect(text(starts[1])).toContain(id);
+      }
+      for (const [i, id] of waiting.entries()) {
+        const startsAfterRoot = starts.slice(finished ? 2 : 1);
+        expect(text(startsAfterRoot[i])).toContain(id);
+        expect(control.finals.find(f => f.turnId === id)?.content).toMatch(/fake answer/);
+        expect(text(starts[0])).not.toContain(id);
+        if (finished) expect(text(starts[1])).not.toContain(id);
+      }
+      expect(control.finals[0]).toMatchObject({ turnId: root, content: expect.stringMatching(/answer/) });
+      if (mode === 'mixed private') {
+        expect(control.finals.slice(1, 3).map(f => [f.turnId, f.content])).toEqual(prefix.map(id => [id, 'botmux:guided:' + id]));
+      }
     } finally {
       await stopChild(harness.child);
       await control.close();
@@ -2367,10 +2665,11 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
     const finishGate = join(dir, 'finish-gate');
     writeFileSync(finishGate, 'ready');
     // A Node script cannot reach process attestation (/proc/exe is node).
-    // Compile to an actual codex executable; do not mock the kernel proof.
-    const build = spawnSync(resolveBunExecutable()!, ['build', '--compile', FAKE_SERVER_FIXTURE, '--outfile', fakeCodex],
-      { encoding: 'utf8', timeout: 60_000 });
+    // Compile to an actual codex executable once and copy per case; do not mock the kernel proof.
+    const build = await ensureCompiledFakeServer();
     expect(build.status, build.stderr).toBe(0);
+    copyFileSync(build.outFile, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
     let codexBin = fakeCodex;
     if (launchMode === 'node-launcher') {
       codexBin = join(dir, 'codex-launcher.mjs');
@@ -4008,9 +4307,9 @@ describe('codex-app-runner app-server protocol integration', { timeout: 120_000,
       rmSync(dir, { recursive: true, force: true });
     }
   });
-});
+}, { timeout: 120_000, retry: 2 });
 
-describe('Codex App native stop', () => {
+describeBatched('Codex App native stop', 2, it => {
   it.each(['operator-interrupt', 'operator-interrupt-reject', 'operator-interrupt-timeout'])('handles %s without closing the thread', async behavior => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-'));
     const fakeCodex = join(dir, 'fake-codex');
@@ -4153,7 +4452,7 @@ describe('Codex App native stop', () => {
   }, 60_000);
 });
 
-describe('Codex App live reasoning effort', () => {
+describeBatched('Codex App live reasoning effort', 2, it => {
   it.each([
     ['effort-live', 'ultra', 'applied', true],
     ['effort-paginated', 'high', 'applied', true],

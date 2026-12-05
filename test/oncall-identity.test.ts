@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   bot: { brand: 'feishu', oncallGroup: { identitySource: 'bot' } }, sender: vi.fn(), request: vi.fn(), clients: vi.fn(),
-}));
+};
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: mocks.bot }) }));
-vi.mock('../src/im/lark/identity-cache.js', () => ({ resolveSender: mocks.sender }));
+vi.mock('../src/im/lark/identity-cache.js', () => ({ resolveSender: (...a: any[]) => mocks.sender(...a) }));
 vi.mock('@larksuiteoapi/node-sdk', () => ({ DefaultCache: class {}, Client: class {
-  request = mocks.request;
+  request = (...a: any[]) => mocks.request(...a);
   constructor(settings: unknown) { mocks.clients(settings); }
 } }));
 import { resolveOncallUsername } from '../src/im/lark/oncall-identity.js';

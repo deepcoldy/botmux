@@ -85,7 +85,7 @@ describe('Kimi activity reaches the turn it belongs to', () => {
       readyGate: { shouldHold: () => false },
       queuedTurnAdvanceConsumedForPrompt: false,
       ptyOutputGeneration: { snapshot: () => 1 }, queuedTypeAheadTurns: [], promptReadyEdges: 0,
-      decideQueuedReadyTransition, inflightInputs: { onTurnComplete: vi.fn() },
+      decideQueuedReadyTransition, inflightInputs: { onTurnComplete: vi.fn(), takeStartedCarryOver: () => [] },
       backgroundTaskTracker: { pendingTurnAgents: () => 0 },
       freshnessInputQueue: { onPromptReady: vi.fn() },
       flushPending: vi.fn(),

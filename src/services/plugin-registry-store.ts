@@ -241,6 +241,20 @@ export function readPluginRegistry(): PluginRegistryFile {
   }
 }
 
+/**
+ * Lock-free atomic snapshot for per-message HOT read paths (e.g. the substitute
+ * intent classifier resolving its selected plugin). Registry writes are atomic
+ * temp+rename performed under the lock, so a direct file read always observes a
+ * complete JSON snapshot. This never waits on the O_EXCL lock: the sync lock
+ * waiter retries with synchronous sleeps, and a contended write lock would
+ * otherwise block the whole daemon event loop for seconds. It uses the
+ * non-migrating read projection (no lazy writes); callers only read contribution
+ * declarations, and parse/read errors propagate to the caller's fail-open path.
+ */
+export function readPluginRegistrySnapshot(): PluginRegistryFile {
+  return readPluginRegistryReadOnly();
+}
+
 export interface PluginBytedcliPresetRegistry {
   plugins: Record<string, {
     id: unknown;

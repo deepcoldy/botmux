@@ -22,6 +22,7 @@ import { getDeploymentIdentity } from '../src/services/deployment-identity.js';
 import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 import { computeBotAdminUnions, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { refreshFederationHubRosters } from '../src/services/federation-hub-roster.js';
+import { FEDERATION_TRUST_ROSTER_GRACE_MS } from '../src/services/federation-roster.js';
 import { trustsFederatedSameOwnerBot } from '../src/services/federated-bot-trust.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 import { replyMessage } from '../src/im/lark/client.js';
@@ -233,7 +234,7 @@ describe('federated same-owner talk-only collaboration', () => {
     expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBeUndefined();
   });
 
-  it('allows sibling members through the real authenticated hub roster, with a bounded cache lifetime', async () => {
+  it('allows sibling members through the real authenticated hub roster, riding out transient hub failures within a bounded grace', async () => {
     const member = join(root, 'member');
     const memberId = getDeploymentIdentity(member).deploymentId;
     const memberToken = registerDeployment(hub, 'default', { deploymentId: memberId, name: 'member', bots: [],
@@ -244,10 +245,23 @@ describe('federated same-owner talk-only collaboration', () => {
     await publish(member, receiver.larkAppId, receiver.allowedUsers);
     await refreshFederationHubRosters(member, wire);
     expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBe('federatedSameOwnerBot');
+    // hub 一时连不上（断网、5xx）：沿用最后一份验证过的名单，不把同主人的 Bot 当陌生 Bot。
     await vi.advanceTimersByTimeAsync(90_000);
+    await refreshFederationHubRosters(member, (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof fetch);
+    expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBe('federatedSameOwnerBot');
+    await refreshFederationHubRosters(member, (async () => new Response('busy', { status: 503 })) as unknown as typeof fetch);
+    expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBe('federatedSameOwnerBot');
+    // hub 明确拒绝（凭据失效、被移出团队）：立即作废，不走宽限。
+    await refreshFederationHubRosters(member, (async () => new Response('{}', { status: 403 })) as unknown as typeof fetch);
     expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBeUndefined();
     await refreshFederationHubRosters(member, wire);
     expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBe('federatedSameOwnerBot');
+    // 宽限有上限：一直拉不到新名单，到期后不再放行。
+    await vi.advanceTimersByTimeAsync(FEDERATION_TRUST_ROSTER_GRACE_MS - 1_000);
+    await refreshFederationHubRosters(member, (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof fetch);
+    expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBe('federatedSameOwnerBot');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBeUndefined();
     const membership = listMemberships(member)[0];
     addMembership(member, { ...membership, hubIdentityConflict: true });
     expect(resolveGrantDelegator(receiver.larkAppId, remoteActor)).toBeUndefined();

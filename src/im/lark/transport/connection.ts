@@ -1,11 +1,17 @@
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { describeLarkWsProxy, describeWsRuntime, larkWsAgentFor, resolveLarkWsProxy } from '../ws-proxy-agent.js';
 import { logger } from '../../../utils/logger.js';
-import { type Brand, sdkDomain } from '../lark-hosts.js';
+import { type Brand, sdkDomain } from '../lark-runtime-hosts.js';
+import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
+import { larkCredentialParams, type LarkClientAssertionConfig } from '../client-assertion.js';
 import { registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
 import { createResilientWsClient } from './resilient-ws-client.js';
 
-export type LarkConnection = Pick<Lark.WSClient, 'close' | 'getConnectionStatus'>;
+export type LarkConnection = Pick<Lark.WSClient, 'close' | 'getConnectionStatus'> & {
+  /** Rebuild only the WS transport on a new effective OpenAPI origin. */
+  switchDomain(nextDomain: string): boolean;
+  getActiveDomain(): string;
+};
 
 function positiveInt(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
@@ -19,19 +25,21 @@ export function startLarkConnection(
   eventDispatcher: Lark.EventDispatcher,
   brand: Brand = 'feishu',
   lifecycle: {
+    clientAssertion?: LarkClientAssertionConfig;
     onReady?: () => void;
     onReconnecting?: () => void;
     onReconnected?: () => void;
     onRestarting?: () => void;
   } = {},
+  openApiBaseUrl?: string,
 ): LarkConnection {
   const reconnectLimit = positiveInt(process.env.BOTMUX_LARK_WS_RECONNECT_STALE_MS, 5 * 60_000);
   const inboundLimit = positiveInt(process.env.BOTMUX_LARK_WS_INBOUND_STALE_MS, 15 * 60_000);
   const maxRebuilds = positiveInt(process.env.BOTMUX_LARK_WS_MAX_REBUILDS, 3);
-  const domain = sdkDomain(brand);
-  const wsProxy = resolveLarkWsProxy(domain);
-  const diagnostics = `proxy=${describeLarkWsProxy(wsProxy)} runtime=${describeWsRuntime()}`;
-  logger.info(`[ws] ${larkAppId} connecting domain=${domain} ${diagnostics}`);
+  let activeDomain = sdkDomain(brand, openApiBaseUrl);
+  let wsProxy = resolveLarkWsProxy(activeDomain);
+  let diagnostics = `proxy=${describeLarkWsProxy(wsProxy)} runtime=${describeWsRuntime()}`;
+  logger.info(`[ws] ${larkAppId} connecting domain=${activeDomain} ${diagnostics}`);
 
   let generation = 0;
   let generationStarted = Date.now();
@@ -67,8 +75,8 @@ export function startLarkConnection(
     };
     active = createResilientWsClient({
       appId: larkAppId,
-      appSecret: larkAppSecret,
-      domain,
+      ...larkCredentialParams({ larkAppSecret, clientAssertion: lifecycle.clientAssertion }),
+      domain: activeDomain,
       agent: larkWsAgentFor(wsProxy),
       loggerLevel: process.env.DEBUG ? Lark.LoggerLevel.info : Lark.LoggerLevel.warn,
       wsConfig: { pingTimeout: 30 },
@@ -145,6 +153,29 @@ export function startLarkConnection(
   watchdog.unref();
 
   return {
+    getActiveDomain: () => activeDomain,
+    switchDomain: nextDomain => {
+      if (closed) return false;
+      const normalized = normalizeOpenApiBaseUrl(nextDomain);
+      if (normalized === activeDomain) return false;
+      generation++;
+      activeDomain = normalized;
+      // Proxy selection is domain-sensitive: recompute NO_PROXY / HTTPS_PROXY
+      // from the same origin used by both the SDK handshake and WSClient.
+      wsProxy = resolveLarkWsProxy(activeDomain);
+      diagnostics = `proxy=${describeLarkWsProxy(wsProxy)} runtime=${describeWsRuntime()}`;
+      rebuilds = 0;
+      health.attempts = 0;
+      health.lastInboundAt = null;
+      cycleStarted = Date.now();
+      logger.info(`[ws] ${larkAppId} switching domain=${activeDomain} ${diagnostics}`);
+      active.close({ force: true });
+      changeState(everConnected ? 'reconnecting' : 'connecting');
+      try { lifecycle.onRestarting?.(); }
+      catch { logger.error(`[ws] ${larkAppId} domain-switch observer failed`); }
+      if (!closed) startGeneration();
+      return true;
+    },
     getConnectionStatus: () => active.getConnectionStatus(),
     close: options => {
       if (closed) return;
