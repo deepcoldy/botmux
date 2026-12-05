@@ -462,3 +462,38 @@ it('clears the read-failure alert once a newer snapshot runtime is applied', asy
     await act(async () => renderer.unmount());
   }
 });
+
+// Kimi R3（review 6204455271）剩余项：第二次刷新返回空 chats 后，DialogHost 回退到
+// 打开抽屉时的 captured chat 并以 disabled=true 传入；这次 prop 变化会重跑同步 effect，
+// 但它代表「群已不在快照」的 unavailable 回退，不是成功同步——失败 alert 必须保留。
+it('keeps the failure alert when the effect reruns on the unavailable captured-chat fallback', async () => {
+  const openRuntime = runtimeAt('2026-12-01T08:00:00Z', 'Review', 0);
+  const freshRuntime = runtimeAt('2026-12-01T10:00:00Z', 'Released', 4);
+  const group = { ...chat, collaborationMode: 'project' as const, projectRuntime: freshRuntime };
+  const onSaved = vi.fn(async (): Promise<GroupsSnapshot> => { throw new Error('empty snapshot'); });
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async () => {
+    renderer = TestRenderer.create(React.createElement(ProjectGroupModeSection, {
+      chat: group, members, tr: progressTr, onSaved, disabled: false,
+    }));
+  });
+  try {
+    await act(async () => { findRefreshButton(renderer).props.onClick(); });
+    await flushRefresh();
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+    // 父级提交空快照后 DialogHost 回退 captured 行（打开时的旧 runtime）并置 disabled。
+    await act(async () => {
+      renderer.update(React.createElement(ProjectGroupModeSection, {
+        chat: { ...group, projectRuntime: openRuntime }, members, tr: progressTr, onSaved, disabled: true,
+      }));
+    });
+    // 时间防护保住已应用的新进度。
+    const panel = renderer.root.findByProps({ 'data-project-runtime': 'active' });
+    expect(panel.findByType('small').children.join('')).toBe('4/4');
+    expect(panel.findByType('span').children.join('')).toBe('Released');
+    // R4 修复点：unavailable 回退触发的 effect 不得清掉缺行失败 alert。
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});

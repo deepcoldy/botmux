@@ -289,3 +289,55 @@ it('reports the collab refresh failure when an overlapping newer reload is in fl
     expect(writes).toContain('/api/groups/oc_case/pin-streaming-card/cli_a');
   } finally { await browser.close(); }
 }, 45_000);
+
+// Kimi R3 剩余项（review 6204455271）整页回归：第一次刷新成功把 Review 0/4 更新为
+// Released 4/4；第二次刷新返回 200 但 chats:[]，缺行逻辑设置 alert 后 DialogHost 回退到
+// 打开抽屉时的 captured props 并再次触发同步 effect——此时 alert 必须保留，新进度由
+// updatedAt 防护保住。
+it('keeps the failure alert after a successful refresh is followed by an empty-snapshot fallback', async () => {
+  const bundleText = await bundleGroupsPage();
+  const writes: string[] = [];
+  let forceCalls = 0;
+  const { browser, page } = await launchGroupsPage(async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<meta charset=utf-8><link rel=stylesheet href=/style><main></main><script src=/app.js></script>' });
+    if (url.pathname === '/app.js') return route.fulfill({ contentType: 'text/javascript; charset=utf-8', body: bundleText });
+    if (url.pathname === '/style') return route.fulfill({ contentType: 'text/css', body: dashboardCss() });
+    if (url.pathname === '/api/role-profiles') return route.fulfill({ json: { profiles: [] } });
+    if (route.request().method() !== 'GET') { writes.push(url.pathname); return route.fulfill({ status: 405 }); }
+    if (url.pathname === '/api/groups') {
+      if (url.search.includes('refresh=1')) {
+        forceCalls += 1;
+        if (forceCalls === 1) return route.fulfill({ json: { bots: E2E_BOTS, chats: [e2eGroup({ projectRuntime: runtime(true) })] } });
+        return route.fulfill({ json: { bots: E2E_BOTS, chats: [] } });
+      }
+      return route.fulfill({ json: { bots: E2E_BOTS, chats: [e2eGroup({ projectRuntime: runtime(false) })] } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.getByRole('button', { name: 'Case Room' }).click();
+    await page.locator('#g-manage-tab-collab').click();
+    const panel = page.locator('#g-manage-panel-collab');
+    const progress = panel.locator('.g-project-runtime');
+    expect(await progress.innerText()).toContain('0/4');
+    const refresh = refreshButton(panel);
+
+    // 第一次刷新成功：Review 0/4 → Released 4/4，无 alert。
+    await refresh.click();
+    await progress.getByText('Released').waitFor();
+    expect(await progress.innerText()).toContain('4/4');
+    expect(await panel.getByRole('alert').count()).toBe(0);
+
+    // 第二次刷新：200 空 chats。最终态 alert 必须为 1（轮询等待缺行+回退链路落定）。
+    await refresh.click();
+    await expect.poll(async () => panel.getByRole('alert').count(), { timeout: 6000 }).toBe(1);
+    expect(await panel.getByRole('alert').first().innerText()).toMatch(/未能读取最新项目进度|Could not read the latest/);
+    // 时间防护保住第一次刷新得到的新进度；unavailable 回退接线出现；按钮仍可重试。
+    expect(await progress.innerText()).toContain('4/4');
+    expect(await progress.getByText('Released').count()).toBeGreaterThan(0);
+    expect(await page.locator('[data-chat-unavailable]').count()).toBe(1);
+    expect(await refresh.isEnabled()).toBe(true);
+    expect(writes).toEqual([]);
+  } finally { await browser.close(); }
+}, 30_000);

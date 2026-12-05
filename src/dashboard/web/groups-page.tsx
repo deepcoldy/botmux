@@ -1121,10 +1121,12 @@ export function ProjectGroupModeSection(props: {
       }
       return incoming;
     });
-    // 父级快照能提交到这里说明读取链路成功：清掉上一次手动刷新留下的失败提示，
-    // 避免面板已显示新进度、旧的「读取失败」alert 却还在。
-    setRuntimeReadFailed(false);
-  }, [chat.chatId, chat.projectRuntime]);
+    // 只有当前群仍在最新快照中（ManageDialog 据此传 disabled=false）时，这次同步才代表
+    // 成功读取，清掉上一次手动刷新的失败提示。群从快照消失时 DialogHost 回退到打开抽屉时
+    // 捕获的 chat 并传 disabled=true；此时 projectRuntime 引用也可能变化而重跑本 effect，
+    // 但那是 unavailable 回退——缺行逻辑刚设置的 alert 必须保留（R3 剩余项）。
+    if (!props.disabled) setRuntimeReadFailed(false);
+  }, [chat.chatId, chat.projectRuntime, props.disabled]);
 
   async function refreshRuntime(): Promise<void> {
     setRefreshingRuntime(true);
