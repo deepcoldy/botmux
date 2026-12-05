@@ -9,8 +9,8 @@ import { classifyFailure, RETRY_DELAYS_MS, runWithRetry } from '../scripts/ci-ne
 const ROOT = resolve(import.meta.dirname, '..');
 const SCRIPT = join(ROOT, 'scripts/ci-net-retry.mjs');
 
-// 样本是真实输出：两条来自 #3193 的 CI 现场日志，其余是 bun 1.4.4 / npm 11 / pnpm 9.5.0 /
-// electron install.js / curl 对着本地故障注入 registry（504、断开连接、404）时的报错原文。
+// 样本覆盖 bun 1.4.4 / npm 11 / pnpm 9.5.0、通用 HTTP 客户端与 curl
+// 对着本地故障注入 registry（504、断开连接、404）时的报错原文。
 const APT_DNS = "E: Failed to fetch mirror+file:/etc/apt/apt-mirrors.txt/pool/main/b/bubblewrap/bubblewrap_0.9.0-1ubuntu0.3_amd64.deb Temporary failure resolving 'azure.archive.ubuntu.com'";
 const APT_429 = [
   'Err:6 https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease',
@@ -30,8 +30,7 @@ const TRANSIENT: Record<string, string> = {
   'apt 503 服务不可用（短短语）': 'Err:1 http://azure.archive.ubuntu.com/ubuntu noble InRelease\n  503  Service Unavailable [IP: 1.2.3.4 80]',
   'apt 503 服务不可用（长短语）': 'Err:1 http://azure.archive.ubuntu.com/ubuntu noble InRelease\n  503  Service Temporarily Unavailable [IP: 1.2.3.4 80]',
   'apt 504 网关超时': 'Err:1 http://azure.archive.ubuntu.com/ubuntu noble InRelease\n  504  Gateway Time-out [IP: 1.2.3.4 80]',
-  'electron postinstall 504（#3193 现场一）':
-    'bun install v1.4.3 (c6da4a4d3)\nHTTPError: Response code 504 (Gateway Time-out)\n    at Request._onResponseBase (/home/runner/work/botmux/botmux/node_modules/got/dist/source/core/index.js:913:31)\nerror: postinstall script from "electron" exited with 1',
+  'HTTP 客户端 504': 'HTTPError: Response code 504 (Gateway Time-out)',
   'setup-bun 下载 504（#3193 现场二）': 'Unexpected HTTP response: 504\nWaiting 18 seconds before trying again\n##[error]Error: Unexpected HTTP response: 504',
   'bun tarball 504': 'bun install v1.4.4 (38afee6c8)\nerror: GET http://127.0.0.1:48761/fake-dep/-/fake-dep-1.0.0.tgz - 504',
   'bun 连接被断开': 'bun install v1.4.4 (38afee6c8)\nerror: ConnectionClosed downloading tarball fake-dep@1.0.0',
@@ -39,7 +38,7 @@ const TRANSIENT: Record<string, string> = {
   'npm 连接被断开': 'npm error network request to http://127.0.0.1:48761/fake-dep failed, reason: socket hang up',
   'pnpm 504': ' ERR_PNPM_FETCH_504  GET http://127.0.0.1:48761/fake-dep/-/fake-dep-1.0.0.tgz: Gateway Time-out - 504',
   'pnpm 连接被断开': ' ERR_PNPM_META_FETCH_FAIL  GET http://127.0.0.1:48761/fake-dep: request to http://127.0.0.1:48761/fake-dep failed, reason: socket hang up',
-  'electron postinstall 连接被断开': 'RequestError: socket hang up',
+  'HTTP 客户端连接被断开': 'RequestError: socket hang up',
   'curl 504': 'curl: (22) The requested URL returned error: 504',
   'curl 空响应': 'curl: (52) Empty reply from server',
   'curl 连不上': "curl: (7) Failed to connect to 127.0.0.1 port 48762 after 0 ms: Couldn't connect to server",
@@ -54,7 +53,7 @@ const DETERMINISTIC: Record<string, string> = {
   'bun 404': 'bun install v1.4.4 (38afee6c8)\nerror: GET http://127.0.0.1:48761/fake-dep/-/fake-dep-1.0.0.tgz - 404',
   'npm 404': "npm error code E404\nnpm error 404  The requested resource 'fake-dep@1.0.0' could not be found or you do not have permission to access it.",
   'pnpm 404': ' ERR_PNPM_FETCH_404  GET http://127.0.0.1:48761/fake-dep: Not Found - 404',
-  'electron postinstall 404': 'HTTPError: Response code 404 (Not Found)',
+  'HTTP 客户端 404': 'HTTPError: Response code 404 (Not Found)',
   'curl 404': 'curl: (22) The requested URL returned error: 404',
   'npm 版本不存在': 'npm error code ETARGET\nnpm error notarget No matching version found for fake-dep@9.9.9.',
   'npm peer 冲突': 'npm error code ERESOLVE\nnpm error ERESOLVE unable to resolve dependency tree',
@@ -281,8 +280,8 @@ describe('CLI（真实子进程）', () => {
 
 // 源码结构护栏(K4)：workflow 里的安装步骤只在 GitHub runner 上执行，本地没有可调用的 seam。
 // 守的是 #3193 的一致性：每个 workflow / 容器脚本里的依赖安装都经 scripts/ci-net-retry.mjs，
-// Bun 都经带重试的 ./.github/actions/setup-bun 安装，electron postinstall 的下载在所有装依赖的
-// 地方都被跳过。新增一个裸的 `bun install` 或 `oven-sh/setup-bun` 就会把这项修复悄悄退回去。
+// Bun 都经带重试的 ./.github/actions/setup-bun 安装。
+// 新增一个裸的 `bun install` 或 `oven-sh/setup-bun` 就会把这项修复悄悄退回去。
 describe('workflow 安装步骤都带网络重试（#3193）', () => {
   const WORKFLOWS = readdirSync(join(ROOT, '.github/workflows'))
     .filter((f) => f.endsWith('.yml'))
@@ -292,7 +291,6 @@ describe('workflow 安装步骤都带网络重试（#3193）', () => {
   /** 去掉 `#` 注释，免得一句谈论安装命令的注释被当成命令。 */
   const code = (rel: string) => read(rel).split('\n').map((line) => line.replace(/(^|\s)#.*$/, '$1'));
   const INSTALL = /\b(?:bun (?:install|add|i)|npm (?:install|i|ci)|pnpm (?:install|add|i))(?=\s|$)/g;
-  const RUNS_BUN_INSTALL = /\bbun install\b/;
 
   it('每一处 bun / npm / pnpm 安装都从 ci-net-retry.mjs 启动', () => {
     const bare: string[] = [];
@@ -319,21 +317,5 @@ describe('workflow 安装步骤都带网络重试（#3193）', () => {
     const action = code('.github/actions/setup-bun/action.yml').join('\n');
     expect(action).not.toMatch(USES_UPSTREAM);
     expect(action).toMatch(/ci-net-retry\.mjs" npm pack "@oven\/\$pkg@\$BUN_VERSION"/);
-  });
-
-  it('每个装依赖的 workflow 都在顶层跳过 electron 二进制下载，容器里也传进去', () => {
-    const missing: string[] = [];
-    for (const rel of WORKFLOWS) {
-      const lines = code(rel);
-      if (!lines.some((line) => RUNS_BUN_INSTALL.test(line))) continue;
-      const env = lines.join('\n').match(/^env:\n((?: {2}.*\n|\s*\n)*)/m)?.[1] ?? '';
-      if (!/^ {2}ELECTRON_SKIP_BINARY_DOWNLOAD: "1"$/m.test(env)) missing.push(rel);
-      const text = lines.join('\n');
-      for (const m of text.matchAll(/docker run\b[\s\S]*?(?=\n\s*[\w.:/-]+ sh -euc ')/g)) {
-        if (!m[0].includes('-e ELECTRON_SKIP_BINARY_DOWNLOAD=1')) missing.push(`${rel}: docker run`);
-      }
-    }
-    if (!code(GLIBC_SH).some((line) => line.includes('-e ELECTRON_SKIP_BINARY_DOWNLOAD=1'))) missing.push(GLIBC_SH);
-    expect(missing).toEqual([]);
   });
 });

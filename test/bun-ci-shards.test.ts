@@ -201,7 +201,7 @@ describe('Bun CI matrix and stable required check', () => {
     expect(shards.strategy['fail-fast']).toBe(false);
     expect(shards.name).toBe(`bun-test (\${{ matrix.shard }}/${count})`);
     const run = shards.steps.find((step: { run?: string }) => step.run?.includes('--shard='));
-    expect(run.run).toBe(`bun run test:bun -- --shard=\${{ matrix.shard }}/${count} --timings-output=artifacts/bun-shard-\${{ matrix.shard }}.json`);
+    expect(run.run.trim().split('\n').at(-1)).toBe(`bun run test:bun -- --shard=\${{ matrix.shard }}/${count} --timings-output=artifacts/bun-shard-\${{ matrix.shard }}.json`);
     const upload = shards.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
     const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
     const uploadIf = unwrap(String(upload.if ?? ''));

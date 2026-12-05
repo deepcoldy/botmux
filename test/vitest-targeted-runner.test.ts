@@ -8,6 +8,7 @@ import {
   parseVitestTargetedArgs,
   runVitestTargeted,
 } from '../scripts/run-vitest-targeted.mjs';
+import { VITEST_ONLY_ALLOWLIST_ENV, loadVitestOnlyAllowlist } from '../scripts/duration-shards.mjs';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
 const ROOT = resolve(import.meta.dirname, '..');
@@ -31,18 +32,33 @@ function writeRel(root: string, rel: string, content: string): void {
 }
 
 describe('run-vitest-targeted argument parsing, validation, and chunking', () => {
-  it('parses --files-from, chunk bounds, and forwards extra Vitest args', () => {
+  it('parses --files-from, --vitest-only-allowlist, --shard, --dry-run, chunk bounds, and forwards extra Vitest args', () => {
     expect(parseVitestTargetedArgs(['--files-from', 'targets.txt', '--maxWorkers=2'])).toEqual({
       filesFrom: 'targets.txt',
+      vitestOnlyAllowlist: false,
+      shard: undefined,
+      dryRun: false,
       chunkSize: 80,
       chunkBytes: 32 * 1024,
       extraArgs: ['--maxWorkers=2'],
     });
     expect(parseVitestTargetedArgs(['--files-from=targets.txt', '--chunk-size=10', '--chunk-bytes=1024', '--bail'])).toEqual({
       filesFrom: 'targets.txt',
+      vitestOnlyAllowlist: false,
+      shard: undefined,
+      dryRun: false,
       chunkSize: 10,
       chunkBytes: 1024,
       extraArgs: ['--bail'],
+    });
+    expect(parseVitestTargetedArgs(['--vitest-only-allowlist', '--shard=1/2', '--dry-run', '--maxWorkers=2'])).toEqual({
+      filesFrom: undefined,
+      vitestOnlyAllowlist: true,
+      shard: { index: 1, count: 2 },
+      dryRun: true,
+      chunkSize: 80,
+      chunkBytes: 32 * 1024,
+      extraArgs: ['--maxWorkers=2'],
     });
 
     for (const invalid of [
@@ -50,6 +66,11 @@ describe('run-vitest-targeted argument parsing, validation, and chunking', () =>
       ['--files-from'],
       ['--files-from='],
       ['--files-from=a.txt', '--files-from=b.txt'],
+      ['--files-from=a.txt', '--vitest-only-allowlist'],
+      ['--files-from=a.txt', '--shard=1/1'],
+      ['--vitest-only-allowlist', '--shard=0/1'],
+      ['--vitest-only-allowlist', '--shard=2/1'],
+      ['--vitest-only-allowlist', '--shard=1/1', '--shard=1/2'],
       ['--files-from=a.txt', '--chunk-size=0'],
       ['--files-from=a.txt', '--chunk-bytes=10'],
     ]) {
@@ -106,19 +127,25 @@ describe('run-vitest-targeted argument parsing, validation, and chunking', () =>
     const listFile = join(dir, 'targets.txt');
     writeFileSync(listFile, `${files.join('\n')}\n`, 'utf8');
 
-    const calls: string[][] = [];
+    const calls: Array<{ args: string[]; env?: Record<string, string | undefined> }> = [];
     const okCode = runVitestTargeted(['--files-from', listFile, '--chunk-size=2', '--maxWorkers=2'], {
       cwd: dir,
       log: () => {},
-      spawnVitest: (args) => {
-        calls.push(args);
+      spawnVitest: (args, _cwd, env) => {
+        calls.push({ args, env });
         return 0;
       },
     });
     expect(okCode).toBe(0);
     expect(calls).toEqual([
-      ['run', '--project', 'unit', '--passWithNoTests=false', '--maxWorkers=2', 'test/one.test.ts', 'test/three.test.ts'],
-      ['run', '--project', 'unit', '--passWithNoTests=false', '--maxWorkers=2', 'test/two.test.ts'],
+      {
+        args: ['run', '--project', 'unit', '--passWithNoTests=false', '--maxWorkers=2', 'test/one.test.ts', 'test/three.test.ts'],
+        env: { [VITEST_ONLY_ALLOWLIST_ENV]: undefined },
+      },
+      {
+        args: ['run', '--project', 'unit', '--passWithNoTests=false', '--maxWorkers=2', 'test/two.test.ts'],
+        env: { [VITEST_ONLY_ALLOWLIST_ENV]: undefined },
+      },
     ]);
 
     const failCalls: string[][] = [];
@@ -134,7 +161,48 @@ describe('run-vitest-targeted argument parsing, validation, and chunking', () =>
     expect(failCalls).toHaveLength(1);
   });
 
-  it('exits non-zero via CLI on an empty target file and passes on a real unit test', () => {
+  it('supports --vitest-only-allowlist (with explicit env switch, shard plan, and --dry-run)', () => {
+    const dir = makeTempDir('vitest-allowlist-exec-');
+    writeRel(dir, 'test/a.test.ts', 'export {};\n');
+    writeRel(dir, 'test/b.test.ts', 'export {};\n');
+    writeRel(dir, 'test/vitest-only-allowlist.json', '["test/a.test.ts","test/b.test.ts"]\n');
+
+    const logs: string[] = [];
+    const dryCalls: string[][] = [];
+    expect(runVitestTargeted(['--vitest-only-allowlist', '--shard=1/1', '--dry-run'], {
+      cwd: dir,
+      log: (msg) => logs.push(msg),
+      spawnVitest: (args) => {
+        dryCalls.push(args);
+        return 0;
+      },
+    })).toBe(0);
+    expect(dryCalls).toEqual([]);
+    expect(logs.join('\n')).toContain('Shard 1/1: 2/2 allowlist file(s)');
+
+    const execCalls: Array<{ args: string[]; env?: Record<string, string | undefined> }> = [];
+    expect(runVitestTargeted(['--vitest-only-allowlist', '--shard=1/2', '--maxWorkers=2'], {
+      cwd: dir,
+      log: () => {},
+      spawnVitest: (args, _cwd, env) => {
+        execCalls.push({ args, env });
+        return 0;
+      },
+    })).toBe(0);
+    expect(execCalls).toEqual([
+      {
+        args: ['run', '--project', 'unit', '--passWithNoTests=false', '--shard=1/2', '--maxWorkers=2'],
+        env: { [VITEST_ONLY_ALLOWLIST_ENV]: '1' },
+      },
+    ]);
+
+    // Fails closed when an allowlist file is missing from disk.
+    writeRel(dir, 'test/vitest-only-allowlist.json', '["test/a.test.ts","test/missing.test.ts"]\n');
+    expect(() => runVitestTargeted(['--vitest-only-allowlist', '--dry-run'], { cwd: dir, log: () => {} }))
+      .toThrow(/missing Vitest-only allowlist file/);
+  });
+
+  it('exits non-zero via CLI on an empty target file and passes on a real unit test and allowlist dry-run', () => {
     const dir = makeTempDir('vitest-targeted-cli-');
     const emptyFile = join(dir, 'empty.txt');
     writeFileSync(emptyFile, '\n', 'utf8');
@@ -154,5 +222,13 @@ describe('run-vitest-targeted argument parsing, validation, and chunking', () =>
     expect(okRes.status, okRes.stderr).toBe(0);
     expect(okRes.stdout).toContain('[vitest-targeted] Running 1 targeted unit test file(s)');
     expect(okRes.stdout).toContain('[vitest-targeted] All 1 targeted unit test file(s) passed.');
+
+    const allowlistCount = loadVitestOnlyAllowlist().length;
+    const dryRes = spawnSyncTsScript(SCRIPT, ['--vitest-only-allowlist', '--shard=1/1', '--dry-run'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    expect(dryRes.status, dryRes.stderr).toBe(0);
+    expect(dryRes.stdout).toContain(`Shard 1/1: ${allowlistCount}/${allowlistCount} allowlist file(s)`);
   });
 });

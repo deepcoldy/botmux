@@ -27,6 +27,8 @@ import { join } from 'node:path';
 import { readGlobalConfig } from '../global-config.js';
 import { loadBotConfigs } from '../bot-registry.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
+import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
+import { resolveSessionEnv } from '../core/session-env-resolve.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { t, type Locale } from '../i18n/index.js';
 import { escapeXmlText } from '../utils/xml.js';
@@ -47,6 +49,7 @@ import {
 } from './effective-builtins.js';
 import { renderBotmuxSendSkill } from './reply-style-guide.js';
 import { isNativeGatewayCoreProcess } from '../core/runtime-mode.js';
+import { atomcodeCliDataRedirectedForLaunch } from '../services/atomcode-launch-home.js';
 
 /**
  * Whether this process offers botmux's built-in skills at all — through any
@@ -146,12 +149,32 @@ export function resolveSkillInjectionMode(botOverride?: string): SkillInjectionM
   return isSkillInjectionMode(botOverride) ? botOverride : globalBuiltinSkillInjectionDefault();
 }
 
-/** Prompt-side resolution: the daemon knows the bot only by its larkAppId. */
-export function resolveSkillInjectionModeForApp(larkAppId?: string): SkillInjectionMode {
+/** Prompt-side resolution for the effective session launch. */
+export function resolveSkillInjectionModeForApp(
+  larkAppId?: string,
+  launch?: { cliId?: string; backendType?: string; wrapperCli?: string | null },
+): SkillInjectionMode {
   if (larkAppId) {
     try {
       const bot = loadBotConfigs().find((b) => b.larkAppId === larkAppId);
-      if (bot) return resolveSkillInjectionMode(bot.skillInjection);
+      if (bot) {
+        const mode = resolveSkillInjectionMode(bot.skillInjection);
+        // A redirected AtomCode reads only BOT_HOME/atomcode. Its global host
+        // skills directory is neither visible nor a valid delivery target, so
+        // preserve skill availability through the session-scoped prompt instead.
+        // Explicit off stays off; non-redirected/other-CLI launches are unchanged.
+        if (mode === 'global' && atomcodeCliDataRedirectedForLaunch({
+          cliId: launch?.cliId ?? bot.cliId,
+          backendType: launch?.backendType ?? bot.backendType ?? 'pty',
+          mojoConfig: bot.mojo,
+          sandbox: bot.sandbox,
+          readIsolation: bot.readIsolation,
+          assistantMode: bot.assistantMode,
+          wrapperCli: launch?.wrapperCli === null ? undefined : launch?.wrapperCli ?? bot.wrapperCli,
+          sessionDataDir: process.env.SESSION_DATA_DIR,
+        })) return 'prompt';
+        return mode;
+      }
     } catch { /* fall through to machine default */ }
   }
   return globalBuiltinSkillInjectionDefault();
@@ -186,7 +209,25 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
       if (b.promptInjection === 'none') continue;
       if (resolveSkillInjectionMode(b.skillInjection) !== 'global') continue;
       let sd: string | undefined;
-      try { sd = createCliAdapterSync(b.cliId, b.cliPathOverride).skillsDir; } catch { continue; }
+      try {
+        const adapter = createCliAdapterSync(b.cliId, b.cliPathOverride);
+        // Compose the same global `sessionEnv` → bot env/envUnset overlay the
+        // launch path resolves through resolveSessionEnv (the worker receives
+        // the composed result as cfg.env/cfg.envUnset). Using the raw bot
+        // fields here would miss the machine-wide layer and resolve a different
+        // ATOMCODE_HOME than the CLI child actually uses, so the install gate
+        // could write botmux skills into another bot's (e.g. zero-injection)
+        // real skills dir and fail that bot's preflight.
+        const resolvedEnv = resolveSessionEnv({
+          bot: b,
+          backendType: b.backendType ?? 'pty',
+        });
+        sd = adapter.resolveSkillsDir?.({
+          baseEnv: buildSessionChildEnv(process.env, b.envPolicy, resolvedEnv.envUnset),
+          env: botInjectedEnv(resolvedEnv.env, b.envPolicy),
+          envUnset: resolvedEnv.envUnset,
+        }) ?? adapter.skillsDir;
+      } catch { continue; }
       if (sd && expandHome(sd) === target) return true;
     }
   } catch { /* fall through */ }

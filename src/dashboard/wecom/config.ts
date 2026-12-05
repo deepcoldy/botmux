@@ -164,6 +164,7 @@ export class WecomDashboardConfig {
       runtimeContext: context.runtimeContext,
       probeEnv: context.probeEnv ?? env,
       probeSettingsEnv: context.probeSettingsEnv,
+      probeConfigDir: context.configDir,
       // `env` is the managed core's sanitized environment, not this Dashboard
       // process's: every probe must run inside it (no gateway credentials).
       isolatedProbeEnv: true,

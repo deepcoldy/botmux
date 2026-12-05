@@ -284,6 +284,66 @@ describe('start-member / stop-member (live supervisor)', () => {
     expect(h.results.map(r => (r.ok ? r.state : r.reason))).toEqual(['supervisor_stopping', 'supervisor_stopping']);
     expect(lines(h.marker)).toEqual([]);
   });
+
+  it('isolates an unrelated member group resolver failure while still failing closed on the failed group', async () => {
+    const root = tmp();
+    const statePath = join(root, 'fleet.json');
+    const marker = join(root, 'launches');
+    const results: FleetCommandResult[] = [];
+    const wecomSpec = member('wecom-e1e1e1e1e1e1', marker);
+    const dingtalkSpec: FleetBotSpec = { ...member('dingtalk-d1d1d1d1d1d1', marker), group: 'dingtalk' };
+    const dingtalkNext: FleetBotSpec = { ...member('dingtalk-d2d2d2d2d2d2', marker), group: 'dingtalk' };
+    const groups: Record<'wecom' | 'dingtalk', { resolution: FleetGroupResolution; fail?: string }> = {
+      wecom: { resolution: { members: [wecomSpec], indeterminate: [] } },
+      dingtalk: { resolution: { members: [dingtalkSpec], indeterminate: [] } },
+    };
+    const sup = new FleetSupervisor({
+      statePath,
+      distDir: fakeDist(root, marker),
+      daemonEnv: {},
+      cwd: root,
+      log: () => {},
+      resolveGroup: (group) => {
+        if (groups[group].fail) throw new Error(groups[group].fail);
+        return groups[group].resolution;
+      },
+      onMemberCommandResult: (result) => { results.push(result); },
+    });
+    supervisors.push(sup);
+    sup.start([wecomSpec, dingtalkSpec]);
+    expect(await waitFor(() => {
+      const state = readFleetState(statePath)?.procs ?? [];
+      return state.find(p => p.name === wecomSpec.name)?.status === 'online'
+        && state.find(p => p.name === dingtalkSpec.name)?.status === 'online';
+    })).toBe(true);
+    const wecomPid = readFleetState(statePath)!.procs.find(p => p.name === wecomSpec.name)!.pid;
+    const dingtalkPid = readFleetState(statePath)!.procs.find(p => p.name === dingtalkSpec.name)!.pid;
+
+    // DingTalk fails while WeCom drops its stopped member: stopping the held WeCom member succeeds,
+    // while stopping the held DingTalk member or an unheld name fails closed with resolve_failed.
+    groups.wecom.resolution = { members: [], indeterminate: [] };
+    groups.dingtalk.fail = 'dingtalk_fleet_unavailable';
+    const stopWecom = command('stop-member', wecomSpec.name);
+    const stopDingtalk = command('stop-member', dingtalkSpec.name);
+    const stopUnheld = command('stop-member', 'dingtalk-000000000000');
+    await sup.drainCommands([stopWecom, stopDingtalk, stopUnheld]);
+    expect(results.map(r => [r.id, r.ok ? r.state : r.reason])).toEqual([
+      [stopWecom.id, 'stopped'],
+      [stopDingtalk.id, 'resolve_failed'],
+      [stopUnheld.id, 'resolve_failed'],
+    ]);
+    expect(pidAlive(wecomPid)).toBe(false);
+    expect(pidAlive(dingtalkPid)).toBe(true);
+
+    // Symmetric start isolation: WeCom fails while DingTalk lists a new member.
+    groups.wecom.fail = 'wecom_fleet_unavailable';
+    groups.dingtalk.fail = undefined;
+    groups.dingtalk.resolution = { members: [dingtalkSpec, dingtalkNext], indeterminate: [] };
+    const startDingtalk = command('start-member', dingtalkNext.name);
+    await sup.drainCommands([startDingtalk]);
+    expect(results.at(-1)).toMatchObject({ id: startDingtalk.id, ok: true, state: 'started' });
+    expect(await waitFor(() => lines(marker).includes(dingtalkNext.name))).toBe(true);
+  });
 });
 
 describe('reconcileGroup (live supervisor)', () => {

@@ -1068,6 +1068,34 @@ describe('webhook new-group lifecycle', () => {
   });
 });
 
+it('routes fixed, wait, and new-group turns using the stored connector agent', async () => {
+  const proxyToDaemon = vi.fn(async (_id: string, _path: string, _init: RequestInit) =>
+    new Response(JSON.stringify({ ok: true, action: 'delivered' })));
+  await startWebhookServer({
+    proxyToDaemon, createLifecycleGroup: async () => ({ chatId: 'oc_new', creatorLarkAppId: 'app1' }),
+  });
+  const { upsertConnector } = await import('../src/services/connector-store.js');
+  const fixed = await seedTokenConnector();
+  const newGroup = await seedNewGroupConnector();
+  const fixedAgent = { kind: 'cli', selectionKey: 'codex' } as const;
+  const groupAgent = { kind: 'cli', selectionKey: 'traex' } as const;
+  upsertConnector({ ...fixed, target: { ...fixed.target, agent: fixedAgent } });
+  upsertConnector({ ...newGroup, target: { ...newGroup.target, agent: groupAgent } });
+  const payload = { agent: { kind: 'cli', selectionKey: 'antigravity' }, alert: { id: 'cpu-high' } };
+  for (const query of ['', '?wait=1']) {
+    const response = await fetch(`${baseUrl}/webhook/${fixed.id}/tok_plain_value${query}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    expect(response.status).toBe(200);
+  }
+  expect((await postWebhook(newGroup.id, 'nonce_agents', payload)).status).toBe(200);
+  expect(proxyToDaemon.mock.calls.map(([bot, path, init]) => {
+    const { agent, trigger } = JSON.parse(String(init.body));
+    expect(trigger.envelope.payload).toEqual(payload);
+    return [bot, path, agent];
+  })).toEqual([fixedAgent, fixedAgent, groupAgent].map(agent => ['app1', '/api/trigger/webhook-agent', agent]));
+});
+
 describe('webhook suppressFinalOutput passthrough', () => {
   it('passes suppressFinalOutput onto a loud fixed-chat turn trigger', async () => {
     const captured: any[] = [];

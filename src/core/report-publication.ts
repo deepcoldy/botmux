@@ -3,8 +3,15 @@ import { join } from 'node:path';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../im/lark/turn-reply-card-size.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
+import { extractLarkBusinessCode, LARK_CODE_MESSAGE_BEING_SENT } from '../im/lark/lark-errors.js';
 
 export type ReportDeliveryResponse = { status: number; body: Record<string, unknown> };
+
+export class ReportProvenanceStaleError extends Error {
+  override name = 'ReportProvenanceStaleError';
+  constructor() { super('turn_provenance_stale'); }
+}
 type Journal = {
   version: 1;
   key: string;
@@ -17,6 +24,40 @@ type Journal = {
 /** Only an explicit provider rejection proves no message was created. Network
  * failures, HTTP 408/5xx and unrecognized business errors remain ambiguous. */
 export function isDefiniteReportPublicationRejection(error: unknown): boolean {
+  return isDefiniteRejection(error) && getLarkGatePriorAttemptErrors(error).every(isDefiniteRejection);
+}
+
+/** Error codes tagged on host-side write fences that run BEFORE the Lark
+ * provider call: the isolated-sink revocation fence
+ * (`DISPATCH_ORIGIN_NOT_SENDABLE` in core/dispatch-output-sink.ts) and the
+ * turn-origin replacement fence in `sessionTopicWriteOptions` (daemon.ts).
+ * A tagged fence proves the write never reached the provider. */
+const PRE_PROVIDER_FENCE_CODES: ReadonlySet<string> = new Set([
+  'origin_not_sendable',
+  'dispatch_origin_changed_before_provider',
+]);
+
+function isPreProviderFenceError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && PRE_PROVIDER_FENCE_CODES.has(code);
+}
+
+/**
+ * Whether a failed write is provably absent from the provider, so an in-flight
+ * pending protocol/journal record may be discarded. Two shapes qualify:
+ *  - an explicit provider rejection, with every earlier gate retry also a
+ *    definite rejection (a prior attempt that may have committed keeps the
+ *    failure ambiguous);
+ *  - a local pre-provider fence rejection, under the same prior-attempt
+ *    composition (the terminal fence itself never called the provider, but a
+ *    retried earlier attempt might have).
+ */
+export function isProvablyUnsentWriteFailure(error: unknown): boolean {
+  const priorAttemptsDefinite = getLarkGatePriorAttemptErrors(error).every(isDefiniteRejection);
+  return priorAttemptsDefinite && (isDefiniteRejection(error) || isPreProviderFenceError(error));
+}
+
+function isDefiniteRejection(error: unknown): boolean {
   const e = error as { name?: string; code?: unknown; response?: { status?: number; data?: { code?: unknown } } } | undefined;
   if (e?.name === 'MessageWithdrawnError') return true;
   if (e?.name === 'ReportReplySourceChangedError') return true;
@@ -24,11 +65,14 @@ export function isDefiniteReportPublicationRejection(error: unknown): boolean {
   // TOPIC_SEND_BLOCKED — the same deterministic "no message created" outcome.
   // TOPIC_SEND_CHECK_FAILED (lookup could not run) stays ambiguous on purpose.
   if (e?.name === 'TopicSendError' && e?.code === 'TOPIC_SEND_BLOCKED') return true;
+  const code = extractLarkBusinessCode(error);
+  // With an idempotency UUID, a 4xx "message being sent" can mean an
+  // earlier attempt is still committing. Do not reopen the journal.
+  if (code === LARK_CODE_MESSAGE_BEING_SENT) return false;
   const status = e?.response?.status;
   if (typeof status === 'number') return status >= 400 && status < 500 && status !== 408;
-  const code = e?.response?.data?.code ?? e?.code;
   // Documented invalid input / membership / withdrawn / sensitive-content errors.
-  return typeof code === 'number' && [230001, 230002, 230011, 230022].includes(code);
+  return code !== undefined && [230001, 230002, 230011, 230022].includes(code);
 }
 
 /** Persist each sink separately. A crash or lost provider response while posting
@@ -76,8 +120,8 @@ export async function deliverPublishedReport(input: {
     if (saved?.publication === 'pending') {
       return { status: 409, body: { ok: false, error: 'report_publication_unknown', deliveryKey: input.key } };
     }
-    input.validate();
     if (!saved) {
+      input.validate();
       input.beforeFirstPublication?.();
       saved = { version: 1, key: input.key, receivedAt: new Date().toISOString(), publication: 'pending' };
       atomicWriteFileSync(path, JSON.stringify(saved), { mode: 0o600, durable: true, followTargetSymlink: false });
@@ -86,6 +130,14 @@ export async function deliverPublishedReport(input: {
         messageId = await input.publish(input.key.slice(0, 32));
         if (!messageId) throw new Error('report_publication_not_delivered');
       } catch (error) {
+        // A provenance check can stop delivery only before any provider attempt
+        // that may have committed. The gate records earlier retry errors on
+        // the terminal exception, even when the last attempt never started.
+        if (error instanceof ReportProvenanceStaleError
+          && getLarkGatePriorAttemptErrors(error).every(isDefiniteRejection)) {
+          unlinkSync(path);
+          return { status: 403, body: { ok: false, error: error.message } };
+        }
         if (isDefiniteReportPublicationRejection(error)) {
           unlinkSync(path);
           if (error instanceof Error && error.name === 'ReportReplySourceChangedError') {

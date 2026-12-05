@@ -303,6 +303,12 @@ export function hasTriggerIdentityClaim(raw: unknown): boolean {
     || (isRecord(raw) && (Object.hasOwn(raw, 'actorUnionId') || Object.hasOwn(raw, 'runAs')));
 }
 
+/** True when a trigger payload requests a host-only option such as an explicit `options.workingDir`. */
+export function hasTriggerHostOption(raw: unknown): boolean {
+  if (!isRecord(raw) || !isRecord(raw.options)) return false;
+  return Object.hasOwn(raw.options, 'workingDir') && raw.options.workingDir !== undefined;
+}
+
 export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
   if (!isRecord(raw)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'request body must be an object' } };

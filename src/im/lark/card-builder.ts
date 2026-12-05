@@ -14,6 +14,15 @@ import type { DisplayMode, StreamStatus } from '../../types.js';
 import type { CliUsageLimitState } from '../../utils/cli-usage-limit.js';
 import { countHerdrTabGroups, herdrTabGroupKey, joinLiveTitle } from '../../utils/live-title.js';
 import type { TurnRetryOffer } from '../../services/turn-failure-notice.js';
+import {
+  SESSION_TAG_CHILD_ACTION,
+  SESSION_TAG_CLEAR_VALUE,
+  SESSION_TAG_PICK_ACTION,
+  SESSION_TAG_TOGGLE_ACTION,
+  type SessionTagOptions,
+  type SessionTagSelection,
+  type SessionTagSyncStatus,
+} from '../../services/session-tag-config.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { formatClockTime } from '../../utils/clock-time.js';
 import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
@@ -34,6 +43,8 @@ import type { StreamingCardButtonId } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
+import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
@@ -769,6 +780,8 @@ export function buildSlashListCard(
     adapterDefaults?: string[];
     delegatedCommands?: string[];
     custom: string[];
+    disabled?: string[];
+    excluded?: string[];
     discovered: { name: string; description?: string }[];
     workingDir: string;
     mcpServers: string[];
@@ -776,7 +789,18 @@ export function buildSlashListCard(
   },
   locale?: Locale,
 ): string {
-  const { cliName, builtin, adapterDefaults = [], custom, discovered, workingDir, mcpServers, discoverySupported = true } = params;
+  const {
+    cliName,
+    builtin,
+    adapterDefaults = [],
+    custom,
+    disabled = [],
+    excluded = [],
+    discovered,
+    workingDir,
+    mcpServers,
+    discoverySupported = true,
+  } = params;
   const asCode = (cmds: string[]) => cmds.map((c) => `\`${c}\``).join('  ');
   const elements: any[] = [];
   if (params.delegatedCommands?.length) {
@@ -812,6 +836,22 @@ export function buildSlashListCard(
     }`,
   });
   elements.push({ tag: 'hr' });
+
+  if (excluded.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${t('slashlist.part_excluded', undefined, locale)}**\n${asCode(excluded)}`,
+    });
+    elements.push({ tag: 'hr' });
+  }
+
+  if (disabled.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${t('slashlist.part_disabled', undefined, locale)}**\n${asCode(disabled)}`,
+    });
+    elements.push({ tag: 'hr' });
+  }
 
   // ④ 自动发现（命令 / skill / 插件）
   const markdownCliName = escapeMd(cliName);
@@ -1122,6 +1162,24 @@ function waitingCardLabel(status: StreamStatus, label: boolean | StreamCardLabel
   return waiting;
 }
 
+/** Header i18n key for a waiting fact: the precise previous_turn dispatch
+ *  state (Pending / Steer / Queued) when the daemon projected it, otherwise the
+ *  generic reason label — this keeps older cross-process payloads readable. */
+function waitingHeaderKey(waiting: SessionWaiting): string {
+  return waiting.reason === 'previous_turn' && waiting.dispatch?.state
+    ? `card.wait.dispatch.${waiting.dispatch.state}`
+    : `card.wait.${waiting.reason}`;
+}
+
+/** Body hint key + interpolation for a waiting fact. previous_turn dispatch
+ *  hints name the target CLI; every other reason uses its static hint. */
+function waitingHintRender(waiting: SessionWaiting, cliName: string, locale?: Locale): string {
+  if (waiting.reason === 'previous_turn' && waiting.dispatch?.state) {
+    return t(`card.wait.hint.dispatch.${waiting.dispatch.state}`, { cliName: escapeMd(cliName) }, locale);
+  }
+  return t(`card.wait.hint.${waiting.reason}`, undefined, locale);
+}
+
 /** 续跑等待标签；仅当状态为 idle 时有值。 */
 function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): RecoveryWaitCardLabel | undefined {
   if (status !== 'idle' || !label || typeof label !== 'object' || !('recoveryAt' in label)) return undefined;
@@ -1160,7 +1218,7 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
   if (waiting && waiting.reason !== 'cli_start'
     && !(idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel
       && (waiting.reason === 'tool' || waiting.reason === 'model_capacity'))) {
-    return t(`card.wait.${waiting.reason}`, undefined, locale);
+    return t(waitingHeaderKey(waiting), undefined, locale);
   }
   const backgroundTasks = backgroundWaitCount(status, idleLabel);
   if (backgroundTasks !== undefined) return t('card.status.background_wait', { count: backgroundTasks }, locale);
@@ -1229,8 +1287,17 @@ function pushStreamBody(
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
   const waiting = waitingCardLabel(status, activity);
-  if (waiting) elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
-      content: `${t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)} · ${t(`card.wait.hint.${waiting.reason}`, undefined, locale)}` });
+  if (waiting) {
+    // The first observation of a wait can land on elapsedSeconds === 0; never
+    // render the translationese "已等待 0 秒 ·" prefix — the hint alone is the
+    // useful content until at least one second has elapsed.
+    const elapsed = waiting.elapsedSeconds > 0
+      ? t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)
+      : undefined;
+    const hint = waitingHintRender(waiting, cliName, locale);
+    elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
+      content: elapsed ? `${elapsed} · ${hint}` : hint });
+  }
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const progress = activity.progressAgeSeconds === undefined ? ''
@@ -1270,6 +1337,18 @@ function pushStreamBody(
       });
     }
     elements.push({ tag: 'hr' });
+  }
+  if (usage?.taskProgress) {
+    const settledIdle = status === 'idle' && isTaskProgressSettled(usage.taskProgress);
+    const planElements = buildTaskProgressElements(usage.taskProgress, {
+      elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
+      collapsed: settledIdle,
+      locale: locale === 'en' ? 'en' : 'zh',
+      schemaVersion: '1.0',
+    });
+    if (planElements.length > 0) {
+      elements.push(...planElements);
+    }
   }
   // Native Context / Token usage line (grey, small) when this bot displays usage
   // on the streaming card. Missing metrics are omitted independently by
@@ -1425,6 +1504,19 @@ export function buildStreamingCard(
       ...(codexAppStopTarget ? { codex_app_stop_target: codexAppStopTarget } : {}),
     }));
   }
+  // Bot-configured command buttons (bots.json streamingCardCommandButtons). The
+  // value names the button by position + fingerprint only; the handler reads the
+  // command itself from live config, so a card can never carry what gets typed.
+  if (!adoptMode && !isRemoteCliId(cliId)) {
+    usage?.commandButtons?.forEach((button, index) => {
+      primaryActions.push(callbackButton(button.label, 'default', {
+        action: 'run_card_command', command_index: String(index), command_digest: button.digest, ...actionBase,
+      }));
+    });
+  }
+  if (!adoptMode && !isRemoteCliId(effectiveCliId)) {
+    primaryActions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
+  }
   if (adoptMode) {
     if (showTakeover) {
       primaryActions.push(callbackButton(t('card.btn.takeover', undefined, locale), 'default', { action: 'takeover', ...actionBase }));
@@ -1440,6 +1532,14 @@ export function buildStreamingCard(
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
   // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
   if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
+  // The Advisor note sits right under the row holding the Advisor button. Plain
+  // text: in the non-bare case it carries the CLI's own words.
+  const advisorNote = !adoptMode && !isRemoteCliId(cliId) && usage?.advisorNote
+    ? { tag: 'note', elements: [{ tag: 'plain_text', content: usage.advisorNote.kind === 'on'
+      ? t('card.advisor.on', { name: usage.advisorNote.name }, locale)
+      : t('card.advisor.result', { text: usage.advisorNote.text }, locale) }] }
+    : undefined;
+  if (foldedLayout && advisorNote) elements.push(advisorNote);
 
   // ── Secondary row + collapsible panels ──────────────────────────────────
   // The terminal-key grid is a daemon-controlled toggle (state must survive
@@ -1540,9 +1640,9 @@ export function buildStreamingCard(
     // visibility, nonce and durable desired-state guards remain identical.
     const order = [
       'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
-      'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session',
+      'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
-      'stop_turn', 'takeover', 'disconnect', 'close',
+      'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
     ];
     const rank = (button: any): number => {
       const index = order.indexOf(button.value?.action ?? 'terminal');
@@ -1550,6 +1650,7 @@ export function buildStreamingCard(
     };
     const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
+    if (advisorNote) elements.push(advisorNote);
   } else if (morePanelButtons.length > 0 || hasEffortControl) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
@@ -1605,7 +1706,8 @@ export function buildStreamingCard(
     };
     const effortScope = claude
       ? t(claude.disabledBy ? `card.effort.claude_${claude.disabledBy}_override`
-        : effortControl.pending ? 'card.effort.claude_pending' : 'card.effort.claude_scope', undefined, locale)
+        : effortControl.pending ? 'card.effort.claude_pending'
+          : claude.applyNow ? 'card.effort.claude_scope_apply_now' : 'card.effort.claude_scope', undefined, locale)
       : effortControl.pending && effortControl.nextTurn
         ? t('card.effort.next_turn', { effort: effortControl.selected ?? '' }, locale)
         : t(effortControl.pending ? 'card.effort.pending' : 'card.effort.scope', undefined, locale)
@@ -4214,4 +4316,111 @@ export function buildCodexAppThreadSelectCard(threads: CodexAppThreadSummary[], 
     ],
   });
   return JSON.stringify(card);
+}
+
+// ─── 会话归属卡（bots.json sessionTag，见 services/session-tag.ts） ─────────────
+
+export interface SessionTagCardInput {
+  sessionId: string;
+  nonce: string;
+  options: SessionTagOptions;
+  selection: SessionTagSelection;
+  /** 当前选择有没有送达 submitCommand；缺省不显示。 */
+  sync?: SessionTagSyncStatus;
+}
+
+/**
+ * schema 2.0 卡片，下拉与按钮都在 form 之外，用 `behaviors: [{ type: 'callback' }]`
+ * 回调（与 vc-agent 会议卡的 select_static、quote 卡的翻页按钮同形）。最多两级：
+ * 一级列全部选项（推荐的排前面并加 ⭐），选中且有 children 时出现二级下拉；
+ * 开关渲染成 ☐/☑ 按钮。当前记录单独一行 markdown，让用户看清实际上报的是什么。
+ */
+export function buildSessionTagCard(input: SessionTagCardInput, locale?: Locale): string {
+  const { options, selection } = input;
+  const base = { session_id: input.sessionId, nonce: input.nonce };
+  const opt = (text: string, value: string) => ({ text: { tag: 'plain_text', content: text }, value });
+
+  const ordered = [
+    ...options.options.filter(o => o.recommended),
+    ...options.options.filter(o => !o.recommended),
+  ];
+  const picked = selection.path[0] ? options.options.find(o => o.value === selection.path[0]) : undefined;
+  const pickedChild = picked && selection.path[1]
+    ? picked.children?.find(c => c.value === selection.path[1])
+    : undefined;
+  // 只回显真实选择，不预选推荐项：Lark 对「再选一次当前值」不发回调，预选了的推荐项
+  // 反而点不中，用户只能先改选别的再改回来。推荐项靠置顶 + ⭐ 提示。
+  const level1Initial = picked?.value;
+
+  const currentParts: string[] = [];
+  if (picked) currentParts.push(escapeMd(picked.text) + (pickedChild ? ` › ${escapeMd(pickedChild.text)}` : ''));
+  for (const toggle of options.toggles) {
+    if (selection.toggles[toggle.key]) currentParts.push(escapeMd(toggle.text));
+  }
+  if (!picked) currentParts.unshift(t('card.session_tag.none', undefined, locale));
+  const syncKey = input.sync === 'pending' ? 'card.session_tag.sync_pending'
+    : input.sync === 'ok' ? 'card.session_tag.sync_ok'
+      : input.sync === 'failed' ? 'card.session_tag.sync_failed' : undefined;
+  const currentText = currentParts.join(' · ');
+  const syncText = syncKey
+    ? `（${input.sync === 'failed' ? `<font color='red'>${t(syncKey, undefined, locale)}</font>` : t(syncKey, undefined, locale)}）`
+    : '';
+
+  const elements: any[] = [];
+  if (options.note) {
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${escapeMd(options.note)}</font>` });
+  }
+  elements.push({
+    tag: 'select_static',
+    placeholder: { tag: 'plain_text', content: options.placeholder || t('card.session_tag.placeholder', undefined, locale) },
+    width: 'fill',
+    ...(level1Initial ? { initial_option: level1Initial } : {}),
+    options: [
+      ...ordered.map(o => opt(o.recommended ? `⭐ ${o.text}` : o.text, o.value)),
+      opt(t('card.session_tag.clear', undefined, locale), SESSION_TAG_CLEAR_VALUE),
+    ],
+    behaviors: [{ type: 'callback', value: { action: SESSION_TAG_PICK_ACTION, ...base } }],
+  });
+  if (picked?.children && picked.children.length > 0) {
+    elements.push({
+      tag: 'select_static',
+      placeholder: { tag: 'plain_text', content: t('card.session_tag.child_placeholder', undefined, locale) },
+      width: 'fill',
+      ...(pickedChild ? { initial_option: pickedChild.value } : {}),
+      options: picked.children.map(c => opt(c.text, c.value)),
+      behaviors: [{ type: 'callback', value: { action: SESSION_TAG_CHILD_ACTION, ...base, parent: picked.value } }],
+    });
+  }
+  if (options.toggles.length > 0) {
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'flow',
+      horizontal_spacing: 'small',
+      columns: options.toggles.map(toggle => {
+        const on = selection.toggles[toggle.key] === true;
+        return {
+          tag: 'column',
+          width: 'auto',
+          elements: [{
+            tag: 'button',
+            text: { tag: 'plain_text', content: `${on ? '☑' : '☐'} ${toggle.text}` },
+            type: on ? 'primary' : 'default',
+            // 带上点下去之后要变成的状态（set 而不是 flip）：两个人同时看到 ☐ 点下去，结果是 ☑。
+            behaviors: [{ type: 'callback', value: { action: SESSION_TAG_TOGGLE_ACTION, ...base, key: toggle.key, to: on ? 'off' : 'on' } }],
+          }],
+        };
+      }),
+    });
+  }
+  elements.push({
+    tag: 'markdown',
+    content: `<font color='grey'>${t('card.session_tag.current', { value: currentText }, locale)}${syncText}</font>`,
+  });
+
+  return JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: cardHeaderTemplateFirst('blue', options.title || t('card.session_tag.title', undefined, locale)),
+    body: { direction: 'vertical', elements },
+  });
 }

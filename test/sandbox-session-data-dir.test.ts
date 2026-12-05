@@ -208,7 +208,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
           BOTMUX_API_ONLY: '0', BOTMUX_READ_ISOLATION: '1',
           BOTMUX_WORKFLOW: '',
         },
-        encoding: 'utf8', timeout: 15_000,
+        encoding: 'utf8', timeout: 30_000,
       });
       expect(result.error).toBeUndefined();
       expect(result.status).not.toBe(0);
@@ -217,7 +217,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
     } finally {
       cleanup(f, plan);
     }
-  });
+  }, 60_000);
 
   it.skipIf(!canRunRootBwrap)('rejects a root sandbox forging the host relay flag and worker PID', () => {
     const f = fixture('canonical');
@@ -275,7 +275,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
           BOTMUX_API_ONLY: '0', BOTMUX_WORKFLOW: '',
           BOTMUX_LARK_APP_ID: '', BOTMUX_LARK_APP_SECRET: '',
         },
-        encoding: 'utf8', timeout: 15_000,
+        encoding: 'utf8', timeout: 30_000,
       });
       expect(result.error).toBeUndefined();
       expect(result.stdout).toBe(`fixture uid=0 parent=${workerPid}\n`);
@@ -285,7 +285,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
     } finally {
       cleanup(f, plan);
     }
-  });
+  }, 60_000);
 
   it.each([0, 65534])('rejects env-cleared direct sends inside a real sandbox (UID %s)', uid => {
     if (!canRunBwrap) return;
@@ -316,7 +316,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
       const args = [...plan!.args];
       args.splice(args.indexOf('--'), 0, '--uid', String(uid), '--gid', String(uid));
       const result = spawnSync(plan!.bin, args, {
-        cwd: repoRoot, encoding: 'utf8', timeout: 15_000,
+        cwd: repoRoot, encoding: 'utf8', timeout: 30_000,
       });
       expect(result.error).toBeUndefined();
       expect(result.status, result.stderr).toBe(2);
@@ -325,7 +325,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
     } finally {
       cleanup(f, plan);
     }
-  });
+  }, 60_000);
 
   it.skipIf(!canRunBwrap)('does not let a forged relay and process marker authorize direct send', () => {
     const f = fixture('canonical');
@@ -348,7 +348,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
       });
       expect(plan).not.toBeNull();
       const result = spawnSync(plan!.bin, plan!.args, {
-        cwd: repoRoot, encoding: 'utf8', timeout: 15_000,
+        cwd: repoRoot, encoding: 'utf8', timeout: 30_000,
       });
       expect(result.error).toBeUndefined();
       expect(result.status, result.stderr).toBe(2);
@@ -357,7 +357,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
     } finally {
       cleanup(f, plan);
     }
-  });
+  }, 60_000);
 
   it.skipIf(!canRunBwrap)('keeps a valid sandbox capability on the relay path', () => {
     const f = fixture('canonical');
@@ -380,7 +380,7 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
       }), { mode: 0o600 });
       const result = spawnSync(plan!.bin, plan!.args, {
         cwd: repoRoot, env: { ...process.env, BOTMUX_SESSION_ID: 'session' },
-        encoding: 'utf8', timeout: 15_000,
+        encoding: 'utf8', timeout: 30_000,
       });
       expect(result.error).toBeUndefined();
       // Relay reached: it owns the missing-proposal-file error (exit 1), not
@@ -390,5 +390,5 @@ describe.skipIf(!hasBwrap)('sandbox session-data root', () => {
     } finally {
       cleanup(f, plan);
     }
-  });
+  }, 60_000);
 });

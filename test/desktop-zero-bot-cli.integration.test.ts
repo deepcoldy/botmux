@@ -4,14 +4,14 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { listFleetApps } from '../src/desktop/main/fleet-apps.js';
-import { locateDashboard } from '../src/desktop/main/runtime-actions.js';
-import { createRuntimeService } from '../src/desktop/main/runtime-service.js';
+import { listFleetApps } from '../src/desktop/host/fleet-apps.js';
+import { locateDashboard } from '../src/desktop/host/runtime-actions.js';
+import { createRuntimeService } from '../src/desktop/host/runtime-service.js';
 import {
   createZeroBotLifecycle,
   isSupervisorOwnedByBundledRuntime,
   readLiveSupervisorSnapshot,
-} from '../src/desktop/main/zero-bot-lifecycle.js';
+} from '../src/desktop/host/zero-bot-lifecycle.js';
 import { readFleetState } from '../src/core/fleet-state-store.js';
 import { pidAlive } from '../src/core/fleet-supervisor.js';
 import {

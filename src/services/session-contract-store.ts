@@ -1,7 +1,8 @@
 import { mkdirSync, chmodSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
+import { openDatabaseSyncOrThrow, sqliteTransactionIsOpen, type DatabaseSyncLike } from './sqlite-compat.js';
+import { withChatSessionCreationFenceSync, withChatSessionCreationTransactionSync } from './chat-deletion-guard.js';
 import { isOutputJournalAppId } from './universal-output-handoff.js';
 import type { TurnResultBinding, TurnResult, TurnDeliveryReceipt } from './turn-result.js';
 import {
@@ -103,7 +104,7 @@ export class SessionContractStore {
   }
   private set db(value: DatabaseSyncLike) { this.connection = value; }
   private transactionDepth = 0;
-  constructor(dataDir: string, readonly appId: string) {
+  constructor(private readonly dataDir: string, readonly appId: string) {
     sessionKey({ appId, sessionId: 'check' });
     const dir = join(dataDir, 'session-stores', appId); mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.filename = join(dir, 'sessions.db');
@@ -187,11 +188,13 @@ export class SessionContractStore {
   }
   private transaction<T>(work: () => T): T {
     if (this.transactionDepth) return work();
-    this.db.exec('BEGIN IMMEDIATE');
-    this.transactionDepth++;
-    try { const result = work(); this.db.exec('COMMIT'); return result; }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    finally { this.transactionDepth--; }
+    return withChatSessionCreationTransactionSync(() => {
+      this.db.exec('BEGIN IMMEDIATE');
+      this.transactionDepth++;
+      try { const result = work(); this.db.exec('COMMIT'); return result; }
+      catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      finally { this.transactionDepth--; }
+    });
   }
   read(ref: ContractSessionRef): SessionContract | undefined {
     const row = this.db.prepare('SELECT value,revision FROM contracts WHERE session_key=?').get(sessionKey(ref)) as { value: string; revision: number } | undefined;
@@ -309,11 +312,19 @@ export class SessionContractStore {
     const hit = this.db.prepare('SELECT row FROM sessions WHERE session_id=?').get(ref.sessionId) as { row: string } | undefined;
     if (!hit) return;
     const row = JSON.parse(hit.row);
+    const wasActive = row.status === 'active';
     row.sessionContractRevision = state.revision;
     row.sessionLifecycle = state.lifecycle;
     row.status = state.lifecycle === 'closed' ? 'closed' : 'active';
     if (row.status === 'closed') row.closedAt ??= new Date().toISOString();
-    this.db.prepare('UPDATE sessions SET status=?,row=? WHERE session_id=?').run(row.status, JSON.stringify(row), ref.sessionId);
+    const write = () => {
+      this.db.prepare('UPDATE sessions SET status=?,row=? WHERE session_id=?').run(row.status, JSON.stringify(row), ref.sessionId);
+    };
+    if (row.status === 'active' && !wasActive) {
+      withChatSessionCreationFenceSync(this.dataDir, row.chatId, sqliteTransactionIsOpen(this.db), write);
+      return;
+    }
+    write();
   }
   apply(ref: ContractSessionRef, event: ContractEvent, eventId: string = randomUUID(), expectedRevision?: number): ContractTransition {
     return this.transaction(() => this.applyInside(ref, event, eventId, expectedRevision));

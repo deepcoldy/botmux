@@ -276,8 +276,12 @@ console.log(JSON.stringify({
     expect(result.prepares[1]!.createdAt).not.toBe(result.prepares[0]!.createdAt);
     expect(result.prepares.map(p => p.overlaid)).toEqual([SCRATCH_SUBMOUNT_OVERLAY_LIMIT, SCRATCH_SUBMOUNT_OVERLAY_LIMIT]);
     // …one notice.
-    expect(result.notices).toHaveLength(1);
-    expect(result.notices[0]).toContain(String(SCRATCH_SUBMOUNT_OVERLAY_LIMIT));
+    // Count only the overflow warning; restart lifecycle notices are a separate
+    // user-facing contract and may legitimately appear in the same generation.
+    const overflowNotices = result.notices.filter(message => message.includes('scratch 沙箱')
+      && message.includes(String(SCRATCH_SUBMOUNT_OVERLAY_LIMIT)));
+    expect(overflowNotices).toHaveLength(1);
+    expect(overflowNotices[0]).toContain(String(SCRATCH_SUBMOUNT_OVERLAY_LIMIT));
     // The CLI really ran in the sandbox, in both generations: its working dir
     // takes writes, and the volumes over the limit refuse them.
     expect(result.reports, result.logTail).toHaveLength(2);

@@ -27,15 +27,26 @@ import { dirname as nodeDirname } from 'node:path';
 import { buildDashboardEmbedPreamble } from './generate-dashboard-embed.mjs';
 
 /**
- * @param {{ ptyNode: string, spawnHelper: string|null, skiaNode?: string|null }} opts
+ * @param {{ ptyNode: string, spawnHelper: string|null, skiaNode?: string|null,
+ *           nativeStatusRelay?: { path: string, sha256: string } }} opts
  *   ptyNode      absolute path to node-pty's pty.node for the TARGET platform
  *   spawnHelper  absolute path to node-pty's spawn-helper (macOS only; null on linux)
  *   skiaNode     absolute path to @napi-rs/canvas's skia .node (optional)
+ *   nativeStatusRelay  explicitly supplied Linux experiment ELF and digest
  */
-export function makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode = null }) {
+export function makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode = null, nativeStatusRelay }) {
   return {
     name: 'botmux-native-embed',
     setup(build) {
+      if (nativeStatusRelay) {
+        // A file asset remains inside the standalone binary. Linux executes
+        // the verified bytes from a sealed memfd, never from a cache path.
+        build.onLoad({ filter: /[\\/]dist[\\/]core[\\/]program-status-native-asset\.js$/ }, () => ({
+          contents: `import path from ${JSON.stringify(nativeStatusRelay.path)} with { type: 'file' };
+            export const nativeStatusRelayAsset = { path, sha256: ${JSON.stringify(nativeStatusRelay.sha256)} };`,
+          loader: 'js',
+        }));
+      }
       // ── node-pty ──────────────────────────────────────────────────────────
       // Replace lib/utils.js so loadNativeModule('pty') returns the embedded
       // native. The `require(<abs .node>)` here is what makes Bun embed it.
