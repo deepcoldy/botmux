@@ -50,13 +50,15 @@ export interface IdleSpinDetector {
    * live child process. Layer 2 only drops the per-session CPU requirement; it
    * never widens the CLI scope, so with the default `cliIds: ['traex']` no
    * other CLI's idle session is touched by a host overload.
-   * Returns the number parked, or null when the bot gate stayed busy.
+   * Returns the number parked, or null if the gate or a pending reclaim result was unavailable.
    */
   reclaimHostPressure(config: ResolvedIdleSpinSuspendConfig): Promise<number | null>;
   reset(): void;
   /** Test/diagnostics view: sessionId → consecutive over-threshold samples. */
   streaks(): ReadonlyMap<string, number>;
 }
+
+const HOST_PRESSURE_CONFIRMATION_WAIT_MS = 1_000;
 
 const EMPTY_RESULT: IdleSpinTickResult = {
   candidates: 0,
@@ -102,11 +104,18 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
   // suspend must not inherit the old generation's count and get parked on its
   // first idle sample.
   const streaks = new Map<string, { generation: number | undefined; count: number }>();
+  let pendingIdleSuspendConfirmations = 0;
   let lastConfigKey = '';
 
   function reset(): void {
     streaks.clear();
     lastConfigKey = '';
+  }
+
+  function observeIdleSuspend(confirmation: Promise<boolean>): void {
+    pendingIdleSuspendConfirmations++;
+    const settled = () => { pendingIdleSuspendConfirmations--; };
+    void confirmation.then(settled, settled);
   }
 
   /** Strict idle candidates narrowed to `cliIds` and a proven TRAE identity.
@@ -303,6 +312,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
           if (!childless) busyChildren += 1;
           return childless;
         },
+        primaryConfirmation: { observe: observeIdleSuspend },
         ...(deps.mutationAcquireTimeoutMs !== undefined
           ? { mutationAcquireTimeoutMs: deps.mutationAcquireTimeoutMs }
           : {}),
@@ -360,7 +370,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
   async function reclaimHostPressure(config: ResolvedIdleSpinSuspendConfig): Promise<number | null> {
     if (deps.shouldAbort?.()) return null;
     const selectIds = hostPressureCandidates(config);
-    if (selectIds.size === 0) return 0;
+    if (selectIds.size === 0) return pendingIdleSuspendConfirmations > 0 ? null : 0;
     const result = await suspendSelectedIdleCandidatesAfterTurnDrain(
       deps.larkAppId,
       deps.activeSessions,
@@ -371,6 +381,10 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
         reason: 'host_pressure',
         maxCandidates: config.hostPressure.maxSuspendsPerPass,
         recheckBeforeSuspend: recheckChildlessCli,
+        primaryConfirmation: {
+          timeoutMs: HOST_PRESSURE_CONFIRMATION_WAIT_MS,
+          observe: observeIdleSuspend,
+        },
         ...(deps.mutationAcquireTimeoutMs !== undefined
           ? { mutationAcquireTimeoutMs: deps.mutationAcquireTimeoutMs }
           : {}),
@@ -379,7 +393,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     );
     if (result === null) return null;
     for (const entry of result.suspended) streaks.delete(entry.sessionId);
-    return result.suspended.length;
+    return result.suspended.length === 0 && pendingIdleSuspendConfirmations > 0 ? null : result.suspended.length;
   }
 
   return {
