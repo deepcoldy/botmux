@@ -37,6 +37,17 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // paths executable. The real flush is covered by the PR's lifecycle/integration
   // tests against the full handler.
   if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
+  // A completed turn_terminal clears the usage limit it was holding through
+  // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
+  // (#4501). Sliced clauses run outside that closure and these fixtures carry
+  // no usage limit, so an inert no-op keeps the terminal path executable; the
+  // real clear is covered by rate-limit-notify.test.ts against the full handler.
+  if (!('clearUsageLimitOnCompletedTerminal' in scope)) scope.clearUsageLimitOnCompletedTerminal = () => {};
+  // direct_submit_started / terminal_input record opaque submission IDs through
+  // a module-local recovery ledger. Unrelated sliced fixtures use legacy no-ID
+  // messages and carry no directInputSubmissions map; an inert miss preserves
+  // that shape. Full-handler recovery behavior is covered in rate-limit-notify.
+  if (!('noteDirectInputSubmission' in scope)) scope.noteDirectInputSubmission = () => false;
   if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
   if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
   // PR #4050's turn_terminal branch clears Remote Runner timing via this local
