@@ -20,6 +20,9 @@ it('creates, edits and deletes undeclared commands with failure recovery on desk
   const imported = {schema: 'botmux.bytedcli-command-discovery.v1', cliVersion: '0.199.0', path: ['new-service', 'inspect'],
     description: 'Inspect a resource', parameters: {flags: [{name:'--id', type:'integer', required:true, min:1, max:100},
       {name:'--check-only', type:'boolean'}], positionals: []}, warnings: [{code:'short_alias', parameter:'--id'}]};
+  const byteconf = {schema: 'botmux.bytedcli-command-discovery.v1', cliVersion: '0.199.0', path: ['byteconf', 'conf', 'get'],
+    description: 'Get a configuration version', parameters: {flags: [{name:'--id', type:'string', required:true},
+      {name:'--version', type:'string'}], positionals: []}, warnings: []};
   const bundle = await build({stdin: {resolveDir: process.cwd(), loader: 'tsx', contents: `
     import React, { useState } from 'react';
     import { createRoot } from 'react-dom/client';
@@ -46,6 +49,7 @@ it('creates, edits and deletes undeclared commands with failure recovery on desk
         if (path === '/entry.js') return route.fulfill({contentType: 'application/javascript', body: bundle.outputFiles[0].text});
         if (path === '/style.css') return route.fulfill({contentType: 'text/css', body: css});
         if (path.endsWith('/bytedcli-command-discovery')) {
+          if (request.postDataJSON().path.join(' ') === 'byteconf conf get') return route.fulfill({json: {ok:true, command: byteconf}});
           if (request.postDataJSON().path.join(' ') !== 'new-service inspect') return route.fulfill({status: 400, json: {ok:false, error:'command_not_found'}});
           return route.fulfill({json: {ok:true, command: imported}});
         }
@@ -65,6 +69,34 @@ it('creates, edits and deletes undeclared commands with failure recovery on desk
       try {
         await page.goto('http://command-rule.test/');
         const control = (action: string) => page.locator(`[data-action="${action}"]`);
+        const commandRows = page.locator('tbody tr:has(select[data-action^="bytedcli-policy-"])');
+        await expect.poll(() => commandRows.count()).toBe(20);
+        await control('bytedcli-policy-show-more').focus();
+        await control('bytedcli-policy-show-more').press('Enter');
+        await expect.poll(() => commandRows.count()).toBe(40);
+        await control('bytedcli-policy-search').fill('  BYTEDCLI CODEBASE MR LIST  ');
+        await expect.poll(() => commandRows.count()).toBe(1);
+        expect(await control('bytedcli-policy-codebase.mr.list').inputValue()).toBe('actor');
+        expect(await control('bytedcli-policy-show-more').count()).toBe(0);
+        await control('bytedcli-policy-filter-machine').click();
+        expect(await control('bytedcli-policy-empty').isVisible()).toBe(true);
+        await control('bytedcli-policy-filter-all').click();
+        await control('bytedcli-policy-search').fill('');
+        await expect.poll(() => commandRows.count()).toBe(20);
+        const searchGeometry = await control('bytedcli-policy-search').evaluate(input => {
+          const box = input.getBoundingClientRect();
+          return { left: box.left, right: box.right, viewport: window.innerWidth };
+        });
+        expect(searchGeometry.left).toBeGreaterThanOrEqual(0);
+        expect(searchGeometry.right).toBeLessThanOrEqual(searchGeometry.viewport);
+        expect(requests).toEqual([]);
+        if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) {
+          mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, {recursive:true});
+          const height = await page.locator('#root').evaluate(root => root.scrollHeight);
+          await page.setViewportSize({width, height:Math.ceil(height) + 100});
+          await control('bytedcli-policy-table').screenshot({path:join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `command-search-${width}.png`)});
+          await page.setViewportSize({width, height:950});
+        }
         await control('bytedcli-rule-add').click();
         await expect.poll(() => control('bytedcli-rule-command').evaluate(node => node === document.activeElement)).toBe(true);
         await control('bytedcli-rule-command').fill('codebase mr list');
@@ -182,6 +214,31 @@ it('creates, edits and deletes undeclared commands with failure recovery on desk
         expect(await control('bytedcli-custom-row-new-service future').count()).toBe(0);
         expect(await control('bytedcli-custom-row-new-service').getAttribute('data-identity')).toBe('actor');
         expect(requests).toHaveLength(4);
+        await control('bytedcli-rule-add').click();
+        await control('bytedcli-rule-command').fill('byteconf conf get');
+        await control('bytedcli-rule-discover').click();
+        await control('bytedcli-rule-discovery-result').waitFor({state:'visible'});
+        expect(await control('bytedcli-parameter-flag-1-name').inputValue()).toBe('--version');
+        await control('bytedcli-rule-identity').selectOption('machine');
+        await control('bytedcli-rule-effect').selectOption('read');
+        await expect.poll(() => control('bytedcli-rule-save').isEnabled()).toBe(true);
+        if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) {
+          const bounds = await control('bytedcli-rule-form').boundingBox();
+          await page.setViewportSize({width, height:Math.max(950, Math.ceil(bounds!.height) + 200)});
+          await control('bytedcli-rule-form').screenshot({path:join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `byteconf-version-${width}.png`)});
+          await page.setViewportSize({width, height:950});
+        }
+        await control('bytedcli-rule-save').click();
+        await control('bytedcli-rule-form').waitFor({state:'detached'});
+        expect(stored.bytedcliOperationPolicy?.customCommands).toEqual([{path:byteconf.path,rule:'machine',effect:'read',parameters:byteconf.parameters}]);
+        expect(stored.bytedcliOperationPolicy?.rules).toEqual(seededRules);
+        await control('bytedcli-custom-edit-byteconf conf get').click();
+        expect(await control('bytedcli-parameter-flag-1-name').inputValue()).toBe('--version');
+        expect(await control('bytedcli-rule-save').isDisabled()).toBe(true);
+        await control('bytedcli-rule-command').fill('byteconf conf list');
+        expect(await control('bytedcli-parameter-flag-1-name').count()).toBe(0);
+        expect(await control('bytedcli-rule-effect').inputValue()).toBe('unknown');
+        await control('bytedcli-rule-cancel').click();
         expect(errors).toEqual([]);
       } finally { await context.close(); }
     }

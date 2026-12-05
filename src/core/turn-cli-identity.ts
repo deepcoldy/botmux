@@ -50,7 +50,7 @@ import {
   type BytedCliIdentity,
   type CliIdentity,
 } from './cli-identity.js';
-import { allowsPersonalIdentityForTurn, isUnattendedIdentityTurnId } from './workflow-event-turn.js';
+import { allowsPersonalIdentityForTurn, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import { trackBytedcliIdentityRenewal } from './bytedcli-identity-renewal.js';
 import { writeProvenPlatformLarkIdentity } from './platform-lark-identity-renewal.js';
 import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
@@ -282,6 +282,15 @@ async function publishToolIdentity(
         ? await publishMeegoOnly(args, principal, policy)
         : { tool, state: 'off' };
     }
+    if (tool === 'bytedcli' && turnId && isWebhookCredentialTurn(turnId)) {
+      if (storageModel === 'single') {
+        writeSessionIdentity(sessionDataDir, sessionId, {
+          tool, mode: 'denied', turnId, openId: principal?.openId,
+          message: 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。',
+        }, storageModel);
+      }
+      return { tool, state: 'off' };
+    }
     if (delegated) return await publishDelegated(tool, args, delegated, policy);
     if (!principal) {
       // No human sender (scheduled run, hook, meeting event, bot-to-bot handoff):
@@ -379,7 +388,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
       // Legacy bot-app OAuth is application-bound: only a target-app token is
       // valid here. A source-app OAuth token is never presented as a target one.
       const token = await resolveUserToken(args.botConfig.larkAppId, args.botConfig.larkAppSecret,
-        normalizeBrand(args.botConfig.brand), user.targetOpenId);
+        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl);
       if (token) identity = { tool, appId: args.botConfig.larkAppId, userAccessToken: token };
     }
   }
@@ -398,7 +407,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
     ...identity,
     ...(args.turnId ? { turnId: args.turnId } : {}),
     ...(user.targetOpenId ? { openId: user.targetOpenId } : {}),
-  }, policy);
+  }, policy, args.botConfig);
   if (!publicationValid(args.validateBeforeWrite)) return { tool, state: 'off' };
   writeSessionIdentity(args.sessionDataDir, args.sessionId, stamped, args.storageModel);
   if (localMint && args.turnId && args.storageModel === 'proven' && stamped.tool === 'bytedcli' && !('mode' in stamped)) {
@@ -433,7 +442,7 @@ async function publishMeegoOnly(
   if (!publicationValid(args.validateBeforeWrite)) return { tool: 'bytedcli', state: 'off' };
   writeSessionIdentity(sessionDataDir, sessionId, withMeegoStore({
     tool: 'bytedcli', cloudJwt: '', meegoOnly: true, ...(turnId ? { turnId } : {}), openId,
-  }, policy), storageModel);
+  }, policy, args.botConfig), storageModel);
   return { tool: 'bytedcli', state: 'user' };
 }
 
@@ -455,7 +464,7 @@ async function publishOne(
 
   const publish = (identity: CliIdentity, localMint = false, platformGrant?: ProvenPlatformGrant): ToolIdentityOutcome => {
     if (!publicationValid(validateBeforeWrite)) return { tool, state: 'off' };
-    const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy);
+    const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy, botConfig);
     if (platformGrant && turnId && storageModel === 'proven') {
       writeProvenPlatformIdentity({
         sessionDataDir, sessionId, botConfig, turnId, senderOpenId, validateBeforeWrite,
@@ -874,9 +883,9 @@ export async function retryMissingRegionalGrant(args: RefreshPlatformGrantArgs &
 
 /** Gives a bytedcli identity the person's Meego store, only while Meego is a
  *  switched-on capability: with it off no store is created for the bot. */
-function withMeegoStore<T extends CliIdentity>(identity: T, policy: IdentityPolicy): T {
+function withMeegoStore<T extends CliIdentity>(identity: T, policy: IdentityPolicy, botConfig: BotConfig): T {
   return identity.tool === 'bytedcli' && !('mode' in identity) && policy.capabilities.has('meego')
-    ? { ...identity, ...meegoStoreShape(identity.openId) }
+    ? { ...identity, ...meegoStoreShape(identity.openId, botConfig.larkAppId) }
     : identity;
 }
 
@@ -1147,7 +1156,7 @@ async function runLocalTransientRetry(
     if (identity) {
       const stamped = withMeegoStore(
         { ...identity, turnId: entry.turnId, openId: entry.senderOpenId },
-        wanted,
+        wanted, entry.botConfig,
       );
       writeSessionIdentity(entry.sessionDataDir, entry.sessionId, stamped, 'proven');
       if (stamped.tool === 'bytedcli' && !('mode' in stamped)) {
@@ -1217,7 +1226,7 @@ async function runTransientRetry(
       }
       writeProvenPlatformIdentity(entry, withMeegoStore(
         { ...platform.identity, turnId: entry.turnId, openId: entry.senderOpenId },
-        wanted), platform);
+        wanted, entry.botConfig), platform);
       drop();
       logger.info(`[trigger-user-auth] platform ${entry.tool} grant recovered for session ${entry.sessionId} on retry`);
       return;
@@ -1313,7 +1322,7 @@ export async function adoptLocalBytedcliAuthorization(args: {
     return 'superseded';
   }
   if (!identity) return 'none';
-  const stamped = withMeegoStore({ ...identity, turnId, openId: senderOpenId }, livePolicy);
+  const stamped = withMeegoStore({ ...identity, turnId, openId: senderOpenId }, livePolicy, botConfig);
   writeSessionIdentity(sessionDataDir, sessionId, stamped, 'proven');
   transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, 'bytedcli'));
   if (stamped.tool === 'bytedcli' && !('mode' in stamped)) {
@@ -1575,6 +1584,8 @@ async function resolveIdentityFor(
       botConfig.larkAppSecret,
       normalizeBrand(botConfig.brand),
       senderOpenId,
+      undefined,
+      botConfig.openApiBaseUrl,
     );
     if (!token) return null;
     // The app id travels with the token: lark-cli refuses a token without it

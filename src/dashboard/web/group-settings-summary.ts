@@ -52,7 +52,14 @@ export function summarizeBotSettings(
   let model: SettingCell;
   if (member.agentCliId === 'codex' || member.agentCliId === 'claude-code') {
     const settings = groupModelSettings(member.defaultModels?.[member.agentCliId]);
-    const parts = [settings.model, settings.reasoningEffort].filter(Boolean);
+    const tierText = member.agentCliId === 'codex' && settings.serviceTier
+      ? (settings.serviceTier === 'priority'
+          ? tr('botDefaults.agentServiceTierPriority')
+          : settings.serviceTier === 'ultrafast'
+            ? tr('botDefaults.agentServiceTierUltrafast')
+            : tr('botDefaults.agentServiceTierDefault'))
+      : undefined;
+    const parts = [settings.model, settings.reasoningEffort, tierText].filter(Boolean);
     model = parts.length
       ? on(parts.join(' · '))
       : off(tr('groups.summary.inherit', { value: member.agentModel || tr('groups.summary.agentDefault') }));

@@ -22,6 +22,7 @@ import { normalizeOncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
 import { isLocalBotId } from './local-bot.js';
+import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 
 export type BotConfigValidationResult =
   | { ok: true; count: number }
@@ -89,12 +90,16 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         }
       }
 
+      const clientAssertion = entry.clientAssertion === undefined ? undefined : normalizeLarkClientAssertionConfig(entry.clientAssertion);
+      if (entry.clientAssertion !== undefined && !clientAssertion) {
+        return { ok: false, message: `bots.json entry ${i} has invalid clientAssertion` };
+      }
       if (entry.apiOnly === true) {
         if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
           return { ok: false, message: `bots.json entry ${i} has invalid larkAppSecret` };
         }
-      } else if (typeof entry.larkAppSecret !== 'string' || entry.larkAppSecret.trim().length === 0) {
-        return { ok: false, message: `bots.json entry ${i} is missing larkAppSecret` };
+      } else if (!clientAssertion && (typeof entry.larkAppSecret !== 'string' || entry.larkAppSecret.trim().length === 0)) {
+        return { ok: false, message: `bots.json entry ${i} is missing larkAppSecret or clientAssertion` };
       }
 
       // Mirror parseBotConfigsFromText early-skip for activation-pending and retired-CLI rows
@@ -162,6 +167,18 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.protectedResults != null && typeof entry.protectedResults !== 'boolean') {
         throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
+      }
+      if (entry.protectedResultTools !== undefined) {
+        if (entry.protectedResults !== true || !entry.protectedResultTools
+          || typeof entry.protectedResultTools !== 'object' || Array.isArray(entry.protectedResultTools)
+          || Object.entries(entry.protectedResultTools).some(([pluginId, tools]) =>
+            !/^[a-z0-9][a-z0-9-]{0,99}$/.test(pluginId) || !Array.isArray(tools) || !tools.length
+            || tools.some(tool => typeof tool !== 'string' || !/^[A-Za-z0-9_.-]{1,200}$/.test(tool)))) {
+          throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
+        }
+      }
+      if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
+        throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
       }
       if (
         entry.protectedResults === true

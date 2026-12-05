@@ -1,6 +1,9 @@
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
+import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from './core/deployment-validation-config.js';
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
+import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
+export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
  * Global botmux configuration stored at `~/.botmux/config.json`.
  *
@@ -336,9 +339,14 @@ export function parseBytedcliBrokerConfig(raw: unknown): BytedcliBrokerConfig | 
 }
 
 export interface GlobalConfig {
+  /** Host deployment gate; strict reads happen before wrapper/fleet mutation. */
+  deploymentValidation?: DeploymentValidationConfig;
   /** Host only. Credential/runtime selection freezes per daemon; MCP grants freeze per cold worker. */
   bytedcliBroker?: BytedcliBrokerConfig;
   lang?: Locale;
+  /** User-owned, brand-scoped OpenAPI origins. Missing values preserve the
+   *  official public endpoints; per-Bot and environment layers take precedence. */
+  larkOpenApiBaseUrls?: LarkOpenApiBaseUrls;
   codexAppTitlePrefix?: string;
   /** Machine-wide LinkRef rollout setting. Missing keeps legacy behavior. */
   linkRefs?: LinkRefConfig;
@@ -486,6 +494,8 @@ export interface MaintenanceConfig {
   notifyOnRestart?: boolean;
   /** Opt-in owner DMs when a newer botmux release is discovered; no installation. */
   notifyOnNewVersion?: boolean;
+  /** Release source for the host’s shared, built-in Codex executable. */
+  builtinCodexUpdateSource?: 'internal' | 'none';
 }
 
 export interface MaintenanceTask {
@@ -513,6 +523,13 @@ export interface DashboardGlobalConfig {
   /** When true, terminal buttons on Feishu cards use Feishu's sidebar web_url
    *  wrapper. Default false opens the terminal URL directly. */
   openTerminalInFeishu?: boolean;
+  /** Default-off machine-wide switch for embedding session task & sub-session
+   *  progress summaries directly inside Streaming Cards and Unified Reply Cards.
+   *  Individual bots may override via BotConfig.taskProgressInCard (true/false). */
+  taskProgressInCard?: boolean;
+  /** Minimum step count (2..10, default 3) before task progress is automatically
+   *  embedded in a card when no child topics/subagents exist. */
+  taskProgressMinSteps?: number;
   /** Opt in to native "Open <CLI>" buttons on supported desktop hosts.
    *  Default false. When enabled, localCliOpenMode defaults to 'attach' so a
    *  botmux-managed persistent backend enters the same underlying CLI and
@@ -710,6 +727,12 @@ export function parseMaintenancePatch(
     if (typeof b.notifyOnRestart !== 'boolean') return { ok: false, error: 'invalid_notify_on_restart' };
     patch.notifyOnRestart = b.notifyOnRestart;
   }
+  if ('builtinCodexUpdateSource' in b) {
+    if (b.builtinCodexUpdateSource !== 'internal' && b.builtinCodexUpdateSource !== 'none') {
+      return { ok: false, error: 'invalid_builtin_codex_update_source' };
+    }
+    patch.builtinCodexUpdateSource = b.builtinCodexUpdateSource;
+  }
   if ('notifyOnNewVersion' in b) {
     if (typeof b.notifyOnNewVersion !== 'boolean') return { ok: false, error: 'invalid_notify_on_new_version' };
     patch.notifyOnNewVersion = b.notifyOnNewVersion;
@@ -727,12 +750,47 @@ function readMaintenance(raw: unknown): MaintenanceConfig | undefined {
   const ar = readMaintenanceToggle(m.autoRestart);
   if (ar) out.autoRestart = ar;
   if (typeof m.notifyOnRestart === 'boolean') out.notifyOnRestart = m.notifyOnRestart;
+  if (m.builtinCodexUpdateSource === 'internal' || m.builtinCodexUpdateSource === 'none') {
+    out.builtinCodexUpdateSource = m.builtinCodexUpdateSource;
+  }
   if (typeof m.notifyOnNewVersion === 'boolean') out.notifyOnNewVersion = m.notifyOnNewVersion;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function readRepoPickerMode(raw: unknown): RepoPickerMode | undefined {
   return raw === 'all' || raw === 'repos' ? raw : undefined;
+}
+
+const warnedInvalidOpenApiConfigValues = new Set<string>();
+
+function warnInvalidOpenApiConfigOnce(key: string, brand?: OpenApiBaseUrlBrand): void {
+  if (warnedInvalidOpenApiConfigValues.has(key)) return;
+  warnedInvalidOpenApiConfigValues.add(key);
+  console.warn(`[botmux] 忽略 config.json 中非法的${brand ? ` ${brand}` : ''} OpenAPI 基址；继续使用下一优先级或官方默认基址`);
+}
+
+/** Forgiving disk/snapshot projection. Strict writes use the same normalizer
+ *  directly and surface its error instead of dropping the value. */
+function readLarkOpenApiBaseUrls(raw: unknown): LarkOpenApiBaseUrls | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    warnInvalidOpenApiConfigOnce(`shape:${String(raw)}`);
+    return undefined;
+  }
+  const input = raw as Record<string, unknown>;
+  const out: LarkOpenApiBaseUrls = {};
+  for (const brand of ['feishu', 'lark'] as const) {
+    const value = input[brand];
+    if (value === undefined || value === '') continue;
+    try { out[brand] = normalizeOpenApiBaseUrl(value); }
+    catch { warnInvalidOpenApiConfigOnce(`${brand}:${typeof value}:${String(value)}`, brand); }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Test cleanup for warning de-duplication. */
+export function __testOnly_resetOpenApiBaseUrlConfigWarnings(): void {
+  warnedInvalidOpenApiConfigValues.clear();
 }
 
 function readLocalCliOpenMode(raw: unknown): LocalCliOpenMode | undefined {
@@ -755,6 +813,12 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   const out: DashboardGlobalConfig = {};
   if (typeof d.publicReadOnly === 'boolean') out.publicReadOnly = d.publicReadOnly;
   if (typeof d.openTerminalInFeishu === 'boolean') out.openTerminalInFeishu = d.openTerminalInFeishu;
+  if (typeof d.taskProgressInCard === 'boolean') out.taskProgressInCard = d.taskProgressInCard;
+  if (typeof d.taskProgressMinSteps === 'number'
+    && Number.isFinite(d.taskProgressMinSteps)
+    && d.taskProgressMinSteps >= 2 && d.taskProgressMinSteps <= 10) {
+    out.taskProgressMinSteps = Math.round(d.taskProgressMinSteps);
+  }
   if (typeof d.enableLocalCliOpen === 'boolean') out.enableLocalCliOpen = d.enableLocalCliOpen;
   const localCliOpenMode = readLocalCliOpenMode(d.localCliOpenMode);
   if (localCliOpenMode) out.localCliOpenMode = localCliOpenMode;
@@ -1127,6 +1191,7 @@ function readRawConfig(): Record<string, unknown> {
 // Keyed by path so tests that re-point HOME don't read a stale entry.
 const READ_CACHE_TTL_MS = 2_000;
 let readCache: { path: string; value: GlobalConfig; at: number } | null = null;
+let openApiBaseUrlsLiveCache: { path: string; identity: string; value: LarkOpenApiBaseUrls } | null = null;
 let vcMeetingAgentLiveCache: { path: string; mtimeMs: number; config: VcMeetingAgentGlobalConfig } | null = null;
 let lastConfiguredProtectedMcpEnvKeys: string[] = [];
 
@@ -1168,9 +1233,15 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
     ? rawInput as Record<string, unknown>
     : {};
   const out: GlobalConfig = {};
+  try {
+    const deploymentValidation = parseDeploymentValidationConfig(raw.deploymentValidation);
+    if (deploymentValidation) out.deploymentValidation = deploymentValidation;
+  } catch { /* The deployment gate reads raw config strictly and rejects this. */ }
   const bytedcliBroker = parseBytedcliBrokerConfig(raw.bytedcliBroker);
   if (bytedcliBroker) out.bytedcliBroker = bytedcliBroker;
   if (isLocale(raw.lang)) out.lang = raw.lang;
+  const larkOpenApiBaseUrls = readLarkOpenApiBaseUrls(raw.larkOpenApiBaseUrls);
+  if (larkOpenApiBaseUrls) out.larkOpenApiBaseUrls = larkOpenApiBaseUrls;
   const codexAppTitlePrefix = normalizeCodexAppTitlePrefix(raw.codexAppTitlePrefix);
   if (codexAppTitlePrefix) out.codexAppTitlePrefix = codexAppTitlePrefix;
   const linkRefs = normalizeLinkRefConfig(raw.linkRefs);
@@ -1282,6 +1353,29 @@ export function readGlobalConfig(opts: { fresh?: boolean } = {}): GlobalConfig {
   return out;
 }
 
+/**
+ * Brand-scoped OpenAPI overrides with an mtime/inode cache. Unlike the general
+ * two-second snapshot, a manual edit is visible on the next transport reconcile;
+ * unchanged files are not read or parsed again on the hot path.
+ */
+export function readGlobalOpenApiBaseUrls(): LarkOpenApiBaseUrls {
+  if (processReadSnapshot?.readRaw) {
+    return readLarkOpenApiBaseUrls(processReadSnapshot.readRaw().larkOpenApiBaseUrls) ?? {};
+  }
+  const path = globalConfigPath();
+  let identity = 'missing';
+  try {
+    const stat = statSync(path);
+    identity = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  } catch { /* missing config is the default state */ }
+  if (openApiBaseUrlsLiveCache?.path === path && openApiBaseUrlsLiveCache.identity === identity) {
+    return openApiBaseUrlsLiveCache.value;
+  }
+  const value = readLarkOpenApiBaseUrls(readRawConfig().larkOpenApiBaseUrls) ?? {};
+  openApiBaseUrlsLiveCache = { path, identity, value };
+  return value;
+}
+
 /** Drop the short-TTL read cache so the next readGlobalConfig re-reads from
  *  disk. Same-process writes invalidate automatically (mergeGlobalConfig); this
  *  is for cross-process freshness on demand — e.g. the dashboard process after
@@ -1289,6 +1383,7 @@ export function readGlobalConfig(opts: { fresh?: boolean } = {}): GlobalConfig {
  *  dashboard URL reflects the new value without waiting out the TTL. */
 export function invalidateGlobalConfigCache(): void {
   readCache = null;
+  openApiBaseUrlsLiveCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
   taskRoutingLiveCache = null;
@@ -1607,6 +1702,7 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   // Same-process read-after-write must see the new value immediately
   // (e.g. dashboard PUT /api/settings responds with the resolved config).
   readCache = null;
+  openApiBaseUrlsLiveCache = null;
   vcMeetingAgentLiveCache = null;
   terminalEffortLiveCache = null;
   taskRoutingLiveCache = null;
@@ -1736,6 +1832,31 @@ export function writeScheduleBotGrantConfig(patch: {
   return readGlobalConfig().scheduleDelegation;
 }
 
+// The Dashboard may save this in another process while the daemon awaits a version probe.
+// Read the authoritative document directly: in durable-coordination mode readGlobalConfig
+// intentionally returns the process snapshot, whose watcher may not have applied the save yet.
+// Async file I/O keeps shared-storage reads off the daemon's event loop. The bounded
+// budget lets the hourly monitor release its in-flight guard and retry after a stall.
+export async function readBuiltinCodexUpdateSource(
+  readDocument: typeof readGlobalConfigDocument = readGlobalConfigDocument,
+): Promise<MaintenanceConfig['builtinCodexUpdateSource']> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { config } = await Promise.race([
+      readDocument(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('builtin_codex_update_source_read_timeout'));
+        }, 5_000);
+        timer.unref?.();
+      }),
+    ]);
+    return config.maintenance?.builtinCodexUpdateSource;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Merge only the maintenance sub-config, preserving unknown sibling keys.
  *  Shallow-merges at the task level (autoUpdate / autoRestart): callers send
  *  the full task object, so a present key replaces it wholesale. */
@@ -1767,10 +1888,44 @@ type TaskRoutingConfigWriteResult =
   | { ok: true; value: TaskRoutingGlobalConfig | undefined }
   | { ok: false; reason: string };
 
-function withTaskRoutingConfigLock<T>(fn: () => T): T {
+function withGlobalConfigFileLock<T>(fn: () => T): T {
   const path = globalConfigPath();
   mkdirSync(dirname(path), { recursive: true });
   return withFileLockSync(path, fn);
+}
+
+export type LarkOpenApiBaseUrlWritePatch = Partial<Record<OpenApiBaseUrlBrand, unknown>>;
+
+/**
+ * Strict, locked write of user-owned OpenAPI origins. Empty string/null clears
+ * one brand. Unknown top-level config keys, the other brand, and future fields
+ * inside larkOpenApiBaseUrls all survive the read-modify-write cycle.
+ */
+export function writeGlobalLarkOpenApiBaseUrls(patch: LarkOpenApiBaseUrlWritePatch): LarkOpenApiBaseUrls {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('invalid_larkOpenApiBaseUrls');
+  const normalized = new Map<OpenApiBaseUrlBrand, string | null>();
+  for (const brand of ['feishu', 'lark'] as const) {
+    if (!Object.hasOwn(patch, brand)) continue;
+    const value = patch[brand];
+    if (value === null || value === '') normalized.set(brand, null);
+    else {
+      try { normalized.set(brand, normalizeOpenApiBaseUrl(value)); }
+      catch { throw new Error(`invalid_larkOpenApiBaseUrls_${brand}`); }
+    }
+  }
+  if (normalized.size === 0) throw new Error('invalid_larkOpenApiBaseUrls');
+  withGlobalConfigFileLock(() => {
+    const raw = readRawConfig();
+    const existing = raw.larkOpenApiBaseUrls && typeof raw.larkOpenApiBaseUrls === 'object' && !Array.isArray(raw.larkOpenApiBaseUrls)
+      ? { ...raw.larkOpenApiBaseUrls as Record<string, unknown> }
+      : {};
+    for (const [brand, value] of normalized) {
+      if (value === null) delete existing[brand];
+      else existing[brand] = value;
+    }
+    mergeGlobalConfig({ larkOpenApiBaseUrls: Object.keys(existing).length > 0 ? existing as LarkOpenApiBaseUrls : null });
+  });
+  return readGlobalOpenApiBaseUrls();
 }
 
 function writeGlobalTaskRoutingConfigUnlocked(raw: unknown): TaskRoutingConfigWriteResult {
@@ -1783,7 +1938,7 @@ function writeGlobalTaskRoutingConfigUnlocked(raw: unknown): TaskRoutingConfigWr
 /** Validate and persist global `taskRouting` configuration (null clears the block).
  *  Full writes and PATCHes share the same cross-process config.json lock. */
 export function writeGlobalTaskRoutingConfig(raw: unknown): TaskRoutingConfigWriteResult {
-  return withTaskRoutingConfigLock(() => writeGlobalTaskRoutingConfigUnlocked(raw));
+  return withGlobalConfigFileLock(() => writeGlobalTaskRoutingConfigUnlocked(raw));
 }
 
 /** Apply only explicitly supplied fields to the latest on-disk taskRouting block.
@@ -1794,7 +1949,7 @@ export function patchGlobalTaskRoutingConfig(raw: unknown): TaskRoutingConfigWri
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length === 0) {
     return { ok: false, reason: 'taskRouting patch must be a non-empty object or null' };
   }
-  return withTaskRoutingConfigLock(() => {
+  return withGlobalConfigFileLock(() => {
     const latest = readGlobalTaskRoutingConfigFromRaw(readRawConfig().taskRouting) ?? {};
     return writeGlobalTaskRoutingConfigUnlocked({ ...latest, ...raw as Record<string, unknown> });
   });

@@ -6,8 +6,10 @@
  * renderings go out. The card is display-only (markdown + open_url links) so it
  * can be patched in place whenever a child changes state.
  */
+import { createHash } from 'node:crypto';
 import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 import type { DispatchRegistry } from './dispatch-registry.js';
+import type { SessionTaskFacts, SessionTaskStatus } from './session-task-status.js';
 
 export type TaskTreeNodeState = 'running' | 'waiting' | 'done' | 'failed' | 'dispatched' | 'closed';
 export type TaskTreeNodeKind = 'task' | 'review';
@@ -27,6 +29,9 @@ export interface TaskTreeSessionRow {
   larkAppId?: string;
   rootMessageId?: string;
   status?: string;
+  /** Read-only task facts projected from the already-loaded session row and,
+   *  for this daemon's live children, its in-memory runtime. */
+  taskFacts?: SessionTaskFacts;
 }
 
 export interface TaskTreeNode {
@@ -52,6 +57,26 @@ export interface TaskTree {
 const REPORT_STATUSES = new Set<DispatchReportStatus>(['pending', 'in_progress', 'blocked', 'completed', 'failed']);
 const LINE_MAX = 80;
 const TITLE_MAX = 40;
+/** A single grapheme can contain an unbounded combining-mark sequence. Keep a
+ *  UTF-8 byte ceiling alongside the grapheme ceiling for the card/header/text
+ *  display projection; the stored title remains untouched. */
+const TITLE_MAX_BYTES = 1024;
+export const TASK_TREE_CARD_MAX_BYTES = 30_000;
+/**
+ * The 30 KB Feishu limit is enforced on the serialized REQUEST body. The card
+ * object is sent as the `content` string, so its quotes/backslashes are escaped
+ * a second time when the request body is serialized; the POST envelopes also
+ * carry msg_type / receive-id / thread / uuid fields (~130 bytes measured).
+ * This allowance keeps the pure renderer's estimate on the safe side of that
+ * outer envelope; tests pin the real `turnReplyCardRequestBytes` ruler.
+ */
+const TASK_TREE_CARD_WIRE_ENVELOPE_BYTES = 256;
+export const TASK_TREE_CARD_MAX_EXPANDED_NODES = 15;
+/** Active nodes are never truncated under ordinary loads; this is only the
+ *  emergency cap for a pathological tree with a very large active group. */
+export const TASK_TREE_CARD_MAX_ACTIVE_NODES = 20;
+const TASK_TREE_CARD_RECENT_TERMINAL_NODES = 5;
+export const TASK_TREE_CARD_STALE_MS = 24 * 60 * 60_000;
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 export function isDispatchReportStatus(value: unknown): value is DispatchReportStatus {
@@ -70,7 +95,17 @@ export function reportDisplayLine(content: string): string | undefined {
  *  limit, and a failed update is not retried. */
 export function taskTreeDisplayTitle(title: string, max = TITLE_MAX): string {
   const chars = Array.from(GRAPHEMES.segment(title.replace(/\s+/g, ' ').trim()), part => part.segment);
-  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : chars.join('');
+  const overCount = chars.length > max;
+  const selected = overCount ? chars.slice(0, Math.max(0, max - 1)) : [...chars];
+  let truncated = overCount;
+  let bytes = Buffer.byteLength(selected.join(''), 'utf8');
+  if (truncated || bytes > TITLE_MAX_BYTES) {
+    while (selected.length > 0 && bytes + Buffer.byteLength('…') > TITLE_MAX_BYTES) {
+      bytes -= Buffer.byteLength(selected.pop()!, 'utf8');
+    }
+    truncated = true;
+  }
+  return `${selected.join('')}${truncated ? '…' : ''}`;
 }
 
 /** Record a child's report on its dispatch entry (inside a registry update).
@@ -111,7 +146,12 @@ function currentReport(entry: Record<string, unknown>): DispatchLastReport | und
   return reportIsCurrent(entry, report) ? report : undefined;
 }
 
-function nodeState(entry: Record<string, unknown>, child: TaskTreeSessionRow | undefined): TaskTreeNodeState {
+function nodeState(
+  entry: Record<string, unknown>,
+  child: TaskTreeSessionRow | undefined,
+  now: number,
+  deriveStatus?: (facts: SessionTaskFacts, now: number) => SessionTaskStatus,
+): TaskTreeNodeState {
   // A report is newer evidence than the dispatch receipt: a child whose
   // acceptance timed out may still pick the task up and report.
   const reported = currentReport(entry)?.status;
@@ -127,7 +167,17 @@ function nodeState(entry: Record<string, unknown>, child: TaskTreeSessionRow | u
   if (reported === 'blocked') return 'waiting';
   if (reported === 'in_progress') return 'running';
   if (entry.status === 'failed' || entry.status === 'timed_out') return 'failed';
-  if (child?.status === 'active') return 'running';
+  if (child?.status === 'active') {
+    const derived = deriveStatus?.(child.taskFacts ?? { status: child.status }, now);
+    if (derived?.kind === 'working') return 'running';
+    if (derived?.kind === 'needs_you' || derived?.kind === 'delivered') return 'waiting';
+    // A dormant session's expired interruption intentionally stops being
+    // "needs_you" in the shared derivation. It must not time-travel back to a
+    // blue running state merely because that attention window elapsed.
+    if (child.taskFacts?.status === 'dormant') return 'dispatched';
+    // Live idle/unfinished facts do not retract an active dispatch receipt.
+    return 'running';
+  }
   return entry.status === 'accepted' ? 'running' : 'dispatched';
 }
 
@@ -149,7 +199,16 @@ export function buildDispatchTaskTree(input: {
   /** Bot app ids this machine hosts; a child on any other bot is remote. */
   localAppIds: ReadonlySet<string>;
   threadIds?: Readonly<Record<string, string>>;
+  /** Optional clock override shared with SessionTaskFacts derivation. */
+  now?: number;
+  /** Optional status derivation injected by the caller. Injection keeps this
+   *  pure builder from importing session-task-status (and its
+   *  pre-start-diagnostic dependency), which would pull both into the
+   *  sandbox-network runtime closure. The card service passes
+   *  `deriveSessionTaskStatus`. */
+  deriveStatus?: (facts: SessionTaskFacts, now: number) => SessionTaskStatus;
 }): TaskTree {
+  const now = input.now ?? Date.now();
   const byRoot = new Map<string, TaskTreeSessionRow[]>();
   for (const session of input.sessions) {
     if (!session.rootMessageId) continue;
@@ -176,7 +235,7 @@ export function buildDispatchTaskTree(input: {
       dispatchRoot,
       title: str(entry.title) ?? '子任务',
       kind: entry.kind === 'review' ? 'review' : 'task',
-      state: nodeState(entry, child),
+      state: nodeState(entry, child, now, input.deriveStatus),
       otherMachine,
       ...(report?.line ?? acceptanceLine(entry) ? { lastLine: report?.line ?? acceptanceLine(entry) } : {}),
       ...(str(report?.at) ?? str(entry.updatedAt) ? { updatedAt: str(report?.at) ?? str(entry.updatedAt) } : {}),
@@ -192,6 +251,13 @@ export function buildDispatchTaskTree(input: {
     ...(input.requirement && (input.requirement.id || input.requirement.url) ? { requirement: input.requirement } : {}),
     nodes: nodes.map(({ createdAt: _createdAt, ...node }) => node),
   };
+}
+
+/** Stable content identity for card updates. Unlike the rendered card, this
+ *  never includes the wall-clock refresh time. Persisted node timestamps remain
+ *  part of the tree because their visible footer is meaningful content. */
+export function dispatchTaskTreeDigest(tree: TaskTree): string {
+  return createHash('sha256').update(JSON.stringify(tree)).digest('hex');
 }
 
 const STATE_LABEL: Record<TaskTreeNodeState, string> = {
@@ -249,14 +315,20 @@ function timeLabel(iso: string | undefined, timeZone: string): string | undefine
   }).format(new Date(ms));
 }
 
-function nodeMarkdown(node: TaskTreeNode, brand: Brand, timeZone: string): string {
+function nodeMarkdown(node: TaskTreeNode, brand: Brand, timeZone: string, nowMs: number): string {
   const tag = node.kind === 'review' ? '［审查］' : '';
   const remote = node.otherMachine ? '（另一台机器，状态取自派发记录）' : '';
   const lines = [`**${tag}${escapeMd(taskTreeDisplayTitle(node.title) || '子任务')}**　${STATE_LABEL[node.state]}${remote}`];
-  if (node.lastLine) lines.push(`<font color='grey'>${escapeMd(node.lastLine)}</font>`);
+  if (node.lastLine) {
+    const lastLine = reportDisplayLine(node.lastLine);
+    if (lastLine) lines.push(`<font color='grey'>${escapeMd(lastLine)}</font>`);
+  }
+  const updatedMs = Date.parse(node.updatedAt ?? '');
+  const stale = node.state !== 'done' && node.state !== 'closed'
+    && Number.isFinite(updatedMs) && nowMs - updatedMs > TASK_TREE_CARD_STALE_MS;
   const when = timeLabel(node.updatedAt, timeZone);
   const link = node.targetChatId && node.threadId ? `[打开话题](${threadAppLink(node.targetChatId, node.threadId, brand)})` : '';
-  const footer = [when ? `更新于 ${when}` : '', link].filter(Boolean).join('　');
+  const footer = [when ? `更新于 ${when}${stale ? ' · 久未更新' : ''}` : '', link].filter(Boolean).join('　');
   if (footer) lines.push(footer);
   return lines.join('\n');
 }
@@ -268,32 +340,73 @@ export function renderDispatchTaskTreeCard(tree: TaskTree, opts: {
 } = {}): Record<string, unknown> {
   const brand = opts.brand ?? 'feishu';
   const timeZone = opts.timeZone ?? 'Asia/Shanghai';
-  const elements: Array<Record<string, unknown>> = [];
-  const head: string[] = [summary(tree)];
-  const req = tree.requirement;
-  const reqUrl = safeRequirementUrl(req?.url);
-  if (reqUrl) head.push(`需求：[${escapeMd(req?.id ?? '查看需求')}](${reqUrl})`);
-  else if (req?.id) head.push(`需求：${escapeMd(req.id)}`);
-  elements.push({ tag: 'markdown', content: head.join('\n') });
-  if (tree.nodes.length === 0) {
-    elements.push({ tag: 'markdown', content: '还没有派出的子任务。' });
-  }
-  tree.nodes.forEach((node, i) => {
-    elements.push({ tag: 'hr' });
-    elements.push({ tag: 'markdown', content: nodeMarkdown(node, brand, timeZone), element_id: `node_${i}` });
-  });
-  const refreshed = timeLabel((opts.now ?? new Date()).toISOString(), timeZone);
-  elements.push({ tag: 'markdown', content: `<font color='grey'>任务树 · 刷新于 ${refreshed}</font>`, text_size: 'notation' });
-  return {
-    schema: '2.0',
-    config: { update_multi: true, width_mode: 'fill' },
-    header: {
-      title: { tag: 'plain_text', content: taskTreeDisplayTitle(tree.title) || '编排任务' },
-      subtitle: { tag: 'plain_text', content: '任务树' },
-      template: headerTemplate(tree),
-    },
-    body: { elements },
+  const nowMs = (opts.now ?? new Date()).getTime();
+  const refreshed = timeLabel(new Date(nowMs).toISOString(), timeZone);
+  // buildDispatchTaskTree has already sorted by createdAt. Stable partitioning
+  // keeps that order inside the active and terminal groups without changing
+  // the complete tree or its text rendering.
+  const active = tree.nodes.filter(node => node.state !== 'done' && node.state !== 'closed');
+  const terminal = tree.nodes.filter(node => node.state === 'done' || node.state === 'closed');
+  const folded = tree.nodes.length > TASK_TREE_CARD_MAX_EXPANDED_NODES;
+  const visible = folded
+    ? [...active.slice(0, TASK_TREE_CARD_MAX_ACTIVE_NODES), ...terminal.slice(-TASK_TREE_CARD_RECENT_TERMINAL_NODES)]
+    : [...active, ...terminal];
+
+  const assemble = (nodes: TaskTreeNode[], includeRequirement: boolean): Record<string, unknown> => {
+    const elements: Array<Record<string, unknown>> = [];
+    const head: string[] = [summary(tree)];
+    const req = includeRequirement ? tree.requirement : undefined;
+    const reqUrl = safeRequirementUrl(req?.url);
+    if (reqUrl) head.push(`需求：[${escapeMd(req?.id ?? '查看需求')}](${reqUrl})`);
+    else if (req?.id) head.push(`需求：${escapeMd(req.id)}`);
+    elements.push({ tag: 'markdown', content: head.join('\n') });
+    if (tree.nodes.length === 0) {
+      elements.push({ tag: 'markdown', content: '还没有派出的子任务。' });
+    }
+    nodes.forEach((node, i) => {
+      elements.push({ tag: 'hr' });
+      elements.push({ tag: 'markdown', content: nodeMarkdown(node, brand, timeZone, nowMs), element_id: `node_${i}` });
+    });
+    const foldedCount = tree.nodes.length - nodes.length;
+    if (foldedCount > 0) {
+      elements.push({
+        tag: 'markdown',
+        content: `<font color='grey'>其余 ${foldedCount} 项已折叠；运行 \`botmux dispatch tree\` 查看完整列表。</font>`,
+      });
+    }
+    elements.push({ tag: 'markdown', content: `<font color='grey'>任务树 · 刷新于 ${refreshed}</font>`, text_size: 'notation' });
+    return {
+      schema: '2.0',
+      config: { update_multi: true, width_mode: 'fill' },
+      header: {
+        title: { tag: 'plain_text', content: taskTreeDisplayTitle(tree.title) || '编排任务' },
+        subtitle: { tag: 'plain_text', content: '任务树' },
+        template: headerTemplate(tree),
+      },
+      body: { elements },
+    };
   };
+
+  // Size the real delivery wire, not the inner card object: the PATCH body is
+  // `{ content: JSON.stringify(card) }` (double escaping), and POST replies add
+  // the message envelope. Measuring only JSON.stringify(card) let quote- and
+  // combining-dense cards pass the cap while their request body exceeded 30 KB.
+  const wireBytes = (card: Record<string, unknown>): number =>
+    Buffer.byteLength(JSON.stringify({ content: JSON.stringify(card) }), 'utf8')
+    + TASK_TREE_CARD_WIRE_ENVELOPE_BYTES;
+  const fits = (card: Record<string, unknown>) => wireBytes(card) <= TASK_TREE_CARD_MAX_BYTES;
+  let card = assemble(visible, true);
+  // Drop terminal entries first (they are at the end), then newest active
+  // entries, until the actual serialized request is safe. This is a second
+  // guard behind the node cap for unusually wide Unicode, links, or imported data.
+  while (!fits(card) && visible.length > 0) {
+    visible.pop();
+    card = assemble(visible, true);
+  }
+  // A huge requirement URL/id must not defeat the guard after all nodes have
+  // already folded. The capped header, fixed summary and footer fit safely.
+  if (!fits(card)) card = assemble([], false);
+  return card;
 }
 
 export function renderDispatchTaskTreeText(tree: TaskTree): string {

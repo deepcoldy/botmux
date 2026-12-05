@@ -79,6 +79,7 @@ describe('Antigravity worker background task turn authority (default send mode)'
     const cliPidFile = join(root, 'fake-cli.pid');
     const finishGate = join(root, 'finish-bg-task');
     const mixedFinishGate = join(root, 'finish-mixed-bg-task');
+    const preemptedTimerFinishGate = join(root, 'finish-preempted-timer-task');
     cliPidFiles.add(cliPidFile);
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(transcriptDir, { recursive: true });
@@ -97,10 +98,17 @@ if (logIdx >= 0) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   fs.appendFileSync(logFile, 'I1124 03:14:51.000001 100 server.go:1] Streaming conversation ${nativeId}\\n');
 }
-const historyPath = ${JSON.stringify(historyPath)};
-const transcriptPath = ${JSON.stringify(transcriptPath)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const resolvedHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const historyPath = path.join(resolvedHome, 'history.jsonl');
+const transcriptDir = path.join(resolvedHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+fs.mkdirSync(transcriptDir, { recursive: true });
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const finishGate = ${JSON.stringify(finishGate)};
 const mixedFinishGate = ${JSON.stringify(mixedFinishGate)};
+const preemptedTimerFinishGate = ${JSON.stringify(preemptedTimerFinishGate)};
 const nativeId = ${JSON.stringify(nativeId)};
 const taskId = nativeId + '/task-178';
 const extraTurns = {
@@ -154,6 +162,18 @@ const extraTurns = {
       { step_index: 87, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '并行多工具批处理中的后台任务仍在运行。' },
     ],
   },
+  TIMER_FIRED_FIRST_TURN_MARKER: {
+    body: '定时器先到期，真实后台命令仍在运行。',
+    records: [
+      { step_index: 280, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nTIMER_FIRED_FIRST_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 281, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'bun run build:all' } }] },
+      { step_index: 282, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Created At: 2026-11-24T03:20:01Z\\nTool is running as a background task with task id: ' + nativeId + '/task-282\\nTask Description: bun run build:all\\n' },
+      { step_index: 283, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { DurationSeconds: 20, Prompt: 'Check build', TimerCondition: 'any' } }] },
+      { step_index: 284, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Created At: 2026-11-24T03:20:02Z\\nTool is running as a background task with task id: ' + nativeId + '/task-284\\nTask Description: Timer: 20s, Prompt: Check build\\n' },
+      { step_index: 285, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-24T03:20:22Z sender=' + nativeId + '/task-284 priority=MESSAGE_PRIORITY_HIGH content=Check build\\n</SYSTEM_MESSAGE>' },
+      { step_index: 286, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '定时器先到期，真实后台命令仍在运行。' },
+    ],
+  },
 };
 const handledExtraTurns = new Set();
 process.stdin.setRawMode?.(true);
@@ -161,6 +181,7 @@ const drawIdle = (body) => process.stdout.write('\\x1b[2J\\x1b[H' + body + '\\r\
 setTimeout(() => drawIdle('Antigravity ready'), 100);
 let handled = false;
 let mixedHandled = false;
+let preemptedTimerHandled = false;
 let buf = '';
 process.stdin.on('data', chunk => {
   buf += chunk.toString();
@@ -216,6 +237,32 @@ process.stdin.on('data', chunk => {
       drawIdle('普通任务已完成，常驻任务继续运行。');
     };
     pollMixedFinish();
+  }
+  if (!preemptedTimerHandled && buf.includes('PREEMPTED_ANY_TIMER_TURN_MARKER')) {
+    preemptedTimerHandled = true;
+    fs.appendFileSync(historyPath, JSON.stringify({
+      display: 'PREEMPTED_ANY_TIMER_TURN_MARKER', workspace: ${JSON.stringify(dataDir)}, timestamp: Date.now(),
+    }) + '\\n');
+    const cmdTaskId = nativeId + '/task-184';
+    const timerTaskId = nativeId + '/task-196';
+    fs.appendFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 182, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nPREEMPTED_ANY_TIMER_TURN_MARKER\\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 183, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'bun run build' } }] }),
+      JSON.stringify({ step_index: 184, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Created At: 2026-11-24T03:18:01Z\\nTool is running as a background task with task id: ' + cmdTaskId + '\\nTask Description: bun run build\\n' }),
+      JSON.stringify({ step_index: 195, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { DurationSeconds: '20', Prompt: '"Check build"', TimerCondition: '"any"' } }] }),
+      JSON.stringify({ step_index: 196, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Created At: 2026-11-24T03:18:02Z\\nTool is running as a background task with task id: ' + timerTaskId + '\\nTask Description: Timer: 20s, Prompt: Check build\\n' }),
+      JSON.stringify({ step_index: 197, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待构建任务与一次性定时器。' }),
+    ].join('\\n') + '\\n');
+    drawIdle('等待构建任务与一次性定时器。');
+    const pollPreemptedTimerFinish = () => {
+      if (!fs.existsSync(preemptedTimerFinishGate)) { setTimeout(pollPreemptedTimerFinish, 30); return; }
+      fs.appendFileSync(transcriptPath, [
+        JSON.stringify({ step_index: 198, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-24T03:18:10Z sender=' + cmdTaskId + ' priority=MESSAGE_PRIORITY_HIGH content=Task id "' + cmdTaskId + '" finished with result: code 0\\n</SYSTEM_MESSAGE>' }),
+        JSON.stringify({ step_index: 199, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '后台构建已完成，定时器已静默取消。' }),
+      ].join('\\n') + '\\n');
+      drawIdle('后台构建已完成，定时器已静默取消。');
+    };
+    pollPreemptedTimerFinish();
   }
   for (const [marker, scenario] of Object.entries(extraTurns)) {
     if (handledExtraTurns.has(marker) || !buf.includes(marker)) continue;
@@ -374,6 +421,48 @@ setInterval(() => {}, 1_000);
       logs,
     );
 
+    // A live turn with run_command + schedule(TimerCondition="any"): once the
+    // real command completes before the timer expires, agy silently cancels the
+    // timer with no cancel record; the worker must release working state and
+    // deliver the provisionalFinal fallback reply.
+    const preemptedTurnId = 'om_bg_turn_preempted_any_timer';
+    const preemptedMessageStartIndex = messages.length;
+    const preemptedLogStart = logs.join('').length;
+    child.send({
+      type: 'message',
+      content: 'PREEMPTED_ANY_TIMER_TURN_MARKER',
+      turnId: preemptedTurnId,
+      caller: {
+        requestUserOpenId: 'ou_tester',
+        requestLarkAppId: 'app_test',
+        senderType: 'user',
+      },
+    } satisfies DaemonToWorker);
+
+    await waitFor(
+      () => logs.join('').slice(preemptedLogStart).includes('Idle prompt while Antigravity background task(s)/subagent(s) pending')
+        && messages.slice(preemptedMessageStartIndex).some(m => m.type === 'managed_turn_origin' && m.turnId === preemptedTurnId),
+      logs,
+    );
+    expect(logs.join('').slice(preemptedLogStart)).not.toContain(`Released active turn authority ${preemptedTurnId.slice(0, 12)}`);
+    const preemptedRunningMsgs = messages.slice(preemptedMessageStartIndex);
+    const preemptedOriginIdx = preemptedRunningMsgs.findIndex(m => m.type === 'managed_turn_origin' && m.turnId === preemptedTurnId);
+    expect(preemptedOriginIdx).toBeGreaterThanOrEqual(0);
+    expect(preemptedRunningMsgs.slice(preemptedOriginIdx + 1).filter(m => m.type === 'screen_update' && m.status === 'idle')).toEqual([]);
+
+    writeFileSync(preemptedTimerFinishGate, 'done');
+    await waitFor(
+      () => logs.join('').slice(preemptedLogStart).includes(`Released active turn authority ${preemptedTurnId.slice(0, 12)} (turn_terminal)`),
+      logs,
+    );
+    await waitFor(
+      () => messages.slice(preemptedMessageStartIndex).some(m => m.type === 'screen_update' && m.status === 'idle')
+        && messages.slice(preemptedMessageStartIndex).some(m => m.type === 'final_output' && m.turnId === preemptedTurnId),
+      logs,
+    );
+    expect(messages.slice(preemptedMessageStartIndex).filter(m => m.type === 'final_output' && m.turnId === preemptedTurnId))
+      .toMatchObject([{ content: '后台构建已完成，定时器已静默取消。' }]);
+
     const assertTurnHeld = async (turnId: string, marker: string) => {
       const messageStart = messages.length;
       const logStart = logs.join('').length;
@@ -404,6 +493,7 @@ setInterval(() => {}, 1_000);
     await assertTurnHeld('om_bg_turn_late_daemon', 'LATE_DAEMON_TURN_MARKER');
     await assertTurnHeld('om_bg_turn_anon_daemon', 'ANON_DAEMON_TURN_MARKER');
     await assertTurnHeld('om_bg_turn_multi_tool_batch', 'MULTI_TOOL_BATCH_TURN_MARKER');
+    await assertTurnHeld('om_bg_turn_timer_fired_first', 'TIMER_FIRED_FIRST_TURN_MARKER');
   }, 90_000);
 
   it('holds authority and working status for a send_message-reused subagent shown in the live footer, and settles when the subagent exits silently', async () => {
@@ -436,8 +526,14 @@ if (logIdx >= 0) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   fs.appendFileSync(logFile, 'I1126 18:40:28.000001 100 server.go:1] Streaming conversation ${nativeId}\\n');
 }
-const historyPath = ${JSON.stringify(historyPath)};
-const transcriptPath = ${JSON.stringify(transcriptPath)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const resolvedHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const historyPath = path.join(resolvedHome, 'history.jsonl');
+const transcriptDir = path.join(resolvedHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+fs.mkdirSync(transcriptDir, { recursive: true });
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const subagentDoneGate = ${JSON.stringify(subagentDoneGate)};
 process.stdin.setRawMode?.(true);
 const drawIdle = (body) => process.stdout.write(

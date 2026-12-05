@@ -18,7 +18,7 @@ import { getBotClient, getBot } from '../../bot-registry.js';
 import { resolveUserToken } from '../../utils/user-token.js';
 import { logger } from '../../utils/logger.js';
 import { UserTokenMissingError, assertLarkTransport } from './client.js';
-import { type Brand, larkHosts, normalizeBrand } from './lark-hosts.js';
+import { type Brand, larkHosts, normalizeBrand } from './lark-runtime-hosts.js';
 import { LARK_CODE_USER_SCOPE_MISSING, structuredLarkCode } from './lark-errors.js';
 import { getDocSubscription, type CommentTriggerMode } from '../../services/doc-subs-store.js';
 import { compareReplyIds } from '../../core/doc-comment-poller.js';
@@ -468,7 +468,7 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
   const actingUserOpenId = opts.userOpenId
     ?? subscriptionOwnerOpenId(larkAppId, opts.fileTokenForIdentity);
   const resolveActingUserToken = () =>
-    resolveUserToken(bot.config.larkAppId, bot.config.larkAppSecret, brand, actingUserOpenId);
+    resolveUserToken(bot.config.larkAppId, bot.config.larkAppSecret, brand, actingUserOpenId, undefined, bot.config.openApiBaseUrl);
 
   // tenant（应用身份）：走 SDK client.request（带 token/缓存/GET 空 body 守卫）。
   const markRejectedResponse = async (res: any): Promise<any> => {
@@ -531,7 +531,7 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
     await opts.beforeProviderEffect?.();
     await opts.providerRequestStarted?.();
     try {
-      return await markRejectedResponse(await fetchWithUserToken(brand, userToken, opts));
+      return await markRejectedResponse(await fetchWithUserToken(brand, userToken, opts, bot.config.openApiBaseUrl));
     } catch (error) {
       if (error instanceof UserTokenMissingError
         || error instanceof UserTokenForbiddenError
@@ -593,7 +593,7 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
     try {
       await opts.beforeProviderEffect?.();
       await opts.providerRequestStarted?.();
-      const userResult = await markRejectedResponse(await fetchWithUserToken(brand, userToken, opts));
+      const userResult = await markRejectedResponse(await fetchWithUserToken(brand, userToken, opts, bot.config.openApiBaseUrl));
       if (
         opts.classifySubscriptionPermission
         && userResult?.code === DOC_SUBSCRIPTION_PERMISSION_CODE
@@ -667,8 +667,8 @@ class DocProviderRejectedError extends Error {
 /** 仅供测试：直接驱动身份选择逻辑，验证互斥约束等不经由具体端点的行为。 */
 export const __testOnly_driveApiCall = driveApiCall;
 
-async function fetchWithUserToken(brand: Brand, userToken: string, opts: DriveCallOpts): Promise<any> {
-  const url = `${larkHosts(brand).openApi}${opts.path}${buildQuery(opts.params)}`;
+async function fetchWithUserToken(brand: Brand, userToken: string, opts: DriveCallOpts, openApiBaseUrl?: string): Promise<any> {
+  const url = `${larkHosts(brand, openApiBaseUrl).openApi}${opts.path}${buildQuery(opts.params)}`;
   const res = await fetch(url, {
     method: opts.method,
     headers: {

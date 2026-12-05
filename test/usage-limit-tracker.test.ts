@@ -479,3 +479,43 @@ describe('usage-limit tracker — bridgeTurnOutcome 按终态而非 fallbackKind
     expect(bridgeTurnOutcome(turn)).toBe('failed');
   });
 });
+
+describe('structured limit replay stops (#4501)', () => {
+  const transient = (retryAtMs: number) => ({
+    limited: true as const, kind: 'rate' as const, retryAtMs, retryLabel: '5-10 min', retryReady: false,
+  });
+
+  it('stops re-emitting a 5-10 min cooldown once its own deadline passes', () => {
+    let nowMs = 1_000_000;
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true, now: () => nowMs });
+    tracker.beginTurn('');
+    tracker.noteStructuredLimit(transient(nowMs + 300_000));
+    expect(tracker.classify('', 'idle').status).toBe('limited');
+    nowMs += 299_999;
+    expect(tracker.classify('', 'working').usageLimit).toBeDefined();
+    nowMs += 1;
+    expect(tracker.classify('', 'idle')).toEqual({ status: 'idle' });
+    expect(tracker.classify('', 'working')).toEqual({ status: 'working' });
+  });
+
+  it('keeps re-emitting a clock-reset limit until the turn settles', () => {
+    let nowMs = 1_000_000;
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true, now: () => nowMs });
+    tracker.beginTurn('');
+    tracker.noteStructuredLimit({ ...transient(nowMs - 60_000), retryLabel: '10:00 PM', retryReady: true });
+    nowMs += 3_600_000;
+    expect(tracker.classify('', 'idle').status).toBe('limited');
+    tracker.noteTurnSettled();
+    expect(tracker.classify('', 'idle')).toEqual({ status: 'idle' });
+  });
+
+  it('noteTurnSettled drops the replay; a fresh limit later is still reported', () => {
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+    tracker.beginTurn('');
+    tracker.noteStructuredLimit(transient(Date.now() + 300_000));
+    tracker.noteTurnSettled();
+    expect(tracker.classify('', 'idle')).toEqual({ status: 'idle' });
+    tracker.noteStructuredLimit(transient(Date.now() + 300_000));
+    expect(tracker.classify('', 'idle').status).toBe('limited');
+  });
+});

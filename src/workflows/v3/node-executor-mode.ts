@@ -506,7 +506,7 @@ export async function resolveV3HandoffIdentity(
   binding: RunChatBinding,
   policy: V3HandoffIdentityPolicy,
   /** The authorizing turn was opened by a human message (`om_…` / `join_…`). */
-  turn: { humanTurn: boolean },
+  turn: { humanTurn: boolean; scheduledOwnerOpenId?: string },
   plan: { targets: readonly V3NodeExecutorTarget[]; nameOf: (larkAppId: string) => string },
 ): Promise<V3HandoffIdentityResolution> {
   const unavailable = (reason: V3HandoffIdentityUnavailableReason): V3HandoffIdentityResolution => {
@@ -518,7 +518,9 @@ export async function resolveV3HandoffIdentity(
         + '调用需要个人授权的工具时，会提示授权',
     };
   };
-  if (!turn.humanTurn) return unavailable('not_human_turn');
+  if (!turn.humanTurn && (!turn.scheduledOwnerOpenId || turn.scheduledOwnerOpenId !== binding.ownerOpenId)) {
+    return unavailable('not_human_turn');
+  }
   if (!binding.ownerOpenId) return unavailable('no_initiator');
   let lookup: V3InitiatorUnionLookup;
   try {
@@ -571,6 +573,8 @@ export async function resolveV3NodeExecutor(input: {
   targetsFor: (binding: RunChatBinding) => V3NodeExecutorTarget[];
   /** See {@link resolveV3HandoffIdentity}; absent = not proven human. */
   humanTurn?: boolean;
+  /** Authenticated task owner, supplied only under the scheduled gate opt-in. */
+  scheduledOwnerOpenId?: string;
 }): Promise<V3NodeExecutorResolution> {
   const decision = decideV3NodeExecutor({
     switchMode: input.policy.switchMode,
@@ -609,7 +613,8 @@ export async function resolveV3NodeExecutor(input: {
   const summary = formatV3BotExecutorPlan(targets, binding.larkAppId, input.policy.nameOf);
   if (!input.policy.handoffIdentity) return { kind: 'bot', targets, summary };
   const identity = await resolveV3HandoffIdentity(binding, input.policy.handoffIdentity,
-    { humanTurn: input.humanTurn === true }, { targets, nameOf: input.policy.nameOf });
+    { humanTurn: input.humanTurn === true, ...(input.scheduledOwnerOpenId ? { scheduledOwnerOpenId: input.scheduledOwnerOpenId } : {}) },
+    { targets, nameOf: input.policy.nameOf });
   return {
     kind: 'bot',
     targets,

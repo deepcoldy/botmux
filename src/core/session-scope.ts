@@ -1,6 +1,7 @@
-import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import type { WorkerConfig } from '../global-config.js';
+import { redactChildEnv } from '../utils/child-env.js';
 
 export interface SessionScopeCapabilities {
   cleanupSupported: boolean;
@@ -173,7 +174,7 @@ function defaultRun(
     encoding: 'utf8',
     timeout: 5_000,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, ...userSystemdBusEnv() },
+    env: { ...redactChildEnv(process.env), ...userSystemdBusEnv() },
   });
 }
 
@@ -396,13 +397,25 @@ function scopeSupervisorUnit(pid: string | number, read: (path: string) => strin
 export function sessionScopePayloadPid(panePid: number, options: {
   platform?: NodeJS.Platform;
   readFile?: (path: string) => string;
+  readProcEntries?: () => string[];
 } = {}): number {
   if ((options.platform ?? process.platform) !== 'linux') return panePid;
   const read = options.readFile ?? (path => readFileSync(path, 'utf8'));
   if (!scopeSupervisorUnit(panePid, read)) return panePid;
   try {
-    const children = read(`/proc/${panePid}/task/${panePid}/children`).trim().split(/\s+/)
-      .filter(child => !(/^[1-9]\d*$/.test(child) && isZombieProcess(Number(child), read)));
+    let children: string[];
+    try {
+      children = read(`/proc/${panePid}/task/${panePid}/children`).trim().split(/\s+/);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return panePid;
+      // Some kernels omit the task children file. Use the same direct parent
+      // relationship from proc stat after identifying our exact supervisor.
+      const entries = options.readProcEntries?.() ?? readdirSync('/proc');
+      const parent = String(panePid);
+      children = entries.filter(pid => /^[1-9]\d*$/.test(pid)
+        && processStatFieldsForParent(pid, read)?.[1] === parent);
+    }
+    children = children.filter(child => !(/^[1-9]\d*$/.test(child) && isZombieProcess(Number(child), read)));
     if (children.length !== 1 || !/^[1-9]\d*$/.test(children[0])) return panePid;
     const child = Number(children[0]);
     return Number.isSafeInteger(child) && child > 1 && child !== panePid ? child : panePid;
@@ -510,6 +523,25 @@ function processStatFields(pid: string, readFile: (path: string) => string): str
     return stat.slice(stat.lastIndexOf(')') + 2).split(' ');
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Stat fields for the missing-children fallback's parent scan. ENOENT means
+ * the process exited between the /proc listing and this read: answer
+ * `undefined` so the candidate is skipped. Any other read error (EACCES,
+ * EIO, …) is propagated: parentage of that candidate cannot be established,
+ * and the caller's outer guard fails closed by retaining the supervisor pid
+ * instead of silently dropping a possible direct child and relaxing the
+ * input protection.
+ */
+function processStatFieldsForParent(pid: string, readFile: (path: string) => string): string[] | undefined {
+  try {
+    const stat = readFile(`/proc/${pid}/stat`);
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
 }
 

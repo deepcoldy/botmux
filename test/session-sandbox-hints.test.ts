@@ -7,6 +7,7 @@
  *   - 零注入：不支持的具体原因（supportsZeroPromptInjection 只是它的薄包装）
  */
 import { describe, expect, it, vi } from 'vitest';
+import { supportsPrivateGuidance } from '../src/utils/duty-turn.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 const botConfigs = new Map<string, Record<string, unknown>>();
@@ -84,6 +85,22 @@ function persistedSession(sandbox: unknown, appId = 'app_drift'): any {
     ...(sandbox === undefined ? {} : { sandbox }),
   };
 }
+
+describe('dashboard private guidance capability', () => {
+  it.each([
+    [{ cliId: 'pi', sandbox: 'scratch' }, false],
+    [{ cliId: 'grok', sandbox: 'off' }, true],
+    [{ cliId: 'traex', backendType: 'remote-runner' }, false],
+    [{ cliId: 'codex-app', adoptedFrom: { originalSessionId: 'foreign' } }, false],
+  ])('uses the daemon capability for %j (eligible: %s)', (overrides, allowed) => {
+    botConfigs.set('app_guidance', {});
+    const row = composeRowFromPersistedActive({
+      ...persistedSession('off', 'app_guidance'), ...overrides,
+    }, { includeTokenUsage: false });
+    expect(row.privateGuidanceAllowed).toBe(allowed);
+    expect(supportsPrivateGuidance(row)).toBe(allowed);
+  });
+});
 
 describe('dashboard session rows — sandboxDrift', () => {
   it.each([

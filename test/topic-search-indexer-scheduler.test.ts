@@ -7,7 +7,8 @@ function fixture(sync = vi.fn<IndexerSchedulerOptions['sync']>().mockResolvedVal
   const changes = new Map<string,(name?: string) => void>();
   const failures = new Map<string,() => void>();
   const closed = new Set<string>();
-  const available = new Set(['','queues','turn-sends','group-context','output-delivery-journals']);
+  const watchCalls: string[] = [];
+  const available = new Set(['','queues','turn-sends','group-context','output-delivery-journals','session-stores']);
   const errors = vi.fn();
   const parent = { pid: 42 };
   const parentLost = vi.fn();
@@ -15,11 +16,17 @@ function fixture(sync = vi.fn<IndexerSchedulerOptions['sync']>().mockResolvedVal
     clock: { setTimeout: (callback,delay) => setTimeout(callback,delay),clearTimeout: timer => clearTimeout(timer) },
     watch(path,changed,failed) {
       if (!available.has(path)) return undefined;
+      watchCalls.push(path);
       changes.set(path,changed); failures.set(path,failed);
-      return { close: () => { closed.add(path); } };
+      return { close: () => { closed.add(path); changes.delete(path); failures.delete(path); } };
+    },
+    listDirectories(path) {
+      if (path !== 'session-stores') return [];
+      const prefix = 'session-stores/';
+      return [...available].filter(directory => directory.startsWith(prefix)).map(directory => directory.slice(prefix.length));
     },sync,onError: errors,parentPid: 42,readParentPid: () => parent.pid,onParentLost: parentLost,
   });
-  return { scheduler,sync,changes,failures,closed,available,errors,parent,parentLost };
+  return { scheduler,sync,changes,failures,closed,watchCalls,available,errors,parent,parentLost };
 }
 
 describe('topic indexer scheduling', () => {
@@ -90,6 +97,46 @@ describe('topic indexer scheduling', () => {
     expect(sync).toHaveBeenCalledTimes(2);
     await f.scheduler.stop();
   });
+  it('closes a deleted app store watch and reattaches when the same directory is recreated', async () => {
+    const f = fixture();
+    const directory = 'session-stores/app_removed';
+    f.available.add(directory);
+    f.scheduler.start(); await vi.advanceTimersByTimeAsync(0);
+    expect(f.changes.has(directory)).toBe(true);
+
+    f.available.delete(directory);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.closed.has(directory)).toBe(true);
+    expect(f.changes.has(directory)).toBe(false);
+
+    f.closed.delete(directory);
+    f.available.add(directory);
+    f.changes.get('session-stores')?.('app_removed');
+    expect(f.changes.has(directory)).toBe(true);
+    expect(f.closed.has(directory)).toBe(false);
+    await f.scheduler.stop();
+  });
+  it('rebinds an app store watch when deletion and same-name recreation arrive together', async () => {
+    const f = fixture();
+    const directory = 'session-stores/app_same';
+    f.available.add(directory);
+    f.scheduler.start(); await vi.advanceTimersByTimeAsync(0);
+    const oldCallback = f.changes.get(directory);
+    expect(oldCallback).toBeDefined();
+
+    f.available.delete(directory);
+    f.available.add(directory);
+    f.changes.get('session-stores')?.('app_same');
+    expect(f.closed.has(directory)).toBe(true);
+    expect(f.watchCalls.filter(path => path === directory)).toHaveLength(2);
+    expect(f.changes.get(directory)).not.toBe(oldCallback);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    f.changes.get(directory)?.('sessions.db');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.sync.mock.calls.at(-1)?.[0].paths).toEqual([`${directory}/sessions.db`]);
+    await f.scheduler.stop();
+  });
   it('stops watches and timers, asks the current page to stop, and starts no more work after shutdown', async () => {
     let release: (() => void) | undefined;
     const sync = vi.fn<IndexerSchedulerOptions['sync']>().mockImplementation(() => new Promise<void>(resolve => { release = resolve; }));
@@ -98,7 +145,7 @@ describe('topic indexer scheduling', () => {
     const stopped = f.scheduler.stop(); expect(current.shouldStop()).toBe(true);
     f.changes.get('queues')?.('om_late.jsonl'); release?.(); await stopped;
     await vi.advanceTimersByTimeAsync(120_000);
-    expect(sync).toHaveBeenCalledTimes(1); expect(f.closed.size).toBe(5);
+    expect(sync).toHaveBeenCalledTimes(1); expect(f.closed).toEqual(f.available);
     expect(vi.getTimerCount()).toBe(0);
   });
 });
