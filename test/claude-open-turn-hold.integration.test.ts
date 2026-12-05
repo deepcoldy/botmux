@@ -419,6 +419,66 @@ describe('Claude Code open-turn hold, authority retention, and Scenario 3 recove
     expect(w.logs.join('')).not.toContain('local-typed');
   }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 60_000);
 
+  it('keeps the same managed origin while a split assistant response runs a tool with a terminal stop reason', async () => {
+    const finalAnswer = 'The check finished.';
+    const toolMessage = { id: 'm1', role: 'assistant', model: 'proxy-model', stop_reason: 'prohibited_content' };
+    const w = await startScriptedWorker({
+      script: [
+        { delayMs: 50, row: { type: 'api-request', id: 'req_tool', querySource: 'repl_main_thread' } },
+        {
+          delayMs: 100,
+          row: {
+            type: 'assistant', uuid: 'a_think', parentUuid: 'u1',
+            message: { ...toolMessage, content: [{ type: 'thinking', thinking: 'Run a foreground check.' }] },
+          },
+        },
+        {
+          delayMs: 700,
+          row: {
+            type: 'assistant', uuid: 'a_tool', parentUuid: 'a_think',
+            message: { ...toolMessage, content: [{ type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'pwd' } }] },
+          },
+        },
+        // Leave the foreground tool running past the marker safety window.
+        {
+          delayMs: 8_000,
+          row: {
+            type: 'user', uuid: 'u_result', parentUuid: 'a_tool',
+            message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' }] },
+          },
+        },
+        {
+          delayMs: 8_200,
+          rows: [
+            {
+              type: 'assistant', uuid: 'a_final', parentUuid: 'u_result',
+              message: { id: 'm2', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: finalAnswer }] },
+            },
+            { type: 'system', subtype: 'turn_duration', uuid: 'd1', parentUuid: 'a_final', durationMs: 8_200 },
+          ],
+        },
+      ],
+    });
+    const turnId = 'om_proxy_tool';
+    const from = w.messages.length;
+    child!.send({
+      type: 'message', turnId, content: 'Run a foreground check',
+      trustedCaller: { requestUserOpenId: 'ou_tester', requestLarkAppId: 'app_test', senderType: 'user' },
+    } satisfies DaemonToWorker);
+
+    await waitUntil(() => w.messages.slice(from).some(m => m.type === 'managed_turn_origin_revoked' && m.turnId === turnId), w.logs);
+    const events = w.messages.slice(from);
+    const origin = events.find((m): m is Extract<WorkerToDaemon, { type: 'managed_turn_origin' }> =>
+      m.type === 'managed_turn_origin' && m.turnId === turnId);
+    expect(origin?.capability).toEqual(expect.any(String));
+    expect(events.filter(m => m.type === 'final_output' || m.type === 'turn_terminal' || m.type === 'managed_turn_origin_revoked'))
+      .toEqual([
+        expect.objectContaining({ type: 'final_output', turnId, content: finalAnswer }),
+        expect.objectContaining({ type: 'turn_terminal', turnId, status: 'completed' }),
+        expect.objectContaining({ type: 'managed_turn_origin_revoked', turnId, capability: origin?.capability }),
+      ]);
+  }, SOURCE_WORKER_LOAD_TIMEOUT_MS + 45_000);
+
   it('Scenario 3A: late final after bounded unobserved close re-attaches to om_xxx and PATCHes Unified reply card in-place', async () => {
     const w = await startScriptedWorker({
       workerEnv: { BOTMUX_TEST_CLAUDE_OPEN_TURN_INFLIGHT_MS: '1000' },

@@ -43,6 +43,7 @@ import {
   extractTurnStartText,
   isClaudeTurnTerminalEvent,
   isClaudeTurnDurationEvent,
+  claudeToolResponseId,
   isClaudeUserInterruptEvent,
   isClaudeEmptyOutputContinuationEvent,
   isSyntheticUserPrefixEvent,
@@ -52,6 +53,7 @@ import {
   isIntraTurnAttachmentEvent,
   isClaudeStopHookFeedbackEvent,
   isClaudeStopHookContinuationAttachment,
+  isClaudeStopHookContinuationEvent,
   isClaudeStopHookNonBlockingErrorAttachment,
   isClaudeStopHookBlockingSummary,
   isClaudeStopHookStoppedContinuationEvent,
@@ -366,6 +368,13 @@ interface PendingBackgroundWake {
   emittedAnchorCot?: BackgroundTaskAnchor;
   /** Non-terminal Monitor task ids observed in this armed wake. */
   monitorTaskIds: Set<string>;
+  /** Response id of text-less leading assistant blocks (tool calls) that
+   *  arrived before the wake's first visible text synthesised its headless
+   *  turn; restored onto that turn's live state for split-response correlation. */
+  toolResponseId?: string;
+  /** Tool-use ids seen in those text-less leading blocks, restored onto the
+   *  headless wake turn so unmatched-tool evidence survives synthesis. */
+  pendingToolUseIds: Set<string>;
 }
 
 function sameBackgroundTaskAnchor(
@@ -670,6 +679,8 @@ interface ClaudeTurnLiveState {
   progressChainUuids: Set<string>;
   sawParentUuid: boolean;
   pendingToolUseIds: Set<string>;
+  /** ID of the current assistant response if it contains a client tool call. */
+  toolResponseId?: string;
   apiRequestInFlight: boolean;
   awaitingPostToolAssistant: boolean;
   /** True while a Stop-family hook reopened a provisional `end_turn` for
@@ -710,6 +721,7 @@ interface RecentUnobservedTurn {
   progressChainUuids: Set<string>;
   sawParentUuid: boolean;
   pendingToolUseIds: Set<string>;
+  toolResponseId?: string;
   apiRequestInFlight: boolean;
   awaitingPostToolAssistant: boolean;
   hadTrailingVisibleText: boolean;
@@ -1079,6 +1091,24 @@ export class BridgeTurnQueue {
     live.hasTrailingVisibleText = turn.assistantUuids.length > 0;
     live.provisionalReopenSource = undefined;
     live.activitySeq++;
+  }
+
+  /** A Stop-hook forced continuation (blocking feedback user record,
+   *  continuation attachment, or blocking stop_hook_summary) is an explicit
+   *  old-response-end / continuation-start boundary, exactly like an
+   *  api-request. Clear the split-response identity from EVERY correlation
+   *  store so a reused-id post-continuation final is not correlated with the
+   *  pre-continuation tool response, regardless of which synthesis phase the
+   *  turn is in (collecting live state, armed wake buffer, Scenario3 recovery
+   *  anchor). Routing state — anchor, pending tool ids, Monitor flags — is
+   *  preserved. The halted-continuation predicate is intentionally excluded:
+   *  that path settles the turn through its own close handling. */
+  private resetToolResponseIdentityAtContinuationBoundary(ev: TranscriptEvent): void {
+    if (!isClaudeStopHookContinuationEvent(ev)) return;
+    const live = this.collecting ? this.liveStates.get(this.collecting) : undefined;
+    if (live) live.toolResponseId = undefined;
+    if (this.pendingBackgroundWake) this.pendingBackgroundWake.toolResponseId = undefined;
+    if (this.recentUnobservedTurn) this.recentUnobservedTurn.toolResponseId = undefined;
   }
 
   /** Re-apply provisional terminal state when a sibling Stop hook halts
@@ -1735,12 +1765,20 @@ export class BridgeTurnQueue {
           }
           if (!this.collecting.terminalObserved) {
             const live = this.liveStateFor(this.collecting);
+            live.toolResponseId = undefined;
             live.apiRequestInFlight = true;
             live.awaitingPostToolAssistant = false;
             live.stopHookContinuationPending = false;
             live.manualCompactPending = false;
             live.activitySeq++;
           }
+        } else if (this.recentUnobservedTurn) {
+          this.recentUnobservedTurn.toolResponseId = undefined;
+        } else if (this.pendingBackgroundWake) {
+          // The api-request is an authoritative new model request boundary;
+          // the wake pre-text buffer must not carry the previous response's
+          // tool identity into the next response's visible suffix.
+          this.pendingBackgroundWake.toolResponseId = undefined;
         }
         continue;
       }
@@ -1791,6 +1829,11 @@ export class BridgeTurnQueue {
         }
         continue;
       }
+      // Single chokepoint for the Stop-hook continuation response boundary
+      // across all three tool-identity stores (see helper).
+      this.resetToolResponseIdentityAtContinuationBoundary(ev);
+      // Master #4481 lineage anchor: remember a duration record's parent UUID
+      // so the HTTP reply transcription ordering can prove continuation chains.
       this.noteClosedContinuationAnchor(ev);
       if (hasTranscriptRole(ev, 'user')) {
         // Built-in CronCreate fire: isMeta + turnOrigin:"scheduled". It is
@@ -1879,6 +1922,13 @@ export class BridgeTurnQueue {
                 this.extendRecentUnobservedChain(uuid, ev);
               } else {
                 this.recentUnobservedTurn = null;
+              }
+            } else if (!this.collecting && this.pendingBackgroundWake) {
+              // A pre-text tool result for a tool block buffered on the armed
+              // wake reconciles its id so the headless turn synthesised from
+              // the later visible suffix does not inherit a stale pending id.
+              for (const toolUseId of userToolResultIds(ev)) {
+                this.pendingBackgroundWake.pendingToolUseIds.delete(toolUseId);
               }
             }
           } else {
@@ -2208,6 +2258,7 @@ export class BridgeTurnQueue {
           this.lastProviderReplyAtMs = replyAtMs;
         }
         const hasVisibleText = assistantHasVisibleText(ev.message?.content);
+        const toolIds = assistantToolUseIds(ev);
         // Scenario 3: an IM turn was popped at a bounded unobserved boundary
         // before its real assistant records arrived. If the arriving record
         // proves conversation-tree lineage back to that exact turn (with zero
@@ -2218,6 +2269,8 @@ export class BridgeTurnQueue {
           if (!matchesRecentUnobservedLineage(ev, sourceJsonlPath, anchor, Date.now())) {
             this.recentUnobservedTurn = null;
           } else if (!hasVisibleText) {
+            anchor.toolResponseId = claudeToolResponseId(ev, anchor.toolResponseId);
+            for (const toolId of toolIds) anchor.pendingToolUseIds.add(toolId);
             this.extendRecentUnobservedChain(uuid, ev);
           } else if (!anchor.hadTrailingVisibleText || anchor.turnId.startsWith('om_')) {
             const recovered: BridgePendingTurn = anchor.hadTrailingVisibleText
@@ -2247,6 +2300,7 @@ export class BridgeTurnQueue {
             live.startUuid = anchor.startUuid;
             live.sawParentUuid = anchor.sawParentUuid;
             live.pendingToolUseIds = new Set(anchor.pendingToolUseIds);
+            live.toolResponseId = anchor.toolResponseId;
             live.apiRequestInFlight = anchor.apiRequestInFlight;
             live.awaitingPostToolAssistant = anchor.awaitingPostToolAssistant;
             live.reattachedAtMs = Date.now();
@@ -2298,18 +2352,33 @@ export class BridgeTurnQueue {
           else this.queue.splice(insertAt, 0, headless);
           this.collecting = headless;
           this.onLocalTurnStarted?.(headless);
+          // Restore the text-less wake-leading tool blocks' response identity
+          // and pending tool ids so the triggering visible suffix correlates
+          // with them instead of being treated as a fresh terminal response.
+          // Ordinary headless turns have no armed wake.
+          if (wake && (wake.toolResponseId !== undefined || wake.pendingToolUseIds.size > 0)) {
+            const seededLive = this.liveStateFor(headless);
+            seededLive.toolResponseId = wake.toolResponseId;
+            for (const toolId of wake.pendingToolUseIds) seededLive.pendingToolUseIds.add(toolId);
+          }
         }
+        let isKnownToolResponse = false;
         if (this.collecting) {
           this.collecting.hasAssistantActivity = true;
           this.collecting.attributedActivitySeq
             = (this.collecting.attributedActivitySeq ?? 0) + 1;
-          const toolIds = assistantToolUseIds(ev);
           if (this.canReopenProvisionalTerminal(this.collecting)
             && this.pendingBackgroundWake === undefined
             && (toolIds.length > 0 || ev.message?.stop_reason === 'pause_turn')) {
             this.reopenProvisionalTerminal(this.collecting);
           }
           const live = this.recordChainUuid(this.collecting, uuid, ev);
+          // Later blocks of this response repeat its stop reason. They carry
+          // no new terminal evidence after a client tool call.
+          live.toolResponseId = claudeToolResponseId(ev, live.toolResponseId);
+          isKnownToolResponse = live.toolResponseId !== undefined;
+          // Master provisional-reopen machinery: a fresh assistant record clears
+          // the source marker left by any provisional-terminal reopen.
           live.provisionalReopenSource = undefined;
           // Preserve `apiRequestInFlight` across intermediate streaming blocks
           // (`stop_reason: null`) so a thinking-only or narration block before a
@@ -2320,7 +2389,7 @@ export class BridgeTurnQueue {
             && ((!hasVisibleText && toolIds.length === 0) || (this.durationMarkerSeen && toolIds.length === 0)))) {
             live.apiRequestInFlight = false;
           }
-          live.awaitingPostToolAssistant = false;
+          if (!isKnownToolResponse) live.awaitingPostToolAssistant = false;
           live.stopHookContinuationPending = false;
           live.manualCompactPending = false;
           live.activitySeq++;
@@ -2334,20 +2403,27 @@ export class BridgeTurnQueue {
           // Text-less leading assistant record (thinking / tool_use) during an
           // armed background wake: do not synthesise early, but expose CoT
           // entries to the anchor observer while the wake stays a pure
-          // non-terminal Monitor mid-stream event.
-          this.pendingBackgroundWake.hasAssistantActivity = true;
+          // non-terminal Monitor mid-stream event. Preserve the split-response
+          // identity and tool ids so the first visible suffix that synthesises
+          // the headless wake turn correlates back to these blocks; without
+          // this the suffix is accepted as completed while the tool has not
+          // returned.
+          const wakeBuffer = this.pendingBackgroundWake;
+          wakeBuffer.toolResponseId = claudeToolResponseId(ev, wakeBuffer.toolResponseId);
+          for (const toolId of toolIds) wakeBuffer.pendingToolUseIds.add(toolId);
+          wakeBuffer.hasAssistantActivity = true;
           if (pendingWakeObserver?.onActivity
-            && this.pendingBackgroundWake.nonTerminalMonitor
-            && this.pendingBackgroundWake.anchor !== null) {
-            this.pendingBackgroundWake.emittedAnchorCot ??= { ...this.pendingBackgroundWake.anchor };
-            try { pendingWakeObserver.onActivity(ev, { ...this.pendingBackgroundWake.anchor }); } catch { /* observer channel */ }
+            && wakeBuffer.nonTerminalMonitor
+            && wakeBuffer.anchor !== null) {
+            wakeBuffer.emittedAnchorCot ??= { ...wakeBuffer.anchor };
+            try { pendingWakeObserver.onActivity(ev, { ...wakeBuffer.anchor }); } catch { /* observer channel */ }
           }
         }
         if (hasVisibleText) this.collecting?.assistantUuids.push(uuid);
         if (this.collecting && onAssistantAttributed) {
           try { onAssistantAttributed(ev, this.collecting); } catch { /* observer channel — never break attribution */ }
         }
-        if (isClaudeTurnTerminalEvent(ev) && this.collecting) {
+        if (!isKnownToolResponse && terminalOutcome?.status === 'completed' && this.collecting) {
           this.collecting.terminalObserved = true;
           this.collecting.stopHookReopened = false;
           // Provisional: this may be any block of the final message, not its
@@ -2356,9 +2432,7 @@ export class BridgeTurnQueue {
           this.collecting.awaitingDurationMarker = true;
           const live = this.liveStates.get(this.collecting);
           if (live) live.pendingToolUseIds.clear();
-          if (terminalOutcome?.status !== 'rate_limited') {
-            this.collecting.terminalOutcome ??= terminalOutcome;
-          }
+          this.collecting.terminalOutcome ??= terminalOutcome;
         }
       } else if (isClaudeTurnTerminalEvent(ev)) {
         // Claude normally writes this as `system/turn_duration` immediately
@@ -2623,6 +2697,8 @@ export class BridgeTurnQueue {
             hasAssistantActivity: this.pendingBackgroundWake?.hasAssistantActivity ?? false,
             ...(this.pendingBackgroundWake?.emittedAnchorCot ? { emittedAnchorCot: this.pendingBackgroundWake.emittedAnchorCot } : {}),
             monitorTaskIds: this.pendingBackgroundWake?.monitorTaskIds ?? new Set(),
+            toolResponseId: this.pendingBackgroundWake?.toolResponseId,
+            pendingToolUseIds: this.pendingBackgroundWake?.pendingToolUseIds ?? new Set(),
           };
         } else {
           this.unrouteCollectingWake(undefined);
@@ -2648,6 +2724,7 @@ export class BridgeTurnQueue {
         nonTerminalMonitor: isNonTerminalMon,
         hasAssistantActivity: false,
         monitorTaskIds: new Set(isNonTerminalMon ? [notice.taskId] : []),
+        pendingToolUseIds: new Set(),
       };
     } else {
       const monitorTaskIds = prev.monitorTaskIds;
@@ -2658,6 +2735,8 @@ export class BridgeTurnQueue {
         hasAssistantActivity: prev.hasAssistantActivity,
         ...(prev.emittedAnchorCot ? { emittedAnchorCot: prev.emittedAnchorCot } : {}),
         monitorTaskIds,
+        toolResponseId: prev.toolResponseId,
+        pendingToolUseIds: prev.pendingToolUseIds,
       };
     }
   }
@@ -2694,6 +2773,7 @@ export class BridgeTurnQueue {
           nonTerminalMonitor: false,
           hasAssistantActivity: false,
           monitorTaskIds: new Set(),
+          pendingToolUseIds: new Set(),
         };
       }
       return;
@@ -3244,6 +3324,35 @@ export class BridgeTurnQueue {
           break;
         }
       }
+      // A background-wake or CronCreate-scheduled headless turn is local and
+      // carries a topic anchor (replyAnchorTurnId) to the launching/creating
+      // Lark topic; both therefore bypass the non-local open-turn and
+      // Scenario3 re-attached holds above. While its split tool response is
+      // unresolved (active response identity, pending tool ids, or post-tool
+      // assistant in flight), an idle terminalBoundary drain must not pop the
+      // partial reply: the later real final would otherwise synthesise a fresh
+      // local-headless turn and lose isBackgroundWake/isScheduled plus
+      // replyAnchorTurnId, detaching the answer from its topic. Bounded by
+      // CLI_QUEUE_HOLD_MAX_MS so stale evidence can never stall the queue;
+      // teardown (releaseHeldTerminals) and the bounded onlyTurn watchdog
+      // still release. Ordinary non-wake/non-scheduled local turns keep their
+      // existing idle contract.
+      if ((head.isBackgroundWake || head.isScheduled)
+        && !head.terminalObserved
+        && !opts.releaseHeldTerminals
+        && !opts.onlyTurn) {
+        const live = this.liveStates.get(head);
+        const holdStartMs = head.markTimeMs ?? live?.reattachedAtMs;
+        const withinCap = holdStartMs === undefined
+          || (Date.now() - holdStartMs) < CLI_QUEUE_HOLD_MAX_MS;
+        if (withinCap && live
+          && (live.toolResponseId !== undefined
+            || live.pendingToolUseIds.size > 0
+            || live.apiRequestInFlight
+            || live.awaitingPostToolAssistant)) {
+          break;
+        }
+      }
       this.queue.shift();
       head.stopHookReopened = false;
       if (this.collecting === head) this.collecting = null;
@@ -3298,6 +3407,7 @@ export class BridgeTurnQueue {
           progressChainUuids: new Set(live?.progressChainUuids ?? []),
           sawParentUuid: live?.sawParentUuid ?? false,
           pendingToolUseIds: new Set(live?.pendingToolUseIds ?? []),
+          toolResponseId: live?.toolResponseId,
           apiRequestInFlight: live?.apiRequestInFlight ?? false,
           awaitingPostToolAssistant: live?.awaitingPostToolAssistant ?? false,
           hadTrailingVisibleText: live?.hasTrailingVisibleText ?? false,
