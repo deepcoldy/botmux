@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import { SHARED_ROUTE, sharedKey, sharedSpec } from '../src/core/shared-dispatch.js';
+import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
@@ -123,7 +125,8 @@ function harness(mode: Mode, options: {
     return controller.signal;
   });
   const state = {
-    randomUUID,
+    randomUUID, SHARED_ROUTE, sharedKey, sharedSpec, computeInputHash,
+    findDaemon: () => ({ sharedDispatchProtocol: 'v1' }),
     parseDispatchArgs, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
     isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
@@ -198,8 +201,9 @@ function harness(mode: Mode, options: {
         getBot: () => ({ config: { topicUnavailablePolicy: 'legacy' } }),
         registerBot: vi.fn(), loadBotConfigs: () => [{ larkAppId: 'cli_source' }, { larkAppId: 'cli_target' }],
       };
+      if (path === './services/chat-reply-mode-store.js') return { resolveRegularGroupMode: () => 'new-topic' };
       if (path === './im/lark/client.js') return {
-        getMessageThreadId, replyMessage,
+        getChatModeStrict: async () => 'topic', getMessageThreadId, replyMessage,
         resolveCurrentChatBotOpenIdsByLarkAppIds: options.resolveBotApps ?? (async () => ({
           ok: true, mappings: [{ larkAppId: 'cli_target', subjectOpenId: 'ou_target' }],
         })),
@@ -215,7 +219,7 @@ function harness(mode: Mode, options: {
   else if (mode === 'standby') args.push('--title', '任务', '--repo', '/repo', '--standby');
   else args.push('--title', '任务', '--brief', '完成任务');
   if (options.resultDelivery) args.push('--result-delivery', options.resultDelivery);
-  return { run: () => command(args), root, stdout, stderr, state, steps, request,
+  return { run: () => command(args), command, root, stdout, stderr, state, steps, request,
     replyMessage, postCurrentSessionDaemonRoute, persistDispatchLifecycle, timeout, timeoutSignals };
 }
 
@@ -724,4 +728,35 @@ describe('kickoff completion protocol placement', () => {
     expect(postText(body.content)).toContain('— 完成回报 —');
     expect(postText(body.content)).toContain('--legacy-dispatch');
   });
+});
+
+it('runs the shared CLI against one root, targets only unaccepted rows, and never invokes legacy lifecycle sync', async () => {
+  const h = harness('dispatch');
+  const rows = [{ target: 'cli_target', accepted: false }, { target: 'cli_done', accepted: true }];
+  const original = h.state.__import;
+  Object.assign(h.state, { __import: async (path: string) => {
+    if (path === './bot-registry.js') return { registerBot: () => {}, loadBotConfigs: () => [
+      { larkAppId: 'cli_source' }, { larkAppId: 'cli_target' }, { larkAppId: 'cli_done' },
+    ] };
+    return original(path);
+  } });
+  h.postCurrentSessionDaemonRoute.mockImplementation(async ({ path, body }) => {
+    let receipt: Record<string, unknown> = { ok: true, runId: 'run', root: 'om_work', rows };
+    if (path === '/api/dispatch-user/deliver') {
+      expect(body).toMatchObject({ rootId: 'om_work', sharedRow: 'cli_target', targetAppIds: ['cli_target'] });
+      expect(JSON.parse(body.content).zh_cn.content[0][0].user_id).toBe('ou_target');
+      receipt = { ok: true, messageId: 'om_kickoff' };
+    } else {
+      expect(path).toBe(SHARED_ROUTE);
+      if (body.op === 'observe') rows[0]!.accepted = true;
+    }
+    return { ok: true, json: async () => receipt } as any;
+  });
+  const args = ['--session-id', 'source', '--title', 'review', '--shared-thread', 'review42', '--brief', 'check',
+    '--bot-app', 'cli_target', '--bot-app', 'cli_done'];
+  await h.command(args);
+  await h.command(args);
+  expect(JSON.parse(h.stdout.at(-1)!)).toMatchObject({ success: true, root: 'om_work' });
+  expect(h.postCurrentSessionDaemonRoute.mock.calls.filter(([call]) => call.path === '/api/dispatch-user/deliver')).toHaveLength(1);
+  expect(h.persistDispatchLifecycle).not.toHaveBeenCalled();
 });

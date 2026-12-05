@@ -96,3 +96,28 @@ it('publishes other rows through a partial failure, then repairs a removed card 
     expect(current.rows.every(row => !!row.reports[0]!.publish.id)).toBe(true);
   });
 });
+it('commits a new report while a previous publication is waiting and starts replay time at the first attempt', async () => {
+  const clock = Date.now();
+  vi.spyOn(Date, 'now').mockReturnValue(clock);
+  await report('cli_a', 'a1', 'completed', 'A');
+  vi.mocked(Date.now).mockReturnValue(clock + 60 * 60_000);
+  let release!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const io = {
+    replyMessage: vi.fn(async () => { started(); await gate; return 'om_sent'; }),
+    sendMessage: vi.fn(async () => 'om_card'), updateMessage: vi.fn(async () => {}),
+    isTaskTreeCardGone: () => false, isDispatchTaskTreeCardEnabled: () => false,
+    getMessageThreadId: async () => null, relay: vi.fn(async () => {}),
+  };
+  const projecting = projectSharedRun(store, run.id, run.sourceApp, undefined, io);
+  try {
+    await entered;
+    await report('cli_b', 'b1', 'completed', 'B');
+  } finally { release(); }
+  await projecting;
+  await projectSharedRun(store, run.id, run.sourceApp, undefined, io);
+  expect(io.replyMessage).toHaveBeenCalledTimes(2);
+  expect(io.sendMessage).not.toHaveBeenCalled();
+});
