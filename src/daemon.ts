@@ -41121,6 +41121,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         ...(replicaPoolConfig.loadSkewThreshold !== undefined
           ? { loadSkewThreshold: replicaPoolConfig.loadSkewThreshold }
           : {}),
+        ...(replicaPoolConfig.nodeRetentionMs !== undefined
+          ? { nodeRetentionMs: replicaPoolConfig.nodeRetentionMs }
+          : {}),
+        ...(replicaPoolConfig.controlRetentionMs !== undefined
+          ? { controlRetentionMs: replicaPoolConfig.controlRetentionMs }
+          : {}),
+        ...(replicaPoolConfig.gcIntervalMs !== undefined
+          ? { gcIntervalMs: replicaPoolConfig.gcIntervalMs }
+          : {}),
         sampleMetrics: () => {
           let activeTurns = 0;
           for (const ds of activeSessions.values()) {
