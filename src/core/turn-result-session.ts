@@ -1,3 +1,4 @@
+import { recoveryResultBinding, observeRecoveryTerminal, observeRecoveryDelivery } from './recovery-outcome.js';
 import { isDocNativeSession, larkTransportEnabled, type DaemonSession } from './types.js';
 import type { WorkerToDaemon } from '../types.js';
 import type { TurnResult, TurnResultBinding, TurnDeliveryReceipt } from '../services/turn-result.js';
@@ -38,6 +39,8 @@ export function turnResultBinding(
   session: DaemonSession, turnId: string, dispatchAttempt?: number,
   workerGeneration = session.session.workerGeneration,
 ): TurnResultBinding | undefined {
+  const recovery = recoveryResultBinding(session, turnId, workerGeneration);
+  if (recovery) return recovery;
   if (!turnResultModeAllowed(session)) {
     getTurnResultRuntime()?.forget(session.larkAppId, session.session.sessionId, turnId, dispatchAttempt);
     return undefined;
@@ -60,6 +63,7 @@ export function observeTurnResultTerminal(
 ): void {
   const binding = turnResultBinding(session, terminal.turnId, terminal.dispatchAttempt, workerGeneration);
   if (!binding || terminal.sessionId !== session.session.sessionId) return;
+  if (observeRecoveryTerminal(binding, { status: terminal.status, ...(terminal.errorCode ? { errorCode: terminal.errorCode } : {}) }, terminal.outputDisposition === 'nothing_to_send')) return;
   try {
     const runtime = getTurnResultRuntime();
     runtime?.begin(binding);
@@ -77,6 +81,7 @@ export function observeTurnResultDelivery(
   binding: TurnResultBinding | undefined, output: TurnResult['output'], receipt: TurnDeliveryReceipt,
 ): void {
   if (!binding) return;
+  if (observeRecoveryDelivery(binding, output, receipt)) return;
   try {
     const runtime = getTurnResultRuntime();
     runtime?.begin(binding);

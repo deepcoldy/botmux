@@ -191,13 +191,29 @@ function blankLiterals(source: string): string {
   return out.join('');
 }
 
-/** True when the bun leg cannot run this file and it must stay on vitest. */
-export function isDeferredFromBunLeg(source: string): boolean {
+/**
+ * Human-readable unsupported APIs found in this source. This is the detailed
+ * form of the real runner selector, not a second detection implementation.
+ */
+export function getBunLegDeferralReasons(source: string): string[] {
+  const reasons: string[] = [];
+
   // Parsed, not text-matched: only `inject` FROM VITEST is unavailable under bun.
-  const injectsFromVitest = importedModulesWithNamedBinding(source, 'inject')
-    .some(spec => VITEST_MODULE.test(spec));
-  if (injectsFromVitest) return true;
+  const vitestInjectModules = importedModulesWithNamedBinding(source, 'inject')
+    .filter(spec => VITEST_MODULE.test(spec));
+  for (const specifier of vitestInjectModules) reasons.push(`inject from ${specifier}`);
 
   const code = blankLiterals(source);
-  return UNSUPPORTED_API.test(code) || MOCK_FACTORY_TAKES_ORIGINAL.test(code);
+  for (const match of code.matchAll(new RegExp(UNSUPPORTED_API.source, 'g'))) {
+    reasons.push(match[1] ? `vi.${match[1]}` : match[0]);
+  }
+  if (MOCK_FACTORY_TAKES_ORIGINAL.test(code)) {
+    reasons.push('vi.mock factory with an original-module argument');
+  }
+  return [...new Set(reasons)];
+}
+
+/** True when the bun leg cannot run this file and it must stay on vitest. */
+export function isDeferredFromBunLeg(source: string): boolean {
+  return getBunLegDeferralReasons(source).length > 0;
 }

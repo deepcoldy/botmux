@@ -44,6 +44,7 @@ export const ON_DEMAND_USER_SCOPES: readonly string[] = RESOURCE_DOWNLOAD_OAUTH_
 const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
   'im:chat',
   'im:chat:readonly',
+  'im:message.group_msg:get_as_user',
   'docs:document.comment:update',
   'docx:document.block:convert',
   'minutes:minutes.artifacts:read',

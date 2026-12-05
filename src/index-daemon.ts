@@ -13,6 +13,15 @@ import { scrubClaudeSessionMarkerEnv, scrubInvokerTerminalEnv, scrubSessionCliHo
 installDaemonFatalErrorGuard();
 installStdioEpipeGuard();
 
+// Clean session markers inherited from the caller's environment BEFORE the
+// trusted ~/.botmux/.env is loaded below. A `botmux restart` issued from inside
+// a bot session reaches this process with BOTMUX=1 in its environment; if the
+// turn-marker scrub ran only after dotenv, its ATOMCODE_HOME clause could
+// delete a trusted ATOMCODE_HOME that dotenv just loaded from .env (review
+// #6147295874 finding 4). The post-dotenv scrub further down stays as defense
+// for markers that the .env itself might carry; scrubbing twice is idempotent.
+scrubSessionTurnMarkerEnv(process.env);
+
 // Legacy: load .env for global settings (WEB_HOST, WEB_EXTERNAL_HOST, etc.)
 // Bot config now lives in bots.json; this is kept for backward compatibility.
 const globalEnv = join(homedir(), '.botmux', '.env');

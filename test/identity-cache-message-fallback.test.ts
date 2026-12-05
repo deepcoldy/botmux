@@ -26,8 +26,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const getMessageDetail = vi.fn();
 const larkGet = vi.fn();
-// Mutable so beforeEach can repoint the identity cache at a fresh temp dir.
-const mockConfig = vi.hoisted(() => ({ session: { dataDir: '' } }));
 
 vi.mock('../src/im/lark/client.js', () => ({
   getMessageDetail: (...a: unknown[]) => getMessageDetail(...a),
@@ -36,10 +34,6 @@ vi.mock('../src/im/lark/client.js', () => ({
 
 vi.mock('../src/bot-registry.js', () => ({
   getBotClient: () => ({}),
-}));
-
-vi.mock('../src/config.js', () => ({
-  config: mockConfig,
 }));
 
 import { resolveSender, flushIdentityCacheSync } from '../src/im/lark/identity-cache.js';
@@ -51,7 +45,7 @@ describe('resolveSender message.get fallback', () => {
 
   beforeEach(() => {
     dataDir = mkdtempSync(join(tmpdir(), 'botmux-identity-test-'));
-    mockConfig.session.dataDir = dataDir;
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
     getMessageDetail.mockReset();
     larkGet.mockReset();
     // contact API miss by default so the fallback path is exercised for users.
@@ -63,6 +57,7 @@ describe('resolveSender message.get fallback', () => {
     // clear the module-level flush debounce so it can't fire into the next
     // test's dir.
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     flushIdentityCacheSync();
     rmSync(dataDir, { recursive: true, force: true });
   });

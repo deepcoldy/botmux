@@ -61,7 +61,7 @@ function harness() {
     // Real worker message admission, injected queue/backend write boundary.
     applyWorkerLaunchModel: vi.fn(), applyRespawnConfigPatch: vi.fn(), respawnConfigPatchFromMessage: () => ({}),
     isOrdinaryImTurnId: () => false, activeTurnBlocks: () => false, isCodexAppCliId: () => false,
-    activeTurnAuthority: { snapshot: () => undefined },
+    activeTurnAuthority: { snapshot: () => undefined, identity: () => ({}) },
     tmuxScrolledHalfPages: 0, crashDiagnosticStopped: false, renderer: undefined,
     sendToPty: (content: string, turn: string) => { queued.push(turn); return true; },
     deferTurnInputCommitUntilSubmission: () => false, acknowledgeTurnInputCommitted: vi.fn(),
@@ -114,7 +114,7 @@ describe('worker image purge intervention', () => {
   });
   it('does not cancel a held repair for input rejected before admission', async () => {
     const h = harness(); h.start();
-    h.scope.activeTurnAuthority = { snapshot: () => undefined };
+    h.scope.activeTurnAuthority = { snapshot: () => undefined, identity: () => ({}) };
     h.scope.activeTurnBlocks = () => true;
     await h.message({ type: 'message', turnId: 'om_rejected', content: 'not admitted' });
     expect(h.sent).toContainEqual(expect.objectContaining({ type: 'turn_input_rejected', turnId: 'om_rejected' }));

@@ -1,6 +1,8 @@
 /** Text and mentioned-user keywords share the same any/all matching mode. */
 export interface ListenerContentPolicy {
   includeKeywords?: string[];
+  /** Any case-insensitive substring hit rejects the message, regardless of matchMode. */
+  excludeKeywords?: string[];
   /** Real @mention targets. open_id is scoped to the current bot application. */
   includeMentionedOpenIds?: string[];
   matchMode?: 'any' | 'all';
@@ -15,6 +17,9 @@ export function normalizeListenerContentPolicy(raw: unknown): ListenerContentPol
   const includeKeywords = Array.isArray(entry.includeKeywords)
     ? [...new Set(entry.includeKeywords.filter((value): value is string => typeof value === 'string').map(value => value.trim()).filter(Boolean))]
     : [];
+  const excludeKeywords = Array.isArray(entry.excludeKeywords)
+    ? [...new Set(entry.excludeKeywords.filter((value): value is string => typeof value === 'string').map(value => value.trim()).filter(Boolean))]
+    : [];
   const hasIdentities = entry.includeMentionedOpenIds !== undefined;
   let includeMentionedOpenIds: string[] = [];
   if (hasIdentities && Array.isArray(entry.includeMentionedOpenIds)) {
@@ -25,11 +30,12 @@ export function normalizeListenerContentPolicy(raw: unknown): ListenerContentPol
       includeMentionedOpenIds = [...new Set(values.map(value => (value as string).trim()))];
     }
   }
-  if (includeKeywords.length === 0 && !hasIdentities) return undefined;
+  if (includeKeywords.length === 0 && excludeKeywords.length === 0 && !hasIdentities) return undefined;
   return {
     ...(includeKeywords.length ? { includeKeywords } : {}),
+    ...(excludeKeywords.length ? { excludeKeywords } : {}),
     ...(hasIdentities ? { includeMentionedOpenIds } : {}),
-    ...(entry.matchMode === 'all' ? { matchMode: 'all' } : {}),
+    ...((includeKeywords.length || hasIdentities) && entry.matchMode === 'all' ? { matchMode: 'all' } : {}),
     ...(includeKeywords.length && entry.resolveDocumentTitles === true ? { resolveDocumentTitles: true } : {}),
   };
 }

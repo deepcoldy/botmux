@@ -1,6 +1,7 @@
 import type { DaemonSession } from './types.js';
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import type { SessionWaitReason, SessionWaiting } from './session-wait-state.js';
+import { classifyPreviousTurnDispatch } from './wait-dispatch.js';
 export type { SessionWaiting } from './session-wait-state.js';
 
 const observed = new WeakMap<DaemonSession, { scope: string; reason: SessionWaitReason; sinceMs: number }>();
@@ -52,5 +53,27 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
   // A backwards wall clock never creates a negative or invented duration.
   sinceMs = Math.min(sinceMs, nowMs);
   observed.set(ds, { scope, reason, sinceMs });
-  return { reason, sinceMs, observedAtMs: nowMs, elapsedSeconds: Math.floor((nowMs - sinceMs) / 1000) };
+  const waiting: SessionWaiting = {
+    reason,
+    sinceMs,
+    observedAtMs: nowMs,
+    elapsedSeconds: Math.floor((nowMs - sinceMs) / 1000),
+  };
+  if (reason === 'previous_turn') {
+    // Pure presentation projection over the worker's completed-write receipt;
+    // the pre-write queue observation only scopes the target turn. This never
+    // feeds admission or dispatch and never infers transport from codexRpcInput.
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+    const targetTurnId = target?.mode === 'waiting-exact-turn' ? target.turnId : turnId;
+    waiting.dispatch = {
+      state: classifyPreviousTurnDispatch({
+        targetTurnId,
+        queuedTurnIds: ds.typeAheadPromptTurnIds,
+        delivery: targetTurnId ? ds.typeAheadDeliveryByTurnId?.get(targetTurnId) : undefined,
+        cliId,
+      }),
+      ...(cliId ? { cliId } : {}),
+    };
+  }
+  return waiting;
 }

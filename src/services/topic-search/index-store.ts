@@ -14,9 +14,26 @@ import { entrySchema, docSchema, finalEntry, groupEntry, inboundEntry, kindPrior
   type Entry, type AnchorLookup } from './documents.js';
 
 const APPLICATION_ID = 0x42545331;
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const TABLES = ['sync_meta', 'sources', 'gc_chat_state', 'gc_pending', 'entries', 'docs', 'recalled',
+  'session_tags', 'topic_tags',
   'docs_fts', 'docs_fts_data', 'docs_fts_idx', 'docs_fts_docsize', 'docs_fts_config'];
+
+/** Canonical tag paths use trimmed, whitespace-normalized segments. Invalid
+ * persisted values are ignored rather than broadening a visibility query. */
+export function normalizeTopicTagPath(path: unknown): string | undefined {
+  const raw = typeof path === 'string' ? path.split('/') : Array.isArray(path) ? path : undefined;
+  if (!raw?.length || raw.some(part => typeof part !== 'string')) return undefined;
+  const parts = (raw as string[]).map(part => part.trim().replace(/\s+/g, ' '));
+  if (parts.some(part => !part || /[\/\u0000-\u001f\u007f-\u009f]/.test(part))) return undefined;
+  const normalized = parts.join('/');
+  return normalized.length <= 200 ? normalized : undefined;
+}
+
+export function topicTagPrefixes(path: string): string[] {
+  const parts = path.split('/');
+  return parts.map((_, index) => parts.slice(0, index + 1).join('/'));
+}
 const SCHEMA = `
 CREATE TABLE sync_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),last_sync_started_at INTEGER,last_sync_finished_at INTEGER,last_full_check_at INTEGER,last_skipped INTEGER,last_malformed_lines INTEGER) STRICT;
 INSERT INTO sync_meta(singleton) VALUES(1);
@@ -30,6 +47,14 @@ CREATE INDEX ix_entries_merge ON entries(anchor,dedup_key);
 CREATE TABLE docs(id INTEGER PRIMARY KEY,anchor TEXT NOT NULL,dedup_key TEXT NOT NULL,kind TEXT NOT NULL,sources TEXT NOT NULL,
  message_id TEXT,session_id TEXT,lark_app_id TEXT,sender_type TEXT,sender_id TEXT,sender_name TEXT,time_ms INTEGER,text TEXT NOT NULL,related_session_ids TEXT,UNIQUE(anchor,dedup_key)) STRICT;
 CREATE TABLE recalled(source_path TEXT NOT NULL,message_id TEXT NOT NULL,PRIMARY KEY(source_path,message_id)) STRICT;
+CREATE TABLE session_tags(source_path TEXT NOT NULL,session_id TEXT NOT NULL,anchor TEXT NOT NULL,tag_path TEXT NOT NULL,tag_prefix TEXT NOT NULL,
+ seq INTEGER NOT NULL,PRIMARY KEY(source_path,session_id,tag_prefix)) STRICT;
+CREATE INDEX ix_session_tags_prefix ON session_tags(tag_prefix,anchor,session_id);
+CREATE INDEX ix_session_tags_anchor ON session_tags(anchor,session_id);
+CREATE TABLE topic_tags(source_path TEXT NOT NULL,session_id TEXT NOT NULL,anchor TEXT NOT NULL,tag_path TEXT NOT NULL,tag_prefix TEXT NOT NULL,
+ seq INTEGER NOT NULL,PRIMARY KEY(source_path,session_id,tag_prefix)) STRICT;
+CREATE INDEX ix_topic_tags_prefix ON topic_tags(tag_prefix,anchor,session_id);
+CREATE INDEX ix_topic_tags_anchor ON topic_tags(anchor,session_id);
 CREATE VIRTUAL TABLE docs_fts USING fts5(text,content='docs',content_rowid='id',tokenize='trigram');`;
 export const sourceSchema = z.object({ path: z.string(), kind: z.enum(['queue','turn_sends','session_store','group_context','output_journal']),
   dev: z.number().nullable(), ino: z.number().nullable(), size: z.number().nullable(), mtime_ms: z.number().nullable(),
@@ -113,7 +138,7 @@ export function openTopicIndex(dataDir: string, options: { readOnly?: boolean; b
       validateIdentity(db);
       if (version(db) !== SCHEMA_VERSION) {
         db.exec('DROP TABLE IF EXISTS docs_fts');
-        for (const name of ['recalled','docs','entries','gc_pending','gc_chat_state','sources','sync_meta']) db.exec(`DROP TABLE IF EXISTS ${name}`);
+        for (const name of ['topic_tags','session_tags','recalled','docs','entries','gc_pending','gc_chat_state','sources','sync_meta']) db.exec(`DROP TABLE IF EXISTS ${name}`);
         db.exec(SCHEMA);
         db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       }
@@ -172,7 +197,7 @@ function removeSource(db: DatabaseSyncLike, path: string, touched: Set<string>):
   for (const raw of db.prepare('SELECT dedup_key FROM entries WHERE source_path=? UNION SELECT message_id AS dedup_key FROM recalled WHERE source_path=?').all(path,path)) {
     touched.add(z.object({ dedup_key: z.string() }).parse(raw).dedup_key);
   }
-  for (const table of ['entries','gc_chat_state','gc_pending','recalled']) db.prepare(`DELETE FROM ${table} WHERE source_path=?`).run(path);
+  for (const table of ['entries','gc_chat_state','gc_pending','recalled','session_tags','topic_tags']) db.prepare(`DELETE FROM ${table} WHERE source_path=?`).run(path);
   db.prepare('DELETE FROM sources WHERE path=?').run(path);
 }
 function mergeDocuments(db: DatabaseSyncLike, touched: ReadonlySet<string>): void {
@@ -245,6 +270,39 @@ function syncTitles(db: DatabaseSyncLike, source: SourceFile, sessions: readonly
   for (const key of previous.keys()) removeEntry(db,source.relativePath,key,touched);
 }
 
+function syncSessionTags(db: DatabaseSyncLike, source: SourceFile, sessions: readonly Session[]): void {
+  const previous = new Map(db.prepare("SELECT session_id,anchor,tag_path,seq FROM session_tags WHERE source_path=? AND tag_path=tag_prefix")
+    .all(source.relativePath).map(raw => {
+      const row = z.object({ session_id: z.string(), anchor: z.string(), tag_path: z.string(), seq: z.number() }).parse(raw);
+      return [row.session_id, row] as const;
+    }));
+  const remove = (sessionId: string): void => {
+    for (const table of ['session_tags', 'topic_tags']) {
+      db.prepare(`DELETE FROM ${table} WHERE source_path=? AND session_id=?`).run(source.relativePath, sessionId);
+    }
+  };
+  const insert = db.prepare(`INSERT INTO session_tags(source_path,session_id,anchor,tag_path,tag_prefix,seq) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(source_path,session_id,tag_prefix) DO UPDATE SET anchor=excluded.anchor,tag_path=excluded.tag_path,seq=excluded.seq`);
+  const project = db.prepare(`INSERT INTO topic_tags(source_path,session_id,anchor,tag_path,tag_prefix,seq) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(source_path,session_id,tag_prefix) DO UPDATE SET anchor=excluded.anchor,tag_path=excluded.tag_path,seq=excluded.seq`);
+  for (const session of sessions) {
+    const tagPath = normalizeTopicTagPath(session.sessionTag?.selection?.path);
+    if (!tagPath) continue;
+    const anchor = sessionQueueAnchor(session);
+    const seq = session.sessionTag?.seq ?? 0;
+    const old = previous.get(session.sessionId);
+    if (!old || old.anchor !== anchor || old.tag_path !== tagPath || old.seq !== seq) {
+      remove(session.sessionId);
+      for (const prefix of topicTagPrefixes(tagPath)) {
+        insert.run(source.relativePath, session.sessionId, anchor, tagPath, prefix, seq);
+        project.run(source.relativePath, session.sessionId, anchor, tagPath, prefix, seq);
+      }
+    }
+    previous.delete(session.sessionId);
+  }
+  for (const sessionId of previous.keys()) remove(sessionId);
+}
+
 function reanchorEntries(db: DatabaseSyncLike, sessions: ReadonlyMap<string,Session | undefined>): void {
   const touched = new Set<string>();
   const changes = new Map<string,string>();
@@ -303,13 +361,14 @@ export async function syncTopicIndex(dataDir: string, options: {
     indexTransaction(db, () => {
       if (options.rebuild) {
         db.exec("INSERT INTO docs_fts(docs_fts) VALUES('delete-all')");
-        for (const table of ['entries','docs','recalled','gc_pending','gc_chat_state','sources']) db.exec(`DELETE FROM ${table}`);
+        for (const table of ['entries','docs','recalled','gc_pending','gc_chat_state','sources','session_tags','topic_tags']) db.exec(`DELETE FROM ${table}`);
       }
       db.prepare('UPDATE sync_meta SET last_sync_started_at=? WHERE singleton=1').run(Date.now());
     });
     // This view lives only for this invocation. Watch-driven reply/final scans
     // point-read each distinct session once; group scans need the anchor set.
-    const sessionListing = full ? enumerateSources(dataDir,'session_store') : undefined;
+    const includesSessionStores = full || [...(selected ?? [])].some(path => path.startsWith('session-stores/'));
+    const sessionListing = includesSessionStores ? enumerateSources(dataDir,'session_store') : undefined;
     // Stamp before reading: a daemon write during the snapshot must remain
     // visible as a revision change on the next synchronization.
     const sessionRevisions = new Map<string,SourceRevision | null>();
@@ -353,7 +412,7 @@ export async function syncTopicIndex(dataDir: string, options: {
       }
       return sessionsByAnchor.get(anchor) ?? [];
     };
-    const kinds: SourceKind[] = full ? ['session_store','queue','turn_sends','group_context','output_journal']
+    const kinds: SourceKind[] = includesSessionStores ? ['session_store','queue','turn_sends','group_context','output_journal']
       : ['queue','turn_sends','group_context','output_journal'];
     let sessionsChanged = false;
     for (const kind of kinds) {
@@ -403,6 +462,7 @@ export async function syncTopicIndex(dataDir: string, options: {
             if (kind === 'session_store') {
               if (loadSnapshot().unreadableAppIds.includes(source.key)) return { more: false,changed: false };
               syncTitles(db,source,sessionsByApp.get(source.key) ?? [],touched);
+              syncSessionTags(db,source,sessionsByApp.get(source.key) ?? []);
               // A stopped/failed call must retry reanchoring and no_session
               // backfill even if the daemon has not changed metadata again.
               saveSource(db,source,revision,{ complete: false });

@@ -662,6 +662,29 @@ describe('SafeInsightReport', () => {
     });
   });
 
+  it.each(['model response', 'tool result'])('includes an Antigravity turn active after local midnight (%s)', activity => {
+    const from = Date.parse('2026-06-17T00:00:00+08:00');
+    const entry = (offset: number, source: string, type: string, content: string) => ({
+      created_at: new Date(from + offset).toISOString(), source, type, content, status: 'DONE',
+    });
+    resolvedPath = join(dir, 'antigravity-midnight.jsonl');
+    resolvedKind = 'antigravity';
+    const lines: Array<ReturnType<typeof entry> & { tool_calls?: Array<{ name: string; args: Record<string, string> }> }> = [
+      entry(-30_000, 'USER_EXPLICIT', 'USER_INPUT', 'The previous turn.'),
+      entry(-10_000, 'USER_EXPLICIT', 'USER_INPUT', 'Investigate the retry.'),
+    ];
+    if (activity === 'tool result') {
+      lines.push({ ...entry(-3000, 'MODEL', 'PLANNER_RESPONSE', ''),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"echo sample"' } }] });
+      lines.push(entry(10_000, 'MODEL', 'RUN_COMMAND', 'sample'));
+    } else lines.push(entry(10_000, 'MODEL', 'PLANNER_RESPONSE', 'Retry details.'));
+    writeFileSync(resolvedPath, lines.map(line => JSON.stringify(line)).join('\n') + '\n');
+    const { messages } = buildSafeInsightConversation({ cliId: 'antigravity', sessionId: 'fixture' },
+      { activityWindow: { from, to: from + 30_000, contextTurns: 0 } });
+    expect(messages.filter(message => message.role === 'user').map(({ text, turnAtMs }) => [text, turnAtMs]))
+      .toEqual([['Investigate the retry.', from + 10_000]]);
+  });
+
   it('supports Antigravity reports without leaking command secrets', () => {
     const path = join(dir, 'antigravity-report.jsonl');
     writeFileSync(path, [

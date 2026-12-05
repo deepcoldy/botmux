@@ -151,6 +151,9 @@ export type InboxClaimMutationResult =
   | { kind: 'applied'; claim?: InboxClaim }
   | { kind: 'stale' };
 
+export const DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND = 'lark-close-command' as const;
+export type DurableOutboxFifoLane = 'main' | typeof DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND;
+
 export interface DurableOutboxMessage {
   /** 调用方生成的稳定投递键。 */
   messageId: string;
@@ -159,6 +162,8 @@ export interface DurableOutboxMessage {
   visibleAt: number;
   /** 仅用于观测和幂等窗口；同 Session FIFO 必须由 store 的插入序号决定。 */
   createdAt: number;
+  /** 默认 main。FIFO 仅在相同 sessionKey + fifoLane 内生效；首次插入固定该属性。 */
+  fifoLane?: DurableOutboxFifoLane;
 }
 
 export type OutboxState =

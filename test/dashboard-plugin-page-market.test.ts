@@ -285,6 +285,31 @@ describe('PluginManagementPage official market & one-click install experience', 
     expect(renderer!.root.findAll(node => node.props['data-plugin-card']).map(n => n.props['data-plugin-card'])).toEqual(['docs-helper']);
   });
 
+  it('reports a verified current version from the market card without opening installation', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === '/api/plugins') return Response.json({ globalPlugins: [], bots: [], gatewayAdapters: [], plugins: [{
+        id: communityEntry.id, displayName: communityEntry.displayName, packageName: communityEntry.package,
+        version: '1.2.3', enabledGlobal: true, enabledByBot: {}, source: { type: 'npm', spec: communityEntry.package },
+      }] });
+      if (url === '/api/plugins/market') return Response.json({ items: [communityEntry], available: true, stale: false });
+      if (url === '/api/plugins/market/prepare') {
+        expect(JSON.parse(String(init?.body))).toEqual({ id: communityEntry.id, checkInstalled: true });
+        return Response.json({ currentVersion: '1.2.3' });
+      }
+      throw new Error(url);
+    }));
+    await act(async () => { renderer = TestRenderer.create(React.createElement(PluginManagementPage)); });
+    await flush();
+    await act(async () => { renderer!.root.findByProps({ 'data-market-update': communityEntry.id }).props.onClick(); });
+    await flush();
+    expect(textOf(renderer!.root.findByProps({ 'data-plugin-notice': true }))).toContain('已是最新版本（v1.2.3）');
+    expect(renderer!.root.findAll(node => node.type === 'button' && node.props['data-market-confirm-install'])).toHaveLength(0);
+    expect(calls).not.toContain('/api/plugins/market/install');
+  });
+
   it('requires an exact catalog match for installed official badges', async () => {
     (globalThis as any).location.hash = '#/plugins';
     const installedPlugins: any[] = [
