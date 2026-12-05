@@ -962,23 +962,24 @@ export interface Session {
    * be restored instead of classifying the active worker:null row as scratch. */
   pendingRepoSetup?: PendingRepoSetup;
   /**
-   * 「CLI 已经空启动，但还没收到过任何真实用户轮」的一次性状态。
+   * 「CLI 已选定或已经空启动，但还没收到过任何真实用户轮」的一次性状态。
    *
    * `/repo <name>` / 选仓卡 / 跳过 / mid-session 切仓这几条路径会在**没有**任何
    * buffered 用户输入（pendingPrompt/attachments/follow-ups/pendingRawInput 全空）
    * 的情况下 `forkWorker(ds, '', false)` 把 CLI 拉起来待命。此时 CLI 进程活着，
    * 但它从未见过 `<botmux_routing>` / `<botmux_builtin_skills>` / `<identity>` 这套
    * 开场上下文——那套东西只由 `buildNewTopicCliInput` 产出。
+   * `/cli <id>` 也只选择下一次 fork 的 CLI，本身不是业务轮，因此选择成功时同样置位。
    *
    * 没有这个标记时，下一条真实业务消息会被 worker 存活性判定成 follow-up
    * （`buildFollowUpCliInput` / `buildReforkCliInput`），开场上下文永久丢失。
    * 置位后，下一条**真实业务消息**（不含 botmux 控制命令 / 卡片回调 / raw
    * passthrough）走与普通 new topic 完全相同的构造路径，成功投递后一次性清除。
    *
-   * 持久化（而非只挂内存 DaemonSession）是为了扛 daemon 重启：空启动之后、首条
-   * 业务消息之前重启，重启后那条消息仍必须是 opening。它同时也是「CLI 空启动过」
-   * 与「已有真实用户历史」的判据——refork 时据此关掉 `--resume`，不去 resume 一个
-   * 从未产生过真实轮的 CLI 会话。
+   * 持久化（而非只挂内存 DaemonSession）是为了扛 daemon 重启：CLI 选择或空启动之后、
+   * 首条业务消息之前重启，重启后那条消息仍必须是 opening。它同时也是「仍需 opening」
+   * 与「已有真实用户历史」的判据——refork 时结合 lastCliInput 据此关掉 `--resume`，
+   * 不去 resume 一个从未产生过真实轮的 CLI 会话。
    */
   initialUserTurnPending?: boolean;
   createdAt: string;
@@ -3647,7 +3648,7 @@ export type WorkerToDaemonBase =
    *  `progress` (Codex): not an answer to a folded message but what the model
    *  said to this turn mid-work before going back to it; the turn's own
    *  final still follows. */
-  | { type: 'absorbed_reply'; turnId: string; dispatchAttempt?: number; answer: string; replyUuid: string; source: 'text' | 'thinking'; turnReply?: true; progress?: true }
+  | { type: 'absorbed_reply'; turnId: string; dispatchAttempt?: number; answer: string; replyUuid: string; source: 'text' | 'thinking'; turnReply?: true; progress?: true; backgroundProgress?: true }
   | { type: 'receiver_reset_ready'; sessionId: string; turnId: string; dispatchAttempt: number }
   /** Runtime lease recovery ACK. Emitted only after the exact durable attempt
    * was either removed from the worker queue or its owned CLI was fenced. */

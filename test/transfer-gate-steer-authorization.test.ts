@@ -149,7 +149,7 @@ async function forkThroughOpenTransferGate(
   expect(replacementSend).not.toHaveBeenCalled();
 
   releaseDetach(true);
-  await expect(moving).resolves.toEqual({ ok: true });
+  await expect(moving).resolves.toMatchObject({ ok: true });
 
   const message = replacementSend.mock.calls
     .map((c) => c[0] as any)

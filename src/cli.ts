@@ -4789,11 +4789,11 @@ async function cmdLogs(): Promise<void> {
   const files: string[] = [];
   for (const i of indices) {
     for (const kind of ['out', 'err'] as const) {
-      const fp = join(logDir, `daemon-${i}-${kind}.log`);
-      if (existsSync(fp)) files.push(fp);
+      files.push(join(logDir, `daemon-${i}-${kind}.log`));
     }
   }
-  if (files.length === 0) {
+  const existing = files.filter(file => existsSync(file));
+  if (existing.length === 0) {
     if (detectSandboxContext().inSandbox) {
       // The host log dir is not mounted into the sandbox: absence says
       // nothing about whether the daemon runs.
@@ -4807,7 +4807,7 @@ async function cmdLogs(): Promise<void> {
   // Stream with `tail`: `-n <lines>` for the backlog, `-F` to follow across the
   // supervisor's log rotation/reopen on restart. Multiple files get `==> file`
   // banners from tail itself. `--no-follow` prints the backlog and exits.
-  const tailArgs = follow ? ['-n', lines, '-F', ...files] : ['-n', lines, ...files];
+  const tailArgs = follow ? ['-n', lines, '-F', ...files] : ['-n', lines, ...existing];
   const child = spawn('tail', tailArgs, { stdio: 'inherit' });
   child.on('error', (err) => {
     console.error(`❌ 无法运行 tail：${err instanceof Error ? err.message : err}`);
@@ -24036,6 +24036,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'codex-app-runner') await import('./codex-app-runner.js');
   else if (__entrySubcommand === 'minimax-runner') await import('./minimax-runner.js');
   else if (__entrySubcommand === 'atomcode-runner') await import('./atomcode-runner.js');
+  else if (__entrySubcommand === 'qoder-runner') await import('./qoder-runner.js');
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');

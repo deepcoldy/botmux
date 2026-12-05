@@ -44,6 +44,16 @@ import { delay } from '../../utils/timing.js';
 
 const OPENCODE_PASTE_THRESHOLD = 150;
 
+// The published next builds from 14598 through 16396 predate the root --auto
+// option (upstream 771174b5c3). The daemon retains "2 v" from "opencode2 v…"
+// when stripping the executable name. Other channels have independent versions.
+function lacksRootAutoFlag(cliVersion: string | undefined): boolean {
+  const nightly = /^(?:2 v)?0\.0\.0-next-(\d{5})$/.exec(cliVersion ?? '');
+  if (!nightly) return false;
+  const build = Number(nightly[1]);
+  return build >= 14598 && build <= 16396;
+}
+
 export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride ?? 'opencode2';
   let cachedBin: string | undefined;
@@ -58,14 +68,14 @@ export function createOpenCode2Adapter(pathOverride?: string): CliAdapter {
     sandboxReadonlyPaths: () => ['~/.config/opencode/plugins'],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass }) {
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, cliVersion }) {
       const args: string[] = [];
       // 权限确认放行：V2 的 base policy 里 `read *.env` 默认是 ask，托管态下
       // 没人看得见 TUI 弹窗，turn 会静默卡死。`--auto` 只放行「本来要 ask」的
       // 动作，配置里显式 deny 仍然生效；与 copilot `--allow-all-tools`、
       // claude `--dangerously-skip-permissions` 同一约定，`disableCliBypass`
       // 显式打开时不注入。
-      if (!disableCliBypass) {
+      if (!disableCliBypass && !lacksRootAutoFlag(cliVersion)) {
         args.push('--auto');
       }
       // 注意：没有 --model —— V2 TUI 顶层不接受该标志（传了直接打帮助退出）。

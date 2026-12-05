@@ -231,7 +231,7 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
       expect(r.content).toBe('');
     });
     // Durable persistence with EMPTY content.
-    expect(recordCompletedMock).toHaveBeenCalledWith(
+    expect(recordCompletedStrictMock).toHaveBeenCalledWith(
       'sid-async-settle', 'turn-silent', '', expect.any(Number), 'app_test',
     );
     // Worker-exit convergence entry dropped (by triggerId) so a later graceful exit can't retro-fail it.
@@ -1071,9 +1071,12 @@ describe('folded HTTP merged-turn fanout settlement (PR #4444 R1 blocker)', () =
         status: 'completed', content: '',
       });
     });
-    expect(recordCompletedMock).toHaveBeenCalledWith(
+    // #4284: the pending nothing_to_send settlement now goes through the strict
+    // persistence contract (persistDerivedAsyncCompletion), not best-effort recordCompleted.
+    expect(recordCompletedStrictMock).toHaveBeenCalledWith(
       'sid-async-settle', 'trg_silent_B', '', expect.any(Number), 'app_test',
     );
+    expect(recordCompletedMock).not.toHaveBeenCalled();
     expect(recordTerminalFailureStrictMock.mock.calls.filter(call => call[1] === 'trg_silent_B')).toEqual([]);
   });
 
