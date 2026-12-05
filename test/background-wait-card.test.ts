@@ -275,6 +275,48 @@ describe('More Actions on a live streaming card', () => {
     expect(pinValue(livePinnedPanel)?.desired).toBe('closed');
     expect(livePinnedPanel.expanded).toBe(true);
   });
+
+  it('omits the pin button on parked or pending live cards so the rendered entry matches the write guard', async () => {
+    // Kimi R3 (review 6205179416): the predicate must exclude the same
+    // parked/pending transition states the pin write branch rejects, otherwise
+    // a refresh rebuild on the current message renders a dead pin button.
+    const refreshValue: Record<string, string> = {
+      action: 'refresh_screenshot',
+      root_id: 'om_root',
+      session_id: ds.session.sessionId,
+      cli_id: 'claude-code',
+      stream_card_version: '1',
+      card_nonce: 'nonce',
+    };
+    const livePin = pinValue(morePanel(buildStreamingCardJson(ds)))!;
+
+    // Parked: the current nonce is parked onto the same live message id.
+    ds.parkedStreamCardNonce = ds.streamCardNonce;
+    const parkedCard = await click(refreshValue, owner, 'om_card');
+    const parkedPanel = morePanel(JSON.stringify(parkedCard));
+    expect(pinValue(parkedPanel)).toBeUndefined();
+    expect(parkedPanel.expanded).toBe(false);
+    // The pin write guard still rejects the click and never persists.
+    const parkedClick = await click(livePin, owner, 'om_card');
+    expect(parkedClick?.toast?.type).toBe('warning');
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+
+    // Pending: a new card is in flight.
+    ds.parkedStreamCardNonce = undefined;
+    ds.streamCardPending = true;
+    const pendingCard = await click(refreshValue, owner, 'om_card');
+    const pendingPanel = morePanel(JSON.stringify(pendingCard));
+    expect(pinValue(pendingPanel)).toBeUndefined();
+    expect(pendingPanel.expanded).toBe(false);
+    const pendingClick = await click(livePin, owner, 'om_card');
+    expect(pendingClick?.toast?.type).toBe('warning');
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+
+    // Positive control: back on a stable live card the refresh keeps the entry.
+    ds.streamCardPending = false;
+    const stableCard = await click(refreshValue, owner, 'om_card');
+    expect(pinValue(morePanel(JSON.stringify(stableCard)))?.desired).toBe('open');
+  });
 });
 
 function patchedWaitingContent(): string | undefined {

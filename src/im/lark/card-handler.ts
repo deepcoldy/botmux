@@ -1743,20 +1743,24 @@ function substituteToggleRejection(content: string, ctx: SubstituteToggleNoticeC
 /**
  * Builder argument for the shared More-Actions pin control on a card rebuilt
  * by a click handler. The pin callback only succeeds on the message that is
- * the session's current live streaming card — the `pin_more_actions` branch
- * re-proves `cardMessageId === ds.streamCardId` and the card nonce. A rebuild
- * returned as the callback card (or written via updateMessage) for a clicked
- * historical message therefore must pass `undefined`: `buildStreamingCard`
- * then omits the pin button and keeps the panel collapsed, so the migrated old
- * card never shows a pin button whose clicks can only be rejected. Returns the
- * persisted boolean for the live card, `undefined` for a historical/unknown
- * clicked message (fail-closed).
+ * the session's current live streaming card in a stable identity state — the
+ * `pin_more_actions` branch re-proves `cardMessageId === ds.streamCardId`,
+ * the card nonce, `CARD_POSTING_SENTINEL` and `isStreamingCardParkedOrPending`.
+ * A rebuild returned as the callback card (or written via updateMessage) for a
+ * clicked historical message or a parked/pending card transition therefore
+ * must pass `undefined`: `buildStreamingCard` then omits the pin button and
+ * keeps the panel collapsed, so the rebuilt card never shows a pin button
+ * whose clicks can only be rejected. Returns the persisted boolean for the
+ * stable live card, `undefined` otherwise (fail-closed).
  */
 export function clickedCardMoreActionsPinned(
   ds: DaemonSession | undefined,
   cardMessageId: string | undefined,
 ): boolean | undefined {
   if (!ds || !cardMessageId || cardMessageId !== ds.streamCardId) return undefined;
+  if (ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds)) {
+    return undefined;
+  }
   return ds.session.streamMoreActionsPinned === true;
 }
 
