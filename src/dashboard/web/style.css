@@ -36141,6 +36141,10 @@ button.dboard-add-image { min-height: 28px; padding: 0 10px; font-size: var(--fs
 .bd-steward-mode label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .bd-steward-mode input { width: auto; margin: 0; }
 .bd-steward-guide-input { width: 100%; min-height: 96px; resize: vertical; }
+.bd-steward-vars { margin-top: 12px; }
+.bd-steward-var-row { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0; }
+.bd-steward-var-row input { width: 30%; min-width: 0; }
+.bd-steward-var-row textarea { flex: 1; min-width: 0; resize: vertical; }
 .bd-steward-guide-actions { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
 .bd-steward-open { display: inline-block; margin-top: 4px; color: var(--accent-strong); font-size: var(--fs-13); }
 
