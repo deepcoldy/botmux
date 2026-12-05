@@ -1,11 +1,11 @@
 import type {
   DesktopDevicePublicStatus,
   DesktopDeviceStatusResult,
-} from '../shared/types.js';
+} from './types.js';
 
 // `botmux device status --json` is a tiny local status protocol. Cap its input
-// before JSON.parse so a broken/hostile replacement CLI cannot make Electron
-// retain arbitrary stdout in the renderer-facing result.
+// before JSON.parse so a broken/hostile replacement CLI cannot make the desktop
+// host retain arbitrary stdout in the shell-facing result.
 const MAX_DEVICE_STATUS_BYTES = 4 * 1024;
 
 interface DeviceStatusCommandResult {
@@ -14,11 +14,11 @@ interface DeviceStatusCommandResult {
 }
 
 /**
- * Convert host-CLI output into the only device data Electron may expose.
+ * Convert host-CLI output into the only device data the native host may expose.
  *
  * This is intentionally an exact allow-list, not a cast: if a buggy CLI adds
- * accessToken/refreshToken (or any future unreviewed field), main rejects the
- * whole response before it can cross IPC into the renderer/webview boundary.
+ * accessToken/refreshToken (or any future unreviewed field), the host rejects the
+ * whole response before it can cross the bridge into WKWebView.
  */
 export function sanitizeDeviceStatusCommandResult(
   result: DeviceStatusCommandResult,
@@ -79,7 +79,7 @@ function hasExactKeys(record: Record<string, unknown>, expected: string[]): bool
 /**
  * Keep this boolean predicate in lockstep with platform `normalizeDeviceIssuer`
  * (throwing validator). Desktop only sanitizes a public status DTO and must not
- * import the host credential module into the Electron main process.
+ * import the host credential module into the desktop host process.
  */
 function isSafeIssuer(raw: string): boolean {
   if (raw.length === 0 || raw.length > 2048) return false;

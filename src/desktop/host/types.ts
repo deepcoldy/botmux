@@ -36,9 +36,9 @@ export interface DesktopRuntimeState {
   message?: string;
 }
 
-/** Safe, renderer-visible subset of ~/.botmux/device-auth/device.json. Credentials are
- * never part of this protocol; Electron main reconstructs this shape from the
- * host CLI's allow-listed JSON response before crossing IPC. */
+/** Safe, shell-visible subset of ~/.botmux/device-auth/device.json. Credentials are
+ * never part of this protocol; the native host reconstructs this shape from the
+ * host CLI's allow-listed JSON response before crossing the Swift bridge. */
 export type DesktopDevicePublicStatus =
   | { schemaVersion: 1; enrolled: false }
   | {
