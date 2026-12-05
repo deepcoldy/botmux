@@ -79,4 +79,34 @@ describe('credentialsSourceDir daemon → worker cold-spawn wiring', () => {
       /forcePerBotHome:\s*isolatedCodexHomeRequested\s*\|\|\s*credentialSourceHomeRequested/,
     );
   });
+  // 源码结构护栏(K2)：macOS 上非沙箱 claude 会把凭证文件搬进钥匙串并优先读它，冷启动只覆盖文件
+  // 不换号（旧号 / 已轮换的 RT → Login expired）。清钥匙串必须只对非沙箱生效、在 per-bot 锁内、
+  // 先于写入凭证文件，且 key 必须与传给子进程的 CLAUDE_CONFIG_DIR 同值（非沙箱不 realpath）。
+  // 判定在 worker.ts 冷启动闭包里无 seam；purge 本身由 cli-credential-source.test.ts 行为覆盖。
+  it('drops the unsandboxed keychain login before copying the source credential', () => {
+    const start = worker.indexOf('const provisionBotHome = (): void => {');
+    const locked = worker.indexOf('withFileLockSync(provisionLock, provisionBotHome)', start);
+    const body = worker.slice(start, locked);
+    const purge = body.indexOf('purgeClaudeKeychainCredential(claudeDataDir, {');
+    expect(purge).toBeGreaterThan(-1);
+    expect(purge).toBeLessThan(body.indexOf('Object.entries(credentialSourceFiles)'));
+    // 钥匙串条目按子进程的 $USER 归档（per-bot env 可覆盖），按它挑要保留的那条。
+    expect(body).toMatch(/const childUser = typeof cfg\.env\?\.USER === 'string'/);
+    expect(body).toMatch(/cfg\.envUnset\?\.includes\('USER'\)/);
+    const gate = body.lastIndexOf('if (!sandboxRequested) {', purge);
+    expect(gate).toBeGreaterThan(-1);
+    expect(body.slice(gate, purge)).not.toMatch(/\n {8}\}\n/); // still inside that block
+    // 删不掉一个确实存在的条目 = 旧登录仍可能生效 → 拒启（在写完文件之后、无残留覆盖复查之前，
+    // 免得已读出的 mcpOAuth 随部分删除丢失）；只有钥匙串读不了（CLI 同样读不了）才放行。
+    expect(body).toMatch(/if \(!purge\.unreachable\)\s*\{\s*keychainRefusal =/);
+    const refuse = body.indexOf('if (keychainRefusal) throw');
+    expect(refuse).toBeGreaterThan(body.indexOf('Object.entries(credentialSourceFiles)'));
+    expect(refuse).toBeLessThan(body.search(/if \(overrides\.length\)/));
+    // 非账号字段（mcpOAuth 等）从现有文件 + 钥匙串条目带回写入的凭证文件：兄弟会话 reattach 时
+    // 条目已被前一次清掉，只剩文件里有。
+    expect(body).toMatch(/nonAccountClaudeCredentialKeys\(current\)/);
+    expect(body).toMatch(/purge\.preserved/);
+    expect(body).toMatch(/mergePreservedClaudeCredentialKeys\(raw, keychainPreserved\)/);
+    expect(worker).toMatch(/const canonicalizeForSandbox = \(p: string\) => \{\s*if \(!sandboxRequested\) return p;/);
+  });
 });

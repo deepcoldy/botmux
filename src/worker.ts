@@ -1182,6 +1182,9 @@ import {
   claudeStateAuthOverrides,
   planCredentialSource,
   credentialSourceForcesBotHome,
+  mergePreservedClaudeCredentialKeys,
+  nonAccountClaudeCredentialKeys,
+  purgeClaudeKeychainCredential,
   readCredentialSource,
   readCredentialSourceStamp,
   reconcileClaudeAccountState,
@@ -43196,10 +43199,47 @@ async function spawnCliBody(
         // failed copy must stop the spawn, not leave an older (possibly shared-
         // account) credential in place. Atomic 0600 replace: never writes
         // through a planted leaf symlink, never keeps a loose mode.
+        let keychainPreserved: Record<string, unknown> = {};
+        let keychainRefusal: string | undefined;
+        if (!sandboxRequested) {
+          // An unsandboxed claude on macOS prefers its keychain copy over the
+          // file (see purgeClaudeKeychainCredential): drop it so the copy below
+          // is the login the CLI starts with. Key = the CLAUDE_CONFIG_DIR value
+          // passed to the child (unsandboxed → claudeDataDir, not realpath'd).
+          // Non-account state (mcpOAuth…) is kept from the current file and the
+          // keychain item: a sibling reattach after an earlier purge finds it
+          // only in the file, which this loop is about to overwrite.
+          let current = '';
+          try { current = readFileSync(join(claudeDataDir, '.credentials.json'), 'utf-8'); } catch { /* none yet */ }
+          const childUser = typeof cfg.env?.USER === 'string'
+            ? cfg.env.USER
+            : cfg.envUnset?.includes('USER') ? (() => { try { return userInfo().username; } catch { return undefined; } })() : undefined;
+          const purge = purgeClaudeKeychainCredential(claudeDataDir, { account: childUser });
+          keychainPreserved = {
+            ...nonAccountClaudeCredentialKeys(current),
+            ...(purge.kind === 'deleted' || purge.kind === 'failed' ? purge.preserved : {}),
+          };
+          if (purge.kind === 'deleted') {
+            log(`[credentials-source] removed ${purge.count} stale keychain login(s) "${purge.service}"`);
+          } else if (purge.kind === 'failed') {
+            // A keychain this process cannot read is equally closed to the CLI
+            // it spawns; anything else could leave the old login in charge.
+            // Refuse only after the files are written, so whatever was read
+            // out of a partly deleted item is not lost.
+            if (!purge.unreachable) {
+              keychainRefusal = `[credentials-source] refusing to start bot ${cfg.larkAppId}: could not remove keychain login `
+                + `"${purge.service}" that would shadow ${credentialSourceDir}: ${purge.detail}`;
+            } else {
+              log(`[credentials-source] WARN keychain unavailable, left "${purge.service}" as is: ${purge.detail}`);
+            }
+          }
+        }
         for (const [name, raw] of Object.entries(credentialSourceFiles)) {
-          const body = assistantUserHomeDir !== undefined && name === '.credentials.json' ? stripRefreshToken(raw) : raw;
+          const merged = name === '.credentials.json' ? mergePreservedClaudeCredentialKeys(raw, keychainPreserved) : raw;
+          const body = assistantUserHomeDir !== undefined && name === '.credentials.json' ? stripRefreshToken(merged) : merged;
           writeFileAtomic0600(join(claudeDataDir, name), `${body}\n`);
         }
+        if (keychainRefusal) throw new Error(keychainRefusal);
         // The per-bot .claude.json was seeded once from the global state: align
         // its account identity with the source and drop any API-key login.
         reconcileClaudeAccountState(join(claudeDataDir, '.claude.json'), credentialSourceDir!);

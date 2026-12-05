@@ -40,9 +40,10 @@
  * refresh margin, otherwise the CLI rotates the refresh token inside its copy
  * and invalidates the source.
  */
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import {
   closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync,
   writeFileSync,
@@ -85,6 +86,8 @@ export function normalizeCredentialsSourceDir(raw: unknown, home: string = homed
  * inherited from the shared settings, and their presence anywhere the CLI can
  * see them refuses the spawn (the bot would be ambiguous between accounts).
  */
+const CLAUDE_SECURESTORAGE_ENV_KEY = 'CLAUDE_SECURESTORAGE_CONFIG_DIR';
+
 export const CLAUDE_AUTH_OVERRIDE_ENV_KEYS: readonly string[] = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
@@ -92,6 +95,10 @@ export const CLAUDE_AUTH_OVERRIDE_ENV_KEYS: readonly string[] = [
   'CLAUDE_CODE_USE_BEDROCK',
   'CLAUDE_CODE_USE_VERTEX',
   'CLAUDE_CODE_USE_FOUNDRY',
+  // Moves the macOS keychain login away from the per-bot CLAUDE_CONFIG_DIR
+  // (an empty value selects the machine's global login), so the copied source
+  // could be shadowed by a keychain item we neither own nor purge.
+  CLAUDE_SECURESTORAGE_ENV_KEY,
 ];
 
 /** Auth-override keys set (non-empty) in `env`. */
@@ -99,7 +106,9 @@ export function claudeAuthOverrideKeys(env: Record<string, unknown> | undefined 
   if (!env) return [];
   return CLAUDE_AUTH_OVERRIDE_ENV_KEYS.filter((k) => {
     const v = env[k];
-    return v !== undefined && v !== null && String(v) !== '';
+    if (v === undefined || v === null) return false;
+    // Even empty it takes effect (selects the global keychain login).
+    return k === CLAUDE_SECURESTORAGE_ENV_KEY || String(v) !== '';
   });
 }
 
@@ -479,4 +488,119 @@ function assertRealDirectory(dir: string): void {
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`refusing to write credentials: ${dir} is not a real directory`);
   }
+}
+
+/** macOS keychain service under which Claude Code keeps the OAuth login of a
+ *  non-default `CLAUDE_CONFIG_DIR`: `Claude Code-credentials-<first 8 hex of
+ *  sha256(NFC config dir)>` (the default `~/.claude` has no suffix and is never
+ *  a per-bot data root). */
+export function claudeKeychainServiceName(configDir: string): string {
+  const hash = createHash('sha256').update(configDir.normalize('NFC')).digest('hex').slice(0, 8);
+  return `Claude Code-credentials-${hash}`;
+}
+
+export type ClaudeKeychainPurgeResult =
+  | { kind: 'skipped' }
+  | { kind: 'absent'; service: string }
+  | { kind: 'deleted'; service: string; count: number; preserved: Record<string, unknown> }
+  | { kind: 'failed'; service: string; detail: string; unreachable: boolean; preserved: Record<string, unknown> };
+
+/** `security` exit status for "The specified item could not be found". */
+const SECURITY_ITEM_NOT_FOUND = 44;
+/** `security` exit status when the keychain cannot be opened in this context
+ *  (no GUI login session, e.g. a daemon started over ssh). */
+const SECURITY_INTERACTION_NOT_ALLOWED = 36;
+/** Whole purge budget: it runs under the per-bot provisioning lock, whose
+ *  waiters give up after 5 s (utils/file-lock.ts). */
+const KEYCHAIN_PURGE_BUDGET_MS = 3_000;
+
+type SecurityRun = (args: string[], timeoutMs: number) => {
+  status: number | null; stdout?: string; stderr?: string; error?: Error;
+};
+
+/** Delete every keychain copy of a per-bot Claude login so the credential file
+ *  just copied from `credentialsSourceDir` is what the CLI actually uses.
+ *
+ *  On macOS an unsandboxed Claude Code moves `.credentials.json` into the login
+ *  keychain and from then on prefers the keychain copy (it may even delete the
+ *  file). Overwriting the file at cold spawn therefore does not switch the
+ *  account: the CLI keeps the old — or already rotated — keychain login and
+ *  shows `Login expired` / bills the wrong account. Sandboxed bots cannot reach
+ *  the keychain and are not affected.
+ *
+ *  The item also carries non-account state (e.g. `mcpOAuth`); those top-level
+ *  keys are returned in `preserved` so the caller can carry them into the file
+ *  it writes, and Claude migrates them back on its next save. */
+export function purgeClaudeKeychainCredential(
+  configDir: string,
+  opts: { platform?: NodeJS.Platform; run?: SecurityRun; now?: () => number; account?: string } = {},
+): ClaudeKeychainPurgeResult {
+  if ((opts.platform ?? process.platform) !== 'darwin') return { kind: 'skipped' };
+  const service = claudeKeychainServiceName(configDir);
+  const now = opts.now ?? Date.now;
+  const run: SecurityRun = opts.run ?? ((args, timeout) => {
+    const r = spawnSync('security', args, { encoding: 'utf-8', timeout });
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, error: r.error };
+  });
+  const deadline = now() + KEYCHAIN_PURGE_BUDGET_MS;
+  const detail = (r: ReturnType<SecurityRun>) =>
+    r.error?.message ?? (`exit ${r.status}${r.stderr?.trim() ? `: ${r.stderr.trim()}` : ''}`);
+
+  // Claude reads the item filed under `$USER || os username` of ITS env (pass
+  // the child's USER as `account`); prefer that one when duplicates exist,
+  // else take the first match for the service.
+  // An explicit (even empty) account is the child's USER and replaces ours.
+  let account: string | undefined = (opts.account !== undefined ? opts.account : process.env.USER) || undefined;
+  if (!account) { try { account = userInfo().username; } catch { /* no passwd entry */ } }
+  let read = account
+    ? run(['find-generic-password', '-a', account, '-s', service, '-w'], KEYCHAIN_PURGE_BUDGET_MS)
+    : { status: SECURITY_ITEM_NOT_FOUND };
+  if (read.status === SECURITY_ITEM_NOT_FOUND) {
+    read = run(['find-generic-password', '-s', service, '-w'], Math.max(1, deadline - now()));
+  }
+  if (read.status === SECURITY_ITEM_NOT_FOUND) return { kind: 'absent', service };
+  if (read.status !== 0) {
+    // Only a keychain we could not even read is closed to the CLI as well.
+    return {
+      kind: 'failed', service, detail: detail(read), preserved: {},
+      unreachable: !read.error && read.status === SECURITY_INTERACTION_NOT_ALLOWED,
+    };
+  }
+  const preserved = nonAccountClaudeCredentialKeys(read.stdout ?? '');
+
+  let count = 0;
+  // One item per call; a stray duplicate (different account attribute) would
+  // otherwise survive. Bounded by the time budget so it cannot spin or stall.
+  // Failures past this point carry `preserved`: the item may already be gone.
+  for (;;) {
+    const left = deadline - now();
+    if (left <= 0) {
+      return { kind: 'failed', service, detail: `timed out after ${count} deletion(s)`, unreachable: false, preserved };
+    }
+    const r = run(['delete-generic-password', '-s', service], left);
+    if (r.status === 0) { count++; continue; }
+    if (r.status === SECURITY_ITEM_NOT_FOUND && count) return { kind: 'deleted', service, count, preserved };
+    return { kind: 'failed', service, detail: detail(r), unreachable: false, preserved };
+  }
+}
+
+/** Top-level keys of a Claude credential blob other than the account login
+ *  (`claudeAiOauth`), e.g. `mcpOAuth`. Unparseable → none. */
+export function nonAccountClaudeCredentialKeys(raw: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) if (k !== 'claudeAiOauth') out[k] = v;
+    }
+  } catch { /* not JSON: nothing worth carrying over */ }
+  return out;
+}
+
+/** Carry keychain-only top-level keys (see purgeClaudeKeychainCredential) into
+ *  the source `.credentials.json`; keys present in the source win. */
+export function mergePreservedClaudeCredentialKeys(raw: string, preserved: Record<string, unknown>): string {
+  if (!Object.keys(preserved).length) return raw;
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  return JSON.stringify({ ...preserved, ...parsed });
 }

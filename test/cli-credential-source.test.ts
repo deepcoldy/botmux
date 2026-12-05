@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import {
+  claudeAuthOverrideKeys,
+  claudeKeychainServiceName,
   credentialSourceForcesBotHome,
   normalizeCredentialsSourceDir,
   planCredentialSource,
+  mergePreservedClaudeCredentialKeys,
+  nonAccountClaudeCredentialKeys,
+  purgeClaudeKeychainCredential,
   readCredentialSource,
 } from '../src/services/cli-credential-source.js';
 import { parseBotConfigsFromText } from '../src/bot-registry.js';
@@ -371,5 +376,130 @@ describe('reconcileClaudeAccountState', () => {
     expect(claudeStateAuthOverrides(p)).toEqual(['primaryApiKey']);
     writeFileSync(p, 'nope');
     expect(claudeStateAuthOverrides(p)).toEqual(['<unreadable>']);
+  });
+});
+
+describe('purgeClaudeKeychainCredential', () => {
+  const DIR = '/Users/u/.botmux/bots/cli_x/claude';
+  const SERVICE = claudeKeychainServiceName(DIR);
+  const ITEM = JSON.stringify({ claudeAiOauth: { accessToken: 'old', refreshToken: 'rotated' }, mcpOAuth: { srv: { t: 1 } } });
+  /** Scripted `security`: first call is the read, the rest are deletions. */
+  /** Scripted `security`; reads are answered by `read` (the account-specific
+   *  lookup misses unless `byAccount` is given), the rest are deletions. */
+  function security(read: { status: number; stdout?: string; stderr?: string }, deletes: number[], byAccount?: typeof read) {
+    const calls: string[][] = [];
+    const run = (a: string[]) => {
+      calls.push(a);
+      if (a[0] === 'find-generic-password') return a.includes('-a') ? (byAccount ?? { status: 44 }) : read;
+      return { status: deletes.shift() ?? 0 };
+    };
+    return { calls, run };
+  }
+  const opts = (run: (a: string[]) => { status: number }) => ({ platform: 'darwin' as const, run, account: 'u' });
+
+  it('derives the service name Claude Code uses for a custom CLAUDE_CONFIG_DIR', () => {
+    // Observed on a real host: CLAUDE_CONFIG_DIR=/Users/ksher/.botmux/bots/cli_aaa13c2a5422dcc9/claude
+    // → keychain item "Claude Code-credentials-e955e7f6".
+    expect(claudeKeychainServiceName('/Users/ksher/.botmux/bots/cli_aaa13c2a5422dcc9/claude'))
+      .toBe('Claude Code-credentials-e955e7f6');
+  });
+
+  it('does nothing off macOS', () => {
+    const s = security({ status: 0, stdout: ITEM }, [0]);
+    expect(purgeClaudeKeychainCredential(DIR, { platform: 'linux', run: s.run })).toEqual({ kind: 'skipped' });
+    expect(s.calls).toEqual([]);
+  });
+
+  it('deletes every copy and hands back the non-account keys', () => {
+    const s = security({ status: 0, stdout: `${ITEM}\n` }, [0, 0, 44]);
+    expect(purgeClaudeKeychainCredential(DIR, opts(s.run)))
+      .toEqual({ kind: 'deleted', service: SERVICE, count: 2, preserved: { mcpOAuth: { srv: { t: 1 } } } });
+    expect(s.calls).toEqual([
+      ['find-generic-password', '-a', 'u', '-s', SERVICE, '-w'],
+      ['find-generic-password', '-s', SERVICE, '-w'],
+      ...Array(3).fill(['delete-generic-password', '-s', SERVICE]),
+    ]);
+  });
+
+  it('reports absent without deleting when there is no keychain copy', () => {
+    const s = security({ status: 44 }, []);
+    expect(purgeClaudeKeychainCredential(DIR, opts(s.run))).toEqual({ kind: 'absent', service: SERVICE });
+    expect(s.calls).toHaveLength(2);
+  });
+
+  it('marks a keychain that cannot be read as unreachable (never throws)', () => {
+    const s = security({ status: 36, stderr: 'User interaction is not allowed.\n' }, []);
+    expect(purgeClaudeKeychainCredential(DIR, opts(s.run))).toEqual({
+      kind: 'failed', service: SERVICE, detail: 'exit 36: User interaction is not allowed.', unreachable: true, preserved: {},
+    });
+  });
+
+  it('preserves the item Claude itself uses (filed under the OS user) when duplicates exist', () => {
+    const mine = JSON.stringify({ claudeAiOauth: {}, mcpOAuth: { mine: 1 } });
+    const s = security({ status: 0, stdout: ITEM }, [0, 0, 44], { status: 0, stdout: mine });
+    expect(purgeClaudeKeychainCredential(DIR, opts(s.run))).toMatchObject({ kind: 'deleted', count: 2, preserved: { mcpOAuth: { mine: 1 } } });
+    expect(s.calls.filter(c => c[0] === 'find-generic-password')).toHaveLength(1);
+  });
+
+  it("an explicitly empty child USER means the OS user name, not the worker's USER", () => {
+    const prev = process.env.USER;
+    process.env.USER = 'worker-user-not-the-os-user';
+    try {
+      const s = security({ status: 44 }, []);
+      purgeClaudeKeychainCredential(DIR, { platform: 'darwin', run: s.run, account: '' });
+      expect(s.calls[0]).toEqual(['find-generic-password', '-a', userInfo().username, '-s', SERVICE, '-w']);
+    } finally {
+      if (prev === undefined) delete process.env.USER; else process.env.USER = prev;
+    }
+  });
+
+  it('a failed deletion of an item it could read is never unreachable, and keeps what it read', () => {
+    for (const code of [36, 51]) {
+      const s = security({ status: 0, stdout: ITEM }, [0, code]);
+      expect(purgeClaudeKeychainCredential(DIR, opts(s.run))).toMatchObject({
+        kind: 'failed', unreachable: false, preserved: { mcpOAuth: { srv: { t: 1 } } },
+      });
+    }
+  });
+
+  it('gives up within its time budget instead of outlasting the provisioning lock', () => {
+    let t = 0;
+    const s = security({ status: 0, stdout: ITEM }, []);
+    const r = purgeClaudeKeychainCredential(DIR, {
+      platform: 'darwin',
+      account: 'u',
+      now: () => t,
+      run: (a, timeout) => { expect(timeout).toBeLessThanOrEqual(3_000); t += 1_000; return s.run(a); },
+    });
+    expect(r).toMatchObject({ kind: 'failed', unreachable: false, preserved: { mcpOAuth: { srv: { t: 1 } } } });
+    expect(t).toBeLessThanOrEqual(4_000);
+  });
+});
+
+describe('nonAccountClaudeCredentialKeys', () => {
+  it('drops only the account login', () => {
+    expect(nonAccountClaudeCredentialKeys(JSON.stringify({ claudeAiOauth: {}, mcpOAuth: { a: 1 }, x: 2 })))
+      .toEqual({ mcpOAuth: { a: 1 }, x: 2 });
+    expect(nonAccountClaudeCredentialKeys('not json')).toEqual({});
+    expect(nonAccountClaudeCredentialKeys('')).toEqual({});
+  });
+});
+
+describe('mergePreservedClaudeCredentialKeys', () => {
+  it('keeps the source account and adds keychain-only keys', () => {
+    const merged = JSON.parse(mergePreservedClaudeCredentialKeys(VALID, {
+      mcpOAuth: { srv: 1 }, claudeAiOauth: { accessToken: 'stale' },
+    }));
+    expect(merged).toEqual({ ...JSON.parse(VALID), mcpOAuth: { srv: 1 } });
+  });
+  it('returns the source untouched when nothing is preserved', () => {
+    expect(mergePreservedClaudeCredentialKeys(VALID, {})).toBe(VALID);
+  });
+});
+
+describe('CLAUDE_SECURESTORAGE_CONFIG_DIR', () => {
+  it('counts as an auth override even when empty (it selects the global keychain login)', () => {
+    expect(claudeAuthOverrideKeys({ CLAUDE_SECURESTORAGE_CONFIG_DIR: '' })).toEqual(['CLAUDE_SECURESTORAGE_CONFIG_DIR']);
+    expect(claudeAuthOverrideKeys({ ANTHROPIC_API_KEY: '' })).toEqual([]);
   });
 });
