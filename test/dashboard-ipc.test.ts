@@ -16,7 +16,7 @@ vi.mock('../src/services/codex-service-tier-catalog.js', async importOriginal =>
 }));
 import type { ChildProcess } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { promises as fsp, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -2839,6 +2839,69 @@ describe('PUT /api/bot-card-prefs — streaming card auto title (streamingCardAu
       handle = null;
       if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('PUT /api/bot-card-prefs — closed card privacy', () => {
+  it('rejects malformed values atomically, persists both choices and returns them after card-off', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-closed-privacy-'));
+    const path = join(dir, 'bots.json');
+    const appId = 'test-closed-privacy-app';
+    const previous = process.env.BOTS_CONFIG;
+    const fields = ['hideClosedCardWorkingDir', 'hideClosedCardResumeCommand'] as const;
+    let releaseWrite = () => {};
+    try {
+      process.env.BOTS_CONFIG = path;
+      writeFileSync(path, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex' }]));
+      loadBotConfigs().forEach(registerBot);
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const read = () => JSON.parse(readFileSync(path, 'utf8'))[0];
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+        .toMatchObject({ hideClosedCardWorkingDir: false, hideClosedCardResumeCommand: false });
+      for (const field of fields) {
+        const before = read();
+        const bad = await put({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true, [field]: 'true' });
+        expect(bad.status).toBe(400);
+        expect(read()).toEqual(before);
+      }
+      let entered!: () => void;
+      const reached = new Promise<void>(resolve => { entered = resolve; });
+      const held = new Promise<void>(resolve => { releaseWrite = resolve; });
+      const rename = fsp.rename;
+      const renameSpy = vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+        if (String(to) === path) { entered(); await held; }
+        return rename(from, to);
+      });
+      const saving = put({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      await reached;
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json()).toMatchObject({ cardVisibilityWritePending: true });
+      releaseWrite();
+      const saved = await saving;
+      renameSpy.mockRestore();
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toMatchObject({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect(read()).toMatchObject({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect(read()).not.toHaveProperty('cardVisibilityWritePending');
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json()).toMatchObject({ cardVisibilityWritePending: false });
+      expect((await put({ disableStreamingCard: true })).status).toBe(200);
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+        .toMatchObject({ disableStreamingCard: true, hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect((await put({ hideClosedCardWorkingDir: false })).status).toBe(200);
+      expect(read()).not.toHaveProperty('hideClosedCardWorkingDir');
+      expect(read().hideClosedCardResumeCommand).toBe(true);
+    } finally {
+      releaseWrite();
+      await handle?.close();
+      handle = null;
+      if (previous === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previous;
       rmSync(dir, { recursive: true, force: true });
     }
   });

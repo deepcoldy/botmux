@@ -51,7 +51,7 @@ import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
 import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
-import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
 import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
@@ -262,13 +262,33 @@ const MAX_SG_TAG_NAME_LENGTH = 60;
 
 export type PatchBot = (appId: string, patch: Partial<BotDefaultsRow> | ((bot: BotDefaultsRow) => BotDefaultsRow)) => void;
 export type CardPrefPatch = Record<string, boolean | number | null | string | string[]>;
+const CARD_VISIBILITY_FIELDS = ['disableStreamingCard', 'hideClosedCardWorkingDir', 'hideClosedCardResumeCommand'] as const;
+type CardVisibilityValues = Record<typeof CARD_VISIBILITY_FIELDS[number], boolean>;
+type SaveCardVisibility = (patch: CardPrefPatch) => Promise<boolean>;
+type CardVisibilitySaveState = { pending: boolean; status: StatusMessage; unconfirmed?: boolean };
+// Keep only uncertain results across SPA page navigation. No values or writes
+// are retained, and a healthy explicit refresh clears the marker.
+let unconfirmedVisibilitySaves = new Map<string, CardVisibilitySaveState>();
+const lastConfirmedVisibilityWrites = new Map<string, object>();
+const unconfirmedVisibilityListeners = new Set<() => void>();
+function subscribeUnconfirmedVisibility(listener: () => void) {
+  unconfirmedVisibilityListeners.add(listener);
+  return () => { unconfirmedVisibilityListeners.delete(listener); };
+}
+function retainUnconfirmedVisibility(appId: string, state?: CardVisibilitySaveState): void {
+  if (!state && !unconfirmedVisibilitySaves.has(appId)) return;
+  unconfirmedVisibilitySaves = new Map(unconfirmedVisibilitySaves);
+  if (state) unconfirmedVisibilitySaves.set(appId, state);
+  else unconfirmedVisibilitySaves.delete(appId);
+  for (const listener of unconfirmedVisibilityListeners) listener();
+}
 type ReactionEmojiValues = Record<ReactionEmojiKey, string | null>;
 
 type JsonResponse = DashboardJsonResponse;
 type SaveReactionEmojis = (patch: Partial<ReactionEmojiValues>) => Promise<boolean>;
 type ReactionEmojiSaveState = { pending: boolean; status: StatusMessage };
 
-async function fetchReactionEmojiRows(): Promise<BotDefaultsRow[]> {
+async function fetchCardPreferenceRows(): Promise<BotDefaultsRow[]> {
   const body = await requestJson<{ bots?: BotDefaultsRow[] }>('/api/bots', {
     cache: 'no-store', signal: AbortSignal.timeout(5000),
   });
@@ -800,7 +820,7 @@ function sessionCapStateLabel(cap: number | null, tr: ReturnType<typeof useT>): 
     : tr('botDefaults.maxLiveWorkersStateOn', { count: cap });
 }
 
-export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefaultsRow {
+export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submittedPatch?: CardPrefPatch): BotDefaultsRow {
   return {
     ...bot,
     // The server omits default-true keys; overwrite old false values as well.
@@ -808,7 +828,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
-    disableStreamingCard: body.disableStreamingCard,
+    disableStreamingCard: submittedPatch && !Object.hasOwn(submittedPatch, 'disableStreamingCard')
+      ? bot.disableStreamingCard : body.disableStreamingCard,
     replyCardMode: body.replyCardMode,
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
@@ -818,6 +839,12 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
     suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
+    // A save response is a full, possibly older snapshot. An unrelated write
+    // must not roll back privacy choices already received by a refresh.
+    hideClosedCardWorkingDir: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardWorkingDir')
+      ? bot.hideClosedCardWorkingDir : body.hideClosedCardWorkingDir,
+    hideClosedCardResumeCommand: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardResumeCommand')
+      ? bot.hideClosedCardResumeCommand : body.hideClosedCardResumeCommand,
     codexAppCleanInput: body.codexAppCleanInput,
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
@@ -1003,6 +1030,10 @@ export function BotDefaultsPage() {
   // newer roster ("后发先回"). Only the latest in-flight request commits.
   const refreshGateRef = useRef(createRefreshGate());
   const latestRosterRead = useRef<{ pending: boolean; settled: Promise<void>; finish(): void } | null>(null);
+  const pendingVisibilitySaves = useRef(new Set<string>());
+  const [visibilitySaves, setVisibilitySaves] = useState(() => new Map<string, CardVisibilitySaveState>());
+  const retainedVisibilitySaves = useSyncExternalStore(subscribeUnconfirmedVisibility,
+    () => unconfirmedVisibilitySaves, () => unconfirmedVisibilitySaves);
   const pendingReactionSaves = useRef(new Set<string>());
   const [reactionSaves, setReactionSaves] = useState(() => new Map<string, ReactionEmojiSaveState>());
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
@@ -1089,6 +1120,16 @@ export function BotDefaultsPage() {
       // would overwrite the fresher roster and re-hide the new bot.
       if (!mountedRef.current || !req.commit()) return;
       setBots(nextBots.bots);
+      const confirmedVisibilityIds = nextBots.bots.filter(bot =>
+        !pendingVisibilitySaves.current.has(bot.larkAppId) && !bot.error && bot.online !== false
+        && bot.cardVisibilityWritePending === false
+        && CARD_VISIBILITY_FIELDS.every(field => typeof bot[field] === 'boolean')).map(bot => bot.larkAppId);
+      for (const appId of confirmedVisibilityIds) retainUnconfirmedVisibility(appId);
+      setVisibilitySaves(current => {
+        const next = new Map(current);
+        for (const appId of confirmedVisibilityIds) next.delete(appId);
+        return next;
+      });
       if (nextAgents) {
         const byId = new Map(nextAgents.agents.map(agent => [agent.id, agent]));
         setLinkedAgentNames(Object.fromEntries(Object.entries(nextAgents.links)
@@ -1300,6 +1341,91 @@ export function BotDefaultsPage() {
     }));
   }, []);
 
+  async function saveCardVisibility(appId: string, patch: CardPrefPatch): Promise<boolean> {
+    const retained = unconfirmedVisibilitySaves.get(appId);
+    if (retained) {
+      setVisibilitySaves(current => new Map(current).set(appId, retained));
+      return false;
+    }
+    const pending = pendingVisibilitySaves.current;
+    if (pending.has(appId)) return false;
+    pending.add(appId);
+    setVisibilitySaves(current => new Map(current).set(appId, { pending: true, status: null }));
+    const confirmedAtStart = lastConfirmedVisibilityWrites.get(appId);
+    const rosterAtStart = latestRosterRead.current;
+    const startedDuringRefresh = rosterAtStart?.pending === true;
+    const submittedFields = CARD_VISIBILITY_FIELDS.filter(field => Object.hasOwn(patch, field));
+    let status: StatusMessage = null;
+    let unconfirmed = false;
+    let uncertaintyMarker: CardVisibilitySaveState | undefined;
+    try {
+      const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(appId)}/card-prefs`, patch).catch(error => ({
+        ok: false, status: 0, body: { error: caughtErrorText(error) },
+      }));
+      // A newer confirmed save already superseded this old failure.
+      if (!res.ok && lastConfirmedVisibilityWrites.get(appId) !== confirmedAtStart) return false;
+      if (!mountedRef.current) {
+        unconfirmed = !res.ok && (res.status === 0 || res.status === 408 || res.status >= 500);
+        if (unconfirmed) status = { text: `✗ ${tr('botDefaults.cardVisibilitySaveUnconfirmed')}` };
+        return false;
+      }
+      if (res.ok && !startedDuringRefresh && latestRosterRead.current === rosterAtStart
+        && res.body.cardVisibilityWritePending !== true
+        && submittedFields.every(field => typeof res.body[field] === 'boolean')) {
+        patchBot(appId, { ...Object.fromEntries(submittedFields.map(field => [field, res.body[field]])), cardVisibilityWritePending: false });
+        lastConfirmedVisibilityWrites.set(appId, {});
+        retainUnconfirmedVisibility(appId);
+        status = { ok: true, text: `✓ ${tr('botDefaults.cardPrefSaved')}` };
+        return true;
+      }
+      if (!res.ok && res.status !== 0 && res.status !== 408 && res.status < 500) {
+        status = { text: `✗ ${configErrorText(res, tr)}` };
+        return false;
+      }
+      // A failed response may follow a successful rename. A concurrent refresh
+      // may have read before that rename. Reconcile only these three fields;
+      // do not reload the editor or replay an older complete save snapshot.
+      if (!res.ok) {
+        unconfirmed = true;
+        uncertaintyMarker = { pending: false, unconfirmed: true,
+          status: { text: `✗ ${tr('botDefaults.cardVisibilitySaveUnconfirmed')}` } };
+        retainUnconfirmedVisibility(appId, uncertaintyMarker);
+      }
+      while (mountedRef.current) {
+        const rosterRead = latestRosterRead.current;
+        if (rosterRead?.pending) { await rosterRead.settled; continue; }
+        const rows = await fetchCardPreferenceRows().catch(() => []);
+        if (!mountedRef.current) return false;
+        if (latestRosterRead.current !== rosterRead) continue;
+        const bot = rows.find(row => row.larkAppId === appId);
+        if (!bot || bot.error || bot.online === false
+          || bot.cardVisibilityWritePending !== false
+          || !CARD_VISIBILITY_FIELDS.every(field => typeof bot[field] === 'boolean')) {
+          unconfirmed = true;
+          status = { text: `✗ ${tr('botDefaults.cardVisibilitySaveUnconfirmed')}` };
+          return false;
+        }
+        const values = Object.fromEntries(CARD_VISIBILITY_FIELDS.map(field => [field, bot[field]])) as CardVisibilityValues;
+        patchBot(appId, { ...values, cardVisibilityWritePending: false });
+        const confirmed = submittedFields.every(field => values[field] === patch[field]);
+        if (confirmed) {
+          lastConfirmedVisibilityWrites.set(appId, {});
+          retainUnconfirmedVisibility(appId);
+        }
+        unconfirmed = !res.ok && !confirmed;
+        status = confirmed
+          ? { ok: true, text: `✓ ${tr('botDefaults.cardPrefSaved')}` }
+          : { text: `✗ ${tr(unconfirmed ? 'botDefaults.cardVisibilitySaveUnconfirmed' : 'botDefaults.cardVisibilityReadBackDifferent')}` };
+        return confirmed;
+      }
+      return false;
+    } finally {
+      pending.delete(appId);
+      if (unconfirmed && !uncertaintyMarker) retainUnconfirmedVisibility(appId, { pending: false, status, unconfirmed: true });
+      if (mountedRef.current) setVisibilitySaves(current => new Map(current).set(appId, { pending: false, status, unconfirmed }));
+    }
+  }
+
   async function saveReactionEmojis(appId: string, patch: Partial<ReactionEmojiValues>): Promise<boolean> {
     const pending = pendingReactionSaves.current;
     if (pending.has(appId)) return false;
@@ -1332,7 +1458,7 @@ export function BotDefaultsPage() {
           await rosterRead.settled;
           continue;
         }
-        const rows = await fetchReactionEmojiRows().catch(() => []);
+        const rows = await fetchCardPreferenceRows().catch(() => []);
         if (!mountedRef.current) break;
         if (latestRosterRead.current !== rosterRead) continue;
         const values = onlineReactionEmojis(rows.find(row => row.larkAppId === appId));
@@ -1399,6 +1525,10 @@ export function BotDefaultsPage() {
         patchBot={patchBot}
         reactionSave={reactionSaves.get(selectedBot.larkAppId)}
         saveReactionEmojis={patch => saveReactionEmojis(selectedBot.larkAppId, patch)}
+        saveCardVisibility={patch => saveCardVisibility(selectedBot.larkAppId, patch)}
+        visibilitySave={visibilitySaves.get(selectedBot.larkAppId)?.pending
+          ? visibilitySaves.get(selectedBot.larkAppId)
+          : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
@@ -1724,6 +1854,8 @@ export function BotDefaultsCard(props: {
   patchBot: PatchBot;
   reactionSave?: ReactionEmojiSaveState;
   saveReactionEmojis?: SaveReactionEmojis;
+  saveCardVisibility?: SaveCardVisibility;
+  visibilitySave?: CardVisibilitySaveState;
   refreshBot?(): void;
   brandEnabled: boolean;
   activeTab: BotDefaultsTab;
@@ -1756,7 +1888,7 @@ export function BotDefaultsCard(props: {
   const putCardPref = useCallback(async (patch: CardPrefPatch): Promise<JsonResponse> => {
     const res = await sendJson('PUT', cardPrefsUrl, patch);
     if (res.ok) {
-      patchBot(bot.larkAppId, current => patchCardPrefsFromBody(current, res.body));
+      patchBot(bot.larkAppId, current => patchCardPrefsFromBody(current, res.body, patch));
     }
     return res;
   }, [bot.larkAppId, cardPrefsUrl, patchBot]);
@@ -1909,7 +2041,7 @@ export function BotDefaultsCard(props: {
         {caps.cards?<>
         <LazyTabPanel id="cards" active={activeTab === 'cards'}>
           <BdTabGrid filter={filterForTab('cards')}>
-            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} saveReactionEmojis={props.saveReactionEmojis} reactionSave={props.reactionSave} /></section>
+            <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('card-behavior')}><CardBehaviorSection {...sectionProps.cardBehavior} bot={bot} putCardPref={putCardPref} saveReactionEmojis={props.saveReactionEmojis} reactionSave={props.reactionSave} saveCardVisibility={props.saveCardVisibility} visibilitySave={props.visibilitySave} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('long-task-reminder')}><LongTaskReminderSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('session-tag')}><SessionTagSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('feedback')}><FeedbackSettingsSection {...sectionProps.feedback} bot={bot} patchBot={patchBot} active={props.activeTab === 'cards'} /></section>
@@ -8783,6 +8915,8 @@ export function CardBehaviorSection(props: {
   putCardPref(patch: CardPrefPatch): Promise<JsonResponse>;
   saveReactionEmojis?: SaveReactionEmojis;
   reactionSave?: ReactionEmojiSaveState;
+  saveCardVisibility?: SaveCardVisibility;
+  visibilitySave?: CardVisibilitySaveState;
 }) {
   const tr = useT();
   // 字段 / 按钮白名单由能力表给（企业微信卡片传入，飞书卡片不收窄）。
@@ -8797,7 +8931,15 @@ export function CardBehaviorSection(props: {
   useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterModel, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
-  const [disableStreaming, setDisableStreaming] = useState(bot.disableStreamingCard === true);
+  const [localDisableStreaming, setDisableStreaming] = useState(bot.disableStreamingCard === true);
+  const [visibilityDraft, setVisibilityDraft] = useState<{ bot: BotDefaultsRow; patch: Partial<CardVisibilityValues> } | null>(null);
+  const visibilityValues = {
+    disableStreamingCard: bot.disableStreamingCard === true,
+    hideClosedCardWorkingDir: bot.hideClosedCardWorkingDir === true,
+    hideClosedCardResumeCommand: bot.hideClosedCardResumeCommand === true,
+    ...(visibilityDraft?.bot === bot ? visibilityDraft.patch : {}),
+  };
+  const disableStreaming = props.saveCardVisibility ? visibilityValues.disableStreamingCard : localDisableStreaming;
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
@@ -8817,6 +8959,14 @@ export function CardBehaviorSection(props: {
     ...(pendingReactionEmojis?.bot === bot ? pendingReactionEmojis.patch : {}),
   };
   const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
+  const [localHideClosedDir, setHideClosedDir] = useState(bot.hideClosedCardWorkingDir === true);
+  const [localHideClosedCommand, setHideClosedCommand] = useState(bot.hideClosedCardResumeCommand === true);
+  const hideClosedDir = props.saveCardVisibility ? visibilityValues.hideClosedCardWorkingDir : localHideClosedDir;
+  const hideClosedCommand = props.saveCardVisibility ? visibilityValues.hideClosedCardResumeCommand : localHideClosedCommand;
+  useEffect(() => {
+    setHideClosedDir(bot.hideClosedCardWorkingDir === true);
+    setHideClosedCommand(bot.hideClosedCardResumeCommand === true);
+  }, [bot]);
   const [writableLink, setWritableLink] = useState(bot.writableTerminalLinkInCard === true);
   const [goalStatusCard, setGoalStatusCard] = useState(bot.goalStatusCard === true);
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
@@ -8835,7 +8985,8 @@ export function CardBehaviorSection(props: {
   const [showTools, setShowTools] = useState(bot.replyCardShowTools !== false);
   const [nativeCot, setNativeCot] = useState(bot.replyCardNativeCot === true);
   const [status, setStatus] = useState<StatusMessage>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [localBusy, setBusy] = useState<string | null>(null);
+  const busy = localBusy ?? (props.visibilitySave?.pending ? 'visibility' : null);
 
   useEffect(() => {
     setUsageDisplay(bot.usageDisplay ?? 'streaming');
@@ -8866,6 +9017,14 @@ export function CardBehaviorSection(props: {
   }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
+    if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
+      if (props.visibilitySave?.pending || props.visibilitySave?.unconfirmed) return;
+      setStatus(null);
+      setVisibilityDraft({ bot, patch: patch as Partial<CardVisibilityValues> });
+      try { await props.saveCardVisibility(patch); }
+      finally { setVisibilityDraft(null); }
+      return;
+    }
     await saveBotField({
       request: () => putCardPref(patch),
       strict: false,
@@ -8970,7 +9129,7 @@ export function CardBehaviorSection(props: {
           <ToggleRow
             className="bd-card-primary-toggle"
             checked={!disableStreaming}
-            disabled={busy !== null}
+            disabled={busy !== null || props.visibilitySave?.unconfirmed === true}
             supported={supports('disableStreamingCard')} dataAction="toggle-disable-streaming"
             title={tr(copy.autoStreamingTitle)}
             description={tr(copy.autoStreamingDescription)}
@@ -8982,6 +9141,37 @@ export function CardBehaviorSection(props: {
               void savePatch({ disableStreamingCard: nextDisabled }, 'streaming', () => setDisableStreaming(previous));
             }}
           />
+          {!disableStreaming && providerOf(bot) === 'lark' && !bot.apiOnly && (
+            <div className="bd-card-dependent" data-closed-card-options>
+              <h4 className="bd-card-setting-heading">{tr('botDefaults.closedCardInfo')}</h4>
+              <ToggleRow
+                checked={hideClosedDir}
+                disabled={busy !== null || props.visibilitySave?.unconfirmed === true}
+                supported={supports('hideClosedCardWorkingDir')} dataAction="toggle-hide-closed-card-working-dir"
+                title={tr('botDefaults.hideClosedCardWorkingDir')}
+                description={tr('botDefaults.hideClosedCardWorkingDirDescription')}
+                help={tr('botDefaults.hideClosedCardWorkingDirHelp')}
+                onChange={checked => {
+                  const previous = hideClosedDir;
+                  setHideClosedDir(checked);
+                  void savePatch({ hideClosedCardWorkingDir: checked }, 'hideClosedCardWorkingDir', () => setHideClosedDir(previous));
+                }}
+              />
+              <ToggleRow
+                checked={hideClosedCommand}
+                disabled={busy !== null || props.visibilitySave?.unconfirmed === true}
+                supported={supports('hideClosedCardResumeCommand')} dataAction="toggle-hide-closed-card-resume-command"
+                title={tr('botDefaults.hideClosedCardResumeCommand')}
+                description={tr('botDefaults.hideClosedCardResumeCommandDescription')}
+                help={tr('botDefaults.hideClosedCardResumeCommandHelp')}
+                onChange={checked => {
+                  const previous = hideClosedCommand;
+                  setHideClosedCommand(checked);
+                  void savePatch({ hideClosedCardResumeCommand: checked }, 'hideClosedCardResumeCommand', () => setHideClosedCommand(previous));
+                }}
+              />
+            </div>
+          )}
           <div className="bd-card-dependent" data-card-off-options hidden={!disableStreaming || !supports('silentTurnReactions')}>
             <ToggleRow
               checked={!silentReactions}
@@ -9410,8 +9600,10 @@ export function CardBehaviorSection(props: {
           </div>
         </section>:null}
       </div>
+      {bot.cardVisibilityWritePending === true && !props.visibilitySave?.pending && !props.visibilitySave?.unconfirmed
+        ? <p className="bd-section-note" data-card-visibility-external-pending role="status">{tr('botDefaults.cardVisibilityExternalPending')}</p> : null}
       <div className="actions">
-        <StatusSpan status={status} attr={{ 'data-card-pref-status': '' }} />
+        <StatusSpan status={status ?? props.visibilitySave?.status ?? null} attr={{ 'data-card-pref-status': '' }} />
       </div>
     </section>
   );

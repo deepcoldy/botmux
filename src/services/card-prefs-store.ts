@@ -75,6 +75,7 @@ import {
 import { normalizeCodexBrowserConfig, type CodexBrowserConfig } from '../core/codex-browser-config.js';
 
 class BrowserBridgeDisabledError extends Error {}
+const pendingCardVisibilityWrites = new Map<string, number>();
 
 export interface BotCardPrefs extends ReplyFooterPreferences {
   showReplyTiming: boolean;
@@ -105,6 +106,11 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
    *  Card updates, recovery progress, failures and the fresh-history warning
    *  are unaffected. Default false; only an explicit true persists. */
   suppressResumeSuccessNotice: boolean;
+  /** Closed-card display only; both default false and persist only when true. */
+  hideClosedCardWorkingDir: boolean;
+  hideClosedCardResumeCommand: boolean;
+  /** Runtime-only readback signal; never persisted to bots.json. */
+  cardVisibilityWritePending?: boolean;
   /** Experimental Codex App presentation mode. Default false preserves the
    * legacy full-prompt UserMessage; true moves Botmux metadata to hidden
    * app-server context for newly dispatched turns. */
@@ -217,6 +223,9 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       receivedReactionEmoji: readReactionEmoji(c.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(c.doneReactionEmoji),
       suppressResumeSuccessNotice: c.suppressResumeSuccessNotice === true,
+      hideClosedCardWorkingDir: c.hideClosedCardWorkingDir === true,
+      hideClosedCardResumeCommand: c.hideClosedCardResumeCommand === true,
+      cardVisibilityWritePending: (pendingCardVisibilityWrites.get(larkAppId) ?? 0) > 0,
       codexAppCleanInput: c.codexAppCleanInput === true,
       codexBrowser: c.codexBrowser?.enabled === true,
       codexBrowserAutoApproveOrigins: c.codexBrowser?.autoApproveOrigins === true,
@@ -278,6 +287,9 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       receivedReactionEmoji: null,
       doneReactionEmoji: null,
       suppressResumeSuccessNotice: false,
+      hideClosedCardWorkingDir: false,
+      hideClosedCardResumeCommand: false,
+      cardVisibilityWritePending: (pendingCardVisibilityWrites.get(larkAppId) ?? 0) > 0,
       codexAppCleanInput: false,
       codexBrowser: false,
       codexBrowserAutoApproveOrigins: false,
@@ -328,13 +340,23 @@ export async function updateBotCardPrefs(
   larkAppId: string,
   patch: Partial<BotCardPrefs>,
 ): Promise<{ ok: true; prefs: BotCardPrefs } | { ok: false; reason: string }> {
-  if (patch.pinStreamingCard !== undefined) {
-    return serializePinStreamingCardConfigChange(
-      larkAppId,
-      () => updateBotCardPrefsInternal(larkAppId, patch),
-    );
+  const visibilityWrite = patch.disableStreamingCard !== undefined
+    || patch.hideClosedCardWorkingDir !== undefined || patch.hideClosedCardResumeCommand !== undefined;
+  if (visibilityWrite) pendingCardVisibilityWrites.set(larkAppId, (pendingCardVisibilityWrites.get(larkAppId) ?? 0) + 1);
+  try {
+    const result = patch.pinStreamingCard !== undefined
+      ? await serializePinStreamingCardConfigChange(larkAppId, () => updateBotCardPrefsInternal(larkAppId, patch))
+      : await updateBotCardPrefsInternal(larkAppId, patch);
+    return result.ok ? { ok: true, prefs: { ...result.prefs,
+      cardVisibilityWritePending: (pendingCardVisibilityWrites.get(larkAppId) ?? 0) > (visibilityWrite ? 1 : 0),
+    } } : result;
+  } finally {
+    if (visibilityWrite) {
+      const remaining = (pendingCardVisibilityWrites.get(larkAppId) ?? 1) - 1;
+      if (remaining) pendingCardVisibilityWrites.set(larkAppId, remaining);
+      else pendingCardVisibilityWrites.delete(larkAppId);
+    }
   }
-  return updateBotCardPrefsInternal(larkAppId, patch);
 }
 
 async function updateBotCardPrefsInternal(
@@ -409,6 +431,7 @@ async function updateBotCardPrefsInternal(
   };
 
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
+  let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     if (entry.replyCardMode === 'final-only') {
       entry.replyCardMode = 'unified';
@@ -436,6 +459,8 @@ async function updateBotCardPrefsInternal(
       else entry[key] = patch[key];
     }
     apply(entry, 'suppressResumeSuccessNotice', patch.suppressResumeSuccessNotice);
+    apply(entry, 'hideClosedCardWorkingDir', patch.hideClosedCardWorkingDir);
+    apply(entry, 'hideClosedCardResumeCommand', patch.hideClosedCardResumeCommand);
     apply(entry, 'codexAppCleanInput', patch.codexAppCleanInput);
     if (patch.codexBrowser === false) delete entry.codexBrowser;
     else if (patch.codexBrowser === true && !entry.codexBrowser) entry.codexBrowser = true;
@@ -502,6 +527,10 @@ async function updateBotCardPrefsInternal(
       receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
     };
+    committedClosedCardPrivacy = {
+      hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true,
+      hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
+    };
     return {
       write: true,
       result: {
@@ -521,6 +550,8 @@ async function updateBotCardPrefsInternal(
         receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
         doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
         suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true,
+        hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true,
+        hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
         codexAppCleanInput: entry.codexAppCleanInput === true,
         codexBrowser: entry.codexBrowser === true
           || (typeof entry.codexBrowser === 'object' && entry.codexBrowser?.enabled === true),
@@ -575,6 +606,10 @@ async function updateBotCardPrefsInternal(
     // reload during the await must update the current bot, not the old object.
     const currentBot = getBot(larkAppId);
     for (const key of REACTION_EMOJI_KEYS) currentBot.config[key] = committedReactionEmojis![key] ?? undefined;
+    // A committed privacy choice must already govern card rendering even if
+    // post-write bookkeeping fails. Publish only here, never after unlocking.
+    currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
+    currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;

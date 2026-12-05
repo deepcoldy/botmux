@@ -7,6 +7,13 @@ import { botDefaultsPayload, botSummaryPayload, brandMapByAppId, mergeBotOncallF
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 
 describe('dashboard bot payload helpers', () => {
+  it('preserves whether visibility writes are pending, with unknown status for older daemons', () => {
+    const bot = { larkAppId: 'visibility-payload' };
+    for (const pending of [true, false]) {
+      expect(botDefaultsPayload(bot, { cardVisibilityWritePending: pending }).cardVisibilityWritePending).toBe(pending);
+    }
+    expect(botDefaultsPayload(bot, {}).cardVisibilityWritePending).toBeUndefined();
+  });
   it('exposes whether command triggers and blocked users are customized without their contents', () => {
     const bot = { larkAppId: 'demo-bot' };
     const row = botDefaultsPayload(bot, { commandTriggersConfigured: true, blockedUsersConfigured: true,

@@ -649,6 +649,11 @@ export interface ClosedCardWorktreeCleanup {
   button: boolean;
 }
 
+export interface ClosedCardDisplayOptions {
+  hideWorkingDir?: boolean;
+  hideResumeCommand?: boolean;
+}
+
 export function buildSessionClosedCard(
   sessionId: string,
   rootId: string,
@@ -661,15 +666,18 @@ export function buildSessionClosedCard(
   resumeStartsFresh?: boolean,
   worktreeCleanup?: ClosedCardWorktreeCleanup,
   remoteReopen?: RemoteReopenPlace & { retentionSeconds?: number },
+  display: ClosedCardDisplayOptions = {},
 ): string {
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
   const actionBase = { root_id: rootId, session_id: sessionId, cli_id: cliId ?? 'claude-code' };
   const body = remoteReopen
     ? `**${escapeMd(title || cliName)}**\n${remoteReopenHint(remoteReopen, remoteReopen.retentionSeconds, locale)}`
     : (() => {
-        const dirLine = workingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
+        const dirLine = workingDir && !display.hideWorkingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
         const cmdBlock = cliResumeCommand
-          ? `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
+          ? display.hideResumeCommand
+            ? t('card.body.click_resume_only', undefined, locale)
+            : `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
           : resumeStartsFresh
             // The CLI can only resume a precise session id and none was persisted:
             // resuming reactivates the topic's message route, but the next spawn
