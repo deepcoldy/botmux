@@ -730,6 +730,8 @@ To turn it on:
 1. Dashboard: enable "Zero injection" in "Bot Config → Advanced".
 2. `bots.json`: set `"promptInjection": "none"` on the bot; set `"default"` or remove the field to go back.
 
+For existing sessions, use "Update prompt mode for existing sessions" on the Dashboard's Bot Config page. It targets all bots by default, or multiple selected bots. Running sessions cold-update after their tasks and replies settle, then resume the same native conversation. Dormant and closed sessions save the new mode; manually paused sessions stay paused. Results are shown per session, failed launches retry, and pending updates survive daemon restarts. The change applies to future input and keeps native conversation history. New sessions use the bot's defaults.
+
 What happens:
 
 - **Only the task and attachments are passed**: no botmux system prompt, per-turn reminders, identity info, role, whiteboard, memory or skill catalog. The CLI's own system prompt and the project's `AGENTS.md` are still handled by the CLI.
