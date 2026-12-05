@@ -9702,7 +9702,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
 ${SCHEDULE_HELP_BODY}
 
 飞书主动发送（宿主 shell）:
-  post --bot <cli_...> --chat-id <oc_...> --text <正文>
+  post --bot <cli_...> --chat-id <oc_...> (--text <正文> | --card-file <路径> | --card-json <JSON>)
                        用指定 Bot 发到群、话题或私聊，详见 botmux post --help
 
 飞书消息（在 CLI 会话内自动推断 session）:
