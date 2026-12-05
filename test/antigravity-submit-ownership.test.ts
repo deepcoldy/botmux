@@ -31,6 +31,19 @@ function historyLine(display: string, conversationId?: string): string {
   return `{"display":${encoded},"timestamp":${Date.now()},"workspace":"/w"${conversationId ? `,"conversationId":"${conversationId}"` : ''}}\n`;
 }
 
+const HISTORY_DISPLAY_BYTES = 8_192;
+
+/** agy truncates display at a raw UTF-8 byte offset, even inside a codepoint. */
+function truncatedDisplay(content: string): string {
+  return `${Buffer.from(content, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES).toString('utf8')}…`;
+}
+
+/** The first Chinese character straddles byte 8,192 and becomes U+FFFD. */
+function longInputWithSplitCodepoint(): string {
+  const header = '<botmux_routing>cold first turn</botmux_routing>\n';
+  return `${header}${'x'.repeat(HISTORY_DISPLAY_BYTES - 1 - Buffer.byteLength(header))}中文正文与独立结尾`;
+}
+
 function transcriptPath(cid: string): string {
   return join(CLI_HOME, 'brain', cid, '.system_generated', 'logs', 'transcript_full.jsonl');
 }
@@ -379,5 +392,148 @@ describe('antigravity writeInput — ownership of the submit proof', () => {
       userInput(cid, content);
     }), content);
     expect((result as { ownershipProven?: boolean } | undefined)?.ownershipProven).toBeUndefined();
+  });
+});
+
+describe('antigravity writeInput — history display truncated at 8 KiB', () => {
+  it('confirms a cold first submit from the full USER_INPUT when the process log started before the write', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = longInputWithSplitCodepoint();
+    expect(Buffer.byteLength(content, 'utf8')).toBeGreaterThan(HISTORY_DISPLAY_BYTES);
+    expect(truncatedDisplay(content).endsWith('�…')).toBe(true);
+
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(truncatedDisplay(content)));
+      stream(cid);
+      userInput(cid, content);
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+    const recheck = (result as { recheck: () => unknown }).recheck;
+    expect(plain(recheck())).toEqual({ submitted: true, cliSessionId: cid, ownershipProven: true });
+    // A worker may poll again while its activation and warning owners settle.
+    expect(plain(recheck())).toEqual({ submitted: true, cliSessionId: cid, ownershipProven: true });
+  });
+
+  it('keeps proof eligible when the own cold native stream flushes after writeInput returns', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = longInputWithSplitCodepoint();
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(truncatedDisplay(content)));
+      userInput(cid, content);
+      // The native stream can flush after the in-band write has returned.
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+
+    stream(cid);
+    // A return-time CID cutoff would reject this legitimate late stream. The
+    // indistinguishable manual-resume boundary is tracked separately in #4478.
+    expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
+  });
+
+  it('uses an owned long transcript proof even when the shared history becomes unreadable', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = longInputWithSplitCodepoint();
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(truncatedDisplay(content)));
+      stream(cid);
+      userInput(cid, content);
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+
+    rmSync(HISTORY);
+    mkdirSync(HISTORY);
+    try {
+      expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+        submitted: true, cliSessionId: cid, ownershipProven: true,
+      });
+    } finally {
+      rmSync(HISTORY, { recursive: true, force: true });
+      writeFileSync(HISTORY, '');
+    }
+  });
+
+  it('confirms a long follow-up from the full USER_INPUT after its existing transcript baseline', async () => {
+    const cid = randomUUID();
+    userInput(cid, 'older turn');
+    plannerStep(cid);
+    const { adapter, stream } = launch({ resumeCid: cid });
+    const content = `${longInputWithSplitCodepoint()}\n续轮独立正文`;
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(truncatedDisplay(content), cid));
+      stream(cid);
+      userInput(cid, content);
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+    expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
+  });
+
+  it('does not let concurrent long inputs with the same 8 KiB prefix claim each other', async () => {
+    const own = launch();
+    const sibling = launch();
+    own.startupLog();
+    sibling.startupLog();
+    const ownCid = randomUUID();
+    const siblingCid = randomUUID();
+    const sharedPrefix = '<botmux_routing>same header</botmux_routing>\n' + 'x'.repeat(HISTORY_DISPLAY_BYTES);
+    const ownContent = `${sharedPrefix}本会话独立正文`;
+    const siblingContent = `${sharedPrefix}兄弟会话不同正文`;
+    expect(ownContent.slice(0, 4_096)).toBe(siblingContent.slice(0, 4_096));
+    expect(truncatedDisplay(ownContent)).toBe(truncatedDisplay(siblingContent));
+
+    const ownResult = await own.adapter.writeInput(makePty(() => {}), ownContent);
+    const siblingResult = await sibling.adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(truncatedDisplay(siblingContent)));
+      sibling.stream(siblingCid);
+      userInput(siblingCid, siblingContent);
+    }), siblingContent);
+    own.stream(ownCid);
+
+    expect((ownResult as { recheck: () => unknown }).recheck()).toBe(false);
+    expect(plain((siblingResult as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: siblingCid, ownershipProven: true,
+    });
+  });
+
+  it('does not infer ownership when a late log resumes a sibling conversation created after the write', async () => {
+    const own = launch();
+    const content = longInputWithSplitCodepoint();
+    const result = await own.adapter.writeInput(makePty(() => {}), content);
+    expect(result).toMatchObject({ submitted: false });
+
+    // The sibling creates and consumes C after our baseline. A later /resume
+    // makes C this pane's first and only logged stream, but still does not make
+    // the sibling's USER_INPUT ours. Without native input→conversation
+    // correlation, the late-log baseline must remain unusable.
+    const siblingCid = randomUUID();
+    appendFileSync(HISTORY, historyLine(truncatedDisplay(content)));
+    userInput(siblingCid, content);
+    own.stream(siblingCid);
+
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
+    expect(probe(result)).toBeUndefined();
+  });
+
+  it('stays unconfirmed when neither history nor the own transcript contains the long input', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = longInputWithSplitCodepoint();
+    const result = await adapter.writeInput(makePty(() => {
+      stream(cid);
+      plannerStep(cid);
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+    const recheck = (result as { recheck: () => unknown }).recheck;
+    for (let attempt = 0; attempt < 17; attempt++) expect(recheck()).toBe(false);
   });
 });

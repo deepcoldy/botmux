@@ -274,7 +274,7 @@ describe('resource fallback classification and identity', () => {
       fallbackMessageIds: ['om_child'],
     })).rejects.toBeInstanceOf(UserTokenMissingError);
     expect(requestedMessages()).toEqual(['om_root']);
-    expect(mocks.userToken).toHaveBeenCalledWith('cli_test', 'test-only', 'feishu', 'ou_sender');
+    expect(mocks.userToken).toHaveBeenCalledWith('cli_test', 'test-only', 'feishu', 'ou_sender', undefined, undefined);
   });
 
   it('uses the resolved child message for a genuine user-token fallback', async () => {
@@ -290,7 +290,7 @@ describe('resource fallback classification and identity', () => {
 
     expect(await readFile(output)).toEqual(bytes);
     expect(String(fetchMock.mock.calls[0][0])).toContain('/messages/om_child/resources/img_test');
-    expect(mocks.userToken).toHaveBeenCalledWith('cli_test', 'test-only', 'feishu', 'ou_sender');
+    expect(mocks.userToken).toHaveBeenCalledWith('cli_test', 'test-only', 'feishu', 'ou_sender', undefined, undefined);
   });
 
   it('does not retry server failures or convert them into login prompts', async () => {

@@ -71,6 +71,20 @@ describe('secure host authority files', () => {
     expect(() => writeSecureHostFileSync(file, 'secret')).toThrow(/其它用户写入|组内/);
   });
 
+  it('allows a structured store to opt into a larger write ceiling without changing the default', () => {
+    const root = tempRoot();
+    const file = join(root, '.botmux', 'store.json');
+    mkdirSync(join(root, '.botmux'), { mode: 0o700 });
+    const oversized = 'x'.repeat(70 * 1024);
+    writeFileSync(file, oversized, { mode: 0o600 });
+
+    expect(() => withSecureHostParentSync(file, parent => parent.writeLeaf('replace'))).toThrow(/大小异常/);
+    expect(readSecureHostFileSync(file, 80 * 1024)).toBe(oversized);
+
+    withSecureHostParentSync(file, parent => parent.writeLeaf('replace', 80 * 1024));
+    expect(readSecureHostFileSync(file, 80 * 1024)).toBe('replace');
+  });
+
   it('pins a safe credential directory under a replaceable ancestor on Linux', () => {
     if (process.platform === 'win32') return;
     const root = tempRoot();

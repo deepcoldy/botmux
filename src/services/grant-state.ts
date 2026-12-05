@@ -18,13 +18,27 @@ export const GRANT_STATE_KEYS = [
 
 export type GrantStateKey = typeof GRANT_STATE_KEYS[number];
 
-export type QuotaRec = { limit: number; used: number };
+export type CodexAppBtwQuotaState = 'reserved' | 'dispatched' | 'answered' | 'released' | 'unknown';
+export const CODEX_APP_BTW_RECEIPT_ID_RE = /^btw_[0-9a-f]{64}$/;
+
+export function parseCodexAppBtwReservationIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const ids = [...new Set(value.filter((id): id is string => typeof id === 'string' && CODEX_APP_BTW_RECEIPT_ID_RE.test(id)))];
+  return ids.length > 0 ? ids : undefined;
+}
+
+export type QuotaRec = { limit: number; used: number; reservationIds?: string[] };
 /**
  * 派发/准入扣费回执。`allow` + `chargedAt` 是派发扣费（dispatch-launch）的最小字段；
  * 协作 creator 准入回执（`adm_` 前缀 id）额外带 `used`/`reason`/`quotaKey`，使恢复路径
  * 能从 durable receipt 重建 provenance，不二扣也不丢已扣额度（PR-2a F1/F2/R3）。
  */
-export type DispatchReceipt = { allow: boolean; chargedAt: string; used?: number; reason?: string; quotaKey?: string };
+export type DispatchReceipt = {
+  allow: boolean; chargedAt: string; used?: number; reason?: string; quotaKey?: string;
+  /** Codex App /btw quota reservation lifecycle and bounded lease. */
+  btwState?: CodexAppBtwQuotaState;
+  expiresAt?: number;
+};
 
 export interface GrantStateFields {
   chatGrants?: { [chatId: string]: string[] };
@@ -35,8 +49,9 @@ export interface GrantStateFields {
 }
 
 const GRANT_KEY_RE = /^(chat:.+:.+|global:.+)$/;
-// 三类 receipt id：派发扣费 `quota_<32hex>`、协作 creator 准入 `adm_<64hex>`、协作 kickoff `kick_<64hex>`。
-const RECEIPT_ID_RE = /^(quota_[0-9a-f]{32}|adm_[0-9a-f]{64}|kick_[0-9a-f]{64})$/;
+// 四类 receipt id：派发扣费 `quota_<32hex>`、协作 creator 准入 `adm_<64hex>`、协作 kickoff
+// `kick_<64hex>`、Codex App 旁问额度预留 `btw_<64hex>`。
+const RECEIPT_ID_RE = /^(quota_[0-9a-f]{32}|adm_[0-9a-f]{64}|kick_[0-9a-f]{64}|btw_[0-9a-f]{64})$/;
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -75,7 +90,8 @@ export function parseGrantStateFields(entry: any): GrantStateFields {
       const { limit, used } = v as { limit?: unknown; used?: unknown };
       if (typeof limit !== 'number' || !Number.isInteger(limit) || limit <= 0) continue;
       if (typeof used !== 'number' || !Number.isInteger(used) || used < 0) continue;
-      map[k] = { limit, used };
+      const reservationIds = parseCodexAppBtwReservationIds((v as { reservationIds?: unknown }).reservationIds);
+      map[k] = { limit, used, ...(reservationIds ? { reservationIds } : {}) };
     }
     if (Object.keys(map).length > 0) out.quotaState = map;
   }
@@ -84,14 +100,21 @@ export function parseGrantStateFields(entry: any): GrantStateFields {
     const map: { [k: string]: DispatchReceipt } = {};
     for (const [k, v] of Object.entries(entry.dispatchLaunchQuotaReceipts)) {
       if (!RECEIPT_ID_RE.test(k) || !isPlainObject(v)) continue;
-      const { allow, chargedAt, used, reason, quotaKey } = v as { allow?: unknown; chargedAt?: unknown; used?: unknown; reason?: unknown; quotaKey?: unknown };
+      const { allow, chargedAt, used, reason, quotaKey, btwState, expiresAt } = v as {
+        allow?: unknown; chargedAt?: unknown; used?: unknown; reason?: unknown; quotaKey?: unknown;
+        btwState?: unknown; expiresAt?: unknown;
+      };
       if (typeof allow !== 'boolean' || typeof chargedAt !== 'string' || !Number.isFinite(Date.parse(chargedAt))) continue;
+      const isBtw = CODEX_APP_BTW_RECEIPT_ID_RE.test(k);
+      const validBtwState = btwState === 'reserved' || btwState === 'dispatched' || btwState === 'answered' || btwState === 'released' || btwState === 'unknown';
       map[k] = {
         allow,
         chargedAt,
         ...(typeof used === 'number' && Number.isInteger(used) && used >= 0 ? { used } : {}),
         ...(typeof reason === 'string' && reason ? { reason } : {}),
         ...(typeof quotaKey === 'string' && quotaKey ? { quotaKey } : {}),
+        ...(isBtw && validBtwState ? { btwState } : {}),
+        ...(isBtw && typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}),
       };
     }
     if (Object.keys(map).length > 0) out.dispatchLaunchQuotaReceipts = map;

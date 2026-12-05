@@ -109,23 +109,25 @@ function resumeAgent(agentId: string, ms: number): TranscriptEvent {
   };
 }
 
-function assistantText(text: string, ms: number, stopReason: string | null = 'end_turn'): TranscriptEvent {
+function assistantText(text: string, ms: number, stopReason: string | null = 'end_turn', messageId?: string): TranscriptEvent {
   return {
     type: 'assistant',
     uuid: `a-${ms}`,
     timestamp: iso(ms),
     isSidechain: false,
-    message: { role: 'assistant', stop_reason: stopReason, content: [{ type: 'text', text }] },
+    message: { id: messageId, role: 'assistant', stop_reason: stopReason, content: [{ type: 'text', text }] },
   };
 }
 
-function assistantToolUse(name: string, toolUseId: string, ms: number): TranscriptEvent {
+function assistantToolUse(
+  name: string, toolUseId: string, ms: number, messageId?: string, stopReason = 'tool_use',
+): TranscriptEvent {
   return {
     type: 'assistant',
     uuid: `atu-${toolUseId}-${ms}`,
     timestamp: iso(ms),
     isSidechain: false,
-    message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: toolUseId, name, input: {} }] },
+    message: { id: messageId, role: 'assistant', stop_reason: stopReason, content: [{ type: 'tool_use', id: toolUseId, name, input: {} }] },
   };
 }
 
@@ -611,6 +613,111 @@ describe('BackgroundTurnAuthorityHold — Claude lifecycle & wake-up micro-turns
     expect(hLeg.holds('om_leg', undefined, T0 + 5_000)).toBe(true);
     applyClaudeTranscriptEventToAuthorityHold(hLeg, assistantText('all done', T0 + 6_000), pLeg, T0 + 6_000);
     expect(hLeg.onTick(T0 + 8_000)).toEqual({ action: 'revoke', turn: { turnId: 'om_leg' }, reason: 'wake_turn_completed' });
+  });
+
+  it.each(['duration marker', 'different response', 'new request', 'transcript rotation', 'hold TTL'] as const)(
+    'keeps a wake active across trailing blocks of a tool response until %s',
+    boundary => {
+      const hold = new BackgroundTurnAuthorityHold({
+        maxHoldDurationMs: 60_000,
+        missingDurationMarkerWakeTimeoutMs: 2_000,
+      });
+      const pairer = new LegacyAgentAckPairer();
+      hold.reset(T0);
+      startHumanTurn(hold, 'om_wake_tool');
+      const observe = (ev: TranscriptEvent, offset: number) => applyClaudeTranscriptEventToAuthorityHold(hold, ev, pairer, T0 + offset);
+      observe(launchBash('b1', T0 + 100), 100);
+      observe(turnDuration(T0 + 200), 200);
+      expect(observe(deliveredWake(['b1'], T0 + 300), 300).action).toBe('entered_wake_active');
+      observe(assistantText('Preparing', T0 + 400, 'max_tokens', 'message-1'), 400);
+      observe(assistantToolUse('Bash', 'tool-1', T0 + 450, 'message-1', 'max_tokens'), 450);
+      observe(assistantText('Running the check', T0 + 500, 'max_tokens', 'message-1'), 500);
+
+      expect(hold.nextDeadlineMs()).toBe(T0 + 60_200);
+      expect(hold.onTick(T0 + 10_000)).toEqual({ action: 'none' });
+      expect(hold.onPromptReady(T0 + 10_000)).toEqual({ action: 'none' });
+      expect(hold.holds('om_wake_tool', undefined, T0 + 10_000)).toBe(true);
+
+      const completed = { action: 'revoke', turn: { turnId: 'om_wake_tool' }, reason: 'wake_turn_completed' };
+      if (boundary === 'duration marker') {
+        expect(observe(turnDuration(T0 + 10_500), 10_500)).toEqual(completed);
+      } else if (boundary === 'hold TTL') {
+        expect(hold.onTick(T0 + 60_200)).toEqual({ ...completed, reason: 'hold_ttl_exceeded' });
+      } else {
+        if (boundary === 'new request') {
+          observe({ type: 'api-request', querySource: 'repl_main_thread' }, 10_500);
+        } else if (boundary === 'transcript rotation') {
+          hold.resetDurationMarkerObserved();
+        }
+        const messageId = boundary === 'different response' ? 'message-2' : 'message-1';
+        observe(assistantText('Done', T0 + 11_000, 'end_turn', messageId), 11_000);
+        expect(hold.onTick(T0 + 13_000)).toEqual(completed);
+      }
+      expect(hold.phase()).toBe('IDLE');
+    },
+  );
+
+  it.each([
+    { scenario: 'matching IDs', initialId: 'message-1', toolId: 'message-1', provisionalEnd: false },
+    { scenario: 'different IDs', initialId: 'message-1', toolId: 'message-2', provisionalEnd: true },
+    { scenario: 'absent IDs', initialId: undefined, toolId: undefined, provisionalEnd: true },
+    { scenario: 'empty IDs', initialId: '', toolId: '', provisionalEnd: true },
+    { scenario: 'matching IDs after rotation', initialId: 'message-1', toolId: 'message-1', rotates: true, provisionalEnd: true },
+  ])('only clears foreground provisional end for a matching nonempty response ID ($scenario)', ({
+    initialId, toolId, rotates, provisionalEnd,
+  }) => {
+    const hold = new BackgroundTurnAuthorityHold();
+    const pairer = new LegacyAgentAckPairer();
+    startHumanTurn(hold, 'om_foreground_tool');
+    applyClaudeTranscriptEventToAuthorityHold(hold, assistantText('Preparing', T0 + 100, 'max_tokens', initialId), pairer, T0 + 100);
+    expect(hold.isForegroundProvisionalEndObserved()).toBe(true);
+    const call = assistantToolUse('Bash', 'tool-1', T0 + 200, toolId, 'max_tokens');
+    applyClaudeTranscriptEventToAuthorityHold(hold, { ...call, isSidechain: true }, pairer, T0 + 200);
+    expect(hold.isForegroundProvisionalEndObserved()).toBe(true);
+    if (rotates) hold.resetDurationMarkerObserved();
+    applyClaudeTranscriptEventToAuthorityHold(hold, call, pairer, T0 + 200);
+    expect(hold.isForegroundProvisionalEndObserved()).toBe(provisionalEnd);
+  });
+
+  it('keeps the wake response identity across a second back-to-back task notice until the tool resolves', () => {
+    // Two owned background tasks complete in sequence. The first notice enters
+    // WAKE_ACTIVE and the wake response starts with a tool call; the second
+    // notice is folded into the SAME active wake turn and must not erase the
+    // in-flight response identity. Otherwise the same-ID trailing text arms
+    // the provisional wake-end timer and the authority is revoked with
+    // wake_turn_completed while the foreground tool is still running.
+    const hold = new BackgroundTurnAuthorityHold({
+      maxHoldDurationMs: 60_000,
+      provisionalWakeEndTimeoutMs: 2_000,
+      missingDurationMarkerWakeTimeoutMs: 2_000,
+    });
+    const pairer = new LegacyAgentAckPairer();
+    hold.reset(T0);
+    startHumanTurn(hold, 'om_r3_double_notice');
+    const observe = (ev: TranscriptEvent, offset: number) =>
+      applyClaudeTranscriptEventToAuthorityHold(hold, ev, pairer, T0 + offset);
+
+    observe(launchBash('b1', T0 + 100), 100);
+    observe(launchBash('b2', T0 + 110), 110);
+    observe(turnDuration(T0 + 200), 200);
+    expect(observe(deliveredWake(['b1'], T0 + 300), 300).action).toBe('entered_wake_active');
+
+    // The active wake response carries a client tool call under message id m1.
+    observe(assistantToolUse('Bash', 'w1-call', T0 + 400, 'm1', 'prohibited_content'), 400);
+    // Second task completion arrives as a back-to-back delivered notice.
+    expect(observe(deliveredWake(['b2'], T0 + 500), 500).action).toBe('none');
+    // Same-response trailing text repeats the terminal-looking stop reason.
+    observe(assistantText('Running the check', T0 + 600, 'prohibited_content', 'm1'), 600);
+
+    // No provisional wake-end timer is armed: only the 60s hold TTL deadline.
+    expect(hold.nextDeadlineMs()).toBe(T0 + 60_200);
+    expect(hold.onTick(T0 + 3_000)).toEqual({ action: 'none' });
+    expect(hold.phase()).toBe('WAKE_ACTIVE');
+
+    // The genuine duration marker still closes the wake and revokes cleanly.
+    const ended = observe(turnDuration(T0 + 10_000), 10_000);
+    expect(ended).toMatchObject({ action: 'revoke', reason: 'wake_turn_completed' });
+    expect(hold.phase()).toBe('IDLE');
   });
 });
 

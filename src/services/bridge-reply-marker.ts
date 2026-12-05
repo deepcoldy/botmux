@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
   buildBridgeSendMarkerContent,
@@ -8,6 +9,8 @@ import {
 import { recordCrossChatFollowThreadBinding } from './cross-chat-follow-thread-store.js';
 
 export interface RecordBridgeReplyMarkerInput {
+  attachmentsExpected?: number;
+  deliveryReceipt?: BridgeSendMarker['deliveryReceipt'];
   dataDir: string;
   /** The worker session whose turn produced the visible delivery. */
   sessionId: string;
@@ -41,16 +44,20 @@ export type RecordBridgeReplyMarkerSnapshotInput = BridgeReplyMarkerSnapshot & {
   turnId?: string;
 };
 
+const heldBridgeReplyMarkerLocks = new Set<string>();
+
 function persistBridgeReplyMarker(
   dataDir: string,
   sessionId: string,
   marker: BridgeSendMarker,
 ): BridgeSendMarker {
-  const markerDir = join(dataDir, 'turn-sends');
-  if (!existsSync(markerDir)) mkdirSync(markerDir, { recursive: true });
-  appendFileSync(join(markerDir, `${sessionId}.jsonl`), `${JSON.stringify(marker)}\n`);
-  recordCrossChatFollowThreadBinding(dataDir, sessionId, marker);
-  return marker;
+  return withBridgeReplyMarkerLock(dataDir, sessionId, () => {
+    const markerDir = join(dataDir, 'turn-sends');
+    if (!existsSync(markerDir)) mkdirSync(markerDir, { recursive: true });
+    appendFileSync(join(markerDir, `${sessionId}.jsonl`), `${JSON.stringify(marker)}\n`);
+    recordCrossChatFollowThreadBinding(dataDir, sessionId, marker);
+    return marker;
+  });
 }
 
 /** Restore the exact persisted content fingerprint/preview and delivery metadata
@@ -74,11 +81,13 @@ export function recordBridgeReplyMarkerSnapshot(
  * dispatch relay has acknowledged the delivery. The file is per source
  * session; destination overrides are metadata, never the attribution key.
  */
-export function recordBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSendMarker {
-  const marker: BridgeSendMarker = {
+function buildBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSendMarker {
+  return {
     sentAtMs: input.sentAtMs,
     sessionId: input.sessionId,
     deliveryKind: input.deliveryKind,
+    ...(input.attachmentsExpected !== undefined ? { attachmentsExpected: input.attachmentsExpected } : {}),
+    ...(input.deliveryReceipt ? { deliveryReceipt: input.deliveryReceipt } : {}),
     ...(input.messageId ? { messageId: input.messageId } : {}),
     ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}),
     ...(input.responseKind ? { responseKind: input.responseKind } : {}),
@@ -95,7 +104,41 @@ export function recordBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): Br
     ...(input.followThreadEpoch ? { followThreadEpoch: input.followThreadEpoch } : {}),
     ...buildBridgeSendMarkerContent(input.content),
   };
-  return persistBridgeReplyMarker(input.dataDir, input.sessionId, marker);
+}
+
+export function recordBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSendMarker {
+  return persistBridgeReplyMarker(input.dataDir, input.sessionId, buildBridgeReplyMarker(input));
+}
+
+/** Merge late aggregate evidence into the existing physical message identity.
+ * The early primary and its final receipt are one journal entry, never two
+ * competing turns. Attachment messages retain their own independent entries. */
+export function upsertBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): BridgeSendMarker {
+  const marker = buildBridgeReplyMarker(input);
+  if (!marker.messageId) return persistBridgeReplyMarker(input.dataDir, input.sessionId, marker);
+  return withBridgeReplyMarkerLock(input.dataDir, input.sessionId, () => {
+    const path = join(input.dataDir, 'turn-sends', `${input.sessionId}.jsonl`);
+    const content = existsSync(path) ? readFileSync(path, 'utf8') : '';
+    const retained: string[] = [];
+    let merged: BridgeSendMarker | undefined;
+    let insertAt = -1;
+    for (const line of content.split('\n')) {
+      if (!line.trim()) continue;
+      let existing: BridgeSendMarker | undefined;
+      try { existing = JSON.parse(line) as BridgeSendMarker; } catch { /* retain malformed rows verbatim */ }
+      if (existing && existing.turnId === marker.turnId && existing.messageId === marker.messageId
+        && existing.responseKind === marker.responseKind) {
+        if (insertAt < 0) insertAt = retained.length;
+        merged = { ...merged, ...existing };
+      } else retained.push(line);
+    }
+    merged = { ...merged, ...marker };
+    if (insertAt < 0) retained.push(JSON.stringify(merged));
+    else retained.splice(insertAt, 0, JSON.stringify(merged));
+    atomicWriteFileSync(path, `${retained.join('\n')}\n`, { mode: 0o600, durable: true, followTargetSymlink: false });
+    recordCrossChatFollowThreadBinding(input.dataDir, input.sessionId, merged);
+    return merged;
+  });
 }
 
 /** Serialize a marker existence check with its subsequent append, including
@@ -103,7 +146,13 @@ export function recordBridgeReplyMarker(input: RecordBridgeReplyMarkerInput): Br
 export function withBridgeReplyMarkerLock<T>(dataDir: string, sessionId: string, fn: () => T): T {
   const directory = join(dataDir, 'turn-sends');
   if (!existsSync(directory)) mkdirSync(directory, { recursive: true });
-  return withFileLockSync(join(directory, `${sessionId}.jsonl`), fn);
+  const lockPath = join(directory, `${sessionId}.jsonl`);
+  // Existing has+append callers already hold this lock. Reenter only within
+  // this synchronous process turn; the outermost call owns the real file lock.
+  if (heldBridgeReplyMarkerLocks.has(lockPath)) return fn();
+  heldBridgeReplyMarkerLocks.add(lockPath);
+  try { return withFileLockSync(lockPath, fn); }
+  finally { heldBridgeReplyMarkerLocks.delete(lockPath); }
 }
 
 /** Exact delivery identity used by replay/recovery before appending a marker.

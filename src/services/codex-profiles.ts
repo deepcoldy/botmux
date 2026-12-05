@@ -8,6 +8,7 @@ import { parse } from 'smol-toml';
 import type { BotConfig } from '../bot-registry.js';
 import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
 import { envSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { groupModelSettings, normalizeGroupDefaultModels } from '../core/group-default-models.js';
 
 export type ProfileStatus = 'ok' | 'empty' | 'unreadable' | 'unsupported' | 'scan_failed';
 export interface CodexProfileCatalog {
@@ -27,7 +28,7 @@ export function normalizeCodexProfile(raw: unknown): string | undefined {
   if (typeof raw !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(raw)) fail('invalid_name');
   return raw as string;
 }
-export type ProfileLaunch = Pick<Partial<BotConfig>, 'cliId' | 'wrapperCli' | 'cliLaunchMode' | 'cliPathOverride' | 'env' | 'envPolicy' | 'sandbox' | 'readIsolation' | 'codexAuthSync' | 'codexInstancePool' | 'existingAppServer' | 'startupCommands' | 'backendType' | 'serviceTier' | 'codexRpcInput'> & { cliRuntime?: { executable: string }; probeBaseEnv?: NodeJS.ProcessEnv };
+export type ProfileLaunch = Pick<Partial<BotConfig>, 'cliId' | 'wrapperCli' | 'cliLaunchMode' | 'cliPathOverride' | 'env' | 'envPolicy' | 'sandbox' | 'readIsolation' | 'codexAuthSync' | 'codexInstancePool' | 'existingAppServer' | 'startupCommands' | 'backendType' | 'serviceTier' | 'codexRpcInput' | 'groupDefaultModels'> & { cliRuntime?: { executable: string }; probeBaseEnv?: NodeJS.ProcessEnv };
 export type CodexProfileCapability = { version: string; format: 'files' | 'legacy' };
 /**
  * 配置层门控：结论只由 bots.json 条目自身的字段决定，不读任何 process.env、
@@ -43,6 +44,10 @@ export function assertCodexProfileConfig(cfg: ProfileLaunch): void {
       || (cfg.backendType && !['pty', 'tmux', 'hc'].includes(cfg.backendType))) fail('unsupported_launch');
   if (cfg.codexRpcInput && (cfg.backendType === 'tmux' || cfg.backendType === 'hc')) fail('unsupported_rpc');
   if (cfg.serviceTier && cfg.serviceTier !== 'default') fail('unsupported_service_tier');
+  if (cfg.groupDefaultModels && Object.values(normalizeGroupDefaultModels(cfg.groupDefaultModels)).some(models => {
+    const tier = groupModelSettings(models.codex).serviceTier;
+    return !!tier && tier !== 'default';
+  })) fail('unsupported_service_tier');
 }
 /**
  * 运行时门控：配置层通过后，再按「这台机器、这个进程」的事实拒绝——平台
