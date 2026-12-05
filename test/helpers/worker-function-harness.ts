@@ -480,7 +480,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key in scope) return scope[key as string];
     if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
     if (key === 'ClaudePermissionNoticeTracker') return ClaudePermissionNoticeTracker;
-    if (key === 'captureClaudePermissionNoticeScreen') {
+    if (key === 'captureClaudePermissionNoticeScreen' || key === 'settleTimeoutRestartBeforeFlush' || key === 'settleRestartAtFirstPrompt' || key === 'retireStartedCarryForConfirmedPrompt') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
