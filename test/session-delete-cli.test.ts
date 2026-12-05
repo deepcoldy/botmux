@@ -180,6 +180,40 @@ function readRequestBody(req: IncomingMessage): Promise<Record<string, unknown>>
   });
 }
 
+describe('botmux resume receipts from the owning daemon', () => {
+  it.each([
+    { response: {}, expected: '会话路由已重新激活' },
+    { response: { recoveryPending: true }, expected: '远程恢复已启动' },
+    { response: { recoveryPending: true, resumeMessage: 'Recovery is starting on the remote runner.' }, expected: 'Recovery is starting on the remote runner.' },
+  ])('prints the reported progress without assuming history or chat delivery ($expected)', async ({ response, expected }) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-resume-receipt-'));
+    tempDirs.push(dataDir);
+    mkdirSync(join(dataDir, '.botmux'));
+    writeFileSync(join(dataDir, '.botmux', '.dashboard-secret'), 'resume-fixture-secret', { mode: 0o600 });
+    const session = makeSession('sess-resume-receipt', { status: 'closed' });
+    writeSessions(dataDir, [session]);
+    const writes: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.method === 'POST') writes.push(req.url ?? '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, sessionId: session.sessionId, workingDir: dataDir, ...response }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      writeDaemonDescriptor(dataDir, (server.address() as AddressInfo).port);
+      const result = await runCli(dataDir, ['resume', session.sessionId], { HOME: dataDir });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(expected);
+      expect(result.stdout).toContain(session.title);
+      expect(result.stdout).toContain(dataDir);
+      expect(result.stdout).not.toMatch(/--resume|已在原话题留通知/);
+      expect(writes).toEqual([`/api/sessions/${session.sessionId}/resume`]);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
+});
+
 describe('primary coordination local lifecycle gate', () => {
   it.each([
     ['delete one', ['delete', 'sess-primary-local']],
@@ -667,6 +701,62 @@ describe('botmux delete — daemon-first close', () => {
     expect(result.stderr).not.toMatch(/v?\d+\.\d+\.\d+/);
     expect(readSessions(dataDir)[session.sessionId].status).toBe('active');
   });
+
+  it('list --json distinguishes an unmigrated fleet from an empty one, retaining partial SQLite results', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-json-'));
+    tempDirs.push(dataDir);
+    const env = { BOTMUX_SESSION_ID: undefined, BOTMUX_LARK_APP_ID: APP_ID, BOTMUX_SEND_RELAY: undefined };
+    const list = () => runCli(dataDir, ['list', '--json'], env);
+    const empty = await list();
+    expect(empty.status).toBe(0);
+    expect(JSON.parse(empty.stdout)).toEqual({ sessions: [] });
+
+    const legacy = join(dataDir, `sessions-${APP_ID}.json`);
+    const contents = JSON.stringify({ unread: makeSession('unread') });
+    writeFileSync(legacy, contents);
+    const unmigrated = await list();
+    expect(unmigrated.status).toBe(1);
+    expect(JSON.parse(unmigrated.stdout)).toEqual({ sessions: [], partial: true, reason: 'unmigrated_store' });
+    expect(existsSync(sessionStorePath(dataDir, APP_ID))).toBe(false);
+
+    const visible = makeSession('migrated', { larkAppId: 'cli_current' });
+    seedPersistedSessionRows(dataDir, 'cli_current', { migrated: visible });
+    const mixed = await list();
+    expect(mixed.status).toBe(0);
+    expect(JSON.parse(mixed.stdout)).toMatchObject({ sessions: [{ sessionId: 'migrated' }], partial: true, reason: 'unmigrated_store' });
+    expect(readFileSync(legacy, 'utf8')).toBe(contents);
+    expect(existsSync(sessionStorePath(dataDir, APP_ID))).toBe(false);
+  }, 30_000);
+
+  it('list --json reports only the current bot migration to a session reader and ignores abandoned stores', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-json-scope-'));
+    tempDirs.push(dataDir);
+    const configPath = join(dataDir, 'bots.json');
+    const other = 'cli_other_bot';
+    writeFileSync(configPath, JSON.stringify([{ larkAppId: other }]));
+    writeFileSync(join(dataDir, `sessions-${other}.json`), '{}');
+    const env = { BOTS_CONFIG: configPath, BOTMUX_LARK_APP_ID: APP_ID };
+    const scoped = await runCli(dataDir, ['list', '--json'], { ...env, BOTMUX_SESSION_ID: 'caller-session' });
+    expect(scoped.status).toBe(0);
+    expect(JSON.parse(scoped.stdout)).toEqual({ sessions: [] });
+    expect(scoped.stderr).not.toContain('botmux restart');
+
+    const isolated = await runCli(dataDir, ['list', '--json'], {
+      ...env, BOTMUX_SESSION_ID: undefined, BOTMUX_LARK_APP_ID: undefined, BOTMUX_READ_ISOLATED: '1',
+    });
+    expect(isolated.status).toBe(0);
+    expect(JSON.parse(isolated.stdout)).toEqual({ sessions: [] });
+
+    const own = await runCli(dataDir, ['list', '--json'], { ...env, BOTMUX_LARK_APP_ID: other, BOTMUX_SESSION_ID: 'caller-session' });
+    expect(own.status).toBe(1);
+    expect(JSON.parse(own.stdout)).toEqual({ sessions: [], partial: true, reason: 'unmigrated_store' });
+    expect(own.stdout + own.stderr).not.toContain(other);
+
+    writeFileSync(configPath, '[]');
+    const removed = await runCli(dataDir, ['list', '--json'], env);
+    expect(removed.status).toBe(0);
+    expect(JSON.parse(removed.stdout)).toEqual({ sessions: [] });
+  }, 30_000);
 
   it('list prints unmigrated instead of 没有活跃会话 when only leftover JSON exists', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-unmigrated-'));

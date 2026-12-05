@@ -16,7 +16,7 @@
  * 退回「只列缺失权限」，绝不能因为这一步失败让授权结果变得更糟。
  */
 import { t, type Locale } from '../i18n/index.js';
-import { type Brand, larkHosts } from '../im/lark/lark-hosts.js';
+import { type Brand, larkHosts } from '../im/lark/lark-runtime-hosts.js';
 
 /** 公开 API `app_versions[].status`：0 未知、1 审核通过（已上线）、2 审核拒绝、3 审核中、4 未提交审核。 */
 export const APP_VERSION_STATUS_IN_REVIEW = 3;
@@ -85,11 +85,11 @@ export async function lookupAppVersionReview(
   appId: string,
   appSecret: string,
   brand: Brand,
-  opts: { signal?: AbortSignal; budgetMs?: number } = {},
+  opts: { signal?: AbortSignal; budgetMs?: number; openApiBaseUrl?: string } = {},
 ): Promise<AppVersionReviewLookup> {
   const budget = AbortSignal.timeout(opts.budgetMs ?? 5_000);
   const signal = opts.signal ? AbortSignal.any([opts.signal, budget]) : budget;
-  const openApi = larkHosts(brand).openApi;
+  const openApi = larkHosts(brand, opts.openApiBaseUrl).openApi;
   try {
     const tokenRes = await fetch(`${openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: 'POST',

@@ -117,10 +117,45 @@ review 类子话题会带「［审查］」标记。卡片头部还可以显示�
 | `botmux dispatch ... --kind review` | 在任务树里把这个子话题标成「审查」（默认是任务） |
 | `botmux dispatch ... --task-id <需求ID> --task-url <https 链接>` | 把需求 ID / 链接显示在任务树卡片头部 |
 | `botmux dispatch ... --model <模型> --reasoning-effort <强度>` | 为新子话题指定模型和推理强度（只支持单个 bot 的新话题，且目标 bot 的 CLI 要支持指定模型） |
-| `botmux dispatch tree` | 手动刷新任务树卡片，并打印文字版；功能没开时只提示开关位置 |
+| `botmux dispatch tree [--root <派发根消息ID>] [--json]` | 手动刷新任务树卡片，并打印文字版；`--json` 输出结构化任务树（节点、状态汇总、需求）；`--root` 只看一个子任务，文字版与 `--json` 都适用——卡片开关关闭时文字版也只读过滤并在末尾附开启提示，派发根不存在时非 0 退出；不带 `--root` 的纯文字命令在功能没开时只提示开关位置，`--json` 任何时候都可只读查看任务树 |
 | `botmux report --status <状态> "<进展>"` | 子 bot 把进展发回主 bot；状态可选 `pending` `in_progress` `blocked` `completed` `failed` |
 
 完整参数用 `botmux dispatch --help` 查看。
+
+`botmux dispatch tree --json` 向 `stdout` 输出脚本可直接消费的结构化任务树：
+
+```json
+{
+  "success": true,
+  "sessionId": "sess_...",
+  "title": "编排会话标题",
+  "requirement": { "id": "REQ-1", "url": "https://..." },
+  "summary": { "total": 2, "running": 1, "waiting": 0, "done": 1, "failed": 0, "dispatched": 0, "closed": 0 },
+  "nodes": [
+    { "dispatchRoot": "om_...", "title": "子任务", "kind": "task", "state": "running", "otherMachine": false, "lastLine": "已接单", "updatedAt": "2026-11-03T01:00:00.000Z", "targetChatId": "oc_...", "threadId": "omt_..." }
+  ],
+  "card": { "enabled": true, "posted": false, "messageId": null }
+}
+```
+
+`summary` 始终包含全部状态计数（没有的为 0）；`--root <om_...>` 只保留一个子任务并重算 `summary`。`requirement` 为可选字段；`nodes[]` 每项中的 `lastLine`、`updatedAt`、`targetChatId`、`threadId` 为可选字段。JSON 视图只读取任务树数据，不包含宿主机配置或凭据；任务树卡片开关关闭时也能读取，此时 `card.enabled` 为 `false`，若 daemon 返回提示则附带 `card.hint`，且不会发卡片或写卡片记录。
+
+连接旧版 daemon（忽略 `includeTree`、未返回 `tree`）时，`--json` 向 `stdout` 输出降级结果而不会伪造节点（传 `--root` 时则以 `errorCode: "tree_unavailable"` 非 0 退出）：
+
+```json
+{
+  "success": true,
+  "sessionId": "sess_...",
+  "enabled": true,
+  "text": "...",
+  "nodes": [],
+  "nodeCount": 2,
+  "partial": true,
+  "reason": "tree_unavailable"
+}
+```
+
+降级结果中 `hint` 与 `text` 仅在 daemon 返回时出现，`nodes` 保持数组类型（`[]`），daemon 上报的节点数放在 `nodeCount`。失败时向 `stderr` 输出 `{ "success": false, "errorCode": "...", "detail": "..." }`（`stdout` 为空）并以非 0 退出。
 
 ## 进阶：派活时用谁的身份
 
@@ -132,3 +167,31 @@ review 类子话题会带「［审查］」标记。卡片头部还可以显示�
 - 想让子 bot 帮人建定时任务，需要额外加 `--delegate schedule:create`，并且宿主策略允许，详见 [定时任务](/schedule)。
 
 > 相关：[多机器人协作](/multi-bot) 是它的基础；用 [角色与团队](/roles) 给 bot 设角色（谁写、谁 review）。
+
+### 多个 Bot 在同一工作话题协作
+
+使用 `--bot-app` 核验回报时，主控和目标 daemon 须属于同一套 Botmux 部署（fleet），并能读写同一个 Botmux 数据目录（`SESSION_DATA_DIR`）。目标 daemon 核验回报者的当前轮次并将结果写入该目录；主控 daemon 从中读取结果，发布正文并刷新任务树卡。
+
+在飞书群的主控会话运行以下命令。每个 App 单独接单；群顶层只有一个工作话题根，开启任务树卡片时还会出现一张按目标分行的汇总卡。
+
+```bash
+botmux dispatch --shared-thread review-42 --title "评审 #42" \
+  --bot-app cli_a:正确性 --bot-app cli_b:兼容性 --brief-file ./brief.md
+```
+
+同一来源会话重跑相同命令，可恢复未完成的派发并读取各行回执；同一键修改简报、目标、角色或目录会报冲突。等待接单超时后重试会核实原 kickoff。目标须在线且支持共享协议。要为稳定 App 指定工作目录，可加 `--repo /absolute/path`；沿用目标 Bot 的目录和来源授权。单独使用 `--bot ou_xxx` 的兼容批次只提供投递回执。
+
+目标 Bot 在收到任务的回合按简报中的 run 和 row 回报。每次新进展取新报告 ID；重试同一次回报用原 ID 和原正文。
+
+```bash
+botmux report --shared-run RUN_ID --shared-row cli_a --report-id final-1 \
+  --status completed --content-file ./result.md
+```
+
+状态支持 `in_progress`、`blocked`、`completed` 和 `failed`。目标 daemon 保存结果后，主控 daemon 在工作话题发布正文；回执的 `pending` 表示正文尚待发布。已完成或失败的行保留终态。任务树开关关闭时返回 `card: "disabled"`。默认只公开回报；创建时加 `--result-delivery publish-and-relay` 可同时唤醒原主控会话。回执分别记录正文与主控投递结果。旧版单任务的 `report --dispatch-root` 继续使用原协议。
+
+#### 测试群验收
+
+1. 开启任务树卡片，使用上面的双 App 示例，换一个新的请求键，并加上 `--result-delivery publish-and-relay`。
+2. 让 A 在接单回合报告 `completed`，B 在自己的接单回合报告 `blocked`。检查群里有一个工作话题和一张顶层卡，卡上分两行显示 A、B 各自的状态，两份报告正文都出现在同一个工作话题中。
+3. 打开原主控会话，确认两份报告均作为新输入送达。话题内出现正文可验证公开发布，原主控收到新输入可验证回注。

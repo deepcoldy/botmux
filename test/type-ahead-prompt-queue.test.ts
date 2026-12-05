@@ -20,7 +20,7 @@ const {
   claimPromptContextAmongTurns,
 } = await import('../src/services/prompt-context-store.js');
 const {
-  dropTypeAheadPromptTurn, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns,
+  dropTypeAheadPromptTurn, noteTypeAheadDelivery, noteTypeAheadPromptTurn, promoteTypeAheadPromptTurn, reconcileTypeAheadPromptTurns,
 } = await import('../src/core/type-ahead-prompt-queue.js');
 
 function makeDs(turnIds: string[], activeTurnId = 'om_running') {
@@ -92,5 +92,79 @@ describe('type-ahead prompt queue lifecycle', () => {
     expect(claim('s-queue', 'om_restored', 'R')).toBe('ENV-R');
     expect(claim('s-queue', 'om_stale', 'S')).toBeUndefined();
     expect(claim('s-queue', 'om_active', 'A')).toBe('ENV-A');
+  });
+
+  it('accepts delivery only for the current write id and clears it with the queue lifetime', () => {
+    const ds = makeDs(['om_A', 'om_B']);
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-A');
+    noteTypeAheadPromptTurn(ds, 'om_B', 'write-B');
+    noteTypeAheadDelivery(ds, 'om_missing', 'write-missing', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+
+    noteTypeAheadDelivery(ds, 'om_A', 'write-A', { channel: 'adapter-write' });
+    noteTypeAheadDelivery(ds, 'om_B', 'write-B', { channel: 'rpc', steer: true });
+    expect(ds.typeAheadDeliveryByTurnId).toEqual(new Map([
+      ['om_A', { channel: 'adapter-write' }],
+      ['om_B', { channel: 'rpc', steer: true }],
+    ]));
+    // A duplicate observation for the same physical write is idempotent.
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-A');
+    expect(ds.typeAheadDeliveryByTurnId?.has('om_A')).toBe(true);
+
+    dropTypeAheadPromptTurn(ds, 'om_A');
+    // A late receipt for the dropped turn cannot resurrect its delivery state.
+    noteTypeAheadDelivery(ds, 'om_A', 'write-A', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId).toEqual(new Map([['om_B', { channel: 'rpc', steer: true }]]));
+    expect(ds.typeAheadWriteIdByTurnId).toEqual(new Map([['om_B', 'write-B']]));
+
+    reconcileTypeAheadPromptTurns(ds, ['om_B']);
+    expect(ds.typeAheadDeliveryByTurnId?.has('om_B')).toBe(true);
+    reconcileTypeAheadPromptTurns(ds, []);
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    expect(ds.typeAheadWriteIdByTurnId).toBeUndefined();
+  });
+
+  it('invalidates delivery on promotion and queue re-registration', () => {
+    const ds = makeDs(['om_A']);
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-old');
+    noteTypeAheadDelivery(ds, 'om_A', 'write-old', { channel: 'adapter-write' });
+    promoteTypeAheadPromptTurn(ds, 'om_A');
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    expect(ds.typeAheadWriteIdByTurnId).toBeUndefined();
+
+    // Even the same token cannot be reused after the queue entry was removed.
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-old');
+    noteTypeAheadDelivery(ds, 'om_A', 'write-old', { channel: 'adapter-write' });
+    ds.typeAheadPromptTurnIds = [];
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-old');
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+
+    // With no prior receipt left, a stale token map alone still cannot create
+    // delivery while the queue entry is absent.
+    ds.typeAheadPromptTurnIds = [];
+    noteTypeAheadDelivery(ds, 'om_A', 'write-old', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+  });
+
+  it('rejects a late delivery from the older write id after a new physical write', () => {
+    const ds = makeDs(['om_A']);
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-old');
+    noteTypeAheadDelivery(ds, 'om_A', 'write-old', { channel: 'adapter-write' });
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-new');
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+
+    noteTypeAheadDelivery(ds, 'om_A', 'write-old', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    noteTypeAheadDelivery(ds, 'om_A', 'write-new', { channel: 'adapter-write' });
+    expect(ds.typeAheadDeliveryByTurnId).toEqual(new Map([['om_A', { channel: 'adapter-write' }]]));
+  });
+
+  it('clears delivery and write identity for a legacy observation without a token', () => {
+    const ds = makeDs(['om_A']);
+    noteTypeAheadPromptTurn(ds, 'om_A', 'write-new');
+    noteTypeAheadDelivery(ds, 'om_A', 'write-new', { channel: 'adapter-write' });
+    noteTypeAheadPromptTurn(ds, 'om_A');
+    expect(ds.typeAheadDeliveryByTurnId).toBeUndefined();
+    expect(ds.typeAheadWriteIdByTurnId).toBeUndefined();
   });
 });

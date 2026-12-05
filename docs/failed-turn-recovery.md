@@ -58,3 +58,24 @@ Codex CLI 恢复后的启动判断只使用底部空输入框及原生已初始�
 新输入、停止和准确的终态撤销旧恢复权。原生透传、命令注入和卡片自定义输入都先在 daemon 持久取消，再由 worker 清除尚未投递的恢复指令；卡片输入仍等待 IPC 回执，发送失败时释放卡片处理标记。Web 终端输入也须先取得 daemon 的持久取消回执，才转发按键。普通元数据写不能复活旧记录；恢复等待资源与 worker IPC bootstrap 后重新检查认领是否仍有效。明确未派发的拒绝／异常释放认领；IPC 已尝试而结果不确定时保留 `claimed`，不跨重启盲目再次提交。原生确认接收续跑后回到 `running`，允许后续发布继续同一任务。
 
 这条链路由 Botmux 自身的会话恢复驱动，不依赖外部看门狗伪造 `lastFailedTurn`。旧版本没有保存的发起人／原生接收证据不能补造。验证包含 SQLite 重载、撤销与迟到回执、恢复并发、真实 worker 配合隔离假 CLI；尚不能替代目标 Runtime 上的发布中断与真实业务交付验收。
+
+## 恢复后的执行与交付结果
+
+新的恢复回执包含宿主创建的 `resultId`；新恢复的 POST 成功响应也直接返回该字段，旧记录缺省时保持可选。GET failure-recovery 的 `outcome` 提供同一恢复请求的执行、正文和附件状态，原有 `recovery.state=accepted` 保持 Runtime 接受派发的含义。
+
+- `queued` / `running`：尚未取得执行终态，或原生执行已开始。
+- `delivery_pending`：执行已完成，但正文或附件尚未完全确认。
+- `delivered`：执行完成，且实际投递方确认整组效果已完成。
+- `failed` / `cancelled`：执行失败或已取消，发送了故障通知也不会变成成功。
+- `needs_review`：派发或投递结果不确定，需要核对，不能据此重跑原任务。
+- `completed_suppressed`：执行结束并明确没有对外回复，与已发送区分。
+
+正文和附件各自保存已确认的消息 ID；部分投递不会丢掉已经送达的正文或重复计算文件。正文是否发布仍不确定时，后续仅有附件的 partial 不会把正文 unknown 清除；只有对应正文证据或完整收据才能解决该不确定性。旧版本恢复没有 resultId 时返回未跟踪状态，不推断历史成功。
+
+结果记录仅包含状态、时间和回执，不保存正文。元数据目录位于宿主保护的 `.dashboard-secret.recovery-outcomes`。它不创建新的模型/工具重试：checkpoint 续跑及有界 provider 重试沿用现有恢复机制，回复重试沿用现有发送与 outbox 路径。
+
+显式 `botmux send --response-kind final`、隔离 CLI 收据与 transcript 投递均接入同一结果记录。显式发送先标明附件数量，并把该预期一并保存在 final ledger snapshot 供 replay 使用；附件完成后按同一 turn/messageId/responseKind 更新既有 primary marker 的整组收据，不追加竞争行，尾部附件载体仍保留独立记录。缺少附件证据的 legacy/replay marker 只记为不确定，不回退推断整组 delivered。跨群、跨话题及其它 detoured final 不结算原会话结果。临时归档写入故障会保留宿主保护的收据事件，恢复后只补写状态，不重新发送内容或重跑任务。代际变化保留已确认的消息 ID；部分或未知投递不会被后来的空输出覆盖。
+
+既有 provider recovery continuation 沿用同一个 `resultId` 和 canonical recovery turn，并按零起点的 `recoveryAttempt` 编号接入新的精确 currentTurnId。新 continuation 的 started 会接续执行状态，旧 attempt 的迟到 terminal 不得覆盖新 attempt；续跑终态先于 started 回放时同样等待先决事件。这个过程只关联执行与交付事实，不增加任何模型或工具重试。
+
+归档与事件日志同时不可写时，daemon 保留待落盘的元数据并周期重试，查询结果显示 `needs_review`。存储恢复后补写收据；如果在两处都未能落盘时进程丢失，无法保证收据跨进程恢复，结果保留未确认状态，不能据此重跑原任务。

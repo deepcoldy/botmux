@@ -214,7 +214,7 @@ export function supportsOneShotTitle(cliId: string): boolean {
 
 /** Mandatory device-credential isolation on this host — the same marker /
  *  device-credential probe worker.ts runs before every local spawn. */
-function hostRequiresCredentialIsolation(plugins?: string[]): boolean {
+export function hostRequiresCredentialIsolation(plugins?: string[]): boolean {
   const home = homedir();
   const protectedPolicy = matchingProtectedMcpPolicy(plugins);
   const protectedHomePaths = protectedMcpHomePaths(home, protectedPolicy);
@@ -337,6 +337,8 @@ export async function generateOneShotTitle(opts: {
       return;
     }
     const env = { ...buildOneShotEnv(cfg), ...wrapperEnv, ...oneShotProfileEnv(cfg) };
+    // A title runs unattended and must not replace the interactive agy executable.
+    if (cfg.cliId === 'antigravity') env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
     const child = execFile(argv[0], [...argv.slice(1), prompt], {
       timeout: TITLE_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,

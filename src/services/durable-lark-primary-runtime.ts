@@ -68,6 +68,9 @@ export interface DurableLarkPrimaryRuntimeOptions {
   sessionOwnerId?: string;
   ingressElectionIntervalMs?: number;
   inboxIntervalMs?: number;
+  /** Hold inbox claims until the replica pool completes its first successful
+   * control reconciliation. Defaults to false outside the replica pool. */
+  inboxInitiallyPaused?: boolean;
   outboxIntervalMs?: number;
   outboxReservationLeaseMs?: number;
   outboxAttemptTimeoutMs?: number;
@@ -101,6 +104,26 @@ export interface DurableLarkPrimaryRuntime {
   status(): DurableLarkPrimaryIngressStatus;
   stop(timeoutMs?: number): Promise<DurableLarkPrimaryRuntimeStopResult>;
   terminate(): void;
+}
+
+/** Apply one claim-gate decision to every primary inbox in this daemon. Pausing
+ * is synchronous; a Promise is returned only when an existing admission must
+ * settle. Keeping this glue here lets overlap tests execute the production
+ * callback rather than a test-local reimplementation. */
+export function setDurablePrimaryInboxClaimsPaused(
+  runtimes: readonly Pick<DurableLarkPrimaryRuntime, 'inbox'>[],
+  shouldPause: boolean,
+): void | Promise<void> {
+  if (!shouldPause) {
+    for (const runtime of runtimes) runtime.inbox.resumeClaims();
+    return;
+  }
+  for (const runtime of runtimes) runtime.inbox.pauseClaims();
+  const pending = runtimes.filter(runtime => runtime.inbox.inFlightClaims() > 0);
+  if (pending.length === 0) return;
+  return Promise.all(
+    pending.map(runtime => runtime.inbox.pauseClaimsAndDrain()),
+  ).then(() => undefined);
 }
 
 function boundedInteger(value: number, name: string, minimum: number, maximum: number): number {
@@ -157,6 +180,7 @@ export function startDurableLarkPrimaryRuntime(
     dispatch,
     ...(options.inboxWorkerId ? { workerId: options.inboxWorkerId } : {}),
     ...(options.inboxIntervalMs === undefined ? {} : { intervalMs: options.inboxIntervalMs }),
+    ...(options.inboxInitiallyPaused === undefined ? {} : { initiallyPaused: options.inboxInitiallyPaused }),
     shutdownMs,
     onRetried: options.onInboxRetried,
     onExhausted: options.onInboxExhausted,

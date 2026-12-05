@@ -159,10 +159,23 @@ export function pathMatchesBlockedPrefix(normalizedPath: string, normalizedPrefi
 export function collectReservedPluginCallbackEndpoints(contributions?: {
   cardActions?: { endpoint: string };
   commands?: { endpoint: string };
+  imUserBridge?: { endpoints?: { status?: string; send?: string; react?: string } };
+  substituteIntent?: { endpoint: string };
 }): string[] {
   const endpoints: string[] = [...PLUGIN_RESERVED_HOST_CALLBACK_PREFIXES];
   if (contributions?.cardActions) endpoints.push(contributions.cardActions.endpoint);
   if (contributions?.commands) endpoints.push(contributions.commands.endpoint);
+  if (contributions?.imUserBridge) {
+    const bridgeEndpoints = contributions.imUserBridge.endpoints;
+    if (!bridgeEndpoints || typeof bridgeEndpoints !== 'object') {
+      // Fail closed if a tampered registry drops or corrupts endpoints.
+      endpoints.push('/');
+    } else {
+      endpoints.push(bridgeEndpoints.status as string, bridgeEndpoints.send as string);
+      if (bridgeEndpoints.react !== undefined) endpoints.push(bridgeEndpoints.react as string);
+    }
+  }
+  if (contributions?.substituteIntent) endpoints.push(contributions.substituteIntent.endpoint);
   return endpoints;
 }
 

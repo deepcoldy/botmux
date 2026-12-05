@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -67,6 +67,18 @@ function operation(state: DispatchLaunchOperationV1['state'] = 'created'): Dispa
   throw new Error(`unsupported test state ${state}`);
 }
 
+function topicOperation(state: 'preparing' | 'prepared' = 'preparing'): DispatchLaunchOperationV1 {
+  const base = operation(state);
+  return {
+    ...base,
+    dispatchId: `dl_${'c'.repeat(32)}`,
+    kickoff: canonicalizeDispatchLaunchKickoff({
+      title: 'Topic task', brief: 'Do it here', sourceDisplay: 'Source', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'om_existing', workingDir: '/workspace/project' },
+    }),
+  };
+}
+
 function receipt(): DispatchLaunchAdmissionReceiptV1 {
   return {
     schemaVersion: DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION,
@@ -105,6 +117,67 @@ describe('dispatch launch operation store', () => {
     };
     store.transition({ dispatchId: DISPATCH_ID, expectedState: 'awaiting_proof', next: failed });
     expect(store.listRecoverable()).toEqual([]);
+  });
+
+  it('isolates topic-start records from the legacy recovery directory without hiding them from the new store', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-'));
+    const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });
+    const ordinary = operation('preparing');
+    const topic = topicOperation('preparing');
+    store.create(ordinary);
+    expect(store.create(topic)).toMatchObject({ created: true });
+    expect(store.create(topic)).toMatchObject({ created: false });
+
+    const prepared = { ...topicOperation('prepared'), updatedAt: '2026-09-03T10:00:01.000Z' };
+    store.transition({ dispatchId: topic.dispatchId, expectedState: 'preparing', next: prepared });
+    expect(store.get(topic.dispatchId)).toEqual(prepared);
+    expect(store.listRecoverable()).toEqual([ordinary, prepared]);
+
+    const ownerHash = createHash('sha256').update('cli_source').digest('hex');
+    const legacyDir = join(dataDir, 'dispatch-launch', 'operations', ownerHash);
+    const topicDir = join(dataDir, 'dispatch-launch', 'operations-v2', ownerHash);
+    // A pre-topicStart daemon scans this directory only; it sees the ordinary
+    // record and never tries to parse the new payload during rollback.
+    expect(readdirSync(legacyDir).filter(name => name.endsWith('.json'))).toEqual([`${ordinary.dispatchId}.json`]);
+    expect(readdirSync(topicDir).filter(name => name.endsWith('.json'))).toEqual([`${topic.dispatchId}.json`]);
+
+    writeFileSync(join(legacyDir, `${topic.dispatchId}.json`), `${JSON.stringify(topic)}\n`);
+    expect(() => store.get(topic.dispatchId)).toThrow(DispatchLaunchOperationConflictError);
+    expect(store.listRecoverable()).toEqual([ordinary]);
+    expect(store.listRecoveryConflicts()).toEqual([{
+      dispatchId: topic.dispatchId,
+      error: expect.any(DispatchLaunchOperationConflictError),
+    }]);
+  });
+
+  it('stores target proof only in operations-v2 and never adds or removes it in-place', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-'));
+    const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });
+    store.create({ ...operation('preparing'), sourceProofVerified: true });
+    const prepared = {
+      ...operation('prepared'), sourceProofVerified: true as const, updatedAt: '2026-09-03T10:00:01.000Z',
+    };
+    store.transition({ dispatchId: DISPATCH_ID, expectedState: 'preparing', next: prepared });
+    expect(store.get(DISPATCH_ID)).toMatchObject({ sourceProofVerified: true });
+    const ownerHash = createHash('sha256').update('cli_source').digest('hex');
+    expect(readdirSync(join(dataDir, 'dispatch-launch', 'operations-v2', ownerHash)))
+      .toContain(`${DISPATCH_ID}.json`);
+    expect(readdirSync(join(dataDir, 'dispatch-launch', 'operations', ownerHash)))
+      .not.toContain(`${DISPATCH_ID}.json`);
+    expect(() => store.transition({
+      dispatchId: DISPATCH_ID, expectedState: 'prepared',
+      next: { ...operation('starting'), updatedAt: '2026-09-03T10:00:02.000Z' },
+    })).toThrow('transition removed verified source proof');
+
+    const legacyId = `dl_${'d'.repeat(32)}`;
+    store.create({ ...operation('preparing'), dispatchId: legacyId });
+    expect(() => store.transition({
+      dispatchId: legacyId, expectedState: 'preparing',
+      next: {
+        ...operation('prepared'), dispatchId: legacyId,
+        sourceProofVerified: true, updatedAt: '2026-09-03T10:00:02.000Z',
+      },
+    })).toThrow('cannot add source proof to a legacy operation record');
   });
 
   it('rejects owner, identity, illegal transition, stale state, and post-prepare tuple changes', () => {

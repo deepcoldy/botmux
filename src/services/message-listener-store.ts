@@ -1,6 +1,7 @@
 import { getBot, type GroupMessageListenerOverride, type MessageListenerConfig } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { normalizeListenerContentPolicy } from './message-listener-content-policy.js';
+import { listenerPreflightProblem, normalizeListenerPreflight, supportsListenerPreflight } from './message-listener-preflight-config.js';
 import { normalizeMessageListenerReplyMode } from './message-listener-reply-policy.js';
 
 export type MessageListenerUpdate = {
@@ -13,6 +14,7 @@ export type MessageListenerUpdate = {
   senderPolicy?: MessageListenerConfig['senderPolicy'];
   messagePolicy?: MessageListenerConfig['messagePolicy'];
   contentPolicy?: MessageListenerConfig['contentPolicy'];
+  preflight?: MessageListenerConfig['preflight'];
   replyPolicy?: MessageListenerConfig['replyPolicy'];
 };
 
@@ -86,6 +88,7 @@ export function sanitizeMessageListenerUpdate(raw: unknown): MessageListenerUpda
     ? entry.contentPolicy as Record<string, unknown>
     : undefined;
   const contentPolicy = normalizeListenerContentPolicy(rawContent);
+  const preflight = normalizeListenerPreflight(entry.preflight);
   const rawReply = entry.replyPolicy && typeof entry.replyPolicy === 'object' && !Array.isArray(entry.replyPolicy)
     ? entry.replyPolicy as Record<string, unknown>
     : {};
@@ -100,12 +103,15 @@ export function sanitizeMessageListenerUpdate(raw: unknown): MessageListenerUpda
     ...(Object.keys(senderPolicy).length > 0 ? { senderPolicy } : {}),
     messagePolicy,
     ...(contentPolicy ? { contentPolicy } : {}),
+    ...(preflight ? { preflight } : {}),
     replyPolicy: { mode: normalizeMessageListenerReplyMode(rawReply.mode), sessionMode: 'per_message' },
   };
 }
 
 export function validateMessageListenerUpdate(update: MessageListenerUpdate | undefined): { ok: true } | { ok: false; reason: string } {
   if (!update) return { ok: false, reason: 'invalid_listener' };
+  const preflightProblem = listenerPreflightProblem(update.preflight);
+  if (preflightProblem) return { ok: false, reason: preflightProblem };
   if (!update.enabled) return { ok: true };
   if (!update.prompt.trim()) return { ok: false, reason: 'prompt_required' };
   if (update.contentPolicy?.includeMentionedOpenIds !== undefined && update.contentPolicy.includeMentionedOpenIds.length === 0) {
@@ -160,6 +166,7 @@ export function buildMessageListenerConfig(patch: MessageListenerUpdate): Messag
     ...(patch.senderPolicy && Object.keys(patch.senderPolicy).length > 0 ? { senderPolicy: patch.senderPolicy } : {}),
     ...(patch.messagePolicy ? { messagePolicy: { ...patch.messagePolicy, scope: 'top_level' } } : { messagePolicy: { scope: 'top_level' } }),
     ...(patch.contentPolicy ? { contentPolicy: patch.contentPolicy } : {}),
+    ...(patch.preflight ? { preflight: patch.preflight } : {}),
     replyPolicy: { mode: normalizeMessageListenerReplyMode(patch.replyPolicy?.mode), sessionMode: 'per_message' },
   };
 }
@@ -211,6 +218,10 @@ async function writeCustomGroupMessageListener(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
 
+  if (normalized?.preflight?.enabled && !supportsListenerPreflight(bot.config)) {
+    return { ok: false, reason: 'preflight_codex_required' };
+  }
+
   const result = await rmwBotEntry<MessageListenerConfig | null>(larkAppId, (entry) => {
     if (!entry.groupMessageListenerOverrides || typeof entry.groupMessageListenerOverrides !== 'object' || Array.isArray(entry.groupMessageListenerOverrides)) {
       entry.groupMessageListenerOverrides = {};
@@ -252,6 +263,7 @@ export async function updateGlobalMessageListenerConfig(
   larkAppId: string,
   patch: MessageListenerUpdate,
 ): Promise<{ ok: true; listener: MessageListenerConfig | null } | { ok: false; reason: string }> {
+  if (patch.preflight) return { ok: false, reason: 'preflight_group_only' };
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const validation = validateMessageListenerUpdate(patch);

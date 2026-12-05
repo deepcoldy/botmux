@@ -233,11 +233,19 @@ function seedHistoryKeys(state: ReaderState, dbPath: string, upTo: number): void
 }
 
 /** Resolve the store.db: reuse a previously resolved path, else scan the
- *  chats root for `<projectHash>/<chatId>/store.db`. */
+ *  chats root for `<projectHash>/<chatId>/store.db`. A root that exists but
+ *  cannot be read (ENOTDIR/EACCES/...) resolves to undefined: the CoT channel
+ *  is cosmetic and must never throw into the transcript bridge attach. */
 function resolveDbPath(chatId: string, chatsRoot: string, cached?: string): string | undefined {
   if (cached && existsSync(cached)) return cached;
   if (!existsSync(chatsRoot)) return undefined;
-  for (const projectHash of readdirSync(chatsRoot)) {
+  let projectHashes: string[];
+  try {
+    projectHashes = readdirSync(chatsRoot);
+  } catch {
+    return undefined;
+  }
+  for (const projectHash of projectHashes) {
     const candidate = join(chatsRoot, projectHash, chatId, 'store.db');
     if (existsSync(candidate)) return candidate;
   }

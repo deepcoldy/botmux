@@ -45,7 +45,10 @@ describe('session chat commands', () => {
     const result = await handleSessionChatTool({ ...body, larkAppId: 'cli_other', callerOpenId: 'ou_other' }, ctx, deps);
     expect(result).toEqual({ status: 200, body: { ok: true, larkAppId: 'cli_self', chatId: 'oc_new', complete: true, invalidUserIds: [] } });
     expect(deps.resolveMembers).toHaveBeenCalledWith(['qa@example.com', 'ou_caller']);
-    expect(deps.create).toHaveBeenCalledExactlyOnceWith({ name: 'Verification', chatMode: 'group', userIds: ['ou_caller', 'ou_qa'] });
+    expect(deps.create).toHaveBeenCalledExactlyOnceWith({
+      name: 'Verification', chatMode: 'group', userIds: ['ou_caller', 'ou_qa'],
+      uuid: expect.stringMatching(/^[a-f0-9]{32}$/),
+    });
   });
 
   it.each(['stale', 'callerless', 'bot-caller', 'disabled', 'unauthorized', 'unresolved', 'invalid-member'])('refuses creation before a provider write: %s', async mode => {
@@ -122,8 +125,10 @@ describe('session chat commands', () => {
     deps.create = vi.fn(async () => ({ chatId: 'oc_new', invalidUserIds: ['ou_qa'] }));
     await handleSessionChatTool(body, ctx, deps);
     expect(lines).toEqual(['session=session-1 turn=turn-1 action=create principal=ou_caller target=oc_new invited=2 invalid=1 status=200']);
-    deps.create = vi.fn(async () => { throw new Error('socket hang up'); });
-    await expect(handleSessionChatTool(body, ctx, deps)).rejects.toThrow('socket hang up');
+    deps.create = vi.fn(async () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); });
+    expect(await handleSessionChatTool(body, ctx, deps)).toEqual({
+      status: 502, body: { ok: false, error: 'chat_creation_outcome_unknown' },
+    });
     expect(lines[1]).toBe('session=session-1 turn=turn-1 action=create principal=ou_caller target=create-attempted invited=2 invalid=- status=502 error=socket hang up');
     deps.canCreateChat = () => false;
     await handleSessionChatTool(body, ctx, deps);
@@ -138,6 +143,58 @@ describe('session chat commands', () => {
     });
     expect((await handleSessionChatTool(body, ctx, deps)).body).toMatchObject({ ok: true, chatId: 'oc_new', complete: false, invalidUserIds: ['ou_qa'] });
     expect(deps.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses the original group when the same turn repeats a create whose receipt was lost', async () => {
+    const { ctx, deps, body } = fixture();
+    const groups = new Map<string, string>();
+    deps.create = vi.fn(async ({ uuid }: { uuid?: string }) => {
+      const key = uuid || String(groups.size);
+      if (groups.has(key)) return { chatId: groups.get(key)!, invalidUserIds: [] };
+      const chatId = `oc_created_${groups.size}`;
+      groups.set(key, chatId);
+      if (groups.size === 1) throw Object.assign(new Error('socket hang up after group created'), { code: 'ECONNRESET' });
+      return { chatId, invalidUserIds: [] };
+    });
+    const lost = await handleSessionChatTool({ ...body, members: ['qa@example.com', 'ou_alice'] }, ctx, deps);
+    expect(lost).toMatchObject({ status: 502, body: { ok: false, error: 'chat_creation_outcome_unknown' } });
+    const replay = await handleSessionChatTool({ ...body, name: ' Verification ', members: ['ou_alice', 'ou_qa'] }, ctx, deps);
+    expect(replay).toMatchObject({ status: 200, body: { ok: true, chatId: 'oc_created_0' } });
+    const [originalWrite, replayWrite] = vi.mocked(deps.create).mock.calls;
+    expect(replayWrite).toEqual(originalWrite);
+    expect(groups.size).toBe(1);
+  });
+
+  it.each([
+    { sessionId: 'session-2' }, { larkAppId: 'cli_other' }, { chatId: 'oc_other' },
+    { turnId: 'turn-2' }, { callerOpenId: 'ou_other' },
+  ])('gives the same content a different key for a different authenticated context: %o', async context => {
+    const { ctx, deps, body } = fixture();
+    await handleSessionChatTool(body, ctx, deps);
+    const changedContext = { ...ctx, ...context };
+    expect((await handleSessionChatTool({ ...body, turnId: changedContext.turnId }, changedContext, deps)).status).toBe(200);
+    const [[original], [changed]] = vi.mocked(deps.create).mock.calls;
+    expect(changed.uuid).not.toBe(original.uuid);
+  });
+
+  it.each([
+    { name: 'Release' }, { chatMode: 'topic' }, { members: ['ou_alice'] },
+  ])('gives a different request in the same turn a different key: %o', async changes => {
+    const { ctx, deps, body } = fixture();
+    await handleSessionChatTool(body, ctx, deps);
+    expect((await handleSessionChatTool({ ...body, ...changes }, ctx, deps)).status).toBe(200);
+    const [[original], [changed]] = vi.mocked(deps.create).mock.calls;
+    expect(changed.uuid).not.toBe(original.uuid);
+  });
+
+  it.each([
+    new Error('bot client is not registered'),
+    new Error('Failed to create chat: forbidden (code: 230002)'),
+    Object.assign(new Error('forbidden response'), { response: { status: 403 }, code: 'ECONNRESET' }),
+  ])('preserves explicit create refusal: $message', async error => {
+    const { ctx, deps, body } = fixture();
+    vi.mocked(deps.create).mockRejectedValueOnce(error);
+    await expect(handleSessionChatTool(body, ctx, deps)).rejects.toBe(error);
   });
 
   it('returns app-scoped QA identities only for an authorized chat', async () => {
