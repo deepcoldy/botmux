@@ -9,6 +9,12 @@ import {
   type TriggerLogRequest,
   type TriggerLogTarget,
 } from '../services/trigger-log-store.js';
+import {
+  PEER_FORWARD_EXECUTED_REPLICA_HEADER,
+  PEER_FORWARD_FORWARDED_HEADER,
+  PEER_FORWARD_HOP_HEADER,
+} from '../services/durable-peer-forward.js';
+import type { TriggerPeerRouter } from './trigger-peer-routing.js';
 import { jsonRes } from './http.js';
 import { logger } from '../utils/logger.js';
 
@@ -36,6 +42,7 @@ export function newTriggerId(): string {
 
 export type TriggerApiDeps = {
   proxyToDaemon: (larkAppId: string, daemonPath: string, init: RequestInit) => Promise<Response>;
+  peerRouter?: TriggerPeerRouter;
 };
 
 export type TriggerDispatchLogContext = {
@@ -233,8 +240,40 @@ export async function handleDashboardTriggerApi(
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
 
   const body = valid.request;
-  const result = await dispatchTriggerRequest(body, deps);
-  return jsonRes(res, result.status, result.body);
+  if (!deps.peerRouter) {
+    const result = await dispatchTriggerRequest(body, deps);
+    return jsonRes(res, result.status, result.body);
+  }
+
+  const abortController = new AbortController();
+  const onAborted = (): void => {
+    abortController.abort(new Error('client_aborted'));
+  };
+  const onResClose = (): void => {
+    if (!res.writableEnded) abortController.abort(new Error('client_closed'));
+  };
+  req.on('aborted', onAborted);
+  res.on('close', onResClose);
+  try {
+    const alreadyForwardedHop = req.headers[PEER_FORWARD_HOP_HEADER] === '1';
+    const routed = await deps.peerRouter.dispatch({
+      request: body,
+      allowOwnerActor,
+      alreadyForwardedHop,
+      signal: abortController.signal,
+    });
+    if (res.writableEnded || res.headersSent || res.destroyed) return;
+    if (routed.forwarded) {
+      res.setHeader(PEER_FORWARD_FORWARDED_HEADER, '1');
+      if (routed.executedReplicaId) {
+        res.setHeader(PEER_FORWARD_EXECUTED_REPLICA_HEADER, routed.executedReplicaId);
+      }
+    }
+    return jsonRes(res, routed.status, routed.body);
+  } finally {
+    req.off('aborted', onAborted);
+    res.off('close', onResClose);
+  }
 }
 
 export async function rejectActorOnDeniedTrigger(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
