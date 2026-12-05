@@ -42,7 +42,7 @@ export type CardBehaviorField =
   | 'cotEnabled' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
   | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterModel' | 'replyFooterUsage'
   | 'replyFooterRecipients' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
-  | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard';
+  | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 
 /** 区块内配置项（按 i18n 键）的收窄：`only` 只留这些，`hidden` 去掉这些。 */
 export type ProfileFieldRule =
