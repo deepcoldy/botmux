@@ -257,6 +257,7 @@ import {
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
 import { sessionWriteOriginAllowed } from './dashboard/session-write-origin.js';
+import { handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
 import { parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
 import type { WorkspaceMetadata } from './core/workspace-metadata.js';
@@ -5514,6 +5515,16 @@ const server = createServer(async (req, res) => {
     })) {
       return;
     }
+
+    if (await handleSessionPromptInjectionBulkRoute(req, res, url, {
+      allowed: () => legacyAuthed && requestIdentity !== null && (req.method === 'GET' || guardControlRequest({
+        headers: req.headers, authSessionId: requestIdentity.authSessionId, tokens: controlCsrfTokens,
+      }).ok),
+      bots: () => loadBotConfigs().map(bot => bot.larkAppId),
+      readBody: readJsonBody,
+      proxy: proxyToDaemon,
+      respond: jsonRes,
+    })) return;
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       if (coordinationModeIsPrimary()) {

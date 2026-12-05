@@ -154,6 +154,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
+    'canSafelyReplaceIdleWorker',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'rejectDutyWaiter'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
