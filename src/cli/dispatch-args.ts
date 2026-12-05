@@ -4,6 +4,7 @@ export interface DispatchArgs {
   help: boolean;
   sessionId?: string;
   title?: string;
+  sharedThread?: string;
   brief?: string;
   briefFile?: string;
   chatId?: string;
@@ -40,7 +41,7 @@ export function topicDispatchDirectory(args: DispatchArgs): string | undefined {
 
 export function dispatchRelayTimeoutMs(args: DispatchArgs): number {
   const targets = new Set(args.botApps.map(spec => spec.split(':', 1)[0]?.trim()));
-  const count = topicDispatchDirectory(args) === undefined ? 1 : Math.max(1, targets.size);
+  const count = topicDispatchDirectory(args) === undefined && !args.sharedThread ? 1 : Math.max(1, targets.size);
   return count * 120_000;
 }
 
@@ -57,10 +58,11 @@ export type DispatchArgsResult =
 
 const VALUE_FLAGS = new Map<string, keyof Pick<DispatchArgs,
   'sessionId' | 'title' | 'brief' | 'briefFile' | 'chatId' | 'repo' | 'startIn' | 'into' | 'sessionMode' | 'resultDelivery' | 'model' | 'reasoningEffort'
-  | 'taskId' | 'taskUrl' | 'kind' | 'continueBinding'
+  | 'sharedThread' | 'taskId' | 'taskUrl' | 'kind' | 'continueBinding'
 >>([
   ['--session-id', 'sessionId'],
   ['--title', 'title'],
+  ['--shared-thread', 'sharedThread'],
   ['--brief', 'brief'],
   ['--brief-file', 'briefFile'],
   ['--chat-id', 'chatId'],
@@ -151,7 +153,7 @@ export function parseDispatchArgs(args: readonly string[]): DispatchArgsResult {
       }
       if (equals < 0) index += 1;
       if (singletonKey) {
-        if ((singletonKey === 'repo' || singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
+        if ((singletonKey === 'sharedThread' || singletonKey === 'repo' || singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
             && value[singletonKey] !== undefined) {
           return fail('DUPLICATE_OPTION', `${flag} may only be specified once`, flag);
         }

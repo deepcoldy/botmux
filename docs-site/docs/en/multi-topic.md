@@ -167,3 +167,23 @@ If a bot has per-user authorization on (`triggerUserAuth`, meaning tools like la
 - To let a child bot create a scheduled task for someone, add `--delegate schedule:create`, and the host policy must allow it; see [scheduled tasks](/en/schedule).
 
 > Related: [multi-bot collaboration](/en/multi-bot) is its foundation; use [roles and teams](/en/roles) to give bots roles (who writes, who reviews).
+
+### Dispatch several bots into one work topic
+
+From a controller session in a Lark group, use a stable request key and one row per target.
+
+```bash
+botmux dispatch --shared-thread review-42 --title "Review #42" \
+  --bot-app cli_a:correctness --bot-app cli_b:compatibility --brief-file ./brief.md
+```
+
+The group gets one work topic and, when enabled, a top-level task card. Repeat the same command from the same session to resume or inspect receipts. Changing inputs with the same key is a conflict. An acceptance timeout rechecks the existing kickoff. Local App targets must support the shared protocol. Optional `--repo /absolute/path` uses target-controlled launch authorization. A separate batch of legacy `--bot ou_xxx` targets has transport receipts only.
+
+Each assigned App reports from the executing turn with the IDs in its brief. Choose a fresh report ID for each update and reuse it on retries.
+
+```bash
+botmux report --shared-run RUN_ID --shared-row cli_a --report-id final-1 \
+  --status completed --content-file ./result.md
+```
+
+Statuses are `in_progress`, `blocked`, `completed`, and `failed`. After commit, the source daemon publishes the report in the work topic and refreshes the card. A pending receipt means publication is queued. Terminal rows retain their result. With task-tree cards disabled the receipt returns `card: "disabled"`. To also wake the original controller session, pass `--result-delivery publish-and-relay` when creating the run. The receipt tracks publication and relay separately. Existing single-task dispatch and report commands continue to work.

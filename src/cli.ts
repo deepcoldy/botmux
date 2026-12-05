@@ -199,6 +199,8 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
+import { SHARED_ROUTE, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
+import { computeInputHash } from './utils/canonical-input-hash.js';
 import { dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
@@ -12377,7 +12379,8 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   if (!parsedRelayArgs.ok) throw new Error(parsedRelayArgs.error);
   const topicDirectory = topicDispatchDirectory(parsedRelayArgs.value);
   const allowedFlags = new Set([
-    ...(topicDirectory !== undefined ? ['--repo', '--start-in'] : []),
+    ...(topicDirectory !== undefined || parsedRelayArgs.value.sharedThread ? ['--repo', '--start-in'] : []),
+    '--shared-thread',
     '--title', '--bot-app', '--chat-id', '--into', '--steer', '--session-mode',
     '--brief', '--brief-file', '--session-id', '--delegate', '--no-delegate',
     // Result routing and task-tree card metadata are relayed verbatim; the host
@@ -12434,6 +12437,10 @@ async function relayDispatch(rest: string[], relayDir: string): Promise<void> {
   const flags: string[] = [];
   for (const flag of ['--title', '--bot-app', '--chat-id', '--delegate', '--no-delegate'] as const) {
     for (const value of argValues(rest, flag)) flags.push(flag, value);
+  }
+  if (parsedRelayArgs.value.sharedThread) {
+    flags.push('--shared-thread', parsedRelayArgs.value.sharedThread);
+    if (parsedRelayArgs.value.repo) flags.push('--repo', parsedRelayArgs.value.repo);
   }
   if (intoRoot) flags.push('--into', intoRoot);
   if (topicDirectory !== undefined) flags.push('--start-in', topicDirectory);
@@ -18907,7 +18914,7 @@ function freezeDispatchOriginClaim(sessionId: string): ManagedOriginCapabilityCl
 function credentialOnlyDirectDispatchOptions(args: DispatchArgs): string[] {
   return [
     ...(args.bots.length > 0 ? ['--bot'] : []),
-    ...(args.repo !== undefined && topicDispatchDirectory(args) === undefined ? ['--repo'] : []),
+    ...(args.repo !== undefined && !args.sharedThread && topicDispatchDirectory(args) === undefined ? ['--repo'] : []),
     ...(args.standby ? ['--standby'] : []),
     ...(args.model !== undefined ? ['--model'] : []),
     ...(args.reasoningEffort !== undefined ? ['--reasoning-effort'] : []),
@@ -19246,6 +19253,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
                         范围内，目标须授权来源 Bot 的 /repo 权限；覆盖模型仍需受管启动策略
   --model <catalog-id>  目标 Codex 实时目录中的模型；单 Worker（新话题，或 --into --start-in 首轮启动）
   --reasoning-effort <level>  low|medium|high|xhigh|max|ultra（按模型校验）
+  --shared-thread <key>  同群共享工作话题，每个目标单列；用同一个 key 和相同参数恢复。--repo 仅支持稳定 App 目标。
   --standby             仅 --repo 待命，不派简报
   --into <root_id>      回到已有话题线程追加（与 --title/种子互斥）
   --continue-binding <root_id>  单独使用：把该派单根的回报绑定从已关闭的来源会话接到当前会话。
@@ -19274,6 +19282,13 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       process.exit(1);
     }
     return continueDispatchReportBinding(dispatchArgs.continueBinding, dispatchArgs.apply === true, dispatchArgs.sessionId);
+  }
+  if (dispatchArgs.sharedThread !== undefined) {
+    sharedKey.parse(dispatchArgs.sharedThread);
+    if (dispatchArgs.into || dispatchArgs.standby || dispatchArgs.startIn || dispatchArgs.sessionMode || dispatchArgs.model
+      || dispatchArgs.reasoningEffort || (dispatchArgs.resultDelivery && !['publish', 'publish-and-relay'].includes(dispatchArgs.resultDelivery)) || dispatchArgs.steer || dispatchArgs.kind || dispatchArgs.taskId
+      || dispatchArgs.taskUrl || dispatchArgs.delegates || dispatchArgs.noDelegates || (dispatchArgs.repo &&
+        (!isAbsolute(dispatchArgs.repo) || dispatchArgs.bots.length))) throw new Error('invalid_shared_dispatch_options');
   }
   if (dispatchArgs.apply) {
     console.error('--apply 仅配合 --continue-binding 使用。');
@@ -19416,7 +19431,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--delegate schedule:create 仅支持带 --bot-app 的非 standby 受管派发。');
     process.exit(1);
   }
-  if (botAppSpecs.length > 0 && repo && !topicStart && !hasLaunchOverride) {
+  if (botAppSpecs.length > 0 && repo && !topicStart && !hasLaunchOverride && !dispatchArgs.sharedThread) {
     console.error('--bot-app 仅自动建立 talk-only chatGrant，不能授权 /repo 管理命令；请使用驻守 Bot 的默认工作目录，或另走显式 operate 信任链路。');
     process.exit(1);
   }
@@ -19718,18 +19733,19 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const launchTarget = async (target: { appId: string; role?: string }) => {
+  const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
+    const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
     const targetDaemon = findDaemon(target.appId);
     if (!targetDaemon) {
       throw new Error(`目标 Bot daemon 不在线: ${target.appId}`);
     }
     const origin = findAncestorSessionContext();
     const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId || (topicStart && origin?.sessionId !== sid)) {
+    if (!sourceTurnId || (startTopic && origin?.sessionId !== sid)) {
       throw new Error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
     }
-    if (topicStart) await assertDispatchOriginLive();
-    const dispatchId = createDispatchLaunchId();
+    if (startTopic) await assertDispatchOriginLive();
+    const dispatchId = shared ? sharedLaunchId(shared.runId, target.appId) : createDispatchLaunchId();
     const request: DispatchLaunchPrepareRequestV1 = {
       schemaVersion: 1,
       protocol: 'v1',
@@ -19738,13 +19754,13 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       targetLarkAppId: target.appId,
       chatId: targetChatId,
       kickoff: canonicalizeDispatchLaunchKickoff({
-        ...(topicStart ? { topicStart } : {}),
-        title: title.trim() || '话题任务', brief,
+        ...(startTopic ? { topicStart: startTopic } : {}),
+        title: title.trim() || '话题任务', brief: shared?.brief ?? brief,
         ...(target.role ? { role: target.role } : {}),
         sourceDisplay: appId, targetLarkAppId: target.appId,
       }),
       requestedOverride: requestedLaunch ?? null,
-      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      expiresAt: new Date((shared?.launchedAt ?? Date.now()) + 10 * 60_000).toISOString(),
     };
     const sourceAppCredential = botConfigs.find(cfg => cfg.larkAppId === appId)?.larkAppSecret;
     const coordinator = createDispatchLaunchSourceCoordinator({
@@ -19756,21 +19772,21 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     });
     const prepared = await coordinator.prepare(request);
     if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, ...prepared };
-    if (topicStart) await assertDispatchOriginLive();
+    if (startTopic) await assertDispatchOriginLive();
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, ...started };
     const operation = started.operation;
     return {
       success: operation.state === 'awaiting_proof',
       taskSent: operation.state === 'awaiting_proof',
-      mode: topicStart ? 'topic-start' : 'dispatch',
+      mode: startTopic ? 'topic-start' : 'dispatch',
       sourceSessionId: sid,
       targetAppIds: [target.appId],
       threadRootId: 'rootMessageId' in operation ? operation.rootMessageId : null,
-      seedMessageId: !topicStart && 'rootMessageId' in operation ? operation.rootMessageId : null,
+      seedMessageId: !startTopic && 'rootMessageId' in operation ? operation.rootMessageId : null,
       threadId: null,
       chatId: targetChatId,
-      repo: topicStart?.workingDir ?? repo ?? null,
+      repo: startTopic?.workingDir ?? repo ?? null,
       ...('errorCode' in operation ? { errorCode: operation.errorCode } : {}),
       ...dispatchLaunchInspection(operation),
     };
@@ -19792,6 +19808,75 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.log(JSON.stringify(results.length === 1 ? results[0] : {
       success, mode: 'topic-start', threadRootId: intoRoot, results,
     }));
+    if (!success) process.exitCode = 1;
+    return;
+  }
+  if (dispatchArgs.sharedThread && (targetChatId !== s.chatId || parsedBotApps.length !== botAppSpecs.length
+    || isSilentMessageListenerSession(s))) throw new Error('shared_dispatch_requires_distinct_targets_in_current_group');
+  if (dispatchArgs.sharedThread) {
+    const targets = [...parsedBotApps.map(t => ({ id: t.appId, role: t.role })), ...legacyBots.map(t => ({ id: t.openId, role: t.role }))];
+    if (parsedBotApps.length && legacyBots.length) throw new Error('shared_dispatch_choose_one_target_identity_type');
+    const spec = sharedSpec.parse({ key: dispatchArgs.sharedThread, title, briefHash: computeInputHash(brief), targets, repo, delivery: dispatchArgs.resultDelivery });
+    const request = async (path: string, body: Record<string, unknown>) => {
+      const response = await dispatchRoute(path, body);
+      const receipt = await response.json() as any;
+      if (!response.ok || !receipt.ok) throw new Error(receipt.error ?? 'shared_dispatch_failed');
+      return receipt;
+    };
+    const run: SharedView = await request(SHARED_ROUTE, { op: 'create', spec });
+    const { getChatModeStrict } = await import('./im/lark/client.js');
+    const chatMode = await getChatModeStrict(appId, targetChatId);
+    const { resolveRegularGroupMode } = await import('./services/chat-reply-mode-store.js');
+    const failures: Array<{ row: string; error: string }> = [];
+    for (const target of targets) {
+      try {
+        const row = run.rows.find(r => r.target === target.id)!;
+        if (row.accepted || row.status || (target.id.startsWith('ou_') && row.kickoff)) continue;
+        const exact = target.id.startsWith('cli_');
+        const instruction = exact ? brief + '\n\n请用 botmux report --shared-run ' + run.runId + ' --shared-row ' + target.id
+          + ' --report-id <每次更新的唯一标识> --status in_progress|blocked|completed|failed --content-file <文件> 回报，重试沿用原标识。' : brief;
+        let turnId = row.kickoff;
+        if (exact && !turnId) {
+          const cfg = botConfigs.find(config => config.larkAppId === target.id);
+          if (cfg?.privateCard || cfg?.promptInjection === 'none') throw new Error('target_report_publication_unavailable');
+          if (findDaemon(target.id)?.sharedDispatchProtocol !== 'v1') throw new Error('target_shared_protocol_unavailable');
+          if (chatMode === 'unknown' || chatMode === 'p2p') throw new Error('group_mode_unavailable');
+          if (chatMode === 'group' && !repo && ['shared', 'chat'].includes(resolveRegularGroupMode(target.id, targetChatId))) throw new Error('target_requires_topic_sessions');
+          await ensureLocalBotCollaboration(targetChatId, [appId, target.id]);
+        }
+        if (!turnId && repo) {
+          const reservation: SharedView = await request(SHARED_ROUTE, { op: 'reserve-launch', runId: run.runId, row: target.id });
+          const receipt = await launchTarget({ appId: target.id, role: target.role }, { runId: run.runId, root: run.root, brief: instruction, launchedAt: reservation.rows.find(r => r.target === target.id)!.startedAt! });
+          if (!receipt.success) throw new Error(receipt.errorCode ?? 'launch_failed');
+          turnId = findAncestorSessionContext()?.turnId;
+        } else if (!turnId) {
+          let openId = target.id;
+          if (exact) {
+            const members = await resolveCurrentChatBotOpenIdsByLarkAppIds(appId, targetChatId, [target.id]);
+            if (!members.ok) throw new Error(members.message);
+            const mapped = members.mappings.find(m => m.larkAppId === target.id);
+            if (!mapped) throw new Error('target_not_found_in_chat');
+            openId = mapped.subjectOpenId;
+          }
+          const bot = { openId, role: target.role };
+          const message = buildDispatchMessages({ title, brief: instruction, bots: [bot] });
+          const sent = await request(DISPATCH_USER_DELIVERY_ROUTE, { rootId: run.root, chatId: targetChatId,
+            content: JSON.stringify({ zh_cn: { title: '', content: message.threadContent } }),
+            targetAppIds: exact ? [target.id] : [], hasLegacyBots: !exact, sharedRunId: run.runId, sharedRow: target.id });
+          turnId = sent.messageId;
+        }
+        if (exact && turnId) await waitForExactDispatchAcceptance({ targetAppIds: [target.id], chatId: targetChatId, threadRootId: run.root, turnId, sentAtMs: 0 });
+        await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        failures.push({ row: target.id, error: detail });
+        await request(SHARED_ROUTE, { op: 'observe', runId: run.runId, row: target.id, error: detail }).catch(() => {});
+      }
+    }
+    const result: SharedView = await request(SHARED_ROUTE, { op: 'show', runId: run.runId });
+    const success = !failures.length && result.rows.every((row: { target: string; accepted?: boolean; kickoff?: string }) =>
+      row.target.startsWith('ou_') ? !!row.kickoff : row.accepted);
+    console.log(JSON.stringify({ ...result, success, failures }));
     if (!success) process.exitCode = 1;
     return;
   }
@@ -20325,6 +20410,7 @@ async function cmdReport(rest: string[]): Promise<void> {
 
 用法:
   botmux report --content-file <path>
+  botmux report --shared-run <run> --shared-row <app> --report-id <key> --status completed --content-file <path>
   botmux report --recipient-root <om_source> --content-file <path>
   botmux report --into <om_root> --content-file <path>
   botmux report --top-level "子项目X 完成，产出在 …"
@@ -20367,6 +20453,29 @@ async function cmdReport(rest: string[]): Promise<void> {
   --milestone <text>     同步一条项目里程碑
   --legacy-dispatch      legacy / 跨机器 dispatch 自动注入的兼容标记
   --session-id <id>      指定来源会话（默认自动推断）`);
+    return;
+  }
+
+  if (rest.some(arg => /^--(?:shared-run|shared-row|report-id)(?:=|$)/.test(arg))) {
+    const { parseArgs } = await import('node:util');
+    const { values, positionals: words } = parseArgs({ args: rest, allowPositionals: true, options: {
+      'shared-run': { type: 'string' }, 'shared-row': { type: 'string' }, 'report-id': { type: 'string' },
+      status: { type: 'string' }, 'content-file': { type: 'string' },
+    } });
+    if (!values['shared-run'] || !values['shared-row'] || !values['report-id'] || (values['content-file'] && words.length)) throw new Error('invalid_shared_report');
+    sharedStatus.parse(values.status);
+    const context = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+    const sid = context?.sessionId;
+    if (!sid || isDutyTurn(context?.turnId)) throw new Error('shared_report_requires_live_session');
+    const appId = process.env.BOTMUX_LARK_APP_ID ?? (await requireSessionById(sid)).larkAppId;
+    if (!appId) throw new Error('missing_report_app');
+    const file = values['content-file'];
+    const content = file ? readFileSync(file === '-' ? 0 : file, 'utf8') : words.length ? words.join(' ') : await readStdin();
+    const response = await postCurrentSessionDaemonRoute({ path: SHARED_ROUTE, sessionId: sid, larkAppId: appId, requireOriginClaim: true,
+      body: { op: 'report', originTurnId: context?.turnId, runId: values['shared-run'], row: values['shared-row'], reportId: values['report-id'], status: values.status, content } });
+    const receipt = await response.json();
+    console.log(JSON.stringify(receipt));
+    if (!response.ok) process.exitCode = 1;
     return;
   }
 
