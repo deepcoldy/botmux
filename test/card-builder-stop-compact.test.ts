@@ -114,6 +114,62 @@ function build(opts: {
   ));
 }
 
+describe('buildStreamingCard: restart button', () => {
+  function restartRow(opts: {
+    cliId?: 'claude-code' | 'codex' | 'riff' | 'mojo';
+    adopt?: boolean;
+    hidden?: 'close'[];
+    folded?: boolean;
+    status?: 'starting' | 'working' | 'idle' | 'limited';
+    mode?: 'hidden' | 'screenshot';
+  } = {}): any[] {
+    return headerActions(parse(buildStreamingCard(
+      SID, ROOT, URL, TITLE, '', opts.status ?? 'working', opts.cliId ?? 'claude-code', opts.mode ?? 'hidden',
+      'nonce-restart', undefined, opts.adopt ?? false, false, 'en', undefined, undefined, false,
+      undefined, undefined, undefined, undefined, undefined, opts.hidden ?? [],
+      false, undefined, false, undefined, opts.folded ?? true,
+    )));
+  }
+
+  it('renders a local CLI restart immediately before close with the shared action identity', () => {
+    for (const cliId of ['claude-code', 'codex'] as const) {
+      for (const folded of [true, false]) {
+        const actions = restartRow({ cliId, folded });
+        const index = actions.findIndex(button => button.value?.action === 'restart');
+        expect(index).toBeGreaterThanOrEqual(0);
+        expect(actions[index + 1]?.value?.action).toBe('close');
+        expect(actions[index].type).toBe('default');
+        expect(actions[index].value).toEqual({ ...actions[index + 1].value, action: 'restart' });
+        expect(actions[index].value).toMatchObject({ root_id: ROOT, session_id: SID, cli_id: cliId, card_nonce: 'nonce-restart' });
+      }
+    }
+  });
+
+  it('does not render for adopted sessions', () => {
+    expect(findButton(restartRow({ adopt: true }), 'restart')).toBeFalsy();
+  });
+
+  it('does not render for remote CLI sessions', () => {
+    for (const cliId of ['riff', 'mojo'] as const) {
+      expect(findButton(restartRow({ cliId }), 'restart')).toBeFalsy();
+    }
+  });
+
+  it('remains visible when close is hidden', () => {
+    const actions = restartRow({ hidden: ['close'] });
+    expect(findButton(actions, 'restart')).toBeTruthy();
+    expect(findButton(actions, 'close')).toBeFalsy();
+  });
+
+  it('remains visible across statuses and display modes', () => {
+    for (const status of ['starting', 'working', 'idle', 'limited'] as const) {
+      for (const mode of ['hidden', 'screenshot'] as const) {
+        expect(findButton(restartRow({ status, mode }), 'restart')).toBeTruthy();
+      }
+    }
+  });
+});
+
 describe('buildStreamingCard: stop button (stop_turn)', () => {
   it('renders in the main control row while a turn is active (working, claude-code)', () => {
     const card = build({ status: 'working', cliId: 'claude-code' });
@@ -265,7 +321,7 @@ describe('buildStreamingCard: compact button (compact_session)', () => {
 describe('buildStreamingCard: primary control row narrow-screen layout', () => {
   /** Every top-level element that carries a primary control (terminal URL, retry, compact, stop,
    *  takeover, close/disconnect). The 「更多操作」 panel is nested and never matches. */
-  const PRIMARY = new Set(['retry_last_task', 'compact_session', 'stop_turn', 'takeover', 'disconnect', 'close']);
+  const PRIMARY = new Set(['retry_last_task', 'compact_session', 'stop_turn', 'restart', 'takeover', 'disconnect', 'close']);
   const isPrimary = (b: any) => b?.tag === 'button' && (!!b.multi_url || PRIMARY.has(b.value?.action));
   function primaryModules(card: any): any[] {
     return card.elements.filter((e: any) =>
@@ -276,11 +332,11 @@ describe('buildStreamingCard: primary control row narrow-screen layout', () => {
 
   // flow：窄屏按文字宽度横排、放不下才折行（不截断），桌面宽卡排法不变。
   it.each([
-    ['working', ['url', 'compact_session', 'stop_turn', 'close']],
-    ['analyzing', ['url', 'compact_session', 'stop_turn', 'close']],
-    ['stalled', ['url', 'compact_session', 'stop_turn', 'close']],
-    ['idle', ['url', 'compact_session', 'close']],
-    ['starting', ['url', 'compact_session', 'close']],
+    ['working', ['url', 'compact_session', 'stop_turn', 'restart', 'close']],
+    ['analyzing', ['url', 'compact_session', 'stop_turn', 'restart', 'close']],
+    ['stalled', ['url', 'compact_session', 'stop_turn', 'restart', 'close']],
+    ['idle', ['url', 'compact_session', 'restart', 'close']],
+    ['starting', ['url', 'compact_session', 'restart', 'close']],
   ] as const)('keeps all primary controls in ONE flow-layout action module while %s', (status, expected) => {
     const card = build({ status, cliId: 'claude-code' });
     const mods = primaryModules(card);
@@ -309,7 +365,7 @@ describe('buildStreamingCard: primary control row narrow-screen layout', () => {
     const mods = primaryModules(card);
     expect(mods).toHaveLength(1);
     expect(mods[0]).toMatchObject({ tag: 'action', layout: 'flow' });
-    expect(ids(mods[0])).toEqual(['url', 'retry_last_task', 'compact_session', 'close']);
+    expect(ids(mods[0])).toEqual(['url', 'retry_last_task', 'compact_session', 'restart', 'close']);
   });
 });
 

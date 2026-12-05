@@ -233,10 +233,10 @@ describe('dispatch launch versioned codecs', () => {
     })).toThrow('effective override does not satisfy requested override');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, cliId: 'traex' },
-    })).toThrow('Invalid literal value');
+    })).toThrow('invalid target-default topic launch');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, codexRpcInput: true },
-    })).toThrow('Invalid literal value');
+    })).toThrow('invalid target-default topic launch');
     expect(() => parseDispatchLaunchOperation({
       ...operation(), launchIdentity: { ...identity, backendType: 'riff' },
     })).toThrow('Invalid enum value');
@@ -248,6 +248,51 @@ describe('dispatch launch versioned codecs', () => {
       ...operation(), state: 'awaiting_proof', rootMessageId: 'r', targetSessionId: 's',
       kickoffTurnId: 't', workerGeneration: Number.MAX_SAFE_INTEGER + 1,
     })).toThrow('less than or equal');
+  });
+
+  it('pins target-default invariants: null override requires a topic start without caller delegation', () => {
+    const topicKickoff = canonicalizeDispatchLaunchKickoff({
+      title: 'Task', brief: 'Do the work', sourceDisplay: 'Coordinator', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'om_root', workingDir: '/work' },
+    });
+    const defaultsOperation = {
+      ...operation(),
+      owner: 'target' as const,
+      kickoff: topicKickoff,
+      requestedOverride: null,
+      effectiveOverride: null,
+      launchIdentity: { ...identity, cliId: 'claude-code' as const },
+    };
+    expect(parseDispatchLaunchOperation(defaultsOperation)).toMatchObject({
+      requestedOverride: null, effectiveOverride: null,
+      launchIdentity: { cliId: 'claude-code' },
+    });
+
+    // A Claude identity is only legal on the target-default (null override) shape.
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), launchIdentity: { ...identity, cliId: 'claude-code' },
+    })).toThrow('invalid target-default topic launch');
+    // Null override on a non-topic kickoff is rejected by the cross-field refine.
+    expect(() => parseDispatchLaunchOperation({
+      ...operation(), requestedOverride: null, effectiveOverride: null,
+    })).toThrow('invalid target-default topic launch');
+
+    const prepareRequest = {
+      schemaVersion: 1,
+      protocol: 'v1' as const,
+      dispatchId: `dl_${'a'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 'source-session', turnId: 'source-turn' },
+      targetLarkAppId: 'cli_target',
+      chatId: 'oc_chat',
+      kickoff: topicKickoff,
+      requestedOverride: null,
+      expiresAt: LATER,
+    };
+    expect(parseDispatchLaunchPrepareRequest(prepareRequest)).toMatchObject({ requestedOverride: null });
+    expect(() => parseDispatchLaunchPrepareRequest({
+      ...prepareRequest,
+      source: { ...prepareRequest.source, callerUnionId: 'on_delegated' },
+    })).toThrow('target defaults require a topic start without delegated caller identity');
   });
 
   it('enforces state-specific required and forbidden fields', () => {
@@ -318,6 +363,37 @@ describe('dispatch launch versioned codecs', () => {
       ...request,
       targetLarkAppId: 'cli_other',
     })).toThrow('target identity mismatch');
+  });
+
+  it('binds the topicStart root and directory to the kickoff digest', () => {
+    const topicStart = { rootMessageId: 'om_topic_root_0123456789', workingDir: '/workspace/project b' };
+    const kickoff = canonicalizeDispatchLaunchKickoff({
+      title: '话题任务', brief: 'Do the work', sourceDisplay: 'Source', targetLarkAppId: 'cli_target',
+      topicStart,
+    });
+    const request = {
+      schemaVersion: 1, protocol: 'v1', dispatchId: `dl_${'a'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 's', turnId: 't' },
+      targetLarkAppId: 'cli_target', chatId: 'oc_chat', kickoff,
+      requestedOverride: { model: 'gpt-5.6-sol' }, expiresAt: LATER,
+    };
+    const parsed = parseDispatchLaunchPrepareRequest(request);
+    expect(parsed.kickoff.payload.topicStart).toEqual(topicStart);
+
+    const tamperedParse = (patch: Partial<typeof topicStart>) => () => parseDispatchLaunchPrepareRequest({
+      ...request,
+      kickoff: {
+        ...kickoff,
+        payload: { ...kickoff.payload, topicStart: { ...topicStart, ...patch } },
+      },
+    });
+    expect(tamperedParse({ workingDir: '/etc' })).toThrow('kickoff canonicalization mismatch');
+    expect(tamperedParse({ rootMessageId: 'om_other_root' })).toThrow('kickoff canonicalization mismatch');
+
+    expect(() => canonicalizeDispatchLaunchKickoff({
+      title: 't', brief: 'b', sourceDisplay: 's', targetLarkAppId: 'cli_target',
+      topicStart: { rootMessageId: 'not-an-om-id', workingDir: '/workspace/x' },
+    })).toThrow();
   });
 
   it('validates prepare target binding, admission settlement and fork provenance', () => {

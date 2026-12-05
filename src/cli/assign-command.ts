@@ -37,6 +37,12 @@ export interface ParsedAssignArgs {
   exclude: string[];
   reason?: string;
   sessionId?: string;
+  resultDelivery?: string;
+  kind?: string;
+  taskId?: string;
+  taskUrl?: string;
+  into?: string;
+  sessionMode?: string;
   limit: number;
   botFilter?: string;
 }
@@ -59,10 +65,15 @@ export const ASSIGN_HELP_TEXT = `botmux assign — 智能任务分配（结合�
   botmux assign run --task "<任务描述>" [--task-file <path>]
                     [--title "<标题>"]
                     [--mode group|topic] [--chat-id <oc_...>] [--working-dir <path>]
+                    [--into <话题根消息id>] [--session-mode resume|fresh]
+                    [--result-delivery relay|publish|publish-and-relay|reply]
+                    [--kind task|review] [--task-id <id>] [--task-url <https://...>]
                     [--prefer <bot>] [--only <bot>...] [--exclude <bot>...]
                     [--reason "<理由>"] [--no-llm] [--session-id <id>] [--json]
       选人并直接派发；首选不可用或启动失败时按候选链自动兜底，记录完整理由与换人过程。
       高权限动作：仅允许 owner 本人发起的回合、管家会话或本机 CLI 直接调用。
+      topic 模式的透传参数与 botmux dispatch 同义：--into 续接已有话题，--kind/--task-id/--task-url
+      写任务树卡片，--result-delivery 指定结果投递方式。
 
   botmux assign history [--limit <N>] [--bot <ref>] [--json]
       查看最近的分配记录、排除原因与兜底链路
@@ -190,6 +201,48 @@ export function parseAssignArgs(argv: readonly string[]): AssignArgsParseResult 
       if (!r.ok) return r;
       out.sessionId = r.value.trim(); i = r.nextIdx; continue;
     }
+    if (flag === '--result-delivery') {
+      const r = takeValue(rest, i, flag, eqVal);
+      if (!r.ok) return r;
+      const v = r.value.trim().toLowerCase();
+      if (!['relay', 'publish', 'publish-and-relay', 'reply'].includes(v)) {
+        return { ok: false, error: `--result-delivery 只支持 relay|publish|publish-and-relay|reply，收到：${r.value}` };
+      }
+      out.resultDelivery = v; i = r.nextIdx; continue;
+    }
+    if (flag === '--kind') {
+      const r = takeValue(rest, i, flag, eqVal);
+      if (!r.ok) return r;
+      const v = r.value.trim().toLowerCase();
+      if (v !== 'task' && v !== 'review') {
+        return { ok: false, error: `--kind 只支持 task 或 review，收到：${r.value}` };
+      }
+      out.kind = v; i = r.nextIdx; continue;
+    }
+    if (flag === '--task-id' || flag === '--task-url' || flag === '--into') {
+      const r = takeValue(rest, i, flag, eqVal);
+      if (!r.ok) return r;
+      // A whitespace-only explicit value must be rejected, not normalised to
+      // absent: for --into an empty string would silently switch the dispatch
+      // from "append to this topic" back to "create a new topic".
+      const trimmed = r.value.trim();
+      if (!trimmed) {
+        return { ok: false, error: `${flag} 需要非空值（不能只含空白），收到：${JSON.stringify(r.value)}` };
+      }
+      if (flag === '--task-id') out.taskId = trimmed;
+      else if (flag === '--task-url') out.taskUrl = trimmed;
+      else out.into = trimmed;
+      i = r.nextIdx; continue;
+    }
+    if (flag === '--session-mode') {
+      const r = takeValue(rest, i, flag, eqVal);
+      if (!r.ok) return r;
+      const v = r.value.trim().toLowerCase();
+      if (v !== 'resume' && v !== 'fresh') {
+        return { ok: false, error: `--session-mode 只支持 resume 或 fresh，收到：${r.value}` };
+      }
+      out.sessionMode = v; i = r.nextIdx; continue;
+    }
     if (flag === '--limit') {
       const r = takeValue(rest, i, flag, eqVal);
       if (!r.ok) return r;
@@ -217,6 +270,19 @@ export function parseAssignArgs(argv: readonly string[]): AssignArgsParseResult 
   }
   if (out.subcommand !== 'run' && (out.title || out.workingDir || out.chatId || out.reason)) {
     return { ok: false, error: `--title/--working-dir/--chat-id/--reason 仅用于 assign run` };
+  }
+  if (out.subcommand !== 'run' && (out.resultDelivery || out.kind || out.taskId || out.taskUrl || out.into || out.sessionMode)) {
+    return { ok: false, error: `--result-delivery/--kind/--task-id/--task-url/--into/--session-mode 仅用于 assign run` };
+  }
+  if (out.sessionMode && !out.into) {
+    return { ok: false, error: '--session-mode 必须配合 --into 使用' };
+  }
+  if ((out.resultDelivery || out.kind || out.taskId || out.taskUrl || out.into || out.sessionMode)
+    && out.mode !== 'topic') {
+    return { ok: false, error: '--into/--session-mode/--result-delivery/--kind/--task-id/--task-url 仅用于 --mode topic' };
+  }
+  if (out.into && out.title) {
+    return { ok: false, error: '--into 与 --title 不能同时指定（已有话题不新建标题）' };
   }
   if (out.subcommand !== 'history' && out.botFilter) {
     return { ok: false, error: '--bot 仅用于 assign history 过滤' };

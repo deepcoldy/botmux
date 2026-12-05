@@ -14,6 +14,7 @@
  * Pure: the inputs are never mutated.
  */
 import { scrubDshTuiResumeEnv, dshTuiResumeEnvUnset, type DshTuiResumeEnvScope } from './dsh-tui-env.js';
+import { SESSION_TAG_PATH_ENV } from './session-tag-env.js';
 
 export type ChildSpawnEnvScope = DshTuiResumeEnvScope;
 
@@ -41,6 +42,9 @@ export function planChildSpawnEnv(input: ChildSpawnEnvInput): ChildSpawnEnvPlan 
   let injectEnv: Record<string, string> | undefined;
   if (input.botEnv) {
     const botEnv = scrubDshTuiResumeEnv({ ...input.botEnv }, input.scope);
+    // The host-owned selection travels in baseEnv only, even if a future caller
+    // accidentally hands this plan unsanitized per-bot configuration.
+    delete botEnv[SESSION_TAG_PATH_ENV];
     if (Object.keys(botEnv).length > 0) injectEnv = botEnv;
   }
   return {

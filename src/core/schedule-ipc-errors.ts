@@ -30,6 +30,20 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
     '创建期间父任务的授权发生变化；本次没有创建任务，请重新执行。',
   schedule_child_one_shot_task_limit:
     '当前定时轮创建的一次性子任务已达上限（删除任务不会退回额度）；定时任务未创建。',
+  schedule_message_trigger_identity_required:
+    '这个任务没有创建人身份（宿主终端或机器人创建的任务），消息触发后无人可代为执行，不能设置；'
+    + '请由需要以自己身份执行的人在会话里重新创建任务后再设置。未执行任何修改。',
+  schedule_message_trigger_delegated_unsupported: '委托创建的任务暂不支持消息触发；未执行任何修改。',
+  schedule_message_trigger_chat_mismatch: '--trigger-chat-id 必须是任务自己执行的群；未执行任何修改。',
+  schedule_message_trigger_group_only: '消息触发只支持群聊任务；未执行任何修改。',
+  schedule_message_trigger_lifecycle_unsupported:
+    '消息触发只支持长期重复执行的任务；一次性、限定执行次数和直到完成（--until-done）的任务不能设置，'
+    + '因为每次执行都会计入它们的定时次数或计划。请改用重复任务（如 "每天9点" 后暂停）再设置；未执行任何修改。',
+  invalid_message_trigger_senders: '--on-message-from 需要 1–20 个机器人 id（ou_ / on_ / cli_ 开头）；未执行任何修改。',
+  invalid_message_trigger_chat: '--trigger-chat-id 需要一个群 id（oc_ 开头）；未执行任何修改。',
+  invalid_message_trigger_max_per_hour: '--max-per-hour 超出允许范围；未执行任何修改。',
+  invalid_message_trigger_max_per_day: '--max-per-day 超出允许范围；未执行任何修改。',
+  invalid_message_trigger_keywords: '--trigger-include / --trigger-exclude 需要 1–20 个非空关键词（每个最多 100 字）；未执行任何修改。',
   schedule_run_in_flight: '任务这次执行还没结束，频率暂时不能改；等这次执行完再改。未执行任何修改。',
   schedule_in_past: '新的一次性执行时间已经过去；请换一个将来的时间。未执行任何修改。',
   delegated_schedule_reauthorization_required: '这是委托创建的任务，修改需要重新授权；未执行任何修改。',

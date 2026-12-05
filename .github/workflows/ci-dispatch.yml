@@ -1,0 +1,136 @@
+name: CI Dispatch
+
+on:
+  issue_comment:
+    types: [created]
+
+# Minimal workflow-level permissions required for PR dispatch gate, Commit
+# Status writeback, and PR receipt comments.
+#
+# Security boundaries:
+#   - Triggered on `issue_comment`, so GitHub ALWAYS loads this workflow and
+#     the called `./.github/workflows/ci.yml` from the default branch `master`.
+#   - Neither `gate` nor `report-status` ever checks out PR code or runs on
+#     self-hosted runners (Zero-Write-Token Self-Hosted Invariant).
+#   - The called `ci.yml` workflow receives strictly `permissions: contents: read`
+#     so untrusted PR code can never write Commit Statuses or post PR comments.
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  gate:
+    name: Dispatch Gate
+    # Block arbitrary public commenters before allocating a hosted runner. The
+    # trusted policy script still performs the exact maintainer allowlist check.
+    if: >-
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, '/ci') &&
+      (github.event.comment.author_association == 'OWNER' ||
+       github.event.comment.author_association == 'MEMBER' ||
+       github.event.comment.author_association == 'COLLABORATOR')
+    # Deliberately no Actions concurrency group: its single pending slot can
+    # silently cancel a newer gate. A per-SHA Git ref lock serializes only the
+    # short status-read/write critical section without dropping waiters.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Trusted hosted gate only: create/delete per-SHA Git lock refs and commits.
+      contents: write
+      pull-requests: write
+      statuses: write
+    outputs:
+      approved: ${{ steps.evaluate.outputs.approved }}
+      pr_number: ${{ steps.evaluate.outputs.pr_number }}
+      base_sha: ${{ steps.evaluate.outputs.base_sha }}
+      base_ref: ${{ steps.evaluate.outputs.base_ref }}
+      head_sha: ${{ steps.evaluate.outputs.head_sha }}
+      use_self_hosted: ${{ steps.evaluate.outputs.use_self_hosted }}
+      routing_reason: ${{ steps.evaluate.outputs.routing_reason }}
+      dispatch_generation: ${{ steps.evaluate.outputs.dispatch_generation }}
+
+    steps:
+      - name: Checkout trusted dispatch policy script from default branch
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts/ci-review-dispatch-policy.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Evaluate 4-stage dispatch gates, set pending statuses, and post receipt
+        id: evaluate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'master' }}
+          CI_DISPATCH_MAINTAINERS: ${{ vars.CI_DISPATCH_MAINTAINERS }}
+          SELF_HOSTED_TEST_RUNNERS: ${{ vars.SELF_HOSTED_TEST_RUNNERS }}
+          SELF_HOSTED_TRUSTED_FORK_AUTHORS: ${{ vars.SELF_HOSTED_TRUSTED_FORK_AUTHORS }}
+        run: node scripts/ci-review-dispatch-policy.mjs gate
+
+  ci:
+    name: ci
+    needs: gate
+    if: always() && needs.gate.outputs.approved == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      pr_number: ${{ needs.gate.outputs.pr_number }}
+      base_sha: ${{ needs.gate.outputs.base_sha }}
+      base_ref: ${{ needs.gate.outputs.base_ref }}
+      head_sha: ${{ needs.gate.outputs.head_sha }}
+      use_self_hosted: ${{ needs.gate.outputs.use_self_hosted == 'true' }}
+      dispatch_generation: ${{ needs.gate.outputs.dispatch_generation }}
+
+  report-status:
+    name: Report Commit Statuses
+    needs: [gate, ci]
+    if: always() && needs.gate.outputs.approved == 'true'
+    # The reporter shares the gate's per-SHA Git ref lock. Every waiter reaches
+    # finalization or fails explicitly; no post-write green-window repair exists.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      # Trusted hosted reporter only: acquire/release the same Git lock ref.
+      contents: write
+      statuses: write
+
+    steps:
+      - name: Checkout trusted dispatch policy script from default branch
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts/ci-review-dispatch-policy.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Write final Commit Statuses to exact head SHA
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          DISPATCH_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          DISPATCH_GENERATION: ${{ needs.gate.outputs.dispatch_generation }}
+          BUILD_RESULT: ${{ needs.ci.outputs.build_result }}
+          TEST_RESULT: ${{ needs.ci.outputs.test_result }}
+          BUN_TEST_RESULT: ${{ needs.ci.outputs.bun_test_result }}
+        run: node scripts/ci-review-dispatch-policy.mjs report-status

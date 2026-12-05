@@ -1,4 +1,4 @@
-import { modelPinView, cliMatchesBot, type ModelPin } from './model-pin.js';
+import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
 import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { isGroupModelCliId, groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
@@ -16,6 +16,7 @@ import type { QuotaFallbackSessionState } from '../services/quota-fallback-chain
 export type LaunchModelSession = {
   session: {
     cliId?: CliId;
+    cliLaunchSnapshot?: import('../types.js').SessionCliLaunchSnapshotV1;
     model?: string;
     codexModelSelection?: import('../services/codex-model-selection.js').CodexModelSelection;
     modelPin?: ModelPin;
@@ -103,8 +104,10 @@ export function resolveSessionLaunchModelChoice(
     // pin also drives the native CLI to that model, so once the native setting
     // catches up the override self-clears and the pin resumes governing.
     logicalModel = ds.session.codexModelSelection.override;
-  } else if (ds.session.modelPin && cliMatchesBot(ds.session, botCfg) && !isPinSuspendedForAdopt(ds)) {
+  } else if (ds.session.modelPin && modelPinMatchesCli(ds.session, botCfg) && !isPinSuspendedForAdopt(ds)) {
     logicalModel = ds.session.modelPin.model;
+  } else if (ds.session.cliLaunchSnapshot?.entryAgent) {
+    logicalModel = ds.session.cliLaunchSnapshot.model ?? undefined;
   } else {
     const groupModel = resolveSessionGroupSettings(ds, cliId).model;
     if (groupModel) {
@@ -152,10 +155,10 @@ export function resolveSessionLaunchModelChoice(
  *      (local Codex PTY/tmux only). Applying a BotMux pin also drives the
  *      native CLI to that model, at which point the override self-clears, so a
  *      pin resumes governing once the native setting catches up.
- *   5. an explicit `modelPin` — only while cliMatchesBot and the session is
+ *   5. an explicit `modelPin` — only while the selected CLI matches and the session is
  *      not a shared adopt. A pin is a user action, never a frozen copy of a bot
  *      default (#773), and can be cleared.
- *   6. the group default captured at topic creation, for the selected CLI.
+ *   6. the entry Agent's frozen model, or the group default for an ordinary topic.
  *      Later group edits never alter this snapshot.
  *   7. the live bot config, **only when the session's frozen `cliId` still
  *      matches the bot's** — a session pinned to another CLI (a bot that
@@ -208,7 +211,7 @@ export function resolveSessionLaunchEffort(
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
   if (pin && ds.session.dispatchLaunchSpec) return ds.session.dispatchLaunchSpec.effective.reasoningEffort;
-  if (!pin?.effort || !cliMatchesBot(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
+  if (!pin?.effort || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
   // Claude gateways can assign different capabilities to case-distinct IDs.
   const sameModel = cliId === 'claude-code' ? pin.model === model : pin.model.toLowerCase() === model?.toLowerCase();
   if (!sameModel) return prior;
