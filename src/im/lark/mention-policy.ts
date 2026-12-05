@@ -14,7 +14,17 @@ function mentionlessText(text: string): string {
     (_tag, label: string) => label));
 }
 
-function mentionlessNode<T>(node: T, callbackBehavior = false): T {
+// Legacy card controls carry their callback payload in a top-level `value`.
+// The exemption stays tag-scoped: tag-less table rows also use a `value` key
+// for visible lark_md cells and must keep being cleaned.
+const LEGACY_CALLBACK_CONTROL_TAGS = ['button', 'overflow', 'select_static', 'multi_select_static'] as const;
+
+function isCallbackBehavior(node: unknown): node is Record<string, unknown> {
+  return Boolean(node && typeof node === 'object' && !Array.isArray(node)
+    && (node as Record<string, unknown>).type === 'callback');
+}
+
+function mentionlessNode<T>(node: T): T {
   if (typeof node === 'string') return mentionlessText(node) as T;
   if (Array.isArray(node)) return node.map(child => mentionlessNode(child)) as T;
   if (!node || typeof node !== 'object') return node;
@@ -24,15 +34,21 @@ function mentionlessNode<T>(node: T, callbackBehavior = false): T {
     return { tag: 'text', text: mentionlessText(typeof value.user_name === 'string'
       ? value.user_name : typeof value.text === 'string' ? value.text : '用户') } as T;
   }
-  const callbackControl = ['button', 'overflow', 'select_static', 'multi_select_static'].includes(String(value.tag));
-  return Object.fromEntries(Object.entries(value).map(([key, child]) =>
-    // Callback payload is machine data, not rendered text. Keep owner and
-    // retry identities intact while removing mentions from the visible card.
-    [key, key === 'value' && (callbackControl || callbackBehavior)
-      && child && typeof child === 'object' && !Array.isArray(child) ? child
-      : key === 'behaviors' && callbackControl && Array.isArray(child)
-        ? child.map(behavior => mentionlessNode(behavior, behavior?.type === 'callback'))
-        : mentionlessNode(child)])) as T;
+  const legacyCallbackControl = (LEGACY_CALLBACK_CONTROL_TAGS as readonly string[]).includes(String(value.tag));
+  return Object.fromEntries(Object.entries(value).map(([key, child]) => {
+    // Legacy controls: `value` is the callback payload — an object, array, or
+    // JSON-encoded string (card-action-data normalizes all three). It is machine
+    // data, not rendered text, so keep the whole subtree verbatim.
+    if (key === 'value' && legacyCallbackControl) return [key, child];
+    // Card 2.0 interactive components (input, select_person, picker, ...) attach
+    // callbacks via `behaviors`. A callback behavior's `value` is opaque state
+    // for every parent tag and every value type; other behavior kinds
+    // (open_url, ...) are ordinary configuration and still get cleaned.
+    if (key === 'behaviors' && Array.isArray(child)) {
+      return [key, child.map(behavior => (isCallbackBehavior(behavior) ? behavior : mentionlessNode(behavior)))];
+    }
+    return [key, mentionlessNode(child)];
+  })) as T;
 }
 
 export function prepareLarkMentionNode<T>(larkAppId: string, node: T): T {

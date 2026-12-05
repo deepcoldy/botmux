@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
 
 import { getBot, registerBot } from '../src/bot-registry.js';
-import { buildTurnFailedCard } from '../src/im/lark/card-builder.js';
+import { buildRelayPickerCard, buildTurnFailedCard } from '../src/im/lark/card-builder.js';
 import {
   insertCardElements, patchCardStreamElement, replaceCardElement, replyMessage,
   sendEphemeralCard, sendMessage, sendUserMessage, updateCardJson,
@@ -92,6 +92,41 @@ describe('Lark mention suppression at the provider write boundary', () => {
     expect(wireText).toBe('Owner Name task done');
     expect(wireText).not.toContain('<at');
     expect(wireText).not.toContain('＜at');
+  });
+
+  it('preserves callback payloads of real input controls and JSON-string button values', async () => {
+    const { app, writes } = capture();
+    const mentionQuery = '<at id=ou_owner>Owner</at>';
+    // Real relay picker card: tag:'input' with a Card 2.0 callback behavior whose
+    // value carries the same search string as the visible default_value.
+    const relay = buildRelayPickerCard([], 'oc_test', 'om_root', 'ou_invoker', undefined,
+      { searchQuery: mentionQuery } as never);
+    await sendMessage(app, 'oc_test', relay, 'interactive');
+    const relayWire = JSON.parse(writes[0].data.content);
+    const input = relayWire.body.elements.find((el: any) => el.tag === 'input');
+    expect(input).toBeTruthy();
+    expect(input.behaviors[0].type).toBe('callback');
+    // Machine callback state must survive byte-for-byte ...
+    expect(input.behaviors[0].value.search).toBe(mentionQuery);
+    // ... while the visible input default value is still mention-neutralized.
+    expect(input.default_value).toBe('Owner');
+
+    // A legacy button whose callback value is a JSON-encoded string stays opaque.
+    const stringValue = '{"action":"custom","raw":"<at id=ou_owner>Owner</at>"}';
+    const stringCard = { schema: '2.0', body: { elements: [
+      { tag: 'button', text: { tag: 'plain_text', content: 'Go' }, value: stringValue },
+    ] } };
+    await sendMessage(app, 'oc_test', JSON.stringify(stringCard), 'interactive');
+    const stringWire = JSON.parse(writes[1].data.content);
+    expect(stringWire.body.elements[0].value).toBe(stringValue);
+
+    // A callback behavior carrying an array value is likewise not rewritten.
+    const arrayCard = { schema: '2.0', body: { elements: [
+      { tag: 'input', name: 'q', behaviors: [{ type: 'callback', value: ['<at id=ou_owner>Owner</at>'] }] },
+    ] } };
+    await sendMessage(app, 'oc_test', JSON.stringify(arrayCard), 'interactive');
+    const arrayWire = JSON.parse(writes[2].data.content);
+    expect(arrayWire.body.elements[0].behaviors[0].value).toEqual(['<at id=ou_owner>Owner</at>']);
   });
 
   it('suppresses the owner mention on an automatically rendered failure card', async () => {
