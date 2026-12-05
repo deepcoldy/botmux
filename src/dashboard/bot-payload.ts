@@ -279,6 +279,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     usageDisplay: normalizeUsageDisplay(j ?? {}),
     showUsageQuota: j?.showUsageQuota !== false,
     usageSupported: j?.usageSupported === true,
+    usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],

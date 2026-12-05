@@ -539,6 +539,11 @@ describe('dashboard bot payload helpers', () => {
     // showUsageQuota defaults to true; only explicit false disables.
     expect(botDefaultsPayload(daemon, {})).toMatchObject({ showUsageQuota: true });
     expect(botDefaultsPayload(daemon, { showUsageQuota: false })).toMatchObject({ showUsageQuota: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: true, usageQuotaSupported: false }))
+      .toMatchObject({ usageSupported: true, usageQuotaSupported: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: false, usageQuotaSupported: true }))
+      .toMatchObject({ usageSupported: false, usageQuotaSupported: true });
+    expect(botDefaultsPayload(daemon, { usageSupported: true }).usageQuotaSupported).toBeUndefined();
   });
 
   it('projects sandboxPaths three tiers, defaulting to null when absent or malformed', () => {
