@@ -62,6 +62,9 @@ export class CodexUpdateDialogGuard {
 export function aidenCodexResumeNeedsRedraw(screen: string): boolean {
   if (/(?:model|directory):\s*loading\b|Resuming session|esc to interrupt|Queued for capacity/i.test(screen)) return false;
   const lines = screen.trimEnd().split(/\r?\n/).filter(line => line.trim());
-  return /^\s*[›»]\s*(?:Ask Codex to do anything)?\s*$/.test(lines.at(-2) ?? '')
-    && /^\s*\S+ (?:low|medium|high|xhigh|max|ultra) · (?:\/|~)\S*(?: · [^\r\n]+)?\s*$/.test(lines.at(-1) ?? '');
+  const footer = lines.at(-1) ?? '';
+  let promptIndex = lines.length - 2;
+  if (promptIndex >= 1 && /^\s*─{8,}\s*$/.test(lines[promptIndex]!)) promptIndex -= 1;
+  return /^\s*[›»]\s*(?:Ask Codex to do anything)?\s*$/.test(lines[promptIndex] ?? '')
+    && /^\s*\S+ (?:low|medium|high|xhigh|max|ultra) · (?:\/|~)\S*(?: · [^\r\n]+)?\s*$/.test(footer);
 }

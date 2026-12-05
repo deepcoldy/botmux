@@ -390,27 +390,52 @@ const LOGIN_PATH_MARKER = 'BOTMUX_LOGIN_PATH=';
  * The probe is a plain argv exec (no shell interpolation of user input), with
  * a timeout and stdin closed so a profile cannot block it.
  */
-export function resolveLoginShellPath(timeoutMs = 5_000): string | undefined {
-  const shells = ['/bin/sh', '/bin/bash', '/bin/zsh', process.env.SHELL ?? '']
+export function resolveLoginShellPath(
+  timeoutMs = 5_000,
+  totalBudgetMs?: number,
+): string | undefined {
+  if (process.platform === 'win32') return undefined;
+  const shells = [process.env.SHELL ?? '', '/bin/sh', '/bin/bash', '/bin/zsh']
     .filter((sh, i, all) => sh && all.indexOf(sh) === i);
   const separator = ':';
+  // Drop session-scoped identity shims before probing so a restart run from
+  // inside a bot session reads the user's real shell profiles instead of
+  // re-entering that session's wrapper shim.
+  const probeEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete probeEnv.BOTMUX_IDENTITY_BIN;
+  if (isCliIdentityPath(probeEnv.ZDOTDIR)) delete probeEnv.ZDOTDIR;
+  if (isCliIdentityPath(probeEnv.BASH_ENV)) delete probeEnv.BASH_ENV;
+
+  const deadline = totalBudgetMs !== undefined ? Date.now() + Math.max(0, totalBudgetMs) : undefined;
   const collected: string[] = [];
   for (const sh of shells) {
     for (const flags of ['-lc', '-ic']) {
-      const result = spawnSync(
-        sh,
-        [flags, `printf '%s%s\\n' '${LOGIN_PATH_MARKER}' "$PATH"`],
-        { encoding: 'utf-8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'] },
-      );
+      let callTimeout = timeoutMs;
+      if (deadline !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        callTimeout = Math.min(timeoutMs, remaining);
+      }
+      let result: ReturnType<typeof spawnSync>;
+      try {
+        result = spawnSync(
+          sh,
+          [flags, `printf '%s%s\\n' '${LOGIN_PATH_MARKER}' "$PATH"`],
+          { encoding: 'utf-8', timeout: callTimeout, stdio: ['ignore', 'pipe', 'ignore'], env: probeEnv },
+        );
+      } catch {
+        continue;
+      }
       if (result.status !== 0) continue;
       // rc files may print banners before the marker line; take only the
       // marked line so a banner can never end up inside the boot PATH.
-      const line = (result.stdout ?? '')
+      const line = String(result.stdout ?? '')
         .split(/\r?\n/)
         .find((l) => l.startsWith(LOGIN_PATH_MARKER));
       const value = line?.slice(LOGIN_PATH_MARKER.length).trim();
       if (value) collected.push(value);
     }
+    if (deadline !== undefined && Date.now() >= deadline) break;
   }
   if (collected.length === 0) return undefined;
   return collected.reduce((acc, value) => mergePathEntries(acc, value, separator), '');
@@ -431,6 +456,27 @@ function durableFnmPath(entry: string): string | undefined {
     if (!resolved.includes(FNM_MULTISHELL_SEGMENT)) return resolved;
   } catch { /* dead shim: no durable directory behind it */ }
   return undefined;
+}
+
+/**
+ * Strip transient / session-scoped entries (`cli-identity/*.bin`, `/tmp/arg0/`,
+ * dead `fnm_multishells` shims) and rewrite live `fnm_multishells` shims to
+ * their durable installation dir, without injecting a fallback when empty.
+ */
+export function sanitizeDurablePathEntries(
+  pathValue: string,
+  targetPlatform: NodeJS.Platform = process.platform,
+): string {
+  const separator = targetPlatform === 'win32' ? ';' : ':';
+  const entries = pathValue
+    .split(separator)
+    .map(entry => entry.trim())
+    .filter(Boolean)
+    .filter(entry => !isCliIdentityPath(entry))
+    .filter(entry => !entry.replace(/\\/g, '/').includes('/tmp/arg0/'))
+    .map(durableFnmPath)
+    .filter((entry): entry is string => !!entry);
+  return [...new Set(entries)].join(separator);
 }
 
 export function autostartPath(
@@ -462,15 +508,7 @@ export function autostartPath(
   // (`…/fnm/node-versions/<ver>/installation/bin`), and only dropped when it no
   // longer resolves. Resolution is stable across runs (the alias target does
   // not carry the pid/timestamp), so renders stay idempotent.
-  const separator = targetPlatform === 'win32' ? ';' : ':';
-  const entries = pathValue
-    .split(separator)
-    .filter(Boolean)
-    .filter(entry => !isCliIdentityPath(entry))
-    .filter(entry => !entry.replace(/\\/g, '/').includes('/tmp/arg0/'))
-    .map(durableFnmPath)
-    .filter((entry): entry is string => !!entry);
-  const stable = [...new Set(entries)].join(separator);
+  const stable = sanitizeDurablePathEntries(pathValue, targetPlatform);
   if (stable) return stable;
   if (targetPlatform === 'win32') {
     return WINDOWS_FALLBACK_PATH;

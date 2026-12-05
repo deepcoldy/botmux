@@ -67,7 +67,7 @@ export type BoardActor = 'steward' | 'owner' | 'system';
  * draft：owner 没提交的草稿，在这一项离开待拍板、结束或换了问题 / 选项时收进历史留底（不是决定，没有发给管家，
  * 管家的 `board show` 也不列出来）。
  */
-export type BoardEventKind = 'create' | 'note' | 'state' | 'edit' | 'decision' | 'reply' | 'attach' | 'link' | 'hint' | 'draft';
+export type BoardEventKind = 'create' | 'note' | 'state' | 'edit' | 'decision' | 'reply' | 'attach' | 'link' | 'hint' | 'draft' | 'receipt';
 
 /**
  * 这一项什么时候可以关：
@@ -444,6 +444,8 @@ export interface StewardConfig {
   chatId?: string;
   guideMode?: StewardGuideMode;
   guideText?: string;
+  taskBoardCard?: boolean;
+  vars?: Record<string, string>;
   /**
    * botmux 拉新群时，新群里有管家的 owner 就把管家一起拉进去（管家只是进群，不发言、不开会话），
    * 让它之后能用自己的 bot 身份在群里推进。默认开，只在关掉时写 `false`。
@@ -472,6 +474,9 @@ export interface StewardConfig {
 }
 
 export const STEWARD_GUIDE_TEXT_MAX = 20_000;
+const STEWARD_VAR_KEY = /[\p{Script=Han}A-Za-z0-9_]{1,32}/u;
+const STEWARD_VAR_KEY_EXACT = new RegExp(`^${STEWARD_VAR_KEY.source}$`, 'u');
+const STEWARD_VAR_PLACEHOLDER = new RegExp(`\\{\\{(${STEWARD_VAR_KEY.source})\\}\\}`, 'gu');
 
 /**
  * bots.json / Dashboard 写入的统一校验。等于默认（关、无群、无自定义、拉群带管家）时返回 null，
@@ -483,7 +488,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints']);
+  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -501,6 +506,22 @@ export function normalizeStewardConfig(raw: unknown):
   }
   if (r.taskHints !== undefined && r.taskHints !== null && typeof r.taskHints !== 'boolean') {
     return { ok: false, reason: 'steward.taskHints 必须是布尔值' };
+  }
+  if (r.taskBoardCard !== undefined && r.taskBoardCard !== null && typeof r.taskBoardCard !== 'boolean') {
+    return { ok: false, reason: 'steward.taskBoardCard 必须是布尔值' };
+  }
+  let vars: Record<string, string> | undefined;
+  if (r.vars !== undefined) {
+    if (r.vars === null || typeof r.vars !== 'object' || Array.isArray(r.vars)) {
+      return { ok: false, reason: 'steward.vars 必须是键值对象' };
+    }
+    const entries = Object.entries(r.vars);
+    if (entries.length > 20) return { ok: false, reason: 'steward.vars 最多 20 个键' };
+    for (const [key, value] of entries) {
+      if (!STEWARD_VAR_KEY_EXACT.test(key)) return { ok: false, reason: `steward.vars 键不合法：${key}` };
+      if (typeof value !== 'string' || value.length > 2000) return { ok: false, reason: `steward.vars 的值必须是最多 2000 字符的字符串：${key}` };
+    }
+    if (entries.length) vars = Object.fromEntries(entries) as Record<string, string>;
   }
   let chatId: string | undefined;
   if (r.chatId !== undefined && r.chatId !== null && r.chatId !== '') {
@@ -534,10 +555,12 @@ export function normalizeStewardConfig(raw: unknown):
     ...(r.decisionCards === false ? { decisionCards: false } : {}),
     ...(r.closeHints === true ? { closeHints: true } : {}),
     ...(r.taskHints === true ? { taskHints: true } : {}),
+    ...(r.taskBoardCard === true ? { taskBoardCard: true } : {}),
+    ...(vars ? { vars } : {}),
   };
   if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true) {
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) {
     return { ok: true, value: null };
   }
   return { ok: true, value };
@@ -560,6 +583,11 @@ export function stewardReady(cfg: StewardConfig | undefined): cfg is StewardConf
 /** 要不要往管家群发拍板卡片：管家可用（开关开 + 选了管家群）且没关「飞书卡片拍板」。 */
 export function stewardDecisionCardsOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
   return stewardReady(cfg) && cfg.decisionCards !== false;
+}
+
+/** 私聊任务看板卡片只在管家可用并明确开启时发送。 */
+export function stewardTaskBoardCardOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
+  return stewardReady(cfg) && cfg.taskBoardCard === true;
 }
 
 /** 后台巡检开着：管家开着、选了管家群（通知要有地方投）、且打开了 closeHints。 */
@@ -613,7 +641,7 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
 - 不能自己定的、不可逆的、会推翻 owner 以前决定的事，写成待拍板：
   \`botmux board set <编号> --state decide --ask "要你定的问题" --option "A=做法 → 结果和风险" --option "B=…" --recommend A --reason "理由"\`。
   给两三个选项，写清后果和你的推荐。
-- 写完在管家群里用 \`botmux send --attention=decision --mention-back "…"\` 说一声，附上 \`botmux board list\` 给出的链接；发出去之后给每项记一句 \`botmux board history <编号> "已报 owner"\`。
+- 写完在管家群里用 \`botmux send --attention=decision --mention-back "…"\` 说一声，附上 \`botmux board list\` 给出的链接；发出去之后给每项记一句 \`botmux board history <编号> "已报 owner" --receipt\`。
 - 管家开着「飞书卡片拍板」（默认开）时，botmux 会在改成 decide 或改了选项后自动往管家群发这一项的拍板卡片，之后原地更新；owner 在卡片上点的选项和网页提交一样，以「决策看板 · 批次」送到你这里。这时上面那条消息一句话说明要定什么即可，不用再列选项、不要自己发带选项的卡片。选项超过 ${DECISION_CARD_MAX_OPTIONS} 个时卡片只给看板链接。
 
 ## 附图文说明（待拍板涉及代码或界面改动时）
@@ -656,7 +684,7 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
     同一件事用同一个 key，add 会更新已有项。
   - 写之前核对现状：已合、已关、已经定了的，不写成待拍板。add 碰到已完成、已关闭的项会被拒绝；不要用 set 绕开，确实像要重开的写进汇总，由 owner 定。
   - 只有真要 owner 定的写成 decide，其余写 active 或 waiting。
-- 只报增量：本轮新建的和新转成待拍板的，汇总成一条 \`botmux send --attention=decision --no-mention "…"\`，附上链接（巡检是定时回合，没有触发消息的发送者，\`--mention-back\` 会被拒绝；确实要 @ owner 就显式写 \`--mention <owner 的 open_id>\`）；发出去之后照「要 owner 拍板」一节给每项记「已报 owner」；已经在待拍板、记过「已报 owner」、没有变化的不再提醒，没记过的这轮补报。没有增量就不发消息。
+- 只报增量：本轮新建的和新转成待拍板的，汇总成一条 \`botmux send --attention=decision --no-mention "…"\`，附上链接（巡检是定时回合，没有触发消息的发送者，\`--mention-back\` 会被拒绝；确实要 @ owner 就显式写 \`--mention <owner 的 open_id>\`）；发出去之后照「要 owner 拍板」一节给每项用 --receipt 记「已报 owner」；已经在待拍板、记过「已报 owner」、没有变化的不再提醒，没记过的这轮补报。没有增量就不发消息。
 
 ## 推进标准
 （owner 没有写。只汇报和催办，不做不可逆操作。）`;
@@ -685,7 +713,7 @@ const GUIDE_PRESET_EN = `You are the owner's steward. You push forward the devel
 ## Asking the owner to decide
 - Anything you cannot decide, anything irreversible, or anything that would overturn an earlier owner decision becomes a decision item:
   \`botmux board set <n> --state decide --ask "question" --option "A=approach → outcome and risk" --option "B=…" --recommend A --reason "why"\`.
-- Then tell the owner in the steward chat with \`botmux send --attention=decision --mention-back "…"\`, including the links from \`botmux board list\`; once sent, note \`botmux board history <n> "reported to owner"\` on each item.
+- Then tell the owner in the steward chat with \`botmux send --attention=decision --mention-back "…"\`, including the links from \`botmux board list\`; once sent, note \`botmux board history <n> "reported to owner" --receipt\` on each item.
 - With "Decision cards in Feishu" on (the default), botmux posts this item's decision card in the steward chat after it becomes decide or its options change, and updates it in place; an option the owner picks on the card reaches you as a "Decision board · batch", same as a web submission. Then one sentence on what needs deciding is enough: do not repeat the options or post your own option card. With more than ${DECISION_CARD_MAX_OPTIONS} options the card only links to the board.
 
 ## Attaching an explainer (decisions that involve code or UI changes)
@@ -728,7 +756,7 @@ const GUIDE_PRESET_EN = `You are the owner's steward. You push forward the devel
     The same thing always gets the same key, so add updates the existing item.
   - Check reality before writing: merged, closed or already decided things are not decision items. add refuses done and closed items; do not work around it with set — if something looks like it should reopen, put it in your summary for the owner.
   - Only things the owner really has to decide become decide; everything else is active or waiting.
-- Report only what is new: items created this run and items that newly became decide go into one \`botmux send --attention=decision --no-mention "…"\` with links (a patrol is a scheduled turn with no triggering message sender, so \`--mention-back\` is refused; use an explicit \`--mention <owner open_id>\` if the owner must be @-ed); after sending, note "reported to owner" on each as in "Asking the owner to decide". Items already waiting for a decision with that note and no change are not repeated; ones without it are reported this run. If nothing is new, send nothing.
+- Report only what is new: items created this run and items that newly became decide go into one \`botmux send --attention=decision --no-mention "…"\` with links (a patrol is a scheduled turn with no triggering message sender, so \`--mention-back\` is refused; use an explicit \`--mention <owner open_id>\` if the owner must be @-ed); after sending, record "reported to owner" with --receipt on each as in "Asking the owner to decide". Items already waiting for a decision with that note and no change are not repeated; ones without it are reported this run. If nothing is new, send nothing.
 
 ## Standard
 (The owner has not written one. Only report and nudge; take no irreversible action.)`;
@@ -812,11 +840,23 @@ export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string 
 export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale): string {
   const preset = stewardGuidePreset(locale, cfg);
   const custom = cfg?.guideText?.trim();
-  if (!custom) return preset;
-  if (cfg?.guideMode === 'replace') return custom;
-  const cut = preset.lastIndexOf(STANDARD_HEADING[locale]);
-  const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
-  return `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
+  let text: string;
+  if (!custom) text = preset;
+  else if (cfg?.guideMode === 'replace') text = custom;
+  else {
+    const cut = preset.lastIndexOf(STANDARD_HEADING[locale]);
+    const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
+    text = `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
+  }
+  const missing = new Set<string>();
+  const rendered = text.replace(STEWARD_VAR_PLACEHOLDER, (match, key: string) => {
+    if (cfg?.vars && Object.hasOwn(cfg.vars, key)) return cfg.vars[key]!;
+    missing.add(key);
+    return match;
+  });
+  if (!missing.size) return rendered;
+  const names = [...missing].join(locale === 'en' ? ', ' : '、');
+  return `${rendered}\n${locale === 'en' ? `Unset variables: ${names}; ask the owner first` : `未设置的变量：${names}，先问 owner`}`;
 }
 
 /**

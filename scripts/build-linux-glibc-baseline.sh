@@ -11,8 +11,10 @@ set -eu
 target="${1:-}"
 out="${2:-}"
 version="${3:-}"
-[ -n "$target" ] && [ -n "$out" ] && [ -n "$version" ] || {
-  echo "usage: $0 bun-linux-{x64|arm64} <output> <version>" >&2
+relay="${4:-}"
+[ "$#" -le 4 ] && [ -n "$target" ] && [ -n "$out" ] && [ -n "$version" ] &&
+  { [ -z "$relay" ] || [ "$relay" = --experimental-native-status-relay ]; } || {
+  echo "usage: $0 bun-linux-{x64|arm64} <output> <version> [--experimental-native-status-relay]" >&2
   exit 2
 }
 
@@ -53,11 +55,11 @@ docker run --rm \
   -e BUILD_TARGET="$target" \
   -e BUILD_VERSION="$version" \
   -e OUTPUT_NAME="$out_name" \
+  -e EXPERIMENTAL_NATIVE_RELAY="$relay" \
   -e NODE_ARCH="$node_arch" \
   -e EXPECTED_UNAME="$expected_uname" \
   -e HOST_UID="$(id -u)" \
   -e HOST_GID="$(id -g)" \
-  -e ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
   "$image" /bin/bash -euo pipefail -c '
     [ "$(uname -m)" = "$EXPECTED_UNAME" ] || {
       echo "runner/image architecture mismatch: expected $EXPECTED_UNAME, got $(uname -m)" >&2
@@ -109,19 +111,47 @@ docker run --rm \
     npm version "$BUILD_VERSION" --no-git-tag-version --allow-same-version
     bun run build
 
+    check_glibc_floor() {
+      local native=$1 highest
+      highest="$(readelf --version-info "$native" | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1)"
+      [ -n "$highest" ] || { echo "no GLIBC symbol version found in $native" >&2; exit 1; }
+      [ "$(printf "%s\n" "$highest" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] || {
+        echo "REFUSING: $native requires $highest (maximum supported is GLIBC_2.28)" >&2
+        exit 1
+      }
+      echo "$native glibc floor OK: highest required symbol is $highest"
+    }
+
     native=node_modules/node-pty/build/Release/pty.node
     test -f "$native" || { echo "node-pty native missing: $native" >&2; exit 1; }
-    highest="$(readelf --version-info "$native" | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1)"
-    [ -n "$highest" ] || { echo "no GLIBC symbol version found in $native" >&2; exit 1; }
-    [ "$(printf "%s\n" "$highest" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] || {
-      echo "REFUSING: $native requires $highest (maximum supported is GLIBC_2.28)" >&2
-      exit 1
-    }
-    echo "node-pty glibc floor OK: highest required symbol is $highest"
+    check_glibc_floor "$native"
 
     mkdir -p dist-bin
-    bun scripts/build-bun-binary.mjs --target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME"
+    relay_args=()
+    if [ "$EXPERIMENTAL_NATIVE_RELAY" = --experimental-native-status-relay ]; then
+      helper="$work/dist-bin/botmux-program-status-relay"
+      cc -std=c11 -O2 -Wall -Wextra -Werror native/program-status-relay.c -o "$helper" -lutil
+      check_glibc_floor "$helper"
+      # The standard builder checks ELF class/architecture. Verify the dynamic
+      # interpreter as well because execve can succeed before ld.so fails.
+      case "$EXPECTED_UNAME" in
+        x86_64) interpreter=/lib64/ld-linux-x86-64.so.2 ;;
+        aarch64) interpreter=/lib/ld-linux-aarch64.so.1 ;;
+      esac
+      readelf --program-headers --wide "$helper" | grep -F "[Requesting program interpreter: $interpreter]"
+      readelf --dynamic "$helper" | grep NEEDED
+      relay_sha="$(sha256sum "$helper" | cut -d" " -f1)"
+      relay_args=(--experimental-native-status-relay "$helper")
+    fi
+    bun scripts/build-bun-binary.mjs --target "$BUILD_TARGET" --out "dist-bin/$OUTPUT_NAME" "${relay_args[@]}"
     node scripts/smoke-bun-binary.mjs "dist-bin/$OUTPUT_NAME"
+    if [ "$EXPERIMENTAL_NATIVE_RELAY" = --experimental-native-status-relay ]; then
+      # Prove the binary can execute the embedded image after removing the
+      # loose helper in the build directory.
+      rm "$helper"
+      bun scripts/fenced-run.ts -- node scripts/smoke-native-status-relay.mjs "dist-bin/$OUTPUT_NAME" "$relay_sha"
+      bun scripts/fenced-run.ts -- python3 scripts/smoke-native-status-relay-late-hup.py "dist-bin/$OUTPUT_NAME"
+    fi
     cp "dist-bin/$OUTPUT_NAME" "/out/$OUTPUT_NAME"
     chown "$HOST_UID:$HOST_GID" "/out/$OUTPUT_NAME" 2>/dev/null || true
   '

@@ -74,14 +74,18 @@ on:
       - 'src/core/per-bot-env.ts'
       - 'src/core/runtime-mode.ts'
       - 'src/im/lark/lark-hosts.ts'
+      - 'src/im/lark/open-api-base-url.ts'
       - 'src/services/plugin-registry-store.ts'
       - 'src/utils/atomic-write.ts'
       - 'src/utils/child-env.ts'
       - 'src/utils/darwin-libproc.ts'
       - 'src/utils/darwin-runtime-directory.ts'
       - 'src/utils/executable.ts'
+      - 'src/utils/executable-links.ts'
       - 'src/utils/file-lock.ts'
       - 'src/utils/logger.ts'
+      - 'src/utils/logger-sink.ts'
+      - 'src/utils/stdio-epipe-guard.ts'
       - 'src/utils/loopback-peers.ts'
       - 'src/utils/proc-stat.ts'
       - 'src/utils/process-alive.ts'
@@ -151,14 +155,18 @@ on:
       - 'src/core/per-bot-env.ts'
       - 'src/core/runtime-mode.ts'
       - 'src/im/lark/lark-hosts.ts'
+      - 'src/im/lark/open-api-base-url.ts'
       - 'src/services/plugin-registry-store.ts'
       - 'src/utils/atomic-write.ts'
       - 'src/utils/child-env.ts'
       - 'src/utils/darwin-libproc.ts'
       - 'src/utils/darwin-runtime-directory.ts'
       - 'src/utils/executable.ts'
+      - 'src/utils/executable-links.ts'
       - 'src/utils/file-lock.ts'
       - 'src/utils/logger.ts'
+      - 'src/utils/logger-sink.ts'
+      - 'src/utils/stdio-epipe-guard.ts'
       - 'src/utils/loopback-peers.ts'
       - 'src/utils/proc-stat.ts'
       - 'src/utils/process-alive.ts'
@@ -185,12 +193,6 @@ concurrency:
   group: sandbox-network-${{ github.ref }}
   # Replace stale PR runs on push, but let master boundary runs finish.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   network-boundary:

@@ -33,7 +33,7 @@ export const STRICT_ENV_BASELINE = [
 // (session-scope.ts userSystemdBusEnv). BOTMUX* names cannot be granted via inherit.
 const FENCE_MARKER_KEYS = ['BOTMUX_FENCED_RUN'] as const;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const PROCESS_HOME_KEYS = new Set(['GROK_HOME', 'DSH_HOME', 'LARKSUITE_CLI_DATA_DIR']);
+const PROCESS_HOME_KEYS = new Set(['GROK_HOME', 'DSH_HOME', 'LARKSUITE_CLI_DATA_DIR', 'CODEBUDDY_CONFIG_DIR']);
 
 export function normalizeEnvPolicy(raw: unknown): EnvPolicy | undefined {
   if (raw === undefined) return undefined;
@@ -108,6 +108,10 @@ export function buildBotWorkerEnv(
       'BOTMUX_WORKFLOW_ENABLED', 'BOTMUX_REQUIRE_MENTION_DECISION', 'BOTMUX_LANG',
       'BOTMUX_WORKER_HTTP_HOST', 'BOTMUX_WORKER_HOST', 'LARK_APP_ID', 'LARK_APP_SECRET',
       'BOTMUX_PROGRAM_STATUS_RELAY',
+      // Lark/Feishu OpenAPI 基址是 worker 控制面解析（截图上传、受保护读的
+      // 用户 token）所需的 botmux 自身配置；strict 下不随继承进入 worker，
+      // 但也不应放宽到 CLI 子进程业务环境（不在 BOTMUX_INJECTED_ENV_KEYS）。
+      'BOTMUX_FEISHU_OPEN_API_BASE_URL', 'BOTMUX_LARK_OPEN_API_BASE_URL',
     ]) {
       if (isReservedPerBotEnvKey(key) && base[key] !== undefined) env[key] = base[key];
     }

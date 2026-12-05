@@ -17,6 +17,24 @@ export interface BytedcliTrustedCli {
   readonly dbRuntime?: BytedcliTrustedDbRuntime;
   readonly pythonRuntime?: BytedcliTrustedPythonRuntime;
 }
+
+/** Reuse only a completed, still-valid discovery. In-flight probes keep their
+ * own request signal so cancelling one caller cannot cancel another caller. */
+export function reuseBytedcliTrustedCli(
+  discover: (signal: AbortSignal) => Promise<BytedcliTrustedCli>,
+): (signal: AbortSignal) => Promise<BytedcliTrustedCli> {
+  let cached: BytedcliTrustedCli | undefined;
+  return async signal => {
+    if (signal.aborted) throw new BytedcliBrokerError('cancelled');
+    const cli = cached ?? await discover(signal);
+    if (signal.aborted) throw new BytedcliBrokerError('cancelled');
+    // Changed code is never silently rediscovered into the running daemon's
+    // frozen installation boundary. A new host layout must authorize it.
+    if (!cli.stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
+    cached ??= cli;
+    return cli;
+  };
+}
 export interface BytedcliTrustedDbRuntime {
   readonly executable: string; readonly protectedPaths: readonly string[]; readonly stillCurrent: () => boolean;
 }

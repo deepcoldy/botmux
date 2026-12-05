@@ -18,9 +18,17 @@ describe('supportsZeroPromptInjection', () => {
     expect(supportsZeroPromptInjection('grok')).toBe(true);
   });
 
-  it('supports cursor and antigravity', () => {
+  it('supports cursor, antigravity, and atomcode', () => {
     expect(supportsZeroPromptInjection('cursor')).toBe(true);
     expect(supportsZeroPromptInjection('antigravity')).toBe(true);
+    expect(supportsZeroPromptInjection('atomcode')).toBe(true);
+    expect(supportsZeroPromptInjection('atomcode', { backendType: 'pty' })).toBe(true);
+    expect(supportsZeroPromptInjection('atomcode', { backendType: 'tmux' })).toBe(true);
+    expect(supportsZeroPromptInjection('atomcode', { backendType: 'zmx' })).toBe(true);
+    expect(supportsZeroPromptInjection('atomcode', { sandbox: 'oncall' })).toBe(true);
+    expect(supportsZeroPromptInjection('atomcode', { sandbox: 'scratch' })).toBe(true);
+    expect(supportsZeroPromptInjection('atomcode', { backendType: 'riff' })).toBe(false);
+    expect(supportsZeroPromptInjection('atomcode', { backendType: 'mojo' })).toBe(false);
   });
 
   it('keeps CLIs without a transcript bridge unsupported', () => {

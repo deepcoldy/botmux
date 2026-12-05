@@ -91,7 +91,12 @@ console.log('Ready >'); process.stdout.write('❯ '); setInterval(() => {}, 1 <<
 `, { mode: 0o700 });
   const bin = join(dir, 'bin');
   mkdirSync(bin);
-  writeFileSync(join(bin, 'tmux'), `#!/bin/sh\nexec '${realTmux}' -S '${socket}' "$@"\n`, { mode: 0o700 });
+  // The read-isolation probe leads with an explicit `-S <root>/tmux-<uid>/<label>`;
+  // tmux honours the LAST -S, which would beat this lab's own pin below and send
+  // the call to a server that does not exist here. Drop that leading pair so
+  // every call lands on the lab's private socket (same pattern as
+  // sandbox-relay-lifecycle's tmux shim).
+  writeFileSync(join(bin, 'tmux'), `#!/bin/sh\nif [ "$1" = -S ]; then shift 2; fi\nexec '${realTmux}' -S '${socket}' "$@"\n`, { mode: 0o700 });
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `${bin}:${process.env.PATH}`,

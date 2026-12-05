@@ -8,6 +8,7 @@ import * as workerPool from '../src/core/worker-pool.js';
 import * as bots from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
+import * as sessionStore from '../src/services/session-store.js';
 import * as larkClient from '../src/im/lark/client.js';
 import { parseTriggerUserAuthConfig, type TriggerUserAuthCredentialSourceConfig } from '../src/services/trigger-user-auth.js';
 import * as bytedcliAuth from '../src/services/bytedcli-auth.js';
@@ -97,6 +98,30 @@ function useRunAsTurn(allowedUsers: string[]) {
   return botConfig;
 }
 describe('session application identity route', () => {
+  it.each([
+    [{}, undefined, 200], [{ sandboxWithholdBotSecret: true }, true, 403], [{ assistantMode: true }, true, 403],
+  ])('keeps loader-derived protected-result credentials separate from explicit withholding: %j', async (extra, expectedWithhold, botStatus) => {
+    const filename = join(dir, 'protected-bots.json');
+    writeFileSync(filename, JSON.stringify([{ larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+      sandbox: true, protectedResults: true, ...extra }]));
+    vi.stubEnv('BOTS_CONFIG', filename);
+    let loaded: bots.BotConfig;
+    try { loaded = bots.loadBotConfigs()[0]; } finally { vi.unstubAllEnvs(); }
+    expect(loaded.protectedResults).toBe(true);
+    expect(loaded.sandboxWithholdBotSecret).toBe(expectedWithhold);
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    workerPool.freezeSessionSandboxDecision(session, loaded);
+    expect(session.session.protectedResults).toBe(true);
+    expect(session.session.sandboxWithholdBotSecret).toBe(expectedWithhold);
+    vi.mocked(bots.getBot).mockReturnValue({ config: loaded } as any);
+    const bot = await request('bot');
+    expect(bot.status).toBe(botStatus);
+    if (botStatus === 200) expect(await bot.json()).toMatchObject({ credential: 'bound-bot-token' });
+    else expect(await bot.text()).not.toContain('bound-bot-token');
+    const user = await request('user');
+    expect(user.status).toBe(200);
+    expect(await user.json()).toMatchObject({ credential: 'bound-user-token' });
+  });
   describe.skipIf(process.platform !== 'linux')('machine user credential bridge', () => {
     let fixture: ReturnType<typeof machineLarkFixture>;
     beforeEach(() => {
@@ -131,16 +156,26 @@ describe('session application identity route', () => {
       expect(await response.json()).toMatchObject({ ok: false, code: 'lark_machine_user_login_required' });
       expect(tokens.resolveUserToken).not.toHaveBeenCalled(); expect(authorize).not.toHaveBeenCalled();
     });
-    it('keeps protected results from exporting a machine user credential', async () => {
+    it('keeps the original machine credential flow when protected results are enabled', async () => {
       session.session.protectedResults = true;
       const response = await machineRequest();
-      expect(response.status).toBe(403);
-      expect(await response.json()).toEqual({ ok: false, error: 'protected_result_credential_export_denied' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, issuer: 'machine', credential: 'machine-access-fixture' });
     });
     it('requires an attested live execution even with the correct session binding', async () => {
       delete session.localProcessAttestation;
       const response = await machineRequest();
       expect(response.status).toBe(403); expect(await response.text()).not.toContain('machine-access-fixture');
+    });
+    it('does not revoke machine credentials merely because result protection changes during refresh', async () => {
+      fixture.token.expiresAt = Date.now() - 1; fixture.writeToken();
+      vi.spyOn(machineProbe, 'verifyMachineLarkUser').mockImplementation(async () => {
+        fixture.token.expiresAt = Date.now() + 3_600_000; fixture.writeToken();
+        session.session.protectedResults = true;
+      });
+      const response = await machineRequest();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ issuer: 'machine', credential: 'machine-access-fixture' });
     });
     it.each(['generation', 'turn', 'attempt', 'capability', 'identity'])(
       'withholds a refreshed machine token after the execution changes (%s)', async change => {
@@ -157,7 +192,7 @@ describe('session application identity route', () => {
         expect(response.status).toBe(409); expect(await response.text()).not.toContain('machine-access-fixture');
       },
     );
-    it.each(['policy', 'stop', 'protection', 'assistant'])(
+    it.each(['policy', 'stop', 'assistant'])(
       'rechecks live authority after native refresh (%s)', async change => {
         fixture.token.expiresAt = Date.now() - 1; fixture.writeToken();
         vi.spyOn(machineProbe, 'verifyMachineLarkUser').mockImplementation(async () => {
@@ -166,17 +201,16 @@ describe('session application identity route', () => {
             larkAppId: 'cli_bound', triggerUserAuth: { enabled: true, capabilities: ['lark-user'] },
           } } as any);
           if (change === 'stop') session.session.status = 'completed';
-          if (change === 'protection') session.session.protectedResults = true;
           if (change === 'assistant') session.session.sandboxWithholdBotSecret = true;
         });
         const response = await machineRequest();
-        expect(response.status).toBe(['protection', 'assistant'].includes(change) ? 403 : 409);
+        expect(response.status).toBe(change === 'assistant' ? 403 : 409);
         expect(await response.text()).not.toContain('machine-access-fixture');
         expect(tokens.resolveUserToken).not.toHaveBeenCalled();
       },
     );
   });
-  it.each(['bot', 'user'])('revokes credential export if protection is enabled during %s resolution', async mode => {
+  it.each(['bot', 'user'])('preserves credential resolution when result protection is enabled during %s resolution', async mode => {
     const resolve = async () => {
       session.session.protectedResults = true;
       return 'late-protected-token';
@@ -184,8 +218,8 @@ describe('session application identity route', () => {
     if (mode === 'bot') botToken.mockImplementation(resolve);
     else vi.mocked(tokens.resolveUserToken).mockImplementation(resolve);
     const response = await request(mode);
-    expect(response.status).toBe(403);
-    expect(await response.json()).toEqual({ ok: false, error: 'protected_result_credential_export_denied' });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, credential: 'late-protected-token' });
   });
 
   it.skipIf(process.platform !== 'linux')('accepts a signed original peer through the trusted loopback proxy and binds it to the live turn', async () => {
@@ -311,7 +345,7 @@ describe('session application identity route', () => {
     const response = await request('user');
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'target-grant' });
-    expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
     expect(identities.resolveVerifiedUserIdentity).not.toHaveBeenCalled();
   });
   it.each([
@@ -364,11 +398,11 @@ describe('session application identity route', () => {
     const grant = await (await auth('auth-request', { scopes: ['im:chat:read'] })).json();
     expect(grant).toMatchObject({ ok: true, authUrl: expect.stringContaining('accounts.feishu.cn') });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
-      'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function),
+      'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
     expect(await (await auth('auth-status', { requestId: grant.requestId })).json()).toEqual({ ok: true, status: 'ready' });
     expect(await (await request('user')).json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'target-app-grant' });
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
   });
   it('refuses when target permission is withdrawn while resolving the delegated token', async () => {
     await delegate();
@@ -385,16 +419,16 @@ describe('session application identity route', () => {
     await delegate();
     binding = prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: dir, sessionId: 'tool-session', appId: 'cli_bound' });
     expect((await request('user')).status).toBe(200);
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
   });
   it('keeps queued turns separate and never inherits delegation in a later direct turn', async () => {
     await delegate();
     await delegate({ targetOpenId: 'ou_later', turnId: 'om_queued' });
     await request('user');
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
     session.managedTurnOrigin = { ...session.managedTurnOrigin, turnId: 'om_direct', capability: 'cap', callerOpenId: 'ou_sender' };
     await request('user');
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender', undefined, undefined);
   });
   it('withholds the bot token from a session frozen with sandboxWithholdBotSecret, keeping user mode', async () => {
     session.session.sandboxWithholdBotSecret = true;
@@ -442,7 +476,7 @@ describe('session application identity route', () => {
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
     const user = await request('user');
     expect(await user.json()).toEqual({ ok: true, appId: 'cli_bound', mode: 'user', credentialType: 'user_access_token', credential: 'bound-user-token' });
-    expect(tokens.resolveUserToken).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender');
+    expect(tokens.resolveUserToken).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender', undefined, undefined);
   });
   it.each(['linux', 'darwin'] as const)(
     'serves an ownerless schedule child through its exact-turn tool actor only on %s', async platform => {
@@ -512,7 +546,7 @@ describe('session application identity route', () => {
       const response = await request('user');
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ appId: 'cli_bound', credential: `grant:${author}` });
-      expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', author);
+      expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', author, undefined, undefined);
     }
   });
   it('does not resolve a comment author’s grant when the identity is not a verified user', async () => {
@@ -651,7 +685,7 @@ describe('session application identity route', () => {
     expect(response.status).toBe(200);
     const request = await response.json() as { requestId: string };
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu',
-      ['sheets:spreadsheet:read'], 'ou_sender', expect.any(Function));
+      ['sheets:spreadsheet:read'], 'ou_sender', expect.any(Function), undefined);
     const ready = await post('auth-status', { requestId: request.requestId });
     expect(await ready.json()).toEqual({ ok: true, status: 'ready' });
   });
@@ -801,7 +835,7 @@ describe('session application identity route', () => {
     delete session.managedTurnOrigin.callerOpenId;
     const response = await request('user');
     expect(response.status).toBe(200);
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
   });
   it.skipIf(process.platform !== 'linux').each(['generation', 'attempt', 'capability', 'identity'])(
     'withholds a token when the execution changes during resolution (%s)', async change => {
@@ -877,18 +911,10 @@ describe('session application identity route', () => {
     }
     const passthrough = await run(['docs', '+fetch', '--profile=cli_other']); expect(passthrough.code, passthrough.err).toBe(0);
     expect(passthrough.out).toBe('cli_wrong|||wrong-user|docs +fetch --profile=cli_other');
-    // A protected session cannot export either managed or profile credentials.
     session.session.protectedResults = true;
-    const grants = botToken.mock.calls.length;
-    const userGrants = vi.mocked(tokens.resolveUserToken).mock.calls.length;
-    for (const args of [['docs', '+fetch'], ['docs', '+fetch', '--as=user'], ['docs', '+fetch', '--profile=cli_other']]) {
-      const denied = await run(args);
-      expect(denied.code, denied.err).toBe(77);
-      expect(denied.out).toBe('');
-      expect(denied.err).toContain('protected_result_credential_export_denied');
-    }
-    expect(botToken.mock.calls.length).toBe(grants);
-    expect(vi.mocked(tokens.resolveUserToken).mock.calls.length).toBe(userGrants);
+    expect(await run(['docs', '+fetch'])).toMatchObject({ code: bot.code, out: bot.out });
+    expect(await run(['docs', '+fetch', '--as=user'])).toMatchObject({ code: user.code, out: user.out });
+    expect(await run(['docs', '+fetch', '--profile=cli_other'])).toMatchObject({ code: passthrough.code, out: passthrough.out });
   });
   it('BOTMUX_AS picks one speaker of a multi-speaker turn; the default stays the turn principal after a merge', async () => {
     session.managedTurnOrigin.speakers = [{ openId: 'ou_sender', turnId: 'om_a' }, { openId: 'ou_other', turnId: 'om_turn' }];
@@ -901,9 +927,9 @@ describe('session application identity route', () => {
     });
     // ou_sender started the turn; ou_other merged in later. Only a named call runs as ou_other.
     expect((await call()).status).toBe(200);
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_sender');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_sender', undefined, undefined);
     expect((await call('ou_other')).status).toBe(200);
-    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_other');
+    expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_other', undefined, undefined);
     const requestAuth = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
       authUrl: 'https://accounts.example/device', scopes: ['im:chat:read'], expiresIn: 600, poll: vi.fn(),
     } as any);
@@ -921,7 +947,7 @@ describe('session application identity route', () => {
     for (const triggerUserAuth of [undefined, parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'] })]) {
       vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', triggerUserAuth } } as any);
       expect((await call()).status).toBe(200);
-      expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_sender');
+      expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', expect.anything(), 'ou_sender', undefined, undefined);
       expect((await call('ou_other')).status).toBe(403);
     }
   });
@@ -1526,7 +1552,7 @@ describe('lark-cli --as user in a turn nobody started uses the bot owner (larkUs
     const response = await request('user');
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'owner-token', actingAs: 'owner' });
-    expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', OWNER);
+    expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', OWNER, undefined, undefined);
     const [line] = auditLines();
     for (const part of ['bot=cli_bound', 'session=tool-session', `turn=${TRIGGER}`, 'reason=external_trigger', 'result=granted']) {
       expect(line).toContain(part);

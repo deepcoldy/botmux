@@ -10,6 +10,10 @@ export const bytedcliFallbackForbiddenFlags = /^--vregion$/;
 export const bytedcliCredentialFlag = /^--(?:.*-)?(?:access-token|refresh-token|id-token|user-token|token-file|jwt|jwt-file|authorization|cookie|password|secret|client-secret|credential|credentials|identity|profile)(?:-.*)?$/;
 export const isBytedcliForbiddenParameterFlag = (flag: string): boolean =>
   bytedcliForbiddenFlags.test(flag) || bytedcliFallbackForbiddenFlags.test(flag) || bytedcliCredentialFlag.test(flag);
+/** Reviewed business value option that collides with a root control flag.
+ * Keep this scoped to the exact native command; never relax the root blacklist. */
+export const isBytedcliCommandLocalValueFlag = (path: readonly string[], flag: string): boolean =>
+  flag === '--version' && path.length === 3 && path[0] === 'byteconf' && path[1] === 'conf' && path[2] === 'get';
 /** Reject accessors, sparse arrays and extra keys before reading values. */
 export function bytedcliPolicyArray(raw: unknown, max: number): readonly unknown[] {
   if (!Array.isArray(raw) || Object.getPrototypeOf(raw) !== Array.prototype || raw.length > max
