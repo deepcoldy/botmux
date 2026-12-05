@@ -84,6 +84,31 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
         });
         await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
         const gwPort = gateway.address().port;
+
+        // M5 diagnostic: exercise Bun's global fetch to the loopback fake
+        // gateway with the same request shape as detectModelsViaEndpoint, so a
+        // CI-only bun runner networking/proxy issue is visible in RESULT_JSON.
+        let directProbe;
+        try {
+          const pr = await fetch('http://127.0.0.1:' + gwPort + '/bot/v1/models', {
+            method: 'GET',
+            redirect: 'error',
+            headers: {
+              authorization: 'Bearer fake-bot-token',
+              'x-api-key': 'fake-bot-token',
+              'anthropic-version': '2023-06-01',
+              accept: 'application/json',
+            },
+            signal: AbortSignal.timeout(5000),
+          });
+          directProbe = { ok: pr.ok, status: pr.status, body: await pr.json().catch(() => null) };
+        } catch (e) {
+          directProbe = {
+            ok: false,
+            error: String((e && e.message) ? e.message : e),
+            cause: String((e && e.cause && (e.cause.message || e.cause.code || e.cause)) || ''),
+          };
+        }
         const dir = join(homedir(), '.botmux');
 
         writeFileSync(join(dir, 'config.json'), JSON.stringify({
@@ -143,6 +168,7 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
 
         gateway.close();
         console.log('RESULT_JSON:' + JSON.stringify({
+          directProbe,
           botModels,
           sandboxModels,
           unknownModels,
@@ -159,8 +185,12 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
       expect(marker, stdout).toBeDefined();
       const result = JSON.parse(marker!.slice('RESULT_JSON:'.length));
 
+      // M5 diagnostic gate: the child's own Bun fetch to the loopback gateway
+      // must succeed; if CI bun fails here the message carries the exact error.
+      expect(result.directProbe?.ok, `directProbe=${JSON.stringify(result.directProbe)} childStderr=${stderr.slice(-2000)}`).toBe(true);
+
       expect(result.botModels.status).toBe(200);
-      expect(result.botModels.body.source).toBe('live');
+      expect(result.botModels.body.source, `botModels=${JSON.stringify(result.botModels)} childStderr=${stderr.slice(-2000)}`).toBe('live');
       expect(result.botModels.body.models).toEqual(['gateway-bot/gemini-4-neon']);
 
       expect(result.sandboxModels.status).toBe(200);
