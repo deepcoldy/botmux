@@ -192,6 +192,23 @@ describe('worker memory admission', () => {
       expect(tierWorkerAdmission(decision)).toBe('hard');
     });
 
+    it('attributes a PSI-only rejection to the PSI-worst boundary across hierarchy levels', () => {
+      // One delegated mount walk yields two verified boundaries: the leaf has
+      // the tightest relative available score but stays above its own reserve
+      // (no available reason); the mount root carries the PSI trigger. The
+      // reported cgroupPath/policy must follow the PSI-selected boundary.
+      const decision = v2Check('/tenant/app', v2Mount, {
+        ...v2Limit(`${mountPoint}/app`, 4 * GIB, 3 * GIB, 0),
+        ...v2Limit(mountPoint, 2 * GIB, GIB / 2, 25),
+      });
+      expect(decision.allowed).toBe(false);
+      expect(decision.reasons).toEqual(['memory full PSI avg10 25.00% reached 20.00%']);
+      expect(decision.pressure.cgroupPath).toBe(mountPoint);
+      expect(decision.policy.minAvailableMemoryBytes).toBe(GIB / 2);
+      expect(decision.pressure.memoryFullAvg10).toBe(25);
+      expect(tierWorkerAdmission(decision)).toBe('hard');
+    });
+
     it('does not veto on working-set headroom when the visible cache count is unknown', () => {
       const data = v2Limit(mountPoint, 2 * GIB, 31 * GIB / 16);
       delete data[`${mountPoint}/memory.stat`];
