@@ -37,7 +37,7 @@ import { sessionChatAuthority } from './core/session-chat-authority.js';
 import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bot-admin-unions-store.js';
 import { DecisionBoardService } from './core/decision-board/service.js';
 import { peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
-import { stewardTaskHintsOn } from './core/decision-board/model.js';
+import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-board/model.js';
 import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
 import { resolveSessionGroupSettings } from './core/session-model.js';
@@ -42335,7 +42335,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   });
   // 子任务提醒：本 daemon 记下本轮结果或举手时，按群转给本机开着「子任务提醒」的管家
   // （本 bot 直接调用，其他 bot 走本机 IPC）。管家端防抖、重新核对、去重。
-  onSessionTaskEvent(({ chatId }) => {
+  onSessionTaskEvent(({ chatId, sessionId }) => {
+    try {
+      const steward = getBot(cfg.larkAppId).config.steward;
+      if (stewardTaskBoardCardOn(steward) && steward.chatId === chatId) {
+        const ds = findActiveBySessionId(sessionId);
+        void decisionBoard.taskBoardCard?.bottom({
+          lastMessageAt: ds?.lastMessageAt,
+          lastTurnAt: ds?.session.lastTurn?.at,
+        });
+      }
+    } catch (error) {
+      logger.warn(`[decision-board] task board event failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     projectCardRuntimeSync.notify(chatId);
     let bots: readonly BotConfig[];
     try { bots = loadBotConfigsCached(); } catch { return; }

@@ -70,6 +70,8 @@ botmux session publish "$SID" --create-group --name "依赖升级排查"
 
 `send` / `wait` / `result` / `list` / `bind`（以及 `create` / `run`）会原样转给对应的 `botmux headless` 子命令，参数一致。
 
+本机 headless 目录无法读取时，列表退出码为 1，`--json` 返回 `headless_inventory_unavailable`。存在损坏的会话记录时返回 `headless_inventory_partial`，可读取的会话仍保留在结果中。使用 `--bot` 时，仅能明确归属该 Bot 的损坏记录会影响结果。新安装尚未生成 headless 目录时仍会成功返回空列表。
+
 ## 常用参数
 
 | 参数 | 用在 | 说明 |

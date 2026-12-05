@@ -1028,6 +1028,8 @@ function botConfigPutRoute<B = unknown>(path: string, fieldKey: string, opts: {
   normalize(body: B, spec: ConfigFieldSpec): NormalizedField | Promise<NormalizedField>;
   /** 写盘成功后的 200 body；入参是 normalize 给出的、已写入的值。 */
   respond(value: unknown): unknown | Promise<unknown>;
+  /** 写盘并热更新成功后的副作用（如触发关联卡片对账）；不应影响配置保存的响应。 */
+  afterApply?(value: unknown): void | Promise<void>;
 }): void {
   ipcRoute('PUT', path, requireBoundBot(async (req, res) => {
     const body = await readJsonBodyOrBadJson<B>(req, res);
@@ -1038,6 +1040,7 @@ function botConfigPutRoute<B = unknown>(path: string, fieldKey: string, opts: {
     if (!normalized.ok) return jsonRes(res, 400, { ok: false, error: normalized.error });
     const applied = await applyConfigField(cachedLarkAppId, spec, normalized.value);
     if (!applied.ok) return jsonRes(res, 400, { ok: false, error: applied.reason });
+    await opts.afterApply?.(normalized.value);
     jsonRes(res, 200, await opts.respond(normalized.value));
   }, opts.notBound));
 }
@@ -15562,6 +15565,11 @@ botConfigPutRoute<{ steward?: unknown }>('/api/bot-steward', 'steward', {
     return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
   },
   respond: value => ({ ok: true, steward: value ?? null }),
+  // 管家配置保存后立即对账任务看板卡：关掉 taskBoardCard / 换管家会话时，
+  // 卡片当场变停用或移到新会话并收起旧卡，不必等下一次账本变化或 daemon 重启。
+  afterApply: () => {
+    try { void decisionBoardService?.taskBoardCard?.refresh(); } catch { /* 卡片对账失败不影响配置保存 */ }
+  },
 });
 
 botConfigPutRoute<{ taskRouting?: unknown }>('/api/bot-task-routing', 'taskRouting', {

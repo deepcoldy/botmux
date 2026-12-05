@@ -43,7 +43,7 @@ import { controllerForSession } from '../src/core/session-controller.js';
 import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
 import { updateSession } from '../src/services/session-store.js';
 import { persistentBackendTargetForSession } from '../src/core/persistent-backend.js';
-import { __testOnly_setSuspendBackingVerifier, suspendWorkerAsync } from '../src/core/worker-pool.js';
+import { __testOnly_setSuspendBackingVerifier, hasPendingPrimarySuspendForBot, suspendWorkerAsync } from '../src/core/worker-pool.js';
 
 function ds(sessionId: string, backendType: string, lastMessageAt: number, worker = {}) {
   return {
@@ -1337,6 +1337,7 @@ describe('reclaimIdleWorkersForAdmission (marginal-admission rescue)', () => {
     const result = reclaimIdleWorkersForAdmissionAfterTurnDrain(appId, activeSessions, { mutationEffectTimeoutMs: 250 });
     try {
       await started.promise;
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(true);
       const operationId = controller.operation()!.operationId;
       const onAdmitted = vi.fn();
       const nextAdmission = withBotTurnAdmission(appId, onAdmitted);
@@ -1347,9 +1348,11 @@ describe('reclaimIdleWorkersForAdmission (marginal-admission rescue)', () => {
       await completed.promise;
       expect(controller.operation(operationId)?.phase).toBe('failed_before_effect');
       expect(candidate.worker).not.toBeNull();
+      await vi.waitFor(() => expect(hasPendingPrimarySuspendForBot(appId)).toBe(false));
     } finally {
       allowFlush.resolve();
       await result;
+      if (flush.mock.calls.length > 0) await vi.waitFor(() => expect(hasPendingPrimarySuspendForBot(appId)).toBe(false));
       flush.mockRestore();
     }
   });
