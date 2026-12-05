@@ -71,6 +71,11 @@ describe('structured-bridge-clis', () => {
     expect(supportsZeroPromptStructuredBridge('codex')).toBe(true);
     expect(supportsZeroPromptStructuredBridge('claude-code')).toBe(false);
     expect(supportsTranscriptReplyDelivery('claude-code')).toBe(true);
+    // atomcode emits authoritative finals over its runner OSC channel rather
+    // than the disk-tailing structured bridge.
+    expect(isStructuredBridgeFallbackActive('atomcode')).toBe(false);
+    expect(supportsZeroPromptStructuredBridge('atomcode')).toBe(false);
+    expect(supportsTranscriptReplyDelivery('atomcode')).toBe(true);
   });
 
   it('adopt idle/input allowlists match historical worker behaviour', () => {

@@ -43,7 +43,6 @@ function currentPipeRelayRuntime(): PipeRelayRuntime {
   // A compiled botmux binary contains Bun; BUN_BE_BUN skips the botmux CLI.
   if (isStandaloneBinary()) return { execPath, env: { BUN_BE_BUN: '1' }, flags: BUN_ISOLATION_FLAGS };
   if (process.versions.bun) return { execPath, env: {}, flags: BUN_ISOLATION_FLAGS };
-  if (process.versions.electron) return { execPath, env: { ELECTRON_RUN_AS_NODE: '1' }, flags: [] };
   return { execPath, env: {}, flags: [] };
 }
 

@@ -11,12 +11,6 @@ on:
         required: true
         type: string
 
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-
 jobs:
   desktop:
     needs: [sign-darwin-binaries]
@@ -110,7 +104,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           if [ ! -f scripts/release-native-macos-desktop.sh ]; then
-            echo "::error::Tag ${RELEASE_TAG} predates the native Swift desktop pipeline (scripts/release-native-macos-desktop.sh is absent from its tree). Refresh its Electron assets by running this Release workflow from that tag's ref in the Actions UI, or refresh a tag that contains the native pipeline."
+            echo "::error::Tag ${RELEASE_TAG} predates the native Swift desktop pipeline (scripts/release-native-macos-desktop.sh is absent from its tree). Refresh its historical desktop assets with that tag's own Release workflow, or choose a tag that contains the native pipeline."
             exit 1
           fi
           scripts/prepare-macos-desktop-binaries.sh dist-bin
@@ -992,7 +986,6 @@ jobs:
             -e RELEASE_TAG \
             -e MATRIX_TARGETS="${{ matrix.targets }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-            -e ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
             node:22-alpine sh -euc '
               apk add --no-cache python3 make g++ libstdc++ binutils >/dev/null
 

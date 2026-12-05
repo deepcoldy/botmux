@@ -2,14 +2,14 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createRuntimeService, type BundledRuntimeCandidate } from '../../src/desktop/main/runtime-service.js';
+import { createRuntimeService, type BundledRuntimeCandidate } from '../../src/desktop/host/runtime-service.js';
 import { ensureBotmuxShim, inspectBotmuxShim, pathProvidesBotmux } from '../../src/desktop/host/cli-shim.js';
 import { classifyFleetOwnership, interpreterFromCommand, resolveFleetOwner } from '../../src/desktop/host/fleet-owner.js';
 import { applyRuntimeUpdateWithRollback, bundledRuntimeForHost, dispatchHostLine, FRAME_PREFIX, launchPolicy, runtimeSelfUpdateAllowed, settleRestartMarker, shouldWritePathEntry } from '../../src/desktop/host/desktop-host.js';
 import { computeFleetAlignment } from '../../src/desktop/host/alignment.js';
 import { decideUpdateAction, isRestartPending, isShellUpdateAvailable, shellAssetName, updatePolicyFromConfig } from '../../src/desktop/host/update-policy.js';
 import { appRuntimeBinaryPath, classifyBinaryInstall } from '../../src/core/binary-install-shape.js';
-import type { DesktopRuntimeState } from '../../src/desktop/shared/types.js';
+import type { DesktopRuntimeState } from '../../src/desktop/host/types.js';
 
 const paths = { botmuxHome: '/home/.botmux', dataDir: '/home/.botmux/data', logsDir: '/home/.botmux/logs' };
 const configuredBots = '[{"larkAppId":"cli_x","larkAppSecret":"secret"}]';
@@ -87,7 +87,7 @@ describe('native host: coexisting with a separately installed CLI', () => {
     expect(run.mock.calls[1]![0]).toMatchObject({ command: appBinary, args: ['restart'] });
   });
 
-  it('without an owner resolver keeps the legacy degraded/takeover signal (Electron path)', async () => {
+  it('without an owner resolver keeps the legacy degraded/takeover signal', async () => {
     const svc = createRuntimeService({
       paths, appVersion: '3.55.0', execPath: appBinary, env: {},
       fs: { existsSync: () => true, readFileSync: () => configuredBots },

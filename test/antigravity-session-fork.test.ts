@@ -126,6 +126,29 @@ describe('process-scoped native session log', () => {
     expect(log.read().currentId).toBe(child);
   });
 
+  it('declines first-stream evidence when the next stream line is unfinished', () => {
+    expect(log.readSoleStreamId()).toBe(parent);
+    appendFileSync(log.path, streaming(child).trimEnd());
+    expect(log.readSoleStreamId()).toBeUndefined();
+    appendFileSync(log.path, '\n');
+    expect(log.readSoleStreamId()).toBeUndefined();
+  });
+
+  it('declines first-stream evidence when a later block is still unread', () => {
+    writeFileSync(log.path, '');
+    expect(log.readSoleStreamId()).toBeUndefined();
+    const firstBlock = streaming(parent).padEnd(256 * 1024 - 1, 'x') + '\n';
+    appendFileSync(log.path, firstBlock + streaming(child));
+    expect(log.readSoleStreamId()).toBeUndefined();
+    expect(log.readSoleStreamId()).toBeUndefined();
+  });
+
+  it('declines first-stream evidence after the file disappears', () => {
+    expect(log.readSoleStreamId()).toBe(parent);
+    rmSync(log.path);
+    expect(log.readSoleStreamId()).toBeUndefined();
+  });
+
   it('drops stale fork receipts when the log file is replaced', () => {
     appendFileSync(log.path, forked(parent, child) + streaming(child));
     expect(log.read().currentId).toBe(child);

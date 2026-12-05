@@ -56,6 +56,30 @@ function createFixture(
 }
 
 describe('botmux send per-turn final idempotency', () => {
+  it.each([false, true])('replays an identical mention-conversion mode and refuses changing it (explicitOnly=%s)', explicitOnly => {
+    const f = createFixture();
+    const content = '请 @Reviewer 看这里。';
+    function send(disableConversion: boolean) {
+      return f.run('final', content, ['--mention', 'ou_fedcba9876543210fedcba9876543210:Reviewer', ...(disableConversion ? ['--no-auto-mention'] : [])]);
+    }
+    try {
+      const first = send(explicitOnly);
+      expect(first.result.status, String(first.result.stderr)).toBe(0);
+      expect(first.requests).toHaveLength(1);
+      expect(first.requests[0]?.includes(content)).toBe(explicitOnly);
+
+      const retry = send(explicitOnly);
+      expect(retry.result.status, String(retry.result.stderr)).toBe(0);
+      expect(retry.requests).toEqual([]);
+      expect(JSON.parse(String(retry.result.stdout).trim())).toMatchObject({ replayed: true });
+
+      const changed = send(!explicitOnly);
+      expect(String(changed.result.stderr)).toContain('本次请求的目标、提及或附件与已投递请求不同');
+      expect(changed.result.status).toBe(2);
+      expect(changed.requests).toEqual([]);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 40_000);
+
   it('accepts a durable final for the current turn at its exact frozen destination', () => {
     const turnId = 'om_turn_idempotency';
     const f = createFixture(undefined, {

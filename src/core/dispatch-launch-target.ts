@@ -189,8 +189,8 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       failOperation(created, 'BAD_REQUEST');
       return fail('BAD_REQUEST', 'target defaults require an authenticated topic start without caller delegation');
     }
-    if (targetDefaults && targetPolicy &&
-        (!targetPolicy.enabled || !targetPolicy.allowedSourceAppIds.includes(request.source.larkAppId))) {
+    if (targetDefaults && (targetPolicy || created.kickoff.payload.topicStart?.shared) &&
+        (!targetPolicy?.enabled || !targetPolicy.allowedSourceAppIds.includes(request.source.larkAppId))) {
       failOperation(created, 'POLICY_DENIED');
       return fail('POLICY_DENIED', 'target launch policy does not allow this source');
     }
@@ -322,6 +322,12 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (operation.kickoff.payload.topicStart && operation.sourceProofVerified !== true) {
       operation = failOperation(operation, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
+    }
+    if (operation.kickoff.payload.topicStart?.shared) {
+      const currentPolicy = deps.resolvePolicy ? deps.resolvePolicy() : deps.target.policy;
+      if (!currentPolicy?.enabled || !currentPolicy.allowedSourceAppIds.includes(operation.sourceLarkAppId)) {
+        return { ok: true, operation: failOperation(operation, 'POLICY_DENIED') };
+      }
     }
     if (expired(operation, deps.now())) {
       operation = failOperation(operation, 'OPERATION_EXPIRED');
