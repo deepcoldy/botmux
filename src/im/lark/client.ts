@@ -26,6 +26,7 @@ import { larkCredentialParams, type LarkClientAssertionConfig } from './client-a
 import { canonicalMobileKey, isMobileEntry, normalizeMobileEntry } from '../../setup/bot-config-editor.js';
 import { stampBotmuxCallbackMarkers } from './callback-button-marker.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-address-policy.js';
+import { prepareLarkMentionContent, prepareLarkMentionNode } from './mention-policy.js';
 import { linkFieldContext } from './local-address-context.js';
 import { executeWithLarkGate } from './api-gate.js';
 import { readMessageWithinContext } from './message-read-context.js';
@@ -405,6 +406,7 @@ export async function sendMessage(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
   return executeWithLarkGate(larkAppId, 'sendMessage', async () => {
     // A retry gets a new cache after the gate wait, never a previous attempt's
@@ -478,6 +480,7 @@ export async function replyMessage(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'replyMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
   let callbackFailure: { error: unknown } | undefined;
   const onReplyRejected = (error: unknown): void => {
@@ -975,6 +978,7 @@ export async function sendUserMessageReceipt(
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
   return executeWithLarkGate(
     larkAppId,
@@ -1623,6 +1627,7 @@ export async function sendEphemeralCard(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendEphemeralCard');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'sendEphemeralCard', async () => {
     const c = getBotClient(larkAppId);
     let card: unknown;
@@ -1692,6 +1697,7 @@ export async function updateMessage(
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateMessage', async () => {
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
     await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
@@ -1732,6 +1738,7 @@ export async function updateInteractiveCardByToken(
   assertLarkTransport(larkAppId, 'updateInteractiveCardByToken');
   let cardJson = JSON.stringify(card);
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   const stampedCard = JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
   // A callback token permits at most two delayed updates: one initial request
   // plus one retry. The generic gate default (three retries) can exhaust it.
@@ -1792,6 +1799,7 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
   sequence: number, uuid: string, options?: OutboundMessageOptions): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardJson');
   content = prepareLocalAddressContent(content, 'interactive', linkFieldContext(larkAppId));
+  content = prepareLarkMentionContent(larkAppId, content, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateCardJson', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     if (options?.beforeWrite) await options.beforeWrite();
@@ -1821,6 +1829,7 @@ export async function updateCardStreamingSettings(
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardStreamingSettings');
   settings = sanitizeLocalAddressNode(settings, linkFieldContext(larkAppId));
+  settings = prepareLarkMentionNode(larkAppId, settings);
   return executeWithLarkGate(larkAppId, 'updateCardStreamingSettings', async () => {
     await assertMessageWriteAllowed(larkAppId, settings.messageId);
     const c = getBotClient(larkAppId);
@@ -1860,6 +1869,7 @@ export async function updateCardStreamElementContent(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardStreamElementContent');
+  content = prepareLarkMentionContent(larkAppId, content, 'text');
   return executeWithLarkGate(larkAppId, 'updateCardStreamElementContent', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const c = getBotClient(larkAppId);
@@ -1886,6 +1896,7 @@ export async function patchCardStreamElement(
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'patchCardStreamElement');
   partialElement = sanitizeLocalAddressNode(partialElement, linkFieldContext(larkAppId));
+  partialElement = prepareLarkMentionNode(larkAppId, partialElement);
   return executeWithLarkGate(larkAppId, 'patchCardStreamElement', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const c = getBotClient(larkAppId);
@@ -1919,7 +1930,8 @@ export async function insertCardElements(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'insertCardElements');
-  elements = elements.map(element => stampedCardNode(sanitizeLocalAddressNode(element, linkFieldContext(larkAppId))));
+  elements = elements.map(element => stampedCardNode(prepareLarkMentionNode(larkAppId,
+    sanitizeLocalAddressNode(element, linkFieldContext(larkAppId)))));
   return executeWithLarkGate(larkAppId, 'insertCardElements', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const res: any = await getBotClient(larkAppId).cardkit.v1.cardElement.create({
@@ -1948,7 +1960,8 @@ export async function replaceCardElement(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'replaceCardElement');
-  element = stampedCardNode(sanitizeLocalAddressNode(element, linkFieldContext(larkAppId)));
+  element = stampedCardNode(prepareLarkMentionNode(larkAppId,
+    sanitizeLocalAddressNode(element, linkFieldContext(larkAppId))));
   return executeWithLarkGate(larkAppId, 'replaceCardElement', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const res: any = await getBotClient(larkAppId).cardkit.v1.cardElement.update({

@@ -1,0 +1,166 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
+
+import { getBot, registerBot } from '../src/bot-registry.js';
+import { buildTurnFailedCard } from '../src/im/lark/card-builder.js';
+import {
+  insertCardElements, patchCardStreamElement, replaceCardElement, replyMessage,
+  sendEphemeralCard, sendMessage, sendUserMessage, updateCardJson,
+  updateCardStreamElementContent, updateCardStreamingSettings,
+  updateInteractiveCardByToken, updateMessage,
+} from '../src/im/lark/client.js';
+
+let nextApp = 0;
+function capture(muted = true) {
+  const app = 'mention-policy-' + nextApp++;
+  registerBot({ larkAppId: app, larkAppSecret: 'fixture', cliId: 'codex' });
+  vi.stubEnv('BOTMUX_LARK_MENTION_POLICY', muted ? 'none' : 'allow');
+  vi.stubEnv('BOTMUX_LARK_MENTION_APP_ID', app);
+  const writes: any[] = [];
+  const write = async (input: any) => {
+    writes.push(input);
+    return { code: 0, data: { message_id: 'om_fixture' } };
+  };
+  getBot(app).client = {
+    im: { v1: { message: { create: write, reply: write, patch: write } } },
+    cardkit: { v1: { card: { update: write, settings: write },
+      cardElement: { content: write, patch: write, create: write, update: write } } },
+    request: write,
+  } as any;
+  return { app, writes };
+}
+const text = '<at user_id="ou_owner">Owner</at> PREDEPLOY_RESULT_OK <at id=all></at>';
+const card = () => ({ schema: '2.0', body: { elements: [
+  { tag: 'markdown', content: text },
+  { tag: 'button', text: { tag: 'plain_text', content: 'Retry' },
+    value: { action: 'retry', owner_open_id: 'ou_owner', turn_id: 'fixture' } },
+] } });
+function hasRenderedMention(value: any): boolean {
+  if (typeof value === 'string') return /<at(?:\s|>)/iu.test(value);
+  if (Array.isArray(value)) return value.some(hasRenderedMention);
+  if (!value || typeof value !== 'object') return false;
+  return value.tag === 'at' || value.tag === 'at_all'
+    || Object.entries(value).some(([key, child]) => !(key === 'value' && value.tag === 'button') && hasRenderedMention(child));
+}
+afterEach(() => vi.unstubAllEnvs());
+
+describe('Lark mention suppression at the provider write boundary', () => {
+  it.each(['send', 'reply', 'dm', 'ephemeral', 'patch', 'callback', 'cardkit'] as const)(
+    '%s suppresses card mentions while keeping the result and retry identity', async surface => {
+      const { app, writes } = capture();
+      const body = card(), raw = JSON.stringify(body);
+      if (surface === 'send') await sendMessage(app, 'oc_test', raw, 'interactive');
+      if (surface === 'reply') await replyMessage(app, 'om_root', raw, 'interactive', true);
+      if (surface === 'dm') await sendUserMessage(app, 'ou_owner', raw, 'interactive');
+      if (surface === 'ephemeral') await sendEphemeralCard(app, 'oc_test', 'ou_owner', raw);
+      if (surface === 'patch') await updateMessage(app, 'om_result', raw);
+      if (surface === 'callback') await updateInteractiveCardByToken(app, 'fixture-token', body);
+      if (surface === 'cardkit') await updateCardJson(app, 'card', 'om_result', raw, 1, 'uuid');
+      expect(writes).toHaveLength(1);
+      const data = writes[0].data;
+      const wire = data.card ? typeof data.card.data === 'string' ? JSON.parse(data.card.data) : data.card
+        : JSON.parse(data.content);
+      expect(hasRenderedMention(wire)).toBe(false);
+      expect(JSON.stringify(wire)).toContain('PREDEPLOY_RESULT_OK');
+      expect(wire.body.elements[1].value).toMatchObject(body.body.elements[1].value!);
+    },
+  );
+
+  it('suppresses text and rich-post mentions without changing the recipient or task output', async () => {
+    const { app, writes } = capture();
+    await sendMessage(app, 'oc_test', text);
+    const post = { zh_cn: { content: [[
+      { tag: 'at', user_id: 'ou_owner', user_name: 'Owner' },
+      { tag: 'text', text: 'PREDEPLOY_RESULT_OK' },
+      { tag: 'at', user_id: 'all' },
+    ]] } };
+    await replyMessage(app, 'om_root', JSON.stringify(post), 'post', true);
+    for (const write of writes) {
+      expect(hasRenderedMention(JSON.parse(write.data.content))).toBe(false);
+      expect(write.data.content).toContain('PREDEPLOY_RESULT_OK');
+    }
+    expect(writes[0].data.receive_id).toBe('oc_test');
+    expect(writes[1].path.message_id).toBe('om_root');
+    expect(writes[1].data.reply_in_thread).toBe(true);
+  });
+
+  it('suppresses the owner mention on an automatically rendered failure card', async () => {
+    const { app, writes } = capture();
+    const failed = buildTurnFailedCard({ rootId: 'om_root', sessionId: 'fixture', cliId: 'codex',
+      cliName: 'Codex', status: 'failed', errorCode: 'fixture_failed', retryOffer: 'none', mentionOpenId: 'ou_owner' });
+    expect(hasRenderedMention(JSON.parse(failed))).toBe(true);
+    await replyMessage(app, 'om_root', failed, 'interactive', true);
+    expect(hasRenderedMention(JSON.parse(writes[0].data.content))).toBe(false);
+    expect(writes[0].data.content).toContain('fixture_failed');
+  });
+
+  it('keeps incomplete stream tags inert and preserves opaque callback values', async () => {
+    const { app, writes } = capture();
+    await updateCardStreamElementContent(app, 'card', 'body', 'PREDEPLOY_RESULT_OK <at id=ou_owner', 1, 'uuid');
+    expect(hasRenderedMention(writes[0].data.content)).toBe(false);
+    const body = card();
+    Object.assign(body.body.elements[1].value!, { raw: '<at id=ou_owner></at>' });
+    await replyMessage(app, 'om_root', JSON.stringify(body), 'interactive', true);
+    const wire = JSON.parse(writes[1].data.content);
+    expect(hasRenderedMention(wire)).toBe(false);
+    expect(wire.body.elements[1].value.raw).toBe('<at id=ou_owner></at>');
+  });
+
+  it('suppresses mentions in rendered table cells named value', async () => {
+    const { app, writes } = capture();
+    const table = { schema: '2.0', body: { elements: [{ tag: 'table',
+      columns: [{ name: 'value', data_type: 'lark_md' }],
+      rows: [{ value: '<at id=ou_owner>Owner</at> PREDEPLOY_RESULT_OK' }],
+    }] } };
+    await sendMessage(app, 'oc_test', JSON.stringify(table), 'interactive');
+    const cell = JSON.parse(writes[0].data.content).body.elements[0].rows[0].value;
+    expect(hasRenderedMention(cell)).toBe(false);
+    expect(cell).toContain('PREDEPLOY_RESULT_OK');
+  });
+
+  it('keeps v2 callback behavior payloads opaque while sanitizing button labels', async () => {
+    const { app, writes } = capture();
+    const payload = { owner_open_id: 'ou_owner', raw: '<at id=ou_owner></at>' };
+    const button = { tag: 'button', text: { tag: 'lark_md', content: text },
+      behaviors: [{ type: 'callback', value: payload }] };
+    await sendMessage(app, 'oc_test', JSON.stringify({ schema: '2.0', body: { elements: [button] } }), 'interactive');
+    const wire = JSON.parse(writes[0].data.content).body.elements[0];
+    expect(hasRenderedMention(wire.text)).toBe(false);
+    expect(wire.behaviors[0].value).toMatchObject(payload);
+  });
+
+  it.each(['content', 'patch', 'insert', 'replace', 'summary'] as const)(
+    '%s cannot reintroduce mentions during streaming', async surface => {
+      const { app, writes } = capture();
+      const element = { tag: 'markdown', content: text };
+      if (surface === 'content') await updateCardStreamElementContent(app, 'card', 'body', text, 1, 'uuid', 'om_result');
+      if (surface === 'patch') await patchCardStreamElement(app, 'card', 'body', element, 1, 'uuid', 'om_result');
+      if (surface === 'insert') await insertCardElements(app, 'card', { type: 'append' }, [element], 1, 'uuid', 'om_result');
+      if (surface === 'replace') await replaceCardElement(app, 'card', 'body', element, 1, 'uuid', 'om_result');
+      if (surface === 'summary') await updateCardStreamingSettings(app, 'card', { messageId: 'om_result',
+        streamingMode: false, sequence: 1, uuid: 'uuid', summary: text });
+      expect(writes).toHaveLength(1);
+      const data = writes[0].data;
+      const wire = surface === 'content' ? data.content
+        : JSON.parse(data.partial_element ?? data.elements ?? data.element ?? data.settings);
+      expect(hasRenderedMention(wire)).toBe(false);
+      expect(JSON.stringify(wire)).toContain('PREDEPLOY_RESULT_OK');
+      expect(data.sequence).toBe(1);
+      expect(data.uuid).toBe('uuid');
+    },
+  );
+
+  it('preserves ordinary bot mentions and requires an exact application scope', async () => {
+    const { app, writes } = capture(false);
+    await sendMessage(app, 'oc_test', text);
+    expect(JSON.parse(writes[0].data.content).text).toBe(text);
+    vi.stubEnv('BOTMUX_LARK_MENTION_POLICY', 'none');
+    vi.stubEnv('BOTMUX_LARK_MENTION_APP_ID', 'different-application');
+    await sendMessage(app, 'oc_test', text);
+    expect(JSON.parse(writes[1].data.content).text).toBe(text);
+    vi.stubEnv('BOTMUX_LARK_MENTION_APP_ID', '');
+    await sendMessage(app, 'oc_test', text);
+    expect(JSON.parse(writes[2].data.content).text).toBe(text);
+  });
+});

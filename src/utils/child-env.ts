@@ -675,6 +675,10 @@ export {
 export const BOTMUX_INJECTED_ENV_KEYS = [
   '__OWNER_OPEN_ID',
   'BOTMUX',
+  // Application-scoped notification policy for isolated automation instances;
+  // carry both through strict workers/panes and scrub stale values on reuse.
+  'BOTMUX_LARK_MENTION_POLICY',
+  'BOTMUX_LARK_MENTION_APP_ID',
   'BOTMUX_TRAEX_OCCUPANT_ID',
   'BOTMUX_TRAEX_DOMAIN_KEY',
   'BOTMUX_TRAEX_SNAPSHOT_DIR',

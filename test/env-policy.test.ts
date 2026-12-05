@@ -101,6 +101,16 @@ describe('per-bot environment policy', () => {
     for (const [name, env] of Object.entries({ worker, child, pane })) expect(env.BOTMUX_FENCED_RUN, name).toBe('1');
     expect('BOTMUX_FENCED_RUN' in buildSessionChildEnv(buildBotWorkerEnv(host, strict), strict)).toBe(false);
   });
+  it('keeps application-scoped mention suppression through strict worker and CLI boundaries', () => {
+    const policy = { BOTMUX_LARK_MENTION_POLICY: 'none', BOTMUX_LARK_MENTION_APP_ID: 'cli_test' };
+    const worker = buildBotWorkerEnv({ ...host, ...policy }, strict);
+    const child = buildSessionChildEnv(worker, strict);
+    const pane = inheritBotEnv(child, { mode: 'strict' });
+    for (const env of [worker, child, pane]) expect(env).toMatchObject(policy);
+    const ordinary = buildSessionChildEnv(buildBotWorkerEnv(host, strict), strict);
+    expect(ordinary.BOTMUX_LARK_MENTION_POLICY).toBeUndefined();
+    expect(ordinary.BOTMUX_LARK_MENTION_APP_ID).toBeUndefined();
+  });
   it('retains the frozen TraeX snapshot, helper and ownership identity under strict policy', () => {
     const runtime = {
       BOTMUX_TRAEX_SNAPSHOT_DIR: '/snapshots/combo-a',
