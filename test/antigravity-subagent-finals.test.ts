@@ -161,8 +161,9 @@ describe('Antigravity subagent final delivery', () => {
     expect(drain([{ type: 'USER_INPUT', source: 'SYSTEM', content: 'not a user turn' }])).toEqual([]);
     expect(hasAntigravityPendingTasks(state)).toBe(true);
     const superseded = drain([{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Next question' }]);
-    expect(superseded.map(e => `${e.kind}:${e.text}`)).toEqual(['turn_aborted:', 'user:Next question']);
-    expect(superseded[0]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
+    expect(superseded.map(e => `${e.kind}:${e.text}`)).toEqual(['cot:', 'turn_aborted:', 'user:Next question']);
+    expect(superseded[0]).toMatchObject({ assistantMessage: 'Waiting for reviews', antigravityBackgroundProgress: true });
+    expect(superseded[1]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
     expect(state).toEqual({});
   });
 
@@ -184,7 +185,7 @@ describe('Antigravity subagent final delivery', () => {
       { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Next follow-up' },
       planner('Follow-up done'),
     ]);
-    expect(nextEvents[0]).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
+    expect(nextEvents.find(e => e.kind === 'turn_aborted')).toMatchObject({ kind: 'turn_aborted', terminalErrorCode: 'antigravity_turn_superseded' });
     queue.ingest(nextEvents);
     const delivered = queue.drainEmittable();
     expect(delivered).toMatchObject([
@@ -352,6 +353,10 @@ describe('Antigravity subagent final delivery', () => {
     'Task id "parent/task-1" timed out',
     'Task id "parent/task-1" completed',
     'Task id "parent/task-1" was cancelled',
+    // Unknown task provenance retains legacy sender-terminal behavior (fail
+    // open), including text identical to the complete progress template.
+    'Background task is still running; inspect the job',
+    'Background command is still running after 600s: check the fleet',
   ])('accepts task sender provenance without fixed completion text: %s', content => {
     drain([
       { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task' },

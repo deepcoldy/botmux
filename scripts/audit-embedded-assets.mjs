@@ -264,13 +264,6 @@ const READER_EXEMPTIONS = [
     file: 'src/utils/screenshot-renderer.ts',
     reason: 'optional font override; tryRegister() returns false and the font chain falls through',
   },
-  {
-    // Electron main process only. The desktop app ships its own Node runtime and
-    // resources tree (scripts/prepare-desktop-runtime.mjs) and is never the
-    // `bun build --compile` single-file binary, so /$bunfs never applies.
-    file: 'src/desktop/main.ts',
-    reason: 'Electron main process, never the compiled single-file binary',
-  },
 ];
 
 function walkSource(dir) {

@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const h = vi.hoisted(() => ({ token: vi.fn(), fetch: vi.fn() }));
+const h = { token: vi.fn(), fetch: vi.fn() };
 vi.mock('../src/bot-registry.js', () => ({
   getBot: () => ({ config: { larkAppId: 'cli_test', larkAppSecret: 'secret', brand: 'feishu' } }),
   getBotClient: vi.fn(), effectiveBotDisplayName: vi.fn(),
 }));
 vi.mock('../src/utils/user-token.js', () => ({
-  resolveUserToken: h.token, resolveOwnerUserToken: vi.fn(), generateAuthUrl: vi.fn(), FEED_GROUP_OAUTH_SCOPES: [],
+  resolveUserToken: (...a: any[]) => h.token(...a), resolveOwnerUserToken: vi.fn(), generateAuthUrl: vi.fn(), FEED_GROUP_OAUTH_SCOPES: [],
 }));
 import { addCreatedChatToFeedGroup } from '../src/services/feed-group-tagger.js';
 const ok = (data: unknown) => new Response(JSON.stringify({ code: 0, data }), { status: 200 });
@@ -16,7 +16,7 @@ describe('explicit personal group tag', () => {
     h.fetch.mockResolvedValueOnce(ok({ groups: [{ name: 'Work', group_id: 'ofg_work' }] }))
       .mockResolvedValueOnce(ok({})).mockResolvedValueOnce(ok({ items: [{ feed_id: 'oc_chat', feed_type: 'chat' }] }));
     await addCreatedChatToFeedGroup('cli_test', 'oc_chat', 'ou_sender', 'Work');
-    expect(h.token).toHaveBeenCalledWith('cli_test', 'secret', 'feishu', 'ou_sender', expect.any(AbortSignal));
+    expect(h.token).toHaveBeenCalledWith('cli_test', 'secret', 'feishu', 'ou_sender', expect.any(AbortSignal), undefined);
     expect(h.fetch.mock.calls.map(c => String(c[0]))).toEqual([
       expect.stringContaining('/groups?'), expect.stringContaining('/ofg_work/batch_add_item'), expect.stringContaining('/ofg_work/batch_query_item'),
     ]);
@@ -28,10 +28,12 @@ describe('explicit personal group tag', () => {
       new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })));
     try {
       const result = addCreatedChatToFeedGroup('cli_test', 'oc_chat', 'ou_sender', 'Work');
-      const rejected = expect(result).rejects.toThrow('budget expired');
+      const outcome = result.then(() => undefined, (error: unknown) => error);
       expect(timeout).toHaveBeenCalledWith(10_000);
       controller.abort(new Error('budget expired'));
-      await rejected;
+      const error = await outcome;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain('budget expired');
       expect(h.fetch).not.toHaveBeenCalled();
     } finally { timeout.mockRestore(); }
   });

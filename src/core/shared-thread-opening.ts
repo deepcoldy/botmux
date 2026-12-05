@@ -98,14 +98,21 @@ export async function openSharedThread(
   });
   let threadId = opening.threadId;
   if (!threadId) {
-    const result = await remote.request('thread/start', { cwd: opening.cwd, ephemeral: false });
+    const result = opening.sourceThreadId
+      ? await remote.request('thread/fork', { threadId: opening.sourceThreadId,
+        ...(opening.sourceLastTurnId ? { lastTurnId: opening.sourceLastTurnId } : {}), ephemeral: false })
+      : await remote.request('thread/start', { cwd: opening.cwd, ephemeral: false });
     threadId = result?.thread?.id;
-    if (typeof threadId !== 'string' || !threadId) throw new Error('Missing shared thread creation receipt');
+    if (typeof threadId !== 'string' || !threadId || threadId === opening.sourceThreadId) {
+      throw new Error('Invalid shared thread creation receipt');
+    }
     const receivedId = threadId;
     mutate(session => {
       const current = session.sharedThreadOpening;
       if (!current || current.endpoint !== opening.endpoint || current.cwd !== opening.cwd
-        || current.title !== opening.title || current.phase !== 'creating') {
+        || current.title !== opening.title || current.sourceThreadId !== opening.sourceThreadId
+        || current.sourceLastTurnId !== opening.sourceLastTurnId
+        || current.phase !== 'creating') {
         throw new Error('Shared thread opening changed');
       }
       current.threadId = receivedId;
@@ -116,7 +123,9 @@ export async function openSharedThread(
   const read = await remote.request('thread/read', { threadId, includeTurns: false });
   if (read?.thread?.id !== threadId) throw new Error('Shared thread identity mismatch');
   // shortcut: name/set has no CAS; a concurrent manual rename can race this initial name.
-  if (!read.thread.name) await remote.request('thread/name/set', { threadId, name: opening.title });
+  if (!read.thread.name || (opening.sourceThreadId && read.thread.name !== opening.title)) {
+    await remote.request('thread/name/set', { threadId, name: opening.title });
+  }
   mutate(session => {
     if (session.status !== 'active' || session.cliId !== 'codex'
       || session.projectRouteRevision !== opening.route

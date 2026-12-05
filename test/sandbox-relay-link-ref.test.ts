@@ -121,7 +121,7 @@ describe('sandbox relay LinkRef handoff', () => {
     try {
       const response = await waitForResponse(state.outbox, id);
       expect(response.code, response.stderr).toBe(0);
-      expect(authorize).toHaveBeenCalledWith({ capability: 'a'.repeat(64) });
+      expect(authorize).toHaveBeenCalledWith({ capability: 'a'.repeat(64), command: 'send' });
       const lines = response.stdout.split('\n');
       expect(lines.find(line => line.startsWith('HOST_ENV='))).toBe(
         'HOST_ENV={"adminMode":null,"turnMode":"enabled"}',

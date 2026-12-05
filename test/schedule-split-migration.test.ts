@@ -10,19 +10,12 @@ import { tmpdir } from 'node:os';
 
 let tempDir: string; // botmux home root; dataDir = <tempDir>/data
 
-vi.mock('../src/config.js', () => ({
-  config: {
-    session: {
-      get dataDir() {
-        return join(tempDir, 'data');
-      },
-    },
-  },
-}));
-
 vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
+
+import * as scheduleStore from '../src/services/schedule-store.js';
+import * as scheduleMigration from '../src/services/schedule-split-migration.js';
 
 const PRIMARY = 'cli_primary000000001';
 const OTHER = 'cli_other0000000002';
@@ -54,17 +47,18 @@ function legacyTask(id: string, larkAppId?: string, extra: Record<string, unknow
 }
 
 async function freshImport() {
-  vi.resetModules();
-  const store = await import('../src/services/schedule-store.js');
-  const migration = await import('../src/services/schedule-split-migration.js');
-  return { store, migration };
+  scheduleStore.__resetScheduleStoreForTest();
+  return { store: scheduleStore, migration: scheduleMigration };
 }
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'schedule-split-'));
   mkdirSync(join(tempDir, 'data'), { recursive: true });
+  vi.stubEnv('SESSION_DATA_DIR', join(tempDir, 'data'));
 });
 afterEach(() => {
+  scheduleStore.__resetScheduleStoreForTest();
+  vi.unstubAllEnvs();
   rmSync(tempDir, { recursive: true, force: true });
 });
 

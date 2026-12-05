@@ -270,6 +270,11 @@ export function TaskRoutingPage(props: {
   const [dryRunExclude, setDryRunExclude] = useState('');
   const [dryRunRuleOnly, setDryRunRuleOnly] = useState(false);
   const [dryRunBusy, setDryRunBusy] = useState(false);
+  const [submittedInputs, setSubmittedInputs] = useState<{ form: string; status: string } | null>(null);
+  // A manual status refresh can also change the policy or candidate pool.
+  const statusInputs = useMemo(() => JSON.stringify(status), [status]);
+  const formInputs = JSON.stringify([dryRunTask.trim(), dryRunPrefer, dryRunExclude, dryRunRuleOnly]);
+  const previewMatches = submittedInputs?.form === formInputs && submittedInputs.status === statusInputs;
   const [dryRunError, setDryRunError] = useState<string | null>(null);
   const [dryRunDecision, setDryRunDecision] = useState<TaskRoutingDecision | null>(null);
 
@@ -360,7 +365,9 @@ export function TaskRoutingPage(props: {
   async function runDryRun(): Promise<void> {
     const task = dryRunTask.trim();
     if (!task || dryRunBusy) return;
+    setSubmittedInputs({ form: formInputs, status: statusInputs });
     setDryRunBusy(true);
+    setDryRunDecision(null);
     setDryRunError(null);
     try {
       const res = await requestTaskRoutingRecommend({
@@ -589,9 +596,9 @@ export function TaskRoutingPage(props: {
               </div>
             </div>
 
-            {dryRunError ? <p className="tr-record-error">{dryRunError}</p> : null}
+            {previewMatches && dryRunError ? <p className="tr-record-error">{dryRunError}</p> : null}
 
-            {dryRunDecision ? (
+            {previewMatches && dryRunDecision ? (
               <div className="tr-dryrun-result" data-dry-run-result>
                 <div className="tr-dryrun-result-head">
                   <strong>

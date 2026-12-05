@@ -70,6 +70,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   listChatPins: (...a: any[]) => listChatPinsMock(...a),
   deleteMessage: vi.fn(),
   MessageWithdrawnError: class extends Error {},
+  MessageUpdateExpiredError: class extends Error {},
 }));
 
 const unsubscribeDocFileMock = vi.fn();
@@ -213,6 +214,19 @@ describe('transferSession', () => {
     resetDeviceIsolationActivationForTest();
     registry = new Map();
     setActiveSessionsRegistry(registry);
+  });
+
+  it.each([true, false])('reports the provider result of the closed-card PATCH (delivered: %s)', async delivered => {
+    const ds = makeDs();
+    registry.set(sessionKey(ds.session.rootMessageId, ds.larkAppId), ds);
+    const request = deferred<void>();
+    updateMessageMock.mockReturnValueOnce(request.promise);
+    let frozen: Promise<boolean> | undefined;
+    await closeSession(ds.session.sessionId, { onClosedCardQueued: receipt => { frozen = receipt; } });
+    expect(updateMessageMock).toHaveBeenCalledOnce();
+    expect(frozen).toBeDefined();
+    if (delivered) request.resolve(); else request.reject(new Error('old card unavailable'));
+    await expect(frozen).resolves.toBe(delivered);
   });
 
   it('refuses with target_chat_type_unsupported when target chat type is neither group nor p2p (depth defense)', async () => {

@@ -34,6 +34,7 @@ import {
   REPLY_CARD_FOOTER_MARKER,
 } from '../src/im/lark/md-card.js';
 import type { CardUsageSnapshot } from '../src/im/lark/md-card.js';
+import { extractCardContent } from '../src/im/lark/message-parser.js';
 
 function mdElements(out: any[]): Array<{ tag: 'markdown'; content: string }> {
   return out.filter(e => e.tag === 'markdown');
@@ -98,6 +99,14 @@ describe('reply-card layout envelope and title extraction', () => {
 });
 
 describe('buildCardBodyElements', () => {
+  it.each([{ source: { url: 'https://example.invalid/problem?problemId=1&region=0' },
+    title: '**literal** [label](https://example.invalid/)', description: 'quotes " and braces {}' },
+    [{ url: 'https://example.invalid/path?a=1&b=2' }]])('renders a complete JSON reply as literal text without Markdown autolinks', value => {
+    const input = JSON.stringify(value);
+    const out = buildCardBodyElements(input);
+    expect(out[0]?.text?.tag).toBe('plain_text');
+    expect(JSON.parse(extractCardContent(JSON.stringify(createReplyCard(out))))).toEqual(value);
+  });
   it('returns [] for empty input', () => {
     expect(buildCardBodyElements('')).toEqual([]);
   });
@@ -949,6 +958,19 @@ describe('buildMarkdownCard', () => {
     })).body.elements;
 
     expect(fallbackElements).toEqual(explicitSendElements);
+  });
+
+  it('omits raw Codex citations from the Feishu reply body', () => {
+    const firstCitation = '\uE200cite\uE202turn1view0\uE202turn0search1\uE201';
+    const secondCitation = '\uE200cite\uE202turn1view1\uE201';
+    const firstParagraph = '查看 [说明](https://example.com/docs)。';
+    const secondParagraph = '检查 `manifest.xml`。';
+    const markdown = `${firstParagraph}${firstCitation}\n\n${secondParagraph}${secondCitation}`;
+    const card = JSON.parse(buildCanonicalFinalReplyCard({ markdown, brand: '' }));
+
+    expect(mdElements(card.body.elements).map(element => element.content)).toEqual([
+      `${firstParagraph}\n\n${secondParagraph}`,
+    ]);
   });
 
   it('renders native context in the reply-card footer (token stays off the footer)', () => {
