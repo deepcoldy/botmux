@@ -3086,6 +3086,8 @@ function scheduleLocalCliOpenReadinessPatch(ds: DaemonSession): void {
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -3147,6 +3149,8 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   return scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -3693,6 +3697,8 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -3814,6 +3820,8 @@ export function refreshStreamingCardUsage(
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   // A caller waiting for delivery does not make this a status correction: like
   // every repaint here it may show work again, so the post-terminal idle receipt
@@ -3951,6 +3959,8 @@ function scheduleRemoteCardRefresh(ds: DaemonSession): void {
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
@@ -6517,6 +6527,8 @@ function scheduleUsageLimitCardPatch(ds: DaemonSession): void {
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: 'limited' });
 }
@@ -9455,6 +9467,8 @@ function reconcilePostedStartingCard(
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   scheduleCardPatch(ds, cardJson, turnId, {
     visibleStatus: status,
@@ -10004,6 +10018,8 @@ async function postTurnStartingStatusCard(
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   const bodyHash = hashStreamingCardBody(cardJson);
 
@@ -10238,6 +10254,8 @@ export async function postFreshStreamingCard(
     ds.keysPanelOpen === true,
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+    undefined,
+    ds.session.streamMoreActionsPinned === true,
   );
   const bodyHash = hashStreamingCardBody(cardJson);
   const statusRevisionAtPost = ds.streamCardStatusRevision ?? 0;
@@ -17317,6 +17335,7 @@ export function buildStreamingCardJson(ds: DaemonSession, status?: StreamStatus)
     codexAppStopCardTarget(ds),
     resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
     ds.cliStartupFailureReason,
+    ds.session.streamMoreActionsPinned === true,
   );
 }
 
@@ -30435,6 +30454,8 @@ function setupWorkerHandlers(
               ds.keysPanelOpen === true,
               codexAppStopCardTarget(ds),
               resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+              undefined,
+              ds.session.streamMoreActionsPinned === true,
             );
             if (!ownsLifecycleMutation() || !ownsRestoredCard() || !ownsRestoredWrite()) break;
             await updateMessage(restoredAppId, restoredCardId, streamCardJson, { beforeWrite: () => {
@@ -30660,6 +30681,8 @@ function setupWorkerHandlers(
             ds.keysPanelOpen === true,
             codexAppStopCardTarget(ds),
             resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+            undefined,
+            ds.session.streamMoreActionsPinned === true,
           );
           bodyHash = hashStreamingCardBody(streamCardJson);
           if (!ownsLifecycleMutation() || !stillOwnsFreshReadyPost()) {
@@ -32456,6 +32479,8 @@ function setupWorkerHandlers(
             ds.keysPanelOpen === true,
             codexAppStopCardTarget(ds),
             resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+            undefined,
+            ds.session.streamMoreActionsPinned === true,
           );
           const bodyHash = hashStreamingCardBody(cardJson);
           // Mark POST in-flight via CARD_POSTING_SENTINEL so subsequent
@@ -32671,6 +32696,8 @@ function setupWorkerHandlers(
             ds.keysPanelOpen === true,
             codexAppStopCardTarget(ds),
             resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+            undefined,
+            ds.session.streamMoreActionsPinned === true,
           );
           const patchTurnId = (startingCardRecovered || startingExitRetry) && ds.currentTurnId && msg.turnId !== ds.currentTurnId
             ? ds.currentTurnId
@@ -32977,6 +33004,8 @@ function setupWorkerHandlers(
           ds.keysPanelOpen === true,
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
+          undefined,
+          ds.session.streamMoreActionsPinned === true,
         );
         scheduleCardPatch(ds, cardJson, msg.turnId, { visibleStatus: ds.lastScreenStatus });
         break;
