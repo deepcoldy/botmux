@@ -1,4 +1,5 @@
 import type { BotConfig } from '../../bot-registry.js';
+import { selectEntryAgent } from '../../core/entry-agent.js';
 import { resolveEntryAgent } from '../../core/resolve-entry-agent.js';
 import { assertEntryAgentBackend } from '../../core/opening-backend.js';
 import type { SessionCliLaunchSnapshotV1 } from '../../types.js';
@@ -27,7 +28,9 @@ export function feishuMentionLaunchSnapshot(
   const sameSenderSeed = seed?.sender?.sender_type === 'user' && !!event.sender.sender_id?.open_id
     && seed.sender.sender_id?.open_id === event.sender.sender_id.open_id;
   if (mentioned(event.message) || (sameSenderSeed && mentioned(seed?.message))) {
-    const selected = resolveEntryAgent(rule);
+    const agent = selectEntryAgent(rule, ctx.chatId);
+    if (!agent) return;
+    const selected = resolveEntryAgent(agent);
     assertEntryAgentBackend(bot.config, selected.cliId);
     return selected;
   }
