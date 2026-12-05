@@ -17,6 +17,7 @@ import {
   mergeQueuedCodexAppTurn,
 } from '../src/core/session-create.js';
 import { registerBot } from '../src/bot-registry.js';
+import { buildCodexAppTurnStartParams, parseCodexVersion } from '../src/adapters/cli/codex-app-turn.js';
 import { t } from '../src/i18n/index.js';
 
 describe('Codex App clean prompt sidecar', () => {
@@ -212,6 +213,22 @@ describe('Codex App clean prompt sidecar', () => {
     const formattingJson = JSON.stringify(built.codexAppInput?.additionalContext ?? {});
     expect(formattingJson).not.toContain('无法访问开发机文件或本机服务');
     expect(formattingJson).not.toContain('回复里不要放开发机路径');
+  });
+
+  it('carries the attention prohibition into actual turn/start application context', () => {
+    const built = buildFollowUpCliInput('需要人工授权', 'sid-attention-policy', {
+      cliId: 'codex-app', locale: 'zh', attentionSendSupported: false,
+    });
+    const structured = buildCodexAppTurnStartParams({
+      threadId: 'thr-attention', cwd: '/tmp/work', legacyContent: built.content,
+      codexAppInput: built.codexAppInput!, codexVersion: parseCodexVersion('codex-cli 0.135.0'),
+    });
+    expect(structured.structured).toBe(true);
+    expect(structured.params.additionalContext?.botmux_attention_policy).toEqual({
+      kind: 'application',
+      value: `<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`,
+    });
+    expect(structured.params.input).toEqual([{ type: 'text', text: '需要人工授权', text_elements: [] }]);
   });
 
   it('omits the reply reminder for silent turns (group secretary) but keeps the rest', () => {

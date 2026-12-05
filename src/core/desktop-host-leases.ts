@@ -166,8 +166,8 @@ export interface DesktopHostLeaseRegistry {
 }
 
 /**
- * Cross-process fenced lease registry for Electron (`src/desktop/main.ts`) and
- * the native Swift host (`src/desktop/host/desktop-host.ts`).
+ * Cross-process fenced lease registry for the native Swift desktop host
+ * (`src/desktop/host/desktop-host.ts`).
  *
  * Registration serializes on `PM2_FLEET_MUTATION_LOCK_TARGET` — the exact same
  * lock held by `botmux stop --if-empty` — closing the rapid quit+reopen TOCTOU

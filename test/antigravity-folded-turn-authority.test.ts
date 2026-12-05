@@ -771,7 +771,7 @@ describe('Antigravity prompt_ready folded-turn reconciliation', () => {
                 bridgeQueue: { cliQueueDrained: () => {} },
                 settleSessionRenameOnPrompt: () => {},
                 releaseRawInputRestartGate: () => {},
-                inflightInputs: { onTurnComplete: () => {} },
+                inflightInputs: { onTurnComplete: () => {}, takeStartedCarryOver: () => [] },
                 maybeEmitWorkflowTranscriptOutput: () => {},
                 observeAntigravityFooterBackgroundTasks: () => {},
                 refreshBackgroundWait: vi.fn(),

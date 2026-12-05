@@ -19,7 +19,7 @@ import {
   findCodexSessionIdByBotmuxSessionId,
   type CodexDrainState,
 } from '../../services/codex-transcript.js';
-import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
+import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexComposerFooterRows, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
@@ -28,6 +28,7 @@ import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInput
  *  adapter's supportsProgramStatus note). */
 export const CODEX_PROGRAM_STATUS_MIN_VERSION = '0.163.0';
 const CODEX_STARTUP_READY_PATTERN = /│[ \t]+model:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│[ \t\r\n]*│[ \t]+directory:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│/;
+const CODEX_CONTEXT_FOOTER_PATTERN = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/;
 
 /**
  * Pre-trust the session cwd so Codex's startup folder-trust screen never
@@ -80,7 +81,7 @@ function restoredCodexHistoryReady(history: string): boolean {
   if (fromBottom < 0) return false;
   const prompt = lines.length - 1 - fromBottom;
   if (!/^\s*[›»]\s*(?:Ask Codex to do anything)?\s*$/.test(lines[prompt])) return false;
-  const footer = lines.slice(prompt + 1).filter(line => line.trim());
+  const footer = codexComposerFooterRows(lines.slice(prompt + 1));
   const nativeFooter = codexNativeFooterRows(footer);
   if (nativeFooter === undefined) return false;
   const restoredReady = (restored || initialized)
@@ -88,7 +89,7 @@ function restoredCodexHistoryReady(history: string): boolean {
   // Codex 0.154 can resume straight into the composer without repainting the
   // banner or restoration marker. Its bottom Context footer is the positive
   // initialization evidence in that layout; the loading skeleton never has it.
-  const contextReady = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/.test(footer[0]!);
+  const contextReady = CODEX_CONTEXT_FOOTER_PATTERN.test(footer[0]!);
   // A custom status_line may omit both directory and Context. The complete
   // native thread-id is also initialization evidence; reuse the same segment
   // parser as terminal identity binding (no truncated/path/ambiguous UUIDs).
@@ -109,11 +110,12 @@ function resumedCodexPromptReady(screen: string): boolean {
   const prompt = lines.length - 1 - fromBottom;
   if (!/^\s*[›»]\s*(?:Ask Codex to do anything)?\s*$/.test(lines[prompt])) return false;
   // The composer must be the bottom input surface, followed only by its
-  // initialized model/path or thread-id footer. Pickers, dialogs and history alone
-  // cannot satisfy this shape. Do not depend on a particular model name.
-  const footer = lines.slice(prompt + 1).filter(line => line.trim());
+  // initialized model/path, Context, or thread-id footer. Pickers, dialogs and
+  // history alone cannot satisfy this shape. Do not depend on a particular model name.
+  const footer = codexComposerFooterRows(lines.slice(prompt + 1));
   const nativeFooter = codexNativeFooterRows(footer);
-  return nativeFooter !== undefined && (/^\s*\S[^\n]* · (?:\/|~)\S*/.test(footer[0])
+  return nativeFooter !== undefined && (/^\s*\S[^\n]* · (?:\/|~)\S*/.test(footer[0]!)
+    || CODEX_CONTEXT_FOOTER_PATTERN.test(footer[0]!)
     || codexFooterSessionId(nativeFooter) !== undefined);
 }
 
@@ -572,8 +574,9 @@ export function createCodexAdapter(pathOverride?: string): CliAdapter {
         // Enter is a separate write right after the frame (see the tmux
         // backend's submitBracketedPaste): in one write it can be stranded in
         // the tty when the frame fills Codex's 1024-byte read exactly.
-        if (pty.submitBracketedPaste) pty.submitBracketedPaste(content);
-        else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
+        if (pty.submitBracketedPaste) {
+          if (pty.submitBracketedPaste(content) === true) context?.onPasteAcknowledged?.();
+        } else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
       } catch { /* The frame may have landed before acknowledgement failed. */ }
       const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
       if (match.found) return historyMatchResult(match, cliPid !== undefined);

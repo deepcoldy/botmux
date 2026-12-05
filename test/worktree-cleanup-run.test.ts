@@ -2,17 +2,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorktreeCleanupJob } from '../src/services/worktree-cleanup-store.js';
 
-const h = vi.hoisted(() => ({
+const h = {
   linked: new Set<string>(),
   active: new Map<string, number>(),
   fingerprint: 'fp-1',
   jobs: new Map<string, WorktreeCleanupJob>(),
   remove: vi.fn(async () => {}),
   lock: vi.fn(async (_dir: string, fn: () => Promise<unknown>) => fn()),
-}));
+};
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '/data' } } }));
 vi.mock('../src/services/git-worktree.js', () => ({
-  // Sub-dirs of /wt/a resolve to the /wt/a worktree root; /gone has no repo.
   worktreeRootFor: vi.fn(async (dir: string) => dir === '/gone' ? null : dir.replace(/^(\/wt\/[a-z]+).*$/, '$1')),
   isLinkedWorktree: vi.fn(async (dir: string) => h.linked.has(dir)),
   mainWorktreeFor: vi.fn(async () => '/repo'),
@@ -20,8 +19,8 @@ vi.mock('../src/services/git-worktree.js', () => ({
     if (dir === '/wt/broken') throw new Error('git status failed');
     return { dirty: false, dirtyCount: 0, dirtyFiles: [], uncommittedCount: 0, uncommittedFiles: [], ignoredCount: 0, ignoredFiles: [], ahead: 0, unpushedCommits: [], fingerprint: h.fingerprint };
   }),
-  withWorktreeTargetLock: h.lock,
-  removeRepoWorktree: h.remove,
+  withWorktreeTargetLock: (...a: any[]) => h.lock(...a),
+  removeRepoWorktree: (...a: any[]) => h.remove(...a),
 }));
 vi.mock('../src/services/session-store.js', () => ({
   findActiveSessionsByWorkingDirStrict: (dir: string) => Array.from({ length: h.active.get(dir) ?? 0 }, () => ({})),

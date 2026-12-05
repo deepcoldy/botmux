@@ -1,18 +1,31 @@
-/** Group deletion needs an explicit API success acknowledgement; a gone chat needs an explicit answer. */
+/** Group deletion, gone-chat probing, and bot-owned chat disband permission checks. */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const h = vi.hoisted(() => ({ remove: vi.fn(), get: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ getBotClient: () => ({ im: { v1: { chat: { delete: h.remove } } } }) }));
-vi.mock('../src/im/lark/client.js', () => ({ larkGet: h.get }));
-import { disbandChat, probeChatGone } from '../src/services/groups-store.js';
-beforeEach(() => { h.remove.mockReset(); h.get.mockReset(); });
+
+const removeMock = vi.fn();
+const getMock = vi.fn();
+vi.mock('../src/bot-registry.js', () => ({
+  getBotClient: () => ({ im: { v1: { chat: { delete: (...args: any[]) => removeMock(...args) } } } }),
+}));
+vi.mock('../src/im/lark/client.js', () => ({
+  larkGet: (...args: any[]) => getMock(...args),
+}));
+
+import { botProvablyOwnsChat, disbandChat, probeChatGone, probeChatRetained } from '../src/services/groups-store.js';
+
+beforeEach(() => {
+  removeMock.mockReset();
+  getMock.mockReset();
+});
+
 describe('disbandChat', () => {
   it('deletes only the requested chat', async () => {
-    h.remove.mockResolvedValue({ code: 0 });
+    removeMock.mockResolvedValue({ code: 0 });
     expect(await disbandChat('cli_test', 'oc_test')).toEqual({ ok: true });
-    expect(h.remove).toHaveBeenCalledWith({ path: { chat_id: 'oc_test' } });
+    expect(removeMock).toHaveBeenCalledWith({ path: { chat_id: 'oc_test' } });
   });
+
   it.each([undefined, {}, { code: 230001, msg: 'denied' }])('does not claim success for %j', async result => {
-    h.remove.mockResolvedValue(result);
+    removeMock.mockResolvedValue(result);
     expect((await disbandChat('cli_test', 'oc_test')).ok).toBe(false);
   });
 });
@@ -21,23 +34,27 @@ describe('disbandChat', () => {
 // removed from both still answer chat info with code 0.
 const info = (chatStatus: string) => ({ code: 0, data: { chat_status: chatStatus, bot_count: '0' } });
 const inChat = (isInChat: boolean) => ({ code: 0, data: { is_in_chat: isInChat } });
+
 describe('probeChatGone', () => {
   function answer(chat: unknown, member?: unknown) {
-    h.get.mockImplementation(async (_client: unknown, path: string) => {
+    getMock.mockImplementation(async (_client: unknown, path: string) => {
       const value = path.endsWith('/members/is_in_chat') ? member : chat;
       if (value instanceof Error) throw value;
       return value;
     });
   }
+
   it.each(['dissolved', 'dissolved_save'])('reports a %s chat as disbanded', async status => {
     answer(info(status));
     expect(await probeChatGone('cli_test', 'oc_test')).toBe('disbanded');
   });
+
   it('reports a normal chat without this bot as bot_removed', async () => {
     answer(info('normal'), inChat(false));
     expect(await probeChatGone('cli_test', 'oc_test')).toBe('bot_removed');
-    expect(h.get).toHaveBeenCalledWith(expect.anything(), '/open-apis/im/v1/chats/oc_test/members/is_in_chat');
+    expect(getMock).toHaveBeenCalledWith(expect.anything(), '/open-apis/im/v1/chats/oc_test/members/is_in_chat');
   });
+
   it.each([
     ['a chat the bot is still in', info('normal'), inChat(true)],
     ['a chat info error', { code: 99992356, msg: 'invalid chat' }, inChat(false)],
@@ -48,5 +65,68 @@ describe('probeChatGone', () => {
   ])('never reports gone for %s', async (_label, chat, member) => {
     answer(chat, member);
     expect(await probeChatGone('cli_test', 'oc_test')).toBeUndefined();
+  });
+});
+
+describe('probeChatRetained', () => {
+  function answer(chat: unknown, member?: unknown) {
+    getMock.mockImplementation(async (_client: unknown, path: string) => {
+      const value = path.endsWith('/members/is_in_chat') ? member : chat;
+      if (value instanceof Error) throw value;
+      return value;
+    });
+  }
+
+  it('proves retention only for a normal chat with the bot still present', async () => {
+    answer(info('normal'), inChat(true));
+    expect(await probeChatRetained('cli_test', 'oc_test')).toBe(true);
+  });
+
+  it.each([
+    ['dissolved_save membership remains true', info('dissolved_save'), inChat(true)],
+    ['normal chat without the bot', info('normal'), inChat(false)],
+    ['chat info error', { code: 99992356, msg: 'invalid chat' }, inChat(true)],
+    ['thrown request', new Error('network'), inChat(true)],
+  ])('returns unknown rather than positive retention for %s', async (_label, chat, member) => {
+    answer(chat, member);
+    expect(await probeChatRetained('cli_test', 'oc_test')).toBeUndefined();
+  });
+});
+
+describe('botProvablyOwnsChat', () => {
+  const botOwned = {
+    chat_mode: 'group', chat_status: 'normal', group_message_type: 'chat',
+    bot_count: '1', user_count: '3', agent_count: '0', external: false,
+  };
+  const answer = (data: Record<string, unknown>, code = 0) =>
+    getMock.mockResolvedValue({ code, msg: code ? 'error' : 'success', data });
+
+  it.each([['group', botOwned], ['topic group', { ...botOwned, chat_mode: 'topic', group_message_type: 'thread' }]])(
+    'accepts a %s with no owner and no other bot', async (_shape, data) => {
+      answer(data);
+      expect(await botProvablyOwnsChat('cli_test', 'oc_test')).toBe(true);
+      expect(getMock).toHaveBeenCalledWith(expect.anything(), '/open-apis/im/v1/chats/oc_test', {}, { timeoutMs: expect.any(Number) });
+    });
+
+  it.each([
+    ['a human owner', { ...botOwned, owner_id_type: 'open_id', owner_id: 'ou_owner' }],
+    ['an owner id alone', { ...botOwned, owner_id: 'ou_owner' }],
+    ['an owner id type alone', { ...botOwned, owner_id_type: 'open_id' }],
+    ['a second bot', { ...botOwned, bot_count: '2' }],
+    ['no bot count', { ...botOwned, bot_count: undefined }],
+    ['an agent', { ...botOwned, agent_count: '1' }],
+    ['no agent count', { ...botOwned, agent_count: undefined }],
+    ['a dissolved group', { ...botOwned, chat_status: 'dissolved' }],
+    ['a DM', { ...botOwned, chat_mode: 'p2p' }],
+  ])('refuses %s', async (_shape, data) => {
+    answer(data);
+    expect(await botProvablyOwnsChat('cli_test', 'oc_test')).toBe(false);
+  });
+
+  it('refuses when Feishu answers with an error or not at all', async () => {
+    answer(botOwned, 232011);
+    expect(await botProvablyOwnsChat('cli_test', 'oc_test')).toBe(false);
+    getMock.mockRejectedValue(new Error('timeout of 10000ms exceeded'));
+    expect(await botProvablyOwnsChat('cli_test', 'oc_test')).toBe(false);
   });
 });

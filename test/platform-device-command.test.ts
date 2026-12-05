@@ -96,7 +96,7 @@ describe('botmux device host command', () => {
     }
   });
 
-  it('prints a stable token-free JSON status for Electron and logout is idempotent', async () => {
+  it('prints a stable token-free JSON status for the desktop host and logout is idempotent', async () => {
     const homeDir = tempHome();
     const api: DeviceEnrollmentApi = {
       issuer: 'https://platform.example.test',

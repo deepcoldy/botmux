@@ -185,8 +185,8 @@ export function screenHasUnresolvedPermissionQuestion(screen: string): boolean {
   return false;
 }
 
-/** The real dialog replaces the composer, so its footer is the bottom row;
- * text below the footer means the reply transcript quotes a dialog. The
+/** The real dialog replaces the composer. Its footer ends the viewport,
+ * even when the terminal wraps the final keyboard shortcut onto another row. The
  * keep-alive gate passes `footerAnywhere` because it fails closed on any
  * dialog evidence (see screenHasUnresolvedPermissionQuestion). */
 export function claudeActionPrompt(screen: string, { footerAnywhere = false } = {}): string | undefined {
@@ -202,7 +202,11 @@ export function claudeActionPrompt(screen: string, { footerAnywhere = false } = 
   const tail = lines.slice(questionIndex + 1);
   const footerIndex = tail.findIndex(line => FOOTER_RE.test(line));
   if (footerIndex < 0) return;
-  if (!footerAnywhere && tail.slice(footerIndex + 1).some(Boolean)) return;
+  if (!footerAnywhere && tail.slice(footerIndex + 1).some(Boolean)) {
+    // Accept only consecutive rows that complete Claude's actual footer.
+    // Arbitrary text, a blank separator, or a composer below it marks a quote.
+    if (tail.slice(footerIndex).join(' ').trimEnd() !== 'Esc to cancel · Tab to amend') return;
+  }
   // An unresolved "Do you want" head between the selected question and the
   // footer means a real (wrapped, un-rejoinable) question sits BELOW the
   // selected one — the selected line is dialog body, never the question.

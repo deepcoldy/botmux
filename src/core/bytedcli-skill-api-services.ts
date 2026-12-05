@@ -10,6 +10,14 @@ function summary(value: unknown): void {
   if (!resource(r.flowKind) || JSON.stringify(r).length > 65536) rejectSkillApi();
 }
 export function describeServiceSkillApi(id: string, value: unknown): SkillApiDescriptor | undefined {
+  if (id === 'skill-api.argos.duties.get' || id === 'duty.plan.get') {
+    const r = closedRecord(value, ['name']);
+    if (!boundedText(r.name, 128) || !/^[A-Za-z0-9._-]+$/.test(r.name) || r.name === '.' || r.name.includes('..')) rejectSkillApi();
+    return { id, effect: 'read', realm: 'bytecloud', method: 'GET',
+      url: `https://cloud.bytedance.net/api/v1/duty_ssr/duty/api/open/duty/${encodeURIComponent(r.name)}/`,
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      dutyPlan: { name: r.name, format: id === 'duty.plan.get' ? 'native' : 'results' } };
+  }
   const op = SERVICE_SKILL_OPERATIONS.find(entry => entry.id === id); if (!op) return undefined;
   const base = { id, effect: op.effect, realm: 'bytecloud' as const, headers: { accept: 'application/json', 'content-type': 'application/json' } };
   const api = (origin: string, path: string, method: 'GET' | 'POST', body?: unknown): SkillApiDescriptor => ({ ...base, url: origin + path, method, ...(body === undefined ? {} : { body }) });
@@ -46,10 +54,6 @@ export function describeServiceSkillApi(id: string, value: unknown): SkillApiDes
     }
     const { draftId, ...body } = r;
     return api(origin, `/quest/draft/${draftId}/${action === 'submit' ? 'create' : action}`, 'POST', body);
-  }
-  if (id === 'skill-api.argos.duties.get') {
-    const r = closedRecord(value, ['name']); if (!boundedText(r.name, 128) || !/^[A-Za-z0-9._-]+$/.test(r.name)) rejectSkillApi();
-    return api('https://cloud.bytedance.net', `/api/v1/duty_ssr/duty/api/open/duties?limit=1&page=1&name=${encodeURIComponent(r.name)}`, 'GET');
   }
   if (id === 'skill-api.argos.anomalies.list') {
     const r = closedRecord(value, ['body', 'regionGroup']);

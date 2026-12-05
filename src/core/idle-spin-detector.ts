@@ -8,6 +8,7 @@ import {
   suspendSelectedIdleCandidatesAfterTurnDrain,
 } from './idle-worker-sweeper.js';
 import { observeTraexInstall } from '../services/traex-install-watch.js';
+import { hasPendingPrimarySuspendForBot } from './worker-pool.js';
 import { logger } from '../utils/logger.js';
 
 export interface IdleSpinDetectorDeps {
@@ -50,13 +51,15 @@ export interface IdleSpinDetector {
    * live child process. Layer 2 only drops the per-session CPU requirement; it
    * never widens the CLI scope, so with the default `cliIds: ['traex']` no
    * other CLI's idle session is touched by a host overload.
-   * Returns the number parked, or null when the bot gate stayed busy.
+   * Returns the number parked, or null if the gate or a pending reclaim result was unavailable.
    */
   reclaimHostPressure(config: ResolvedIdleSpinSuspendConfig): Promise<number | null>;
   reset(): void;
   /** Test/diagnostics view: sessionId → consecutive over-threshold samples. */
   streaks(): ReadonlyMap<string, number>;
 }
+
+const HOST_PRESSURE_CONFIRMATION_WAIT_MS = 1_000;
 
 const EMPTY_RESULT: IdleSpinTickResult = {
   candidates: 0,
@@ -160,6 +163,11 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     };
   }
 
+  function readMarkersForTargets(targets: readonly IdleSpinTarget[]): ReadonlyMap<number, CliMarkerInfo> | undefined {
+    // The sampler considers marker attribution only when an attestation is absent.
+    return targets.some(target => !target.attestation) ? readMarkers() : undefined;
+  }
+
   function readMarkers(): ReadonlyMap<number, CliMarkerInfo> | undefined {
     try {
       return deps.readMarkers?.();
@@ -167,6 +175,16 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
       logger.warn(`[idle-spin] marker read failed: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;
     }
+  }
+
+  function recheckChildlessCli(ds: DaemonSession): boolean {
+    const target = targetFor(ds.session.sessionId, ds);
+    // An out-of-band child can appear while the mutation waits or between
+    // candidates without changing the daemon's idle state.
+    const counts = deps.sampler.liveCliChildren([target], target.attestation ? undefined : readMarkers());
+    if (counts.get(target.sessionId) === 0) return true;
+    streaks.delete(target.sessionId);
+    return false;
   }
 
   async function tick(config: ResolvedIdleSpinSuspendConfig): Promise<IdleSpinTickResult> {
@@ -199,7 +217,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     }
 
     const targets = eligible.map(({ sessionId, ds }) => targetFor(sessionId, ds));
-    const markers = readMarkers();
+    const markers = readMarkersForTargets(targets);
 
     const sample = await deps.sampler.sample(targets, markers);
     if (!sample.supported) {
@@ -283,6 +301,11 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
         now: at,
         reason: 'idle_spin',
         maxCandidates: config.maxSuspendsPerSample,
+        recheckBeforeSuspend: ds => {
+          const childless = recheckChildlessCli(ds);
+          if (!childless) busyChildren += 1;
+          return childless;
+        },
         ...(deps.mutationAcquireTimeoutMs !== undefined
           ? { mutationAcquireTimeoutMs: deps.mutationAcquireTimeoutMs }
           : {}),
@@ -330,10 +353,8 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     if (!config.enabled || config.cliIds.length === 0) return new Set();
     const { eligible } = selectEligible(config, now());
     if (eligible.length === 0) return new Set();
-    const counts = deps.sampler.liveCliChildren(
-      eligible.map(({ sessionId, ds }) => targetFor(sessionId, ds)),
-      readMarkers(),
-    );
+    const targets = eligible.map(({ sessionId, ds }) => targetFor(sessionId, ds));
+    const counts = deps.sampler.liveCliChildren(targets, readMarkersForTargets(targets));
     return new Set(eligible
       .map(entry => entry.sessionId)
       .filter(sessionId => counts.get(sessionId) === 0));
@@ -342,7 +363,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
   async function reclaimHostPressure(config: ResolvedIdleSpinSuspendConfig): Promise<number | null> {
     if (deps.shouldAbort?.()) return null;
     const selectIds = hostPressureCandidates(config);
-    if (selectIds.size === 0) return 0;
+    if (selectIds.size === 0) return hasPendingPrimarySuspendForBot(deps.larkAppId) ? null : 0;
     const result = await suspendSelectedIdleCandidatesAfterTurnDrain(
       deps.larkAppId,
       deps.activeSessions,
@@ -352,6 +373,10 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
         now: now(),
         reason: 'host_pressure',
         maxCandidates: config.hostPressure.maxSuspendsPerPass,
+        recheckBeforeSuspend: recheckChildlessCli,
+        primaryConfirmation: {
+          timeoutMs: HOST_PRESSURE_CONFIRMATION_WAIT_MS,
+        },
         ...(deps.mutationAcquireTimeoutMs !== undefined
           ? { mutationAcquireTimeoutMs: deps.mutationAcquireTimeoutMs }
           : {}),
@@ -360,7 +385,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     );
     if (result === null) return null;
     for (const entry of result.suspended) streaks.delete(entry.sessionId);
-    return result.suspended.length;
+    return result.suspended.length === 0 && hasPendingPrimarySuspendForBot(deps.larkAppId) ? null : result.suspended.length;
   }
 
   return {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WorkbenchApi } from './agent-workbench-api.js';
 
 /**
@@ -40,7 +40,7 @@ export interface TerminalViewLink {
   expiresAt: number | null;
 }
 
-export type TerminalViewLinkPhase = 'idle' | 'loading' | 'ready' | 'failed';
+export type TerminalViewLinkPhase = 'idle' | 'loading' | 'ready' | 'suspended' | 'failed';
 
 export interface TerminalViewLinkState {
   /** 当前可用的只读链接。`null` 表示还没拿到——调用方必须停在等待态，
@@ -67,6 +67,7 @@ export function useTerminalViewLink(params: {
   const [link, setLink] = useState<TerminalViewLink | null>(null);
   const [phase, setPhase] = useState<TerminalViewLinkPhase>('idle');
   const [attempt, setAttempt] = useState(0);
+  const lastSession = useRef<string | null>(null);
 
   useEffect(() => {
     if (!enabled) return undefined;
@@ -75,25 +76,31 @@ export function useTerminalViewLink(params: {
     // 换会话才清掉手上的链接；同一会话的到期前换链（下面那个 effect 触发的重取）让旧
     // 链接一直顶到新链接就位，避免闪一下「正在获取…」空态。
     setLink(previous => (previous?.sessionId === sessionId ? previous : null));
-    setPhase('loading');
+    const refreshing = lastSession.current === sessionId;
+    lastSession.current = sessionId;
+    setPhase(previous => refreshing && previous === 'suspended' ? previous : 'loading');
     void api.getTerminalViewLink(sessionId, controller.signal)
       .then(fresh => {
-        // Every failure — abort included — comes back as null rather than a
-        // rejection, so this still runs after cleanup. Never schedule past it.
+        // The API resolves aborted requests as well. Never schedule past cleanup.
         if (controller.signal.aborted) return;
-        if (fresh) {
+        if (fresh && 'suspended' in fresh) {
+          // The old worker boot no longer exists, including during early renewal.
+          setLink(null);
+          setPhase('suspended');
+        } else if (fresh) {
           setLink({ sessionId, url: fresh.url, expiresAt: fresh.expiresAt });
           setPhase('ready');
           return;
+        } else {
+          setPhase('failed');
+          // 手上的旧链接没过期就先继续用它顶着（后台重试换新）；已过期的链接 worker 端
+          // 已经关了 WS，留着只会是假活着的黑屏，撤下换诚实的失败态。
+          setLink(previous => (
+            previous?.sessionId === sessionId && previous.expiresAt !== null && previous.expiresAt <= Date.now()
+              ? null
+              : previous
+          ));
         }
-        setPhase('failed');
-        // 手上的旧链接没过期就先继续用它顶着（后台重试换新）；已过期的链接 worker 端
-        // 已经关了 WS，留着只会是假活着的黑屏，撤下换诚实的失败态。
-        setLink(previous => (
-          previous?.sessionId === sessionId && previous.expiresAt !== null && previous.expiresAt <= Date.now()
-            ? null
-            : previous
-        ));
         // A missing link usually means the login lapsed or the worker has not
         // registered its terminal yet; both recover without the viewer acting.
         retry = setTimeout(() => setAttempt(value => value + 1), 8_000);

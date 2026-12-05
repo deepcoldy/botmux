@@ -298,6 +298,9 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
         throw new Error('durable coordination provider was terminated');
       }
       this.providerName = response.provider;
+      this.readStoreTime = response.capabilities?.includes('readStoreTime')
+        ? async () => await this.call('readStoreTime', null) as number
+        : undefined;
       this.readSessionLease = response.capabilities?.includes('readSessionLease')
         ? async sessionKey => {
             const result = await this.call('readSessionLease', sessionKey);
@@ -509,6 +512,8 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
     this.child = undefined;
     child?.kill('SIGTERM');
   }
+
+  readStoreTime?: () => Promise<number>;
 
   readSessionLease?: (sessionKey: string) => Promise<SessionLease | undefined>;
 
