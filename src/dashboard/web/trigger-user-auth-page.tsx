@@ -153,9 +153,9 @@ export function TriggerUserAuthPage() {
         {['all', 'authorized', 'needs-login', 'unknown', 'revoked'].map(state => <option key={state} value={state}>{tr(state === 'all' ? 'authUsers.all' : `authUsers.state.${state}`)}</option>)}
       </select></label>
     </div>
-    <div className="auth-users-scope"><p>{tr(roster?.coverage === 'platform-authorizations' ? 'authUsers.platformScope' : 'authUsers.scope')}</p><p>{tr(roster?.coverage === 'platform-authorizations' ? 'authUsers.platformBasis' : 'authUsers.basis')}</p>
-      {roster?.platformCredentialsUrl ? <a href={roster.platformCredentialsUrl} target="_blank" rel="noreferrer">{tr('authUsers.platform')}</a> : null}
-    </div>
+    {roster ? <div className="auth-users-scope"><p>{tr(roster.coverage === 'platform-authorizations' ? 'authUsers.platformScope' : 'authUsers.scope')}</p><p>{tr(roster.coverage === 'platform-authorizations' ? 'authUsers.platformBasis' : 'authUsers.basis')}</p>
+      {roster.platformCredentialsUrl ? <a href={roster.platformCredentialsUrl} target="_blank" rel="noreferrer">{tr('authUsers.platform')}</a> : null}
+    </div> : null}
     {notice ? <p role="status" className={`auth-users-notice is-${notice.kind}`} data-auth-notice={notice.kind}>{notice.text}</p> : null}
     {error ? <p role="alert" data-auth-load-error={error} className="auth-users-notice is-error">{tr(errorText[error] || 'authUsers.loadFailed')}</p> : null}
     {roster ? <>
