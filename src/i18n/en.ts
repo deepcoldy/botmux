@@ -2109,6 +2109,7 @@ export const messages: Record<string, string> = {
   'card.action.compact_no_worker': '⚠️ CLI is not running; cannot compact',
   'card.action.compact_busy': '⚠️ The session is still processing work; compact after it becomes idle',
   'card.action.compact_failed': '⚠️ Compaction was not submitted; check the session status and retry',
+  'card.action.compact_stop_cancel_failed': '⚠️ Could not confirm the compact turn was cancelled; check the current turn status and retry.',
   'card.action.command_button_sent': 'Sent {command}',
   'card.advisor.on': '🧠 Advisor on: {name}',
   'card.advisor.result': '🧠 Advisor: {text}',

@@ -2107,6 +2107,7 @@ export const messages: Record<string, string> = {
   'card.action.compact_no_worker': '⚠️ CLI 未运行，无法压缩',
   'card.action.compact_busy': '⚠️ 会话仍在处理任务，请等待空闲后再压缩',
   'card.action.compact_failed': '⚠️ 未能提交压缩，请检查会话状态后重试',
+  'card.action.compact_stop_cancel_failed': '⚠️ 未能确认压缩回合已取消，请查看当前轮状态后重试',
   'card.action.command_button_sent': '已发送 {command}',
   'card.advisor.on': '🧠 Advisor 已开启：{name}',
   'card.advisor.result': '🧠 Advisor：{text}',

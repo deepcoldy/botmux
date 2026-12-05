@@ -100,6 +100,7 @@ vi.mock('../src/core/worker-pool.js', async () => {
   updateCodexCliEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   codexAppStopCardTarget: vi.fn(() => undefined),
   interruptCodexAppTurn: (...args: any[]) => interruptCodexAppTurnMock(...(args as [])),
+  cancelQueuedWorkerTurn: vi.fn(async () => 'queued_removed'),
   forkWorker: vi.fn(),
   sendWorkerInput: vi.fn(),
   sendWorkerSessionInput: (...args: any[]) => sendWorkerSessionInputMock(...args),
@@ -123,6 +124,7 @@ vi.mock('../src/core/worker-pool.js', async () => {
   deliverEphemeralOrReply: vi.fn(),
   CARD_POSTING_SENTINEL: '__posting__',
   requestSessionRestart: vi.fn(),
+  isSessionRestartInFlight: vi.fn(() => false),
   isSessionTransferring: (...args: any[]) => isSessionTransferringMock(...args),
   sessionAcceptsDirectCommand: (...args: any[]) => sessionAcceptsDirectCommandMock(...args),
   liveSessionAtTurnBoundary: (...args: any[]) => liveSessionAtTurnBoundaryMock(...args),
@@ -190,7 +192,7 @@ import { sessionKey, sessionAnchorId, type DaemonSession } from '../src/core/typ
 import type { Session } from '../src/types.js';
 import { sensitiveCardActionMeta } from '../src/im/lark/card-action-routes.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
-import { codexAppStopCardTarget } from '../src/core/worker-pool.js';
+import { codexAppStopCardTarget, forkWorker, cancelQueuedWorkerTurn } from '../src/core/worker-pool.js';
 
 const LARK_APP_ID = 'cli_app_1';
 const OWNER = 'ou_owner_user';
@@ -254,6 +256,8 @@ function depsWith(ds: DaemonSession | undefined, deliver?: any) {
 }
 
 beforeEach(() => {
+  vi.mocked(forkWorker).mockReset();
+  vi.mocked(cancelQueuedWorkerTurn).mockReset().mockResolvedValue('queued_removed');
   sendWorkerSessionInputMock.mockReset();
   isSessionTransferringMock.mockReset();
   isSessionTransferringMock.mockReturnValue(false);
@@ -270,6 +274,37 @@ beforeEach(() => {
 // ─── stop_turn ────────────────────────────────────────────────────────────
 
 describe('stop_turn card action', () => {
+  it('cancels the exact unsubmitted compact turn before sending Ctrl+C', async () => {
+    const ds = makeDs({ currentTurnTitle: '/compact', currentTurnId: 'compact-turn' });
+    const result = await handleCardAction(actionData('stop_turn'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(cancelQueuedWorkerTurn).toHaveBeenCalledWith(ds, 'compact-turn', 1_000);
+    expect(sendWorkerSessionInputMock).toHaveBeenCalledWith(ds, { type: 'term_action', key: 'ctrlc' });
+    expect(vi.mocked(cancelQueuedWorkerTurn).mock.invocationCallOrder[0]).toBeLessThan(sendWorkerSessionInputMock.mock.invocationCallOrder[0]);
+  });
+
+  it('does not interrupt a newer turn that starts while compact cancellation is acknowledged', async () => {
+    const ds = makeDs({ currentTurnTitle: '/compact', currentTurnId: 'compact-turn' });
+    vi.mocked(cancelQueuedWorkerTurn).mockImplementationOnce(async () => {
+      ds.currentTurnId = 'newer-turn';
+      return 'queued_removed';
+    });
+    const result = await handleCardAction(actionData('stop_turn'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+  });
+
+  it('reports an unconfirmed compact cancellation instead of claiming Stop succeeded', async () => {
+    const ds = makeDs({ currentTurnTitle: '/compact', currentTurnId: 'compact-turn' });
+    vi.mocked(cancelQueuedWorkerTurn).mockResolvedValueOnce('timeout');
+    const result = await handleCardAction(actionData('stop_turn'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    // This cancel path is shared by every raw-passthrough CLI; the failure
+    // wording must not name Codex (the reused codex-app delivery key did).
+    expect(result.toast.content).not.toContain('Codex');
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+  });
+
   it.each(['stop_turn', 'term_action'])('refuses %s while a native Antigravity fork is pending', async action => {
     const ds = makeDs({ sessionOverrides: { cliId: 'antigravity', pendingForkSession: true } });
     const result = await handleCardAction(actionData(action), depsWith(ds), LARK_APP_ID);
@@ -392,6 +427,110 @@ describe('stop_turn card action', () => {
 // ─── compact_session ──────────────────────────────────────────────────────
 
 describe('compact_session card action', () => {
+  it.each(['traex', 'claude-code', 'codex'] as const)('wakes a deliberately parked %s with native history before delivering compact', async cliId => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId, backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    const { forkWorker } = await import('../src/core/worker-pool.js');
+    vi.mocked(forkWorker).mockImplementationOnce((target) => {
+      expect(target).toBe(ds);
+      ds.worker = { killed: false } as any;
+      return true;
+    });
+    const deliver = vi.fn((target: DaemonSession, command: string) => {
+      expect(target.worker).not.toBeNull();
+      expect(command).toBe('/compact');
+      return true;
+    });
+    const result = await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a parked session when its wake is refused and never submits compact', async () => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    const { forkWorker } = await import('../src/core/worker-pool.js');
+    vi.mocked(forkWorker).mockImplementationOnce(target => {
+      target.session.suspendedColdResume = undefined;
+      return false;
+    });
+    const deliver = vi.fn();
+    const result = await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(ds.session.suspendedColdResume).toBe(true);
+    expect(ds.session.cliSessionId).toBe('native-history');
+  });
+
+  it('restores the parked history after a synchronous spawn failure so the next click can retry', async () => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    vi.mocked(forkWorker).mockImplementationOnce(target => {
+      target.session.suspendedColdResume = undefined;
+      throw new Error('spawn unavailable');
+    });
+    const deliver = vi.fn(() => true);
+    const deps = depsWith(ds, deliver);
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('warning');
+    expect(ds.session.suspendedColdResume).toBe(true);
+    expect(deliver).not.toHaveBeenCalled();
+    vi.mocked(forkWorker).mockImplementationOnce(target => {
+      target.worker = { killed: false } as any;
+      return true;
+    });
+    expect((await handleCardAction(actionData('compact_session'), deps, LARK_APP_ID)).toast.type).toBe('success');
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not restore the parked marker if a human closes the session during a failed wake', async () => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    vi.mocked(forkWorker).mockImplementationOnce(target => {
+      target.session.suspendedColdResume = undefined;
+      target.session.status = 'closed';
+      throw new Error('wake cancelled');
+    });
+    const deliver = vi.fn();
+    expect((await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID)).toast.type).toBe('warning');
+    expect(ds.session.status).toBe('closed');
+    expect(ds.session.suspendedColdResume).toBeUndefined();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { backendType: 'mojo' },
+    { adoptedFrom: 'observed-pane' },
+    { cliSessionId: undefined },
+    { suspendedColdResume: false },
+    { queuedActivationPending: true },
+  ] as const)('does not wake a parked session across an unsupported or owned boundary: %j', async sessionOverrides => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+      ...sessionOverrides,
+    } as any });
+    const { forkWorker } = await import('../src/core/worker-pool.js');
+    const deliver = vi.fn();
+    const result = await handleCardAction(actionData('compact_session'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(forkWorker).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('does not wake a parked session when compact delivery is unavailable', async () => {
+    const ds = makeDs({ worker: null, sessionOverrides: {
+      cliId: 'traex', backendType: 'tmux', suspendedColdResume: true, cliSessionId: 'native-history',
+    } });
+    const { forkWorker } = await import('../src/core/worker-pool.js');
+    const result = await handleCardAction(actionData('compact_session'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(forkWorker).not.toHaveBeenCalled();
+  });
+
   it('keeps the MiniMax click fence when bookkeeping throws after the delivery receipt', async () => {
     const ds = makeDs({ cliReady: true, sessionOverrides: { cliId: 'minimax' } });
     const deliver = vi.fn((_ds: DaemonSession, _cmd: string, opts: { onDelivered(): void }) => {
