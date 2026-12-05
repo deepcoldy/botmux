@@ -93,7 +93,12 @@ describe('TmuxBackend.parkDiagnosticSession', () => {
       });
 
       expect(parked).toBe(true);
-      expect(createTmuxBootGate).toHaveBeenCalledWith(undefined, { env: process.env, cwd: '/tmp' });
+      // Assert only the primitive cwd and the env reference. A whole-object
+      // toHaveBeenCalledWith(..., { env: process.env }) diff expands the full
+      // process.env on failure and can leak credential values into CI logs.
+      const gateOptions = vi.mocked(createTmuxBootGate).mock.calls[0]?.[1];
+      expect(gateOptions?.cwd).toBe('/tmp');
+      expect(gateOptions?.env === process.env).toBe(true);
       const args = tmuxNewSessionArgs();
       const cIdx = scriptIndex(args);
       const script = args[cIdx + 1] ?? '';
