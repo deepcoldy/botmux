@@ -523,6 +523,13 @@ export interface DashboardGlobalConfig {
   /** When true, terminal buttons on Feishu cards use Feishu's sidebar web_url
    *  wrapper. Default false opens the terminal URL directly. */
   openTerminalInFeishu?: boolean;
+  /** Default-off machine-wide switch for embedding session task & sub-session
+   *  progress summaries directly inside Streaming Cards and Unified Reply Cards.
+   *  Individual bots may override via BotConfig.taskProgressInCard (true/false). */
+  taskProgressInCard?: boolean;
+  /** Minimum step count (2..10, default 3) before task progress is automatically
+   *  embedded in a card when no child topics/subagents exist. */
+  taskProgressMinSteps?: number;
   /** Opt in to native "Open <CLI>" buttons on supported desktop hosts.
    *  Default false. When enabled, localCliOpenMode defaults to 'attach' so a
    *  botmux-managed persistent backend enters the same underlying CLI and
@@ -806,6 +813,12 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   const out: DashboardGlobalConfig = {};
   if (typeof d.publicReadOnly === 'boolean') out.publicReadOnly = d.publicReadOnly;
   if (typeof d.openTerminalInFeishu === 'boolean') out.openTerminalInFeishu = d.openTerminalInFeishu;
+  if (typeof d.taskProgressInCard === 'boolean') out.taskProgressInCard = d.taskProgressInCard;
+  if (typeof d.taskProgressMinSteps === 'number'
+    && Number.isFinite(d.taskProgressMinSteps)
+    && d.taskProgressMinSteps >= 2 && d.taskProgressMinSteps <= 10) {
+    out.taskProgressMinSteps = Math.round(d.taskProgressMinSteps);
+  }
   if (typeof d.enableLocalCliOpen === 'boolean') out.enableLocalCliOpen = d.enableLocalCliOpen;
   const localCliOpenMode = readLocalCliOpenMode(d.localCliOpenMode);
   if (localCliOpenMode) out.localCliOpenMode = localCliOpenMode;

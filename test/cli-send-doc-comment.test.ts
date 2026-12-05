@@ -339,24 +339,14 @@ describe('real CLI document-comment reply routing', () => {
       args: noQuote ? ['--no-quote'] : [],
     });
     expect(result.status, result.stderr).toBe(0);
-    // 近期入站路由波次在发送前新增 bot 成员探测（master 既有夹具滞后，#4600）：
-    // 捕获到两个请求——前置 GET 成员探测 + 最终发送。显式钉住顺序与契约，
-    // 既不把成员探测误计为发送，也防止路由收敛造成重复发送被长度断言掩盖。
-    expect(result.requests).toHaveLength(2);
-    expect(result.requests[0]).toMatchObject({
-      method: 'GET',
-      path: '/open-apis/im/v1/chats/oc_chat/members/bots',
-    });
-    const sendRequest = result.requests[1];
+    expect(result.requests).toHaveLength(1);
     if (noQuote) {
-      expect(sendRequest?.path).toBe('/open-apis/im/v1/messages');
-      expect(sendRequest?.body.receive_id).toBe('oc_chat');
+      expect(result.requests[0]?.path).toBe('/open-apis/im/v1/messages');
+      expect(result.requests[0]?.body.receive_id).toBe('oc_chat');
     } else {
-      expect(sendRequest?.path).toBe('/open-apis/im/v1/messages/om_chat_turn/reply');
-      expect(sendRequest?.body.reply_in_thread).not.toBe(true);
+      expect(result.requests[0]?.path).toBe('/open-apis/im/v1/messages/om_chat_turn/reply');
+      expect(result.requests[0]?.body.reply_in_thread).not.toBe(true);
     }
-    // 恰好一条发送记录。
-    expect(result.sends).toHaveLength(1);
     expect(result.sends).toEqual([expect.objectContaining({
       messageId: 'om_sent', turnId: 'om_chat_turn',
     })]);

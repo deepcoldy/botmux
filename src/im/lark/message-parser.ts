@@ -14,6 +14,7 @@ import { hasBotmuxCallbackMarker } from './callback-button-marker.js';
 import { isWorkflowSidebarEntryUrl } from '../../core/workflow-sidebar-link.js';
 import { NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
+import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-references.js';
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
@@ -2486,6 +2487,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // The「本轮回顾」panel restates the turn for a person who stepped away; a
   // bot reading the card gets the reply itself, not a summary of it.
   if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return;
+  if (isTaskProgressElementId(el.element_id)) return;
 
   // Promoted H1/H2 heading widgets: Lark strips `text_size` when a message is
   // read back, so the ATX prefix is rebuilt from the element id (the only
