@@ -201,6 +201,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       sessionId,
       resume,
       resumeSessionId,
+      onResumeTarget,
       forkSession,
       workingDir,
       model,
@@ -241,6 +242,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
           // `--session-id <botmux-uuid>` (below), so the botmux id IS the
           // grok session id.
           args.push('--resume', sid);
+          onResumeTarget?.(sid);
         }
         // No --continue fallback (#927): it would resume the globally most
         // recent grok session, which is shared across every botmux session of

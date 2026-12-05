@@ -1185,10 +1185,12 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl }) {
       const args: string[] = [];
       if (resume) {
-        args.push('--resume', resumeSessionId ?? sessionId);
+        const target = resumeSessionId ?? sessionId;
+        args.push('--resume', target);
+        onResumeTarget?.(target);
         // Session fork: resume the source transcript but write forward into a
         // fresh CLI-minted session id, leaving the source untouched. Claude's
         // interactive `/fork` refuses when the session was launched with
