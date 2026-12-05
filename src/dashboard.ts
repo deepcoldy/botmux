@@ -130,7 +130,7 @@ import {
   WORKFLOW_DAEMON_IPC_ROUTE_PREFIX,
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
-import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
+import { dispatchTriggerRequest, handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
 import {
   apiTokenAuthSessionId,
   handleDashboardApiTokensRoute,
@@ -475,6 +475,13 @@ import {
   resolveReplicaIdFromEnv,
 } from './services/durable-replica-pool.js';
 import { startDurableHostReplicaHeartbeat } from './services/durable-replica-pool-runtime.js';
+import {
+  createDurablePeerEndpointRegistry,
+  resolvePeerForwardEnvConfig,
+  startDurablePeerEndpointHeartbeat,
+} from './services/durable-peer-endpoint.js';
+import { createPeerTriggerForwardHandler } from './services/durable-peer-forward.js';
+import { createTriggerPeerRouter } from './dashboard/trigger-peer-routing.js';
 import {
   createDurableDashboardSessionSync,
   type DurableDashboardSessionSync,
@@ -1095,12 +1102,84 @@ const hostReplicaHeartbeat = dashboardCoordinationRuntime?.mode === 'primary' &&
       onWarn: message => logger.warn(`[replica-pool] ${message}`),
     })
   : undefined;
+const peerForwardConfig = resolvePeerForwardEnvConfig(process.env);
+if (dashboardCoordinationRuntime?.mode === 'primary') {
+  for (const warning of peerForwardConfig.warnings) {
+    logger.warn(`[peer-forward] ${warning}`);
+  }
+}
+const peerEndpointRegistry = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurablePeerEndpointRegistry({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `peer-endpoint-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      ttlMs: replicaPoolConfig.ttlMs,
+    })
+  : undefined;
+const peerEndpointHeartbeat = dashboardCoordinationRuntime?.mode === 'primary'
+  && peerForwardConfig.enabled
+  && peerForwardConfig.host
+  && peerForwardConfig.port !== undefined
+  ? startDurablePeerEndpointHeartbeat({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `peer-endpoint-heartbeat:${replicaPoolConfig.replicaId}:${process.pid}`,
+      replicaId: replicaPoolConfig.replicaId,
+      host: peerForwardConfig.host,
+      port: peerForwardConfig.port,
+      heartbeatMs: replicaPoolConfig.heartbeatMs,
+      ttlMs: replicaPoolConfig.ttlMs,
+      onWarn: message => logger.warn(`[peer-forward] ${message}`),
+    })
+  : undefined;
+if (dashboardCoordinationRuntime?.mode === 'primary' && peerForwardConfig.enabled && !peerEndpointHeartbeat) {
+  logger.warn('[peer-forward] BOTMUX_PEER_FORWARD_SECRET is set, but peer endpoint host/port '
+    + '(BOTMUX_PEER_FORWARD_HOST or BOTMUX_TERMINAL_ROUTE_HOST + port) is missing or invalid; '
+    + 'this replica can forward outbound triggers but cannot be discovered as a peer target');
+}
 const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
   ? createDurableTerminalRouteRegistry({
       store: dashboardCoordinationRuntime.store,
       ownerId: `terminal-route-dashboard:${terminalRouteInstanceId}:${process.pid}`,
     })
   : undefined;
+const triggerPeerRouter = dashboardCoordinationRuntime?.mode === 'primary'
+  && peerForwardConfig.enabled
+  && peerForwardConfig.secret
+  && peerEndpointRegistry
+  && replicaPoolRegistry
+  ? createTriggerPeerRouter({
+      localReplicaId: replicaPoolConfig.replicaId,
+      secret: peerForwardConfig.secret,
+      peerEndpoints: peerEndpointRegistry,
+      replicaPool: replicaPoolRegistry,
+      ...(terminalRouteRegistry ? { terminalRoute: terminalRouteRegistry } : {}),
+      isShuttingDown: () => dashboardShuttingDown,
+      hasLocalBot: larkAppId => registry.getByAppId(larkAppId) !== undefined,
+      hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
+      dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
+        dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+      onWarn: message => logger.warn(`[peer-forward] ${message}`),
+    })
+  : undefined;
+const peerTriggerForwardHandler = createPeerTriggerForwardHandler({
+  enabled: Boolean(dashboardCoordinationRuntime?.mode === 'primary' && peerForwardConfig.enabled && peerForwardConfig.secret),
+  ...(peerForwardConfig.secret ? { secret: peerForwardConfig.secret } : {}),
+  localReplicaId: replicaPoolConfig.replicaId,
+  isShuttingDown: () => dashboardShuttingDown,
+  isDraining: () => triggerPeerRouter ? triggerPeerRouter.isLocalDraining() : false,
+  hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
+  dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
+    dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+  queryLocalTriggerResult: async ({ sessionId, botId, triggerId }) => {
+    const owner = aggregator.ownerOf(sessionId) ?? botId;
+    if (!owner) {
+      return { status: 404, bodyText: JSON.stringify({ ok: false, error: 'unknown_session' }) };
+    }
+    const suffix = triggerId ? `?triggerId=${encodeURIComponent(triggerId)}` : '';
+    const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, { method: 'GET' });
+    return { status: upstream.status, bodyText: await upstream.text() };
+  },
+  onWarn: message => logger.warn(`[peer-forward] ${message}`),
+});
 const auxiliaryGcRuntime = dashboardCoordinationRuntime?.mode === 'primary'
   ? startDurableAuxiliaryGcRuntime({
       store: dashboardCoordinationRuntime.store,
@@ -4789,6 +4868,13 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // Internal signed single-hop peer trigger forwarding (`POST /__peer/trigger`).
+    // Mounted before browser cookie/CSRF gates; fail-closed (404) unless
+    // primary coordination and BOTMUX_PEER_FORWARD_SECRET are configured.
+    if (await peerTriggerForwardHandler.handle(req, res, url)) {
+      return;
+    }
+
     // OAuth 回调接收页（/oauth/callback）— 也在 cookie/token gate 之前：飞书
     // authorize 跳回来的浏览器请求不带 dashboard token（redirect_uri 固定），
     // 挡在门外用户就只能回到人肉贴 URL 的旧流程。安全面：URL 里只有一次性
@@ -5541,7 +5627,10 @@ const server = createServer(async (req, res) => {
       jsonRes,
       onWarn: message => logger.warn(`[replica-pool] ${message}`),
     })) {
-      if (req.method === 'POST') replicaReadinessProbe.invalidate();
+      if (req.method === 'POST') {
+        replicaReadinessProbe.invalidate();
+        triggerPeerRouter?.invalidate();
+      }
       return;
     }
 
@@ -6971,7 +7060,12 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/trigger') {
-      return handleDashboardTriggerApi(req, res, { proxyToDaemon }, allowOwnerActor);
+      return handleDashboardTriggerApi(
+        req,
+        res,
+        { proxyToDaemon, ...(triggerPeerRouter ? { peerRouter: triggerPeerRouter } : {}) },
+        allowOwnerActor,
+      );
     }
 
     // CLI 下拉选项 (id=选择键 + 展示名), 单一事实源在 cli-selection.CLI_SELECT_OPTIONS,
@@ -7753,7 +7847,37 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/trigger-result$/))) {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
-      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      if (!owner) {
+        if (triggerPeerRouter) {
+          const abortController = new AbortController();
+          const onAborted = () => abortController.abort(new Error('client_aborted'));
+          const onResClose = () => { if (!res.writableEnded) abortController.abort(new Error('client_closed')); };
+          req.on('aborted', onAborted);
+          res.on('close', onResClose);
+          try {
+            const triggerId = url.searchParams.get('triggerId') ?? undefined;
+            const remote = await triggerPeerRouter.queryTriggerResult({
+              sessionId: sid,
+              ...(triggerId ? { triggerId } : {}),
+              signal: abortController.signal,
+            });
+            if (res.writableEnded || res.headersSent || res.destroyed) return;
+            if (remote) {
+              res.writeHead(remote.status, {
+                'content-type': 'application/json',
+                'x-botmux-peer-forwarded': '1',
+                ...(remote.executedReplicaId ? { 'x-botmux-executed-replica': remote.executedReplicaId } : {}),
+              });
+              res.end(remote.bodyText);
+              return;
+            }
+          } finally {
+            req.off('aborted', onAborted);
+            res.off('close', onResClose);
+          }
+        }
+        return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      }
       const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/trigger-result${url.search ?? ''}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
@@ -9835,6 +9959,7 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 async function shutdown(): Promise<void> {
   dashboardShuttingDown = true;
   replicaReadinessProbe.invalidate();
+  triggerPeerRouter?.invalidate();
   durableDashboardSessionSync?.stop();
   await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
@@ -9845,7 +9970,10 @@ async function shutdown(): Promise<void> {
   resourceMonitor.stop();
   platformTunnel?.stop();
   hostTerminalManager.shutdown();
-  await hostReplicaHeartbeat?.stop(1_500);
+  await Promise.all([
+    hostReplicaHeartbeat?.stop(1_500),
+    peerEndpointHeartbeat?.stop(1_500),
+  ]);
   await closeFeedbackStorage(config.session.dataDir);
   setDurableConfigCoordinator(undefined);
   if (oauthCallbackServer.listening) oauthCallbackServer.close();
