@@ -89,6 +89,12 @@ export function buildDispatchHandoffRequest(input: {
   }
   if (parsed.value.help || parsed.value.apply || parsed.value.continueBinding !== undefined
     || parsed.value.into !== dispatchRoot || parsed.value.standby
+    // #4615's shared-thread mode is mutually exclusive with --into: cmdDispatch
+    // rejects `sharedThread + into` (invalid_shared_dispatch_options). A handoff
+    // replays an --into dispatch inside the binding owner, so the canonical
+    // boundary must refuse the combination instead of injecting a turn whose
+    // replay fails.
+    || parsed.value.sharedThread !== undefined
     // cmdDispatch's non-relay gate requires managed --bot-app targets. `reply`
     // is new-topic-only and can never be replayed into an existing root.
     || !['publish', 'publish-and-relay'].includes(parsed.value.resultDelivery ?? '')
