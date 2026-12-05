@@ -27,14 +27,17 @@
  *   delete process.env.http_proxy at run  → still proxied (startup snapshot)
  *   setting  process.env.http_proxy later → still direct  (same reason)
  *
- * `node:http` ignores proxy environment variables entirely, in both Node and Bun,
- * which is the only reliable way to guarantee a loopback dial stays loopback.
+ * Use a dedicated direct HTTP agent. Recent Node versions can configure the
+ * global agent from proxy environment variables at startup.
  * Related precedent: `platform/platform-http.ts` (deliberately avoids undici) and
  * `core/release-download.ts` (the reverse case — it WANTS the proxy).
  */
 
 import { Buffer } from 'node:buffer';
+import { Agent } from 'node:http';
 import { requestLiteralLoopback, type LiteralLoopbackHost } from './loopback-target.js';
+
+const directLoopbackAgent = new Agent({ keepAlive: true, timeout: 5000 });
 
 /** The subset of RequestInit our loopback callers use. */
 export interface LoopbackFetchInit {
@@ -200,9 +203,9 @@ export function loopbackFetch(
         // than handing over the URL, so nothing can re-target the request.
         { host, port },
         {
+          agent: directLoopbackAgent,
           path: `${target.pathname}${target.search}`,
           method,
-          headers,
         },
         res => {
           const status = res.statusCode ?? 0;
@@ -298,7 +301,14 @@ export function loopbackFetch(
         detachAbort = () => {};
       };
     }
-    if (body) req.end(body); else req.end();
+    // Node's HTTP agent may log constructor options in diagnostic mode.
+    // IPC authentication and webhook proofs belong only on the wire.
+    try {
+      for (const [name, value] of Object.entries(headers)) req.setHeader(name, value);
+      if (body) req.end(body); else req.end();
+    } catch (error) {
+      req.destroy(error as Error);
+    }
   });
 }
 

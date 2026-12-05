@@ -377,7 +377,7 @@ export async function executeWithLarkGate<T>(
   larkAppId: string,
   op: string,
   fn: () => Promise<T>,
-  options?: { signal?: AbortSignal; retryMaxAttempts?: number },
+  options?: { signal?: AbortSignal; retryMaxAttempts?: number; singleAttempt?: boolean },
 ): Promise<T> {
   const cfg = resolveLarkGateConfig();
   const signal = options?.signal;
@@ -417,7 +417,7 @@ export async function executeWithLarkGate<T>(
       return result;
     } catch (err) {
       const retryable = isRetryableLarkError(err);
-      if (retryable && attempt < retryMaxAttempts) {
+      if (retryable && !options?.singleAttempt && attempt < retryMaxAttempts) {
         priorAttemptErrors.push(err);
         const backoffMs = computeBackoffMs(cfg, attempt, err);
         attempt += 1;

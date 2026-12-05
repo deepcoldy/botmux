@@ -60,7 +60,10 @@ export type ObserveProbeStatus =
   | 'unauthorized'
   | 'unreachable'
   | 'not_found'
-  | 'daemon_offline';
+  | 'daemon_offline'
+  /** 指定的 Bot 不在本机 bots.json 里（多半在 federation 的另一台机器上）。
+   *  本机观察不到它，不代表它离线。 */
+  | 'not_hosted_here';
 
 export interface ObserveProbe {
   status: ObserveProbeStatus;
@@ -169,6 +172,8 @@ export interface ObserveSession {
   /** Present only when requested (`--include-task`) and the daemon answered
    *  with a known runtime status. */
   task?: ObserveTask;
+  /** Opt-in only; never included in the raw session row or a bulk listing. */
+  terminalTail?: { status: 'ok'; lines: string[] } | { status: 'unavailable' };
   rawStatus?: string;
   raw?: unknown;
 }

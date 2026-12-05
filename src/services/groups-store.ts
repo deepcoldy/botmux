@@ -10,6 +10,7 @@
  * proxy selection happens at the route layer.
  */
 import { getBot, getBotClient, getOwnerOpenId } from '../bot-registry.js';
+import { withLarkCallTimeout } from '../im/lark/lark-get.js';
 import { larkGet, listChatBotMembers, getLarkErrorCode } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
 
@@ -456,6 +457,23 @@ export async function deleteChat(
   }
 }
 
+/**
+ * Fresh bot member count (`bot_count` of chat.get); undefined when the lookup
+ * fails or the field is missing. Used to read back invites: Feishu can answer a
+ * member-add with code 0 and no invalid ids while nobody actually joined.
+ */
+export async function getChatBotCount(larkAppId: string, chatId: string): Promise<number | undefined> {
+  const client = getBotClient(larkAppId);
+  try {
+    const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+    if (res.code !== 0 && res.code !== undefined) return undefined;
+    const n = Number(res.data?.bot_count);
+    return Number.isInteger(n) && n >= 0 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Fresh (uncached) chat name; undefined when the lookup fails. */
 export async function getChatName(larkAppId: string, chatId: string): Promise<string | undefined> {
   const client = getBotClient(larkAppId);
@@ -551,6 +569,24 @@ export async function getChatShareLink(
     return { ok: true, shareLink };
   } catch (e: any) {
     return { ok: false, error: e?.message ?? String(e) };
+  }
+}
+
+/**
+ * Positive proof that a chat still exists in `normal` state and the bot remains
+ * a member. Unlike botInChat, this never treats a dissolved_save membership as
+ * evidence that deletion failed or that session creation may safely resume.
+ */
+export async function probeChatRetained(larkAppId: string, chatId: string): Promise<true | undefined> {
+  const client = getBotClient(larkAppId);
+  const path = `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`;
+  try {
+    const info: any = await larkGet(client, path);
+    if (info.code !== 0 || info.data?.chat_status !== 'normal') return undefined;
+    const member: any = await larkGet(client, `${path}/members/is_in_chat`);
+    return member.code === 0 && member.data?.is_in_chat === true ? true : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -777,10 +813,11 @@ function pickNonEmptyDisplayName(candidates: readonly unknown[], fallback: strin
   return fallback;
 }
 
-export async function listChatMemberDisplays(larkAppId: string, chatId: string): Promise<ChatMemberDisplay[]> {
+export async function listChatMemberDisplays(larkAppId: string, chatId: string, pageTimeoutMs?: number): Promise<ChatMemberDisplay[]> {
   const client = getBotClient(larkAppId);
   const out: ChatMemberDisplay[] = [];
   const seen = new Map<string, number>();
+  const seenCursors = new Set<string>();
   // Once two different configured apps claim the same observer-scoped openId,
   // keep that row ambiguous even if later duplicate rows repeat one claimant.
   const ambiguousBotOpenIds = new Set<string>();
@@ -792,10 +829,17 @@ export async function listChatMemberDisplays(larkAppId: string, chatId: string):
       with_member_name: 'true',
     };
     if (pageToken) params.page_token = pageToken;
-    const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members`, params);
+    const url = `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members`;
+    const controller = pageTimeoutMs === undefined ? undefined : new AbortController();
+    const read = larkGet(client, url, params, { timeoutMs: pageTimeoutMs, signal: controller?.signal });
+    // Token acquisition happens before the SDK passes the signal to Axios.
+    // Bound that wait too, and cancel any late/in-flight HTTP request.
+    const res: any = pageTimeoutMs === undefined ? await read
+      : await withLarkCallTimeout(read, pageTimeoutMs, 'list chat members').finally(() => controller?.abort());
     if (res.code !== 0 && res.code !== undefined) {
       throw new Error(`Failed to list chat members: ${res.msg} (code: ${res.code})`);
     }
+    if (pageTimeoutMs !== undefined && !Array.isArray(res.data?.items)) throw new Error('Invalid chat members page');
     for (const item of res.data?.items ?? []) {
       const openId = String(item?.member_id ?? '').trim();
       if (!openId) continue;
@@ -820,11 +864,19 @@ export async function listChatMemberDisplays(larkAppId: string, chatId: string):
         };
       }
     }
-    if (!res.data?.has_more || !res.data?.page_token) break;
-    pageToken = res.data.page_token;
+    if (!res.data?.has_more) break;
+    const next = res.data.page_token;
+    if (pageTimeoutMs !== undefined) {
+      if (typeof next !== 'string' || !next.trim() || seenCursors.has(next)) throw new Error('Invalid chat members cursor');
+      seenCursors.add(next);
+    }
+    if (!next) break;
+    pageToken = next;
   }
   try {
-    const bots = await listChatBotMembers(larkAppId, chatId);
+    const members = listChatBotMembers(larkAppId, chatId);
+    const bots = pageTimeoutMs === undefined ? await members
+      : await withLarkCallTimeout(members, pageTimeoutMs, 'enrich chat bot members');
     for (const bot of bots) {
       const openId = String(bot.openId ?? '').trim();
       if (!openId) continue;

@@ -379,6 +379,32 @@ export function unwrapAntigravityUserInput(content: string): string {
   return content.slice(innerStart, closeAt);
 }
 
+/** Early-termination condition carried by a one-shot `schedule` timer
+ *  (`DurationSeconds`, never recurring crons or `IsDaemon: true`).
+ *  - `'any'`: agy silently cancels the timer when any waking `[Message]`
+ *    arrives after the timer was created, without writing a cancel record.
+ *  - `'sender'`: agy silently cancels the timer when a waking `[Message]`
+ *    arrives whose exact `sender=` matches `senderId` (a specific task or
+ *    subagent ID). */
+export type AntigravityTimerCondition =
+  | { kind: 'any' }
+  | { kind: 'sender'; senderId: string };
+
+type AntigravityTimerTaskKind = 'timer' | 'cron' | 'other';
+
+interface AntigravityTimerLaunchHint {
+  stepIndex?: number;
+  condition: AntigravityTimerCondition;
+  hasExplicitDuration?: boolean;
+  prompt?: string;
+  ambiguousStepless?: boolean;
+}
+
+interface AntigravityWakeupSignal {
+  sender: string;
+  step: number;
+}
+
 /** A content-only PLANNER_RESPONSE held as the turn's candidate final until a
  *  later record proves continuation (it gets dropped) or the quiet-tick/next
  *  user turn confirms it (it gets emitted). */
@@ -421,6 +447,13 @@ export interface AntigravityTranscriptState {
     runningStep?: number;
     resultStep?: number;
     recovered?: boolean;
+    /** Preemptible early-termination condition for a one-shot `schedule` timer.
+     *  Never set on real background commands, recurring crons, or `never`/`all`
+     *  timers. */
+    timerCondition?: AntigravityTimerCondition;
+    /** Classification of `Task Description:` on the RUNNING record so late or
+     *  stepless timer correlation never attaches to a real command or `Cron:`. */
+    timerTaskKind?: AntigravityTimerTaskKind;
   }[];
   /** DONE slots observed before their adjacent RUNNING record. A later RUNNING
    *  consumes the exact `runningStep + 1` entry and applies the same sibling
@@ -430,6 +463,19 @@ export interface AntigravityTranscriptState {
    *  Physical write order is not logical provenance: a newer planner must not
    *  erase an older range whose GENERIC records have not all landed yet. */
   toolCallBatches?: { startStep: number; endStep: number }[];
+  /** Turn-scoped launch hints for one-shot preemptible `schedule` timers whose
+   *  `GENERIC RUNNING` record has not yet landed. */
+  pendingTimerHints?: AntigravityTimerLaunchHint[];
+  /** Bounded turn-scoped waking `[Message]` observations (deduplicated by
+   *  sender, capped at 64, cleared at turn end) so all physical write orders
+   *  between `PLANNER_RESPONSE`, `GENERIC RUNNING`, and `SYSTEM_MESSAGE`
+   *  deterministically settle preempted one-shot timers. */
+  pendingWakeupSignals?: AntigravityWakeupSignal[];
+  /** Logical `step_index` values of `GENERIC` records that physically landed
+   *  before their launching `PLANNER_RESPONSE` batch (pruned automatically as
+   *  soon as that batch arrives). Prevents a late `PLANNER_RESPONSE(schedule)`
+   *  for an already-completed timer/step from leaving a zombie hint. */
+  observedOrphanGenericSteps?: number[];
   /** Launched subagents whose first notifications have not arrived,
    *  deduplicated by id. A notification can request guidance rather than
    *  finish the work; send_message does not re-arm this wait because it does
@@ -453,30 +499,50 @@ export interface AntigravityTranscriptState {
     stepHints?: { stepIndex: number; isDaemon: boolean; descriptions: string[] }[];
   };
   /** True when the latest substantive record in the current turn was an
-   *  ERROR_MESSAGE or ERROR. Cleared only by a subsequent planner/tool/task
-   *  recovery record with a strictly newer logical `step_index`; preserved
-   *  across no-ops and out-of-order older records so a later explicit
-   *  USER_INPUT does not misclassify an unrecovered error turn as superseded. */
+   *  ERROR_MESSAGE, ERROR, or failed PLANNER_RESPONSE. Cleared only by a
+   *  subsequent planner/tool/task recovery record with a strictly newer
+   *  logical `step_index`; preserved across no-ops and out-of-order older
+   *  records so a later explicit USER_INPUT does not misclassify an
+   *  unrecovered error turn as superseded. */
   endedWithError?: boolean;
-  /** Logical `step_index` of the latched ERROR_MESSAGE/ERROR record when all
-   *  latched errors in the current turn carried numeric steps. */
+  /** Logical `step_index` of the latched error record when all latched errors
+   *  in the current turn carried numeric steps. */
   errorStep?: number;
   /** True when the active error latch merged both step-indexed and unindexed
-   *  ERROR records in the current turn, making recovery order uncomparable
+   *  error records in the current turn, making recovery order uncomparable
    *  and disqualifying the pure-legacy step-less content fallback. */
   errorLatchMixed?: boolean;
 }
+
+/** Terminal error code emitted when a newer explicit `USER_INPUT` arrives
+ *  while an Antigravity turn has pending background work (or an open adopt
+ *  sourceTurnId) and no unrecovered error is latched. */
+export const ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE = 'antigravity_turn_superseded';
 
 /** Real background-task launches emit GENERIC with status RUNNING (and optional
  *  leading `Created At:` metadata before the launch header line). Completed or
  *  failed foreground tool outputs (status DONE / ERROR) such as read_file or
  *  run_command can quote historical transcript/log text containing the same
  *  phrase and must never latch a phantom pending task. Only status-less
- *  legacy records fall back to matching the header line. */
+ *  legacy records fall back to matching the header line. (PR #4063) */
 const BACKGROUND_TASK_HEADER_LINE_RE = /^(?:Created At: [^\r\n]+\r?\n|\r?\n)*([^\r\n]+)/i;
 const BACKGROUND_TASK_PHRASE_RE = /^(?:Tool is |Command )?running as a background task\b/i;
 const BACKGROUND_TASK_ID_RE = /\b(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
 const TASK_NOTIFICATION_ID_RE = /\/task-[A-Za-z0-9._-]+$/;
+// Antigravity's NotificationTimeoutSeconds fires a non-terminal progress notice
+// from the same `.../task-<n>` sender while the command is still executing.
+// Match the notice's fixed template ("Background command is still running after
+// 600s: <command>"), not a loose prefix: schedule/timer wakeups reuse the same
+// task sender with ARBITRARY user-defined prompt text, and a prompt that merely
+// starts with "Background task is still running" must still settle the wait.
+const TASK_STILL_RUNNING_RE = /^Background (?:command|task) is still running after\s+\d+\s*(?:s|sec(?:ond)?s?)\s*:/i;
+const SUBAGENT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TIMER_TASK_DESC_RE = /^Timer:/i;
+const CRON_TASK_DESC_RE = /^Cron:/i;
+const TIMER_TASK_PROMPT_RE = /^Timer:[^,\r\n]*,\s*Prompt:\s*(.+)$/i;
+const MESSAGE_PRIORITY_LOW_RE = /(?:^|\s)priority=MESSAGE_PRIORITY_LOW(?:\s|$)/;
+const MESSAGE_PRIORITY_HIGH_RE = /(?:^|\s)priority=MESSAGE_PRIORITY_HIGH(?:\s|$)/;
+const MAX_PENDING_WAKEUP_SIGNALS = 64;
 const LEGACY_TASK_RESULT_RE = /^[Tt]ask(?:\s+id)?\s*:?[ \t]*"?([A-Za-z0-9._/-]+)"?[ \t]+(?:finished|completed|was cancel(?:l)?ed|failed|timed out)\b/;
 // Unheaded cancellation is necessarily a coarse recovery signal. Restrict the
 // clear-all reset to an explicit user/request/turn cancellation (or a terse
@@ -559,7 +625,7 @@ function recordStepIndex(obj: any): number | undefined {
     : undefined;
 }
 
-/** Preserve an active ERROR latch unless a recovery record proves a strictly
+/** Preserve an active error latch unless a recovery record proves a strictly
  *  newer logical `step_index`. Missing, mixed, or non-newer steps stay
  *  conservative so out-of-order older or uncomparable records never mask a
  *  real error. */
@@ -586,6 +652,33 @@ function errorLatchState(
   };
 }
 
+function latchErrorState(
+  state: AntigravityTranscriptState,
+  step: number | undefined,
+  turn: Pick<AntigravityTranscriptState, 'sourceTurnId'>,
+): AntigravityTranscriptState {
+  const mixed = state.endedWithError === true && (
+    state.errorLatchMixed === true
+    || (state.errorStep === undefined) !== (step === undefined)
+  );
+  const nextErrorStep = mixed
+    ? undefined
+    : state.endedWithError && state.errorStep !== undefined && step !== undefined
+      ? Math.max(state.errorStep, step)
+      : step;
+  return {
+    ...turn,
+    ...subagentState(state.pendingSubagentIds),
+    ...ignoredDaemonTaskState(state),
+    endedWithError: true,
+    ...(mixed
+      ? { errorLatchMixed: true }
+      : nextErrorStep !== undefined
+        ? { errorStep: nextErrorStep }
+        : {}),
+  };
+}
+
 /** Shared by the worker's quiet latch and both drainer flush paths. */
 export function hasAntigravityPendingTasks(state: AntigravityTranscriptState): boolean {
   return !!state.hasPendingTask || !!state.pendingTaskIds?.length || !!state.pendingSubagentIds?.length
@@ -594,6 +687,26 @@ export function hasAntigravityPendingTasks(state: AntigravityTranscriptState): b
 
 type AntigravityTaskRun = NonNullable<AntigravityTranscriptState['taskRuns']>[number];
 type AntigravityToolCallBatch = NonNullable<AntigravityTranscriptState['toolCallBatches']>[number];
+type AntigravityTaskNotificationProvenance = Pick<AntigravityTaskRun, 'timerCondition' | 'timerTaskKind'>;
+
+/** NotificationTimeoutSeconds progress is non-terminal only for a journal-proven
+ * non-timer command. A Timer/Cron sender may carry arbitrary user text, even the
+ * complete reminder template, and must retain sender-terminal semantics.
+ *
+ * Unknown provenance deliberately fails OPEN (not a progress notice): this keeps
+ * the pre-existing arbitrary-sender/schedule contract and avoids a permanent
+ * wait when no later completion exists. Unknown includes a missing run or a
+ * RUNNING record without a classifying Task Description. The tradeoff is that a
+ * progress notice observed before its RUNNING journal (or without a description)
+ * can be treated as terminal; ordinary described command RUNNING records are
+ * classified `other` and covered by the journal. */
+function isProvenCommandStillRunningNotice(
+  run: AntigravityTaskNotificationProvenance | undefined,
+  payload: string,
+): boolean {
+  if (!run || !TASK_STILL_RUNNING_RE.test(payload.trim())) return false;
+  return !run.timerCondition && run.timerTaskKind === 'other';
+}
 
 function batchContainsStep(batch: AntigravityToolCallBatch, step: number | undefined): step is number {
   return step !== undefined && batch.startStep <= step && step <= batch.endStep;
@@ -629,6 +742,31 @@ function hasUnresolvedRecoveredTask(state: AntigravityTranscriptState): boolean 
     && !batchForRunningStep(state.toolCallBatches, run.runningStep)) === true;
 }
 
+function cloneTimerCondition(condition: AntigravityTimerCondition): AntigravityTimerCondition {
+  return condition.kind === 'any'
+    ? { kind: 'any' }
+    : { kind: 'sender', senderId: condition.senderId };
+}
+
+function sameTimerCondition(
+  a: AntigravityTimerCondition | undefined,
+  b: AntigravityTimerCondition | undefined,
+): boolean {
+  if (!a || !b) return a === b;
+  if (a.kind !== b.kind) return false;
+  return a.kind === 'any' || (b.kind === 'sender' && a.senderId === b.senderId);
+}
+
+function cloneTimerLaunchHint(hint: AntigravityTimerLaunchHint): AntigravityTimerLaunchHint {
+  return {
+    ...(hint.stepIndex !== undefined ? { stepIndex: hint.stepIndex } : {}),
+    condition: cloneTimerCondition(hint.condition),
+    ...(hint.hasExplicitDuration ? { hasExplicitDuration: true } : {}),
+    ...(hint.prompt !== undefined ? { prompt: hint.prompt } : {}),
+    ...(hint.ambiguousStepless ? { ambiguousStepless: true } : {}),
+  };
+}
+
 function commandState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
   const pendingTaskIds = state?.pendingTaskIds?.length ? [...state.pendingTaskIds] : undefined;
   const hasAnonymous = !!state?.hasPendingAnonymousTask;
@@ -647,6 +785,13 @@ function commandState(state: AntigravityTranscriptState | undefined): Antigravit
     const run = runs?.find(candidate => candidate.taskId === id && !candidate.recovered);
     return run ? hasRunResult(run, batches) : state?.pendingTaskResultIds?.includes(id) === true;
   });
+  const timerHints = state?.pendingTimerHints?.length
+    ? state.pendingTimerHints.map(cloneTimerLaunchHint)
+    : undefined;
+  const wakeupSignals = state?.pendingWakeupSignals?.length
+    ? state.pendingWakeupSignals.map(signal => ({ ...signal }))
+    : undefined;
+  const orphanGenericSteps = state?.observedOrphanGenericSteps?.filter(s => !batchForRunningStep(batches, s));
   return {
     ...(hasPending ? {
       hasPendingTask: true,
@@ -661,9 +806,17 @@ function commandState(state: AntigravityTranscriptState | undefined): Antigravit
         : (!hasAnonymousJournal && state?.hasPendingTaskResult ? { hasPendingTaskResult: true } : {})),
       ...(resultIds?.length ? { pendingTaskResultIds: [...new Set(resultIds)] } : {}),
     } : {}),
-    ...(runs?.length ? { taskRuns: runs.map(run => ({ ...run })) } : {}),
+    ...(runs?.length ? {
+      taskRuns: runs.map(run => ({
+        ...run,
+        ...(run.timerCondition ? { timerCondition: cloneTimerCondition(run.timerCondition) } : {}),
+      })),
+    } : {}),
     ...(batches?.length ? { toolCallBatches: batches } : {}),
     ...(unmatchedDoneSteps?.length ? { unmatchedDoneSteps } : {}),
+    ...(timerHints?.length ? { pendingTimerHints: timerHints } : {}),
+    ...(wakeupSignals?.length ? { pendingWakeupSignals: wakeupSignals } : {}),
+    ...(orphanGenericSteps?.length ? { observedOrphanGenericSteps: [...new Set(orphanGenericSteps)] } : {}),
   };
 }
 
@@ -684,6 +837,9 @@ function replaceCommandState(
     taskRuns: _runs,
     toolCallBatches: _batches,
     unmatchedDoneSteps: _unmatchedDoneSteps,
+    pendingTimerHints: _timerHints,
+    pendingWakeupSignals: _wakeupSignals,
+    observedOrphanGenericSteps: _orphanGenericSteps,
     ...rest
   } = state;
   return { ...rest, ...command };
@@ -797,6 +953,381 @@ function isDaemonBackgroundRecord(
   // ambiguous: keep the turn-blocking wait rather than releasing authority
   // while an ordinary background command is still running.
   return !hints.nonDaemonDescriptions?.some(matches);
+}
+
+function classifyTimerTaskKind(obj: any): AntigravityTimerTaskKind | undefined {
+  const desc = backgroundTaskDescription(obj);
+  if (!desc) return undefined;
+  if (TIMER_TASK_DESC_RE.test(desc)) return 'timer';
+  if (CRON_TASK_DESC_RE.test(desc)) return 'cron';
+  return 'other';
+}
+
+function extractTimerDescriptionPrompt(desc: string | undefined): string | undefined {
+  if (!desc) return undefined;
+  const prompt = desc.match(TIMER_TASK_PROMPT_RE)?.[1]?.trim();
+  return prompt || undefined;
+}
+
+type ParsedScheduleTimer =
+  | { kind: 'preemptible'; condition: AntigravityTimerCondition; hasExplicitDuration: boolean; prompt?: string }
+  | { kind: 'non-preemptible-timer'; prompt?: string };
+
+function normalizeSingleLinePrompt(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const firstLine = raw.trim().split(/\r?\n/, 1)[0]?.trim();
+  return firstLine || undefined;
+}
+
+function recordOrphanGenericStep(
+  existing: readonly number[] | undefined,
+  batches: readonly AntigravityToolCallBatch[] | undefined,
+  step: number | undefined,
+): number[] | undefined {
+  if (step === undefined || batchForRunningStep(batches, step)) {
+    return existing ? [...existing] : undefined;
+  }
+  return existing?.includes(step) ? [...existing] : [...(existing ?? []), step];
+}
+
+/** Classify a `schedule` tool call's arguments. Only a one-shot timer
+ *  (no `CronExpression`, `MaxIterations`, `ExactTiming`, `IsDaemon`, or other
+ *  recurring markers) with an explicit early-termination `TimerCondition`
+ *  (`'any'` or an exact task/subagent sender ID) is preemptible. `TimerCondition`
+ *  omitted, `'never'`, `'all'`, `'system'`, or bare short `'task-N'` without
+ *  `<conv>/` — as well as disqualified non-cron schedule variants — stay
+ *  non-preemptible and retain their single-line prompt for stepless collision
+ *  detection so agy timers that keep running are never cleared early. */
+function parseScheduleTimerCall(call: any): ParsedScheduleTimer | undefined {
+  if ((call?.name ?? call?.function?.name) !== 'schedule') return undefined;
+  const args = toolCallArguments(call);
+  if (!args || typeof args !== 'object') return undefined;
+  const cronExpr = decodeArgumentValue(args.CronExpression);
+  if (typeof cronExpr === 'string' && cronExpr.trim().length > 0) return undefined;
+
+  const prompt = normalizeSingleLinePrompt(decodeArgumentValue(args.Prompt));
+  if (decodeArgumentValue(args.IsDaemon) === true) return { kind: 'non-preemptible-timer', prompt };
+  const maxIterations = decodeArgumentValue(args.MaxIterations);
+  if (maxIterations !== undefined && maxIterations !== null && maxIterations !== '') {
+    return { kind: 'non-preemptible-timer', prompt };
+  }
+  if (decodeArgumentValue(args.ExactTiming) === true) return { kind: 'non-preemptible-timer', prompt };
+  if (decodeArgumentValue(args.Recurring) === true || decodeArgumentValue(args.Repeat) === true) {
+    return { kind: 'non-preemptible-timer', prompt };
+  }
+  const intervalSeconds = decodeArgumentValue(args.IntervalSeconds);
+  if (intervalSeconds !== undefined && intervalSeconds !== null && intervalSeconds !== '') {
+    return { kind: 'non-preemptible-timer', prompt };
+  }
+
+  const duration = decodeArgumentValue(args.DurationSeconds);
+  let hasExplicitDuration = false;
+  if (duration !== undefined && duration !== null) {
+    if (typeof duration !== 'number' || !Number.isFinite(duration) || duration <= 0) {
+      return { kind: 'non-preemptible-timer', prompt };
+    }
+    hasExplicitDuration = true;
+  }
+
+  const rawCondition = decodeArgumentValue(args.TimerCondition);
+  if (typeof rawCondition !== 'string') return { kind: 'non-preemptible-timer', prompt };
+  const condition = rawCondition.trim();
+  if (!condition) return { kind: 'non-preemptible-timer', prompt };
+  const lower = condition.toLowerCase();
+  if (lower === 'never' || lower === 'all' || lower === 'system') {
+    return { kind: 'non-preemptible-timer', prompt };
+  }
+  if (lower === 'any') {
+    return { kind: 'preemptible', condition: { kind: 'any' }, hasExplicitDuration, prompt };
+  }
+  if (TASK_NOTIFICATION_ID_RE.test(condition) || SUBAGENT_UUID_RE.test(condition)) {
+    return {
+      kind: 'preemptible',
+      condition: { kind: 'sender', senderId: condition },
+      hasExplicitDuration,
+      prompt,
+    };
+  }
+  return { kind: 'non-preemptible-timer', prompt };
+}
+
+function timerLaunchHintsFromToolCalls(
+  toolCalls: readonly any[],
+  plannerStepIndex?: number,
+): AntigravityTimerLaunchHint[] {
+  const stepIndexed = typeof plannerStepIndex === 'number' && Number.isInteger(plannerStepIndex);
+  const hints: AntigravityTimerLaunchHint[] = [];
+  const nonPreemptiblePrompts: Array<string | undefined> = [];
+  for (const [callIndex, call] of toolCalls.entries()) {
+    const name = call?.name ?? call?.function?.name;
+    if (name === 'run_command' && !stepIndexed) {
+      const cmd = decodeArgumentValue(toolCallArguments(call)?.CommandLine);
+      if (typeof cmd === 'string' && TIMER_TASK_DESC_RE.test(cmd.trim())) {
+        nonPreemptiblePrompts.push(extractTimerDescriptionPrompt(cmd.trim()));
+      }
+      continue;
+    }
+    const parsed = parseScheduleTimerCall(call);
+    if (!parsed) continue;
+    if (parsed.kind === 'non-preemptible-timer') {
+      nonPreemptiblePrompts.push(parsed.prompt);
+      continue;
+    }
+    hints.push({
+      ...(stepIndexed ? { stepIndex: plannerStepIndex + callIndex + 1 } : {}),
+      condition: parsed.condition,
+      ...(parsed.hasExplicitDuration ? { hasExplicitDuration: true } : {}),
+      ...(parsed.prompt !== undefined ? { prompt: parsed.prompt } : {}),
+    });
+  }
+  if (!stepIndexed && hints.length > 0 && nonPreemptiblePrompts.length > 0) {
+    for (const hint of hints) {
+      const collides = nonPreemptiblePrompts.some(otherPrompt =>
+        !hint.prompt
+        || !otherPrompt
+        || hint.prompt.startsWith(otherPrompt)
+        || otherPrompt.startsWith(hint.prompt),
+      );
+      if (collides) hint.ambiguousStepless = true;
+    }
+  }
+  return hints;
+}
+
+function timerHintMatchesRecord(
+  hint: AntigravityTimerLaunchHint,
+  runningStep: number | undefined,
+  timerTaskKind: AntigravityTimerTaskKind | undefined,
+  desc: string | undefined,
+): boolean {
+  if (timerTaskKind === 'cron' || timerTaskKind === 'other') return false;
+  if (hint.stepIndex !== undefined) {
+    return runningStep !== undefined
+      && hint.stepIndex === runningStep
+      && (timerTaskKind === 'timer' || (timerTaskKind === undefined && hint.hasExplicitDuration === true));
+  }
+  if (hint.ambiguousStepless || timerTaskKind !== 'timer') return false;
+  const descPrompt = extractTimerDescriptionPrompt(desc);
+  if (hint.prompt) {
+    return !!descPrompt && (hint.prompt.startsWith(descPrompt) || descPrompt.startsWith(hint.prompt));
+  }
+  return !descPrompt && hint.hasExplicitDuration === true;
+}
+
+function matchAndConsumeTimerLaunchHint(
+  hints: readonly AntigravityTimerLaunchHint[] | undefined,
+  runningStep: number | undefined,
+  timerTaskKind: AntigravityTimerTaskKind | undefined,
+  desc: string | undefined,
+): { condition?: AntigravityTimerCondition; remainingHints?: AntigravityTimerLaunchHint[] } {
+  if (!hints?.length) return { remainingHints: undefined };
+  if (runningStep !== undefined) {
+    const exactIndex = hints.findIndex(hint => hint.stepIndex === runningStep);
+    if (exactIndex >= 0) {
+      const hint = hints[exactIndex]!;
+      const remaining = hints.filter((_, index) => index !== exactIndex).map(cloneTimerLaunchHint);
+      const condition = timerHintMatchesRecord(hint, runningStep, timerTaskKind, desc)
+        ? cloneTimerCondition(hint.condition)
+        : undefined;
+      return { condition, remainingHints: remaining.length ? remaining : undefined };
+    }
+  }
+  const steplessMatches: number[] = [];
+  for (let i = 0; i < hints.length; i++) {
+    const hint = hints[i]!;
+    if (hint.stepIndex !== undefined) continue;
+    if (timerHintMatchesRecord(hint, runningStep, timerTaskKind, desc)) {
+      steplessMatches.push(i);
+    }
+  }
+  if (steplessMatches.length === 0) {
+    return { remainingHints: hints.map(cloneTimerLaunchHint) };
+  }
+  const firstCondition = hints[steplessMatches[0]!]!.condition;
+  const allSameCondition = steplessMatches.every(idx => sameTimerCondition(hints[idx]!.condition, firstCondition));
+  if (!allSameCondition) {
+    // Ambiguous stepless hints with disagreeing conditions: fail closed.
+    return { remainingHints: hints.map(cloneTimerLaunchHint) };
+  }
+  const consumedIndex = steplessMatches[0]!;
+  const remaining = hints.filter((_, index) => index !== consumedIndex).map(cloneTimerLaunchHint);
+  return {
+    condition: cloneTimerCondition(firstCondition),
+    remainingHints: remaining.length ? remaining : undefined,
+  };
+}
+
+function pruneTimerHintForStep(
+  hints: readonly AntigravityTimerLaunchHint[] | undefined,
+  step: number | undefined,
+): AntigravityTimerLaunchHint[] | undefined {
+  if (!hints?.length || step === undefined) return hints ? hints.map(cloneTimerLaunchHint) : undefined;
+  const next = hints.filter(hint => hint.stepIndex !== step).map(cloneTimerLaunchHint);
+  return next.length ? next : undefined;
+}
+
+/** Metadata prefix of a `[Message] ...` header strictly BEFORE `content=`, so
+ *  payload text quoting `sender=` or `priority=MESSAGE_PRIORITY_LOW/HIGH` can
+ *  never forge or suppress header metadata (and compact line-joining truncation
+ *  cannot cause compact/full skew). */
+function systemMessageHeaderMeta(header: string): string {
+  const contentAt = header.search(/(?:^|\s)content=/);
+  return contentAt >= 0 ? header.slice(0, contentAt) : header;
+}
+
+/** Extract the waking message sender that can satisfy a one-shot timer's
+ *  `TimerCondition`. Pure reminders/notices without a `[Message]` header and
+ *  `MESSAGE_PRIORITY_LOW` piggybacked notices do NOT wake the planner and never
+ *  preempt a timer. `sender=system` qualifies only when marked `MESSAGE_PRIORITY_HIGH`. */
+function extractWakingMessageSender(
+  header: string,
+  sender: string | undefined,
+  legacyTaskId: string | undefined,
+): string | undefined {
+  const meta = systemMessageHeaderMeta(header);
+  if (meta && MESSAGE_PRIORITY_LOW_RE.test(meta)) return undefined;
+  if (sender) {
+    if (sender === 'system') {
+      return MESSAGE_PRIORITY_HIGH_RE.test(meta) ? sender : undefined;
+    }
+    return sender;
+  }
+  return legacyTaskId;
+}
+
+function isTimerPreemptedByMessage(
+  timerTaskId: string,
+  timerRunningStep: number | undefined,
+  condition: AntigravityTimerCondition,
+  wakingSender: string,
+  messageStep: number | undefined,
+): boolean {
+  if (wakingSender === timerTaskId) return false;
+  if (timerRunningStep !== undefined && messageStep !== undefined && !(messageStep > timerRunningStep)) {
+    return false;
+  }
+  return condition.kind === 'any' || wakingSender === condition.senderId;
+}
+
+function upsertWakeupSignal(
+  signals: readonly AntigravityWakeupSignal[] | undefined,
+  sender: string,
+  step: number,
+): AntigravityWakeupSignal[] {
+  const bySender = new Map<string, number>();
+  for (const sig of signals ?? []) {
+    const prev = bySender.get(sig.sender);
+    bySender.set(sig.sender, prev === undefined ? sig.step : Math.max(prev, sig.step));
+  }
+  const prev = bySender.get(sender);
+  bySender.set(sender, prev === undefined ? step : Math.max(prev, step));
+  return [...bySender.entries()]
+    .map(([s, st]) => ({ sender: s, step: st }))
+    .sort((a, b) => b.step - a.step)
+    .slice(0, MAX_PENDING_WAKEUP_SIGNALS);
+}
+
+function settlePreemptedTimers(
+  state: AntigravityTranscriptState,
+  wakingSender: string | undefined,
+  messageStep: number | undefined,
+): { state: AntigravityTranscriptState; settledCount: number } {
+  if (!wakingSender || !state.taskRuns?.length) return { state, settledCount: 0 };
+  const activeIds = new Set(state.pendingTaskIds ?? []);
+  const preemptedIds: string[] = [];
+  for (const run of state.taskRuns) {
+    if (!run.taskId || !run.timerCondition) continue;
+    if (!activeIds.has(run.taskId) && !run.recovered) continue;
+    if (isTimerPreemptedByMessage(run.taskId, run.runningStep, run.timerCondition, wakingSender, messageStep)) {
+      preemptedIds.push(run.taskId);
+    }
+  }
+  if (preemptedIds.length === 0) return { state, settledCount: 0 };
+  let next = state;
+  for (const taskId of preemptedIds) {
+    next = removePendingTaskId(next, taskId);
+  }
+  return { state: next, settledCount: preemptedIds.length };
+}
+
+/** Buffer every valid waking `[Message]` observation for the turn. The buffer
+ *  exists precisely for physical write orders where the message lands before
+ *  the timer's PLANNER/RUNNING; whether a signal can settle a timer is decided
+ *  later by `isTimerPreemptedByMessage` (strict step order, sender/condition
+ *  match, self guard). The 64-entry cap keeps this bounded. */
+function recordPendingWakeupSignal(
+  state: AntigravityTranscriptState,
+  wakingSender: string | undefined,
+  messageStep: number | undefined,
+): AntigravityTranscriptState {
+  if (!wakingSender || messageStep === undefined) return state;
+  const nextSignals = upsertWakeupSignal(state.pendingWakeupSignals, wakingSender, messageStep);
+  return replaceCommandState(state, commandState({
+    ...state,
+    pendingWakeupSignals: nextSignals,
+  }));
+}
+
+function reconcileTimerLaunchHints(
+  state: AntigravityTranscriptState,
+  newHints: readonly AntigravityTimerLaunchHint[],
+): AntigravityTranscriptState {
+  const existingStepHints = (state.pendingTimerHints ?? [])
+    .filter(hint => hint.stepIndex !== undefined)
+    .map(cloneTimerLaunchHint);
+  const hadSteplessHints = (state.pendingTimerHints?.length ?? 0) !== existingStepHints.length;
+  if (newHints.length === 0 && !hadSteplessHints) return state;
+
+  let nextRuns = state.taskRuns
+    ? state.taskRuns.map(run => ({
+      ...run,
+      ...(run.timerCondition ? { timerCondition: cloneTimerCondition(run.timerCondition) } : {}),
+    }))
+    : undefined;
+  const activeIds = new Set(state.pendingTaskIds ?? []);
+  const retroactivelyPreemptedIds: string[] = [];
+  const nextHints = [...existingStepHints];
+
+  for (const hint of newHints) {
+    if (hint.stepIndex !== undefined) {
+      const runIndex = nextRuns?.findIndex(run =>
+        run.taskId !== undefined && run.runningStep === hint.stepIndex) ?? -1;
+      if (runIndex >= 0) {
+        const run = nextRuns![runIndex]!;
+        if (!run.timerCondition && timerHintMatchesRecord(hint, run.runningStep, run.timerTaskKind, undefined)) {
+          const attached = cloneTimerCondition(hint.condition);
+          nextRuns![runIndex] = { ...run, timerCondition: attached };
+          if (
+            (activeIds.has(run.taskId!) || run.recovered)
+            && state.pendingWakeupSignals?.some(sig =>
+              isTimerPreemptedByMessage(run.taskId!, run.runningStep, attached, sig.sender, sig.step))
+          ) {
+            retroactivelyPreemptedIds.push(run.taskId!);
+          }
+        }
+        continue;
+      }
+      // If a GENERIC record for this exact logical step already landed and
+      // completed (or ended as DONE/ERROR/daemon) before this late planner
+      // arrived, do not retain a zombie hint for an already-settled step.
+      if (state.observedOrphanGenericSteps?.includes(hint.stepIndex)) continue;
+      const existingIdx = nextHints.findIndex(existing => existing.stepIndex === hint.stepIndex);
+      if (existingIdx >= 0) nextHints[existingIdx] = cloneTimerLaunchHint(hint);
+      else nextHints.push(cloneTimerLaunchHint(hint));
+    } else {
+      nextHints.push(cloneTimerLaunchHint(hint));
+    }
+  }
+
+  let nextState = replaceCommandState(state, commandState({
+    ...state,
+    taskRuns: nextRuns,
+    pendingTimerHints: nextHints.length ? nextHints : undefined,
+  }));
+  for (const taskId of retroactivelyPreemptedIds) {
+    nextState = removePendingTaskId(nextState, taskId);
+  }
+  return nextState;
 }
 
 function removePendingTaskId(
@@ -1039,19 +1570,19 @@ function foldRecord(
     const pending = hasAntigravityPendingTasks(state);
     if (state.provisionalFinal && !pending) {
       events.push(state.provisionalFinal);
-    } else if (state.sourceTurnId || pending) {
+    } else if (state.sourceTurnId || pending || state.endedWithError) {
       // Managed states have no native id; the queue's current collecting owner
       // receives this abort. Adopt states route by their exact sourceTurnId.
-      // When the prior turn ended on an unrecovered ERROR_MESSAGE/ERROR, keep
-      // the abort untyped (`structured_turn_aborted`) so the real failure still
-      // surfaces; otherwise tag it `antigravity_turn_superseded` so
-      // turn-failure-notice treats newer-input supersession as silent.
+      // When the prior turn ended on an unrecovered error, keep the abort
+      // untyped (`structured_turn_aborted`) so the real failure stays distinct
+      // from a clean folded/superseded follow-up (and is never silently
+      // HOL-dropped even after ERROR cleared command waits).
       events.push({
         uuid: `${uuid}:abort`,
         timestampMs,
         kind: 'turn_aborted',
         text: '',
-        ...(state.endedWithError ? {} : { terminalErrorCode: 'antigravity_turn_superseded' }),
+        ...(state.endedWithError ? {} : { terminalErrorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE }),
         ...turn,
       });
     }
@@ -1072,6 +1603,9 @@ function foldRecord(
   }
 
   if (type === 'PLANNER_RESPONSE') {
+    if (obj.status === 'ERROR' || obj.status === 'FAILED') {
+      return latchErrorState(state, step, turn);
+    }
     if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
       // Provenance decides whether the wait is over:
       //  - EVERY call is a task launch/poll tool → the background-wait
@@ -1087,16 +1621,23 @@ function foldRecord(
       state = abandonSubagentWaits(state, obj.tool_calls);
       state = abandonCommandWaits(state, obj.tool_calls);
       const daemonHints = daemonHintsFromToolCalls(obj.tool_calls, obj.step_index);
+      const timerHints = timerLaunchHintsFromToolCalls(obj.tool_calls, step);
       const batch = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
         ? { startStep: obj.step_index + 1, endStep: obj.step_index + obj.tool_calls.length }
         : undefined;
+      const runningBelongsToPlannerBatchBeforeReconcile = batch !== undefined
+        && hasRunInToolCallBatch(state, batch);
+      // Reconcile timer launch hints BEFORE adding `batch` so a late planner
+      // can still inspect `pendingWakeupSignals` before `commandState` prunes
+      // them once the run's batch is known.
+      state = reconcileTimerLaunchHints(state, timerHints);
       // Reconcile before every return, including task-poll batches. The journal
       // covers all matching tasks and any heuristic-recovery tombstones, so a
       // late planner can retract several sibling results or re-arm a task whose
       // false evidence was already consumed by earlier foreground work.
       if (batch) state = reconcileToolCallBatch(state, batch);
-      const runningBelongsToPlannerBatch = batch !== undefined
-        && hasRunInToolCallBatch(state, batch);
+      const runningBelongsToPlannerBatch = runningBelongsToPlannerBatchBeforeReconcile
+        || (batch !== undefined && hasRunInToolCallBatch(state, batch));
       if (obj.tool_calls.every(isTaskPollToolCall)) {
         const {
           pendingDaemonHints: _staleDaemon,
@@ -1145,6 +1686,14 @@ function foldRecord(
         ...(daemonHints ? { pendingDaemonHints: daemonHints } : {}),
       };
     }
+    if (obj.status !== undefined && obj.status !== 'DONE') {
+      return {
+        ...turn,
+        ...pendingState(state),
+        ...daemonHintState(state),
+        ...errorLatchState(state),
+      };
+    }
     const text = typeof obj.content === 'string' ? obj.content : '';
     if (!text.trim() || (adoptMode && !state.sourceTurnId)) {
       // Empty content-only step: the "model output must contain either output
@@ -1156,8 +1705,13 @@ function foldRecord(
     const legacySteplessContent = !state.errorLatchMixed
       && state.errorStep === undefined
       && step === undefined;
+    // A pure legacy ERROR -> DONE content sequence is the recovery signal that
+    // the live quiet flush already accepts. Clear its latch when this NEW
+    // candidate is created; mixed/indexed errors retain the strict newer-step
+    // requirement, and an error still discards any older candidate outright.
+    const acceptedErrorLatch = legacySteplessContent ? {} : nextErrorLatch;
     if (nextErrorLatch.endedWithError && !legacySteplessContent) {
-      // An active ERROR latch blocks content-only candidates unless logical
+      // An active error latch blocks content-only candidates unless logical
       // recovery is proven (`step > errorStep`) or both records are pure
       // legacy step-less entries (never mixed with an indexed error). Ignore
       // stale/uncomparable candidates so neither quiet flush nor a later
@@ -1176,7 +1730,7 @@ function foldRecord(
         ...(model && !model.endsWith('-worker-agy') ? { replyModel: model } : {}),
       },
       ...pendingState(state),
-      ...nextErrorLatch,
+      ...acceptedErrorLatch,
     };
   }
 
@@ -1191,10 +1745,12 @@ function foldRecord(
       // Retain their IDs only to distinguish their notifications from an
       // anonymous ordinary command completion.
       const daemonTaskId = backgroundTaskId(obj);
-      const withDaemonId = daemonTaskId ? {
+      const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, step);
+      const withDaemonId = {
         ...state,
-        ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonTaskId])],
-      } : state;
+        ...(daemonTaskId ? { ignoredDaemonTaskIds: [...new Set([...(state.ignoredDaemonTaskIds ?? []), daemonTaskId])] } : {}),
+        ...(nextOrphanSteps?.length ? { observedOrphanGenericSteps: nextOrphanSteps } : {}),
+      };
       return {
         ...turn,
         ...pendingState(withDaemonId),
@@ -1205,7 +1761,42 @@ function foldRecord(
     const runningStep = typeof obj.step_index === 'number' && Number.isInteger(obj.step_index)
       ? obj.step_index
       : undefined;
+    const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, runningStep);
     const taskId = backgroundTaskId(obj);
+    const timerTaskKind = classifyTimerTaskKind(obj);
+    const timerMatch = taskId
+      ? matchAndConsumeTimerLaunchHint(
+        state.pendingTimerHints,
+        runningStep,
+        timerTaskKind,
+        backgroundTaskDescription(obj),
+      )
+      : {
+        condition: undefined,
+        remainingHints: pruneTimerHintForStep(state.pendingTimerHints, runningStep),
+      };
+    const matchedTimerCondition = timerMatch.condition;
+    const alreadyPreempted = !!taskId
+      && runningStep !== undefined
+      && !!matchedTimerCondition
+      && state.pendingWakeupSignals?.some(sig =>
+        isTimerPreemptedByMessage(taskId, runningStep, matchedTimerCondition, sig.sender, sig.step)) === true;
+    const {
+      endedWithError: _staleError,
+      errorStep: _staleErrorStep,
+      errorLatchMixed: _staleErrorMixed,
+      ...baseState
+    } = state;
+    if (alreadyPreempted) {
+      return {
+        ...replaceCommandState(baseState, commandState({
+          ...baseState,
+          pendingTimerHints: timerMatch.remainingHints,
+          observedOrphanGenericSteps: nextOrphanSteps,
+        })),
+        ...errorLatchState(state, step),
+      };
+    }
     const nextTaskIds = taskId
       ? [...new Set([...(state.pendingTaskIds ?? []), taskId])]
       : state.pendingTaskIds;
@@ -1231,16 +1822,12 @@ function foldRecord(
       ...(taskId ? { taskId } : {}),
       ...(runningStep !== undefined ? { runningStep } : {}),
       ...(acceptOrphanResult ? { resultStep: orphanResultStep } : {}),
+      ...(timerTaskKind ? { timerTaskKind } : {}),
+      ...(matchedTimerCondition ? { timerCondition: matchedTimerCondition } : {}),
     });
     const unmatchedDoneSteps = orphanResultStep === undefined
       ? state.unmatchedDoneSteps
       : state.unmatchedDoneSteps?.filter(step => step !== orphanResultStep);
-    const {
-      endedWithError: _staleError,
-      errorStep: _staleErrorStep,
-      errorLatchMixed: _staleErrorMixed,
-      ...baseState
-    } = state;
     return {
       ...replaceCommandState(baseState, commandState({
         ...baseState,
@@ -1249,6 +1836,8 @@ function foldRecord(
         hasPendingAnonymousTask: taskId ? state.hasPendingAnonymousTask : true,
         taskRuns: nextRuns,
         unmatchedDoneSteps,
+        pendingTimerHints: timerMatch.remainingHints,
+        observedOrphanGenericSteps: nextOrphanSteps,
       })),
       ...errorLatchState(state, step),
     };
@@ -1264,59 +1853,88 @@ function foldRecord(
     // when lower-step planner records physically land between them. Poll DONE
     // or ERROR records have no such relationship, including reversed writes.
     let withCommandResult = state;
+    const prunedHints = pruneTimerHintForStep(state.pendingTimerHints, step);
+    const nextOrphanSteps = recordOrphanGenericStep(state.observedOrphanGenericSteps, state.toolCallBatches, step);
+    if (
+      (prunedHints?.length ?? 0) !== (state.pendingTimerHints?.length ?? 0)
+      || (nextOrphanSteps?.length ?? 0) !== (state.observedOrphanGenericSteps?.length ?? 0)
+    ) {
+      withCommandResult = replaceCommandState(withCommandResult, commandState({
+        ...withCommandResult,
+        pendingTimerHints: prunedHints,
+        observedOrphanGenericSteps: nextOrphanSteps,
+      }));
+    }
     if (obj.status === 'DONE' && ids.length === 0 && Number.isInteger(obj.step_index)) {
       const resultStep = obj.step_index as number;
-      const runIndex = state.taskRuns?.findIndex(run =>
+      const runIndex = withCommandResult.taskRuns?.findIndex(run =>
         run.runningStep !== undefined && resultStep === run.runningStep + 1) ?? -1;
       if (runIndex >= 0) {
-        const run = state.taskRuns![runIndex]!;
+        const run = withCommandResult.taskRuns![runIndex]!;
         const candidate = { ...run, resultStep };
         // Without a known launching range this is provisional legacy evidence;
         // reconciliation may retract it later. With a known sibling range it
         // never becomes completion evidence in the first place.
-        if (!isSiblingResult(candidate, state.toolCallBatches)) {
-          const nextRuns = state.taskRuns!.map((current, index) =>
+        if (!isSiblingResult(candidate, withCommandResult.toolCallBatches)) {
+          const nextRuns = withCommandResult.taskRuns!.map((current, index) =>
             index === runIndex ? candidate : { ...current });
-          withCommandResult = replaceCommandState(state, commandState({ ...state, taskRuns: nextRuns }));
+          withCommandResult = replaceCommandState(
+            withCommandResult,
+            commandState({ ...withCommandResult, taskRuns: nextRuns }),
+          );
         }
-      } else if (state.hasPendingTask
-        && state.pendingTaskRunningStep !== undefined
-        && resultStep === state.pendingTaskRunningStep + 1) {
+      } else if (withCommandResult.hasPendingTask
+        && withCommandResult.pendingTaskRunningStep !== undefined
+        && resultStep === withCommandResult.pendingTaskRunningStep + 1) {
         // Compatibility for a legacy incoming anonymous state with no journal.
-        withCommandResult = { ...state, hasPendingTaskResult: true };
+        withCommandResult = { ...withCommandResult, hasPendingTaskResult: true };
       } else {
         // The adjacent RUNNING may be the record whose physical write is late.
         // Retain only its logical step; no wait is created until RUNNING lands.
-        const unmatchedDoneSteps = [...new Set([...(state.unmatchedDoneSteps ?? []), resultStep])];
-        withCommandResult = replaceCommandState(state, commandState({ ...state, unmatchedDoneSteps }));
+        const unmatchedDoneSteps = [...new Set([...(withCommandResult.unmatchedDoneSteps ?? []), resultStep])];
+        withCommandResult = replaceCommandState(
+          withCommandResult,
+          commandState({ ...withCommandResult, unmatchedDoneSteps }),
+        );
       }
     }
+    const isErrorGeneric = obj.status === 'ERROR' || obj.status === 'FAILED';
     return {
       ...turn,
       ...pendingState(withCommandResult),
       ...subagentState([...new Set([...(state.pendingSubagentIds ?? []), ...ids])]),
       ...daemonHintState(state),
-      ...errorLatchState(state, step),
+      ...(isErrorGeneric ? errorLatchState(state) : errorLatchState(state, step)),
     };
   }
 
   if (type === 'SYSTEM_MESSAGE') {
     const content = typeof obj.content === 'string' ? obj.content : '';
     const header = systemMessageHeader(content);
-    const sender = header.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+    const headerMeta = systemMessageHeaderMeta(header);
+    const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
     // Sender provenance is sufficient for command/timer wakeups: schedule
     // delivers arbitrary user-defined prompts, not a fixed completion phrase.
+    // Exclude NotificationTimeoutSeconds progress reminders ("Background
+    // command is still running after Xs: ..."), which share the same task
+    // sender while the command is still running.
     const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
     const payload = header
       ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
       : systemMessagePayload(content);
+    const taskRun = taskSender && sender !== undefined
+      ? state.taskRuns?.find(run => run.taskId === sender)
+      : undefined;
+    const taskStillRunning = taskSender && isProvenCommandStillRunningNotice(taskRun, payload);
+    const taskCompletion = taskSender && !taskStillRunning;
     // Older builds omit sender and sometimes [Message] itself. Match only a
     // task result at the payload's start, never a quoted result in a reminder
     // or a subagent's report body.
     const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
     const legacyTaskResult = !!legacyMatch;
     const legacyTaskId = legacyMatch?.[1];
-    const terminalTaskId = taskSender ? sender : legacyTaskId;
+    const terminalTaskId = taskCompletion ? sender : legacyTaskId;
+    const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
     const completionMatchesKnownRun = !!terminalTaskId
       && state.taskRuns?.some(run => run.taskId === terminalTaskId) === true;
     // Pure system notices do not wake the planner with a result and may land
@@ -1346,47 +1964,54 @@ function foldRecord(
     // Keep both the wait and launch hints so a later RUNNING can establish the
     // daemon identity instead of being latched or killed as ordinary work.
     if (!ignoredDaemonCompletion
-      && (taskSender || legacyTaskResult)
+      && (taskCompletion || legacyTaskResult)
       && !completionMatchesKnownRun
       && !state.pendingTaskIds?.length
       && state.hasPendingTask
       && state.pendingDaemonHints) {
-      return state;
+      return recordPendingWakeupSignal(state, wakingSender, step);
     }
-    if (ignoredDaemonCompletion) return state;
-    const nextState = taskSender || legacyTaskResult
+    if (ignoredDaemonCompletion) {
+      const preempted = settlePreemptedTimers(state, wakingSender, step);
+      if (preempted.settledCount === 0) {
+        return recordPendingWakeupSignal(state, wakingSender, step);
+      }
+      const nextDaemonState = recordPendingWakeupSignal(preempted.state, wakingSender, step);
+      return {
+        ...turn,
+        ...commandState(nextDaemonState),
+        ...subagentState(state.pendingSubagentIds),
+        ...ignoredDaemonTaskState(state),
+        ...daemonHintState(state),
+        ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
+      };
+    }
+    let nextState = taskCompletion || legacyTaskResult
       ? removePendingTaskId(state, terminalTaskId)
       : state;
+    nextState = settlePreemptedTimers(nextState, wakingSender, step).state;
+    nextState = recordPendingWakeupSignal(nextState, wakingSender, step);
     return {
       ...turn,
       ...commandState(nextState),
       ...subagentState(ids),
       ...ignoredDaemonTaskState(state),
       ...daemonHintState(state),
-      ...errorLatchState(state, step),
+      // Error-latch recovery across an async task/subagent callback is mode
+      // dependent (merge of PR #4054 and PR #4133):
+      //  - adopt mode observes the user's own CLI; a waking callback carrying a
+      //    strictly newer logical step is forward progress and clears the latch
+      //    so a later explicit follow-up is classified as a clean supersession
+      //    (PR #4054, antigravity-subagent-adopt latch test);
+      //  - managed botmux sessions own the Lark delivery path; async callbacks
+      //    are not model recovery from a fatal ERROR, so the latch stays until
+      //    the planner itself resumes at a strictly newer step (PR #4133's
+      //    post-fold ERROR + late callback fail-closed regression).
+      ...(adoptMode ? errorLatchState(state, step) : errorLatchState(state)),
     };
   }
   if (type === 'ERROR_MESSAGE' || type === 'ERROR') {
-    const mixed = state.endedWithError === true && (
-      state.errorLatchMixed === true
-      || (state.errorStep === undefined) !== (step === undefined)
-    );
-    const nextErrorStep = mixed
-      ? undefined
-      : state.endedWithError && state.errorStep !== undefined && step !== undefined
-        ? Math.max(state.errorStep, step)
-        : step;
-    return {
-      ...turn,
-      ...subagentState(state.pendingSubagentIds),
-      ...ignoredDaemonTaskState(state),
-      endedWithError: true,
-      ...(mixed
-        ? { errorLatchMixed: true }
-        : nextErrorStep !== undefined
-          ? { errorStep: nextErrorStep }
-          : {}),
-    };
+    return latchErrorState(state, step, turn);
   }
 
   // CHECKPOINT / TASK_NOTIFICATION / unknown types neither confirm nor cancel;
@@ -1472,6 +2097,303 @@ export function drainAntigravityTranscript(
   return { events, newOffset, pendingTail, state };
 }
 
+export interface AntigravityRestartScanResult {
+  events: CodexBridgeEvent[];
+  /** True when the bounded pre-restart tail holds pending background work,
+   *  an unrecovered error, a torn trailing record, or unclosed non-final
+   *  activity (used when `fromOffset > 0` truncated the opening `USER_INPUT`). */
+  hasUnclosedTailActivity: boolean;
+  /** The exact pre-restart candidate this scan actually flushed, plus the
+   *  complete-line offset at which it was verified. A cold-recovery ingest may
+   *  flush only this identity; a post-restart candidate must await its own
+   *  viewport-confirmed quiet tick. */
+  flushedTrailingFinal?: { uuid: string; offset: number };
+  state: AntigravityTranscriptState;
+}
+
+/**
+ * Read-only restart-interruption scan for an Antigravity transcript tail.
+ *
+ * Unlike live incremental draining (which holds a trailing content-only
+ * `PLANNER_RESPONSE` in `state.provisionalFinal` until a quiet viewport tick),
+ * cold-resume scanning runs after the previous CLI process has already exited
+ * (e.g. after a clean `manual_suspend`). Folding only records strictly before
+ * `beforeMs` and flushing a clean trailing `provisionalFinal` (no pending
+ * background tasks/subagents, no unrecovered error, no torn trailing record)
+ * lets `antigravityRestartTurnOpen` see the real completion boundary without
+ * masking genuine mid-turn crashes, pending waits, or errors.
+ */
+const RESTART_CROSS_TURN_TASK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function drainAntigravityTranscriptForRestartScan(
+  path: string,
+  fromOffset: number,
+  beforeMs: number,
+): AntigravityRestartScanResult {
+  const step = beginJsonlDrain(path, fromOffset, { onShrink: 'hold', missingOffset: 'keep' });
+  if (step.kind !== 'read') {
+    return { events: [], hasUnclosedTailActivity: false, state: {} };
+  }
+
+  const { size, completeText } = step.window;
+  let pendingTail = step.window.pendingTail;
+  let newOffset = step.window.newOffset;
+
+  const events: CodexBridgeEvent[] = [];
+  let state: AntigravityTranscriptState = {};
+  let sawPostRestartRecord = false;
+  let sawUnclosedActivitySinceLastClose = false;
+  // Concrete non-daemon background tasks and subagents launched before a folded
+  // USER_INPUT still belong to the live CLI process until they complete, are
+  // explicitly killed, or are cancelled. Track them across folded turns so a
+  // crash/suspend right after a folded follow-up reply does not hide an open
+  // background task launched by the host turn.
+  interface CrossTurnTaskEntry {
+    atMs: number;
+    runningStep?: number;
+    timerCondition?: AntigravityTimerCondition;
+    timerTaskKind?: AntigravityTimerTaskKind;
+  }
+  const openCrossTurnTasks = new Map<string, CrossTurnTaskEntry>();
+  const openCrossTurnSubagents = new Map<string, number>();
+  let crossTurnTimerHints: AntigravityTimerLaunchHint[] = [];
+  let crossTurnWakeupSignals: AntigravityWakeupSignal[] = [];
+  const observedGenericSteps = new Set<number>();
+
+  const consumeRecord = (lineStart: number, obj: any): void => {
+    const explicitTs = typeof obj?.created_at === 'string' ? Date.parse(obj.created_at) : Number.NaN;
+    const hasExplicitTs = Number.isFinite(explicitTs);
+    if (hasExplicitTs && !(explicitTs < beforeMs)) {
+      sawPostRestartRecord = true;
+      return;
+    }
+    if (!hasExplicitTs && sawPostRestartRecord) {
+      return;
+    }
+    const foldTs = hasExplicitTs ? explicitTs : Math.min(beforeMs - 1, Date.now());
+    const prevState = state;
+    const prevEventsLen = events.length;
+    const type = obj?.type;
+    const recordStep = recordStepIndex(obj);
+
+    if (type === 'GENERIC' && recordStep !== undefined) {
+      observedGenericSteps.add(recordStep);
+    }
+
+    if (type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT')) {
+      // One-shot timers survive USER_INPUT in agy until their condition fires or
+      // they expire, so openCrossTurnTasks stays intact; only drop stepless hints
+      // so they cannot bind to a later turn's stepless RUNNING.
+      crossTurnTimerHints = crossTurnTimerHints.filter(hint => hint.stepIndex !== undefined);
+    } else if (isBackgroundTaskRunningRecord(obj) && !isDaemonBackgroundRecord(obj, prevState.pendingDaemonHints)) {
+      const tid = backgroundTaskId(obj);
+      const timerTaskKind = classifyTimerTaskKind(obj);
+      const timerMatch = tid
+        ? matchAndConsumeTimerLaunchHint(
+          crossTurnTimerHints,
+          recordStep,
+          timerTaskKind,
+          backgroundTaskDescription(obj),
+        )
+        : { condition: undefined, remainingHints: pruneTimerHintForStep(crossTurnTimerHints, recordStep) };
+      crossTurnTimerHints = timerMatch.remainingHints ?? [];
+      if (tid) {
+        const matchedCondition = timerMatch.condition;
+        const alreadyPreempted = recordStep !== undefined
+          && matchedCondition !== undefined
+          && crossTurnWakeupSignals.some(sig =>
+            isTimerPreemptedByMessage(tid, recordStep, matchedCondition, sig.sender, sig.step));
+        if (alreadyPreempted) {
+          openCrossTurnTasks.delete(tid);
+        } else {
+          openCrossTurnTasks.set(tid, {
+            atMs: foldTs,
+            ...(recordStep !== undefined ? { runningStep: recordStep } : {}),
+            ...(timerTaskKind ? { timerTaskKind } : {}),
+            ...(matchedCondition ? { timerCondition: matchedCondition } : {}),
+          });
+        }
+      }
+    } else if (type === 'GENERIC' && !isBackgroundTaskRunningRecord(obj)) {
+      crossTurnTimerHints = pruneTimerHintForStep(crossTurnTimerHints, recordStep) ?? [];
+      if (obj.status === 'DONE') {
+        const content = typeof obj.content === 'string' ? obj.content : '';
+        for (const sid of createdSubagentIds(content)) openCrossTurnSubagents.set(sid, foldTs);
+      }
+    } else if (type === 'PLANNER_RESPONSE' && obj.status !== 'ERROR' && obj.status !== 'FAILED' && Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+      for (const call of obj.tool_calls) {
+        const name = call?.name ?? call?.function?.name;
+        const args = toolCallArguments(call);
+        const action = decodeArgumentValue(args?.Action);
+        if (name === 'manage_task' && action === 'kill') {
+          const tid = decodeArgumentValue(args?.TaskId);
+          if (typeof tid === 'string' && tid.trim()) openCrossTurnTasks.delete(tid.trim());
+        } else if (name === 'manage_subagents') {
+          if (action === 'kill_all') {
+            openCrossTurnSubagents.clear();
+          } else if (action === 'kill') {
+            const cids = decodeArgumentValue(args?.ConversationIds);
+            if (Array.isArray(cids)) {
+              for (const cid of cids) {
+                if (typeof cid === 'string') openCrossTurnSubagents.delete(cid);
+              }
+            }
+          }
+        }
+      }
+      const timerHints = timerLaunchHintsFromToolCalls(obj.tool_calls, recordStep);
+      const retainedStepHints = crossTurnTimerHints.filter(hint => hint.stepIndex !== undefined);
+      for (const hint of timerHints) {
+        if (hint.stepIndex !== undefined) {
+          let matchedExisting = false;
+          for (const [tid, entry] of openCrossTurnTasks.entries()) {
+            if (entry.runningStep !== hint.stepIndex) continue;
+            matchedExisting = true;
+            if (!entry.timerCondition && timerHintMatchesRecord(hint, entry.runningStep, entry.timerTaskKind, undefined)) {
+              entry.timerCondition = cloneTimerCondition(hint.condition);
+              if (crossTurnWakeupSignals.some(sig =>
+                isTimerPreemptedByMessage(tid, entry.runningStep, entry.timerCondition!, sig.sender, sig.step))) {
+                openCrossTurnTasks.delete(tid);
+              }
+            }
+            break;
+          }
+          if (!matchedExisting && !observedGenericSteps.has(hint.stepIndex)) {
+            const existingIdx = retainedStepHints.findIndex(existing => existing.stepIndex === hint.stepIndex);
+            if (existingIdx >= 0) retainedStepHints[existingIdx] = cloneTimerLaunchHint(hint);
+            else retainedStepHints.push(cloneTimerLaunchHint(hint));
+          }
+        } else {
+          retainedStepHints.push(cloneTimerLaunchHint(hint));
+        }
+      }
+      crossTurnTimerHints = retainedStepHints;
+    } else if (type === 'SYSTEM_MESSAGE') {
+      const content = typeof obj.content === 'string' ? obj.content : '';
+      const header = systemMessageHeader(content);
+      const headerMeta = systemMessageHeaderMeta(header);
+      const sender = headerMeta.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+      const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
+      const payload = header
+        ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
+        : systemMessagePayload(content);
+      const taskRun = taskSender && sender !== undefined ? openCrossTurnTasks.get(sender) : undefined;
+      const taskCompletion = taskSender && !isProvenCommandStillRunningNotice(taskRun, payload);
+      const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
+      const legacyTaskId = legacyMatch?.[1];
+      const terminalTaskId = taskCompletion ? sender : legacyTaskId;
+      const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
+      if (!header && !legacyMatch) {
+        const trimmedPayload = payload.trim();
+        if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
+          openCrossTurnTasks.clear();
+          openCrossTurnSubagents.clear();
+          crossTurnTimerHints = [];
+          crossTurnWakeupSignals = [];
+        } else if (!/^Reminder:/i.test(trimmedPayload)
+          && SYSTEM_SINGLE_TASK_CANCEL_RE.test(trimmedPayload)
+          && openCrossTurnTasks.size === 1
+          && openCrossTurnSubagents.size === 0
+          && !hasAntigravityPendingTasks(state)) {
+          // A sender-less single-task notice is attributable only when the map
+          // contains the sole outstanding task and the current folded turn has
+          // no anonymous/named work or subagent that the notice could mean.
+          openCrossTurnTasks.clear();
+        }
+      } else {
+        if (sender) openCrossTurnSubagents.delete(sender);
+        if (terminalTaskId) openCrossTurnTasks.delete(terminalTaskId);
+        if (wakingSender) {
+          for (const [tid, entry] of [...openCrossTurnTasks.entries()]) {
+            if (entry.timerCondition
+              && isTimerPreemptedByMessage(tid, entry.runningStep, entry.timerCondition, wakingSender, recordStep)) {
+              openCrossTurnTasks.delete(tid);
+            }
+          }
+          if (recordStep !== undefined) {
+            crossTurnWakeupSignals = upsertWakeupSignal(crossTurnWakeupSignals, wakingSender, recordStep);
+          }
+        }
+      }
+    }
+
+    state = foldRecord(path, lineStart, obj, foldTs, events, state, false);
+
+    // If a non-USER_INPUT step legitimately settled a legacy command task via
+    // foreground recovery (not merely reset by a folded USER_INPUT), retire its
+    // cross-turn entry as well.
+    if (type !== 'USER_INPUT' && prevState.pendingTaskIds?.length) {
+      for (const tid of prevState.pendingTaskIds) {
+        if (!state.pendingTaskIds?.includes(tid) && !hasUnresolvedRecoveredTask(state)) {
+          openCrossTurnTasks.delete(tid);
+        }
+      }
+    }
+
+    if (events.slice(prevEventsLen).some(ev => ev.kind === 'assistant_final' || ev.kind === 'turn_aborted')) {
+      sawUnclosedActivitySinceLastClose = false;
+    }
+    if (
+      type === 'PLANNER_RESPONSE'
+      || type === 'GENERIC'
+      || type === 'ERROR_MESSAGE'
+      || type === 'ERROR'
+      || (type === 'SYSTEM_MESSAGE' && state !== prevState)
+    ) {
+      sawUnclosedActivitySinceLastClose = true;
+    }
+  };
+
+  for (const { line, lineStart } of iterateJsonlLines(completeText, fromOffset)) {
+    let obj: any;
+    try { obj = JSON.parse(line); } catch { continue; }
+    consumeRecord(lineStart, obj);
+  }
+
+  if (pendingTail.length > 0) {
+    try {
+      const obj = JSON.parse(pendingTail);
+      consumeRecord(newOffset, obj);
+      newOffset = size;
+      pendingTail = '';
+    } catch {
+      // Torn trailing record.
+    }
+  }
+
+  const hasOpenCrossTurnWork = [
+    ...[...openCrossTurnTasks.values()].map(entry => entry.atMs),
+    ...openCrossTurnSubagents.values(),
+  ].some(atMs => beforeMs - atMs <= RESTART_CROSS_TURN_TASK_MAX_AGE_MS);
+  const hasOldProcessPendingTail = pendingTail.length > 0 && !sawPostRestartRecord;
+  let flushedTrailingFinal: { uuid: string; offset: number } | undefined;
+  if (
+    state.provisionalFinal
+    && !hasOldProcessPendingTail
+    && !hasAntigravityPendingTasks(state)
+    && !hasOpenCrossTurnWork
+    && !state.endedWithError
+  ) {
+    flushedTrailingFinal = { uuid: state.provisionalFinal.uuid, offset: newOffset };
+    events.push(state.provisionalFinal);
+    state = ignoredDaemonTaskState(state);
+    sawUnclosedActivitySinceLastClose = false;
+  }
+
+  const hasUnclosedTailActivity = hasAntigravityPendingTasks(state)
+    || hasOpenCrossTurnWork
+    || state.endedWithError === true
+    || hasOldProcessPendingTail
+    || sawUnclosedActivitySinceLastClose;
+
+  return {
+    events,
+    hasUnclosedTailActivity,
+    ...(flushedTrailingFinal ? { flushedTrailingFinal } : {}),
+    state,
+  };
+}
+
 /** Read a completed native side turn by its receipt's conversation ID. Refuse
  * unrelated transcripts, including another side question typed in the TUI. */
 export function readAntigravitySideAnswer(conversationId: string, question: string, brainDir?: string): string | undefined {
@@ -1495,7 +2417,7 @@ function isTaskResultRecord(rec: any): boolean {
   if (rec?.type !== 'SYSTEM_MESSAGE' || typeof rec.content !== 'string') return false;
   const content = rec.content;
   const header = systemMessageHeader(content);
-  const sender = header.match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
+  const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
   if (sender !== undefined && /\/task-[A-Za-z0-9._-]+$/.test(sender)) return true;
   const payload = header
     ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)

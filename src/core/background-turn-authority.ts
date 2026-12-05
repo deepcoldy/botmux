@@ -42,6 +42,7 @@ import {
   extractTaskNotificationParts,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeEmptyOutputContinuationEvent,
   isClaudeStopHookContinuationEvent,
   isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnDurationEvent,
@@ -253,6 +254,10 @@ export class BackgroundTurnAuthorityHold {
   /** True iff a wake-up micro-turn is actively executing under the held authority. */
   isWakeActive(): boolean {
     return this.currentPhase === 'WAKE_ACTIVE';
+  }
+
+  ownsWakeTasks(taskIds: readonly string[]): boolean {
+    return taskIds.length > 0 && taskIds.every(id => this.allOwnedTaskIds.has(id));
   }
 
   /** True iff the current owner has any live owned task or unconsumed wake notice. */
@@ -469,9 +474,7 @@ export class BackgroundTurnAuthorityHold {
 
     // Fail closed if the notification is unverified, has no task IDs, or names
     // ANY task not owned by the currently-held foreground turn.
-    const allOwned = input.taskIds.length > 0
-      && input.taskIds.every(id => this.allOwnedTaskIds.has(id));
-    if (!input.verifiedSystemWake || !allOwned) {
+    if (!input.verifiedSystemWake || !this.ownsWakeTasks(input.taskIds)) {
       return this.revokeHeld('foreign_task_notification');
     }
 
@@ -1039,10 +1042,17 @@ export function applyClaudeTranscriptEventToAuthorityHold(
     }
     return transition;
   }
-  if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)) {
+  // Stop-hook continuation / main-thread api-request / empty-output nudge are
+  // all response boundaries. `onAssistantContinuation` clears the split-response
+  // tool identity (this PR's correlation fix) and performs the phase-appropriate
+  // activity reset that master's call sites used; the empty-output predicate is
+  // the #4575 nudge-reopen trigger merged in.
+  if (isClaudeStopHookContinuationEvent(ev) || isMainThreadApiRequestEvent(ev)
+    || isClaudeEmptyOutputContinuationEvent(ev)) {
     if (hold.phase() === 'FOREGROUND' || hold.phase() === 'WAKE_ACTIVE') hold.onAssistantContinuation();
     return transition;
   }
+
   if (isUserRole && hold.phase() === 'WAKE_ACTIVE') {
     hold.onWakeTurnActivity();
   }

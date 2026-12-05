@@ -25,7 +25,7 @@ vi.mock('node-pty', () => ({
 }));
 
 import { parseBotConfigsFromText, registerBot, getBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
-import { canRunDaemonCommand, canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
+import { canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { parseCanTalkDaemonCommandsInput } from '../src/core/passthrough-commands.js';
 import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 import { config } from '../src/config.js';
@@ -103,13 +103,12 @@ describe('canRunDaemonCommand gate', () => {
     expect(canRunDaemonCommand('ct1', 'oc_other', 'ou_stranger', undefined, '/status')).toBe(false);
   });
 
-  it('schema talk-level command (/resume) needs only canTalk, without any downgrade list', () => {
+  it.each(['/resume', '/btw'])('schema talk-level command (%s) needs only canTalk, without any downgrade list', cmd => {
     getBot('ct1').config.canTalkDaemonCommands = undefined;
     expect(canOperate('ct1', 'oc_1', 'ou_guest')).toBe(false);
-    expect(canRunDaemonCommand('ct1', 'oc_1', 'ou_guest', undefined, '/resume')).toBe(true);
-    expect(canRunDaemonCommand('ct1', 'oc_oncall', 'ou_stranger', undefined, '/resume')).toBe(true);
-    // Still gated on talk: a sender who cannot talk here cannot resume either.
-    expect(canRunDaemonCommand('ct1', 'oc_other', 'ou_stranger', undefined, '/resume')).toBe(false);
+    expect(canRunDaemonCommand('ct1', 'oc_1', 'ou_guest', undefined, cmd)).toBe(true);
+    expect(canRunDaemonCommand('ct1', 'oc_oncall', 'ou_stranger', undefined, cmd)).toBe(true);
+    expect(canRunDaemonCommand('ct1', 'oc_other', 'ou_stranger', undefined, cmd)).toBe(false);
     // Other commands keep the operator gate.
     expect(canRunDaemonCommand('ct1', 'oc_1', 'ou_guest', undefined, '/restart')).toBe(false);
   });
@@ -240,6 +239,21 @@ describe('canRunDaemonCommand /repo trusted same-deployment peer exception', () 
     expect(canOperate('repo1', 'oc_repo', 'ou_sibling')).toBe(false);
 
     expect(canRunDaemonCommand('repo1', 'oc_repo', 'ou_sibling', 'on_sibling', '/repo', undefined, 'group', true, true)).toBe(true);
+  });
+
+  it('binds authenticated IPC /repo authorization to the target-owned union and exact source app', () => {
+    expect(canRunAuthenticatedLocalBotDaemonCommand({
+      larkAppId: 'repo1', chatId: 'oc_repo', senderOpenId: 'ou_sibling',
+      senderAppId: 'repo_sibling', cmd: '/repo', chatType: 'group',
+    })).toBe(true);
+
+    // The same union recorded for another claimed app must not become that
+    // app's authority, even though it still resolves to a configured sibling.
+    recordBotUnionId(tmp, 'repo_other', 'on_sibling');
+    expect(canRunAuthenticatedLocalBotDaemonCommand({
+      larkAppId: 'repo1', chatId: 'oc_repo', senderOpenId: 'ou_sibling',
+      senderAppId: 'repo_other', cmd: '/repo', chatType: 'group',
+    })).toBe(false);
   });
 
   it('does not give the sibling bot general daemon-command authority', () => {

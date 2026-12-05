@@ -11,8 +11,9 @@
  * Confirmation does NOT trust the cache: a live pane may have exited between
  * render and click, so the card-handler re-discovers and re-validates the
  * chosen target before committing (mirrors the legacy adopt_select path). The
- * resume confirm only borrows the snapshot's live session ids, so its re-query
- * hides the same live duplicates the rendered card hid.
+ * resume confirm borrows the snapshot's live session ids for its re-discovery
+ * (an ID-targeted query for AtomCode), so the exclusion set matches the one the
+ * rendered card used.
  */
 import type { DaemonSession } from '../core/types.js';
 import type { AdoptableSession } from '../core/session-discovery.js';
@@ -36,6 +37,13 @@ export const ADOPT_CALLBACK_COLLECT_BUDGET_MS = 2500;
 export interface CollectAdoptCandidatesOptions {
   /** Absolute epoch-ms deadline; bounds the live-name enrichment (see adopt-live-enrich). */
   deadlineMs?: number;
+  /** Effective bot env for adapters whose on-disk session store relocates with
+   *  per-bot env (for example `ATOMCODE_HOME`). */
+  botEnv?: NodeJS.ProcessEnv;
+  /** Exact session target for direct `/adopt <id>` lookup. Forwarded to
+   *  `discoverResumable` so adapters that support ID-targeted lookup avoid a
+   *  full on-disk store scan before matching the target. */
+  targetId?: string;
   /** Live-name enrichment, injectable for tests. */
   enrichLive?: (
     sessions: LiveAdoptableSession[],
@@ -48,6 +56,17 @@ export interface AdoptCandidates {
   resumable: ResumableSession[];
   /** The resume cap applied, so the card can show a truncation hint. */
   resumeLimit: number;
+  /** Live-pane session ids used as `extraExclude` for the resume discovery
+   *  inside collection (including the single targeted `/adopt <id>` query), so
+   *  a running pane is not re-imported as history. The adopt-confirm card
+   *  re-discovery borrows the same set from the cached snapshot. */
+  liveSessionIds: Set<string>;
+}
+
+/** Build the live-pane exclusion set for disk-resume discovery. Shared by the
+ *  initial collection and any later ID-precise re-query so the two cannot drift. */
+export function collectLiveSessionIds(sessions: readonly LiveAdoptableSession[]): Set<string> {
+  return new Set(sessions.flatMap(s => (s.sessionId ? [s.sessionId] : [])));
 }
 
 /**
@@ -65,6 +84,8 @@ export async function collectAdoptCandidates(
     activeSessions: Map<string, DaemonSession>,
     limit?: number,
     extraExclude?: ReadonlySet<string>,
+    botEnv?: NodeJS.ProcessEnv,
+    targetId?: string,
   ) => Promise<ResumableSession[]>,
   resumeLimit: number,
   /** Exact live-process identity asserted only by a structured cliRuntime.
@@ -105,7 +126,7 @@ export async function collectAdoptCandidates(
   // A session running in a pane is offered above as a live entry; don't list
   // its transcript again as history (resuming it would start a second CLI on
   // the same session). Excluded inside the adapter, before the resume cap.
-  const liveSessionIds = new Set(sessions.flatMap(s => s.sessionId ? [s.sessionId] : []));
+  const liveSessionIds = collectLiveSessionIds(sessions);
   // Names for the live herdr entries are looked up alongside the history scan,
   // not after it, and on the final list (owned panes already excluded) so tab
   // counts match the card. It never rejects and never outlasts its budget.
@@ -113,9 +134,13 @@ export async function collectAdoptCandidates(
   const enriched = enrichLive(sessions, { deadlineMs: options.deadlineMs });
   // Resume needs the bot's own CLI binary, so only offer it when known.
   const resumable = botCliId
-    ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
+    ? options.targetId !== undefined
+      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv, options.targetId)
+      : options.botEnv
+        ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
+        : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
     : [];
-  return { sessions: await enriched, resumable, resumeLimit };
+  return { sessions: await enriched, resumable, resumeLimit, liveSessionIds };
 }
 
 // ─── Snapshot cache (keyed by card root message id) ─────────────────────────

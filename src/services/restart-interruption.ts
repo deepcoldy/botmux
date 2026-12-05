@@ -23,6 +23,7 @@ import {
   claudeToolResponseId,
   hasTranscriptRole,
   isClaudeApiRequestBlob,
+  isClaudeEmptyOutputContinuationEvent,
   isClaudeStopHookContinuationEvent,
   isClaudeStopHookStoppedContinuationEvent,
   isClaudeTurnDurationEvent,
@@ -201,7 +202,14 @@ export function claudeInterruptedWork(
   opts: { processEndedAtMs?: number } = {},
 ): InterruptedWork {
   let turnOpen = false;
+  /** Split-response tool correlation (this PR) for the backward scan. */
   let toolResponseId: string | undefined;
+  /** Master #4575: true once an authoritative turn boundary (turn_duration /
+   *  interrupt / halted Stop continuation) has been read for the current
+   *  segment. The empty assistant `end_turn` is only provisional and does NOT
+   *  set this, so the empty-output nudge can still reopen the turn in the
+   *  nudge-only window; a late nudge after a duration must not. */
+  let authoritativeTurnClosed = false;
   const toolUses = new Map<string, string | undefined>();
   const legacyAwaitingAck = new Map<string, string | undefined>();
   const live = new Map<string, TrackedTask>();
@@ -259,9 +267,16 @@ export function claudeInterruptedWork(
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev) || isClaudeTurnDurationEvent(ev)) {
       toolResponseId = undefined;
       turnOpen = false;
+      authoritativeTurnClosed = true;
     } else if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)
       || isMainThreadApiRequestEvent(ev)) {
+      // A genuine new turn / scheduled fire / main-thread api request starts a
+      // fresh segment; reset the split-response identity. New human/scheduled
+      // turns also clear the previous authoritative boundary.
       toolResponseId = undefined;
+      if (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isScheduledTurnStartEvent(ev)) {
+        authoritativeTurnClosed = false;
+      }
       turnOpen = true;
     } else if (isClaudeStopHookContinuationEvent(ev)) {
       // Stop-hook forced continuation begins a new response (feedback,
@@ -269,9 +284,25 @@ export function claudeInterruptedWork(
       // identity so a reused-id final is judged as the continuation's terminal.
       toolResponseId = undefined;
       turnOpen = true;
+    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
+      // Master #4575: the built-in empty-output nudge continues the same turn
+      // only from a provisional end_turn (no authoritative duration yet). After
+      // a duration/interrupt with no intervening provisional end the record is
+      // late/replayed and must not fabricate interrupted work; a tail orphan
+      // with no boundary in window leaves the flag false and stays open.
+      if (!authoritativeTurnClosed) turnOpen = true;
     } else if (isAssistant) {
       toolResponseId = claudeToolResponseId(ev, toolResponseId);
       turnOpen = toolResponseId !== undefined || !isClaudeTurnTerminalEvent(ev);
+      // Keep the split-response correlation as the routing authority for
+      // assistant records (this PR); mirror master's authoritative-boundary
+      // bookkeeping: duration closes authoritatively, a provisional end_turn
+      // is the anchor the empty-output nudge reopens from.
+      if (isClaudeTurnDurationEvent(ev)) {
+        authoritativeTurnClosed = true;
+      } else if (isClaudeTurnTerminalEvent(ev)) {
+        authoritativeTurnClosed = false;
+      }
     }
 
     if (isAssistant && Array.isArray(ev.message?.content)) {
@@ -368,6 +399,20 @@ export function structuredTurnOpen(
     }
   }
   return open;
+}
+
+/** Whether an Antigravity restart-scan result leaves an open turn before
+ *  `beforeMs`. Composes `structuredTurnOpen` over the flushed pre-restart
+ *  events with `hasUnclosedTailActivity` when `transcriptTailOffset` cut off
+ *  the opening `USER_INPUT`. */
+export function antigravityRestartTurnOpen(
+  scan: {
+    events: ReadonlyArray<Pick<CodexBridgeEvent, 'kind' | 'timestampMs'>>;
+    hasUnclosedTailActivity: boolean;
+  },
+  beforeMs: number,
+): boolean {
+  return structuredTurnOpen(scan.events, beforeMs) || scan.hasUnclosedTailActivity;
 }
 
 /** First line boundary of the last `maxBytes` of `path` (0 for a smaller

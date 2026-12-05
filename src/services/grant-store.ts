@@ -58,10 +58,12 @@ function resolvedAfterRemoval(larkAppId: string, openId: string): string[] {
 
 export async function addChatGrant(
   larkAppId: string, chatId: string, openId: string, quota?: number, expiresAt?: number,
+  beforeWrite?: (tx: GrantTx) => void,
 ): Promise<{ ok: true; created: boolean } | Fail> {
   try { getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const qk = chatQuotaKey(chatId, openId);
   const r = await mutateGrantState<{ created: boolean }>(larkAppId, (tx) => {
+    beforeWrite?.(tx);
     const created = tx.chatAdd(chatId, openId);
     // 带额度即（重）设记录；无额度则删除已有记录（转无限）。重新授权 = 续杯/重置。
     const qChanged = applyGrantQuota(tx, qk, quota);
@@ -261,12 +263,19 @@ export async function consumeQuota(
       return { write: false, result: { tracked: true, allow: false, exhausted: true, used: rec.used, limit: rec.limit } };
     }
     const used = rec.used + 1;
-    tx.quotaSet(quotaKey, { limit: rec.limit, used });
+    tx.quotaSet(quotaKey, { ...rec, used });
     return { write: true, result: { tracked: true, allow: true, exhausted: used >= rec.limit, used, limit: rec.limit } };
   });
   if (!r.ok) throw new Error(`consumeQuota RMW failed: ${r.reason}`);
   // 已提交的成员/额度改动已按操作回放进内存；未写盘的「已超额」也把内存额度对齐到持久层快照。
-  if (r.result.tracked) objectGrantTx(bot.config).quotaSet(quotaKey, { limit: r.result.limit, used: r.result.used });
+  if (r.result.tracked) {
+    const tx = objectGrantTx(bot.config);
+    const current = tx.quotaGet(quotaKey);
+    tx.quotaSet(quotaKey, {
+      limit: r.result.limit, used: r.result.used,
+      ...(current?.reservationIds ? { reservationIds: current.reservationIds } : {}),
+    });
+  }
   return r.result;
 }
 
@@ -295,7 +304,7 @@ export async function consumeDispatchLaunchQuotaOnce(
       && tx.globalHas(sourceOpenId);
     const allow = (chatGrantMatches || globalGrantMatches) && (!rec || rec.used < rec.limit);
     if (allow && rec) {
-      const quota = { limit: rec.limit, used: rec.used + 1 };
+      const quota = { ...rec, used: rec.used + 1 };
       tx.quotaSet(quotaKey, quota);
       if (quota.used >= quota.limit) {
         if (quotaKey.startsWith('chat:') && grantChatId) {
@@ -360,7 +369,7 @@ export async function consumeCollabAdmissionOnce(
     const allow = (chatGrantMatches || globalGrantMatches) && (!rec || rec.used < rec.limit);
     let used = rec?.used ?? 0;
     if (allow && rec) {
-      const quota = { limit: rec.limit, used: rec.used + 1 };
+      const quota = { ...rec, used: rec.used + 1 };
       tx.quotaSet(quotaKey, quota);
       used = quota.used;
       if (quota.used >= quota.limit) {
@@ -418,7 +427,7 @@ export async function consumeCollabKickoffOnce(
     const allow = (chatGrantMatches || globalGrantMatches) && (!rec || rec.used < rec.limit);
     let used = rec?.used ?? 0;
     if (allow && rec) {
-      const quota = { limit: rec.limit, used: rec.used + 1 };
+      const quota = { ...rec, used: rec.used + 1 };
       tx.quotaSet(quotaKey, quota);
       used = quota.used;
       if (quota.used >= quota.limit) {

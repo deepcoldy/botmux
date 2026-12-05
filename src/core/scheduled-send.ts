@@ -8,7 +8,7 @@ import type { ScheduleAuthorityRecord } from '../services/schedule-authority-sto
 
 type ScheduleSession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'scheduledRun' | 'scheduledRuns' | 'scheduledRunOutstanding' | 'ordinaryTurnRecovery'>;
 
-export type ScheduledRunTriggerEvidence = (taskId: string, runId: string) => 'scheduler' | 'dashboard' | undefined;
+export type ScheduledRunTriggerEvidence = (taskId: string, runId: string) => 'scheduler' | 'dashboard' | 'message' | undefined;
 
 export function scheduledSessionRun(session: ScheduleSession | undefined, turnId: string | undefined): Session['scheduledRun'] {
   if (!session || !turnId) return;
@@ -308,4 +308,68 @@ export function scheduledTurnsOfCurrentRuns<S extends ScheduleSession>(
     for (const turnId of latest.values()) turns.push({ session, turnId });
   }
   return turns;
+}
+
+/** How long one accepted turn of a task may keep later message triggers
+ *  queued. A turn that never reports its end (a wedged CLI, an adapter that
+ *  lost the terminal) must not hold the task's trigger forever. */
+export const SCHEDULED_TURN_OPEN_MAX_MS = 30 * 60_000;
+/** Between a successful live injection and the worker's queue ACK the turn
+ *  is only on the host ledger. Bridge that short gap with the dispatch time. */
+export const SCHEDULED_TURN_ACK_GRACE_MS = 30_000;
+
+type TurnOpenSession = {
+  worker?: { killed?: boolean } | null;
+  workerGeneration?: number;
+  acceptedInputTurns?: Map<string, { workerGeneration: number; turnId: string; at: number }>;
+  session: Pick<Session, 'scheduledRunOutstanding' | 'queuedActivationTail'
+    | 'queuedActivationPending' | 'queuedActivationTurnId'>;
+};
+
+/**
+ * Whether a turn of `taskId` is still inside this session's model run: the
+ * live worker accepted it (queued behind other input or running) and it has
+ * not reached its terminal, rejection or supersession yet. Dispatch alone
+ * settles a scheduler run in about two seconds, long before the model has
+ * even seen the prompt, so the scheduler asks this before it decides that a
+ * new message trigger may fire instead of waiting in the task's queue slot.
+ */
+export function scheduledTaskTurnOpen(
+  ds: TurnOpenSession,
+  taskId: string,
+  nowMs: number,
+  dispatchedAt?: (turnId: string) => number | undefined,
+): boolean {
+  const liveWorker = !!ds.worker && !ds.worker.killed;
+  if (liveWorker) {
+    for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+      if (entry.workerGeneration !== ds.workerGeneration) continue;
+      if (parseScheduledTurnId(entry.turnId) !== taskId) continue;
+      if (nowMs - entry.at < SCHEDULED_TURN_OPEN_MAX_MS) return true;
+    }
+  }
+  if (!dispatchedAt) return false;
+  // A durable activation head/tail admits input without a worker ACK. It stays
+  // real pending work through worker detach and replacement, so apply the
+  // per-turn cap even while no live worker is installed. A restart has no
+  // in-memory dispatch timestamp and intentionally retains the old behaviour.
+  const hostActivationTurns = new Set(
+    (ds.session.queuedActivationTail ?? []).map(entry => entry.turnId),
+  );
+  if (ds.session.queuedActivationPending && ds.session.queuedActivationTurnId) {
+    hostActivationTurns.add(ds.session.queuedActivationTurnId);
+  }
+  for (const turnId of Object.keys(ds.session.scheduledRunOutstanding ?? {})) {
+    if (parseScheduledTurnId(turnId) !== taskId) continue;
+    // Already accepted (or settled) turns were decided above.
+    if (liveWorker && [...ds.acceptedInputTurns?.values() ?? []].some(entry => entry.turnId === turnId)) continue;
+    const at = dispatchedAt(turnId);
+    const hostActivation = hostActivationTurns.has(turnId);
+    if (!liveWorker && !hostActivation) continue;
+    const openLimit = hostActivation
+      ? SCHEDULED_TURN_OPEN_MAX_MS
+      : SCHEDULED_TURN_ACK_GRACE_MS;
+    if (at !== undefined && nowMs - at < openLimit) return true;
+  }
+  return false;
 }

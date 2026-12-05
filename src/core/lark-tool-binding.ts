@@ -266,7 +266,9 @@ export function prepareLarkToolEnv(input: {
       ? prior.accessKey : randomBytes(32).toString('hex'),
     // Install a refusing entry even if the CLI is absent: a later PATH change
     // must not expose a newly installed, unbound machine CLI.
-    realBinary: realBinary ? realpathSync(realBinary) : '/__botmux_lark_cli_not_installed__',
+    // Keep the executable entry: name-sensitive dispatchers (e.g. Volta)
+    // cannot be invoked through their realpath target.
+    realBinary: realBinary ?? '/__botmux_lark_cli_not_installed__',
     configDir, dataDir: rootDir,
   };
   atomicWriteFileSync(bindingPath, JSON.stringify(binding), { mode: 0o600 });

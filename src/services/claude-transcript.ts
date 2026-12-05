@@ -12,6 +12,7 @@
  * to keep them unit-testable.
  */
 import { existsSync, openSync, readSync, closeSync, statSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { baselineJsonlCursor, beginJsonlDrain, scanJsonlBackward, scanJsonlFromOffset } from './jsonl-cursor.js';
@@ -1018,13 +1019,8 @@ export interface ParsedTaskNotification {
   isMonitorExpiry: boolean;
 }
 
-/** A delivered `<task-notification>` (see {@link deliveredTaskNotificationText}).
- *  Status-less Monitor per-event notifications yield `status: undefined`,
- *  `hasTerminalStatus: false`, keeping them distinct from terminal notices. */
-export function parseTaskNotification(ev: TranscriptEvent): ParsedTaskNotification | undefined {
-  if (!ev) return undefined;
-  const text = deliveredTaskNotificationText(ev);
-  if (text === undefined) return undefined;
+/** Parse the envelope metadata without letting a <result> body spoof status or ids. */
+function parseTaskNotificationText(text: string): ParsedTaskNotification | undefined {
   const parts = extractTaskNotificationParts(text);
   const taskId = /<task-id>([^<]+)<\/task-id>/.exec(parts.metaText)?.[1]?.trim();
   if (!taskId) return undefined;
@@ -1037,6 +1033,29 @@ export function parseTaskNotification(ev: TranscriptEvent): ParsedTaskNotificati
     hasTerminalStatus: isTerminalTaskNotificationStatus(status),
     isMonitorExpiry: isMonitorExpiryNotificationParts(parts),
   };
+}
+
+/** A delivered `<task-notification>` (see {@link deliveredTaskNotificationText}).
+ *  Status-less Monitor per-event notifications yield `status: undefined`,
+ *  `hasTerminalStatus: false`, keeping them distinct from terminal notices. */
+export function parseTaskNotification(ev: TranscriptEvent): ParsedTaskNotification | undefined {
+  if (!ev) return undefined;
+  const text = deliveredTaskNotificationText(ev);
+  return text === undefined ? undefined : parseTaskNotificationText(text);
+}
+
+/** Parse every accepted on-disk notification shape, including queue-operation
+ *  enqueue records. Unlike parseTaskNotification's delivered-only view, this
+ *  also sees notices which were queued but never fed to the model. */
+export function parseAnyTaskNotification(ev: TranscriptEvent): (ParsedTaskNotification & { fingerprint: string }) | undefined {
+  if (!ev) return undefined;
+  const text = anyTaskNotificationText(ev);
+  if (text === undefined) return undefined;
+  const parsed = parseTaskNotificationText(text);
+  // The complete payload distinguishes runs with the same task/status but a new
+  // result, and includes a native runId when Claude provides one. Hashing keeps
+  // long result bodies out of long-lived per-session maps.
+  return parsed ? { ...parsed, fingerprint: createHash('sha256').update(text).digest('hex') } : undefined;
 }
 
 export type BackgroundTaskKind = 'agent' | 'shell' | 'monitor';
@@ -1246,32 +1265,61 @@ export class BackgroundTaskTracker {
   /** Launches stamped earlier than this belong to a CLI process that is gone. */
   private liveSinceMs = 0;
   private mainTurnOpen = false;
+  /** Split-response tool correlation (this PR): sticky message-id identity
+   *  across the content blocks of one Claude response, reset at boundaries. */
   private toolResponseId: string | undefined;
+  /** Master #4575: authoritative turn boundary (turn_duration / interrupt /
+   *  halted Stop continuation) seen for the current segment. The provisional
+   *  assistant end_turn does not set it, so the empty-output nudge can still
+   *  reopen the main turn in the nudge-only window; a late nudge after a
+   *  duration must not. */
+  private mainTurnAuthoritativelyClosed = false;
 
   observe(ev: TranscriptEvent): void {
     if (!ev || isClaudeApiRequestBlob(ev) || ev.isSidechain === true) return;
     if (isClaudeUserInterruptEvent(ev) || isClaudeStopHookStoppedContinuationEvent(ev)) {
       this.mainTurnOpen = false;
       this.toolResponseId = undefined;
+      this.mainTurnAuthoritativelyClosed = true;
       return;
     }
     const isPrompt = isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev);
     if (isPrompt || isScheduledTurnStartEvent(ev) || isMainThreadApiRequestEvent(ev)) {
       this.toolResponseId = undefined;
+      // A genuine new prompt / scheduled fire starts a fresh segment; an
+      // api-request is a boundary but does not by itself clear the authoritative
+      // close flag of the segment it belongs to.
+      if (isPrompt || isScheduledTurnStartEvent(ev)) this.mainTurnAuthoritativelyClosed = false;
       this.mainTurnOpen = true;
-    } else if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev) || isClaudeStopHookContinuationEvent(ev)) {
+    } else if (isClaudeMainTurnStart(ev) || isPeerQueuedCommand(ev)) {
+      this.mainTurnOpen = true;
+      this.mainTurnAuthoritativelyClosed = false;
+    } else if (isClaudeStopHookContinuationEvent(ev)) {
       // A Stop-hook forced continuation (blocking feedback, continuation
       // attachment, or blocking summary) is a response boundary: drop the
       // pre-continuation split-response identity so a reused-id final closes
       // the main turn instead of sticking to the old tool response.
-      if (isClaudeStopHookContinuationEvent(ev)) this.toolResponseId = undefined;
+      this.toolResponseId = undefined;
       this.mainTurnOpen = true;
+    } else if (isClaudeEmptyOutputContinuationEvent(ev)) {
+      // Master #4575: the built-in empty-output nudge continues the same turn
+      // only from a provisional end_turn (no authoritative duration yet). After
+      // a duration/interrupt with no intervening provisional end the record
+      // is late/replayed and must not clear backgroundWait; a tail orphan with
+      // no boundary in window keeps the flag false and stays open.
+      if (!this.mainTurnAuthoritativelyClosed) this.mainTurnOpen = true;
     } else if (isClaudeTurnDurationEvent(ev)) {
       this.toolResponseId = undefined;
       this.mainTurnOpen = false;
+      this.mainTurnAuthoritativelyClosed = true;
     } else if (hasTranscriptRole(ev, 'assistant')) {
       this.toolResponseId = claudeToolResponseId(ev, this.toolResponseId);
       this.mainTurnOpen = this.toolResponseId !== undefined || !isClaudeTurnTerminalEvent(ev);
+      // A terminal assistant record is a provisional end_turn unless it is a
+      // duration marker (handled above). It is the anchor the empty-output
+      // nudge reopens from, and clears a stale authoritative flag after an
+      // older duration in a multi-turn / tail-truncated scan.
+      if (isClaudeTurnTerminalEvent(ev)) this.mainTurnAuthoritativelyClosed = false;
     }
     if (isPrompt) {
       this.promptSeq++;
@@ -1394,6 +1442,7 @@ export class BackgroundTaskTracker {
   noteMainTurn(open: boolean): void {
     this.mainTurnOpen = open;
     if (!open) this.toolResponseId = undefined;
+    this.mainTurnAuthoritativelyClosed = !open;
   }
 
   /** Background tasks still running after the main turn has ended; 0 while
@@ -1423,6 +1472,7 @@ export class BackgroundTaskTracker {
     this.liveSinceMs = liveSinceMs;
     this.mainTurnOpen = false;
     this.toolResponseId = undefined;
+    this.mainTurnAuthoritativelyClosed = false;
   }
 }
 
@@ -1601,6 +1651,8 @@ export function extractTurnStartText(ev: TranscriptEvent | null | undefined): st
 
 export interface DrainResult {
   events: TranscriptEvent[];
+  /** Actual byte origin and file identity for a live cross-poll ordering proof. */
+  appendStream?: { start: number; fileIdentity: string };
   /** Byte offset to pass back on the next drain. */
   newOffset: number;
   /** Trailing partial line (no newline yet) — kept so the next drain can
@@ -1624,10 +1676,16 @@ export interface DrainResult {
 export function drainTranscript(
   path: string,
   fromOffset: number,
+  trackFileIdentity = false,
 ): DrainResult {
   // Truncated/rotated (size < fromOffset) re-reads from the top.
-  const step = beginJsonlDrain(path, fromOffset);
-  if (step.kind !== 'read') return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  const step = beginJsonlDrain(path, fromOffset, { trackFileIdentity });
+  if (step.kind === 'skip') return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  const { start, fileIdentity } = step.window;
+  const appendStream = fileIdentity ? { start, fileIdentity } : undefined;
+  if (step.kind === 'idle') {
+    return { events: [], newOffset: step.newOffset, pendingTail: '', ...(appendStream ? { appendStream } : {}) };
+  }
   // Anything after the last '\n' is a partial line we shouldn't commit yet:
   // it stays out of `newOffset` so the next drain re-reads it.
   const { completeText, pendingTail, newOffset } = step.window;
@@ -1644,7 +1702,7 @@ export function drainTranscript(
       // line, so this means a debug/non-JSON line snuck in; not our concern.
     }
   }
-  return { events, newOffset, pendingTail };
+  return { events, newOffset, pendingTail, ...(appendStream ? { appendStream } : {}) };
 }
 
 /**
@@ -2139,6 +2197,27 @@ export function isClaudeUserInterruptEvent(ev: TranscriptEvent | null | undefine
   return false;
 }
 
+/** Exact standalone nudge Claude Code (>= 2.1.212) injects when an assistant
+ *  turn ends with no user-visible text (thinking-only / empty content plus
+ *  `stop_reason: "end_turn"`): the CLI appends this user record and immediately
+ *  continues the same model turn so a visible response is produced. Some builds
+ *  persist the record with `isMeta: true`; others write it as a plain user
+ *  record, so the predicate deliberately does not gate on the flag.
+ *
+ *  Matching is anchored to the WHOLE trimmed text: a human message that quotes,
+ *  translates, or discusses this sentence inside longer prose must never match. */
+const CLAUDE_EMPTY_OUTPUT_CONTINUATION_TEXT_RE =
+  /^\[Your previous response had no visible output\. Please continue and produce a user-visible response\.]$/;
+
+export function isClaudeEmptyOutputContinuationEvent(ev: TranscriptEvent | null | undefined): boolean {
+  if (!ev || typeof ev !== 'object' || isClaudeApiRequestBlob(ev)) return false;
+  if (!hasTranscriptRole(ev, 'user') || (ev as any).isSidechain === true) return false;
+  if ((ev as any).isCompactSummary === true) return false;
+  const content = ev!.message?.content;
+  if (isPureToolResultUserEvent(content)) return false;
+  return CLAUDE_EMPTY_OUTPUT_CONTINUATION_TEXT_RE.test(stringifyUserContent(content).trim());
+}
+
 /** True when a user-role event carries a Claude synthetic/command prefix
  *  (`<command-name>`, `<local-command-*>`, `<task-notification>`, …). */
 export function isSyntheticUserPrefixEvent(ev: TranscriptEvent | null | undefined): boolean {
@@ -2322,6 +2401,11 @@ export function isMeaningfulUserEvent(ev: TranscriptEvent | null | undefined): b
   const content = ev!.message?.content;
   if (isPureToolResultUserEvent(content)) return false;
   if (isClaudeUserInterruptEvent(ev)) return false;
+  // Claude Code's built-in empty-output auto-continuation nudge is intra-turn
+  // machinery (exact standalone sentence, see
+  // isClaudeEmptyOutputContinuationEvent), not a human prompt — including on
+  // builds that persist it without `isMeta`.
+  if (isClaudeEmptyOutputContinuationEvent(ev)) return false;
   const text = normaliseForFingerprint(stringifyUserContent(content));
   if (text.length === 0) return false;
   if (SYNTHETIC_USER_PREFIXES.some(p => text.startsWith(p))) return false;

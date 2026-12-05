@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
+import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 
 // Execute the production function/closure with controlled dependencies, as in
 // helpers/worker-function-harness. No assertions inspect source text.
@@ -31,6 +32,8 @@ function evaluate(text: string, scope: Record<string, any>): any {
       if (key === 'supersedeBackgroundAuthorityHold') return () => {};
       if (key === 'clearBackgroundHoldTimer') return () => {};
       if (key === 'scheduleBackgroundHoldTimer') return () => {};
+      if (key === 'isDutyTurn') return isDutyTurn;
+      if (key === 'dutyStreamingCardSuppressed') return dutyStreamingCardSuppressed;
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },

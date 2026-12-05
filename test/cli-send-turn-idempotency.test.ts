@@ -56,6 +56,30 @@ function createFixture(
 }
 
 describe('botmux send per-turn final idempotency', () => {
+  it.each([false, true])('replays an identical mention-conversion mode and refuses changing it (explicitOnly=%s)', explicitOnly => {
+    const f = createFixture();
+    const content = '请 @Reviewer 看这里。';
+    function send(disableConversion: boolean) {
+      return f.run('final', content, ['--mention', 'ou_fedcba9876543210fedcba9876543210:Reviewer', ...(disableConversion ? ['--no-auto-mention'] : [])]);
+    }
+    try {
+      const first = send(explicitOnly);
+      expect(first.result.status, String(first.result.stderr)).toBe(0);
+      expect(first.requests).toHaveLength(1);
+      expect(first.requests[0]?.includes(content)).toBe(explicitOnly);
+
+      const retry = send(explicitOnly);
+      expect(retry.result.status, String(retry.result.stderr)).toBe(0);
+      expect(retry.requests).toEqual([]);
+      expect(JSON.parse(String(retry.result.stdout).trim())).toMatchObject({ replayed: true });
+
+      const changed = send(!explicitOnly);
+      expect(String(changed.result.stderr)).toContain('本次请求的目标、提及或附件与已投递请求不同');
+      expect(changed.result.status).toBe(2);
+      expect(changed.requests).toEqual([]);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 40_000);
+
   it('accepts a durable final for the current turn at its exact frozen destination', () => {
     const turnId = 'om_turn_idempotency';
     const f = createFixture(undefined, {
@@ -229,7 +253,7 @@ describe('botmux send per-turn final idempotency', () => {
 
   it.each([
     ['another chat', ['--top-level', '--chat-id', 'oc_other']],
-    ['another mention target', ['--mention', 'ou_other:Other']],
+    ['another mention target', ['--mention', 'ou_bbb8a7001a23792d9ecee879da159939:Other']],
     ['voice instead of text', ['--voice']],
   ] as const)('refuses the same final body sent with %s instead of replaying success', (_label, args) => {
     const f = createFixture();
@@ -292,6 +316,115 @@ describe('botmux send per-turn final idempotency', () => {
     utimesSync(path, attempt * 1000, attempt * 1000);
     return path;
   }
+
+  it.each([
+    ['image', (f: { root: string }, attempt: number, bytes: string) => ['--images', restage(f, attempt, 'image.png', bytes)]],
+    ['file', (f: { root: string }, attempt: number, bytes: string) => ['--files', restage(f, attempt, 'report.md', bytes)]],
+    ['video', (f: { root: string }, attempt: number, bytes: string) => [
+      '--videos', restage(f, attempt, 'replay.mp4', bytes),
+      '--video-covers', restage(f, attempt, 'cover.png', `cover-${bytes}`),
+    ]],
+  ] as const)('replays a promoted final with a restaged %s attachment', (_kind, attach) => {
+    const f = createFixture();
+    try {
+      writeFileSync(join(f.dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: f.sessionId, turnId: f.turnId, steerPromotedTurn: true,
+      }));
+      const key = { larkAppId: 'cli_test', sessionId: f.sessionId, turnId: f.turnId };
+      const first = f.run('auxiliary', 'answer with attachment', attach(f, 1, 'same-bytes'));
+      expect(first.result.status, String(first.result.stderr)).toBe(0);
+      expect(first.requests.length).toBeGreaterThan(0);
+      const committed = new TurnSendLedger(f.dataDir).read(key)?.final;
+      expect(committed?.messageId).toBeDefined();
+
+      const retry = f.run('final', 'answer with attachment', attach(f, 2, 'same-bytes'));
+      expect(retry.result.status, String(retry.result.stderr)).toBe(0);
+      expect(JSON.parse(String(retry.result.stdout).trim().split('\n').at(-1)!))
+        .toMatchObject({ replayed: true, messageId: committed?.messageId });
+      expect(retry.requests).toEqual([]);
+
+      const changed = f.run('final', 'answer with attachment', attach(f, 3, 'other-bytes'));
+      expect(changed.result.status).toBe(2);
+      expect(String(changed.result.stderr)).toContain('本次请求的目标、提及或附件与已投递请求不同');
+      expect(changed.requests).toEqual([]);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  it('keeps an auxiliary follow-up distinct once the promoted final is committed', () => {
+    const f = createFixture();
+    try {
+      writeFileSync(join(f.dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: f.sessionId, turnId: f.turnId, steerPromotedTurn: true,
+      }));
+      const key = { larkAppId: 'cli_test', sessionId: f.sessionId, turnId: f.turnId };
+      expect(f.run('auxiliary', 'promoted final').result.status).toBe(0);
+      const ledger = new TurnSendLedger(f.dataDir);
+      const committed = ledger.read(key)?.final;
+      expect(committed?.messageId).toBeDefined();
+
+      const followUp = f.run('auxiliary', 'separate follow-up');
+      expect(followUp.result.status, String(followUp.result.stderr)).toBe(0);
+      expect(followUp.requests).toHaveLength(1);
+      expect(ledger.read(key)?.final).toEqual(committed);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 40_000);
+
+  it('replays a promoted empty-body pure-file final after the relay restages identical bytes', () => {
+    const f = createFixture();
+    try {
+      writeFileSync(join(f.dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: f.sessionId, turnId: f.turnId, steerPromotedTurn: true,
+      }));
+      const key = { larkAppId: 'cli_test', sessionId: f.sessionId, turnId: f.turnId };
+      // An attachment-only file send has no body text; the file-only inspection
+      // records the content marker `file-only:sha256:<hash>` as part of the
+      // replay identity. Role promotion must happen before that inspection too,
+      // otherwise the promoted first record and an explicit-final retry build
+      // different content identities for the same bytes.
+      const first = f.run('auxiliary', '', ['--files', restage(f, 1, 'report.md', 'same-bytes')]);
+      expect(first.result.status, String(first.result.stderr)).toBe(0);
+      expect(first.requests.length).toBeGreaterThan(0);
+      const committed = new TurnSendLedger(f.dataDir).read(key)?.final;
+      expect(committed?.messageId).toBeDefined();
+
+      const retry = f.run('final', '', ['--files', restage(f, 2, 'report.md', 'same-bytes')]);
+      expect(retry.result.status, String(retry.result.stderr)).toBe(0);
+      expect(JSON.parse(String(retry.result.stdout).trim().split('\n').at(-1)!))
+        .toMatchObject({ replayed: true, messageId: committed?.messageId });
+      expect(retry.requests).toEqual([]);
+
+      const changed = f.run('final', '', ['--files', restage(f, 3, 'report.md', 'other-bytes')]);
+      expect(changed.result.status).toBe(2);
+      expect(String(changed.result.stderr)).toContain('本次请求的目标、提及或附件与已投递请求不同');
+      expect(changed.requests).toEqual([]);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  it('does not pre-read a one-shot FIFO for a promoted empty-body pure-file send', () => {
+    const f = createFixture();
+    const fifo = join(f.root, 'promoted-pipe.md');
+    try { execFileSync('mkfifo', [fifo], { stdio: 'ignore' }); }
+    catch { rmSync(f.root, { recursive: true, force: true }); return; } // mkfifo unavailable — skip
+    writeFileSync(join(f.dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+      sessionId: f.sessionId, turnId: f.turnId, steerPromotedTurn: true,
+    }));
+    // The one-shot writer's single write is the only bytes the FIFO carries.
+    // A content hash that opens the FIFO before upload consumes those bytes;
+    // the upload's second open then blocks with no writer until the spawn
+    // timeout (result.status === null). Non-regular files must keep the stat
+    // identity and the zero-pre-read path.
+    const writer = spawn('sh', ['-c', `printf promoted-fifo-bytes > '${fifo}'`], { stdio: 'ignore' });
+    try {
+      const start = Date.now();
+      const r = f.run('auxiliary', '', ['--files', fifo]);
+      expect(r.result.status, String(r.result.stderr)).toBe(0);
+      expect(r.requests.length).toBeGreaterThan(0);
+      expect(Date.now() - start).toBeLessThan(10_000);
+    } finally {
+      writer.kill('SIGKILL');
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }, 45_000);
 
   it.each([
     ['file', (f: { root: string }, attempt: number, bytes: string) => ['--files', restage(f, attempt, 'report.md', bytes)]],

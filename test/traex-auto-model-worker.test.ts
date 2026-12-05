@@ -253,8 +253,9 @@ describe('auto-model Worker admission and original-input retirement', () => {
     const recovery = { content: 'continue', traexAutoModelRecovery: true };
     attach(recovery);
     expect(recovery).toMatchObject({ content: 'continue\n\n<botmux_skills_refresh>changed</botmux_skills_refresh>',
-      logicalContent: 'continue' });
-    expect(scope.deliveredPluginSkillCatalogFingerprint).toBe('changed-hash');
+      logicalContent: 'continue', skillCatalogFingerprint: 'changed-hash' });
+    // Delivered fingerprint waits until flushPending confirms submission.
+    expect(scope.deliveredPluginSkillCatalogFingerprint).toBe('old-hash');
     const next = { content: 'next ask' };
     attach(next);
     expect(next.content).toBe('next ask');
@@ -282,7 +283,9 @@ describe('auto-model Worker admission and original-input retirement', () => {
       isPromptReady: false, flushPending: vi.fn(), armSessionRenameIdleTimeout: vi.fn(),
       sessionRenamePhase: 'writing', sessionRenameResubmitted: false,
       sessionRenameHoldLogged: false, sessionRenameHoldNoticeSent: true,
-      sessionRenameSurfaceNow: () => 'settled', sessionRenameRecorded: () => false,
+      sessionRenameSurfaceSnapshotNow: () => ({ surface: 'settled', fingerprint: 'settled' }),
+      sessionRenameBlockedReattachRecoveryAllowed: () => false,
+      sessionRenameRecorded: () => false,
       decideSessionRenameSettlement, cliName: () => 'TRAE', notifySessionRenameInputHeld: vi.fn(),
     });
     h.scope.forceClearSessionRenameInFlight = loadWorkerFunction('forceClearSessionRenameInFlight', h.scope);
@@ -311,7 +314,8 @@ describe('auto-model Worker admission and original-input retirement', () => {
       // The timeout releases only after this thread records the rename; this
       // test is about what that release's flush does, so provide that receipt.
       Object.assign(h.scope, {
-        sessionRenameSurfaceNow: () => 'settled',
+        sessionRenameSurfaceSnapshotNow: () => ({ surface: 'settled', fingerprint: 'settled' }),
+        sessionRenameBlockedReattachRecoveryAllowed: () => false,
         sessionRenameRecorded: () => true,
         decideSessionRenameSettlement,
       });
