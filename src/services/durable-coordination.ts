@@ -377,6 +377,9 @@ export type ReconcileControlOperationResult =
  * inbox claim 当作 session fencing token；control consumer 仍需单独验证 SessionLease。
  */
 export interface DurableSessionLeaseStore {
+  /** Current authoritative store time in Unix epoch milliseconds. Optional so old
+   * providers can be supported through a leaseUntil-derived time anchor. */
+  readStoreTime?(): Promise<number>;
   /** Advisory only: return an unexpired lease using the store clock, without touching its epoch or TTL. */
   readSessionLease?(sessionKey: string): Promise<SessionLease | undefined>;
   acquireSessionLease(input: AcquireSessionLeaseInput): Promise<SessionLeaseAcquisition>;
