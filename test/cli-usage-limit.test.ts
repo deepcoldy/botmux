@@ -422,6 +422,68 @@ describe('detectCliUsageLimit', () => {
       const availableAgain = structuredRateLimitState('quota reached; available again in 2d4h.', now);
       expect(availableAgain.retryAtMs).toBe(now.getTime() + (2 * 24 + 4) * 3_600_000);
     });
+
+    it('ignores unrelated future timestamps that share a reset preposition', () => {
+      const now = new Date('2026-12-05T12:00:00Z');
+      // A token-validity stamp using "until" is not a rate-limit reset: without
+      // context gating it became the candidate and flipped the chain to switch.
+      const token = structuredRateLimitState('rate limit exceeded; token valid until 2026-12-06T00:00:00Z', now);
+      expect(token.retryLabel).toBe('5-10 min');
+      expect(isTransientRateLimit(token)).toBe(true);
+      const expiry = structuredRateLimitState('rate limited; session expires after 2026-12-08T00:00:00Z', now);
+      expect(expiry.retryLabel).toBe('5-10 min');
+      expect(isTransientRateLimit(expiry)).toBe(true);
+      const requestStamp = structuredRateLimitState('request rejected at 2026-12-06T00:00:00Z; rate limit', now);
+      expect(requestStamp.retryLabel).toBe('5-10 min');
+      expect(isTransientRateLimit(requestStamp)).toBe(true);
+    });
+
+    it('accepts dated resets phrased with reset vocabulary as a positive control', () => {
+      const now = new Date('2026-12-05T12:00:00Z');
+      const returns = structuredRateLimitState('quota exhausted; your access returns at 2026-12-10T00:00:00Z', now);
+      expect(returns.retryAtMs).toBe(Date.UTC(2026, 11, 10, 0, 0));
+      expect(isTransientRateLimit(returns)).toBe(false);
+      const cooling = structuredRateLimitState('rate limit reached; cooling down until 2026-12-06T00:00:00Z', now);
+      expect(cooling.retryAtMs).toBe(Date.UTC(2026, 11, 6, 0, 0));
+      expect(isTransientRateLimit(cooling)).toBe(false);
+    });
+
+    it('anchors relative durations to the failure record time, not a late read', () => {
+      const eventAt = Date.parse('2026-12-05T12:00:00Z');
+      const readAt = new Date('2026-12-05T12:01:00Z');
+      // "try again in 30m" written at 12:00 names a 12:30 reset. A one-minute
+      // late drain leaves 29m to the reset, under the 30m exhausted threshold,
+      // so the limit stays transient instead of switching immediately.
+      const boundary = structuredRateLimitState('try again in 30m', readAt, eventAt);
+      expect(boundary.retryLabel).toBe('5-10 min');
+      expect(isTransientRateLimit(boundary)).toBe(true);
+      // A longer hint keeps its event-anchored deadline (12:31, not the
+      // read-time 12:32) and clears the threshold measured from decision time.
+      const longer = structuredRateLimitState('try again in 31m', readAt, eventAt);
+      expect(longer.retryAtMs).toBe(Date.parse('2026-12-05T12:31:00Z'));
+      expect(isTransientRateLimit(longer)).toBe(false);
+      // Read at the event clock, the exact 30m boundary counts as exhausted.
+      const onTime = structuredRateLimitState('try again in 30m', new Date(eventAt), eventAt);
+      expect(onTime.retryAtMs).toBe(Date.parse('2026-12-05T12:30:00Z'));
+      expect(isTransientRateLimit(onTime)).toBe(false);
+      // No explicit event time keeps the old contract: anchor at the read clock.
+      const defaultAnchor = structuredRateLimitState('try again in 30m', readAt);
+      expect(defaultAnchor.retryAtMs).toBe(readAt.getTime() + 30 * 60_000);
+      expect(isTransientRateLimit(defaultAnchor)).toBe(false);
+      // The Codex wrapper forwards the event anchor as its fourth argument.
+      const codexLate = structuredCodexLimitState('try again in 30m', 'rate', readAt, eventAt);
+      expect(isTransientRateLimit(codexLate)).toBe(true);
+    });
+
+    it('counts an adjacent parenthesized duration when the dated stamp is invalid', () => {
+      const now = new Date(Date.UTC(2026, 0, 3, 12, 0, 0));
+      // The impossible date is rejected as a dated candidate and must not
+      // register its endpoint to suppress the well-formed "(in 2d4h)".
+      const state = structuredRateLimitState('quota reached until 2026-02-31 17:03 UTC (in 2d4h)', now);
+      expect(state.retryLabel).toBe('2d4h');
+      expect(state.retryAtMs).toBe(now.getTime() + (2 * 24 + 4) * 3_600_000);
+      expect(isTransientRateLimit(state)).toBe(false);
+    });
   });
 
   it('marks a detected limit as retry-ready once the retry time has passed', () => {

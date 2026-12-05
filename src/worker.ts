@@ -20066,8 +20066,10 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
     if (!isTranscriptRateLimitEvent(ev)) continue;
     emittedRateLimitUuids.add(ev.uuid);
     // Prefer a clock parsed from the record's own text ("... resets 10:40pm");
-    // fall back to the shared bucketed cooldown when it carries none.
-    const usageLimit = structuredRateLimitState(apiErrorMessageText(ev));
+    // fall back to the shared bucketed cooldown when it carries none. Relative
+    // hints are anchored to the record timestamp so a late drain does not push
+    // the stated reset later than the provider meant.
+    const usageLimit = structuredRateLimitState(apiErrorMessageText(ev), new Date(), eventTimeMs(ev));
     usageLimitTracker.noteStructuredLimit(usageLimit);
     send({
       type: 'screen_update',
@@ -24870,7 +24872,14 @@ function maybeEmitCodexStructuredRateLimit(events: readonly CodexBridgeEvent[]):
   for (const ev of events) {
     if (!isCodexRateLimitEvent(ev) || emittedRateLimitUuids.has(ev.uuid)) continue;
     emittedRateLimitUuids.add(ev.uuid);
-    const usageLimit = structuredCodexLimitState(ev.terminalErrorSummary ?? '429 Too Many Requests', ev.terminalLimitKind);
+    // Anchor relative hints to the rollout record time (timestampMs falls back
+    // to parse time when the record lacks a timestamp).
+    const usageLimit = structuredCodexLimitState(
+      ev.terminalErrorSummary ?? '429 Too Many Requests',
+      ev.terminalLimitKind,
+      new Date(),
+      ev.timestampMs,
+    );
     usageLimitTracker.noteStructuredLimit(usageLimit);
     send({
       type: 'screen_update',

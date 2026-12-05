@@ -164,8 +164,10 @@ function parseCompoundDuration(label: string): number | null {
 // A dated reset with an explicit zone, as gateways and proxies phrase account
 // quota exhaustion: "available again at 2026-12-05 17:03 UTC",
 // "resets at 2026-12-05T17:03:00Z", "until 2026-12-05T17:03:00+08:00".
-// Anchored to a reset preposition so other timestamps in the body (request
-// times, log stamps) are ignored; zone-less stamps are ambiguous and skipped,
+// The preposition alone is not enough: "token valid until …", "expires after …"
+// and "request rejected at …" use the same words. A match therefore also has to
+// sit in a clause carrying reset/retry/again or quota/limit-exhaustion wording
+// (see datedResetHasResetContext). Zone-less stamps are ambiguous and skipped,
 // and so are a named zone followed by an offset ("UTC+8", which is not UTC) and
 // a zone letter that starts a word ("17:03 zone").
 const DATED_RESET_PATTERN = /\b(?:at|until|after)\s+(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2})(?![A-Za-z\d+-]|:\d)/gi;
@@ -178,6 +180,26 @@ const STATED_RELATIVE_RESET_PATTERNS = [
 ];
 
 interface StatedReset { retryAtMs: number; retryLabel: string }
+
+/** Whether the clause immediately governing a dated match states a rate-limit
+ *  reset rather than an unrelated timestamp (token validity, expiry, request/log
+ *  time). Only the ≤60 chars before the preposition are inspected, cut at the
+ *  last sentence/clause boundary, so an earlier "rate limit exceeded;" clause
+ *  cannot launder a later "token valid until …" stamp. Failing closed keeps the
+ *  transient cooldown: the chain still retries same-CLI and then switches. */
+function datedResetHasResetContext(text: string, matchIndex: number): boolean {
+  const windowStart = Math.max(0, matchIndex - 60);
+  let clause = text.slice(windowStart, matchIndex);
+  const boundary = Math.max(
+    clause.lastIndexOf(';'), clause.lastIndexOf('\n'), clause.lastIndexOf('.'),
+    clause.lastIndexOf('!'), clause.lastIndexOf('?'),
+  );
+  if (boundary >= 0) clause = clause.slice(boundary + 1);
+  if (/\b(?:resets?|resetting|retry(?:ing)?|try\s+again|available(?:\s+again)?|again|recovers?|recovery|unblocks?|cooldown|cooling\s+down|restored?|returns?|backoff|back-off)\b/i.test(clause)) {
+    return true;
+  }
+  return /\b(?:quota|usage|rate|limit)\b[^,;.\n]{0,40}?\b(?:reached|exceeded|exhausted|hit|used\s+up|depleted)\b/i.test(clause);
+}
 
 function datedResetFromMatch(match: RegExpMatchArray): StatedReset | null {
   const [year, month, day, hour, minute, second] = match.slice(1, 7).map(v => (v === undefined ? 0 : Number(v)));
@@ -205,14 +227,23 @@ function datedResetFromMatch(match: RegExpMatchArray): StatedReset | null {
  *  "(in …)" that directly follows a dated one ("at 2026-12-05 17:03 UTC
  *  (in 2d4h)") restates that timestamp, so it is not a separate candidate:
  *  once the date has passed, the stale "(in 2d4h)" must not revive it. Worded
- *  forms ("resets in 3h") are their own statement and always count. */
-function statedResetCandidates(text: string, now: Date): StatedReset[] {
+ *  forms ("resets in 3h") are their own statement and always count.
+ *
+ * `nowMs` is the decision/reading clock (used only by the caller's expiry and
+ * threshold checks); `anchorMs` is the failure record's own time, which
+ * relative durations are phrased against ("in 30m" means 30m after the record,
+ * not after a late drain). Dated stamps are absolute and ignore the anchor. */
+function statedResetCandidates(text: string, nowMs: number, anchorMs: number): StatedReset[] {
   const candidates: StatedReset[] = [];
   const datedEnds: number[] = [];
   for (const match of text.matchAll(DATED_RESET_PATTERN)) {
-    datedEnds.push(match.index + match[0].length);
     const reset = datedResetFromMatch(match);
-    if (reset) candidates.push(reset);
+    // Register the endpoint only for a usable reset in reset context: an
+    // invalid date or an unrelated validity/request stamp must not suppress
+    // an adjacent "(in …)" that states its own well-formed wait.
+    if (!reset || !datedResetHasResetContext(text, match.index)) continue;
+    datedEnds.push(match.index + match[0].length);
+    candidates.push(reset);
   }
   for (const pattern of STATED_RELATIVE_RESET_PATTERNS) {
     for (const match of text.matchAll(pattern)) {
@@ -221,7 +252,7 @@ function statedResetCandidates(text: string, now: Date): StatedReset[] {
       const label = match[1]!.replace(/\s+/g, '');
       const duration = parseCompoundDuration(label);
       if (duration === null) continue;
-      const retryAtMs = now.getTime() + duration;
+      const retryAtMs = anchorMs + duration;
       if (Number.isFinite(new Date(retryAtMs).getTime())) candidates.push({ retryAtMs, retryLabel: label });
     }
   }
@@ -801,15 +832,22 @@ export function classifyUsageLimitTriggerEdge(input: {
  * wall-clock-bucketed fallback the screen-text hard-429 path uses so the usageLimitStateKey stays stable across repeated
  * ticks within a bucket (no persist/timer churn on the daemon side).
  */
-export function structuredRateLimitState(text = '', now = new Date()): CliUsageLimitState {
+export function structuredRateLimitState(
+  text = '',
+  now: Date = new Date(),
+  /** Epoch ms of the failure record the text came from. Relative hints are
+   *  anchored to it; omit (or pass undefined) to anchor at `now`. */
+  eventAtMs?: number,
+): CliUsageLimitState {
   // A parsed reset marks the limit as not transient, so the quota fallback
   // chain switches at once instead of retrying the same CLI. A wall clock keeps
   // that meaning as before. For dated and relative resets, drop the ones that
-  // have passed and take the earliest; it counts only when it is past the
-  // same-CLI retry window, otherwise the transient cooldown applies and the
-  // chain still retries.
+  // have passed relative to the decision clock and take the earliest; it counts
+  // only when it is past the same-CLI retry window, otherwise the transient
+  // cooldown applies and the chain still retries.
   const nowMs = now.getTime();
-  const earliest = statedResetCandidates(text, now)
+  const anchorMs = typeof eventAtMs === 'number' && Number.isFinite(eventAtMs) ? eventAtMs : nowMs;
+  const earliest = statedResetCandidates(text, nowMs, anchorMs)
     .filter(reset => reset.retryAtMs > nowMs)
     .reduce<StatedReset | null>((min, reset) => (!min || reset.retryAtMs < min.retryAtMs ? reset : min), null);
   const parsed = parseMeridiemTime(text, now)
@@ -836,8 +874,9 @@ export function structuredCodexLimitState(
   text = '',
   kind?: CliUsageLimitKind,
   now = new Date(),
+  eventAtMs?: number,
 ): CliUsageLimitState {
-  const state = structuredRateLimitState(text, now);
+  const state = structuredRateLimitState(text, now, eventAtMs);
   const resolved = kind
     ?? (!hasPattern(text, RATE_LIMIT_PATTERNS) && hasPattern(text, USAGE_LIMIT_PATTERNS) ? 'usage' : 'rate');
   return { ...state, kind: resolved };
