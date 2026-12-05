@@ -248,7 +248,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming',
       'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
-      'botDefaults.replyCardRecap',
+      'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterModel',
       'botDefaults.replyFooterUsage', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterVoice',
@@ -690,6 +690,10 @@ export type BotDefaultsRow = {
   replyCardActions?: boolean;
   replyCardNextStep?: boolean;
   replyCardRecap?: boolean;
+  taskProgressInCard?: boolean | null;
+  taskProgressInCardDefault?: boolean;
+  taskProgressMinSteps?: number | null;
+  taskProgressMinStepsDefault?: number;
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;
@@ -921,7 +925,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.suppressResumeSuccessNotice || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
-      || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.cotEnabled === false
+      || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || REPLY_FOOTER_KEYS.some(key => bot[key] === false)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes

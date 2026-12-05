@@ -31,7 +31,8 @@ import { botLocale, localeForBot, t as tr } from '../src/i18n/index.js';
 import { stuckCardFallbackText, stuckKeyResultText } from '../src/core/stuck-warning-card.js';
 import { config } from '../src/config.js';
 import { getBot } from '../src/bot-registry.js';
-import { registerAsk, setCanTalkChecker, setCardDispatcher, _resetForTest as resetAsks } from '../src/core/ask-broker.js';
+import { AskDispatchError, type CreateAskInput } from '../src/core/ask-types.js';
+import { listPendingAsks, registerAsk, setCanTalkChecker, setCardDispatcher, _resetForTest as resetAsks } from '../src/core/ask-broker.js';
 
 // ─── Mocks ─────────────────────────────────────────────────────────────────
 
@@ -1167,14 +1168,57 @@ describe('Claude permission dialog notice (integration)', () => {
     const notice = (permissionPromptStable = false) => fakeWorker.emit('message', {
       type: 'user_notify', kind: 'claude_permission_prompt', message: 'Claude 正等待你确认', turnId: 'turn_1', permissionPromptStable,
     });
-    const hookAsk = (options = ALLOW_DENY, sessionId = ds.session.sessionId, kind: 'permission' | 'question' = 'permission') => void registerAsk({
+    const hookAsk = (options = ALLOW_DENY, sessionId = ds.session.sessionId, kind: 'permission' | 'question' = 'permission', overrides: Partial<CreateAskInput> = {}) => registerAsk({
       larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: 'om_root', sessionId, originKind: 'hook', timeoutMs: 600_000,
       questions: [{ prompt: 'Claude 请求执行一个需要人工确认的操作', multiSelect: false, options,
         ...(kind === 'permission' ? { allowCustom: false } : {}) }],
+      ...overrides,
     });
     return { notice, hookAsk, ds, fakeWorker };
   }
   const texts = () => sessionReplyMock.mock.calls.filter(c => c[2] === 'text').map(c => c[1]);
+
+  it.each([false, true])('falls back to text when card delivery keeps failing (stable worker prompt: %s)', async stable => {
+    const { notice, hookAsk } = setup();
+    const send = vi.fn().mockRejectedValue(new AskDispatchError('temporary send failure', true));
+    setCardDispatcher({ send });
+    const result = hookAsk();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listPendingAsks()).toHaveLength(1);
+    expect(listPendingAsks()[0].cardMessageId).toBeUndefined();
+    notice(stable);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(texts()).toEqual(stable ? ['Claude 正等待你确认'] : []);
+    // Each rejected send schedules its next backoff in a promise continuation.
+    for (const backoff of [500, 1_000, 1_500]) await vi.advanceTimersByTimeAsync(backoff);
+    expect(send).toHaveBeenCalledTimes(4);
+    await expect(result).resolves.toMatchObject({ kind: 'invalidated', failureCode: 'card_delivery_failed' });
+    expect(texts()).toEqual(['Claude 正等待你确认']);
+  });
+
+  it('suppresses the legacy notice if a retry delivers the card during grace', async () => {
+    const { notice, hookAsk } = setup();
+    const send = vi.fn().mockRejectedValueOnce(new AskDispatchError('temporary send failure', true))
+      .mockResolvedValue({ messageId: 'om_retry' });
+    setCardDispatcher({ send });
+    hookAsk(); notice();
+    await vi.waitFor(() => expect(listPendingAsks()[0].cardMessageId).toBe('om_retry'));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(texts()).toEqual([]);
+  });
+
+  it.each([
+    { originKind: 'explicit' },
+    { questions: Array.from({ length: 2 }, () => ({ prompt: 'Confirm?', multiSelect: false, options: ALLOW_DENY, allowCustom: false })) },
+  ])('keeps the notice for a delivered lookalike card: %j', async overrides => {
+    const { notice, hookAsk } = setup();
+    hookAsk(ALLOW_DENY, undefined, 'permission', overrides);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listPendingAsks()[0].cardMessageId).toBe('om_card');
+    notice(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(texts()).toEqual(['Claude 正等待你确认']);
+  });
 
   it('is dropped while the PermissionRequest card for the session is pending', async () => {
     const { notice, hookAsk } = setup();
@@ -1201,7 +1245,9 @@ describe('Claude permission dialog notice (integration)', () => {
 
   it('still suppresses a worker-revalidated prompt when a native card is pending', async () => {
     const { notice, hookAsk } = setup();
-    hookAsk(); notice(true);
+    hookAsk();
+    await vi.advanceTimersByTimeAsync(0);
+    notice(true);
     await vi.advanceTimersByTimeAsync(0);
     expect(texts()).toEqual([]);
   });

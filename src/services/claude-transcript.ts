@@ -12,6 +12,7 @@
  * to keep them unit-testable.
  */
 import { existsSync, openSync, readSync, closeSync, statSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { baselineJsonlCursor, beginJsonlDrain, scanJsonlBackward, scanJsonlFromOffset } from './jsonl-cursor.js';
@@ -1016,13 +1017,8 @@ export interface ParsedTaskNotification {
   isMonitorExpiry: boolean;
 }
 
-/** A delivered `<task-notification>` (see {@link deliveredTaskNotificationText}).
- *  Status-less Monitor per-event notifications yield `status: undefined`,
- *  `hasTerminalStatus: false`, keeping them distinct from terminal notices. */
-export function parseTaskNotification(ev: TranscriptEvent): ParsedTaskNotification | undefined {
-  if (!ev) return undefined;
-  const text = deliveredTaskNotificationText(ev);
-  if (text === undefined) return undefined;
+/** Parse the envelope metadata without letting a <result> body spoof status or ids. */
+function parseTaskNotificationText(text: string): ParsedTaskNotification | undefined {
   const parts = extractTaskNotificationParts(text);
   const taskId = /<task-id>([^<]+)<\/task-id>/.exec(parts.metaText)?.[1]?.trim();
   if (!taskId) return undefined;
@@ -1035,6 +1031,29 @@ export function parseTaskNotification(ev: TranscriptEvent): ParsedTaskNotificati
     hasTerminalStatus: isTerminalTaskNotificationStatus(status),
     isMonitorExpiry: isMonitorExpiryNotificationParts(parts),
   };
+}
+
+/** A delivered `<task-notification>` (see {@link deliveredTaskNotificationText}).
+ *  Status-less Monitor per-event notifications yield `status: undefined`,
+ *  `hasTerminalStatus: false`, keeping them distinct from terminal notices. */
+export function parseTaskNotification(ev: TranscriptEvent): ParsedTaskNotification | undefined {
+  if (!ev) return undefined;
+  const text = deliveredTaskNotificationText(ev);
+  return text === undefined ? undefined : parseTaskNotificationText(text);
+}
+
+/** Parse every accepted on-disk notification shape, including queue-operation
+ *  enqueue records. Unlike parseTaskNotification's delivered-only view, this
+ *  also sees notices which were queued but never fed to the model. */
+export function parseAnyTaskNotification(ev: TranscriptEvent): (ParsedTaskNotification & { fingerprint: string }) | undefined {
+  if (!ev) return undefined;
+  const text = anyTaskNotificationText(ev);
+  if (text === undefined) return undefined;
+  const parsed = parseTaskNotificationText(text);
+  // The complete payload distinguishes runs with the same task/status but a new
+  // result, and includes a native runId when Claude provides one. Hashing keeps
+  // long result bodies out of long-lived per-session maps.
+  return parsed ? { ...parsed, fingerprint: createHash('sha256').update(text).digest('hex') } : undefined;
 }
 
 export type BackgroundTaskKind = 'agent' | 'shell' | 'monitor';
@@ -1608,6 +1627,8 @@ export function extractTurnStartText(ev: TranscriptEvent | null | undefined): st
 
 export interface DrainResult {
   events: TranscriptEvent[];
+  /** Actual byte origin and file identity for a live cross-poll ordering proof. */
+  appendStream?: { start: number; fileIdentity: string };
   /** Byte offset to pass back on the next drain. */
   newOffset: number;
   /** Trailing partial line (no newline yet) — kept so the next drain can
@@ -1631,10 +1652,16 @@ export interface DrainResult {
 export function drainTranscript(
   path: string,
   fromOffset: number,
+  trackFileIdentity = false,
 ): DrainResult {
   // Truncated/rotated (size < fromOffset) re-reads from the top.
-  const step = beginJsonlDrain(path, fromOffset);
-  if (step.kind !== 'read') return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  const step = beginJsonlDrain(path, fromOffset, { trackFileIdentity });
+  if (step.kind === 'skip') return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  const { start, fileIdentity } = step.window;
+  const appendStream = fileIdentity ? { start, fileIdentity } : undefined;
+  if (step.kind === 'idle') {
+    return { events: [], newOffset: step.newOffset, pendingTail: '', ...(appendStream ? { appendStream } : {}) };
+  }
   // Anything after the last '\n' is a partial line we shouldn't commit yet:
   // it stays out of `newOffset` so the next drain re-reads it.
   const { completeText, pendingTail, newOffset } = step.window;
@@ -1651,7 +1678,7 @@ export function drainTranscript(
       // line, so this means a debug/non-JSON line snuck in; not our concern.
     }
   }
-  return { events, newOffset, pendingTail };
+  return { events, newOffset, pendingTail, ...(appendStream ? { appendStream } : {}) };
 }
 
 /**
