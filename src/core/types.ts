@@ -1,4 +1,5 @@
 import type { TurnSpeaker } from './turn-speakers.js';
+import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
   CodexAppTurnInput,
@@ -188,7 +189,7 @@ export interface DaemonSession {
    *  fail closed。`parsed` / `resources` 是首过 preamble（parse、merge_forward 展开、语音转写）
    *  之后的快照，重入用它代替重新 parse。In-memory only. */
   cascadeInFlight?: boolean;
-  cascadeDeferred?: Array<{ data: unknown; ctx: unknown; parsed?: unknown; resources?: unknown }>;
+  cascadeDeferred?: Array<{ data: unknown; ctx: unknown; parsed?: unknown; resources?: unknown; botSteerRequested?: boolean }>;
   workerPort: number | null;     // HTTP port for xterm.js
   workerToken: string | null;    // write token for xterm.js
   /** Independent read-only xterm capability. Optional for hydrated/legacy
@@ -1075,6 +1076,8 @@ export interface DaemonSession {
     /** Legacy snapshot attestation: source release identity frozen at claim time. */
     sourceReleaseDir?: string;
     sourceSignature?: string;
+    /** Reattached managed snapshot whose selected content must be re-proven. */
+    snapshotContentKey?: string;
     workerGeneration: number;
     cliSpawnGeneration?: number;
     cliPid?: number;
@@ -1093,6 +1096,9 @@ export interface DaemonSession {
     dispatchAttempt?: number;
     phase: 'queue-commit' | 'native-submit';
     at: number;
+    /** First-acceptance order in the session-local usage-limit recovery ledger.
+     *  Optional only for legacy/test-restored entries; absent never proves recovery. */
+    order?: number;
   }>;
   /** Executions that already reached a terminal/rejection in this generation,
    *  keyed the same way. The worker deliberately re-ACKs a committed duplicate
@@ -1144,6 +1150,28 @@ export interface DaemonSession {
   antigravityQuotaCursor?: import('../services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor;
   /** Logical turn / direct-input scope that produced `ds.usageLimit` (in-memory only). */
   usageLimitTurnScope?: string;
+  /** Daemon clock when the current `usageLimit` episode was first recorded
+   *  (or restored). Diagnostic only: wall-clock ties are not ordering evidence. */
+  usageLimitRecordedAtMs?: number;
+  /** Last allocated session-local recovery event order. In-memory only; a
+   *  restored limit takes the next order so later inputs sort after it. */
+  usageLimitEventOrder?: number;
+  /** Order assigned when the current limit episode was recorded/restored. */
+  usageLimitRecordedOrder?: number;
+  /** Immutable origin of the current Antigravity native episode. Ordinary
+   *  `usageLimitTurnScope` may follow re-reports; this scope may not. */
+  usageLimitNativeOriginScope?: string;
+  /** Direct submissions observed from this worker generation, keyed by an
+   *  opaque worker-issued ID. Entries double as replay tombstones until LRU
+   *  eviction, so a duplicate submit cannot become new recovery evidence. */
+  directInputSubmissions?: Map<string, { order: number; at: number }>;
+  /** Daemon clock of the latest direct (pane / Web Terminal) submission.
+   *  Diagnostic only; never compare this session-wide timestamp to a local turn. */
+  lastDirectSubmitSeenAtMs?: number;
+  /** `usageLimitStateKey` of the limit a completed turn just cleared. An
+   *  identical report before the next turn is accepted is a replay from a
+   *  worker that predates the worker-side fix (in-memory only). */
+  usageLimitClearedReplayKey?: string;
   /** Monotonic counter incremented on each direct Web Terminal `submitted=true` input. */
   directInputEpoch?: number;
   /** Latest timestamp of a direct Web Terminal submission (cancels pending recovery/replay). */
@@ -1253,7 +1281,18 @@ export interface DaemonSession {
   frozenCards?: Map<string, FrozenCard>;  // nonce → FrozenCard (historical cards' cached state for toggle)
   /** Wait Mode / HTTP Sync integration: pending Promise handlers for synchronous
    *  webhook triggers waiting for a response in this session. Key is turnId. */
-  pendingWaitPromises?: Map<string, { resolve: (text: string) => void; reject?: (err: Error) => void; createdAt?: number }>;
+  pendingWaitPromises?: Map<string, {
+    resolve: (text: string) => void;
+    reject?: (err: Error) => void;
+    createdAt?: number;
+    /** Duty turns arm their response budget when the worker actually starts
+     *  them, not while they sit behind another turn in the queue. */
+    start?: () => void;
+    started?: boolean;
+    /** The synchronous caller timed out, but the exact duty turn is still live;
+     *  resolve/reject now persist its late outcome instead of answering HTTP. */
+    expired?: boolean;
+  }>;
   /** Bounded HTTP terminal tombstones: late outputs cannot fall through to IM. */
   settledHttpTerminalTurns?: Set<string>;
   /** Codex recovery (runtime only): failure codes the current logical turn's
@@ -1278,6 +1317,9 @@ export interface DaemonSession {
     awaitingWorkerAdmission?: true;
     /** A pre-spawn host-memory rejection awaiting its durable terminal write. */
     hostMemoryRejectedAt?: number;
+    /** A deferred worker launch failure (marginal re-entry throw or refusal)
+     *  awaiting its durable `dispatch_unknown` terminal write. */
+    deferredLaunchFailedAt?: number;
     /** In memory only (never in the durable async store): the provider's raw
      *  error text and the screen tail the worker's failed terminal carried,
      *  masked and clipped (services/turn-failure-diagnostics). */
@@ -1365,6 +1407,12 @@ export interface DaemonSession {
    *  first. Prompt-context claims evaluate them together with the managed
    *  origin and only consume a globally unique match. */
   typeAheadPromptTurnIds?: string[];
+  /** Current physical write identity per queued turn. A new pre-write token
+   * invalidates the previous token's delivery receipt, even for the same turn. */
+  typeAheadWriteIdByTurnId?: Map<string, string>;
+  /** Actual completed-write evidence for the queued turns above. In-memory only;
+   * absence means Pending even when a pre-write queue observation exists. */
+  typeAheadDeliveryByTurnId?: Map<string, TypeAheadDeliveryReceipt>;
   /** Worker-reported identity storage decision for the CURRENT worker
    *  generation. Only the worker knows the effective spawn shape (the
    *  BOTMUX_SANDBOX override, remote-backend bypass, whether bwrap/Seatbelt

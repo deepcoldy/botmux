@@ -118,22 +118,21 @@ export function createDispatchLaunchOperationStore(input: {
   const legacyDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, false);
   const pathsFor = (dispatchId: string) => ({
     legacy: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, false),
+    shared: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'shared-runs', `${dispatchId}.json`),
     defaults: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'target-defaults', `${dispatchId}.json`),
     topicStart: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, true),
   });
   const readStored = (dispatchId: string): StoredOperation | undefined => {
     const paths = pathsFor(dispatchId);
-    const legacy = readOperation(paths.legacy);
-    const topicStart = readOperation(paths.topicStart);
-    const defaults = readOperation(paths.defaults);
-    if ((legacy && topicStart) || (defaults && (legacy || topicStart))) {
-      throw new DispatchLaunchOperationConflictError(
-        'dispatch id exists in both ordinary and topic-start operation stores', legacy ?? topicStart!,
-      );
+    const found: StoredOperation[] = [];
+    for (const path of Object.values(paths)) {
+      const operation = readOperation(path);
+      if (operation) found.push({ path, operation });
     }
-    if (defaults) return { path: paths.defaults, operation: defaults };
-    if (legacy) return { path: paths.legacy, operation: legacy };
-    if (topicStart) return { path: paths.topicStart, operation: topicStart };
+    if (found.length > 1) throw new DispatchLaunchOperationConflictError(
+      'dispatch id exists in both ordinary and topic-start operation stores', found[0]!.operation,
+    );
+    if (found.length) return found[0];
     return undefined;
   };
   const assertOwner = (operation: DispatchLaunchOperationV1): void => {
@@ -155,7 +154,7 @@ export function createDispatchLaunchOperationStore(input: {
     const seen = new Set<string>();
     const conflictIds = new Set<string>();
     const topicDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, true);
-    for (const directory of [legacyDirectory, topicDirectory, join(topicDirectory, 'target-defaults')]) {
+    for (const directory of [legacyDirectory, topicDirectory, join(topicDirectory, 'target-defaults'), join(topicDirectory, 'shared-runs')]) {
       if (!existsSync(directory)) continue;
       for (const name of readdirSync(directory).sort()) {
         if (!name.endsWith('.json')) continue;
@@ -213,7 +212,7 @@ export function createDispatchLaunchOperationStore(input: {
           return { created: false, operation: existing.operation };
         }
         const extended = operation.kickoff.payload.topicStart || operation.sourceProofVerified === true;
-        const path = operation.requestedOverride === null ? paths.defaults : extended ? paths.topicStart : paths.legacy;
+        const path = operation.kickoff.payload.topicStart?.shared ? paths.shared : operation.requestedOverride === null ? paths.defaults : extended ? paths.topicStart : paths.legacy;
         writeOperation(path, operation);
         return { created: true, operation };
       });

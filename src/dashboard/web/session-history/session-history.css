@@ -717,6 +717,7 @@
 }
 
 .fh-media-error {
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1449,6 +1450,15 @@
   border-radius: 8px;
   box-shadow: 0 12px 48px rgba(0, 0, 0, .55);
   object-fit: contain;
+}
+
+.fh-vote {
+  display: grid;
+  gap: 6px;
+}
+.fh-vote ul {
+  margin: 0;
+  padding-inline-start: 1.4em;
 }
 
 /* ── Mobile Responsive ────────────────────────────────────────────────────── */

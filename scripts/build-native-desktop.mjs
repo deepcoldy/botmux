@@ -10,8 +10,8 @@
 //
 // The app is a ~1 MB Swift shell around the compiled botmux binary
 // (Contents/Resources/bin/botmux, the seed for ~/.botmux/app-runtime/botmux).
-// No Electron, no bundled Node, no node_modules: the binary already embeds its
-// runtime and natives. The window shows the web dashboard itself.
+// The self-contained binary already embeds its JavaScript runtime and native modules;
+// the app needs no separate Node installation or node_modules tree.
 //
 // Signing: ad-hoc by default (local install). Set BOTMUX_MAC_SIGN_IDENTITY to a
 // Developer ID identity to sign with the hardened runtime for distribution.
@@ -335,8 +335,8 @@ function main() {
 
   if (opts.install) {
     const target = '/Applications/Botmux.app';
-    // Quit a running copy (Electron or native) so the bundle can be replaced; the
-    // fleet itself keeps running — only the shell exits.
+    // Quit a running app so the bundle can be replaced; the fleet itself keeps
+    // running — only the shell exits.
     spawnSync('osascript', ['-e', 'tell application id "com.botmux.desktop" to quit'], { stdio: 'ignore' });
     spawnSync('sleep', ['1']);
     rmSync(target, { recursive: true, force: true });

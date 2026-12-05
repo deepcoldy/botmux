@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   DURABLE_INBOX_LANE_LARK_MESSAGE,
   DURABLE_INBOX_LANE_SESSION_CONTROL,
+  DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
   type SessionLease,
 } from '../src/services/durable-coordination.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
@@ -651,7 +653,7 @@ describe('SQLite durable coordination contract', () => {
     const migrated = openDatabaseSyncOrThrow(path);
     expect(migrated.prepare(
       'SELECT schema_version FROM durable_coordination_meta WHERE singleton = 1',
-    ).get()).toEqual({ schema_version: 4 });
+    ).get()).toEqual({ schema_version: 5 });
     migrated.close();
   });
 
@@ -677,6 +679,177 @@ describe('SQLite durable coordination contract', () => {
       lease, expectedRevision: null, value: { migrated: true },
     })).resolves.toMatchObject({ kind: 'written', record: { revision: 1 } });
     await reopened.close();
+  });
+
+  it('fences outbox FIFO independently per session lane', async () => {
+    const store = makeStore(() => 1);
+    const lease = acquired(await store.acquireSessionLease({
+      sessionKey: 'session-lanes', ownerId: 'worker-a', leaseDurationMs: 100,
+    }));
+    const enqueue = async (messageId: string, closeCommand = false) => {
+      await store.enqueueOutbox({
+        lease,
+        message: {
+          messageId, sessionKey: 'session-lanes', payload: {}, visibleAt: 1, createdAt: 1,
+          ...(closeCommand ? { fifoLane: DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND } : {}),
+        },
+      });
+    };
+    await enqueue('card-ambiguous');
+    await enqueue('close-notice-1', true);
+    await enqueue('ordinary-main');
+    await enqueue('close-notice-2', true);
+
+    const card = await store.reserveNextOutbox({ workerId: 'sender-card', leaseDurationMs: 20 });
+    expect(card?.record.messageId).toBe('card-ambiguous');
+    const cardAttempt = await store.beginOutboxAttempt({ reservation: card! });
+    if (cardAttempt.kind !== 'applied') throw new Error('expected card attempt');
+    await store.markOutboxAmbiguous({ attempt: cardAttempt.attempt, error: 'card outcome unknown' });
+
+    const firstNotice = await store.reserveNextOutbox({ workerId: 'sender-notice-1', leaseDurationMs: 20 });
+    expect(firstNotice?.record.messageId).toBe('close-notice-1');
+    const firstNoticeAttempt = await store.beginOutboxAttempt({ reservation: firstNotice! });
+    if (firstNoticeAttempt.kind !== 'applied') throw new Error('expected notice attempt');
+    await store.markOutboxAmbiguous({ attempt: firstNoticeAttempt.attempt, error: 'notice outcome unknown' });
+    expect(await store.reserveNextOutbox({ workerId: 'sender-blocked', leaseDurationMs: 20 })).toBeUndefined();
+
+    await store.completeOutboxAttempt({
+      attempt: firstNoticeAttempt.attempt, receipt: { platformMessageId: 'om_late_notice' },
+    });
+    const secondNotice = await store.reserveNextOutbox({ workerId: 'sender-notice-2', leaseDurationMs: 20 });
+    expect(secondNotice?.record.messageId).toBe('close-notice-2');
+    expect(await store.reserveNextOutbox({ workerId: 'sender-main', leaseDurationMs: 20 })).toBeUndefined();
+    await store.close();
+  });
+
+  it('keeps ambiguous reconciliation FIFO isolated per session lane', async () => {
+    // Sync-resolution regression: the master-new reserveAmbiguousOutbox fence
+    // must carry the same fifo_lane predicate as reserveNextOutbox. A fresh
+    // cross-lane ambiguous row (too new to be a reconciliation candidate) must
+    // not fence an older ambiguous row in the close-command lane.
+    let clock = 100;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-durable-ambiguous-lane-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => clock });
+    const lease = acquired(await store.acquireSessionLease({
+      sessionKey: 'session-amb-lanes', ownerId: 'worker-a', leaseDurationMs: 1000,
+    }));
+    const enqueue = async (messageId: string, lane: 'main' | typeof DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND) => {
+      await store.enqueueOutbox({
+        lease,
+        message: {
+          messageId, sessionKey: 'session-amb-lanes', payload: {}, visibleAt: 1, createdAt: 1,
+          fifoLane: lane,
+        },
+      });
+    };
+    await enqueue('main-cross', 'main');
+    await enqueue('close-target', DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND);
+
+    clock = 1000;
+    const mainRes = await store.reserveNextOutbox({ workerId: 'w', leaseDurationMs: 20 });
+    expect(mainRes?.record.messageId).toBe('main-cross');
+    const mainBegin = await store.beginOutboxAttempt({ reservation: mainRes! });
+    if (mainBegin.kind !== 'applied') throw new Error('expected main attempt');
+    clock = 9000;
+    await store.markOutboxAmbiguous({ attempt: mainBegin.attempt, error: 'main outcome unknown' });
+
+    clock = 100;
+    const closeRes = await store.reserveNextOutbox({ workerId: 'w', leaseDurationMs: 20 });
+    expect(closeRes?.record.messageId).toBe('close-target');
+    const closeBegin = await store.beginOutboxAttempt({ reservation: closeRes! });
+    if (closeBegin.kind !== 'applied') throw new Error('expected close attempt');
+    await store.markOutboxAmbiguous({ attempt: closeBegin.attempt, error: 'close outcome unknown' });
+
+    clock = 10_000;
+    const reconciled = await store.reserveAmbiguousOutbox({
+      workerId: 'amb', leaseDurationMs: 20, minAmbiguousAgeMs: 5000,
+    });
+    expect(reconciled?.record.messageId).toBe('close-target');
+    await store.close();
+  });
+
+  it('migrates persisted text-close notices into the close-command lane', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-durable-close-lane-migration-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'coordination.db');
+    const first = new SqliteDurableCoordinationStore(path, { now: () => 1 });
+    const lease = acquired(await first.acquireSessionLease({
+      sessionKey: 'session-migrated-close', ownerId: 'worker-a', leaseDurationMs: 100,
+    }));
+    const operationId = 'lark-command.session-control:cli_test:om_close';
+    await first.enqueueControlOperation({
+      lease,
+      operation: {
+        operationId, sessionKey: 'session-migrated-close', createdAt: 1,
+        payload: { action: 'close' },
+      },
+    });
+    const operationAttempt = await first.beginControlOperationAttempt({ lease, operationId });
+    if (operationAttempt.kind !== 'applied') throw new Error('expected control attempt');
+    expect(await first.completeControlOperationAttempt({
+      attempt: operationAttempt.attempt,
+      result: {
+        version: 1, type: 'botmux.lark.session-control-result',
+        action: 'close', sessionId: 'session-migrated-close', status: 'closed',
+      },
+    })).toMatchObject({ kind: 'applied' });
+    const digest = createHash('sha256').update(operationId, 'utf8').digest('hex');
+    const noticeId = `control_notice_${digest}`;
+    for (const messageId of [`control_update_${digest}`, noticeId, 'control_notice_unrelated']) {
+      await first.enqueueOutbox({
+        lease,
+        message: {
+          messageId, sessionKey: 'session-migrated-close', payload: {}, visibleAt: 1, createdAt: 1,
+        },
+      });
+    }
+    const card = await first.reserveNextOutbox({ workerId: 'sender-card', leaseDurationMs: 20 });
+    const cardAttempt = await first.beginOutboxAttempt({ reservation: card! });
+    if (cardAttempt.kind !== 'applied') throw new Error('expected card attempt');
+    await first.markOutboxAmbiguous({ attempt: cardAttempt.attempt, error: 'legacy card outcome unknown' });
+    await first.close();
+
+    const legacy = openDatabaseSyncOrThrow(path);
+    legacy.exec('ALTER TABLE durable_outbox DROP COLUMN fifo_lane;');
+    legacy.prepare(
+      'UPDATE durable_coordination_meta SET schema_version = 4 WHERE singleton = 1',
+    ).run();
+    legacy.close();
+
+    const reopened = new SqliteDurableCoordinationStore(path, { now: () => 2 });
+    const legacyReplay = {
+      lease,
+      message: {
+        messageId: noticeId, sessionKey: 'session-migrated-close', payload: {}, visibleAt: 1, createdAt: 1,
+      },
+    };
+    expect(await reopened.enqueueOutbox(legacyReplay)).toEqual({ kind: 'duplicate' });
+    expect(await reopened.enqueueOutbox({
+      ...legacyReplay,
+      message: { ...legacyReplay.message, fifoLane: 'main' as const },
+    })).toEqual({ kind: 'conflict' });
+    const notice = await reopened.reserveNextOutbox({ workerId: 'sender-notice', leaseDurationMs: 20 });
+    expect(notice?.record.messageId).toBe(noticeId);
+    const noticeAttempt = await reopened.beginOutboxAttempt({ reservation: notice! });
+    if (noticeAttempt.kind !== 'applied') throw new Error('expected migrated notice attempt');
+    await reopened.completeOutboxAttempt({
+      attempt: noticeAttempt.attempt, receipt: { platformMessageId: 'om_migrated_notice' },
+    });
+    expect(await reopened.reserveNextOutbox({ workerId: 'sender-main', leaseDurationMs: 20 })).toBeUndefined();
+    await reopened.close();
+
+    const migrated = openDatabaseSyncOrThrow(path);
+    expect(migrated.prepare('SELECT fifo_lane FROM durable_outbox WHERE message_id = ?').get(noticeId))
+      .toEqual({ fifo_lane: DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND });
+    expect(migrated.prepare('SELECT fifo_lane FROM durable_outbox WHERE message_id = ?').get(`control_update_${digest}`))
+      .toEqual({ fifo_lane: 'main' });
+    expect(migrated.prepare('SELECT fifo_lane FROM durable_outbox WHERE message_id = ?').get('control_notice_unrelated'))
+      .toEqual({ fifo_lane: 'main' });
+    expect(migrated.prepare(
+      'SELECT schema_version FROM durable_coordination_meta WHERE singleton = 1',
+    ).get()).toEqual({ schema_version: 5 });
+    migrated.close();
   });
 
   it('retries claimed inbox work only after the requested visibility time', async () => {

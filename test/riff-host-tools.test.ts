@@ -221,10 +221,11 @@ describe('Riff host boundary', () => {
     expect(stdin.stdin).toBe('heredoc');
   });
 
-  it.each(['--voice', '--text', '--card'])('keeps the body after the boolean send flag %s', async flag => {
+  it.each(['--voice', '--text', '--card', '--no-auto-mention'])('keeps the body after the boolean send flag %s', async flag => {
     const read = vi.fn(async () => { throw new Error('unexpected stdin'); });
     const prepared = await prepareRiffHostRequest(['send', flag, 'answer', '--no-mention'], read);
     expect(prepared.argv).toEqual(['send', flag, 'answer', '--no-mention']);
+    expect(parseRiffHostRequest(prepared).argv).toContain(flag);
     expect(read).not.toHaveBeenCalled();
   });
 
@@ -550,6 +551,12 @@ describe('Riff host boundary', () => {
     expect(packaged.stdout).not.toContain(dataDir);
   });
 
+  it('rejects an unknown attachment kind even when the file exists', () => {
+    const { ctx, paths } = quotedFixture([1]);
+    const stdout = JSON.stringify({ attachments: [{ path: paths[0], name: 'audio.mp3', type: 'audio' }] });
+    expect(() => quotedAttachments(stdout, { SESSION_DATA_DIR: ctx.dataDir })).toThrow('invalid attachment');
+  });
+
   it('rejects batch attachments outside the attachment root and caps the count across messages', () => {
     const dataDir = root();
     const attachmentDir = join(dataDir, 'attachments');
@@ -582,10 +589,15 @@ describe('Riff host boundary', () => {
     mkdirSync(attachmentDir, { recursive: true });
     const hostPath = join(attachmentDir, 'chart.png');
     writeFileSync(hostPath, 'chart bytes');
+    const videoPath = join(attachmentDir, 'clip.mp4');
+    writeFileSync(videoPath, Buffer.from([255, 0, 42]));
     // Same envelope cmdQuoted prints for several ids: per-id errors exit 1.
     const stdout = JSON.stringify({
       sessionId: 'session-1',
-      messages: [{ messageId: 'om_one', attachments: [{ path: hostPath, name: 'chart.png', type: 'image' }] }],
+      messages: [{ messageId: 'om_one', attachments: [
+        { path: hostPath, name: 'chart.png', type: 'image' },
+        { path: videoPath, name: 'clip.mp4', type: 'video' },
+      ] }],
       errors: exitCode ? [{ messageId: 'om_gone', error: 'not found' }] : [],
       requestedCount: 2, total: 1, incomplete: exitCode !== 0,
     });
@@ -605,6 +617,9 @@ describe('Riff host boundary', () => {
     expect(path).not.toContain('botmux-session-tool://');
     roots.push(join(path, '..'));
     expect(readFileSync(path, 'utf8')).toBe('chart bytes');
+    const clip = restored.messages[0].attachments[1];
+    expect(clip).toMatchObject({ name: 'clip.mp4', type: 'video' });
+    expect(readFileSync(clip.path)).toEqual(Buffer.from([255, 0, 42]));
     expect(restored.errors).toEqual(exitCode ? [{ messageId: 'om_gone', error: 'not found' }] : []);
   });
 

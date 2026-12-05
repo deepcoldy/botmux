@@ -286,6 +286,7 @@ function writeSecureLeafFromParentSync(
   parent: SecureHostParent,
   leafName: string,
   data: string,
+  maxBytes = 64 * 1024,
 ): void {
   const resolved = join(parent.path, leafName);
   let leafExists = false;
@@ -298,7 +299,7 @@ function writeSecureLeafFromParentSync(
   if (leafExists) {
     // Pin and validate the existing leaf before replacement. The final
     // rename never follows a leaf symlink.
-    readSecureHostFileFromParentSync(parent, leafName, 64 * 1024);
+    readSecureHostFileFromParentSync(parent, leafName, maxBytes);
   }
   if (parent.fd !== undefined) {
     writePinnedSecureHostFileSync(parent, parent.fd, leafName, data);
@@ -312,10 +313,10 @@ function writeSecureLeafFromParentSync(
 }
 
 /** Strict, durable atomic replace that never follows a leaf symlink. */
-export function writeSecureHostFileSync(filePath: string, data: string): void {
+export function writeSecureHostFileSync(filePath: string, data: string, maxBytes = 64 * 1024): void {
   const parent = acquireSecureHostParent(filePath);
   try {
-    writeSecureLeafFromParentSync(parent, basename(filePath), data);
+    writeSecureLeafFromParentSync(parent, basename(filePath), data, maxBytes);
   } finally {
     releaseSecureHostParent(parent);
   }
@@ -345,8 +346,10 @@ export interface SecureHostParentHandle {
   readonly leafName: string;
   /** Read the pinned leaf (fail-closed on unsafe shapes); null if absent. */
   readLeaf(maxBytes?: number): string | null;
-  /** Durably, atomically replace the pinned leaf without following a symlink. */
-  writeLeaf(data: string): void;
+  /** Durably, atomically replace the pinned leaf without following a symlink.
+   * `maxBytes` must match the caller's read ceiling when a structured store can
+   * legitimately exceed the 64 KiB single-credential default. */
+  writeLeaf(data: string, maxBytes?: number): void;
   /**
    * Run `fn` while holding a cross-process advisory lock on the pinned leaf,
    * serialized against other processes doing the same get-or-create. The lock
@@ -405,9 +408,9 @@ export function withSecureHostParentSync<T>(
         assertActive();
         return readSecureHostFileFromParentSync(parent, leafName, maxBytes);
       },
-      writeLeaf: (data: string) => {
+      writeLeaf: (data: string, maxBytes = 64 * 1024) => {
         assertActive();
-        writeSecureLeafFromParentSync(parent, leafName, data);
+        writeSecureLeafFromParentSync(parent, leafName, data, maxBytes);
       },
       withLeafLock: <R>(inner: () => NonThenable<R>): R => {
         assertActive();

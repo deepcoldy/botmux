@@ -47,18 +47,21 @@ describe('worktree grouping', () => {
       gitBranch: 'main',
     });
   });
-  it('rejects a delayed host result when execution switches to a remote backend', async () => {
+  it('rejects a shared result when its representative switches to a remote backend', async () => {
     const aggregator = new Aggregator();
     let finish!: (value: typeof workspace) => void;
     const coordinator = createSessionPresentationCoordinator(aggregator, async () => null,
       () => new Promise(resolve => { finish = resolve; }));
-    aggregator.hydrateSessions('a', [{ ...row('s1'), larkAppId: 'a', backendType: 'pty' }]);
+    aggregator.hydrateSessions('a', ['s1', 's2'].map(id => ({ ...row(id, { workspace: undefined }), larkAppId: 'a', backendType: 'pty' })));
     coordinator.schedule('a', aggregator.getSession('s1')!);
+    coordinator.schedule('a', aggregator.getSession('s2')!);
+    await new Promise(resolve => setImmediate(resolve));
     aggregator.applyEvent('a', { type: 'session.update', body: { sessionId: 's1', patch: { backendType: 'riff' } } });
     expect(aggregator.getSession('s1')?.workspace).toBeNull();
     finish(workspace);
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(aggregator.getSession('s1')?.workspace).toBeNull();
+    expect(aggregator.getSession('s2')?.workspace).toBeUndefined();
   });
 
 });

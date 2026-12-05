@@ -408,6 +408,12 @@ describe('sandbox dispatch CLI routing', () => {
       expect(into.code, into.stderr).toBe(0);
       const intoCall = f.hostCalls()[1]!;
       expect(intoCall.argv[intoCall.argv.indexOf('--into') + 1]).toBe('om_root');
+
+      const explicit = await runCli(['send', '同步 @Example', '--mention', 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:Example', '--no-auto-mention'], f.env);
+      expect(explicit.code, explicit.stderr).toBe(0);
+      const explicitCall = f.hostCalls()[2]!;
+      expect(explicitCall.argv).toContain('--no-auto-mention');
+      expect(explicitCall.argv[explicitCall.argv.indexOf('--mention') + 1]).toBe('ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:Example');
     } finally {
       stop();
     }

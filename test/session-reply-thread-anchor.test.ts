@@ -154,6 +154,26 @@ describe('sessionReply chat-scope chokepoint — shared fold-back anchoring', ()
     registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_o'] });
   });
 
+  it.each([
+    ['group', 'chat', 'om_top'],
+    ['topic', 'thread', 'om_reply'],
+    ['group', 'thread', 'om_reply'],
+  ] as const)('publishes a duty draft using the %s / %s session route', async (mode, scope, receipt) => {
+    const ds = seedSharedSession();
+    mocks.getChatMode.mockResolvedValue(mode);
+    ds.scope = scope;
+    ds.session.scope = scope;
+    ds.session.rootMessageId = 'om_duty_root';
+    const anchor = scope === 'chat' ? CHAT : ds.session.rootMessageId;
+    activeSessions.clear();
+    activeSessions.set(sessionKey(anchor, APP), ds);
+    expect(await sessionReply(anchor, '公开答复', 'text', APP, undefined,
+      { sourceSessionId: ds.session.sessionId, uuid: 'duty-publish' })).toBe(receipt);
+    expect(await sessionReply(anchor, '内部线索', 'text', APP, 'trg_duty_private',
+      { sourceSessionId: ds.session.sessionId })).toBe('');
+    expect(mocks.sendMessage.mock.calls.length + mocks.replyMessage.mock.calls.length).toBe(1);
+  });
+
   it('honors authenticated explicit chat publication from a thread session', async () => {
     const ds = seedSharedSession();
     activeSessions.clear();

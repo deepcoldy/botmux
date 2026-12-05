@@ -236,6 +236,18 @@ export function parseCustomPassthroughInput(raw: string): string[] {
 }
 
 /**
+ * True when a slash-command invocation carries non-whitespace arguments after
+ * its leading `/command` token (e.g. `/model gemini-3.1-pro` → true, `/model`
+ * or `/model   ` → false). Used for adapter-declared commands whose bare form
+ * opens an interactive modal while their parameterized form executes inline.
+ */
+export function slashInvocationHasArgs(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('/')) return false;
+  return /^\/\S+\s+\S/.test(trimmed);
+}
+
+/**
  * Parse free-text input for `canTalkDaemonCommands` — the inverse filter of
  * {@link parseCustomPassthroughInput}: after the same normalization (lowercase,
  * auto `/`), keep ONLY entries that ARE daemon commands. The default stringList

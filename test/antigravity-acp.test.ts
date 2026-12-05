@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { runAntigravityAcp, type AntigravityAcpOptions } from '../src/services/antigravity-acp.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
-import { antigravityTransport, verifyAntigravityTransport } from '../src/services/antigravity-transport.js';
+import { antigravityPersistentCliVersion, antigravityTransport, invalidateAntigravityPersistentCliVersion, verifyAntigravityTransport } from '../src/services/antigravity-transport.js';
 import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { antigravityAcpStateDir } from '../src/services/antigravity-acp-state.js';
@@ -271,5 +271,53 @@ describe('Antigravity ACP opt-in', () => {
     const opts = { dataDir: root, sessionId: 'legacy-topic', reattach: false, nativeSessionId: 'legacy-native' };
     expect(() => verifyAntigravityTransport({ ...opts, transport: 'acp' })).toThrow();
     expect(() => verifyAntigravityTransport({ ...opts, transport: 'terminal' })).not.toThrow();
+  });
+
+  it('persists Antigravity launch cliVersion for reattach without trusting later on-disk upgrades', () => {
+    const { root } = fixture();
+    const sid = '11111111-2222-3333-4444-555555555555';
+    // Missing record fails closed on reattach.
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.23', true)).toBeUndefined();
+    // Fresh launch persists the actual launched version.
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.18', false)).toBe('1.5.18');
+    // Reattach reads the launched version regardless of a newer installed cliVersion.
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.23', true)).toBe('1.5.18');
+    // A fresh launch with unknown version clears the stale record instead of inheriting it.
+    expect(antigravityPersistentCliVersion(root, sid, 'unknown', false)).toBeUndefined();
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.23', true)).toBeUndefined();
+    // Corrupt file or non-UUID sessionId fails closed on reattach.
+    mkdirSync(join(root, 'sessions'), { recursive: true });
+    writeFileSync(join(root, 'sessions', `${sid}.antigravity-cli-version`), '{not-json');
+    expect(antigravityPersistentCliVersion(root, sid, undefined, true)).toBeUndefined();
+    expect(antigravityPersistentCliVersion(root, '../escape', '1.5.23', true)).toBeUndefined();
+  });
+
+  it('invalidates the previous generation version record before a fresh commit so a crash leaves fail-closed state', () => {
+    const { root } = fixture();
+    const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    // Previous generation committed 1.5.18 and a reattach reads it.
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.18', false)).toBe('1.5.18');
+    expect(antigravityPersistentCliVersion(root, sid, undefined, true)).toBe('1.5.18');
+    // Fresh generation transition: the worker invalidates the old record
+    // before spawn and again before committing the new version. A crash in
+    // that window (or a failed write) leaves NO record for the next reattach.
+    invalidateAntigravityPersistentCliVersion(root, sid);
+    expect(antigravityPersistentCliVersion(root, sid, undefined, true)).toBeUndefined();
+    // The new generation commits its actual version; reattach trusts it even
+    // when the on-disk installation reports a different version.
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.3', false)).toBe('1.5.3');
+    expect(antigravityPersistentCliVersion(root, sid, '1.5.23', true)).toBe('1.5.3');
+    // Invalidation respects the UUID session-id guard (no path traversal).
+    expect(() => invalidateAntigravityPersistentCliVersion(root, '../escape')).not.toThrow();
+  });
+
+  it('propagates invalidation I/O failures instead of swallowing them (fail-closed fence)', () => {
+    const { root } = fixture();
+    const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    // Make `sessions` a regular file so removing `<sessions>/<sid>.record`
+    // fails with ENOTDIR: the fence must surface the error to the worker,
+    // which aborts the launch rather than trusting the stale record.
+    writeFileSync(join(root, 'sessions'), 'not-a-directory');
+    expect(() => invalidateAntigravityPersistentCliVersion(root, sid)).toThrow();
   });
 });

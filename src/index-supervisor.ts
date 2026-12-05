@@ -18,6 +18,7 @@ import {
   scrubSessionTurnMarkerEnv,
   scrubWorkflowWorkerEnv,
   stripDashboardH5Env,
+  stripPeerForwardEnv,
 } from './utils/child-env.js';
 import { scrubDetachedRestartEnvRefresh } from './core/restart-env-refresh.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
@@ -40,6 +41,7 @@ const configDir = join(homedir(), '.botmux');
 // supervisor form never had this boundary before. The documented channel
 // remains ~/.botmux/.env — the dashboard loads that file itself.
 stripDashboardH5Env(process.env);
+stripPeerForwardEnv(process.env);
 // A supervisor is never a session (mirror index-daemon): a `botmux
 // start/restart` issued from inside a bot session leaks that session's
 // identity/capabilities into this long-lived process, and

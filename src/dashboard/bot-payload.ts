@@ -7,6 +7,7 @@ function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | nu
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
+import { readReactionEmoji } from '../core/reaction-emoji.js';
 import { normalizeUsageDisplay, normalizeCotEnabled, type BotConfig } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
@@ -116,6 +117,36 @@ export function botSummaryPayload(bot: DashboardBotDescriptor) {
     ...(bot.botAvatarUrl ? { botAvatarUrl: bot.botAvatarUrl } : {}),
     ...(bot.cliId ? { cliId: bot.cliId } : {}),
     ...(bot.brand ? { brand: bot.brand } : {}),
+  };
+}
+
+/**
+ * Positive allow-list for the scoped `status:read` `/api/bots` projection.
+ * Applied to the ALREADY-AGGREGATED online + offline rows so neither path can
+ * leak Bot Defaults. Keep this to identity/roster and runtime counts: working
+ * directories, prompts, startup commands, sandbox/network rules and env key
+ * names all remain in the legacy management payload below.
+ */
+export function botStatusPayload(bot: DashboardBotDescriptor & {
+  botIndex?: number;
+  online?: boolean;
+  logicalSessionCount?: number;
+  residentSessionCount?: number;
+  dormantSessionCount?: number;
+}) {
+  const count = (value: number | undefined): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const logicalSessionCount = count(bot.logicalSessionCount);
+  const residentSessionCount = count(bot.residentSessionCount);
+  const dormantSessionCount = count(bot.dormantSessionCount);
+  return {
+    ...botSummaryPayload(bot),
+    apiOnly: bot.apiOnly === true,
+    online: bot.online === true,
+    ...(typeof bot.botIndex === 'number' && Number.isFinite(bot.botIndex) ? { botIndex: bot.botIndex } : {}),
+    ...(logicalSessionCount !== undefined ? { logicalSessionCount } : {}),
+    ...(residentSessionCount !== undefined ? { residentSessionCount } : {}),
+    ...(dormantSessionCount !== undefined ? { dormantSessionCount } : {}),
   };
 }
 
@@ -248,6 +279,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     usageDisplay: normalizeUsageDisplay(j ?? {}),
     showUsageQuota: j?.showUsageQuota !== false,
     usageSupported: j?.usageSupported === true,
+    usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
@@ -257,7 +289,13 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
+    // An older daemon omits these fields. Only explicit null means the default.
+    receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
+    doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
     suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
+    hideClosedCardWorkingDir: j?.hideClosedCardWorkingDir === true,
+    hideClosedCardResumeCommand: j?.hideClosedCardResumeCommand === true,
+    cardVisibilityWritePending: typeof j?.cardVisibilityWritePending === 'boolean' ? j.cardVisibilityWritePending : undefined,
     codexAppCleanInput: j?.codexAppCleanInput === true,
     codexBrowser: j?.codexBrowser === true
       || (typeof j?.codexBrowser === 'object' && j.codexBrowser?.enabled === true),
@@ -270,6 +308,14 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     replyCardActions: j?.replyCardActions === true,
     replyCardNextStep: j?.replyCardNextStep === true,
     replyCardRecap: j?.replyCardRecap === true,
+    taskProgressInCard: typeof j?.taskProgressInCard === 'boolean' ? j.taskProgressInCard : null,
+    taskProgressInCardDefault: readGlobalConfig().dashboard?.taskProgressInCard === true,
+    taskProgressMinSteps: typeof j?.taskProgressMinSteps === 'number'
+      && Number.isFinite(j.taskProgressMinSteps)
+      && j.taskProgressMinSteps >= 2 && j.taskProgressMinSteps <= 10
+      ? Math.round(j.taskProgressMinSteps)
+      : null,
+    taskProgressMinStepsDefault: readGlobalConfig().dashboard?.taskProgressMinSteps ?? 3,
     cotEnabled: normalizeCotEnabled(j),
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
@@ -323,6 +369,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
+    allowArbitraryMention: j?.allowArbitraryMention === true,
     scheduleCreateByTalkers: j?.scheduleCreateByTalkers === true,
     workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
     autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
@@ -373,6 +420,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     sessionTag: normalizeSessionTagConfig(j?.sessionTag) ?? null,
     startupCommands: typeof j?.startupCommands === 'string' ? j.startupCommands : '',
     customPassthroughCommands: typeof j?.customPassthroughCommands === 'string' ? j.customPassthroughCommands : '',
+    disabledPassthroughCommands: typeof j?.disabledPassthroughCommands === 'string' ? j.disabledPassthroughCommands : '',
     defaultPassthroughCommands: Array.isArray(j?.defaultPassthroughCommands)
       ? j.defaultPassthroughCommands.filter((command: unknown): command is string => typeof command === 'string' && command.startsWith('/'))
       : undefined,
@@ -409,15 +457,24 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   larkToolBinding: boolean | undefined;
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
+  allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
+  disableStreamingCard: boolean;
+  replyCardMode: 'legacy' | 'unified';
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
+  receivedReactionEmoji: string | null;
+  doneReactionEmoji: string | null;
+  hideClosedCardWorkingDir: boolean | undefined;
+  hideClosedCardResumeCommand: boolean | undefined;
   askOptionLayout: any;
   trustSameOwnerBots: boolean | undefined;
   grantDelegateBots: string[] | undefined;
   archiveCodex: boolean | undefined;
+  taskProgressInCard: boolean | undefined;
+  taskProgressMinSteps: number | undefined;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
@@ -431,8 +488,13 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
+    allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
     autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
       ? rawEntry.autoApprovePermissionRequests : undefined,
+    // The privacy controls depend on this master switch, including offline
+    // rows. Match the loader's migration of the retired final-only mode.
+    disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
+    replyCardMode: rawEntry?.replyCardMode === 'unified' || rawEntry?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
@@ -443,6 +505,12 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 在 Dashboard 离线行/读回里被显示成关闭（复审 R2 阻断）。
     suppressResumeSuccessNotice: typeof rawEntry?.suppressResumeSuccessNotice === 'boolean'
       ? rawEntry.suppressResumeSuccessNotice : undefined,
+    receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
+    doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
+    hideClosedCardWorkingDir: typeof rawEntry?.hideClosedCardWorkingDir === 'boolean'
+      ? rawEntry.hideClosedCardWorkingDir : undefined,
+    hideClosedCardResumeCommand: typeof rawEntry?.hideClosedCardResumeCommand === 'boolean'
+      ? rawEntry.hideClosedCardResumeCommand : undefined,
     askOptionLayout: rawEntry?.askOptionLayout,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的同机信任显示成开启。
     trustSameOwnerBots: typeof rawEntry?.trustSameOwnerBots === 'boolean' ? rawEntry.trustSameOwnerBots : undefined,
@@ -452,6 +520,12 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       : undefined,
     // 显式开/关原样带回（否则 daemon 离线时会显示成「跟随全局」）；缺省或非法值不带，按跟随全局显示。
     archiveCodex: typeof rawEntry?.archiveCodex === 'boolean' ? rawEntry.archiveCodex : undefined,
+    taskProgressInCard: typeof rawEntry?.taskProgressInCard === 'boolean' ? rawEntry.taskProgressInCard : undefined,
+    taskProgressMinSteps: typeof rawEntry?.taskProgressMinSteps === 'number'
+      && Number.isFinite(rawEntry.taskProgressMinSteps)
+      && rawEntry.taskProgressMinSteps >= 2 && rawEntry.taskProgressMinSteps <= 10
+      ? Math.round(rawEntry.taskProgressMinSteps)
+      : undefined,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),

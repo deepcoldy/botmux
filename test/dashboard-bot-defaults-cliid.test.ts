@@ -2851,7 +2851,7 @@ describe('reply-card usage display mode', () => {
       .toContain('write_failed');
   });
 
-  it('toggles showUsageQuota independently, rolls back on error, and hides when usageSupported is false', async () => {
+  it('toggles showUsageQuota independently and keeps token controls for CLIs without rolling quotas', async () => {
     const putCardPref = vi.fn(async (patch: Record<string, unknown>) => ({
       ok: true,
       status: 200,
@@ -2860,7 +2860,7 @@ describe('reply-card usage display mode', () => {
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {
-        bot: { larkAppId: 'cli_quota', usageSupported: true },
+        bot: { larkAppId: 'cli_quota', cliId: 'claude-code', usageSupported: true, usageQuotaSupported: true },
         putCardPref,
       }));
     });
@@ -2882,14 +2882,22 @@ describe('reply-card usage display mode', () => {
     });
     expect(toggle().props.checked).toBe(false);
 
-    // Hidden when usageSupported is false
     act(() => {
       renderer.update(React.createElement(CardBehaviorSection, {
-        bot: { larkAppId: 'cli_quota', usageSupported: false },
+        bot: { larkAppId: 'cli_quota', cliId: 'codex', usageSupported: true, usageQuotaSupported: false },
         putCardPref,
       }));
     });
     expect(renderer.root.findAllByProps({ 'data-action': 'toggle-show-usage-quota' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ id: 'bd-menu-usageDisplay' })).toBeDefined();
+
+    act(() => {
+      renderer.update(React.createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_quota', cliId: 'codex', usageSupported: true, usageQuotaSupported: true },
+        putCardPref,
+      }));
+    });
+    expect(toggle().props.checked).toBe(false);
   });
 });
 
