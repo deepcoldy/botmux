@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,17 +9,20 @@ import {
   createDashboardH5AuthController,
   DASHBOARD_SESSION_COOKIE,
   DashboardSessionStore,
+  dashboardH5SessionPolicyAllows,
   hashDashboardSessionToken,
   type DashboardH5AuthConfig,
 } from '../src/dashboard/h5-auth.js';
-import type { DurableCoordinationStore } from '../src/services/durable-coordination.js';
+import type { DurableCoordinationStore, DurableJson } from '../src/services/durable-coordination.js';
 import {
   createDurableDashboardSessionStore,
   createDurableDashboardSessionSync,
   DURABLE_DASHBOARD_SESSION_ID_PREFIX,
+  DURABLE_DASHBOARD_SESSION_OUTBOX_PREFIX,
   DURABLE_DASHBOARD_SESSION_TOKEN_PREFIX,
   DURABLE_DASHBOARD_SESSION_VERSION,
   durableDashboardSessionIdKey,
+  durableDashboardSessionOutboxKey,
   durableDashboardSessionTokenKey,
   parseDurableDashboardSessionIndex,
   parseDurableDashboardSessionRecord,
@@ -189,8 +192,14 @@ describe('cross-replica H5 login, session hydration, and cluster-wide revocation
     now: () => number;
     freshnessTtlMs?: number;
     activeConnections?: Set<string>;
+    config?: DashboardH5AuthConfig;
   }) {
-    const sessions = new DashboardSessionStore({ ttlMs: 30 * 60_000, now: input.now });
+    const h5Config = input.config ?? sampleH5Config();
+    const sessions = new DashboardSessionStore({
+      ttlMs: 30 * 60_000,
+      now: input.now,
+      acceptIdentity: identity => dashboardH5SessionPolicyAllows(h5Config, identity),
+    });
     const revokedEvents: string[] = [];
     const activeConnections = input.activeConnections ?? new Set<string>();
     const sync = createDurableDashboardSessionSync({
@@ -207,7 +216,7 @@ describe('cross-replica H5 login, session hydration, and cluster-wide revocation
       now: input.now,
     });
     const controller = createDashboardH5AuthController({
-      config: sampleH5Config(),
+      config: h5Config,
       sessions,
       audit: memoryAuditSink(),
       exchanger: {
@@ -235,6 +244,78 @@ describe('cross-replica H5 login, session hydration, and cluster-wide revocation
     const port = (server.address() as AddressInfo).port;
     return { port, sessions, sync, controller, revokedEvents, activeConnections };
   }
+
+  async function expectRestartPolicyToRejectFullSession(overrides: Partial<DashboardH5AuthConfig>): Promise<void> {
+    const store = createTestStore();
+    const nowMs = 450_000;
+    const before = await startH5Replica({ store, replicaId: 'policy-before', now: () => nowMs });
+    const login = await fetch(`http://127.0.0.1:${before.port}/auth/feishu-h5/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 'valid-code-alice' }),
+    });
+    const cookieToken = extractSessionCookie(login.headers.get('set-cookie'));
+    const authSessionId = before.sessions.resolveToken(cookieToken)!.authSessionId;
+
+    const after = await startH5Replica({
+      store,
+      replicaId: 'policy-after',
+      now: () => nowMs,
+      config: sampleH5Config(overrides),
+    });
+    await after.sync.hydrateToken(cookieToken);
+    const req = { headers: { cookie: `${DASHBOARD_SESSION_COOKIE}=${cookieToken}` } } as IncomingMessage;
+    expect(after.controller.resolve(req)).toBeNull();
+    // The same policy protects capability liveness, not only cookie resolution.
+    expect(after.sessions.resolveToken(cookieToken)).toBeNull();
+    expect(after.sessions.liveAuthSession(authSessionId)).toBe(false);
+    expect(await after.sync.syncAuthSession(authSessionId, { force: true })).not.toBe('active');
+
+    // Keep the controller boundary independently pinned: a store using its
+    // legacy default policy still hydrates the pair, but must not resolve a
+    // full identity against the restarted controller's current policy.
+    const controllerSessions = new DashboardSessionStore({ now: () => nowMs });
+    const controllerSync = createDurableDashboardSessionSync({
+      store,
+      sessions: controllerSessions,
+      ownerId: 'policy-controller-only',
+      now: () => nowMs,
+    });
+    const controllerOnly = createDashboardH5AuthController({
+      config: sampleH5Config(overrides),
+      sessions: controllerSessions,
+      audit: memoryAuditSink(),
+    });
+    await controllerSync.hydrateToken(cookieToken);
+    expect(controllerSessions.resolveToken(cookieToken)).not.toBeNull();
+    expect(controllerOnly.resolve(req)).toBeNull();
+  }
+
+  it('rejects a restored full session when the restarted process removes its user from the allowlist', async () => {
+    await expectRestartPolicyToRejectFullSession({ allowedOpenIds: [] });
+  });
+
+  it('rejects a restored full session when the restarted process disables H5 auth', async () => {
+    await expectRestartPolicyToRejectFullSession({ enabled: false });
+  });
+
+  it('keeps result/workflow path-scoped sessions available outside the Dashboard allowlist', async () => {
+    const store = createTestStore();
+    const nowMs = 460_000;
+    const source = await startH5Replica({ store, replicaId: 'scope-source', now: () => nowMs });
+    const target = await startH5Replica({ store, replicaId: 'scope-target', now: () => nowMs });
+
+    for (const scope of ['result', 'workflowView'] as const) {
+      const created = source.sessions.create('ou_scoped_viewer_outside_allowlist', 'on_scoped_viewer', scope);
+      await source.sync.persistSession(hashDashboardSessionToken(created.token), created.identity);
+      await target.sync.hydrateToken(created.token);
+      const expectedScope = scope === 'result' ? { resultOnly: true as const } : { workflowViewOnly: true as const };
+      expect(target.sessions.resolveToken(created.token)).toMatchObject(expectedScope);
+      expect(target.sessions.liveAuthSession(created.identity.authSessionId)).toBe(true);
+      const req = { headers: { cookie: `${DASHBOARD_SESSION_COOKIE}=${created.token}` } } as IncomingMessage;
+      expect(target.controller.resolve(req)).toMatchObject(expectedScope);
+    }
+  });
 
   it('hydrates sessions across replicas immediately after login and propagates logout cluster-wide', async () => {
     const store = createTestStore();
@@ -317,6 +398,354 @@ describe('cross-replica H5 login, session hydration, and cluster-wide revocation
     expect(replicaB.sessions.isRevoked(apiAuthSessionId)).toBe(true);
     expect(replicaB.activeConnections.has(apiAuthSessionId)).toBe(false);
     expect(replicaB.revokedEvents).toContain(apiAuthSessionId);
+  });
+
+  function persistentIdentity(authSessionId: string, nowMs: number) {
+    return {
+      kind: 'feishu-h5' as const,
+      userId: 'ou_alice_123456',
+      authSessionId,
+      issuedAt: nowMs,
+      expiresAt: nowMs + 1_800_000,
+    };
+  }
+
+  it('denies a cold cookie when revocation leaves sid revoked but tok active', async () => {
+    const store = createTestStore();
+    const nowMs = 710_000;
+    const raw = 'half-revoked-cookie-0123456789abcdef';
+    const tokenHash = hashDashboardSessionToken(raw);
+    const identity = persistentIdentity('half_revoked_sid_0001', nowMs);
+    const durable = createDurableDashboardSessionStore({ store, ownerId: 'seed', now: () => nowMs });
+    await durable.writeActiveSession({ tokenHash, identity });
+
+    const fault = Object.create(store) as DurableCoordinationStore;
+    fault.writeAuxiliaryState = async input => {
+      if (input.lease.sessionKey.startsWith(DURABLE_DASHBOARD_SESSION_TOKEN_PREFIX)
+          && (input.value as { status?: string }).status === 'revoked') {
+        throw new Error('injected token revocation failure');
+      }
+      return store.writeAuxiliaryState(input);
+    };
+    const failing = createDurableDashboardSessionStore({ store: fault, ownerId: 'failing-revoker', now: () => nowMs });
+    await expect(failing.writeRevocation({ authSessionId: identity.authSessionId, tokenHash })).rejects.toThrow('injected');
+    expect((await durable.readByAuthSessionId(identity.authSessionId))?.status).toBe('revoked');
+    expect((await durable.readByTokenHash(tokenHash))?.status).toBe('active');
+
+    const sessions = new DashboardSessionStore({ now: () => nowMs });
+    const sync = createDurableDashboardSessionSync({ store, sessions, ownerId: 'cold-peer', now: () => nowMs });
+    await sync.hydrateToken(raw);
+    expect(sessions.resolveToken(raw)).toBeNull();
+    expect(sessions.liveAuthSession(identity.authSessionId)).toBe(false);
+    expect(sessions.isRevoked(identity.authSessionId)).toBe(true);
+  });
+
+  it('force-polls the paired token even while the authSessionId is locally live', async () => {
+    const store = createTestStore();
+    const nowMs = 720_000;
+    const raw = 'live-capability-cookie-0123456789abcdef';
+    const tokenHash = hashDashboardSessionToken(raw);
+    const identity = persistentIdentity('live_capability_sid_0001', nowMs);
+    const durable = createDurableDashboardSessionStore({ store, ownerId: 'seed', now: () => nowMs });
+    await durable.writeActiveSession({ tokenHash, identity });
+
+    const sessions = new DashboardSessionStore({ now: () => nowMs });
+    const revokedEvents: string[] = [];
+    let tokenReads = 0;
+    const readingStore = Object.create(store) as DurableCoordinationStore;
+    readingStore.readAuxiliaryState = async key => {
+      if (key.startsWith(DURABLE_DASHBOARD_SESSION_TOKEN_PREFIX)) tokenReads += 1;
+      return store.readAuxiliaryState(key);
+    };
+    const sync = createDurableDashboardSessionSync({
+      store: readingStore,
+      sessions,
+      ownerId: 'live-peer',
+      now: () => nowMs,
+      onSessionRevoked: id => revokedEvents.push(id),
+    });
+    expect(await sync.syncAuthSession(identity.authSessionId)).toBe('active');
+    expect(sessions.liveAuthSession(identity.authSessionId)).toBe(true);
+    const tokenReadsAfterHydration = tokenReads;
+    expect(tokenReadsAfterHydration).toBeGreaterThan(0);
+
+    const occupied = Object.create(store) as DurableCoordinationStore;
+    occupied.acquireSessionLease = async input => {
+      if (input.sessionKey.startsWith(DURABLE_DASHBOARD_SESSION_ID_PREFIX)) {
+        return { kind: 'occupied', ownerId: 'other-owner', epoch: 99, leaseUntil: nowMs + 60_000 };
+      }
+      return store.acquireSessionLease(input);
+    };
+    const revoker = createDurableDashboardSessionStore({ store: occupied, ownerId: 'contended-revoker', now: () => nowMs });
+    expect((await revoker.writeRevocation({ authSessionId: identity.authSessionId, tokenHash })).kind).toBe('occupied');
+    expect((await durable.readByAuthSessionId(identity.authSessionId))?.status).toBe('active');
+    expect((await durable.readByTokenHash(tokenHash))?.status).toBe('revoked');
+
+    expect(await sync.pollRevocationsNow({ force: true })).toBe(1);
+    expect(tokenReads).toBeGreaterThan(tokenReadsAfterHydration);
+    expect(sessions.liveAuthSession(identity.authSessionId)).toBe(false);
+    expect(sessions.isRevoked(identity.authSessionId)).toBe(true);
+    expect(revokedEvents).toEqual([identity.authSessionId]);
+  });
+
+  it('does not authenticate a delayed active token write that interleaves with revocation', async () => {
+    const store = createTestStore();
+    const nowMs = 730_000;
+    const raw = 'delayed-active-cookie-0123456789abcdef';
+    const tokenHash = hashDashboardSessionToken(raw);
+    const identity = persistentIdentity('delayed_active_sid_0001', nowMs);
+    let releaseTokWrite!: () => void;
+    let markTokStarted!: () => void;
+    const tokWriteGate = new Promise<void>(resolve => { releaseTokWrite = resolve; });
+    const tokWriteStarted = new Promise<void>(resolve => { markTokStarted = resolve; });
+    const gated = Object.create(store) as DurableCoordinationStore;
+    gated.writeAuxiliaryState = async input => {
+      if (input.lease.sessionKey.startsWith(DURABLE_DASHBOARD_SESSION_TOKEN_PREFIX)) {
+        markTokStarted();
+        await tokWriteGate;
+      }
+      return store.writeAuxiliaryState(input);
+    };
+
+    const writer = createDurableDashboardSessionStore({ store: gated, ownerId: 'active-writer', now: () => nowMs });
+    const revoker = createDurableDashboardSessionStore({ store, ownerId: 'concurrent-revoker', now: () => nowMs });
+    const activeWrite = writer.writeActiveSession({ tokenHash, identity });
+    await tokWriteStarted;
+    try {
+      await revoker.writeRevocation({ authSessionId: identity.authSessionId, tokenHash });
+    } finally {
+      releaseTokWrite();
+    }
+    await activeWrite;
+    const sid = await store.readAuxiliaryState(durableDashboardSessionIdKey(identity.authSessionId));
+    expect((sid?.value as { status: string }).status).toBe('revoked');
+
+    const sessions = new DashboardSessionStore({ now: () => nowMs });
+    const sync = createDurableDashboardSessionSync({ store, sessions, ownerId: 'cold-peer', now: () => nowMs });
+    await sync.hydrateToken(raw);
+    expect(sessions.resolveToken(raw)).toBeNull();
+    expect(sessions.liveAuthSession(identity.authSessionId)).toBe(false);
+  });
+
+  it('rejects cross-linked sid/tok records in both cookie and capability lookup directions', async () => {
+    const store = createTestStore();
+    const nowMs = 740_000;
+    const rawA = 'cross-linked-cookie-a-0123456789abcdef';
+    const rawB = 'cross-linked-cookie-b-0123456789abcdef';
+    const hashA = hashDashboardSessionToken(rawA);
+    const hashB = hashDashboardSessionToken(rawB);
+    const identityA = persistentIdentity('cross_link_sid_a0001', nowMs);
+    const identityB = persistentIdentity('cross_link_sid_b0001', nowMs);
+    const durable = createDurableDashboardSessionStore({ store, ownerId: 'seed', now: () => nowMs });
+    await durable.writeActiveSession({ tokenHash: hashA, identity: identityA });
+    await durable.writeActiveSession({ tokenHash: hashB, identity: identityB });
+
+    const sidKey = durableDashboardSessionIdKey(identityA.authSessionId);
+    const current = await store.readAuxiliaryState(sidKey);
+    if (!current) throw new Error('missing sid fixture');
+    const acquired = await store.acquireSessionLease({ sessionKey: sidKey, ownerId: 'cross-link-fixture', leaseDurationMs: 10_000 });
+    if (acquired.kind !== 'acquired') throw new Error('sid fixture lease occupied');
+    try {
+      const index = parseDurableDashboardSessionIndex(current.value, { authSessionId: identityA.authSessionId });
+      const written = await store.writeAuxiliaryState({
+        lease: acquired.lease,
+        expectedRevision: current.revision,
+        value: { ...index, tokenHash: hashB } as unknown as DurableJson,
+      });
+      expect(written.kind).toBe('written');
+    } finally {
+      await store.releaseSessionLease(acquired.lease);
+    }
+
+    const cookieSessions = new DashboardSessionStore({ now: () => nowMs });
+    const cookieSync = createDurableDashboardSessionSync({ store, sessions: cookieSessions, ownerId: 'cookie-peer', now: () => nowMs });
+    await cookieSync.hydrateToken(rawA);
+    expect(cookieSessions.resolveToken(rawA)).toBeNull();
+    expect(cookieSessions.isRevoked(identityA.authSessionId)).toBe(true);
+
+    const capabilitySessions = new DashboardSessionStore({ now: () => nowMs });
+    const capabilitySync = createDurableDashboardSessionSync({ store, sessions: capabilitySessions, ownerId: 'capability-peer', now: () => nowMs });
+    expect(await capabilitySync.syncAuthSession(identityA.authSessionId)).toBe('revoked');
+    expect(capabilitySessions.liveAuthSession(identityA.authSessionId)).toBe(false);
+    expect(capabilitySessions.resolveToken(rawB)).toBeNull();
+  });
+
+  it('retries a sid-only non-H5 revocation after lease contention clears', async () => {
+    const store = createTestStore();
+    const nowMs = 735_000;
+    const authSessionId = 'api-token:tok_retry_occupied';
+    let contend = true;
+    const contended = Object.create(store) as DurableCoordinationStore;
+    contended.acquireSessionLease = async input => {
+      if (contend && input.sessionKey.startsWith(DURABLE_DASHBOARD_SESSION_ID_PREFIX)) {
+        return { kind: 'occupied', ownerId: 'other-owner', epoch: 99, leaseUntil: nowMs + 60_000 };
+      }
+      return store.acquireSessionLease(input);
+    };
+    const publisherSessions = new DashboardSessionStore({ now: () => nowMs });
+    const publisher = createDurableDashboardSessionSync({
+      store: contended,
+      sessions: publisherSessions,
+      ownerId: 'occupied-publisher',
+      now: () => nowMs,
+    });
+    await publisher.publishAuthSessionRevocation(authSessionId, 'logout');
+    expect(await store.readAuxiliaryState(durableDashboardSessionIdKey(authSessionId))).toBeUndefined();
+
+    contend = false;
+    await publisher.pollRevocationsNow({ force: true });
+    const persisted = await store.readAuxiliaryState(durableDashboardSessionIdKey(authSessionId));
+    expect((persisted?.value as { status: string }).status).toBe('revoked');
+
+    const thrownAuthSessionId = 'api-token:tok_retry_exception';
+    let throwSidWrite = true;
+    contended.writeAuxiliaryState = async input => {
+      if (throwSidWrite && input.lease.sessionKey === durableDashboardSessionIdKey(thrownAuthSessionId)) {
+        throw new Error('injected sid publication failure');
+      }
+      return store.writeAuxiliaryState(input);
+    };
+    await publisher.publishAuthSessionRevocation(thrownAuthSessionId, 'logout');
+    expect(await store.readAuxiliaryState(durableDashboardSessionIdKey(thrownAuthSessionId))).toBeUndefined();
+    throwSidWrite = false;
+    await publisher.pollRevocationsNow({ force: true });
+    const afterRetry = await store.readAuxiliaryState(durableDashboardSessionIdKey(thrownAuthSessionId));
+    expect((afterRetry?.value as { status: string }).status).toBe('revoked');
+
+    const activeConnections = new Set([authSessionId, thrownAuthSessionId]);
+    const peerSessions = new DashboardSessionStore({ now: () => nowMs });
+    const peer = createDurableDashboardSessionSync({
+      store,
+      sessions: peerSessions,
+      ownerId: 'retry-peer',
+      now: () => nowMs,
+      listActiveAuthSessionIds: () => activeConnections,
+      onSessionRevoked: id => { activeConnections.delete(id); },
+    });
+    expect(await peer.pollRevocationsNow({ force: true })).toBe(2);
+    expect(activeConnections.size).toBe(0);
+    expect(peerSessions.isRevoked(authSessionId)).toBe(true);
+    expect(peerSessions.isRevoked(thrownAuthSessionId)).toBe(true);
+  });
+
+  it('removes the previous cookie when a live authSessionId rekeys and cannot revive it after revocation', async () => {
+    const store = createTestStore();
+    const nowMs = 736_000;
+    const rawA = 'rekey-old-cookie-0123456789abcdef';
+    const rawB = 'rekey-new-cookie-0123456789abcdef';
+    const hashA = hashDashboardSessionToken(rawA);
+    const hashB = hashDashboardSessionToken(rawB);
+    const identity = persistentIdentity('rekey_live_sid_0001', nowMs);
+    const durable = createDurableDashboardSessionStore({ store, ownerId: 'rekey-writer', now: () => nowMs });
+    await durable.writeActiveSession({ tokenHash: hashA, identity });
+
+    const sessions = new DashboardSessionStore({ now: () => nowMs });
+    const sync = createDurableDashboardSessionSync({ store, sessions, ownerId: 'rekey-peer', now: () => nowMs });
+    expect(await sync.syncAuthSession(identity.authSessionId)).toBe('active');
+    expect(sessions.resolveToken(rawA)).not.toBeNull();
+
+    await durable.writeActiveSession({ tokenHash: hashB, identity });
+    expect(await sync.syncAuthSession(identity.authSessionId, { force: true })).toBe('active');
+    expect(sessions.resolveToken(rawA)).toBeNull();
+    expect(sessions.resolveToken(rawB)).not.toBeNull();
+
+    await durable.writeRevocation({ authSessionId: identity.authSessionId, reason: 'logout' });
+    expect(await sync.pollRevocationsNow({ force: true })).toBe(1);
+    expect(sessions.resolveToken(rawA)).toBeNull();
+    expect(sessions.resolveToken(rawB)).toBeNull();
+    expect(sessions.liveAuthSession(identity.authSessionId)).toBe(false);
+
+    await sync.hydrateToken(rawA);
+    expect(sessions.resolveToken(rawA)).toBeNull();
+    const controller = createDashboardH5AuthController({ config: sampleH5Config(), sessions, audit: memoryAuditSink() });
+    const req = { headers: { cookie: `${DASHBOARD_SESSION_COOKIE}=${rawA}` } } as IncomingMessage;
+    expect(controller.resolve(req)).toBeNull();
+  });
+
+  it('recovers a durable non-H5 revocation when the publisher restarts before retry', async () => {
+    const store = createTestStore();
+    const nowMs = 737_000;
+    const authSessionId = 'api-token:tok_restart_pending';
+    let contend = true;
+    const contended = Object.create(store) as DurableCoordinationStore;
+    contended.acquireSessionLease = async input => {
+      if (contend && input.sessionKey.startsWith(DURABLE_DASHBOARD_SESSION_ID_PREFIX)) {
+        return { kind: 'occupied', ownerId: 'other-owner', epoch: 99, leaseUntil: nowMs + 60_000 };
+      }
+      return store.acquireSessionLease(input);
+    };
+    const publisher = createDurableDashboardSessionSync({
+      store: contended,
+      sessions: new DashboardSessionStore({ now: () => nowMs }),
+      ownerId: 'publisher-before-restart',
+      now: () => nowMs,
+    });
+    await publisher.publishAuthSessionRevocation(authSessionId, 'logout');
+    publisher.stop();
+    expect(await store.readAuxiliaryState(durableDashboardSessionIdKey(authSessionId))).toBeUndefined();
+
+    // A peer can fail closed from the pending intent even before the replacement
+    // publisher performs recovery or the original sid lease becomes available.
+    const activeConnections = new Set([authSessionId]);
+    const peer = createDurableDashboardSessionSync({
+      store: contended,
+      sessions: new DashboardSessionStore({ now: () => nowMs }),
+      ownerId: 'pending-intent-peer',
+      now: () => nowMs,
+      listActiveAuthSessionIds: () => activeConnections,
+      onSessionRevoked: id => { activeConnections.delete(id); },
+    });
+    expect(await peer.pollRevocationsNow({ force: true })).toBe(1);
+    expect(activeConnections.size).toBe(0);
+
+    contend = false;
+    const replacement = createDurableDashboardSessionSync({
+      store,
+      sessions: new DashboardSessionStore({ now: () => nowMs }),
+      ownerId: 'publisher-after-restart',
+      now: () => nowMs,
+    });
+    await replacement.pollRevocationsNow({ force: true });
+    const sid = await store.readAuxiliaryState(durableDashboardSessionIdKey(authSessionId));
+    expect((sid?.value as { status: string }).status).toBe('revoked');
+    const outbox = await store.readAuxiliaryState(durableDashboardSessionOutboxKey(authSessionId));
+    expect((outbox?.value as { status: string }).status).toBe('done');
+  });
+
+  it('keeps the local H5 session retryable when durable logout intent cannot be enqueued', async () => {
+    const store = createTestStore();
+    const nowMs = 738_000;
+    let failOutbox = true;
+    const fault = Object.create(store) as DurableCoordinationStore;
+    fault.writeAuxiliaryState = async input => {
+      if (failOutbox && input.lease.sessionKey.startsWith(DURABLE_DASHBOARD_SESSION_OUTBOX_PREFIX)) {
+        throw new Error('injected outbox enqueue failure');
+      }
+      return store.writeAuxiliaryState(input);
+    };
+    const replica = await startH5Replica({ store: fault, replicaId: 'outbox-failure', now: () => nowMs });
+    const login = await fetch(`http://127.0.0.1:${replica.port}/auth/feishu-h5/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 'valid-code-alice' }),
+    });
+    const cookie = extractSessionCookie(login.headers.get('set-cookie'));
+
+    const failedLogout = await fetch(`http://127.0.0.1:${replica.port}/auth/feishu-h5/logout`, {
+      method: 'POST',
+      headers: { cookie: `${DASHBOARD_SESSION_COOKIE}=${cookie}` },
+    });
+    expect(failedLogout.status).toBe(503);
+    expect(failedLogout.headers.get('set-cookie')).toBeNull();
+    expect(replica.sessions.resolveToken(cookie)).not.toBeNull();
+
+    failOutbox = false;
+    const retriedLogout = await fetch(`http://127.0.0.1:${replica.port}/auth/feishu-h5/logout`, {
+      method: 'POST',
+      headers: { cookie: `${DASHBOARD_SESSION_COOKIE}=${cookie}` },
+    });
+    expect(retriedLogout.status).toBe(200);
+    expect(replica.sessions.resolveToken(cookie)).toBeNull();
   });
 
   it('fails closed (503 login_unavailable) without burning the code if durable persistence fails', async () => {
@@ -422,22 +851,23 @@ describe('cross-replica H5 login, session hydration, and cluster-wide revocation
     });
 
     readCalls = 0;
-    // 10 concurrent cold misses for the same token -> exactly 1 store read!
+    // 10 concurrent cold misses for the same token -> exactly 3 store reads:
+    // tok::, its revocation outbox intent, and the paired sid:: in one flight.
     await Promise.all(Array.from({ length: 10 }, () => sync.hydrateToken(rawCookie)));
-    expect(readCalls).toBe(1);
+    expect(readCalls).toBe(3);
     expect(sessions.resolveToken(rawCookie)?.authSessionId).toBe('auth_sf_0001');
 
-    // Subsequent reads within freshness window -> 0 store reads!
+    // Subsequent reads within freshness window -> 0 additional store reads!
     await sync.hydrateToken(rawCookie);
-    expect(readCalls).toBe(1);
+    expect(readCalls).toBe(3);
 
-    // Garbage/unknown cookie hits store once, then is negatively cached!
+    // Garbage/unknown cookie hits tok:: once, then is negatively cached!
     const garbage = 'unknown_garbage_cookie_0123456789abcdef';
     await sync.hydrateToken(garbage);
-    expect(readCalls).toBe(2);
+    expect(readCalls).toBe(4);
     await sync.hydrateToken(garbage);
     await sync.hydrateToken(garbage);
-    expect(readCalls).toBe(2);
+    expect(readCalls).toBe(4);
 
     // Corrupt record stored under valid key is quarantined and fails closed.
     const corruptCookie = 'corrupt_record_cookie_0123456789abcdef';

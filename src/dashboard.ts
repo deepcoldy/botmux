@@ -183,6 +183,7 @@ import {
   DashboardSessionStore,
   resolveDashboardH5AuthConfig,
   dashboardH5LoginUsable,
+  dashboardH5SessionPolicyAllows,
 } from './dashboard/h5-auth.js';
 import { PluginResultArtifactStore } from './core/plugins/mcp/result-artifact-store.js';
 import { listLatestDiagnosticFiles } from './core/plugins/mcp/diagnostics-files.js';
@@ -575,7 +576,10 @@ const SECRET = loadOrCreateSecret();
 
 const dashboardControlAudit = new FileControlAuditSink();
 const dashboardH5AuthConfig = resolveDashboardH5AuthConfig();
-const dashboardSessions = new DashboardSessionStore({ ttlMs: dashboardH5AuthConfig.sessionTtlMs });
+const dashboardSessions = new DashboardSessionStore({
+  ttlMs: dashboardH5AuthConfig.sessionTtlMs,
+  acceptIdentity: identity => dashboardH5SessionPolicyAllows(dashboardH5AuthConfig, identity),
+});
 let durableDashboardSessionSync: DurableDashboardSessionSync | undefined;
 const dashboardH5Auth = createDashboardH5AuthController({
   config: dashboardH5AuthConfig,
@@ -4830,9 +4834,17 @@ const server = createServer(async (req, res) => {
         // old token and its live grants intact.
         if (previousToken && previousToken !== token) {
           const prevAuthSessionId = legacyDashboardAuthSessionId(previousToken);
+          let publishFailure: unknown;
+          try {
+            await durableDashboardSessionSync?.publishAuthSessionRevocation(prevAuthSessionId, 'logout');
+          } catch (error) {
+            publishFailure = error;
+          }
           endDashboardAuthSession(prevAuthSessionId);
-          void durableDashboardSessionSync?.publishAuthSessionRevocation(prevAuthSessionId, 'logout')
-            .catch(error => logger.warn(`[dashboard-session-sync] failed to publish token rotation revocation: ${error instanceof Error ? error.message : String(error)}`));
+          if (publishFailure) {
+            logger.warn(`[dashboard-session-sync] failed to persist token rotation revocation intent: ${publishFailure instanceof Error ? publishFailure.message : String(publishFailure)}`);
+            return jsonRes(res, 503, { ok: false, error: 'revocation_sync_unavailable' });
+          }
         }
         // P1-6: the same reasoning covers the workbench entry tickets sitting in
         // Feishu card history. They redeem into "whatever token is active now",
@@ -5060,11 +5072,16 @@ const server = createServer(async (req, res) => {
       legacyOwner: legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
       csrfValid: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
       tokensPath: API_TOKENS_PATH,
-      onRevoked: (tokenId) => {
+      onRevoked: async (tokenId) => {
         const authSessionId = apiTokenAuthSessionId(tokenId);
-        endDashboardAuthSession(authSessionId);
-        void durableDashboardSessionSync?.publishAuthSessionRevocation(authSessionId, 'logout')
-          .catch(error => logger.warn(`[dashboard-session-sync] failed to publish api-token revocation: ${error instanceof Error ? error.message : String(error)}`));
+        try {
+          await durableDashboardSessionSync?.publishAuthSessionRevocation(authSessionId, 'logout');
+        } catch (error) {
+          logger.warn(`[dashboard-session-sync] failed to persist api-token revocation intent: ${error instanceof Error ? error.message : String(error)}`);
+          throw error;
+        } finally {
+          endDashboardAuthSession(authSessionId);
+        }
       },
     })) {
       return;
