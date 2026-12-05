@@ -423,7 +423,8 @@ describe('Oncall unified save', () => {
     const entry = () => renderer.root.findByProps({ dataInput: 'oncallFormDisplay' });
     act(() => entry().props.onChange('native'));
     expect(renderer.root.findAllByProps({ dataInput: 'oncallCustomFormMode' })).toHaveLength(0);
-    act(() => entry().props.onChange('private_card'));
+    expect(entry().props.options.map((item: { value: string }) => item.value)).toEqual(['thread_card', 'native']);
+    act(() => entry().props.onChange('thread_card'));
     expect(field().props.value).toBe('botmux');
     expect(writes()).toHaveLength(1);
   });

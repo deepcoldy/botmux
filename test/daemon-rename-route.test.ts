@@ -225,6 +225,7 @@ vi.mock('../src/services/grant-store.js', async () => {
 });
 
 import { __testOnly_resetBotRegistry, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionAnchorId, sessionKey } from '../src/core/types.js';
 import { __testOnly_setCascadeTiming } from '../src/core/cli-idle-wait.js';
@@ -1402,6 +1403,224 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.createSession).not.toHaveBeenCalled();
     expect(activeSessions.size).toBe(0);
     expect(repliedText()).toContain('没有活跃的会话');
+  });
+
+  it.each(['new-topic', 'thread'] as const)('keeps host commands usable at %s when a weighted template has been removed', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    for (const cmd of ['/sessions', '/rename Example']) {
+      const id = cmd === '/sessions' ? 'om_list_sessions' : 'om_rename_session';
+      const root = entry === 'thread' ? 'om_empty_topic' : undefined;
+      const data = makeMentionOnlyEventData(id, root);
+      data.message.content = JSON.stringify({ text: '@_user_1 ' + cmd });
+      const ctx = makeCtx(root ?? id, id);
+      if (entry === 'thread') await handleThreadReply(data, ctx);
+      else await handleNewTopic(data, ctx);
+    }
+    expect(mocks.daemonRequest).toHaveBeenCalledWith({ method: 'GET', path: '/__daemon/sessions-list?fresh=1' });
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(repliedText()).toContain('没有活跃的会话');
+  });
+
+  it.each(['new-topic', 'thread'] as const)('explicit `/cli codex` reaches selection when the entry template was removed at %s', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = `om_p2_cli_${entry}`;
+    const root = entry === 'thread' ? `om_p2_cli_root_${entry}` : undefined;
+    const data = makeMentionOnlyEventData(id, root);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli codex' });
+    if (entry === 'thread') await handleThreadReply(data, makeCtx(root!, id));
+    else await handleNewTopic(data, makeCtx(id, id));
+    const text = repliedText();
+    expect(text).not.toContain('ag_deleted');
+    expect(text).not.toContain('missing or has no execution configuration');
+    // Positive control: the explicit CLI choice runs and replaces the selection.
+    expect(text).toContain('CLI selected: codex');
+  });
+
+  it.each(['new-topic', 'thread'] as const)('`/adopt` reaches adoption discovery when the entry template was removed at %s', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mocks.discoverAdoptableSessions.mockReturnValue([]);
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = `om_p2_adopt_${entry}`;
+    const root = entry === 'thread' ? `om_p2_adopt_root_${entry}` : undefined;
+    const data = makeMentionOnlyEventData(id, root);
+    data.message.content = JSON.stringify({ text: '@_user_1 /adopt' });
+    if (entry === 'thread') await handleThreadReply(data, makeCtx(root!, id));
+    else await handleNewTopic(data, makeCtx(id, id));
+    const text = repliedText();
+    expect(text).not.toContain('ag_deleted');
+    expect(text).not.toContain('missing or has no execution configuration');
+    // Positive control: the adopt handler ran its discovery instead of the
+    // entry-template resolution throwing before command dispatch.
+    expect(mocks.discoverAdoptableSessions).toHaveBeenCalled();
+  });
+
+  it('pinned bare `/t` with a removed entry template still returns ready without parsing the template', async () => {
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      defaultWorkingDir: '/tmp',
+      disableStreamingCard: true,
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    const id = 'om_p2_bare_t_bad_template';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /t' });
+    await handleNewTopic(data, makeCtx(id, id));
+    expect(mocks.replyMessage.mock.calls[0]?.slice(0, 5)).toEqual([
+      APP,
+      id,
+      '💬 新话题已创建。请在话题内发送任务，也可以先用 /repo 选择项目。',
+      'text',
+      true,
+    ]);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(activeSessions.size).toBe(0);
+  });
+
+  it.each(['new-topic', 'thread'] as const)('preserves the entry Agent for bare `/cli` at %s (no explicit selection)', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'traex' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = `om_r4_bare_cli_${entry}`;
+    const root = entry === 'thread' ? `om_r4_bare_cli_root_${entry}` : undefined;
+    const data = makeMentionOnlyEventData(id, root);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli' });
+    if (entry === 'thread') await handleThreadReply(data, makeCtx(root!, id));
+    else await handleNewTopic(data, makeCtx(id, id));
+    // Bare `/cli` only prints usage; the handler never replaces the snapshot, so
+    // the precreated session must still carry the entry-selected TraeX snapshot.
+    const intent = mocks.createSession.mock.calls.at(-1)?.[5] as
+      { cliLaunchSnapshot?: { cliId?: string } } | undefined;
+    expect(intent?.cliLaunchSnapshot?.cliId).toBe('traex');
+    expect(repliedText()).not.toContain('CLI selected:');
+  });
+
+  it('preserves the entry Agent when `/cli` gets an unresolvable argument', async () => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'traex' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r4_unknown_cli';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli definitely-not-a-real-cli' });
+    await handleNewTopic(data, makeCtx(id, id));
+    const intent = mocks.createSession.mock.calls.at(-1)?.[5] as
+      { cliLaunchSnapshot?: { cliId?: string } } | undefined;
+    expect(intent?.cliLaunchSnapshot?.cliId).toBe('traex');
+    expect(repliedText()).not.toContain('CLI selected:');
+  });
+
+  it('validates a model-bearing bare `/t` header against the entry CLI, not the bot default', async () => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'dsh-tui' as never, allowedUsers: [OWNER],
+      defaultWorkingDir: '/tmp', disableStreamingCard: true,
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'codex' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r4_t_model';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /t /model gpt-5.6-terra' });
+    await handleNewTopic(data, makeCtx(id, id));
+    // The header carries session state (model) and must create the idle-start
+    // Session validated under the entry-selected Codex CLI, not the dsh-tui default.
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    const created = mocks.createSession.mock.results[0]!.value as { modelPin?: { model?: string } };
+    expect(created.modelPin?.model).toBe('gpt-5.6-terra');
+  });
+
+  it('keeps the entry Agent when an explicit `/cli riff` is rejected by the handler', async () => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'traex' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r5_cli_riff';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli riff' });
+    await handleNewTopic(data, makeCtx(id, id));
+    // The gate may predict a selectable CLI, but the handler hard-rejects Riff;
+    // the successfully resolved entry snapshot must remain on the session.
+    const intent = mocks.createSession.mock.calls.at(-1)?.[5] as
+      { cliLaunchSnapshot?: { cliId?: string } } | undefined;
+    expect(intent?.cliLaunchSnapshot?.cliId).toBe('traex');
+    expect(repliedText()).toContain('Riff');
+  });
+
+  it('keeps the entry Agent when `/cli codex` is rejected by bot-env security policy', async () => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER],
+      env: { REVIEW_TEST_VAR: '1' },
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'traex' },
+    } as Parameters<typeof registerBot>[0]);
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r5_cli_env';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /cli codex' });
+    await handleNewTopic(data, makeCtx(id, id));
+    const intent = mocks.createSession.mock.calls.at(-1)?.[5] as
+      { cliLaunchSnapshot?: { cliId?: string } } | undefined;
+    expect(intent?.cliLaunchSnapshot?.cliId).toBe('traex');
+    expect(repliedText()).toContain('bot env');
+  });
+
+  it('bare `/th` with a removed entry template returns ready using the current chat dir without a Session', async () => {
+    const currentDir = makeRepoFixtureDir();
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      workingDirs: ['/tmp'],
+      disableStreamingCard: true,
+      feishuMentionAgent: { kind: 'weighted', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    const existing = seedLiveChatSession();
+    existing.workingDir = currentDir;
+    existing.session.workingDir = currentDir;
+    mocks.sessions.set(existing.session.sessionId, existing.session);
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const id = 'om_r5_bare_th';
+    const data = makeMentionOnlyEventData(id);
+    data.message.content = JSON.stringify({ text: '@_user_1 /th' });
+    await handleNewTopic(data, makeCtx(id, id));
+    expect(String(mocks.replyMessage.mock.calls[0]?.[2] ?? '')).toContain('新话题已创建');
+    expect(mocks.createSession).not.toHaveBeenCalled();
   });
 
   it('serializes pool creation before drawing or persisting a second same-topic binding', async () => {
@@ -2780,7 +2999,7 @@ describe('/rename production routing — must not pre-create a session (review P
     );
   });
 
-  it('routes a colliding daemon command to the canonical pending owner and closes only the loser', async () => {
+  it('routes a colliding daemon command to the canonical pending owner without creating a loser', async () => {
     const anchor = 'om_pending_owner';
     const incumbent = seedThreadSession(anchor, 'durable owner');
     incumbent.session.codexAppDispatchLedger = [{
@@ -2795,10 +3014,11 @@ describe('/rename production routing — must not pre-create a session (review P
     await handleNewTopic(makeEventData(anchor, '/status'), makeCtx(anchor, anchor));
 
     expect(activeSessions.get(sessionKey(anchor, APP))).toBe(incumbent);
-    expect(mocks.createSession).toHaveBeenCalledTimes(1);
-    const incomingId = mocks.createSession.mock.results[0]!.value.sessionId;
-    expect(mocks.closeSession).toHaveBeenCalledWith(incomingId);
-    expect(mocks.closeSession).not.toHaveBeenCalledWith(incumbent.session.sessionId);
+    // The entry-creation lock makes the incumbent check authoritative before
+    // any session row is built: the colliding command is delivered to the
+    // owner directly, so no loser session is created or closed.
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
     expect(repliedText()).toContain(`Session: ${incumbent.session.sessionId}`);
   });
 
@@ -3036,7 +3256,7 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.getChatNameAndMode).toHaveBeenCalledTimes(2);
   });
 
-  it('delivers an ordinary loser turn to the canonical owner exactly once', async () => {
+  it('delivers an ordinary colliding turn to the canonical owner exactly once without a loser row', async () => {
     const anchor = 'om_collision_delivery';
     const incumbent = seedThreadSession(anchor, 'canonical owner');
     const send = vi.fn();
@@ -3048,13 +3268,109 @@ describe('/rename production routing — must not pre-create a session (review P
     );
 
     expect(activeSessions.get(sessionKey(anchor, APP))).toBe(incumbent);
-    expect(mocks.createSession).toHaveBeenCalledTimes(1);
-    expect(mocks.closeSession).toHaveBeenCalledWith(
-      mocks.createSession.mock.results[0]!.value.sessionId,
-    );
+    // Direct reuse under the entry-creation lock: no loser row is created and
+    // therefore none is closed; the turn reaches the incumbent worker once.
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.closeSession).not.toHaveBeenCalled();
     const inputCalls = send.mock.calls.filter(call => call[0]?.type === 'message');
     expect(inputCalls).toHaveLength(1);
     expect(JSON.stringify(inputCalls[0]![0])).toContain('deliver this once');
+  });
+
+  it('surfaces the entry Agent backend incompatibility reason in the topic notice and creates no session', async () => {
+    const anchor = 'om_entry_backend_mismatch';
+    const badBot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'mojo',
+      backendType: 'mojo',
+      allowedUsers: [OWNER],
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'codex' },
+    } as any);
+    badBot.botOpenId = 'ou_bot';
+
+    // Mention targets the bot's open_id; the configured entry CLI (codex)
+    // cannot run on the bot's mojo backend. The failure is a configuration
+    // error whose concrete reason must reach the topic reply instead of the
+    // generic "please resend" notice.
+    const data = makeMentionOnlyEventData(anchor);
+    await expect(handleNewTopic(data, makeCtx(anchor, anchor))).rejects.toThrow(/requires backend/);
+    const text = repliedText();
+    expect(text).toContain('requires backend');
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('uses the launch-consistent terminal transport for an entry Antigravity bare selector despite bot ACP env', async () => {
+    // Cross-PR P2 (#4556 entry env contract x #4426 transport guards): the
+    // bot env opts Antigravity ACP for the bot's own CLI, but an entry
+    // snapshot session skips the bot env set at launch (sessionSkipsBotEnvSet),
+    // so the actual opening transports terminal. Routing guards must classify
+    // with that same terminal transport and block bare /model before creation.
+    const anchor = 'om_entry_agy_terminal';
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'antigravity',
+      allowedUsers: [OWNER],
+      env: { AGY_BOTMUX_TRANSPORT: 'acp' },
+      feishuMentionAgent: { kind: 'cli', selectionKey: 'antigravity' },
+    } as any);
+    bot.botOpenId = 'ou_bot';
+
+    const data = makeEventData(anchor, '/model');
+    data.message.mentions = [{ key: '@_user_1', name: 'TestBot', id: { open_id: 'ou_bot' } }];
+    await handleNewTopic(data, makeCtx(anchor, anchor));
+
+    // The launch-consistent terminal transport fires the #4426 bare-selector
+    // interception (not the generic session-required / ingress reply).
+    const text = repliedText();
+    expect(text).toContain('不带参数');
+    expect(text).toContain('已拦截');
+    expect(text).toContain('/model');
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('allows a bare entry Antigravity selector when the inherited global env resolves ACP', async () => {
+    // Positive control: ACP transport that survives the snapshot env contract
+    // (the global session env layer is still composed) must let bare /model
+    // through the guards into the cold-start opening.
+    const anchor = 'om_entry_agy_acp';
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const globalConfig = join(mocks.dataDir, 'global-config-entry-agy.json');
+    writeFileSync(globalConfig, JSON.stringify({ sessionEnv: { set: { AGY_BOTMUX_TRANSPORT: 'acp' } } }));
+    const prevGlobalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = globalConfig;
+    invalidateGlobalConfigCache();
+    try {
+      const bot = registerBot({
+        larkAppId: APP,
+        larkAppSecret: 's',
+        cliId: 'antigravity',
+        allowedUsers: [OWNER],
+        feishuMentionAgent: { kind: 'cli', selectionKey: 'antigravity' },
+      } as any);
+      bot.botOpenId = 'ou_bot';
+
+      const data = makeEventData(anchor, '/model');
+      data.message.mentions = [{ key: '@_user_1', name: 'TestBot', id: { open_id: 'ou_bot' } }];
+      await handleNewTopic(data, makeCtx(anchor, anchor));
+
+      // The inherited global env resolves the opening transport to ACP, so the
+      // terminal modal-args guard must NOT fire: the bare selector passes the
+      // transport guard and reaches the delivery gate (in this unit catalog
+      // Antigravity has no adapter-scoped cold-start defaults, so the gate
+      // replies that an existing session is required). The ACP allow-to-spawn
+      // path itself is covered by antigravity-passthrough-guard.test.ts.
+      const text = repliedText();
+      expect(text).toContain('需要在已有会话内使用');
+      expect(text).not.toContain('不带参数');
+    } finally {
+      if (prevGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
+      invalidateGlobalConfigCache();
+    }
   });
 
   it('buffers a later turn while the winning initial start is paused, then forks once in input order', async () => {
@@ -5344,6 +5660,47 @@ describe('runtime passthrough cascade (PR-3)', () => {
       learn.mockRestore();
       hook.mockRestore();
     }
+  });
+
+  it('级联 busy-timeout 的原始正文项保留外部 bot 首过 @steer 事实', async () => {
+    __testOnly_setCascadeTiming({ idleTimeoutMs: 40, busyGraceMs: 5, pollMs: 2 });
+    const { ds } = seedLiveThreadSession('om_root_casc_original_steer');
+    ds.lastScreenStatus = 'working';
+    const event = makeEventData('om_casc_original_steer', '@steer\n/model opus\nUse the new API', 'om_root_casc_original_steer');
+    event.sender = { sender_id: { open_id: OWNER }, sender_type: 'app' };
+
+    await handleThreadReply(event, makeCtx('om_root_casc_original_steer', 'om_casc_original_steer'));
+    await tick(140);
+
+    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
+      .find((m: any) => m.type === 'message' && m.turnId === 'om_casc_original_steer');
+    expect(sent).toBeDefined();
+    expect(sent.content).toContain('Use the new API');
+    expect(sent.content).not.toContain('@steer');
+    expect(sent).not.toHaveProperty('queueAfterActiveTurn');
+    expect(sent).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('级联正文重入不继承命令前缀渲染出的 mention 名字', async () => {
+    __testOnly_setCascadeTiming({ idleTimeoutMs: 40, busyGraceMs: 5, pollMs: 2 });
+    const { ds } = seedLiveThreadSession('om_root_casc_body_names');
+    ds.lastScreenStatus = 'working';
+    const id = 'om_casc_body_names';
+    await handleThreadReply({
+      sender: { sender_id: { open_id: OWNER }, sender_type: 'app' },
+      message: { message_id: id, chat_id: CHAT, chat_type: 'group', message_type: 'post',
+        content: JSON.stringify({ zh_cn: { title: '', content: [
+          [{ tag: 'text', text: '/compact ' }, { tag: 'at', user_id: 'ou_target', user_name: 'Claude Code' }],
+          [{ tag: 'text', text: '@Claude Code @steer keep this literal' }],
+        ] } }), create_time: String(Date.now()) },
+    }, makeCtx('om_root_casc_body_names', id));
+    await tick(140);
+
+    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
+      .find((m: any) => m.type === 'message' && m.turnId === id);
+    expect(sent).toBeDefined();
+    expect(sent.content).toContain('@Claude Code @steer keep this literal');
+    expect(sent).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
   });
 
   it('级联在飞时推迟的语音：只转写一次，放开后 CLI 拿到转写文本', async () => {

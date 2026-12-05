@@ -9,8 +9,8 @@ describe('credentialsSourceDir daemon → worker cold-spawn wiring', () => {
   // 绝不回退共享登录（bfada7e10，docs/file-sandbox.md）。检查散在 worker.ts 冷启动巨型闭包与
   // worker-pool 的 initMsg 组装里，没有可调用的 seam（纯判定 planCredentialSource /
   // readCredentialSource 已由 test/cli-credential-source.test.ts 行为覆盖），只能钉住：daemon 把
-  // 字段送进 init、计划先于任何 provisioning 且 refuse / 来源不可读即抛、共享登录 seed 被抑制、
-  // 拷贝与「无残留认证覆盖」复查都在 per-bot 锁内且复查失败即抛。
+  // 字段送进 init、计划先于任何 provisioning 且 refuse / 来源不可读即抛、共享登录 seed 被抑制。
+  // 真正的 cold-only 拷贝、purge 与只读预检由 provisionClaudeCredentialSourceForColdSpawn 行为覆盖。
   it('fails closed before provisioning the per-bot home and never falls back to the shared login', () => {
     const initStart = pool.indexOf('initMsg = {');
     const init = pool.slice(initStart, pool.indexOf('worker.send(initMsg)', initStart));
@@ -33,13 +33,12 @@ describe('credentialsSourceDir daemon → worker cold-spawn wiring', () => {
     expect(start).toBeGreaterThan(gate);
     expect(locked).toBeGreaterThan(start);
     const body = worker.slice(start, locked);
-    const order = [
-      body.indexOf('provisionIsolatedBotHome('),
-      body.indexOf('Object.entries(credentialSourceFiles)'),
-      body.search(/if \(overrides\.length\)\s*\{\s*throw\b/),
-    ];
-    expect(order.every(i => i > -1)).toBe(true);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(body.indexOf('provisionIsolatedBotHome(')).toBeGreaterThan(-1);
+    // The early general lock must no longer purge/copy before reattach is known.
+    expect(body).not.toContain('provisionClaudeCredentialSourceForColdSpawn(');
+    // Static source/settings/state refusals must happen before pane teardown.
+    expect(body).toContain('preflightClaudeCredentialSource({');
+    expect(body).toContain('credentialSourceFiles = credentialSourcePreflight.sourceFiles');
   });
 
   // 源码结构护栏(K2)：持久 pane 保留它启动时的登录。来源戳不一致时必须杀 pane 冷启，且在
@@ -52,6 +51,7 @@ describe('credentialsSourceDir daemon → worker cold-spawn wiring', () => {
     expect(stamp).toBeGreaterThan(gate);
     const block = worker.slice(gate, stamp);
     expect(block).toContain('credentialSourceDir');
+    expect(block).toContain('credentialSourcePreflight?.requiresColdStart');
     // Kill → confirmed missing → re-select lives in one closure, shared with the
     // Codex App unauthenticated-pane gate (whose integration test runs it).
     expect(block).toContain('retireSelectedPersistentPane(');
@@ -78,5 +78,43 @@ describe('credentialsSourceDir daemon → worker cold-spawn wiring', () => {
     expect(worker.slice(force, plan)).toMatch(
       /forcePerBotHome:\s*isolatedCodexHomeRequested\s*\|\|\s*credentialSourceHomeRequested/,
     );
+  });
+  // 源码结构护栏(K2)：purge/copy 若在最终 reattach 判定之前执行，会在 daemon restart 的
+  // warm reattach 中删掉存活 CLI 的新 RT 并写回旧来源。完整 spawn 闭包没有可调用 seam；
+  // provisionClaudeCredentialSourceForColdSpawn 的 warm/cold、锁内顺序和预检由行为测试覆盖，
+  // 这里只钉 worker 的调用时机、最终 reattach 实参与同一把 per-bot 锁。
+  it('runs the credential purge/copy only after the final cold-spawn decision', () => {
+    const decision = worker.indexOf('let willReattachPersistent = selectedBackend.isReattach === true;');
+    const stampGate = worker.indexOf('readCredentialSourceStamp(', decision);
+    const call = worker.indexOf('provisionClaudeCredentialSourceForColdSpawn({', stampGate);
+    const stampWrite = worker.indexOf('writeCredentialSourceStamp(', call);
+    expect(decision).toBeGreaterThan(-1);
+    expect(stampGate).toBeGreaterThan(decision);
+    expect(call).toBeGreaterThan(stampGate);
+    expect(stampWrite).toBeGreaterThan(call);
+
+    const end = worker.indexOf('});', call);
+    const args = worker.slice(call, end);
+    expect(args).toContain('willReattachPersistent,');
+    expect(args).toContain('sourceFiles: credentialSourceFiles');
+    expect(args).toContain('state: credentialSourcePreflight!.state');
+    expect(args).toContain('sourceDir: credentialSourceDir!');
+    expect(args).toContain('sandboxRequested,');
+    expect(args).toContain('stripRefreshTokenInCopy: assistantUserHomeDir !== undefined');
+    const lock = "join(config.session.dataDir, 'credentials-source', `${cfg.larkAppId}.provision`)";
+    expect(args).toContain(`provisionLock: ${lock}`);
+
+    // General BOT_HOME provisioning still uses that same lock, but the new
+    // cold-only stage cannot run inside its earlier closure.
+    const start = worker.indexOf('const provisionBotHome = (): void => {');
+    const locked = worker.indexOf('withFileLockSync(provisionLock, provisionBotHome)', start);
+    expect(worker.slice(start, locked)).toContain(lock);
+    expect(call).toBeGreaterThan(locked);
+    const spawn = worker.indexOf('backend.spawn(spawnBin, spawnArgs, {', call);
+    expect(spawn).toBeGreaterThan(call);
+    expect(worker.slice(spawn, worker.indexOf('});', spawn))).toContain(
+      '...(credentialSourceFiles ? { expectedReattach: willReattachPersistent } : {})',
+    );
+    expect(worker).toMatch(/const canonicalizeForSandbox = \(p: string\) => \{\s*if \(!sandboxRequested\) return p;/);
   });
 });

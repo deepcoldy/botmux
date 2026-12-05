@@ -1500,6 +1500,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/bots.json`) : null,
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.dashboard-secret`) : null,
     ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.dashboard-token`) : null,
+    ctx.assistantMode ? normalizeFsPath(`${ctx.botmuxHome}/.api-tokens.json`) : null,
   ].filter((p): p is string => !!p);
   const outsideAssistantAllowedRoots = (p: string): boolean => {
     if (assistantAllowedRoots.some(root => coversPath(root, p))) return false;
@@ -1656,6 +1657,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
           `${ctx.botmuxHome}/bots.json`,
           `${ctx.botmuxHome}/.dashboard-secret`,
           `${ctx.botmuxHome}/.dashboard-token`,
+          `${ctx.botmuxHome}/.api-tokens.json`,
         ] : []),
       ] : []),
     ]
@@ -1977,7 +1979,7 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   a.push('--tmpfs', '/');
   a.push('--proc', '/proc', '--dev', '/dev');
   a.push('--tmpfs', '/tmp', '--tmpfs', '/run', '--tmpfs', '/var/tmp', '--tmpfs', '/dev/shm');
-  for (const s of opts.symlinks ?? []) a.push('--symlink', s.target, s.path);
+  for (const s of opts.symlinks ?? []) a.push('--dir', s.path.slice(0, s.path.lastIndexOf('/')) || '/', '--symlink', s.target, s.path);
 
   const exposed: string[] = []; // non-deny paths emitted so far (for deny reachability)
   const remountRo: string[] = []; // deny tmpfs masks to re-seal read-only after nested binds

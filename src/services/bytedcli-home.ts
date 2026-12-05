@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
-import { isUsableOpenId } from '../utils/user-token.js';
+import { isUsableOpenId } from '../utils/open-id.js';
 import { cliAuthEpochChangedAt, readCliAuthEpoch } from './cli-auth-epoch.js';
 import { personOf, personStoreKey, type PersonRecord } from './person-directory.js';
 import { grantSharedLoginConsentForPerson } from './shared-login-consent.js';

@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { SessionProbe } from './types.js';
 import { probeTmuxFunctional, scrubTmuxServerGlobalEnv, tmuxEnv, getTmuxVersionCached, tmuxVersionAtLeast } from '../../setup/ensure-tmux.js';
-import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
+import { ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS, ATOMCODE_HOME_TRANSPORT_ENV_KEYS, BOTMUX_INJECTED_ENV_KEYS, CA_BUNDLE_ENV_KEYS, GIT_CONFIG_PAIR_ENV_KEY, GIT_CONFIG_PAIR_ENV_SHELL_PATTERN, PROXY_ENV_KEYS, REDACTED_CHILD_ENV_KEYS, SESSION_TEMP_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS } from '../../utils/child-env.js';
 import { sanitizePerBotEnv } from '../../core/per-bot-env.js';
 import { sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/session-env.js';
 import { logger } from '../../utils/logger.js';
@@ -718,14 +718,15 @@ export class TmuxBackend {
    */
   static parkDiagnosticSession(name: string, opts: { cwd: string; cols: number; rows: number; contentPath: string; socketName?: string }): boolean {
     try {
-      TmuxBackend.killSession(name, opts.socketName);
+      const socketRoot = resolveTmuxSocketRoot(process.env, opts.cwd);
+      TmuxBackend.killSession(name, opts.socketName, socketRoot);
       // Anti-fork gate: prepend -N (tmux >= 3.2) / hold on a bound-but-silent
       // owner rather than booting a competing server (default ON;
       // BOTMUX_DISABLE_TMUX_ANTI_FORK=1 opts out). A blocked boot reads as a
       // failed park (retried later), never as a second tmux server.
       // Ambient process.env on both sides (this exec uses tmuxEnv()); pass it
       // explicitly so the gate's probe/-N/socket-path cannot silently diverge.
-      const bootLeading = createTmuxBootGate(opts.socketName, { env: process.env }).leadingArgs();
+      const bootLeading = createTmuxBootGate(opts.socketName, { env: process.env, cwd: opts.cwd }).leadingArgs();
       const shellSpec = resolveUserShell();
       const shellKind = shellKindForPath(shellSpec.shell);
       execFileSync('tmux', [
@@ -748,7 +749,7 @@ export class TmuxBackend {
         env: tmuxEnv(),
         timeout: 5000,
       });
-      configureTmuxSessionOptions(name, opts.socketName);
+      configureTmuxSessionOptions(name, opts.socketName, opts.cwd);
       return true;
     } catch (err) {
       logger.warn(`[tmux:${name}] failed to park diagnostic session: ${err instanceof Error ? err.message : err}`);
@@ -919,6 +920,14 @@ export function buildBotmuxEnvAssignments(
     // (same pattern as CA_BUNDLE_ENV_KEYS) without scrubbing user-owned server
     // globals or rcfile exports on older agy / ACP / non-botmux panes.
     for (const key of ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS) {
+      const val = env[key];
+      if (val === undefined) continue;
+      out.push(`${key}=${val}`);
+    }
+    // AtomCode data-root pointer: forwarded per pane when present on childEnv
+    // (same pattern as CA_BUNDLE_ENV_KEYS / ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS)
+    // without scrubbing user-owned tmux-server or rcfile ATOMCODE_HOME exports.
+    for (const key of ATOMCODE_HOME_TRANSPORT_ENV_KEYS) {
       const val = env[key];
       if (val === undefined) continue;
       out.push(`${key}=${val}`);
@@ -1128,20 +1137,20 @@ function specForKind(shell: string, kind: ShellKind): ShellSpec {
   }
 }
 
-function configureTmuxSessionOptions(sessionName: string, socketName?: string): void {
+function configureTmuxSessionOptions(sessionName: string, socketName: string | undefined, cwd: string): void {
   try {
     const t = shellescape(sessionName);
     const tmux = tmuxCommand(socketName);
-    const env = tmuxEnv();
+    const options = { stdio: 'ignore' as const, env: tmuxEnv(), cwd };
     // status bar ON — see TmuxPipeBackend.applySessionOptions for the rationale:
     // shows the window list to a user who manually `tmux attach`es, and is a
     // client-level overlay that never enters the pane stream the card / web
     // terminal capture, so it has zero effect on them.
-    execSync(`${tmux} set-option -t ${t} status on`, { stdio: 'ignore', env });
-    execSync(`${tmux} set-option -t ${t} mouse on`, { stdio: 'ignore', env });
+    execSync(`${tmux} set-option -t ${t} status on`, options);
+    execSync(`${tmux} set-option -t ${t} mouse on`, options);
     // set-clipboard is a server option — enable OSC 52 passthrough for web copy
-    execSync(`${tmux} set-option -s set-clipboard on`, { stdio: 'ignore', env });
-    execSync(`${tmux} set-option -t ${t} history-limit 50000`, { stdio: 'ignore', env });
+    execSync(`${tmux} set-option -s set-clipboard on`, options);
+    execSync(`${tmux} set-option -t ${t} history-limit 50000`, options);
     // Prevent web terminal clients (smaller viewport) from shrinking the
     // tmux window. If a web client at 80x24 causes tmux to resize the window
     // down, reflowed content shifts buffer positions and historical output
@@ -1150,7 +1159,7 @@ function configureTmuxSessionOptions(sessionName: string, socketName?: string): 
     // Unknown version: keep trying (best-effort inside the try/catch).
     const version = getTmuxVersionCached();
     if (version === null || tmuxVersionAtLeast(version, 3, 1)) {
-      execSync(`${tmux} set-option -t ${t} window-size largest`, { stdio: 'ignore', env });
+      execSync(`${tmux} set-option -t ${t} window-size largest`, options);
     }
   } catch { /* session may not be ready yet — benign */ }
 }

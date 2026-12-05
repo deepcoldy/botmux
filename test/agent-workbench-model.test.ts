@@ -86,7 +86,7 @@ describe('Agent Workbench pure model', () => {
       session(1, { agentAttention: { reason: 'Approve migration', at: 1_800_000_000_030 } }),
       session(2, { pendingRepo: true }),
       session(3),
-      session(4, { status: 'dormant' }),
+      session(4, { status: 'dormant', chatId: 'oc_duty_example', chatDisplayName: '值班示例群' }),
       session(5, { status: 'closed' }),
     ];
     const groups = groupWorkbenchSessions(rows);
@@ -96,6 +96,9 @@ describe('Agent Workbench pure model', () => {
     expect(attentionSummary(rows[0])).toBe('Approve migration');
     expect(classifyWorkbenchSession(rows[4])).toBe('recent');
     expect(groupWorkbenchSessions(rows, 'searchable title 4').recent.map(row => row.sessionId)).toEqual(['session-4']);
+    for (const query of ['oc_duty_example', '值班示例群']) {
+      expect(groupWorkbenchSessions(rows, query).recent.map(row => row.sessionId)).toEqual(['session-4']);
+    }
     expect(flattenWorkbenchGroups(groups).filter(item => item.kind === 'header')).toHaveLength(3);
   });
 

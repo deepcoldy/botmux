@@ -2,6 +2,7 @@ import { stripAnsiScreenText } from '../../utils/idle-detector.js';
 import { composerTextKey } from '../../utils/composer-text-key.js';
 import { traexQuestionFlowVisible } from '../../utils/traex-question-page.js';
 import { detectCodexChoiceModal } from '../../utils/codex-choice-modal.js';
+import type { ScreenRow } from '../../utils/terminal-cells.js';
 import type { SessionRenameSurface } from './types.js';
 
 /**
@@ -176,6 +177,9 @@ export function traexActiveEmptyComposerReady(screen: string): boolean {
 interface TraexComposerDraft {
   body: string;
   collapsedChars?: number;
+  /** Plain-text row of the ❯ prompt, and the first row that is not part of the draft. */
+  composer: number;
+  end: number;
 }
 
 /** Parse a native draft and its draft-specific footer. A collapsed paste chip
@@ -198,7 +202,7 @@ function traexComposerDraft(
     const body = [rows[composer]!.slice(1), ...rows.slice(composer + 1, end)]
       .join('\n').trim();
     const chip = /^\[Pasted Content (\d+) chars?\]$/i.exec(body);
-    return { body, ...(chip ? { collapsedChars: Number(chip[1]) } : {}) };
+    return { body, composer, end, ...(chip ? { collapsedChars: Number(chip[1]) } : {}) };
   }
   return undefined;
 }
@@ -258,6 +262,78 @@ export function traexSessionRenameSurface(screen: string, command: string): Sess
   }
   if (traexViewportFooterBusy(screen)) return 'occupied';
   return 'unknown';
+}
+
+function cellLine(row: ScreenRow): string {
+  return row.map(cell => cell.ch).join('').trimEnd();
+}
+
+/** Plain rows of `screen` and cell rows of the same viewport can differ by
+ * trailing blank rows. Return the offset to add to a plain-row index, or
+ * undefined when the draft span is not on this cell buffer. */
+function alignedCellIndex(
+  plain: readonly string[],
+  plainIndex: number,
+  end: number,
+  cells: readonly ScreenRow[],
+): number | undefined {
+  const matchesAt = (offset: number): boolean => {
+    for (let i = plainIndex; i < end; i++) {
+      const row = cells[i + offset];
+      if (!row || cellLine(row) !== (plain[i] ?? '')) return false;
+    }
+    return true;
+  };
+  if (matchesAt(0)) return 0;
+  for (let offset = 1; offset + plainIndex < cells.length; offset++) {
+    if (matchesAt(offset)) return offset;
+  }
+  return undefined;
+}
+
+/** A non-empty, ordinary composer draft is the only surface whose meaning
+ * depends on dim-style evidence. Dialogs, pickers, question pages, paste chips
+ * and static hints remain hard input owners even when cells are unavailable. */
+function traexDimSuggestionDraft(screen: string): TraexComposerDraft | undefined {
+  if (traexModelPickerPage(screen) || traexRenameDialogVisible(screen) || traexQuestionFlowVisible(screen)
+    || detectCodexChoiceModal(screen)) return undefined;
+  const draft = traexComposerDraft(screen, { allowBusy: true, requireThreadReady: false });
+  if (!draft || draft.collapsedChars !== undefined || !draft.body || TRAEX_EMPTY_COMPOSER_HINTS.has(draft.body)) return undefined;
+  return draft;
+}
+
+export function traexDimSuggestionMayExist(screen: string): boolean {
+  return traexDimSuggestionDraft(screen) !== undefined;
+}
+
+/**
+ * True when plain text calls this composer a draft, but every glyph in it is
+ * SGR 2. TRAE draws both its static placeholder and the post-turn prompt
+ * suggestion that way (ghost text; Tab accepts, the input buffer stays
+ * empty). A typed draft has at least one normal-intensity glyph. Dialogs,
+ * model pickers, question pages and paste chips stay owned by the caller.
+ * Missing or mismatched cells fail closed.
+ */
+export function traexDimSuggestionMasksDraft(screen: string, cells: readonly ScreenRow[]): boolean {
+  const draft = traexDimSuggestionDraft(screen);
+  if (!draft) return false;
+  const plain = stripAnsiScreenText(screen).trimEnd().split(/\r?\n/);
+  const offset = alignedCellIndex(plain, draft.composer, draft.end, cells);
+  if (offset === undefined) return false;
+  let sawDim = false;
+  for (let i = draft.composer; i < draft.end; i++) {
+    const row = cells[i + offset]!;
+    const glyph = i === draft.composer && PROMPT_ROW.test(plain[i] ?? '') ? 1 : 0;
+    for (let x = glyph; x < row.length; x++) {
+      const cell = row[x]!;
+      if (!cell.ch.trim()) continue;
+      // The CLI's own cursor is one inverse cell and sits on the suggestion.
+      if (cell.inverse && !cell.dim) continue;
+      if (!cell.dim) return false;
+      sawDim = true;
+    }
+  }
+  return sawDim;
 }
 
 /**

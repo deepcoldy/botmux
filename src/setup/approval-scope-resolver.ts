@@ -166,7 +166,7 @@ export function describeDeferredScopeGroup(group: string, locale: 'zh-CN' | 'en-
 }
 
 export function buildApprovalConsoleUrl(appId: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).openApi}/app/${encodeURIComponent(appId)}/auth`;
+  return `${larkHosts(brand).console}/app/${encodeURIComponent(appId)}/auth`;
 }
 
 export function deferredScopesToBuckets(

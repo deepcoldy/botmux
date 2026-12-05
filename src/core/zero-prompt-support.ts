@@ -150,7 +150,7 @@ export function supportsTranscriptReplyDeliveryForBot(
  * written only into the sandbox's private tmpfs. An allowlist makes a newly added
  * transcript CLI without host-state mounts fall back to `send` by default. */
 export const ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy',
+  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy',
 ]);
 
 /** Zero-injection has one extra transcript-capable CLI: antigravity only
@@ -160,15 +160,17 @@ const ZERO_PROMPT_ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new
   ...ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS, 'antigravity',
 ]);
 
-/** CLIs whose transcript the host-side bridge can still read under the full-root
+/** CLIs whose final reply the host worker can still capture under the full-root
  *  COW scratch sandbox: the worker points CODEX_HOME / TRAE_HOME at the merged
- *  host view, and the claude bridge receives the remapped data dir. Every other
- *  transcript CLI (cursor, doubao, grok, pi, oh-my-pi, ebsd, coco, hermes, mtr)
- *  locates its files from the real host home, which never sees the overlay's
- *  writes — a transcript prompt there would tell the model not to send while
- *  nothing is harvested. An allowlist, so a newly added transcript CLI starts
- *  out falling back to `send` under scratch instead of silently. */
-const SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set(['claude-code', 'codex', 'traex']);
+ *  host view, the claude bridge receives the remapped data dir, and AtomCode
+ *  delivers its authoritative per-turn final over the runner PTY OSC stream
+ *  rather than host-side file tailing. Every other transcript CLI (cursor,
+ *  doubao, grok, pi, oh-my-pi, ebsd, coco, hermes, mtr) locates its files from
+ *  the real host home, which never sees the overlay's writes — a transcript
+ *  prompt there would tell the model not to send while nothing is harvested.
+ *  An allowlist, so a newly added transcript CLI starts out falling back to
+ *  `send` under scratch instead of silently. */
+const SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set(['claude-code', 'atomcode', 'codex', 'traex']);
 
 /** Config-write gate (bot-config-invariants): explicit `transcript` + scratch is
  *  refused for these two only. They were refused since #2828; the other CLIs
