@@ -19,6 +19,7 @@ import {
   settleWebhookIdempotency,
   type WebhookIdempotencyDecision,
 } from '../services/webhook-idempotency.js';
+import type { DurableWebhookIdempotencyCoordinator } from '../services/durable-webhook-idempotency.js';
 import {
   renderConnectorTopicTemplate,
   type ResolveConnectorMentionIdentities,
@@ -71,6 +72,7 @@ export type WebhookRouteDeps = TriggerApiDeps & {
     args: { dedupKey: string; groupName: string },
   ) => Promise<{ chatId: string; creatorLarkAppId?: string }>;
   resolveMentionIdentities?: ResolveConnectorMentionIdentities;
+  durableIdempotency?: DurableWebhookIdempotencyCoordinator;
 };
 
 function headerValue(req: IncomingMessage, name: string): string | undefined {
@@ -784,7 +786,8 @@ async function handleWebhookRouteImpl(
   const durableKey = durableAsync
     ? `whapi:${createHash('sha256').update(JSON.stringify([connector.id, idempotencyKey])).digest('hex')}`
     : undefined;
-  let idempotency: WebhookIdempotencyDecision = { kind: 'disabled' };
+  let idempotency: WebhookIdempotencyDecision | { kind: 'first'; key: string; reservationToken: string } = { kind: 'disabled' };
+  let settleIdempotency: ((triggerId: string | undefined) => Promise<void>) | undefined;
   const suppressDuplicate = (key: string, firstTriggerId?: string): true => {
     // 200 + action:'ignored', never 4xx: an at-least-once sender treats a non-2xx
     // as "not delivered" and keeps retrying, so answering an already-handled
@@ -805,8 +808,37 @@ async function handleWebhookRouteImpl(
     // pass either returns, becomes `first`, or the owner reservation's deadline
     // has passed and the slot is reclaimed.
     for (;;) {
-      idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
-      if (idempotency.kind !== 'in_flight') break;
+      let usedDurable = false;
+      if (deps.durableIdempotency) {
+        try {
+          idempotency = await deps.durableIdempotency.inspect(connector.id, idempotencyKey, rawBody, webhookUser?.email);
+          usedDurable = true;
+        } catch (err) {
+          logger.warn(
+            `[webhook] durable idempotency inspect failed for ${connector.id}; falling back to local memory: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
+        }
+      } else {
+        idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
+      }
+      if (idempotency.kind !== 'in_flight') {
+        if (idempotency.kind === 'first') {
+          if (usedDurable && 'reservationToken' in idempotency) {
+            const durableCoord = deps.durableIdempotency!;
+            const reservedKey = idempotency.key;
+            const reservedToken = idempotency.reservationToken;
+            settleIdempotency = (tid) => durableCoord.settle(connector.id, reservedKey, reservedToken, tid);
+          } else if ('token' in idempotency) {
+            const reservedKey = idempotency.key;
+            const reservedToken = idempotency.token;
+            settleIdempotency = async (tid) => {
+              settleWebhookIdempotency(connector.id, reservedKey, reservedToken, tid);
+            };
+          }
+        }
+        break;
+      }
       // Tie the wait to THIS request's lifetime: if our client hangs up we stop
       // holding a resolver on the owner's entry. This cancels only our own waiter —
       // the owner reservation is untouched.
@@ -847,13 +879,17 @@ async function handleWebhookRouteImpl(
         `[webhook] connector ${connector.id} reused idempotency key ${idempotency.key} with a different body; dispatching anyway (key is not a reliable unique id)`,
       );
     }
-    if (idempotency.kind === 'first') {
+    if (idempotency.kind === 'first' && settleIdempotency) {
       // `inspect` RESERVED the key for this request. Hand the release duty to the
       // wrapper's `finally` (see ReservationGuard): it must outlive every early
       // return, throw, AND a client hang-up, because the handler can be parked on
       // a pre-effect await and later resume into real side effects.
-      const reserved = idempotency;
-      guard.release = () => settleWebhookIdempotency(connector.id, reserved.key, reserved.token, undefined);
+      const releaseFn = settleIdempotency;
+      guard.release = () => {
+        void releaseFn(undefined).catch(err => {
+          logger.warn(`[webhook] idempotency release failed for ${connector.id}: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      };
     }
   }
 
@@ -879,23 +915,22 @@ async function handleWebhookRouteImpl(
       // Only the verified path can select the person. Event bytes keep the
       // ordinary external-event envelope even for a user-bound turn.
       const result = await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connector.target.agent);
-      if (idempotency.kind === 'first') {
+      if (idempotency.kind === 'first' && settleIdempotency) {
         guard.release = undefined;
-        settleWebhookIdempotency(
-          connector.id,
-          idempotency.key,
-          idempotency.token,
+        await settleIdempotency(
           dispatchDidRun(result.body) ? (result.body.triggerId ?? newTriggerId()) : undefined,
-        );
+        ).catch(err => {
+          logger.warn(`[webhook] idempotency settle failed for ${connector.id}: ${err instanceof Error ? err.message : String(err)}`);
+        });
       }
       return result;
     } catch (err) {
       // An unexpected throw is commit-unknown; stay fail-open (release) so the
       // event is not permanently swallowed. The guard's finally would do this
       // anyway — doing it here keeps the intent explicit.
-      if (idempotency.kind === 'first') {
+      if (idempotency.kind === 'first' && settleIdempotency) {
         guard.release = undefined;
-        settleWebhookIdempotency(connector.id, idempotency.key, idempotency.token, undefined);
+        await settleIdempotency(undefined).catch(() => undefined);
       }
       throw err;
     }
