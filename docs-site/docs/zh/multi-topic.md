@@ -167,3 +167,31 @@ review 类子话题会带「［审查］」标记。卡片头部还可以显示�
 - 想让子 bot 帮人建定时任务，需要额外加 `--delegate schedule:create`，并且宿主策略允许，详见 [定时任务](/schedule)。
 
 > 相关：[多机器人协作](/multi-bot) 是它的基础；用 [角色与团队](/roles) 给 bot 设角色（谁写、谁 review）。
+
+### 多个 Bot 在同一工作话题协作
+
+使用 `--bot-app` 核验回报时，主控和目标 daemon 须属于同一套 Botmux 部署（fleet），并能读写同一个 Botmux 数据目录（`SESSION_DATA_DIR`）。目标 daemon 核验回报者的当前轮次并将结果写入该目录；主控 daemon 从中读取结果，发布正文并刷新任务树卡。
+
+在飞书群的主控会话运行以下命令。每个 App 单独接单；群顶层只有一个工作话题根，开启任务树卡片时还会出现一张按目标分行的汇总卡。
+
+```bash
+botmux dispatch --shared-thread review-42 --title "评审 #42" \
+  --bot-app cli_a:正确性 --bot-app cli_b:兼容性 --brief-file ./brief.md
+```
+
+同一来源会话重跑相同命令，可恢复未完成的派发并读取各行回执；同一键修改简报、目标、角色或目录会报冲突。等待接单超时后重试会核实原 kickoff。目标须在线且支持共享协议。要为稳定 App 指定工作目录，可加 `--repo /absolute/path`；沿用目标 Bot 的目录和来源授权。单独使用 `--bot ou_xxx` 的兼容批次只提供投递回执。
+
+目标 Bot 在收到任务的回合按简报中的 run 和 row 回报。每次新进展取新报告 ID；重试同一次回报用原 ID 和原正文。
+
+```bash
+botmux report --shared-run RUN_ID --shared-row cli_a --report-id final-1 \
+  --status completed --content-file ./result.md
+```
+
+状态支持 `in_progress`、`blocked`、`completed` 和 `failed`。目标 daemon 保存结果后，主控 daemon 在工作话题发布正文；回执的 `pending` 表示正文尚待发布。已完成或失败的行保留终态。任务树开关关闭时返回 `card: "disabled"`。默认只公开回报；创建时加 `--result-delivery publish-and-relay` 可同时唤醒原主控会话。回执分别记录正文与主控投递结果。旧版单任务的 `report --dispatch-root` 继续使用原协议。
+
+#### 测试群验收
+
+1. 开启任务树卡片，使用上面的双 App 示例，换一个新的请求键，并加上 `--result-delivery publish-and-relay`。
+2. 让 A 在接单回合报告 `completed`，B 在自己的接单回合报告 `blocked`。检查群里有一个工作话题和一张顶层卡，卡上分两行显示 A、B 各自的状态，两份报告正文都出现在同一个工作话题中。
+3. 打开原主控会话，确认两份报告均作为新输入送达。话题内出现正文可验证公开发布，原主控收到新输入可验证回注。

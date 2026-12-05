@@ -38,7 +38,7 @@ export interface ProviderDeploymentCapabilities {
  * 页面按它决定显示哪些开关，命令面板经 {@link CARD_BEHAVIOR_FIELD_LABEL_KEYS} 换成配置项键。
  */
 export type CardBehaviorField =
-  | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'suppressResumeSuccessNotice' | 'goalStatusCard'
+  | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'suppressResumeSuccessNotice' | 'goalStatusCard'
   | 'cotEnabled' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
   | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterModel' | 'replyFooterUsage'
   | 'replyFooterRecipients' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'

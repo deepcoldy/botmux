@@ -174,7 +174,7 @@ describe('scheduled queue heads do not swallow human input', () => {
       isPromptReady: false, pendingMessages: [],
       queuedTurnAdvanceConsumedForPrompt: { outputGeneration: 5, promotedTurnId: 'old-attribution' },
       ptyOutputGeneration: { snapshot: () => 5 }, queuedTypeAheadTurns: [], promptReadyEdges: 0,
-      decideQueuedReadyTransition, inflightInputs: { onTurnComplete: vi.fn() },
+      decideQueuedReadyTransition, inflightInputs: { onTurnComplete: vi.fn(), takeStartedCarryOver: () => [] },
       backgroundTaskTracker: { pendingTurnAgents: () => 0 },
     });
     h.freshnessInputQueue = { onPromptReady: vi.fn() };

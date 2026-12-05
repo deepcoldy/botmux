@@ -29,6 +29,8 @@ import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { TASK_ROUTING_LIMITS, type TaskRoutingMatcherMode } from '../../core/task-routing/model.js';
 import { dispatchTaskRoutingChanged } from './task-routing-model.js';
+import { normalizeOpenApiBaseUrl } from '../../im/lark/open-api-base-url.js';
+import { larkHosts } from '../../im/lark/lark-hosts.js';
 import {
   AUTO_CLEANUP_HOUR_OPTIONS as IDLE_CLEANUP_HOUR_OPTIONS,
   idleCleanupHoursLabel,
@@ -44,6 +46,7 @@ interface DashboardSettings {
   groupNamePrefix: string;
   groupOwnerNotice: boolean;
   worktreeRoot: string;
+  larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard?: boolean;
@@ -240,6 +243,10 @@ export function parseSettings(s: any): DashboardSettings {
     // default ON — only an explicit persisted false disables (server snapshot)
     groupOwnerNotice: s?.groupOwnerNotice !== false,
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
+    larkOpenApiBaseUrls: {
+      feishu: typeof s?.larkOpenApiBaseUrls?.feishu === 'string' ? s.larkOpenApiBaseUrls.feishu : '',
+      lark: typeof s?.larkOpenApiBaseUrls?.lark === 'string' ? s.larkOpenApiBaseUrls.lark : '',
+    },
     publicReadOnly: s?.publicReadOnly === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
     taskProgressInCard: s?.taskProgressInCard === true,
@@ -1054,6 +1061,29 @@ export function SettingsBody(props: {
               'oauthRedirectBase',
               { oauthRedirectBase: value },
               s => ({ ...s, oauthRedirectBase: value }),
+            )}
+          />
+        </SettingsBlock>
+        <SettingsBlock id="settings-lark-openapi" title={tr('settings.sectionLarkOpenApi')}>
+          <p className="muted">{tr('settings.openApiBaseUrlHelp')}</p>
+          <OpenApiBaseUrlRow
+            brand="feishu"
+            value={settings.larkOpenApiBaseUrls.feishu}
+            disabled={dis || savingKey === 'larkOpenApiBaseUrls'}
+            onSave={value => props.onSave(
+              'larkOpenApiBaseUrls',
+              { larkOpenApiBaseUrls: { feishu: value } },
+              s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, feishu: value } }),
+            )}
+          />
+          <OpenApiBaseUrlRow
+            brand="lark"
+            value={settings.larkOpenApiBaseUrls.lark}
+            disabled={dis || savingKey === 'larkOpenApiBaseUrls'}
+            onSave={value => props.onSave(
+              'larkOpenApiBaseUrls',
+              { larkOpenApiBaseUrls: { lark: value } },
+              s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, lark: value } }),
             )}
           />
         </SettingsBlock>
@@ -2459,6 +2489,61 @@ export function isValidHttpProxy(raw: string): boolean {
   }
 }
 
+/** Brand-scoped OpenAPI origin. Blank clears the user layer; a valid origin is
+ *  canonicalized before saving so the returned snapshot and draft converge. */
+export function OpenApiBaseUrlRow(props: {
+  brand: 'feishu' | 'lark';
+  value: string;
+  disabled: boolean;
+  onSave(value: string): Promise<void> | void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState(props.value);
+  useEffect(() => setDraft(props.value), [props.value]);
+  let normalized = '';
+  let valid = draft === '';
+  if (!valid) {
+    try { normalized = normalizeOpenApiBaseUrl(draft); valid = true; }
+    catch { valid = false; }
+  }
+  const dirty = valid ? normalized !== props.value : true;
+  const submit = () => {
+    if (props.disabled || !dirty || !valid) return;
+    void props.onSave(normalized);
+  };
+  const defaultUrl = larkHosts(props.brand).openApi;
+  return (
+    <div className="settings-subfield" data-open-api-base-url={props.brand}>
+      <div className="settings-field-row">
+        <FieldTitle>{tr(props.brand === 'lark' ? 'settings.larkOpenApiBaseUrl' : 'settings.feishuOpenApiBaseUrl')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          type="text"
+          data-input={`${props.brand}OpenApiBaseUrl`}
+          value={draft}
+          placeholder={tr('settings.openApiBaseUrlPlaceholder')}
+          disabled={props.disabled}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <p className="settings-subfield-hint">
+        {draft === ''
+          ? tr('settings.openApiBaseUrlDefault', { url: defaultUrl })
+          : valid ? normalized : tr('settings.openApiBaseUrlInvalid')}
+      </p>
+      <div className="actions">
+        <button type="button" className="page-primary-action" data-action={`${props.brand}-open-api-save`}
+          disabled={props.disabled || !dirty || !valid} onClick={submit}>
+          {tr('settings.openApiBaseUrlSave')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** Proxy for downloading new botmux binaries from GitHub Releases. */
 export function HttpProxyRow(props: {
   value: string;
@@ -2764,7 +2849,7 @@ export function UpdateCard(props: {
     const s = props.status;
     // Local-dev: enable the button only when the checkout is a git worktree we
     // can pull; the generic path still requires a supported package manager.
-    const updateDisabled = props.busy || (s.localDevInstall
+    const updateDisabled = props.busy || s.sourceReleasePending === true || (s.localDevInstall
       ? !s.localDevUpdatable
       : !s.updateSupported);
     const updateLabel = s.localDevInstall ? tr('update.btnUpdateLocalDev') : tr('update.btnUpdate');
@@ -2778,7 +2863,7 @@ export function UpdateCard(props: {
         {s.sourceReleasePending ? <p className="hint-warn" data-source-release-pending>{tr('update.source_release_restart_required')}</p> : null}
         {s.sourceReleaseBackup && !props.message ? <p className="hint">{tr('update.sourceReleaseBackup', { path: s.sourceReleaseBackup })}</p> : null}
         {!s.node.ok ? <p className="hint-warn">{tr('update.nodeWarn', { version: s.node.version, required: s.node.required })}</p> : null}
-        {!s.localDevInstall && !s.updateSupported ? <p className="hint-warn">{tr('update.unsupportedInstall')}</p> : null}
+        {!s.sourceReleasePending && !s.localDevInstall && !s.updateSupported ? <p className="hint-warn">{tr('update.unsupportedInstall')}</p> : null}
         {s.releaseInstallRequired ? <p className="hint">{tr('update.installReleaseHint')}</p> : null}
         {s.localDevInstall ? <p className="hint">{s.localDevUpdatable ? tr('update.localDevUpdatable') : tr('update.localDev')}</p> : null}
         {s.installs.multiple ? <MultiInstallWarning entries={s.installs.entries} /> : null}
@@ -2814,7 +2899,7 @@ export function UpdateCard(props: {
       title={tr('update.section')}
       titleExtra={props.status?.localDevInstall
         ? <span className="settings-title-note">{props.status.localDevUpdatable ? tr('update.localDevNote') : tr('update.localDev')}</span>
-        : props.status && !props.status.updateSupported
+        : props.status && !props.status.sourceReleasePending && !props.status.updateSupported
           ? <span className="settings-title-note">{tr('update.unsupportedInstall')}</span>
           : null}
     >

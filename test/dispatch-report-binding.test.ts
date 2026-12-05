@@ -5,6 +5,7 @@ import {
   dispatchReportBindingSecretPath,
   hasVerifiedDispatchReportBindingForCaller,
   loadOrCreateDispatchReportBindingSecret,
+  resolveDispatchHandoffTarget,
   resolveDispatchReportContinuation,
   resolveVerifiedDispatchReportTarget,
   verifyDispatchReportBinding,
@@ -506,5 +507,72 @@ describe('thread-scoped dispatch report binding continuation', () => {
       taskOwner: { openId: 'ou_owner', receivingAppId: 'cli_worker', receivingChatId: 'oc_elsewhere' } });
     expect(resolveDispatchReportContinuation(input({ registry: { om_thread_seed: { reportBinding: taskOwner } } })))
       .toEqual({ ok: false, error: 'continuation_authority_unsupported' });
+  });
+});
+
+describe('dispatch handoff target', () => {
+  const chatBinding = binding('om_handoff_seed');
+  const threadBinding = createDispatchReportBinding(SECRET, {
+    dispatchRoot: 'om_handoff_thread',
+    targetLarkAppId: 'cli_orchestrator',
+    targetSessionId: 'session-thread-owner',
+    targetChatId: 'oc_orchestrator',
+    targetScope: 'thread',
+    sourceName: '子任务',
+    issuedAt: '2026-08-10T00:00:00.000Z',
+  });
+  const registry = { om_handoff_seed: { reportBinding: chatBinding }, om_handoff_thread: { reportBinding: threadBinding } };
+
+  it('hands a peer session back to the session that owns the binding', () => {
+    expect(resolveDispatchHandoffTarget({
+      registry, secret: SECRET, dispatchRoot: 'om_handoff_seed',
+      callerAppId: 'cli_orchestrator', callerSessionId: 'session-steward',
+    })).toEqual({
+      ok: true,
+      target: { sessionId: 'session-orchestrator', larkAppId: 'cli_orchestrator', chatId: 'oc_orchestrator', scope: 'chat' },
+    });
+    expect(resolveDispatchHandoffTarget({
+      registry, secret: SECRET, dispatchRoot: 'om_handoff_thread',
+      callerAppId: 'cli_orchestrator', callerSessionId: 'session-steward',
+    })).toEqual({
+      ok: true,
+      target: { sessionId: 'session-thread-owner', larkAppId: 'cli_orchestrator', chatId: 'oc_orchestrator', scope: 'thread' },
+    });
+  });
+
+  it('keeps the owning caller and foreign apps out of the handoff path', () => {
+    expect(resolveDispatchHandoffTarget({
+      registry, secret: SECRET, dispatchRoot: 'om_handoff_seed',
+      callerAppId: 'cli_orchestrator', callerSessionId: 'session-orchestrator',
+    }).ok).toBe(false);
+    expect(resolveDispatchHandoffTarget({
+      registry, secret: SECRET, dispatchRoot: 'om_handoff_seed',
+      callerAppId: 'cli_other_bot', callerSessionId: 'session-steward',
+    }).ok).toBe(false);
+  });
+
+  it('fails closed for unregistered roots, unproven signatures and inactive attachments', () => {
+    expect(resolveDispatchHandoffTarget({
+      registry, secret: SECRET, dispatchRoot: 'om_unknown',
+      callerAppId: 'cli_orchestrator', callerSessionId: 'session-steward',
+    }).ok).toBe(false);
+    expect(resolveDispatchHandoffTarget({
+      registry, secret: 'wrong-secret', dispatchRoot: 'om_handoff_seed',
+      callerAppId: 'cli_orchestrator', callerSessionId: 'session-steward',
+    }).ok).toBe(false);
+    const inactive = createDispatchReportBinding(SECRET, {
+      ...chatBinding.payload,
+      dispatchRoot: 'om_handoff_inactive',
+      attachment: {
+        sourceSessionId: 'session-source', sourceLarkAppId: 'cli_orchestrator',
+        ownerKey: 'owner-key', sourceRouteRevision: 1, revision: 1,
+        state: 'closed', reportCapability: 'verified',
+      },
+    });
+    expect(resolveDispatchHandoffTarget({
+      registry: { ...registry, om_handoff_inactive: { reportBinding: inactive } },
+      secret: SECRET, dispatchRoot: 'om_handoff_inactive',
+      callerAppId: 'cli_orchestrator', callerSessionId: 'session-steward',
+    }).ok).toBe(false);
   });
 });

@@ -136,6 +136,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // source-sliced closures erase module imports, so resolve the real binding.
   if (key === 'acceptQueuedRecoveryReplyCardHandoff') return acceptQueuedRecoveryReplyCardHandoff;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
+  if (key === 'primarySuspendPendingByBot') return scope.primarySuspendPendingByBot ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   if (key === 'collectSessionTurnGarbage') return () => {};
   // The sliced legacy message handler fans presentation-only waiting updates
@@ -143,6 +144,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // harnesses exercise contract/admission boundaries; the fan-out itself is
   // covered by test/background-wait-card.test.ts against the real handler.
   if (key === 'publishWaitingStateChange') return () => {};
+  // Direct-submit recovery IDs are exercised against the full worker-pool
+  // handler in rate-limit-notify. Unrelated source slices use a miss rather
+  // than materializing a partial module-local recovery ledger.
+  if (key === 'noteDirectInputSubmission') return () => false;
   // #4450 auto-title poller / title-patch seams for sliced worker-pool handlers.
   if (key === 'cliAutoTitlePoller') return scope[key] ??= { trigger: () => {}, dispose: () => {} };
   if (key === 'scheduleStreamingCardTitlePatch') return scope[key] ??= () => false;
@@ -154,6 +159,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
+    'canSafelyReplaceIdleWorker',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'rejectDutyWaiter'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }

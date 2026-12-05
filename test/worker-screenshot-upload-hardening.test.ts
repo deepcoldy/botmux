@@ -64,6 +64,11 @@ function executeProductionCapture(deps: Record<string, unknown>): CaptureHarness
     let larkAppIdForUpload = 'app';
     let larkAppSecretForUpload = 'secret';
     let larkBrandForUpload = 'feishu';
+    // 与 src/worker.ts 的模块级上传身份变量保持一致：captureAndUpload 的上传
+    // 调用会把它作为第 5 参传给 uploadImageBuffer；源码切片求值时该自由变量
+    // 必须在 harness 作用域内声明（测试默认 undefined，等价于未配置自定义基址）。
+    // 注意：这里是 new Function 的原始 JS 函数字符串，不能写 TS 类型标注。
+    let larkOpenApiBaseUrlForUpload;
     let screenshotCaptureInFlight = false;
     let lastShotHash = '';
     let lastUploadLogAtMs = 0;

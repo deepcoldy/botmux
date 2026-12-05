@@ -136,7 +136,7 @@ it('installs a verified release without Git or shared dependency writes and rest
       stale: { status: 409, body: { error: 'source_release_version_changed' } },
       failed: { status: 500 }, preservedAfterFailure: true,
       installed: { status: 200, body: { ok: true, changed: true, newVersion: '3.59.27', restartRequired: true, sourceReleaseInstalled: true } },
-      pending: { status: 200, body: { current: '3.59.27', localDevInstall: false, updateManager: 'binary', sourceReleasePending: true } },
+      pending: { status: 200, body: { current: '3.59.27', localDevInstall: false, updateManager: 'binary', sourceReleasePending: true, updateSupported: false, rollbackSupported: false } },
       downloads: 3, gitSteps: [], sourcePreserved: true, dependencyPreserved: true,
       originalBackupMatches: true, restartsBeforeConfirmation: 0,
       duplicate: { status: 409, body: { error: 'source_release_restart_required' } },

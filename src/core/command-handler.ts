@@ -5953,7 +5953,7 @@ export async function handleCommand(
         if (larkBound && ((subCmd === '' && !localBytedcliAlongsidePlatform) || subCmd === 'lark')) {
           if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
           const { authUrl } = generateAuthUrl(botCfg2.larkAppId, botCfg2.larkAppSecret,
-            normalizeBrand(botCfg2.brand), [], loginOpenId);
+            normalizeBrand(botCfg2.brand), [], loginOpenId, botCfg2.openApiBaseUrl);
           await authLinkReply(loginPromptLines(authUrl, loc).join('\n'));
           break;
         }
@@ -6099,6 +6099,7 @@ export async function handleCommand(
             normalizeBrand(botCfg2.brand),
             requested,
             loginOpenId,
+            botCfg2.openApiBaseUrl,
           );
           await authLinkReply([
             ...loginPromptLines(scopedUrl, loc, 'cmd.login.scope_title'),
@@ -6173,6 +6174,7 @@ export async function handleCommand(
             normalizeBrand(botCfg2.brand),
             FEED_GROUP_OAUTH_SCOPES,
             loginOpenId,
+            botCfg2.openApiBaseUrl,
           );
           await authLinkReply([
             ...loginPromptLines(tagAuthUrl, loc, 'cmd.login.tags_title'),
@@ -6191,6 +6193,7 @@ export async function handleCommand(
           normalizeBrand(botCfg2.brand),
           [],
           loginOpenId,
+          botCfg2.openApiBaseUrl,
         );
         await authLinkReply([
           ...loginPromptLines(authUrl, loc),
@@ -6245,6 +6248,7 @@ export async function handleCommand(
             // 归属到下这条 /subscribe-lark-doc 的人：订阅是他建立的，之后的评论
             // 读写就按他的权限走。
             message.senderId,
+            subCfg.openApiBaseUrl,
           );
           await deliverAuthLink({
             privateChat: (ds.chatType ?? message.chatType) === 'p2p',
@@ -6262,7 +6266,7 @@ export async function handleCommand(
         // nothing, and the user loops — authorize, retry, be asked to authorize
         // again — with no error to explain why.
         const userTok = await resolveUserToken(
-          subCfg.larkAppId, subCfg.larkAppSecret, normalizeBrand(subCfg.brand), message.senderId,
+          subCfg.larkAppId, subCfg.larkAppSecret, normalizeBrand(subCfg.brand), message.senderId, undefined, subCfg.openApiBaseUrl,
         );
         if (!userTok) { await replyDocLogin(); break; }
 

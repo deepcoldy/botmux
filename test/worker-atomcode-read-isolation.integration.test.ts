@@ -839,4 +839,154 @@ describe('AtomCode worker read-isolation integration', () => {
     },
     30_000,
   );
+
+  it.skipIf(!sandboxRuntime)(
+    'zero-injection preflight checks the isolated AtomCode skills dir: dirty host skills do not block a clean isolated start',
+    async () => {
+      // Review #6196399147 P2: refreshCliPluginGeneration must receive the
+      // spawn-derived isolatedAtomcodeHome, otherwise its skills preflight
+      // resolves the host ~/.atomcode dir and falsely rejects a session whose
+      // provisioned isolated home has no skills/ (seeding never copies skills).
+      const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-zeroskills-'));
+      temps.push(root);
+      const botmuxHome = join(root, '.botmux');
+      const dataDir = join(botmuxHome, 'data');
+      const home = join(root, 'home');
+      const workDir = join(root, 'work');
+      const appId = 'cli_atom_zero_skills_ok';
+      const hostAtomcode = join(home, '.atomcode');
+      const hostSkillDir = join(hostAtomcode, 'skills', 'botmux-send');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(hostSkillDir, { recursive: true });
+      writeFileSync(join(hostSkillDir, 'SKILL.md'), '# botmux-send\n');
+      mkdirSync(workDir, { recursive: true });
+      const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+      const recordPath = join(realpathSync(workDir), 'capture-zero-skills.json');
+      writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(hostAtomcode, 'sessions')]);
+
+      let logs = '';
+      const messages: unknown[] = [];
+      const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: {
+          ...process.env,
+          NODE_ENV: 'test',
+          SESSION_DATA_DIR: dataDir,
+          BOTMUX_SESSION_ID: 'atomcode-sbx-zero-skills',
+          HOME: home,
+          BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      activeWorkers.push(worker);
+      worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+      worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+      worker.on('message', msg => messages.push(msg));
+
+      worker.send({
+        type: 'init',
+        sessionId: 'atomcode-sbx-zero-skills',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        workingDir: workDir,
+        cliId: 'atomcode',
+        cliPathOverride: '/bin/true',
+        backendType: 'pty',
+        prompt: '',
+        turnId: 'om_test',
+        larkAppId: appId,
+        larkAppSecret: 'test-secret',
+        sandbox: true,
+        promptInjection: 'none',
+        replyDelivery: 'transcript',
+      });
+
+      await waitForFile(recordPath, worker, () => logs, 30_000);
+      const capture = JSON.parse(readFileSync(recordPath, 'utf8')) as RunnerCapture;
+      const expectedIso = realpathSync(join(botmuxHome, 'bots', appId, 'atomcode'));
+      expect(capture.argv[capture.argv.indexOf('--data-dir') + 1]).toBe(expectedIso);
+      const zeroRejections = messages.filter(
+        m => (m as { type?: string })?.type === 'error'
+          && /零注入无法使用全局 botmux 技能目录/.test(JSON.stringify(m)),
+      );
+      expect(zeroRejections, `unexpected zero-injection rejection:\n${logs}\n${JSON.stringify(messages)}`).toHaveLength(0);
+      // The isolated home is provisioned without host skills/.
+      expect(existsSync(join(expectedIso, 'skills', 'botmux-send', 'SKILL.md'))).toBe(false);
+    },
+    45_000,
+  );
+
+  it('zero-injection preflight fails closed against a dirty isolated AtomCode skills dir', async () => {
+    // Companion negative control: when the ISOLATED dir itself carries
+    // botmux-* skills, the wired preflight (and the buildArgs guard) must
+    // reject naming the isolated path and never launch the runner.
+    const root = mkdtempSync(join(tmpdir(), 'botmux-atomcode-sbx-dirtyiso-'));
+    temps.push(root);
+    const botmuxHome = join(root, '.botmux');
+    const dataDir = join(botmuxHome, 'data');
+    const home = join(root, 'home');
+    const workDir = join(root, 'work');
+    const appId = 'cli_atom_zero_dirty_iso';
+    const botAtomcode = join(botmuxHome, 'bots', appId, 'atomcode');
+    const dirtySkill = join(botAtomcode, 'skills', 'botmux-send');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(join(home, '.atomcode'), { recursive: true });
+    mkdirSync(dirtySkill, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dirtySkill, 'SKILL.md'), '# botmux-send\n');
+    mkdirSync(workDir, { recursive: true });
+    const runnerPath = join(realpathSync(workDir), 'fake-runner.mjs');
+    const recordPath = join(realpathSync(workDir), 'should-not-exist-dirty-iso.json');
+    writeProbeRunner(runnerPath, recordPath, [join(home, 'nope')], [join(home, '.atomcode', 'sessions')]);
+
+    let logs = '';
+    const messages: unknown[] = [];
+    const worker = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: 'atomcode-sbx-dirty-iso',
+        HOME: home,
+        BOTMUX_TEST_ATOMCODE_RUNNER_PATH: runnerPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    activeWorkers.push(worker);
+    worker.stdout?.on('data', chunk => { logs += chunk.toString(); });
+    worker.stderr?.on('data', chunk => { logs += chunk.toString(); });
+    worker.on('message', msg => messages.push(msg));
+
+    worker.send({
+      type: 'init',
+      sessionId: 'atomcode-sbx-dirty-iso',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+      workingDir: workDir,
+      cliId: 'atomcode',
+      cliPathOverride: '/bin/true',
+      backendType: 'pty',
+      prompt: '',
+      turnId: 'om_test',
+      larkAppId: appId,
+      larkAppSecret: 'test-secret',
+      sandbox: true,
+      promptInjection: 'none',
+    });
+
+    const deadline = Date.now() + 20_000;
+    while (
+      worker.exitCode === null
+      && !messages.some(m => (m as { type?: string })?.type === 'error')
+      && Date.now() < deadline
+    ) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    const combined = `${logs}\n${JSON.stringify(messages)}`;
+    expect(existsSync(recordPath), combined).toBe(false);
+    expect(combined).toMatch(/零注入无法使用全局 botmux 技能目录/);
+    // The rejection must name the canonical ISOLATED dir, proving the preflight
+    // consumed isolatedAtomcodeHome rather than the host ~/.atomcode.
+    expect(combined).toContain(realpathSync(botAtomcode));
+  }, 30_000);
 });

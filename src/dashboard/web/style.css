@@ -23141,6 +23141,19 @@ dialog select[multiple]:hover:not(:disabled) {
   padding: 0;
 }
 
+.bot-defaults-page .bd-reaction-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+.bot-defaults-page .bd-reaction-field { display: grid; gap: 6px; min-width: 0; }
+.bot-defaults-page .bd-reaction-field-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.bot-defaults-page .bd-reaction-field-actions input { flex: 1 1 130px; width: 0; min-width: 100px; }
+.bot-defaults-page .bd-reaction-field .bd-section-note { margin: 0; }
+.bot-defaults-page .bd-reaction-docs { overflow-wrap: anywhere; }
+.bot-defaults-page .bd-reaction-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.bot-defaults-page .bd-reaction-footer p { flex: 1 1 220px; margin: 0; }
+
 .bot-defaults-page .bd-card-mode-note {
   margin: 0 0 0 48px;
   color: var(--muted);
@@ -30487,7 +30500,7 @@ button.skills-issue-badge:hover {
 
 .wb-session-rail {
   display: grid;
-  grid-template-rows: 38px 38px minmax(0, 1fr);
+  grid-template-rows: 38px auto minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
   /* 分栏不画竖线：会话栏是 L1、终端画布是 term-bg，中间隔一条 6px 透明握把带，
@@ -30496,6 +30509,22 @@ button.skills-issue-badge:hover {
   border: 0;
   background: var(--bg-l1);
   overflow: hidden;
+}
+
+.wb-session-search-tools .wb-session-search { min-height: 38px; }
+.session-content-search-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.session-content-search-notice button {
+  padding: 3px 7px;
+  color: var(--accent);
+  font: inherit;
 }
 
 .wb-session-rail.is-collapsed {

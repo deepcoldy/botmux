@@ -85,6 +85,7 @@
 | 统计花费、超预算提醒 | `pricing`、`budget`（见[花费与预算](#budget)） |
 | 会话一直等人处理时提醒 owner | `sessionOwnerReminder`（见[等待提醒与无进展提醒](#reminders)） |
 | 用国际版 Lark | `brand: "lark"` |
+| 只让当前 Bot 走自定义 OpenAPI 网关 | `openApiBaseUrl` |
 
 ## 必填
 
@@ -96,6 +97,8 @@
 也可以使用 TSP / clientAssertion 替代 App Secret。详见 [Lark 机器人使用 TSP / clientAssertion 接入](/lark-tsp-client-assertion)。
 
 可选的 `brand` 说明这个应用属于哪个平台：`feishu`（默认，中国版飞书）或 `lark`（国际版 Lark）。接口地址、授权链接都按它来。`botmux setup` 会自动识别并写入；一个 bot 绑定一个租户，要换平台就重新配一个 bot。
+
+可选的 `openApiBaseUrl` 只覆盖当前 Bot 的 OpenAPI 与 WS 长连握手基址，例如 `"openApiBaseUrl": "https://open-api.example.com"`。它优先于品牌环境变量、用户全局配置和平台下发默认值，不影响其它 Bot，也不改官方控制台域名。可通过 `/botconfig set openApiBaseUrl https://open-api.example.com` 设置、`/botconfig unset openApiBaseUrl` 清除；保存后立即热切 Client/WSClient，无需重启或中断会话。手改 `bots.json` 由 daemon 的 30 秒周期核对自动接入。完整优先级和 URL 校验规则见[全局设置](/global-settings#自定义-openapi-基址)。
 
 ## CLI 与模型
 
@@ -188,12 +191,13 @@
 | `enabled` | 只有 `true` 才开启 |
 | `kinds` | `usage`（用量上限）、`rate`（速率限制），不填两种都处理。Claude Code 的额度耗尽只会识别为 `rate`，只填 `usage` 时 Claude 不会切换 |
 | `steps` | 按顺序的切换步骤，每步一个 `cliId`；`model` 不填表示该 CLI 的默认模型。留在同一个 CLI 的一步必须写明模型 |
+| `notice` | 只管两条进度提示发到哪里：没有恢复时间的限流先在原 CLI 重试时的「重试中」，和「切换成功」。`thread`（默认；不写或写 `null` 等同）发在当前话题；`owner-dm` 只私聊 Bot 主人（见 `ownerOpenId`），话题里不发，私聊开头带会话标题（没有标题时带会话 ID 前 8 位）；仅当能凭会话不可变的首发送者记录证明该单聊对端就是 Bot 主人（主人本人与 Bot 的普通单聊）时，`owner-dm` 才复用原话题、不另发私聊；定时任务投递到其他人单聊等无法证明对端的情形一律改为私聊主人（fail closed），避免提示发给无关的人；`off` 只写日志。找不到 Bot 主人时不发，只记日志。写错取值时记一条警告并按 `thread` 处理，切换链照常生效；Dashboard 保存时写错会被拒绝。切换失败要重发的提示、额度提示和备用 Bot 交接不受影响，照旧发在话题里。注意：设成 `owner-dm` / `off` 后，原 CLI 重试的几分钟里群里看不到任何反馈 |
 
 几点要知道：
 
 - 没带恢复时间的临时限流（比如单纯的 429）先在原 CLI 上自动重试 5 次，间隔从 30 秒起逐次翻倍，都失败再切；带恢复时间或额度错误码的直接切。
 - 同一个 CLI 只换模型时，续接原来的原生会话；换 CLI 时重开原生会话，第一条消息是交接说明：先读上一个 CLI 的会话记录，再用 `botmux history` 看话题历史、检查工作目录，然后从它停下的地方继续被打断的原请求。
-- 续跑的请求按原发起人身份执行，回复落在原话题；切换完成后话题里会发一条通知。切换没能开始（例如切换前又来了新消息、找不到原发起人）时，照旧提示负责人并交接备用 Bot。
+- 续跑的请求按原发起人身份执行，回复落在原话题；切换完成后按 `notice` 发一条通知（默认发在话题里）。切换没能开始（例如切换前又来了新消息、找不到原发起人）时，照旧提示负责人并交接备用 Bot。
 - 切到其他 CLI 时按该 CLI 本机原生登录启动，不带本 Bot 的 `env`。一个 CLI 离开后不能再回到它。
 - 会话只往后走，不会自动切回；daemon 重启后仍停在当前这一步。新会话从本 Bot 自己的配置开始。
 
@@ -742,6 +746,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 
 1. Dashboard：「Bot 配置 → 高级」里开启「零注入」。
 2. `bots.json`：在对应 bot 上写 `"promptInjection": "none"`；改回 `"default"` 或删掉字段就恢复。
+
+存量会话可在 Dashboard「Bot 配置」页的「批量更新存量会话的提示词模式」中统一切换。默认覆盖所有 Bot，也可选择多个 Bot。运行中的会话在任务和回复完成后冷更新并续接原生会话；休眠和关闭的会话保存新模式，人工暂停保持暂停。结果按会话显示，启动失败自动重试，daemon 重启后继续处理。切换影响后续输入，原生会话历史仍保留；新会话使用 Bot 默认配置。
 
 开启后：
 

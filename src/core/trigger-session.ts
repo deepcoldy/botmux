@@ -469,7 +469,7 @@ type IdempotencyHitDecision =
   | { kind: 'reuse'; chatId: string; message: string }
   | { kind: 'terminal'; chatId: string; message: string }
   | { kind: 'takeover' };
-type FreshIdempotencyHitDecision = IdempotencyHitDecision | { kind: 'admission'; response: TriggerResponse };
+type AsyncAdmissionHitDecision = IdempotencyHitDecision | { kind: 'admission'; response: TriggerResponse };
 
 /** Decide what a same-payload idempotency-key HIT means (at-most-once). The
  *  TERMINAL outcome is owned by async-trigger-store (completed / failed), not by
@@ -485,16 +485,16 @@ export function resolveIdempotencyHit(
   hit: idempotencyStore.IdempotencyRecord,
   ownerBootId: string,
   activeSessions: Map<string, DaemonSession>,
-  freshAdmission: true,
-): FreshIdempotencyHitDecision;
+  includeAsyncAdmission: true,
+): AsyncAdmissionHitDecision;
 export function resolveIdempotencyHit(
   hit: idempotencyStore.IdempotencyRecord,
   ownerBootId: string,
   activeSessions: Map<string, DaemonSession>,
-  freshAdmission = false,
-): FreshIdempotencyHitDecision {
+  includeAsyncAdmission = false,
+): AsyncAdmissionHitDecision {
   const live = activeBySessionId(activeSessions, hit.sessionId);
-  if (freshAdmission && live?.larkAppId === hit.ownerLarkAppId) {
+  if (includeAsyncAdmission && live?.larkAppId === hit.ownerLarkAppId) {
     const rejection = settleFreshAsyncMemoryRejection(live, hit.triggerId);
     if (rejection) return { kind: 'admission', response: rejection };
     const launchFailure = settleAsyncDeferredLaunchFailure(live, hit.triggerId);
@@ -539,7 +539,7 @@ export function resolveIdempotencyHit(
     return { kind: 'reuse', chatId, message: 'idempotency key already completed; reuse the session (poll trigger-result)' };
   }
   if (ownedOutcome === 'failed') {
-    if (freshAdmission && asyncRec?.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED) {
+    if (includeAsyncAdmission && asyncRec?.result.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED) {
       const ownedLive = live?.larkAppId === hit.ownerLarkAppId ? live : undefined;
       return { kind: 'admission', response: resolveAsyncTriggerState({ sessionId: hit.sessionId,
         chatId: ownedLive?.chatId ?? sessionStore.getOwnedSession(hit.sessionId)?.chatId, liveActive: !!ownedLive,
@@ -1103,12 +1103,21 @@ export function settleAsyncDeferredLaunchFailure(ds: DaemonSession, triggerId: s
   }
 }
 
-function createAsyncForkDeferredCallbacks(
+function watchAsyncForkAdmission(
   ds: DaemonSession,
   triggerId: string,
   activeSessions: Map<string, DaemonSession>,
-): Pick<ForkWorkerOptions, 'onAdmission' | 'onDeferredLaunchFailed'> {
-  return {
+  observeHostMemory: boolean,
+): { options: ForkWorkerOptions; readonly response: TriggerResponse | undefined } {
+  let response: TriggerResponse | undefined;
+  const ownedPending = (turnId: string) => {
+    if (turnId !== triggerId
+      || ds.session.status !== 'active'
+      || activeBySessionId(activeSessions, ds.session.sessionId) !== ds) return;
+    const pending = ds.asyncTriggerResults?.get(triggerId);
+    return pending?.status === 'pending' ? pending : undefined;
+  };
+  const options: ForkWorkerOptions = {
     onAdmission(admission) {
       const pending = ds.asyncTriggerResults?.get(triggerId);
       if (pending?.status !== 'pending') return;
@@ -1128,21 +1137,31 @@ function createAsyncForkDeferredCallbacks(
       // refusal) for THIS exact turn. Persist durable `dispatch_unknown`
       // without touching sibling turns or closing the session (a sibling turn
       // may already share this session).
-      if (turnId !== triggerId
-        || ds.session.status !== 'active'
-        || activeBySessionId(activeSessions, ds.session.sessionId) !== ds) return;
-      const pending = ds.asyncTriggerResults?.get(triggerId);
-      if (pending?.status !== 'pending' || pending.hostMemoryRejectedAt !== undefined) return;
+      const pending = ownedPending(turnId);
+      if (!pending || pending.hostMemoryRejectedAt !== undefined) return;
       delete pending.awaitingWorkerAdmission;
       pending.deferredLaunchFailedAt ??= Date.now();
       settleAsyncDeferredLaunchFailure(ds, triggerId);
     },
   };
+  if (observeHostMemory) {
+    options.onHostMemoryAdmissionRejected = (turnId) => {
+      const pending = ownedPending(turnId);
+      if (!pending || pending.deferredLaunchFailedAt !== undefined) return;
+      // A live Worker on this session may belong to a sibling that arrived
+      // during marginal reclaim. Only this fork's turn owns the refusal.
+      pending.hostMemoryRejectedAt ??= Date.now();
+      response = settleFreshAsyncMemoryRejection(ds, triggerId);
+    };
+  }
+  return { options, get response() { return response; } };
 }
 
-function freshAdmissionPostResponse(response: TriggerResponse, idempotencyKey?: string, idempotent = false): TriggerResponse {
-  return { ...response, ok: response.state === 'failed' ? false : response.ok,
-    ...(idempotencyKey ? { idempotencyKey, idempotent } : {}) };
+function asyncAdmissionPostResponse(
+  response: TriggerResponse,
+  lease?: Pick<TriggerResponse, 'idempotencyKey' | 'turnIdempotencyKey' | 'idempotent'>,
+): TriggerResponse {
+  return { ...response, ok: response.state === 'failed' ? false : response.ok, ...lease };
 }
 
 async function validateRootMessageTarget(
@@ -1576,7 +1595,7 @@ async function dispatchSessionTurn(
         };
       }
       const decision = resolveIdempotencyHit(hit, ownerBootId, deps.activeSessions, true);
-      if (decision.kind === 'admission') return freshAdmissionPostResponse(decision.response, idempotencyKey, true);
+      if (decision.kind === 'admission') return asyncAdmissionPostResponse(decision.response, { idempotencyKey, idempotent: true });
       if (decision.kind === 'reuse') {
         return {
           ...buildAsyncQueuedResponse(hit.triggerId, hit.sessionId, decision.chatId, decision.message),
@@ -1670,20 +1689,10 @@ async function dispatchSessionTurn(
           turnIdempotencyKey,
         };
       }
-      const liveTurnDs = activeBySessionId(deps.activeSessions, hit.sessionId);
-      if (liveTurnDs?.larkAppId === hit.ownerLarkAppId
-        && liveTurnDs.asyncTriggerResults?.get(hit.triggerId)?.deferredLaunchFailedAt !== undefined) {
-        const settled = settleAsyncDeferredLaunchFailure(liveTurnDs, hit.triggerId);
-        if (settled && (settled.ok === false || settled.state === 'failed')) {
-          return {
-            ...settled,
-            ok: settled.state === 'failed' ? false : settled.ok,
-            turnIdempotencyKey,
-            idempotent: true,
-          };
-        }
+      const decision = resolveIdempotencyHit(hit, ownerBootId, deps.activeSessions, true);
+      if (decision.kind === 'admission') {
+        return asyncAdmissionPostResponse(decision.response, { turnIdempotencyKey, idempotent: true });
       }
-      const decision = resolveIdempotencyHit(hit, ownerBootId, deps.activeSessions);
       if (decision.kind === 'reuse') {
         // Recovery for the double-fault case (P1-8): a live shared-session turn
         // whose post-barrier terminalize failed is `attempting` + live-worker, so
@@ -2112,20 +2121,10 @@ async function dispatchSessionTurn(
       const reuseWinner = (winner: idempotencyStore.IdempotencyRecord): TriggerResponse => {
         // No session to close (existing-session append): just resolve from the
         // winner's terminal evidence, never dispatching a second time.
-        const liveWinnerDs = activeBySessionId(deps.activeSessions, winner.sessionId);
-        if (liveWinnerDs?.larkAppId === winner.ownerLarkAppId
-          && liveWinnerDs.asyncTriggerResults?.get(winner.triggerId)?.deferredLaunchFailedAt !== undefined) {
-          const settled = settleAsyncDeferredLaunchFailure(liveWinnerDs, winner.triggerId);
-          if (settled && (settled.ok === false || settled.state === 'failed')) {
-            return {
-              ...settled,
-              ok: settled.state === 'failed' ? false : settled.ok,
-              turnIdempotencyKey,
-              idempotent: true,
-            };
-          }
+        const decision = resolveIdempotencyHit(winner, ownerBootId, deps.activeSessions, true);
+        if (decision.kind === 'admission') {
+          return asyncAdmissionPostResponse(decision.response, { turnIdempotencyKey, idempotent: true });
         }
-        const decision = resolveIdempotencyHit(winner, ownerBootId, deps.activeSessions);
         const winnerChatId = (decision.kind !== 'takeover' && decision.chatId) ? decision.chatId : chatId;
         if (decision.kind === 'terminal') {
           return {
@@ -2467,13 +2466,13 @@ async function dispatchSessionTurn(
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
           ...(atMostOnce ? { atMostOnce: true as const } : {}),
         };
-        forkWorker(
-          target,
-          withSteer(content),
-          forkArg,
-          createAsyncForkDeferredCallbacks(target, triggerId, deps.activeSessions),
-        );
+        const admission = watchAsyncForkAdmission(target, triggerId, deps.activeSessions, httpVirtual);
+        forkWorker(target, withSteer(content), forkArg, admission.options);
         recordHeadlessTurn(target);
+        if (admission.response) {
+          return asyncAdmissionPostResponse(admission.response,
+            turnIdempotencyKey ? { turnIdempotencyKey, idempotent: false } : undefined);
+        }
       } catch (err) {
         abortSharedTopicDispatch();
         // A throw AFTER the attempting barrier (begin/prepare/fork). Terminalize
@@ -3018,7 +3017,7 @@ async function dispatchSessionTurn(
       withdrawSharedTopicSeed();
       await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup');
       const decision = resolveIdempotencyHit(winner, ownerBootId, deps.activeSessions, true);
-      if (decision.kind === 'admission') return freshAdmissionPostResponse(decision.response, idempotencyKey, true);
+      if (decision.kind === 'admission') return asyncAdmissionPostResponse(decision.response, { idempotencyKey, idempotent: true });
       const winnerChatId = (decision.kind !== 'takeover' && decision.chatId) ? decision.chatId : chatId;
       if (decision.kind === 'terminal') {
         return {
@@ -3210,27 +3209,12 @@ async function dispatchSessionTurn(
       const forkArg = (dispatchAttempt === undefined && !atMostOnce)
         ? triggerId
         : { turnId: triggerId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}), ...(atMostOnce ? { atMostOnce: true } : {}) };
-      let admissionResponse: TriggerResponse | undefined;
-      const deferredCallbacks = createAsyncForkDeferredCallbacks(newDs, triggerId, deps.activeSessions);
-      forkWorker(newDs, promptInput, forkArg, httpVirtual ? {
-        ...deferredCallbacks,
-        onHostMemoryAdmissionRejected(turnId) {
-          // The rejection is authoritative for THIS exact pre-spawn fork
-          // (worker-pool only invokes it on a rejection outcome, before this
-          // fork spawns). A live session worker may belong to a LATER sibling
-          // turn that reused the virtual session during the marginal reclaim
-          // window; it must not swallow this trigger's turn-scoped terminal.
-          if (turnId !== triggerId
-            || newDs.session.status !== 'active'
-            || activeBySessionId(deps.activeSessions, session.sessionId) !== newDs) return;
-          const pending = newDs.asyncTriggerResults?.get(triggerId);
-          if (pending?.status !== 'pending' || pending.deferredLaunchFailedAt !== undefined) return;
-          pending.hostMemoryRejectedAt ??= Date.now();
-          admissionResponse = settleFreshAsyncMemoryRejection(newDs, triggerId);
-        },
-      } : deferredCallbacks);
+      const admission = watchAsyncForkAdmission(newDs, triggerId, deps.activeSessions, httpVirtual);
+      forkWorker(newDs, promptInput, forkArg, admission.options);
       releaseInitialReservation();
-      if (admissionResponse) return freshAdmissionPostResponse(admissionResponse, idempotencyKey);
+      if (admission.response) {
+        return asyncAdmissionPostResponse(admission.response, idempotencyKey ? { idempotencyKey, idempotent: false } : undefined);
+      }
     } catch (err) {
       // The ONLY thing that lets us honestly report a terminal `failed` is a
       // DURABLE failed record (that is what trigger-result reads). If the strict
