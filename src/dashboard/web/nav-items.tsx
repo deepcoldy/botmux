@@ -82,6 +82,7 @@ export const NAV_ITEMS: NavItem[] = [
     ),
   },
   { id: 'roles', href: '#/roles', labelKey: 'nav.roles', manage: true, icon: <><path d="M8 1.8l5.2 2v3.4c0 3.4-2.2 5.9-5.2 7-3-1.1-5.2-3.6-5.2-7V3.8z" /><path d="M5.8 8l1.6 1.6 2.8-3" /></> },
+  { id: 'federation', href: '#/federation', label: '跨机团队', manage: true, icon: <path d="M3 3h4v4H3zM10 10h4v4h-4zM7 5h5v5" /> },
   { id: 'message-listeners', href: '#/message-listeners', labelKey: 'nav.messageListeners', manage: true, icon: <><circle cx="8" cy="8" r="5.5" /><path d="M8 4.7v3.7l2.4 1.5" /></> },
   {
     id: 'monitoring',
@@ -133,7 +134,7 @@ export const NAV_ITEMS: NavItem[] = [
 export const NAV_GROUPS: Array<{ id: string; labelKey: string; items: string[] }> = [
   { id: 'overview', labelKey: 'nav.group.overview', items: ['overview'] },
   { id: 'collab', labelKey: 'nav.group.collab', items: ['sessions', 'decision-board', 'task-routing', 'agent-workbench', 'groups', 'schedules', 'workflows'] },
-  { id: 'workforce', labelKey: 'nav.group.workforce', items: ['roles', 'skills', 'customization', 'message-listeners', 'doc-watches', 'bot-defaults', 'agents'] },
+  { id: 'workforce', labelKey: 'nav.group.workforce', items: ['roles', 'federation', 'skills', 'customization', 'message-listeners', 'doc-watches', 'bot-defaults', 'agents'] },
   { id: 'analytics', labelKey: 'nav.group.analytics', items: ['monitoring', 'insights', 'feedback', 'usage'] },
   { id: 'manage', labelKey: 'nav.group.manage', items: ['terminal', 'connectors', 'plugins', 'whiteboards', 'settings'] },
 ];

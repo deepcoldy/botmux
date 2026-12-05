@@ -291,7 +291,7 @@ describe('saved launcher capability adversarial probes', () => {
 
   it('bounds a TERM-resistant launcher and cleans its child process at the probe deadline', async () => {
     const parentPid = join(dir, 'parent-pid'), childPid = join(dir, 'child-pid');
-    const launcher = executable('stubborn launcher', 'trap \'\' TERM\nprintf \'%s\' "$$" > "$PARENT_PID"\n/bin/sleep 60 &\nprintf \'%s\' "$!" > "$CHILD_PID"\nwait\n');
+    const launcher = executable('stubborn launcher', 'trap \'\' TERM\nprintf \'%s\' "$$" > "$PARENT_PID.tmp" && mv "$PARENT_PID.tmp" "$PARENT_PID"\n/bin/sleep 60 &\nprintf \'%s\' "$!" > "$CHILD_PID.tmp" && mv "$CHILD_PID.tmp" "$CHILD_PID"\nwait\n');
     let settled = false;
     const startedPromise = appeared(childPid);
     const pending = loadCodexServiceTierCatalog({ cliBin: launcher, wrapperCli: `"${launcher}"`, env: { ...env(), PARENT_PID: parentPid, CHILD_PID: childPid } })
@@ -355,5 +355,330 @@ describe('saved launcher capability adversarial probes', () => {
     const body = await response.json();
     expect(body).toMatchObject({ error: 'reasoning_capabilities_unconfirmed' });
     expect(registry.loadBotConfigs()[0]?.reasoningEffort).toBeUndefined();
+  });
+
+  it('allows editing wrapperCli on an existing custom Codex launcher when the saved effort is unchanged and the probe is unconfirmed', async () => {
+    const launcher = echoCatalog();
+    const oldCommand = `"${launcher}" -c model=gpt-6.1-sol -c model_provider=llmgw`;
+    const newCommand = `"${launcher}" -c model_provider=llmgw`;
+    await setup({ wrapperCli: oldCommand, model: 'gemini-4-carbon', reasoningEffort: 'high', env: env('malformed JSON') });
+    const response = await save({
+      cliId: 'codex', wrapperCli: newCommand, model: 'gemini-4-carbon', reasoningEffort: 'high',
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, wrapperCli: newCommand, model: 'gemini-4-carbon', reasoningEffort: 'high' });
+    expect(body.availabilityWarning).toEqual(expect.any(String));
+    const stored = registry.loadBotConfigs()[0]!;
+    expect(stored.wrapperCli).toBe(newCommand);
+    expect(stored.reasoningEffort).toBe('high');
+    const decision = await resolveCodexLaunchReasoningEffort({
+      cliId: 'codex', model: stored.model, effort: stored.reasoningEffort, requireCatalog: true,
+      loadCatalog: () => loadCodexServiceTierCatalog({ cliBin: launcher, wrapperCli: stored.wrapperCli, model: stored.model, env: stored.env }),
+    });
+    expect(decision).toMatchObject({ dropped: { effort: 'high', unconfirmed: true } });
+    expect(decision.effort).toBeUndefined();
+  });
+
+  it('still rejects editing wrapperCli when the live catalogue confirms the model and refutes the saved effort', async () => {
+    const launcher = echoCatalog();
+    const oldCommand = `"${launcher}" -c model=gpt-6.1-sol -c model_provider=llmgw`;
+    const newCommand = `"${launcher}" -c model_provider=llmgw`;
+    await setup({
+      wrapperCli: oldCommand, model: 'gemini-4-carbon', reasoningEffort: 'xhigh',
+      env: env(catalog('gemini-4-carbon', ['low', 'medium', 'high'])),
+    });
+    const response = await save({
+      cliId: 'codex', wrapperCli: newCommand, model: 'gemini-4-carbon', reasoningEffort: 'xhigh',
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: 'reasoning_effort_not_supported_by_model' });
+    expect(registry.loadBotConfigs()[0]?.wrapperCli).toBe(oldCommand);
+  });
+
+  it('still rejects changing the saved effort on an existing custom Codex launcher when unconfirmed', async () => {
+    const launcher = echoCatalog();
+    const oldCommand = `"${launcher}" -c model=gpt-6.1-sol`;
+    const newCommand = `"${launcher}" -c model_provider=llmgw`;
+    await setup({ wrapperCli: oldCommand, model: 'gemini-4-carbon', reasoningEffort: 'high', env: env('malformed JSON') });
+    const response = await save({
+      cliId: 'codex', wrapperCli: newCommand, model: 'gemini-4-carbon', reasoningEffort: 'xhigh',
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: 'reasoning_capabilities_unconfirmed' });
+    expect(registry.loadBotConfigs()[0]?.wrapperCli).toBe(oldCommand);
+  });
+
+  it('does not emit the retained-effort warning when the save clears or lacks a reasoning effort', async () => {
+    const launcher = echoCatalog();
+    const command = `"${launcher}" -c model_provider=llmgw`;
+    await setup({ wrapperCli: command, model: 'gemini-4-carbon', env: env('malformed JSON') });
+    const response = await save({ cliId: 'codex', wrapperCli: command, model: 'gemini-4-carbon', reasoningEffort: '' });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, wrapperCli: command, model: 'gemini-4-carbon' });
+    expect(String(body.availabilityWarning ?? '')).not.toContain('思考强度');
+    expect(registry.loadBotConfigs()[0]?.reasoningEffort).toBeUndefined();
+  });
+
+  it('shows an explicit not-saved error for reasoning_capabilities_unconfirmed and clears launcherTouched after saving normalized whitespace', async () => {
+    const launcher = echoCatalog();
+    const command = `"${launcher}" -c model_provider=llmgw`;
+    await setup({ wrapperCli: command, model: 'gemini-4-carbon', reasoningEffort: 'high', env: env(catalog('gemini-4-carbon', ['low', 'medium', 'high'])) });
+    const bot = { ...registry.getBot(appId).config, localLauncherConfigSupported: true, agentSelectionKey: 'codex' } as BotDefaultsRow;
+    let mode: 'reject' | 'save' = 'reject';
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (String(url).includes('/api/cli-options/models')) {
+        return { ok: true, status: 200, json: async () => ({ models: [], source: 'static', capabilityStatus: 'unconfirmed' }) };
+      }
+      if (String(url).includes('/api/cli-options/availability')) {
+        return { ok: true, status: 200, json: async () => ({ status: 'available' }) };
+      }
+      if (String(url).endsWith('/agent')) {
+        if (mode === 'reject') {
+          return { ok: false, status: 400, json: async () => ({ ok: false, error: 'reasoning_capabilities_unconfirmed' }) };
+        }
+        return {
+          ok: true, status: 200,
+          json: async () => ({ ok: true, cliId: 'codex', wrapperCli: command, model: 'gemini-4-carbon', reasoningEffort: 'high', selectionKey: 'codex' }),
+        };
+      }
+      throw new Error(`unexpected fixture request: ${url}`);
+    });
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+          bot, sessionFallback: 'codex',
+          cliState: { options: [{ id: 'codex', label: 'Codex', modelChoices: [] }], ttadkModelDefault: '', ttadkModelSuggestions: [] },
+          patchBot: () => {},
+        }));
+        await Promise.resolve(); await Promise.resolve();
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-input': 'agentLauncherCommand' }).props.onChange({
+          currentTarget: { value: `  ${command}  ` },
+        });
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await Promise.resolve(); await Promise.resolve();
+      });
+      const errorText = String(renderer!.root.findByProps({ 'data-agent-status': '' }).children.join(''));
+      expect(errorText).toMatch(/Not saved|未保存/);
+
+      mode = 'save';
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await Promise.resolve(); await Promise.resolve();
+      });
+      expect(renderer!.root.findByProps({ 'data-input': 'agentLauncherCommand' }).props.value).toBe(command);
+      const capabilityHint = String(renderer!.root.findByProps({ 'data-launcher-capability-status': '' }).children.join(''));
+      expect(capabilityHint).not.toMatch(/Save the launcher command before|先保存本地启动命令/);
+    } finally {
+      if (renderer) act(() => renderer!.unmount());
+    }
+  });
+
+  it('does not let the previous launcher catalogue clear the retained effort after a launcher+model save', async () => {
+    // R2 P1 regression: the old launcher's confirmed catalogue may list the newly
+    // selected model with fewer levels (new-model only ['low']) while the new
+    // launcher's probe is still unconfirmed. After a successful save the client
+    // resets launcherTouched; the stale catalogue must be invalidated in the same
+    // batch so the auto-clear effect cannot wipe the retained 'high' before the
+    // replacement catalogue answers — otherwise a second save persists ''.
+    const oldCommand = '" /tmp/pr4518-stale-old" -c model_provider=oldgw';
+    const newCommand = '" /tmp/pr4518-stale-new" -c model_provider=newgw';
+    const oldCatalog = {
+      models: ['old-model', 'new-model'], source: 'live', capabilityStatus: 'confirmed',
+      reasoningEffortsByModel: { 'old-model': ['low', 'medium', 'high'], 'new-model': ['low'] },
+      modelCapabilities: [{ slug: 'old-model', serviceTiers: [] }, { slug: 'new-model', serviceTiers: [] }],
+    };
+    const newUnconfirmed = { models: [], source: 'static', capabilityStatus: 'unconfirmed' };
+    const agentRequests: Record<string, unknown>[] = [];
+    let modelsCalls = 0;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+      if (u.includes('/api/cli-options/models')) {
+        modelsCalls++;
+        return json(modelsCalls === 1 ? oldCatalog : newUnconfirmed);
+      }
+      if (u.includes('/api/cli-options/availability')) return json({ status: 'available' });
+      if (u.endsWith('/agent')) {
+        agentRequests.push(JSON.parse(String(init?.body ?? '{}')));
+        return json({
+          ok: true, cliId: 'codex', wrapperCli: newCommand, model: 'new-model',
+          reasoningEffort: 'high', selectionKey: 'codex', availabilityWarning: 'warn',
+        });
+      }
+      throw new Error(`unexpected fixture request: ${u}`);
+    });
+    const initialBot = {
+      larkAppId: appId, botName: 'Stale catalog', cliId: 'codex',
+      wrapperCli: oldCommand, model: 'old-model', reasoningEffort: 'high',
+      localLauncherConfigSupported: true, agentSelectionKey: 'codex',
+    } as BotDefaultsRow;
+    function Harness() {
+      const [bot, setBot] = React.useState<BotDefaultsRow>(initialBot);
+      return React.createElement(BotAgentSection, {
+        bot, sessionFallback: 'codex',
+        cliState: { options: [{ id: 'codex', label: 'Codex', modelChoices: [] }], ttadkModelDefault: '', ttadkModelSuggestions: [] },
+        patchBot: (_id: string, patch: Partial<BotDefaultsRow>) => setBot(current => ({ ...current, ...patch })),
+      });
+    }
+    const flush = async (ticks = 16) => {
+      for (let i = 0; i < ticks; i++) {
+        await Promise.resolve();
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+    };
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(Harness));
+        await flush();
+      });
+      const effortValue = () => renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.value as string;
+      expect(effortValue()).toBe('high');
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-input': 'agentLauncherCommand' }).props.onChange({
+          currentTarget: { value: newCommand },
+        });
+        await flush();
+      });
+      await act(async () => {
+        renderer!.root.findAllByProps({ dataInput: 'agentModel' }).pop()!.props.onChange('new-model');
+        await flush();
+      });
+      expect(effortValue()).toBe('high');
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await flush(24);
+      });
+      // The stale old catalogue lists new-model only ['low']; without invalidation
+      // this draft is cleared to '' in the same effect flush as the save reset.
+      expect(effortValue()).toBe('high');
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await flush(24);
+      });
+      expect(agentRequests.map(request => request.reasoningEffort)).toEqual(['high', 'high']);
+    } finally {
+      if (renderer) act(() => renderer!.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('ignores an in-flight previous-launcher catalogue response that lands after a save invalidation', async () => {
+    // R3 P1 regression: clearing detectedModels on save is not enough when the
+    // old catalogue request is still in flight. Its response can resolve in the
+    // window after patchBot but before the passive effect cleanup marks the old
+    // closure stale, write the confirmed old catalogue back and re-arm the clear
+    // effect, wiping the retained effort so a second save persists ''. A
+    // generation ref invalidated synchronously in the save batch must reject the
+    // stale response in both .then and .finally.
+    const oldCommand = '" /tmp/pr4518-r3-stale-old" -c model_provider=oldgw';
+    const newCommand = '" /tmp/pr4518-r3-stale-new" -c model_provider=newgw';
+    const oldCatalogBody = {
+      models: ['old-model', 'new-model'], source: 'live', capabilityStatus: 'confirmed',
+      reasoningEffortsByModel: { 'old-model': ['low', 'medium', 'high'], 'new-model': ['low'] },
+      modelCapabilities: [{ slug: 'old-model', serviceTiers: [] }, { slug: 'new-model', serviceTiers: [] }],
+    };
+    const newUnconfirmedBody = { models: [], source: 'static', capabilityStatus: 'unconfirmed' };
+    const jsonResponse = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+    const microFlush = async (n = 10) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+    const macroFlush = async (n = 12) => {
+      for (let i = 0; i < n; i++) { await Promise.resolve(); await new Promise(resolve => setTimeout(resolve, 0)); }
+    };
+    const agentRequests: Record<string, unknown>[] = [];
+    const modelDeferreds: Array<ReturnType<typeof deferred<unknown>>> = [];
+    let modelsCalls = 0;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/api/cli-options/models')) {
+        modelsCalls++;
+        const pending = deferred<unknown>();
+        modelDeferreds.push(pending);
+        // The probe triggered by the second save settles immediately; the first
+        // (old launcher) and first post-save probes stay controlled below.
+        if (modelsCalls >= 3) pending.resolve(jsonResponse(newUnconfirmedBody));
+        return pending.promise;
+      }
+      if (u.includes('/api/cli-options/availability')) return jsonResponse({ status: 'available' });
+      if (u.endsWith('/agent')) {
+        agentRequests.push(JSON.parse(String(init?.body ?? '{}')));
+        return jsonResponse({
+          ok: true, cliId: 'codex', wrapperCli: newCommand, model: 'new-model',
+          reasoningEffort: 'high', selectionKey: 'codex', availabilityWarning: 'warn',
+        });
+      }
+      throw new Error(`unexpected fixture request: ${u}`);
+    });
+    const initialBot = {
+      larkAppId: appId, botName: 'R3 stale in-flight', cliId: 'codex',
+      wrapperCli: oldCommand, model: 'old-model', reasoningEffort: 'high',
+      localLauncherConfigSupported: true, agentSelectionKey: 'codex',
+    } as BotDefaultsRow;
+    function Harness() {
+      const [bot, setBot] = React.useState<BotDefaultsRow>(initialBot);
+      return React.createElement(BotAgentSection, {
+        bot, sessionFallback: 'codex',
+        cliState: { options: [{ id: 'codex', label: 'Codex', modelChoices: [] }], ttadkModelDefault: '', ttadkModelSuggestions: [] },
+        patchBot: (_id: string, patch: Partial<BotDefaultsRow>) => setBot(current => ({ ...current, ...patch })),
+      });
+    }
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(Harness));
+        await macroFlush();
+      });
+      const effortValue = () => renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' }).props.value as string;
+      expect(effortValue()).toBe('high');
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-input': 'agentLauncherCommand' }).props.onChange({
+          currentTarget: { value: newCommand },
+        });
+        await macroFlush();
+        renderer!.root.findAllByProps({ dataInput: 'agentModel' }).pop()!.props.onChange('new-model');
+        await macroFlush();
+      });
+
+      // First save; release the OLD in-flight catalogue inside the save flush,
+      // in the window where its closure is not yet invalidated by cleanup.
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await microFlush(10);
+        modelDeferreds[0]!.resolve(jsonResponse(oldCatalogBody));
+        await microFlush(10);
+        await macroFlush(20);
+      });
+      expect(effortValue()).toBe('high');
+
+      // Second save must still send the retained effort, not the wiped empty draft.
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await macroFlush(20);
+      });
+      expect(agentRequests.map(request => request.reasoningEffort)).toEqual(['high', 'high']);
+
+      // Let the first post-save replacement probe settle; it must not resurrect
+      // the old catalogue either.
+      modelDeferreds[1]?.resolve(jsonResponse(newUnconfirmedBody));
+      await act(async () => { await macroFlush(10); });
+      expect(effortValue()).toBe('high');
+      expect(modelsCalls).toBeGreaterThanOrEqual(3);
+    } finally {
+      if (renderer) act(() => renderer!.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 });

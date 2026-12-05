@@ -61,6 +61,7 @@ export function isShellUpdateAvailable(shellVersion: string | undefined, latest:
   return compareVersions(latest, shellVersion) > 0;
 }
 
-export function shellAssetName(version: string): string {
-  return `Botmux-${version}-mac-arm64.dmg`;
+export function shellAssetName(version: string, arch: string = process.arch): string | null {
+  if (arch !== 'arm64' && arch !== 'x64') return null;
+  return `Botmux-${version}-mac-${arch}.dmg`;
 }

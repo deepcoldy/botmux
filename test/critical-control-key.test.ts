@@ -77,7 +77,11 @@ describe('worker interrupt action integration', () => {
     const lock = region.indexOf('await runAfterAmbiguousSubmissionWrites');
     const retry = region.indexOf('sendCriticalControlKey(key,', lock);
     expect(region).toContain('sendCriticalControlKey(key,');
-    const notify = region.indexOf("type: 'user_notify'");
+    // PR #4050 added an earlier `user_notify` inside the remote-runner
+    // structured-stop early-return branch; the ordering invariant this guard
+    // protects is the LOCAL TUI interrupt path, so anchor the notification
+    // search after the critical-key send.
+    const notify = region.indexOf("type: 'user_notify'", retry);
     const failedReturn = region.indexOf('scheduleOneShotAfterAction();\n    return;', notify);
     const clearBlocking = region.indexOf('tuiPromptBlocking = false');
     expect(lock).toBeGreaterThanOrEqual(0);

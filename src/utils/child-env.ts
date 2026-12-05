@@ -1,6 +1,7 @@
 // Node built-ins only: this boundary module imports no other repo module.
 import { realpathSync } from 'node:fs';
-import { basename, delimiter as pathDelimiter, dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, delimiter as pathDelimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /**
  * Session-identity markers Claude Code exports into every Bash child it runs
@@ -525,9 +526,124 @@ export function applySessionOwnerEnv(
 /** Delete inherited session-level CLI data-root pointers from `env` in place
  *  (see SESSION_CLI_HOME_ENV_KEYS). Values a session actually needs are
  *  computed and re-set AFTER this scrub (worker isolation pins / adapter
- *  spawnEnv). */
+ *  spawnEnv).
+ *
+ *  ATOMCODE_HOME is an operator-configurable ambient path for non-isolated bots
+ *  (like HERMES_HOME/GROK_HOME), so a legitimate host value is preserved. Only
+ *  botmux-MANAGED isolation roots (`<botmuxHome>/bots/<appId>[/users/<openId>]/
+ *  atomcode`) are deleted here: they are session-scoped state that a fresh
+ *  core/worker boot must not inherit (the per-spawn redirect recomputes them).
+ *  This deletion must NOT key on `BOTMUX === '1'`: worker-pool forks every
+ *  production worker with `BOTMUX=1` as a trusted daemon->worker child, and
+ *  worker.ts runs this scrub at module load — the marker would erase the
+ *  operator's daemon-inherited ATOMCODE_HOME for a non-isolated AtomCode bot and
+ *  make --data-dir fall back to ~/.atomcode (review #6146069210). Pane-origin
+ *  arbitrary values carrying session markers are stripped by
+ *  scrubSessionTurnMarkerEnv at fleet entrypoints, which call that scrub before
+ *  this one (daemon / supervisor / dashboard / topic-indexer boot). */
+/**
+ * Expand a leading `~` the same way `atomcodeDataDir` does (the passed env's
+ * HOME first, then the OS home), so a configured `~/.botmux/...` root compares
+ * equal to the absolute path the adapter actually uses (R5 review finding 1).
+ */
+function expandEnvTilde(p: string, home: string): string {
+  if (p === '~') return home;
+  if (p.startsWith('~/')) return join(home, p.slice(2));
+  return p;
+}
+
+/**
+ * Resolve a path lexically (after tilde expansion) and, when it exists, through
+ * symlinks so a symlinked botmux home (e.g. /home/u -> /data00/home/u) compares
+ * equal.
+ */
+function canonicalEnvPath(p: string, home: string): string {
+  const resolved = resolve(expandEnvTilde(p, home));
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * The authoritative bots root for a process env:
+ * `<dirname(SESSION_DATA_DIR)>/bots`. SESSION_DATA_DIR is `<botmuxHome>/data`
+ * on the fleet and `<botmuxHome>/core-only/<botId>/data` for core-only.
+ * Returns undefined when SESSION_DATA_DIR is absent, so callers never guess a
+ * managed root from a generic directory name.
+ */
+function botsRootFromSessionDataDir(sessionDataDir: string | undefined, home: string): string | undefined {
+  const sd = sessionDataDir?.trim();
+  if (!sd) return undefined;
+  return join(dirname(resolve(expandEnvTilde(sd, home))), 'bots');
+}
+
+/** A single path segment that cannot be a traversal/separator trick. */
+function isSafeRootSegment(segment: string): boolean {
+  return segment.length > 0 && segment !== '.' && segment !== '..' && !/[\\/]/.test(segment);
+}
+
+/**
+ * True only when `value` is EXACTLY one of the two botmux-MANAGED AtomCode
+ * isolation roots under the authoritative bots root derived from
+ * `sessionDataDir`:
+ *   `<botsRoot>/<appId>/atomcode`
+ *   `<botsRoot>/<appId>/users/<openId>/atomcode`
+ * Trailing separators are tolerated (path.relative normalizes them away), but
+ * descendants such as `<appId>/atomcode/custom` are NOT roots and must not be
+ * deleted; paths merely containing a `bots/<segment>/atomcode` segment
+ * elsewhere (e.g. `/opt/bots/personal/atomcode`) are ambient data roots and
+ * must not match (review #6147295874 finding 3; R5 review #6149015641 finding 1).
+ * `home` is the HOME of the env being scrubbed (defaults to the process HOME).
+ */
+export function isManagedBotHomeAtomcodePath(
+  value: string | undefined,
+  sessionDataDir?: string,
+  home?: string,
+): boolean {
+  if (!value) return false;
+  const trimmedValue = value.trim();
+  if (!trimmedValue) return false;
+  const effectiveHome = home?.trim() || process.env.HOME?.trim() || homedir();
+  const botsRoot = botsRootFromSessionDataDir(sessionDataDir, effectiveHome);
+  if (!botsRoot) return false;
+
+  const candidateLexical = resolve(expandEnvTilde(trimmedValue, effectiveHome));
+  const candidates = [candidateLexical];
+  const candidateCanonical = canonicalEnvPath(trimmedValue, effectiveHome);
+  if (candidateCanonical !== candidateLexical) candidates.push(candidateCanonical);
+
+  const rootLexical = resolve(botsRoot);
+  const roots = [rootLexical];
+  const rootCanonical = canonicalEnvPath(botsRoot, effectiveHome);
+  if (rootCanonical !== rootLexical) roots.push(rootCanonical);
+
+  for (const root of roots) {
+    for (const candidate of candidates) {
+      const rel = relative(root, candidate);
+      if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+      const parts = rel.split(sep).filter(Boolean);
+      const exactRoot =
+        (parts.length === 2
+          && parts[1] === 'atomcode'
+          && isSafeRootSegment(parts[0]!))
+        || (parts.length === 4
+          && parts[1] === 'users'
+          && parts[3] === 'atomcode'
+          && isSafeRootSegment(parts[0]!)
+          && isSafeRootSegment(parts[2]!));
+      if (exactRoot) return true;
+    }
+  }
+  return false;
+}
+
 export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
   for (const key of SESSION_CLI_HOME_ENV_KEYS) delete env[key];
+  if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME, env.SESSION_DATA_DIR, env.HOME)) {
+    delete env.ATOMCODE_HOME;
+  }
 }
 
 /**
@@ -635,6 +751,8 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Session owner (standard name; `__OWNER_OPEN_ID` above is the legacy
   // channel). Custom CLI wrappers read it for per-user permission isolation.
   'BOTMUX_OWNER_OPEN_ID',
+  // JSON selection path from the detached, nonce-free sessionTag snapshot.
+  'BOTMUX_SESSION_TAG_PATH',
   'BOTMUX_TURN_ID',
   'BOTMUX_DISPATCH_ATTEMPT',
   // Resolved display footer for sandboxed `botmux send`; avoids reading the
@@ -1092,6 +1210,12 @@ export function scrubTraeGitAttributionEnv(
 export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
   scrubTraeGitAttributionEnv(env);
   scrubCliIdentityEnv(env);
+  // Boot entrypoints call scrubSessionTurnMarkerEnv BEFORE scrubSessionCliHomeEnv;
+  // clear any pane-inherited ATOMCODE_HOME before deleting BOTMUX / BOTMUX_SESSION_ID
+  // so `botmux restart` from inside a bot session cannot poison the fleet.
+  if (env.BOTMUX === '1' || env.BOTMUX_SESSION_ID) {
+    delete env.ATOMCODE_HOME;
+  }
   for (const key of SESSION_TURN_MARKER_ENV_KEYS) delete env[key];
 }
 
@@ -1166,6 +1290,14 @@ export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
   'AGY_CLI_OSC7501_MESSAGES',
 ] as const;
 
+/** AtomCode data-root pointer. Excluded from BOTMUX_INJECTED_ENV_KEYS so
+ *  scrubTmuxServerGlobalEnv() and PANE_ENV_UNSET_CLAUSE never delete a user's
+ *  own tmux-server or rcfile ATOMCODE_HOME export. Stripped from the tmux
+ *  client env so botmux never seeds an isolated per-bot ATOMCODE_HOME into a
+ *  shared server global, and forwarded per pane by buildBotmuxEnvAssignments
+ *  when set on childEnv. */
+export const ATOMCODE_HOME_TRANSPORT_ENV_KEYS = ['ATOMCODE_HOME'] as const;
+
 const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   ...BOTMUX_INJECTED_ENV_KEYS,
   ...REDACTED_CHILD_ENV_KEYS,
@@ -1186,6 +1318,9 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   // Keep botmux's per-pane Antigravity OSC 7501 settings out of a shared tmux
   // server's global env without scrubbing user-owned server or rcfile values.
   ...ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS,
+  // Keep per-bot isolated ATOMCODE_HOME out of a shared tmux server's global
+  // env without scrubbing user-owned server or rcfile values.
+  ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,
 ]);
 
 const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([

@@ -20,7 +20,7 @@
  * path may instead provide `transferOwnerUnionId`; this service resolves that
  * tenant-stable ID into the creator app's open_id before transfer.
  */
-import { createChat, transferChatOwner, getChatOwner, getChatShareLink, addUsersToChatByOpenId, addUsersToChatByUnionId, addBotToChat, addChatManagers } from './groups-store.js';
+import { createChat, transferChatOwner, getChatOwner, getChatShareLink, addUsersToChatByOpenId, addUsersToChatByUnionId, addBotToChat, addChatManagers, getChatBotCount } from './groups-store.js';
 import type { ChatMode } from './groups-store.js';
 import type { GroupAvatarMode } from './group-creation-options.js';
 import { listChatBotMembers, resolveAllowedUsersWithMap, resolveUnionIdFromOpenIdStrict, sendMessage } from '../im/lark/client.js';
@@ -44,6 +44,11 @@ export interface CreateGroupOpts {
   /** Bots expected to join the new chat. Creator is filtered out internally
    *  (Lark rejects self-invite). May be empty (creator-only chat). */
   larkAppIds: string[];
+  /** Bots of other deployments (team / federation roster). Invited by app_id
+   *  like local bots, but this machine cannot act for them, so they skip the
+   *  local-only steps: oncall binding, bot collaboration grants and role
+   *  profile bootstrap. */
+  remoteLarkAppIds?: string[];
   name?: string;
   /** Opt-in decorations; the personal tag requires the invoking user's open_id
    * in this creator app's scope. Failures never discard an existing chat. */
@@ -131,6 +136,11 @@ export interface CreateGroupResult {
    *  pulled in. Absent when no steward applied. Never part of invalidBotIds:
    *  a steward that could not join does not make the group incomplete. */
   stewardJoins?: StewardJoinResult[];
+  /** Set when the post-invite read-back found fewer bots in the chat than the
+   *  invites reported as accepted (creator included). Absent when the counts
+   *  agree or the read-back itself failed. Stewards join later and are not
+   *  counted on either side. */
+  botCountMismatch?: { expected: number; actual: number };
 }
 
 export interface TransferGroupOwnerOpts {
@@ -170,9 +180,10 @@ export async function transferGroupOwner(opts: TransferGroupOwnerOpts): Promise<
 
 export async function createGroupWithBots(opts: CreateGroupOpts): Promise<CreateGroupResult> {
   const creatorLarkAppId = opts.creatorLarkAppId.trim();
-  const normalizedLarkAppIds = Array.from(
-    new Set(opts.larkAppIds.map(id => id.trim()).filter(Boolean)),
-  );
+  const explicitLocalAppIds = new Set(opts.larkAppIds.map(id => id.trim()).filter(Boolean));
+  // local 是调用方的显式选择；重叠的 remote 标记不得把它从本机初始化名单里吞掉。
+  const remoteLarkAppIds = new Set((opts.remoteLarkAppIds ?? []).map(id => id.trim()).filter(id => id && !explicitLocalAppIds.has(id)));
+  const normalizedLarkAppIds = Array.from(new Set([...explicitLocalAppIds, ...remoteLarkAppIds]));
   // Filter creator out of the bot invite list. createChat does this defensively
   // too, but doing it here makes the service contract explicit and keeps
   // invalidBotIds reporting stable across underlying API changes.
@@ -207,6 +218,21 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
   const invalidBots = new Set(r.invalidBotIds);
   const joinedBotIds = Array.from(new Set([creatorLarkAppId, ...normalizedLarkAppIds]))
     .filter(id => !invalidBots.has(id));
+  const joinedLocalBotIds = joinedBotIds.filter(id => !remoteLarkAppIds.has(id));
+
+  // Read back what actually joined: an accepted invite is not proof of
+  // membership (Feishu has answered code 0 with empty invalid lists while the
+  // bot never appeared). Only a definite shortfall is reported; a failed
+  // read-back stays silent rather than inventing a problem.
+  let botCountMismatch: CreateGroupResult['botCountMismatch'];
+  if (otherBots.length > 0) {
+    let actual: number | undefined;
+    try { actual = await getChatBotCount(opts.creatorLarkAppId, r.chatId); } catch { actual = undefined; }
+    if (actual !== undefined && actual < joinedBotIds.length) {
+      botCountMismatch = { expected: joinedBotIds.length, actual };
+      logger.warn(`[create-group] ${r.chatId}: invites accepted for ${joinedBotIds.length} bot(s) but chat has ${actual}`);
+    }
+  }
 
   // Optional decoration must never delay inviting the requested teammates.
   // Avatar runs now (after invites, before owner transfer) so the chat already
@@ -400,7 +426,7 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
   if (bindWorkingDir) {
     // Bind the new chat for every bot that actually joined it. The creator is
     // an implicit member; Lark reports rejected invitees in invalidBotIds.
-    for (const larkAppId of joinedBotIds) {
+    for (const larkAppId of joinedLocalBotIds) {
       try {
         const br = await bindOncall(larkAppId, r.chatId, bindWorkingDir);
         if (br.ok) {
@@ -421,7 +447,7 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
   let collaborationError: string | null = null;
   if (opts.ensureBotCollaboration) {
     try {
-      await opts.ensureBotCollaboration(r.chatId, joinedBotIds);
+      await opts.ensureBotCollaboration(r.chatId, joinedLocalBotIds);
     } catch (e: any) {
       collaborationError = e?.message ?? String(e);
     }
@@ -442,7 +468,7 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
         if (creatorContent) {
           writeRoleFile(creatorLarkAppId, r.chatId, creatorContent);
         }
-        const peerBotIds = joinedBotIds.filter(id => id !== creatorLarkAppId);
+        const peerBotIds = joinedLocalBotIds.filter(id => id !== creatorLarkAppId);
         if (peerBotIds.length > 0) {
           const members = await listChatBotMembers(creatorLarkAppId, r.chatId);
           const byAppId = new Map(members.map(m => [m.larkAppId, m]));
@@ -537,5 +563,6 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
     ...(opts.ensureBotCollaboration ? { collaborationError } : {}),
     ...(customization ? { customization } : {}),
     ...(stewardJoins.length ? { stewardJoins } : {}),
+    ...(botCountMismatch ? { botCountMismatch } : {}),
   };
 }

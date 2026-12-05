@@ -81,6 +81,7 @@ function stubFetch(wecomConfig?: Record<string, unknown>): void {
     else if (/\/api\/wecom\/connections\/[^/]+\/config$/.test(url)) body = wecomConfig;
     else if (url.includes('/command-triggers')) body = { enabled: false, commands: [], scope: 'all', chats: [], excludedChats: [], prompt: '' };
     else if (url.includes('/codex-profiles')) body = { status: 'empty', candidates: [] };
+    else if (url.includes('/oncall-self-improvement')) body = { candidates: [], proposals: [] };
     return { ok: true, status: 200, json: async () => body };
   }));
 }
@@ -116,8 +117,8 @@ async function renderCard(element: React.ReactElement, wecomConfig?: Record<stri
 
 function larkCard(bot: Record<string, unknown>): React.ReactElement {
   return React.createElement(BotDefaultsCard, {
-    bot: { larkAppId: 'cli_fixture', botName: 'Fixture', online: true, ...bot } as any,
-    bots: [], cliState, patchBot: () => {}, brandEnabled: true, activeTab: 'common', onTabChange: () => {},
+    bot: { larkAppId: 'cli_fixture', botName: 'Fixture', online: true, receivedReactionEmoji: null, doneReactionEmoji: null, ...bot } as any,
+    bots: [], cliState, patchBot: () => {}, saveReactionEmojis: async () => true, brandEnabled: true, activeTab: 'common', onTabChange: () => {},
     onLocate: () => {}, filterQuery: '', onFilterQuery: () => {}, modifiedOnly: false,
     onModifiedOnly: () => {}, onClearFilter: () => {},
   });
@@ -140,7 +141,7 @@ const wecomConfig = (cli: string, botConfig: Record<string, unknown>, backend = 
 type Platform = 'lark' | 'wecom';
 type Deployment = { name: string; provider: Platform; publish(): void; cards(): Promise<Record<Platform, ReactTestInstance[]>> };
 const larkCards = async (): Promise<ReactTestInstance[]> => [
-  await renderCard(larkCard({ cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall', replyCardMode: 'legacy', usageSupported: true })),
+  await renderCard(larkCard({ cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall', defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true })),
   await renderCard(larkCard({ cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true })),
   await renderCard(larkCard({ cliId: 'codex-app', agentSelectionKey: 'codex-app' })),
 ];
@@ -564,5 +565,36 @@ describe('WeCom-specific entries by deployment', () => {
     // 卡片确实渲染出来了（运行状态格总在），只是没有专属格子。
     expect(root.findAll(node => node.type === 'section' && node.props['data-runtime-status'] !== undefined)).toHaveLength(1);
     expect(nativeElements(root)).toEqual([]);
+  });
+});
+
+describe('substitute routing audit panel apiOnly gate', () => {
+  afterEach(async () => {
+    await unmountRendered();
+    publishProviderRoster('lark', 1);
+    publishProviderRoster('wecom', 0);
+  });
+
+  const panelTitleNodes = (root: ReactTestInstance): string[] => root
+    .findAll(node => typeof node.type === 'string' && node.type === 'span'
+      && String(node.props.className ?? '').split(/\s+/).includes('bd-section-title'))
+    .map(node => textOf(node).trim())
+    .filter(text => text === t('substituteRoutes.title'));
+
+  it('keeps the ⌘K section tile but does not render the Lark-message panel for apiOnly bots', async () => {
+    publishProviderRoster('lark', 1);
+    const root = await renderCard(larkCard({ apiOnly: true }));
+    // The palette landing anchor (section id) stays mounted for the index contract.
+    const tile = root.findAll(node => typeof node.type === 'string'
+      && node.props.id === 'bd-section-substitute-routes');
+    expect(tile).toHaveLength(1);
+    // The panel depends on the bot's Lark credentials and is excluded for apiOnly.
+    expect(panelTitleNodes(root)).toEqual([]);
+  });
+
+  it('renders the audit panel title for a normal Lark bot', async () => {
+    publishProviderRoster('lark', 1);
+    const root = await renderCard(larkCard());
+    expect(panelTitleNodes(root).length).toBeGreaterThan(0);
   });
 });

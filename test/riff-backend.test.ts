@@ -15,6 +15,9 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 
 import { RiffBackend, parseRiffRepoName, deriveRiffRepoFromWorkingDir, deriveRiffReposFromDirs, queryRiffThreadTasks, cancelRiffTaskById } from '../src/adapters/backend/riff-backend.js';
+import { setPromptOverrideResolver } from '../src/i18n/index.js';
+import { registerPromptOverrideResolver } from '../src/skills/effective-builtins.js';
+import { seedFeishuEmphasisOverride } from './helpers/prompt-override-store.js';
 
 const BASE = 'https://riff-boe.example.com';
 
@@ -57,6 +60,8 @@ describe('RiffBackend', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    setPromptOverrideResolver(undefined);
   });
 
   function makeBackend(config: Record<string, unknown> = {}): RiffBackend {
@@ -1901,9 +1906,39 @@ describe('RiffBackend', () => {
       expect(system).toContain('&lt;message_id&gt;');
       expect(system).toContain('&lt;open_id&gt;');
       expect(system).toContain('&lt;sender&gt;');
+      expect(system).toContain("botmux send 'your message'");
+      expect(system).not.toContain('botmux send "your message"');
+      expect(system).toContain('backticks');
+      expect(system).toContain('botmux send "..."');
+      expect(system).toContain('apostrophe');
+      expect(system).toContain('unmatched quote');
+      expect(system).toContain('ONLY when the body contains no single quote');
       expect(system).toContain("botmux send <<'EOF'");
       expect(system).not.toContain("botmux send &lt;&lt;'EOF'");
       expect(systemProse.match(/<[^<>\r\n]+>/g) ?? []).toEqual([]);
+    });
+
+    it('resolves a Feishu emphasis override at prompt-build time, after module import', async () => {
+      const dataDir = mkdtempSync(join(tmpdir(), 'riff-prompt-override-'));
+      const custom = 'CUSTOM_RIFF_FEISHU_EMPHASIS';
+      seedFeishuEmphasisOverride(dataDir, 'en', custom);
+      vi.stubEnv('SESSION_DATA_DIR', dataDir);
+      registerPromptOverrideResolver();
+      const be = makeBackend({ injectStatusLines: false });
+      try {
+        be.spawn('', [], {} as any);
+        be.write('hi');
+        await flush();
+        resolvers.shift()!(taskResponse('task-1'));
+        await flush();
+        const exec = calls.find(c => c.url.includes('/api/task-execute'))!;
+        const prompt = String(JSON.parse(String(exec.init?.body)).config.userPrompt);
+        expect(prompt).toContain(custom);
+        expect(prompt).not.toContain('Prefer plain text for short progress updates');
+      } finally {
+        be.kill();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
     });
 
     it('payload prompt forbids mention-back and keeps mandatory routing under a custom systemPrompt', async () => {

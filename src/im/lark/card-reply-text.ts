@@ -28,6 +28,7 @@
 import { extractCardContent, isPlaceholderOnlyText } from './message-parser.js';
 import { NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
+import { isTaskProgressElementId } from './task-progress-element-id.js';
 
 const MAX_CARD_DEPTH = 32;
 const MAX_CARD_NODES = 5_000;
@@ -776,6 +777,7 @@ function collectElementSegments(el: unknown, segments: PreparedSegment[], depth 
 
   if (el.element_id === NEXT_STEP_ELEMENT_ID && (tag === 'column_set' || tag === 'form')) return;
   if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return;
+  if (isTaskProgressElementId(el.element_id)) return;
 
   if (tag === 'markdown') {
     const rendered = renderLeafElement(stripChildContainers(el));

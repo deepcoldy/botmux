@@ -516,7 +516,11 @@ export function buildSeatbeltProfile(
 // across credential-only and scratch panes. A persistent pane launched before
 // this version must cold-spawn once so it cannot retain unmasked read/write
 // access to other bots' and sessions' structured turns.
-export const ISOLATION_PANE_MARKER_VERSION = 21;
+// 22 enables read isolation for AtomCode (redirecting ATOMCODE_HOME/--data-dir
+// into BOT_HOME/atomcode and dropping host ~/.atomcode from authPaths). A
+// persistent sandboxed AtomCode pane launched before v22 mounted host
+// ~/.atomcode read-write and must cold-spawn once under the isolated contract.
+export const ISOLATION_PANE_MARKER_VERSION = 22;
 
 export type IsolationCapability = 'credential' | 'read' | 'write';
 
