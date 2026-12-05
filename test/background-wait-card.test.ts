@@ -222,6 +222,59 @@ describe('More Actions on a live streaming card', () => {
     await click(pin);
     expect(mocks.patch).not.toHaveBeenCalled();
   });
+
+  it('omits the pin button when a refresh rebuilds a clicked historical card but keeps it on the live card', async () => {
+    // Kimi R2 P2 shape: the click context is an old message id while the button
+    // value carries the current nonce. The card returned/migrated to om_old must
+    // not render a pin control whose callback the pin branch rejects on the
+    // message-identity guard. The value carries the same actionBase identity a
+    // real refresh button has (the handler resolves ds via value.session_id).
+    const refreshValue: Record<string, string> = {
+      action: 'refresh_screenshot',
+      root_id: 'om_root',
+      session_id: ds.session.sessionId,
+      cli_id: 'claude-code',
+      stream_card_version: '1',
+      card_nonce: 'nonce',
+    };
+
+    // Positive control: the same refresh on the current live card keeps the
+    // pin entry (unpinned → desired open, panel collapsed by default).
+    const liveRefresh = await click(refreshValue, owner, 'om_card');
+    const livePanel = morePanel(JSON.stringify(liveRefresh));
+    expect(pinValue(livePanel)?.desired).toBe('open');
+    expect(livePanel.expanded).toBe(false);
+
+    // Negative: historical message rebuild drops the pin button entirely and
+    // keeps the panel collapsed.
+    const oldRefresh = await click(refreshValue, owner, 'om_old');
+    const oldPanel = morePanel(JSON.stringify(oldRefresh));
+    expect(pinValue(oldPanel)).toBeUndefined();
+    expect(oldPanel.expanded).toBe(false);
+
+    // A forged pin click replayed onto the old message is still rejected and
+    // never persists the shared state.
+    const livePin = pinValue(morePanel(buildStreamingCardJson(ds)))!;
+    const forged = await click(livePin, owner, 'om_old');
+    expect(forged?.toast?.type).toBe('warning');
+    expect(sessionStore.getSessionFresh(ds.session.sessionId)?.streamMoreActionsPinned).not.toBe(true);
+
+    // Once pinned, the boundary is unchanged: the old-card rebuild stays
+    // collapsed with no unpin entry; the live-card rebuild shows the unpin
+    // entry and expanded state.
+    await click(livePin);
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+
+    const oldPinned = await click(refreshValue, owner, 'om_old');
+    const oldPinnedPanel = morePanel(JSON.stringify(oldPinned));
+    expect(pinValue(oldPinnedPanel)).toBeUndefined();
+    expect(oldPinnedPanel.expanded).toBe(false);
+
+    const livePinned = await click(refreshValue, owner, 'om_card');
+    const livePinnedPanel = morePanel(JSON.stringify(livePinned));
+    expect(pinValue(livePinnedPanel)?.desired).toBe('closed');
+    expect(livePinnedPanel.expanded).toBe(true);
+  });
 });
 
 function patchedWaitingContent(): string | undefined {

@@ -1740,6 +1740,26 @@ function substituteToggleRejection(content: string, ctx: SubstituteToggleNoticeC
   };
 }
 
+/**
+ * Builder argument for the shared More-Actions pin control on a card rebuilt
+ * by a click handler. The pin callback only succeeds on the message that is
+ * the session's current live streaming card — the `pin_more_actions` branch
+ * re-proves `cardMessageId === ds.streamCardId` and the card nonce. A rebuild
+ * returned as the callback card (or written via updateMessage) for a clicked
+ * historical message therefore must pass `undefined`: `buildStreamingCard`
+ * then omits the pin button and keeps the panel collapsed, so the migrated old
+ * card never shows a pin button whose clicks can only be rejected. Returns the
+ * persisted boolean for the live card, `undefined` for a historical/unknown
+ * clicked message (fail-closed).
+ */
+export function clickedCardMoreActionsPinned(
+  ds: DaemonSession | undefined,
+  cardMessageId: string | undefined,
+): boolean | undefined {
+  if (!ds || !cardMessageId || cardMessageId !== ds.streamCardId) return undefined;
+  return ds.session.streamMoreActionsPinned === true;
+}
+
 export async function handleCardAction(input: unknown, deps: CardHandlerDeps, larkAppId?: string): Promise<any> {
   const data = normalizeCardActionData(input);
   logCardActionDiagnostics('handler', input, data);
@@ -4843,7 +4863,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
-          ds.session.streamMoreActionsPinned === true,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         scheduleCardPatch(ds, cardJson);
       }
@@ -5625,7 +5645,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
-          isFrozenClick ? undefined : ds.session.streamMoreActionsPinned === true,
+          // Historical/frozen clicked messages are repainted in place but are
+          // not ds.streamCardId: omit the pin control (the helper also covers
+          // the nonce-mismatch frozen case via the message identity check).
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         return { cardJson, unavailable };
       };
@@ -5900,7 +5923,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
-          ds.session.streamMoreActionsPinned === true,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         if (cardMessageId && cardMessageId !== ds.streamCardId) {
           updateMessage(ds.larkAppId, cardMessageId, cardJson).catch(err =>
@@ -6018,7 +6041,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
-          ds.session.streamMoreActionsPinned === true,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         return {
           toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) },
@@ -6453,7 +6476,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           codexAppStopCardTarget(ds),
           resolveStreamingCardFoldedLayout(getBot(ds.larkAppId).config),
           undefined,
-          ds.session.streamMoreActionsPinned === true,
+          clickedCardMoreActionsPinned(ds, cardMessageId),
         );
         try { return JSON.parse(cardJson); } catch { /* fall through */ }
       }
