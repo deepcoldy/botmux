@@ -5,6 +5,7 @@ import {
   STRUCTURED_TASK_START_CORROBORATION_GRACE_MS,
   STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS,
   STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS,
+  preStartAttributionLeaseRemainingMs,
   selectStaleRestoredJournalTurns,
 } from '../src/services/codex-bridge-queue.js';
 import { buildBridgeSendMarkerContent, shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
@@ -2284,5 +2285,43 @@ describe('selectStaleRestoredJournalTurns — cold-resume stale-turn retirement'
     ['new-generation mark without journal provenance', { started: true, restoredFromJournal: undefined }, 'retained'],
   ] as const)('keeps a %s', (_label, overrides) => {
     expect(selectStaleRestoredJournalTurns([turn(overrides)])).toEqual([]);
+  });
+});
+
+describe('preStartAttributionLeaseRemainingMs', () => {
+  const pending = { turnId: 't', started: false } as any;
+  const now = 10_000;
+
+  it('returns the remaining confirmed-submit attribution window', () => {
+    const turn = { ...pending, submitConfirmedAtMs: now - 3_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_SUBMIT_START_GRACE_MS - 3_000);
+  });
+
+  it('returns the remaining unconfirmed attribution window', () => {
+    const turn = { ...pending, unconfirmedAttributionStartedAtMs: now - 1_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS - 1_000);
+  });
+
+  it('returns undefined after the lease expired', () => {
+    const turn = { ...pending, unconfirmedAttributionStartedAtMs: now - STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS - 1_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now)).toBeUndefined();
+  });
+
+  it('takes the later of the verification and attribution windows', () => {
+    const turn = {
+      ...pending,
+      submitVerificationStartedAtMs: now - 1_000,
+      submitConfirmedAtMs: now,
+    };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS - 1_000);
+  });
+
+  it('does not report a lease for started, terminal or passed turns', () => {
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, started: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, finalText: 'done', submitConfirmedAtMs: now }, now)).toBeUndefined();
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, passedBySuccessor: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
   });
 });

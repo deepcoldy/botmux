@@ -439,6 +439,7 @@ vi.mock('../src/services/vc-meeting-runtime-store.js', () => ({
   }),
 }));
 
+import { protectedResultEgressPolicy, requiresResultIsolation } from '../src/core/plugins/mcp/result-egress-policy.js';
 import { getBot, registerBot } from '../src/bot-registry.js';
 import * as cliRegistry from '../src/adapters/cli/registry.js';
 import { config } from '../src/config.js';
@@ -3233,6 +3234,8 @@ describe('VC meeting daemon session lifecycle', () => {
       name: 'Meeting Bot',
       cliId: 'claude-code',
       sandbox: true,
+      protectedResults: true,
+      protectedResultTools: { 'report-plugin': ['report'] },
       backendType: 'pty',
       workingDir: process.cwd(),
       vcMeetingAgent: {
@@ -3298,6 +3301,8 @@ describe('VC meeting daemon session lifecycle', () => {
       rootMessageId: 'oc_listener_1',
       scope: 'chat',
       sandbox: true,
+      protectedResults: true,
+      protectedResultTools: { 'report-plugin': ['report'] },
       backendType: 'pty',
       vcMeetingReceiver: {
         listenerAppId: APP_ID,
@@ -3306,6 +3311,11 @@ describe('VC meeting daemon session lifecycle', () => {
         memberEpoch: member!.memberEpoch,
       },
     });
+    getBot(APP_ID).config.protectedResultTools!['report-plugin']!.push('later_live_tool');
+    expect(receiver?.protectedResultTools).toEqual({ 'report-plugin': ['report'] });
+    const receiverPolicy = protectedResultEgressPolicy(true, receiver?.protectedResultTools)!;
+    expect(requiresResultIsolation(receiverPolicy, 'report-plugin', 'report')).toBe(true);
+    expect(requiresResultIsolation(receiverPolicy, 'report-plugin', 'later_live_tool')).toBe(false);
     // Plan B: the meeting agent is an ordinary chat-scope session, so its
     // active-map slot IS the normal (chatId, appId) key. Plain IM to this chat
     // and meeting transcripts therefore fold into the SAME session.

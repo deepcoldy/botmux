@@ -171,16 +171,36 @@ describe('buildNewTopicPrompt', () => {
     expect(prompt).not.toContain('botmux send');
   });
 
-  it('should include heredoc guidance for non-Claude CLIs', () => {
-    const prompt = buildNewTopicPrompt('hello', SESSION_ID, 'codex');
-    expect(prompt).toContain("botmux send <<'EOF'");
-    expect(prompt).not.toContain("botmux send &lt;&lt;'EOF'");
-    expect(prompt).toContain('第一行');
-    expect(prompt).toContain('第二行');
-    expect(prompt).toContain('botmux send "第一行\\n第二行"');
-    expect(prompt).toContain('字面量');
-    expect(prompt).toContain('JSON.stringify');
-    expect(prompt).toContain('--content-file');
+  it('should include heredoc and shell-quoting guidance for non-Claude CLIs', () => {
+    for (const cliId of ['codex', 'antigravity'] as const) {
+      const prompt = buildNewTopicPrompt('hello', SESSION_ID, cliId);
+      expect(prompt).toContain("botmux send '消息内容'");
+      expect(prompt).not.toContain('botmux send "消息内容"');
+      expect(prompt).toContain("botmux send <<'EOF'");
+      expect(prompt).not.toContain("botmux send &lt;&lt;'EOF'");
+      expect(prompt).toContain('第一行');
+      expect(prompt).toContain('第二行');
+      expect(prompt).toContain('反引号');
+      expect(prompt).toContain('botmux send "..."');
+      expect(prompt).toContain('botmux send "第一行\\n第二行"');
+      expect(prompt).toContain('字面量');
+      expect(prompt).toContain('JSON.stringify');
+      expect(prompt).toContain('--content-file');
+    }
+
+    const traexZh = buildNewTopicPrompt(
+      'hello', SESSION_ID, 'traex', undefined, undefined, undefined, undefined, undefined, undefined, 'zh', undefined,
+      { traexRpcContextEnabled: true },
+    );
+    expect(traexZh).toContain('反引号/`$`');
+    expect(traexZh).toContain('禁止把反引号/`$` 放进双引号参数');
+
+    const traexEn = buildNewTopicPrompt(
+      'hello', SESSION_ID, 'traex', undefined, undefined, undefined, undefined, undefined, undefined, 'en', undefined,
+      { traexRpcContextEnabled: true },
+    );
+    expect(traexEn).toContain('backticks/`$`');
+    expect(traexEn).toContain('never put backticks/`$` inside double quotes');
   });
 
   it('tells non-injecting CLIs to silently obey hidden launch context and answer only user_message', () => {
@@ -276,7 +296,7 @@ describe('buildNewTopicPrompt', () => {
       process.env.BOTMUX_COORDINATION_MODE = 'primary';
       const output = opening();
       expect(output).not.toContain('botmux send --attention');
-      expect(output).toContain('botmux send "消息内容"');
+      expect(output).toContain("botmux send '消息内容'");
     });
 
     it('drops it for a Remote Runner backend even when the CLI id is different', () => {
@@ -286,7 +306,7 @@ describe('buildNewTopicPrompt', () => {
     it('drops it for a document-comment sink', () => {
       const output = opening({ chatId: 'doc:file-token' });
       expect(output).not.toContain('botmux send --attention');
-      expect(output).toContain('botmux send "消息内容"');
+      expect(output).toContain("botmux send '消息内容'");
     });
 
     it('drops it for a stamped VC receiver session', () => {
@@ -1764,7 +1784,7 @@ describe('replyDelivery=transcript envelope', () => {
     // 这些不是反进度劝说，而是缺少 skill catalog 时必须自足的协议规则。
     for (const token of [
       'botmux send', 'botmux skill show botmux-send', '--images', '--files', '--videos',
-      'heredoc', '--content-file', '--mention-back', '--no-mention', '--response-kind final',
+      'heredoc', '反引号/`$`', '--content-file', '--mention-back', '--no-mention', '--response-kind final',
       'BOTMUX_NOTHING_TO_SEND', '最后一次工具调用之后',
     ]) expect(hermes).toContain(token);
 

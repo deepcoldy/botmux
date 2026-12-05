@@ -35,11 +35,17 @@ export interface HistoryCardHeader {
   textTags?: Array<{ text: string; color?: string }>;
 }
 
+export interface HistoryLocalizedCardText {
+  title?: string;
+  blocks: Array<{ kind: 'plain' | 'markdown'; text: string }>;
+}
+
 export interface HistoryCardData {
   schema: '2.0' | '1.0' | 'simplified';
   header?: HistoryCardHeader;
   elements: Record<string, unknown>[];
   source?: 'cache' | 'live' | 'merged';
+  localizedText?: { default: HistoryLocalizedCardText; en?: HistoryLocalizedCardText };
   fallbackText?: string;
 }
 
@@ -62,8 +68,11 @@ export type HistoryMessagePart =
   | { type: 'quote'; parentId: string }
   | { type: 'card'; card?: HistoryCardData; fallbackText?: string }
   | { type: 'merge_forward'; messageId: string; title?: string }
+  | { type: 'vote'; topic: string; options: string[] }
   | { type: 'share_chat'; chatId?: string; name?: string }
   | { type: 'share_user'; userId?: string; name?: string }
+  | { type: 'calendar'; summary: string; startMs?: number; endMs?: number }
+  | { type: 'task'; summary: string; dueMs?: number }
   | { type: 'system'; text: string }
   | { type: 'unsupported'; msgType: string; text: string };
 
@@ -95,6 +104,7 @@ export interface HistoryState {
   sessionId: string;
   loading: boolean;
   loadingMore?: boolean;
+  loadMoreFailed?: boolean;
   messages: HistoryMessageItem[];
   ownerOpenId?: string;
   scope?: 'chat' | 'thread';

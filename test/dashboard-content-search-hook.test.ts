@@ -4,8 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useClosedHistorySearch } from '../src/dashboard/web/closed-history-search.js';
 
 type Searches = NonNullable<Parameters<typeof useClosedHistorySearch>[1]>;
-function Probe(props: { query: string; searches: Searches }) {
-  useClosedHistorySearch(props.query, props.searches);
+function Probe(props: { query: string; searches: Searches; owner?: string | null }) {
+  useClosedHistorySearch(props.query, props.searches, props.owner);
   return null;
 }
 let renderer: TestRenderer.ReactTestRenderer | undefined;
@@ -40,5 +40,16 @@ describe('shared metadata and content search debounce', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     expect(searches.searchContent).toHaveBeenCalledExactlyOnceWith('needle','default');
     expect(searches.searchClosedSessions).toHaveBeenCalledExactlyOnceWith('needle');
+  });
+
+  it('can fetch archive metadata without requesting a search of message content', async () => {
+    const searches = {
+      searchClosedSessions: vi.fn<(query: string) => Promise<void>>().mockResolvedValue(undefined),
+      searchContent: vi.fn<(query: string) => Promise<void>>().mockResolvedValue(undefined),
+    };
+    act(() => { renderer = TestRenderer.create(createElement(Probe, { query: 'old title', searches, owner: null })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(searches.searchClosedSessions).toHaveBeenCalledExactlyOnceWith('old title');
+    expect(searches.searchContent).not.toHaveBeenCalled();
   });
 });

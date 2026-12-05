@@ -15,6 +15,14 @@ function setup(extra: Record<string, any> = {}) {
   return { resolver, request, calls, changeLogin: () => current = 'login2' };
 }
 describe('host identity leases', () => {
+  it.each(['machine', 'actor', 'platform'] as const)('retains the officially verified username for %s API headers', async kind => {
+    const s = setup({ platform: { bindingKey: () => 'binding', resolve: async () => ({
+      jwt: jwt(), expiresAt: Date.now() + 60_000, bindingKey: 'binding', unionId: 'on_person',
+    }) } });
+    if (kind === 'platform') s.request.actor.source = 'platform';
+    const lease = await s.resolver[kind === 'machine' ? 'machine' : 'actor'](s.request);
+    expect(lease).toMatchObject({ accountUsername: 'person', kind: kind === 'machine' ? 'machine' : 'actor' });
+  });
   it('checks official userinfo before lending the actor token', async () => {
     const s = setup({ provider: { observe: async () => ({ authenticated: true, loginFingerprint: 'login' }), mint: async () => jwt(),
       userinfo: async () => ({ username: 'different', email: 'other@example.test' }) } });

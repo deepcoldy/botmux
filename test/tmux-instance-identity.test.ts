@@ -173,3 +173,40 @@ describe.skipIf(process.platform !== 'linux')('teardown probe on the default ser
     expect(TmuxBackend.probeSessionForTeardown(NAME)).toBe('unknown');
   });
 });
+
+describe('exact native relay socket after suspend', () => {
+  function linuxProbe(): ReturnType<typeof TmuxBackend.probeSessionAtSocket> {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+    try { return TmuxBackend.probeSessionAtSocket(NAME, SOCKET); }
+    finally { Object.defineProperty(process, 'platform', platform); }
+  }
+
+  const refused = (socket = SOCKET) => error({ status: 1, signal: null, stderr: `no server running on ${socket}` });
+  const staleSocket = (ino: bigint) => ({ isSocket: () => true, dev: 7n, ino }) as ReturnType<typeof lstatSync>;
+
+  it('confirms absence after the last session exited and left its socket behind', () => {
+    exec.mockImplementation(() => { throw refused(); });
+    lstat.mockReturnValue(staleSocket(23n));
+    read.mockReturnValue(HEADER + row(`${SOCKET}-other`));
+    expect(linuxProbe()).toBe('missing');
+    expect(exec).toHaveBeenCalledWith('tmux', ['-u', '-S', SOCKET, 'has-session', '-t', `=${NAME}`], expect.any(Object));
+  });
+
+  it('also confirms absence when the last server already removed its socket', () => {
+    exec.mockImplementation(() => { throw refused(); });
+    expect(linuxProbe()).toBe('missing');
+  });
+
+  it.each(['still bound', 'unlinked but still bound', 'socket replaced', 'wrong route', 'unreadable census'])(
+    'keeps a refusal inconclusive when the exact socket is %s', state => {
+      exec.mockImplementation(() => { throw refused(state === 'wrong route' ? `${SOCKET}-other` : SOCKET); });
+      lstat.mockReturnValue(staleSocket(23n));
+      if (state === 'still bound' || state === 'unlinked but still bound') read.mockReturnValue(HEADER + row(SOCKET));
+      if (state === 'unlinked but still bound') lstat.mockImplementation(missingPath);
+      if (state === 'socket replaced') lstat.mockReturnValueOnce(staleSocket(23n)).mockReturnValueOnce(staleSocket(24n));
+      if (state === 'unreadable census') read.mockImplementation(() => { throw error({ code: 'EACCES' }); });
+      expect(linuxProbe()).toBe('unknown');
+    },
+  );
+});

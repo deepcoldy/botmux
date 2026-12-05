@@ -9,8 +9,9 @@
  *      attempt's frozen `nodeCard` uuid;
  *   3. leave a pending marker, then reply the HANDOFF CARD into its topic with
  *      the frozen `handoff` uuid (Lark de-duplicates both uuids, so a re-send
- *      after an unknown failure never delivers twice); its footer mentions the
- *      target bot, which is what reaches the target's daemon;
+ *      after an unknown failure never delivers twice); its body carries the
+ *      target bot's wake `<at>` (the signed footer stays human-only), which is
+ *      what reaches the target's daemon;
  *   4. publish the host-signed binding keyed by the handoff message id, then
  *      patch the card so it shows that id in the `botmux report` commands.
  *

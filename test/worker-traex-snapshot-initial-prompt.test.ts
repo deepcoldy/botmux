@@ -11,7 +11,6 @@ import { decideDurableArgvReattachSubmission, decideFlushSubmissionRejectionSett
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 import { attentionSendSupported } from '../src/core/attention-send-capability.js';
-import { shouldSkipAtomcodeScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import {
   inputForcesSerialTurn,
   resolveInitialPromptDelivery,
@@ -29,6 +28,7 @@ import {
   shouldRunStartupCommandsOnSpawn,
 } from '../src/core/startup-commands.js';
 import { spawnHasStartupWork } from '../src/core/initial-native-rename.js';
+import { shouldSkipAtomcodeScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
 import type { CodexAppTurnInput } from '../src/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
@@ -423,6 +423,7 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     isCodexFamilyCliId: () => false,
     isMessageListenerTaskAnchor: () => false,
     capabilityOn: () => false,
+    shouldSkipAtomcodeScratchResumeProbe,
     nativeSubagentRuntimeHookCommand: () => undefined,
     FROZEN_NETWORK_POLICY_HINT: '',
     resolvePluginGenerationBot: () => ({ larkAppId: 'app-traex' }),
@@ -1268,6 +1269,7 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     h.scope.lastInitConfig.cliSessionId = 'native-already-accepted';
     h.scope.workerSessionEventScope = {
       canSubmit: () => false,
+      currentBinding: () => undefined,
       inspectSubmissionGate: () => ({
         canSubmit: false, reason: 'persisted_non_queued', phase: 'accepted',
       }),
@@ -1302,6 +1304,7 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     const published = captureRuntimeFingerprintPublications(h);
     h.scope.workerSessionEventScope = {
       canSubmit: () => false,
+      currentBinding: () => undefined,
       inspectSubmissionGate: () => ({
         canSubmit: false, reason: 'persisted_non_queued', phase: 'submitting',
       }),
@@ -1387,6 +1390,7 @@ describe('previousSkillCatalogFingerprint / deliveredPluginSkillCatalogFingerpri
     h.scope.inputDeliveryObservedCliSessionId = 'native-current-before-activation';
     h.scope.workerSessionEventScope = {
       canSubmit: () => false,
+      currentBinding: () => undefined,
       inspectSubmissionGate: () => ({
         canSubmit: false, reason: 'persisted_non_queued', phase: 'submitting',
       }),

@@ -62,6 +62,8 @@ export interface ResolvedDashboardSettingsView {
   worktreeRoot: string;
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard: boolean;
+  taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
   chatBotDiscovery: boolean;
@@ -306,6 +308,8 @@ export type ApplySettingsWriteError =
   | 'invalid_worktreeRoot'
   | 'invalid_publicReadOnly'
   | 'invalid_openTerminalInFeishu'
+  | 'invalid_taskProgressInCard'
+  | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
   | 'invalid_localCliOpenMode'
   | 'invalid_chatBotDiscovery'
@@ -550,6 +554,21 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_openTerminalInFeishu' };
     }
     patch.openTerminalInFeishu = obj.openTerminalInFeishu;
+  }
+  if ('taskProgressInCard' in obj) {
+    if (typeof obj.taskProgressInCard !== 'boolean') {
+      return { ok: false, error: 'invalid_taskProgressInCard' };
+    }
+    patch.taskProgressInCard = obj.taskProgressInCard;
+  }
+  if ('taskProgressMinSteps' in obj) {
+    if (typeof obj.taskProgressMinSteps !== 'number'
+      || !Number.isInteger(obj.taskProgressMinSteps)
+      || obj.taskProgressMinSteps < 2
+      || obj.taskProgressMinSteps > 10) {
+      return { ok: false, error: 'invalid_taskProgressMinSteps' };
+    }
+    patch.taskProgressMinSteps = obj.taskProgressMinSteps;
   }
   if ('enableLocalCliOpen' in obj) {
     if (typeof obj.enableLocalCliOpen !== 'boolean') {

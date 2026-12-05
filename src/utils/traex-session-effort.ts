@@ -1,5 +1,4 @@
-import { traexRestoredComposerReady, traexViewportFooterBusy } from '../adapters/cli/traex-footer.js';
-import { stripAnsiScreenText } from './idle-detector.js';
+import { traexReadyComposerModelCell, traexViewportFooterBusy } from '../adapters/cli/traex-footer.js';
 import { sameModelIdentity } from './codex-effort-menu.js';
 import { reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
 
@@ -11,19 +10,8 @@ export interface TraexTopicEffortRestart {
 
 /** Native 0.213 footer. A MAX suffix belongs to the model, never its slug. */
 export function readTraexEffortComposer(screen: string): { model: string; effort?: string; variant: 'standard' | 'max' } | undefined {
-  const lines = stripAnsiScreenText(screen).split(/\r?\n/);
-  // Native 0.213 with no permission badge has only the shortcut hint. Keep this
-  // local to settings checks; do not widen the shared startup readiness gate.
-  const readyLines = [...lines];
-  let last = readyLines.length - 1;
-  while (last >= 0 && !readyLines[last]!.trim()) last--;
-  if (/^  \? for shortcuts\s*$/.test(readyLines[last] ?? '')) readyLines[last] = '  Default · ? for shortcuts';
-  if (!traexRestoredComposerReady(readyLines.join('\n')) || traexViewportFooterBusy(screen)) return;
-  let prompt = lines.length - 1;
-  while (prompt >= 0 && !/^[›❯]/.test(lines[prompt]!)) prompt--;
-  const footer = lines.slice(prompt + 1).find(line => / · Context /.test(line));
-  if (!footer) return;
-  let model = footer.trim().split(' · ')[0]!;
+  let model = traexReadyComposerModelCell(screen);
+  if (!model || traexViewportFooterBusy(screen)) return;
   const effort = /\s+(low|medium|high|xhigh|max|ultra)$/.exec(model)?.[1];
   if (effort) model = model.slice(0, -(effort.length + 1));
   const max = /\s*\(MAX\)$/.test(model);

@@ -1130,6 +1130,7 @@ describe('Issue #3925: daemon unified reply-card & recovery end-to-end settlemen
       parseUnattendedInputRefusal: () => undefined,
       isCodexFamilyCliId: () => false,
       codexCapacityRecoveryCli: () => false,
+      isCodexRecoverableErrorCode: () => false,
       virtualDeliverySinkForChatId: () => undefined,
       sessionCliId: () => 'claude-code',
       SILENT_RECEIPT_DEDUPE_MAX: 256,

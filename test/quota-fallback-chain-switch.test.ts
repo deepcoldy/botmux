@@ -151,7 +151,10 @@ describe('quota fallback chain switch', () => {
   });
 
   it('moves a Claude session to a fresh TraeX conversation with a handoff of the interrupted request', async () => {
-    const ds = makeDs();
+    const ds = makeDs({}, {
+      pendingSharedResumeImport: 'claude-native-1',
+      pendingSharedResumeImportGeneration: 7,
+    });
     activeDs = ds;
     const { reply, fallThrough, args } = trigger(ds);
     expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
@@ -172,6 +175,8 @@ describe('quota fallback chain switch', () => {
     expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
     expect(ds.session.cliLaunchSnapshot).toMatchObject({ state: 'pending', cliId: 'traex', model: 'GPT-6.1-Sol' });
     expect(ds.session.cliSessionId).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
     expect(ds.hasHistory).toBe(false);
     expect(ds.session.replyTargets[opts.turnId]).toMatchObject({ rootMessageId: 'om_root', senderOpenId: HUMAN });
     expect(ds.session.failedTurnRecovery).toMatchObject({ originalTurnId: TURN, turnId: opts.turnId });
@@ -623,6 +628,221 @@ describe('quota fallback chain switch', () => {
       expect(recoverMock).toHaveBeenCalledTimes(1);
       expect(fallThrough).toHaveBeenCalledTimes(1);
       expect(forkWorkerMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('switch notice destination', () => {
+    function registerWithNotice(notice: string | undefined): void {
+      registerBot({
+        larkAppId: APP,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        model: 'claude-opus-5-5',
+        allowedUsers: ['ou_owner'],
+        quotaFallbackChain: {
+          enabled: true,
+          kinds: ['usage', 'rate'],
+          steps: [{ cliId: 'traex', model: 'GPT-6.1-Sol' }],
+          ...(notice ? { notice } : {}),
+        },
+      } as any);
+    }
+
+    function withOwnerDm(ds: any, kind: 'usage' | 'rate' = 'rate', transient = false) {
+      const base = trigger(ds, kind, transient);
+      const notifyOwner = vi.fn(async (_text: string) => 'om_dm');
+      return { ...base, notifyOwner, args: { ...base.args, notifyOwner } };
+    }
+
+    afterEach(() => vi.useRealTimers());
+
+    it('posts the switch notice in the topic by default', async () => {
+      registerWithNotice(undefined);
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('sends the switch notice only to the owner by DM with owner-dm', async () => {
+      registerWithNotice('owner-dm');
+      const ds = makeDs({}, { title: '登录页报错' });
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+      expect(notifyOwner.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
+      expect(notifyOwner.mock.calls[0]![0]).toContain('登录页报错');
+    });
+
+    it('sends the same-CLI retry notice only to the owner with owner-dm', () => {
+      vi.useFakeTimers();
+      registerWithNotice('owner-dm');
+      const ds = makeDs();
+      activeDs = ds;
+      ds.session.lastFailedTurn = { turnId: TURN, failedAt: '2026-11-24T00:00:00.000Z', limitedSnapshot: true };
+      const { reply, notifyOwner, args } = withOwnerDm(ds, 'rate', true);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+      // Anchor on the stable destination label carried by the retry notice,
+      // not on localized wording or the retry-count phrase.
+      expect(String(notifyOwner.mock.calls[0]![0])).toContain('TRAE · GPT-6.1-Sol');
+    });
+
+    it('switches without any message with off', async () => {
+      registerWithNotice('off');
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('names the session by its id in the owner DM when it has no title', async () => {
+      registerWithNotice('owner-dm');
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(reply).not.toHaveBeenCalled();
+      const dm = String(notifyOwner.mock.calls[0]![0]);
+      const [contextLine, ...noticeLines] = dm.split('\n');
+      // The context line carries the session-id fallback (first 8 chars); the
+      // notice body follows on its own line with the stable destination label.
+      expect(contextLine).toContain('sess-cha');
+      expect(noticeLines.join('\n')).toContain('TRAE · GPT-6.1-Sol');
+    });
+
+    it('keeps notices in the topic when the session is the owner\'s own 1:1 chat', async () => {
+      registerWithNotice('owner-dm');
+      // Production stamps creatorOpenId with the inbound p2p sender (the peer).
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: 'ou_owner', creatorOpenId: 'ou_owner' });
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(notifyOwner).not.toHaveBeenCalled();
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
+    });
+
+    it('does not reuse a scheduled session in another user\'s p2p chat for owner-dm (switch)', async () => {
+      // Owner A (ou_owner) created a scheduled task targeting user B's p2p
+      // (chat oc_B_p2p). The schedule path binds the fresh session to B's chat
+      // but stamps A as session.ownerOpenId and runs the turn as
+      // schedule_creator A; creatorOpenId stays unset for schedule-created
+      // sessions. The notice must DM A instead of leaking into B's chat.
+      registerWithNotice('owner-dm');
+      const scheduledCaller = {
+        requestUserOpenId: 'ou_owner', requestLarkAppId: APP, senderType: 'user' as const,
+        source: 'schedule_creator' as const, taskId: 'sch_1',
+      };
+      const ds = makeDs(
+        { chatId: 'oc_B_p2p', chatType: 'p2p', activeInteractiveTurn: { turnId: TURN, caller: scheduledCaller, userPrompt: '把登录页的报错修掉' } },
+        { chatId: 'oc_B_p2p', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+      expect(String(notifyOwner.mock.calls[0]![0])).toContain('TRAE · GPT-6.1-Sol');
+    });
+
+    it('does not reuse a scheduled session in another user\'s p2p chat for owner-dm (retry)', () => {
+      vi.useFakeTimers();
+      registerWithNotice('owner-dm');
+      const scheduledCaller = {
+        requestUserOpenId: 'ou_owner', requestLarkAppId: APP, senderType: 'user' as const,
+        source: 'schedule_creator' as const, taskId: 'sch_1',
+      };
+      const ds = makeDs(
+        { chatId: 'oc_B_p2p', chatType: 'p2p', activeInteractiveTurn: { turnId: TURN, caller: scheduledCaller, userPrompt: '把登录页的报错修掉' } },
+        { chatId: 'oc_B_p2p', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      activeDs = ds;
+      ds.session.lastFailedTurn = { turnId: TURN, failedAt: '2026-11-24T00:00:00.000Z', limitedSnapshot: true };
+      const { reply, notifyOwner, args } = withOwnerDm(ds, 'rate', true);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+    });
+
+    it('stays silent with off in the owner\'s own 1:1 chat after a successful switch', async () => {
+      registerWithNotice('off');
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: 'ou_owner' });
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('stays silent with off in the owner\'s own 1:1 chat for the same-CLI retry notice', () => {
+      vi.useFakeTimers();
+      registerWithNotice('off');
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: 'ou_owner' });
+      activeDs = ds;
+      ds.session.lastFailedTurn = { turnId: TURN, failedAt: '2026-11-24T00:00:00.000Z', limitedSnapshot: true };
+      const { reply, notifyOwner, args } = withOwnerDm(ds, 'rate', true);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('still DMs the owner from another person\'s 1:1 chat', async () => {
+      registerWithNotice('owner-dm');
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: HUMAN });
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the topic quiet with owner-dm when no owner channel is wired', async () => {
+      registerWithNotice('owner-dm');
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, args } = trigger(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(reply).not.toHaveBeenCalled();
+    });
+
+    it.each(['owner-dm', 'off'])('still asks in the topic for a resend when the switch fails (%s)', async notice => {
+      registerWithNotice(notice);
+      forkWorkerMock.mockImplementation(() => false);
+      const ds = makeDs();
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(reply.mock.calls[0]![0]).toMatch(/^<at id=ou_owner><\/at> /);
+      expect(notifyOwner).not.toHaveBeenCalled();
     });
   });
 });

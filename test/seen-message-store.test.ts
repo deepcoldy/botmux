@@ -8,10 +8,10 @@
  * Run: pnpm vitest run test/seen-message-store.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { claimMessageOnce, _resetCacheForTest } from '../src/services/seen-message-store.js';
+import { claimMessageOnce, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight, markListenerPreflightPending, markListenerPreflightRejected, _resetCacheForTest } from '../src/services/seen-message-store.js';
 
 const APP = 'app-test';
 const HOUR = 60 * 60_000;
@@ -48,6 +48,28 @@ describe('seen-message-store', () => {
   it('persists the claim to disk under the app-namespaced file', () => {
     claimMessageOnce(APP, 'om_disk');
     expect(existsSync(join(dataDir, 'dedup', `seen-messages-${APP}.json`))).toBe(true);
+  });
+
+  it('preserves ordinary delivery retention when recording and settling a screening marker', () => {
+    const file = join(dataDir, 'dedup', `seen-messages-${APP}.json`);
+    claimMessageOnce(APP, 'om_initial');
+    const expires = Date.now() + HOUR;
+    writeFileSync(file, JSON.stringify(Object.fromEntries(
+      Array.from({ length: 8000 }, (_, index) => [`om_seed_${index}`, expires]),
+    )));
+    _resetCacheForTest();
+    const messageId = 'om_screened';
+    claimMessageOnce(APP, messageId);
+    const deliveries = Object.keys(JSON.parse(readFileSync(file, 'utf8')));
+
+    markListenerPreflightPending(APP, messageId);
+    expect(hasPendingListenerPreflight(APP, messageId)).toBe(true);
+    markListenerPreflightRejected(APP, messageId);
+    _resetCacheForTest();
+
+    expect(deliveries.every(id => hasClaimedMessage(APP, id))).toBe(true);
+    expect(hasPendingListenerPreflight(APP, messageId)).toBe(false);
+    expect(hasListenerPreflightRejection(APP, messageId)).toBe(true);
   });
 
   it('CORE: dedup survives a daemon restart (reloads from disk)', () => {
