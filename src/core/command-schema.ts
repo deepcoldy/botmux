@@ -64,6 +64,14 @@ export interface CommandSpec {
    * 恒不相交，先后不可观测，故不再区分位置）。
    */
   readonly special?: CommandSpecialHandler;
+  /**
+   * 命令在任何参数形状下都不消费入口快照：`/adopt` 接管既有外部会话（新会话行用
+   * `source: 'external'`，不带 `cliLaunchSnapshot`）。`/cli` 不同——只有「恰好一个
+   * 可解析 CLI 参数」的显式选择会在处理器里替换快照（由 command-router 的
+   * `isExplicitCliSelection` 判定并放行）；裸 `/cli`、未知/歧义参数只回 usage，
+   * 必须保留入口 Agent。
+   */
+  readonly entryAgentIndependent?: true;
   /** 允许多行正文（`parseSlashCommandInvocation` 的多行豁免）。 */
   readonly multiline?: boolean;
   /** `/help` 组装用的 i18n 键；空数组 = `/help` 不展示（今天只有 `/cli`）。 */
@@ -139,7 +147,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     help: ['help.logout'],
     notes: '只撤销发送者自己的触发人凭据；撤销他人走 dashboard IPC',
   },
-  { name: '/adopt', sessionPolicy: 'default', help: ['help.adopt', 'help.adopt_pane', 'help.adopt_orca'] },
+  { name: '/adopt', sessionPolicy: 'default', entryAgentIndependent: true, help: ['help.adopt', 'help.adopt_pane', 'help.adopt_orca'] },
   {
     name: '/oncall', sessionPolicy: 'default',
     help: ['help.oncall_bind', 'help.oncall_unbind', 'help.oncall_status'],

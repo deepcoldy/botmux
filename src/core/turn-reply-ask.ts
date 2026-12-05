@@ -11,6 +11,8 @@ import type { DaemonSession } from './types.js';
 import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked } from './turn-reply-card.js';
 import { TurnReplyCardStore, replyCardIsTerminal, type TurnReplyCardTransport } from '../services/turn-reply-card.js';
 import { buildTurnReplyCard, replyCardPresentation } from '../im/lark/turn-reply-card.js';
+import { getSession } from '../services/session-store.js';
+import { readRenderableSessionTaskProgress } from './task-progress-display.js';
 import { askPresentation, type AskPresentation } from '../im/lark/ask-card-look.js';
 import { MessageWithdrawnError, replyMessage, sendMessage, uploadFile } from '../im/lark/client.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -110,10 +112,19 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
     },
     render: record => {
       const cfg = getBot(ask.larkAppId).config;
+      const sess = (() => { try { return getSession(record.sessionId); } catch { return undefined; } })();
+      const taskProgress = readRenderableSessionTaskProgress({
+        larkAppId: ask.larkAppId,
+        sessionId: record.sessionId,
+        cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? cfg.cliId,
+        cliSessionId: sess?.cliSessionId,
+        cwd: sess?.workingDir,
+      });
       return buildTurnReplyCard(record, {
         ...replyCardPresentation(cfg, ask.chatId), locale: localeForBot(ask.larkAppId),
         canStop: replyCardPresentation(cfg, ask.chatId).canStop && cfg.codexRpcInput !== true,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
+        ...(taskProgress ? { taskProgress } : {}),
       });
     },
   };
