@@ -806,6 +806,73 @@ describe('idle-spin detector', () => {
     }
   });
 
+  it('keeps the pressure episode armed when a Layer 1 confirmation lingers across a Layer 2 zero pass', async () => {
+    // Overlap shape distinct from the timeout matrix: Layer 1's victim X has a
+    // primary confirmation still pending (its active operation masks X from the
+    // Layer 2 selector), while Layer 2's own candidate Y completes its 1s
+    // confirmation window and settles confirmed-refused (a live child appears at
+    // the effect-time recheck). The shared pending counter must still turn the
+    // Layer 2 zero result into null instead of arming the 10-minute cooldown.
+    const appId = 'cli_primary_idle_pressure_cross_layer';
+    const x = makeDs('cross-x', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const y = makeDs('cross-y', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const controllerX = controllerForSession(x, true)!;
+    const workerX = controllerX.bindWorker(x.workerGeneration).worker;
+    controllerX.reserveBinding('binding', workerX);
+    controllerX.bindRuntime('binding', workerX, { backend: 'tmux', physicalId: 'cross-x-runtime', proof: 'opaque' });
+    controllerX.store.apply(controllerX.ref, { type: 'worker_online', worker: workerX });
+    const controllerY = controllerForSession(y, true)!;
+    const workerY = controllerY.bindWorker(y.workerGeneration).worker;
+    controllerY.reserveBinding('binding', workerY);
+    controllerY.bindRuntime('binding', workerY, { backend: 'tmux', physicalId: 'cross-y-runtime', proof: 'opaque' });
+    controllerY.store.apply(controllerY.ref, { type: 'worker_online', worker: workerY });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+
+    const allowXFlush = Promise.withResolvers<void>();
+    const xFlush = vi.spyOn(controllerX, 'flushPrimary')
+      .mockImplementationOnce(() => allowXFlush.promise)
+      .mockImplementation(async () => {});
+    const yFlush = vi.spyOn(controllerY, 'flushPrimary').mockImplementation(async () => {});
+
+    // Y is read three times: the Layer 2 candidate pre-filter and the
+    // suspendWorker entry recheck must both see a childless Y (so the primary
+    // intent is created); the effect-time recheck inside Y's nested primary
+    // suspend then sees the child that appeared while the flush was in flight
+    // (confirmed refusal).
+    let yChildrenReads = 0;
+    const sampler = fakeSampler(() => ({ 'cross-x': 60, 'cross-y': 0 }));
+    vi.spyOn(sampler, 'liveCliChildren').mockImplementation(targets => new Map(targets.map(t => {
+      if (t.sessionId !== 'cross-y') return [t.sessionId, 0] as const;
+      yChildrenReads += 1;
+      return [t.sessionId, yChildrenReads <= 2 ? 0 : 1] as const;
+    })));
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: new Map([['cross-x', x], ['cross-y', y]]),
+      defaultCliId: 'traex', sampler, observeInstall: () => ({ state: 'current' }), now: () => now });
+    const resolved = config({ consecutiveSamples: 1, hostPressure: { afterSamples: 1, maxSuspendsPerPass: 4 } });
+    try {
+      // Layer 1 in the same sampling cycle victimizes only X (Y is below CPU threshold).
+      expect((await detector.tick(resolved)).suspended).toBe(0);
+      expect(x.worker).not.toBeNull();
+      expect(xFlush).toHaveBeenCalledOnce();
+
+      const result = await runHostPressureTick({
+        state: INITIAL_HOST_PRESSURE_STATE, now, config: resolved.hostPressure,
+        baseThresholds: computeOverloadThresholds({ cpuCount: 32 }),
+        reading: { load15: 60, cpuPct: 95, memTotalBytes: 100, memFreeBytes: 50 },
+        reclaim: () => detector.reclaimHostPressure(resolved),
+      });
+      expect(result.reclaimed).toBeNull();
+      expect(result.state.cooldownUntil).toBe(0);
+      expect(x.worker).not.toBeNull();
+      expect(y.worker).not.toBeNull();
+      expect(yFlush).toHaveBeenCalled();
+    } finally {
+      allowXFlush.resolve();
+      xFlush.mockRestore();
+      yFlush.mockRestore();
+    }
+  });
+
   it('host-pressure reclaim parks only the sessions Layer 1 may act on', async () => {
     const traex = makeDs('traex-idle');
     const claude = makeDs('claude-idle', {
