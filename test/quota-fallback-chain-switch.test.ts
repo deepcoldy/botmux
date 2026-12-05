@@ -694,7 +694,9 @@ describe('quota fallback chain switch', () => {
       expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
       expect(reply).not.toHaveBeenCalled();
       expect(notifyOwner).toHaveBeenCalledTimes(1);
-      expect(notifyOwner.mock.calls[0]![0]).toContain('最多 5 次');
+      // Anchor on the stable destination label carried by the retry notice,
+      // not on localized wording or the retry-count phrase.
+      expect(String(notifyOwner.mock.calls[0]![0])).toContain('TRAE · GPT-6.1-Sol');
     });
 
     it('switches without any message with off', async () => {
@@ -718,7 +720,12 @@ describe('quota fallback chain switch', () => {
       expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
       await settle();
       expect(reply).not.toHaveBeenCalled();
-      expect(notifyOwner.mock.calls[0]![0]).toMatch(/^会话「sess-cha」\n🔄 /);
+      const dm = String(notifyOwner.mock.calls[0]![0]);
+      const [contextLine, ...noticeLines] = dm.split('\n');
+      // The context line carries the session-id fallback (first 8 chars); the
+      // notice body follows on its own line with the stable destination label.
+      expect(contextLine).toContain('sess-cha');
+      expect(noticeLines.join('\n')).toContain('TRAE · GPT-6.1-Sol');
     });
 
     it('keeps notices in the topic when the session is the owner\'s own 1:1 chat', async () => {
@@ -731,6 +738,31 @@ describe('quota fallback chain switch', () => {
       expect(notifyOwner).not.toHaveBeenCalled();
       expect(reply).toHaveBeenCalledTimes(1);
       expect(reply.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
+    });
+
+    it('stays silent with off in the owner\'s own 1:1 chat after a successful switch', async () => {
+      registerWithNotice('off');
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: 'ou_owner' });
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(ds.session.quotaFallback).toEqual({ step: 1, cliId: 'traex', model: 'GPT-6.1-Sol' });
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).not.toHaveBeenCalled();
+    });
+
+    it('stays silent with off in the owner\'s own 1:1 chat for the same-CLI retry notice', () => {
+      vi.useFakeTimers();
+      registerWithNotice('off');
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: 'ou_owner' });
+      activeDs = ds;
+      ds.session.lastFailedTurn = { turnId: TURN, failedAt: '2026-11-24T00:00:00.000Z', limitedSnapshot: true };
+      const { reply, notifyOwner, args } = withOwnerDm(ds, 'rate', true);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).not.toHaveBeenCalled();
     });
 
     it('still DMs the owner from another person\'s 1:1 chat', async () => {

@@ -485,9 +485,18 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
   // Progress notices follow the bot's `notice` setting; the switch itself is unchanged.
   const notice = getBot(ds.larkAppId).config.quotaFallbackChain?.notice ?? 'thread';
   const progress = (text: string): void => {
+    // `off` is the strongest silence: the notice is logged only, even when the
+    // session is the owner's own 1:1 chat (that topic is the owner DM target
+    // used by `owner-dm`, but it must not override an explicit `off`).
+    if (notice === 'off') {
+      logger.info(`${tagged}: notice not posted (notice=off): ${text}`);
+      return;
+    }
+    // In the owner's own 1:1 chat the topic reply already reaches the owner,
+    // so `owner-dm` posts there instead of sending a second DM.
     if (notice === 'thread' || isOwnerDirectChat(ds, plan.caller.requestUserOpenId)) return reply(text);
-    if (notice === 'off' || !trigger.notifyOwner) {
-      logger.info(`${tagged}: notice not posted (notice=${notice}): ${text}`);
+    if (!trigger.notifyOwner) {
+      logger.info(`${tagged}: notice not posted (notice=${notice}, no owner DM channel): ${text}`);
       return;
     }
     const label = ds.session.title?.trim() || ds.session.sessionId.slice(0, 8);

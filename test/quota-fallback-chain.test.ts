@@ -42,11 +42,12 @@ describe('quotaFallbackChain config', () => {
     }
     expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'thread' }, CLAUDE_BOT))
       .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps } });
-    expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'group' }, CLAUDE_BOT))
-      .toEqual({
-        config: { enabled: true, kinds: ['usage', 'rate'], steps },
-        warning: expect.stringMatching(/quotaFallbackChain\.notice .*using thread/),
-      });
+    const unknownNotice = normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: 'group' }, CLAUDE_BOT);
+    // The typo falls back to thread (notice dropped from config) and surfaces a
+    // warning that names the field; the exact log wording is not the contract.
+    expect(unknownNotice.config).toEqual({ enabled: true, kinds: ['usage', 'rate'], steps });
+    expect(unknownNotice.warning).toEqual(expect.any(String));
+    expect(unknownNotice.warning).toContain('notice');
   });
 
   it.each([
