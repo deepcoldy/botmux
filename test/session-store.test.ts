@@ -90,6 +90,7 @@ import {
   getOwnedSession,
   listSessions,
   listSessionsStrict,
+  readEntryAgentStats,
   SessionStoreBusyError,
   SessionStoreUnavailableError,
   beginMojoCloseJournal,
@@ -160,6 +161,92 @@ function makeTempDir(): string {
 }
 
 describe('shared new topic persistence', () => {
+  it('shows the originally selected weighted template after config deletion and store reload', async () => {
+    const { selectEntryAgent } = await import('../src/core/entry-agent.js');
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    const { composeRowFromPersistedActive, composeRowFromClosed } = await import('../src/core/dashboard-rows.js');
+    init('weighted-test');
+    const path = join(tempDir, 'agents.json');
+    const template = { kind: 'template', agentId: 'ag_weighted' } as const;
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [
+      { id: template.agentId, name: 'Group Agent', exec: { cliId: 'traex', model: 'model-b' } },
+    ] }));
+    const choice = selectEntryAgent({ kind: 'weighted', candidates: [
+      { agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 }, { agent: template, weight: 1 },
+    ] }, 'oc_group', () => 0.9)!;
+    const session = createSession('oc_group', 'om_weighted', 'weighted', 'group', 'thread',
+      { source: 'external', cliLaunchSnapshot: resolveEntryAgent(choice, path) });
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [] }));
+    init('weighted-test');
+    const restored = getSession(session.sessionId)!;
+    expect(resolveSessionLaunchModel({ session: restored }, { cliId: 'codex', model: 'model-a' })).toBe('model-b');
+    const expected = { cliId: 'traex', entryAgent: template };
+    expect(composeRowFromPersistedActive(restored, { includeTokenUsage: false })).toMatchObject(expected);
+    expect(composeRowFromClosed({ ...restored, status: 'closed' }, { includeTokenUsage: false })).toMatchObject(expected);
+  });
+
+  it('keeps creation attribution across stale writes, bot config changes and restart, and excludes copied sessions', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('entry-stats-bot');
+    const agent = { kind: 'cli', selectionKey: 'forge-x-traex' } as const;
+    const snapshot = resolveEntryAgent(agent);
+    const hit = { source: 'feishu-mention', groupChatId: 'oc_group', agent, cliId: 'traex', model: 'opening-model' };
+    const session = createSession('oc_group', 'root', 'topic', 'group', 'thread',
+      { source: 'ordinary-feishu', cliLaunchSnapshot: snapshot, entryAgentModel: 'opening-model' });
+    expect(getSessionFresh(session.sessionId)?.entryAgentHit).toEqual(hit);
+    updateSession({ ...session, entryAgentHit: undefined, cliId: 'codex', model: 'changed' });
+    mutateOwnedSessionsAtomically([session.sessionId], fresh => {
+      fresh.get(session.sessionId)!.entryAgentHit!.model = 'overwritten';
+    });
+    init('entry-stats-bot');
+    const restored = getSession(session.sessionId)!;
+    expect(restored.entryAgentHit).toEqual(hit);
+    expect(createSession('oc_group', 'fork', 'child', 'group', 'thread',
+      { source: 'fork', inherit: restored }).entryAgentHit).toBeUndefined();
+    const copy = { ...restored, sessionId: 'copied-projection' };
+    updateSession(copy);
+    expect(getSessionFresh(copy.sessionId)?.entryAgentHit).toBeUndefined();
+    expect(copy.entryAgentHit).toBeUndefined();
+    expect(listSessions().filter(row => row.entryAgentHit)).toHaveLength(1);
+  });
+
+  it('attributes a webhook-created row to its connector and preserves the template opening model', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('webhook-entry-stats');
+    const agent = { kind: 'template', agentId: 'ag_weighted' } as const;
+    const path = join(tempDir, 'agents.json');
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [
+      { id: agent.agentId, name: 'Model B', exec: { cliId: 'traex', model: 'model-b' } },
+    ] }));
+    const cliLaunchSnapshot = resolveEntryAgent(agent, path);
+    const row = createSession('http:virtual', 'root', 'task', 'group', undefined, {
+      source: 'http', cliLaunchSnapshot, webhookEntry: { connectorId: 'hook_2' },
+    });
+    expect(getSessionFresh(row.sessionId)?.entryAgentHit).toEqual({
+      source: 'webhook', connectorId: 'hook_2', agent, cliId: 'traex', model: 'model-b',
+    });
+    const inherited = createSession('oc_group', 'default', 'no selection', 'group', 'thread',
+      { source: 'ordinary-feishu' });
+    expect(getSessionFresh(inherited.sessionId)?.entryAgentHit).toBeUndefined();
+  });
+
+  it('writes the effective entry CLI on the first row and skips the default Codex pool', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('entry-agent-bot');
+    registerCodexInstanceBot({ larkAppId: 'entry-agent-bot', larkAppSecret: 'test', cliId: 'codex', backendType: 'tmux',
+      codexInstancePool: { enabled: true, defaultInstanceId: 'absent', scope: 'ordinary-feishu', strategy: 'random',
+        instances: [{ id: 'absent', codexHome: join(tempDir, 'unavailable-instance') }] },
+      startupCommands: ['echo ready'] });
+    const cliLaunchSnapshot = resolveEntryAgent({ kind: 'cli', selectionKey: 'traex' });
+    const session = createSession('chat', 'root-entry', 'selected', 'group', 'thread',
+      { source: 'ordinary-feishu', cliLaunchSnapshot });
+    const row = getSessionFresh(session.sessionId)!;
+    expect(row).toMatchObject({ cliId: 'traex', cliLaunchSnapshot: { cliId: 'traex', startupCommands: ['echo ready'] } });
+    expect(row.cliInstanceBinding).toBeUndefined();
+    expect(row.sharedThreadOpening).toBeUndefined();
+    expect(row.serviceTier).toBeUndefined();
+  });
+
   it('freezes creation policy only for ordinary Codex topics', () => {
     init('shared-test');
     registerCodexInstanceBot({ larkAppId: 'shared-test', larkAppSecret: 'test', cliId: 'codex',
@@ -2777,6 +2864,38 @@ describe('listSessions()', () => {
     const statuses = afterClose.map(s => s.status);
     expect(statuses).toContain('active');
     expect(statuses).toContain('closed');
+  });
+});
+
+describe('entry Agent hit statistics', () => {
+  it('counts retained active and closed sessions by their original bot, entry, group, choice, CLI and model', () => {
+    const hit = { source: 'webhook', connectorId: 'webhook-1', groupChatId: 'oc_team',
+      agent: { kind: 'template', agentId: 'ag_tasks' }, cliId: 'codex', model: 'model-a' };
+    const dimensions = [
+      { ...hit, connectorId: 'webhook-2' }, { ...hit, groupChatId: 'oc_other' },
+      { ...hit, model: 'model-b' }, { ...hit, cliId: 'traex' },
+      { ...hit, agent: { kind: 'cli', selectionKey: 'codex' } },
+      { ...hit, source: 'feishu-mention', connectorId: undefined },
+    ];
+    const rows = Object.fromEntries(dimensions.map((entryAgentHit, i) =>
+      ['variant-' + i, { sessionId: 'variant-' + i, status: 'closed', entryAgentHit }]));
+    seedPersistedSessionRows(tempDir, 'other-bot', { other: { sessionId: 'other', status: 'active', entryAgentHit: hit } });
+    seedPersistedSessionRows(tempDir, 'test-app', { ...rows,
+      active: { sessionId: 'active', status: 'active', cliId: 'traex', model: 'current-model', entryAgentHit: hit },
+      closed: { sessionId: 'closed', status: 'closed', entryAgentHit: hit },
+      legacy: { sessionId: 'legacy', status: 'active', cliId: 'codex', cliLaunchSnapshot: { entryAgent: hit.agent } },
+    });
+    const stats = readEntryAgentStats('test-app');
+    expect(stats).toHaveLength(1 + dimensions.length);
+    expect(stats).toContainEqual({ ...hit, count: 2 });
+    for (const variant of dimensions) expect(stats).toContainEqual({ ...variant, count: 1 });
+    expect(() => readEntryAgentStats('other-bot')).toThrow();
+    init('test-app');
+    expect(readEntryAgentStats('test-app')).toEqual(stats);
+  });
+  it('signals an unreadable store', () => {
+    writeFileSync(join(tempDir, 'sessions-test-app.json'), '{invalid');
+    expect(() => readEntryAgentStats('test-app')).toThrow(SessionStoreUnavailableError);
   });
 });
 

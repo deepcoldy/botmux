@@ -81,6 +81,7 @@ import {
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
 } from './core/session-marker.js';
+import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
 import {
   CurrentTurnProvenanceError,
@@ -273,6 +274,7 @@ import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
+import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -17113,23 +17115,10 @@ async function cmdSend(
     } catch { /* best-effort */ }
 
     const knownBotOpenIds = knownBotOpenIdsFromCrossRef(crossRef, botEntries, appId);
-    // Explicit --mention targets are executable dispatches and must render in
-    // the body even when the local cross-ref is incomplete. Read the live group
-    // bot membership exactly once: the same snapshot drives body placement and
-    // coordinator-topic filtering, so two disagreeing reads cannot drop a target.
     const bodyBotOpenIds = new Set(knownBotOpenIds);
-    let liveBotOpenIds: string[] | undefined;
-    let liveBotMembershipError: unknown;
-    let liveBotMembershipFailed = false;
-    try {
-      const { listCurrentChatBotMembers } = await import('./im/lark/client.js');
-      liveBotOpenIds = (await listCurrentChatBotMembers(appId, targetChatId))
-        .map(bot => bot.openId).filter((id): id is string => Boolean(id));
-      for (const openId of liveBotOpenIds) bodyBotOpenIds.add(openId);
-    } catch (error) {
-      liveBotMembershipFailed = true;
-      liveBotMembershipError = error;
-    }
+    // Topic/coordinator/dispatch classification is pure local state and must be
+    // known before deciding whether the live group bot-membership snapshot is
+    // needed at all.
     const topicRoot = threadRootForReachability(reachabilityTarget);
     const coordinator = !!topicRoot && dispatchReg[topicRoot]?.orchAppId === appId && dispatchReg[topicRoot]?.targetChatId === targetChatId;
     const dispatchTopicRoot = sendTarget.mode === 'thread' ? sendTarget.rootMessageId : undefined;
@@ -17137,23 +17126,66 @@ async function cmdSend(
       && !sendInto && !sendTopLevel && !overrideChatId
       ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
       : undefined;
+    // Explicit --mention targets whose bot-ness is not proven by the local
+    // cross-ref or by confirmed-human reply evidence.
     const unprovenExplicit = [...explicitMentionOpenIds].filter(openId =>
       !knownBotOpenIds.has(openId)
       && !(openId === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
-    if (unprovenExplicit.length > 0 && (dispatchDispatcherAppId || (coordinator && liveBotMembershipFailed))) {
-      // Live membership proves only that the target is SOME bot, never that it is
-      // NOT the dispatcher named by the signed binding. In a verified dispatch
-      // topic an unproven explicit target therefore fails before sending. The
-      // same rule protects coordinator topics when their live snapshot is absent.
-      const reason = liveBotMembershipFailed
-        ? ` 实时成员名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
-        : '';
-      console.error(
-        `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
-        + `（${unprovenExplicit.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
-        + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
-      );
-      process.exit(1);
+    // The live group bot-membership snapshot is fetched AT MOST once and only
+    // when a decision or the coordinator mention filter actually needs it:
+    //   1. an explicit --mention target lacks cross-ref/human-reply proof (the
+    //      fail-closed dispatch/coordinator gates and body placement need it);
+    //   2. a coordinator topic's first-pass @ filtering dropped an id, in which
+    //      case resolveCoordinatorTopicMentions invokes the callback below.
+    // A plain send with no unresolved mention (ordinary chat, --no-mention,
+    // fully cross-ref-known targets) therefore issues no /members/bots request.
+    // The memoized snapshot drives body placement, the gates and coordinator
+    // filtering together, so two disagreeing reads can never drop a target.
+    let liveBotMembershipError: unknown;
+    let liveBotMembershipFailed = false;
+    let liveMembershipTask: Promise<string[]> | undefined;
+    const ensureLiveBotMembers = (): Promise<string[]> => {
+      const existing = liveMembershipTask;
+      if (existing) return existing;
+      const task = (async (): Promise<string[]> => {
+        const { listCurrentChatBotMembers } = await import('./im/lark/client.js');
+        const ids = (await listCurrentChatBotMembers(appId, targetChatId))
+          .map(bot => bot.openId).filter((id): id is string => Boolean(id));
+        for (const openId of ids) bodyBotOpenIds.add(openId);
+        return ids;
+      })().catch((error: unknown) => {
+        liveBotMembershipFailed = true;
+        liveBotMembershipError = error;
+        throw error;
+      });
+      liveMembershipTask = task;
+      return task;
+    };
+    if (unprovenExplicit.length > 0) {
+      // Explicit targets are executable dispatches and must render in the body
+      // even when the local cross-ref is incomplete. Take the one authoritative
+      // snapshot before the fail-closed decision; a lookup failure is recorded
+      // on liveBotMembershipFailed rather than thrown here.
+      try {
+        await ensureLiveBotMembers();
+      } catch {
+        // liveBotMembershipFailed / liveBotMembershipError are set in ensure.
+      }
+      if (dispatchDispatcherAppId || (coordinator && liveBotMembershipFailed)) {
+        // Live membership proves only that the target is SOME bot, never that it is
+        // NOT the dispatcher named by the signed binding. In a verified dispatch
+        // topic an unproven explicit target therefore fails before sending. The
+        // same rule protects coordinator topics when their live snapshot is absent.
+        const reason = liveBotMembershipFailed
+          ? ` 实时成员名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
+          : '';
+        console.error(
+          `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
+          + `（${unprovenExplicit.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
+          + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
+        );
+        process.exit(1);
+      }
     }
     if (liveBotMembershipFailed) {
       // Outside coordinator/verified-dispatch topics an explicit target is
@@ -17173,10 +17205,13 @@ async function cmdSend(
     }
     const topicMentions = await resolveCoordinatorTopicMentions({ silent: !!topicRoot && coordinator,
       knownBotOpenIds: bodyBotOpenIds, allowedHumanOpenIds, mentions, text, card: customCard,
-      // Reuse the one snapshot above. If it failed, unresolved explicit targets
-      // already failed closed; raw card/text mentions still retain the original
-      // conservative coordinator filtering rather than issuing a second request.
-      listChatBotOpenIds: async () => liveBotOpenIds ?? [] });
+      // The resolver only calls this after its first pass dropped an @. Trigger
+      // the same memoized snapshot then (or reuse the one already taken for the
+      // explicit-target gate): one authoritative read for body placement and
+      // coordinator filtering, and zero requests when nothing needs the roster.
+      // A rejected lookup is caught inside the resolver and keeps its
+      // conservative first-pass filtering.
+      listChatBotOpenIds: () => ensureLiveBotMembers() });
     const droppedNotice = droppedTopicMentionsNotice(topicMentions.dropped, mentions);
     if (droppedNotice) console.error(droppedNotice);
 
@@ -17645,14 +17680,26 @@ async function cmdSend(
                 beginScheduledProviderEffect();
               }),
             isWithdrawn: error => error instanceof MessageWithdrawnError,
-            render: record => attachOncallGroupButton(buildTurnReplyCard(record, {
-              ...replyCardPresentation(getBot(appId).config, targetChatId), locale: localeForBot(appId), workingDir: s.workingDir,
-              showLiveUsage: resolveUsageDisplay(appId) === 'streaming',
-              showModelInfo: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).model,
-              canStop: replyCardPresentation(getBot(appId).config, targetChatId).canStop && getBot(appId).config.codexRpcInput !== true,
-              preserveStoredAskFooter: true,
-            }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
-              phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake }),
+            render: record => {
+              const botCfg = getBot(appId).config;
+              const taskProgress = readRenderableSessionTaskProgress({
+                larkAppId: appId,
+                sessionId: sid,
+                cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? botCfg.cliId,
+                cliSessionId: s.cliSessionId,
+                cwd: s.workingDir,
+                fresh: effectiveResponseKind === 'final',
+              });
+              return attachOncallGroupButton(buildTurnReplyCard(record, {
+                ...replyCardPresentation(botCfg, targetChatId), locale: localeForBot(appId), workingDir: s.workingDir,
+                showLiveUsage: resolveUsageDisplay(appId) === 'streaming',
+                showModelInfo: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).model,
+                canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
+                preserveStoredAskFooter: true,
+                ...(taskProgress ? { taskProgress } : {}),
+              }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
+                phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake });
+            },
             sendOverflow: async (fullText, uuid) => {
               const path = join(replyStore.directory, `${replyStore.id(replyKey)}-reply.md`);
               writeFileSync(path, fullText, { mode: 0o600 });
@@ -19860,7 +19907,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       : full;
     const response = await dispatchRoute(DISPATCH_USER_DELIVERY_ROUTE,
       { rootId, chatId: targetChatId, content: delivery.content, visibleContent: delivery.visibleContent,
-        ...(delivery.completionProtocol ? { completionProtocol: delivery.completionProtocol } : {}),
+        ...(delivery.completionProtocol ? { completionProtocol: {
+          ...delivery.completionProtocol,
+          ...(rootId === intoRoot ? { reportRequiresExact: true } : {}),
+        } } : {}),
         targetAppIds: parsedBotApps.map(item => item.appId), hasLegacyBots: legacyBots.length > 0,
         ...(delegateScheduleCreate ? { delegateScheduleCreate: true } : {}),
         ...(suppressScheduleCreate ? { suppressScheduleCreate: true } : {}) });
@@ -20302,6 +20352,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   --into <root_id>       显式发进指定话题（覆盖默认落点）
   --top-level            显式发到当前群顶层（覆盖默认落点）
   --dispatch-root <id>   dispatch 注入的精确 seed；优先且不命中时 fail closed
+  --dispatch-kickoff <id>  派单约定中给出的本次派单消息 id；同话题再次派单后用于区分旧任务
   --recipient-root <id>  仅指定历史收件人来源根消息；校验失败不降级，不代替 --dispatch-root
   --delivery <mode>      relay（默认，仅回传来源会话；主编排不在线、会话已关闭或还没启动好、
                          派单目标已不在时，改为在当前派单话题可见发布并注明未送达原因）|
@@ -20343,6 +20394,13 @@ async function cmdReport(rest: string[]): Promise<void> {
   const explicitDispatchRoot = argValue(rest, '--dispatch-root')?.trim();
   if (explicitDispatchRoot && !/^om_[A-Za-z0-9_-]{1,128}$/.test(explicitDispatchRoot)) {
     console.error('--dispatch-root 必须是有效的 om_ 消息 id。');
+    process.exit(1);
+  }
+  const dispatchKickoffId = argValue(rest, '--dispatch-kickoff')?.trim();
+  if (flagPresentButValueMissing(rest, '--dispatch-kickoff') || (dispatchKickoffId !== undefined
+    && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(dispatchKickoffId) || !explicitDispatchRoot
+      || explicitInto || explicitTopLevel || legacyDispatch))) {
+    console.error('--dispatch-kickoff 需要有效的 om_ 派单消息 id，且必须与 --dispatch-root 一起使用。');
     process.exit(1);
   }
   if (rest.filter(arg => arg === '--recipient-root' || arg.startsWith('--recipient-root=')).length > 1) {
@@ -20673,7 +20731,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   // Resolve the registry and its target only inside the source daemon. Full fs
   // isolation may hide the registry entirely, while credential-only bwrap used
   // to let the CLI rewrite it. The daemon verifies the host-signed binding and
-  // exact live-turn route before forwarding. A 404 for an implicit candidate
+  // the exact live or accepted kickoff route before forwarding. A 404 for an implicit candidate
   // means this is an ordinary report and falls through to normal placement;
   // an explicit root, invalid signature, or any other failure stays fail-closed.
   if (!hasExplicitPlacement && dispatchRootCandidate) {
@@ -20686,6 +20744,7 @@ async function cmdReport(rest: string[]): Promise<void> {
         larkAppId: s.larkAppId,
         body: {
           ...reportRelayBase.body,
+          ...(dispatchKickoffId ? { dispatchKickoffId } : {}),
           ...(projectStatusRaw ? { status: projectStatusRaw } : {}),
           ...(projectProgressRaw !== undefined ? { progress: Number(projectProgressRaw) } : {}),
           ...(projectRemaining ? { remaining: projectRemaining } : {}),
@@ -20707,6 +20766,30 @@ async function cmdReport(rest: string[]): Promise<void> {
       process.exit(1);
     }
     const triggerBody: any = await response.json().catch(() => ({}));
+    const recordRelayedReportMarker = (receipt: Parameters<typeof recordSuccessfulReportMarker>[0]): void => {
+      // The marker suppresses the empty-final fallback for the turn that ran
+      // this report command. Two credit cases:
+      //  1. exact origin: the daemon's attributed report origin is the
+      //     executing turn itself (the live kickoff, a real cct_ card-click
+      //     turn, ...) — the original behavior, preserved for every turn shape;
+      //  2. inbound message follow-up: the report is attributed to an earlier
+      //     signed kickoff after a human om_/join_ follow-up or a resume, so
+      //     the executing follow-up turn still earns its own marker.
+      // Daemon-minted synthetic wakes (schedule:*, mlrp_turn_*, trg_*,
+      // workflow-event:*, background:*) whose historical origin differs from
+      // the executing turn satisfy neither branch and keep their own
+      // empty-final behavior.
+      const executingTurnId = reportContext?.turnId;
+      const origin = triggerBody?.reportOrigin;
+      const exactOrigin = reportContext?.sessionId === sid
+        && !!origin && origin.turnId === executingTurnId
+        && origin.dispatchAttempt === reportContext.dispatchAttempt;
+      const inboundFollowup = reportContext?.sessionId === sid
+        && !!executingTurnId && isInboundMessageTurnId(executingTurnId);
+      if (exactOrigin || inboundFollowup) {
+        recordSuccessfulReportMarker(receipt);
+      }
+    };
     if (response.status === 409 && triggerBody?.error === 'workflow_handoff_root') {
       // A workflow node's handoff: status / summary go to the run instead.
       await postWorkflowNodeReport({
@@ -20748,7 +20831,7 @@ async function cmdReport(rest: string[]): Promise<void> {
         process.exit(1);
       }
       const notice = describeReportRelayFallback(relayFallback);
-      recordSuccessfulReportMarker({
+      recordRelayedReportMarker({
         messageId: triggerBody.publishedMessageId,
         targetChatId: s.chatId,
         ...(typeof publicationTarget?.rootMessageId === 'string'
@@ -20790,7 +20873,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           console.error(JSON.stringify({ success: false, error: 'report_reply_receipt_incomplete' }));
           process.exit(1);
         }
-        recordSuccessfulReportMarker({ messageId: triggerBody.publishedMessageId,
+        recordRelayedReportMarker({ messageId: triggerBody.publishedMessageId,
           targetChatId: triggerBody.publicationTarget.chatId,
           targetRootMessageId: triggerBody.publicationTarget.rootMessageId,
           dispatchRootId: dispatchRootCandidate });
@@ -20800,7 +20883,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           messageTarget: triggerBody.publicationTarget, relayDelivered: false }));
         return;
       }
-      recordSuccessfulReportMarker({
+      recordRelayedReportMarker({
         ...(typeof triggerBody.publishedMessageId === 'string'
           ? { messageId: triggerBody.publishedMessageId }
           : {}),

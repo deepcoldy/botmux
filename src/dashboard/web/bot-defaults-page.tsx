@@ -36,6 +36,8 @@ import type { OncallPresetOptions } from '../../services/oncall-preset-options.j
 import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../core/passthrough-commands.js';
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
 import type { OncallCustomFormMode, OncallFlowMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides, OncallRouteRule } from '../../services/oncall-group-policy.js';
+import { FeishuMentionAgentRow } from './entry-agent-field.js';
+import { EntryAgentStats } from './entry-agent-stats.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
@@ -256,7 +258,7 @@ import { scratchCapabilityNote } from './scratch-capability-note.js';
 const MAX_SG_TAG_NAME_LENGTH = 60;
 
 export type PatchBot = (appId: string, patch: Partial<BotDefaultsRow> | ((bot: BotDefaultsRow) => BotDefaultsRow)) => void;
-export type CardPrefPatch = Record<string, boolean | string | string[]>;
+export type CardPrefPatch = Record<string, boolean | number | null | string | string[]>;
 
 type JsonResponse = DashboardJsonResponse;
 
@@ -805,6 +807,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any): BotDefau
     replyCardActions: body.replyCardActions,
     replyCardNextStep: body.replyCardNextStep,
     replyCardRecap: body.replyCardRecap,
+    taskProgressInCard: body.taskProgressInCard,
+    taskProgressMinSteps: body.taskProgressMinSteps,
     cotEnabled: body.cotEnabled,
     replyCardShowTools: body.replyCardShowTools,
     replyCardNativeCot: body.replyCardNativeCot,
@@ -1720,6 +1724,9 @@ export function BotDefaultsCard(props: {
           <BdTabGrid filter={filterForTab('common')}>
             {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
               <BotAgentSection {...sectionProps.agent} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
+              {(!bot.provider || bot.provider === 'lark') && !bot.apiOnly ?
+                <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} /> : null}
+              {(!bot.provider || bot.provider === 'lark') && <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />}
             </section>:null}
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
               <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent} />
@@ -8672,6 +8679,12 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
   const [nextStep, setNextStep] = useState(bot.replyCardNextStep === true);
   const [recap, setRecap] = useState(bot.replyCardRecap === true);
+  const toTaskProgressChoice = (v: boolean | null | undefined): 'inherit' | 'on' | 'off' =>
+    v === true ? 'on' : v === false ? 'off' : 'inherit';
+  const toMinStepsChoice = (v: number | null | undefined): string =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 2 && v <= 10 ? String(Math.round(v)) : 'inherit';
+  const [taskProgressChoice, setTaskProgressChoice] = useState<'inherit' | 'on' | 'off'>(() => toTaskProgressChoice(bot.taskProgressInCard));
+  const [taskProgressMinStepsChoice, setTaskProgressMinStepsChoice] = useState<string>(() => toMinStepsChoice(bot.taskProgressMinSteps));
   const [cotEnabled, setCotEnabled] = useState(bot.cotEnabled !== false);
   const [showTools, setShowTools] = useState(bot.replyCardShowTools !== false);
   const [nativeCot, setNativeCot] = useState(bot.replyCardNativeCot === true);
@@ -8699,10 +8712,12 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     setReplyActions(bot.replyCardActions === true);
     setNextStep(bot.replyCardNextStep === true);
     setRecap(bot.replyCardRecap === true);
+    setTaskProgressChoice(toTaskProgressChoice(bot.taskProgressInCard));
+    setTaskProgressMinStepsChoice(toMinStepsChoice(bot.taskProgressMinSteps));
     setCotEnabled(bot.cotEnabled !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     await saveBotField({
@@ -8719,6 +8734,20 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
     { value: 'streaming', label: tr('botDefaults.usageDisplayStreaming') },
     { value: 'footer', label: tr('botDefaults.usageDisplayFooter') },
     { value: 'off', label: tr('botDefaults.usageDisplayOff') },
+  ];
+  const globalTaskProgressState = tr(bot.taskProgressInCardDefault === true ? 'botDefaults.taskProgressStateOn' : 'botDefaults.taskProgressStateOff');
+  const taskProgressOptions: DropdownFieldOption<'inherit' | 'on' | 'off'>[] = [
+    { value: 'inherit', label: tr('botDefaults.taskProgressInherit', { state: globalTaskProgressState }) },
+    { value: 'on', label: tr('botDefaults.taskProgressOn') },
+    { value: 'off', label: tr('botDefaults.taskProgressOff') },
+  ];
+  const globalMinSteps = bot.taskProgressMinStepsDefault ?? 3;
+  const taskProgressMinStepsOptions: DropdownFieldOption<string>[] = [
+    { value: 'inherit', label: tr('botDefaults.taskProgressMinStepsInherit', { steps: globalMinSteps }) },
+    ...[2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => ({
+      value: String(n),
+      label: tr('botDefaults.taskProgressMinStepsOption', { steps: n }),
+    })),
   ];
   const buttonOptions: Array<{ id: StreamingCardButtonId; title: string; description: string }> =
     STREAMING_CARD_BUTTON_IDS.filter(id => cardButtonSupported({ cardButtons: props.supportedButtons }, id)).map(id => ({
@@ -9033,6 +9062,52 @@ export function CardBehaviorSection(props: { supportedFields?: readonly CardBeha
 
         <section className="bd-card-setting-group" data-card-content-group>
           <h4 className="bd-card-setting-heading">{tr('botDefaults.cardContentGroup')}</h4>
+          {supports('taskProgressInCard') && (
+            <>
+              <div className="bd-row" style={{ marginBottom: 10 }}>
+                <div className="bd-field">
+                  <FieldTitle help={tr('botDefaults.taskProgressInCardHelp')}>{tr('botDefaults.taskProgressInCard')}</FieldTitle>
+                  <DropdownField
+                    dataInput="taskProgressInCard"
+                    ariaLabel={tr('botDefaults.taskProgressInCard')}
+                    value={taskProgressChoice}
+                    disabled={busy !== null}
+                    options={taskProgressOptions}
+                    onChange={next => {
+                      const previous = taskProgressChoice;
+                      setTaskProgressChoice(next);
+                      const wireValue = next === 'on' ? true : next === 'off' ? false : null;
+                      void savePatch(
+                        { taskProgressInCard: wireValue },
+                        'task-progress-in-card',
+                        () => setTaskProgressChoice(previous),
+                      );
+                    }}
+                  />
+                </div>
+                <div className="bd-field">
+                  <FieldTitle help={tr('botDefaults.taskProgressMinStepsHelp')}>{tr('botDefaults.taskProgressMinSteps')}</FieldTitle>
+                  <DropdownField
+                    dataInput="taskProgressMinSteps"
+                    ariaLabel={tr('botDefaults.taskProgressMinSteps')}
+                    value={taskProgressMinStepsChoice}
+                    disabled={busy !== null || taskProgressChoice === 'off'}
+                    options={taskProgressMinStepsOptions}
+                    onChange={next => {
+                      const previous = taskProgressMinStepsChoice;
+                      setTaskProgressMinStepsChoice(next);
+                      const wireSteps = next === 'inherit' ? null : Number(next);
+                      void savePatch(
+                        { taskProgressMinSteps: wireSteps },
+                        'task-progress-min-steps',
+                        () => setTaskProgressMinStepsChoice(previous),
+                      );
+                    }}
+                  />
+                </div>
+              </div>
+            </>
+          )}
           {bot.usageSupported === true && (
             <div className="bd-row">
               <div className="bd-field">

@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
+import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { DAEMON_HEARTBEAT_STALE_MS } from '../utils/daemon-heartbeat.js';
@@ -44,6 +45,7 @@ import type {
   PrincipalLaneSourceState,
   PrincipalLaneWorktreeProof,
   Session,
+  SessionEntryAgentHit,
 } from '../types.js';
 import {
   decideLegacySourceMigration,
@@ -2180,7 +2182,13 @@ export function persistActiveRemoteLineagesExactBatch(
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
  *  state, …) and many of them change nothing. */
-function persistRow(session: Session, modelPinWrite = false, sharedThreadOpeningWrite = false, sessionTagWrite = false): void {
+function persistRow(session: Session, options: {
+  modelPinWrite?: true;
+  sharedThreadOpeningWrite?: true;
+  sessionTagWrite?: true;
+  initialEntryAgentHit?: SessionEntryAgentHit;
+} = {}): void {
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2193,6 +2201,10 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
   if (existing) {
     const durable = JSON.parse(existing.row) as Session;
+    // Attribution belongs to the first insert. Keep the in-memory row canonical
+    // as well: atomic mutations publish this same object after commit.
+    if (durable.entryAgentHit) session.entryAgentHit = durable.entryAgentHit;
+    else delete session.entryAgentHit;
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
     // Late metadata must not rewind creation or erase a received identity.
@@ -2259,6 +2271,8 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
         wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
     }
   } else {
+    if (options.initialEntryAgentHit) session.entryAgentHit = options.initialEntryAgentHit;
+    else delete session.entryAgentHit;
     if (session.nativeStatusRelayWitness !== undefined) {
       // A copied row cannot introduce a local process checkpoint.
       session = { ...session, nativeStatusRelayWitness: undefined };
@@ -2289,21 +2303,50 @@ function persistRow(session: Session, modelPinWrite = false, sharedThreadOpening
   if (Number(result.changes) !== 1) throw new Error('Session changed concurrently; routing write refused');
 }
 
+interface SessionCreationIntent {
+  source?: SessionCreationSource;
+  inherit?: Session;
+  messageListenerRun?: Session['messageListenerRun'];
+  cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
+  entryAgentModel?: string;
+  webhookEntry?: { connectorId: string; groupChatId?: string };
+}
+
+function initialEntryAgentHit(
+  intent: SessionCreationIntent, chatId: string, chatType?: 'group' | 'p2p',
+): SessionEntryAgentHit | undefined {
+  const snapshot = intent.cliLaunchSnapshot;
+  if (!snapshot?.entryAgent || intent.inherit) return;
+  const selection = {
+    agent: structuredClone(snapshot.entryAgent), cliId: snapshot.cliId,
+    model: intent.entryAgentModel ?? snapshot.model,
+  };
+  if (intent.source === 'ordinary-feishu' && chatType === 'group') {
+    return { ...selection, source: 'feishu-mention', groupChatId: chatId };
+  }
+  if (intent.source === 'http' && intent.webhookEntry) {
+    return { ...selection, source: 'webhook', ...intent.webhookEntry };
+  }
+}
+
 function buildNewSession(
   chatId: string,
   rootMessageId: string,
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: SessionCreationIntent = {},
 ): Session {
   const bot = configuredCodexInstanceBot(currentAppId);
   const source = intent.source ?? 'other';
+  const selected = intent.cliLaunchSnapshot;
+  const effectiveCliId = selected?.cliId ?? bot?.cliId;
+  const useBotCodex = bot?.cliId === 'codex' && effectiveCliId === 'codex' && !selected?.wrapperCli;
   const initial = intent.inherit ? {
     cliInstanceBinding: intent.inherit.cliInstanceBinding,
     cliId: intent.inherit.cliId, cliRuntime: intent.inherit.cliRuntime, cliPathOverride: intent.inherit.cliPathOverride,
     wrapperCli: intent.inherit.wrapperCli, cliLaunchMode: intent.inherit.cliLaunchMode, agentFrozen: intent.inherit.agentFrozen, creationSource: 'fork' as const,
-  } : bot ? newSessionCodexInstanceState(bot, source) : {};
+  } : bot && (!selected || useBotCodex) ? newSessionCodexInstanceState(bot, source) : {};
   const session: Session = {
     sessionId: randomUUID(),
     ...(intent.messageListenerRun ? { messageListenerRun: { ...intent.messageListenerRun } } : {}),
@@ -2315,18 +2358,29 @@ function buildNewSession(
     status: 'active',
     createdAt: new Date().toISOString(),
     creationSource: source,
-    codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' ? null : bot?.codexProfile ?? null,
-    codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
+    codexProfile: intent.inherit ? intent.inherit.codexProfile ?? null : source === 'external' || selected ? null : bot?.codexProfile ?? null,
+    codexProfileHome: intent.inherit ? intent.inherit.codexProfileHome : source !== 'external' && !selected && bot?.codexProfile ? resolveCodexProfileHome(bot) : undefined,
     promptInjection: intent.inherit ? intent.inherit.promptInjection ?? 'default'
       : bot?.promptInjection ?? 'default',
     ...initial,
+    ...(selected ? {
+      cliLaunchSnapshot: { ...selected, launchShell: bot?.launchShell ?? null, startupCommands: [...(bot?.startupCommands ?? [])] },
+      cliId: selected.cliId,
+      cliRuntime: selected.cliRuntime ?? undefined,
+      cliPathOverride: selected.cliPathOverride ?? undefined,
+      wrapperCli: selected.wrapperCli ?? undefined,
+      cliLaunchMode: selected.cliLaunchMode ?? undefined,
+      cliConfigDir: selected.cliConfigDir ?? undefined,
+      model: selected.model ?? undefined,
+      reasoningEffort: selected.reasoningEffort ?? undefined,
+    } : {}),
   };
-  if (!intent.inherit && source === 'ordinary-feishu' && bot?.cliId === 'codex'
-    && bot.existingAppServer?.newTopics === 'create') {
+  if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
+    && bot?.existingAppServer?.newTopics === 'create') {
     session.cliId = 'codex';
     session.sharedThreadOpening = { endpoint: bot.existingAppServer.endpoint };
   }
-  if (source !== 'external' && isCodexServiceTierCliId(bot?.cliId)) {
+  if (source !== 'external' && isCodexServiceTierCliId(effectiveCliId)) {
     session.serviceTier = bot?.serviceTier ?? 'inherit';
   } else {
     delete session.serviceTier;
@@ -2344,11 +2398,11 @@ export function createSession(
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: { source?: SessionCreationSource; inherit?: Session; messageListenerRun?: Session['messageListenerRun'] } = {},
+  intent: SessionCreationIntent = {},
 ): Session {
   loadForWrite();
   const session = buildNewSession(chatId, rootMessageId, title, chatType, scope, intent);
-  persistRow(session);
+  persistRow(session, { initialEntryAgentHit: initialEntryAgentHit(intent, chatId, chatType) });
   sessions.set(session.sessionId, session);
   logger.info(`Created session ${session.sessionId} (thread: ${rootMessageId})`);
   return session;
@@ -3089,7 +3143,7 @@ export function clearSessionPidsIfUnchanged(
 
 export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
   loadForWrite();
-  try { persistRow(session, options.modelPinWrite); }
+  try { persistRow(session, options); }
   catch (error) {
     const row = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
     if (row) {
@@ -3248,7 +3302,7 @@ export function mutateOwnedSessionsAtomically<T>(
       fresh.set(sessionId, structuredClone(JSON.parse(hit.row) as Session));
     }
     result = mutate(fresh);
-    for (const row of fresh.values()) persistRow(row, options.modelPinWrite, options.sharedThreadOpeningWrite, options.sessionTagWrite);
+    for (const row of fresh.values()) persistRow(row, options);
   });
   for (const [sessionId, row] of fresh) {
     const cached = sessions.get(sessionId);
@@ -5972,6 +6026,21 @@ export function peekLoadedSessions(): Session[] | undefined {
   return loaded && !loadFailure ? [...sessions.values()] : undefined;
 }
 
+/** One first-routing receipt per durable session primary key, including closed sessions. */
+export function readEntryAgentStats(appId: string): EntryAgentStatsRow[] {
+  if (currentAppId !== appId) throw new Error('session store is not bound to the requested bot');
+  load();
+  if (loadFailure || !ownStore) throw new SessionStoreUnavailableError(loadFailure ?? new Error('session store is not attached'));
+  const rows = ownStore.db.prepare(`
+    WITH hits AS (
+      SELECT json_extract(row, '$.entryAgentHit') AS hit FROM sessions
+    )
+    SELECT hit, count(*) AS count FROM hits WHERE hit IS NOT NULL
+    GROUP BY json_extract(hit, '$.source', '$.connectorId', '$.groupChatId',
+                          '$.agent.kind', '$.agent.selectionKey', '$.agent.agentId', '$.cliId', '$.model')
+  `).all() as { hit: string; count: number }[];
+  return rows.map(({ hit, count }) => ({ ...JSON.parse(hit), count }));
+}
 /** Read-only configuration-change guard; unlike display snapshots, malformed rows fail closed. */
 export function readBotSessionsStrict(appId: string, dataDir = config.session.dataDir): Session[] {
   if (classifyStorePresence(appId, dataDir) === 'unmigrated') {

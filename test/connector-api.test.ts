@@ -207,6 +207,30 @@ describe('connector-api write routes', () => {
     expect((await json(await fetch(`${baseUrl}/api/webhook-secrets`))).secrets).toEqual([]);
   });
 
+  it('stores, preserves and clears the entry agent for one connector', async () => {
+    const agent = { kind: 'cli', selectionKey: 'traex' };
+    const save = (url: string, method: string, body: unknown) => fetch(url, {
+      method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const created = await json(await save(`${baseUrl}/api/connectors`, 'POST', {
+      name: 'Deploy', target: { kind: 'turn', mode: 'dynamic', botId: 'app1', agent: { kind: 'cli', selectionKey: ' traecli ' } },
+    }));
+    expect(created.connector.target.agent).toEqual(agent);
+    const url = `${baseUrl}/api/connectors/${created.connector.id}`;
+    expect((await json(await save(url, 'PUT', { name: 'Deployments' }))).connector.target.agent).toEqual(agent);
+    const invalid = await save(url, 'PUT', { target: { agent: { kind: 'cli', selectionKey: 'unknown-cli' } } });
+    expect(invalid.status).toBe(400);
+    expect((await json(await fetch(url))).connector.target.agent).toEqual(agent);
+    const weighted = { kind: 'weighted', candidates: [{ agent, weight: 2 }], groups: [
+      { chatId: 'oc_ops', candidates: [{ agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 }] },
+    ] };
+    expect((await json(await save(url, 'PUT', { target: { agent: weighted } }))).connector.target.agent).toEqual(weighted);
+    const badGroup = { chatId: 'oc_ops', candidates: [{ agent: { kind: 'template', agentId: 'ag_deleted' }, weight: 1 }] };
+    expect((await save(url, 'PUT', { target: { agent: { ...weighted, groups: [badGroup] } } })).status).toBe(400);
+    expect((await json(await save(url, 'PUT', { enabled: false }))).connector.target.agent).toEqual(weighted);
+    expect((await json(await save(url, 'PUT', { target: { agent: null } }))).connector.target.agent).toBeUndefined();
+  });
+
   it('does not allow an existing turn connector to become a workflow connector', async () => {
     const created = await json(await fetch(`${baseUrl}/api/connectors`, {
       method: 'POST',
