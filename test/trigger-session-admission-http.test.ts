@@ -11,6 +11,7 @@ import { config } from '../src/config.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as workerBudget from '../src/core/worker-budget.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import * as idleSweeper from '../src/core/idle-worker-sweeper.js';
 import { __testOnly_resetBytedcliWorkerRetirement } from '../src/core/bytedcli-worker-retirement.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -702,6 +703,9 @@ it.each(['still_blocked', 'reentry_blocked'] as const)(
   async mode => {
     vi.stubEnv('BOTMUX_TIME_SCALE', '0.15');
     const { post, poll } = await startFixture();
+    const forkWorker = workerPool.forkWorker;
+    vi.spyOn(workerPool, 'forkWorker').mockImplementation((session, input, resume, options) =>
+      forkWorker(session, input, resume, { ...options, onHostMemoryAdmissionRejected: undefined }));
     const child = fakeWorker();
     const spawn = vi.fn(() => child);
     workerPool.__testOnly_setWorkerSpawner(spawn);
@@ -1125,3 +1129,145 @@ it('device-isolation replay routes a nested broker-retirement late rejection to 
   });
   registry.clear();
 });
+
+it.each([
+  { cliId: 'claude-code', mode: 'hard', keyed: true, unavailable: false, recovered: false, sibling: false },
+  { cliId: 'claude-code', mode: 'hard', keyed: false, unavailable: false, recovered: false, sibling: false },
+  { cliId: 'claude-code', mode: 'hard', keyed: true, unavailable: true, recovered: false, sibling: false },
+  { cliId: 'claude-code', mode: 'marginal', keyed: true, unavailable: false, recovered: false, sibling: false },
+  { cliId: 'claude-code', mode: 'marginal', keyed: true, unavailable: true, recovered: false, sibling: true },
+  { cliId: 'claude-code', mode: 'marginal', keyed: true, unavailable: false, recovered: true, sibling: false },
+  { cliId: 'codex', mode: 'hard', keyed: true, unavailable: false, recovered: false, sibling: false },
+] as const)('cold append $cliId $mode (keyed=$keyed, store unavailable=$unavailable, recovered=$recovered, sibling=$sibling)',
+  async ({ cliId, mode, keyed, unavailable, recovered, sibling }) => {
+    const { closeSession, onMemoryAdmissionBlocked, registry, post, poll } = await startFixture(cliId);
+    const precedingWorker = fakeWorker();
+    const resumedWorker = fakeWorker();
+    const spawn = vi.fn().mockReturnValueOnce(precedingWorker).mockReturnValue(resumedWorker);
+    workerPool.__testOnly_setWorkerSpawner(spawn);
+    const available = memoryAvailable(8192);
+    const denied = memoryAvailable(1024);
+    const check = vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(available);
+    const opened = await post('session-opening-key');
+    const sessionId = opened.body.target.sessionId;
+    const openingTurn = opened.body.triggerId;
+    const ds = workerPool.findActiveBySessionId(sessionId)!;
+    expect(ds.worker).toBe(precedingWorker);
+    const deliver = (turnId: string, content: string) => workerPool.__testOnly_deliverFinalOutput(ds, {
+      type: 'final_output', content, lastUuid: turnId, turnId,
+    }, 'test', 0);
+    deliver(openingTurn, 'OPENING_DONE');
+    expect(await poll(sessionId, openingTurn)).toMatchObject({
+      status: 200, body: { state: 'completed', output: { content: 'OPENING_DONE' } },
+    });
+
+    ds.initConfig!.backendType = 'tmux';
+    workerPool.__testOnly_setSuspendBackingVerifier(() => true);
+    expect(await workerPool.suspendWorkerAsync(ds, 'manual_suspend')).toBe(true);
+    expect(ds.worker).toBeNull();
+    expect(sessionStore.getOwnedSession(sessionId)).toMatchObject({ status: 'active', suspendedColdResume: true });
+
+    check.mockClear().mockReturnValue(recovered ? available : denied);
+    if (mode === 'marginal') check.mockReturnValueOnce(memoryAvailable(3900));
+    if (sibling) check.mockReturnValueOnce(available);
+    vi.stubEnv('BOTMUX_TIME_SCALE', '0.01');
+    let releaseReclaim: () => void = () => {};
+    const reclaim = mode === 'marginal' ? vi.spyOn(idleSweeper, 'reclaimIdleWorkersForAdmissionAfterTurnDrain')
+      .mockImplementation(() => new Promise(resolve => { releaseReclaim = () => resolve([]); })) : undefined;
+    const writeFailure = unavailable ? vi.spyOn(asyncTriggerStore, 'recordTerminalFailureStrict')
+      .mockImplementation(() => { throw new Error('fixture storage unavailable'); }) : undefined;
+
+    try {
+      const key = keyed ? 'cold-follow-up-key' : undefined;
+      const append = () => post(key, sessionId);
+      const result = await append();
+      const triggerId = result.body.triggerId;
+      expect(triggerId).not.toBe(openingTurn);
+      if (key) {
+        expect(idempotencyStore.lookup(app, sessionId + '\0' + key, 'turn')).toMatchObject({ state: 'attempting', triggerId });
+      }
+      const read = () => poll(sessionId, triggerId);
+      const failure = { state: 'failed', triggerId, terminalErrorCode: 'host_memory_admission_rejected' };
+      const unknown = { status: 500, body: { ok: false, errorCode: 'trigger_failed', triggerId } };
+
+      let siblingId: string | undefined;
+      if (reclaim) {
+        expect(result).toMatchObject({ status: 200, body: { action: 'queued', triggerId } });
+        expect(reclaim).toHaveBeenCalledOnce();
+        expect(onMemoryAdmissionBlocked).not.toHaveBeenCalled();
+        expect(await read()).toMatchObject({ status: 200, body: { state: 'running', triggerId } });
+        if (key) {
+          const reuse = { status: 200, body: { action: 'queued', triggerId, turnIdempotencyKey: key, idempotent: true } };
+          expect(await append()).toMatchObject(reuse);
+          // Force the read-before-claim race so the existing lease is found at
+          // the locked claim rather than the optimistic lookup.
+          const lookup = vi.spyOn(idempotencyStore, 'lookup').mockReturnValueOnce(undefined);
+          expect(await append()).toMatchObject(reuse);
+          lookup.mockRestore();
+        }
+        if (sibling) {
+          const later = await post('sibling-key', sessionId);
+          expect(later).toMatchObject({ status: 200, body: { action: 'queued' } });
+          siblingId = later.body.triggerId;
+          expect(ds.worker).toBe(resumedWorker);
+        }
+        releaseReclaim();
+      } else if (writeFailure) {
+        expect(result).toMatchObject(unknown);
+        expect(result.body.state).toBeUndefined();
+      } else {
+        expect(result).toMatchObject({ status: 200, body: { ok: false, ...failure } });
+      }
+
+      if (recovered) {
+        await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2), { timeout: 2500 });
+        expect(check).toHaveBeenCalledTimes(3);
+        expect(onMemoryAdmissionBlocked).not.toHaveBeenCalled();
+        expect(ds.asyncTriggerResults?.get(triggerId)?.awaitingWorkerAdmission).toBeUndefined();
+        deliver(triggerId, 'RECOVERED_DONE');
+        expect(await read()).toMatchObject({ status: 200, body: { state: 'completed', output: { content: 'RECOVERED_DONE' } } });
+        return;
+      }
+
+      await vi.waitFor(() => expect(onMemoryAdmissionBlocked).toHaveBeenCalledOnce(), { timeout: 2500 });
+      expect(check).toHaveBeenCalledTimes(mode === 'hard' ? 1 : sibling ? 3 : 2);
+      expect(spawn).toHaveBeenCalledTimes(sibling ? 2 : 1);
+      if (writeFailure) {
+        expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status).toBe('pending');
+        const failedRead = await read();
+        expect(failedRead).toMatchObject(unknown);
+        expect(failedRead.body.state).toBeUndefined();
+        if (key) expect(await append()).toMatchObject(unknown);
+        writeFailure.mockRestore();
+      }
+
+      if (key) {
+        const replay = { status: 200, body: { ok: false, ...failure, turnIdempotencyKey: key, idempotent: true } };
+        expect(await append()).toMatchObject(replay);
+        const lookup = vi.spyOn(idempotencyStore, 'lookup').mockReturnValueOnce(undefined);
+        expect(await append()).toMatchObject(replay);
+        lookup.mockRestore();
+      }
+      expect(await read()).toMatchObject({ status: 200, body: { ok: true, ...failure } });
+      expect(asyncTriggerStore.lookup(sessionId, triggerId)).toMatchObject({
+        ownerLarkAppId: app, result: { status: 'failed', reason: 'turn_terminal', terminalErrorCode: failure.terminalErrorCode },
+      });
+      expect(ds.idempotentAsyncTurns?.has(triggerId) ?? false).toBe(false);
+      if (siblingId) {
+        expect(ds.worker).toBe(resumedWorker);
+        deliver(siblingId, 'SIBLING_DONE');
+        expect(await poll(sessionId, siblingId)).toMatchObject({
+          status: 200, body: { state: 'completed', output: { content: 'SIBLING_DONE' } },
+        });
+      }
+      registry.clear();
+      const quarantined = await reconcileIdempotencyLeasesOnBoot(app, 'different-boot');
+      expect(quarantined.has(sessionId)).toBe(false);
+      expect(closeSession).not.toHaveBeenCalled();
+      expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+      expect(await read()).toMatchObject({ status: 200, body: failure });
+      expect(await poll(sessionId, openingTurn)).toMatchObject({ status: 200, body: { state: 'completed' } });
+    } finally {
+      releaseReclaim();
+    }
+  });
