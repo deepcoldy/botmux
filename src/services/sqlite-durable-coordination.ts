@@ -507,6 +507,10 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     return timestamp(this.clock(), 'store clock');
   }
 
+  async readStoreTime(): Promise<number> {
+    return this.now();
+  }
+
   async readSessionLease(sessionKey: string): Promise<SessionLease | undefined> {
     const lease = this.readLease(nonempty(sessionKey, 'sessionKey'));
     return lease && lease.leaseUntil > this.now() ? lease : undefined;
