@@ -8,6 +8,7 @@ import {
   suspendSelectedIdleCandidatesAfterTurnDrain,
 } from './idle-worker-sweeper.js';
 import { observeTraexInstall } from '../services/traex-install-watch.js';
+import { hasPendingPrimarySuspendForBot } from './worker-pool.js';
 import { logger } from '../utils/logger.js';
 
 export interface IdleSpinDetectorDeps {
@@ -104,18 +105,11 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
   // suspend must not inherit the old generation's count and get parked on its
   // first idle sample.
   const streaks = new Map<string, { generation: number | undefined; count: number }>();
-  let pendingIdleSuspendConfirmations = 0;
   let lastConfigKey = '';
 
   function reset(): void {
     streaks.clear();
     lastConfigKey = '';
-  }
-
-  function observeIdleSuspend(confirmation: Promise<boolean>): void {
-    pendingIdleSuspendConfirmations++;
-    const settled = () => { pendingIdleSuspendConfirmations--; };
-    void confirmation.then(settled, settled);
   }
 
   /** Strict idle candidates narrowed to `cliIds` and a proven TRAE identity.
@@ -312,7 +306,6 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
           if (!childless) busyChildren += 1;
           return childless;
         },
-        primaryConfirmation: { observe: observeIdleSuspend },
         ...(deps.mutationAcquireTimeoutMs !== undefined
           ? { mutationAcquireTimeoutMs: deps.mutationAcquireTimeoutMs }
           : {}),
@@ -370,7 +363,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
   async function reclaimHostPressure(config: ResolvedIdleSpinSuspendConfig): Promise<number | null> {
     if (deps.shouldAbort?.()) return null;
     const selectIds = hostPressureCandidates(config);
-    if (selectIds.size === 0) return pendingIdleSuspendConfirmations > 0 ? null : 0;
+    if (selectIds.size === 0) return hasPendingPrimarySuspendForBot(deps.larkAppId) ? null : 0;
     const result = await suspendSelectedIdleCandidatesAfterTurnDrain(
       deps.larkAppId,
       deps.activeSessions,
@@ -383,7 +376,6 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
         recheckBeforeSuspend: recheckChildlessCli,
         primaryConfirmation: {
           timeoutMs: HOST_PRESSURE_CONFIRMATION_WAIT_MS,
-          observe: observeIdleSuspend,
         },
         ...(deps.mutationAcquireTimeoutMs !== undefined
           ? { mutationAcquireTimeoutMs: deps.mutationAcquireTimeoutMs }
@@ -393,7 +385,7 @@ export function createIdleSpinDetector(deps: IdleSpinDetectorDeps): IdleSpinDete
     );
     if (result === null) return null;
     for (const entry of result.suspended) streaks.delete(entry.sessionId);
-    return result.suspended.length === 0 && pendingIdleSuspendConfirmations > 0 ? null : result.suspended.length;
+    return result.suspended.length === 0 && hasPendingPrimarySuspendForBot(deps.larkAppId) ? null : result.suspended.length;
   }
 
   return {

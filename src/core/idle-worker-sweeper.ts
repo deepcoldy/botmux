@@ -148,10 +148,9 @@ export interface IdleAgeSweepOptions {
   shouldAbort?: () => boolean;
   /** Policy-specific live proof checked after the last yield and immediately before suspension. */
   recheckBeforeSuspend?: (ds: DaemonSession) => boolean;
-  /** Observe a newly scheduled primary suspension. A timeout opts into waiting outside the bot gate. */
+  /** Collect newly scheduled primary suspensions. A timeout waits outside the bot gate. */
   primaryConfirmation?: {
     timeoutMs?: number;
-    observe: (confirmation: Promise<boolean>) => void;
   };
 }
 
@@ -569,7 +568,6 @@ export async function suspendSelectedIdleCandidatesAsync(
       let observing = false;
       const onPrimary = (observePrimary || opts.primaryConfirmation) && ((confirmation: Promise<boolean>) => {
         observing = true;
-        opts.primaryConfirmation?.observe(confirmation);
         observePrimary?.(candidate, confirmation);
       });
       if (suspendWorker(ds, reason, ownsAtEffect, undefined, onPrimary)) {

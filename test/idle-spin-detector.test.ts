@@ -18,11 +18,12 @@ import { createIdleSpinDetector } from '../src/core/idle-spin-detector.js';
 import { computeOverloadThresholds } from '../src/core/host-overload-alert.js';
 import { INITIAL_HOST_PRESSURE_STATE, runHostPressureTick } from '../src/core/host-pressure-reclaim.js';
 import { resolveIdleSpinSuspendConfig } from '../src/core/idle-spin-config.js';
+import { sweepIdleWorkersAfterTurnDrain } from '../src/core/idle-worker-sweeper.js';
 import type { IdleSpinSampler, IdleSpinSample } from '../src/core/idle-spin-sampler.js';
 import { __testOnly_resetBotTurnMutationGates, withBotTurnAdmission, withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { controllerForSession } from '../src/core/session-controller.js';
 import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
-import { __testOnly_setSuspendBackingVerifier, suspendWorkerAsync } from '../src/core/worker-pool.js';
+import { __testOnly_setSuspendBackingVerifier, hasPendingPrimarySuspendForBot, suspendWorkerAsync } from '../src/core/worker-pool.js';
 
 const now = Date.UTC(2026, 10, 10, 9, 0, 0);
 
@@ -806,6 +807,101 @@ describe('idle-spin detector', () => {
     }
   });
 
+  it('keeps host pressure armed while a cap/TTL primary suspend is pending, then reclaims a new candidate', async () => {
+    const appId = 'cli_primary_cap_pressure_pending';
+    const x = makeDs('cap-x', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const busy = makeDs('cap-busy', {
+      larkAppId: appId,
+      lastScreenStatus: 'working',
+      lastMessageAt: now,
+      spawnedAt: now,
+      session: { lastMessageAt: new Date(now).toISOString() },
+    });
+    const sessions = new Map([['x', x], ['busy', busy]]);
+    const controllerX = controllerForSession(x, true)!;
+    const workerX = controllerX.bindWorker(x.workerGeneration).worker;
+    controllerX.reserveBinding('binding', workerX);
+    controllerX.bindRuntime('binding', workerX, { backend: 'tmux', physicalId: 'cap-x-runtime', proof: 'opaque' });
+    controllerX.store.apply(controllerX.ref, { type: 'worker_online', worker: workerX });
+
+    const y = makeDs('cap-y', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const controllerY = controllerForSession(y, true)!;
+    const workerY = controllerY.bindWorker(y.workerGeneration).worker;
+    controllerY.reserveBinding('binding', workerY);
+    controllerY.bindRuntime('binding', workerY, { backend: 'tmux', physicalId: 'cap-y-runtime', proof: 'opaque' });
+    controllerY.store.apply(controllerY.ref, { type: 'worker_online', worker: workerY });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+
+    const allowXFlush = Promise.withResolvers<void>();
+    const xFlush = vi.spyOn(controllerX, 'flushPrimary')
+      .mockImplementationOnce(() => allowXFlush.promise)
+      .mockImplementation(async () => {});
+    const yFlush = vi.spyOn(controllerY, 'flushPrimary').mockImplementation(async () => {});
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: sessions,
+      defaultCliId: 'traex', sampler: fakeSampler(() => ({})), observeInstall: () => ({ state: 'current' }), now: () => now });
+    const resolved = config({ hostPressure: { afterSamples: 1, maxSuspendsPerPass: 1 } });
+    const tick = (state: typeof INITIAL_HOST_PRESSURE_STATE, at: number) => runHostPressureTick({
+      state, now: at, config: resolved.hostPressure, baseThresholds: computeOverloadThresholds({ cpuCount: 32 }),
+      reading: { load15: 60, cpuPct: 95, memTotalBytes: 100, memFreeBytes: 50 },
+      reclaim: () => detector.reclaimHostPressure(resolved),
+    });
+    let xConfirmation: Promise<boolean> | undefined;
+    try {
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(false);
+      expect(await sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now })).toEqual([]);
+      expect(xFlush).toHaveBeenCalledOnce();
+      expect(x.worker).not.toBeNull();
+      expect(x.workerReady).toBe(false);
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(true);
+
+      // An explicit holder joins the existing confirmation without scheduling
+      // another operation or another shared pending count.
+      xConfirmation = suspendWorkerAsync(x, 'manual_suspend');
+      expect(xFlush).toHaveBeenCalledOnce();
+      const first = await tick(INITIAL_HOST_PRESSURE_STATE, now);
+      expect(first).toMatchObject({ reclaimed: null, state: { cooldownUntil: 0 } });
+
+      allowXFlush.resolve();
+      await expect(xConfirmation).resolves.toBe(true);
+      expect(xFlush).toHaveBeenCalledTimes(2);
+      expect(x.worker).toBeNull();
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(false);
+
+      sessions.set('y', y);
+      const second = await tick(first.state, now + 30_000);
+      expect(second).toMatchObject({ reclaimed: 1, state: { cooldownUntil: 0 } });
+      expect(y.worker).toBeNull();
+      expect(busy.worker).not.toBeNull();
+    } finally {
+      if (xFlush.mock.calls.length > 0) xConfirmation ??= suspendWorkerAsync(x, 'manual_suspend');
+      allowXFlush.resolve();
+      await xConfirmation?.catch(() => {});
+      xFlush.mockRestore();
+      yFlush.mockRestore();
+    }
+  });
+
+  it('releases the shared primary pending count when confirmation rejects', async () => {
+    const appId = 'cli_primary_pressure_reject';
+    const ds = makeDs('pressure-reject', { larkAppId: appId, initConfig: { sessionContract: {} } });
+    const controller = controllerForSession(ds, true)!;
+    const { worker } = controller.bindWorker(ds.workerGeneration);
+    controller.reserveBinding('binding', worker);
+    controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: 'reject-runtime', proof: 'opaque' });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    const flush = vi.spyOn(controller, 'flushPrimary').mockRejectedValueOnce(new Error('injected flush rejection'));
+    const detector = createIdleSpinDetector({ larkAppId: appId, activeSessions: new Map([['pressure-reject', ds]]),
+      defaultCliId: 'traex', sampler: fakeSampler(() => ({})), observeInstall: () => ({ state: 'current' }), now: () => now });
+    try {
+      await expect(detector.reclaimHostPressure(config())).resolves.toBeNull();
+      expect(hasPendingPrimarySuspendForBot(appId)).toBe(false);
+      await expect(detector.reclaimHostPressure(config())).resolves.toBe(0);
+    } finally {
+      flush.mockRestore();
+    }
+  });
+
   it('keeps the pressure episode armed when a Layer 1 confirmation lingers across a Layer 2 zero pass', async () => {
     // Overlap shape distinct from the timeout matrix: Layer 1's victim X has a
     // primary confirmation still pending (its active operation masks X from the
@@ -867,7 +963,11 @@ describe('idle-spin detector', () => {
       expect(y.worker).not.toBeNull();
       expect(yFlush).toHaveBeenCalled();
     } finally {
+      // Join X's existing operation so cleanup waits through the second flush;
+      // restoring the spy before this settles would leak the real empty facade.
+      const xConfirmation = xFlush.mock.calls.length > 0 ? suspendWorkerAsync(x, 'manual_suspend') : undefined;
       allowXFlush.resolve();
+      await xConfirmation?.catch(() => {});
       xFlush.mockRestore();
       yFlush.mockRestore();
     }
