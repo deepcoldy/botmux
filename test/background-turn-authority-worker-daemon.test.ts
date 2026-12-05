@@ -2772,6 +2772,13 @@ describe('protected result handoff across foreground turns', () => {
       frozenReplyContextForTurn, turnResultBinding, observeTurnResultDelivery, PluginResultArtifactStore,
       ProtectedResultStore, deliverProtectedResult, ProtectedResultDeliveryError, buildCanonicalFinalReplyCard,
       repairReplyMarkdown, assertProtectedDeliveryCallCurrent,
+      // The plugin_result_delivery render callback calls this module-local
+      // predicate inside the source-sliced handleWorkerMessage closure. Bind the
+      // REAL exported production function (its evidence helpers stay in the
+      // worker-pool module scope); an unresolved free variable made render throw
+      // before the upload gate, so noteUpload never fired and this test waited
+      // on atUpload until the runner timeout (the bun shard's 180s wall kill).
+      finalReplyFooterRecipientIsBot: workerPool.finalReplyFooterRecipientIsBot,
       renderBrandTemplate: () => '', resolveBrandLabel: () => '', localeForBot: () => 'zh',
       uploadImage: async () => {
         noteUpload();

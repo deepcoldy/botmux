@@ -79,6 +79,7 @@ vi.mock('../src/core/cost-calculator.js', () => costCalculatorMock);
 // Import the module under test after mocks are set up
 import {
   __testOnly_setBeforeRowPersist,
+  __testOnly_setAfterChatCreationFence,
   __testOnly_setBeforePrincipalLaneCreateTransaction,
   __testOnly_setBeforePrincipalLaneWorktreeCommit,
   __testOnly_setAfterPrincipalLaneWorktreeCommit,
@@ -139,7 +140,7 @@ import { resolveCrossChatFollowedThread } from '../src/services/cross-chat-threa
 import { crossChatFollowThreadPath } from '../src/services/cross-chat-follow-thread-store.js';
 import { seedPersistedSessionRows, readPersistedSessionRows, sessionStorePath } from './helpers/session-store-disk.js';
 import { paneLaunchDir, writePaneLaunchFile } from '../src/adapters/backend/pane-launch.js';
-import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { spawnSyncTsEvalWithRepoImports, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { sessionContractStore } from '../src/services/session-contract-store.js';
 import {
   clearCodexInstanceBots,
@@ -390,6 +391,7 @@ beforeEach(() => {
   costCalculatorMock.getSessionTokenUsage.mockReset();
   costCalculatorMock.getSessionTokenUsage.mockReturnValue(null);
   __testOnly_setBeforeRowPersist(undefined);
+  __testOnly_setAfterChatCreationFence(undefined);
   __testOnly_setBeforePrincipalLaneCreateTransaction(undefined);
   __testOnly_setBeforePrincipalLaneWorktreeCommit(undefined);
   __testOnly_setAfterPrincipalLaneWorktreeCommit(undefined);
@@ -2070,6 +2072,50 @@ describe('principal lane durable store', () => {
       expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_worktrees')
         .get() as { n: number }).n).toBe(1);
     } finally { db.close(); }
+  });
+
+  it('holds the child fence through the worktree publication COMMIT', () => {
+    const source = sourceSession('root-worktree-fence', 'on_source', 'ou_source');
+    ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' },
+      now,
+    });
+    const materialization = worktreeMaterialization({ sourceSessionId: source.sessionId, suffix: 'fence' });
+    const probeSource = `
+      import { withChatSessionCreationFenceSync } from './src/services/chat-deletion-guard.js';
+      try {
+        withChatSessionCreationFenceSync(${JSON.stringify(tempDir)}, 'chat-root-worktree-fence', false, () => {
+          console.log('WORKTREE_FENCE=entered');
+        }, { maxWaitMs: 50 });
+      } catch (error) {
+        console.log('WORKTREE_FENCE=' + error.name);
+      }
+    `;
+    const runProbe = () => spawnSyncTsEvalWithRepoImports(probeSource, {
+      encoding: 'utf-8',
+      env: { ...process.env, SESSION_DATA_DIR: tempDir },
+      timeout: 10_000,
+    });
+    __testOnly_setAfterChatCreationFence(() => {
+      const probe = runProbe();
+      expect(probe.status, probe.stdout + probe.stderr).toBe(0);
+      expect(probe.stdout).toContain('WORKTREE_FENCE=FileLockTimeoutError');
+      expect(probe.stdout).not.toContain('WORKTREE_FENCE=entered');
+    });
+    try {
+      expect(ensureShadowPrincipalLane({
+        sourceSessionId: source.sessionId,
+        identity: { larkAppId: appId, unionId: 'on_b', openId: 'ou_b' },
+        worktree: materialization,
+        now: '2026-09-19T08:01:00.000Z',
+      }).status).toBe('ready');
+    } finally {
+      __testOnly_setAfterChatCreationFence(undefined);
+    }
+    const afterCommit = runProbe();
+    expect(afterCommit.status, afterCommit.stdout + afterCommit.stderr).toBe(0);
+    expect(afterCommit.stdout).toContain('WORKTREE_FENCE=entered');
   });
 
   it('quarantines only a corrupt existing shadow lane when the reuse loser validates it', () => {

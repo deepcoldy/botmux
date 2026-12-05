@@ -1,3 +1,9 @@
+import {
+  consumeTerminalWakeHoldForAttach,
+  holdTerminalWakeForHandshake,
+  recordTerminalViewerPresence,
+  requestTerminalWakeHoldForFork,
+} from './terminal-viewer-presence.js';
 import { withActiveSessionKeyLock } from './active-session-key-lock.js';
 export { withActiveSessionKeyLock };
 import { preflightRequesterAuth } from './requester-auth-preflight.js';
@@ -136,6 +142,8 @@ import {
 } from './starting-card-health.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { taskProgressDigest } from '../services/session-task-progress.js';
 import { updateCardJson } from '../im/lark/client.js';
 import { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
 export { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
@@ -1098,6 +1106,20 @@ export function getDaemonStreamingCardUsageSnapshot(
   const kimiCacheExpiryAutoCompact = kimiCacheExpiryAutoCompactCardState(ds);
   const commandButtons = streamingCardCommandButtonsFor(ds);
   const advisorNote = claudeAdvisorNoteFor(ds);
+  // Task-progress aggregation needs a cli id even when the caller did not pass
+  // effectiveCliId. A missing/unregistered bot config must degrade to
+  // undefined cli rather than crash the snapshot (minimal test/restore ds).
+  const taskProgressBotCfg = (() => { try { return getBot(ds.larkAppId).config; } catch { return undefined; } })();
+  const resolvedCli = effectiveCliId
+    ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
+  const taskProgress = readRenderableSessionTaskProgress({
+    larkAppId: ds.larkAppId,
+    sessionId: ds.session.sessionId,
+    cliId: resolvedCli,
+    cliSessionId: ds.session.cliSessionId,
+    cwd: ds.workingDir ?? ds.session.workingDir,
+    fresh: opts?.fresh,
+  });
   return {
     ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, snapshot, effectiveCliId)),
     ...(modelFallback ? { modelFallback } : {}),
@@ -1105,6 +1127,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(reasoningControl ? { reasoningControl } : {}),
     ...(idleAutoCompact ? { idleAutoCompact } : {}),
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
+    ...(taskProgress ? { taskProgress } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
   };
@@ -3662,13 +3685,16 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
   if (ds.streamCardPending) return false;
   if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return false;
   if (!workerHasInitialized(ds)) return false;
-  if (!cliSupportsNativeUsage(sessionCliId(ds, getBot(ds.larkAppId).config))) return false;
-  try {
-    if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
-      const label = streamCardLabel(ds);
-      return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
-    }
-  } catch { /* missing config → default streaming → allowed */ }
+  const taskProgressEnabled = isBotTaskProgressEnabled(ds.larkAppId);
+  if (!taskProgressEnabled && !cliSupportsNativeUsage(sessionCliId(ds, getBot(ds.larkAppId).config))) return false;
+  if (!taskProgressEnabled) {
+    try {
+      if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
+        const label = streamCardLabel(ds);
+        return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
+      }
+    } catch { /* missing config → default streaming → allowed */ }
+  }
   return true;
 }
 
@@ -6023,7 +6049,15 @@ function automaticRequesterEvidence(
   }
 }
 
-function finalReplyFooterRecipientIsBot(
+/**
+ * Whether the final-reply footer recipient is a Bot (so the footer <at> must
+ * not be emitted for it). Exported as the real production binding for
+ * source-sliced handler harnesses: the extracted `handleWorkerMessage` closure
+ * resolves this free variable through its injected scope, and tests must bind
+ * the real function (with its module-scope evidence helpers) rather than a
+ * stub or an undefined global.
+ */
+export function finalReplyFooterRecipientIsBot(
   ds: DaemonSession,
   msg: { turnId: string; replyTurnId?: string },
   openId: string,
@@ -23359,6 +23393,10 @@ export interface WorkerAdmissionBlockedNotice {
   turnId?: string;
 }
 export type ForkWorkerOptions = {
+  /** A terminal cold wake protects this duration while the browser loads and
+   * opens its first authorized WebSocket. Carried through deferred fork retries
+   * and consumed only if the actual worker attaches before the request settles. */
+  terminalWakeHold?: import('./terminal-viewer-presence.js').TerminalWakeHoldRequest;
   /** Background recovery must never post host diagnostics into old conversations. */
   memoryNoticeAudience?: 'owner-only';
   deploymentContinuation?: import('../services/deployment-continuation.js').DeploymentContinuation;
@@ -23906,6 +23944,13 @@ export function forkWorker(
   resumeOrTurnId: ForkResumeOrTurnId = false,
   opts: ForkWorkerOptions = {},
 ): boolean {
+  // Record before ANY deferred/coalesced boundary. If an earlier ordinary fork
+  // wins the replay, its options do not contain the terminal hold; this pending
+  // intent is the merge channel. A worker already attached by that winner needs
+  // no pending entry and must not leak one into a later process generation.
+  if (opts.terminalWakeHold && (!ds.worker || ds.worker.killed)) {
+    requestTerminalWakeHoldForFork(ds, opts.terminalWakeHold);
+  }
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     opts.onAdmission?.('rejected');
     return false;
@@ -26167,6 +26212,13 @@ function forkWorkerPrepared(
   // refork, restore, cold resume, queued activation — clears it exactly once.
   ds.cliReady = false;
   ds.worker = worker;
+  // Arm before any attach-side cap trigger. Consuming the request here covers
+  // both a direct retry and an earlier ordinary request that won a coalesced
+  // replay; cancelled/timed-out terminal requests have no intent left to apply.
+  const terminalWakeHoldMs = consumeTerminalWakeHoldForAttach(ds);
+  if (terminalWakeHoldMs !== undefined) {
+    holdTerminalWakeForHandshake(worker, Date.now() + terminalWakeHoldMs);
+  }
   if (reconcileQueuedActivation) {
     ds.pendingRawInput = undefined;
     ds.pendingRawTurnId = undefined;
@@ -26500,10 +26552,10 @@ function currentTurnProcessIdentities(
  *  before the card is registered. */
 const PERMISSION_CARD_GRACE_MS = 3_000;
 
-/** The hook's allow/deny card for a Claude permission dialog, still unanswered. */
-function permissionCardPending(ds: DaemonSession): boolean {
+/** An unanswered hook card suppresses the text fallback only after delivery is confirmed. */
+function hasDeliveredPermissionCard(ds: DaemonSession): boolean {
   return listPendingAsks().some(a => a.larkAppId === ds.larkAppId && a.sessionId === ds.session.sessionId
-    && isHookPermissionAsk(a));
+    && !!a.cardMessageId && isHookPermissionAsk(a));
 }
 
 function setupWorkerHandlers(
@@ -28963,6 +29015,9 @@ function setupWorkerHandlers(
         sessionStore.updateSession(ds.session);
         break;
       }
+      case 'terminal_viewer_presence':
+        recordTerminalViewerPresence(worker, msg.connected);
+        break;
       case 'protected_mcp_call_hold': {
         if (!ownsWorkerSession() || ds.session.protectedResults !== true) break;
         if (Number.isFinite(msg.deadlineMs) && msg.deadlineMs! > Date.now()) {
@@ -31274,6 +31329,21 @@ function setupWorkerHandlers(
         // legacy message layout unless the user explicitly requests /cot show.
         if (effectiveCliId !== 'grok' || ds.cotForced) {
           handleCotThinkingUpdate(ds, msg);
+        }
+        if (isBotTaskProgressEnabled(ds.larkAppId) && usageRefreshShouldRun(ds)) {
+          const nextProg = readRenderableSessionTaskProgress({
+            larkAppId: ds.larkAppId,
+            sessionId: ds.session.sessionId,
+            cliId: effectiveCliId,
+            cliSessionId: ds.session.cliSessionId,
+            cwd: ds.workingDir ?? ds.session.workingDir,
+            fresh: true,
+          }) ?? null;
+          const digest = taskProgressDigest(nextProg);
+          if ((ds as any).lastTaskProgressDigest !== digest) {
+            (ds as any).lastTaskProgressDigest = digest;
+            refreshStreamingCardUsage(ds);
+          }
         }
         break;
       }
@@ -34125,7 +34195,7 @@ function setupWorkerHandlers(
         if (msg.kind === 'claude_permission_prompt') {
           const turn = ds.currentTurnId;
           // New workers wait on fresh captures. Retain the grace for old workers.
-          if (!msg.permissionPromptStable && !permissionCardPending(ds)) {
+          if (!msg.permissionPromptStable && !hasDeliveredPermissionCard(ds)) {
             await new Promise(resolve => setTimeout(resolve, PERMISSION_CARD_GRACE_MS));
           }
           if (!ownsLifecycleMutation()) break;
@@ -34135,7 +34205,7 @@ function setupWorkerHandlers(
               || (msg.dispatchAttempt !== undefined && attempt?.turnId === msg.turnId
                 && attempt.dispatchAttempt > msg.dispatchAttempt)) break;
           }
-          if (permissionCardPending(ds)) {
+          if (hasDeliveredPermissionCard(ds)) {
             logger.info(`[${t}] Claude permission dialog notice skipped: PermissionRequest card pending`);
             break;
           }
