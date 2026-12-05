@@ -136,6 +136,8 @@ import {
 } from './starting-card-health.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { taskProgressDigest } from '../services/session-task-progress.js';
 import { updateCardJson } from '../im/lark/client.js';
 import { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
 export { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
@@ -1098,6 +1100,20 @@ export function getDaemonStreamingCardUsageSnapshot(
   const kimiCacheExpiryAutoCompact = kimiCacheExpiryAutoCompactCardState(ds);
   const commandButtons = streamingCardCommandButtonsFor(ds);
   const advisorNote = claudeAdvisorNoteFor(ds);
+  // Task-progress aggregation needs a cli id even when the caller did not pass
+  // effectiveCliId. A missing/unregistered bot config must degrade to
+  // undefined cli rather than crash the snapshot (minimal test/restore ds).
+  const taskProgressBotCfg = (() => { try { return getBot(ds.larkAppId).config; } catch { return undefined; } })();
+  const resolvedCli = effectiveCliId
+    ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
+  const taskProgress = readRenderableSessionTaskProgress({
+    larkAppId: ds.larkAppId,
+    sessionId: ds.session.sessionId,
+    cliId: resolvedCli,
+    cliSessionId: ds.session.cliSessionId,
+    cwd: ds.workingDir ?? ds.session.workingDir,
+    fresh: opts?.fresh,
+  });
   return {
     ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, snapshot, effectiveCliId)),
     ...(modelFallback ? { modelFallback } : {}),
@@ -1105,6 +1121,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(reasoningControl ? { reasoningControl } : {}),
     ...(idleAutoCompact ? { idleAutoCompact } : {}),
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
+    ...(taskProgress ? { taskProgress } : {}),
     ...(commandButtons ? { commandButtons } : {}),
     ...(advisorNote ? { advisorNote } : {}),
   };
@@ -3662,13 +3679,16 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
   if (ds.streamCardPending) return false;
   if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return false;
   if (!workerHasInitialized(ds)) return false;
-  if (!cliSupportsNativeUsage(sessionCliId(ds, getBot(ds.larkAppId).config))) return false;
-  try {
-    if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
-      const label = streamCardLabel(ds);
-      return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
-    }
-  } catch { /* missing config → default streaming → allowed */ }
+  const taskProgressEnabled = isBotTaskProgressEnabled(ds.larkAppId);
+  if (!taskProgressEnabled && !cliSupportsNativeUsage(sessionCliId(ds, getBot(ds.larkAppId).config))) return false;
+  if (!taskProgressEnabled) {
+    try {
+      if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
+        const label = streamCardLabel(ds);
+        return !!label && typeof label === 'object' && ('activity' in label || 'waiting' in label);
+      }
+    } catch { /* missing config → default streaming → allowed */ }
+  }
   return true;
 }
 
@@ -6023,7 +6043,15 @@ function automaticRequesterEvidence(
   }
 }
 
-function finalReplyFooterRecipientIsBot(
+/**
+ * Whether the final-reply footer recipient is a Bot (so the footer <at> must
+ * not be emitted for it). Exported as the real production binding for
+ * source-sliced handler harnesses: the extracted `handleWorkerMessage` closure
+ * resolves this free variable through its injected scope, and tests must bind
+ * the real function (with its module-scope evidence helpers) rather than a
+ * stub or an undefined global.
+ */
+export function finalReplyFooterRecipientIsBot(
   ds: DaemonSession,
   msg: { turnId: string; replyTurnId?: string },
   openId: string,
@@ -31274,6 +31302,21 @@ function setupWorkerHandlers(
         // legacy message layout unless the user explicitly requests /cot show.
         if (effectiveCliId !== 'grok' || ds.cotForced) {
           handleCotThinkingUpdate(ds, msg);
+        }
+        if (isBotTaskProgressEnabled(ds.larkAppId) && usageRefreshShouldRun(ds)) {
+          const nextProg = readRenderableSessionTaskProgress({
+            larkAppId: ds.larkAppId,
+            sessionId: ds.session.sessionId,
+            cliId: effectiveCliId,
+            cliSessionId: ds.session.cliSessionId,
+            cwd: ds.workingDir ?? ds.session.workingDir,
+            fresh: true,
+          }) ?? null;
+          const digest = taskProgressDigest(nextProg);
+          if ((ds as any).lastTaskProgressDigest !== digest) {
+            (ds as any).lastTaskProgressDigest = digest;
+            refreshStreamingCardUsage(ds);
+          }
         }
         break;
       }

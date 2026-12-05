@@ -2616,6 +2616,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * reply cards unchanged.
    */
   replyCardRecap?: boolean;
+  /** Tri-state override for in-card task & sub-session progress display:
+   *  undefined = inherit dashboard.taskProgressInCard (default false),
+   *  true = force on, false = force off. */
+  taskProgressInCard?: boolean;
+  /** Optional per-bot step threshold override (2..10); undefined inherits dashboard.taskProgressMinSteps (default 3). */
+  taskProgressMinSteps?: number;
   /**
    * bot@bot 同目录拉起 (cross-bot working-dir inheritance). When a bot is @-ed
    * into a chat/thread where a sibling bot already has an active session, it
@@ -5383,6 +5389,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       replyCardActions: entry.replyCardActions === true || undefined,
       replyCardNextStep: entry.replyCardNextStep === true || undefined,
       replyCardRecap: entry.replyCardRecap === true || undefined,
+      taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : undefined,
+      taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
+        && Number.isFinite(entry.taskProgressMinSteps)
+        && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
+        ? Math.round(entry.taskProgressMinSteps)
+        : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,
       // 平台团队展示默认 ON：只有显式 false 有意义/落盘（undefined = 展示）。

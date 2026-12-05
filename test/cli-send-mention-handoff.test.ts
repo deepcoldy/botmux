@@ -306,6 +306,25 @@ describe('botmux send --mention handoff', () => {
     expect(handoffCalls()).toEqual([]);
   });
 
+  it('does not fetch the live bot roster for an ordinary send with --no-mention', async () => {
+    // Regression for the unconditional listCurrentChatBotMembers call introduced
+    // by the footer-routing change: an ordinary group send with explicit
+    // --no-mention (no unresolved target, no coordinator topic) must not issue
+    // GET /chats/{id}/members/bots at all.
+    const result = await send(['send', '--no-mention', '普通群里的一条普通消息']);
+    expect(result.code, result.err + result.out).toBe(0);
+    expect(result.out).toContain('CAPTURE_MESSAGE=');
+    expect(result.out).not.toContain('BOT_MEMBER_CALL=');
+  });
+
+  it('does not fetch the live bot roster when every explicit mention is cross-ref-known', async () => {
+    const peer = 'ou_69e9ce5ba90525d3f70e5b318403bd18';
+    const result = await send(['send', '--mention', `${peer}:Peer`, '请接手这一步']);
+    expect(result.code, result.err + result.out).toBe(0);
+    expect(result.out).toContain('CAPTURE_MESSAGE=');
+    expect(result.out).not.toContain('BOT_MEMBER_CALL=');
+  });
+
   it('sends unchanged and binds nothing when the daemon declines', async () => {
     prepareReply = { ok: true, delegated: false, reason: 'delegate_on_mention_off' };
     const result = await send(['send', '--mention', 'ou_69e9ce5ba90525d3f70e5b318403bd18:Peer', '请接手这一步']);

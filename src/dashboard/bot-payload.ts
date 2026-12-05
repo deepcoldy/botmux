@@ -300,6 +300,14 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     replyCardActions: j?.replyCardActions === true,
     replyCardNextStep: j?.replyCardNextStep === true,
     replyCardRecap: j?.replyCardRecap === true,
+    taskProgressInCard: typeof j?.taskProgressInCard === 'boolean' ? j.taskProgressInCard : null,
+    taskProgressInCardDefault: readGlobalConfig().dashboard?.taskProgressInCard === true,
+    taskProgressMinSteps: typeof j?.taskProgressMinSteps === 'number'
+      && Number.isFinite(j.taskProgressMinSteps)
+      && j.taskProgressMinSteps >= 2 && j.taskProgressMinSteps <= 10
+      ? Math.round(j.taskProgressMinSteps)
+      : null,
+    taskProgressMinStepsDefault: readGlobalConfig().dashboard?.taskProgressMinSteps ?? 3,
     cotEnabled: normalizeCotEnabled(j),
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
@@ -451,6 +459,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   trustSameOwnerBots: boolean | undefined;
   grantDelegateBots: string[] | undefined;
   archiveCodex: boolean | undefined;
+  taskProgressInCard: boolean | undefined;
+  taskProgressMinSteps: number | undefined;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
@@ -486,6 +496,12 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       : undefined,
     // 显式开/关原样带回（否则 daemon 离线时会显示成「跟随全局」）；缺省或非法值不带，按跟随全局显示。
     archiveCodex: typeof rawEntry?.archiveCodex === 'boolean' ? rawEntry.archiveCodex : undefined,
+    taskProgressInCard: typeof rawEntry?.taskProgressInCard === 'boolean' ? rawEntry.taskProgressInCard : undefined,
+    taskProgressMinSteps: typeof rawEntry?.taskProgressMinSteps === 'number'
+      && Number.isFinite(rawEntry.taskProgressMinSteps)
+      && rawEntry.taskProgressMinSteps >= 2 && rawEntry.taskProgressMinSteps <= 10
+      ? Math.round(rawEntry.taskProgressMinSteps)
+      : undefined,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),
