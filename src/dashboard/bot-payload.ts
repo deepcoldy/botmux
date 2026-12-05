@@ -293,6 +293,9 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
     doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
     suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
+    hideClosedCardWorkingDir: j?.hideClosedCardWorkingDir === true,
+    hideClosedCardResumeCommand: j?.hideClosedCardResumeCommand === true,
+    cardVisibilityWritePending: typeof j?.cardVisibilityWritePending === 'boolean' ? j.cardVisibilityWritePending : undefined,
     codexAppCleanInput: j?.codexAppCleanInput === true,
     codexBrowser: j?.codexBrowser === true
       || (typeof j?.codexBrowser === 'object' && j.codexBrowser?.enabled === true),
@@ -456,12 +459,16 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   autoAvoidApproval: boolean | undefined;
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
+  disableStreamingCard: boolean;
+  replyCardMode: 'legacy' | 'unified';
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
+  hideClosedCardWorkingDir: boolean | undefined;
+  hideClosedCardResumeCommand: boolean | undefined;
   askOptionLayout: any;
   trustSameOwnerBots: boolean | undefined;
   grantDelegateBots: string[] | undefined;
@@ -484,6 +491,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
     autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
       ? rawEntry.autoApprovePermissionRequests : undefined,
+    // The privacy controls depend on this master switch, including offline
+    // rows. Match the loader's migration of the retired final-only mode.
+    disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
+    replyCardMode: rawEntry?.replyCardMode === 'unified' || rawEntry?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
@@ -496,6 +507,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.suppressResumeSuccessNotice : undefined,
     receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
     doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
+    hideClosedCardWorkingDir: typeof rawEntry?.hideClosedCardWorkingDir === 'boolean'
+      ? rawEntry.hideClosedCardWorkingDir : undefined,
+    hideClosedCardResumeCommand: typeof rawEntry?.hideClosedCardResumeCommand === 'boolean'
+      ? rawEntry.hideClosedCardResumeCommand : undefined,
     askOptionLayout: rawEntry?.askOptionLayout,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的同机信任显示成开启。
     trustSameOwnerBots: typeof rawEntry?.trustSameOwnerBots === 'boolean' ? rawEntry.trustSameOwnerBots : undefined,
