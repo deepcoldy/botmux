@@ -137,6 +137,16 @@ describe('dispatch launch target coordinator', () => {
     expect(effects.worker).not.toHaveBeenCalled();
   });
 
+  it('requires explicit target policy for a shared run even when ordinary directory starts are allowed', async () => {
+    const { req } = topicRequest();
+    req.requestedOverride = null;
+    req.kickoff = canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload,
+      topicStart: { ...req.kickoff.payload.topicStart!, shared: true } });
+    const { coordinator, effects } = setup(async () => ({ ok: true as const, workingDir: '/canonical/b' }), true);
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(effects.worker).not.toHaveBeenCalled();
+  });
+
   it('starts Claude with target defaults and no launch policy, retaining repo checks and replay protection', async () => {
     const { req, start } = topicRequest();
     req.requestedOverride = null;

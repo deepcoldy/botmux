@@ -4930,6 +4930,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         `[bot-registry:${entry.larkAppId}] quotaFallbackChain ignored: ${normalizedQuotaFallbackChain.error}`,
       );
     }
+    if (normalizedQuotaFallbackChain.warning) {
+      logger.warn(`[bot-registry:${entry.larkAppId}] ${normalizedQuotaFallbackChain.warning}`);
+    }
 
     // Shared effort applies only where a model has no independent entry.
     const sharedEffortModels = traexAutoModel

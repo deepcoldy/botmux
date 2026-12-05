@@ -2069,7 +2069,7 @@ export function validateRelayRequest(
   // chat and refuses it unless it equals the validated target chat
   // (dispatch_chat_mismatch), then applies that chat's dispatch policy. At most
   // one root, so the request cannot mean different things on either side.
-  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery', '--start-in']);
+  const dispatchValueFlags = new Set(['--shared-thread', '--repo', '--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery', '--start-in']);
   let dispatchIntoSeen = false;
   let dispatchDirectorySeen = false;
   const sendRoutingSeen = new Set<string>();
@@ -2083,7 +2083,7 @@ export function validateRelayRequest(
       if (typeof v !== 'string' || !v || v.startsWith('--') || v.length > 512) {
         return { ok: false, error: `dispatch flag ${f} needs a bounded string value` };
       }
-      if (f === '--start-in') {
+      if (f === '--start-in' || f === '--repo') {
         if (dispatchDirectorySeen || !isAbsolute(v) || /[\x00-\x1f]/.test(v)) {
           return { ok: false, error: 'dispatch topic directory must be a single absolute path' };
         }
@@ -2167,7 +2167,8 @@ export function validateRelayRequest(
     }
     return { ok: false, error: `flag not allowed: ${f}` };
   }
-  if (dispatchDirectorySeen && (!dispatchIntoSeen || !flags.includes('--bot-app'))) {
+  if (flags.includes('--repo') && !flags.includes('--shared-thread')) return { ok: false, error: 'dispatch --repo requires --shared-thread' };
+  if (dispatchDirectorySeen && ((!dispatchIntoSeen && !flags.includes('--shared-thread')) || !flags.includes('--bot-app'))) {
     return { ok: false, error: 'dispatch topic directory requires --into and --bot-app' };
   }
   if (flags.includes('--plugin-card-action') && cardName === undefined) {
