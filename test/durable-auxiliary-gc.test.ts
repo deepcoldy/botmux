@@ -277,4 +277,78 @@ describe('unified durable auxiliary retention GC', () => {
     expect(deletedKeys.has(remainingKey)).toBe(true);
     runtime.stop();
   });
+
+  it('re-verifies revision and expiry under the per-key lease before deleting a concurrently refreshed row', async () => {
+    let nowMs = 40_000_000;
+    const { baseStore, store, deletedKeys } = createDeletableTestStore(() => nowMs);
+    const targetKey = `${TERMINAL_ROUTE_GC_PREFIX}race-refresh`;
+    await seedAux(store, targetKey, {
+      version: 1, type: 'botmux.terminal-route', larkAppId: 'cli_a', sessionId: 'race-refresh',
+      ownerInstanceId: 'r-a', host: '127.0.0.1', port: 18080, expiresAt: nowMs - 20 * 60_000,
+    });
+
+    // A writer refreshes the row (revision bump + fresh expiry) after the GC's
+    // list snapshot but before the GC acquires the per-key lease.
+    const raceStore = {
+      ...store,
+      acquireSessionLease: async (input: { sessionKey: string; ownerId: string; leaseDurationMs: number }) => {
+        if (input.sessionKey === targetKey) {
+          const writerLease = await baseStore.acquireSessionLease({
+            sessionKey: targetKey,
+            ownerId: 'concurrent-writer',
+            leaseDurationMs: 10_000,
+          });
+          if (writerLease.kind !== 'acquired') throw new Error('race test: writer lease was not acquired');
+          try {
+            const current = await baseStore.readAuxiliaryState(targetKey);
+            const refreshed = await baseStore.writeAuxiliaryState({
+              lease: writerLease.lease,
+              expectedRevision: current?.revision ?? null,
+              value: {
+                version: 1, type: 'botmux.terminal-route', larkAppId: 'cli_a', sessionId: 'race-refresh',
+                ownerInstanceId: 'r-a', host: '127.0.0.1', port: 18080, expiresAt: nowMs + 60_000,
+              },
+            });
+            if (refreshed.kind !== 'written') throw new Error(`race test: refresh write failed: ${refreshed.kind}`);
+          } finally {
+            await baseStore.releaseSessionLease(writerLease.lease).catch(() => undefined);
+          }
+        }
+        return store.acquireSessionLease(input);
+      },
+    };
+
+    const gc = createDurableAuxiliaryGc({ store: raceStore, ownerId: 'gc-race', now: () => nowMs });
+    const res = await gc.sweepOnce();
+    expect(res.deleted).toBe(0);
+    expect(res.skippedConflict).toBe(1);
+    expect(deletedKeys.has(targetKey)).toBe(false);
+
+    // The refreshed row is live; a second pass must still preserve it.
+    const secondPass = await gc.sweepOnce();
+    expect(secondPass.deleted).toBe(0);
+    expect(deletedKeys.has(targetKey)).toBe(false);
+  });
+
+  it('counts a provider CAS conflict result without aborting the remaining pass', async () => {
+    let nowMs = 41_000_000;
+    const { store } = createDeletableTestStore(() => nowMs);
+    const k1 = `${TERMINAL_ROUTE_GC_PREFIX}cas-1`;
+    const k2 = `${TERMINAL_ROUTE_GC_PREFIX}cas-2`;
+    await seedAux(store, k1, {
+      version: 1, type: 'botmux.terminal-route', sessionId: 'cas-1', expiresAt: nowMs - 20 * 60_000,
+    });
+    await seedAux(store, k2, {
+      version: 1, type: 'botmux.terminal-route', sessionId: 'cas-2', expiresAt: nowMs - 20 * 60_000,
+    });
+    const conflictStore = {
+      ...store,
+      deleteAuxiliaryState: async () => ({ kind: 'conflict' }),
+    };
+
+    const gc = createDurableAuxiliaryGc({ store: conflictStore, ownerId: 'gc-cas', now: () => nowMs });
+    const res = await gc.sweepOnce();
+    expect(res.deleted).toBe(0);
+    expect(res.skippedConflict).toBe(2);
+  });
 });
