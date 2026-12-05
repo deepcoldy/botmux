@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
 import { config } from '../../src/config.js';
+import { prepareLarkMentionContent, prepareLarkMentionNode } from '../../src/im/lark/mention-policy.js';
 
 /** Isomorphic twin of client.ts's module-private `protectedFinalReceipt`.
  * A sliced function loses sibling declarations, so reply/send slices resolve
@@ -21,6 +22,11 @@ const HARNESS_MODULE_IMPORTS: Record<string, unknown> = {
   ProtectedResultStore,
   config,
   protectedFinalReceipt,
+  // client.ts send/update slices call the application-scoped mention policy;
+  // the real helpers are inert unless BOTMUX_LARK_MENTION_POLICY is set, and
+  // sliced functions otherwise resolve these free variables to undefined.
+  prepareLarkMentionContent,
+  prepareLarkMentionNode,
 };
 
 /** Execute a real client function without starting its module dependencies.
