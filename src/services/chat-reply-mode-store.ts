@@ -266,13 +266,15 @@ async function setChatReplyModeNow(
 export function clearChatReplyMode(
   larkAppId: string,
   chatId: string,
+  expectedMode?: ChatReplyMode,
 ): Promise<({ ok: true; cleared: boolean } & ChatReplyModeState) | { ok: false; reason: string }> {
-  return serializeReplyModeWrite(larkAppId, () => clearChatReplyModeNow(larkAppId, chatId));
+  return serializeReplyModeWrite(larkAppId, () => clearChatReplyModeNow(larkAppId, chatId, expectedMode));
 }
 
 async function clearChatReplyModeNow(
   larkAppId: string,
   chatId: string,
+  expectedMode?: ChatReplyMode,
 ): Promise<({ ok: true; cleared: boolean } & ChatReplyModeState) | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -280,9 +282,10 @@ async function clearChatReplyModeNow(
   const r = await rmwBotEntry<{ cleared: boolean; modes?: Record<string, ChatReplyMode> }>(larkAppId, (entry) => {
     const raw = entry.chatReplyModes;
     const rawRecord = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
-    const cleared = rawRecord !== undefined && Object.prototype.hasOwnProperty.call(rawRecord, chatId);
     const next = normalizeChatReplyModeMap(raw);
-    delete next[chatId];
+    const cleared = rawRecord !== undefined && Object.prototype.hasOwnProperty.call(rawRecord, chatId)
+      && (expectedMode === undefined || next[chatId] === expectedMode);
+    if (cleared) delete next[chatId];
     const modes = Object.keys(next).length > 0 ? next : undefined;
     if (!cleared) return { write: false, result: { cleared, modes } };
     if (modes) entry.chatReplyModes = modes;

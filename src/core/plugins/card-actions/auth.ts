@@ -17,7 +17,9 @@ import { assertValidPluginId } from '../ids.js';
 import {
   pluginCardActionTokenPath,
   pluginHome,
+  pluginImUserBridgeTokenPath,
   pluginPrivateDir,
+  pluginSubstituteIntentTokenPath,
   pluginWebhookTokenPath,
 } from '../paths.js';
 
@@ -124,3 +126,15 @@ export const readPluginWebhookToken = (pluginId: string): string =>
 
 export const getOrCreatePluginWebhookToken = (pluginId: string): string =>
   getOrCreatePrivatePluginToken(pluginId, pluginWebhookTokenPath, 'plugin_webhook_token');
+
+export const readPluginImUserBridgeToken = (pluginId: string): string =>
+  readPrivatePluginToken(pluginId, pluginImUserBridgeTokenPath, 'plugin_im_user_bridge_token');
+
+export const getOrCreatePluginImUserBridgeToken = (pluginId: string): string =>
+  getOrCreatePrivatePluginToken(pluginId, pluginImUserBridgeTokenPath, 'plugin_im_user_bridge_token');
+
+export const readPluginSubstituteIntentToken = (pluginId: string): string =>
+  readPrivatePluginToken(pluginId, pluginSubstituteIntentTokenPath, 'plugin_substitute_intent_token');
+
+export const getOrCreatePluginSubstituteIntentToken = (pluginId: string): string =>
+  getOrCreatePrivatePluginToken(pluginId, pluginSubstituteIntentTokenPath, 'plugin_substitute_intent_token');

@@ -7,7 +7,7 @@
  *   - extractAssistantText / joinAssistantText concatenate multi-block text.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, ftruncateSync, utimesSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, ftruncateSync, utimesSync, mkdirSync, renameSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { hasTrailingBridgeSentinelLine, shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
@@ -161,6 +161,25 @@ describe('drainTranscript', () => {
     const r2 = drainTranscript(path, r1.newOffset);
     expect(r2.events.length).toBe(1);
     expect(r2.events[0].uuid).toBe('u2');
+  });
+
+  it('tracks the file and the actual complete-byte origin across idle reads and replacement', () => {
+    appendLine({ type: 'other', uuid: 'old-file-record-with-a-long-id' });
+    expect(drainTranscript(path, 0).appendStream).toBeUndefined();
+    const first = drainTranscript(path, 0, true);
+    expect(first.appendStream?.start).toBe(0);
+    expect(first.appendStream?.fileIdentity).toBeTruthy();
+    const idle = drainTranscript(path, first.newOffset, true);
+    expect(idle.events).toEqual([]);
+    expect(idle.appendStream).toEqual({ start: first.newOffset, fileIdentity: first.appendStream?.fileIdentity });
+
+    // Keep the old inode alive so a replacement cannot reuse it.
+    renameSync(path, `${path}.old`);
+    appendLine({ type: 'other', uuid: 'replacement' });
+    const replaced = drainTranscript(path, first.newOffset, true);
+    expect(replaced.events.map(event => event.uuid)).toEqual(['replacement']);
+    expect(replaced.appendStream?.start).toBe(0);
+    expect(replaced.appendStream?.fileIdentity).not.toBe(first.appendStream?.fileIdentity);
   });
 
   it('skips malformed JSON lines silently', () => {

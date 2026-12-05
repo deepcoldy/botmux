@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   BeginOutboxAttemptResult,
   DurableJson,
@@ -9,6 +12,12 @@ import type {
   OutboxReservation,
 } from '../src/services/durable-coordination.js';
 import { startDurableOutboxPump } from '../src/services/durable-outbox-pump.js';
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -321,5 +330,56 @@ describe('durable outbox pump', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('requeues or abandons head-of-Session ambiguous outbox rows via reconcileAmbiguous', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-outbox-pump-ambiguous-'));
+    tempDirs.push(dir);
+    let clock = 1_000;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => clock });
+    const lease = await store.acquireSessionLease({
+      sessionKey: 'sess-amb',
+      ownerId: 'owner-1',
+      leaseDurationMs: 60_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueOutbox({
+      lease: lease.lease,
+      message: {
+        messageId: 'msg-amb',
+        sessionKey: 'sess-amb',
+        payload: { larkAppId: 'cli_a', body: 'hello' },
+        visibleAt: clock,
+        createdAt: clock,
+      },
+    });
+    const reserved = await store.reserveNextOutbox({ workerId: 'w1', leaseDurationMs: 1_000, larkAppId: 'cli_a' });
+    const begun = await store.beginOutboxAttempt({ reservation: reserved! });
+    if (begun.kind !== 'applied') throw new Error('expected begun');
+    await store.markOutboxAmbiguous({ attempt: begun.attempt, error: 'timeout' });
+
+    clock = 5_000;
+    const abandoned: DurableOutboxRecord[] = [];
+    const pump = startDurableOutboxPump({
+      store,
+      larkAppId: 'cli_a',
+      workerId: 'reconciler-pump',
+      concurrency: 1,
+      intervalMs: 60_000,
+      ambiguousIntervalMs: 10,
+      minAmbiguousAgeMs: 1_000,
+      now: () => clock,
+      deliver: async () => ({ kind: 'delivered', receipt: { ok: true } }),
+      reconcileAmbiguous: () => ({ kind: 'abandon', reason: 'dedupe window expired' }),
+      onAbandoned: rec => abandoned.push(rec),
+    });
+    await pump.ready;
+    await vi.waitFor(() => expect(abandoned).toHaveLength(1));
+    expect(await store.readOutbox('msg-amb')).toMatchObject({
+      state: 'delivered',
+      receipt: { kind: 'abandoned', reason: 'dedupe window expired' },
+    });
+    await pump.stop();
+    await store.close();
   });
 });

@@ -811,6 +811,27 @@ describe('buildSlashListCard', () => {
     expect(table.header_style.lines).toBeGreaterThanOrEqual(2);
     expect(table.rows).toEqual([{ cmd: '`review`', desc: 'review the current diff' }]);
   });
+
+  it('renders excluded and disabled passthrough sections only when non-empty', () => {
+    const card = parse(buildSlashListCard({
+      cliName: 'Antigravity',
+      builtin: ['/clear'],
+      custom: ['/export'],
+      excluded: ['/usage', '/mcp'],
+      disabled: ['/compact'],
+      discovered: [],
+      workingDir: '/workspace',
+      mcpServers: [],
+      discoverySupported: false,
+    }, 'en'));
+    const md = card.body.elements
+      .filter((element: any) => element.tag === 'markdown')
+      .map((element: any) => element.content)
+      .join('\n');
+    expect(md).toContain('`/usage`  `/mcp`');
+    expect(md).toContain('`/compact`');
+    expect(md).toContain('disabledPassthroughCommands');
+  });
 });
 
 describe('buildConfigCard', () => {
@@ -1549,6 +1570,37 @@ describe('buildStreamingCard', () => {
         expect(zero.header.title.content).toContain('工作中');
         expect(zero.header.template).toBe('blue');
       });
+
+      it('sanitizes untrusted Remote Runner todo text so no tag-like markup reaches the card', () => {
+        const card = build('working', {
+          todos: {
+            total: 3, done: 0, remaining: 3, hasInProgress: true,
+            items: [
+              { status: 'in_progress', text: '<script>alert(1)</script> <script' },
+              { status: 'pending', text: '<at user_id="ou_x">Mention</at> <img src=x onerror=alert(2)' },
+              { status: 'pending', text: 'plain todo with <b>bold-ish' },
+            ],
+          },
+        });
+        const todoLine = card.elements.find(
+          (element: any) => element.tag === 'markdown' && String(element.content).includes('alert(1)'),
+        );
+        expect(todoLine).toBeTruthy();
+        const content = String((todoLine as any).content);
+        // Every angle bracket from provider text is removed (complete
+        // sanitization, CodeQL js/incomplete-multi-character-sanitization),
+        // including malformed/unterminated tags the old regex strip missed.
+        expect(content).not.toContain('<script');
+        expect(content).not.toContain('</script>');
+        expect(content).not.toContain('<img');
+        expect(content).not.toContain('<at');
+        expect(content).not.toContain('<b>');
+        // The at-tag opening is converted to a literal '@'; inner text survives.
+        expect(content).toContain('@');
+        expect(content).toContain('Mention');
+        expect(content).toContain('alert(1)');
+        expect(content).toContain('plain todo with');
+      });
     });
 
     // 冻结卡回读：新字段 idleLabel 优先；旧盘只有 silentIdle:true 仍按 silent 渲染。
@@ -2010,7 +2062,7 @@ describe('buildStreamingCard', () => {
       expect(allButtons(card).some((a: any) => a.value?.action === 'stop_turn')).toBe(true);
     });
 
-    it('treats output as one control group and omits empty action containers', () => {
+    it('treats output as one control group and leaves only restart when configurable controls are hidden', () => {
       const screenshot = parse(buildStreamingCard(
         SID, ROOT, URL, TITLE, '', 'working', 'claude-code', 'screenshot',
         undefined, undefined, false, false, 'zh', undefined, undefined, false,
@@ -2029,17 +2081,17 @@ describe('buildStreamingCard', () => {
         undefined, undefined, undefined, false, undefined,
         ['output', 'terminal', 'writeLink', 'compact', 'stop', 'close'],
       ));
-      // No primary action rows and no more-actions panel when every control is hidden.
-      expect(allHidden.elements.some((e: any) => e.tag === 'action')).toBe(false);
+      // Per spec, restart is not controlled by hiddenStreamingCardButtons.
+      expect(allActions(allHidden).map((a: any) => a.value?.action ?? 'url')).toEqual(['restart']);
       expect(morePanel(allHidden)).toBeUndefined();
     });
 
     it('splits idle controls into a primary row and a more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      // Primary row: terminal URL, compact, close (idle has no turn to stop).
+      // Primary row: terminal URL, compact, restart, close (idle has no turn to stop).
       // allActions only walks action containers, so panel buttons are excluded.
       expect(allActions(card).map((a: any) => a.value?.action ?? 'url'))
-        .toEqual(['url', 'compact_session', 'close']);
+        .toEqual(['url', 'compact_session', 'restart', 'close']);
       // Low-frequency controls move into the titled collapsible panel.
       expect(panelButtons(card).map((b: any) => b.value.action))
         .toEqual(['toggle_display', 'get_write_link']);
@@ -2481,6 +2533,15 @@ describe('buildRepoSelectCard', () => {
     function noteContents(card: any): string[] {
       return card.elements.filter((e: any) => e.tag === 'note').map((e: any) => e.elements[0].content);
     }
+
+    it('omits recent choices when they would push even the minimum picker over budget', () => {
+      const large = manyProjects(4);
+      for (const project of large.slice(1)) project.path += '仓'.repeat(9_000);
+      const json = buildRepoSelectCard(large, '/repo', 'om_root', 'zh', false, undefined, large.slice(1));
+      expect(Buffer.byteLength(json)).toBeLessThanOrEqual(REPO_SELECT_CARD_MAX_BYTES);
+      expect(json).toContain(large[0].path);
+      expect(json).not.toContain('最近使用');
+    });
 
     it('keeps an oversized scan under the byte budget', () => {
       const json = buildRepoSelectCard(manyProjects(3000), '/root/iserver', 'om_root');

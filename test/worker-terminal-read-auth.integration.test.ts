@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from './helpers/node-ws.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
@@ -328,6 +328,10 @@ setInterval(() => {}, 1_000);
     });
     expect((await fetch(`${base}/`, { headers: { 'x-botmux-terminal-control': expiredGrant } })).status).toBe(403);
 
+    const viewers: boolean[] = [];
+    child.on('message', (msg: WorkerToDaemon) => {
+      if (msg.type === 'terminal_viewer_presence') viewers.push(msg.connected);
+    });
     const rejectedWs = await rawWsHandshake(ready.port, '/');
     expect(rejectedWs).toContain('403 Forbidden');
 
@@ -337,6 +341,12 @@ setInterval(() => {}, 1_000);
       ws.once('open', () => { clearTimeout(timer); resolvePromise(); });
       ws.once('error', err => { clearTimeout(timer); rejectPromise(err); });
     });
+    await vi.waitFor(() => expect(viewers).toEqual([true]));
+    const secondViewer = new WebSocket(ws.url);
+    await new Promise<void>((resolve, reject) => {
+      secondViewer.once('open', resolve);
+      secondViewer.once('error', reject);
+    });
     // Clear any adapter bootstrap bytes, then prove a forged SGR click/wheel on
     // a valid view socket never reaches the real PTY.
     writeFileSync(inputLog, '');
@@ -344,7 +354,15 @@ setInterval(() => {}, 1_000);
     ws.send(JSON.stringify({ type: 'input', data: '\x1b[<64;10;10M' }));
     await new Promise(resolvePromise => setTimeout(resolvePromise, 150));
     expect(readFileSync(inputLog, 'utf8')).toBe('');
-    ws.close();
+    await new Promise<void>(resolve => { ws.once('close', () => resolve()); ws.close(); });
+    await new Promise<void>((resolve, reject) => {
+      secondViewer.once('pong', () => resolve());
+      secondViewer.once('error', reject);
+      secondViewer.ping();
+    });
+    expect(viewers).toEqual([true]);
+    secondViewer.close();
+    await vi.waitFor(() => expect(viewers).toEqual([true, false]));
 
     // P1-5: a READ socket authorized by a bound capability is closed at the
     // capability's signed expiresAt — read streams no longer outlive their

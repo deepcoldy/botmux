@@ -410,3 +410,11 @@ Content-Type: application/json
 Dashboard 是独立进程 `botmux-dashboard`，由内置 supervisor 托管，和 daemon 一起启动、一起停止。
 
 每个 daemon 只在 `127.0.0.1` 上开放内部接口，Dashboard 进程负责转发请求并做签名校验。签名密钥存在 `~/.botmux/.dashboard-secret`（权限 0600），只在 daemon 和 Dashboard 之间使用，**不会发给浏览器**；浏览器那边用的是上文的登录 token。
+
+## 任务等待原因
+
+会话表格和看板会显示已经观察到的等待原因，例如等待主机资源、上一轮结束、CLI 启动、工具完成或你的选择。飞书流式卡片同时提供下一步提示，隐藏终端输出时也能看到。
+
+「上一轮结束」等待会进一步区分三种投递状态：**待发送（Pending）** 表示尚未取得实际写入完成回执，请求可能仍在 Botmux 缓冲或正在预检/写入；**已送达 CLI（Steer）** 表示已完成写入且当次通道支持原生忙时 Steer（如 Codex / Codex App、实际 RPC steer 的 TraeX、Claude Code 家族），可能在当前 Turn 间隙介入或顺序执行；**已送达 CLI（Queued）** 表示已完成写入并进入串行轮次（如 Antigravity、豆包、实际终端写入的 TraeX、串行 RPC turn），当前 Turn 结束后执行。仅有写入前的队列观察不会提前显示为已送达。三端（飞书卡片、Dashboard、`botmux observe`）共用同一投影。
+
+「已等待 N 秒」从本轮首次观察到当前原因开始计算；原因切换或任务恢复后重新计时，首拍 0 秒不显示计时前缀。待激活与资源等待分别显示，缺少可靠信号时不会推断模型阶段或故障。

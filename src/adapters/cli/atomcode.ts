@@ -1,38 +1,67 @@
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
-import { atomcodeDataDir, detectAtomcodeModels } from '../../services/atomcode-models.js';
+import { atomcodeDataDir, atomcodeMcpConfigPath, detectAtomcodeModelCapabilities, detectAtomcodeModels } from '../../services/atomcode-models.js';
+import { atomcodeResumeTargetExists, discoverAtomcodeSessions } from '../../services/atomcode-sessions.js';
+import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import type { CliAdapter } from './types.js';
 
 export { atomcodeDataDir } from '../../services/atomcode-models.js';
+
+/** Resolve the effective AtomCode data dir matching the child env boundary:
+ *  baseEnv applies envPolicy filtering; removals affect inherited values only;
+ *  explicit per-session/bot `env` wins. */
+function resolveAtomcodeDataDir(
+  env?: NodeJS.ProcessEnv,
+  envUnset?: readonly string[],
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): string {
+  const inheritedEnv = { ...baseEnv };
+  for (const key of envUnset ?? []) delete inheritedEnv[key];
+  return atomcodeDataDir({ ...inheritedEnv, ...env });
+}
 
 /** Long-lived framed runner reusing a session-scoped native `atomcode acp`
  *  process across turns with automatic idle lease release. Native ACP session
  *  IDs are persisted through the runner control channel and restored via
  *  `session/resume` after idle release or crash/restart. */
 export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
-  const rawBin = pathOverride ?? 'atomcode';
+  const rawBin = pathOverride?.trim() || 'atomcode';
   let cachedBin: string | undefined;
-  let dataDir = atomcodeDataDir();
-  const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
+  let pinnedDataDir: string | undefined;
+  const currentDataDir = () => pinnedDataDir ?? atomcodeDataDir();
+  const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
 
   return {
     id: 'atomcode',
+    mcpGateway: {
+      get configPath(): string {
+        return pinnedDataDir ? join(pinnedDataDir, 'mcp.json') : atomcodeMcpConfigPath();
+      },
+      format: 'atomcode-json',
+    },
     resolvedBin: process.execPath,
+    supportsReadIsolation: true,
     get authPaths() {
-      return [dataDir];
+      return [currentDataDir()];
     },
     get skillsDir() {
-      return join(dataDir, 'skills');
+      return join(currentDataDir(), 'skills');
+    },
+    resolveSkillsDir({ baseEnv, env, envUnset }) {
+      return join(resolveAtomcodeDataDir(env, envUnset, baseEnv), 'skills');
     },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
       return [nativeBin()];
+    },
+    versionCommand() {
+      return { bin: nativeBin(), args: ['--version'] };
     },
     buildArgs({
       resume,
@@ -43,22 +72,30 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       disableCliBypass,
       turnTimeoutMs,
       forkSession,
+      promptInjection,
+      baseEnv,
       env,
       envUnset,
     }) {
+      pinnedDataDir = undefined;
       if (resume && forkSession) {
         throw new Error('AtomCode ACP does not support session forks; create a new topic instead.');
       }
-      // Match the eventual child boundary: removals affect inherited values
-      // only; an explicit per-session/bot `env` entry still wins over them.
-      const inheritedEnv = { ...process.env };
-      for (const key of envUnset ?? []) delete inheritedEnv[key];
-      const nativeEnv = { ...inheritedEnv, ...env };
-      dataDir = atomcodeDataDir(nativeEnv);
+      // Resolve through the same env boundary as the worker child (baseEnv
+      // carries envPolicy filtering; envUnset removes inherited values; an
+      // explicit per-session/bot `env` entry wins). The zero-injection guard
+      // runs before spawn on the effective skills dir; the resolved dir is then
+      // pinned for authPaths / mcpGateway / skillsDir via pinnedDataDir.
+      const nextDataDir = resolveAtomcodeDataDir(env, envUnset, baseEnv);
+      if (promptInjection === 'none') {
+        assertNoGlobalBotmuxSkills(join(nextDataDir, 'skills'));
+      }
+      let dataDir = nextDataDir;
       mkdirSync(dataDir, { recursive: true });
       // Inside bwrap, authPaths are bound at their canonical realpath. Passing the
       // canonical path to --data-dir ensures ATOMCODE_HOME resolves on symlinked homes.
       try { dataDir = realpathSync(dataDir); } catch { /* keep resolved path */ }
+      pinnedDataDir = dataDir;
       const args = [
         runnerArgv0('atomcode-runner', resolveRunnerPath('atomcode-runner.js', {
           testOverrideEnv: 'BOTMUX_TEST_ATOMCODE_RUNNER_PATH',
@@ -76,6 +113,12 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
     resumeRequiresCliSessionId: true,
+    checkResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env }) {
+      return atomcodeResumeTargetExists({ cliSessionId, workingDir, dataDir: explicitDataDir, env });
+    },
+    listResumableSessions({ limit, exclude, env, targetId }) {
+      return discoverAtomcodeSessions({ limit, exclude, env, targetId });
+    },
     buildResumeCommand({ cliSessionId }) {
       if (!cliSessionId) return null;
       // ACP wire IDs carry an `acp-` prefix; interactive `atomcode resume` expects the bare native ID.
@@ -112,6 +155,7 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     runnerFramedInput: true,
     reliableTurnTerminal: true,
     supportsTypeAhead: false,
+    supportsProgramStatus: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[AtomCode\] running…/,
     staticBusyClearPattern: /^›\r?$/m,
@@ -119,6 +163,9 @@ export function createAtomcodeAdapter(pathOverride?: string): CliAdapter {
     systemHints: BOTMUX_SHELL_HINTS,
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.atomcode,
+    detectModelCapabilities(options) {
+      return detectAtomcodeModelCapabilities(options);
+    },
     detectModels(options) {
       return detectAtomcodeModels(options);
     },

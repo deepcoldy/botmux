@@ -2,6 +2,7 @@
 import { describe, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
+import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
 function stripTypeScriptTypes(source: string, _options?: unknown) {
   return ts.transpileModule(source, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
 }
@@ -68,6 +69,8 @@ const callerSource = extract(daemon, 'startAutoWorktreePending');
 const helperSource = extract(card, 'runAutoWorktreeCommit');
 const commitSource = extract(card, 'commitRepoSelection');
 const noop = () => {};
+// These identity fixtures open plain-text turns without inline mentions.
+const openingPostMention = () => undefined;
 
 async function runCase(name: string, options: Record<string, any> = {}) {
   const events: string[] = [], errors: string[] = [];
@@ -79,6 +82,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
   let senderId = options.senderId ?? 'ou_real_sender';
   const verifiedCaller = options.anonymous && !options.replaceOpening ? undefined : {requestLarkAppId:'test-app', requestUserOpenId:senderId, senderType:'user'};
   const ds = options.autoCreate ? autoCreate({
+    openingPostMention,
     session: {sessionId:'test-session', status:'active', cliId:'codex', createdAt:new Date().toISOString(),
       replyTargets: {[turnId]: {senderOpenId:'ou_real_sender'}}},
     larkAppId:'test-app', autoCreateChatId:'test-chat', autoCreateChatType:'p2p', scope:'thread', now:Date.now(),
@@ -89,9 +93,16 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
     autoCreateSender:{openId:'ou_real_sender',type:'user'},codexAppSteerable:false,
     autoCreateAcceptedInput:undefined,
+    // The sliced newDs literal reads the hoisted `autoCreateTitle` local (shared
+    // with createSession / currentTurnTitle / startAutoWorktreePending). The eval
+    // only binds this fixture's deps, so supply the same truncated title derived
+    // from the fixture parsed.content (the two auto-create cases use no opening
+    // replacement and no forward seed).
+    autoCreateTitle:(options.replaceOpening ? '' : 'new ticket').substring(0, 50),
     ownerOpenId:'ou_real_sender',
     threadTrustedCaller:verifiedCaller,
   }) : newTopic({
+    openingPostMention,
     session: {sessionId:'test-session', status:'active', cliId:'codex', createdAt:new Date().toISOString(),
       replyTargets: {[turnId]: {senderOpenId:'ou_real_sender'}}},
     larkAppId:'test-app',chatId:'test-chat',chatType:'p2p',scope:'thread',now:Date.now(),
@@ -121,7 +132,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
   };
   const target = options.fallback ? '/test/base' : '/test/worktree';
   const deps: Record<string, any> = {
-    activeSessions, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
+    activeSessions, sessionCliPathOverride, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
     sessionReply: async () => '', prepareTurnCliIdentity,
     freezeSessionSandboxDecision: noop, getBot: () => ({ config: {}, botName: 'test', botOpenId: 'bot' }),
     announcePendingRepoSession: noop,
@@ -136,6 +147,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
           requestLarkAppId: 'test-app', requestUserOpenId: senderId, senderType: 'user',
         };
         await compile('async function bufferOpening(){' + daemon.slice(start, end) + '}', 'bufferOpening', {
+          openingPostMention,
           ds, promptContent:'replacement task', parsed:{messageId:'replacement-turn',content:'replacement task',mentions:[]},
           codexAppApplicationContext:undefined, codexAppMessageContext:undefined, attachments:[],
           followUpSender:{openId:senderId,type:'user'}, codexAppSteerable:true, threadTrustedCaller:replacementCaller,

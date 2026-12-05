@@ -696,6 +696,199 @@ export function rebindSchedulePrecondition(
   });
 }
 
+function isEligibleRuntimeRootTransition(
+  before: ScheduledTask,
+  after: ScheduledTask,
+): boolean {
+  const afterRoot = typeof after.rootMessageId === 'string' ? after.rootMessageId.trim() : '';
+  if (!afterRoot) return false;
+  // Dedicated per-task topic (`executionPosition: 'task'`): one-time
+  // materialization from rootless to the newly created thread root. Once
+  // materialized, runtime writeback may never redirect it to another topic.
+  if (before.executionPosition === 'task') {
+    const beforeRoot = typeof before.rootMessageId === 'string' ? before.rootMessageId.trim() : '';
+    return beforeRoot.length === 0;
+  }
+  // Follow-active topic task: its landing point re-resolves on each fire.
+  if (
+    before.followActive === true
+    && (before.executionPosition === undefined || before.executionPosition === 'topic')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Rebind an active protected precondition after a host-trusted runtime
+ * `rootMessageId` transition (dedicated per-task topic first-fire
+ * materialization or `followActive` landing-point update).
+ *
+ * Security invariants:
+ * - `before` must match the active sidecar binding (never blesses an already
+ *   tampered task).
+ * - Every canonical field other than `rootMessageId` must be identical between
+ *   `before` and `after`.
+ * - Only eligible runtime root transitions are accepted (`task` rootless→root
+ *   once, or `followActive` topic move).
+ */
+export function rebindSchedulePreconditionForRuntimeRoot(
+  before: ScheduledTask,
+  after: ScheduledTask,
+  appId: string,
+  options: SchedulePreconditionStoreOptions = {},
+): void {
+  assertTaskIdentity(before, appId);
+  assertTaskIdentity(after, appId);
+  if (before.id !== after.id) {
+    fail('invalid_input', 'runtime root rebind task ids do not match');
+  }
+  const beforeMarker = taskRef(before);
+  const afterMarker = taskRef(after);
+  if (beforeMarker !== afterMarker) {
+    fail('precondition_ref_mismatch', 'runtime root rebind cannot change precondition reference');
+  }
+  const rootExists = assertStorageLayout(appId, options.dataDir, false);
+  if (!rootExists) {
+    if (beforeMarker) fail('sidecar_missing', 'task references a missing protected record');
+    return;
+  }
+  const path = schedulePreconditionPath(appId, before.id, options.dataDir);
+  withFileLockSync(path, () => {
+    const record = readRecord(appId, before.id, options);
+    if (!record) {
+      if (beforeMarker) fail('sidecar_missing', 'task references a missing protected record');
+      return;
+    }
+    assertTaskBinding(before, appId, record);
+    assertTaskBinding(after, appId, record);
+    if (record.state === 'pending') fail('precondition_pending', 'protected record is pending');
+    assertActiveTaskBinding(before, record);
+    if (after.createdAt !== before.createdAt) {
+      fail('task_instance_mismatch', 'protected record belongs to a different task instance');
+    }
+    const beforeNonRoot = computeInputHash(canonicalScheduleInput({ ...before, rootMessageId: undefined }));
+    const afterNonRoot = computeInputHash(canonicalScheduleInput({ ...after, rootMessageId: undefined }));
+    if (beforeNonRoot !== afterNonRoot) {
+      fail('canonical_input_mismatch', 'runtime root rebind cannot change fields other than rootMessageId');
+    }
+    if (before.rootMessageId === after.rootMessageId) return;
+    if (!isEligibleRuntimeRootTransition(before, after)) {
+      fail('canonical_input_mismatch', 'task does not allow runtime rootMessageId rebinding');
+    }
+    writeRecord({
+      ...record,
+      canonicalInputHash: computeInputHash(canonicalScheduleInput(after)),
+      updatedAt: nowIso(options),
+    }, options);
+  });
+}
+
+function legacyPriorRuntimeRoots(task: ScheduledTask): Array<string | undefined> {
+  if (task.executionPosition === 'task') return [undefined];
+  if (task.followActive === true
+    && (task.executionPosition === undefined || task.executionPosition === 'topic')
+    && typeof task.creatorRootMessageId === 'string'
+    && task.creatorRootMessageId.trim().length > 0
+    && task.creatorRootMessageId !== task.rootMessageId) {
+    return [task.creatorRootMessageId];
+  }
+  return [];
+}
+
+interface PriorRuntimeRootProof {
+  rootMessageId?: string;
+  beforeCanonicalInputHash: string;
+  currentCanonicalInputHash: string;
+}
+
+function matchLegacyPriorRuntimeRoot(
+  task: ScheduledTask,
+  record: ActiveSchedulePreconditionRecord,
+): PriorRuntimeRootProof | undefined {
+  const currentCanonicalInputHash = computeInputHash(canonicalScheduleInput(task));
+  if (record.canonicalInputHash === currentCanonicalInputHash) return;
+  for (const rootMessageId of legacyPriorRuntimeRoots(task)) {
+    const beforeCanonicalInputHash = computeInputHash(canonicalScheduleInput({ ...task, rootMessageId }));
+    if (record.canonicalInputHash === beforeCanonicalInputHash) {
+      return { rootMessageId, beforeCanonicalInputHash, currentCanonicalInputHash };
+    }
+  }
+  return;
+}
+
+export type SchedulePreconditionRootRollbackProof = PriorRuntimeRootProof;
+
+/**
+ * Prove a safe recovery direction for an untrusted first-JSON-enrollment row:
+ * move the AUTHORITY ROOT BACK to the exact prior root frozen in the active
+ * sidecar. This never blesses the imported current root. The caller must apply
+ * the returned root to the authority with a CAS and then resolve again.
+ */
+export function proveSchedulePreconditionRootRollback(
+  task: ScheduledTask,
+  appId: string,
+  options: SchedulePreconditionStoreOptions = {},
+): SchedulePreconditionRootRollbackProof | undefined {
+  assertTaskIdentity(task, appId);
+  const marker = taskRef(task);
+  if (!marker) return;
+  const currentRoot = typeof task.rootMessageId === 'string' ? task.rootMessageId.trim() : '';
+  if (!currentRoot || !assertStorageLayout(appId, options.dataDir, false)) return;
+  const path = schedulePreconditionPath(appId, task.id, options.dataDir);
+  return withFileLockSync(path, () => {
+    const record = readRecord(appId, task.id, options);
+    if (!record || record.state !== 'active' || marker !== record.preconditionRef) return;
+    if (!isCanonicalIsoDate(task.createdAt) || record.taskCreatedAt !== task.createdAt) return;
+    return matchLegacyPriorRuntimeRoot(task, record);
+  });
+}
+/**
+ * One-time host repair for an already-authoritative legacy task whose sidecar
+ * hash was left on its pre-writeback root by the pre-journal runtime path.
+ * New crashes are recovered from the exact SQLite transition intent instead.
+ *
+ * Callers MUST pass a task loaded from the host-only authority store, never
+ * from the sandbox-writable `schedules.json` projection. Repair succeeds ONLY
+ * when the active sidecar matches this exact task instance and its stored
+ * `canonicalInputHash` equals the exact pre-writeback hash (proving no other
+ * field changed). Any genuine tamper, corruption, or unrelated mismatch is
+ * left untouched so runtime remains strictly fail-closed.
+ */
+export function repairAuthoritativeTaskRootPreconditionBinding(
+  task: ScheduledTask,
+  appId: string,
+  options: SchedulePreconditionStoreOptions = {},
+): boolean {
+  assertTaskIdentity(task, appId);
+  const marker = taskRef(task);
+  if (!marker) return false;
+  const currentRoot = typeof task.rootMessageId === 'string' ? task.rootMessageId.trim() : '';
+  if (!currentRoot) return false;
+
+  if (legacyPriorRuntimeRoots(task).length === 0) return false;
+
+  if (!assertStorageLayout(appId, options.dataDir, false)) return false;
+  const path = schedulePreconditionPath(appId, task.id, options.dataDir);
+  return withFileLockSync(path, () => {
+    const record = readRecord(appId, task.id, options);
+    if (!record) return false;
+    if (marker !== record.preconditionRef) return false;
+    if (record.state !== 'active') return false;
+    if (!isCanonicalIsoDate(task.createdAt) || record.taskCreatedAt !== task.createdAt) return false;
+
+    const proof = matchLegacyPriorRuntimeRoot(task, record);
+    if (!proof) return false;
+
+    writeRecord({
+      ...record,
+      canonicalInputHash: proof.currentCanonicalInputHash,
+      updatedAt: nowIso(options),
+    }, options);
+    return true;
+  });
+}
+
 export function setSchedulePreconditionEnabled(
   task: ScheduledTask,
   appId: string,

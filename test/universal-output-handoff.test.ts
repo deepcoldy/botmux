@@ -1,3 +1,5 @@
+import { MessageWithdrawnError } from '../src/im/lark/client.js';
+import { readHistoricalSink } from '../src/core/turn-reply-card.js';
 import { sameExecution } from '../src/services/session-contract.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -5,17 +7,20 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { UniversalOutputHandoff, outputSnapshot, type OutputHandoffReceipt } from '../src/services/universal-output-handoff.js';
 import { WorkerOutputJournal } from '../src/services/worker-output-journal.js';
-import { OutputDeliveryJournal, type OutputDeliveryRecord } from '../src/services/output-delivery-journal.js';
-import { OutputDeliveryCoordinator } from '../src/services/output-delivery-coordinator.js';
+import { OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt } from '../src/services/output-delivery-journal.js';
+import { OutputDeliveryCoordinator, type OutputDeliveryControl } from '../src/services/output-delivery-coordinator.js';
 import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../src/services/turn-send-ledger.js';
 import { OutputDeliveryTerminalError } from '../src/services/output-delivery-coordinator.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { committedCodexAppSequence, hasUnsettledCodexAppDispatch } from '../src/utils/codex-app-dispatch-ledger.js';
-import { FINAL_HANDOFF_DELIVERY_REASON, FINAL_HANDOFF_WAIT_REASON } from '../src/core/worker-pool.js';
+import {
+  FINAL_HANDOFF_DELIVERY_REASON, FINAL_HANDOFF_WAIT_REASON, INTERNAL_BRIDGE_FINAL_REJECTION,
+  REUSED_IM_FINAL_RECEIPT, isInternalBridgeFinal,
+} from '../src/core/worker-pool.js';
 import { raiseDaemonAttention } from '../src/core/session-activity.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
-import type { WorkerFinalOutput } from '../src/types.js';
+import type { WorkerFinalOutput, WorkerToDaemon } from '../src/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 const app = 'cli_universal';
@@ -28,8 +33,38 @@ function receipt(sent: WorkerFinalOutput): OutputHandoffReceipt { return { type:
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); for (const db of dbs.splice(0)) try { db.close(); } catch {} for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 function deliveryScope(scope: Record<string, any>) {
+  Object.assign(scope, { MessageWithdrawnError, INTERNAL_BRIDGE_FINAL_REJECTION, REUSED_IM_FINAL_RECEIPT, isInternalBridgeFinal });
+  scope.TurnSendLedger ??= TurnSendLedger;
+  scope.outputSnapshot ??= outputSnapshot;
+  scope.finalOutputPersistAck ??= loadWorkerPoolFunction('finalOutputPersistAck', scope);
+  scope.readHistoricalSink ??= readHistoricalSink;
+  scope.logger ??= { warn: vi.fn() };
+  scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
+  scope.managedAuxUiSuppressed ??= () => false;
+  scope.settleTurnReplyCardTerminal ??= vi.fn(async () => {});
+  scope.scopedReply ??= vi.fn();
   scope.assertFrozenImDeliveryAllowed = loadWorkerPoolFunction('assertFrozenImDeliveryAllowed', scope);
   scope.classifyFinalPublicationError = loadWorkerPoolFunction('classifyFinalPublicationError', scope);
+  return scope;
+}
+
+function currentDisplayScope(scope: Record<string, any>) {
+  scope.readHistoricalSink ??= readHistoricalSink;
+  scope.logger ??= { warn: vi.fn() };
+  scope.requiredReplyDisplayDecision ??= loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
+  scope.replyCardModeFor ??= () => 'unified';
+  scope.retireReplyCardDisplay ??= vi.fn(async () => true);
+  scope.settleTurnReplyCardTerminal ??= vi.fn(async () => {});
+  scope.tr ??= () => 'pending'; scope.localeForBot ??= () => 'en';
+  scope.isReplayOfHeldCotTerminal ??= () => false;
+  scope.releaseHeldCotMessage ??= vi.fn();
+  scope.cotMessageFinishStatus ??= () => undefined;
+  scope.hasCotMessageForTurn ??= () => true;
+  scope.finalizeCotMessage ??= vi.fn();
+  scope.requiredReplyCotHoldKey = loadWorkerPoolFunction('requiredReplyCotHoldKey', scope);
+  scope.finalizeOrHoldCotMessage = loadWorkerPoolFunction('finalizeOrHoldCotMessage', scope);
+  scope.settleRequiredReplyCotMessage = loadWorkerPoolFunction('settleRequiredReplyCotMessage', scope);
+  scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   return scope;
 }
 
@@ -48,6 +83,45 @@ describe('journal app identity', () => {
       expect(() => new WorkerOutputJournal(dir, bad, output.sessionId!)).toThrow('invalid_output_journal_identity');
       expect(() => FinalOutputHandoffStore.path(dir, bad)).toThrow('invalid_handoff_app');
     }
+  });
+});
+
+describe('WorkerOutputJournal.readPending concurrent record removal', () => {
+  // CI run 46771059920 test (1/3) failed on worker-doubao-export: the handoff
+  // ACK path unlinks a journal record between readdir and read, so the
+  // enumeration must skip the vanished (ENOENT) record instead of failing.
+  it('skips a record that vanishes between listing and reading (ENOENT)', () => {
+    const dir = directory();
+    const journal = new WorkerOutputJournal(dir, app, output.sessionId!);
+    const first = outputSnapshot(app, { ...output, turnId: 'om_turn_first', lastUuid: 'uuid-first', content: 'first answer' });
+    const second = outputSnapshot(app, { ...output, turnId: 'om_turn_second', lastUuid: 'uuid-second', content: 'second answer' });
+    journal.save(first);
+    journal.save(second);
+    const vanishedPath = join(journal.directory, `${first.id}.json`);
+    const originalRead = (WorkerOutputJournal.prototype as any).read as (path: string) => unknown;
+    vi.spyOn(journal as any, 'read').mockImplementation(function (this: WorkerOutputJournal, path: string) {
+      if (path === vanishedPath) {
+        const error = new Error(`ENOENT: no such file or directory, open '${path}'`) as NodeJS.ErrnoException;
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return originalRead.call(this, path);
+    });
+    const pending = journal.readPending();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].output.content).toBe('second answer');
+  });
+
+  it('still propagates non-ENOENT read failures', () => {
+    const dir = directory();
+    const journal = new WorkerOutputJournal(dir, app, output.sessionId!);
+    journal.save(outputSnapshot(app, output));
+    vi.spyOn(journal as any, 'read').mockImplementation(() => {
+      const error = new Error('unsafe_output_journal_record') as NodeJS.ErrnoException;
+      error.code = 'EACCES';
+      throw error;
+    });
+    expect(() => journal.readPending()).toThrow('unsafe_output_journal_record');
   });
 });
 
@@ -166,6 +240,76 @@ describe('attention lifecycle', () => {
     expect(db.read(record.id)?.state).toBe('rejected');
     expect(ctx.scope.processFinalOutput).not.toHaveBeenCalled();
     expect(ctx.scope.worker.send).not.toHaveBeenCalled();
+  });
+  it('acknowledges a replayed internal final without marking it delivered', async () => {
+    vi.useFakeTimers();
+    const dir = directory();
+    const db = database(dir);
+    const sink = { kind: 'im', answerRequired: true, chatId: 'oc', chatType: 'group',
+      context: { target: { mode: 'thread', rootMessageId: 'om_topic' } },
+      bridgeFinalExcludedTexts: ['ROUTE: generic'],
+    } as const;
+    const internal = { ...output, content: 'ROUTE: generic' };
+    db.rememberSink(internal.sessionId!, internal.turnId, sink);
+    const record = db.accept(outputSnapshot(app, internal), sink);
+    const attempt = vi.fn(async () => { throw new OutputDeliveryTerminalError(INTERNAL_BRIDGE_FINAL_REJECTION); });
+    const ctx = scopeFor(db, record, dir, { processFinalOutput: attempt });
+    ctx.scope.publishScopedImDeliveryStatus = vi.fn();
+    const holdKey = (turnId: string, dispatchAttempt?: number) => `${turnId}:${dispatchAttempt}`;
+    const unrelated = { turnId: 'om_other', finishStatus: 'completed', replyPending: true, backgroundPending: false };
+    ctx.ds.requiredReplyCotHolds = new Map([
+      [holdKey(internal.turnId), { turnId: internal.turnId, finishStatus: 'completed', replyPending: true, backgroundPending: false }],
+      [holdKey(unrelated.turnId), unrelated],
+    ]);
+    Object.assign(ctx.scope, { TurnSendLedger, requiredReplyCotHoldKey: holdKey, finalizeCotMessage: vi.fn() });
+    ctx.scope.settleRequiredReplyCotMessage = loadWorkerPoolFunction('settleRequiredReplyCotMessage', ctx.scope);
+    const remove = vi.fn();
+    let daemonWork: Promise<void> | undefined;
+    const transmit = vi.fn(() => { daemonWork = ctx.run(); });
+    const producer = new UniversalOutputHandoff({
+      appId: app, sessionId: output.sessionId!, token: 'tok',
+      persist: vi.fn(), remove, restore: () => [], send: transmit, error: vi.fn(), retryMs: 5_000,
+    });
+    ctx.scope.worker.send.mockImplementationOnce(() => { throw new Error('lost ACK'); });
+    ctx.scope.worker.send.mockImplementation((ack: OutputHandoffReceipt) => producer.acknowledge(ack));
+    try {
+      producer.publish(internal);
+      await daemonWork;
+      expect(db.read(record.id)).toMatchObject({ state: 'rejected', reason: INTERNAL_BRIDGE_FINAL_REJECTION });
+      expect(ctx.scope.finalizeCotMessage).toHaveBeenCalledExactlyOnceWith(ctx.ds, internal.turnId, 'failed', undefined);
+      expect([...ctx.ds.requiredReplyCotHolds.values()]).toEqual([unrelated]);
+      expect(remove).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5_001);
+      await daemonWork;
+      expect(remove).toHaveBeenCalledOnce();
+      expect(attempt).toHaveBeenCalledOnce();
+      expect(db.read(record.id)?.receipt).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(transmit).toHaveBeenCalledTimes(2);
+    } finally {
+      producer.stop();
+    }
+  });
+  it('settles an exact existing reply without projecting the internal text as its body', async () => {
+    const dir = directory();
+    const db = database(dir);
+    const sink = { kind: 'im', answerRequired: true, chatId: 'oc', chatType: 'group',
+      context: { target: { mode: 'thread', rootMessageId: 'om_topic' } },
+      bridgeFinalExcludedTexts: ['ROUTE: generic'],
+    } as const;
+    const record = db.accept(outputSnapshot(app, { ...output, content: 'ROUTE: generic' }), sink);
+    const ctx = scopeFor(db, record, dir, {
+      processFinalOutput: async () => ({
+        status: 'delivered', messageId: 'om_explicit', owner: REUSED_IM_FINAL_RECEIPT,
+      }),
+    });
+    ctx.scope.noteFinalOutputReceipt = vi.fn();
+    ctx.scope.settleRequiredReplyCotMessage = vi.fn(() => false);
+    ctx.scope.hasCompletedTurn = vi.fn(() => false);
+    await ctx.run();
+    expect(ctx.scope.noteFinalOutputReceipt).toHaveBeenCalledExactlyOnceWith(
+      ctx.ds, output.turnId, { text: undefined }, { exactAttempt: { dispatchAttempt: undefined } });
+    expect(db.read(record.id)?.receipt?.messageId).toBe('om_explicit');
   });
   it('files the expired publication window as terminal rejected instead of looping blocked', async () => {
     const dir = directory(); const db = database();
@@ -522,19 +666,197 @@ describe('worker production IPC boundary', () => {
 });
 
 describe('native and generic settlement contracts', () => {
+  it.each([
+    { state: 'pending', card: 'held' },
+    { state: 'wrong attempt', card: 'held' },
+    { state: 'empty', card: 'failed' },
+    { state: 'rejected', card: 'failed' },
+    { state: 'rejected with in-flight output', card: 'held' },
+    { state: 'non-internal rejection', card: 'held' },
+    { state: 'wrong rejection', card: 'held' },
+    { state: 'delivered', card: 'completed' },
+    { state: 'legacy', card: 'completed' },
+    { state: 'lost authority', card: 'unchanged' },
+  ])('settles the historical display from the exact IM receipt ($state)', async ({ state, card }) => {
+    const dir = directory();
+    const db = database(dir);
+    const sink = { kind: 'im', answerRequired: true, chatId: 'oc', chatType: 'group',
+      context: { target: { mode: 'thread', rootMessageId: 'om_topic' } },
+    } as const;
+    const key = { larkAppId: app, sessionId: output.sessionId!, turnId: output.turnId, dispatchAttempt: 2 };
+    if (state !== 'legacy') db.rememberSink(key.sessionId, key.turnId, sink);
+    if (state === 'delivered' || state === 'wrong attempt') {
+      await new TurnSendLedger(dir).execute({ ...key, dispatchAttempt: state === 'delivered' ? 2 : 1 },
+        'final', 'explicit', async () => 'om_final', { fenced: true });
+    }
+    if (state === 'rejected' || state === 'wrong rejection' || state === 'rejected with in-flight output'
+      || state === 'non-internal rejection') {
+      const rejected = db.accept(outputSnapshot(app, { ...output, dispatchAttempt: state === 'wrong rejection' ? 1 : 2 }), sink);
+      expect(db.claim(rejected.id, 'owner')).toBe(true);
+      const reason = state === 'non-internal rejection' ? 'output_original_channel_changed' : INTERNAL_BRIDGE_FINAL_REJECTION;
+      expect(db.rejectTerminal(rejected.id, 'owner', reason)).toBe(true);
+      if (state === 'rejected with in-flight output') {
+        db.accept(outputSnapshot(app, { ...output, lastUuid: 'real_pending', content: 'real answer', dispatchAttempt: 2 }), sink);
+      }
+    }
+    const earlierHold = { turnId: 'om_other', dispatchAttempt: 1 };
+    const ds = { larkAppId: app, cotHeldForBackground: earlierHold } as DaemonSession;
+    const finalizeCotMessage = vi.fn();
+    const retireReplyCardDisplay = vi.fn();
+    const settleTurnReplyCardTerminal = vi.fn();
+    const scope = {
+      TurnSendLedger, readHistoricalSink, logger: { warn: vi.fn() }, config: { session: { dataDir: dir } }, INTERNAL_BRIDGE_FINAL_REJECTION,
+      finalizeCotMessage, retireReplyCardDisplay, settleTurnReplyCardTerminal,
+      tr: () => 'pending', localeForBot: () => 'en',
+      requiredReplyCotHoldKey: (turnId: string, attempt?: number) => `${turnId}:${attempt}`,
+      isReplayOfHeldCotTerminal: () => false, releaseHeldCotMessage: vi.fn(),
+      cotMessageFinishStatus: () => undefined,
+    };
+    Object.assign(scope, {
+      finalizeOrHoldCotMessage: loadWorkerPoolFunction('finalizeOrHoldCotMessage', scope),
+      settleRequiredReplyCotMessage: loadWorkerPoolFunction('settleRequiredReplyCotMessage', scope),
+      requiredReplyDisplayDecision: loadWorkerPoolFunction('requiredReplyDisplayDecision', scope),
+    });
+    const settleDisplay = loadWorkerPoolFunction<(ds: DaemonSession, msg: WorkerToDaemon,
+      journal: OutputDeliveryJournal, send: unknown, owns: () => boolean, suppress: boolean) => Promise<void>>(
+      'settleHistoricalTurnDisplay', scope);
+    await settleDisplay(ds, { type: 'turn_terminal', sessionId: key.sessionId,
+      turnId: key.turnId, dispatchAttempt: key.dispatchAttempt, status: 'completed',
+      ...(state === 'empty' ? { outputDisposition: 'empty_answer' as const } : {}),
+    }, db, vi.fn(), () => state !== 'lost authority', false);
+    expect(ds.cotHeldForBackground).toBe(earlierHold);
+    expect(scope.releaseHeldCotMessage).not.toHaveBeenCalled();
+    if (card === 'held') {
+      expect(retireReplyCardDisplay).toHaveBeenCalledOnce();
+      expect(retireReplyCardDisplay).toHaveBeenCalledWith(ds,
+        expect.objectContaining({ preserveCot: true }), expect.any(Function), expect.any(Function));
+      expect(ds.requiredReplyCotHolds?.get(`${key.turnId}:2`)?.replyPending).toBe(true);
+      expect(finalizeCotMessage).not.toHaveBeenCalled();
+      expect(settleTurnReplyCardTerminal).not.toHaveBeenCalled();
+    } else if (card === 'unchanged') {
+      expect(finalizeCotMessage).not.toHaveBeenCalled();
+      expect(retireReplyCardDisplay).not.toHaveBeenCalled();
+      expect(settleTurnReplyCardTerminal).not.toHaveBeenCalled();
+    } else {
+      expect(finalizeCotMessage).toHaveBeenCalledExactlyOnceWith(ds, key.turnId, card, 2);
+      expect(settleTurnReplyCardTerminal).toHaveBeenCalledWith(ds, expect.objectContaining({ status: card }), expect.any(Function), expect.any(Function));
+    }
+    if (state === 'non-internal rejection') {
+      // Display stays pending, while the durable terminal rejection keeps the
+      // session's blocked-attention evidence available for human inspection.
+      expect(db.hasTerminalRejection(key.sessionId)).toBe(true);
+      expect(db.hasUnsettled(key.sessionId)).toBe(false);
+    }
+  });
+
+  it('preserves the deferred missing-reply notice on a historical failure with live background work', () => {
+    const publish = vi.fn();
+    const finalizeCotMessage = vi.fn();
+    const reply = { turnId: 'om_turn', dispatchAttempt: 2, finishStatus: 'completed', replyPending: true, backgroundPending: true };
+    const ds = {
+      requiredReplyCotHolds: new Map([['exact', reply]]),
+      pendingRequiredReplyMissingReceipts: new Map([['exact', { publish }]]),
+    } as unknown as DaemonSession;
+    const scope = { requiredReplyCotHoldKey: () => 'exact', finalizeCotMessage };
+    const settleReply = loadWorkerPoolFunction<(session: DaemonSession, turnId: string, attempt: number, status: 'failed') => boolean>(
+      'settleRequiredReplyCotMessage', scope);
+    const settleBackground = loadWorkerPoolFunction<(session: DaemonSession) => void>('settleRequiredReplyBackground', scope);
+    expect(settleReply(ds, reply.turnId, reply.dispatchAttempt, 'failed')).toBe(true);
+    expect(publish).not.toHaveBeenCalled();
+    expect(finalizeCotMessage).not.toHaveBeenCalled();
+    expect(ds.pendingRequiredReplyMissingReceipts?.size).toBe(1);
+    settleBackground(ds);
+    expect(finalizeCotMessage).toHaveBeenCalledExactlyOnceWith(ds, reply.turnId, 'failed', reply.dispatchAttempt);
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { text: 'ROUTE: generic', excluded: true, expected: 'rejected' },
+    { text: ' generic\n', excluded: true, expected: 'rejected' },
+    { text: 'business_qa → example-qa', excluded: true, expected: 'rejected' },
+    { text: 'ROUTE: generic\n我在。', excluded: true, expected: 'delivered' },
+    { text: 'generic', excluded: false, expected: 'delivered' },
+    { text: 'generic', excluded: true, priorAttempt: 2, expected: 'reused' },
+    { text: 'generic', excluded: true, priorAttempt: 1, expected: 'wrong_attempt' },
+  ])('checks exact bridge content and prior receipts before publishing ($expected, $text)', async scenario => {
+    const dir = directory();
+    const db = database(dir);
+    const target = { mode: 'thread', rootMessageId: 'om_original' } as const;
+    const sink = {
+      kind: 'im', answerRequired: true, context: { target }, chatId: 'oc_original', chatType: 'group',
+      ...(scenario.excluded ? {
+        bridgeFinalExcludedTexts: ['generic', 'ROUTE: generic', 'business_qa → example-qa'],
+      } : {}),
+    } as const;
+    const final = { ...output, content: scenario.text, dispatchAttempt: 2 };
+    const record = db.accept(outputSnapshot(app, final), sink);
+    const ledger = new TurnSendLedger(dir);
+    const key = { larkAppId: app, sessionId: output.sessionId!, turnId: output.turnId, dispatchAttempt: 2 };
+    ledger.enableHandoffFence(key, true);
+    if (scenario.priorAttempt !== undefined) {
+      await ledger.execute({ ...key, dispatchAttempt: scenario.priorAttempt }, 'final', 'explicit',
+        async () => 'om_explicit', { fenced: true });
+    }
+    const send = vi.fn((_ds, _msg, _tag, _attempt, done) => done(true, 'om_bridge'));
+    const run = loadWorkerPoolFunction<
+      (ds: unknown, msg: WorkerFinalOutput, tag: string, control: OutputDeliveryControl, target: unknown) => Promise<OutputReceipt | undefined>
+    >(
+      'deliverFinalOutputWithOutputControl', {
+        MessageWithdrawnError, TurnSendLedger, OutputDeliveryTerminalError, config: { session: { dataDir: dir } },
+        isInternalBridgeFinal, INTERNAL_BRIDGE_FINAL_REJECTION, REUSED_IM_FINAL_RECEIPT,
+        deliverFinalOutput: send, bridgeFinalOutputUuid: () => 'bridge_uuid',
+        beginFinalOutputDelivery: () => () => {}, sessionPromptInjection: () => 'default',
+      });
+    const settled = vi.fn();
+    const error = vi.fn();
+    const coordinator = new OutputDeliveryCoordinator(db);
+    const dependencies = {
+      owns: () => true,
+      process: (stored: OutputDeliveryRecord, control: OutputDeliveryControl) =>
+        run({ larkAppId: app, session: { sessionId: output.sessionId } }, stored.output, 'probe', control, target),
+      settled, error,
+    };
+    await coordinator.deliver(record, dependencies);
+    await coordinator.deliver(record, dependencies);
+    if (scenario.expected === 'delivered' || scenario.expected === 'reused') {
+      expect(db.read(record.id)).toMatchObject({ state: 'settled', receipt: {
+        status: 'delivered', messageId: scenario.expected === 'reused' ? 'om_explicit' : 'om_bridge',
+        ...(scenario.expected === 'reused' ? { owner: REUSED_IM_FINAL_RECEIPT } : {}),
+      } });
+      expect(error).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(scenario.expected === 'reused' ? 0 : 1);
+      return;
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(settled).not.toHaveBeenCalled();
+    expect(db.read(record.id)?.receipt).toBeUndefined();
+    expect(ledger.readFinalForAttempt(key)).toBeUndefined();
+    if (scenario.expected === 'rejected') {
+      expect(db.read(record.id)).toMatchObject({ state: 'rejected', reason: 'output_internal_bridge_text' });
+      expect(ledger.read(key)?.publication).toBeUndefined();
+      expect(error).toHaveBeenCalledExactlyOnceWith(expect.any(OutputDeliveryTerminalError), true);
+    } else {
+      expect(error).toHaveBeenCalledWith(expect.any(FinalPublicationUnknownError), false);
+    }
+  });
+
   it.each(['before send', 'after Feishu accepted', 'after worker-only persistence',
     'after worker-only persistence with background hold', 'without original execution proof',
-    'wrong turn', 'wrong attempt', 'originless journal', 'transient store fault'] as const)(
+    'wrong turn', 'wrong attempt', 'originless journal', 'transient store fault', 'with only a routing label',
+    'with an already rejected routing label'] as const)(
     'reopens a scoped final %s without rerunning the model or inventing a receipt', async crash => {
       vi.useFakeTimers();
       const dir = directory();
       let db = database(dir);
       const target = { mode: 'thread', rootMessageId: 'om_original' } as const;
-      const sink = { kind: 'im', answerRequired: true, context: { target }, chatId: 'oc_original', chatType: 'group' } as const;
+      const sink = { kind: 'im', answerRequired: true, context: { target }, chatId: 'oc_original', chatType: 'group',
+        bridgeFinalExcludedTexts: ['ROUTE: generic'] } as const;
       db.rememberSink(output.sessionId!, output.turnId, sink);
       db.rememberSink(output.sessionId!, output.turnId, { kind: 'http', mode: 'async' });
       db.rememberSink(output.sessionId!, output.turnId, { ...sink, context: { target: { mode: 'thread', rootMessageId: 'om_wrong' } } });
-      const snapshot = outputSnapshot(app, { ...output, content: '完整方案\n\n1. 检查\n2. 回读', dispatchAttempt: 2 });
+      const content = crash === 'with only a routing label' || crash === 'with an already rejected routing label'
+        ? 'ROUTE: generic' : '完整方案\n\n1. 检查\n2. 回读';
+      const snapshot = outputSnapshot(app, { ...output, content, dispatchAttempt: 2 });
       const ref = { executionId: 'native-turn', turnId: output.turnId, dispatchAttempt: 2 };
       const origin = { scope: { execution: ref } } as NonNullable<OutputDeliveryRecord['origin']>;
       const storedRef = {
@@ -550,6 +872,11 @@ describe('native and generic settlement contracts', () => {
         db.accept({ ...snapshot, origin }, sink);
       }
       if (crash === 'originless journal') db.accept(snapshot, sink);
+      if (crash === 'with an already rejected routing label') {
+        const rejected = db.accept({ ...snapshot, origin }, sink);
+        expect(db.claim(rejected.id, 'owner')).toBe(true);
+        expect(db.rejectTerminal(rejected.id, 'owner', INTERNAL_BRIDGE_FINAL_REJECTION)).toBe(true);
+      }
       const received = new Map<string, { content: string; target: unknown }>();
       let loseResponse = crash === 'after Feishu accepted';
       const deliverFinalOutput = vi.fn((_ds, msg, _tag, _attempt, done, _owns, route, _unused, _initiator, _legacy, _effect, control) => {
@@ -559,7 +886,8 @@ describe('native and generic settlement contracts', () => {
       });
       const helper = loadWorkerPoolFunction<(ds: any, msg: WorkerFinalOutput, t: string, control: any, target: unknown) => Promise<any>>(
         'deliverFinalOutputWithOutputControl', {
-          TurnSendLedger, config: { session: { dataDir: dir } }, deliverFinalOutput,
+          MessageWithdrawnError, TurnSendLedger, OutputDeliveryTerminalError, config: { session: { dataDir: dir } }, deliverFinalOutput,
+          isInternalBridgeFinal, INTERNAL_BRIDGE_FINAL_REJECTION, REUSED_IM_FINAL_RECEIPT,
           bridgeFinalOutputUuid: () => 'stable_original_delivery', beginFinalOutputDelivery: () => () => {},
           sessionPromptInjection: () => 'default',
         });
@@ -614,6 +942,26 @@ describe('native and generic settlement contracts', () => {
         FinalPublicationUnknownError, OutputDeliveryTerminalError, FINAL_HANDOFF_DELIVERY_REASON,
       }));
       await recover(ds);
+      if (crash === 'with an already rejected routing label') {
+        expect(db.read(snapshot.id)).toMatchObject({ state: 'rejected', reason: INTERNAL_BRIDGE_FINAL_REJECTION });
+        expect(producer.readPending()).toHaveLength(0);
+        expect(deliverFinalOutput).not.toHaveBeenCalled();
+        expect(noteFinalOutputReceipt).not.toHaveBeenCalled();
+        await recover(ds);
+        expect(producer.readPending()).toHaveLength(0);
+        expect(db.read(snapshot.id)).toMatchObject({ state: 'rejected', reason: INTERNAL_BRIDGE_FINAL_REJECTION });
+        return;
+      }
+      if (crash === 'with only a routing label') {
+        expect(db.read(snapshot.id)).toMatchObject({ state: 'rejected', reason: 'output_internal_bridge_text' });
+        expect(db.read(snapshot.id)?.receipt).toBeUndefined();
+        expect(ds).toMatchObject({ agentAttention: { kind: 'blocked' } });
+        expect(producer.readPending()).toHaveLength(0);
+        await recover(ds);
+        expect(deliverFinalOutput).not.toHaveBeenCalled();
+        expect(noteFinalOutputReceipt).not.toHaveBeenCalled();
+        return;
+      }
       if (storeUnavailable) {
         expect(db.read(snapshot.id)?.state).toBe('blocked');
         expect(db.read(snapshot.id)?.receipt).toBeUndefined();
@@ -691,9 +1039,133 @@ describe('native and generic settlement contracts', () => {
     await ledger.execute({ larkAppId: app, sessionId: output.sessionId!, turnId: output.turnId }, 'final', 'explicit', async () => 'om_explicit', { fenced: true });
     const record = { ...outputSnapshot(app, output), sink: { kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_root' } }, chatId: 'oc_chat', chatType: 'group' }, state: 'pending' } as OutputDeliveryRecord;
     const deliverFinalOutput = vi.fn();
-    const helper = loadWorkerPoolFunction<(ds: any, msg: WorkerFinalOutput, t: string, control: any) => Promise<any>>('deliverFinalOutputWithOutputControl', { TurnSendLedger, config: { session: { dataDir: dir } }, deliverFinalOutput, bridgeFinalOutputUuid: () => 'stable', beginFinalOutputDelivery: vi.fn() });
+    const helper = loadWorkerPoolFunction<(ds: any, msg: WorkerFinalOutput, t: string, control: any) => Promise<any>>('deliverFinalOutputWithOutputControl', { MessageWithdrawnError, TurnSendLedger, isInternalBridgeFinal, config: { session: { dataDir: dir } }, deliverFinalOutput, bridgeFinalOutputUuid: () => 'stable', beginFinalOutputDelivery: vi.fn() });
     const receipt = await helper(ds, output, 'probe', { record, owns: () => true });
     expect(receipt.messageId).toBe('om_explicit'); expect(deliverFinalOutput).not.toHaveBeenCalled();
+  });
+
+  it('records direct suppression and settles the following current terminal as failed', async () => {
+    const dir = directory();
+    const db = database(dir);
+    db.rememberSink(output.sessionId!, output.turnId, {
+      kind: 'im', answerRequired: true, chatId: 'oc_original', chatType: 'group',
+      context: { target: { mode: 'thread', rootMessageId: 'om_original' } },
+      bridgeFinalExcludedTexts: ['generic'],
+    });
+    const send = vi.fn();
+    const ds = { larkAppId: app, session: { sessionId: output.sessionId!, status: 'active' as const },
+      initConfig: { finalOutputHandoff: { admitNew: true } } };
+    const scope = currentDisplayScope(deliveryScope({
+      ds, journal: undefined, t: 'probe', config: { session: { dataDir: dir } },
+      outputDeliveryJournal: () => db,
+      shouldDropMismatchedFinalOutput: () => false, shouldDropMismatchedHermesFinalOutput: () => false,
+      finalOutputPolicyTurnId: (message: WorkerFinalOutput) => message.replyTurnId ?? message.turnId,
+      finalOutputDedupeKey: () => 'direct-dedupe',
+      managedFinalOutputSuppressed: () => false, logger: { warn: vi.fn() },
+      deliverFinalOutputWithShutdownDrain: send,
+    }));
+    const processOutput = loadWorkerPoolClosure<
+      (message: WorkerFinalOutput, control?: OutputDeliveryControl) => Promise<OutputReceipt | undefined>
+    >('processFinalOutput', scope);
+    const internal = { ...output, content: 'generic', kind: 'bridge' as const };
+    expect(await processOutput(internal)).toEqual({ status: 'suppressed', owner: INTERNAL_BRIDGE_FINAL_REJECTION });
+    expect(send).not.toHaveBeenCalled();
+    expect(db.read(outputSnapshot(app, internal).id)).toMatchObject({
+      state: 'rejected', reason: INTERNAL_BRIDGE_FINAL_REJECTION,
+    });
+    const result = scope.settleCurrentTurnDisplay(ds, { type: 'turn_terminal', sessionId: output.sessionId,
+      turnId: output.turnId, dispatchAttempt: output.dispatchAttempt, status: 'completed' }, db, vi.fn(), () => true, false, vi.fn());
+    await result.settleCard;
+    expect(result.requiredReplyMissing).toBe(true);
+    expect(ds.requiredReplyCotHolds).toBeUndefined();
+    expect(scope.finalizeCotMessage).toHaveBeenCalledExactlyOnceWith(ds, output.turnId, 'failed', output.dispatchAttempt);
+    expect(scope.settleTurnReplyCardTerminal).toHaveBeenCalledWith(ds,
+      expect.objectContaining({ status: 'failed' }), expect.any(Function), expect.any(Function));
+  });
+
+  it('settles the last pending hold when a sibling output finishes suppressed', async () => {
+    const dir = directory();
+    const db = database(dir);
+    const sink = { kind: 'im', answerRequired: true, chatId: 'oc', chatType: 'group',
+      context: { target: { mode: 'thread', rootMessageId: 'om_topic' } },
+      bridgeFinalExcludedTexts: ['generic'] } as const;
+    db.rememberSink(output.sessionId!, output.turnId, sink);
+    const internal = db.accept(outputSnapshot(app, { ...output, content: 'generic', dispatchAttempt: 2 }), sink);
+    expect(db.claim(internal.id, 'owner')).toBe(true);
+    expect(db.rejectTerminal(internal.id, 'owner', INTERNAL_BRIDGE_FINAL_REJECTION)).toBe(true);
+    const sibling = db.accept(outputSnapshot(app, { ...output, lastUuid: 'empty_sibling', content: '', dispatchAttempt: 2 }), sink);
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const worker = { send: vi.fn() };
+    const ds: any = { larkAppId: app, chatId: 'oc', chatType: 'group', worker,
+      session: { sessionId: output.sessionId!, status: 'active' },
+      initConfig: { finalOutputHandoff: { version: 2, token: 'tok' } } };
+    const scope = currentDisplayScope(deliveryScope({
+      ds, worker, journal: db, coordinator: new OutputDeliveryCoordinator(db), t: 'probe',
+      config: { session: { dataDir: dir } }, ownsLifecycleMutation: () => true,
+      ownsWorkerSession: () => true, isSessionTransferring: () => false, sessionController: undefined,
+      processFinalOutput: async () => { await blocked; return { status: 'suppressed' as const }; },
+      evaluateTalk: () => ({ allowed: true, reason: 'allowedUser' }), privateReplyEnabled: () => false,
+      shouldDropMismatchedFinalOutput: () => false, shouldDropMismatchedHermesFinalOutput: () => false,
+      logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    }));
+    const work = loadWorkerPoolClosure<(value: OutputDeliveryRecord) => Promise<void>>('runOutput', scope)(sibling);
+    await vi.waitFor(() => expect(db.read(sibling.id)?.state).toBe('processing'));
+    const pending = scope.settleCurrentTurnDisplay(ds, { type: 'turn_terminal', sessionId: output.sessionId,
+      turnId: output.turnId, dispatchAttempt: 2, status: 'completed' }, db, vi.fn(), () => true, false, vi.fn());
+    await pending.settleCard;
+    expect(pending.requiredReplyMissing).toBe(false);
+    expect(ds.requiredReplyCotHolds?.get(scope.requiredReplyCotHoldKey(output.turnId, 2))).toMatchObject({
+      replyPending: true, backgroundPending: false,
+    });
+    release();
+    await work;
+    expect(db.read(sibling.id)).toMatchObject({ state: 'settled', receipt: { status: 'suppressed' } });
+    expect(ds.requiredReplyCotHolds).toBeUndefined();
+    expect(scope.finalizeCotMessage).toHaveBeenCalledExactlyOnceWith(ds, output.turnId, 'failed', 2);
+    expect(scope.settleTurnReplyCardTerminal).toHaveBeenCalledWith(ds,
+      expect.objectContaining({ status: 'failed' }), expect.any(Function), expect.any(Function));
+    expect(db.pending(output.sessionId!)).toEqual([]);
+  });
+
+  it.each([false, true])('keeps a late recovered routing label out of its original topic (V2: %s)', async version2 => {
+    const db = database();
+    db.rememberSink(output.sessionId!, output.turnId, {
+      kind: 'im', answerRequired: true, chatId: 'oc_original', chatType: 'group',
+      context: { target: { mode: 'thread', rootMessageId: 'om_original' } },
+      bridgeFinalExcludedTexts: ['generic'],
+    });
+    const send = vi.fn();
+    const original = { ...output, content: 'generic', kind: 'bridge' as const };
+    const processOutput = loadWorkerPoolClosure<
+      (message: WorkerFinalOutput, control?: OutputDeliveryControl) => Promise<OutputReceipt | undefined>
+    >(
+      'processFinalOutput', deliveryScope({
+        ds: { session: { sessionId: output.sessionId } }, journal: db, t: 'probe',
+        shouldDropMismatchedFinalOutput: () => false, shouldDropMismatchedHermesFinalOutput: () => false,
+        finalOutputPolicyTurnId: (message: WorkerFinalOutput) => message.replyTurnId ?? message.turnId,
+        managedFinalOutputSuppressed: () => false, logger: { warn: vi.fn() },
+        deliverFinalOutputWithShutdownDrain: send,
+      }),
+    );
+    const late = { ...original, turnId: 'late-recovery-demo', replyTurnId: output.turnId };
+    if (version2) {
+      const record = db.accept(outputSnapshot(app, late), {
+        kind: 'im', chatId: 'oc_original', chatType: 'group',
+        context: { target: { mode: 'thread', rootMessageId: 'om_original' } },
+      });
+      await new OutputDeliveryCoordinator(db).deliver(record, {
+        owns: () => true, process: (stored, control) => processOutput(stored.output, control),
+        settled: vi.fn(), error: vi.fn(),
+      });
+      expect(db.read(record.id)).toMatchObject({ state: 'settled', receipt: {
+        status: 'suppressed', owner: INTERNAL_BRIDGE_FINAL_REJECTION,
+      } });
+    } else {
+      expect(await processOutput(late)).toEqual({ status: 'suppressed', owner: INTERNAL_BRIDGE_FINAL_REJECTION });
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(db.pending(output.sessionId!)).toEqual([]);
   });
 });
 

@@ -1,5 +1,6 @@
 import type { CliId } from '../adapters/cli/types.js';
 import type { BackendType } from '../adapters/backend/types.js';
+import type { SessionCliLaunchSnapshotV1 } from '../types.js';
 import { botAcceptsLaunchModel } from './launch-model-capability.js';
 import { cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isCodexReasoningEffort, type CodexReasoningEffort, type ReasoningCatalog } from '../services/codex-reasoning-effort.js';
 
@@ -13,6 +14,16 @@ export interface ModelPin {
 
 export function cliMatchesBot(session: { cliId?: string }, bot?: { cliId?: string }): boolean {
   return !session.cliId || !bot?.cliId || session.cliId === bot.cliId;
+}
+
+type PinSessionCli = { cliId?: string; cliLaunchSnapshot?: SessionCliLaunchSnapshotV1 };
+
+/** An entry-routed topic validates its model pin against the CLI selected at creation. */
+export function modelPinMatchesCli(session: PinSessionCli, bot?: { cliId?: string }): boolean {
+  const selected = session.cliLaunchSnapshot;
+  return selected?.entryAgent
+    ? selected.cliId === session.cliId
+    : cliMatchesBot(session, bot);
 }
 
 /** Same syntax/capability boundary for all explicit pin writers. `catalog` is
@@ -44,13 +55,13 @@ export function retainPinEffort(pin: ModelPin, previous: ModelPin | undefined, c
 }
 
 export function modelPinView(
-  session: { cliId?: string; modelPin?: ModelPin; dispatchLaunchSpec?: { effective: { model: string } }; adoptedFrom?: unknown; existingAppServerEndpoint?: string },
+  session: PinSessionCli & { modelPin?: ModelPin; dispatchLaunchSpec?: { effective: { model: string } }; adoptedFrom?: unknown; existingAppServerEndpoint?: string },
   bot?: { cliId?: string },
   launch: { spawnModelOverride?: string; model?: string; effort?: CodexReasoningEffort; currentModel?: string; currentEffort?: string; adopted?: boolean } = {},
 ) {
   const pin = session.modelPin;
   if (!pin) return undefined;
-  const matches = cliMatchesBot(session, bot);
+  const matches = modelPinMatchesCli(session, bot);
   // An adopted CLI (external pane or a --remote viewer of an App Server thread)
   // is never relaunched with botmux launch args, so a pin cannot apply while
   // adopted. `launch.adopted` carries the live DaemonSession's in-memory flags
@@ -101,8 +112,9 @@ export function modelPinClearErrorText(body: { error?: string; busySessions?: { 
 }
 
 /** App thread takeover owns its native model; no BotMux source may leak in. */
-export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string }): void {
+export function clearTakeoverModelSources(ds: { session: { model?: string; modelPin?: ModelPin }; spawnModelOverride?: string; codexCapacityOverride?: unknown }): void {
   delete ds.session.model;
   delete ds.session.modelPin;
   delete ds.spawnModelOverride;
+  delete ds.codexCapacityOverride;
 }
