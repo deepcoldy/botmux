@@ -204,7 +204,7 @@ botmux term-link [id]
 
 ## 从宿主 shell 主动发消息
 
-CI、告警系统和外部 Agent 可以用 `botmux post` 把已有内容作为飞书文本发送。指定运行中的 Bot App ID 和收件位置即可，无需会话 ID 或启动 AI 会话。
+CI、告警系统和外部 Agent 可以用 `botmux post` 发送纯文本或自定义飞书卡片。指定运行中的 Bot App ID 和收件位置即可，无需会话 ID 或启动 AI 会话。
 
 ```bash
 botmux post --bot cli_xxx --chat-id oc_xxx --request-id build_12345 --text "构建完成"
@@ -213,6 +213,21 @@ printf '%s\n' "需要人工处理" | botmux post --bot cli_xxx --user-open-id ou
 ```
 
 命令在有权访问本机 Botmux daemon 的宿主 shell 中运行。群消息要求 Bot 已入群。话题使用所属群 ID 和根消息 ID（`om_…`）。私聊使用发送 Bot 应用视角下的用户 `open_id`，接收人须在应用可见范围内。正文可用 `--text` 或 `--text-file`，上限为 8192 个 UTF-8 字节。
+
+### 发送卡片
+
+每次从 `--text`、`--text-file`、`--card-file`、`--card-json` 中选一种。群、话题和私聊都支持卡片。下面两条命令分别演示直接传 JSON 和从文件读取。
+
+```bash
+botmux post --bot cli_xxx --user-open-id ou_xxx --card-json '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}'
+
+printf '%s\n' '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}' > card.json
+botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --card-file ./card.json
+```
+
+文本和卡片输入上限均为 8192 个 UTF-8 字节。卡片沿用 `send` 的 JSON 格式，支持展示内容和跳转链接，拒绝回调按钮。使用 `--text` 传入 JSON 会按原文发送。超时后按回执中的 `retryable` 决定是否重试，重试时沿用原目的地、请求 ID、卡片内容和类型。相同请求 ID 改发另一张卡片，或在文本与卡片之间切换，会返回 `request_conflict`。
+
+### 回执与重试
 
 `--bot` 只接受 `cli_` 开头的飞书 App ID。CI 或告警系统应通过 `--request-id` 传入稳定的事件 ID（8–64 个字母、数字、下划线或连字符），省略时 CLI 自动生成。成功时 stdout 的 JSON 回执包含 `requestId`、`messageId`、`replayed`、Bot 和目的地。群消息与请求绑定群发送 API 共用去重记录。
 

@@ -204,7 +204,7 @@ Gets a writable Web terminal for a session. The link isn't printed in the termin
 
 ## Post a message from a host shell
 
-CI jobs, alerting systems, and external agents can use `botmux post` to deliver text they already have. Select a running bot by App ID and provide a destination. The command needs no session ID and starts no AI session.
+CI jobs, alerting systems, and external agents can use `botmux post` to deliver plain text or a custom Lark card. Select a running bot by App ID and provide a destination. The command needs no session ID and starts no AI session.
 
 ```bash
 botmux post --bot cli_xxx --chat-id oc_xxx --request-id build_12345 --text "Build complete"
@@ -213,6 +213,21 @@ printf '%s\n' "Manual action required" | botmux post --bot cli_xxx --user-open-i
 ```
 
 Run the command in a trusted host shell with access to the local Botmux daemon. The bot must already be in the group. For a topic, supply its group ID and root message ID (`om_…`). For a direct message, use the recipient's `open_id` in the sending bot's app scope. Lark must allow that bot to reach the recipient. Use `--text` or `--text-file` for up to 8192 UTF-8 bytes.
+
+### Send a card
+
+Choose one input per post: `--text`, `--text-file`, `--card-file`, or `--card-json`. Groups, topics, and DMs all support cards. The examples below show inline JSON and file input.
+
+```bash
+botmux post --bot cli_xxx --user-open-id ou_xxx --card-json '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}'
+
+printf '%s\n' '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}' > card.json
+botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --card-file ./card.json
+```
+
+Both text and card inputs accept up to 8192 UTF-8 bytes. Cards use the same JSON format as `send`, including display elements and URL buttons. Callback buttons are rejected. Passing JSON via `--text` sends it as literal text. After a timeout, check `retryable` and retry with the same destination, request ID, card content, and message type. Changing the card or switching between text and a card with the same ID returns `request_conflict`.
+
+### Receipts and retries
 
 `--bot` accepts a Feishu App ID starting with `cli_`. CI and alerting systems should pass a stable event ID with `--request-id` (8–64 letters, digits, underscores or hyphens). The CLI generates an ID when omitted. A successful JSON receipt on stdout includes `requestId`, `messageId`, `replayed`, the bot and the destination. Group posts share deduplication records with the request-bound group API.
 
