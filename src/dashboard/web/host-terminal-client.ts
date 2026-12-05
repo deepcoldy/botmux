@@ -23,6 +23,7 @@ import {
   hostTerminalTargetKey,
   hostTerminalWsPath,
   parseServerControl,
+  parseHostTerminalTarget,
   type HostTerminalClientControl,
   type HostTerminalInfo,
   type HostTerminalTarget,
@@ -138,6 +139,15 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body;
 }
 
+async function readHostTerminalInventory(): Promise<HostTerminalInfo[]> {
+  const body = await api<{ terminals?: HostTerminalInfo[] }>(HOST_TERMINAL_API);
+  if (!Array.isArray(body.terminals) || !body.terminals.every(row =>
+    typeof row?.id === 'string' && row.id.length > 0 && parseHostTerminalTarget(row.target))) {
+    throw new Error('invalid_terminal_inventory');
+  }
+  return body.terminals;
+}
+
 async function settleClipboardWrite(operation: Promise<boolean>): Promise<boolean> {
   let timer: number | null = null;
   const timeout = new Promise<boolean>(resolve => {
@@ -149,7 +159,6 @@ async function settleClipboardWrite(operation: Promise<boolean>): Promise<boolea
     if (timer !== null) window.clearTimeout(timer);
   }
 }
-
 const encoder = new TextEncoder();
 const EMPTY_BYTES = new Uint8Array(0);
 
@@ -930,6 +939,8 @@ interface ClosingEntry {
 }
 
 export class HostTerminalWorkspace {
+  inventoryState: 'loading' | 'ready' | 'failed' = 'loading';
+  private inventoryRead = 0;
   views: HostTerminalView[] = [];
   activeUid: string | null = null;
   fontSize = DEFAULT_FONT_SIZE;
@@ -971,19 +982,38 @@ export class HostTerminalWorkspace {
 
   /** 页面首次挂载：把服务端已有的终端（别的标签页/刷新前开的）都接回来。 */
   async syncFromServer(): Promise<void> {
+    const read = ++this.inventoryRead;
+    this.inventoryState = 'loading';
+    this.emit();
     this.synced = true;
     // A list taken before a local tab was removed can still contain its old terminal.
     const retired = new Set<string>();
     this.pendingInventories.add(retired);
     let terminals: HostTerminalInfo[] = [];
     try {
-      terminals = (await api<{ terminals: HostTerminalInfo[] }>(HOST_TERMINAL_API)).terminals;
+      terminals = await readHostTerminalInventory();
     } catch {
-      this.synced = false;
+      if (read === this.inventoryRead) {
+        this.inventoryState = 'failed';
+        this.synced = false;
+        this.emit();
+      }
       return;
     } finally {
       this.pendingInventories.delete(retired);
     }
+    // 代次只决定 UI 状态归属：只有最新一次读取能写 inventoryState。请求发起
+    // 顺序不保证服务端清单的生成顺序——延迟到达的旧请求可能带着更新的清单，
+    // 所以过期成功响应仍走下面的幂等合并，不能直接丢弃；仅当最新一代已失败、
+    // 且响应到达时页面仍是零标签的可见冷启动失败态时，才丢弃过期响应（对应
+    // e2e 中「较新读取被拒绝后忽略旧成功」与「温读转冷」两个时序）。已有
+    // 标签时失败块不渲染，温态并发的旧清单必须继续合并其中的新终端。
+    const isLatestRead = read === this.inventoryRead;
+    // 该字段可能已被更新一代请求的 catch 写成 'failed'（跨异步续体交错）；
+    // 本方法开头的赋值会让 TS 把属性流类型收窄成 'loading'，这里显式按联合类型读取。
+    const latestState = this.inventoryState as 'loading' | 'ready' | 'failed';
+    if (!isLatestRead && latestState === 'failed' && this.views.length === 0) return;
+    if (isLatestRead) this.inventoryState = 'ready';
     const known = new Set(this.views.map(v => v.id).filter(Boolean));
     for (const info of terminals.sort((a, b) => a.createdAt - b.createdAt)) {
       if (known.has(info.id) || retired.has(info.id)) continue;
