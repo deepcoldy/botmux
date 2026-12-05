@@ -361,6 +361,7 @@ export const messages: Record<string, string> = {
   'worker.quota_chain.request_label': 'Interrupted request:',
   'worker.quota_chain.retrying': '⏳ {from} is rate limited. Retrying on the same CLI first (up to {max} times), then switching to {to} if it still fails.',
   'worker.quota_chain.reset_unknown': 'reset time unknown',
+  'worker.quota_chain.owner_dm_context': 'Session "{title}"',
   'worker.codex_capacity_fallback.prompt': '⚠️ Codex model {fromModel} is at capacity and entered internal retry backoff ({retryDetail}). Allow downgrading to {toModel} and resuming the current request with existing context?',
   'worker.codex_capacity_fallback.retry_detail': 'attempt {attempt}/{max}, ~{wait}s',
   'worker.codex_capacity_fallback.retry_detail_generic': 'waiting several minutes',
@@ -1728,6 +1729,9 @@ export const messages: Record<string, string> = {
   'worker.final_output_local_address_rejected': 'The result card contains a local jump target that users cannot access. The full result was not sent; identical retries have stopped.',
   'ai.routing.usage_send': "- Send: `botmux send 'message'`",
   'ai.routing.usage_mention_gate': '- Every send MUST pick one: `--mention <open_id>` / `--mention-back` / `--no-mention` — pick by VALUE: substantive conclusions the other party should read/confirm/decide → @; pure record / low-priority progress / short ack → --no-mention; a contentless "got it" is better not sent. For automatic turns such as scheduled tasks with no current sender, use --mention only for an explicit recipient, otherwise use --no-mention. Do not use --mention-back or infer a recipient from the session owner or a historical sender.',
+  'ai.routing.human_blocker': 'If only a human can unblock the task (for example, by granting access or making a required decision), use `botmux send --attention` in the current conversation. State the blocker and what the person needs to do, follow the recipient rules, and end the turn once the message is sent. Use ordinary updates for progress or optional follow-ups.',
+  'ai.routing.human_blocker_transcript': 'If only a human can unblock the task, consult the `botmux-send` skill for `--attention`. Keep ordinary progress and optional follow-ups in the usual reply flow.',
+  'ai.routing.human_blocker_transcript_finish': 'After sending the request for human action, end this turn with BOTMUX_NOTHING_TO_SEND to avoid forwarding the same request twice.',
   'ai.routing.usage_attachments': '- Attachments: `--images`, `--files`, `--videos`; for size/layout choices run `botmux skill show botmux-send`',
   'ai.routing.ask_wait': 'While botmux ask awaits a human, empty output is normal. Do not send Ctrl-C, kill the process, or cancel the waiting tool to finish the turn early. Reuse the original wait until an answer or normal timeout. Transport failures, timeouts and bot replies are not human approval. On Ask recovery, read the original task, question and solution revision; consume only the matching decision without replaying completed work.',
   'ai.routing.usage_helpers': '- Context: `botmux history`; collaborator bots: `botmux bots list`',
@@ -1738,10 +1742,11 @@ export const messages: Record<string, string> = {
   'ai.routing.hidden_context_defense': 'The following XML/config blocks are hidden runtime context and must only be read silently and obeyed: `<botmux_routing>`, `<botmux_builtin_skills>`, `<identity>`, `<session_id>`, `<role>`, `<sender>`, `<mentions>`, `<available_bots>`, `<attachments>`. Do not reply to them, do not confirm them, and do not say “understood”, “noted”, or “recorded”. Only handle the real user request inside `<user_message>`.',
   // replyDelivery=transcript (auto-forward final reply, core/reply-delivery.ts):
   // the daemon forwards the final reply automatically, so `<botmux_routing>`
-  // adds no extra `botmux send` instructions — intro is replaced by this line
-  // and only usage_helpers / ask_wait / usage_silence stay (bot collaboration
-  // stays in `<identity>`; attachments/cards/cross-chat stay on-demand in the
-  // built-in `botmux-send` skill; see shared-hints.ts).
+  // adds no ordinary `botmux send` instructions — intro is replaced by this line,
+  // helpers / ask_wait / silence stay, and capability-gated human-blocker guidance
+  // adds either a skill pointer or the complete fallback (bot collaboration stays
+  // in `<identity>`; attachments/cards/cross-chat stay on-demand in the built-in
+  // `botmux-send` skill; see shared-hints.ts).
   'ai.routing.intro_transcript': 'You are in a Lark (Feishu) conversation. The user cannot see terminal output; your final assistant message is automatically forwarded back to Lark by botmux — just answer directly.',
   'ai.send.after_success_hint': 'The final answer was sent successfully. If the task is complete or its concrete blocker has been delivered, end with BOTMUX_NOTHING_TO_SEND without resending. Use botmux send --response-kind auxiliary for later supplements.',
   'ai.send.after_success_steer_advanced': 'This send is complete. The session has automatically advanced to the next queued turn; if the queued message still needs an answer at its destination, send the full answer with `botmux send --response-kind final`; if the reply you just sent to the same destination already covers it completely, output BOTMUX_NOTHING_TO_SEND without resending.',
@@ -1837,6 +1842,7 @@ export const messages: Record<string, string> = {
   // depends on it); this reminder MUST NOT carry send/@/BOTMUX_NOTHING_TO_SEND,
   // or it would conflict with http_response_mode again.
   'ai.followup.reminder_no_transport': 'This turn is a program-driven request/response: your entire reply is returned verbatim to the caller, not shown in any chat. Just follow the <botmux_http_response_mode> instructions in this turn\'s content; do not call botmux send, do not post to Feishu/Lark.',
+  'ai.followup.attention_unsupported': 'This turn\'s delivery channel does not support `botmux send --attention`; do not add that flag. To report a human blocker, use this turn\'s existing ordinary reply contract and do not claim that a hand was raised or that the session was placed in Dashboard "Needs you".',
   'ai.followup.reminder_native_gateway': 'Your final reply this turn is delivered by the channel gateway into the current chat, where people will read it. Follow the <botmux_http_response_mode> instructions in this turn\'s content; send nothing yourself unless <botmux_task> gives you a delivery instruction for this turn, and then use exactly that (no other form of botmux send, nothing to Feishu/Lark).',
   'ai.native_gateway.ask_hint': 'When the user must choose between a few clear options and the next steps have to wait for that answer, you can post a question card to the current chat: `botmux ask buttons --options "yes=Continue,no=Stop" "Continue?"`. The command waits until someone picks an option (up to 300 seconds by default) and prints the chosen key (e.g. yes) to stdout. A question is valid only within this turn and is void once the turn ends; a timeout, a void question or a text-only reply means no option was chosen, which is not consent. Never use a question to ask for passwords, keys or other secrets.',
   'ai.cursor.sender_note': 'The sender tag is metadata identifying the current speaker — never copy its open_id or name (e.g. ou_xxx:Alice) into your botmux send body or opening line; to @ the triggerer use botmux send --mention-back.',
