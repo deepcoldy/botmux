@@ -3409,6 +3409,40 @@ function failCloseSessionAfterAsyncPersistFailure(
       );
     });
 }
+
+/** Silent terminals and parked steer members have no further final_output to
+ * retry. Publish their result and release the per-turn stamp only after the
+ * strict write proves a terminal outcome. */
+function persistDerivedAsyncCompletion(
+  ds: DaemonSession, turnId: string, content: string, completedAt: number,
+): void {
+  const live = ds.asyncTriggerResults?.get(turnId);
+  if (live && live.status !== 'pending') {
+    // A parked member may have settled independently (e.g. Ctrl+C). Never
+    // replace that result with the group's answer, even when its write failed.
+    const stored = asyncTriggerStore.lookupStrict(ds.session.sessionId, turnId);
+    if (!stored || stored.ownerLarkAppId !== ds.larkAppId || stored.result.status === 'pending') {
+      throw new Error(`no durable terminal for already-${live.status} async trigger`);
+    }
+    // Durable evidence wins over a stale live completion. Keep process-only
+    // provider diagnostics when they belong to that exact persisted failure.
+    if (live.status !== 'failed' || stored.result.status !== 'failed'
+      || stored.result.reason !== 'turn_terminal' || live.failedAt !== stored.result.failedAt
+      || live.terminalErrorCode !== stored.result.terminalErrorCode) {
+      ds.asyncTriggerResults?.delete(turnId);
+    }
+  } else {
+    const outcome = asyncTriggerStore.recordCompletedStrict(ds.session.sessionId, turnId, content, completedAt, ds.larkAppId);
+    if (outcome === 'terminal') {
+      ds.asyncTriggerResults?.delete(turnId);
+    } else if (live) {
+      live.status = 'completed';
+      live.content = content;
+      live.completedAt = completedAt;
+    }
+  }
+  ds.idempotentAsyncTurns?.delete(turnId);
+}
 /** Posted-receipt memory. Bounded for the same reason as the origin FIFO, and
  *  larger than any plausible replay window within one session's lifetime. */
 const SILENT_RECEIPT_DEDUPE_MAX = 64;
@@ -20524,7 +20558,7 @@ export async function transferSession(
      *  (test doubles don't observe a real fence). */
     detachTimeoutMs?: number;
   },
-): Promise<{ ok: true } | { ok: false; error: string }> {
+): Promise<{ ok: true; routeRevision?: number } | { ok: false; error: string }> {
   // Depth defense — unreachable per TS narrowing above, but guards against
   // raw-string casting at module boundaries (mocks, HTTP body parses, etc.).
   if ((targetChatType as string) !== 'group' && (targetChatType as string) !== 'p2p') {
@@ -20818,6 +20852,10 @@ export async function transferSession(
   ds.session.scope = targetScope;
   ds.session.chatType = targetChatType;
   ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
+  // The committed generation is the authoritative route identity for callers'
+  // post-transfer guards: a queued transfer may have advanced the revision
+  // between the caller's pre-call read and this commit.
+  const committedRouteRevision = ds.session.projectRouteRevision;
   ds.session.projectImportSource = opts?.importSource ?? 'relay';
   markProjectImportPending(ds.session);
   ds.session.lastMessageAt = new Date().toISOString();
@@ -20906,7 +20944,7 @@ export async function transferSession(
     `[${tagPrefix}] transferred ${oldChatId} → ${targetChatId} ` +
     `(anchor ${oldAnchor.substring(0, 8)} → ${newAnchor.substring(0, 8)})`,
   );
-  return { ok: true };
+  return { ok: true, routeRevision: committedRouteRevision };
   } finally {
     if (
       sourceDetached
@@ -35919,20 +35957,11 @@ function setupWorkerHandlers(
           }
           const pendingAsync = ds.asyncTriggerResults?.get(msg.turnId);
           if (pendingAsync && pendingAsync.status === 'pending') {
-            const completedAt = Date.now();
-            pendingAsync.status = 'completed';
-            pendingAsync.content = '';
-            pendingAsync.completedAt = completedAt;
             try {
-              asyncTriggerStore.recordCompleted(ds.session.sessionId, msg.turnId, '', completedAt, ds.larkAppId);
-            } catch (err: any) {
-              logger.error(`[${t}] Failed to persist async terminal-settle for ${msg.turnId.substring(0, 8)}: ${err.message}`);
+              persistDerivedAsyncCompletion(ds, msg.turnId, '', Date.now());
+            } catch (err) {
+              failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, `nothing-to-send completion: ${String(err)}`);
             }
-            // Cleared like the final_output path so worker-exit convergence does
-            // not retro-fail this now-completed turn. Per-triggerId delete so a
-            // concurrent sibling keyed turn's convergence entry is untouched.
-            ds.idempotentAsyncTurns?.delete(msg.turnId);
-            logger.info(`[${t}] Settled async HTTP turn ${msg.turnId.substring(0, 8)} completed (empty output; nothing-to-send)`);
           } else if (!pendingAsync
             && !msg.turnId.startsWith('local-') && !msg.turnId.startsWith('scheduled-')
             && virtualDeliverySinkForChatId(ds.chatId) === 'http_async') {
@@ -38554,6 +38583,7 @@ function fanOutSteerGroupFinal(
     return;
   }
   steerFanoutBySession.delete(sessionId);
+  let failedMember: string | undefined;
   for (const member of parked.members) {
     if (outcome?.turnFailed) {
       const failureCode = outcome.turnFailureCode ?? 'codex_app_turn_failed';
@@ -38591,25 +38621,15 @@ function fanOutSteerGroupFinal(
       }
       continue;
     }
-    const asyncResult = ds.asyncTriggerResults?.get(member.turnId);
-    if (asyncResult && asyncResult.status === 'pending') {
-      asyncResult.status = 'completed';
-      asyncResult.content = content;
-      asyncResult.completedAt = completedAt;
-      // Drop the convergence entry, mirroring the real-final path: a later
-      // graceful worker exit must not retro-fail this now-merged turn.
-      ds.idempotentAsyncTurns?.delete(member.turnId);
-    }
     try {
-      asyncTriggerStore.recordCompleted(
-        sessionId, member.turnId, content, completedAt, ds.larkAppId,
-      );
+      persistDerivedAsyncCompletion(ds, member.turnId, content, completedAt);
     } catch (err) {
-      logger.error(
-        `[${tag(ds)}] Steer fan-out failed for ${member.turnId.substring(0, 8)}: `
-        + `${err instanceof Error ? err.message : String(err)}`,
-      );
+      failedMember ??= member.turnId;
+      logger.error(`[${tag(ds)}] Failed to persist steer member ${member.turnId}: ${String(err)}`);
     }
+  }
+  if (failedMember) {
+    failCloseSessionAfterAsyncPersistFailure(ds, failedMember, 'steer fan-out completion persist failure');
   }
   persistRestartOutcome();
 }

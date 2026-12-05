@@ -1238,6 +1238,7 @@ describe('/cli session selection', () => {
     const deps = makeDeps(ds);
     await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli opencode'), deps, LARK_APP_ID);
     expect(ds.session.cliLaunchSnapshot).toBeUndefined();
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
     expect(deps.sessionReply).toHaveBeenLastCalledWith(ROOT_ID,
       expect.stringContaining('automatic final reply capture'), undefined, LARK_APP_ID, 'msg_001');
     await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli hermes'), deps, LARK_APP_ID);
@@ -1269,6 +1270,7 @@ describe('/cli session selection', () => {
     const ds = makeDaemonSession({ hasHistory: true, session: makeSession({ cliId: 'codex', cliLaunchSnapshot: snapshot }) });
     await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli codex'), makeDeps(ds), LARK_APP_ID);
     expect(ds.session.cliLaunchSnapshot).toEqual(snapshot);
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
   });
 
   it('answers bare /cli, extra tokens and unknown names with every selectable CLI and its aliases', async () => {
@@ -1352,6 +1354,7 @@ describe('/cli session selection', () => {
     await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli cc'), deps, LARK_APP_ID);
 
     expect(ds.session.cliLaunchSnapshot).toBeUndefined();
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
   });
 
   it('rejects riff because it requires bot-level backend configuration', async () => {
@@ -8173,6 +8176,30 @@ describe('handleCommand', () => {
       expect(ds.session.initialUserTurnPending).toBeUndefined();
     });
 
+    it('settles the selected opening marker only when the buffered /repo fork is accepted', async () => {
+      const ds = makeDaemonSession({
+        hasHistory: false,
+        pendingRepo: true,
+        pendingPrompt: '首轮业务消息',
+        pendingTurnId: 'om_selected_buffered_first',
+        session: makeSession({ cliId: undefined, cliLaunchSnapshot: undefined }),
+      });
+      const deps = makeDeps(ds);
+      await handleCommand('/cli', ROOT_ID, makeLarkMessage('/cli codex', { messageId: 'msg_select_before_repo' }), deps, LARK_APP_ID);
+      expect(ds.session.initialUserTurnPending).toBe(true);
+
+      vi.mocked(forkWorker).mockReturnValueOnce(false);
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo', { messageId: 'msg_rejected_repo' }), deps, LARK_APP_ID);
+      expect(ds.session.initialUserTurnPending).toBe(true);
+      expect(ds.pendingRepo).toBe(true);
+      expect(ds.pendingPrompt).toBe('首轮业务消息');
+
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo', { messageId: 'msg_accepted_repo' }), deps, LARK_APP_ID);
+      expect(ds.session.initialUserTurnPending).toBeUndefined();
+      expect(ds.pendingRepo).toBe(false);
+      expect(forkWorker).toHaveBeenCalledTimes(2);
+    });
+
     it('uses the selected CLI snapshot when pendingRepo is submitted with /repo', async () => {
       const ds = makeDaemonSession({
         pendingRepo: true,
@@ -13320,8 +13347,11 @@ describe('handleCommand', () => {
         sendInvocationOrders.push(mockedSend.mock.invocationCallOrder.at(-1)!);
         return 'final-m1-id';
       });
-      vi.mocked(wp.transferSession).mockImplementation(async () => {
+      vi.mocked(wp.transferSession).mockImplementation(async (_id, chatId) => {
         xferInvocationOrders.push(vi.mocked(wp.transferSession).mock.invocationCallOrder.at(-1)!);
+        ds.session.chatId = chatId;
+        ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
+        deps.activeSessions.set(sessionKey(chatId, LARK_APP_ID), ds);
         return { ok: true };
       });
 
