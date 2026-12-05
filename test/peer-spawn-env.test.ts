@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHostPluginMarket } from '../src/dashboard/plugin-market.js';
 import { queryTopicSearchOffMainThread } from '../src/dashboard/topic-search-client.js';
 import { verifyBinaryRestartTarget } from '../src/core/maintenance.js';
+import { resetGithubReleaseTokenCache, resolveOptionalGithubApiToken } from '../src/core/plugins/github-release.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 
 const SECRET = 'probe-only-peer-signing-key-0123456789abcdef';
@@ -19,6 +20,7 @@ function tempDir(prefix: string): string {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  resetGithubReleaseTokenCache();
   globalThis.fetch = originalFetch;
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
@@ -85,5 +87,23 @@ describe('Dashboard child-process peer-secret isolation', () => {
       args: [...prefixArgs, worker],
     });
     expect(readFileSync(output, 'utf8')).toBe('<unset>');
+  });
+
+  it('keeps the secret out of gh auth while preserving gh\'s own token channel', async () => {
+    const dir = tempDir('peer-github-cli-env-');
+    const gh = join(dir, 'gh');
+    const output = join(dir, 'captured-secret');
+    writeFileSync(gh, '#!/bin/sh\nprintf "%s" "${BOTMUX_PEER_FORWARD_SECRET-<unset>}" > "$CAPTURE_PATH"\nprintf "%s\\n" "$GH_TOKEN"\n');
+    chmodSync(gh, 0o700);
+    vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('CAPTURE_PATH', output);
+    vi.stubEnv('BOTMUX_PEER_FORWARD_SECRET', SECRET);
+    vi.stubEnv('GH_TOKEN', 'fixture-gh-token');
+    resetGithubReleaseTokenCache();
+
+    const token = await resolveOptionalGithubApiToken({ readEnvHeaders: () => ({}) });
+    expect(token).toBe('fixture-gh-token');
+    expect(readFileSync(output, 'utf8')).toBe('<unset>');
+    resetGithubReleaseTokenCache();
   });
 });

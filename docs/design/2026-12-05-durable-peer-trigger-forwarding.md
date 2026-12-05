@@ -66,7 +66,7 @@ However, inbound `POST /api/trigger` requests still execute strictly on whicheve
   - `BOTMUX_PEER_FORWARD_*` is loaded strictly by Dashboard `.env` (`isDashboardEnvKey`) and stripped from every non-Dashboard process (`REDACTED_CHILD_ENV_KEYS`, `redactChildEnv`, `scrubExternalMemberEnv`, daemon/supervisor/topic-indexer/maintenance/wecom boundaries)
   - Async `GET /api/sessions/:id/trigger-result` routes cross-replica via mutually signed `POST /__peer/trigger-result`
   - Durable result-owner evidence uses a 30-day base TTL. Expiry marks the evidence stale rather than proving result absence: a successful owner query revalidates and renews it, while a known owner whose peer is unavailable returns a retryable 503 instead of falling back to `unknown_session`
-  - Dashboard-reachable package managers, plugin install/init, update/version probes, topic-search workers, and scope helpers construct child environments through `redactChildEnv`; detached restart continues through its own scrubbed `detachedRestartEnv` channel
+  - Dashboard-reachable package managers, plugin install/init, GitHub CLI auth, update/version probes, topic-search workers, and scope helpers construct child environments through `redactChildEnv`; detached restart continues through its own scrubbed `detachedRestartEnv` channel. The gh child retains only its own GH_TOKEN/GITHUB_TOKEN consumer channel
   - Default sync `waitForFinalOutput` forward timeout is `135s` (`120s` daemon default + `15s` headroom)
   - Live remote session owner unreachable/missing fails closed (`503 peer_forward_failed`) rather than resuming a local dormant worker
   - Defense-in-depth re-validation of `allowOwnerActor` and `validateTriggerRequest`
