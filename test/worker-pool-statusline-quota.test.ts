@@ -618,6 +618,198 @@ describe('getDaemonSessionUsageSnapshot × Claude statusline quota', () => {
       quota: { fiveHourPercent: 21, sevenDayPercent: 7 },
     });
   });
+
+  it('recovers same-session proxy placeholder 0%, blocks /clear cross-session leakage, and renders token-only quota', async () => {
+    const { cardUsageFooterSegment } = await import('../src/im/lark/md-card.js');
+    const { parseStatuslinePayload } = await import('../src/services/statusline-snapshot.js');
+    const claudeBase = { context: { usedTokens: 265_921 }, tokens: { in: 8_100_000, out: 29_200 } };
+    vi.spyOn(costCalculator, 'getSessionUsageSnapshot').mockReturnValue(claudeBase as any);
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { cliId: 'claude-code', name: 'claude' },
+    } as any);
+    const ds = {
+      larkAppId: 'cli_claude_proxy',
+      session: { sessionId: 's-placeholder-zero', cliSessionId: 'native-old' },
+      workingDir: '/repo',
+    } as any;
+    const now = Date.now();
+
+    // Case 1: Same native session receives proxy placeholder all-zero usage → recovers 265.9K/1M (27%)
+    const sameSessionPlaceholder = parseStatuslinePayload({
+      session_id: 'native-old',
+      transcript_path: '/home/u/.claude/projects/repo/native-old.jsonl',
+      model: { id: 'proxy/custom-model' },
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+      },
+    }, now)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', sameSessionPlaceholder);
+    const recoveredFromZero = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(recoveredFromZero.quota).toEqual({
+      contextPercent: 27,
+      contextUsedTokens: 265_921,
+      contextWindowTokens: 1_000_000,
+    });
+    expect(cardUsageFooterSegment(recoveredFromZero, 'zh', 'streaming'))
+      .toBe('ctx 265.9K/1M (27%) · 累计 ↑8.1M ↓29.2K');
+
+    // Case 2: `/clear` rotated to `native-new` with `current_usage: null, used_percentage: 0`
+    // while daemon still reads old `native-old` transcript (265,921) → shows `ctx 0%` and clears stale context
+    const clearZeroFrame = parseStatuslinePayload({
+      session_id: 'native-new',
+      transcript_path: '/home/u/.claude/projects/repo/native-new.jsonl',
+      model: { id: 'proxy/custom-model' },
+      context_window: { used_percentage: 0, context_window_size: 1_000_000, current_usage: null },
+    }, now + 1000)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', clearZeroFrame);
+    const clearedZero = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(clearedZero.context).toBeNull();
+    expect(clearedZero.quota).toEqual({ contextPercent: 0, contextWindowTokens: 1_000_000 });
+    expect(cardUsageFooterSegment(clearedZero, 'zh', 'footer')).toBe('ctx 0%');
+
+    // Case 3: `/clear` rotated to `native-new` with `current_usage: null, used_percentage: null`
+    // → clears stale old transcript context so footer omits ctx instead of showing `上下文 265.9K`
+    const clearNullFrame = parseStatuslinePayload({
+      session_id: 'native-new',
+      transcript_path: '/home/u/.claude/projects/repo/native-new.jsonl',
+      model: { id: 'proxy/custom-model' },
+      context_window: { used_percentage: null, context_window_size: 1_000_000, current_usage: null },
+    }, now + 2000)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', clearNullFrame);
+    const clearedNull = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(clearedNull.context).toBeNull();
+    expect(cardUsageFooterSegment(clearedNull, 'zh', 'footer')).toBeNull();
+
+    // Case 4: `/clear` rotated to `native-new` and emitted all-zero `current_usage` during overlap window
+    // → session mismatch blocks fallback AND clears stale context
+    const clearPlaceholderOverlap = parseStatuslinePayload({
+      session_id: 'native-new',
+      transcript_path: '/home/u/.claude/projects/repo/native-new.jsonl',
+      model: { id: 'proxy/custom-model' },
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+      },
+    }, now + 3000)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', clearPlaceholderOverlap);
+    const overlapSnap = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(overlapSnap.context).toBeNull();
+    expect(overlapSnap.quota).toEqual({ contextWindowTokens: 1_000_000 });
+    expect(cardUsageFooterSegment(overlapSnap, 'zh', 'footer')).toBeNull();
+
+    // Case 5: Token-only statusline (`current_usage.input_tokens = 4096`, no percent/window)
+    // → renders same-source `ctx 4.1K`, never falls back to stale transcript `上下文 265.9K`
+    const tokenOnlyFrame = parseStatuslinePayload({
+      session_id: 'native-old',
+      model: { id: 'proxy/custom-model' },
+      context_window: { current_usage: { input_tokens: 4_096 } },
+    }, now + 4000)!;
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', tokenOnlyFrame);
+    const tokenOnlySnap = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(tokenOnlySnap.quota).toEqual({ contextUsedTokens: 4_096 });
+    expect(cardUsageFooterSegment(tokenOnlySnap, 'zh', 'footer')).toBe('ctx 4.1K');
+
+    // Case 6: Fresh statusline snapshot with same-source contextUsedTokens + percent + window
+    writeStatuslineSnapshot(dataDir, 's-placeholder-zero', {
+      ts: now + 5000,
+      claudeSessionId: 'native-old',
+      contextPercent: 6.1,
+      contextUsedTokens: 61_458,
+      contextWindowTokens: 1_000_000,
+      model: 'proxy/custom-model',
+    });
+    const withTokens = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(withTokens.quota).toEqual({
+      contextPercent: 6,
+      contextUsedTokens: 61_458,
+      contextWindowTokens: 1_000_000,
+    });
+    expect(cardUsageFooterSegment(withTokens, 'zh', 'footer')).toBe('ctx 61.5K/1M (6%)');
+  });
+
+  it('treats a same-session all-zero frame after /compact as an empty reset, not the pre-compact transcript', async () => {
+    const { cardUsageFooterSegment } = await import('../src/im/lark/md-card.js');
+    const { parseStatuslinePayload } = await import('../src/services/statusline-snapshot.js');
+    // The cost reader preserves the last pre-compact measurement but flags the
+    // compact-boundary ordering (covered in cost-calculator.test.ts).
+    vi.spyOn(costCalculator, 'getSessionUsageSnapshot').mockReturnValue({
+      context: { usedTokens: 265_921 },
+      tokens: { in: 8_100_000, out: 29_200 },
+      contextCompactResetPending: true,
+    } as any);
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { cliId: 'claude-code', name: 'claude' },
+    } as any);
+    const ds = {
+      larkAppId: 'cli_claude_compact',
+      session: { sessionId: 's-compact-zero', cliSessionId: 'native-compact' },
+      workingDir: '/repo',
+    } as any;
+    const frame = parseStatuslinePayload({
+      session_id: 'native-compact',
+      transcript_path: '/home/u/.claude/projects/repo/native-compact.jsonl',
+      model: { id: 'claude-opus-5' },
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+      },
+    }, Date.now())!;
+    writeStatuslineSnapshot(dataDir, 's-compact-zero', frame);
+
+    const compactSnap = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    // The stale pre-compact transcript context is nulled...
+    expect(compactSnap.context).toBeNull();
+    // ...and the verified reset renders explicit 0% with the window; 265921 never enters quota.
+    expect(compactSnap.quota).toEqual({ contextPercent: 0, contextWindowTokens: 1_000_000 });
+    expect(cardUsageFooterSegment(compactSnap, 'zh', 'footer')).toBe('ctx 0%');
+    const compactStreaming = cardUsageFooterSegment(compactSnap, 'zh', 'streaming');
+    expect(String(compactStreaming)).toContain('ctx 0%');
+    expect(String(compactStreaming)).not.toContain('265.9K');
+    // daemon.ts idleAutoCompactContextTokens fallback extraction must not see the pre-compact value.
+    const idleFallbackTokens = (compactSnap.quota as any)?.contextUsedTokens ?? compactSnap.context?.usedTokens;
+    expect(idleFallbackTokens).toBeUndefined();
+  });
+
+  it('fails closed on a placeholder zero frame whose identity is unknown (frame has no sid/path)', async () => {
+    const { cardUsageFooterSegment } = await import('../src/im/lark/md-card.js');
+    const { parseStatuslinePayload } = await import('../src/services/statusline-snapshot.js');
+    vi.spyOn(costCalculator, 'getSessionUsageSnapshot').mockReturnValue({
+      context: { usedTokens: 265_921 },
+      tokens: null,
+    } as any);
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { cliId: 'claude-code', name: 'claude' },
+    } as any);
+    // ds has no cliSessionId and the frame carries no native identity at all.
+    const ds = {
+      larkAppId: 'cli_claude_unknown',
+      session: { sessionId: 's-unknown-zero' },
+      workingDir: '/repo',
+    } as any;
+    const frame = parseStatuslinePayload({
+      model: { id: 'proxy/custom-model' },
+      context_window: {
+        used_percentage: 0,
+        context_window_size: 1_000_000,
+        current_usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      },
+    }, Date.now())!;
+    writeStatuslineSnapshot(dataDir, 's-unknown-zero', frame);
+
+    const unknownSnap = getDaemonSessionUsageSnapshot(ds, 'claude-code');
+    expect(unknownSnap.context).toBeNull();
+    expect(unknownSnap.quota).toEqual({ contextWindowTokens: 1_000_000 });
+    expect(cardUsageFooterSegment(unknownSnap, 'zh', 'footer')).toBeNull();
+    const streaming = String(cardUsageFooterSegment(unknownSnap, 'zh', 'streaming'));
+    expect(streaming).not.toContain('265.9K');
+    expect(streaming).not.toContain('上下文');
+    const idleFallbackTokens = (unknownSnap.quota as any)?.contextUsedTokens ?? unknownSnap.context?.usedTokens;
+    expect(idleFallbackTokens).toBeUndefined();
+  });
 });
 
 describe('getDaemonSessionUsageSnapshot × cardFooterExtension', () => {

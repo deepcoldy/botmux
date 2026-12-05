@@ -91,8 +91,20 @@ describe('parseDebugModelCapabilitiesJson', () => {
     }]));
     expect(result).toEqual([{ slug: 'gpt-6-astra', serviceTiers: [], contextWindow: 272000,
       contextVariants: [{ id: 'standard', contextWindow: 272000 },
-        { id: 'max', contextWindow: 800000, reasoningEfforts: ['high', 'xhigh'] }] }]);
-    expect(JSON.stringify(result)).not.toContain('private__');
+        { id: 'max', contextWindow: 800000, reasoningEfforts: ['high', 'xhigh'] }],
+      // PR #4050: per-backend-variant effort lists are part of the debug
+      // capabilities contract for structured remote runners. The routing keys
+      // (standard_key/max_key values) must never be copied into the result.
+      backendVariants: {
+        standard: { reasoningEfforts: [] },
+        max: { reasoningEfforts: ['high', 'xhigh'] },
+      } }]);
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain('private__');
+    expect(result[0]?.backendVariants).toEqual({
+      standard: { reasoningEfforts: [] },
+      max: { reasoningEfforts: ['high', 'xhigh'] },
+    });
   });
 
   it('保留 visibility=list 模型的 service_tiers id', () => {

@@ -101,10 +101,26 @@ describe('Oncall platform client', () => {
     await expect(createOncallGroup(target, 'secret', 'user', 'question', vi.fn().mockResolvedValue(new Response('', { status })))).rejects.toMatchObject({ uncertain: false });
   });
   it('marks timeout, malformed success, and server errors uncertain without retrying', async () => {
-    for (const fetcher of [vi.fn().mockRejectedValue(new Error('timeout')), vi.fn().mockResolvedValue(new Response('{}')), vi.fn().mockResolvedValue(new Response('', { status: 500 }))]) {
+    for (const fetcher of [
+      vi.fn().mockRejectedValue(new Error('timeout')),
+      vi.fn().mockResolvedValue(new Response('{}')),
+      vi.fn().mockResolvedValue(new Response('', { status: 500 })),
+      vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 500, msg: 'internal error' }))),
+      vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 40001, data: { open_chat_id: 'oc_partial' } }))),
+    ]) {
       await expect(createOncallGroup(target, 'secret', 'user', 'question', fetcher)).rejects.toMatchObject({ uncertain: true });
       expect(fetcher).toHaveBeenCalledTimes(1);
     }
+  });
+  it('classifies HTTP 200 non-5xx business error codes without group ids as confirmed rejections', async () => {
+    await expect(createOncallGroup(target, 'secret', 'user', 'question',
+      vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 40001, msg: 'invalid field' }))))).rejects.toMatchObject({
+      uncertain: false, reason: 'api', apiCode: 40001,
+    });
+    await expect(createOncallGroup(target, 'secret', 'user', 'question',
+      vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 403, msg: 'forbidden' }))))).rejects.toMatchObject({
+      uncertain: false, reason: 'api', apiCode: 403,
+    });
   });
 });
 

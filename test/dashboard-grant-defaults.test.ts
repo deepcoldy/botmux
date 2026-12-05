@@ -30,12 +30,14 @@ describe('dashboard grant defaults', () => {
   const previousFetch = globalThis.fetch;
 
   function installServer(initial: { duration?: number | null; quota?: number | null } = {}) {
+    let allowArbitraryMention = false;
     let duration = initial.duration ?? null;
     let quota = initial.quota ?? null;
     const requests: Array<{ url: string; body: any }> = [];
     (globalThis as any).fetch = vi.fn(async (url: string, init?: any) => {
       const body = JSON.parse(init?.body ?? '{}');
       requests.push({ url, body });
+      if ('allowArbitraryMention' in body) allowArbitraryMention = body.allowArbitraryMention;
       if ('grantDefaultDurationMs' in body) duration = body.grantDefaultDurationMs;
       if ('messageQuotaDefaultLimit' in body) quota = body.messageQuotaDefaultLimit;
       return {
@@ -43,6 +45,7 @@ describe('dashboard grant defaults', () => {
         status: 200,
         json: async () => ({
           ok: true,
+          allowArbitraryMention,
           autoGrantRequestCards: true,
           restrictGrantCommands: false,
           grantDefaultDurationMs: duration,
@@ -74,6 +77,16 @@ describe('dashboard grant defaults', () => {
     expect(root.findAllByProps({ 'data-action': 'reset-grant-defaults' })).toHaveLength(0);
     act(() => root.findByProps({ 'data-input': 'quotaLimit' }).props.onBlur());
     expect(requests).toHaveLength(0);
+  });
+
+  it('shows a previously enabled mention permission and saves revocation for this bot', async () => {
+    const requests = installServer();
+    const { root, patchBot } = renderGrantSection({ allowArbitraryMention: true });
+    const toggle = root.findByProps({ dataAction: 'toggle-allow-arbitrary-mention' });
+    expect(toggle.props.checked).toBe(true);
+    await flushAction(() => toggle.props.onChange(false));
+    expect(requests).toEqual([{ url: '/api/bots/app_grant/grant-prefs', body: { allowArbitraryMention: false } }]);
+    expect(patchBot).toHaveBeenCalledWith('app_grant', expect.objectContaining({ allowArbitraryMention: false }));
   });
 
   it('auto-saves duration selections and maps one hour back to the built-in value', async () => {
@@ -370,6 +383,87 @@ describe('dashboard grant defaults', () => {
     await flushAction(() => on.props.onChange({ currentTarget: { checked: false } }));
     // A failed write must not leave the UI claiming talkers can no longer schedule.
     expect(failing.root.findByProps({ 'data-action': 'toggle-schedule-create-by-talkers' }).props.checked).toBe(true);
+  });
+
+  it('saves the scheduled workflow human-gate toggle through the grant-prefs endpoint and rolls back on failure', async () => {
+    const requests: Array<{ url: string; body: any }> = [];
+    (globalThis as any).fetch = vi.fn(async (url: string, init?: any) => {
+      requests.push({ url, body: JSON.parse(init?.body ?? '{}') });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          autoGrantRequestCards: true,
+          restrictGrantCommands: false,
+          p2pOpen: false,
+          workflowAutoApproveHumanGates: true,
+          grantDefaultDurationMs: null,
+          messageQuotaDefaultLimit: null,
+        }),
+      } as any;
+    });
+
+    const { root, patchBot } = renderGrantSection();
+    const toggle = root.findByProps({ 'data-action': 'toggle-workflow-auto-approve-human-gates' });
+    expect(toggle.props.checked).toBe(false);
+    await flushAction(() => toggle.props.onChange({ currentTarget: { checked: true } }));
+
+    expect(requests).toEqual([{ url: '/api/bots/app_grant/grant-prefs', body: { workflowAutoApproveHumanGates: true } }]);
+    expect(patchBot).toHaveBeenCalledWith('app_grant', expect.objectContaining({ workflowAutoApproveHumanGates: true }));
+    expect(root.findByProps({ 'data-action': 'toggle-workflow-auto-approve-human-gates' }).props.checked).toBe(true);
+
+    (globalThis as any).fetch = vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ ok: false, error: 'write_failed' }),
+    } as any));
+    const failing = renderGrantSection({ workflowAutoApproveHumanGates: true });
+    const on = failing.root.findByProps({ 'data-action': 'toggle-workflow-auto-approve-human-gates' });
+    expect(on.props.checked).toBe(true);
+    await flushAction(() => on.props.onChange({ currentTarget: { checked: false } }));
+    // A failed write must not leave the UI claiming gates require approval again.
+    expect(failing.root.findByProps({ 'data-action': 'toggle-workflow-auto-approve-human-gates' }).props.checked).toBe(true);
+  });
+
+  it('saves the permission auto-approve toggle through the grant-prefs endpoint and rolls back on failure', async () => {
+    const requests: Array<{ url: string; body: any }> = [];
+    (globalThis as any).fetch = vi.fn(async (url: string, init?: any) => {
+      requests.push({ url, body: JSON.parse(init?.body ?? '{}') });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          autoGrantRequestCards: true,
+          restrictGrantCommands: false,
+          p2pOpen: false,
+          autoApprovePermissionRequests: true,
+          grantDefaultDurationMs: null,
+          messageQuotaDefaultLimit: null,
+        }),
+      } as any;
+    });
+
+    const { root, patchBot } = renderGrantSection();
+    const toggle = root.findByProps({ 'data-action': 'toggle-auto-approve-permission-requests' });
+    expect(toggle.props.checked).toBe(false);
+    await flushAction(() => toggle.props.onChange({ currentTarget: { checked: true } }));
+
+    expect(requests).toEqual([{ url: '/api/bots/app_grant/grant-prefs', body: { autoApprovePermissionRequests: true } }]);
+    expect(patchBot).toHaveBeenCalledWith('app_grant', expect.objectContaining({ autoApprovePermissionRequests: true }));
+    expect(root.findByProps({ 'data-action': 'toggle-auto-approve-permission-requests' }).props.checked).toBe(true);
+
+    (globalThis as any).fetch = vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ ok: false, error: 'write_failed' }),
+    } as any));
+    const failing = renderGrantSection({ autoApprovePermissionRequests: true });
+    const on = failing.root.findByProps({ 'data-action': 'toggle-auto-approve-permission-requests' });
+    expect(on.props.checked).toBe(true);
+    await flushAction(() => on.props.onChange({ currentTarget: { checked: false } }));
+    expect(failing.root.findByProps({ 'data-action': 'toggle-auto-approve-permission-requests' }).props.checked).toBe(true);
   });
 
   it('saves the owner-DM forwarding toggle through the grant-prefs endpoint', async () => {

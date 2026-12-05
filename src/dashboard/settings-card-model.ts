@@ -26,6 +26,7 @@ export interface MaintenanceCfgInput {
 export interface DashboardSettingsInput {
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard?: boolean;
   enableLocalCliOpen: boolean;
   modelQueueNotify?: boolean;
   maintenance: MaintenanceCfgInput;
@@ -45,6 +46,7 @@ export type SettingsSectionKey = 'access' | 'cards' | 'maintenance';
 export type SettingsToggleKey =
   | 'publicReadOnly'
   | 'openTerminalInFeishu'
+  | 'taskProgressInCard'
   | 'enableLocalCliOpen'
   | 'modelQueueNotify'
   | 'autoUpdate'
@@ -139,6 +141,13 @@ export function composeSections(
         labelKey: 'settings.openTerminalInFeishu',
         hintKey: 'settings.openTerminalInFeishuHelp',
         enabled: settings.openTerminalInFeishu === true,
+        state: { enabled: canWrite },
+      },
+      {
+        key: 'taskProgressInCard',
+        labelKey: 'settings.taskProgressInCard',
+        hintKey: 'settings.taskProgressInCardHelp',
+        enabled: settings.taskProgressInCard === true,
         state: { enabled: canWrite },
       },
       {

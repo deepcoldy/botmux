@@ -14,6 +14,7 @@
  */
 
 import { existsSync, readFileSync, statSync, mkdirSync, unlinkSync } from 'node:fs';
+import { withFileLockSync } from '../utils/file-lock.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { join, dirname } from 'node:path';
 import { config } from '../config.js';
@@ -225,42 +226,146 @@ export function resolveTeamRoleFile(larkAppId: string): string | null {
   return readRoleFile(teamRoleFilePath(larkAppId), teamCacheKey(larkAppId), `team app=${larkAppId}`);
 }
 
-/** Write or overwrite the team-level role for a bot. */
-export function writeTeamRoleFile(larkAppId: string, content: string): void {
-  const filePath = teamRoleFilePath(larkAppId);
-  mkdirSync(dirname(filePath), { recursive: true });
-  const trimmed = truncateToByteLimit(content.trim());
-  atomicWriteFileSync(filePath, trimmed);
-  cache.delete(teamCacheKey(larkAppId));
-  logger.info(`[role] wrote team app=${larkAppId} file=${filePath} (${Buffer.byteLength(trimmed, 'utf-8')} bytes)`);
+/** Paths and lock shared by interactive writers and batched role/skill writes. */
+export function teamRolePaths(larkAppId: string, dataDir = config.session.dataDir) {
+  if (!/^[A-Za-z0-9_-]+$/.test(larkAppId)) throw new Error('invalid_role_app');
+  const dir = join(dataDir, 'team-roles');
+  return { role: join(dir, `${larkAppId}.md`), meta: join(dir, `${larkAppId}.meta.json`) };
 }
 
-/** Delete the team-level role for a bot. */
-export function deleteTeamRoleFile(larkAppId: string): boolean {
-  const filePath = teamRoleFilePath(larkAppId);
+export function withTeamRoleLock<T>(larkAppId: string, operation: () => T, dataDir = config.session.dataDir): T {
+  const path = teamRolePaths(larkAppId, dataDir).role;
+  mkdirSync(dirname(path), { recursive: true });
+  return withFileLockSync(path, operation);
+}
+
+export interface TeamRoleValue { role: string; injectMode: RoleInjectMode }
+
+function readTeamRoleText(path: string): string | null {
+  try { return readFileSync(path, 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+export class TeamRoleReadError extends Error {
+  constructor(cause: unknown) {
+    super('role_read_failed', { cause });
+  }
+}
+
+/** Call under the team role lock when a subsequent write depends on this value. */
+export function readTeamRoleStrict(larkAppId: string, dataDir = config.session.dataDir): TeamRoleValue {
+  if (!larkAppId) return { role: '', injectMode: 'every' };
+  const paths = teamRolePaths(larkAppId, dataDir);
   try {
-    unlinkSync(filePath);
-    cache.delete(teamCacheKey(larkAppId));
-    logger.info(`[role] deleted team app=${larkAppId} file=${filePath}`);
+    return { role: readTeamRoleText(paths.role) ?? '', injectMode: readTeamRoleInjectModeStrict(larkAppId, dataDir) };
+  } catch (cause) {
+    throw new TeamRoleReadError(cause);
+  }
+}
+
+/** Call under the team role lock to get a coherent display snapshot. */
+export function readTeamRoleForDisplay(larkAppId: string, dataDir = config.session.dataDir): TeamRoleValue {
+  if (!larkAppId) return { role: '', injectMode: 'every' };
+  return { role: readTeamRoleText(teamRolePaths(larkAppId, dataDir).role) ?? '',
+    injectMode: readTeamRoleInjectMode(larkAppId, dataDir) };
+}
+
+function setTeamRoleFile(path: string, text: string | null): boolean {
+  if (text !== null) {
+    atomicWriteFileSync(path, text);
     return true;
-  } catch (err: any) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    logger.warn(`[role] failed to delete ${filePath}: ${err?.message ?? err}`);
+  }
+  try { unlinkSync(path); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+export function invalidateTeamRoleCache(larkAppId: string): void {
+  cache.delete(teamCacheKey(larkAppId));
+}
+
+export function updateTeamRole(larkAppId: string, update: Partial<TeamRoleValue>,
+  expected?: TeamRoleValue, dataDir = config.session.dataDir): (TeamRoleValue & { deleted: boolean }) | null {
+  return withTeamRoleLock(larkAppId, () => {
+    const paths = teamRolePaths(larkAppId, dataDir);
+    if (expected) {
+      const before = readTeamRoleStrict(larkAppId, dataDir);
+      if (before.role !== expected.role || before.injectMode !== expected.injectMode) return null;
+    }
+    let deleted = false;
+    if (update.role !== undefined) {
+      const role = normalizeRoleContent(update.role);
+      const changed = setTeamRoleFile(paths.role, role || null);
+      deleted = changed && !role;
+      invalidateTeamRoleCache(larkAppId);
+    }
+    if (update.injectMode !== undefined) {
+      setTeamRoleFile(paths.meta, update.injectMode === 'once' ? JSON.stringify({ inject: 'once' }) : null);
+    }
+    const role = update.role === undefined ? readTeamRoleText(paths.role) ?? '' : normalizeRoleContent(update.role);
+    const injectMode = update.injectMode ?? readTeamRoleInjectMode(larkAppId, dataDir);
+    return { role, injectMode, deleted };
+  }, dataDir);
+}
+
+export function writeTeamRoleFile(larkAppId: string, content: string): void {
+  updateTeamRole(larkAppId, { role: content });
+}
+
+export function deleteTeamRoleFile(larkAppId: string): boolean {
+  try { return updateTeamRole(larkAppId, { role: '' })?.deleted === true; }
+  catch (error) {
+    logger.warn(`[role] failed to delete team app=${larkAppId}: ${error instanceof Error ? error.message : error}`);
     return false;
   }
 }
 
-/**
- * Layered role resolution: per-chat override ＞ team-level default ＞ none.
- * Returns the effective content plus its source, so callers/UI/logs can
- * explain *why* a given role is in effect.
- */
-export function resolveRole(larkAppId: string, chatId: string): { content: string | null; source: RoleSource } {
-  const chat = (larkAppId && chatId) ? resolveRoleFile(larkAppId, chatId) : null;
-  if (chat !== null) return { content: chat, source: 'chat' };
-  const team = larkAppId ? resolveTeamRoleFile(larkAppId) : null;
-  if (team !== null) return { content: team, source: 'team' };
-  return { content: null, source: 'none' };
+export type RoleCompositionMode = 'replace' | 'append';
+
+export function isRoleCompositionMode(value: unknown): value is RoleCompositionMode {
+  return value === 'replace' || value === 'append';
+}
+
+interface ResolvedRole {
+  content: string | null;
+  source: RoleSource;
+  compositionMode: RoleCompositionMode | null;
+  effectiveTruncated: boolean;
+}
+
+/** 单角色详情可以传入严格读取的正文，让 raw 与生效值使用同一份群级内容。 */
+export function resolveRole(larkAppId: string, chatId: string, chat = resolveRoleFile(larkAppId, chatId)): ResolvedRole {
+  let compositionMode: RoleCompositionMode | null = 'replace';
+  if (larkAppId && isValidRoleChatId(chatId)) {
+    try {
+      compositionMode = roleCompositionModeFromMeta(readRoleMetaStrict(larkAppId, chatId));
+    } catch {
+      compositionMode = null;
+    }
+  }
+
+  if (chat !== null && compositionMode !== 'append') {
+    return { content: chat, source: 'chat', compositionMode, effectiveTruncated: false };
+  }
+  const team = resolveTeamRoleFile(larkAppId);
+  if (chat === null) {
+    return { content: team, source: team === null ? 'none' : 'team', compositionMode, effectiveTruncated: false };
+  }
+  const combined = team === null ? chat : `${team}
+
+${chat}`;
+  const effectiveTruncated = Buffer.byteLength(combined, 'utf-8') > MAX_ROLE_BYTES;
+  return {
+    content: effectiveTruncated ? truncateToByteLimit(combined) : combined,
+    source: 'chat',
+    compositionMode,
+    effectiveTruncated,
+  };
 }
 
 // ─── Role injection mode (per bot + chat) ──────────────────────────────────
@@ -289,13 +394,30 @@ function roleMetaFilePath(larkAppId: string, chatId: string): string {
   return join(config.session.dataDir, 'roles', larkAppId, `${chatId}.meta.json`);
 }
 
+function readRoleMetaStrict(larkAppId: string, chatId: string): Record<string, unknown> {
+  const fp = roleMetaFilePath(larkAppId, chatId);
+  let raw: string;
+  try {
+    raw = readFileSync(fp, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw err;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('invalid chat role metadata');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function roleCompositionModeFromMeta(meta: Record<string, unknown>): RoleCompositionMode | null {
+  if (!Object.hasOwn(meta, 'compositionMode')) return 'replace';
+  return isRoleCompositionMode(meta.compositionMode) ? meta.compositionMode : null;
+}
+
 function readRoleMeta(larkAppId: string, chatId: string): RoleMeta {
   try {
-    const fp = roleMetaFilePath(larkAppId, chatId);
-    if (!existsSync(fp)) return {};
-    const meta: unknown = JSON.parse(readFileSync(fp, 'utf-8'));
-    if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) return {};
-    const raw = meta as Record<string, unknown>;
+    const raw = readRoleMetaStrict(larkAppId, chatId);
     return {
       ...(raw.inject === 'once' || raw.inject === 'every' ? { inject: raw.inject } : {}),
       ...(raw.replyPrivately === true ? { replyPrivately: true as const } : {}),
@@ -307,20 +429,47 @@ function readRoleMeta(larkAppId: string, chatId: string): RoleMeta {
   }
 }
 
-function writeRoleMeta(larkAppId: string, chatId: string, meta: RoleMeta): void {
+function writeRoleMeta(larkAppId: string, chatId: string, meta: Record<string, unknown>): void {
   const fp = roleMetaFilePath(larkAppId, chatId);
   if (Object.keys(meta).length === 0) {
-    try { unlinkSync(fp); } catch { /* already absent */ }
+    try { unlinkSync(fp); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
     return;
   }
   mkdirSync(dirname(fp), { recursive: true });
   atomicWriteFileSync(fp, JSON.stringify(meta));
 }
 
-/** Absolute path to the bot-level default role metadata sidecar (sits next to
- *  the team role .md, keyed by app only — no chat). */
-function teamRoleMetaFilePath(larkAppId: string): string {
-  return join(config.session.dataDir, 'team-roles', `${larkAppId}.meta.json`);
+export class RoleContentRequiredError extends Error {
+  constructor() {
+    super('content_required');
+  }
+}
+
+/** 同步更新生效方式与可选正文。只切模式时保留原文件字节。 */
+export function writeRoleComposition(
+  larkAppId: string,
+  chatId: string,
+  mode: RoleCompositionMode,
+  content?: string,
+): void {
+  const meta = readRoleMetaStrict(larkAppId, chatId);
+  const previousMode = roleCompositionModeFromMeta(meta);
+  if (previousMode === null) throw new Error('invalid chat role composition mode');
+
+  let writeContentFirst = false;
+  if (content === undefined || (previousMode === 'append' && mode === 'replace')) {
+    const existing = readRoleFileStrict(larkAppId, chatId);
+    if (existing.kind === 'read-error') throw new Error(existing.error);
+    if (content === undefined && existing.kind !== 'readable') throw new RoleContentRequiredError();
+    // 有追加正文时先落正文，避免只改模式后把旧的追加片段当作完整角色。
+    writeContentFirst = existing.kind === 'readable';
+  }
+
+  if (content !== undefined && writeContentFirst) writeRoleFile(larkAppId, chatId, content);
+  if (previousMode !== mode) writeRoleMeta(larkAppId, chatId, { ...meta, compositionMode: mode });
+  if (content !== undefined && !writeContentFirst) writeRoleFile(larkAppId, chatId, content);
 }
 
 /**
@@ -328,15 +477,13 @@ function teamRoleMetaFilePath(larkAppId: string): string {
  * absent sidecar means the legacy 'every' default: an unreadable or malformed
  * sidecar must not be mistaken for a matching expected value.
  */
-export function readTeamRoleInjectModeStrict(larkAppId: string): RoleInjectMode {
+export function readTeamRoleInjectModeStrict(larkAppId: string, dataDir = config.session.dataDir): RoleInjectMode {
   if (!larkAppId) return 'every';
-  let raw: string;
-  try {
-    raw = readFileSync(teamRoleMetaFilePath(larkAppId), 'utf-8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'every';
-    throw err;
-  }
+  return decodeTeamRoleMode(readTeamRoleText(teamRolePaths(larkAppId, dataDir).meta));
+}
+
+function decodeTeamRoleMode(raw: string | null): RoleInjectMode {
+  if (raw === null) return 'every';
   const parsed: unknown = JSON.parse(raw);
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('invalid team role inject mode metadata');
@@ -354,24 +501,12 @@ export function readTeamRoleInjectModeStrict(larkAppId: string): RoleInjectMode 
  * without touching each chat individually. Display paths keep this tolerant
  * behavior; conditional writes use readTeamRoleInjectModeStrict instead.
  */
-export function readTeamRoleInjectMode(larkAppId: string): RoleInjectMode {
+export function readTeamRoleInjectMode(larkAppId: string, dataDir = config.session.dataDir): RoleInjectMode {
   try {
-    return readTeamRoleInjectModeStrict(larkAppId);
+    return readTeamRoleInjectModeStrict(larkAppId, dataDir);
   } catch {
     return 'every';
   }
-}
-
-/** Persist the bot-level default injection mode. 'every' removes the sidecar. */
-export function writeTeamRoleInjectMode(larkAppId: string, mode: RoleInjectMode): void {
-  const fp = teamRoleMetaFilePath(larkAppId);
-  if (mode === 'once') {
-    mkdirSync(dirname(fp), { recursive: true });
-    atomicWriteFileSync(fp, JSON.stringify({ inject: 'once' }));
-  } else {
-    try { unlinkSync(fp); } catch { /* already absent */ }
-  }
-  logger.info(`[role] team inject mode app=${larkAppId} => ${mode}`);
 }
 
 /**
@@ -392,7 +527,7 @@ export function readRoleInjectMode(larkAppId: string, chatId: string): RoleInjec
  * default changes continue to flow through to the chat.
  */
 export function writeRoleInjectMode(larkAppId: string, chatId: string, mode: RoleInjectMode): void {
-  const meta = readRoleMeta(larkAppId, chatId);
+  const meta = readRoleMetaStrict(larkAppId, chatId);
   if (mode !== readTeamRoleInjectMode(larkAppId)) meta.inject = mode;
   else delete meta.inject;
   writeRoleMeta(larkAppId, chatId, meta);
@@ -410,7 +545,7 @@ export function writeRoleDispatchCompletionEnabled(
   chatId: string,
   enabled: boolean,
 ): void {
-  const meta = readRoleMeta(larkAppId, chatId);
+  const meta = readRoleMetaStrict(larkAppId, chatId);
   if (enabled) meta.dispatchCompletionEnabled = true;
   else delete meta.dispatchCompletionEnabled;
   writeRoleMeta(larkAppId, chatId, meta);
@@ -432,9 +567,8 @@ export function resolveRoleInjection(
   larkAppId: string,
   chatId: string,
 ): { content: string | null; source: RoleSource; injectMode: RoleInjectMode } {
-  const base = resolveRole(larkAppId, chatId);
-  if (!base.content) return { ...base, injectMode: 'every' };
-  return { ...base, injectMode: readRoleInjectMode(larkAppId, chatId) };
+  const { content, source } = resolveRole(larkAppId, chatId);
+  return { content, source, injectMode: content ? readRoleInjectMode(larkAppId, chatId) : 'every' };
 }
 
 /** Private delivery is a per-group setting with no bot-level inheritance. */
@@ -443,7 +577,7 @@ export function readRoleReplyPrivately(larkAppId: string, chatId: string): boole
 }
 
 export function writeRoleReplyPrivately(larkAppId: string, chatId: string, enabled: boolean): void {
-  const meta = readRoleMeta(larkAppId, chatId);
+  const meta = readRoleMetaStrict(larkAppId, chatId);
   if (enabled) meta.replyPrivately = true;
   else delete meta.replyPrivately;
   writeRoleMeta(larkAppId, chatId, meta);
@@ -455,7 +589,7 @@ export function readRolePrivateReplyNotice(larkAppId: string, chatId: string): s
 
 export function writeRolePrivateReplyNotice(larkAppId: string, chatId: string, notice: string): void {
   if (notice.length > 500) throw new Error('Private reply notice exceeds 500 characters');
-  const meta = readRoleMeta(larkAppId, chatId);
+  const meta = readRoleMetaStrict(larkAppId, chatId);
   if (notice.trim()) meta.privateReplyNotice = notice.trim();
   else delete meta.privateReplyNotice;
   writeRoleMeta(larkAppId, chatId, meta);

@@ -5,6 +5,10 @@ import {
   durablePrimaryLiveWorkerProgressToken,
   durablePrimaryRejectedLiveSendDisposition,
   shouldPersistTriggeredMessage,
+  forgetRemoteActiveTurnOwner,
+  rememberRemoteActiveTurnOwner,
+  restoreRemoteActiveTurnOwner,
+  settleRemoteActiveTurnOwner,
 } from '../src/services/durable-primary-turn-admission.js';
 
 function state(overrides: Record<string, unknown> = {}) {
@@ -120,6 +124,48 @@ describe('durable primary existing-turn admission', () => {
     expect(duplicate.added).toBe(false);
     expect(duplicate.history[0]).toMatchObject({ workerGeneration: 1, dispatchAttempt: 1 });
     expect(third.history.map(item => item.turnId)).toEqual(['om_2', 'om_3']);
+  });
+});
+
+describe('remote active-turn owner recovery', () => {
+  const caller = { requestUserOpenId: 'ou_user', requestLarkAppId: 'cli_app', senderType: 'user' as const };
+
+  it('records exact committed owners, restores only that turn, and removes terminal history', () => {
+    const ds: any = {
+      larkAppId: 'cli_app', session: {},
+      activeInteractiveTurn: { turnId: 'om_a', caller, userPrompt: 'A' },
+    };
+    expect(rememberRemoteActiveTurnOwner(ds, 'om_other', 1)).toBe(false);
+    expect(rememberRemoteActiveTurnOwner(ds, 'om_a', 1)).toBe(true);
+    ds.activeInteractiveTurn = { turnId: 'om_b', caller };
+    expect(rememberRemoteActiveTurnOwner(ds, 'om_b', 2)).toBe(true);
+    expect(ds.session.activeTurnOwners.map((owner: any) => owner.turnId)).toEqual(['om_a', 'om_b']);
+
+    expect(restoreRemoteActiveTurnOwner(ds, 'om_a')).toBe(false);
+    expect(ds.activeInteractiveTurn.turnId).toBe('om_b');
+    ds.activeInteractiveTurn = undefined;
+    expect(restoreRemoteActiveTurnOwner(ds, 'om_a')).toBe(true);
+    expect(ds.activeInteractiveTurn).toMatchObject({ turnId: 'om_a', caller, userPrompt: 'A' });
+    expect(ds.activeInteractiveTurn.caller).not.toBe(caller);
+
+    expect(settleRemoteActiveTurnOwner(ds, { turnId: 'om_a', status: 'ambiguous' })).toBe(false);
+    expect(ds.session.activeTurnOwners.map((owner: any) => owner.turnId)).toEqual(['om_a', 'om_b']);
+    expect(restoreRemoteActiveTurnOwner(ds, 'om_a')).toBe(true);
+
+    expect(forgetRemoteActiveTurnOwner(ds, 'om_a')).toBe(true);
+    expect(ds.session.activeTurnOwners.map((owner: any) => owner.turnId)).toEqual(['om_b']);
+    expect(forgetRemoteActiveTurnOwner(ds, 'om_b')).toBe(true);
+    expect(ds.session.activeTurnOwners).toEqual([]);
+  });
+
+  it('fails closed for foreign or missing recovered owner identity', () => {
+    const ds: any = { larkAppId: 'cli_app', session: {}, activeInteractiveTurn: undefined };
+    expect(restoreRemoteActiveTurnOwner(ds, 'om_missing')).toBe(false);
+    ds.session.activeTurnOwners = [{
+      turnId: 'om_foreign', caller: { ...caller, requestLarkAppId: 'cli_other' }, recordedAtMs: 1,
+    }];
+    expect(restoreRemoteActiveTurnOwner(ds, 'om_foreign')).toBe(false);
+    expect(ds.activeInteractiveTurn).toBeUndefined();
   });
 });
 

@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream';
 import { BoundedLogFile } from '../src/utils/bounded-log-file.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import type { RuntimeIdentity } from '../src/services/session-contract.js';
 import { chmodSync, existsSync, mkdtempSync, truncateSync, statSync, rmSync, writeFileSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1466,6 +1467,54 @@ describe('v3 ephemeral pool', () => {
     await promise;
   });
 
+  it.each([
+    { transition: 'relay to its CLI', sameCli: true },
+    { transition: 'CLI replacement', sameCli: false },
+  ])('handles prompt_ready from the original binding after $transition', async ({ sameCli }) => {
+    const worker = new ScriptedWorker({
+      initialRuntimeIdentity: { backend: 'tmux', physicalId: '123:relay-start', proof: 'process_start' },
+    });
+    const req = request();
+    const pool = createEphemeralPool({
+      factory: factoryFor(worker),
+      workerPath: '/tmp/worker.js',
+      resolveLarkAppSecret: () => 'secret',
+    });
+    const running = pool.runNode(req);
+    await worker.waitForInit();
+    try {
+      worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+      const scope = worker.contractScope!;
+      const original = scope.currentBinding()!;
+      const current = scope.beginRuntime(undefined, sameCli ? original.physicalId : undefined);
+      scope.enterRuntime(current);
+      worker.emitMessage({ type: 'runtime_binding_started', bindingId: current.bindingId });
+      worker.emitMessage({
+        type: 'runtime_binding',
+        bindingId: current.bindingId,
+        identity: { backend: 'tmux', physicalId: '456:cli-start', proof: 'process_start' },
+        ...(sameCli ? { continuesBindingId: original.bindingId } : {}),
+      });
+      expect(current.runtime).toBeDefined();
+      expect(current.runtime).not.toEqual(original.runtime);
+      expect(worker.rawInputs).toEqual([]);
+
+      // The post-SessionStart readiness callback can still hold the relay's
+      // binding after the worker has resolved the real CLI behind it.
+      worker.emit('message', {
+        type: 'prompt_ready',
+        sessionContract: scope.envelope({ bindingId: original.bindingId, runtime: original.runtime }),
+      });
+      expect(worker.rawInputs).toEqual(sameCli ? [buildGoalCommand(req)] : []);
+
+      worker.emitMessage({ type: 'prompt_ready' });
+      expect(worker.rawInputs).toEqual([buildGoalCommand(req)]);
+    } finally {
+      worker.emitExit(0);
+      await running;
+    }
+  });
+
   it('buildGoalCommand uses a short native /goal line that points to file-backed instructions', () => {
     const cmd = buildGoalCommand(request());
     expect(cmd.startsWith(`${GOAL_COMMAND} `)).toBe(true);
@@ -2126,6 +2175,7 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   readonly kills: string[] = [];
   readonly rawInputs: string[] = [];
   readonly autoReadyAfterInit: boolean;
+  private readonly initialRuntimeIdentity: RuntimeIdentity;
   closeRequests = 0;
   init: any;
   contractScope?: WorkerSessionEventScope;
@@ -2133,9 +2183,10 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   private initResolve?: () => void;
   private initPromise = new Promise<void>((resolve) => { this.initResolve = resolve; });
 
-  constructor(opts: { autoReadyAfterInit?: boolean } = {}) {
+  constructor(opts: { autoReadyAfterInit?: boolean; initialRuntimeIdentity?: RuntimeIdentity } = {}) {
     super();
     this.autoReadyAfterInit = opts.autoReadyAfterInit ?? false;
+    this.initialRuntimeIdentity = opts.initialRuntimeIdentity ?? { backend: 'tmux', physicalId: 'fake-worker', proof: 'opaque' };
   }
 
   send(msg: unknown): void {
@@ -2148,7 +2199,7 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
         const binding = this.contractScope.beginRuntime();
         this.contractScope.enterRuntime(binding);
         this.emitMessage({ type: 'runtime_binding_started', bindingId: binding.bindingId });
-        this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: { backend: 'tmux', physicalId: 'fake-worker', proof: 'opaque' } });
+        this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: this.initialRuntimeIdentity });
       }
       this.initResolve?.();
       if (this.autoReadyAfterInit) {

@@ -145,10 +145,20 @@ async function withPinnedDir<T>(
   }
 }
 
+async function lstatIfPresent(path: string) {
+  try {
+    return await lstat(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw err;
+  }
+}
+
 interface DirPrune {
   removed: string[];
-  /** 本功能的备份在清理后还剩几份。 */
-  left: number;
+  /** 清理后剩余的备份数；有匹配项读不了时未知。 */
+  left: number | undefined;
   /** 目录在清理前的 mtime。 */
   mtimeMs: number;
 }
@@ -160,10 +170,17 @@ async function pruneDir(path: string, shown: string, opts: RewindBackupPruneOpti
   return withPinnedDir(path, async dir => {
     const groups = new Map<string, { name: string; at: number }[]>();
     let found = 0;
+    let inventoryComplete = true;
     for (const name of await readdir(dir.base)) {
       const parsed = parseRewindBackupName(name);
       if (!parsed) continue;
-      const st = await lstat(join(dir.base, name)).catch(() => undefined);
+      let st;
+      try {
+        st = await lstatIfPresent(join(dir.base, name));
+      } catch {
+        inventoryComplete = false;
+        continue;
+      }
       if (!st?.isFile()) continue;
       found += 1;
       // 时间取名字里记的和 mtime 中较新的：有人改过它，就按改过之后算。
@@ -198,7 +215,7 @@ async function pruneDir(path: string, shown: string, opts: RewindBackupPruneOpti
         /* 已被别人删掉或删不掉：留给下一轮 */
       }
     }
-    return { removed, left: found - removed.length, mtimeMs: dir.mtimeMs };
+    return { removed, left: inventoryComplete ? found - removed.length : undefined, mtimeMs: dir.mtimeMs };
   }, opts);
 }
 
@@ -208,10 +225,21 @@ async function countBackups(path: string, opts: RewindBackupPruneOptions): Promi
     let found = 0;
     for (const name of await readdir(dir.base)) {
       if (!parseRewindBackupName(name)) continue;
-      if ((await lstat(join(dir.base, name)).catch(() => undefined))?.isFile()) found += 1;
+      if ((await lstatIfPresent(join(dir.base, name)))?.isFile()) found += 1;
     }
     return found;
   }, opts);
+}
+
+async function mayHoldBackups(path: string, opts: RewindBackupPruneOptions): Promise<boolean> {
+  try {
+    const count = await countBackups(path, opts);
+    if (count !== undefined) return count > 0;
+    return (await lstatIfPresent(path))?.isDirectory() === true;
+  } catch {
+    // Permission and I/O errors leave the inventory unknown. Retry next sweep.
+    return true;
+  }
 }
 
 /**
@@ -308,7 +336,7 @@ async function sweepPlaces(dataDir: string, opts: RewindBackupPruneOptions): Pro
         if (!isAbsolute(dir) || placeName(dir) !== name) continue;
         const pruned = await pruneDir(dir, dir, { ...opts, keep: undefined });
         if (pruned) removed.push(...pruned.removed);
-        const gone = !pruned && !(await lstat(dir).catch(() => undefined))?.isDirectory();
+        const gone = !pruned && !(await lstatIfPresent(dir))?.isDirectory();
         const empty = pruned?.left === 0 && ((await markerAge(marker)) ?? 0) >= policy.minAgeMs;
         if (!(gone || empty) || !(await places.stillThere())) continue;
         try {
@@ -317,7 +345,7 @@ async function sweepPlaces(dataDir: string, opts: RewindBackupPruneOptions): Pro
           continue;
         }
         await opts.afterUnregister?.();
-        if (!gone && ((await countBackups(dir, opts)) ?? 0) > 0) registerPlace(dataDir, dir);
+        if (await mayHoldBackups(dir, opts)) registerPlace(dataDir, dir);
       } catch {
         /* 一处读不了，不耽误其余的 */
       }

@@ -39,6 +39,14 @@ export class RunnerControlWriter {
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
     this.stdout(`${RUNNER_CONTROL_PREFIX}${kind}:${encoded}${RUNNER_CONTROL_END}`);
   }
+
+  /** Emit an OSC 7501 Program Status report (`ESC]7501;state=…:app=…BEL`) so the
+   *  worker's IdleDetector can transition between working and idle immediately
+   *  without waiting on the 2-3s screen-quiescence fallback window. */
+  programStatus(state: 'idle' | 'working' | 'done' | 'error', app: string): void {
+    if (!/^[a-z][a-z0-9_-]*$/.test(app)) throw new Error(`invalid program status app: ${app}`);
+    this.stdout(`\x1b]7501;state=${state}:app=${app}${RUNNER_CONTROL_END}`);
+  }
 }
 
 /** Stateful decoder for control frames that may be split across PTY chunks.

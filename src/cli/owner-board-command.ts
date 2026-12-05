@@ -33,6 +33,7 @@ export const OWNER_BOARD_USAGE = `botmux owner-board — 本机外部客户端�
 用法:
   botmux owner-board boards
         本机在线、开着管家的 bot：larkAppId、名字、是否可投递、管家群、各视图计数
+        若部分 daemon 无法查询，errors 列出对应 bot 及错误；所有查询均失败时退出码为 1
   botmux owner-board list --bot <appId> [--state decide,accept] [--query <关键词>]
         列事项；--state 可写 decide / accept / active / waiting / done / closed 的逗号组合或 all，
         默认 decide,accept（待我拍板）
@@ -208,23 +209,32 @@ export async function runOwnerBoardCommand(argv: string[], deps: OwnerBoardComma
 
   try {
     if (args.action === 'boards') {
-      const boards = await Promise.all(online.map(async daemon => {
+      const results = await Promise.all(online.map(async daemon => {
+        const larkAppId = daemon.larkAppId;
         try {
           const { status, body } = await call(daemon, '/api/decision-board/meta');
+          if (status !== 200) return { error: { larkAppId, error: `http_${status}`, status } };
           const steward = body.steward as { enabled?: unknown; ready?: unknown; chatId?: unknown } | undefined;
-          if (status !== 200 || body.ok !== true || steward?.enabled !== true) return undefined;
-          return {
-            larkAppId: daemon.larkAppId,
+          if (body.ok !== true || typeof steward?.enabled !== 'boolean') {
+            return { error: { larkAppId, error: 'invalid_response', status } };
+          }
+          if (!steward.enabled) return {};
+          return { board: {
+            larkAppId,
             ...(daemon.botName ? { botName: daemon.botName } : {}),
             ready: steward.ready === true,
             ...(typeof steward.chatId === 'string' ? { chatId: steward.chatId } : {}),
             ...(body.counts && typeof body.counts === 'object' ? { counts: body.counts } : {}),
-          };
-        } catch {
-          return undefined;
+          } };
+        } catch (cause) {
+          const error = cause instanceof Error && cause.message === 'timeout' ? 'timeout' : 'unreachable';
+          return { error: { larkAppId, error } };
         }
       }));
-      emit({ ok: true, boards: boards.filter(b => b !== undefined) });
+      const boards = results.flatMap(result => result.board ? [result.board] : []);
+      const errors = results.flatMap(result => result.error ? [result.error] : []);
+      if (errors.length > 0 && errors.length === results.length) return fail('boards_unavailable', { boards, errors });
+      emit({ ok: true, boards, ...(errors.length ? { errors } : {}) });
       return 0;
     }
     const daemon = online.find(d => d.larkAppId === args.bot);

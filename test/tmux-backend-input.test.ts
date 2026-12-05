@@ -24,10 +24,11 @@ vi.mock('node:child_process', () => ({
 // (Linux reads /proc and is unaffected). The gate has its own tests; here it is
 // a pass-through so parkDiagnosticSession's argv stays the unit under test.
 vi.mock('../src/adapters/backend/tmux-anti-fork.js', () => ({
-  createTmuxBootGate: () => ({ leadingArgs: () => [] }),
+  createTmuxBootGate: vi.fn(() => ({ leadingArgs: () => [] })),
   TmuxCompetingServerBlockedError: class TmuxCompetingServerBlockedError extends Error {},
 }));
 
+import { createTmuxBootGate } from '../src/adapters/backend/tmux-anti-fork.js';
 import { execFileSync, execSync } from 'node:child_process';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 
@@ -92,6 +93,12 @@ describe('TmuxBackend.parkDiagnosticSession', () => {
       });
 
       expect(parked).toBe(true);
+      // Assert only the primitive cwd and the env reference. A whole-object
+      // toHaveBeenCalledWith(..., { env: process.env }) diff expands the full
+      // process.env on failure and can leak credential values into CI logs.
+      const gateOptions = vi.mocked(createTmuxBootGate).mock.calls[0]?.[1];
+      expect(gateOptions?.cwd).toBe('/tmp');
+      expect(gateOptions?.env === process.env).toBe(true);
       const args = tmuxNewSessionArgs();
       const cIdx = scriptIndex(args);
       const script = args[cIdx + 1] ?? '';

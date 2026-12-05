@@ -155,14 +155,13 @@ function cardHeadHtml(sessionId: string, removable: boolean): string {
   </div>`;
 }
 
-function cardFrameHtml(sessionId: string): string {
-  const s = store.sessions.get(sessionId);
+function terminalBodyHtml(s: any, frameClass: 'monitor-room-frame' | 'monitor-room-popover-frame'): string {
   if (!s) {
     return `<div class="monitor-room-placeholder">${escapeHtml(t('monitorRoom.missingHelp'))}</div>`;
   }
   const url = sessionTerminalHref(s);
   return url
-    ? `<iframe class="monitor-room-frame" src="${escapeHtml(url)}" allow="clipboard-read; clipboard-write"></iframe>`
+    ? `<iframe class="${frameClass}" src="${escapeHtml(url)}" allow="clipboard-read; clipboard-write"></iframe>`
     : `<div class="monitor-room-placeholder">
         <b>${escapeHtml(t('monitorRoom.terminalUnavailable'))}</b>
         <span>${escapeHtml(t('monitorRoom.terminalUnavailableHelp'))}</span>
@@ -193,7 +192,7 @@ function ensureCardEntry(
 
 function syncCardBody(entry: MonitorCardEntry, sessionId: string, bodyKey: string): void {
   if (entry.bodyKey === bodyKey) return;
-  entry.frameWrap.innerHTML = cardFrameHtml(sessionId);
+  entry.frameWrap.innerHTML = terminalBodyHtml(store.sessions.get(sessionId), 'monitor-room-frame');
   entry.bodyKey = bodyKey;
 }
 
@@ -260,23 +259,25 @@ function pageHtml(): string {
   </section>`;
 }
 
-function popoverHtml(sessionId: string, url: string): string {
-  const s = store.sessions.get(sessionId);
+function popoverTitleHtml(s: any, sessionId: string): string {
   const title = s ? cardTitle(s) : sessionId;
   const botName = s ? botDisplayName(s) : '';
+  return `${s ? botAvatarHtml({ name: botName, larkAppId: s.larkAppId, size: 'sm' }) : ''}
+    <span class="monitor-room-card-meta">
+      <strong title="${escapeHtml(title)}">${escapeHtml(title)}</strong>
+      <small>${escapeHtml(botName || sessionId)}</small>
+    </span>`;
+}
+
+function popoverHtml(sessionId: string): string {
+  const s = store.sessions.get(sessionId);
   return `<div class="monitor-room-popover-backdrop">
     <section class="monitor-room-popover" role="dialog" tabindex="-1" aria-label="${escapeHtml(t('monitorRoom.openTerminal'))}">
       <header class="monitor-room-popover-head">
-        <div class="monitor-room-card-title">
-          ${s ? botAvatarHtml({ name: botName, larkAppId: s.larkAppId, size: 'sm' }) : ''}
-          <span class="monitor-room-card-meta">
-            <strong title="${escapeHtml(title)}">${escapeHtml(title)}</strong>
-            <small>${escapeHtml(botName || sessionId)}</small>
-          </span>
-        </div>
+        <div class="monitor-room-card-title">${popoverTitleHtml(s, sessionId)}</div>
         <button type="button" class="card-act" data-popover-close title="${escapeHtml(t('monitorRoom.closePopover'))}" aria-label="${escapeHtml(t('monitorRoom.closePopover'))}">×</button>
       </header>
-      <iframe class="monitor-room-popover-frame" src="${escapeHtml(url)}" allow="clipboard-read; clipboard-write"></iframe>
+      <div class="monitor-room-popover-body">${terminalBodyHtml(s, 'monitor-room-popover-frame')}</div>
     </section>
   </div>`;
 }
@@ -288,35 +289,72 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
   const clearBtn = root.querySelector<HTMLButtonElement>('#monitor-room-clear')!;
   const autoActiveInput = root.querySelector<HTMLInputElement>('#monitor-room-auto-active')!;
   let closePopover: (() => void) | null = null;
+  let syncPopover: (() => void) | null = null;
 
   function openTerminalPopover(sessionId: string): void {
-    const url = sessionTerminalHref(store.sessions.get(sessionId));
-    if (!url) return;
+    const session = store.sessions.get(sessionId);
+    if (!sessionTerminalHref(session)) return;
     closePopover?.();
-    root.insertAdjacentHTML('beforeend', popoverHtml(sessionId, url));
+    root.insertAdjacentHTML('beforeend', popoverHtml(sessionId));
     const backdrop = root.querySelector<HTMLElement>('.monitor-room-popover-backdrop')!;
     const panel = backdrop.querySelector<HTMLElement>('.monitor-room-popover')!;
     const closeButton = backdrop.querySelector<HTMLButtonElement>('[data-popover-close]')!;
+    const frameWrap = panel.querySelector<HTMLElement>('.monitor-room-popover-body')!;
+    const titleNode = panel.querySelector<HTMLElement>('.monitor-room-card-title')!;
+    let bodyKey = monitorRoomPanelBodyKey(session);
+    let titleHtml = popoverTitleHtml(session, sessionId);
 
     let closing = false;
-    const close = () => {
+    const close = (restoreFocus = false) => {
       if (closing) return;
       closing = true;
       window.removeEventListener('keydown', onKeyDown);
-      backdrop.removeEventListener('pointerdown', onPointerDown);
+      backdrop.removeEventListener('pointerdown', onBackdropPointerDown);
+      backdrop.removeEventListener('pointerup', onBackdropPointerUp);
+      backdrop.removeEventListener('mousedown', onBackdropMouseDown);
+      backdrop.removeEventListener('click', onBackdropClick);
       backdrop.removeEventListener('focusout', onFocusOut);
-      closeButton.removeEventListener('click', close);
+      closeButton.removeEventListener('click', onCloseClick);
       backdrop.remove();
-      if (closePopover === close) closePopover = null;
+      if (closePopover === close) {
+        closePopover = null;
+        syncPopover = null;
+      }
+      if (restoreFocus) {
+        const trigger = cardEntries.get(sessionId)?.head.querySelector<HTMLButtonElement>('[data-popout]');
+        (trigger ?? autoActiveInput).focus({ preventScroll: true });
+      }
     };
+    const onCloseClick = () => close(true);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
-      close();
+      close(true);
     };
-    const onPointerDown = (event: PointerEvent) => {
-      if (panel.contains(event.target as Node)) return;
-      close();
+    // 一次遮罩手势的按下/释放落点。跨节点拖拽时浏览器把 click 目标定位到
+    // 按下与释放目标的共同祖先（常是遮罩本身），所以不能只看 click 目标，
+    // 必须同时核对真实的 pointerdown 与 pointerup 目标都直接在遮罩空白处。
+    let pressStartedOnBackdrop = false;
+    let releaseOnBackdrop = false;
+    const onBackdropPointerDown = (event: PointerEvent) => {
+      pressStartedOnBackdrop = event.target === backdrop;
+      releaseOnBackdrop = false;
+    };
+    const onBackdropPointerUp = (event: PointerEvent) => {
+      releaseOnBackdrop = event.target === backdrop;
+    };
+    const onBackdropMouseDown = (event: MouseEvent) => {
+      // 点在遮罩空白处时阻止 mousedown 的默认焦点转移：否则焦点先落到 body，
+      // 触发 focusout 的零延时关闭；慢点击（按下与释放间隔较长）时该回调会
+      // 抢在 click 关闭之前以不还焦的 close() 关掉浮层。
+      if (event.target === backdrop) event.preventDefault();
+    };
+    const onBackdropClick = (event: MouseEvent) => {
+      // 按下与释放都直接落在遮罩空白处才视为遮罩点击；任一终点在面板内
+      // （两个方向的跨节点拖拽）都不关闭。
+      if (!pressStartedOnBackdrop || !releaseOnBackdrop || panel.contains(event.target as Node)) return;
+      // click 在完整指针手势结束后触发，此时关闭并把焦点还给触发按钮稳定。
+      close(true);
     };
     const onFocusOut = () => {
       window.setTimeout(() => {
@@ -326,10 +364,28 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
     };
 
     closePopover = close;
+    syncPopover = () => {
+      const current = store.sessions.get(sessionId);
+      const nextTitleHtml = popoverTitleHtml(current, sessionId);
+      if (titleHtml !== nextTitleHtml) {
+        titleHtml = nextTitleHtml;
+        titleNode.innerHTML = titleHtml;
+      }
+      const nextKey = monitorRoomPanelBodyKey(current);
+      if (bodyKey === nextKey) return;
+      bodyKey = nextKey;
+      // Removing a focused iframe would move focus outside the dialog and
+      // trigger its dismiss-on-blur handler.
+      if (frameWrap.contains(document.activeElement)) panel.focus({ preventScroll: true });
+      frameWrap.innerHTML = terminalBodyHtml(current, 'monitor-room-popover-frame');
+    };
     window.addEventListener('keydown', onKeyDown);
-    backdrop.addEventListener('pointerdown', onPointerDown);
+    backdrop.addEventListener('pointerdown', onBackdropPointerDown);
+    backdrop.addEventListener('pointerup', onBackdropPointerUp);
+    backdrop.addEventListener('mousedown', onBackdropMouseDown);
+    backdrop.addEventListener('click', onBackdropClick);
     backdrop.addEventListener('focusout', onFocusOut);
-    closeButton.addEventListener('click', close);
+    closeButton.addEventListener('click', onCloseClick);
     panel.focus();
   }
 
@@ -398,6 +454,7 @@ export function renderMonitorRoomPage(root: HTMLElement): () => void {
       });
     }
 
+    syncPopover?.();
     scheduleSync();
   }
 

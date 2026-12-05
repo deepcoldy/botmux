@@ -2,15 +2,15 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DesktopRuntimeState } from '../../src/desktop/shared/types.js';
-import type { BotConfigStatus, RunResult } from '../../src/desktop/main/runtime-service.js';
-import { createRuntimeStateMonitor } from '../../src/desktop/main/runtime-actions.js';
+import type { DesktopRuntimeState } from '../../src/desktop/host/types.js';
+import type { BotConfigStatus, RunResult } from '../../src/desktop/host/runtime-service.js';
+import { createRuntimeStateMonitor } from '../../src/desktop/host/runtime-actions.js';
 import {
   createFileZeroBotOwnershipStore,
   createZeroBotLifecycle,
   type LiveSupervisorSnapshot,
   type ZeroBotLifecycleRuntime,
-} from '../../src/desktop/main/zero-bot-lifecycle.js';
+} from '../../src/desktop/host/zero-bot-lifecycle.js';
 import {
   DESKTOP_HOST_LEASES_DIRNAME,
   formatStopIfEmptyCliOutcome,

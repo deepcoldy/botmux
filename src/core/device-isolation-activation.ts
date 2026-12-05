@@ -137,9 +137,11 @@ export function deferWorkerSpawnDuringDeviceIsolation(
   sessionId: string,
   callback: () => void,
   now = Date.now(),
+  onSkipped?: () => void,
 ): boolean {
   if (!currentDeviceIsolationFreezeLease(now)) return false;
   if (!deferredSpawns.has(sessionId)) deferredSpawns.set(sessionId, callback);
+  else onSkipped?.();
   return true;
 }
 

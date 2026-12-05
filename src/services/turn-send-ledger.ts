@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
+import { FileLockTimeoutError, withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 import { buildBridgeSendMarkerContent } from './bridge-fallback-gate.js';
 import type {
@@ -172,6 +172,17 @@ export class TurnSendLedger {
     if (!originalImReply && this.handoffFenced(key)) return;
     atomicWriteFileSync(this.handoffFencePath(key), originalImReply ? 'v1-im\n' : 'v1\n',
       { mode: 0o600, durable: true, followTargetSymlink: false });
+  }
+
+  /** Sample receipts at a publication boundary. A live sender keeps the turn:
+   * never wait on its I/O or block the daemon while it holds the write lock. */
+  tryWithReceiptLock<T>(key: TurnSendLedgerKey, read: () => T): T | undefined {
+    this.ensureSessionDirectory(key);
+    try { return withFileLockSync(this.recordPath(key), read, { maxWaitMs: 0 }); }
+    catch (error) {
+      if (error instanceof FileLockTimeoutError) return undefined;
+      throw error;
+    }
   }
 
   requiresOriginalImReply(key: TurnSendLedgerKey): boolean {

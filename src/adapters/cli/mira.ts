@@ -12,6 +12,7 @@ function pushOpt(args: string[], key: string, value: string | undefined): void {
 export function createMiraAdapter(_pathOverride?: string): CliAdapter {
   return {
     id: 'mira',
+    remoteWorkspace: true,
     resolvedBin: process.execPath,
 
     buildArgs({ sessionId, resume, resumeSessionId, botName, botOpenId, larkAppId, locale }) {

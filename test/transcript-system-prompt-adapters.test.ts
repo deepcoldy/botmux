@@ -20,13 +20,13 @@ describe('system-prompt adapters follow replyDelivery', () => {
   const transcriptIntro = t('ai.routing.intro_transcript', undefined, 'zh');
   const sendIntro = t('ai.routing.intro', undefined, 'zh');
 
-  function systemPrompt(cliId: CliId, replyDelivery: 'send' | 'transcript'): string | undefined {
+  function systemPrompt(cliId: CliId, replyDelivery: 'send' | 'transcript', attentionSendSupported?: boolean): string | undefined {
     const adapter = createCliAdapterSync(cliId, `/usr/bin/${cliId}`);
     if (!adapter.injectsSessionContext) return undefined;
     const env: Record<string, string> = {};
     const args = adapter.buildArgs({
       sessionId: '6f4a3c2e-1b2d-4e5f-8a9b-0c1d2e3f4a5b', resume: false, workingDir,
-      botName: 'Bot', botOpenId: 'ou_bot', locale: 'zh', replyDelivery, env,
+      botName: 'Bot', botOpenId: 'ou_bot', locale: 'zh', replyDelivery, attentionSendSupported, env,
     });
     return [...args, env.BOTMUX_APPEND_SYSTEM_PROMPT ?? ''].join('\n');
   }
@@ -38,12 +38,38 @@ describe('system-prompt adapters follow replyDelivery', () => {
       if (transcript === undefined) continue;
       expect(transcript, cliId).toContain(transcriptIntro);
       expect(transcript, cliId).not.toContain(sendIntro);
+      expect(transcript, cliId).toMatch(/botmux-send`?.*--attention/);
+      expect(transcript, cliId).not.toContain('botmux send --attention');
       const send = systemPrompt(cliId, 'send')!;
       expect(send, cliId).toContain(sendIntro);
       expect(send, cliId).not.toContain(transcriptIntro);
+      expect(send, cliId).toContain('botmux send --attention');
       checked.push(cliId);
     }
     expect(checked).toEqual(expect.arrayContaining(['claude-code', 'pi', 'oh-my-pi', 'grok']));
+  });
+
+  it('omits human-blocker guidance on every system-prompt adapter when attention is unsupported', () => {
+    const checked: string[] = [];
+    for (const cliId of ['genius', 'claude-code', ...STRUCTURED_BRIDGE_ALWAYS_CLI_IDS] as CliId[]) {
+      for (const replyDelivery of ['send', 'transcript'] as const) {
+        // Genius has no transcript-delivery branch; its send-mode forwarding is
+        // still covered. Skip instead of treating its stable send text as a bug.
+        if (cliId === 'genius' && replyDelivery === 'transcript') continue;
+        const prompt = systemPrompt(cliId, replyDelivery, false);
+        if (prompt === undefined) continue;
+        expect(prompt, `${cliId}/${replyDelivery}`).not.toContain('botmux send --attention');
+        for (const key of ['ai.routing.human_blocker', 'ai.routing.human_blocker_transcript', 'ai.routing.human_blocker_transcript_finish']) {
+          expect(prompt, `${cliId}/${replyDelivery}/${key}`).not.toContain(t(key, undefined, 'zh'));
+        }
+        // The ordinary delivery wording survives each gate.
+        expect(prompt).toContain(replyDelivery === 'transcript' ? transcriptIntro : sendIntro);
+        checked.push(`${cliId}/${replyDelivery}`);
+      }
+    }
+    expect(checked).toEqual(expect.arrayContaining([
+      'genius/send', 'claude-code/send', 'claude-code/transcript', 'pi/send', 'oh-my-pi/send', 'grok/send',
+    ]));
   });
 
   it('keeps the send wording in v3 workflow nodes, whose results ride botmux send', () => {
