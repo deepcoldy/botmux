@@ -8,6 +8,7 @@ import { fingerprintPromptText, prefixOf } from '../src/services/prompt-context-
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { canStartInjectionFlush } from '../src/core/inject-queue-policy.js';
+import { DirectSubmitBindingTracker } from '../src/services/direct-submit-binding.js';
 
 interface Harness {
   child: ChildProcess;
@@ -302,6 +303,56 @@ describe('keep-alive vs direct-submit provenance (worker message handler)', () =
     const scope = scopeWith();
     await loadWorkerMessageHandler('prompt_submitted', scope)({ type: 'prompt_submitted', fingerprint: humanFingerprint });
     expect(emitsProvenance(scope)).toBe(true);
+  });
+
+  it('Claude Web Terminal and prompt hook produce one bindable physical-submission ID', async () => {
+    const tracker = new DirectSubmitBindingTracker();
+    const webScope: Record<string, any> = {
+      lastWebTerminalInputAtMs: 0, webTerminalInputGeneration: 0, webTerminalInputBackendScreenRevision: 0,
+      backendScreenRevision: 0, traexNativeViewportEvidence: undefined, lastWebTerminalSubmitAtMs: 0,
+      webTerminalSubmitGeneration: 0, activeTransientRateLimit: undefined, lastUsageLimitCaptureTurn: undefined,
+      usageLimitTracker: { beginTurn: vi.fn() }, currentUsageLimitSnapshot: () => '', send: vi.fn(),
+      directSubmitBindingTracker: tracker, lastInitConfig: { cliId: 'claude-code' }, cliAdapter: undefined,
+    };
+    loadWorkerFunction('noteWebTerminalInput', webScope)('\r', true);
+    const webEvent = webScope.send.mock.calls[0][0];
+    expect(webEvent).toMatchObject({ type: 'terminal_input', submitted: true });
+    expect(webEvent.directSubmitId).toBeUndefined();
+
+    const hookScope = scopeWith({ directSubmitBindingTracker: tracker });
+    await loadWorkerMessageHandler('prompt_submitted', hookScope)({ type: 'prompt_submitted', fingerprint: humanFingerprint });
+    const hookEvent = (hookScope.__sent as WorkerToDaemon[]).find(
+      (m): m is Extract<WorkerToDaemon, { type: 'direct_submit_started' }> => m.type === 'direct_submit_started',
+    );
+    expect(hookEvent?.directSubmitId).toEqual(expect.any(String));
+    tracker.bindLocalTurn('local-dual-hook', Date.now() + 1, true);
+    expect(tracker.takeForTerminal('local-dual-hook')).toBe(hookEvent?.directSubmitId);
+  });
+
+  it('non-Claude Web Terminal emits and binds its own submission ID', () => {
+    const tracker = new DirectSubmitBindingTracker();
+    const scope: Record<string, any> = {
+      lastWebTerminalInputAtMs: 0, webTerminalInputGeneration: 0, webTerminalInputBackendScreenRevision: 0,
+      backendScreenRevision: 0, traexNativeViewportEvidence: undefined, lastWebTerminalSubmitAtMs: 0,
+      webTerminalSubmitGeneration: 0, activeTransientRateLimit: undefined, lastUsageLimitCaptureTurn: undefined,
+      usageLimitTracker: { beginTurn: vi.fn() }, currentUsageLimitSnapshot: () => '', send: vi.fn(),
+      directSubmitBindingTracker: tracker, lastInitConfig: { cliId: 'other-cli' }, cliAdapter: undefined,
+    };
+    loadWorkerFunction('noteWebTerminalInput', scope)('\r', true);
+    const event = scope.send.mock.calls[0][0];
+    expect(event.directSubmitId).toEqual(expect.any(String));
+    tracker.bindLocalTurn('local-web-only', Date.now() + 1, true);
+    expect(tracker.takeForTerminal('local-web-only')).toBe(event.directSubmitId);
+  });
+
+  it('native wake carries explicit new-work identity even without a binding tracker', async () => {
+    const scope = scopeWith();
+    await loadWorkerMessageHandler('prompt_submitted', scope)({
+      type: 'prompt_submitted', nativeWake: { requestId: 'request-native-1', taskIds: [] },
+    });
+    expect(scope.__sent).toContainEqual({
+      type: 'direct_submit_started', directSubmitId: 'native-wake:request-native-1',
+    });
   });
 
   it('R9: a keep-alive entry survives an unrelated injection, so its late hook is still suppressed', async () => {

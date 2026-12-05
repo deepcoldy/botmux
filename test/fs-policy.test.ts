@@ -1022,6 +1022,17 @@ describe('resolveRedirectedAdapterAuthPaths (redirect authPath suppression)', ()
     // Codex: ~/.codex is the rehomed root itself → dropped (headline leak fix, must
     // survive the lexical namespace change).
     expect(workerAssemble(['~/.codex'], claudeDataDir, true, expandTildeLexical)).toEqual([]);
+    // AtomCode: both ~/.atomcode and canonicalized BOT_HOME/atomcode are dropped
+    // when AtomCode data is redirected to BOT_HOME (host ~/.atomcode never leaks).
+    expect(resolveRedirectedAdapterAuthPaths({
+      declaredAuthPaths: [`${lexicalHome}/.atomcode`, `${canonicalHome}/.botmux/bots/cli_a/atomcode`].map(expandTildeLexical),
+      willRedirectCliData: true,
+      rehomedHostRoots: [
+        `${lexicalHome}/.atomcode`,
+        `${lexicalHome}/.botmux/bots/cli_a/atomcode`,
+        `${canonicalHome}/.botmux/bots/cli_a/atomcode`,
+      ].map(expandTildeLexical),
+    })).toEqual([]);
     // Seed/Relay: bytedcli (outside data root) kept; byted-cloud-auth (inside) dropped.
     expect(workerAssemble(
       ['~/.local/share/bytedcli', `${lexicalHome}/.relay/byted-cloud-auth.json`],

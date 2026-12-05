@@ -3,6 +3,7 @@
  * context-rewind module; daemon collaborators mocked (same harness as
  * command-retry.test.ts).
  */
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ─── Mock external modules ──────────────────────────────────────────────────
@@ -77,6 +78,7 @@ vi.mock('../src/core/persistent-backend.js', () => ({
     ? { backendType: backendState.backingType, sessionName: 'bmx-sess-rw' }
     : undefined)),
   killPersistentBackendTarget: vi.fn(() => { if (backendState.killThrows) throw new Error('tmux kill failed'); }),
+  killOwnedPersistentBackendTarget: vi.fn(() => { throw new Error('recorded native relay could not be verified'); }),
   probePersistentBackendTargetAfterKill: vi.fn(() => backendState.probe),
 }));
 vi.mock('../src/im/lark/card-builder.js', () => ({
@@ -290,21 +292,15 @@ vi.mock('../src/services/transcript-resolver.js', () => ({
     : null)),
 }));
 
-// Default-delegate to the real module; a test can arm rewindState.truncateError
-// to make the truncation step itself throw (backup target occupied, …) so the
-// pre-cut replay-state rollback can be asserted through the real handler.
-vi.mock('../src/core/context-rewind.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/core/context-rewind.js')>();
+// Only fail the actual truncate syscall, after the descriptor-backed backup has been written.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
-    withOpenTranscript: <T,>(...[path, scope, use]: Parameters<typeof actual.withOpenTranscript<T>>) =>
-      actual.withOpenTranscript(path, scope, transcript => use({
-        scan: transcript.scan,
-        cut: (...cut: Parameters<typeof transcript.cut>) => {
-          if (rewindState.truncateError) throw new Error(rewindState.truncateError);
-          return transcript.cut(...cut);
-        },
-      })),
+    ftruncateSync: (...args: Parameters<typeof actual.ftruncateSync>) => {
+      if (rewindState.truncateError) throw new Error(rewindState.truncateError);
+      return actual.ftruncateSync(...args);
+    },
   };
 });
 vi.mock('../src/core/shared-adopt.js', () => ({ isSharedAdoptSession: vi.fn(() => false) }));
@@ -735,15 +731,22 @@ describe('/rewind command', () => {
     expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A', 'B', 'C']);
   });
 
-  it('截断自身失败：回复失败、文件不动、replay 字段回滚', async () => {
+  it('截断自身失败：已写的备份仍被登记，原记录和 replay 字段保留', async () => {
     rewindState.jsonl = transcript();
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-rewind-data-'));
+    dirs.push(dataDir);
+    (config.session as any).dataDir = dataDir;
     const ds = makeDs();
     const deps = makeDeps(ds);
     await run(deps, '/rewind 2');
-    rewindState.truncateError = 'backup target occupied';
+    rewindState.truncateError = 'truncate failed';
     await run(deps, '/rewind 2 confirm');
     expect(lastReply(deps)).toContain('回退失败');
-    expect(lastReply(deps)).toContain('backup target occupied');
+    expect(lastReply(deps)).toContain('truncate failed');
+    const [marker] = readdirSync(join(dataDir, 'rewind-backup-places'));
+    expect(readFileSync(join(dataDir, 'rewind-backup-places', marker!), 'utf8')).toBe(dirname(rewindState.jsonl));
+    expect(readdirSync(dirname(rewindState.jsonl)).filter(name => name.endsWith('.bak'))).toHaveLength(1);
+    expect(pruneRuns).toHaveLength(0);
     expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A', 'B', 'C']);
     // Replay state was persisted-clear then restored, so /retry keeps its input.
     expect(ds.session.lastUserPrompt).toBe('C');
@@ -839,6 +842,19 @@ describe('/rewind command', () => {
     expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A']);
   });
 
+  it('uses the saved pane identity before rewinding a workerless native relay session', async () => {
+    rewindState.jsonl = transcript();
+    const ds = makeDs('claude-code', null);
+    ds.session.nativeStatusRelayWitness = { version: 1 } as Session['nativeStatusRelayWitness'];
+    const deps = makeDeps(ds);
+    backendState.backingType = 'tmux';
+    backendState.probe = 'missing';
+    await run(deps, '/rewind 1');
+    await run(deps, '/rewind 1 confirm');
+    expect(lastReply(deps)).toContain('recorded native relay could not be verified');
+    expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A', 'B', 'C']);
+  });
+
   it('列表展示上限与可接受序号一致：15 轮只列、只接受 1–10', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-rewind-cmd-'));
     dirs.push(dir);
@@ -896,6 +912,24 @@ describe('/rewind command', () => {
       expect(lastReply(deps)).toContain(join(dir, backup));
       expect(readFileSync(join(dir, backup), 'utf8')).toContain('"uC"');
       expect(left.sort()).toEqual(['native.jsonl', basename(young), backup, 'notes.bak'].sort());
+    });
+
+    it('登记目录不可写时，正常回退仍成功且备份保留', async () => {
+      rewindState.jsonl = transcript();
+      const original = readFileSync(rewindState.jsonl, 'utf8');
+      const dataDir = mkdtempSync(join(tmpdir(), 'botmux-rewind-data-'));
+      dirs.push(dataDir);
+      (config.session as any).dataDir = dataDir;
+      writeFileSync(join(dataDir, 'rewind-backup-places'), 'occupied');
+      const deps = makeDeps(makeDs());
+      await run(deps, '/rewind 1');
+      await run(deps, '/rewind 1 confirm');
+      expect(lastReply(deps)).toContain('已回退');
+      expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A', 'B']);
+      const dir = dirname(rewindState.jsonl);
+      const [backup] = readdirSync(dir).filter(name => name.endsWith('.bak'));
+      expect(readFileSync(join(dir, backup!), 'utf8')).toBe(original);
+      expect(readFileSync(join(dataDir, 'rewind-backup-places'), 'utf8')).toBe('occupied');
     });
 
     it('剪切一落地就登记会话记录旁边的目录（周期清扫找得到）；回执发出之前不清理', async () => {

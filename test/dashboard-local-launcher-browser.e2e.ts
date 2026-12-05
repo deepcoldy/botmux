@@ -32,6 +32,7 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
       await context.addInitScript(() => localStorage.setItem('botmux.dashboard.locale', 'zh'));
       let stored: Record<string, unknown> = { larkAppId: 'cli_launcher_fixture', botName: 'Local launcher', cliId: 'codex', model: 'gemini-4-carbon', localLauncherConfigSupported: true };
       let failNext = true;
+      let serviceTiers: string[] = [];
       const saves: Record<string, unknown>[] = [];
       await context.route('http://launcher.test/**', async route => {
         const request = route.request(), path = new URL(request.url()).pathname;
@@ -45,7 +46,7 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
           stored = { ...stored, ...body, ...(Object.hasOwn(body, 'wrapperCli') ? { wrapperCli: normalizeLauncherCommand(body.wrapperCli) ?? null } : body.replaceCliSelection ? {wrapperCli:null} : {}) };
           return route.fulfill({ json: { ...stored, ok: true, selectionKey: 'codex' } });
         }
-        if (path.includes('cli-options/models') && stored.wrapperCli) return route.fulfill({json: {models:['gemini-4-carbon'],source:'live',capabilityStatus:'confirmed',reasoningEffortsByModel:{'gemini-4-carbon':['low','medium','high','xhigh']},modelCapabilities:[{slug:'gemini-4-carbon',serviceTiers:[]}]}});
+        if (path.includes('cli-options/models') && stored.wrapperCli) return route.fulfill({json: {models:['gemini-4-carbon','gemini-4-neon'],source:'live',capabilityStatus:'confirmed',reasoningEffortsByModel:{'gemini-4-carbon':['low','medium','high','xhigh']},modelCapabilities:[{slug:'gemini-4-carbon',serviceTiers},{slug:'gemini-4-neon',serviceTiers:[]}]}});
         return route.fulfill({ json: { ok: true, models: [], profiles: [], status: 'available', source: 'static' } });
       });
       const page = await context.newPage();
@@ -80,6 +81,30 @@ it('saves, reloads, retries and clears a local launcher on desktop', async () =>
         expect(saves.at(-1)).not.toHaveProperty('wrapperCli');
         expect(stored.wrapperCli).toBe(command);
         await page.locator('[data-launcher-capability-status].hint-ok').waitFor();
+        await page.locator('#bd-menu-agentModel').click();
+        await page.getByRole('option', {name:'gemini-4-carbon',exact:true}).waitFor();
+        await page.getByRole('option', {name:'gemini-4-neon',exact:true}).waitFor();
+        if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) {
+          mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, { recursive: true });
+          await page.screenshot({ path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `model-menu-${width}.png`), fullPage: true });
+        }
+        await page.getByRole('option', {name:'gemini-4-carbon',exact:true}).click();
+        await page.locator('#bd-menu-agentReasoningEffort').click();
+        await page.getByRole('option', {name:'Low',exact:true}).waitFor();
+        await page.getByRole('option', {name:'Extra high',exact:true}).waitFor();
+        await page.getByRole('option', {name:'High',exact:true}).click();
+        expect(await page.locator('#bd-menu-agentReasoningEffort').innerText()).toBe('High');
+        await page.locator('#bd-menu-agentServiceTier').click();
+        expect(await page.getByRole('option', {name:'Fast',exact:true}).count()).toBe(0);
+        await page.getByRole('option', {name:'标准',exact:true}).click();
+        expect(await page.locator('#bd-menu-agentServiceTier').innerText()).toBe('标准');
+        serviceTiers = ['priority', 'ultrafast'];
+        await page.reload();
+        await page.locator('[data-launcher-capability-status].hint-ok').waitFor();
+        await page.locator('#bd-menu-agentServiceTier').click();
+        await page.getByRole('option', {name:'Ultrafast',exact:true}).waitFor();
+        await page.getByRole('option', {name:'Fast',exact:true}).click();
+        expect(await page.locator('#bd-menu-agentServiceTier').innerText()).toBe('Fast');
         for (const theme of ['light', 'dark']) {
           await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

@@ -289,6 +289,48 @@ describe('daemon-message serial admission', () => {
     expect(sendToPty).toHaveBeenCalledOnce();
     expect(sendToPty.mock.calls[0]?.[2]).toMatchObject({ queueAfterActiveTurn: true });
   });
+
+  it.each([false, true])('queues a public successor during a private Claude turn (promoted activation: %s)', async (promoted) => {
+    const activeTurnAuthority = new ActiveTurnAuthority();
+    const activeCaller = {
+      requestUserOpenId: 'ou_other', requestLarkAppId: 'app', senderType: 'user' as const,
+    };
+    expect(activeTurnAuthority.reserve({ turnId: 'trg_duty_history_test', caller: activeCaller })).toBe(true);
+    expect(activeTurnAuthority.markStarted({ turnId: 'trg_duty_history_test', caller: activeCaller })).toBe(true);
+    const sendToPty = vi.fn(() => true);
+    const sent: any[] = [];
+    const scope: Record<string, any> = {
+      activeTurnAuthority,
+      inputForcesSerialTurn,
+      crossPrincipalIsolationOn: () => true,
+      lastInitConfig: { adoptMode: false, cliId: 'claude-code' },
+      restoredDeploymentTurnId: undefined,
+      backend: {}, crashDiagnosticStopped: false,
+      discardDeploymentContinuation: vi.fn(), applyWorkerLaunchModel: vi.fn(),
+      applyRespawnConfigPatch: vi.fn(), respawnConfigPatchFromMessage: vi.fn(() => ({})),
+      finalHandoffAdmissionEnabled: false,
+      isOrdinaryImTurnId: () => false,
+      tmuxScrolledHalfPages: 0,
+      sendToPty,
+      deferTurnInputCommitUntilSubmission: () => false,
+      acknowledgeTurnInputCommitted: vi.fn(),
+      send: (msg: any) => sent.push(msg),
+      log: vi.fn(),
+    };
+    scope.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', scope);
+    scope.activeTurnBlocks = loadWorkerFunction('activeTurnBlocks', scope);
+    const receive = loadWorkerFunction<(raw: unknown) => Promise<void>>('handleContractDaemonMessage', scope);
+
+    await receive({
+      type: 'message', content: 'public successor', turnId: 'om_successor',
+      ...(promoted ? { queuedActivationToken: 'promoted' } : {}),
+      trustedCaller: activeCaller,
+    });
+
+    expect(sent.filter(msg => msg.type === 'turn_input_rejected')).toEqual([]);
+    expect(sendToPty).toHaveBeenCalledOnce();
+    expect(sendToPty.mock.calls[0]?.[2]).toMatchObject({ queueAfterActiveTurn: true });
+  });
 });
 
 describe('handoffQueuedDurableInputsOnBackendExit', () => {

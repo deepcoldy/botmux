@@ -999,9 +999,13 @@ export function PluginManagementPage(): React.JSX.Element {
     catch (err) { setFeedback({ title: '插件操作未完成', message: err instanceof Error ? err.message : '请刷新已安装列表核对结果' }); }
     finally { operationRef.current = false; setOperation(''); }
   }, []);
-  const prepare = (entry: PluginMarketEntry) => void perform('正在核验版本…', async () => {
-    const result = await marketRequest('prepare', { id: entry.id });
+  const prepare = (entry: PluginMarketEntry, checkInstalled = false) => void perform('正在核验版本…', async () => {
+    const result = await marketRequest('prepare', { id: entry.id, ...(checkInstalled ? { checkInstalled: true } : {}) });
     setSelected(null);
+    if (checkInstalled && typeof result.currentVersion === 'string') {
+      setNotice({ message: entry.displayName + ' 已是最新版本（v' + result.currentVersion + '）。' });
+      return;
+    }
     setPlan(result.plan);
   });
 
@@ -1147,7 +1151,7 @@ export function PluginManagementPage(): React.JSX.Element {
               onPin={pinned => void handlePin(plugin.id, pinned)}
               onServiceAction={action => void handleServiceAction(plugin.id, action)}
               marketEntry={catalog?.items.find(entry => entry.id === plugin.id)}
-              onPrepare={() => { const entry = catalog?.items.find(item => item.id === plugin.id); if (entry) prepare(entry); }}
+              onPrepare={() => { const entry = catalog?.items.find(item => item.id === plugin.id); if (entry) prepare(entry, true); }}
               onUninstall={() => setRemove(plugin)}
             />
           ))}
@@ -1178,7 +1182,7 @@ export function PluginManagementPage(): React.JSX.Element {
                     <>
                       <button type="button" className="btn-link" data-market-manage={entry.id} disabled={!!operation} onClick={() => openInstalled(entry.id)}>管理</button>
                       {existing.packageName === entry.package ? (
-                        <button type="button" className="btn-link" data-market-update={entry.id} disabled={!!operation} onClick={() => prepare(entry)}>检查更新</button>
+                        <button type="button" className="btn-link" data-market-update={entry.id} disabled={!!operation} onClick={() => prepare(entry, true)}>检查更新</button>
                       ) : null}
                     </>
                   ) : (
@@ -1225,7 +1229,7 @@ export function PluginManagementPage(): React.JSX.Element {
             {selectedExisting ? (
               <>
                 {selectedExisting.packageName === selected.package ? (
-                  <button type="button" className="btn-link" disabled={!!operation} onClick={() => prepare(selected)}>检查更新</button>
+                  <button type="button" className="btn-link" disabled={!!operation} onClick={() => prepare(selected, true)}>检查更新</button>
                 ) : null}
                 <button type="button" className="btn-link primary" onClick={() => openInstalled(selected.id)}>管理已安装插件</button>
               </>

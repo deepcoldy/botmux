@@ -106,23 +106,19 @@ function pruneAttachmentBucket(
   now: () => number = () => Date.now(),
   protectedDirs: ReadonlySet<string>,
 ): number {
-  let messageDirs: string[];
-  try {
-    messageDirs = readdirSync(bucket, { withFileTypes: true })
-      .filter(e => e.isDirectory())
-      // The reply-delivery index (<bucket>/deliveries/) is an evidence index,
-      // not a per-message download: quoted main messages must still resolve
-      // their attachment receipts after the 14-day download TTL. Its own JSON
-      // files carry the app/message identity and are re-validated on read.
-      .filter(e => e.name !== REPLY_DELIVERY_DIRNAME)
-      .map(e => e.name);
-  } catch {
-    return 0;
+  function directories(parent: string): string[] {
+    try {
+      return readdirSync(parent, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() && entry.name !== REPLY_DELIVERY_DIRNAME)
+        .map(entry => join(parent, entry.name));
+    } catch { return []; }
   }
+  const owners = join(bucket, 'u');
+  const messageDirs = directories(bucket).flatMap(path =>
+    path === owners ? directories(owners).flatMap(directories) : [path]);
   const cutoff = now() - maxAgeMs;
   let removedDirs = 0;
-  for (const messageId of messageDirs) {
-    const dir = resolve(bucket, messageId);
+  for (const dir of messageDirs) {
     // 仍被选仓卡/backlog 待办等持久化状态引用的目录跳过，无论多旧——
     // 删了用户日后继续会话时注入的就是失效路径（静默降级）。
     if (protectedDirs.has(dir)) continue;

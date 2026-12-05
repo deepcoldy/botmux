@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { oncallCreationSource, type OncallGroupCreation, type OncallGroupTarget } from './oncall-group-client.js';
 import { larkHosts, type Brand } from '../im/lark/lark-hosts.js';
-import { isNativeOncallSelectionMarker } from './oncall-sidebar-link.js';
+import { ensureSelectedOncallQuery, isNativeOncallSelectionMarker, nativeSelectionSourceType } from './oncall-sidebar-link.js';
 
 export interface OncallCategory {
   id: number;
@@ -13,6 +13,10 @@ export interface OncallCategory {
   question_type_stage_list?: string[];
 }
 export interface OncallChoices { regions: Record<string, OncallCategory[]> }
+/** The choices API only returns routing keys. Use the display name from Oncall's region list. */
+export function oncallRegionLabel(region: string): string {
+  return region === 'cn_all' ? 'CN/所有区域' : region;
+}
 export interface OncallNativeSelection { region: string; typeId: number; priority: 'P2' | 'P1' | 'P0'; formId?: string }
 export type OncallSelection = OncallCategory & { requiresNativeForm: boolean; workflow?: unknown[] };
 
@@ -98,11 +102,29 @@ export async function readOncallChoices(target: OncallGroupTarget, secret: strin
 
 /** Validate the current route and load the current custom-field definition. */
 export async function validateOncallSelection(target: OncallGroupTarget, secret: string, username: string,
-  region: string, typeId: number, fetcher: typeof fetch = fetch): Promise<OncallSelection> {
-  const choices = await readOncallChoices(target, secret, username, fetcher);
+  region: string, typeId: number, fetcher: typeof fetch = fetch,
+  cachedCategory?: OncallCategory): Promise<OncallSelection> {
+  const choicesPromise = readOncallChoices(target, secret, username, fetcher);
+  const workflowHint = cachedCategory && cachedCategory.id === typeId
+    && cachedCategory.tenant_id === target.tenantId && cachedCategory.type_action === 'create_chat'
+    && cachedCategory.workflow_id ? cachedCategory : undefined;
+  const workflowPromise = workflowHint
+    ? readOncallWorkflow(target, secret, workflowHint, fetcher, username).then(
+      value => ({ ok: true as const, value }),
+      error => ({ ok: false as const, error }),
+    )
+    : undefined;
+  const choices = await choicesPromise;
   const category = choices.regions[region]?.find(item => item.id === typeId);
   if (!category || category.type_action !== 'create_chat') throw new Error('请选择可创建工单的有效分类');
-  const workflow = await readOncallWorkflow(target, secret, category, fetcher, username);
+  let workflow: unknown[] | undefined;
+  if (workflowPromise && workflowHint && category.workflow_id === workflowHint.workflow_id) {
+    const settled = await workflowPromise;
+    if (!settled.ok) throw settled.error;
+    workflow = settled.value;
+  } else {
+    workflow = await readOncallWorkflow(target, secret, category, fetcher, username);
+  }
   return { ...category, workflow, requiresNativeForm: workflow === undefined || workflow.length > 0 };
 }
 
@@ -157,11 +179,16 @@ export async function createNativeOncallLink(target: OncallGroupTarget, secret: 
   // this already-asked question lets the selected category proceed to its form
   // after tenant initialization resets the initial `directly` step.
   page.searchParams.set('query', trigger);
+  if (selection) ensureSelectedOncallQuery(page);
   // The platform persists only the first 200 characters of source_location.
   // Put the form identity first, before description/context can consume it.
   if (selection?.formId) {
     const params = new URLSearchParams({ bm_form: selection.formId });
-    for (const [key, value] of page.searchParams) if (key !== 'bm_form') params.append(key, value);
+    const sourceType = nativeSelectionSourceType(selection.formId);
+    if (sourceType) params.set('bizFrom', sourceType);
+    for (const [key, value] of page.searchParams) {
+      if (key !== 'bm_form' && !(sourceType && key === 'bizFrom')) params.append(key, value);
+    }
     page.search = params.toString();
   }
   link.searchParams.set('mode', 'sidebar-semi');
@@ -177,6 +204,7 @@ export interface NativeOncallResultQuery {
   region: string;
   preparedAtMs?: number;
   hostedSourceLocation?: string;
+  receipt?: { flowId: string; openChatId: string };
 }
 export interface NativeOncallResult { flowId: string; openChatId: string; handoffAtMs: number }
 export interface NativeOncallResultCandidate<T extends NativeOncallResultQuery = NativeOncallResultQuery> {
@@ -204,18 +232,41 @@ function platformTime(timeMs: number): string {
   return new Date(timeMs + 8 * 60 * 60_000).toISOString().slice(0, 19).replace('T', ' ');
 }
 
-function nativeSourceMatcher(sourceLocation: string) {
-  const source = new URL(sourceLocation);
+function parsePlatformTimeMs(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const timestamp = String(value);
+  // This platform's unqualified timestamps are China Standard Time, in both
+  // T- and space-separated forms. Qualify them explicitly: an unqualified
+  // string passed to Date.parse is interpreted in the daemon's local timezone,
+  // which silently shifts the result on a host outside UTC+8.
+  const qualified = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?$/.test(timestamp)
+    ? `${timestamp.replace(' ', 'T')}+08:00` : timestamp;
+  const parsed = Date.parse(qualified);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function nativeSourceMatcher(query: NativeOncallResultQuery) {
+  const source = new URL(query.sourceLocation);
   const formId = source.searchParams.get('bm_form');
+  const tag = nativeSelectionSourceType(formId);
+  // Oncall stamps `source_type` when an unsubmitted platform draft flow is
+  // first opened and keeps it if a later topic or category reuses that flow at
+  // handoff, while `source_location` is captured from the submitting page.
+  // Therefore a stale `source_type` must not veto a self-consistent marked URL.
+  // An origin-stripped source carries no deterministic form identity; such rows
+  // stay unclaimed and are handled manually rather than guessed from a channel.
+  const conflictingChannel = (value: unknown) =>
+    typeof value === 'string' && /^botmux_[a-f0-9]{24}$/.test(value) && value !== tag;
   return {
     formId,
-    matches(value: unknown): boolean {
-      if (!formId) return value === sourceLocation;
-      try {
-        const actual = new URL(String(value));
-        return actual.origin === source.origin && actual.pathname === source.pathname
-          && actual.searchParams.getAll('bm_form').length === 1 && actual.searchParams.get('bm_form') === formId;
-      } catch { return false; }
+    matches(value: unknown, channel: unknown): boolean {
+      if (!formId) return !conflictingChannel(channel) && value === query.sourceLocation;
+      if (typeof value !== 'string') return false;
+      let actual: URL;
+      try { actual = new URL(value); } catch { return false; }
+      return actual.origin === source.origin && actual.pathname === source.pathname
+        && actual.searchParams.getAll('bm_form').length === 1 && actual.searchParams.get('bm_form') === formId
+        && !actual.searchParams.getAll('bizFrom').some(conflictingChannel);
     },
   };
 }
@@ -230,7 +281,7 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
   if (!secret || queries.some(item => !item.username || !item.sourceLocation)) throw new Error('Oncall 提单结果查询配置不完整');
   const username = queries[0]!.username;
   if (queries.some(item => item.username !== username)) throw new Error('同一表单的提单人不一致');
-  const sources = queries.map(item => nativeSourceMatcher(item.sourceLocation));
+  const sources = queries.map(nativeSourceMatcher);
   if (!sources.every(item => item.formId) && queries.length !== 1) throw new Error('同一批原生提单缺少统一关联标识');
   const exactSources = queries.map((item, index) => item.hostedSourceLocation ?? (sources[index]!.formId ? undefined : item.sourceLocation));
   const key = createHash('sha256').update(JSON.stringify([target, queries])).digest('hex');
@@ -273,7 +324,8 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
   function match(row: any, exactSource = false) {
     const matches = sources.map((source, index) => {
       const expectedSource = exactSources[index];
-      return exactSource && expectedSource ? row?.source_location === expectedSource : source.matches(row?.source_location);
+      return (!exactSource || !expectedSource || row?.source_location === expectedSource)
+        && source.matches(row?.source_location, row?.source_type);
     });
     if (!matches.some(Boolean)) return;
     if (row.tenant_id !== target.tenantId || row.originator_user !== username || row.stage !== 'launch_oncall'
@@ -332,15 +384,8 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
     return [];
   }
   const { row, attempts } = matched;
-  const timestamp = String(handoffTime);
-  // This platform's unqualified timestamps are China Standard Time, in both
-  // T- and space-separated forms. Qualify them explicitly: an unqualified
-  // string passed to Date.parse is interpreted in the daemon's local timezone,
-  // which silently shifts the result on a host outside UTC+8.
-  const qualified = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?$/.test(timestamp)
-    ? `${timestamp.replace(' ', 'T')}+08:00` : timestamp;
-  const handoffAtMs = Date.parse(qualified);
-  if (!Number.isFinite(handoffAtMs)) throw new Error('Oncall 发起人工时间无效');
+  const handoffAtMs = parsePlatformTimeMs(handoffTime);
+  if (handoffAtMs === undefined) throw new Error('Oncall 发起人工时间无效');
   if (verifyFlowId !== undefined && row.id !== verifyFlowId) {
     progress?.save(undefined);
     throw new Error('原生提单复核结果已变化，请管理员核对');
@@ -366,5 +411,10 @@ export async function readNativeOncallResultCandidates<T extends NativeOncallRes
     progress.save({ key, createdThrough: platformTime(Date.now()), afterId: 0, verifyFlowId: row.id, verifyRounds: 0 });
     return [];
   }
-  return attempts.map(attempt => ({ attempt, result }));
+  return attempts.filter(attempt => {
+    if (attempt.receipt && (attempt.receipt.flowId !== result.flowId || attempt.receipt.openChatId !== openChatId)) {
+      return false;
+    }
+    return nativeSourceMatcher(attempt).matches(row.source_location, row.source_type);
+  }).map(attempt => ({ attempt, result }));
 }

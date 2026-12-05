@@ -10,6 +10,7 @@ import {
   reconcileUsageLimitState,
   usageLimitEvidenceKey,
   usageLimitStateKey,
+  parseUsageLimitTurnScope,
   type CliUsageLimitState,
 } from '../src/utils/cli-usage-limit.js';
 import { createUsageLimitTracker } from '../src/utils/usage-limit-tracker.js';
@@ -245,6 +246,52 @@ describe('non-agy usage-limit dedup and turn-scoped transient 429 cooldowns', ()
     expect(edge?.kind).toBe('replaced_transient_turn');
     expect(edge?.notificationKey).toContain('turn-2');
     expect(usageLimitEvidenceKey(lim)).toBe(usageLimitEvidenceKey({ ...lim, retryAtMs: lim.retryAtMs + 300_000 }));
+  });
+
+  it('classifyUsageLimitTriggerEdge treats a retry-ready transient episode carried into a later turn as a replay (#4501)', () => {
+    const t = Date.parse('2026-11-25T00:20:00.000Z');
+    const expired: CliUsageLimitState = {
+      limited: true,
+      kind: 'rate',
+      retryAtMs: t - 60_000,
+      retryLabel: '5-10 min',
+      retryReady: true,
+    };
+    const turn1 = computeUsageLimitTurnScope('turn-1', undefined, 0);
+    const turn2 = computeUsageLimitTurnScope('turn-2', undefined, 0);
+    // New turn replaying the same retry-ready episode: no edge.
+    expect(classifyUsageLimitTriggerEdge({
+      prevStatus: 'limited', prevLimit: expired, prevTurnScope: turn1,
+      nextLimit: expired, nextTurnScope: turn2, nowMs: t,
+    })).toBeUndefined();
+    // Not yet retry-ready (daemon timer has not fired): still a per-turn edge.
+    const active: CliUsageLimitState = { ...expired, retryAtMs: t + 60_000, retryReady: false };
+    expect(classifyUsageLimitTriggerEdge({
+      prevStatus: 'limited', prevLimit: active, prevTurnScope: turn1,
+      nextLimit: active, nextTurnScope: turn2, nowMs: t,
+    })?.kind).toBe('replaced_transient_turn');
+    // A fresh 429 on the new turn has a different deadline and still fires.
+    const fresh: CliUsageLimitState = { ...expired, retryAtMs: t + 300_000, retryReady: false };
+    expect(classifyUsageLimitTriggerEdge({
+      prevStatus: 'limited', prevLimit: expired, prevTurnScope: turn1,
+      nextLimit: fresh, nextTurnScope: turn2, nowMs: t,
+    })?.kind).toBe('replaced_transient_turn');
+    // No incoming clock comparison: an elapsed-looking limit entering from
+    // idle is still an edge (replays after a clear are dropped before this).
+    expect(classifyUsageLimitTriggerEdge({ prevStatus: 'idle', nextLimit: expired, nowMs: t })?.kind).toBe('entered');
+    expect(classifyUsageLimitTriggerEdge({
+      prevStatus: 'idle', nextLimit: { ...expired, kind: 'usage', retryLabel: '10:40 PM' }, nowMs: t,
+    })?.kind).toBe('entered');
+  });
+
+  it('parseUsageLimitTurnScope reads every scope field back', () => {
+    expect(parseUsageLimitTurnScope(computeUsageLimitTurnScope('turn-1', 2, 3)))
+      .toEqual({ turnId: 'turn-1', dispatchAttempt: 2, directInputEpoch: 3 });
+    expect(parseUsageLimitTurnScope(computeUsageLimitTurnScope(undefined, undefined, 0)))
+      .toEqual({ turnId: null, dispatchAttempt: null, directInputEpoch: 0 });
+    expect(parseUsageLimitTurnScope(undefined)).toBeUndefined();
+    expect(parseUsageLimitTurnScope('not json')).toBeUndefined();
+    expect(parseUsageLimitTurnScope('[1,2]')).toBeUndefined();
   });
 
   it('keeps Grok durable-turn synthetic 429 cooldown pinned without duplicate @owner alert after capture identity retires', async () => {

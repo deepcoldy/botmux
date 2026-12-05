@@ -117,10 +117,45 @@ These commands are mostly run by the bots themselves; you rarely type them. For 
 | `botmux dispatch ... --kind review` | Mark the child topic as a review in the task tree (default is task) |
 | `botmux dispatch ... --task-id <id> --task-url <https link>` | Show a requirement ID / link in the task-tree card header |
 | `botmux dispatch ... --model <model> --reasoning-effort <level>` | Pick the model and reasoning effort for a new child topic (single bot, new topic only, and the target bot's CLI must support choosing a model) |
-| `botmux dispatch tree` | Refresh the task-tree card manually and print a text version; if the feature is off, it just tells you where to enable it |
+| `botmux dispatch tree [--root <dispatch root message ID>] [--json]` | Refresh the task-tree card manually and print a text version; `--json` prints the structured tree (nodes, per-state summary, requirement); `--root` shows one child task in both text and JSON modes — with the card switch off the text mode still filters read-only and appends the enablement hint, and a missing dispatch root exits non-zero; without `--root`, the plain text command only shows where to enable the feature when it is off, while `--json` always reads the tree |
 | `botmux report --status <status> "<progress>"` | A child bot reports progress to the main bot; status is one of `pending` `in_progress` `blocked` `completed` `failed` |
 
 Run `botmux dispatch --help` for all options.
+
+`botmux dispatch tree --json` returns a structured task tree on `stdout` for scripts:
+
+```json
+{
+  "success": true,
+  "sessionId": "sess_...",
+  "title": "orchestration title",
+  "requirement": { "id": "REQ-1", "url": "https://..." },
+  "summary": { "total": 2, "running": 1, "waiting": 0, "done": 1, "failed": 0, "dispatched": 0, "closed": 0 },
+  "nodes": [
+    { "dispatchRoot": "om_...", "title": "child task", "kind": "task", "state": "running", "otherMachine": false, "lastLine": "accepted", "updatedAt": "2026-11-03T01:00:00.000Z", "targetChatId": "oc_...", "threadId": "omt_..." }
+  ],
+  "card": { "enabled": true, "posted": false, "messageId": null }
+}
+```
+
+`summary` always carries every state count (zero when absent); `--root <om_...>` keeps one child task and recomputes `summary`. `requirement` is optional, and each item in `nodes[]` may include optional fields `lastLine`, `updatedAt`, `targetChatId`, and `threadId`. The JSON view reads task-tree data only — never host configuration or credentials — and works while the task-tree card switch is off; in that case `card.enabled` is `false`, `card.hint` carries the daemon's enablement hint when present, and no card is posted or card record written.
+
+When talking to an older daemon that ignores `includeTree`, `--json` degrades to a partial response on `stdout` instead of inventing nodes (while `--root` exits non-zero with `errorCode: "tree_unavailable"`):
+
+```json
+{
+  "success": true,
+  "sessionId": "sess_...",
+  "enabled": true,
+  "text": "...",
+  "nodes": [],
+  "nodeCount": 2,
+  "partial": true,
+  "reason": "tree_unavailable"
+}
+```
+
+`hint` and `text` appear in the degraded shape only when returned by the daemon, and `nodes` stays an array (`[]`) while `nodeCount` holds the count reported by the daemon. Failures write `{ "success": false, "errorCode": "...", "detail": "..." }` to `stderr` (leaving `stdout` empty) and exit non-zero.
 
 ## Advanced: whose identity a dispatch carries
 
@@ -132,3 +167,31 @@ If a bot has per-user authorization on (`triggerUserAuth`, meaning tools like la
 - To let a child bot create a scheduled task for someone, add `--delegate schedule:create`, and the host policy must allow it; see [scheduled tasks](/en/schedule).
 
 > Related: [multi-bot collaboration](/en/multi-bot) is its foundation; use [roles and teams](/en/roles) to give bots roles (who writes, who reviews).
+
+### Dispatch several bots into one work topic
+
+For verified reports from `--bot-app` targets, the controller and target daemons must belong to the same Botmux fleet and have read/write access to the same Botmux data directory (`SESSION_DATA_DIR`). The target daemon authenticates the reporting turn and records the result there. The controller’s daemon reads that record to publish the result and refresh the task card.
+
+From the controller session in the group, use a stable request key and one row per target.
+
+```bash
+botmux dispatch --shared-thread review-42 --title "Review #42" \
+  --bot-app cli_a:correctness --bot-app cli_b:compatibility --brief-file ./brief.md
+```
+
+The group gets one work topic and, when enabled, a top-level task card. Repeat the same command from the same session to resume or inspect receipts. Changing inputs with the same key is a conflict. An acceptance timeout rechecks the existing kickoff. Local App targets must support the shared protocol. Optional `--repo /absolute/path` uses target-controlled launch authorization. A separate batch of legacy `--bot ou_xxx` targets has transport receipts only.
+
+Each assigned App reports from the executing turn with the IDs in its brief. Choose a fresh report ID for each update and reuse it on retries.
+
+```bash
+botmux report --shared-run RUN_ID --shared-row cli_a --report-id final-1 \
+  --status completed --content-file ./result.md
+```
+
+Statuses are `in_progress`, `blocked`, `completed`, and `failed`. After commit, the source daemon publishes the report in the work topic and refreshes the card. A pending receipt means publication is queued. Terminal rows retain their result. With task-tree cards disabled the receipt returns `card: "disabled"`. To also wake the original controller session, pass `--result-delivery publish-and-relay` when creating the run. The receipt tracks publication and relay separately. Existing single-task dispatch and report commands continue to work.
+
+#### Verify in a test group
+
+1. Enable task-tree cards and run the two-App example above with `--result-delivery publish-and-relay` and a fresh request key.
+2. Have A report `completed` and B report `blocked` from their assigned turns. Check that the group has one work topic and one top-level card, that the card shows both states on separate rows, and that both report bodies appear inside the same work topic.
+3. Check the original controller session for the relayed reports. A visible report in the topic confirms publication; a new input in the controller session confirms relay.

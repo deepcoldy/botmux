@@ -195,14 +195,17 @@ export function tmuxSocketPath(env: NodeJS.ProcessEnv, uid: number, socketName?:
  *  even when only the link spelling was computed. The /tmp ↔ /private/tmp
  *  pair covers macOS's canonicalisation on every platform — matching is
  *  exact-string, so the absent spelling is simply inert elsewhere. */
-export function tmuxSocketPathSpellings(socketPath: string): Set<string> {
+export function tmuxSocketPathSpellings(
+  socketPath: string,
+  resolveRealpath: (path: string) => string = realpathSync,
+): Set<string> {
   const out = new Set<string>([socketPath]);
   const base = basename(socketPath);
   let dir = dirname(socketPath);
   const tail: string[] = [];
   for (;;) {
     try {
-      out.add(join(realpathSync(dir), ...tail, base));
+      out.add(join(resolveRealpath(dir), ...tail, base));
       break;
     } catch {
       const parent = dirname(dir);
@@ -272,27 +275,52 @@ export function parseProcNetUnix(text: string): UnixListenerRow[] {
   return rows;
 }
 
+/**
+ * Filesystem operations the Linux listener census performs. Injectable so the
+ * census can be exercised against a synthetic /proc without mocking
+ * `node:fs`: the Vitest-only allowlist is a closed, shrink-only snapshot and
+ * new tests are expected to use explicit seams instead of vi.mock factories.
+ */
+export interface LinuxCensusFs {
+  readFileSync: (path: string, encoding: 'utf8') => string;
+  readdirSync: (path: string) => string[];
+  readlinkSync: (path: string) => string;
+  realpathSync: (path: string) => string;
+}
+
+const nodeLinuxCensusFs: LinuxCensusFs = {
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+};
+
 /** Linux: pids holding a LISTENING unix STREAM socket bound to any of the
- *  socket path spellings. */
-export function linuxListeningServerPids(socketPath: string): number[] | null {
-  const spellings = tmuxSocketPathSpellings(socketPath);
+ *  socket path spellings. `fs` defaults to the real node:fs operations. */
+export function linuxListeningServerPids(
+  socketPath: string,
+  fs: LinuxCensusFs = nodeLinuxCensusFs,
+): number[] | null {
+  const spellings = tmuxSocketPathSpellings(socketPath, fs.realpathSync);
   let table: string;
-  try { table = readFileSync('/proc/net/unix', 'utf8'); } catch { return null; }
+  try { table = fs.readFileSync('/proc/net/unix', 'utf8'); } catch { return null; }
   const listeningInodes = new Set<string>();
   for (const row of parseProcNetUnix(table)) {
     if (row.listening && spellings.has(row.path)) listeningInodes.add(row.inode);
   }
-  const pids = new Set<number>();
   let procEntries: string[];
-  try { procEntries = readdirSync('/proc'); } catch { return null; }
+  try { procEntries = fs.readdirSync('/proc'); } catch { return null; }
+  // A descriptor can only identify an inode selected from this socket table.
+  if (listeningInodes.size === 0) return [];
+  const pids = new Set<number>();
   for (const entry of procEntries) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
     let fds: string[];
-    try { fds = readdirSync(`/proc/${entry}/fd`); } catch { continue; }
+    try { fds = fs.readdirSync(`/proc/${entry}/fd`); } catch { continue; }
     for (const fd of fds) {
       let target: string;
-      try { target = readlinkSync(`/proc/${entry}/fd/${fd}`); } catch { continue; }
+      try { target = fs.readlinkSync(`/proc/${entry}/fd/${fd}`); } catch { continue; }
       const m = /^socket:\[(\d+)\]$/.exec(target);
       if (m && listeningInodes.has(m[1])) { pids.add(pid); break; }
     }

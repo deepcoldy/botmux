@@ -14,6 +14,9 @@ export const MAX_TURN_TIMEOUT_MS = 2_147_483_647;
 export interface Args {
   sessionId: string;
   dshBin: string;
+  /** Cold start must restore this exact native conversation before accepting input. */
+  resume?: boolean;
+  resumeSessionId?: string;
   cwd?: string;
   botName?: string;
   botOpenId?: string;
@@ -35,6 +38,7 @@ const NATIVE_GATEWAY_FLAG = '--native-gateway';
 const VALUE_FLAGS: Readonly<Record<string, RunnerFlag<Args>>> = {
   '--session-id': 'sessionId',
   '--dsh-bin': 'dshBin',
+  '--resume-session-id': 'resumeSessionId',
   '--cwd': 'cwd',
   '--bot-name': 'botName',
   '--bot-open-id': 'botOpenId',
@@ -60,6 +64,7 @@ export function parseArgs(argv: string[]): Args {
   // so another flag's value (a bot named "--native-gateway") never sets it.
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === NATIVE_GATEWAY_FLAG) out.nativeGateway = true;
+    else if (argv[i] === '--resume') out.resume = true;
     else if (Object.prototype.hasOwnProperty.call(VALUE_FLAGS, argv[i]!) && argv[i + 1] !== undefined) i++;
   }
   if (!out.sessionId) throw new Error('--session-id is required');

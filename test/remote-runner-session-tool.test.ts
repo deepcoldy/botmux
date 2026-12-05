@@ -8,12 +8,15 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  quotedAttachments,
+  QuotedAttachmentLimitError,
   remoteRunnerSessionToolArgs,
   runRemoteRunnerSessionTool,
 } from '../src/services/remote-runner-session-tool.js';
+import { materializeRelayedAttachments } from '../src/cli/relay-session-tool.js';
 import { MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES } from '../src/adapters/backend/remote-runner-protocol.js';
 
 const roots: string[] = [];
@@ -44,9 +47,20 @@ describe('remote runner session tool host bridge', () => {
       expect(result.outcome).toBe('completed');
       if (result.outcome !== 'completed') throw new Error('Expected a successful attachment transfer');
       expect(result.exitCode).toBe(0);
-      expect(Buffer.from(result.attachments![0]!.dataBase64, 'base64').length).toBe(size);
+      const att = result.attachments![0]!;
+      expect('dataBase64' in att && Buffer.from(att.dataBase64, 'base64').length).toBe(size);
     } else {
-      expect(result).toMatchObject({ outcome: 'rejected', code: 'session_tool_attachment_rejected' });
+      expect(result.outcome).toBe('completed');
+      if (result.outcome !== 'completed') throw new Error('Expected quoted text to survive oversized attachment');
+      expect(result.attachments).toBeUndefined();
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.attachments[0]).toMatchObject({
+        name: 'image.png',
+        unavailable: 'exceeds_remote_transfer_limit',
+        sizeBytes: size,
+        transferLimitBytes: MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES,
+      });
+      expect(parsed.attachments[0].path).toBeUndefined();
     }
   });
 
@@ -228,6 +242,44 @@ process.stdout.write(JSON.stringify({
     expect(JSON.parse(result.outcome === 'completed' ? result.stdout : '')).toMatchObject({
       attachments: [{ path: 'botmux-session-tool://attachment/0' }],
     });
+  });
+
+  it('transfers video as a file while preserving its quoted media type and charging its bytes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-session-tool-video-'));
+    roots.push(root);
+    const attachmentDir = join(root, 'attachments');
+    mkdirSync(attachmentDir);
+    const imagePath = join(attachmentDir, 'chart.png');
+    const videoPath = join(attachmentDir, 'demo.mp4');
+    const videoBytes = Buffer.from([0, 1, 255, 0]);
+    const limit = MAX_REMOTE_RUNNER_SESSION_TOOL_ATTACHMENT_BYTES;
+    writeFileSync(imagePath, Buffer.alloc(limit - videoBytes.length, 0xa5));
+    writeFileSync(videoPath, videoBytes);
+    const stdout = JSON.stringify({ attachments: [
+      { path: imagePath, type: 'image', name: 'chart.png' },
+      { path: videoPath, type: 'video', name: 'demo.mp4', mimeType: 'video/mp4' },
+    ] });
+    const fixture = join(root, 'quoted.mjs');
+    writeFileSync(fixture, `process.stdout.write(${JSON.stringify(stdout)});`);
+    const env = { PATH: process.env.PATH, SESSION_DATA_DIR: root };
+    const result = await runRemoteRunnerSessionTool({ tool: 'quoted', messageId: 'om_video' }, {
+      sessionId: 'session-1', turnId: 'turn-1', chatId: 'oc_current', cliPath: fixture, env,
+    });
+    expect(result).toMatchObject({ outcome: 'completed', exitCode: 0 });
+    if (result.outcome !== 'completed') throw new Error('Expected a successful attachment transfer');
+    expect(result.attachments?.map(item => item.type)).toEqual(['image', 'file']);
+    expect(result.attachments?.[1]?.mimeType).toBe('video/mp4');
+    expect(result.stdout).not.toContain(attachmentDir);
+    const localDir = join(root, 'restored');
+    const restored = JSON.parse(materializeRelayedAttachments(result.stdout, result.attachments, localDir));
+    const [image, video] = restored.attachments;
+    expect(readFileSync(image.path).equals(readFileSync(imagePath))).toBe(true);
+    expect(video).toMatchObject({ type: 'video', name: 'demo.mp4', mimeType: 'video/mp4' });
+    expect(dirname(video.path)).toBe(localDir);
+    expect(readFileSync(video.path)).toEqual(videoBytes);
+
+    truncateSync(videoPath, videoBytes.length + 1);
+    expect(() => quotedAttachments(stdout, env)).toThrow(new QuotedAttachmentLimitError(limit + 1, limit));
   });
 
   it('rejects quoted attachment paths outside the BotMux attachment root', async () => {

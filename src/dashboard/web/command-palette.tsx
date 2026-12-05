@@ -5,7 +5,8 @@ import { useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, u
 import type { ReactNode } from 'react';
 import { ModalDialog } from './modal-dialog.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
-import { contentMatchesForQuery } from './store.js';
+import { contentMatchesForQuery, contentSearchForQuery, store } from './store.js';
+import { SessionContentSearchNotice } from './session-content-search-notice.js';
 import { navigateToHash } from './leave-guard.js';
 import { Html } from './dashboard-components.js';
 import { useDashboardLocale, useDashboardStore } from './react-hooks.js';
@@ -229,6 +230,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
   const [expanded, setExpanded] = useState<ReadonlyMap<PaletteKind, number>>(() => new Map());
   const deferredQuery = useDeferredValue(query);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const contentRetryRef = useRef<HTMLButtonElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const baseId = useId();
   const listId = `${baseId}-list`;
@@ -258,6 +260,8 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
 
   const contentMatches = useMemo(() => contentMatchesForQuery(snapshot.contentSearch, deferredQuery, 'command-palette'),
     [snapshot.contentSearch, deferredQuery]);
+  const contentUnavailable = (scope === 'all' || scope === 'session')
+    && contentSearchForQuery(snapshot.contentSearch, query, 'command-palette')?.status === 'unavailable';
 
   // 每次唤起都是新实例：会话条目按行对象缓存到本次关闭为止，相对时间以唤起时刻为准。
   const sessionCacheRef = useRef<{ key: string; now: number; items: WeakMap<object, PaletteItem> } | null>(null);
@@ -408,6 +412,10 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
       choose(activeRow, { alternate: event.metaKey || event.ctrlKey });
     } else if (event.key === 'Tab') {
       event.preventDefault();
+      if (!event.shiftKey && contentUnavailable && contentRetryRef.current) {
+        contentRetryRef.current.focus();
+        return;
+      }
       setScope(current => nextScope(current, event.shiftKey ? -1 : 1, scopes));
     } else if (event.key === 'Backspace' && query === '' && scope !== 'all') {
       event.preventDefault();
@@ -489,6 +497,19 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
             </button>
           ))}
         </div>
+        {contentUnavailable ? <SessionContentSearchNotice
+          buttonRef={contentRetryRef}
+          onRetry={() => {
+            inputRef.current?.focus();
+            void store.searchContent(query, 'command-palette');
+          }}
+          onRetryKeyDown={event => {
+            if (event.key !== 'Tab') return;
+            event.preventDefault();
+            if (!event.shiftKey) setScope(current => nextScope(current, 1, scopes));
+            inputRef.current?.focus();
+          }}
+        /> : null}
         <div className="cmdk-list" id={listId} role="listbox" ref={listRef} aria-label={t('palette.dialogLabel')}>
           {rows.length === 0 ? (
             loading && scope !== 'session' && scope !== 'setting' ? (

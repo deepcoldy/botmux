@@ -182,7 +182,7 @@ export function BytedcliCommandRuleEditor(props: {
           {warning.parameter ? <><code>{warning.parameter}</code>: </> : null}{tr(`botDefaults.bytedcliDiscovery.warning.${warning.code}`)}
         </li>)}</ul> : null}
       </div> : null}
-      <BytedcliCommandDeclarationEditor key={declarationRevision} initial={initialCommand} disabled={locked || discovering} supported={props.declarationsSupported===true} onChange={setDeclaration}/>
+      <BytedcliCommandDeclarationEditor key={declarationRevision} path={path} initial={initialCommand} disabled={locked || discovering} supported={props.declarationsSupported===true} onChange={setDeclaration}/>
       {effective ? <div className="bd-command-rule-preview" data-action="bytedcli-rule-preview" aria-live="polite"
         data-effect={bytedcliDeclaredEffectSummary([...props.globalPolicy?.customCommands?.filter(row=>path&&row.path.every((word,i)=>path[i]===word))??[],...(nextCommand?[nextCommand]:[])])}
         data-identity={effective.identity} data-enabled={effective.enabled}>

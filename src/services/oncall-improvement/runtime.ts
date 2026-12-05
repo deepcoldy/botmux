@@ -1,0 +1,597 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { getBot, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
+import { config } from '../../config.js';
+import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
+import { boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../../core/lark-tool-platform-credential.js';
+import { askPlatformToAuthorize } from '../../core/platform-authorization-request.js';
+import { platformAuthorizeUrl } from '../../core/platform-credential-source.js';
+import { hasReason, NOT_AUTHORIZED_REASONS } from '../../core/refusal-reasons.js';
+import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
+import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
+import { localeForBot } from '../../i18n/index.js';
+import { buildOncallImprovementCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
+import { generateAuthUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
+import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
+import { logger } from '../../utils/logger.js';
+import { rmwBotEntry } from '../config-store.js';
+import { listSessionsStrict } from '../session-store.js';
+import { ProtectedResultStore } from '../protected-result-store.js';
+import { analyzeImprovement, analyzerFor, prepareImprovementTargets } from './analyzer.js';
+import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
+import { collectImprovementEvidence, improvementChatCandidates, type ReadLark } from './collector.js';
+import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
+import { ImprovementStore, sha256, type ImprovementProposal } from './store.js';
+
+type ReadinessState = 'ready' | 'disabled' | 'paused' | 'owner_unresolved' | 'user_authorization_required'
+  | 'app_permissions_required' | 'group_history_unavailable' | 'temporarily_unavailable' | 'expansion_include_required';
+export interface ImprovementReadiness {
+  state: ReadinessState;
+  source?: 'local' | 'platform';
+  missingScopes?: string[];
+  checkedAt: number;
+}
+
+interface CredentialCheck {
+  readiness: ImprovementReadiness;
+  read?: ReadLark;
+  authorizeUrl?: string;
+}
+
+function eligible(bot: BotConfig): boolean {
+  return !bot.apiOnly && normalizeBrand(bot.brand) === 'feishu';
+}
+
+function expansionFor(settings: OncallSelfImprovementConfig, bot: BotConfig) {
+  return settings.expansion?.kind === 'rules' ? settings.expansion.rules
+    : settings.expansion?.kind === 'follow' ? bot.ownerGroupFollow : undefined;
+}
+
+export async function checkOncallImprovementCredential(bot: BotConfig, owner: string, groups: string[], settings: OncallSelfImprovementConfig,
+  signal: AbortSignal, now: number, deps = { local: resolveUserTokenWithScopes,
+    resolve: resolveBoundLarkUserCredential, fetch: globalThis.fetch }): Promise<CredentialCheck> {
+  const scopes = requiredScopes(settings);
+  const brand = normalizeBrand(bot.brand);
+  const policy = boundLarkPlatformPolicy(bot);
+  const local = policy === 'platform-only' ? null
+    : await deps.local(bot.larkAppId, bot.larkAppSecret, brand, owner, signal);
+  const missing = scopes.filter(scope => !local?.scopes?.includes(scope)
+    && !(scope === 'im:chat:read' && local?.scopes?.includes('im:chat')));
+  const credential = await deps.resolve({ bot, openId: owner, delegated: false,
+    sessionId: `oncall-improvement:${bot.larkAppId}`, botAppToken: async () => missing.length ? null : local?.accessToken ?? null });
+  signal.throwIfAborted();
+  if (!credential.ok) {
+    const platform = credential.reason === 'platform';
+    const requestable = !platform || hasReason(credential.error, NOT_AUTHORIZED_REASONS);
+    return { readiness: {
+      state: requestable ? 'user_authorization_required' : 'temporarily_unavailable',
+      source: platform ? 'platform' : 'local', checkedAt: now, missingScopes: platform ? scopes : missing,
+    }, authorizeUrl: platform ? credential.authorizeUrl : undefined };
+  }
+  const source = credential.issuer === 'platform' ? 'platform' : 'local';
+  const read: ReadLark = async (resource, params) => {
+    const path = resource === 'message' ? `messages/${encodeURIComponent(params.get('message_id') ?? '')}` : `${resource}?${params}`;
+    const response = await deps.fetch(`${larkHosts(brand, bot.openApiBaseUrl).openApi}/open-apis/im/v1/${path}`, {
+      redirect: 'error', headers: { Authorization: `Bearer ${credential.credential}` },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    });
+    const body = await response.json();
+    if (response.status >= 500 || response.status === 429) throw new Error('lark_temporarily_unavailable');
+    return body;
+  };
+  function checked(state: ReadinessState, missingScopes?: string[]): CredentialCheck {
+    return { readiness: { state, source, checkedAt: now, ...(missingScopes ? { missingScopes } : {}) },
+      ...(state === 'ready' ? { read } : {}) };
+  }
+  function denial(json: any): CredentialCheck | undefined {
+    const missing = json?.error?.permission_violations?.flatMap((entry: any) =>
+      scopes.includes(entry?.subject) ? [entry.subject as string] : []);
+    if ([99991672, 99991677, 99991661, 99991663].includes(json?.code)) return checked('user_authorization_required', missing?.length ? missing : scopes);
+    if ([99991679, 230027].includes(json?.code)) {
+      return checked(source === 'platform' ? 'user_authorization_required' : 'app_permissions_required',
+        missing?.length ? missing : scopes);
+    }
+    return undefined;
+  }
+  const rules = expansionFor(settings, bot);
+  if (settings.expansion && !rules?.includeRules?.length) return checked('expansion_include_required');
+  let authFailure: CredentialCheck | undefined;
+  let transient = false;
+  const probe: ReadLark = async (resource, params) => {
+    const result = await read(resource, params);
+    authFailure ??= denial(result);
+    return result;
+  };
+  for await (const [id] of improvementChatCandidates(groups, rules, probe, signal, () => { transient = true; })) {
+    try {
+      const result = await probe('messages', new URLSearchParams({ container_id_type: 'chat', container_id: id, page_size: '1' }));
+      if (result?.code === 0 && Array.isArray(result?.data?.items)) return checked('ready');
+    } catch {
+      signal.throwIfAborted();
+      transient = true;
+    }
+  }
+  return authFailure ?? checked(transient ? 'temporarily_unavailable' : 'group_history_unavailable');
+}
+
+type RuntimeDeps = {
+  bot: () => BotConfig; owner: () => string | undefined; groups: () => string[];
+  sessions: typeof listSessionsStrict; now: () => number; credential: typeof checkOncallImprovementCredential;
+  collect: typeof collectImprovementEvidence; analyzer: typeof analyzerFor;
+  refreshCard?: (proposal: ImprovementProposal, current: () => boolean) => Promise<void>;
+  pair?: (owner: string, nonce: string, code: string) => Promise<string>;
+  notify: (proposal: ImprovementProposal, current: () => boolean) => Promise<string>;
+};
+
+function stableFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  return /^[a-z][a-z0-9_]{0,64}$/.test(message) ? message : 'run_failed';
+}
+
+function recoverInterrupted(options: Parameters<typeof recoverImprovement>[0]): boolean {
+  const active = options.store.read().proposals.filter(p => p.state === 'applying' || p.state === 'rolling_back');
+  if (!active.length) return true;
+  for (const proposal of active) recoverImprovement(options, proposal.id);
+  return !options.store.read().proposals.some(p => p.state === 'applying' || p.state === 'rolling_back');
+}
+
+export function createOncallImprovementRuntime(appId: string, dataDir: string, deps: RuntimeDeps) {
+  const store = new ImprovementStore(dataDir, appId, deps.now);
+  const protection = new ProtectedResultStore(dataDir);
+  let readiness: ImprovementReadiness | undefined;
+  let readinessEpoch: number | undefined;
+  let checking: { epoch: number; result: Promise<CredentialCheck> } | undefined;
+  let running = false;
+  let closed = false;
+  let controller: AbortController | undefined;
+  let notifying = false;
+  let pairing: { browser: string; owner: string; nonce: string; code: string; until: number; messageId?: string } | undefined;
+  let paired: { browser: string; owner: string; until: number } | undefined;
+
+  const scope = () => {
+    const bot = deps.bot(), owner = deps.owner(), config = bot.oncallSelfImprovement;
+    const available = eligible(bot) && bot.defaultOncall?.enabled === true;
+    const fingerprint = config ? sha256(JSON.stringify([owner, available, bot.defaultOncall?.since,
+      bot.defaultOncall?.workingDir, config, boundLarkPlatformPolicy(bot), expansionFor(config, bot)])) : '';
+    return { bot, config, owner, available, fingerprint };
+  };
+  function reconcile() {
+    const current = scope();
+    const old = store.read();
+    if (!current.config && !old.authority) return { ...current, state: old };
+    const config = current.config;
+    const activeSchedule = current.available && config?.enabled ? `${config.time}:${config.timezone}` : '';
+    const state = store.syncAuthority(current.fingerprint, activeSchedule, deps.now());
+    if (state.configEpoch !== old.configEpoch || readiness && readinessEpoch !== state.configEpoch) {
+      readiness = undefined;
+      controller?.abort();
+    }
+    return { ...current, state };
+  }
+  const valid = (epoch: number, owner: string) => {
+    const ctx = scope();
+    const state = store.read();
+    return !closed && ctx.available && ctx.config?.enabled === true && ctx.owner === owner
+      && ctx.fingerprint === state.authority && epoch === state.configEpoch;
+  };
+  const candidates = () => improvementSkillCandidates(deps.bot().defaultOncall?.workingDir);
+  const applyOptions = {
+    appId, dataDir, store,
+    current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => valid(proposal.epoch, proposal.owner),
+    allowedSkills: () => new Set(candidates().map(c => c.path)
+      .filter(path => deps.bot().oncallSelfImprovement?.skillPaths.includes(path))),
+  };
+
+  async function permission(ctx: ReturnType<typeof reconcile>, signal: AbortSignal): Promise<CredentialCheck> {
+    const checkedAt = deps.now();
+    if (!ctx.available || !ctx.config?.enabled || !ctx.owner) return { readiness: {
+      state: !ctx.config?.enabled ? 'disabled' : !ctx.available ? 'paused' : 'owner_unresolved', checkedAt,
+    } };
+    const epoch = ctx.state.configEpoch;
+    if (checking?.epoch === epoch) return checking.result;
+    const result = deps.credential(ctx.bot, ctx.owner, deps.groups(), ctx.config, signal, checkedAt)
+      .catch((): CredentialCheck => ({ readiness: { state: 'temporarily_unavailable', checkedAt } }));
+    const entry = { epoch, result };
+    checking = entry;
+    try {
+      const check = await result;
+      if (signal.aborted || !valid(epoch, ctx.owner)) return { readiness: { state: 'paused', checkedAt } };
+      readiness = check.readiness;
+      const previous = store.read();
+      const ready = readiness.state === 'ready';
+      if (previous.readyEpoch !== (ready ? epoch : undefined) || previous.readySource !== (ready ? readiness.source : undefined)) {
+        store.transaction(state => {
+          if (state.configEpoch !== epoch) return { value: undefined, changed: false };
+          if (!ready) {
+            delete state.readyEpoch;
+            return { value: undefined };
+          }
+          if (state.readySource && state.readySource !== readiness?.source) {
+            state.configEpoch++;
+            for (const p of state.proposals) if (p.state === 'pending' || p.state === 'approved') p.state = 'superseded';
+            if (state.run?.state === 'running') state.run.state = 'superseded';
+          }
+          state.readyEpoch = state.configEpoch;
+          state.readySource = readiness?.source;
+          return { value: undefined };
+        });
+      }
+      readinessEpoch = store.read().configEpoch;
+      return check;
+    } finally { if (checking === entry) checking = undefined; }
+  }
+
+  async function refreshCard(id: string): Promise<void> {
+    try {
+      if (closed || !eligible(deps.bot())) return;
+      const proposal = store.readProposal(id);
+      if (!proposal || !proposal.notification.messageId || deps.owner() !== proposal.owner || proposal.state === 'pending') return;
+      await deps.refreshCard?.(proposal, () => !closed && eligible(deps.bot()) && deps.owner() === proposal.owner);
+    } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ }
+  }
+
+  async function deliver(): Promise<void> {
+    if (notifying) return;
+    notifying = true;
+    try {
+      const ctx = reconcile();
+      if (!ctx.owner || !valid(ctx.state.configEpoch, ctx.owner)) return;
+      const now = deps.now();
+      const candidate = ctx.state.proposals.find(p => p.owner === ctx.owner && p.epoch === ctx.state.configEpoch
+        && p.state === 'pending' && p.notification.state !== 'sent' && p.notification.state !== 'failed'
+        && (p.notification.attemptedAt === undefined || now - p.notification.attemptedAt >= 45_000));
+      if (!candidate) return;
+      const launch = store.transaction(state => {
+        const p = state.proposals.find(item => item.id === candidate.id);
+        if (!p || p.state !== 'pending' || p.epoch !== state.configEpoch || p.notification.state === 'sent'
+          || p.notification.state === 'failed' || (p.notification.attemptedAt !== undefined && now - p.notification.attemptedAt < 45_000)) {
+          return { value: false, changed: false };
+        }
+        if (now - p.createdAt > 20 * 60_000) {
+          p.notification.state = 'failed';
+          return { value: false };
+        }
+        p.notification = { state: 'sending', attemptedAt: now };
+        return { value: true };
+      });
+      if (!launch) return;
+      const stillCurrent = () => valid(candidate.epoch, candidate.owner)
+        && store.read().proposals.some(p => p.id === candidate.id && p.state === 'pending');
+      const proposal = store.readProposal(candidate.id);
+      if (!proposal) return;
+      let messageId: string;
+      try { messageId = await deps.notify(proposal, stillCurrent); } catch { return; }
+      const decidedDuringSend = store.transaction(state => {
+        const p = state.proposals.find(item => item.id === candidate.id);
+        if (!p || p.notification.attemptedAt !== now) return { value: false, changed: false };
+        p.notification = { state: 'sent', messageId, attemptedAt: now };
+        return { value: p.state !== 'pending' };
+      });
+      if (decidedDuringSend) void refreshCard(candidate.id);
+    } finally { notifying = false; }
+  }
+
+  type Start = { status: string; id?: string };
+  async function launch(key?: string, actor?: string): Promise<Start> {
+    if (closed) return { status: 'paused' };
+    const replay = key && store.manualRun(key);
+    if (replay) return { status: 'duplicate', id: replay };
+    if (running) return { status: 'busy' };
+    running = true;
+    let respond!: (result: Start) => void;
+    const started = new Promise<Start>(resolve => { respond = resolve; });
+    const cancel = new AbortController();
+    try {
+      mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
+      void withFileLock(store.path + '.run', async () => {
+        if (!eligible(deps.bot()) || !recoverInterrupted(applyOptions)) { respond({ status: 'paused' }); return; }
+        const initial = reconcile();
+        controller = cancel;
+        if (!initial.owner || (actor && initial.owner !== actor) || !initial.available || !initial.config?.enabled) { respond({ status: 'paused' }); return; }
+        const window = improvementWindow(initial.config, deps.now());
+        const dueAt = window.dueAt;
+        const oldRun = initial.state.run;
+        const resume = oldRun?.state === 'running' && oldRun.date === window.date && oldRun.epoch === initial.state.configEpoch;
+        if (oldRun?.state === 'running' && !resume) {
+          store.transaction(state => {
+            if (state.run?.id === oldRun.id && state.run?.state === 'running') state.run.state = 'failed';
+            return { value: undefined };
+          });
+        }
+        if (!key && !resume && (dueAt === undefined || dueAt > deps.now()
+          || dueAt <= (initial.state.scheduleSince ?? 0) || initial.state.daily[window.date] !== undefined)) {
+          respond({ status: 'not_due' }); return;
+        }
+        const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(150_000 + 90_000 * initial.config.skillPaths.length)]);
+        const check = await permission(initial, signal);
+        if (!check.read) { respond({ status: check.readiness.state }); return; }
+        const current = reconcile();
+        const epoch = current.state.configEpoch;
+        const owner = initial.owner;
+        if (!valid(epoch, owner) || initial.fingerprint !== current.fingerprint || signal.aborted) {
+          respond({ status: 'stale' }); return;
+        }
+        const currentResume = resume && oldRun.epoch === epoch;
+        const claimed = currentResume ? { status: 'claimed', id: oldRun.id }
+          : store.claim(key ?? window.date, window.date, epoch, deps.now(), key !== undefined);
+        respond(key && currentResume ? { status: 'busy', id: claimed.id } : claimed);
+        if (claimed.status !== 'claimed' || !claimed.id) return;
+        const runId = claimed.id;
+        try {
+          const settings = initial.config;
+          const analyzer = deps.analyzer(settings.analyzer, current.bot, dataDir);
+          const targets = readImprovementTargets(appId, dataDir, settings.teamRole, settings.skillPaths.filter(path => applyOptions.allowedSkills().has(path)));
+          if (targets.length !== settings.skillPaths.length + Number(settings.teamRole)) throw new Error('skill_not_allowed');
+          const { evidence, coverage } = await deps.collect({ appId, owner, from: window.startAt,
+            to: deps.now(), groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
+            read: check.read, protection, signal });
+          if (!valid(epoch, owner)) throw new Error('authority_changed');
+          const edits = await analyzeImprovement({
+            analyze: (system, payload, analysisSignal) => {
+              if (!valid(epoch, owner)) throw new Error('authority_changed');
+              return analyzer.analyze(system, payload, analysisSignal);
+            },
+          }, targets, evidence, signal);
+          signal.throwIfAborted();
+          store.transaction(state => {
+            if (state.run?.id !== runId || state.run.state !== 'running' || !valid(epoch, owner)) {
+              return { value: undefined, changed: false };
+            }
+            state.run.state = 'done';
+            state.run.coverage = coverage;
+            if (edits.length) {
+              const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
+              store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
+                epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
+                evidence: evidence.filter(e => ids.has(e.id)).map(({ text: _text, context: _context, ...ref }) => ref),
+                notification: { state: 'pending' } });
+            }
+            return { value: undefined };
+          });
+          void deliver().catch(() => {});
+        } catch (error) {
+          store.transaction(state => {
+            if (closed || state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
+            state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
+            state.run.error = stableFailure(error);
+            return { value: undefined };
+          });
+        }
+      }, { maxWaitMs: 20, minStaleAgeMs: 1000 }).catch(error => {
+        respond({ status: error instanceof FileLockTimeoutError ? 'busy' : 'temporarily_unavailable' });
+      }).finally(() => { if (controller === cancel) controller = undefined; running = false; });
+    } catch {
+      running = false;
+      if (controller === cancel) controller = undefined;
+      respond({ status: 'temporarily_unavailable' });
+    }
+    return started;
+  }
+
+  function decide(input: { id: string; version: string; owner: string; decision: 'approve' | 'reject';
+    selected?: string[]; card?: { nonce: string; messageId: string } }): string {
+    reconcile();
+    return store.transaction(state => {
+      const proposal = state.proposals.find(p => p.id === input.id);
+      if (!proposal || proposal.version !== input.version || proposal.owner !== input.owner || deps.owner() !== input.owner
+        || (input.card && (input.card.nonce !== proposal.nonce || input.card.messageId !== proposal.notification.messageId))) {
+        return { value: 'invalid_proposal', changed: false };
+      }
+      if (proposal.state !== 'pending') return { value: proposal.state, changed: false };
+      if (!valid(proposal.epoch, proposal.owner)) return { value: 'superseded', changed: false };
+      if (input.selected && (!input.selected.length || !input.selected.every(id => proposal.targetIds.includes(id)))) {
+        return { value: 'invalid_targets', changed: false };
+      }
+      if (input.selected) proposal.selected = [...new Set(input.selected)];
+      proposal.state = input.decision === 'approve' ? 'approved' : 'rejected';
+      return { value: proposal.state };
+    });
+  }
+
+  function processApplies(): void {
+    if (!recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
+    for (const proposal of store.read().proposals) {
+      if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+    }
+  }
+
+  function status(owner: string, before?: string) {
+    const ctx = reconcile();
+    const owned = ctx.state.proposals.filter(p => p.owner === owner).reverse();
+    const offset = before ? owned.findIndex(p => p.id === before) + 1 : 0;
+    const page = owned.slice(offset, offset + 6);
+    const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
+    return {
+      config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
+      nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
+      candidates: candidates(), run: ctx.state.run ?? null,
+      cursorExpired: !!before && offset === 0,
+      nextCursor: owned.length > offset + page.length ? page.at(-1)?.id : undefined,
+      proposals: visible.map(p => ({
+        id: p.id, version: p.version, createdAt: p.createdAt, state: p.state, coverage: p.coverage, evidence: p.evidence,
+        notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected,
+        snapshot: p.snapshots?.map(s => ({ kind: s.file.kind, path: s.file.kind === 'skill' ? s.file.path : undefined,
+          existed: s.before !== null, expectedNewSha256: s.expectedNewSha256 })),
+        edits: p.edits.map(e => ({ targetId: e.targetId, kind: e.target.kind, path: e.target.kind === 'skill' ? e.target.path : undefined,
+          rationale: e.rationale, evidenceIds: e.evidenceIds, diff: e.diff })),
+      })),
+    };
+  }
+
+  return {
+    status,
+    async requestDashboardPair(browser: string) {
+      const owner = deps.owner();
+      if (!owner || !deps.pair || !eligible(deps.bot())) return undefined;
+      if (pairing && pairing.until > deps.now()) {
+        return pairing.browser === browser && pairing.owner === owner && pairing.messageId ? pairing.code : undefined;
+      }
+      const nonce = randomUUID();
+      const request: NonNullable<typeof pairing> = { browser, owner, nonce, code: nonce.slice(-6).toUpperCase(), until: deps.now() + 180_000 };
+      pairing = request;
+      try {
+        const messageId = await deps.pair(owner, request.nonce, request.code);
+        if (pairing !== request || deps.owner() !== owner) {
+          if (pairing === request) pairing = undefined;
+          return undefined;
+        }
+        pairing.messageId = messageId;
+        return request.code;
+      } catch {
+        if (pairing === request) pairing = undefined;
+        return undefined;
+      }
+    },
+    confirmDashboardPair(owner: string, messageId: string, nonce: string) {
+      if (!pairing || pairing.until <= deps.now() || pairing.owner !== owner || deps.owner() !== owner
+        || pairing.messageId !== messageId || pairing.nonce !== nonce) return false;
+      paired = { browser: pairing.browser, owner, until: deps.now() + 3_600_000 };
+      pairing = undefined;
+      return true;
+    },
+    dashboardPaired(browser: string, owner: string) {
+      return paired?.browser === browser && paired.owner === owner && deps.owner() === owner && paired.until > deps.now();
+    },
+    decide,
+    processApplies,
+    refreshCard,
+    run: launch,
+    configChanged: reconcile,
+    stop() { closed = true; controller?.abort(); },
+    async check() {
+      return (await permission(reconcile(), AbortSignal.timeout(28_000))).readiness;
+    },
+    async requestAuthorization() {
+      const ctx = reconcile();
+      const auth = await permission(ctx, AbortSignal.timeout(28_000));
+      if (!ctx.config || !ctx.owner || !valid(ctx.state.configEpoch, ctx.owner) || auth.readiness.state !== 'user_authorization_required') {
+        return { readiness: auth.readiness };
+      }
+      const scopes = requiredScopes(ctx.config);
+      if (auth.readiness.source === 'local') {
+        const brand = normalizeBrand(ctx.bot.brand);
+        return { readiness: auth.readiness, authUrl: generateAuthUrl(appId, ctx.bot.larkAppSecret, brand, scopes, ctx.owner, ctx.bot.openApiBaseUrl).authUrl };
+      }
+      const result = await askPlatformToAuthorize({ botConfig: ctx.bot, openId: ctx.owner, scopes, tools: ['lark-cli'],
+        isCurrent: () => valid(ctx.state.configEpoch, ctx.owner!) });
+      const page = auth.authorizeUrl ?? platformAuthorizeUrl();
+      if (result.kind === 'ready' && valid(ctx.state.configEpoch, ctx.owner)) {
+        const rechecked = await permission(reconcile(), AbortSignal.timeout(28_000));
+        if (rechecked.readiness.state === 'user_authorization_required') {
+          readiness = { ...rechecked.readiness, state: 'app_permissions_required' };
+          return { readiness, delivery: result.kind };
+        }
+        return { readiness: rechecked.readiness, delivery: result.kind };
+      }
+      return { readiness: auth.readiness, delivery: result.kind,
+        ...(result.kind === 'legacy' && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
+    },
+    rollback(id: string, owner: string, version: string) {
+      return deps.owner() === owner && rollbackImprovement(applyOptions, id, owner, version);
+    },
+    async tick() {
+      if (closed || !recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
+      const ctx = reconcile();
+      if (!ctx.config && !ctx.state.proposals.length) return;
+      for (const proposal of ctx.state.proposals) {
+        if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+      }
+      void deliver().catch(() => {});
+      if (ctx.available && ctx.owner && ctx.config?.enabled) {
+        const due = improvementWindow(ctx.config, deps.now());
+        const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
+          && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
+        if (canRun && (!readiness || readiness.state === 'ready' || deps.now() - readiness.checkedAt >= 60_000)) void launch();
+        else if (!running && !checking && (!readiness || deps.now() - readiness.checkedAt >= 120_000)) {
+          await permission(ctx, AbortSignal.timeout(28_000));
+        }
+      }
+    },
+  };
+}
+
+const runtimes = new Map<string, ReturnType<typeof createOncallImprovementRuntime>>();
+export function getOncallImprovementRuntime(appId: string) { return runtimes.get(appId); }
+
+export function startOncallImprovement(appId: string, dataDir: string) {
+  if (!eligible(getBot(appId).config)) {
+    const options = { appId, dataDir, store: new ImprovementStore(dataDir, appId),
+      current: () => false, allowedSkills: () => new Set<string>() };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const recover = () => {
+      timer = undefined;
+      try { if (recoverInterrupted(options)) return; }
+      catch { /* Local store/lock errors are retried without starting the runtime. */ }
+      timer = setTimeout(recover, 5000);
+      timer.unref?.();
+    };
+    recover();
+    return { stop() { clearTimeout(timer); } };
+  }
+  const card = (proposal: ImprovementProposal) => {
+    const path = `/#/bot-defaults?bot=${encodeURIComponent(appId)}&section=oncall-self-improve`;
+    const url = buildPlatformDashboardLoginUrl(path);
+    return buildOncallImprovementCard(proposal, localeForBot(appId) === 'en', url?.startsWith('https://') ? url : undefined);
+  };
+  const runtime = createOncallImprovementRuntime(appId, dataDir, {
+    bot: () => getBot(appId).config, owner: () => getStrictOwnerOpenId(appId),
+    groups: () => listOncallChats(appId).map(chat => chat.chatId),
+    sessions: listSessionsStrict, now: Date.now, credential: checkOncallImprovementCredential,
+    collect: collectImprovementEvidence, analyzer: analyzerFor,
+    refreshCard: (proposal, current) => updateMessage(appId, proposal.notification.messageId!,
+      card(proposal),
+      { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
+    pair: (owner, nonce, code) => {
+      const english = localeForBot(appId) === 'en';
+      const title = english ? 'Verify the Dashboard for Oncall improvements' : '验证 Dashboard 的 Oncall 自我改进权限';
+      return sendUserMessage(appId, owner, JSON.stringify({
+        header: { title: { tag: 'plain_text', content: title } },
+        elements: [
+          { tag: 'div', text: { tag: 'plain_text', content: english
+            ? `Confirm only when your Dashboard tab shows ${code}.` : `仅当 Dashboard 标签页显示 ${code} 时确认。` } },
+          { tag: 'action', actions: [{ tag: 'button', type: 'primary',
+          text: { tag: 'plain_text', content: english ? 'Confirm my Dashboard session' : '确认我的 Dashboard 会话' },
+          value: { action: ONCALL_IMPROVEMENT_PAIR_ACTION, nonce },
+        }] }],
+      }), 'interactive', nonce, undefined, {
+        beforeWrite: () => { if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_changed'); },
+      });
+    },
+    notify: (proposal, current) => sendUserMessage(appId, proposal.owner,
+      card(proposal), 'interactive',
+      proposal.id, undefined, { beforeWrite: () => { if (!current()) throw new Error('stale_proposal'); } }),
+  });
+  runtimes.set(appId, runtime);
+  const tick = () => { void runtime.tick().catch(() => logger.warn('[oncall-improvement] background operation unavailable')); };
+  const timer = setInterval(tick, 5000);
+  timer.unref?.();
+  tick();
+  return { stop() { clearInterval(timer); runtime.stop(); if (runtimes.get(appId) === runtime) runtimes.delete(appId); } };
+}
+
+export async function saveOncallImprovementConfig(appId: string, owner: string, raw: unknown) {
+  const bot = getBot(appId);
+  const value = normalizeOncallSelfImprovementConfig(raw);
+  if (!eligible(bot.config) || getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
+  if (value?.skillPaths.length) {
+    const allowed = new Set(improvementSkillCandidates(bot.config.defaultOncall?.workingDir).map(c => c.path));
+    if (!value.skillPaths.every(path => allowed.has(path))) throw new Error('skill_not_allowed');
+  }
+  if (value?.enabled) {
+    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths));
+  }
+  const result = await rmwBotEntry(appId, entry => {
+    if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
+    if (value?.enabled && !bot.config.oncallSelfImprovement?.enabled && entry.defaultOncall?.enabled !== true) throw new Error('oncall_required');
+    if (value?.expansion?.kind === 'follow' && !entry.ownerGroupFollow?.includeRules?.length) throw new Error('expansion_include_required');
+    if (value) entry.oncallSelfImprovement = value;
+    else delete entry.oncallSelfImprovement;
+    return { write: true, result: value };
+  });
+  if (!result.ok) throw new Error('config_save_failed');
+  bot.config.oncallSelfImprovement = value;
+  const runtime = getOncallImprovementRuntime(appId);
+  runtime?.configChanged();
+  return runtime?.check();
+}
