@@ -1,6 +1,7 @@
 import type { EntryAgent } from '../core/entry-agent.js';
 import type { DurablePeerEndpoint, createDurablePeerEndpointRegistry } from '../services/durable-peer-endpoint.js';
 import {
+  forwardTriggerResultQueryToPeer,
   forwardTriggerToPeer,
   type PeerClockLike,
   type PeerTriggerForwardPayload,
@@ -21,7 +22,10 @@ export const DEFAULT_TRIGGER_PEER_MAX_ATTEMPTS = 2;
 export interface TriggerPeerRouterDeps {
   localReplicaId: string;
   secret: string;
-  peerEndpoints: Pick<ReturnType<typeof createDurablePeerEndpointRegistry>, 'resolve' | 'listLive'>;
+  peerEndpoints: Pick<
+    ReturnType<typeof createDurablePeerEndpointRegistry>,
+    'resolve' | 'listLive' | 'publishTriggerSessionOwner' | 'resolveTriggerSessionOwner'
+  >;
   replicaPool: Pick<ReturnType<typeof createDurableReplicaPoolRegistry>, 'listClusterSnapshot' | 'readControl'>;
   terminalRoute?: Pick<ReturnType<typeof createDurableTerminalRouteRegistry>, 'resolveSession'>;
   isShuttingDown: () => boolean;
@@ -43,7 +47,6 @@ export interface TriggerPeerRouterDeps {
 export interface TriggerPeerDispatchInput {
   request: TriggerRequest;
   allowOwnerActor: boolean;
-  alreadyForwardedHop?: boolean;
   logContext?: TriggerDispatchLogContext;
   webhookUser?: { email: string; credentialProof?: string };
   connectorAgent?: EntryAgent;
@@ -57,8 +60,19 @@ export interface TriggerPeerDispatchResult {
   executedReplicaId?: string;
 }
 
+export interface TriggerPeerResultQueryOutcome {
+  status: number;
+  bodyText: string;
+  executedReplicaId?: string;
+}
+
 export interface TriggerPeerRouter {
   dispatch(input: TriggerPeerDispatchInput): Promise<TriggerPeerDispatchResult>;
+  queryTriggerResult(input: {
+    sessionId: string;
+    triggerId?: string;
+    signal?: AbortSignal;
+  }): Promise<TriggerPeerResultQueryOutcome | undefined>;
   isLocalDraining(): Promise<boolean>;
   invalidate(): void;
 }
@@ -170,23 +184,101 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
     forwarded: false,
   });
 
+  const recordForwardedSessionOwner = async (
+    response: TriggerResponse,
+    ownerReplicaId: string,
+    botId: string | undefined,
+  ): Promise<void> => {
+    const sid = response.target?.sessionId?.trim() || response.async?.sessionId?.trim();
+    if (!sid || !botId) return;
+    try {
+      await deps.peerEndpoints.publishTriggerSessionOwner({
+        sessionId: sid,
+        ownerReplicaId,
+        larkAppId: botId,
+      });
+    } catch (error) {
+      deps.onWarn?.(`failed to publish forwarded trigger session owner for ${sid}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
   return {
     invalidate,
     isLocalDraining,
 
-    async dispatch(input: TriggerPeerDispatchInput): Promise<TriggerPeerDispatchResult> {
-      // Hard single-hop guard: never forward a request that already crossed a peer hop.
-      if (input.alreadyForwardedHop) {
-        if (deps.isShuttingDown()) {
-          return {
-            status: 503,
-            body: { ok: false, errorCode: 'replica_draining', error: 'target replica is shutting down' },
-            forwarded: false,
-          };
+    async queryTriggerResult(input: {
+      sessionId: string;
+      triggerId?: string;
+      signal?: AbortSignal;
+    }): Promise<TriggerPeerResultQueryOutcome | undefined> {
+      const sid = input.sessionId.trim();
+      if (!sid) return undefined;
+
+      let ownerPeer: DurablePeerEndpoint | undefined;
+      let botId: string | undefined;
+
+      if (deps.terminalRoute) {
+        try {
+          const route = await deps.terminalRoute.resolveSession(sid, localReplicaId);
+          if (route) {
+            botId = route.larkAppId;
+            ownerPeer = await resolvePeerForTerminalRoute(route);
+          }
+        } catch (error) {
+          deps.onWarn?.(`terminal route lookup failed during trigger-result query for ${sid}: ${error instanceof Error ? error.message : String(error)}`);
         }
-        return executeLocal(input);
       }
 
+      if (!ownerPeer) {
+        try {
+          const triggerOwner = await deps.peerEndpoints.resolveTriggerSessionOwner(sid, localReplicaId);
+          if (triggerOwner) {
+            botId = triggerOwner.larkAppId;
+            ownerPeer = await deps.peerEndpoints.resolve(triggerOwner.ownerReplicaId, localReplicaId);
+          }
+        } catch (error) {
+          deps.onWarn?.(`trigger session owner lookup failed for ${sid}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
+      if (!ownerPeer) return undefined;
+
+      const queried = await forwardTriggerResultQueryToPeer({
+        sourceReplicaId: localReplicaId,
+        target: ownerPeer,
+        secret: deps.secret,
+        sessionId: sid,
+        ...(botId ? { botId } : {}),
+        ...(input.triggerId ? { triggerId: input.triggerId } : {}),
+        ...(deps.forwardTimeoutMs !== undefined ? { timeoutMs: deps.forwardTimeoutMs } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+        clock,
+      });
+      if (queried.kind === 'responded') {
+        return {
+          status: queried.status,
+          bodyText: queried.bodyText,
+          executedReplicaId: queried.executedReplicaId ?? ownerPeer.replicaId,
+        };
+      }
+      if (queried.kind === 'aborted') {
+        return {
+          status: 499,
+          bodyText: JSON.stringify({ ok: false, errorCode: 'peer_forward_failed', error: 'client aborted request' }),
+        };
+      }
+      return {
+        status: queried.kind === 'ambiguous' && queried.timedOut ? 504 : 503,
+        bodyText: JSON.stringify({
+          ok: false,
+          errorCode: queried.kind === 'ambiguous' && queried.timedOut ? 'peer_forward_timeout' : 'peer_forward_failed',
+          error: queried.error,
+        }),
+        executedReplicaId: ownerPeer.replicaId,
+      };
+    },
+
+    async dispatch(input: TriggerPeerDispatchInput): Promise<TriggerPeerDispatchResult> {
       const botId = input.request.target.botId?.trim();
       const sessionId = input.request.target.sessionId?.trim();
 
@@ -213,45 +305,70 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
             } catch (error) {
               deps.onWarn?.(`peer endpoint lookup failed for session owner ${route.ownerInstanceId}: ${error instanceof Error ? error.message : String(error)}`);
             }
-            if (ownerPeer) {
-              const forwarded = await forwardTriggerToPeer({
-                sourceReplicaId: localReplicaId,
-                target: ownerPeer,
-                secret: deps.secret,
-                payload: buildPayload(input),
-                ...(deps.forwardTimeoutMs !== undefined ? { timeoutMs: deps.forwardTimeoutMs } : {}),
-                ...(input.signal ? { signal: input.signal } : {}),
-                clock,
-              });
-              if (forwarded.kind === 'responded') {
-                return {
-                  status: forwarded.status,
-                  body: forwarded.body,
-                  forwarded: true,
-                  executedReplicaId: forwarded.executedReplicaId ?? ownerPeer.replicaId,
-                };
-              }
-              if (forwarded.kind === 'ambiguous') {
-                return {
-                  status: forwarded.timedOut ? 504 : 502,
-                  body: {
-                    ok: false,
-                    errorCode: forwarded.timedOut ? 'peer_forward_timeout' : 'peer_forward_failed',
-                    error: forwarded.error,
-                  },
-                  forwarded: true,
-                  executedReplicaId: ownerPeer.replicaId,
-                };
-              }
-              if (forwarded.kind === 'aborted') {
-                return {
-                  status: 499,
-                  body: { ok: false, errorCode: 'peer_forward_failed', error: 'client aborted request' },
-                  forwarded: true,
-                };
-              }
-              deps.onWarn?.(`session owner peer ${ownerPeer.replicaId} unreachable before dispatch: ${forwarded.error}`);
+            // Live remote owner exists: NEVER fall back to local dormant resume
+            // or select a different replica (that would spawn a competing worker).
+            if (!ownerPeer) {
+              return {
+                status: 503,
+                body: {
+                  ok: false,
+                  errorCode: 'peer_forward_failed',
+                  error: `live session owner replica ${route.ownerInstanceId} has no reachable peer endpoint`,
+                },
+                forwarded: false,
+              };
             }
+            const forwarded = await forwardTriggerToPeer({
+              sourceReplicaId: localReplicaId,
+              target: ownerPeer,
+              secret: deps.secret,
+              payload: buildPayload(input),
+              ...(deps.forwardTimeoutMs !== undefined ? { timeoutMs: deps.forwardTimeoutMs } : {}),
+              ...(input.signal ? { signal: input.signal } : {}),
+              clock,
+            });
+            if (forwarded.kind === 'responded') {
+              const executedId = forwarded.executedReplicaId ?? ownerPeer.replicaId;
+              if (forwarded.status >= 200 && forwarded.status < 300) {
+                await recordForwardedSessionOwner(forwarded.body, executedId, botId ?? route.larkAppId);
+              }
+              return {
+                status: forwarded.status,
+                body: forwarded.body,
+                forwarded: true,
+                executedReplicaId: executedId,
+              };
+            }
+            if (forwarded.kind === 'ambiguous') {
+              return {
+                status: forwarded.timedOut ? 504 : 502,
+                body: {
+                  ok: false,
+                  errorCode: forwarded.timedOut ? 'peer_forward_timeout' : 'peer_forward_failed',
+                  error: forwarded.error,
+                },
+                forwarded: true,
+                executedReplicaId: ownerPeer.replicaId,
+              };
+            }
+            if (forwarded.kind === 'aborted') {
+              return {
+                status: 499,
+                body: { ok: false, errorCode: 'peer_forward_failed', error: 'client aborted request' },
+                forwarded: true,
+              };
+            }
+            deps.onWarn?.(`session owner peer ${ownerPeer.replicaId} unreachable before dispatch: ${forwarded.error}`);
+            return {
+              status: 503,
+              body: {
+                ok: false,
+                errorCode: 'peer_forward_failed',
+                error: `live session owner replica ${ownerPeer.replicaId} is unreachable: ${forwarded.error}`,
+              },
+              forwarded: true,
+              executedReplicaId: ownerPeer.replicaId,
+            };
           }
         }
       }
@@ -343,11 +460,15 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
             }
             continue;
           }
+          const executedId = forwarded.executedReplicaId ?? peer.replicaId;
+          if (forwarded.status >= 200 && forwarded.status < 300) {
+            await recordForwardedSessionOwner(forwarded.body, executedId, botId);
+          }
           return {
             status: forwarded.status,
             body: forwarded.body,
             forwarded: true,
-            executedReplicaId: forwarded.executedReplicaId ?? peer.replicaId,
+            executedReplicaId: executedId,
           };
         }
 

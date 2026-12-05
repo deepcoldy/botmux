@@ -1151,6 +1151,15 @@ const peerTriggerForwardHandler = createPeerTriggerForwardHandler({
   hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
   dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
     dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+  queryLocalTriggerResult: async ({ sessionId, botId, triggerId }) => {
+    const owner = aggregator.ownerOf(sessionId) ?? botId;
+    if (!owner) {
+      return { status: 404, bodyText: JSON.stringify({ ok: false, error: 'unknown_session' }) };
+    }
+    const suffix = triggerId ? `?triggerId=${encodeURIComponent(triggerId)}` : '';
+    const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sessionId)}/trigger-result${suffix}`, { method: 'GET' });
+    return { status: upstream.status, bodyText: await upstream.text() };
+  },
   onWarn: message => logger.warn(`[peer-forward] ${message}`),
 });
 const terminalFrontProxy = createTerminalFrontProxy({
@@ -7730,7 +7739,37 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/trigger-result$/))) {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
-      if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      if (!owner) {
+        if (triggerPeerRouter) {
+          const abortController = new AbortController();
+          const onAborted = () => abortController.abort(new Error('client_aborted'));
+          const onResClose = () => { if (!res.writableEnded) abortController.abort(new Error('client_closed')); };
+          req.on('aborted', onAborted);
+          res.on('close', onResClose);
+          try {
+            const triggerId = url.searchParams.get('triggerId') ?? undefined;
+            const remote = await triggerPeerRouter.queryTriggerResult({
+              sessionId: sid,
+              ...(triggerId ? { triggerId } : {}),
+              signal: abortController.signal,
+            });
+            if (res.writableEnded || res.headersSent || res.destroyed) return;
+            if (remote) {
+              res.writeHead(remote.status, {
+                'content-type': 'application/json',
+                'x-botmux-peer-forwarded': '1',
+                ...(remote.executedReplicaId ? { 'x-botmux-executed-replica': remote.executedReplicaId } : {}),
+              });
+              res.end(remote.bodyText);
+              return;
+            }
+          } finally {
+            req.off('aborted', onAborted);
+            res.off('close', onResClose);
+          }
+        }
+        return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
+      }
       const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/trigger-result${url.search ?? ''}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());

@@ -12,7 +12,6 @@ import {
 import {
   PEER_FORWARD_EXECUTED_REPLICA_HEADER,
   PEER_FORWARD_FORWARDED_HEADER,
-  PEER_FORWARD_HOP_HEADER,
 } from '../services/durable-peer-forward.js';
 import type { TriggerPeerRouter } from './trigger-peer-routing.js';
 import { jsonRes } from './http.js';
@@ -255,11 +254,9 @@ export async function handleDashboardTriggerApi(
   req.on('aborted', onAborted);
   res.on('close', onResClose);
   try {
-    const alreadyForwardedHop = req.headers[PEER_FORWARD_HOP_HEADER] === '1';
     const routed = await deps.peerRouter.dispatch({
       request: body,
       allowOwnerActor,
-      alreadyForwardedHop,
       signal: abortController.signal,
     });
     if (res.writableEnded || res.headersSent || res.destroyed) return;

@@ -55,12 +55,18 @@ However, inbound `POST /api/trigger` requests still execute strictly on whicheve
   botmux.peer.v1\nPOST\n/__peer/trigger\n<source>\n<target>\n<ts>\n<nonce>\n1\n<sha256Hex(rawBody)>
   ```
 - Verification invariants:
+  - Mutual request + response HMAC-SHA256 (`botmux.peer.v1` request + `botmux.peer.res.v1` response in `x-botmux-peer-res-sig` binding request nonce, route, source/target replica, HTTP status, and raw response body hash); unsigned or tampered responses (including forged `503 replica_draining`) are treated as `ambiguous` and NEVER trigger failover
   - Constant-time HMAC comparison (`timingSafeEqual`)
   - `target === localReplicaId` (prevents cross-replica replay)
   - `source !== localReplicaId` (prevents self-forwarding loops)
   - `|now - ts| <= 30_000 ms`
   - Bounded in-memory nonce replay cache (`120_000 ms` TTL, capped at `10_000` entries)
   - Body read once with hard size cap (`512 KiB`)
+  - Public `POST /api/trigger` ignores any client-supplied `x-botmux-peer-forward-hop` header
+  - `BOTMUX_PEER_FORWARD_*` is loaded strictly by Dashboard `.env` (`isDashboardEnvKey`) and stripped from every non-Dashboard process (`REDACTED_CHILD_ENV_KEYS`, `redactChildEnv`, `scrubExternalMemberEnv`, daemon/supervisor/topic-indexer/maintenance/wecom boundaries)
+  - Async `GET /api/sessions/:id/trigger-result` routes cross-replica via mutually signed `POST /__peer/trigger-result`
+  - Default sync `waitForFinalOutput` forward timeout is `135s` (`120s` daemon default + `15s` headroom)
+  - Live remote session owner unreachable/missing fails closed (`503 peer_forward_failed`) rather than resuming a local dormant worker
   - Defense-in-depth re-validation of `allowOwnerActor` and `validateTriggerRequest`
   - Receiver checks local shutdown/drain state before dispatching:
     - If shutting down -> `503 replica_draining`

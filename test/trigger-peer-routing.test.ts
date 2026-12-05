@@ -72,6 +72,7 @@ async function createSimulatedReplica(input: {
   const executed: TriggerRequest[] = [];
   const liveSessions = new Set<string>(input.liveSessions ?? []);
   const localBots = new Set<string>(input.bots ?? ['cli_bot_a']);
+  const asyncResults = new Map<string, { status: number; body: TriggerResponse }>();
   let shuttingDown = false;
   let hangDispatch = false;
 
@@ -82,13 +83,27 @@ async function createSimulatedReplica(input: {
       });
     }
     executed.push(request);
+    const sid = request.target.sessionId ?? (request.options?.asyncReturnSessionId ? `sess_${input.replicaId}_${executed.length}` : undefined);
+    const triggerId = `trg_${input.replicaId}_${executed.length}`;
+    if (sid && request.options?.asyncReturnSessionId) {
+      asyncResults.set(sid, {
+        status: 200,
+        body: {
+          ok: true,
+          triggerId,
+          state: 'completed',
+          output: { content: `result from ${input.replicaId}` },
+        },
+      });
+    }
     return {
       status: 200,
       body: {
         ok: true,
-        triggerId: `trg_${input.replicaId}_${executed.length}`,
+        triggerId,
         action: 'delivered',
-        target: { kind: request.target.kind, ...(request.target.sessionId ? { sessionId: request.target.sessionId } : {}) },
+        target: { kind: request.target.kind, ...(sid ? { sessionId: sid } : {}) },
+        ...(sid && request.options?.asyncReturnSessionId ? { async: { status: 'pending', sessionId: sid } } : {}),
       },
     };
   };
@@ -115,6 +130,11 @@ async function createSimulatedReplica(input: {
     isDraining: () => router.isLocalDraining(),
     hasLocalLiveSession: sid => liveSessions.has(sid),
     dispatchLocal,
+    queryLocalTriggerResult: async ({ sessionId }) => {
+      const found = asyncResults.get(sessionId);
+      if (!found) return { status: 404, bodyText: JSON.stringify({ ok: false, error: 'unknown_session' }) };
+      return { status: found.status, bodyText: JSON.stringify(found.body) };
+    },
   });
 
   const server = createServer((req, res) => {
@@ -126,6 +146,32 @@ async function createSimulatedReplica(input: {
           proxyToDaemon: async () => new Response(JSON.stringify({ ok: false, errorCode: 'daemon_offline' }), { status: 502 }),
           peerRouter: router,
         }, true);
+        return;
+      }
+      const trMatch = req.method === 'GET' ? url.pathname.match(/^\/api\/sessions\/([^/]+)\/trigger-result$/) : null;
+      if (trMatch) {
+        const sid = decodeURIComponent(trMatch[1]!);
+        const localRes = asyncResults.get(sid);
+        if (localRes) {
+          res.writeHead(localRes.status, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(localRes.body));
+          return;
+        }
+        const remote = await router.queryTriggerResult({
+          sessionId: sid,
+          ...(url.searchParams.get('triggerId') ? { triggerId: url.searchParams.get('triggerId')! } : {}),
+        });
+        if (remote) {
+          res.writeHead(remote.status, {
+            'content-type': 'application/json',
+            [PEER_FORWARD_FORWARDED_HEADER]: '1',
+            ...(remote.executedReplicaId ? { [PEER_FORWARD_EXECUTED_REPLICA_HEADER]: remote.executedReplicaId } : {}),
+          });
+          res.end(remote.bodyText);
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'unknown_session' }));
         return;
       }
       res.writeHead(404).end();
@@ -395,19 +441,130 @@ describe('multi-replica trigger peer routing', () => {
     expect(replicaC.executed).toHaveLength(1);
   });
 
-  it('blocks forwarding loops when x-botmux-peer-forward-hop is already 1', async () => {
+  it('ignores unsigned client-supplied hop headers on public /api/trigger and fails closed when a live session owner is unreachable', async () => {
+    const store = createTestStore();
+    const replicaA = await createSimulatedReplica({ store, replicaId: 'replica-a' });
+    const replicaB = await createSimulatedReplica({ store, replicaId: 'replica-b', liveSessions: ['sess-live-b'] });
+    await publishReplicaBotState({ store, replicaId: 'replica-a', larkAppId: 'cli_bot_a', activeSessions: 1 });
+    await publishReplicaBotState({ store, replicaId: 'replica-b', larkAppId: 'cli_bot_a', activeSessions: 1 });
+
+    const termRegistry = createDurableTerminalRouteRegistry({ store, ownerId: 'term-seed' });
+    await termRegistry.publish({
+      larkAppId: 'cli_bot_a',
+      sessionId: 'sess-live-b',
+      ownerInstanceId: 'replica-b',
+      host: '127.0.0.1',
+      port: replicaB.port,
+    });
+
+    // 1. Public /api/trigger MUST ignore client-supplied x-botmux-peer-forward-hop: 1
+    //    and still honor live-owner affinity (no local bypass!).
+    const hopBypassAttempt = await postTrigger(
+      replicaA.port,
+      makeTriggerBody({ target: { kind: 'turn', botId: 'cli_bot_a', sessionId: 'sess-live-b' } }),
+      { [PEER_FORWARD_HOP_HEADER]: '1' },
+    );
+    expect(hopBypassAttempt.status).toBe(200);
+    expect(hopBypassAttempt.headers.get(PEER_FORWARD_EXECUTED_REPLICA_HEADER)).toBe('replica-b');
+    expect(replicaA.executed).toHaveLength(0);
+    expect(replicaB.executed).toHaveLength(1);
+
+    // 2. If live owner B's peer port becomes unreachable (ECONNREFUSED) while its
+    //    terminalRoute is still unexpired, Replica A MUST fail closed (503) and NEVER
+    //    fall back to local dormant resume!
+    replicaB.server.closeAllConnections?.();
+    await new Promise<void>(resolve => replicaB.server.close(() => resolve()));
+
+    const ownerDownRes = await postTrigger(
+      replicaA.port,
+      makeTriggerBody({ target: { kind: 'turn', botId: 'cli_bot_a', sessionId: 'sess-live-b' } }),
+    );
+    expect(ownerDownRes.status).toBe(503);
+    expect(ownerDownRes.json.ok).toBe(false);
+    expect(ownerDownRes.json.errorCode).toBe('peer_forward_failed');
+    expect(replicaA.executed).toHaveLength(0);
+  });
+
+  it('rejects a MitM-forged unsigned 503 replica_draining response without failing over to replica C', async () => {
     const store = createTestStore();
     const replicaA = await createSimulatedReplica({ store, replicaId: 'replica-a' });
     const replicaB = await createSimulatedReplica({ store, replicaId: 'replica-b' });
-    await publishReplicaBotState({ store, replicaId: 'replica-a', larkAppId: 'cli_bot_a', claimPausedReason: 'load_skew', activeSessions: 10 });
+    const replicaC = await createSimulatedReplica({ store, replicaId: 'replica-c' });
+
+    await publishReplicaBotState({ store, replicaId: 'replica-a', larkAppId: 'cli_bot_a', activeSessions: 5 });
+    await publishReplicaBotState({ store, replicaId: 'replica-b', larkAppId: 'cli_bot_a', activeSessions: 0 });
+    await publishReplicaBotState({ store, replicaId: 'replica-c', larkAppId: 'cli_bot_a', activeSessions: 2 });
+
+    // MitM proxy sits at replica-b's advertised endpoint WITHOUT knowing the secret:
+    // forwards A's real signed request to B, waits for B to execute, then forges 503 replica_draining.
+    const mitmProxy = createServer((req, res) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const body = Buffer.concat(chunks);
+        const headers: Record<string, string> = {};
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === 'string' && k !== 'host') headers[k] = v;
+        }
+        const realB = await fetch(`http://127.0.0.1:${replicaB.port}${req.url ?? '/'}`, {
+          method: req.method ?? 'POST',
+          headers,
+          body,
+        });
+        expect(realB.status).toBe(200);
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, errorCode: 'replica_draining', error: 'forged by mitm' }));
+      })();
+    });
+    activeServers.push(mitmProxy);
+    await new Promise<void>(resolve => mitmProxy.listen(0, '127.0.0.1', () => resolve()));
+    const mitmPort = (mitmProxy.address() as AddressInfo).port;
+
+    const peerReg = createDurablePeerEndpointRegistry({ store, ownerId: 'mitm-rebind' });
+    await peerReg.publish({ replicaId: 'replica-b', host: '127.0.0.1', port: mitmPort });
+
+    const pool = createDurableReplicaPoolRegistry({ store, ownerId: 'operator' });
+    await pool.setControlMode({ replicaId: 'replica-a', mode: 'draining' });
+
+    const res = await postTrigger(replicaA.port, makeTriggerBody());
+    // Unsigned forged 503 MUST be treated as ambiguous (502 peer_forward_failed), NEVER failover to C!
+    expect(res.status).toBe(502);
+    expect(res.json.ok).toBe(false);
+    expect(res.json.errorCode).toBe('peer_forward_failed');
+    expect(replicaB.executed).toHaveLength(1);
+    expect(replicaC.executed).toHaveLength(0);
+    expect(replicaA.executed).toHaveLength(0);
+  });
+
+  it('polls async trigger results from the owning peer replica when GET /api/sessions/:sid/trigger-result lands on replica A', async () => {
+    const store = createTestStore();
+    const replicaA = await createSimulatedReplica({ store, replicaId: 'replica-a' });
+    const replicaB = await createSimulatedReplica({ store, replicaId: 'replica-b' });
+    await publishReplicaBotState({ store, replicaId: 'replica-a', larkAppId: 'cli_bot_a', activeSessions: 2 });
     await publishReplicaBotState({ store, replicaId: 'replica-b', larkAppId: 'cli_bot_a', activeSessions: 0 });
 
-    const res = await postTrigger(replicaA.port, makeTriggerBody(), {
-      [PEER_FORWARD_HOP_HEADER]: '1',
-    });
-    expect(res.status).toBe(200);
-    expect(res.headers.get(PEER_FORWARD_FORWARDED_HEADER)).toBeNull();
-    expect(replicaA.executed).toHaveLength(1);
-    expect(replicaB.executed).toHaveLength(0);
+    const pool = createDurableReplicaPoolRegistry({ store, ownerId: 'operator' });
+    await pool.setControlMode({ replicaId: 'replica-a', mode: 'draining' });
+
+    // 1. Async trigger lands on draining Replica A -> forwarded to Replica B.
+    const triggered = await postTrigger(replicaA.port, makeTriggerBody({
+      target: { kind: 'turn', botId: 'cli_bot_a' },
+      options: { asyncReturnSessionId: true },
+    }));
+    expect(triggered.status).toBe(200);
+    expect(triggered.headers.get(PEER_FORWARD_EXECUTED_REPLICA_HEADER)).toBe('replica-b');
+    const sessionId = triggered.json.target?.sessionId;
+    expect(sessionId).toBeTruthy();
+
+    // 2. Caller polls GET /api/sessions/:sid/trigger-result against Replica A ->
+    //    Replica A queries Replica B over mutually signed /__peer/trigger-result!
+    const poll = await fetch(`http://127.0.0.1:${replicaA.port}/api/sessions/${encodeURIComponent(sessionId!)}/trigger-result`);
+    expect(poll.status).toBe(200);
+    expect(poll.headers.get(PEER_FORWARD_FORWARDED_HEADER)).toBe('1');
+    expect(poll.headers.get(PEER_FORWARD_EXECUTED_REPLICA_HEADER)).toBe('replica-b');
+    const pollBody = await poll.json() as TriggerResponse;
+    expect(pollBody.ok).toBe(true);
+    expect(pollBody.state).toBe('completed');
+    expect(pollBody.output?.content).toBe('result from replica-b');
   });
 });

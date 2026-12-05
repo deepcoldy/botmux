@@ -2,13 +2,17 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  computePeerForwardTimeoutMs,
   createPeerNonceCache,
   createPeerTriggerForwardHandler,
   forwardTriggerToPeer,
+  PEER_FORWARD_DEFAULT_SYNC_WAIT_TIMEOUT_MS,
+  PEER_FORWARD_DEFAULT_TIMEOUT_MS,
   PEER_FORWARD_EXECUTED_REPLICA_HEADER,
   PEER_FORWARD_FORWARDED_HEADER,
   PEER_FORWARD_HOP_HEADER,
   PEER_FORWARD_PROTOCOL_VERSION,
+  PEER_FORWARD_RESPONSE_SIG_HEADER,
   PEER_TRIGGER_PATH,
   signPeerForwardRequest,
   type PeerTriggerForwardPayload,
@@ -137,8 +141,15 @@ describe('signed single-hop peer trigger forwarding transport', () => {
       secret: SECRET,
       payload: samplePayload(),
     });
-    expect(disabledRes.kind).toBe('responded');
-    if (disabledRes.kind === 'responded') expect(disabledRes.status).toBe(404);
+    // Disabled receiver cannot sign responses, so client rejects unsigned response as ambiguous;
+    // direct HTTP probe confirms the disabled endpoint answers 404.
+    expect(disabledRes.kind).toBe('ambiguous');
+    const directDisabled = await fetch(`http://127.0.0.1:${disabledServer.port}${PEER_TRIGGER_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(directDisabled.status).toBe(404);
 
     const activeHandler = createPeerTriggerForwardHandler({
       enabled: true,
@@ -229,15 +240,37 @@ describe('signed single-hop peer trigger forwarding transport', () => {
     const selfForward = await sendSigned({ source: 'replica-b', target: 'replica-b' });
     expect(selfForward.status).toBe(400);
 
-    // Valid call succeeds once, then exact replay is blocked with 401.
+    // Valid call succeeds once (with signed response header), then exact replay is blocked with 401.
     const first = await sendSigned({ nonce: 'nonce_once_12345' });
     expect(first.status).toBe(200);
     expect(first.headers.get(PEER_FORWARD_EXECUTED_REPLICA_HEADER)).toBe('replica-b');
     expect(first.headers.get(PEER_FORWARD_FORWARDED_HEADER)).toBe('1');
+    expect(first.headers.get(PEER_FORWARD_RESPONSE_SIG_HEADER)).toBeTruthy();
     const replay = await sendSigned({ nonce: 'nonce_once_12345' });
     expect(replay.status).toBe(401);
 
     expect(dispatchedCount).toBe(1);
+  });
+
+  it('preserves 120s daemon waitForFinalOutput default with headroom and rejects unsigned forged 503 responses', async () => {
+    expect(computePeerForwardTimeoutMs(sampleTriggerRequest())).toBe(PEER_FORWARD_DEFAULT_TIMEOUT_MS);
+    expect(computePeerForwardTimeoutMs(sampleTriggerRequest({ options: { waitForFinalOutput: true } })))
+      .toBe(PEER_FORWARD_DEFAULT_SYNC_WAIT_TIMEOUT_MS);
+    expect(computePeerForwardTimeoutMs(sampleTriggerRequest({ options: { waitForFinalOutput: true, timeoutMs: 120_000 } })))
+      .toBe(135_000);
+
+    // Rogue server returning an unsigned 503 replica_draining MUST be classified as ambiguous (never failover).
+    const rogue = await startServer((_req, res) => {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, errorCode: 'replica_draining', error: 'forged' }));
+    });
+    const forgedRes = await forwardTriggerToPeer({
+      sourceReplicaId: 'replica-a',
+      target: { replicaId: 'replica-b', host: '127.0.0.1', port: rogue.port },
+      secret: SECRET,
+      payload: samplePayload(),
+    });
+    expect(forgedRes.kind).toBe('ambiguous');
   });
 
   it('enforces drain policy: rejects new triggers while draining, allows existing live local sessions, rejects all on shutdown', async () => {

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,7 +11,15 @@ import {
   resolvePeerForwardEnvConfig,
   startDurablePeerEndpointHeartbeat,
 } from '../src/services/durable-peer-endpoint.js';
+import type { DurableCoordinationStore } from '../src/services/durable-coordination.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import {
+  REDACTED_CHILD_ENV_KEYS,
+  redactChildEnv,
+  scrubExternalMemberEnv,
+  stripPeerForwardEnv,
+} from '../src/utils/child-env.js';
+import { loadDashboardEnvFile } from '../src/utils/dashboard-env.js';
 
 const tempDirs: string[] = [];
 
@@ -218,5 +226,115 @@ describe('durable peer endpoint registry and heartbeat', () => {
     } finally {
       store.close();
     }
+  });
+
+  it('prevents a delayed in-flight heartbeat publish from clobbering the graceful-shutdown offline tombstone', async () => {
+    const baseStore = createTestStore();
+    try {
+      let acquireCalls = 0;
+      let releaseFirstAcquire: (() => void) | undefined;
+      const delayedStore: DurableCoordinationStore = {
+        ...baseStore,
+        acquireSessionLease: async input => {
+          acquireCalls += 1;
+          if (acquireCalls === 1) {
+            await new Promise<void>(resolve => { releaseFirstAcquire = resolve; });
+          }
+          return baseStore.acquireSessionLease(input);
+        },
+        renewSessionLease: input => baseStore.renewSessionLease(input),
+        releaseSessionLease: lease => baseStore.releaseSessionLease(lease),
+        readSession: key => baseStore.readSession(key),
+        listSessions: input => baseStore.listSessions(input),
+        writeSession: input => baseStore.writeSession(input),
+        readAuxiliaryState: key => baseStore.readAuxiliaryState(key),
+        listAuxiliaryStates: input => baseStore.listAuxiliaryStates(input),
+        writeAuxiliaryState: input => baseStore.writeAuxiliaryState(input),
+        enqueueInbox: ev => baseStore.enqueueInbox(ev),
+        claimNextInbox: input => baseStore.claimNextInbox(input),
+        renewInboxClaim: input => baseStore.renewInboxClaim(input),
+        completeInboxClaim: claim => baseStore.completeInboxClaim(claim),
+        retryInboxClaim: input => baseStore.retryInboxClaim(input),
+        enqueueOutbox: input => baseStore.enqueueOutbox(input),
+        reserveOutbox: input => baseStore.reserveOutbox(input),
+        beginOutboxAttempt: input => baseStore.beginOutboxAttempt(input),
+        completeOutboxAttempt: input => baseStore.completeOutboxAttempt(input),
+        retryOutboxAttempt: input => baseStore.retryOutboxAttempt(input),
+        markOutboxAmbiguous: input => baseStore.markOutboxAmbiguous(input),
+        reserveAmbiguousOutbox: input => baseStore.reserveAmbiguousOutbox(input),
+        requeueAmbiguousOutbox: input => baseStore.requeueAmbiguousOutbox(input),
+        abandonAmbiguousOutbox: input => baseStore.abandonAmbiguousOutbox(input),
+        enqueueControlOperation: input => baseStore.enqueueControlOperation(input),
+        beginControlOperationAttempt: input => baseStore.beginControlOperationAttempt(input),
+        completeControlOperationAttempt: input => baseStore.completeControlOperationAttempt(input),
+        retryControlOperationAttempt: input => baseStore.retryControlOperationAttempt(input),
+        markControlOperationAmbiguous: input => baseStore.markControlOperationAmbiguous(input),
+        reconcileControlOperation: input => baseStore.reconcileControlOperation(input),
+        close: () => baseStore.close(),
+      };
+
+      const heartbeat = startDurablePeerEndpointHeartbeat({
+        store: delayedStore,
+        ownerId: 'hb-race',
+        replicaId: 'replica-race',
+        host: '127.0.0.1',
+        port: 18112,
+        heartbeatMs: 5_000,
+        ttlMs: 20_000,
+      });
+
+      // Stop finishes and writes the offline tombstone while the initial publish is still blocked in acquireSessionLease.
+      await heartbeat.stop(100);
+      releaseFirstAcquire?.();
+      await new Promise(resolve => setTimeout(resolve, 30));
+
+      const raw = await baseStore.readAuxiliaryState(durablePeerEndpointKey('replica-race'));
+      expect(raw).toBeDefined();
+      const parsed = parseDurablePeerEndpoint(raw!.value, { replicaId: 'replica-race' });
+      expect(parsed.status).toBe('offline');
+    } finally {
+      baseStore.close();
+    }
+  });
+
+  it('loads BOTMUX_PEER_FORWARD_* in Dashboard .env loader while redacting it from every child-process boundary', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-peer-env-'));
+    tempDirs.push(dir);
+    const envPath = join(dir, '.env');
+    writeFileSync(envPath, [
+      'BOTMUX_PEER_FORWARD_SECRET=super-secret-cluster-key-12345678',
+      'BOTMUX_PEER_FORWARD_HOST=127.0.0.1',
+      'BOTMUX_PEER_FORWARD_PORT=18999',
+      'UNRELATED_THIRD_PARTY_SECRET=should-not-load',
+    ].join('\n'));
+
+    const dashboardEnv: NodeJS.ProcessEnv = {};
+    loadDashboardEnvFile(envPath, dashboardEnv);
+    expect(dashboardEnv.BOTMUX_PEER_FORWARD_SECRET).toBe('super-secret-cluster-key-12345678');
+    expect(dashboardEnv.BOTMUX_PEER_FORWARD_HOST).toBe('127.0.0.1');
+    expect(dashboardEnv.BOTMUX_PEER_FORWARD_PORT).toBe('18999');
+    expect(dashboardEnv.UNRELATED_THIRD_PARTY_SECRET).toBeUndefined();
+
+    // Child processes, tmux wrappers, and external members MUST never see BOTMUX_PEER_FORWARD_*.
+    expect(REDACTED_CHILD_ENV_KEYS).toContain('BOTMUX_PEER_FORWARD_SECRET');
+
+    const childEnv = redactChildEnv({
+      ...dashboardEnv,
+      BOTMUX_PEER_FORWARD_FUTURE_KNOB: 'future-secret',
+      PATH: '/usr/bin',
+    });
+    expect(childEnv.BOTMUX_PEER_FORWARD_SECRET).toBeUndefined();
+    expect(childEnv.BOTMUX_PEER_FORWARD_HOST).toBeUndefined();
+    expect(childEnv.BOTMUX_PEER_FORWARD_PORT).toBeUndefined();
+    expect(childEnv.BOTMUX_PEER_FORWARD_FUTURE_KNOB).toBeUndefined();
+
+    const extEnv: NodeJS.ProcessEnv = { ...dashboardEnv, BOTMUX_PEER_FORWARD_EXTRA: 'x' };
+    scrubExternalMemberEnv(extEnv);
+    expect(extEnv.BOTMUX_PEER_FORWARD_SECRET).toBeUndefined();
+    expect(extEnv.BOTMUX_PEER_FORWARD_EXTRA).toBeUndefined();
+
+    const stripped: NodeJS.ProcessEnv = { ...dashboardEnv };
+    stripPeerForwardEnv(stripped);
+    expect(stripped.BOTMUX_PEER_FORWARD_SECRET).toBeUndefined();
   });
 });

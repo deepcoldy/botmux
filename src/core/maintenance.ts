@@ -47,7 +47,7 @@ import {
   type GlobalInstallPlan,
 } from '../utils/global-install.js';
 import { withFileLockSync } from '../utils/file-lock.js';
-import { scrubWorkflowWorkerEnv, stripDashboardH5Env } from '../utils/child-env.js';
+import { scrubWorkflowWorkerEnv, stripDashboardH5Env, stripPeerForwardEnv } from '../utils/child-env.js';
 import { isStandaloneBinary } from './self-spawn.js';
 import {
   currentUpdateStrategy,
@@ -359,6 +359,7 @@ export function detachedRestartEnv(
   // the family from .env itself. This is credential hygiene, separate from the
   // non-secret lifecycle snapshot retained below.
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   // Resolve the persisted lifecycle snapshot before the cross-version handoff.
   // Old receivers only understand ordinary env keys. New receivers authenticate
   // this same allowlisted snapshot by successfully binding the restart lease.

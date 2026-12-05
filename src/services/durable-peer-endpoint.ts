@@ -13,6 +13,8 @@ import { durableTerminalRoutePort } from './durable-terminal-route.js';
 
 export const DURABLE_PEER_ENDPOINT_VERSION = 1 as const;
 export const DURABLE_PEER_ENDPOINT_PREFIX = 'auxiliary::replica-pool::peer::' as const;
+export const DURABLE_TRIGGER_SESSION_OWNER_PREFIX = 'auxiliary::replica-pool::trigger-session::' as const;
+export const DURABLE_TRIGGER_SESSION_OWNER_TTL_MS = 30 * 60_000;
 export const DURABLE_PEER_ENDPOINT_LIST_PAGE_LIMIT = 256;
 export const DURABLE_PEER_ENDPOINT_LIST_MAX_PAGES = 32;
 export const PEER_FORWARD_SECRET_MIN_LENGTH = 16;
@@ -215,7 +217,67 @@ export function liveDurablePeerEndpoint(
 
 export type PublishPeerEndpointResult =
   | { kind: 'published'; endpoint: DurablePeerEndpoint; record: DurableAuxiliaryStateRecord }
+  | { kind: 'aborted' }
   | { kind: 'occupied' | 'conflict' | 'stale_lease' | 'fenced' };
+
+export interface DurableTriggerSessionOwner {
+  version: typeof DURABLE_PEER_ENDPOINT_VERSION;
+  type: 'botmux.replica-pool.trigger-session';
+  sessionId: string;
+  ownerReplicaId: string;
+  larkAppId: string;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+function boundedSessionSegment(value: unknown, name: string): string {
+  if (typeof value !== 'string') throw new Error(`${name} must be text`);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 256 || /[\r\n\0]/.test(trimmed) || trimmed.includes('::')) {
+    throw new Error(`${name} must be bounded non-empty text`);
+  }
+  return trimmed;
+}
+
+export function durableTriggerSessionOwnerKey(sessionId: string): string {
+  return `${DURABLE_TRIGGER_SESSION_OWNER_PREFIX}${boundedSessionSegment(sessionId, 'sessionId')}`;
+}
+
+export function parseDurableTriggerSessionOwner(
+  value: unknown,
+  expectedSessionId?: string,
+): DurableTriggerSessionOwner {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('trigger session owner must be an object');
+  }
+  const raw = value as Record<string, unknown>;
+  if (raw.version !== DURABLE_PEER_ENDPOINT_VERSION || raw.type !== 'botmux.replica-pool.trigger-session') {
+    throw new Error('trigger session owner has incompatible envelope');
+  }
+  const sessionId = boundedSessionSegment(raw.sessionId, 'sessionId');
+  if (expectedSessionId && sessionId !== boundedSessionSegment(expectedSessionId, 'sessionId')) {
+    throw new Error('trigger session owner sessionId mismatch');
+  }
+  const ownerReplicaId = normalizeReplicaId(raw.ownerReplicaId);
+  const larkAppId = boundedSessionSegment(raw.larkAppId, 'larkAppId');
+  const updatedAt = Number(raw.updatedAt);
+  const expiresAt = Number(raw.expiresAt);
+  if (!Number.isSafeInteger(updatedAt) || updatedAt < 0) {
+    throw new Error('trigger session owner updatedAt is invalid');
+  }
+  if (!Number.isSafeInteger(expiresAt) || expiresAt < updatedAt) {
+    throw new Error('trigger session owner expiresAt is invalid');
+  }
+  return {
+    version: DURABLE_PEER_ENDPOINT_VERSION,
+    type: 'botmux.replica-pool.trigger-session',
+    sessionId,
+    ownerReplicaId,
+    larkAppId,
+    updatedAt,
+    expiresAt,
+  };
+}
 
 async function listPeerPrefix(
   store: DurableCoordinationStore,
@@ -252,7 +314,11 @@ export function createDurablePeerEndpointRegistry(input: {
   }
   const leaseDurationMs = Math.min(input.leaseDurationMs ?? 15_000, ttlMs);
 
-  async function writeEndpoint(endpoint: DurablePeerEndpoint): Promise<PublishPeerEndpointResult> {
+  async function writeEndpoint(
+    endpoint: DurablePeerEndpoint,
+    shouldAbort?: () => boolean,
+  ): Promise<PublishPeerEndpointResult> {
+    if (shouldAbort?.()) return { kind: 'aborted' };
     const key = durablePeerEndpointKey(endpoint.replicaId);
     const acquired = await input.store.acquireSessionLease({
       sessionKey: key,
@@ -261,7 +327,9 @@ export function createDurablePeerEndpointRegistry(input: {
     });
     if (acquired.kind !== 'acquired') return { kind: 'occupied' };
     try {
+      if (shouldAbort?.()) return { kind: 'aborted' };
       const current = await input.store.readAuxiliaryState(key);
+      if (shouldAbort?.()) return { kind: 'aborted' };
       const written = await input.store.writeAuxiliaryState({
         lease: acquired.lease,
         expectedRevision: current?.revision ?? null,
@@ -276,11 +344,15 @@ export function createDurablePeerEndpointRegistry(input: {
   }
 
   return {
-    async publish(endpointInput: {
-      replicaId: string;
-      host: string;
-      port: number;
-    }): Promise<PublishPeerEndpointResult> {
+    async publish(
+      endpointInput: {
+        replicaId: string;
+        host: string;
+        port: number;
+      },
+      options?: { shouldAbort?: () => boolean },
+    ): Promise<PublishPeerEndpointResult> {
+      if (options?.shouldAbort?.()) return { kind: 'aborted' };
       const ts = now();
       const endpoint = parseDurablePeerEndpoint({
         version: DURABLE_PEER_ENDPOINT_VERSION,
@@ -292,7 +364,7 @@ export function createDurablePeerEndpointRegistry(input: {
         heartbeatAt: ts,
         expiresAt: ts + ttlMs,
       });
-      return writeEndpoint(endpoint);
+      return writeEndpoint(endpoint, options?.shouldAbort);
     },
 
     async retire(endpointInput: {
@@ -312,6 +384,66 @@ export function createDurablePeerEndpointRegistry(input: {
         expiresAt: ts,
       });
       return writeEndpoint(endpoint);
+    },
+
+    async publishTriggerSessionOwner(ownerInput: {
+      sessionId: string;
+      ownerReplicaId: string;
+      larkAppId: string;
+      ttlMs?: number;
+    }): Promise<boolean> {
+      const ts = now();
+      const sessionTtl = ownerInput.ttlMs ?? DURABLE_TRIGGER_SESSION_OWNER_TTL_MS;
+      const record = parseDurableTriggerSessionOwner({
+        version: DURABLE_PEER_ENDPOINT_VERSION,
+        type: 'botmux.replica-pool.trigger-session',
+        sessionId: ownerInput.sessionId,
+        ownerReplicaId: ownerInput.ownerReplicaId,
+        larkAppId: ownerInput.larkAppId,
+        updatedAt: ts,
+        expiresAt: ts + sessionTtl,
+      });
+      const key = durableTriggerSessionOwnerKey(record.sessionId);
+      const acquired = await input.store.acquireSessionLease({
+        sessionKey: key,
+        ownerId,
+        leaseDurationMs,
+      });
+      if (acquired.kind !== 'acquired') return false;
+      try {
+        const current = await input.store.readAuxiliaryState(key);
+        const written = await input.store.writeAuxiliaryState({
+          lease: acquired.lease,
+          expectedRevision: current?.revision ?? null,
+          value: record as unknown as DurableJson,
+        });
+        return written.kind === 'written';
+      } finally {
+        await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+      }
+    },
+
+    async resolveTriggerSessionOwner(
+      sessionId: string,
+      localReplicaId?: string,
+    ): Promise<DurableTriggerSessionOwner | undefined> {
+      let key: string;
+      try {
+        key = durableTriggerSessionOwnerKey(sessionId);
+      } catch {
+        return undefined;
+      }
+      const record = await input.store.readAuxiliaryState(key);
+      if (!record || record.stateKey !== key) return undefined;
+      let parsed: DurableTriggerSessionOwner;
+      try {
+        parsed = parseDurableTriggerSessionOwner(record.value, sessionId);
+      } catch {
+        return undefined;
+      }
+      if (parsed.expiresAt <= now()) return undefined;
+      if (localReplicaId && parsed.ownerReplicaId === localReplicaId) return undefined;
+      return parsed;
     },
 
     async resolve(
@@ -398,13 +530,16 @@ export function startDurablePeerEndpointHeartbeat(input: {
   });
 
   let stopped = false;
+  let generation = 0;
   let inFlight: Promise<void> | undefined;
 
   const publishOnce = async (): Promise<void> => {
     if (stopped) return;
+    const myGen = generation;
+    const shouldAbort = () => stopped || generation !== myGen;
     try {
-      const result = await registry.publish({ replicaId, host, port });
-      if (result.kind !== 'published' && result.kind !== 'occupied') {
+      const result = await registry.publish({ replicaId, host, port }, { shouldAbort });
+      if (result.kind !== 'published' && result.kind !== 'occupied' && result.kind !== 'aborted') {
         input.onWarn?.(`peer endpoint publish for ${replicaId} returned ${result.kind}`);
       }
     } catch (error) {
@@ -433,6 +568,7 @@ export function startDurablePeerEndpointHeartbeat(input: {
     async stop(timeoutMs = 1_500): Promise<void> {
       if (stopped) return;
       stopped = true;
+      generation += 1;
       clearInterval(timer);
 
       const boundedWait = <T>(work: Promise<T>, budgetMs: number): Promise<T | undefined> => {
@@ -456,7 +592,7 @@ export function startDurablePeerEndpointHeartbeat(input: {
       const remaining = Math.max(0, timeoutMs - (Date.now() - startMs));
       await boundedWait(
         registry.retire({ replicaId, host, port }).then(result => {
-          if (result.kind !== 'published' && result.kind !== 'occupied') {
+          if (result.kind !== 'published' && result.kind !== 'occupied' && result.kind !== 'aborted') {
             input.onWarn?.(`peer endpoint retire for ${replicaId} returned ${result.kind}`);
           }
         }).catch(error => {
