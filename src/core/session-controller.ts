@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DaemonSession } from './types.js';
+import type { WorkerToDaemon } from '../types.js';
 import { config } from '../config.js';
 import { sessionContractStore, type SessionContractStore } from '../services/session-contract-store.js';
 import {
@@ -19,7 +20,7 @@ import { isOutputJournalAppId } from '../services/universal-output-handoff.js';
 import { commitPrimarySessionContract, sessionContractPrimary } from './session-contract-primary.js';
 import { survivingConfiguredCodexLeaf } from './codex-launcher-runtime-recovery.js';
 import { isCodexFamilyCliId } from '../adapters/cli/types.js';
-import { isStructuredNoticeProtocolMessage } from '../services/structured-notice-protocol.js';
+import { isWorkerScopedNoticeProtocolMessage as isStructuredNoticeProtocolMessage } from '../services/structured-notice-protocol.js';
 
 export type SessionContractBootstrap = import('../services/session-contract.js').SessionContractBootstrap;
 export interface WorkerContractContext extends SessionEventContext { bindingId?: string }
@@ -42,7 +43,7 @@ export class SessionController {
   private readonly deferredRuntimeAssignments = new Map<string, () => void>();
   private readonly continuationFailureEffects = new Map<string, Promise<void>>();
   private readonly appliedContinuationFailureEffects = new Set<string>();
-  constructor(readonly ds: DaemonSession, store?: SessionContractStore) {
+  constructor(readonly ds: DaemonSession, store?: SessionContractStore, opts?: { admitContinuedPromptReady?: boolean }) {
     this.ref = { appId: ds.larkAppId, sessionId: ds.session.sessionId };
     this.store = store ?? sessionContractStore(config.session.dataDir, ds.larkAppId);
     if (ds.session.sessionRuntimeContract && sessionContractPrimary(ds.larkAppId)) {
@@ -50,7 +51,7 @@ export class SessionController {
       this.primaryRevision = ds.session.sessionRuntimeContract.session.revision;
     }
     this.store.ensure(this.ref, { closed: ds.session.status === 'closed', suspended: ds.session.suspendedColdResume, readinessSequence: ds.cliReadyGeneration });
-    this.gateway = new SessionEventGateway(this.store, this.ref);
+    this.gateway = new SessionEventGateway(this.store, this.ref, opts?.admitContinuedPromptReady);
     for (const key of ['workerReady', 'cliReady', 'cliReadyGeneration'] as const) {
       Object.defineProperty(ds, key, { enumerable: true, configurable: true, get: () => contractReadiness(this.store.read(this.ref)!, this.store.runtime(this.ref))[key], set: () => {} });
     }
@@ -147,6 +148,10 @@ export class SessionController {
       return runtime;
     });
     this.refresh(); return value;
+  }
+  /** Both hosts pass the admitted IPC event intact, with the worker from its channel. */
+  bindReportedRuntime(event: Extract<WorkerToDaemon, { type: 'runtime_binding' }>, worker: WorkerRef): RuntimeContract {
+    return this.bindRuntime(event.bindingId, worker, event.identity, event.operationId, event.continuesBindingId);
   }
   bindRuntime(bindingId: string, worker: WorkerRef, identity: RuntimeIdentity, operationId?: string, continuesBindingId?: string): RuntimeContract {
     if (this.abortedBindings.has(bindingId)) throw new Error('runtime_reservation_abandoned');

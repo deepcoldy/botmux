@@ -105,7 +105,7 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `model` | Model passed to the CLI at launch (e.g. `claude --model opus`); empty means the CLI's own default. Several bots on the same CLI can run different models. It is read every time a session starts or resumes, so after a change, existing sessions without a per-group model pick up the new model on their next resume |
 | `customModels` | Up to 50 extra model IDs for the Feishu pickers in `/models`, `/models default`, `/botconfig`, and the reply-card model menu. For example, `["gateway/model-v2:1"]`. IDs are case-sensitive, start with an ASCII letter or digit, support `.`, `_`, `:`, `/`, and `-`, and are limited to 64 characters. List models your CLI or gateway accepts |
 | `customModelsOnly` | Set to `true` to offer only `customModels` in these Feishu pickers for the bot's configured runtime. An empty list offers no named models. The default is to add `customModels` to the runtime catalog. Your CLI or gateway still validates which models it can run |
-| `reasoningEffort` | Default reasoning effort for new sessions: `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. Supported CLIs: Claude Code, Codex, Codex App, TraeX, Grok, Kimi, ZCode, Doubao, `remote-runner`. Checked against the CLI and model; unsupported combinations are ignored. For example, Kimi only applies with model `kimi-code/k3` or `kimi-code/k3-256k`, and only has `low` / `high` / `max`; Claude's Haiku models take no reasoning effort |
+| `reasoningEffort` | Default reasoning effort for new sessions: `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. Supported CLIs: Claude Code, Codex, Codex App, TraeX, Grok, Kimi, ZCode, Doubao, CodeBuddy Code, `remote-runner`. Checked against the CLI and model; unsupported combinations are ignored. For example, Kimi only applies with model `kimi-code/k3` or `kimi-code/k3-256k`, and only has `low` / `high` / `max`; Claude's Haiku models take no reasoning effort |
 | `groupDefaultModels` | Per-group default model for new topics; Codex and Claude Code for now. See [Per-group default model](#group-default-models) below |
 | `serviceTier` | Codex only: speed tier for new sessions, `default` / `priority` / `ultrafast`. Empty keeps Codex's own setting |
 | `codexProfile` | Codex only: Codex config profile name; the Dashboard can scan and list them |
@@ -120,6 +120,7 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `providerRecovery` | Claude Code only: continue automatically after a transient model-service failure, e.g. `{"enabled":true,"maxWaitMinutes":30}`. Fields you leave out follow the global setting; off by default. See [Global settings: auto-continue after provider failures](/global-settings#provider-recovery) |
 | `skillInjection` | How botmux's built-in skills reach the CLI: `prompt` (per session), `global` (installed into the CLI's global skills dir), or `off`. If unset, it follows the global setting, which defaults to `prompt`. See [Skills](/en/skill-cli) |
 | `customPassthroughCommands` | Extra slash commands passed through to the CLI, e.g. `["/export"]`. Entries that would clash with botmux's own commands are dropped. `/list-slash-command` shows the full list. See [Slash commands](/en/slash-commands) |
+| `disabledPassthroughCommands` | Per-bot list of passthrough slash commands to disable, e.g. `["/usage", "/diff"]`. Matching commands are blocked in Lark with a notice instead of reaching the CLI; overrides `customPassthroughCommands` on conflict (deny-wins); daemon commands cannot be disabled. See [Slash commands](/en/slash-commands) |
 | `bareRenamePassthrough` | Off by default. When `true`, a `/rename` without a title goes to the CLI as is, and the CLI names the session from the conversation (Claude Code only for now, adopted sessions included). See [Slash commands](/en/slash-commands#rename-cli) |
 | `startupCommands` | Commands sent to the CLI after it starts and before the first message, e.g. `["/effort ultracode"]`. Re-sent on every fresh start and resume |
 | `quotaFallbackChain` | When CLI quota runs out, the same bot moves the session to the next CLI / model and continues. Off by default. See [Quota CLI / model switch](#quota-fallback-chain) below |
@@ -549,9 +550,17 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 |------|------|
 | `replyCardMode` | `legacy` (default): progress and answer are sent separately; `unified`: a turn's progress, tool calls and final answer all update one card. Works for non-sandboxed Claude Code / Codex / Grok / TraeX / Pi / Kimi sessions, from the next turn |
 | `replyCardShowTools` | `unified` only: `false` hides tool calls on the card; thinking summaries and progress still show |
+| `settledReplyCardProcess` | `unified` only: what to do with the "📋 Activity" panel of a normally finished turn after a delay. `keep` (default) leaves it; `strip` re-renders the card without the panel, keeping the answer and footer; `recall` withdraws the whole card (Lark leaves a grey "message recalled" notice) **only when** the answer already went out as its own message (for example `botmux send --response-kind final`) or the turn deliberately sent nothing (`BOTMUX_NOTHING_TO_SEND`, so the card has no answer); otherwise it falls back to `strip`. Failed, stopped, waiting-for-input cards, cards with an unanswered question and cards in oncall groups are never touched; running cards are unaffected. Also settable with `/botconfig set settledReplyCardProcess strip` |
+| `settledReplyCardProcessDelayMs` | How long to wait (cards that `recall` withdraws entirely use `settledReplyCardRecallDelayMs` below), counted from the end of the turn, before the option above applies. Milliseconds, default `600000` (10 minutes), range 0 to 7 days. Very short delays (a few seconds) risk racing a late next-step hint or answer against a card that is already gone; keep it at minutes. After a daemon restart, unprocessed cards that are not yet due are scheduled for their remaining time and cards overdue by at most 24 hours are processed right away; cards overdue for longer stay as they are |
+| `settledReplyCardRecallDelayMs` | Separate delay for cards that `recall` withdraws entirely (the turn deliberately sent nothing, or the answer went out as its own message). Milliseconds, default `10000` (10 seconds), same range as above. These cards are the most confusing ones to leave in a thread, hence the much shorter default; if an answer has landed on the card by the time it fires, the card is not stripped early but handled with the delay above. Recall uses Lark's public recall-message API, which leaves a "message recalled" notice in the chat |
 | `disableStreamingCard` | `true` stops sending the live terminal status card. The web terminal still runs and final answers are still sent |
 | `hiddenStreamingCardButtons` | Hide buttons on the live card: `output`, `terminal`, `writeLink`, `compact`, `stop`, `close`. E.g. `["terminal", "writeLink", "close"]`. Also `/botconfig set hiddenStreamingCardButtons terminal,close` |
+| `streamingCardCommandButtons` | Claude Code sessions only: up to 4 extra live-card buttons, each typing one fixed slash command into the session, e.g. `[{"label": "📊 Context", "command": "/context"}]`. `label` is at most 24 characters; `command` must be a single-line slash command. A click while the session is busy is queued and sent once it is free; it is not sent (and the session says so) if the session switches conversation, the buttons change, or the clicker loses operate permission in the meantime. Unset by default: the card is unchanged. See [Live streaming card](/en/cards#command-buttons) |
+| `claudeEffortApplyNow` | Claude Code only: after an effort pick on the live card, an idle session reloads in place (`--resume`, conversation kept) so the new effort applies right away. Off by default: the pick is saved for this session and applies at its next launch |
+| `claudeAdvisorButton` | Claude Code only: a **🧠 Advisor** button on the live card that types `/advisor <claudeAdvisorButtonModel>` into the session; once Claude Code reports the advisor set, the card says Advisor is on. Off by default. See [Live streaming card](/en/cards#advisor-button) |
+| `claudeAdvisorButtonModel` | Model the Advisor button passes to `/advisor`, such as `fable`, `opus`, `sonnet` or a full model id. Default `opus` |
 | `pinStreamingCard` | `true` pins the current live status card; off by default. A failed pin doesn't affect anything else. Turn it off for one group with `/card pin off` |
+| `streamingCardAutoTitle` | Prefer the manual session title or the CLI's native AI-summarized title (Antigravity, Claude Code / Aiden / Seed / Relay [Genius is currently excluded], and Codex) in the live card header and follow updates as the CLI refreshes its summary; off by default. Until a title is available the header falls back to the current-turn user input; reading local metadata adds no model calls. Codex adopt/external historical sessions without a replayable native-title event keep the fallback instead of backfilling an existing title. Configurable in Dashboard card behavior, via `/botconfig set streamingCardAutoTitle on`, or `botmux setup add/edit --streaming-card-auto-title true` |
 | `cotEnabled` | On by default: show the model's thinking and tool calls live as a native Feishu "thinking" message. Turn off for one group with `/cot off` |
 | `usageDisplay` | Where Context / Token usage shows: `streaming` (default, live card body), `footer` (answer card footer), `off`. Display only; usage accounting is unaffected. Legacy `showUsageInCardFooter: false` means `off` |
 | `showUsageQuota` | Whether to show `5h` / `7d` rolling account quota in the card usage line; on by default. Set `false` to hide `5h` / `7d` while keeping context usage, token stats, custom extensions, and model info. Display only |
@@ -563,6 +572,7 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 | `goalStatusCard` | `true` makes Codex / TRAE sessions post one goal status card when a native goal is set, updated in place with the status and the CLI-counted elapsed time. Off by default. Silent, private-reply, document and meeting sessions never show it |
 | `privateCard` | `true` makes `/card` send a private card visible only to admins; regular groups only, and it doesn't refresh live |
 | `silentTurnReactions` | `true` stops adding the GoGoGo / ✅ reactions in sessions with the live card turned off |
+| `suppressResumeSuccessNotice` | Set to `true` to skip the standard Feishu success message when you resume a session. Card updates, recovery progress, errors, and warnings about missing history still appear. Defaults to `false`. |
 | `receivedReactionEmoji` / `doneReactionEmoji` | Replace the "received" / "done" reactions (Feishu emoji_type); defaults `GoGoGo` / `DONE`. Setting both to the same value avoids an early ✅ when a CLI is judged idle too soon |
 | `feedback` | Collect "usable / progress / wrong" feedback on final answer cards; off by default. See [Final answer feedback](#feedback) below |
 
@@ -728,6 +738,55 @@ What happens:
 
 Technical details: [`docs/zero-prompt-injection.md`](https://github.com/deepcoldy/botmux/blob/master/docs/zero-prompt-injection.md).
 
+## Session attribution tag card (`sessionTag`) {#session-tag}
+
+Off by default. Only an explicit `"enabled": true` runs `optionsCommand` and posts an attribution card when a new session first starts its CLI. Resume, daemon-restart restore and adopt never fetch options again. Dashboard → Bot Config → Message Cards → Session attribution tag card edits the switch, commands and timeout. Group `/config` cannot change these executable paths or the switch.
+
+```json
+"sessionTag": {
+  "enabled": true,
+  "optionsCommand": "python3 /opt/session_tag.py options",
+  "submitCommand": "python3 /opt/session_tag.py submit",
+  "timeoutMs": 5000,
+  "relatedTopicsHint": true
+}
+```
+
+Both commands follow the [Hooks](/en/hooks) contract: no shell, a minimal environment without app secrets, JSON on stdin, and process-group termination on timeout. `timeoutMs` defaults to 5000 and is capped at 60000. Command drafts are preserved while disabled; enabling requires both commands.
+
+- `optionsCommand` receives `{ "event", "session_id", "lark_app_id", "chat_id", "root_message_id", "scope", "owner_open_id", "working_dir", "title" }` and must print exactly one JSON object on stdout.
+- `submitCommand` additionally receives `"selection": { "path": ["level-1 value", "level-2 value (optional)"], "toggles": { "<key>": true } }` and an increasing `"seq"`. Empty `path` means cleared. Durable `submittedSeq` tracks delivery; failures use backoff, and daemon restart resubmits undelivered selections.
+- Two levels plus toggle buttons are supported. Recommended level-1 options sort first with ⭐; the list always ends in None / clear. Caps: 60 level-1 options, 40 children each, 400 children total, and 6 toggles.
+- Options failure, timeout, or invalid output logs a warning, sends no card, and never blocks session startup. Submission is serialized per session and keeps only the newest pending selection.
+- Only the session starter or a user with operator permission can change it. Cards carry a session id and nonce; stale cards and other sessions are rejected.
+- Card id, option snapshot, selection and submission progress live on the session record. Callbacks do not rerun `optionsCommand`.
+- Passing the 14-day edit window or withdrawing the card sets `cardExpired`. `/tag resend` posts a replacement from the stored snapshot and rotates the nonce. `/tag` or `/tag status` reads it; `/tag clear` clears it, but asks you to wait if a submission is still running.
+
+Example options output:
+
+```json
+{
+  "title": "Choose session attribution",
+  "note": "Leave empty if none",
+  "placeholder": "Pick one",
+  "options": [
+    {
+      "value": "proj-a",
+      "text": "Core service performance",
+      "recommended": true,
+      "children": [{ "value": "proj-a-cache", "text": "Cache path" }]
+    }
+  ],
+  "toggles": [{ "key": "security", "text": "Security checks", "default": false }]
+}
+```
+
+Inside a session, `botmux tag get` reads the live metadata and `botmux tag get --json` prints JSON. The CLI launch environment also exposes `BOTMUX_SESSION_TAG_PATH` as a JSON array such as `["proj-a","proj-a-cache"]`. It follows the snapshot on the next CLI launch, is absent with no selection, and is cleared by `promptInjection: "none"`.
+
+The topic index also synchronizes this selection path. `botmux topic search --tag proj-a` without keywords lists topics under `proj-a` and its child paths, most recently active first. Add `--exact-tag` for a full-path match only, or `--exclude-anchor <anchor>` to omit the current topic. Keywords and the existing `--since`, `--until`, `--bot`, `--limit`, and `--format` options can be combined with tag filtering. Visibility filtering still applies first; tags never widen it.
+
+The related-topic catalog is off by default. Both `"enabled": true` and `"relatedTopicsHint": true` must be explicit before botmux offers it once on a new session's opening turn, or on the turn after a tag is first set or changed. The catalog has at most 5 items and 1200 characters. It contains only title, anchor, open/closed status, and last-active time—never historical message bodies. Details are fetched on demand with `botmux topic show` or `botmux topic search`. Core blocks such as whiteboards, senders, and mentions take priority; the catalog sheds items and then disappears entirely when space is tight. Zero prompt injection, meeting-receiver sessions, and invisible permission domains are always skipped. Whether or not personal-assistant mode is enabled, a private session with `assistantOwnerOpenId` is visible only to a current session owned by the same owner. Personal-assistant mode additionally requires that owner on the current session and limits results to topics with the same `assistantOwnerOpenId`. The switch is also available in Dashboard under Bot Config → Cards → Session attribution tag card (the "Related-topics catalog hint" row below the command and timeout settings); it stays disabled until the master tag-card switch above is enabled. It can also be set directly in `bots.json`.
+
 ## Proactive start
 
 By default a bot only starts working when @-mentioned. These fields make it more proactive; all of them can be set under "Proactive Start" in Dashboard "Bot Config → Common → Default Working Directory".
@@ -793,6 +852,7 @@ A listener config contains:
 | `senderPolicy.excludeSelf` | Default `true`: always ignore the bot's own messages, so it never triggers itself |
 | `messagePolicy.includeMsgTypes` | Message types to watch; text and rich text (`post`) by default |
 | `contentPolicy.includeKeywords` | Keyword filter, case-insensitive substring match |
+| `contentPolicy.excludeKeywords` | Hard exclusion keywords: any case-insensitive substring hit skips the message. It takes precedence over positive keywords and real @mentions and is unaffected by `matchMode`; absent or empty list means no exclusion |
 | `contentPolicy.includeMentionedOpenIds` | Match on who the message really @-mentions (`ou_xxx`, open_ids as seen by this app) |
 | `contentPolicy.matchMode` | `any` (default): any condition matches; `all`: every condition must match |
 | `contentPolicy.resolveDocumentTitles` | Default `false`. When keywords don't match, look up the **title** of Feishu doc links in the message with the bot's identity and match against that (the body isn't read) |

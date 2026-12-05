@@ -30,12 +30,14 @@ describe('dashboard grant defaults', () => {
   const previousFetch = globalThis.fetch;
 
   function installServer(initial: { duration?: number | null; quota?: number | null } = {}) {
+    let allowArbitraryMention = false;
     let duration = initial.duration ?? null;
     let quota = initial.quota ?? null;
     const requests: Array<{ url: string; body: any }> = [];
     (globalThis as any).fetch = vi.fn(async (url: string, init?: any) => {
       const body = JSON.parse(init?.body ?? '{}');
       requests.push({ url, body });
+      if ('allowArbitraryMention' in body) allowArbitraryMention = body.allowArbitraryMention;
       if ('grantDefaultDurationMs' in body) duration = body.grantDefaultDurationMs;
       if ('messageQuotaDefaultLimit' in body) quota = body.messageQuotaDefaultLimit;
       return {
@@ -43,6 +45,7 @@ describe('dashboard grant defaults', () => {
         status: 200,
         json: async () => ({
           ok: true,
+          allowArbitraryMention,
           autoGrantRequestCards: true,
           restrictGrantCommands: false,
           grantDefaultDurationMs: duration,
@@ -74,6 +77,16 @@ describe('dashboard grant defaults', () => {
     expect(root.findAllByProps({ 'data-action': 'reset-grant-defaults' })).toHaveLength(0);
     act(() => root.findByProps({ 'data-input': 'quotaLimit' }).props.onBlur());
     expect(requests).toHaveLength(0);
+  });
+
+  it('shows a previously enabled mention permission and saves revocation for this bot', async () => {
+    const requests = installServer();
+    const { root, patchBot } = renderGrantSection({ allowArbitraryMention: true });
+    const toggle = root.findByProps({ dataAction: 'toggle-allow-arbitrary-mention' });
+    expect(toggle.props.checked).toBe(true);
+    await flushAction(() => toggle.props.onChange(false));
+    expect(requests).toEqual([{ url: '/api/bots/app_grant/grant-prefs', body: { allowArbitraryMention: false } }]);
+    expect(patchBot).toHaveBeenCalledWith('app_grant', expect.objectContaining({ allowArbitraryMention: false }));
   });
 
   it('auto-saves duration selections and maps one hour back to the built-in value', async () => {

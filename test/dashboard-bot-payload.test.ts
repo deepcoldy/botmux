@@ -46,6 +46,22 @@ describe('dashboard bot payload helpers', () => {
     expect(payload.larkToolBinding).toBe(false);
     expect(raw).toEqual(before);
   });
+  it('preserves saved suppressResumeSuccessNotice in offline sparse recovery', () => {
+    // 复审 R2 阻断：sparseOverridesFromRawBotConfig 的显式字段表漏了该键，
+    // daemon 离线/稀疏聚合行把已保存的静默开关显示成默认关闭。
+    const overrides = sparseOverridesFromRawBotConfig({ suppressResumeSuccessNotice: true });
+    expect(overrides.suppressResumeSuccessNotice).toBe(true);
+    const row = botDefaultsPayload({ larkAppId: 'app' }, overrides);
+    expect(row.suppressResumeSuccessNotice).toBe(true);
+
+    const explicitOff = sparseOverridesFromRawBotConfig({ suppressResumeSuccessNotice: false });
+    expect(explicitOff.suppressResumeSuccessNotice).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, explicitOff).suppressResumeSuccessNotice).toBe(false);
+
+    expect(sparseOverridesFromRawBotConfig({}).suppressResumeSuccessNotice).toBeUndefined();
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).suppressResumeSuccessNotice).toBe(false);
+  });
+
   it('exposes folded layout as default-on and preserves explicit classic layout', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).streamingCardFoldedLayout).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { streamingCardFoldedLayout: false }).streamingCardFoldedLayout).toBe(false);
@@ -118,7 +134,7 @@ describe('dashboard bot payload helpers', () => {
       'maxLiveWorkers', 'idleSuspendMinutes', 'logicalSessionCount', 'residentSessionCount', 'dormantSessionCount',
       'nativeSubagentRuntime',
       'sessionOwnerReminder',
-      'startupCommands', 'customPassthroughCommands', 'canTalkDaemonCommands', 'launchShell', 'env', 'envKeys', 'envPolicy',
+      'startupCommands', 'customPassthroughCommands', 'disabledPassthroughCommands', 'canTalkDaemonCommands', 'launchShell', 'env', 'envKeys', 'envPolicy',
       'riff', 'skills', 'herdr', 'taskRouting',
     ];
     expect(Object.keys(row)).toEqual(expect.arrayContaining(editableFields));
@@ -397,22 +413,27 @@ describe('dashboard bot payload helpers', () => {
     // 上游 IPC 给的是 space-joined 字符串 → 原样带出供 Dashboard 输入框回填。
     expect(botDefaultsPayload(daemon, {
       customPassthroughCommands: '/goal /export',
+      disabledPassthroughCommands: '/usage /diff',
       canTalkDaemonCommands: '/status /help',
     })).toMatchObject({
       customPassthroughCommands: '/goal /export',
+      disabledPassthroughCommands: '/usage /diff',
       canTalkDaemonCommands: '/status /help',
     });
     // 缺省（未配置）→ 空串，输入框显示 placeholder，不会渲染成 undefined。
     expect(botDefaultsPayload(daemon, {})).toMatchObject({
       customPassthroughCommands: '',
+      disabledPassthroughCommands: '',
       canTalkDaemonCommands: '',
     });
     // 非字符串（异常上游）→ 兜底空串，绝不把对象/数组塞进输入框。
     expect(botDefaultsPayload(daemon, {
       customPassthroughCommands: ['/goal'] as any,
+      disabledPassthroughCommands: ['/usage'] as any,
       canTalkDaemonCommands: 42 as any,
     })).toMatchObject({
       customPassthroughCommands: '',
+      disabledPassthroughCommands: '',
       canTalkDaemonCommands: '',
     });
   });

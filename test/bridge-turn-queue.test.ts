@@ -14,7 +14,7 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, isHeldInCliQueue, isHeldPendingMark, makeFingerprint, isTruncatedMatch, normaliseForFingerprint, takeAbsorbedReplyCandidates, type BridgePendingTurn } from '../src/services/bridge-turn-queue.js';
+import { BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, PROVISIONAL_EXIT_WATCH_MS, isHeldInCliQueue, isHeldPendingMark, makeFingerprint, isTruncatedMatch, normaliseForFingerprint, takeAbsorbedReplyCandidates, type BridgePendingTurn } from '../src/services/bridge-turn-queue.js';
 import { shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
 import type { AbsorbedReplyCollector, TranscriptEvent } from '../src/services/claude-transcript.js';
 
@@ -4651,6 +4651,51 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       expect(q.peek().find(turn => turn.isLocal)).toMatchObject({
         turnId: 'local-headless-r2-reset-final', sourceJsonlPath: pathA, assistantUuids: ['r2-reset-final'],
       });
+    });
+
+    it('keeps an isolated stale fallback duration out of HTTP authority and the new writer verdict', () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(startedAt);
+        const q = new BridgeTurnQueue();
+        const oldPrompt = 'Run a previous turn.';
+        q.mark('om_old', makeFingerprint(oldPrompt), startedAt - 3000, normaliseForFingerprint(oldPrompt));
+        q.ingest([
+          { ...userEvent('old-user', oldPrompt), timestamp: at(-2900) },
+          { ...finalEvent('old-final', 'old-user'), timestamp: at(-2500) },
+          { ...durationEvent('old-duration', 'old-final'), timestamp: at(-2400) },
+        ], pathA);
+        expect(q.drainEmittable({ explicitTerminalOnly: true }).map(turn => turn.turnId)).toEqual(['om_old']);
+        q.resetDurationMarkerVerdicts();
+        q.ingest([{
+          ...userEvent('stale-nudge', '[Your previous response had no visible output. Please continue and produce a user-visible response.]', 'old-final'),
+          timestamp: at(-100),
+        }], pathA);
+
+        const turnId = 'trg_after_rotation';
+        q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+        const scope = { generation: 2, fileIdentity: '3:9' };
+        expect(q.ingest([finalEvent('stale-final', 'stale-nudge')], pathB,
+          undefined, undefined, undefined, scopeOf(0, 128, scope))).toEqual([]);
+        vi.advanceTimersByTime(PROVISIONAL_EXIT_WATCH_MS);
+        const returned = q.ingest([
+          userEvent('current-user', prompt),
+          durationEvent('stale-duration', 'stale-final'),
+          finalEvent('current-final', 'current-user'),
+        ], pathB, undefined, undefined, undefined, scopeOf(128, 512, scope));
+
+        expect(returned.map(ev => ev.uuid)).toEqual(['current-user', 'current-final']);
+        expect(q.peek()).toHaveLength(1);
+        const [current] = q.peek();
+        expect(current).toMatchObject({ turnId, assistantUuids: ['current-final'] });
+        expect(q.isFreshHeadAwaitingMarker(current)).toBe(true);
+        q.ingest([durationEvent('current-duration', 'current-final')], pathB);
+        expect(q.drainEmittable({ explicitTerminalOnly: true })).toEqual([expect.objectContaining({
+          turnId, closedByDurationMarker: true, assistantUuids: ['current-final'],
+        })]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

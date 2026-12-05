@@ -399,7 +399,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         // codex's config schema; disable at the process level, never user-global.
         return [
           ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
-          '--remote', remoteWsUrl, 'resume', '--no-alt-screen', '-c', 'check_for_update_on_startup=false',
+          '--remote', remoteWsUrl, 'resume', '--no-alt-screen',
+          '-c', 'check_for_update_on_startup=false',
+          // Process-scoped only. A post-turn ghost suggestion is not user input,
+          // but stripped of its dim style it looks like an unsubmitted draft.
+          '-c', 'tui.prompt_suggestions=false',
           ...modelNudgeArgs, remoteThreadId,
         ];
       }
@@ -420,6 +424,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
           ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
         ] : []),
         '--no-alt-screen',
+        // Never write ~/.trae/traecli.toml. TRAE's next-prompt suggestion is
+        // ghost text; once ANSI is stripped BotMux can hold the real message
+        // behind it. The static placeholder still renders, and delivery still
+        // refuses a normal-intensity draft.
+        '-c', 'tui.prompt_suggestions=false',
         ...modelNudgeArgs,
         ...goalEnvConfigArgs(),
       ];

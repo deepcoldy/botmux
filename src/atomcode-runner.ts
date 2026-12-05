@@ -87,6 +87,12 @@ const session = new AtomcodeAcpSession({
     if (closing || !nativeSessionId) return;
     output.marker('reasoning_observed', { nativeSessionId, reasoningEffort });
   },
+  onWarning(warning) {
+    if (closing) return;
+    finishDisplay();
+    displayText(`[mcp-gateway] WARN ${warning.slice(0, 2048)}`);
+    finishDisplay();
+  },
 });
 
 let active: AbortController | undefined;
@@ -101,7 +107,7 @@ let displayLineStart = true;
 
 // Prefix every displayed line and strip control bytes so model text can neither clear readyPattern nor forge OSC frames.
 function displayText(text: string): void {
-  for (const piece of text.replace(/\r/g, '').split(/(\n)/)) {
+  for (const piece of text.replace(/\r/g, '').replace(/[\u2028\u2029]/g, '\n').split(/(\n)/)) {
     if (!piece) continue;
     if (displayLineStart) output.display('│ ');
     output.display(piece.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ch => ch === '\x1b' ? '␛' : ''));
@@ -145,6 +151,7 @@ async function drain(): Promise<void> {
           });
         }
       };
+      output.programStatus('working', 'atomcode');
       output.line('[AtomCode] running…');
       try {
         const result = await session.runTurn({
@@ -226,6 +233,12 @@ async function drain(): Promise<void> {
         finishDisplay();
         prompt();
       }
+    }
+    // Emit OSC 7501 idle strictly after `final` + `prompt()` and only once the
+    // runner's internal queue has drained, so IdleDetector transitions immediately
+    // without waiting 2-3s for screen quiescence.
+    if (!closing && queue.length === 0) {
+      output.programStatus('idle', 'atomcode');
     }
   } finally {
     processing = false;
@@ -370,3 +383,4 @@ process.stdin.resume();
 if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
 output.line('AtomCode runner ready (atomcode ACP).');
 prompt();
+output.programStatus('idle', 'atomcode');

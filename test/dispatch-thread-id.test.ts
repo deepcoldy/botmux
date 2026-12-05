@@ -7,14 +7,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
-import { parseDispatchArgs } from '../src/cli/dispatch-args.js';
+import { parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
+import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
 import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
   buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget } from '../src/core/dispatch.js';
 import { createDispatchReportBinding, hasVerifiedDispatchReportBindingForCaller,
   resolveVerifiedDispatchReportTarget } from '../src/core/dispatch-report-binding.js';
 import { isTrustedVcMeetingHostRelayParent } from '../src/services/vc-meeting-send-policy.js';
 import { resolveReportRelayFallbackTarget } from '../src/core/report-session-relay.js';
+import { isDutyTurn } from '../src/utils/duty-turn.js';
 
 function extract(path: string, names: string[]): string {
   const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
@@ -122,9 +124,9 @@ function harness(mode: Mode, options: {
   });
   const state = {
     randomUUID,
-    parseDispatchArgs, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
+    parseDispatchArgs, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
-    isSilentMessageListenerSession, messageListenerSendBlocked,
+    isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
     isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
     resolveSessionContext: () => options.freshTurnId
       ? { sessionId: 'source', turnId: options.freshTurnId }
@@ -360,7 +362,7 @@ describe('dispatch --bot-app live membership failures', () => {
   // 真实的严格解析器，只替换 larkGet 与本机 Bot 配置。
   function liveResolver(larkGet: (client: { appId: string }, url: string) => Promise<unknown>) {
     const code = extract('src/im/lark/client.ts',
-      ['LarkCallTimeoutError', 'promiseWithTimeout', 'listChatBotsViaMembersBots', 'resolveCurrentChatBotOpenIdsByLarkAppIds']);
+      ['listChatBotsViaMembersBots', 'resolveCurrentChatBotOpenIdsByLarkAppIds']);
     const client = (appId: string) => ({ appId });
     const scope = {
       config: { chatBotDiscovery: { listBotsApiTimeoutMs: 20 }, session: { dataDir: '/isolated/data' } },
@@ -369,6 +371,8 @@ describe('dispatch --bot-app live membership failures', () => {
       readFileSync: () => JSON.stringify([{ larkAppId: 'cli_target', botName: 'Target' }]),
       join: (...parts: string[]) => parts.join('/'),
       larkGet,
+      LarkCallTimeoutError,
+      withLarkCallTimeout,
     };
     return new Function('scope', 'with (scope) { ' + code + '; return resolveCurrentChatBotOpenIdsByLarkAppIds; }')(scope);
   }
@@ -696,7 +700,14 @@ describe('kickoff completion protocol placement', () => {
     expect(postText(body.visibleContent)).toContain('完成任务');
     expect(postText(body.visibleContent)).not.toContain('完成回报');
     expect(postText(body.visibleContent)).not.toContain('botmux report');
-    expect(body.completionProtocol).toEqual({ dispatchRoot: h.root, resultDelivery: 'relay', sameTopicSendEnabled: false });
+    expect(body.completionProtocol).toEqual({
+      dispatchRoot: h.root,
+      resultDelivery: 'relay',
+      sameTopicSendEnabled: false,
+      // `--into` a verified bound root pins the exact kickoff generation so a
+      // later redispatch cannot be mistaken for the original task.
+      ...(mode === 'into' ? { reportRequiresExact: true } : {}),
+    });
     // An older source daemon ignores the new fields and posts `content`: the
     // protocol must still be there, so a deploy skew never loses it.
     expect(postText(body.content)).toContain(`botmux report --dispatch-root ${h.root}`);

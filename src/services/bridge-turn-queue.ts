@@ -32,6 +32,7 @@ import {
   normaliseForFingerprint,
   normaliseTranscriptFingerprintCandidates,
   isClaudeApiRequestBlob,
+  isClaudeMainTurnStart,
   isMeaningfulUserEvent,
   isMeaningfulQueuedCommand,
   isMidTurnAbsorbedQueuedCommand,
@@ -43,6 +44,7 @@ import {
   isClaudeTurnTerminalEvent,
   isClaudeTurnDurationEvent,
   isClaudeUserInterruptEvent,
+  isClaudeEmptyOutputContinuationEvent,
   isSyntheticUserPrefixEvent,
   assistantToolUseIds,
   userToolResultIds,
@@ -309,6 +311,8 @@ export interface BridgePendingTurn {
    *  posted to this turn again. Kept on the turn, so an emit retried after a
    *  throw still knows. */
   absorbedHostFinalUuids?: ReadonlySet<string>;
+  /** Exact HTTP host delivery proof, kept if an emit failure restores just this member. */
+  absorbedHttpFinal?: { kind: 'transcript'; content: string; lastUuid: string } | { kind: 'explicit' } | { kind: 'nothing_to_send' };
   /** The live check for this folded turn's reply has run (see
    *  takeAbsorbedReplyCandidates); whatever it found, it does not run again. */
   absorbedLiveChecked?: boolean;
@@ -639,6 +643,8 @@ export interface BridgeTurnStartEvidence {
 const MAX_TRACKED_CHAIN_UUIDS = 512;
 const MAX_TRACKED_PROGRESS_UUIDS = 128;
 const MAX_SEEN_API_REQUEST_KEYS = 512;
+const MAX_ISOLATED_CONTINUATION_UUIDS = 512;
+const MAX_CLOSED_CONTINUATION_ANCHORS = 512;
 
 function addBoundedKey(set: Set<string>, key: string, maxSize: number): void {
   if (set.has(key)) return;
@@ -667,6 +673,10 @@ interface ClaudeTurnLiveState {
    *  Cleared when a sibling hook halts continuation (`preventedContinuation: true`
    *  or `hook_stopped_continuation`) or when the next model request/reply arrives. */
   stopHookContinuationPending?: boolean;
+  /** Which evidence reopened a provisional terminal. An api-request has no
+   *  parentUuid, so if the adjacent nudge is later proven stale, only an
+   *  API-only reopen may be rolled back; known hook/nudge/assistant evidence stays. */
+  provisionalReopenSource?: 'api' | 'known-continuation';
   /** True between a manual `compact_boundary` (`trigger:"manual"`) and its
    *  paired `isCompactSummary` record so manual `/compact` does not upgrade
    *  the watchdog to `in_flight_model`. */
@@ -955,6 +965,17 @@ export class BridgeTurnQueue {
   private lastProviderReplyAtMs: number | undefined;
   private readonly liveStates = new WeakMap<BridgePendingTurn, ClaudeTurnLiveState>();
   private readonly seenApiRequestKeys = new Set<string>();
+  /** UUIDs rooted at an empty-output nudge that was proven stale/late for the
+   *  current segment. Every descendant is isolated too, so its assistant text
+   *  and duration cannot be attributed to the next collecting turn. The sets
+   *  survive generation resets because worker may keep draining old JSONL paths. */
+  private readonly isolatedContinuationUuids = new Set<string>();
+  /** Once stale continuation evidence exists, the current turn's own bounded
+   *  chain is the authoritative fallback even if an isolated UUID is evicted. */
+  private continuationLineageIsolationActive = false;
+  /** Final-assistant UUIDs followed by an authoritative duration. Lets a late
+   *  nudge be isolated even after its closed turn was drained. */
+  private readonly closedContinuationAnchors = new Set<string>();
   private apiRequestObservedInGeneration = false;
   private recentUnobservedTurn: RecentUnobservedTurn | null = null;
   private readonly reattachedFromUnobserved = new WeakSet<BridgePendingTurn>();
@@ -988,6 +1009,28 @@ export class BridgeTurnQueue {
     return state;
   }
 
+  /** True only when a continuation record is parented into the collecting
+   *  turn's observed conversation chain. UUID identity deliberately survives
+   *  JSONL rotation: carried turns may continue on the new path, while retained
+   *  old paths still need the same parent proof. */
+  private matchesCollectingTurnLineage(ev: TranscriptEvent): boolean {
+    const turn = this.collecting;
+    if (!turn || typeof ev.parentUuid !== 'string' || ev.parentUuid.length === 0) return false;
+    const live = this.liveStates.get(turn);
+    return !!live && (live.chainUuids.has(ev.parentUuid) || live.progressChainUuids.has(ev.parentUuid));
+  }
+
+  private isolateContinuation(uuid: string): void {
+    this.continuationLineageIsolationActive = true;
+    addBoundedKey(this.isolatedContinuationUuids, uuid, MAX_ISOLATED_CONTINUATION_UUIDS);
+  }
+
+  private noteClosedContinuationAnchor(ev: TranscriptEvent): void {
+    if (isClaudeTurnDurationEvent(ev) && typeof ev.parentUuid === 'string' && ev.parentUuid.length > 0) {
+      addBoundedKey(this.closedContinuationAnchors, ev.parentUuid, MAX_CLOSED_CONTINUATION_ANCHORS);
+    }
+  }
+
   /** True when `turn` is held solely on a provisional assistant `stop_reason`
    *  (not yet closed by `turn_duration`, API error, interrupt, or rate limit)
    *  and may therefore be reopened by a Stop-hook block or same-turn continuation. */
@@ -1001,7 +1044,10 @@ export class BridgeTurnQueue {
 
   /** Undo provisional terminal flags from a pre-Stop-hook `end_turn` so the
    *  same turn keeps collecting across a Stop-hook block rewrite. */
-  private reopenProvisionalTerminal(turn: BridgePendingTurn): void {
+  private reopenProvisionalTerminal(
+    turn: BridgePendingTurn,
+    source: 'api' | 'known-continuation' = 'known-continuation',
+  ): void {
     turn.terminalObserved = false;
     turn.awaitingDurationMarker = false;
     turn.stopHookReopened = true;
@@ -1009,7 +1055,26 @@ export class BridgeTurnQueue {
       delete turn.terminalOutcome;
     }
     const live = this.liveStates.get(turn);
-    if (live) live.hasTrailingVisibleText = false;
+    if (live) {
+      live.hasTrailingVisibleText = false;
+      live.provisionalReopenSource = source;
+    }
+  }
+
+  /** Undo an unparented api-request reopen when the adjacent nudge is proven
+   *  stale. Known continuation evidence or any real assistant reply wins. */
+  private restoreApiOnlyReopenAfterIsolatedContinuation(turn: BridgePendingTurn): void {
+    const live = this.liveStates.get(turn);
+    if (turn.terminalObserved || live?.provisionalReopenSource !== 'api') return;
+    turn.terminalObserved = true;
+    turn.awaitingDurationMarker = true;
+    turn.stopHookReopened = false;
+    turn.terminalOutcome ??= { status: 'completed' };
+    live.apiRequestInFlight = false;
+    live.awaitingPostToolAssistant = false;
+    live.hasTrailingVisibleText = turn.assistantUuids.length > 0;
+    live.provisionalReopenSource = undefined;
+    live.activitySeq++;
   }
 
   /** Re-apply provisional terminal state when a sibling Stop hook halts
@@ -1019,6 +1084,7 @@ export class BridgeTurnQueue {
     const live = this.liveStates.get(turn);
     if (!live?.stopHookContinuationPending) return;
     live.stopHookContinuationPending = false;
+    live.provisionalReopenSource = undefined;
     live.awaitingPostToolAssistant = false;
     live.apiRequestInFlight = false;
     live.hasTrailingVisibleText = turn.assistantUuids.length > 0;
@@ -1256,6 +1322,7 @@ export class BridgeTurnQueue {
     for (const ev of events) {
       if (ev.uuid) this.seen.add(ev.uuid);
       if (isClaudeTurnDurationEvent(ev)) this.durationMarkerSeen = true;
+      this.noteClosedContinuationAnchor(ev);
       if (isMainThreadApiRequestEvent(ev)) this.apiRequestObservedInGeneration = true;
       const atMs = liveSinceMs !== undefined ? eventTimeMs(ev) : undefined;
       if (liveSinceMs === undefined || (atMs !== undefined && atMs >= liveSinceMs)) {
@@ -1655,9 +1722,12 @@ export class BridgeTurnQueue {
         if (!apiKey || (seen && (hasStableId || !batchMadeUuidProgress))) continue;
         if (!seen) addBoundedKey(this.seenApiRequestKeys, apiKey, MAX_SEEN_API_REQUEST_KEYS);
         this.apiRequestObservedInGeneration = true;
+        // An unparented request adjacent to an already isolated continuation
+        // must not reopen the current provisional terminal on its own.
+        if (this.continuationLineageIsolationActive && this.collecting?.terminalObserved) continue;
         if (this.collecting && !this.collecting.closedByDurationMarker) {
           if (this.canReopenProvisionalTerminal(this.collecting) && this.pendingBackgroundWake === undefined) {
-            this.reopenProvisionalTerminal(this.collecting);
+            this.reopenProvisionalTerminal(this.collecting, 'api');
           }
           if (!this.collecting.terminalObserved) {
             const live = this.liveStateFor(this.collecting);
@@ -1674,18 +1744,39 @@ export class BridgeTurnQueue {
       if (!uuid || this.seen.has(uuid)) continue;
       this.seen.add(uuid);
       batchMadeUuidProgress = true;
-      if (fallback && isClaudeTurnDurationEvent(ev)
+      const fallbackOrphanDuration = fallback && isClaudeTurnDurationEvent(ev)
         && this.collecting === fallback.mark
-        && this.isFallbackDurationProvenToOrphan(ev, fallback)) {
-        // Positive native ancestry ties this marker to the orphan final that
-        // the fallback release attributed to a local headless turn. Keep it
-        // from closing the HTTP mark and consume the marker so the wait does
-        // not outlive the record. Every other duration (unprovable ancestry,
-        // truncation bind, missing index, assistant backbone ancestor) falls
-        // through to the ordinary close path — fail-open, matching the
-        // non-window behavior instead of permanently swallowing a consumed
-        // marker and stranding the turn awaiting it.
-        authorityExcluded?.add(ev);
+        && this.isFallbackDurationProvenToOrphan(ev, fallback);
+      // An orphan's marker cannot advance the caller's authority, even
+      // when continuation isolation discards it before marker accounting.
+      if (fallbackOrphanDuration) authorityExcluded?.add(ev);
+      // Once a nudge has been proven stale/late, isolate its descendant branch.
+      // A genuine new input/interrupt is never swallowed by isolation, and an
+      // isolated duration is consumed WITHOUT propagating its UUID: the next real prompt
+      // is commonly parented to that authoritative boundary.
+      const startsNewSegment = isClaudeMainTurnStart(ev)
+        || isMidTurnAbsorbedQueuedCommand(ev)
+        || isClaudeUserInterruptEvent(ev);
+      const parentIsolated = typeof ev.parentUuid === 'string'
+        && this.isolatedContinuationUuids.has(ev.parentUuid);
+      if (parentIsolated && !startsNewSegment) {
+        if (!isClaudeTurnDurationEvent(ev)) this.isolateContinuation(uuid);
+        continue;
+      }
+      // Bounded UUID eviction must not re-enable stale attribution. Once stale
+      // evidence exists, current-turn conversation records independently prove
+      // their own chain; unknown parents are isolated instead of attached.
+      if (this.continuationLineageIsolationActive && this.collecting && !startsNewSegment
+        && (ev as any).isSidechain !== true
+        && (hasTranscriptRole(ev, 'user') || hasTranscriptRole(ev, 'assistant') || isClaudeTurnDurationEvent(ev))
+        && !this.matchesCollectingTurnLineage(ev)) {
+        if (!isClaudeTurnDurationEvent(ev)) this.isolateContinuation(uuid);
+        continue;
+      }
+      if (fallbackOrphanDuration) {
+        // A non-isolated marker can prove that the writer emits durations.
+        // Its positive ancestry still belongs to the orphan final, so keep
+        // the managed HTTP turn open for its own marker.
         this.durationMarkerSeen = true;
         continue;
       }
@@ -1696,6 +1787,7 @@ export class BridgeTurnQueue {
         }
         continue;
       }
+      this.noteClosedContinuationAnchor(ev);
       if (hasTranscriptRole(ev, 'user')) {
         // Built-in CronCreate fire: isMeta + turnOrigin:"scheduled". It is
         // NOT a meaningful human event (fingerprint matching must never bind a
@@ -1786,7 +1878,66 @@ export class BridgeTurnQueue {
               }
             }
           } else {
-            if (isClaudeStopHookFeedbackEvent(ev)) {
+            if (isClaudeEmptyOutputContinuationEvent(ev)) {
+              // Claude Code (>= 2.1.212) injects this exact standalone nudge
+              // after a text-less provisional `end_turn` (thinking-only / empty
+              // content) and immediately continues the SAME turn. Lifecycle
+              // parity with a blocking Stop-hook feedback: reopen the
+              // provisional terminal so the IM turn keeps its authority and
+              // liveTurnId; the following tool calls and final reply stay
+              // attributed to it. Without this the record (on builds that omit
+              // `isMeta` it is a meaningful user event) reaches handleTurnStart,
+              // synthesises a `local-<uuid>` turn, and the IM head is drained
+              // terminal early — releasing turn authority and making managed
+              // session tools fail with 409 turn_changed.
+              if (this.collecting) {
+                const current = this.collecting;
+                // A duration-closed turn is never reopened by a late nudge.
+                // Before a provisional close, require conversation-lineage
+                // proof as well: an older turn's delayed nudge is not this
+                // turn's continuation. Isolate its UUID so descendants are
+                // skipped at the ingest boundary above.
+                if (current.closedByDurationMarker
+                  || !this.matchesCollectingTurnLineage(ev)) {
+                  this.isolateContinuation(uuid);
+                  this.restoreApiOnlyReopenAfterIsolatedContinuation(current);
+                  this.recentUnobservedTurn = null;
+                  continue;
+                }
+                if (this.canReopenProvisionalTerminal(current)) {
+                  this.reopenProvisionalTerminal(current);
+                }
+                if (!current.terminalObserved) {
+                  const live = this.recordChainUuid(current, uuid, ev);
+                  live.provisionalReopenSource = 'known-continuation';
+                  live.awaitingPostToolAssistant = true;
+                  live.manualCompactPending = false;
+                  live.activitySeq++;
+                }
+              } else if (this.recentUnobservedTurn) {
+                const anchor = this.recentUnobservedTurn;
+                if (matchesRecentUnobservedLineage(ev, sourceJsonlPath, anchor, Date.now())) {
+                  // The nudge is part of the late-recovery chain, not a wall:
+                  // preserve the anchor so the visible continuation reattaches
+                  // to the original IM turn instead of becoming local-headless.
+                  anchor.awaitingPostToolAssistant = true;
+                  this.extendRecentUnobservedChain(uuid, ev);
+                } else {
+                  // Expiry/mismatch only clears the recovery anchor. With no
+                  // current turn to protect, keep the ordinary headless-local
+                  // fallback rather than suppressing the visible answer.
+                  if (typeof ev.parentUuid === 'string' && this.closedContinuationAnchors.has(ev.parentUuid)) {
+                    this.isolateContinuation(uuid);
+                  }
+                  this.recentUnobservedTurn = null;
+                }
+                continue;
+              } else if (typeof ev.parentUuid === 'string' && this.closedContinuationAnchors.has(ev.parentUuid)) {
+                // The originating turn may already be drained. Its duration
+                // still proves this nudge is late, so suppress its whole branch.
+                this.isolateContinuation(uuid);
+              }
+            } else if (isClaudeStopHookFeedbackEvent(ev)) {
               // Stop hook returned `{"decision":"block"}` (or blocking exit 2):
               // Claude injects an `isMeta:true` user record ("Stop hook feedback:...")
               // and continues the SAME turn instead of closing it at the draft's
@@ -1797,6 +1948,7 @@ export class BridgeTurnQueue {
                 }
                 if (!this.collecting.terminalObserved) {
                   const live = this.recordChainUuid(this.collecting, uuid, ev);
+                  live.provisionalReopenSource = 'known-continuation';
                   live.awaitingPostToolAssistant = true;
                   live.stopHookContinuationPending = true;
                   live.manualCompactPending = false;
@@ -1894,6 +2046,7 @@ export class BridgeTurnQueue {
             }
             if (!this.collecting.terminalObserved) {
               const live = this.recordChainUuid(this.collecting, uuid, ev);
+              live.provisionalReopenSource = 'known-continuation';
               live.awaitingPostToolAssistant = true;
               live.stopHookContinuationPending = true;
               live.manualCompactPending = false;
@@ -2153,6 +2306,7 @@ export class BridgeTurnQueue {
             this.reopenProvisionalTerminal(this.collecting);
           }
           const live = this.recordChainUuid(this.collecting, uuid, ev);
+          live.provisionalReopenSource = undefined;
           // Preserve `apiRequestInFlight` across intermediate streaming blocks
           // (`stop_reason: null`) so a thinking-only or narration block before a
           // large `Write`/`Edit` `tool_use` does not collapse the watchdog tier
@@ -2261,6 +2415,7 @@ export class BridgeTurnQueue {
                 this.reopenProvisionalTerminal(this.collecting);
               }
               if (!this.collecting.terminalObserved) {
+                live.provisionalReopenSource = 'known-continuation';
                 live.awaitingPostToolAssistant = true;
                 live.stopHookContinuationPending = true;
                 live.manualCompactPending = false;

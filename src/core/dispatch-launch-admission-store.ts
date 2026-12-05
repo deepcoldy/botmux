@@ -84,7 +84,13 @@ export function createDispatchLaunchAdmissionStore(input: {
   targetLarkAppId: string;
 }): DispatchLaunchAdmissionStore {
   const directory = ownerDirectory(input.dataDir, input.targetLarkAppId);
-  const pathFor = (dispatchId: string): string => receiptPath(input.dataDir, input.targetLarkAppId, dispatchId);
+  const legacyPath = (id: string) => receiptPath(input.dataDir, input.targetLarkAppId, id);
+  const defaultsDirectory = join(directory, 'target-defaults');
+  const pathFor = (dispatchId: string, targetDefaults = false): string => {
+    const ordinary = legacyPath(dispatchId);
+    const defaults = join(defaultsDirectory, `${dispatchId}.json`);
+    return !existsSync(ordinary) && (targetDefaults || existsSync(defaults)) ? defaults : ordinary;
+  };
   const assertOwner = (receipt: DispatchLaunchAdmissionReceiptV1): void => {
     if (receipt.targetLarkAppId !== input.targetLarkAppId) {
       throw new DispatchLaunchAdmissionConflictError('admission receipt does not belong to this target');
@@ -123,8 +129,8 @@ export function createDispatchLaunchAdmissionStore(input: {
       if (receipt.state !== 'authorized') {
         throw new DispatchLaunchAdmissionConflictError('new admission receipt must be authorized');
       }
-      const path = pathFor(receipt.dispatchId);
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const path = pathFor(receipt.dispatchId, receipt.effectiveOverride === null);
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       return withFileLockSync(path, () => {
         const existing = readReceipt(path);
         if (existing) {
@@ -149,9 +155,10 @@ export function createDispatchLaunchAdmissionStore(input: {
     listAuthorized() {
       if (!existsSync(directory)) return [];
       const receipts: DispatchLaunchAdmissionReceiptV1[] = [];
-      for (const name of readdirSync(directory).sort()) {
-        if (!name.endsWith('.json')) continue;
-        const receipt = readReceipt(join(directory, name));
+      for (const path of [directory, defaultsDirectory].flatMap(dir => existsSync(dir)
+        ? readdirSync(dir).sort().map(name => join(dir, name)) : [])) {
+        if (!path.endsWith('.json')) continue;
+        const receipt = readReceipt(path);
         if (!receipt) continue;
         assertOwner(receipt);
         if (receipt.state === 'authorized') receipts.push(receipt);

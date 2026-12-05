@@ -5,7 +5,7 @@
 // descriptor 声明，页面与 ⌘K 命令面板读同一份。
 import type { StreamingCardButtonId } from '../../../im/lark/streaming-card-buttons.js';
 
-export type ProviderId = 'lark' | 'wecom';
+export type ProviderId = 'lark' | 'wecom' | 'dingtalk';
 
 /**
  * `providerOf()` 的结果：认得的平台，或显式的「未知」。未知平台不授予任何可选能力；
@@ -38,11 +38,11 @@ export interface ProviderDeploymentCapabilities {
  * 页面按它决定显示哪些开关，命令面板经 {@link CARD_BEHAVIOR_FIELD_LABEL_KEYS} 换成配置项键。
  */
 export type CardBehaviorField =
-  | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'goalStatusCard'
+  | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'suppressResumeSuccessNotice' | 'goalStatusCard'
   | 'cotEnabled' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
   | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterModel' | 'replyFooterUsage'
   | 'replyFooterRecipients' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
-  | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard';
+  | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 
 /** 区块内配置项（按 i18n 键）的收窄：`only` 只留这些，`hidden` 去掉这些。 */
 export type ProfileFieldRule =

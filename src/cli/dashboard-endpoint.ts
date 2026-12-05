@@ -30,7 +30,12 @@ import { loopbackFetchImpl } from '../core/loopback-fetch.js';
  *    self-heal `.dashboard-port`.
  */
 
-export type DashboardEndpoint = '/__cli/rotate' | '/__cli/ensure' | '/__cli/current' | '/__cli/reload-binding';
+export type DashboardEndpoint =
+  | '/__cli/rotate'
+  | '/__cli/ensure'
+  | '/__cli/current'
+  | '/__cli/reload-binding'
+  | '/__cli/sync-api-tokens';
 
 export type DashboardFailReason =
   | 'no-secret'
@@ -164,8 +169,8 @@ export async function requestDashboardAt(opts: {
     if (!res.ok) {
       return { ok: false, reason: 'http-error', detail: `${res.status} ${raw}` };
     }
-    // reload-binding 不返回 url，200 即成功（仅用于「捅一下 daemon 重连」）
-    if (path === '/__cli/reload-binding') return { ok: true, url: '' };
+    // reload-binding / sync-api-tokens 不返回 url，200 即成功
+    if (path === '/__cli/reload-binding' || path === '/__cli/sync-api-tokens') return { ok: true, url: '' };
     let body: { url?: string; localUrl?: string; platformHosted?: unknown } = {};
     try {
       body = JSON.parse(raw) as { url?: string; localUrl?: string; platformHosted?: unknown };
