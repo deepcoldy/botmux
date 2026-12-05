@@ -1,13 +1,13 @@
 /**
  * agents.json 持久化：与当前 bots.json 同目录、0600、跨进程文件锁 + 原子 rename。
  *
- * 只有 Dashboard 进程读写本文件；Bot 真正生效的配置仍在 bots.json（由各 daemon 的
+ * Dashboard 写入本文件，daemon 在新建入口会话时读取模板；Bot 真正生效的配置仍在 bots.json（由各 daemon 的
  * 逐字段 IPC 写入），这里只存 Agent 模板与 larkAppId → agentId 的关联。
  *
  * 读盘失败（JSON 损坏、非对象）时**拒绝写入**：宁可让 Dashboard 报错，也不能用空
  * 文档覆盖掉用户手里唯一一份 Agent 定义。
  */
-import { promises as fsp } from 'node:fs';
+import { promises as fsp, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { getLoadedConfigPath } from '../bot-registry.js';
@@ -42,6 +42,22 @@ export async function readAgentProfiles(path: string): Promise<AgentProfilesDoc>
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyAgentProfilesDoc();
     throw error;
   }
+  return decodeAgentProfiles(path, text);
+}
+
+/** Read inside the synchronous first-owner session creation lock. Writers publish by atomic rename. */
+export function readAgentProfilesSync(path: string): AgentProfilesDoc {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyAgentProfilesDoc();
+    throw error;
+  }
+  return decodeAgentProfiles(path, text);
+}
+
+function decodeAgentProfiles(path: string, text: string): AgentProfilesDoc {
   let raw: unknown;
   try {
     raw = JSON.parse(text);

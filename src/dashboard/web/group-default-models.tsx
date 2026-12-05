@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { isGroupModelCliId, groupModelSettings, type GroupModelCliId, type GroupDefaultModels, type GroupModelSettings } from '../../core/group-default-models.js';
 import { reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
+import { isCodexServiceTier, type CodexServiceTier } from '../../services/codex-service-tier.js';
 import { useT } from './react-hooks.js';
 import { DropdownField, ModelPickerField } from './field-controls.js';
-import { fetchCliOptions, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, selectedCliOption } from './bot-defaults.js';
+import { fetchCliOptions, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, selectedCliOption, type ModelCapabilities } from './bot-defaults.js';
 
 type Props = {
   chatId: string;
@@ -12,6 +13,7 @@ type Props = {
   cliId?: string;
   botModel?: string;
   botEffort?: string;
+  botServiceTier?: string;
   models?: GroupDefaultModels;
   disabled?: boolean;
   onSaved(): Promise<unknown>;
@@ -30,6 +32,8 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
   const tr = useT();
   const [settings, setSettings] = useState<GroupModelSettings>(() => groupModelSettings(props.models?.[props.cliId]));
   const [options, setOptions] = useState<string[]>([]);
+  const [modelCapabilities, setModelCapabilities] = useState<ModelCapabilities[]>([]);
+  const [strictCatalogue, setStrictCatalogue] = useState(false);
   const [detectedCount, setDetectedCount] = useState(0);
   const [detecting, setDetecting] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -44,17 +48,46 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
     Promise.all([fetchCliOptions(), fetchDetectedModels(props.cliId, props.appId)]).then(([catalog, detected]) => {
       if (stale) return;
       setOptions(mergeModelCandidates(modelSuggestionsForOption(selectedCliOption(catalog.options, props.cliId), catalog), detected?.models ?? null));
+      setModelCapabilities(detected?.modelCapabilities ?? []);
       setDetectedCount(detected?.source === 'live' ? detected.models.length : 0);
+      setStrictCatalogue(detected?.claudePickerReplace === true);
       setDetecting(false);
     });
     return () => { stale = true; };
   }, [props.cliId, props.appId]);
 
-  const efforts = reasoningEffortsForCliModel(props.cliId, settings.model || props.botModel);
+  const effectiveModel = settings.model || props.botModel;
+  const efforts = reasoningEffortsForCliModel(props.cliId, effectiveModel);
+  const serviceTiersForModel = (model: string | undefined): CodexServiceTier[] => {
+    const key = model?.trim().toLowerCase();
+    if (!key) return [];
+    const cap = modelCapabilities.find(item => item.slug.toLowerCase() === key);
+    return (cap?.serviceTiers ?? []).filter((t): t is CodexServiceTier => t === 'priority' || t === 'ultrafast');
+  };
+  const declaredTiers = props.cliId === 'codex' ? serviceTiersForModel(effectiveModel) : [];
+  const tierValues: CodexServiceTier[] = settings.serviceTier && settings.serviceTier !== 'default' && !declaredTiers.includes(settings.serviceTier)
+    ? [...declaredTiers, settings.serviceTier]
+    : declaredTiers;
+  const tierLabel = (value: string) => value === 'default'
+    ? tr('botDefaults.agentServiceTierDefault')
+    : value === 'priority'
+      ? tr('botDefaults.agentServiceTierPriority')
+      : value === 'ultrafast'
+        ? tr('botDefaults.agentServiceTierUltrafast')
+        : value;
   function changeModel(model: string) {
     dirty.current = true;
-    const allowed = reasoningEffortsForCliModel(props.cliId, model || props.botModel);
-    setSettings({ model, reasoningEffort: settings.reasoningEffort && allowed.includes(settings.reasoningEffort) ? settings.reasoningEffort : undefined });
+    const nextModel = model || props.botModel;
+    const allowed = reasoningEffortsForCliModel(props.cliId, nextModel);
+    let nextServiceTier = settings.serviceTier;
+    if (props.cliId === 'codex' && nextServiceTier && nextServiceTier !== 'default' && modelCapabilities.length > 0) {
+      if (!serviceTiersForModel(nextModel).includes(nextServiceTier)) nextServiceTier = undefined;
+    }
+    setSettings({
+      model,
+      reasoningEffort: settings.reasoningEffort && allowed.includes(settings.reasoningEffort) ? settings.reasoningEffort : undefined,
+      ...(props.cliId === 'codex' ? { serviceTier: nextServiceTier } : {}),
+    });
   }
   async function save(event: React.FormEvent) {
     event.preventDefault();
@@ -87,7 +120,8 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
         disabled={props.disabled || saving} busy={detecting} dataInput={`${id}-model`}
         ariaLabel={`${props.botName} 模型`} defaultLabel={`继承 Agent 模型${props.botModel ? `（${props.botModel}）` : ''}`}
         customLabel="自定义模型…" includeDefault menuClassName="bd-field-menu"
-        detectedCount={detectedCount} detectedLabel={`已探测 ${detectedCount} 个可用模型`} />
+        detectedCount={detectedCount} detectedLabel={`已探测 ${detectedCount} 个可用模型`}
+        strictCatalogue={strictCatalogue} />
     </div>
     <div className="group-default-models-field"><span>思考强度</span>
       <DropdownField dataInput={`${id}-effort`} ariaLabel={`${props.botName} 思考强度`}
@@ -95,6 +129,16 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
         options={[{ value: '', label: efforts.length === 0 ? '当前模型不支持思考强度' : `继承 Agent 思考强度${props.botEffort ? `（${props.botEffort}）` : ''}` }, ...efforts.map(value => ({ value, label: tr(`botDefaults.agentReasoningEffort${value === 'xhigh' ? 'Xhigh' : value[0]!.toUpperCase() + value.slice(1)}`) }))]}
         onChange={value => { dirty.current = true; setSettings({ ...settings, reasoningEffort: efforts.find(e => e === value) }); }} />
     </div>
+    {props.cliId === 'codex' && <div className="group-default-models-field"><span>{tr('botDefaults.agentServiceTier')}</span>
+      <DropdownField dataInput={`${id}-service-tier`} ariaLabel={`${props.botName} ${tr('botDefaults.agentServiceTier')}`}
+        value={settings.serviceTier ?? ''} disabled={props.disabled || saving}
+        options={[
+          { value: '', label: `继承 Agent 速度档位${props.botServiceTier ? `（${tierLabel(props.botServiceTier)}）` : ''}` },
+          { value: 'default', label: tr('botDefaults.agentServiceTierDefault') },
+          ...tierValues.map(value => ({ value, label: tierLabel(value) })),
+        ]}
+        onChange={value => { dirty.current = true; setSettings({ ...settings, serviceTier: isCodexServiceTier(value) ? value : undefined }); }} />
+    </div>}
     <button type="submit" disabled={props.disabled || saving}>保存</button>
     <small role="status">{status}</small>
   </form>;

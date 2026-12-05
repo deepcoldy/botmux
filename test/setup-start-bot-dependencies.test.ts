@@ -168,4 +168,20 @@ describe('findInvalidFleetCredentials whitespace fidelity', () => {
     expect(invalid[0]?.reason).toContain('首尾空白');
     expect(validate).not.toHaveBeenCalled();
   });
+
+  it('forwards each bot single-Bot OpenAPI base to the credential validator', async () => {
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    await findInvalidFleetCredentials(
+      [
+        { larkAppId: 'app_gw', larkAppSecret: 'secret', openApiBaseUrl: 'https://gw.example.com' },
+        { larkAppId: 'app_official', larkAppSecret: 'secret' },
+      ],
+      {
+        validate,
+        brandOf: () => 'feishu',
+      },
+    );
+    expect(validate).toHaveBeenNthCalledWith(1, 'app_gw', 'secret', 'feishu', 'https://gw.example.com');
+    expect(validate).toHaveBeenNthCalledWith(2, 'app_official', 'secret', 'feishu', undefined);
+  });
 });

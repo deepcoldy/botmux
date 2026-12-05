@@ -10,13 +10,21 @@
  * shape、Bot runtime 上下文。dashboard.ts 是模块级 createServer 的重型模块，
  * 路由本身的接线不在这里钉。
  */
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildModelChoicesResponse,
   isKnownSelectionKey,
 } from '../src/services/model-catalog.js';
-import { modelCatalogProbeContext } from '../src/dashboard/model-catalog-request.js';
+import {
+  dashboardHostProbeBaseEnv,
+  modelCatalogProbeContext,
+  resolveDashboardProbeBotConfig,
+} from '../src/dashboard/model-catalog-request.js';
 import type { BotConfig } from '../src/bot-registry.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import {
   CLI_SELECTION_ALIASES,
   resolveCliSelection,
@@ -223,5 +231,116 @@ describe('GET /api/cli-options/models — Bot runtime 上下文', () => {
       ANTHROPIC_AUTH_TOKEN: 'inherited-token',
     });
     expect(ctx.probeSettingsEnv).toEqual({ ANTHROPIC_BASE_URL: 'https://from-bot' });
+  });
+
+  it('无 Bot 宿主探测：纯函数保持 R27 baseEnv 引用契约；路由边界 helper 叠入全局 sessionEnv 并过滤内部变量；不匹配的 Bot 仍不泄漏 env', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-global-probe-'));
+    const prevConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    try {
+      const configPath = join(root, 'config.json');
+      writeFileSync(configPath, JSON.stringify({
+        sessionEnv: {
+          set: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 'global-tok' },
+          unset: ['DROP_FROM_HOST'],
+        },
+      }));
+      process.env.BOTMUX_GLOBAL_CONFIG_FILE = configPath;
+      invalidateGlobalConfigCache();
+
+      const baseEnv = {
+        PATH: '/host/bin',
+        DROP_FROM_HOST: 'stale',
+        LARK_APP_SECRET: 'internal-secret',
+      };
+
+      // R27/R28 契约（test/model-catalog-settings-boundary.test.ts 钉死）：纯函数
+      // 对无 Bot 探测原样带出调用方 baseEnv 引用，且不伪造 settings overlay。
+      const ctx = modelCatalogProbeContext('claude-code', undefined, baseEnv);
+      expect(ctx.canProbe).toBe(true);
+      expect(ctx.probeEnv).toBe(baseEnv);
+      expect(ctx.probeSettingsEnv).toBeUndefined();
+
+      // #4242 的全局 sessionEnv 叠层在 Dashboard 路由边界完成：组合 env 继承
+      // 宿主变量、合并全局 set、应用全局 unset，并过滤内部凭据变量。
+      const hostEnv = dashboardHostProbeBaseEnv(baseEnv);
+      expect(hostEnv).toMatchObject({
+        PATH: '/host/bin',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080',
+        ANTHROPIC_AUTH_TOKEN: 'global-tok',
+      });
+      expect(hostEnv).not.toHaveProperty('DROP_FROM_HOST');
+      expect(hostEnv).not.toHaveProperty('LARK_APP_SECRET');
+
+      const mismatched = modelCatalogProbeContext('claude-code', {
+        larkAppId: 'cli_traex',
+        larkAppSecret: 'test-secret',
+        cliId: 'traex',
+        env: { BOT_ONLY: 'secret' },
+      } as BotConfig, { PATH: '/host/bin' });
+      expect(mismatched.canProbe).toBe(false);
+      expect(mismatched.probeEnv).toBeUndefined();
+      expect(mismatched.probeSettingsEnv).toBeUndefined();
+    } finally {
+      if (prevConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevConfig;
+      invalidateGlobalConfigCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GET /api/cli-options/* — 独立 Dashboard 进程解析 Bot 配置', () => {
+  it('getBot 未注册抛错时回退到 loadConfigs 读取持久化 bots.json', () => {
+    const persisted = {
+      larkAppId: 'cli_standalone',
+      larkAppSecret: 'test-secret',
+      cliId: 'claude-code',
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 'tok' },
+    } as BotConfig;
+    const resolved = resolveDashboardProbeBotConfig('cli_standalone', {
+      getRegisteredBot: () => { throw new Error('Bot not registered: cli_standalone'); },
+      loadConfigs: () => [persisted],
+    });
+    expect(resolved).toBe(persisted);
+  });
+
+  it('非 apiOnly 机器人优先取 bots.json 最新配置，避免 federation 惰性注册快照陈旧', () => {
+    const staleLive = { larkAppId: 'cli_feishu', larkAppSecret: 'test-secret', cliId: 'claude-code' } as BotConfig;
+    const freshDisk = {
+      larkAppId: 'cli_feishu',
+      larkAppSecret: 'test-secret',
+      cliId: 'claude-code',
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080', ANTHROPIC_AUTH_TOKEN: 'fresh' },
+    } as BotConfig;
+    const resolved = resolveDashboardProbeBotConfig('cli_feishu', {
+      getRegisteredBot: () => ({ config: staleLive }),
+      loadConfigs: () => [freshDisk],
+    });
+    expect(resolved).toBe(freshDisk);
+  });
+
+  it('core-only (apiOnly) 机器人保留内存权威配置；磁盘读取失败时降级使用内存或 undefined', () => {
+    const coreOnly = { larkAppId: 'local_core', larkAppSecret: '', cliId: 'claude-code', apiOnly: true } as BotConfig;
+    const loadConfigs = vi.fn(() => [] as BotConfig[]);
+    expect(resolveDashboardProbeBotConfig('local_core', {
+      getRegisteredBot: () => ({ config: coreOnly }),
+      loadConfigs,
+    })).toBe(coreOnly);
+    expect(loadConfigs).not.toHaveBeenCalled();
+
+    const inMemoryOnly = { larkAppId: 'cli_mem', larkAppSecret: 'test-secret', cliId: 'claude-code' } as BotConfig;
+    expect(resolveDashboardProbeBotConfig('cli_mem', {
+      getRegisteredBot: () => ({ config: inMemoryOnly }),
+      loadConfigs: () => { throw new Error('EACCES'); },
+    })).toBe(inMemoryOnly);
+
+    expect(resolveDashboardProbeBotConfig('cli_gone', {
+      getRegisteredBot: () => { throw new Error('Bot not registered'); },
+      loadConfigs: () => { throw new Error('EACCES'); },
+    })).toBeUndefined();
+
+    const getSpy = vi.fn();
+    expect(resolveDashboardProbeBotConfig('   ', { getRegisteredBot: getSpy, loadConfigs })).toBeUndefined();
+    expect(getSpy).not.toHaveBeenCalled();
   });
 });

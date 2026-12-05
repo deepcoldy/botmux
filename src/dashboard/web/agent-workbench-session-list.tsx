@@ -36,7 +36,8 @@ import { buildChatAppLink } from './agent-workbench-chat.js';
 import { botDisplayName, t } from './ui.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import { useDashboardStore } from './react-hooks.js';
-import { contentMatchesForQuery } from './store.js';
+import { contentMatchesForQuery, contentSearchForQuery, store } from './store.js';
+import { SessionContentSearchNotice } from './session-content-search-notice.js';
 
 /** 行操作按钮用短文字，不用图标——图标要靠猜，两个字直接说清楚做什么。 */
 
@@ -82,13 +83,6 @@ const NO_UNREAD: ReadonlySet<string> = new Set<string>();
 function browserStorage(): WorkbenchStorage | null {
   if (typeof window === 'undefined') return null;
   try { return window.localStorage; } catch { return null; }
-}
-
-/** 组头是真按钮，Enter / Space 该由浏览器派给它自己。列表的 keydown 挂在滚动容器
- *  上，事件会冒泡上来，不认一下就会「折叠一次 + 再选中一次」两件事一起发生。 */
-function fromGroupToggle(target: EventTarget | null): boolean {
-  const node = target as { closest?: (selector: string) => unknown } | null;
-  return typeof node?.closest === 'function' && node.closest('.wb-session-group-toggle') !== null;
 }
 
 /** 分组头的图标：动态维度（机器人/会话/CLI）的组没有语义颜色，用中性圆点。 */
@@ -140,6 +134,7 @@ function FeishuChatAnchor(props: {
 export interface WorkbenchSessionListProps {
   sessions: readonly WorkbenchSessionRow[];
   selectedSessionId: string | null;
+  linkedSessionId?: string | null;
   collapsed?: boolean;
   locale?: string;
   now?: number;
@@ -231,15 +226,18 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   const [query, setQuery] = useState('');
   // 首屏只带最近的已关闭会话：搜索时去服务端补查更早的已关闭会话（合进 store 后按本地规则过滤）。
   useClosedHistorySearch(query, undefined, 'workbench');
+  const searchRef = useRef<HTMLInputElement | null>(null);
   const snapshot = useDashboardStore();
+  const contentUnavailable = contentSearchForQuery(snapshot.contentSearch, query, 'workbench')?.status === 'unavailable';
   const contentIds = useMemo(() => new Set(contentMatchesForQuery(snapshot.contentSearch, query, 'workbench').keys()),
     [snapshot.contentSearch, query]);
   const [scrollTop, setScrollTop] = useState(0);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const lastScrolledSelectionRef = useRef<string | null>(props.selectedSessionId ?? null);
+  const lastScrolledSelectionRef = useRef<string | null>(props.linkedSessionId ? null : props.selectedSessionId);
   const viewportHeight = useViewportHeight(scrollerRef);
   // 冷却状态挂在列表上而不是按钮上：行是虚拟滚动的，按钮滚出视口就卸载，
   // 状态放按钮里会被一次滚动清空，用户就能连点绕过 30s 限流。
+  const locatePending = useRef(new Set<string>());
   const [locateAt, setLocateAt] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [locateError, setLocateError] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [, setLocateTick] = useState(0);
@@ -279,22 +277,33 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
   );
 
   // 列表滚动只在选中会话变化时发生一次，避免每次重渲染都把 scrollTop 拽回选中行、和用户滚动打架。
-  // 初始选中不滚动（列表保持置顶的「待你处理」可见），只有用户切换选中才滚动定位。
+  // 默认选中保留列表顶部，深链初次载入和用户切换选中才滚动定位。
   useEffect(() => {
     if (!props.selectedSessionId) {
       lastScrolledSelectionRef.current = null;
       return;
     }
     if (lastScrolledSelectionRef.current === props.selectedSessionId) return;
-    if (!sessionItems.some(item => item.session.sessionId === props.selectedSessionId)) return;
-    lastScrolledSelectionRef.current = props.selectedSessionId;
+    const linked = props.linkedSessionId === props.selectedSessionId;
+    if (linked) {
+      const group = groups.find(candidate => candidate.sessions.some(row => row.sessionId === props.selectedSessionId));
+      if (group && collapsedGroups.has(group.key)) {
+        const expanded = new Set(collapsedGroups);
+        expanded.delete(group.key);
+        setCollapsedGroups(expanded);
+        return;
+      }
+    }
     const index = items.findIndex(item => item.kind === 'session' && item.session.sessionId === props.selectedSessionId);
+    const node = scrollerRef.current;
+    if (index < 0 || !node?.clientHeight) return;
+    lastScrolledSelectionRef.current = props.selectedSessionId;
     const top = visible.positions[index] ?? 0;
     const bottom = top + workbenchListItemHeight(items[index], touchRows);
-    const node = scrollerRef.current;
-    if (!node || (top >= node.scrollTop && bottom <= node.scrollTop + node.clientHeight)) return;
+    if (top >= node.scrollTop && bottom <= node.scrollTop + node.clientHeight) return;
     node.scrollTop = Math.max(0, top - Math.round(node.clientHeight / 3));
-  }, [items, props.selectedSessionId, sessionItems, visible.positions]);
+    setScrollTop(node.scrollTop);
+  }, [collapsedGroups, groups, items, props.collapsed, props.linkedSessionId, props.selectedSessionId, touchRows, viewportHeight, visible.positions]);
 
   // 冷却和成功态都是时间推导出来的，需要一个心跳把它们重绘掉。心跳只在真的有
   // 冷却时存在：过期条目在这里被剪掉，Map 空了 effect 自然清掉定时器。
@@ -313,7 +322,8 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
 
   const onLocate = props.onLocate;
   const startLocate = (sessionId: string) => {
-    if (!onLocate) return;
+    if (!onLocate || locatePending.current.has(sessionId)) return;
+    locatePending.current.add(sessionId);
     setLocateAt(previous => new Map(previous).set(sessionId, Date.now()));
     setLocateError(previous => {
       if (!previous.has(sessionId)) return previous;
@@ -323,9 +333,11 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     });
     void onLocate(sessionId).then(
       () => {
+        locatePending.current.delete(sessionId);
         setLocateAt(previous => new Map(previous).set(sessionId, Date.now()));
       },
       (error: unknown) => {
+        locatePending.current.delete(sessionId);
         setLocateError(previous => new Map(previous).set(sessionId, locateErrorText(error)));
         const retryAfterMs = locateRetryAfterMs(error);
         setLocateAt(previous => {
@@ -344,7 +356,13 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
     // 新折叠的组加在末尾：数组按加入序存，封顶时先丢最早折叠的那些。
     if (!next.delete(groupKey)) next.add(groupKey);
     setCollapsedGroups(next);
-    saveWorkbenchCollapsedGroups(browserStorage(), next);
+    // A linked row can temporarily reveal a different group. Only persist the
+    // group the user explicitly toggled.
+    const storage = browserStorage();
+    const saved = new Set(loadWorkbenchCollapsedGroups(storage) ?? []);
+    if (next.has(groupKey)) saved.add(groupKey);
+    else saved.delete(groupKey);
+    saveWorkbenchCollapsedGroups(storage, saved);
   };
 
   const moveSelection = (delta: -1 | 1) => {
@@ -364,9 +382,10 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
 
   const onListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    // 焦点在组头按钮上时，Enter / Space 是它自己的激活键，列表别再抢一次。
-    // j/k 和方向键照旧生效，从组头也能直接开始上下走。
-    if ((event.key === 'Enter' || event.key === ' ') && fromGroupToggle(event.target)) return;
+    // Let native links and buttons handle their own activation, including the
+    // chat anchor we focus when Enter is first pressed on the list itself.
+    const target = event.target as Element | null;
+    if ((event.key === 'Enter' || event.key === ' ') && target?.closest?.('a[href], button')) return;
     if (event.key === 'j' || event.key === 'ArrowDown') {
       event.preventDefault();
       moveSelection(1);
@@ -453,25 +472,32 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
           <button type="button" aria-label="收起会话列表" title="收起会话列表" onClick={props.onToggleCollapsed}>«</button>
         ) : null}
       </div>
-      {dimension === 'worktree' && <p className="wb-worktree-hint">待处理会话在上方单独展示；未识别工作区不跨会话合并。</p>}
-      <label className="wb-session-search">
-        <span className="wb-visually-hidden">搜索会话</span>
-        <span aria-hidden="true">⌕</span>
-        <input
-          type="search"
-          placeholder="搜索…"
-          value={query}
-          onChange={event => changeQuery(event.currentTarget.value)}
-          onKeyDown={event => {
-            if (event.key === 'ArrowDown') {
-              event.preventDefault();
-              scrollerRef.current?.focus();
-              moveSelection(1);
-            }
-          }}
-        />
-        {query ? <button type="button" aria-label="清除搜索" onClick={() => changeQuery('')}>×</button> : null}
-      </label>
+      <div className="wb-session-search-tools">
+        {dimension === 'worktree' && <p className="wb-worktree-hint">待处理会话在上方单独展示；未识别工作区不跨会话合并。</p>}
+        <label className="wb-session-search">
+          <span className="wb-visually-hidden">搜索会话</span>
+          <span aria-hidden="true">⌕</span>
+          <input
+            ref={searchRef}
+            type="search"
+            placeholder="搜索…"
+            value={query}
+            onChange={event => changeQuery(event.currentTarget.value)}
+            onKeyDown={event => {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                scrollerRef.current?.focus();
+                moveSelection(1);
+              }
+            }}
+          />
+          {query ? <button type="button" aria-label="清除搜索" onClick={() => changeQuery('')}>×</button> : null}
+        </label>
+        {contentUnavailable ? <SessionContentSearchNotice onRetry={() => {
+          searchRef.current?.focus();
+          void store.searchContent(query, 'workbench');
+        }} /> : null}
+      </div>
       <div
         ref={scrollerRef}
         className="wb-session-list"
@@ -586,25 +612,25 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
                         const elapsed = Date.now() - at;
                         const cooling = at > 0 && elapsed < LOCATE_COOLDOWN_MS;
                         const failure = locateError.get(session.sessionId);
-                        const located = cooling && !failure && elapsed < LOCATE_SUCCESS_MS;
-                        const label = cooling
-                          ? '定位已发送，30 秒后可再次使用'
-                          : failure
-                            ? `定位失败：${failure}`
-                            : '在话题里 @ 我定位';
+                        const pending = locatePending.current.has(session.sessionId);
+                        const located = !pending && cooling && !failure && elapsed < LOCATE_SUCCESS_MS;
+                        const seconds = Math.ceil((LOCATE_COOLDOWN_MS - elapsed) / 1000);
+                        const label = pending ? '正在发送话题定位'
+                          : failure ? `定位失败：${failure}${cooling ? `，${seconds} 秒后可重试` : ''}`
+                          : cooling ? `定位已发送，${seconds} 秒后可再次使用` : '在话题里 @ 我定位';
                         return (
                           <button
                             type="button"
                             className={`wb-session-row-action is-locate${located ? ' is-located' : ''}`}
                             title={label}
                             aria-label={`${label} — ${title}`}
-                            disabled={cooling}
+                            disabled={pending || cooling}
                             onClick={event => {
                               event.stopPropagation();
                               props.onSeen?.(session.sessionId);
                               startLocate(session.sessionId);
                             }}
-                          >{located ? '已发送' : '定位'}</button>
+                          >{pending ? '发送中' : located ? '已发送' : cooling && failure ? '稍后重试' : '定位'}</button>
                         );
                       })() : null}
                       {/* 「跳转」是新增的只读入口，仅在服务端已经拿到原生 `omt_`

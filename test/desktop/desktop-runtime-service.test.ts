@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { createRuntimeService, type BundledRuntimeCandidate, type ExternalRuntimeCandidate } from '../../src/desktop/main/runtime-service.js';
+import { createRuntimeService, type BundledRuntimeCandidate, type ExternalRuntimeCandidate } from '../../src/desktop/host/runtime-service.js';
 
 const paths = {
   botmuxHome: '/home/.botmux',
@@ -40,8 +40,8 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '3.0.0',
-      execPath: '/Electron',
-      env: { PATH: '/usr/bin:/bin', ELECTRON_RUN_AS_NODE: '1' },
+      execPath: '/usr/bin/bun',
+      env: { PATH: '/usr/bin:/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       run,
       bundledRuntime: bundledRuntime(),
@@ -59,7 +59,6 @@ describe('runtime service', () => {
       command: bundledRuntime().nodePath,
       args: [bundledRuntime().cliPath, 'start'],
     }));
-    expect(run.mock.calls[0]![0].env).not.toHaveProperty('ELECTRON_RUN_AS_NODE');
   });
 
   it('repairs the bundled daemon PATH with the probed shell PATH', async () => {
@@ -67,7 +66,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '3.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin:/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       run,
@@ -94,7 +93,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '3.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       run,
@@ -123,7 +122,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '3.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       bundledRuntime: bundledRuntime(),
@@ -145,7 +144,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '3.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       bundledRuntime: bundledRuntime('3.0.0'),
@@ -167,7 +166,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => false, readFileSync: () => '' },
       run: vi.fn(),
@@ -190,7 +189,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       run,
@@ -214,7 +213,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: {
         existsSync: path => path === '/home/.botmux/bots.json',
@@ -243,7 +242,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       run,
@@ -272,7 +271,6 @@ describe('runtime service', () => {
         SESSION_DATA_DIR: '/home/.botmux/data',
       }),
     }));
-    expect(run.mock.calls[0]![0].env).not.toHaveProperty('ELECTRON_RUN_AS_NODE');
     expect(run.mock.calls[0]![0].env).not.toHaveProperty('PM2_HOME');
   });
 
@@ -282,7 +280,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin:/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       run,
@@ -316,7 +314,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => false, readFileSync: () => '' },
       run,
@@ -346,7 +344,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => false, readFileSync: () => '' },
       run,
@@ -368,7 +366,7 @@ describe('runtime service', () => {
       const svc = createRuntimeService({
         paths,
         appVersion: '1.0.0',
-        execPath: '/Electron',
+        execPath: '/usr/bin/bun',
         env: { PATH: process.env.PATH },
         fs: { existsSync: () => false, readFileSync: () => '' },
         externalRuntime: {
@@ -392,7 +390,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       externalRuntime: globalCli(),
@@ -417,7 +415,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       externalRuntime: globalCli(),
@@ -443,7 +441,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       discoverExternalRuntime: () => globalCli(externalVersion),
@@ -463,7 +461,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       externalRuntime: globalCli(),
@@ -488,7 +486,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       run,
@@ -507,7 +505,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: { PATH: '/usr/bin' },
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       run,
@@ -529,7 +527,7 @@ describe('runtime service', () => {
       const svc = createRuntimeService({
         paths,
         appVersion: '1.0.0',
-        execPath: '/Electron',
+        execPath: '/usr/bin/bun',
         env: {},
         fs: { existsSync: () => true, readFileSync: () => configuredBots },
         externalRuntime: {
@@ -557,7 +555,7 @@ describe('runtime service', () => {
       const svc = createRuntimeService({
         paths,
         appVersion: '1.0.0',
-        execPath: '/Electron',
+        execPath: '/usr/bin/bun',
         env: {},
         fs: { existsSync: () => true, readFileSync: () => configuredBots },
         commandTimeoutMs: 25,
@@ -582,7 +580,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => true, readFileSync: () => configuredBots },
       externalRuntime: globalCli(),
@@ -607,7 +605,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {
         BOTMUX_SESSION_ID: 'inherited-session-id',
         BOTMUX_DASHBOARD_HOST: '0.0.0.0',
@@ -668,7 +666,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '1.0.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => true, readFileSync: () => localBotJson },
       bundledRuntime: bundledRuntime(),
@@ -691,7 +689,7 @@ describe('runtime service', () => {
     const svc = createRuntimeService({
       paths,
       appVersion: '3.60.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => false, readFileSync: () => '' },
       bundledRuntime: bundledRuntime(),
@@ -711,7 +709,7 @@ describe('runtime service', () => {
     const invalidSvc = createRuntimeService({
       paths,
       appVersion: '3.60.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => true, readFileSync: () => '{bad' },
       bundledRuntime: bundledRuntime(),
@@ -721,7 +719,7 @@ describe('runtime service', () => {
     const fleetErrSvc = createRuntimeService({
       paths,
       appVersion: '3.60.0',
-      execPath: '/Electron',
+      execPath: '/usr/bin/bun',
       env: {},
       fs: { existsSync: () => false, readFileSync: () => '' },
       bundledRuntime: bundledRuntime(),

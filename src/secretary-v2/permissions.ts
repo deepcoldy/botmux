@@ -40,7 +40,7 @@ export interface InboundTurnInput {
   callerSource?: string;
   /** Host-verified union_id for human senders. */
   senderUnionId?: string;
-  /** Host-verified bot appId mapped from real Feishu sender.open_id (never display name). */
+  /** Host-verified bot appId: signed sender app_id cross-checked with the unionId roster mapping. */
   senderBotAppId?: string;
   /** Live schedule verification result from host scheduleAuthorityStore + live fire check. */
   scheduledTurn?: {

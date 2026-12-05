@@ -1,0 +1,227 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { preflightRequesterAuth } from '../src/core/requester-auth-preflight.js';
+import * as botRegistry from '../src/bot-registry.js';
+import type { DaemonSession } from '../src/core/types.js';
+import type { TrustedCaller } from '../src/types.js';
+import type { TriggerUserAuthUserStatus } from '../src/services/trigger-user-auth-status.js';
+
+const NOW = Date.parse('2026-12-01T01:00:00Z');
+
+beforeEach(() => {
+  vi.spyOn(botRegistry, 'getBotBrand').mockReturnValue('feishu');
+});
+
+function caller(over: Partial<TrustedCaller> = {}): TrustedCaller {
+  return {
+    senderType: 'user',
+    source: 'ordinary',
+    requestLarkAppId: 'app-1',
+    requestUserOpenId: 'ou_user_1',
+    ...over,
+  } as TrustedCaller;
+}
+
+function localConfig(source: 'local' | 'platform' | 'auto' = 'local', capabilities = ['bytecloud', 'lark-user']) {
+  return {
+    triggerUserAuth: {
+      enabled: true,
+      tools: ['bytedcli', 'lark-cli'],
+      capabilities,
+      credentialSource: { bytecloud: source, 'lark-user': source },
+    },
+  } as unknown as ReturnType<typeof botRegistry.getBot>['config'];
+}
+
+function toolStatus(over: Partial<TriggerUserAuthUserStatus['tools']['bytedcli']> = {}): TriggerUserAuthUserStatus {
+  return {
+    coverage: 'local-stores',
+    tools: {
+      bytedcli: { state: 'needs-login', basis: 'provider-probe', ...over },
+      'lark-cli': { state: 'needs-login', basis: 'file-present', ...over },
+      'user-token': { state: 'unknown', basis: 'expiry-check' },
+    },
+  };
+}
+
+function session(openId = 'ou_user_1', turnId = 'om_turn_1') {
+  const trusted = caller({ requestUserOpenId: openId });
+  const initConfig = { turnId, trustedCaller: trusted };
+  const ds = {
+    larkAppId: 'app-1',
+    chatId: 'oc_chat_1',
+    workerGeneration: 3,
+    initConfig,
+    activeInteractiveTurn: { turnId, caller: trusted },
+    currentTurnId: turnId,
+    session: { status: 'active', rootMessageId: 'om_root' },
+  } as unknown as DaemonSession;
+  return { ds, initConfig };
+}
+
+afterEach(() => { vi.restoreAllMocks(); });
+
+describe('preflightRequesterAuth admission shape', () => {
+  it.each([
+    ['missing turn id', { turnId: undefined as string | undefined }, {}],
+    ['bot sender', {}, { caller: caller({ senderType: 'bot' as never }) }],
+    ['schedule creator', {}, { caller: caller({ source: 'schedule_creator' }) }],
+    ['cross-app caller', {}, { caller: caller({ requestLarkAppId: 'app-other' }) }],
+    ['non-open-id actor', {}, { caller: caller({ requestUserOpenId: 'on_union_1' }) }],
+  ])('skips %s without querying or notifying', async (_name, dsOver, seamsOver) => {
+    const { ds } = session();
+    if (dsOver.turnId === undefined) (ds.initConfig as { turnId?: string }).turnId = undefined;
+    const query = vi.fn(async () => toolStatus());
+    const notify = vi.fn(async () => 'msg');
+    const claim = vi.fn(() => true);
+    await preflightRequesterAuth(ds, {
+      config: localConfig(), query, notify, claim, now: () => NOW, ...seamsOver,
+    });
+    expect(query).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it('does not query when no governed capability is sourced from the local machine', async () => {
+    const { ds } = session();
+    const query = vi.fn(async () => toolStatus());
+    await preflightRequesterAuth(ds, {
+      config: localConfig('platform'), query, notify: vi.fn(), claim: vi.fn(() => true), now: () => NOW,
+    });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('is inert when trigger-user auth is disabled', async () => {
+    const { ds } = session();
+    const query = vi.fn(async () => toolStatus());
+    const config = { triggerUserAuth: { enabled: false, tools: ['bytedcli'] } } as unknown as ReturnType<typeof botRegistry.getBot>['config'];
+    await preflightRequesterAuth(ds, { config, query, notify: vi.fn(), claim: vi.fn(() => true), now: () => NOW });
+    expect(query).not.toHaveBeenCalled();
+  });
+});
+
+describe('preflightRequesterAuth warnings', () => {
+  it('warns the exact requester for each local needs-login tool and claims the signature', async () => {
+    const { ds } = session('ou_warn_1');
+    const query = vi.fn(async () => toolStatus());
+    const claim = vi.fn(() => true);
+    const notify = vi.fn(async () => 'msg-id');
+    await preflightRequesterAuth(ds, { config: localConfig(), query, claim, notify, now: () => NOW });
+    expect(query).toHaveBeenCalledWith({ appId: 'app-1', openId: 'ou_warn_1', brand: 'feishu' });
+    expect(claim).toHaveBeenCalledTimes(2);
+    expect(claim.mock.calls.map(call => call.slice(0, 3))).toEqual([
+      ['app-1', 'ou_warn_1', 'bytedcli'],
+      ['app-1', 'ou_warn_1', 'lark-cli'],
+    ]);
+    for (const call of claim.mock.calls) expect(typeof call[3]).toBe('string');
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify.mock.calls[0]![0]).toBe('app-1');
+    expect(notify.mock.calls[0]![1]).toBe('ou_warn_1');
+    expect(String(notify.mock.calls[0]![2])).toContain('bytedcli');
+    expect(String(notify.mock.calls[1]![2])).toContain('lark-cli');
+  });
+
+  it('does not notify when the notice claim is deduplicated', async () => {
+    const { ds } = session('ou_claim_1');
+    const notify = vi.fn(async () => 'msg');
+    await preflightRequesterAuth(ds, {
+      config: localConfig(), query: vi.fn(async () => toolStatus()),
+      claim: vi.fn(() => false), notify, now: () => NOW,
+    });
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('throttles the status query per app and requester for 60 seconds', async () => {
+    const { ds } = session('ou_throttle_1');
+    let now = NOW;
+    const query = vi.fn(async () => toolStatus());
+    const claim = vi.fn(() => true);
+    const notify = vi.fn(async () => 'msg');
+    const seams = { config: localConfig(), query, claim, notify, now: () => now };
+    await preflightRequesterAuth(ds, seams);
+    now += 10_000;
+    await preflightRequesterAuth(ds, seams);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(claim).toHaveBeenCalledTimes(2);
+    now += 51_000;
+    await preflightRequesterAuth(ds, seams);
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it('warns for an authorized tool expiring within 10 minutes but not a long-lived one', async () => {
+    const { ds } = session('ou_expiry_1');
+    const status = toolStatus({
+      state: 'authorized',
+      basis: 'provider-probe',
+      expiresAt: new Date(NOW + 5 * 60_000).toISOString(),
+    });
+    status.tools['lark-cli'] = { state: 'authorized', basis: 'file-present' };
+    const claim = vi.fn(() => true);
+    const notify = vi.fn(async () => 'msg');
+    await preflightRequesterAuth(ds, {
+      config: localConfig(), query: vi.fn(async () => status), claim, notify, now: () => NOW,
+    });
+    expect(claim.mock.calls.map(call => call[2])).toEqual(['bytedcli']);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(String(notify.mock.calls[0]![2])).toContain('bytedcli');
+  });
+
+  it('keeps the per-tool source boundary when sources differ by capability', async () => {
+    const { ds } = session('ou_source_2');
+    const config = {
+      triggerUserAuth: {
+        enabled: true,
+        tools: ['bytedcli', 'lark-cli'],
+        capabilities: ['bytecloud', 'lark-user'],
+        credentialSource: { bytecloud: 'local', 'lark-user': 'platform' },
+      },
+    } as unknown as ReturnType<typeof botRegistry.getBot>['config'];
+    const claim = vi.fn(() => true);
+    const notify = vi.fn(async () => 'msg');
+    await preflightRequesterAuth(ds, {
+      config, query: vi.fn(async () => toolStatus()), claim, notify, now: () => NOW,
+    });
+    expect(claim.mock.calls.map(call => call[2])).toEqual(['bytedcli']);
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('preflightRequesterAuth staleness fence', () => {
+  it('discards the result when the worker generation changed during the query', async () => {
+    const { ds } = session('ou_fence_gen');
+    const query = vi.fn(async () => {
+      ds.workerGeneration = 4;
+      return toolStatus();
+    });
+    const claim = vi.fn(() => true);
+    const notify = vi.fn(async () => 'msg');
+    await preflightRequesterAuth(ds, { config: localConfig(), query, claim, notify, now: () => NOW });
+    expect(claim).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('discards the result when the active turn identity moved on', async () => {
+    const { ds } = session('ou_fence_turn');
+    const query = vi.fn(async () => {
+      ds.currentTurnId = 'om_turn_other';
+      return toolStatus();
+    });
+    const claim = vi.fn(() => true);
+    const notify = vi.fn(async () => 'msg');
+    await preflightRequesterAuth(ds, { config: localConfig(), query, claim, notify, now: () => NOW });
+    expect(claim).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('discards the result when the active caller changed', async () => {
+    const { ds } = session('ou_fence_caller');
+    const query = vi.fn(async () => {
+      ds.activeInteractiveTurn = { turnId: 'om_turn_1', caller: caller({ requestUserOpenId: 'ou_other' }) };
+      return toolStatus();
+    });
+    const claim = vi.fn(() => true);
+    const notify = vi.fn(async () => 'msg');
+    await preflightRequesterAuth(ds, { config: localConfig(), query, claim, notify, now: () => NOW });
+    expect(claim).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+});

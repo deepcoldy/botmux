@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -51,7 +52,20 @@ type ScheduleBotOption = {
   schedulePreconditionFileRoot?: string | null;
 };
 type ScheduleAction = 'run' | 'pause' | 'resume';
-type ActionFeedback = 'success' | 'error';
+type ActionFeedback = 'success' | 'error' | 'unconfirmed';
+
+type ScheduleMutationReceipt =
+  | { kind: 'confirmed' }
+  | { kind: 'rejected'; error: string }
+  | { kind: 'unconfirmed' };
+
+async function readScheduleMutationReceipt(response: Response): Promise<ScheduleMutationReceipt> {
+  const body: { ok?: unknown; error?: unknown } | null = await response.json().catch(() => null);
+  if (!response.ok || body?.ok === false) {
+    return { kind: 'rejected', error: typeof body?.error === 'string' ? body.error : `HTTP ${response.status}` };
+  }
+  return { kind: body?.ok === true ? 'confirmed' : 'unconfirmed' };
+}
 type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
 type ScheduleTargetRunResult = {
   chatId: string;
@@ -619,6 +633,12 @@ function isScheduleRunOutcome(value: unknown): value is ScheduleRunOutcome {
   return value === 'model_dispatched' || value === 'precondition_skipped' || value === 'calendar_skipped' || value === 'error';
 }
 
+function isScheduleRunListEntry(value: unknown): value is ScheduleRunLogEntry {
+  if (!value || typeof value !== 'object') return false;
+  const entry = value as Partial<ScheduleRunLogEntry>;
+  return typeof entry.id === 'string' && entry.id.length > 0 && isScheduleRunOutcome(entry.outcome);
+}
+
 async function fetchScheduleRunHistoryPreview(
   taskId: string,
   signal: AbortSignal,
@@ -648,16 +668,11 @@ async function fetchScheduleRunHistoryPreview(
     throw new Error('invalid_response');
   }
   const rawLogs = (body as { logs: unknown[] }).logs;
-  if (rawLogs.some(log => (
-    !log
-    || typeof log !== 'object'
-    || typeof (log as { id?: unknown }).id !== 'string'
-    || !isScheduleRunOutcome((log as { outcome?: unknown }).outcome)
-  ))) {
+  if (!rawLogs.every(isScheduleRunListEntry)) {
     throw new Error('invalid_response');
   }
   return {
-    logs: rawLogs as ScheduleRunLogEntry[],
+    logs: rawLogs,
     total: Math.max(0, Math.floor((body as { total: number }).total)),
   };
 }
@@ -693,12 +708,14 @@ function ScheduleRunLogDialog(props: {
   const activeRequestRef = useRef<AbortController | null>(null);
   const [logs, setLogs] = useState<ScheduleRunLogEntry[]>([]);
   const [total, setTotal] = useState(0);
+  const [nextOffset, setNextOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  type LoadMode = 'initial' | 'refresh' | 'more';
+  const [error, setError] = useState<{ message: string; mode: LoadMode } | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -709,6 +726,7 @@ function ScheduleRunLogDialog(props: {
         closeButtonRef.current?.focus();
         setLogs([]);
         setTotal(0);
+        setNextOffset(0);
         setHasMore(false);
         setSelectedId(null);
         setError(null);
@@ -726,9 +744,9 @@ function ScheduleRunLogDialog(props: {
     };
   }, [open, schedule?.id]);
 
-  async function loadLogs(mode: 'initial' | 'refresh' | 'more'): Promise<void> {
+  async function loadLogs(mode: LoadMode): Promise<void> {
     if (!schedule) return;
-    const offset = mode === 'more' ? logs.length : 0;
+    const offset = mode === 'more' ? nextOffset : 0;
     const controller = new AbortController();
     activeRequestRef.current?.abort();
     activeRequestRef.current = controller;
@@ -746,31 +764,36 @@ function ScheduleRunLogDialog(props: {
       if (!response.ok) {
         throw new Error(body?.error || `HTTP ${response.status}`);
       }
-      if (!body || !Array.isArray(body.logs)) {
+      if (!body || !Array.isArray(body.logs) || !body.logs.every(isScheduleRunListEntry)) {
         throw new Error(tr('schedules.logs.invalidResponse'));
       }
       if (activeRequestRef.current !== controller) return;
 
       const nextLogs = body.logs;
       const nextTotal = Number.isFinite(body.total) ? body.total : offset + nextLogs.length;
+      const consumed = offset + nextLogs.length;
       const nextHasMore = typeof body.hasMore === 'boolean'
         ? body.hasMore
-        : offset + nextLogs.length < nextTotal;
-      if (mode === 'more') {
-        setLogs(current => {
-          const existing = new Set(current.map(entry => entry.id));
-          return [...current, ...nextLogs.filter(entry => !existing.has(entry.id))];
-        });
-      } else {
-        setLogs(nextLogs);
-        setSelectedId(nextLogs[0]?.id ?? null);
+        : consumed < nextTotal;
+      if (nextHasMore && consumed === offset) throw new Error(tr('schedules.logs.invalidResponse'));
+      setLogs(current => {
+        const entries = new Map((mode === 'more' ? current : []).map(entry => [entry.id, entry]));
+        for (const entry of nextLogs) {
+          if (!entries.has(entry.id)) entries.set(entry.id, entry);
+        }
+        return [...entries.values()];
+      });
+      if (mode !== 'more') {
+        setSelectedId(current =>
+          nextLogs.some(entry => entry.id === current) ? current : nextLogs[0]?.id ?? null);
       }
       setTotal(nextTotal);
+      setNextOffset(consumed);
       setHasMore(nextHasMore);
     } catch (loadError) {
       if (loadError instanceof DOMException && loadError.name === 'AbortError') return;
       if (activeRequestRef.current !== controller) return;
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
+      setError({ message: loadError instanceof Error ? loadError.message : String(loadError), mode });
     } finally {
       if (activeRequestRef.current === controller) {
         setLoading(false);
@@ -864,9 +887,9 @@ function ScheduleRunLogDialog(props: {
             <div className="schedule-run-log-alert" role="alert">
               <div>
                 <strong>{tr('schedules.logs.loadFailed')}</strong>
-                <span>{error}</span>
+                <span>{error.message}</span>
               </div>
-              <button type="button" onClick={() => void loadLogs(logs.length ? 'refresh' : 'initial')}>
+              <button type="button" onClick={() => void loadLogs(error.mode)}>
                 {tr('schedules.logs.retry')}
               </button>
             </div>
@@ -916,7 +939,7 @@ function ScheduleRunLogDialog(props: {
                   <button
                     type="button"
                     className="schedule-run-log-more"
-                    disabled={loadingMore}
+                    disabled={loading || refreshing || loadingMore}
                     onClick={() => void loadLogs('more')}
                   >
                     {loadingMore ? tr('schedules.logs.loadingMore') : tr('schedules.logs.loadMore')}
@@ -1036,7 +1059,7 @@ function ScheduleRunLogDialog(props: {
 // 中文自然语言。服务端仍是最终校验者。
 
 type ScheduleCheck =
-  | { ok: true; preview?: string }
+  | { ok: true; preview?: string; usesHostClock?: true }
   | { ok: false; error: string };
 
 const CRON_TEMPLATES: Array<{ label: string; expr: string }> = [
@@ -1051,6 +1074,39 @@ const DURATION_UNIT_MS: Record<string, number> = {
   h: 3_600_000,
   d: 86_400_000,
 };
+
+/** Date 忽略括号里的说明；从末尾跳过连续或嵌套的说明，保留括号前的时区。 */
+function withoutTrailingDateComments(input: string): string {
+  let end = input.length;
+  let depth = 0;
+  while (end > 0) {
+    const char = input[end - 1]!;
+    if (char === ')') depth++;
+    else if (char === '(' && depth > 0) depth--;
+    else if (depth === 0 && char.trim()) break;
+    end--;
+  }
+  return input.slice(0, end);
+}
+
+/** 调用前已验证 Date 可解析；分类需与宿主 parseSchedule 的 ISO/旧式日期语义一致。 */
+export function scheduleInputHasInstant(raw: string): boolean {
+  const input = raw.trim();
+  const isoDate = /^\d{4}-\d{2}-\d{2}$/;
+  if (isoDate.test(input)) return true;
+
+  // 规范化顺序与 Date 的后缀解析对齐：先剥末尾括号说明，再去末尾 meridiem
+  // （AM/PM 可能出现在时区之后，如 `10:00 PST PM`、`GMT+0800 (c) PM`），
+  // 最后再剥一次因去掉 meridiem 而暴露到末尾的括号说明。
+  let core = withoutTrailingDateComments(input);
+  core = core.replace(/\s*[APap]\.?[Mm]\.?\s*$/, '').trim();
+  core = withoutTrailingDateComments(core);
+
+  // 纯日期后有注解时，Date 改走旧式本地日期解析，末尾的日（如 -15）仍属于日期。
+  if (isoDate.test(core)) return false;
+  return /(?:^|[^a-z])(?:Z|GMT|UTC|UT|[ECMP][SD]T)$/i.test(core)
+    || /[+-]\d{1,2}(?::?\d{2})?$/.test(core);
+}
 
 export function checkSchedule(
   input: string,
@@ -1083,10 +1139,12 @@ export function checkSchedule(
     return { ok: true, preview: fmtScheduleDate(new Date(Date.now() + ms).toISOString(), timeZone) };
   }
 
-  // ISO 时间戳 — one-shot
+  // A date alone is UTC. An unqualified date + time is parsed in the daemon's
+  // host zone, which may differ from both the browser and scheduleTimeZone.
   if (/^\d{4}-\d{2}-\d{2}(T| |$)/.test(s)) {
     const dt = new Date(s);
     if (!isNaN(dt.getTime())) {
+      if (!scheduleInputHasInstant(s)) return { ok: true, usesHostClock: true };
       return { ok: true, preview: fmtScheduleDate(dt.toISOString(), timeZone) };
     }
   }
@@ -1342,6 +1400,9 @@ export function SchedulesPage() {
   const [formError, setFormError] = useState<string | null>(null);
   // 每次打开表单时递增，强制 ScheduleFormModal 重挂载以重置全部表单状态
   const [formNonce, setFormNonce] = useState(0);
+  const formGeneration = useRef(0);
+  const savesInFlight = useRef(new Set<string | null>());
+  const [savingScheduleIds, setSavingScheduleIds] = useState<ReadonlySet<string | null>>(new Set());
   const [bots, setBots] = useState<ScheduleBotOption[]>([]);
   const [, setNameMapsVersion] = useState(0);
   const [logSchedule, setLogSchedule] = useState<ScheduleRow | null>(null);
@@ -1368,6 +1429,7 @@ export function SchedulesPage() {
   useEffect(() => () => {
     feedbackTimers.current.forEach(timer => window.clearTimeout(timer));
     feedbackTimers.current.clear();
+    formGeneration.current += 1;
   }, []);
 
   function showFeedback(key: string, nextFeedback: ActionFeedback): void {
@@ -1392,12 +1454,15 @@ export function SchedulesPage() {
     setPending(key);
     try {
       const r = await fetch(`/api/schedules/${encodeURIComponent(id)}/${op}`, { method: 'POST' });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body.ok === false) {
-        throw new Error(`Failed: ${r.status} ${body?.error ?? ''}`.trim());
+      const receipt = await readScheduleMutationReceipt(r);
+      if (receipt.kind === 'rejected') nextFeedback = 'error';
+      if (receipt.kind === 'unconfirmed') {
+        nextFeedback = 'unconfirmed';
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
       }
-    } catch (err) {
-      nextFeedback = 'error';
+    } catch {
+      nextFeedback = 'unconfirmed';
+      toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
     } finally {
       if (op === 'run') {
         const remaining = RUN_ACTION_MIN_PENDING_MS - (performance.now() - startedAt);
@@ -1409,17 +1474,23 @@ export function SchedulesPage() {
   }
 
   function openCreate(): void {
-    setEditing(null);
-    setFormError(null);
-    setFormNonce(n => n + 1);
-    setFormOpen(true);
+    openForm(null);
   }
 
   function openEdit(s: ScheduleRow): void {
-    setEditing(s);
+    openForm(s);
+  }
+
+  function openForm(row: ScheduleRow | null): void {
+    setEditing(row);
     setFormError(null);
-    setFormNonce(n => n + 1);
+    setFormNonce(++formGeneration.current);
     setFormOpen(true);
+  }
+
+  function closeForm(): void {
+    formGeneration.current += 1;
+    setFormOpen(false);
   }
 
   function openLogs(s: ScheduleRow, trigger: HTMLButtonElement): void {
@@ -1439,11 +1510,18 @@ export function SchedulesPage() {
     setPending(key);
     try {
       const r = await fetch(`/api/schedules/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body.ok === false) throw new Error(body?.error ?? `HTTP ${r.status}`);
+      const receipt = await readScheduleMutationReceipt(r);
+      if (receipt.kind === 'rejected') {
+        toast(tr('schedules.deleteFailed'), { kind: 'error' });
+        return;
+      }
+      if (receipt.kind === 'unconfirmed') {
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        return;
+      }
       toast(tr('schedules.deleteDone'), { kind: 'success' });
     } catch {
-      toast(tr('schedules.deleteFailed'), { kind: 'error' });
+      toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
     } finally {
       setPending(cur => cur === key ? null : cur);
     }
@@ -1462,6 +1540,11 @@ export function SchedulesPage() {
     chatIds: string[]; larkAppId: string;
     model: string; reasoningEffort: string; calendar: string; calendarDayType: 'workday' | 'restday';
   }): Promise<void> {
+    const generation = formGeneration.current;
+    const saveKey = editing?.id ?? null;
+    if (!formOpen || savesInFlight.current.has(saveKey)) return;
+    savesInFlight.current.add(saveKey);
+    setSavingScheduleIds(new Set(savesInFlight.current));
     setFormError(null);
     try {
       const url = editing ? `/api/schedules/${encodeURIComponent(editing.id)}` : '/api/schedules';
@@ -1529,21 +1612,46 @@ export function SchedulesPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok || body.ok === false) {
-        throw new Error(body?.error === 'too_many_target_chats'
-          ? tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })
-          : body?.error === 'multiple_chats_task_unsupported'
-            ? tr('schedulePos.webTaskMultiChatUnsupported')
-            : scheduleWorkingDirErrorText(body?.error, tr) ?? body?.error ?? `HTTP ${r.status}`);
+      const receipt = await readScheduleMutationReceipt(r);
+      // 代际守卫只阻止旧回执写入「当前」表单（关闭后重开的新草稿）；
+      // 请求并未被取消，旧操作自身的全局结果反馈仍要发出——用户取消的只是表单。
+      const isCurrentGeneration = generation === formGeneration.current;
+      if (receipt.kind === 'unconfirmed') {
+        if (isCurrentGeneration) {
+          setFormError(tr('schedules.form.saveUnconfirmed'));
+        } else {
+          toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        }
+        return;
       }
-      setFormOpen(false);
+      if (receipt.kind === 'rejected') {
+        const error = receipt.error;
+        const formMessage = error === 'too_many_target_chats'
+          ? tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })
+          : error === 'multiple_chats_task_unsupported'
+            ? tr('schedulePos.webTaskMultiChatUnsupported')
+            : scheduleWorkingDirErrorText(error, tr) ?? error;
+        if (isCurrentGeneration) {
+          setFormError(formMessage);
+        } else {
+          toast(formMessage, { kind: 'error' });
+        }
+        return;
+      }
+      if (isCurrentGeneration) closeForm();
       toast(
         editing ? tr('schedules.saved') : tr('schedules.createDone'),
         { kind: 'success' },
       );
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : String(err));
+    } catch {
+      if (generation === formGeneration.current) {
+        setFormError(tr('schedules.form.saveUnconfirmed'));
+      } else {
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+      }
+    } finally {
+      savesInFlight.current.delete(saveKey);
+      setSavingScheduleIds(new Set(savesInFlight.current));
     }
   }
 
@@ -1635,11 +1743,12 @@ export function SchedulesPage() {
         key={`${editing?.id ?? 'new'}-${formNonce}`}
         open={formOpen}
         editing={editing}
+        saving={savingScheduleIds.has(editing?.id ?? null)}
         error={formError}
         bots={bots}
         scheduleTimeZone={scheduleTimeZone}
         tr={tr}
-        onClose={() => setFormOpen(false)}
+        onClose={closeForm}
         onSubmit={data => void handleSubmit(data)}
       />
     </section>
@@ -1656,6 +1765,7 @@ function actionLabel(
   if (pending) return op === 'run' ? tr('schedules.running') : tr('schedules.saving');
   if (feedback === 'success') return op === 'run' ? tr('schedules.runDone') : tr('schedules.saved');
   if (feedback === 'error') return tr('schedules.failed');
+  if (feedback === 'unconfirmed') return tr('schedules.unconfirmed');
   return label;
 }
 
@@ -1691,6 +1801,8 @@ function ScheduleEnabledSwitch(props: {
 }) {
   const label = props.feedback === 'error'
     ? props.tr('schedules.failed')
+    : props.feedback === 'unconfirmed'
+      ? props.tr('schedules.unconfirmed')
     : props.checked
       ? props.tr('schedules.enabled')
       : props.tr('schedules.paused');
@@ -1739,6 +1851,7 @@ interface ScheduleFormData {
 export function ScheduleFormModal(props: {
   open: boolean;
   editing: ScheduleRow | null;
+  saving?: boolean;
   error: string | null;
   bots: ScheduleBotOption[];
   scheduleTimeZone?: string;
@@ -1747,6 +1860,8 @@ export function ScheduleFormModal(props: {
   onSubmit(data: ScheduleFormData): void;
 }) {
   const { editing, tr, bots, open, scheduleTimeZone } = props;
+  const scheduleInputId = useId();
+  const scheduleDescriptionId = `${scheduleInputId}-description`;
   const locale = useDashboardLocale();
   const chatPickerRef = useRef<HTMLDivElement | null>(null);
   const chatPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -2119,6 +2234,7 @@ export function ScheduleFormModal(props: {
 
   function handleSubmit(e: React.FormEvent): void {
     e.preventDefault();
+    if (props.saving) return;
     setTouched(true);
     setScheduleTouched(true);
     // 必填内联校验：不静默 return，每个缺字段都有可见红提示
@@ -2223,9 +2339,9 @@ export function ScheduleFormModal(props: {
           ) : null}
         </label>
         <div className="schedule-form-field">
-          <span className="schedule-form-label">
+          <label className="schedule-form-label" htmlFor={scheduleInputId}>
             {tr('schedules.form.schedule')} <i className="req" aria-hidden="true">*</i>
-          </span>
+          </label>
           <div className="schedule-templates" role="group" aria-label={tr('schedules.form.templates')}>
             {CRON_TEMPLATES.map(t => (
               <button
@@ -2239,19 +2355,23 @@ export function ScheduleFormModal(props: {
             ))}
           </div>
           <input
+            id={scheduleInputId}
             type="text"
             value={schedule}
+            aria-describedby={scheduleDescriptionId}
             onChange={e => { setSchedule(e.target.value); setScheduleTouched(true); }}
             placeholder={tr('schedules.form.scheduleHelp')}
             required
             aria-invalid={scheduleInvalid || undefined}
           />
           {scheduleInvalid ? (
-            <small className="schedule-form-error-inline">{check.error}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-error-inline">{check.error}</small>
           ) : schedulePreview ? (
-            <small className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
           ) : (
-            <small className="schedule-form-help">{tr('schedules.form.scheduleHelp')}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-help">
+              {tr(check.ok && check.usesHostClock ? 'schedules.form.hostClockHelp' : 'schedules.form.scheduleHelp')}
+            </small>
           )}
         </div>
         <label className="schedule-form-field">
@@ -2851,8 +2971,9 @@ export function ScheduleFormModal(props: {
           <button
             type="submit"
             className="schedule-form-submit"
+            disabled={props.saving}
           >
-            {editing ? tr('schedules.form.save') : tr('schedules.form.create')}
+            {props.saving ? tr('schedules.saving') : editing ? tr('schedules.form.save') : tr('schedules.form.create')}
           </button>
         </div>
       </form>

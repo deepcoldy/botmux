@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { classifyFailureCode, extractFailureCode, maskFailureText, normalizeFailureCode } from '../src/workflows/v3/draft-failure.js';
+import { classifyFailureCode, extractFailureCode, maskFailureText, maskWrappedRowsForMarkers, normalizeFailureCode } from '../src/workflows/v3/draft-failure.js';
 import {
   botModelSettingsHref,
   canSwitchOrchestrator,
@@ -108,6 +108,20 @@ describe('raw failure text masking', () => {
   it('plain error text passes through', () => {
     const text = 'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"Access denied for model x"}}';
     expect(maskFailureText(text)).toBe(text);
+  });
+
+  it('maskWrappedRowsForMarkers chains another sanitizer marker but keeps prose rows', () => {
+    // A foreign redaction vocabulary (the observe-tail [REDACTED] family) gets
+    // the same continuation treatment as this module's own ‹hidden› marker.
+    const masked = maskWrappedRowsForMarkers(
+      'row ends in [REDACTED]\nGHIJKLMNOPQRSTUVWXYZ0123456789zz\nordinary prose row',
+      ['[REDACTED-PEM]', '[REDACTED]'],
+    );
+    expect(masked).not.toContain('GHIJKLMNOPQRSTUVWXYZ');
+    expect(masked).toContain('row ends in [REDACTED]');
+    expect(masked).toContain('ordinary prose row');
+    // No marker vocabulary: the text is returned untouched rather than scanned.
+    expect(maskWrappedRowsForMarkers('plain text\nsecond row', [])).toBe('plain text\nsecond row');
   });
 
   // The shapes a terminal and a CLI leave a credential in: wrapped onto the

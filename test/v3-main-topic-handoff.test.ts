@@ -163,7 +163,8 @@ describe('acceptance and the node deadline in the main topic', () => {
     expect(blocked).toMatchObject({ errorCode: 'NODE_TIMEOUT' });
     expect(blocked!.message).toContain('没收到这一轮开始的信号');
     expect(blocked!.message).toContain('一直在执行 Bot 的主话题会话里排队');
-    expect(blocked!.message).toContain('节点话题');
+    expect(blocked!.message).toContain('确认主话题空闲后再重试本节点');
+    expect(blocked!.message).not.toContain('改成节点话题');
   });
 
   it('the ledger takes one start per attempt, and only after a queued acceptance (journal written out of order)', async () => {

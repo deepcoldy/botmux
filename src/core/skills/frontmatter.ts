@@ -34,16 +34,28 @@ function isBlankOrIndented(line: string): boolean {
   return line.trim() === '' || /^\s/.test(line);
 }
 
+function locateSkillFrontmatter(text: string): { start: number; end: number } | undefined {
+  // Keep the parser's support for an encoding BOM, leading blank lines, and
+  // legacy fence lines with suffixes. Consumers that freeze metadata use these
+  // same boundaries, including the lines the parser ignores.
+  const start = /^\uFEFF?(?:[ \t]*\r?\n)*/.exec(text)![0].length;
+  if (!text.startsWith('---', start)) return undefined;
+  const end = text.indexOf('\n---', start + 3);
+  return end < 0 ? undefined : { start, end };
+}
+
+/** The original bytes through the closing fence line, if the parser sees a header. */
+export function skillFrontmatterHeader(text: string): string {
+  const range = locateSkillFrontmatter(text);
+  if (!range) return '';
+  const newline = text.indexOf('\n', range.end + 1);
+  return newline < 0 ? text : text.slice(0, newline + 1);
+}
+
 export function readSkillFrontmatter(text: string): SkillFrontmatter {
-  // Tolerate a UTF-8 BOM and leading blank lines before the opening fence —
-  // both are common in editor-written files and previously made the whole
-  // frontmatter (name, description, tags) silently unreadable.
-  let body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  body = body.replace(/^(?:[ \t]*\r?\n)+/, '');
-  if (!body.startsWith('---')) return {};
-  const end = body.indexOf('\n---', 3);
-  if (end === -1) return {};
-  const lines = body.slice(3, end).split(/\r?\n/);
+  const range = locateSkillFrontmatter(text);
+  if (!range) return {};
+  const lines = text.slice(range.start + 3, range.end).split(/\r?\n/);
   const out: SkillFrontmatter = {};
 
   for (let i = 0; i < lines.length; i += 1) {
