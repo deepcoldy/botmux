@@ -146,7 +146,7 @@ import { buildClosedSessionCard } from './closed-session-card.js';
 import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
 import { publishAttentionPatch, announcePendingRepoSession } from './session-activity.js';
 import { setCardMode } from '../services/card-mode-store.js';
-import { clearChatReplyMode, resolveRegularGroupMode, setChatReplyMode } from '../services/chat-reply-mode-store.js';
+import { clearChatReplyMode, pinCreatedRelayChatMode, resolveRegularGroupMode, setChatReplyMode } from '../services/chat-reply-mode-store.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../services/cot-mode-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
@@ -8018,6 +8018,8 @@ export async function handleCommand(
         // are only written after a real worker started the CLI, so they
         // survive restart correctly.
         const { isRelayableRealSession } = await import('./worker-pool.js');
+        let atRelayedDestination: (() => boolean) | undefined;
+        let leaderRoutingNotice: string | undefined;
         const leaderHasRealSession = isRelayableRealSession(ds);
         if (leaderHasRealSession) {
           const { transferSession } = await import('./worker-pool.js');
@@ -8035,6 +8037,26 @@ export async function handleCommand(
           }
           reportLines.push(t('cmd.relay.report_leader_ok', { bot: leaderName }, loc));
           successBotNames.push(leaderName);
+          // Anchor the destination guard to the revision THIS transfer
+          // actually committed. A pre-call N+1 guess is wrong when the
+          // transfer queues in withBotTurnMutation behind another mutation
+          // whose commit advances the revision first; the returned token is
+          // the commit identity, while re-reading the shared ds later could
+          // already belong to a subsequent transfer.
+          const committedRouteRevision = leaderResult.routeRevision;
+          atRelayedDestination = () => ds.session.status === 'active' && ds.session.chatId === newChatId
+            && (committedRouteRevision === undefined || ds.session.projectRouteRevision === committedRouteRevision)
+            && activeSessions.get(sessionKey(newChatId, creatorAppId)) === ds;
+          // Confirm the saved policy even if this daemon has an older default.
+          // A failed policy write cannot undo or invalidate the completed move.
+          const pin = await pinCreatedRelayChatMode(creatorAppId, newChatId, atRelayedDestination).catch(err => {
+            logger.warn(`[${logTag}] /relay --create: could not pin reply mode: ${String(err)}`);
+            return undefined;
+          });
+          if (atRelayedDestination() && (!pin?.ok || pin.effective === 'new-topic')) {
+            leaderRoutingNotice = t('cmd.relay.report_leader_reply_mode', { bot: leaderName }, loc);
+            reportLines.push(leaderRoutingNotice);
+          }
         } else {
           // Empty leader: no real session to migrate.
           reportLines.push(t('cmd.relay.report_leader_no_session', { bot: leaderName }, loc));
@@ -8134,13 +8156,14 @@ export async function handleCommand(
             failedBots: failedBotNames.join('、'),
           }, loc);
         }
+        if (leaderRoutingNotice) finalM1Text += `\n${leaderRoutingNotice}`;
         try {
           const finalM1Id = await sendMessage(creatorAppId, newChatId, finalM1Text, 'text');
           // Patch the leader's session.rootMessageId to the real M1 id, but
           // only if the leader was actually transferred — for the empty-
           // leader / all_fresh path, ds was either closed or never moved,
           // so we don't touch it (would write to a closed/stale record).
-          if (leaderHasRealSession && successBotNames.includes(leaderName)) {
+          if (atRelayedDestination?.()) {
             ds.session.rootMessageId = finalM1Id;
             sessionStore.updateSession(ds.session);
           }

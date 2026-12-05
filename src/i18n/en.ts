@@ -1498,6 +1498,7 @@ export const messages: Record<string, string> = {
   'cmd.relay.m1_final_all_fresh': '🚀 New group created and bots invited.\n📋 Source: {sourceChat}\nNo source session to migrate — @ any bot to start a fresh conversation.',
   'cmd.relay.created': '✅ Created group "{name}" and relayed sessions\n👉 {link}\n\n{report}',
   'cmd.relay.report_leader_ok': '• {bot} (current session) relayed',
+  'cmd.relay.report_leader_reply_mode': 'Top-level replies in the new group may start a fresh session for {bot}. To continue the moved session there, use /reply-mode chat-topic with {bot}.',
   'cmd.relay.report_leader_no_session': '• {bot} (current session) — skipped (no active session)',
   'cmd.relay.report_leader_failed': '• {bot} (current session) — relay failed: {error}',
   'cmd.relay.report_peer_ok': '• {bot} relayed',
