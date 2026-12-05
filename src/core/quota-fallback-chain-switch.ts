@@ -453,11 +453,24 @@ function scheduleSameCliRetry(ds: DaemonSession, trigger: QuotaFallbackChainTrig
   ds.quotaFallbackChainRetries = retry;
 }
 
-/** The session is the bot owner's own 1:1 chat, so its topic already is the owner DM. */
-function isOwnerDirectChat(ds: DaemonSession, callerOpenId: string | undefined): boolean {
+/**
+ * Whether the session's topic is provably the Bot owner's own 1:1 chat, so a
+ * topic reply already reaches the owner and `owner-dm` need not send a second DM.
+ *
+ * Only the immutable first-sender record `session.creatorOpenId` (stamped from
+ * the inbound message sender when an ordinary Feishu session is created) proves
+ * the p2p peer. `session.ownerOpenId` and the interrupted turn's caller are not
+ * sufficient: a scheduled task created by owner A can target another user B's
+ * p2p chat — the schedule path binds the fresh session to B's chat but stamps A
+ * as `ownerOpenId` and runs the turn as `schedule_creator` A (and leaves
+ * `creatorOpenId` unset). Reusing the topic there would leak quota notices to B.
+ * When the peer cannot be proven (schedule/API/adopted sessions without the
+ * stamp), callers fail closed by DMing the owner through `notifyOwner`.
+ */
+function isOwnerDirectChat(ds: DaemonSession): boolean {
   if ((ds.chatType ?? ds.session.chatType) !== 'p2p') return false;
   const owner = getOwnerOpenId(ds.larkAppId);
-  return Boolean(owner) && (ds.session.ownerOpenId === owner || callerOpenId === owner);
+  return Boolean(owner) && ds.session.creatorOpenId === owner;
 }
 
 /**
@@ -492,9 +505,9 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
       logger.info(`${tagged}: notice not posted (notice=off): ${text}`);
       return;
     }
-    // In the owner's own 1:1 chat the topic reply already reaches the owner,
-    // so `owner-dm` posts there instead of sending a second DM.
-    if (notice === 'thread' || isOwnerDirectChat(ds, plan.caller.requestUserOpenId)) return reply(text);
+    // In the owner's own provable 1:1 chat the topic reply already reaches the
+    // owner, so `owner-dm` posts there instead of sending a second DM.
+    if (notice === 'thread' || isOwnerDirectChat(ds)) return reply(text);
     if (!trigger.notifyOwner) {
       logger.info(`${tagged}: notice not posted (notice=${notice}, no owner DM channel): ${text}`);
       return;

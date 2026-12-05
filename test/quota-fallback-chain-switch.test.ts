@@ -730,7 +730,8 @@ describe('quota fallback chain switch', () => {
 
     it('keeps notices in the topic when the session is the owner\'s own 1:1 chat', async () => {
       registerWithNotice('owner-dm');
-      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: 'ou_owner' });
+      // Production stamps creatorOpenId with the inbound p2p sender (the peer).
+      const ds = makeDs({ chatType: 'p2p' }, { chatType: 'p2p', ownerOpenId: 'ou_owner', creatorOpenId: 'ou_owner' });
       activeDs = ds;
       const { reply, notifyOwner, args } = withOwnerDm(ds);
       expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
@@ -738,6 +739,50 @@ describe('quota fallback chain switch', () => {
       expect(notifyOwner).not.toHaveBeenCalled();
       expect(reply).toHaveBeenCalledTimes(1);
       expect(reply.mock.calls[0]![0]).toContain('TRAE · GPT-6.1-Sol');
+    });
+
+    it('does not reuse a scheduled session in another user\'s p2p chat for owner-dm (switch)', async () => {
+      // Owner A (ou_owner) created a scheduled task targeting user B's p2p
+      // (chat oc_B_p2p). The schedule path binds the fresh session to B's chat
+      // but stamps A as session.ownerOpenId and runs the turn as
+      // schedule_creator A; creatorOpenId stays unset for schedule-created
+      // sessions. The notice must DM A instead of leaking into B's chat.
+      registerWithNotice('owner-dm');
+      const scheduledCaller = {
+        requestUserOpenId: 'ou_owner', requestLarkAppId: APP, senderType: 'user' as const,
+        source: 'schedule_creator' as const, taskId: 'sch_1',
+      };
+      const ds = makeDs(
+        { chatId: 'oc_B_p2p', chatType: 'p2p', activeInteractiveTurn: { turnId: TURN, caller: scheduledCaller, userPrompt: '把登录页的报错修掉' } },
+        { chatId: 'oc_B_p2p', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      activeDs = ds;
+      const { reply, notifyOwner, args } = withOwnerDm(ds);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      await settle();
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
+      expect(String(notifyOwner.mock.calls[0]![0])).toContain('TRAE · GPT-6.1-Sol');
+    });
+
+    it('does not reuse a scheduled session in another user\'s p2p chat for owner-dm (retry)', () => {
+      vi.useFakeTimers();
+      registerWithNotice('owner-dm');
+      const scheduledCaller = {
+        requestUserOpenId: 'ou_owner', requestLarkAppId: APP, senderType: 'user' as const,
+        source: 'schedule_creator' as const, taskId: 'sch_1',
+      };
+      const ds = makeDs(
+        { chatId: 'oc_B_p2p', chatType: 'p2p', activeInteractiveTurn: { turnId: TURN, caller: scheduledCaller, userPrompt: '把登录页的报错修掉' } },
+        { chatId: 'oc_B_p2p', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      activeDs = ds;
+      ds.session.lastFailedTurn = { turnId: TURN, failedAt: '2026-11-24T00:00:00.000Z', limitedSnapshot: true };
+      const { reply, notifyOwner, args } = withOwnerDm(ds, 'rate', true);
+      expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
+      expect(reply).not.toHaveBeenCalled();
+      expect(notifyOwner).toHaveBeenCalledTimes(1);
     });
 
     it('stays silent with off in the owner\'s own 1:1 chat after a successful switch', async () => {

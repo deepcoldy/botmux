@@ -50,6 +50,12 @@ describe('quotaFallbackChain config', () => {
     expect(unknownNotice.warning).toContain('notice');
   });
 
+  it('treats an explicit null notice as unset (thread default) without a warning', () => {
+    const steps = [{ cliId: 'traex', model: 'GPT-6.1-Sol' }];
+    expect(normalizeQuotaFallbackChainConfig({ enabled: true, steps, notice: null }, CLAUDE_BOT))
+      .toEqual({ config: { enabled: true, kinds: ['usage', 'rate'], steps } });
+  });
+
   it.each([
     ['returns to a CLI it left', [{ cliId: 'traex', model: 'GPT-6.1-Sol' }, { cliId: 'claude-code', model: 'sonnet' }], /returns to claude-code/],
     ['repeats the bot default', [{ cliId: 'claude-code', model: 'claude-opus-5-5' }], /repeats the previous/],

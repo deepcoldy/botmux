@@ -422,7 +422,10 @@ describe('dashboard IPC server', () => {
 
       const typo = await put({ ...chain, notice: 'owner_dm' });
       expect(typo.status).toBe(400);
-      expect(await typo.json()).toMatchObject({ ok: false, error: 'invalid_quota_fallback_chain', reason: expect.stringMatching(/notice/) });
+      const typoBody = await typo.json();
+      expect(typoBody).toMatchObject({ ok: false, error: 'invalid_quota_fallback_chain', reason: expect.stringMatching(/notice/) });
+      // The rejected write keeps the stored config; the reason must not claim a thread fallback.
+      expect(String(typoBody.reason)).not.toMatch(/using thread/);
       expect(readFileSync(configPath, 'utf8')).toBe(before);
       expect(getBot(source).config.quotaFallbackChain).toEqual(quiet);
 

@@ -82,8 +82,9 @@ export function normalizeQuotaFallbackChainConfig(
   const normalizedKinds = normalizeQuotaFallbackKinds(value.kinds, 'quotaFallbackChain');
   if ('error' in normalizedKinds) return { error: normalizedKinds.error };
 
-  // Only decides where notices go: an unknown value falls back to `thread`
-  // instead of disabling the whole chain.
+  // Only decides where notices go: an unknown non-null value warns and falls
+  // back to `thread` instead of disabling the whole chain. `undefined`/`null`
+  // mean unset and normalize to the default `thread` without a warning.
   const warning = value.notice !== undefined && value.notice !== null
     && !QUOTA_FALLBACK_NOTICES.includes(value.notice as QuotaFallbackNotice)
     ? `quotaFallbackChain.notice must be one of ${QUOTA_FALLBACK_NOTICES.join(', ')}; using thread`
