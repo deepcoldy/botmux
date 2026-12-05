@@ -202,4 +202,45 @@ describe('task board synchronization', () => {
     expect(updated.at(-1)?.id).toBe('om_2');
     expect(cardText(updated.at(-1)!.card)).toContain('没有未完成');
   });
+  it('with no resolvable owner it never posts or replaces the card, and posts once the owner is back', async () => {
+    add();
+    (service.taskBoardCard as any).deps.hasOwner = () => false;
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(0);
+    expect(service.store().getCard(APP, 0)).toBeUndefined();
+    // owner 恢复后首次同步正常发卡。
+    (service.taskBoardCard as any).deps.hasOwner = () => true;
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(service.store().getCard(APP, 0)?.messageId).toBe('om_1');
+    // owner 再次暂时认不出：bottom 的重发/换卡被拦住，只允许原地刷新，不产生新卡。
+    (service.taskBoardCard as any).deps.hasOwner = () => false;
+    await service.taskBoardCard!.bottom({ lastMessageAt: Date.now() + 60_000 });
+    expect(sent).toHaveLength(1);
+  });
+  it('stop() cancels a pending retry and an in-flight failure after stop does not re-arm', async () => {
+    add();
+    // 已排程的短重试被 stop() 取消。
+    failSend = true;
+    (service.taskBoardCard as any).deps.retryDelays = [20];
+    await service.taskBoardCard!.refresh();
+    expect(attempts).toHaveLength(1);
+    service.taskBoardCard!.stop();
+    await new Promise(r => setTimeout(r, 60));
+    expect(attempts).toHaveLength(1);
+    // stop 之后才失败的在途发送：catch 不得再武装重试。
+    let rejectGate: (error: Error) => void = () => undefined;
+    const gated = new Promise<string>((_resolve, reject) => { rejectGate = reject; });
+    const gatedSend = vi.fn(() => gated);
+    (service.taskBoardCard as any).deps.sendCard = gatedSend;
+    (service.taskBoardCard as any).deps.retryDelays = [10];
+    const pending = service.taskBoardCard!.refresh();
+    await new Promise(r => setTimeout(r, 10));
+    expect(gatedSend).toHaveBeenCalledTimes(1);
+    service.taskBoardCard!.stop();
+    rejectGate(new Error('network after stop'));
+    await pending.catch(() => undefined);
+    await new Promise(r => setTimeout(r, 60));
+    expect(gatedSend).toHaveBeenCalledTimes(1);
+  });
 });

@@ -625,6 +625,8 @@ export interface TaskBoardCardDeps extends DecisionCardDeps {
 export class TaskBoardCard {
   private chain: Promise<void> = Promise.resolve();
   private retry?: { attempt: number; timer: ReturnType<typeof setTimeout> };
+  /** stop() 之后不再安排新的重试（关停 / 测试收尾）；已排队的显式同步仍可执行。 */
+  private stopped = false;
 
   constructor(private readonly deps: TaskBoardCardDeps) {}
 
@@ -653,7 +655,11 @@ export class TaskBoardCard {
   bottom(activity: { lastMessageAt?: number; lastTurnAt?: number }): Promise<void> { return this.enqueue('bottom', activity); }
   reconcile(): Promise<void> { return this.refresh(); }
   async idle(): Promise<void> { await this.chain; }
-  stop(): void { if (this.retry) clearTimeout(this.retry.timer); this.retry = undefined; }
+  stop(): void {
+    this.stopped = true;
+    if (this.retry) clearTimeout(this.retry.timer);
+    this.retry = undefined;
+  }
 
   private enqueue(mode: 'refresh' | 'bottom', activity?: { lastMessageAt?: number; lastTurnAt?: number }, attempt?: number): Promise<void> {
     const run = this.chain.then(async () => {
@@ -661,12 +667,13 @@ export class TaskBoardCard {
       if (this.retry?.attempt === attempt) this.retry = undefined;
     }).catch(error => {
       this.deps.log('warn', `[decision-board] task board card sync failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (this.stopped) { this.retry = undefined; return; }
       if (attempt === undefined && this.retry) return;
       const delays = this.deps.retryDelays ?? RETRY_DELAYS_MS;
       const next = (attempt ?? -1) + 1;
       if (this.retry) clearTimeout(this.retry.timer);
       if (next >= delays.length) { this.retry = undefined; return; }
-      const timer = setTimeout(() => { void this.enqueue(mode, activity, next); }, delays[next]);
+      const timer = setTimeout(() => { if (!this.stopped) void this.enqueue(mode, activity, next); }, delays[next]);
       timer.unref?.();
       this.retry = { attempt: next, timer };
     });
@@ -683,8 +690,12 @@ export class TaskBoardCard {
       if (rec?.messageId) await this.patch(rec, this.render('disabled'));
       return;
     }
-    if (!rec || !rec.messageId) { await this.post(steward.chatId, rec); return; }
-    if (rec.chatId !== steward.chatId || (mode === 'bottom' && Math.max(activity?.lastMessageAt ?? 0, activity?.lastTurnAt ?? 0) > rec.createdAt)) {
+    // 没有可认出的 owner 时不发新卡 / 不换卡：卡片上的完成按钮点了也只会被拒
+    // （与 DecisionCards 的 hasOwner 口径一致）。已有卡片的原地刷新照常；
+    // owner 解析出来后的下一次同步会补发或把卡移到新会话。
+    const canPost = this.deps.hasOwner();
+    if (!rec || !rec.messageId) { if (canPost) await this.post(steward.chatId, rec); return; }
+    if (canPost && (rec.chatId !== steward.chatId || (mode === 'bottom' && Math.max(activity?.lastMessageAt ?? 0, activity?.lastTurnAt ?? 0) > rec.createdAt))) {
       await this.post(steward.chatId, rec);
       return;
     }
@@ -694,7 +705,7 @@ export class TaskBoardCard {
       await this.patch(rec, rendered, mode === 'bottom');
     } catch (error) {
       if (!this.deps.isCardGone(error)) throw error;
-      await this.post(steward.chatId, rec);
+      if (this.deps.hasOwner()) await this.post(steward.chatId, rec);
     }
   }
 

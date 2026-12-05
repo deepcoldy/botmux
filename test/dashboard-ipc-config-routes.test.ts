@@ -7,9 +7,10 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
-import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import { setLarkAppId, setDecisionBoardService, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import type { DecisionBoardService } from '../src/core/decision-board/service.js';
 import { config } from '../src/config.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
 
@@ -255,6 +256,25 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     }
     expect((await put(route, '{"allowArbitraryMention":"true"}')).status).toBe(400);
     expect(live.allowArbitraryMention).toBeUndefined();
+  });
+
+  it('triggers a task board card refresh after a successful steward config PUT', async () => {
+    const refresh = vi.fn();
+    setDecisionBoardService({ taskBoardCard: { refresh } } as unknown as DecisionBoardService);
+    try {
+      const res = await put('/api/bot-steward', JSON.stringify({
+        steward: { enabled: true, chatId: 'oc_dm', taskBoardCard: true },
+      }));
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toMatchObject({
+        ok: true,
+        steward: { enabled: true, chatId: 'oc_dm', taskBoardCard: true },
+      });
+      // 保存成功后立即对账一次卡片（关开关→停用、换会话→迁移），不等下一次账本变化。
+      expect(refresh).toHaveBeenCalledTimes(1);
+    } finally {
+      setDecisionBoardService(null);
+    }
   });
 
   it.each(ROUTES)('%s answers 503 before the daemon is bound, without touching bots.json', async (path, notBound) => {
