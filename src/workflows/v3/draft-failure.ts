@@ -219,11 +219,30 @@ function prefixName(prefix: string): string {
 
 /** A row's indent or box border, before its text. */
 const ROW_LEAD = String.raw`[\s${BOX}|]*`;
-/** The row's text ends in a masked value (blanks or a border may follow):
- *  the value may go on in the row below. */
-const MASKED_ROW_END_RE = new RegExp(String.raw`${HIDDEN}[\s${BOX}|]*$`);
-/** …a quoted one, whose closing quote is not on its row: `"‹hidden›`. */
-const OPEN_QUOTE_ROW_END_RE = new RegExp(String.raw`(\\?["'])${HIDDEN}[\s${BOX}]*$`);
+function escapeMaskRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Per-marker row-end regexes. Generalized so other redactors (the observe
+ *  terminal-tail sanitizer, whose placeholders are the `[REDACTED]` family)
+ *  reuse the same wrapped-credential heuristics with their own vocabulary. */
+interface WrappedRowRegexes {
+  marker: string;
+  /** The row's text ends in this marker (blanks or a border may follow): the
+   *  value may go on in the row below. */
+  maskedRowEnd: RegExp;
+  /** …a quoted one, whose closing quote is not on its row: `"‹marker›`. */
+  openQuoteRowEnd: RegExp;
+}
+
+function buildWrappedRowRegexes(marker: string): WrappedRowRegexes {
+  const m = escapeMaskRegExp(marker);
+  return {
+    marker,
+    maskedRowEnd: new RegExp(`${m}[\\s${BOX}|]*$`),
+    openQuoteRowEnd: new RegExp(`(\\\\?["'])${m}[\\s${BOX}]*$`),
+  };
+}
 /** Below that: the rest of the value up to its closing quote. The lead is
  *  taken whole (a lookahead): backtracking into it is quadratic over a long
  *  blank row. */
@@ -257,21 +276,39 @@ const ENTROPIC_RUN_RE = new RegExp(
   + String.raw`|(?=[A-Za-z0-9]{0,256}[0-9])(?=[A-Za-z0-9]{0,256}[A-Za-z])[A-Za-z0-9]{24,}(?![A-Za-z0-9]))`,
 );
 
-/** Rows below one that ended in a masked value: the rest of that value. */
-function maskWrappedRows(text: string): string {
+/**
+ * Rows below one that ended in a masked value: the rest of that value.
+ *
+ * Accepts any redaction marker vocabulary so a second sanitizer layered in
+ * front of this one (e.g. the observe terminal-tail sanitizer, which masks
+ * token shapes and env values into `[REDACTED]` before this module runs) can
+ * chain its own wrapped continuations. The continuation heuristics are
+ * unchanged and only ever OVER-mask a token-shaped row, so an unfamiliar
+ * marker can never cause a leak, only extra redaction.
+ */
+export function maskWrappedRowsForMarkers(text: string, markers: readonly string[]): string {
+  const unique = [...new Set(markers)].filter((m) => m.length > 0).sort((a, b) => b.length - a.length);
+  if (unique.length === 0) return text;
+  const sets = unique.map(buildWrappedRowRegexes);
   const rows = text.split('\n');
   for (let i = 1; i < rows.length; i++) {
     const above = rows[i - 1]!;
-    if (!above.includes(HIDDEN)) continue;
-    const quote = OPEN_QUOTE_ROW_END_RE.exec(above)?.[1];
-    const closed = quote ? rows[i]!.replace(CLOSING_QUOTE_ROW_RE[quote]!, `$1${HIDDEN}`) : rows[i]!;
+    const set = sets.find((s) => above.includes(s.marker));
+    if (!set) continue;
+    const quote = set.openQuoteRowEnd.exec(above)?.[1];
+    const closed = quote ? rows[i]!.replace(CLOSING_QUOTE_ROW_RE[quote]!, `$1${set.marker}`) : rows[i]!;
     if (closed !== rows[i]) rows[i] = closed;
-    else if (MASKED_ROW_END_RE.test(above)) {
-      const next = rows[i]!.replace(CONTINUATION_ROW_RE, `$1${HIDDEN}`);
-      rows[i] = next !== rows[i] ? next : rows[i]!.replace(ENTROPIC_RUN_RE, `$1${HIDDEN}`);
+    else if (set.maskedRowEnd.test(above)) {
+      const next = rows[i]!.replace(CONTINUATION_ROW_RE, `$1${set.marker}`);
+      rows[i] = next !== rows[i] ? next : rows[i]!.replace(ENTROPIC_RUN_RE, `$1${set.marker}`);
     }
   }
   return rows.join('\n');
+}
+
+/** Rows below one that ended in a masked value: the rest of that value. */
+function maskWrappedRows(text: string): string {
+  return maskWrappedRowsForMarkers(text, [HIDDEN]);
 }
 
 const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/;

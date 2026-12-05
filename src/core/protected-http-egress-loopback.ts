@@ -6,7 +6,7 @@ import {
   protectedHttpEgressAuthTokenPath,
 } from './protected-http-egress-host.js';
 import { normalizeProtectedHttpPath, type ProtectedHttpEgressPolicy } from './protected-http-egress.js';
-import { resolveLoopbackPeerProcesses, type ProcessIdentity } from './current-actor-attestation.js';
+import { resolveLoopbackPeerProcesses, type ProcessIdentity } from './loopback-peer-process.js';
 import {
   PROTECTED_LOOPBACK_ATTESTATION_HEADER,
   PROTECTED_LOOPBACK_PEER_PID_HEADER,

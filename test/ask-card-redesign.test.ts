@@ -344,7 +344,7 @@ describe('已结束的卡', () => {
 
 describe('Claude 权限确认卡', () => {
   const permissionQuestions = () => claude.parsePermissionRequest!({
-    hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'rm -rf build' },
+    hook_event_name: 'PermissionRequest', permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command: 'rm -rf build' },
   })!.questions;
   const permissionAsk = (settled: boolean): PendingAsk => ({ askId: 'ask-p', nonce: 'n', larkAppId: 'cli_redesign', chatId: 'oc_chat',
     rootMessageId: 'om_root', sessionId: 'sess', originKind: 'hook', questions: permissionQuestions(), createdAt: 1_000, deadlineAt: 61_000, settled });
@@ -354,9 +354,12 @@ describe('Claude 权限确认卡', () => {
   it.each([
     ['zh', ['allow'], null, 'green', 'card.ask.header.permission_allowed'],
     ['en', ['allow'], null, 'green', 'card.ask.header.permission_allowed'],
+    ['zh', ['allow_always'], null, 'green', 'card.ask.header.permission_allowed'],
+    ['en', ['allow_always'], null, 'green', 'card.ask.header.permission_allowed'],
     ['zh', ['deny'], null, 'grey', 'card.ask.header.permission_denied'],
     ['en', ['deny'], null, 'grey', 'card.ask.header.permission_denied'],
     ['zh', ['allow'], '先别删，换个目录', 'grey', 'card.ask.header.permission_denied'],
+    ['zh', ['allow_always'], '先别删，换个目录', 'grey', 'card.ask.header.permission_denied'],
     // A thread reply settles with no option and a comment: the hook denies and forwards the text.
     ['zh', [], '先别删，换个目录', 'grey', 'card.ask.header.permission_denied'],
   ] as Array<[Locale, string[], string | null, string, string]>)('%s：选 %j / 回复 %j → %s 标题 %s', (locale, keys, comment, template, title) => {

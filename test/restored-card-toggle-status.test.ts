@@ -58,6 +58,7 @@ vi.mock('../src/services/session-store.js', () => ({
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
+  prepareFollowUpReforkInput: (_ds: unknown, input: unknown) => input,
   getSessionWorkingDir: vi.fn(() => '/tmp'),
   ensureSessionWhiteboard: vi.fn(),
   persistStreamCardState: vi.fn(),

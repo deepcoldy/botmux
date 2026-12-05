@@ -516,6 +516,36 @@ describe('Agent Workbench components', () => {
     act(() => renderer.unmount());
   });
 
+  it('dedupes repeated locate activations while the same session request is in flight', async () => {
+    // e2e 钉住真实浏览器里 pending 时按钮 disabled；这里直接调 onClick，覆盖绕过
+    // DOM 禁用态的重复激活（键盘/程序化），钉住列表级在途集合的重入守卫。
+    let resolveLocate: (() => void) | undefined;
+    const locateSession = vi.fn(() => new Promise<void>(resolve => { resolveLocate = resolve; }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(
+        kindSession({ chatType: 'thread', scope: 'thread' }),
+        { api: { ...api, locateSession } },
+      )));
+    });
+    const locateButton = () => locateButtons(renderer)[0];
+    await act(async () => { locateButton().props.onClick({ stopPropagation() {} }); });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(textOf(locateButton())).toBe('发送中');
+    // 首次请求未结算时重复激活同一个 handler：在途集合必须挡住后续调用。
+    await act(async () => {
+      locateButton().props.onClick({ stopPropagation() {} });
+      locateButton().props.onClick({ stopPropagation() {} });
+    });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(locateButton().props.disabled).toBe(true);
+    // 结算后只进入确认冷却，不补发请求。
+    await act(async () => { resolveLocate?.(); });
+    expect(locateSession).toHaveBeenCalledTimes(1);
+    expect(textOf(locateButton())).toBe('已发送');
+    act(() => renderer.unmount());
+  });
+
   it('binds a preview descriptor to the selected session and shows the weak-overlay boundary', async () => {
     const selected = sessions(1)[0];
     let renderer!: TestRenderer.ReactTestRenderer;
@@ -2064,6 +2094,101 @@ describe('会话坞：终端链接的触屏契约（P1-17）', () => {
 
     expect(viewLinkCalls).toEqual([]);
     expect(actionLinks(renderer)[0].props.href).toBe('https://riff.example/terminal/abc');
+    act(() => renderer.unmount());
+  });
+
+  // P2 回归（复审 6200604604）：真实挂起路径 suspendWorker 会清空 session.webPort
+  // 并下发 status=dormant + webPort:null。workbenchTerminalHref 把 webPort 非空当作
+  // 终端入口存在的信号，于是 Dock 旧门控 Boolean(cookieTerminalLink) 为假、hook 不启用，
+  // 新增的「会话已挂起」文案对真实挂起行不可达，坞里反而显示「无终端」。
+  it('真实 dormant 行（webPort 被挂起清空）触屏下仍取链并显示挂起态，而不是「无终端」', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'dormant', webPort: null, proxyPort: 7682 },
+      viewLink: async () => ({ url: null, suspended: true, expiresAt: null }),
+    });
+
+    expect(viewLinkCalls).toEqual(['session-0']);
+    const json = JSON.stringify(renderer.toJSON());
+    expect(json).toContain('会话已挂起');
+    expect(json).not.toContain('无终端');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('Dock 挂起态每 8 秒重试，唤醒后用新签发的只读链接恢复「终端链接」', async () => {
+    vi.useFakeTimers();
+    try {
+      setTouchEnvironment(true);
+      const sequence = [
+        { url: null as string | null, suspended: true as const, expiresAt: null },
+        { url: VIEW_LINK, expiresAt: Date.now() + 35_000 },
+      ];
+      let issued = 0;
+      const { renderer, viewLinkCalls } = await renderDock({
+        session: { status: 'dormant', webPort: null, proxyPort: 7682 },
+        viewLink: async () => sequence[Math.min(issued++, sequence.length - 1)],
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      expect(viewLinkCalls).toEqual(['session-0']);
+      expect(JSON.stringify(renderer.toJSON())).toContain('会话已挂起');
+      expect(actionLinks(renderer)).toHaveLength(0);
+
+      // hook 在挂起响应后安排 8s 退避重试；唤醒后服务端回新链，坞里恢复终端链接入口。
+      await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+      expect(viewLinkCalls).toEqual(['session-0', 'session-0']);
+      const anchors = actionLinks(renderer);
+      expect(anchors).toHaveLength(1);
+      expect(anchors[0].props.href).toBe(VIEW_LINK);
+      act(() => renderer.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('已关闭会话在触屏下维持「无终端」语义，不发起 view-link 请求', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'closed', webPort: null, proxyPort: null, closedAt: 1_900_000_000_000 },
+    });
+
+    expect(viewLinkCalls).toEqual([]);
+    expect(JSON.stringify(renderer.toJSON())).toContain('无终端');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  // R3 回归（复审 6200666440 P2）：门控与 webPort 解耦后不能丢掉后端 Web Terminal
+  // 能力判断。ZMX 只有纯文本 history 屏、不支持 xterm Web 终端（backendSupportsWebTerminal
+  // 唯一返回 false 的后端）；非 closed 的 ZMX 行即使 webPort 为空，也必须维持「不发请求、
+  // 显示无终端」，而不是进入 view-link 失败态反复显示「终端重试」并每 8 秒轮询。
+  it('非 closed 的 ZMX 后端在触屏下不发 view-link，显示「无终端」而非「终端重试」', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'working', backendType: 'zmx', webPort: null, proxyPort: null },
+      viewLink: async () => null,
+    });
+
+    expect(viewLinkCalls).toEqual([]);
+    const json = JSON.stringify(renderer.toJSON());
+    expect(json).toContain('无终端');
+    expect(json).not.toContain('终端重试');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  // 能力门控不能反向把支持终端的 dormant 行绑回 webPort：tmux 后端挂起后 webPort
+  // 同样被清空，但它支持 Web Terminal，必须照常取链并进入挂起态（R1 P2 的回归保护）。
+  it('支持 Web Terminal 的 tmux dormant 行（webPort 清空）仍取链显示挂起态', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'dormant', backendType: 'tmux', webPort: null, proxyPort: 7682 },
+      viewLink: async () => ({ url: null, suspended: true, expiresAt: null }),
+    });
+
+    expect(viewLinkCalls).toEqual(['session-0']);
+    expect(JSON.stringify(renderer.toJSON())).toContain('会话已挂起');
     act(() => renderer.unmount());
   });
 });

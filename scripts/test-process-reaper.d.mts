@@ -12,6 +12,8 @@ export interface TmuxRegistrationOptions {
   env?: NodeJS.ProcessEnv;
   serverLog?: string;
   registryRoot?: string;
+  /** Override the 15s pending-intent startup cap (load-sensitive late-bind tests). */
+  startupCapMs?: number;
 }
 
 export interface ReapTestProcessesResult {
@@ -42,4 +44,32 @@ export declare function killPrivateTmuxServer(
   killServerError?: Error;
   tmuxFailed: RegisteredTmuxServer[];
 };
+export declare function killPrivateTmuxServerSettled(
+  tmux: string,
+  socket: string,
+  options?: TmuxRegistrationOptions,
+): {
+  ok: boolean;
+  killServerStatus: number | null;
+  killServerError?: Error;
+  tmuxFailed: RegisteredTmuxServer[];
+};
+export declare function socketProbeState(
+  tmux: string,
+  socket: string,
+  env?: NodeJS.ProcessEnv,
+  timeoutMs?: number,
+): 'responding' | 'not-running' | 'unknown';
+export interface SocketInspectionResult {
+  ok: boolean;
+  killServerStatus: number | null;
+  killServerError?: Error;
+  tmuxFailed: Array<{ pid: number; identity: string; socket: string }>;
+}
+export declare function reconcileSocketInspection(
+  result: SocketInspectionResult,
+  tmux: string,
+  socket: string,
+  env?: NodeJS.ProcessEnv,
+): SocketInspectionResult;
 export declare function reapRegisteredTestProcesses(root: string): ReapTestProcessesResult;

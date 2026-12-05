@@ -168,10 +168,10 @@ function spanFromCompletedItem(item: any, turnIndex: number, ms: number | undefi
     // Shell commands stay in run, even when parsed_cmd describes a read/search.
     const command = commandFromExecution(item);
     const out = outputText(item.stdout || item.aggregated_output);
-    const code = errored && typeof item.exit_code === 'number' && item.exit_code !== 0 ? item.exit_code : undefined;
+    const code = Number.isSafeInteger(item.exit_code) ? item.exit_code as number : undefined;
     span.intent = intentForCodexArguments(tool, { cmd: command });
     span.result = resultForToolOutput(span, out, errored, code);
-    span.outputSummary = code !== undefined ? `exit ${code}` : safeOutputSummary(out, errored);
+    span.outputSummary = code !== undefined && code !== 0 ? `exit ${code}` : safeOutputSummary(out, errored);
     span.evidence = { command: safeCommandPreview(command), output: safeOutputPreview(out) };
     if (item.duration && typeof item.duration === 'object') {
       span.durationMs = Math.max(0, num(item.duration.secs) * 1000 + Math.round(num(item.duration.nanos) / 1e6));
@@ -248,6 +248,7 @@ export function parseCodexInsight(path: string, opts: InsightReaderOptions = {})
   let currentTurn = -1;
   let compactions = 0;
   const turnPrompts: InsightParseResult['turnPrompts'] = [];
+  const turnActivityMs: Array<number | undefined> = [];
   const turnContext: TurnContextPoint[] = [];
   const sayBuf: string[][] = [];
   let currentModel = '';
@@ -282,6 +283,7 @@ export function parseCodexInsight(path: string, opts: InsightReaderOptions = {})
       return;
     }
     currentTurn++;
+    turnActivityMs[currentTurn] = ms;
     const preview = safePromptPreview(raw, opts.promptMax);
     if (preview) turnPrompts[currentTurn] = preview;
     pendingPromptMirror = { text, ms, dialect, turnId: id };
@@ -291,6 +293,10 @@ export function parseCodexInsight(path: string, opts: InsightReaderOptions = {})
     const ms = tsMs(entry.timestamp);
     if (ms !== undefined) firstEventMs = firstEventMs === undefined ? ms : Math.min(firstEventMs, ms);
     const payload = entry?.payload ?? {};
+    if (currentTurn >= 0 && ms !== undefined && entry?.type === 'event_msg'
+      && (payload.type === 'agent_message' || (payload.type === 'item_completed' && payload.item?.type !== 'UserMessage'))) {
+      turnActivityMs[currentTurn] = Math.max(ms, turnActivityMs[currentTurn] ?? ms);
+    }
 
     if (entry?.type === 'compacted' || payload.type === 'context_compacted') compactions++;
     const model = payload.model ?? payload.collaboration_mode?.settings?.model;
@@ -403,6 +409,7 @@ export function parseCodexInsight(path: string, opts: InsightReaderOptions = {})
     asOf: read.asOf,
     firstEventMs,
     turnPrompts,
+    turnActivityMs,
     turnContext,
     turnAgentSay,
   };

@@ -23,7 +23,7 @@ import type { CliId } from '../adapters/cli/types.js';
 import type { CliTurnPayload, LarkAttachment, Session, SessionCliLaunchSnapshotV1, TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
-import { getBot } from '../bot-registry.js';
+import { getBot, getOwnerOpenId } from '../bot-registry.js';
 import * as sessionStore from '../services/session-store.js';
 import { resolveSessionTranscriptPath, type TranscriptKind } from '../services/transcript-resolver.js';
 import { cancelOrdinaryTurnRecoveryForUserInput } from '../services/ordinary-turn-recovery.js';
@@ -83,6 +83,8 @@ export interface QuotaFallbackChainTrigger {
   worker: ChildProcess;
   /** Topic reply routed to the interrupted turn. */
   reply: (text: string) => Promise<unknown>;
+  /** DM to the bot's current owner, used when the chain's `notice` is `owner-dm`. */
+  notifyOwner?: (text: string) => Promise<unknown>;
   /** The limit's usual handling, run when the switch does not start. */
   fallThrough?: () => void;
 }
@@ -182,6 +184,8 @@ function applyFreshCliLaunch(ds: DaemonSession, snapshot: SessionCliLaunchSnapsh
   s.cliLaunchSnapshot = snapshot;
   s.cliSessionId = undefined;
   s.pendingForkSession = undefined;
+  s.pendingSharedResumeImport = undefined;
+  s.pendingSharedResumeImportGeneration = undefined;
   s.cliConfigDir = undefined;
   s.codexModelSelection = undefined;
   s.traexAutoModelRuntime = undefined;
@@ -228,7 +232,7 @@ type SwitchOutcome = 'switched' | 'declined' | 'gone' | 'failed';
 const SWITCHED_SESSION_FIELDS = [
   'cliId', 'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode', 'agentFrozen',
   'cliLaunchSnapshot', 'model', 'modelBackendVariant', 'reasoningEffort', 'serviceTier', 'quotaFallback', 'cliSessionId',
-  'pendingForkSession', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
+  'pendingForkSession', 'pendingSharedResumeImport', 'pendingSharedResumeImportGeneration', 'codexModelSelection', 'traexAutoModelRuntime', 'traexNativeContextReceipt',
   'terminalEffortPreferenceEdit', 'topicReasoningEffort', 'modelFallback', 'lastFailedTurn',
 ] as const satisfies readonly (keyof Session)[];
 
@@ -450,6 +454,26 @@ function scheduleSameCliRetry(ds: DaemonSession, trigger: QuotaFallbackChainTrig
 }
 
 /**
+ * Whether the session's topic is provably the Bot owner's own 1:1 chat, so a
+ * topic reply already reaches the owner and `owner-dm` need not send a second DM.
+ *
+ * Only the immutable first-sender record `session.creatorOpenId` (stamped from
+ * the inbound message sender when an ordinary Feishu session is created) proves
+ * the p2p peer. `session.ownerOpenId` and the interrupted turn's caller are not
+ * sufficient: a scheduled task created by owner A can target another user B's
+ * p2p chat — the schedule path binds the fresh session to B's chat but stamps A
+ * as `ownerOpenId` and runs the turn as `schedule_creator` A (and leaves
+ * `creatorOpenId` unset). Reusing the topic there would leak quota notices to B.
+ * When the peer cannot be proven (schedule/API/adopted sessions without the
+ * stamp), callers fail closed by DMing the owner through `notifyOwner`.
+ */
+function isOwnerDirectChat(ds: DaemonSession): boolean {
+  if ((ds.chatType ?? ds.session.chatType) !== 'p2p') return false;
+  const owner = getOwnerOpenId(ds.larkAppId);
+  return Boolean(owner) && ds.session.creatorOpenId === owner;
+}
+
+/**
  * Synchronous gate for a limit edge. Returns true when the chain owns this
  * limit, so the caller must not post the pause notice or hand the topic to a
  * backup bot itself. A switch that does not start before the exhausted CLI is
@@ -471,6 +495,31 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
       logger.debug(`${tagged}: notice failed: ${error instanceof Error ? error.message : String(error)}`);
     });
   };
+  // Progress notices follow the bot's `notice` setting; the switch itself is unchanged.
+  const notice = getBot(ds.larkAppId).config.quotaFallbackChain?.notice ?? 'thread';
+  const progress = (text: string): void => {
+    // `off` is the strongest silence: the notice is logged only, even when the
+    // session is the owner's own 1:1 chat (that topic is the owner DM target
+    // used by `owner-dm`, but it must not override an explicit `off`).
+    if (notice === 'off') {
+      logger.info(`${tagged}: notice not posted (notice=off): ${text}`);
+      return;
+    }
+    // In the owner's own provable 1:1 chat the topic reply already reaches the
+    // owner, so `owner-dm` posts there instead of sending a second DM.
+    if (notice === 'thread' || isOwnerDirectChat(ds)) return reply(text);
+    if (!trigger.notifyOwner) {
+      logger.info(`${tagged}: notice not posted (notice=${notice}, no owner DM channel): ${text}`);
+      return;
+    }
+    const label = ds.session.title?.trim() || ds.session.sessionId.slice(0, 8);
+    const dm = `${t('worker.quota_chain.owner_dm_context', { title: label }, locale)}\n${text}`;
+    trigger.notifyOwner(dm).then(sent => {
+      if (sent === false) logger.warn(`${tagged}: no owner to DM, notice dropped (${text.slice(0, 60)})`);
+    }, error => {
+      logger.warn(`${tagged}: owner notice failed (${text.slice(0, 60)}): ${error instanceof Error ? error.message : String(error)}`);
+    });
+  };
   const previous = ds.quotaFallbackChainRetries;
   // Only the exact source turn and worker share an attempt. Timer fire does not
   // release ownership: the recovery Promise may still be in flight. Meanwhile a
@@ -487,7 +536,7 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
     if (spent < QUOTA_FALLBACK_SAME_CLI_RETRIES) {
       const attempt = spent + 1;
       if (attempt === 1) {
-        reply(t('worker.quota_chain.retrying', { from: plan.from, to: plan.to, max: QUOTA_FALLBACK_SAME_CLI_RETRIES }, locale));
+        progress(t('worker.quota_chain.retrying', { from: plan.from, to: plan.to, max: QUOTA_FALLBACK_SAME_CLI_RETRIES }, locale));
       }
       scheduleSameCliRetry(ds, trigger, plan, attempt, tagged);
       return true;
@@ -500,7 +549,7 @@ export function startQuotaFallbackChainSwitch(ds: DaemonSession, trigger: QuotaF
   const settle = (outcome: SwitchOutcome): void => {
     logger.info(`${tagged}: switch to ${plan.to} ${outcome}`);
     if (outcome === 'switched') {
-      reply(t('worker.quota_chain.switched', { from: plan.from, to: plan.to }, locale));
+      progress(t('worker.quota_chain.switched', { from: plan.from, to: plan.to }, locale));
     } else if (outcome === 'declined') {
       ds.quotaFallbackChainSwitchFallThrough?.();
     } else if (outcome === 'failed') {

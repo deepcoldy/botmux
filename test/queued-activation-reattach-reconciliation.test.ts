@@ -11,7 +11,7 @@ import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
 import { controllerForSession, readPersistedExecutionContract } from '../src/core/session-controller.js';
 import { SessionEventGateway } from '../src/core/session-event-gateway.js';
-import { restoreActiveSessions } from '../src/core/session-manager.js';
+import { buildFollowUpCliInput, prepareFollowUpReforkInput, restoreActiveSessions } from '../src/core/session-manager.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import {
@@ -1052,6 +1052,51 @@ describe('WorkerSessionEventScope.inspectSubmissionGate & flushPending defense-i
 });
 
 describe('Multi-entry FIFO tail drain & Codex App historical warm-reattach settlement', () => {
+  it('preserves follow-up provenance from live staging through persisted promotion and cold recovery', () => {
+    createIsolatedDataDir();
+    const bot = {
+      config: { larkAppId: APP, larkAppSecret: 'fixture-only', cliId: 'codex' },
+      botName: 'TestBot', resolvedAllowedUsers: [],
+    } as unknown as ReturnType<typeof bots.getBot>;
+    vi.spyOn(bots, 'getBot').mockImplementation(() => bot);
+    vi.spyOn(bots, 'getAllBots').mockImplementation(() => [bot]);
+    const session = makeSession({
+      cliId: 'codex',
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-provenance-head',
+      queuedActivationTurnId: 'om_provenance_head',
+      queuedActivationResume: true,
+    });
+    const worker = makeFakeWorker();
+    const ds = makeDaemonSession(session, { worker, hasHistory: true, initialStartPending: true });
+    const input = buildFollowUpCliInput('queued slim follow-up', session.sessionId, {
+      cliId: 'codex', larkAppId: APP, chatId: session.chatId, locale: 'zh', turnId: 'om_provenance_tail',
+    });
+    expect(input.content).not.toContain('<session_id>');
+    expect(input.content).not.toContain('<botmux_formatting>');
+
+    expect(workerPool.sendWorkerInput(ds, input, 'om_provenance_tail')).toBe(true);
+    const persistedTail = sessionStore.getSessionFresh(session.sessionId)?.queuedActivationTail?.[0];
+    expect(persistedTail?.cliInput.isFollowUp).toBe(true);
+    expect(persistedTail?.cliInput.content).not.toContain('<session_id>');
+
+    // Settle the pre-existing opening head before its tail can be promoted.
+    ds.session.queuedActivationPending = undefined;
+    ds.session.queuedActivationToken = undefined;
+    ds.session.queuedActivationInput = undefined;
+    ds.session.queuedActivationTurnId = undefined;
+    sessionStore.updateSession(ds.session);
+    ds.worker = null;
+    expect(workerPool.promoteQueuedActivationTail(ds, { send: false })).toBe(true);
+    const promoted = sessionStore.getSessionFresh(session.sessionId)?.queuedActivationInput;
+    expect(promoted?.isFollowUp).toBe(true);
+    expect(ds.session.queuedActivationResume).toBe(true);
+    const cold = prepareFollowUpReforkInput(ds, promoted!);
+    expect(cold.content).toContain(`<session_id>${session.sessionId}</session_id>`);
+    expect(cold.content).toContain('<botmux_formatting>');
+    expect(cold.content).toContain('queued slim follow-up');
+  });
+
   it('settles a warm-reattached Codex App prepared activation under historical admission and promotes queuedActivationTail in strict (order, id) FIFO', async () => {
     const dataDir = createIsolatedDataDir();
     const session = makeSession({
@@ -1398,6 +1443,7 @@ describe('Adapter & backend parity (RemoteRunner, OpenCode/MiMoCode, Pi, Hybrid 
       isCodexAppCliId: (id?: string) => id === 'codex-app',
       decideRawInputSubmissionReconciliation,
       workerSessionEventScope: {
+        currentBinding: () => undefined,
         inspectSubmissionGate: () => ({ canSubmit: false, reason: 'persisted_non_queued', phase: 'accepted', terminal: false }),
       },
       acknowledgeQueuedActivationToken: (tok: string) => acked.push(tok),
@@ -1434,6 +1480,7 @@ describe('Adapter & backend parity (RemoteRunner, OpenCode/MiMoCode, Pi, Hybrid 
     const ambiguousScope: Record<string, any> = {
       ...rawScope,
       workerSessionEventScope: {
+        currentBinding: () => undefined,
         inspectSubmissionGate: () => ({ canSubmit: false, reason: 'persisted_non_queued', phase: 'reconciling', terminal: false }),
       },
       acknowledgeQueuedActivationToken: (tok: string) => ambiguousAcked.push(tok),

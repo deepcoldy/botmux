@@ -21,10 +21,20 @@ export interface QuotaFallbackChainStep {
   model?: string;
 }
 
+/**
+ * Where the chain's progress notices (same-CLI retry, switched) go.
+ * `thread` (default): the session's topic; `owner-dm`: a DM to the bot owner
+ * only; `off`: log only. A failed switch still asks the topic for a resend.
+ */
+export type QuotaFallbackNotice = 'thread' | 'owner-dm' | 'off';
+export const QUOTA_FALLBACK_NOTICES: readonly QuotaFallbackNotice[] = ['thread', 'owner-dm', 'off'];
+
 export interface QuotaFallbackChainConfig {
   enabled: true;
   kinds: QuotaFallbackKind[];
   steps: QuotaFallbackChainStep[];
+  /** Missing means `thread`. */
+  notice?: Exclude<QuotaFallbackNotice, 'thread'>;
 }
 
 /** Where a session currently sits on its bot's chain (1-based step index). */
@@ -42,8 +52,8 @@ export interface QuotaFallbackChainBot {
 }
 
 export type QuotaFallbackChainNormalization =
-  | { config: QuotaFallbackChainConfig; error?: undefined }
-  | { config?: undefined; error?: string };
+  | { config: QuotaFallbackChainConfig; error?: undefined; warning?: string }
+  | { config?: undefined; error?: string; warning?: undefined };
 
 function knownCliId(value: unknown): CliId | undefined {
   if (typeof value !== 'string') return undefined;
@@ -71,6 +81,15 @@ export function normalizeQuotaFallbackChainConfig(
   }
   const normalizedKinds = normalizeQuotaFallbackKinds(value.kinds, 'quotaFallbackChain');
   if ('error' in normalizedKinds) return { error: normalizedKinds.error };
+
+  // Only decides where notices go: an unknown non-null value warns and falls
+  // back to `thread` instead of disabling the whole chain. `undefined`/`null`
+  // mean unset and normalize to the default `thread` without a warning.
+  const warning = value.notice !== undefined && value.notice !== null
+    && !QUOTA_FALLBACK_NOTICES.includes(value.notice as QuotaFallbackNotice)
+    ? `quotaFallbackChain.notice must be one of ${QUOTA_FALLBACK_NOTICES.join(', ')}; using thread`
+    : undefined;
+  const notice = value.notice === 'owner-dm' || value.notice === 'off' ? value.notice : undefined;
 
   if (!Array.isArray(value.steps) || value.steps.length === 0) {
     return { error: 'quotaFallbackChain.steps must contain at least one step' };
@@ -112,7 +131,10 @@ export function normalizeQuotaFallbackChainConfig(
     steps.push(model ? { cliId, model } : { cliId });
     previous = { cliId, model };
   }
-  return { config: { enabled: true, kinds: normalizedKinds.kinds, steps } };
+  return {
+    config: { enabled: true, kinds: normalizedKinds.kinds, steps, ...(notice ? { notice } : {}) },
+    ...(warning ? { warning } : {}),
+  };
 }
 
 /** The step a session moves to after a limit of `kind`, if the chain has one. */

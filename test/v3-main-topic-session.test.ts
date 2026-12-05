@@ -626,12 +626,41 @@ describe('ADV-3: one main-topic session carries one node at a time', () => {
     expect(notBusy(a.marker)).toBe(true);
   });
 
-  it('the refusal blocks the second node with MAIN_TOPIC_BUSY on its main bot', async () => {
-    const { b } = await twoRuns();
+  it('carries actionable busy guidance from the executing daemon to the blocked card', async () => {
+    const { a, b } = await twoRuns();
+    const ds = session('sess-a', a.marker);
+    const { daemon, posted } = wiring(a.world.dataDir, a.run, [ds]);
+    const { lookupWorkflowHandoff, readDispatchRegistryLoose } = await import('../src/core/workflow-handoff-binding.js');
+    const found = lookupWorkflowHandoff({ registry: readDispatchRegistryLoose(a.world.dataDir), dispatchRoot: b.attempt.handoffMessageId!, secret: SECRET });
+    if (found.kind !== 'workflow') throw new Error('no binding');
+
+    expect(daemon.admitInbound(found.binding, b.attempt.handoffMessageId!, 'cli_a', undefined, ds.session.workflowNode, UNPINNED))
+      .toMatchObject({ start: false });
+    await vi.waitFor(() => expect(posted).toHaveLength(1), { timeout: 10_000, interval: 10 });
     const { route } = orchestratorEvent(b.world, b.run.base, b.run.dag, () => b.run.clock.t);
-    expect(await route({ kind: 'refused', nonce: b.marker.nonce, dispatchRoot: b.attempt.handoffMessageId, reason: '忙', errorCode: 'MAIN_TOPIC_BUSY' }))
-      .toMatchObject({ status: 200, body: { outcome: 'blocked' } });
-    expect(b.run.of('nodeBlocked')).toEqual([expect.objectContaining({ errorCode: 'MAIN_TOPIC_BUSY', message: '忙' })]);
+    expect(await route(posted[0].body)).toMatchObject({ status: 200, body: { outcome: 'blocked' } });
+    const [blocked] = b.run.of('nodeBlocked');
+    expect(blocked).toMatchObject({ errorCode: 'MAIN_TOPIC_BUSY' });
+    expect(blocked.message).toContain(a.marker.runId);
+    expect(blocked.message).toContain(a.marker.nodeId);
+    expect(blocked.message).toContain('等正在执行的节点结束后，再重试本节点');
+    expect(blocked.message).not.toMatch(/改派|改成节点话题/);
+
+    const { buildV3BlockedCard, V3_BLOCKED_REASSIGN_ACTION, V3_BLOCKED_RETRY_ACTION } = await import('../src/im/lark/v3-blocked-card.js');
+    const currentName = '执行 Bot';
+    const unavailable = buildV3BlockedCard({ ...blocked, runId: b.marker.runId, reassign: { currentName, candidates: [], unavailable: [] } });
+    expect(unavailable).toContain('等正在执行的节点结束后，再重试本节点');
+    expect(unavailable).toContain(V3_BLOCKED_RETRY_ACTION);
+    expect(unavailable).toContain('没有可以改派的 Bot');
+    expect(unavailable).not.toContain(V3_BLOCKED_REASSIGN_ACTION);
+
+    const available = buildV3BlockedCard({
+      ...blocked, runId: b.marker.runId,
+      reassign: { currentName, candidates: [{ larkAppId: 'cli_other', label: '替补 Bot' }], unavailable: [] },
+    });
+    expect(available).toContain(V3_BLOCKED_RETRY_ACTION);
+    expect(available).toContain(V3_BLOCKED_REASSIGN_ACTION);
+    expect(available).toContain('替补 Bot');
   });
 
   it('the main bot\'s own main-topic node is not started in a main session carrying another run\'s node', async () => {
@@ -662,7 +691,10 @@ describe('ADV-3: one main-topic session carries one node at a time', () => {
     });
     await run.drive(daemon.executor, { opts: { chatBinding: BINDING } });
     expect(delivered).toEqual([]);
-    expect(run.of('nodeBlocked')).toEqual([expect.objectContaining({ errorCode: 'MAIN_TOPIC_BUSY' })]);
+    expect(run.of('nodeBlocked')).toEqual([expect.objectContaining({
+      errorCode: 'MAIN_TOPIC_BUSY',
+      message: expect.stringContaining('等正在执行的节点结束后，再重试本节点'),
+    })]);
     expect(busy.session.workflowNode?.nonce).toBe(OTHER);
   });
 });

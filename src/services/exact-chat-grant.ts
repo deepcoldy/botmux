@@ -19,7 +19,7 @@ import {
   type CurrentChatBotAppResolution,
   type CurrentChatBotMember,
 } from '../im/lark/client.js';
-import { addChatGrant, removeChatGrant } from './grant-store.js';
+import { addChatGrant, chatQuotaKey, getGrantExpiresAt, removeChatGrant } from './grant-store.js';
 
 export type ExactChatGrantOperation = 'grant' | 'revoke' | 'readback';
 /** `resolve` (stable app ids only): which open_id the receiver's app sees
@@ -127,7 +127,15 @@ const defaultDeps: ExactChatGrantDeps = {
   resolveCurrentChatBotOpenIdsByLarkAppIds,
   addChatGrant,
   removeChatGrant,
-  listGrantedOpenIds: (larkAppId, chatId) => [...(getBot(larkAppId).config.chatGrants?.[chatId] ?? [])],
+  listGrantedOpenIds: (larkAppId, chatId) => {
+    const now = Date.now();
+    // A quiet member's expired row may remain until the next sweep. Readback
+    // reports its present state without removing the operator's stored grant.
+    return (getBot(larkAppId).config.chatGrants?.[chatId] ?? []).filter(openId => {
+      const expiresAt = getGrantExpiresAt(larkAppId, chatQuotaKey(chatId, openId));
+      return expiresAt === undefined || expiresAt > now;
+    });
+  },
 };
 
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;

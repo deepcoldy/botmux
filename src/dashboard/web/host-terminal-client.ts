@@ -23,6 +23,7 @@ import {
   hostTerminalTargetKey,
   hostTerminalWsPath,
   parseServerControl,
+  parseHostTerminalTarget,
   type HostTerminalClientControl,
   type HostTerminalInfo,
   type HostTerminalTarget,
@@ -33,6 +34,9 @@ import { ctrlChord, hostTerminalKeyBytes, type HostTerminalKey } from './host-te
 
 export type { HostTerminalKey } from './host-terminal-keys.js';
 import { copyText } from './clipboard.js';
+import { decodeTerminalClipboard } from './host-terminal-clipboard.js';
+import { toast } from './toast.js';
+import { t } from './ui.js';
 
 export type HostTerminalStatus = 'starting' | 'connecting' | 'open' | 'reconnecting' | 'exited' | 'failed';
 export type RendererMode = 'webgl' | 'dom';
@@ -44,6 +48,14 @@ const DEFAULT_FONT_SIZE = 13;
 const MAX_WEBGL_VIEWS = 4;
 const ACK_IDLE_MS = 40;
 const RESIZE_SEND_MS = 60;
+/**
+ * 关闭确认的最长等待：close 是本机/隧道内的控制 POST，正常毫秒级返回。超过这个时间
+ * 仍没有 ok 确认、也没有 WS exit，就按「未确认」处理——释放关闭锁、保留标签、让用户
+ * 重试（服务端空闲回收兜底），避免悬挂请求把标签永久锁在 closing。
+ */
+const CLOSE_CONFIRM_TIMEOUT_MS = 10_000;
+/** 权限提示可能被长期搁置；超时只提供手动兜底，原 Promise 的迟到结果仍会被观察。 */
+const CLIPBOARD_WRITE_TIMEOUT_MS = 4_000;
 
 const FONT_FAMILY = [
   '"JetBrains Mono"', '"SF Mono"', 'Menlo', 'Monaco', '"Cascadia Mono"', 'Consolas',
@@ -127,8 +139,43 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body;
 }
 
+async function readHostTerminalInventory(): Promise<HostTerminalInfo[]> {
+  const body = await api<{ terminals?: HostTerminalInfo[] }>(HOST_TERMINAL_API);
+  if (!Array.isArray(body.terminals) || !body.terminals.every(row =>
+    typeof row?.id === 'string' && row.id.length > 0 && parseHostTerminalTarget(row.target))) {
+    throw new Error('invalid_terminal_inventory');
+  }
+  return body.terminals;
+}
+
+async function settleClipboardWrite(operation: Promise<boolean>): Promise<boolean> {
+  let timer: number | null = null;
+  const timeout = new Promise<boolean>(resolve => {
+    timer = window.setTimeout(() => resolve(false), CLIPBOARD_WRITE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([operation, timeout]);
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
+}
 const encoder = new TextEncoder();
 const EMPTY_BYTES = new Uint8Array(0);
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.length)));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
 
 /**
  * 用到的 xterm 内部服务（`terminal._core`）。xterm 自己的 WebGL 插件也这样取内部对象；
@@ -163,6 +210,7 @@ export class HostTerminalView {
   private fit = new FitAddon();
   private webgl: WebglAddon | null = null;
   private ws: WebSocket | null = null;
+  private jsonFrames = false;
   private opened = false;
   private active = false;
   private disposed = false;
@@ -201,6 +249,11 @@ export class HostTerminalView {
   private touchX = 0;
   private touchCarry = 0;
   private resizeObserver: ResizeObserver;
+  private clipboardRequest = 0;
+  /** 最新一次有效 OSC / 显式按钮点击希望留在系统剪贴板里的文本。 */
+  private clipboardText = '';
+  /** 每个连接代次最多一个补写循环；token 也让重连后的旧循环失效。 */
+  private clipboardRepair: object | null = null;
 
   constructor(
     readonly target: HostTerminalTarget,
@@ -232,6 +285,14 @@ export class HostTerminalView {
       event.preventDefault();
       window.open(uri, '_blank', 'noopener,noreferrer');
     }));
+    this.term.parser.registerOscHandler(52, data => {
+      if (this.canCopyFromTerminal()) {
+        const text = decodeTerminalClipboard(data);
+        if (text) void this.copyFromTerminal(text);
+      }
+      // Clipboard permission prompts must not stall xterm parsing / PTY acks.
+      return true;
+    });
     // onData 同时承载两种字节：用户输入（按键 / 粘贴 / 鼠标上报）和 xterm 对程序查询
     // （DA / DSR / OSC 颜色…）的自动应答。后者不能接管尺寸、不能吃掉粘滞 Ctrl——否则一个
     // 只是在旁观的浏览器会因为程序发了个查询就把 PTY 尺寸抢走。xterm 只在内部 coreService
@@ -307,6 +368,104 @@ export class HostTerminalView {
   }
 
   focus(): void { this.term.focus(); }
+
+  private canCopyFromTerminal(): boolean {
+    return !this.disposed && this.active && this.element.isConnected && this.owner
+      && this.replaying === 0 && this.parseGen === this.connGen
+      && this.ws?.readyState === WebSocket.OPEN && !document.hidden && document.hasFocus();
+  }
+
+  private clipboardViewCurrent(generation: number): boolean {
+    return generation === this.connGen && this.canCopyFromTerminal();
+  }
+
+  private clipboardCurrent(generation: number, request: number): boolean {
+    return request === this.clipboardRequest && this.clipboardViewCurrent(generation);
+  }
+
+  /**
+   * 观察真实复制操作的完成，而不是只观察超时包装：旧写入迟到成功后会覆盖新文本，
+   * 必须补写最新意图；请求序号本身无法撤销已经发生的系统剪贴板副作用。
+   */
+  private writeClipboard(text: string, manual: boolean, generation: number, request: number): Promise<boolean> {
+    const operation = (async (): Promise<boolean> => {
+      try {
+        // Automatic requests use the async API only: an unfocused temporary
+        // textarea can steal focus / dismiss the mobile keyboard. The explicit
+        // button may use the existing legacy / manual-copy fallback.
+        if (manual) return await copyText(text, t('terminal.clipboard.manual'), this.element);
+        if (!navigator.clipboard?.writeText) return false;
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    void operation.then(copied => {
+      if (copied && !this.disposed && generation === this.connGen && request !== this.clipboardRequest) {
+        this.repairClipboard(generation);
+      }
+    });
+    return manual ? operation : settleClipboardWrite(operation);
+  }
+
+  /** 旧写入完成后补写最新文本；循环期间到达的新意图也会接续收敛。 */
+  private repairClipboard(generation: number): void {
+    if (this.disposed || generation !== this.connGen || this.clipboardRepair) return;
+    const token = {};
+    this.clipboardRepair = token;
+    void (async () => {
+      try {
+        while (!this.disposed && generation === this.connGen && this.clipboardRepair === token) {
+          const request = this.clipboardRequest;
+          const text = this.clipboardText;
+          const copied = await this.writeClipboard(text, false, generation, request);
+          if (this.disposed || generation !== this.connGen || this.clipboardRepair !== token) return;
+          if (request !== this.clipboardRequest) continue;
+          if (!copied && this.canCopyFromTerminal()) this.offerClipboardCopy(text, generation);
+          return;
+        }
+      } finally {
+        if (this.clipboardRepair === token) this.clipboardRepair = null;
+      }
+    })();
+  }
+
+  private offerClipboardCopy(text: string, generation: number): void {
+    toast(t('terminal.clipboard.request', { count: [...text].length }), {
+      duration: 15_000,
+      action: {
+        label: t('terminal.clipboard.copy'),
+        onClick: () => {
+          // 显式点击是最新的用户意图：同连接旧按钮仍复制自己捕获的文本；
+          // 重连、dispose、后台或旁观状态仍使按钮失效。
+          if (!this.clipboardViewCurrent(generation)) return;
+          const request = ++this.clipboardRequest;
+          this.clipboardText = text;
+          void this.writeClipboard(text, true, generation, request).then(ok => {
+            if (!this.clipboardCurrent(generation, request)) return;
+            this.term.focus();
+            toast(t(ok ? 'terminal.clipboard.copied' : 'terminal.clipboard.failed'), {
+              kind: ok ? 'success' : 'error',
+            });
+          });
+        },
+      },
+    });
+  }
+
+  private async copyFromTerminal(text: string): Promise<void> {
+    const generation = this.connGen;
+    const request = ++this.clipboardRequest;
+    this.clipboardText = text;
+    const copied = await this.writeClipboard(text, false, generation, request);
+    if (!this.clipboardCurrent(generation, request)) return;
+    if (copied) {
+      toast(t('terminal.clipboard.copied'), { kind: 'success' });
+      return;
+    }
+    this.offerClipboardCopy(text, generation);
+  }
 
   /**
    * 触屏补丁：
@@ -504,6 +663,7 @@ export class HostTerminalView {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clipboardRepair = null;
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     if (this.ackTimer !== null) clearTimeout(this.ackTimer);
     if (this.resizeTimer !== null) clearTimeout(this.resizeTimer);
@@ -526,7 +686,9 @@ export class HostTerminalView {
     const ws = new WebSocket(wsUrl(this.info.id));
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    this.jsonFrames = false;
     const thisGen = ++this.connGen;
+    this.clipboardRepair = null;
     // 解析进度走到这条新连接的数据时才切代次；旧连接给的主控身份也到此作废，等新 role。
     this.term.write(EMPTY_BYTES, () => {
       this.parseGen = thisGen;
@@ -550,12 +712,15 @@ export class HostTerminalView {
         const msg = parseServerControl(ev.data);
         if (msg?.t === 'hello') {
           this.info = msg.terminal;
+          this.jsonFrames = msg.frameEncoding === 'json';
           // 重放内容是在 PTY 当前网格上产生的（含绝对光标定位），先按这个网格解析；前台
           // 标签等重放解析完再接管尺寸（tmux 新 attach 的客户端也是这样）。
           this.serverSize = { cols: msg.terminal.cols, rows: msg.terminal.rows };
           this.queueGrid(msg.terminal.cols, msg.terminal.rows);
           this.claimAfterReplay = true;
           this.onChange();
+        } else if (msg?.t === 'data') {
+          this.writeTerminalOutput(msg.d.length > 0 ? base64ToBytes(msg.d) : EMPTY_BYTES);
         } else if (msg?.t === 'size') {
           // PTY 尺寸变了（不论哪端发起的，含本端——服务端会回给发起者）：排在已收输出之后、
           // 按到达顺序逐个生效。之前的输出是在旧网格上产生的，xterm 的 write 又是异步解析，
@@ -574,22 +739,7 @@ export class HostTerminalView {
         }
         return;
       }
-      const bytes = new Uint8Array(ev.data as ArrayBuffer);
-      const n = bytes.length;
-      const gen = this.connGen;
-      const replay = this.replayNext;
-      this.replayNext = false;
-      const claimAfter = replay && this.claimAfterReplay;
-      if (replay) this.claimAfterReplay = false;
-      // 只在解析重放帧本身时屏蔽应答：前面可能还排着正常输出（服务端重同步前会先冲掉
-      // 待发帧），它们里的实时查询照常要应答。空写的回调在之前的数据都解析完后才触发，
-      // 正好卡在重放帧开始解析之前。
-      if (replay) this.term.write(EMPTY_BYTES, () => { this.replaying++; });
-      this.term.write(bytes, () => {
-        if (replay) this.replaying--;
-        if (gen === this.connGen) this.onProcessed(n);
-        if (claimAfter && this.active && this.opened && !document.hidden) this.claimSize(true);
-      });
+      this.writeTerminalOutput(new Uint8Array(ev.data as ArrayBuffer));
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -638,8 +788,31 @@ export class HostTerminalView {
     this.onChange();
   }
 
+  private writeTerminalOutput(bytes: Uint8Array): void {
+    const n = bytes.length;
+    const gen = this.connGen;
+    const replay = this.replayNext;
+    this.replayNext = false;
+    const claimAfter = replay && this.claimAfterReplay;
+    if (replay) this.claimAfterReplay = false;
+    // 只在解析重放帧本身时屏蔽应答：前面可能还排着正常输出（服务端重同步前会先冲掉
+    // 待发帧），它们里的实时查询照常要应答。空写的回调在之前的数据都解析完后才触发，
+    // 正好卡在重放帧开始解析之前。
+    if (replay) this.term.write(EMPTY_BYTES, () => { this.replaying++; });
+    this.term.write(bytes, () => {
+      if (replay) this.replaying--;
+      if (gen === this.connGen) this.onProcessed(n);
+      if (claimAfter && this.active && this.opened && !document.hidden) this.claimSize(true);
+    });
+  }
+
   private sendBytes(bytes: Uint8Array<ArrayBuffer>): void {
-    if (this.ws?.readyState === WebSocket.OPEN && bytes.length) this.ws.send(bytes);
+    if (this.ws?.readyState !== WebSocket.OPEN || !bytes.length) return;
+    if (this.jsonFrames) {
+      this.sendControl({ t: 'in', d: bytesToBase64(bytes) });
+      return;
+    }
+    this.ws.send(bytes);
   }
 
   private sendControl(msg: HostTerminalClientControl): void {
@@ -759,15 +932,28 @@ export class HostTerminalView {
 
 type Listener = () => void;
 
+/** 一个在途关闭：promise 在标签移除或确认失败后 settle；reportExit 由视图 WS exit 通知触发。 */
+interface ClosingEntry {
+  promise: Promise<void>;
+  reportExit: () => void;
+}
+
 export class HostTerminalWorkspace {
+  inventoryState: 'loading' | 'ready' | 'failed' = 'loading';
+  private inventoryRead = 0;
   views: HostTerminalView[] = [];
   activeUid: string | null = null;
   fontSize = DEFAULT_FONT_SIZE;
   private host: HTMLElement | null = null;
   private listeners = new Set<Listener>();
   private webglOrder: HostTerminalView[] = [];
+  private closing = new Map<HostTerminalView, ClosingEntry>();
   private synced = false;
+  private pendingInventories = new Set<Set<string>>();
   private visibilityBound = false;
+
+  /** 关闭确认超时；默认 10s，测试可注入短超时用真实定时器快速验证。 */
+  constructor(private readonly closeConfirmTimeoutMs: number = CLOSE_CONFIRM_TIMEOUT_MS) {}
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn);
@@ -796,17 +982,41 @@ export class HostTerminalWorkspace {
 
   /** 页面首次挂载：把服务端已有的终端（别的标签页/刷新前开的）都接回来。 */
   async syncFromServer(): Promise<void> {
+    const read = ++this.inventoryRead;
+    this.inventoryState = 'loading';
+    this.emit();
     this.synced = true;
+    // A list taken before a local tab was removed can still contain its old terminal.
+    const retired = new Set<string>();
+    this.pendingInventories.add(retired);
     let terminals: HostTerminalInfo[] = [];
     try {
-      terminals = (await api<{ terminals: HostTerminalInfo[] }>(HOST_TERMINAL_API)).terminals;
+      terminals = await readHostTerminalInventory();
     } catch {
-      this.synced = false;
+      if (read === this.inventoryRead) {
+        this.inventoryState = 'failed';
+        this.synced = false;
+        this.emit();
+      }
       return;
+    } finally {
+      this.pendingInventories.delete(retired);
     }
+    // 代次只决定 UI 状态归属：只有最新一次读取能写 inventoryState。请求发起
+    // 顺序不保证服务端清单的生成顺序——延迟到达的旧请求可能带着更新的清单，
+    // 所以过期成功响应仍走下面的幂等合并，不能直接丢弃；仅当最新一代已失败、
+    // 且响应到达时页面仍是零标签的可见冷启动失败态时，才丢弃过期响应（对应
+    // e2e 中「较新读取被拒绝后忽略旧成功」与「温读转冷」两个时序）。已有
+    // 标签时失败块不渲染，温态并发的旧清单必须继续合并其中的新终端。
+    const isLatestRead = read === this.inventoryRead;
+    // 该字段可能已被更新一代请求的 catch 写成 'failed'（跨异步续体交错）；
+    // 本方法开头的赋值会让 TS 把属性流类型收窄成 'loading'，这里显式按联合类型读取。
+    const latestState = this.inventoryState as 'loading' | 'ready' | 'failed';
+    if (!isLatestRead && latestState === 'failed' && this.views.length === 0) return;
+    if (isLatestRead) this.inventoryState = 'ready';
     const known = new Set(this.views.map(v => v.id).filter(Boolean));
     for (const info of terminals.sort((a, b) => a.createdAt - b.createdAt)) {
-      if (known.has(info.id)) continue;
+      if (known.has(info.id) || retired.has(info.id)) continue;
       const view = this.createView(info.target);
       view.bind(info);
       if (!this.activeUid) this.activeUid = view.uid;
@@ -820,12 +1030,15 @@ export class HostTerminalWorkspace {
   }
 
   /** 打开目标：tmux/herdr 已有标签就切过去，否则新建。 */
-  async open(target: HostTerminalTarget): Promise<void> {
+  async open(target: HostTerminalTarget, reopenIndex?: number): Promise<void> {
     if (target.kind !== 'shell') {
-      const existing = this.views.find(v => v.key === hostTerminalTargetKey(target) && v.status !== 'exited' && v.status !== 'failed');
+      // 正在关闭的旧标签不能当作可复用目标：它的移除还在等关闭确认，复用会吞掉这次
+      // 打开——旧标签随后被移除、新终端却没创建（关闭在途时重选同一 tmux/herdr 目标）。
+      const existing = this.views.find(v => v.key === hostTerminalTargetKey(target)
+        && v.status !== 'exited' && v.status !== 'failed' && !this.closing.has(v));
       if (existing) { this.activate(existing.uid); return; }
     }
-    const view = this.createView(target);
+    const view = this.createView(target, reopenIndex);
     this.activeUid = view.uid;
     this.applyActive(true);
     this.emit();
@@ -838,14 +1051,20 @@ export class HostTerminalWorkspace {
       });
       // 创建请求在途时标签已被关掉：服务端刚起的终端也一并关掉，别留到空闲回收。
       if (!this.views.includes(view)) {
-        void this.closeRemote(terminal.id);
+        void this.closeRemote(terminal.id).catch(() => { /* Closed before the server assigned an ID. */ });
         return;
       }
       // 创建请求在途时选择器触发的同步可能已经把这个终端接回来了：留那一个，丢掉占位。
       const twin = this.views.find(v => v !== view && v.id === terminal.id);
       if (twin) {
+        const selected = this.activeUid === view.uid;
+        if (reopenIndex !== undefined) {
+          // 保留占位标签的实际位置，用户可能在等 POST 时又开关了别的标签。
+          this.views.splice(this.views.indexOf(twin), 1);
+          this.views.splice(this.views.indexOf(view), 0, twin);
+        }
         this.removeView(view);
-        this.activate(twin.uid);
+        if (selected) this.activate(twin.uid);
         return;
       }
       view.bind(terminal);
@@ -858,30 +1077,71 @@ export class HostTerminalWorkspace {
   /** 已退出的标签原地重开同一目标。 */
   async reopen(view: HostTerminalView): Promise<void> {
     const index = this.views.indexOf(view);
+    if (index < 0) return;
     this.removeView(view);
-    await this.open(view.target);
-    // 新标签放回原来的位置。
-    const fresh = this.activeView;
-    if (fresh && index >= 0) {
-      this.views.splice(this.views.indexOf(fresh), 1);
-      this.views.splice(Math.min(index, this.views.length), 0, fresh);
-      this.emit();
-    }
+    await this.open(view.target, index);
+  }
+
+  isClosing(view: HostTerminalView): boolean {
+    return this.closing.has(view);
   }
 
   async close(view: HostTerminalView): Promise<void> {
+    const pending = this.closing.get(view);
+    if (pending) return pending.promise;
+    if (!this.views.includes(view)) return;
     const id = view.id;
-    this.removeView(view);
-    if (id && view.status !== 'exited') await this.closeRemote(id);
+    if (!id || view.status === 'exited') {
+      this.removeView(view);
+      return;
+    }
+
+    // 三个关闭确认信号竞速：HTTP 明确 ok:true；WS exit 帧（进程已结束，独立于 HTTP）；
+    // 有限超时。任一确认到达就移除标签；HTTP 失败且视图仍活着、或超时，则抛错交给 UI
+    // 提示并保留标签，closing 锁在 finally 释放，用户可以重试。
+    let reportExit = (): void => {};
+    const exitConfirmed = new Promise<void>(resolve => { reportExit = resolve; });
+    const abort = new AbortController();
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const closeTimeout = new Promise<never>((_resolve, reject) => {
+      timeoutTimer = setTimeout(() => {
+        abort.abort();
+        reject(new Error('terminal_close_confirmation_timeout'));
+      }, this.closeConfirmTimeoutMs);
+    });
+
+    const request = Promise.race([
+      this.closeRemote(id, abort.signal).then(() => undefined),
+      exitConfirmed,
+      closeTimeout,
+    ])
+      .then(() => this.removeView(view))
+      .catch((error: unknown) => {
+        // 兜底：HTTP 拒绝与 exit 通知同批到达、竞速先后不确定时，以视图当前状态为准。
+        if (view.status === 'exited') {
+          this.removeView(view);
+          return;
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+        this.closing.delete(view);
+        this.emit();
+      });
+
+    this.closing.set(view, { promise: request, reportExit });
+    this.emit();
+    return request;
   }
 
-  private async closeRemote(id: string): Promise<void> {
-    try {
-      await api(`${HOST_TERMINAL_API}/${encodeURIComponent(id)}/close`, {
-        method: 'POST',
-        headers: controlCsrfHeaders(),
-      });
-    } catch { /* 服务端会按空闲回收 */ }
+  private async closeRemote(id: string, signal?: AbortSignal): Promise<void> {
+    const result = await api<{ ok?: boolean }>(`${HOST_TERMINAL_API}/${encodeURIComponent(id)}/close`, {
+      method: 'POST',
+      headers: controlCsrfHeaders(),
+      signal,
+    });
+    if (result.ok !== true) throw new Error('unconfirmed_terminal_close');
   }
 
   activate(uid: string): void {
@@ -898,17 +1158,30 @@ export class HostTerminalWorkspace {
     this.emit();
   }
 
-  private createView(target: HostTerminalTarget): HostTerminalView {
-    const view = new HostTerminalView(target, this.emit, v => this.activate(v.uid));
-    this.views.push(view);
+  private createView(target: HostTerminalTarget, index = this.views.length): HostTerminalView {
+    // #4191：视图状态回调经 notifyViewChange 接线，WS exit 可独立确认在途关闭；
+    // #4210：index 支持重开时把新标签插回原位置（缺省追加到末尾，等价旧 push）。
+    const view = new HostTerminalView(target, () => this.notifyViewChange(view), v => this.activate(v.uid));
+    this.views.splice(index, 0, view);
     if (this.host) view.attach(this.host);
     view.setFontSize(this.fontSize);
     return view;
   }
 
+  /**
+   * HostTerminalView 的状态变化回调（连接状态、hello、exit 帧等）。先照旧通知 React
+   * 重绘；若视图在关闭在途期间进入 exited，WS exit 本身就是独立的关闭确认，立即放行
+   * 关闭竞速，不必等待可能悬挂的 HTTP 回执。
+   */
+  notifyViewChange(view: HostTerminalView): void {
+    this.emit();
+    if (view.status === 'exited') this.closing.get(view)?.reportExit();
+  }
+
   private removeView(view: HostTerminalView): void {
     const index = this.views.indexOf(view);
     if (index < 0) return;
+    if (view.id) for (const retired of this.pendingInventories) retired.add(view.id);
     const wasActive = view.uid === this.activeUid;
     this.views.splice(index, 1);
     this.webglOrder = this.webglOrder.filter(v => v !== view);

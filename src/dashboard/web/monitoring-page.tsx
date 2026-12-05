@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { LarkConnectionHealth } from '../../im/lark/transport/connection-health.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -13,6 +13,7 @@ import {
   OverviewListTail,
   SectionHeader,
 } from './dashboard-components.js';
+import { ReplicaPoolPanel, type ReplicaPoolApiSnapshot } from './replica-pool-panel.js';
 
 type ResourceCurrent = {
   supported?: boolean;
@@ -123,6 +124,7 @@ type SortKey = 'cpu' | 'rss' | 'growth' | 'bot' | 'status';
 type MonitoringPageProps = {
   initialCurrent?: ResourceCurrent | null;
   initialHistory?: ResourceHistory | null;
+  initialReplicas?: ReplicaPoolApiSnapshot | null;
   poll?: boolean;
 };
 
@@ -571,26 +573,50 @@ function RuntimeSessionPressure({ runtime }: { runtime?: RuntimeSummary }) {
   );
 }
 
-export function MonitoringPage({ initialCurrent = null, initialHistory = null, poll = true }: MonitoringPageProps = {}) {
+export function MonitoringPage({
+  initialCurrent = null,
+  initialHistory = null,
+  initialReplicas = null,
+  poll = true,
+}: MonitoringPageProps = {}) {
   const tr = useT();
   const [current, setCurrent] = useState<ResourceCurrent | null>(initialCurrent);
   const [history, setHistory] = useState<ResourceHistory | null>(initialHistory);
+  const [replicas, setReplicas] = useState<ReplicaPoolApiSnapshot | null>(initialReplicas);
   const [sort, setSort] = useState<SortKey>('cpu');
   const [resourceDetail, setResourceDetail] = useState<ResourceDetail | null>(null);
+  // Monotonic token for replica snapshots: only the latest initiated load may
+  // apply, so a slow 10s poll response cannot overwrite the fresher snapshot
+  // from a post-action refresh (or a later poll).
+  const replicaLoadSeq = useRef(0);
+
+  const loadReplicas = async (): Promise<ReplicaPoolApiSnapshot | null> => {
+    try {
+      const res = await fetch('/api/replicas', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const body = await res.json() as ReplicaPoolApiSnapshot;
+      return body && Array.isArray(body.replicas) ? body : null;
+    } catch {
+      return null;
+    }
+  };
 
   useEffect(() => {
     if (!poll) return;
     let disposed = false;
     async function load() {
+      const replicaSeq = ++replicaLoadSeq.current;
       try {
-        const [currentRes, historyRes] = await Promise.all([
+        const [currentRes, historyRes, nextReplicas] = await Promise.all([
           fetch('/api/resources/current', { cache: 'no-store' }),
           fetch('/api/resources/history?range=3h', { cache: 'no-store' }),
+          loadReplicas(),
         ]);
         const [nextCurrent, nextHistory] = await Promise.all([currentRes.json(), historyRes.json()]);
         if (!disposed) {
           setCurrent(nextCurrent);
           setHistory(nextHistory);
+          if (nextReplicas && replicaSeq === replicaLoadSeq.current) setReplicas(nextReplicas);
         }
       } catch {
         if (!disposed) {
@@ -633,6 +659,14 @@ export function MonitoringPage({ initialCurrent = null, initialHistory = null, p
         <>
       {current ? <RuntimeHealth current={current} /> : null}
       {current?.larkConnections?.length ? <LarkConnectionList rows={current.larkConnections} /> : null}
+      <ReplicaPoolPanel
+        snapshot={replicas}
+        onMutated={async () => {
+          const seq = ++replicaLoadSeq.current;
+          const next = await loadReplicas();
+          if (next && seq === replicaLoadSeq.current) setReplicas(next);
+        }}
+      />
 
       {!supported ? (
         <section className="panel resource-unavailable">
