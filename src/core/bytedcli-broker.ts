@@ -18,7 +18,7 @@ import { resolveBytedcliAuthority } from './bytedcli-broker-authority.js';
 import { BytedcliExecutor, type BytedcliExecutionRequest } from './bytedcli-executor.js';
 import { createBytedcliHostCredentialResolver } from './bytedcli-broker-credentials.js';
 import { BytedcliBrokerAudit, ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
-import { BytedcliBrokerError, discoverBytedcliTrustedCli, type BytedcliTrustedCli } from './bytedcli-broker-process.js';
+import { BytedcliBrokerError, discoverBytedcliTrustedCli, reuseBytedcliTrustedCli, type BytedcliTrustedCli } from './bytedcli-broker-process.js';
 import { bytedcliContainmentAvailable, markBytedcliStrictSession } from './bytedcli-broker-containment.js';
 import { bytecloudBrokerEnabled } from './identity-policy.js';
 import type { BytedcliOperation } from './bytedcli-operation-policy.js';
@@ -253,13 +253,17 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
   layout:BytedcliHostLayout=freezeBytedcliHostLayout()):BytedcliBroker{
   let executor:BytedcliExecutor|undefined,pending:Promise<BytedcliExecutor>|undefined,closed=false;
   const operationPolicy = createBytedcliHostOperationPolicyReader(layout.privateRoot);
-  const trustedCli=async(signal:AbortSignal):Promise<BytedcliTrustedCli>=>{
+  const discoverTrustedCli=reuseBytedcliTrustedCli(async(signal:AbortSignal):Promise<BytedcliTrustedCli>=>{
     if (layout.unavailableReason || !layout.runtimeStillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
     ensureBytedcliPrivateDirectory(layout.privateRoot);const root=mkdtempSync(join(layout.privateRoot,'probe-'));
     const home=join(root,'home'),cwd=join(root,'cwd');mkdirSync(home,{mode:0o700});mkdirSync(cwd,{mode:0o700});
     try{return await discoverBytedcliTrustedCli({candidates:layout.candidates,installationRoots:layout.installationRoots,
       runtimeExecutable:layout.runtimeExecutable,path:layout.path,runtimeStillCurrent:layout.runtimeStillCurrent,probeHome:home,probeCwd:cwd,signal});}
     finally{rmSync(root,{recursive:true,force:true});}
+  });
+  const trustedCli=async(signal:AbortSignal):Promise<BytedcliTrustedCli>=>{
+    if (layout.unavailableReason || !layout.runtimeStillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
+    return discoverTrustedCli(signal);
   };
   let personalLeases: Promise<import('./bytedcli-broker-credentials.js').BytedcliLeaseResolver> | undefined;
   const getLeases=()=>personalLeases??=createBytedcliHostCredentialResolver({machineHome:layout.machineHome,machineProfile:layout.machineProfile,privateRoot:layout.privateRoot,trustedCli,networkEnv:layout.networkEnv});

@@ -67,8 +67,7 @@ security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 # search domain even when handed a path) then fail with errSecItemNotFound:
 # "The specified item could not be found in the keychain." Make the temporary
 # keychain the only user search keychain for this run; cleanup() restores the
-# previous list. This mirrors what electron-builder sets up for the desktop job
-# (which signs with the same identity successfully).
+# previous list. The native desktop signing job uses the same temporary-keychain setup.
 while IFS= read -r kc_entry; do
   kc_entry="${kc_entry#"${kc_entry%%[![:space:]]*}"}"
   kc_entry="${kc_entry#\"}"

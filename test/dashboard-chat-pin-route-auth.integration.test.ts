@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
@@ -10,7 +10,7 @@ import { spawnTsScript } from './helpers/ts-runner.js';
 import { loadOrCreatePersistedToken } from '../src/dashboard/auth.js';
 import { loopbackFetch, type LoopbackFetchInit } from '../src/core/loopback-fetch.js';
 
-const DASHBOARD_ENTRY = resolve('src/index-dashboard.ts');
+const DASHBOARD_ENTRY = resolve('test/helpers/dashboard-with-fixture-index.ts');
 
 async function listen(server: Server): Promise<number> {
   server.listen(0, '127.0.0.1');
@@ -90,7 +90,7 @@ async function stopChild(child: ChildProcess | undefined): Promise<void> {
   }
 }
 
-describe('dashboard group mutation route auth', () => {
+describe('dashboard group and session mutation route auth', () => {
   let rootDir = '';
   let fakeDaemon: Server | undefined;
   let dashboardChild: ChildProcess | undefined;
@@ -111,6 +111,8 @@ describe('dashboard group mutation route auth', () => {
     const dataDir = join(botmuxDir, 'data');
     const registryDir = join(dataDir, 'dashboard-daemons');
     const botsConfigPath = join(botmuxDir, 'bots.json');
+    const indexHtml = join(rootDir, 'index.html');
+    writeFileSync(indexHtml, '<!doctype html><html><head></head><body></body></html>');
     mkdirSync(registryDir, { recursive: true });
     writeFileSync(join(botmuxDir, '.dashboard-secret'), 'dashboard-secret-for-pin-auth-test', { mode: 0o600 });
     writeFileSync(join(botmuxDir, '.data-dir'), `${dataDir}\n`, { mode: 0o600 });
@@ -128,6 +130,19 @@ describe('dashboard group mutation route auth', () => {
       const bodyChunks: Buffer[] = [];
       for await (const chunk of req) bodyChunks.push(chunk as Buffer);
       const body = Buffer.concat(bodyChunks).toString('utf8');
+      if (url === '/api/sessions' || url === '/api/schedules') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(url === '/api/sessions'
+          ? JSON.stringify({ sessions: [{ sessionId: 'group-agent', chatId: 'oc_group', status: 'active' }] })
+          : JSON.stringify({ schedules: [] }));
+        return;
+      }
+      if (req.method === 'POST' && url === '/api/sessions/group-agent/private-guidance') {
+        daemonWrites.push({ method: req.method, url, body });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
       if (req.method === 'PUT' && (
         url === `/api/${daemonRoute}/oc%20auth%2Ftopic`
         || url === '/api/groups/oc%20auth%2Ftopic/name'
@@ -167,6 +182,7 @@ describe('dashboard group mutation route auth', () => {
         USERPROFILE: homeDir,
         SESSION_DATA_DIR: dataDir,
         BOTS_CONFIG: botsConfigPath,
+        BOTMUX_ONBOARDING_TEST_INDEX: indexHtml,
         // Let the dashboard's real listenWithProbe own selection and publish
         // the exact bound port to the isolated HOME; no reserve/release race.
         BOTMUX_DASHBOARD_PORT: '7891',
@@ -271,6 +287,34 @@ describe('dashboard group mutation route auth', () => {
       body: JSON.stringify({ name: 'Denied' }),
     });
     expect({ status: privateRenameDenied.status, daemonWrites }, stderr).toEqual({ status: 401, daemonWrites: [] });
+
+    if (route === 'pin-streaming-card') {
+      const request = { op: 'append', text: 'publish the release note', revision: 'rev', allowPublish: true };
+      const guidancePath = '/api/sessions/group-agent/private-guidance';
+      const cookie = `botmux_dashboard_token=${dashboardToken}`;
+      const page = await requestLoopback(base + '/', { headers: { cookie } });
+      const csrfToken = /<meta name="botmux-csrf" content="([^"]+)">/.exec(page.bodyText)?.[1];
+      expect(csrfToken).toBeTruthy();
+      const submit = (authenticated: boolean) => requestLoopback(base + guidancePath, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(authenticated ? { cookie, origin: base, 'x-botmux-csrf': csrfToken! } : {}),
+        },
+        body: JSON.stringify(request),
+      });
+      expect((await submit(false)).status).toBe(401);
+      expect(daemonWrites).toHaveLength(0);
+      const response = await vi.waitFor(async () => {
+        const result = await submit(true);
+        expect(result.status, result.bodyText).not.toBe(404);
+        return result;
+      }, { timeout: 3000 });
+      expect(response.status, response.bodyText).toBe(200);
+      expect(daemonWrites).toHaveLength(1);
+      expect(JSON.parse(daemonWrites[0]!.body)).toEqual(request);
+      daemonWrites.length = 0;
+    }
 
     const enablePublicReadOnly = await requestLoopback(`${base}/api/settings`, {
       method: 'PUT',

@@ -19,18 +19,8 @@ let tempDir: string;
 let clock = 0;
 const now = () => ++clock;
 
-// mock 的 bot 配置状态用 vi.hoisted 提升：vi.mock 工厂被 vitest 物理提升到静态 import
-// 之前，只有 hoisted 回调能在工厂求值前就绪。setBotConfig 仅存在于 mock 工厂、真实
-// bot-registry 并无此导出，因此不能静态 import（bun:test 的 mock.module 不回填真实模块
-// 不存在的命名导出，会在加载期 SyntaxError）。本文件经 vi.hoisted 被 bun-leg selector
-// 判定为 vitest-only，bun 腿跳过、vitest 腿照常覆盖。
-const { configs, setBotConfig } = vi.hoisted(() => {
-  const configs = new Map<string, any>();
-  return {
-    configs,
-    setBotConfig: (appId: string, cfg: any) => { configs.set(appId, cfg); },
-  };
-});
+const configs = new Map<string, any>();
+const setBotConfig = (appId: string, cfg: any) => { configs.set(appId, cfg); };
 
 // config.js 会拉入 zod / voice 等大依赖图，直接 mock 掉，避免无关模块加载。
 vi.mock('../src/config.js', () => ({

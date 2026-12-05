@@ -132,7 +132,8 @@ import {
   __testOnly_handleNewTopic as handleNewTopic,
   __testOnly_handleThreadReply as handleThreadReply,
 } from '../src/daemon.js';
-import { initWorkerPool, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
+import { restorePendingRepoRuntime } from '../src/core/pending-repo-journal.js';
+import { initWorkerPool, promoteQueuedActivationTail, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { commitRepoSelection } from '../src/im/lark/card-handler.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
@@ -167,6 +168,15 @@ function newTopicEvent(messageId: string, opts: { mentionBot: boolean }): any {
       create_time: String(Date.now()),
     },
   };
+}
+
+function inlinePost(messageId: string, mentionId: string): any {
+  const event = newTopicEvent(messageId, { mentionBot: false });
+  event.message.message_type = 'post';
+  event.message.content = JSON.stringify({ zh_cn: { title: '', content: [[
+    { tag: 'at', user_id: mentionId, user_name: '成员' }, { tag: 'text', text: ' 看一下这条告警' },
+  ]] } });
+  return event;
 }
 
 function newTopicCtx(messageId: string, extra: Record<string, unknown> = {}): any {
@@ -220,11 +230,11 @@ async function startFirstTurn(data: any, ctx: any): Promise<{ ds: DaemonSession;
 
 /** Open a new topic on a bot without a default directory: the opening is
  *  staged behind the repo picker card and nothing is forked yet. */
-async function stageBehindRepoPicker(messageId: string): Promise<DaemonSession> {
+async function stageBehindRepoPicker(messageId: string, data = newTopicEvent(messageId, { mentionBot: true })): Promise<DaemonSession> {
   mocks.scanMultipleProjects.mockReturnValue([
     { name: 'demo', path: '/tmp', type: 'repo', branch: 'main' },
   ] as any);
-  await handleNewTopic(newTopicEvent(messageId, { mentionBot: true }), newTopicCtx(messageId));
+  await handleNewTopic(data, newTopicCtx(messageId));
   const ds = activeSessions.get(sessionKey(messageId, APP))!;
   expect(ds.pendingRepo).toBe(true);
   expect(ds.repoCardMessageId).toBeTruthy();
@@ -266,6 +276,82 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     });
     bot.resolvedAllowedUsers = [OWNER];
     bot.botOpenId = BOT_OPEN_ID;
+  });
+
+  it.each([BOT_OPEN_ID, 'ou_other'])('uses the actual inline @ in the opening post (%s)', async mentionId => {
+    const id = 'om_inline_open';
+    const { ds, turnId } = await startFirstTurn(inlinePost(id, mentionId), newTopicCtx(id, { replyAnchorMessageId: 'om_intro' }));
+    silentTerminal(ds, turnId);
+    await vi.waitFor(() => expect(ds.silentIdleTurnId).toBe(turnId));
+    expect(receiptTurnIds()).toEqual(mentionId === BOT_OPEN_ID ? [turnId] : []);
+  });
+
+  it.each(['card', 'command', 'legacy', 'quote'] as const)('restores only the original inline mention from the picker journal (%s)', async mode => {
+    const id = 'om_inline_picker';
+    const event = inlinePost(id, mode === 'quote' ? 'ou_other' : BOT_OPEN_ID);
+    if (mode === 'quote') {
+      const body = JSON.parse(event.message.content);
+      body.quote = { content: [[{ tag: 'at', user_id: BOT_OPEN_ID }]] };
+      event.message.content = JSON.stringify(body);
+    }
+    const ds = await stageBehindRepoPicker(id, event);
+    const setup = structuredClone(ds.session.pendingRepoSetup!);
+    expect(setup.mentions ?? []).toEqual([]);
+    if (mode === 'legacy') delete setup.inlineMention;
+    ds.session.pendingRepoSetup = setup;
+    ds.pendingInlineMention = undefined;
+    expect(restorePendingRepoRuntime(ds)).toBe(true);
+    if (mode === 'command') {
+      const cmd = newTopicEvent('om_unblock', { mentionBot: false });
+      cmd.message.root_id = id;
+      cmd.message.content = JSON.stringify({ text: '/repo 1' });
+      await handleThreadReply(cmd, newTopicCtx('om_unblock', { anchor: id }));
+    } else {
+      await commitRepoSelection({ ds, rootId: id, cardMessageId: ds.repoCardMessageId,
+        larkAppId: APP, activeSessions, sessionReply: vi.fn(async () => 'om_confirm') }, '/tmp', 'demo');
+    }
+    const { turnId } = wireFirstFork();
+    silentTerminal(ds, turnId);
+    await vi.waitFor(() => expect(ds.silentIdleTurnId).toBe(turnId));
+    expect(receiptTurnIds()).toEqual(mode === 'legacy' || mode === 'quote' ? [] : [turnId]);
+  });
+
+  it('does not arm a receipt when a follower cannot enter the picker queue', async () => {
+    const root = 'om_picker_unauthorized';
+    const ds = await stageBehindRepoPicker(root);
+    const reply = inlinePost('om_unauthorized_follower', BOT_OPEN_ID);
+    reply.sender.sender_id.open_id = 'ou_not_allowed';
+    reply.message.root_id = root;
+    await handleThreadReply(reply, newTopicCtx(reply.message.message_id, { anchor: root, senderOpenId: 'ou_not_allowed' }));
+    expect(ds.session.queuedActivationTail?.some(entry => entry.turnId === reply.message.message_id)).not.toBe(true);
+    expect(ds.turnExplicitMentions?.has(reply.message.message_id)).not.toBe(true);
+    expect(receiptTurnIds()).toEqual([]);
+  });
+
+  it('owes a receipt only for the mentioned follower behind the workspace picker', async () => {
+    const root = 'om_picker_with_followers';
+    const ds = await stageBehindRepoPicker(root);
+    const followers = [['om_mention_follower', BOT_OPEN_ID], ['om_plain_follower', 'ou_other']] as const;
+    for (const [id, target] of followers) {
+      const reply = inlinePost(id, target);
+      reply.message.root_id = root;
+      await handleThreadReply(reply, newTopicCtx(id, { anchor: root }));
+    }
+    expect(ds.session.queuedActivationTail?.map(turn => turn.turnId)).toEqual(followers.map(([id]) => id));
+    await commitRepoSelection({ ds, rootId: root, cardMessageId: ds.repoCardMessageId,
+      larkAppId: APP, activeSessions, sessionReply: vi.fn(async () => 'om_confirm') }, '/tmp', 'demo');
+    wireFirstFork();
+    // Rebuild from the durable FIFO. Mere admission should not arm a receipt.
+    expect(ds.turnExplicitMentions?.has('om_mention_follower')).not.toBe(true);
+    // A re-dispatch for a formerly mentioned delivery must honor its own record.
+    ds.turnExplicitMentions!.add('om_plain_follower');
+    for (const [id] of followers) {
+      ds.session.queuedActivationPending = false;
+      expect(promoteQueuedActivationTail(ds, { send: false })).toBe(true);
+      expect(ds.session.queuedActivationTurnId).toBe(id);
+      silentTerminal(ds, id);
+    }
+    await vi.waitFor(() => expect(receiptTurnIds()).toEqual(['om_mention_follower']));
   });
 
   it('posts exactly one receipt when the opening message explicitly @-mentions the bot', async () => {

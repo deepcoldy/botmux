@@ -120,6 +120,8 @@ export interface AsyncStateInputs {
   requestedTriggerId?: string;
 }
 
+export const HOST_MEMORY_ADMISSION_REJECTED = 'host_memory_admission_rejected';
+
 export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse {
   const { sessionId, chatId } = inp;
 
@@ -210,6 +212,7 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
         }
       : undefined;
   if (explicitFailure) {
+    const admissionRejected = explicitFailure.terminalErrorCode === HOST_MEMORY_ADMISSION_REJECTED;
     return {
       ok: true,
       state: 'failed',
@@ -219,11 +222,12 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
       terminalErrorCode: explicitFailure.terminalErrorCode,
       ...(explicitFailure.terminalErrorDetail ? { terminalErrorDetail: explicitFailure.terminalErrorDetail } : {}),
       ...(explicitFailure.terminalScreenTail ? { terminalScreenTail: explicitFailure.terminalScreenTail } : {}),
-      error: `worker reported terminal failure: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
+      error: admissionRejected ? 'The worker could not start because of host memory pressure'
+        : `worker reported terminal failure: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
       finishedAt: explicitFailure.failedAt
         ? new Date(explicitFailure.failedAt).toISOString()
         : undefined,
-      message: 'async trigger failed (worker terminal)',
+      message: admissionRejected ? 'async trigger rejected before worker startup' : 'async trigger failed (worker terminal)',
     };
   }
 

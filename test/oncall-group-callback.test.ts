@@ -3,21 +3,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
+const mocks = {
   identityRequest: vi.fn(),
-  config: { session: { dataDir: '' } },
   bot: { config: { brand: 'feishu', oncallGroup: { enabled: true, chatIds: ['oc_source'] } } },
   invite: vi.fn(), reply: vi.fn(), sender: vi.fn(), detail: vi.fn(), update: vi.fn(),
-}));
+};
 vi.mock('../src/im/lark/md-card.js', () => ({ omitReplyCardImages: (card: string) => card }));
-vi.mock('../src/config.js', () => ({ config: mocks.config }));
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => mocks.bot }));
-vi.mock('../src/im/lark/client.js', () => ({ getChatInviteLink: mocks.invite, getMessageDetail: mocks.detail, replyMessage: mocks.reply, updateMessage: mocks.update }));
-vi.mock('../src/im/lark/identity-cache.js', () => ({ resolveSender: mocks.sender }));
+vi.mock('../src/im/lark/client.js', () => ({
+  getChatInviteLink: (...a: any[]) => mocks.invite(...a),
+  getMessageDetail: (...a: any[]) => mocks.detail(...a),
+  replyMessage: (...a: any[]) => mocks.reply(...a),
+  updateMessage: (...a: any[]) => mocks.update(...a),
+}));
+vi.mock('../src/im/lark/identity-cache.js', () => ({ resolveSender: (...a: any[]) => mocks.sender(...a) }));
 
 import { attachOncallGroupButton, handleOncallGroupAction, reconcileOncallReplyCard, recordOncallGroupDelivery } from '../src/im/lark/oncall-group.js';
 import { OncallGroupStore, type OncallGroupSource } from '../src/services/oncall-group-store.js';
-vi.mock('@larksuiteoapi/node-sdk', () => ({ DefaultCache: class {}, Client: class { request = mocks.identityRequest; } }));
+vi.mock('@larksuiteoapi/node-sdk', () => ({
+  DefaultCache: class {},
+  Client: class { request = (...a: any[]) => mocks.identityRequest(...a); },
+}));
 
 let dir: string;
 let source: OncallGroupSource;
@@ -27,7 +33,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.invite.mockResolvedValue('https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=invite-oc_created');
   dir = mkdtempSync(join(tmpdir(), 'oncall-callback-'));
-  mocks.config.session.dataDir = dir;
+  vi.stubEnv('SESSION_DATA_DIR', dir);
   mocks.bot.config.oncallGroup = { enabled: true, chatIds: ['oc_source'] };
   mocks.detail.mockResolvedValue({ body: { content: 'original question' } });
   mocks.sender.mockResolvedValue({ email: 'clicker@example.test' });
@@ -77,12 +83,12 @@ describe('Oncall card callback', () => {
       expect((await handleOncallGroupAction(data, 'app')).toast.type).toBe('error');
     }
     mocks.bot.config.oncallGroup.enabled = false;
-    expect((await handleOncallGroupAction(event(), 'app')).toast.type).toBe('error');
+    expect((await handleOncallGroupAction(event(), 'app')).toast.type).toBe('info');
     expect(fetcher).not.toHaveBeenCalled();
   });
   it('does not bypass the classified form when an administrator changes the policy during identity resolution', async () => {
     mocks.sender.mockImplementationOnce(async () => {
-      (mocks.bot.config as any).oncallGroup = { enabled: true, chatIds: ['oc_source'], flowMode: 'classify', formDisplay: 'private_card' };
+      (mocks.bot.config as any).oncallGroup = { enabled: true, chatIds: ['oc_source'], flowMode: 'classify', formDisplay: 'thread_card' };
       return { email: 'clicker@example.test' };
     });
     await handleOncallGroupAction(event(), 'app');

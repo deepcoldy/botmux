@@ -7,6 +7,7 @@ import {
   UnsafeHostAuthorityFileError,
   writeSecureHostFileSync,
 } from './secure-host-file.js';
+import { clearPlatformClientDefaults, clearPlatformClientDefaultsForRebind } from './client-defaults.js';
 
 export interface PlatformBinding {
   /** 平台对外地址 */
@@ -56,6 +57,16 @@ export function readPlatformBinding(): PlatformBinding | null {
 }
 
 export function writePlatformBinding(b: PlatformBinding): void {
+  const previous = readPlatformBinding();
+  const identityChanged = !previous
+    || previous.platformUrl !== b.platformUrl
+    || previous.machineId !== b.machineId;
+  if (identityChanged) {
+    // 先清旧平台的默认基址缓存（清理失败会抛错中止），再提交新绑定：
+    // 消除「新绑定 B 已落盘、旧平台 A 缓存未清」的两步写入中断窗口。
+    // 缓存内另带 owning identity 校验（见 lark-runtime-hosts）作为兜底。
+    clearPlatformClientDefaultsForRebind();
+  }
   writeSecureHostFileSync(PLATFORM_BINDING_PATH, `${JSON.stringify(b, null, 2)}\n`);
 }
 
@@ -70,6 +81,9 @@ export function clearPlatformBinding(): void {
   } catch {
     /* ignore */
   }
+  // Platform defaults are valid only during a binding. Clearing them here covers
+  // both a remote `unbound` frame and local unbind flows without touching config.json.
+  clearPlatformClientDefaults();
 }
 
 /**

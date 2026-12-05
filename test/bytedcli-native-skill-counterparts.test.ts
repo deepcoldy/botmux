@@ -16,9 +16,9 @@ const policy = (rules: Record<string, string>) => parseBytedcliOperationPolicy({
   schema: 'botmux.bytedcli-operation-policy.v2', cliVersion: '0.199.0', catalogVersion: '2026-11-27.2', rules,
 });
 describe('native counterparts of managed Skill APIs', () => {
-  it.each(cases)('%s preserves its actual effect, isolated execution and exact configured identity', (id, effect, argv) => {
+  it.each(cases)('%s preserves its actual effect and exact configured identity', (id, effect, argv) => {
     const op = parse(['--json', ...argv]);
-    expect(op).toMatchObject({ id, effect, execution: 'isolated-native' });
+    expect(op).toMatchObject({ id, effect, execution: id === 'duty.plan.get' ? 'host-api' : 'isolated-native' });
     expect(parse(op.argv)).toEqual(op);
     const bot = policy({ [id]: 'machine' });
     expect(resolveBytedcliOperationRule(op.id, undefined, bot)).toMatchObject({ identity: 'machine', enabled: true });
