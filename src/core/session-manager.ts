@@ -2133,7 +2133,7 @@ export function buildNewTopicCliInput(
  * Mirrors buildNewTopicPrompt structure but for subsequent messages.
  * Session ID is omitted for adopt mode and CLIs with injectsSessionContext.
  */
-type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'credentials' | 'summaryMemory' | 'formatting' | 'reminder' | 'whiteboard' | 'groupHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
+type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'credentials' | 'summaryMemory' | 'formatting' | 'reminder' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
 
 /**
  * 按既有顺序构造 follow-up 的各个块。inline 模式直接 join；hook 模式
@@ -2210,6 +2210,13 @@ function followUpFormattingBlock(
     return `<botmux_formatting>${feishuReplyPresentationGuidance(opts?.locale)}</botmux_formatting>`;
   }
   return '';
+}
+
+function followUpSessionHistoryHint(sessionId: string, opts: FollowUpOpts | undefined, noTransport: boolean): string {
+  if (noTransport || opts?.isAdoptMode || opts?.cliId === 'mira'
+    || zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)
+    || !sessionStore.getSession(sessionId)?.dutyPrivateTranscript) return '';
+  return t('ai.followup.session_history', undefined, opts?.locale);
 }
 
 function buildFollowUpBlocks(
@@ -2310,6 +2317,8 @@ function buildFollowUpBlocks(
   }
   if (whiteboardBlock) blocks.push({ key: 'whiteboard', text: whiteboardBlock });
 
+  const sessionHistoryHint = followUpSessionHistoryHint(sessionId, opts, noTransport);
+  if (sessionHistoryHint) blocks.push({ key: 'sessionHistory', text: sessionHistoryHint });
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
   if (opts?.relatedTopics) blocks.push({ key: 'relatedTopics', text: opts.relatedTopics });
   // In transcript mode the daemon automatically routes the final reply back to
@@ -2857,7 +2866,7 @@ function buildFollowUpCliInputUnmarked(
     const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
     // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
     // 输入框与 transcript 仍只有用户正文。
-    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['formatting', 'reminder', 'whiteboard', 'sender', 'mentions', 'messageLocation', 'relatedTopics']);
+    const ENVELOPE_KEYS = new Set<FollowUpBlockKey>(['formatting', 'reminder', 'whiteboard', 'sender', 'mentions', 'messageLocation', 'sessionHistory', 'relatedTopics']);
     const ptyText = blocks
       .filter((b) => !ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
@@ -2892,13 +2901,14 @@ function buildFollowUpCliInputUnmarked(
     );
   }
   const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, { followUp: true });
+  const noTransport = sessionIsNoTransport(opts.larkAppId, opts.chatId);
   const formattingBlock = followUpFormattingBlock(opts, {
-    noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
+    noTransport,
     injectsSessionContext: true,
   });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts.whiteboardId,
-    noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
+    noTransport,
     // 续轮：按本会话冻结沙箱判（与 buildFollowUpBlocks 同一口径）。
     replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId)),
     locale: opts.locale,
@@ -2909,6 +2919,7 @@ function buildFollowUpCliInputUnmarked(
   const substituteTargetBlock = renderSubstituteTarget(opts.substituteTrigger);
   const attachmentBlock = formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId);
   const mentionBlock = renderMentionBlock(opts.mentions);
+  const sessionHistoryHint = followUpSessionHistoryHint(sessionId, opts, noTransport);
   return finalizeCliTurnInput({
     content: legacyContent,
     ...(opts?.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
@@ -2922,7 +2933,7 @@ function buildFollowUpCliInputUnmarked(
       substituteTargetBlock,
       attachmentBlock,
       mentionBlock,
-      applicationContextBlock: opts.codexAppApplicationContext,
+      applicationContextBlock: [opts.codexAppApplicationContext, sessionHistoryHint].filter(Boolean).join('\n\n'),
       messageContextBlock: opts.codexAppMessageContext,
       groupHistoryBlock: opts.sharedGroupContext,
       relatedTopicsBlock: opts.promptInjection === 'none' ? undefined : opts.relatedTopics,

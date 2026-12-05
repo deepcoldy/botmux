@@ -59,7 +59,8 @@ import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './f
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
-import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
+  readHistoryMessages, selectSessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
@@ -80,6 +81,7 @@ import {
   findAuthenticatedAncestorSessionContext,
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
+  SessionMarkerAuthenticationError,
 } from './core/session-marker.js';
 import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
@@ -11623,6 +11625,20 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   process.exit(1);
 }
 
+async function readCurrentDashboardHistory(session: SessionData) {
+  if (!session.dutyPrivateTranscript) return [];
+  const dataDir = resolveDataDir();
+  let origin: ReturnType<typeof findAuthenticatedAncestorSessionContext>;
+  try { origin = findAuthenticatedAncestorSessionContext(dataDir); }
+  catch (err) {
+    if (err instanceof SessionMarkerAuthenticationError) return [];
+    throw err;
+  }
+  if (origin?.sessionId !== session.sessionId) return [];
+  const { readGuidanceTurns } = await import('./services/private-guidance.js');
+  return dashboardHistoryMessages(readGuidanceTurns(dataDir, session));
+}
+
 async function cmdHistory(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) { console.log(HISTORY_READ_USAGE); return; }
   // Reject unrecognized flags BEFORE anything else. Every flag below is pulled
@@ -11724,7 +11740,9 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const { messages, retrieval } = await readHistoryMessages(appId, raw, readOptions, withCardJson, {
+      const dashboard = scopeArg === 'session' ? await readCurrentDashboardHistory(s) : [];
+      const window = dashboard.length ? selectSessionHistoryWindow(raw, dashboard, limit) : undefined;
+      const { messages, retrieval } = await readHistoryMessages(appId, window?.feishu ?? raw, readOptions, withCardJson, {
         expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       });
       // Range guidance, emitted at the moment the model is actually reading
@@ -11740,12 +11758,12 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // cannot act on. Describe the symptom instead: the topic starts mid-discussion
       // and its own history looks too short to explain the task.
       const rangeHint = isChatScope
-        ? '范围：本次返回当前群整群最近 N 条（不限于 session 创建之后）。需要更早的消息就把 `--limit` 调大。当前是 chat-scope 会话，没有话题边界，`--scope thread` / `--scope ambient` 在此不适用。'
+        ? '飞书范围：当前群整群的近期消息（不限于 session 创建之后）。需要更早的消息就把 `--limit` 调大。当前是 chat-scope 会话，没有话题边界，`--scope thread` / `--scope ambient` 在此不适用。'
         : effectiveScope === 'thread'
-          ? '范围：本次只返回当前话题内的消息。如果话题内的内容不足以说明任务背景（例如任务像是延续话题之外的讨论、出现没有出处的指代或结论），说明上下文在话题外的群聊里：用 `botmux history --scope ambient --limit 20` 读取本话题之外、话题根之前的群聊消息（自动排除本话题）。注意隐私边界：ambient 会读到话题外的群聊内容，仅在确实需要群聊背景时使用，并优先用较小的 limit。'
+          ? '飞书范围：只返回当前话题内的消息。如果话题内的内容不足以说明任务背景，结合当前 Agent 会话已有的上下文以及可用的后台记录。如果还需要话题之外的群聊背景，用 `botmux history --scope ambient --limit 20` 读取话题根之前的群聊消息（自动排除本话题）。注意隐私边界：ambient 会读到话题外的群聊内容，仅在确实需要时使用，并优先用较小的 limit。'
           : effectiveScope === 'ambient'
-            ? '范围：本次返回的是话题之外的群聊消息（话题根之前，已排除本话题）。要回到本话题内的消息用 `botmux history`（默认即本话题）。'
-            : '范围：本次按 `--scope chat` 返回整群最近 N 条（含本话题内的消息）。只要本话题内的用 `botmux history`（默认即本话题）。';
+            ? '范围：本次返回的是话题之外的群聊消息（话题根之前，已排除本话题）。只查本话题的飞书消息用 `botmux history --scope thread`。'
+            : '范围：本次按 `--scope chat` 返回整群最近 N 条（含本话题内的消息）。只查本话题的飞书消息用 `botmux history --scope thread`。';
       const historyResult = {
         sessionId: sid,
         chatId: s.chatId,
@@ -11762,7 +11780,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
         messages,
         total: messages.length,
         incomplete: retrieval.detailFailures.length > 0,
-        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: window?.countLimitReached ?? raw.length >= limit },
         rangeHint,
         // Discoverability: agents reading history often need the actual image
         // bytes (alert charts) or the raw card JSON — both live one command away.
@@ -11779,7 +11797,18 @@ async function cmdHistory(rest: string[]): Promise<void> {
         sourceId: `${effectiveScope}:${messages.length}`,
         value: historyResult,
       });
-      console.log(JSON.stringify(decorated, null, 2));
+      // Keep private text and links out of the public message LinkRef registration path.
+      if (window) {
+        const combined = [
+          ...decorated.messages.map(message => ({ ...message, source: 'feishu' as const })),
+          ...filterDashboardHistory(window.dashboard, readOptions),
+        ].sort((a, b) => (Number(a.createTime) || 0) - (Number(b.createTime) || 0));
+        console.log(JSON.stringify({ ...decorated, messages: combined, total: combined.length,
+          contextHint: '飞书和后台记录按同一会话的时间顺序返回。dashboard 记录是内部工作依据。引用或转发后台内容须走现有的后台发布或授权代发流程。retrieval 中的消息计数与详情状态仅描述飞书记录。',
+        }, null, 2));
+      } else {
+        console.log(JSON.stringify(decorated, null, 2));
+      }
     });
     await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: s.chatId, work: read });
   } catch (err: any) {
