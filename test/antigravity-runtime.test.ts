@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
@@ -101,7 +101,13 @@ describe('Antigravity native runtime model', () => {
   it('retries a transient failed read without requiring another file change', async () => {
     const db = database('native-a', 'model-first'); const opened = vi.spyOn(sqliteCompat, 'openDatabaseSyncNow'); const onRuntime = vi.fn();
     startAntigravityCot('native-a', () => {}, { brainDir, onRuntime, pollIntervalMs: 10 });
-    insert(db, 2, 'model-next'); opened.mockReturnValueOnce(null);
+    // Fake timers do not advance the real filesystem signature.
+    const databasePath = join(conversationsDir, 'native-a.db');
+    const mtimeAnchor = statSync(databasePath).mtimeMs;
+    insert(db, 2, 'model-next');
+    const atimeAfterInsert = statSync(databasePath).atimeMs;
+    utimesSync(databasePath, atimeAfterInsert / 1_000, (mtimeAnchor + 1_000) / 1_000);
+    opened.mockReturnValueOnce(null);
     await vi.advanceTimersByTimeAsync(10); expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
     await vi.advanceTimersByTimeAsync(10); expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
   });

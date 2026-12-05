@@ -21,6 +21,8 @@ import { existsSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { normalizeImageAttachment, imageSequenceHint } from './attachment-image-format.js';
 import { randomUUID } from 'node:crypto';
+import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
+import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
 import { basename, dirname, join } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
@@ -39,6 +41,7 @@ import {
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
+import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveCommandReal, resolveEffectiveCliId } from '../adapters/cli/registry.js';
@@ -3441,8 +3444,12 @@ export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
   return backendType !== 'pty';
 }
 
-const RECOVERY_FORK_BATCH_SIZE = config.daemon.recoveryForkBatchSize ?? 5;
-const RECOVERY_FORK_DELAY_MS = config.daemon.recoveryForkDelayMs ?? 250;
+// Optional chaining: some unit tests mock ../config.js with a minimal config
+// (e.g. test/assistant-spawn.test.ts only provides session.dataDir), and this
+// module-level constant is evaluated at import time. Production config always
+// provides the daemon section; the ?? defaults below are the real fallback.
+const RECOVERY_FORK_BATCH_SIZE = config.daemon?.recoveryForkBatchSize ?? 5;
+const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
 
 /**
  * Re-fork the given restored sessions to re-attach their surviving panes, but
@@ -3498,6 +3505,9 @@ export async function restoreActiveSessions(
   } catch {
     logger.warn('Failed to reconcile closed structured session turns');
   }
+  // Capacity crash recovery classifies every persisted session by its dispatch
+  // prefix and settles/seals ambiguous launches before workers are restored.
+  reconcileExecutionCapacityBeforeRestore(sessions);
   const restorePriority = (session: Session): number => {
     if (session.headless) return 2;
     if (session.adoptedFrom || session.cliId || session.cliLaunchSnapshot || session.lastCliInput || session.backendType) return 2;
@@ -4137,8 +4147,9 @@ export async function restoreActiveSessions(
     // Queued（待办池）会话：CLI 从没起过，restore 必须保持 parked（hasHistory:false +
     // queued），绝不能走下面 hasHistory:true 的通用分支——否则下一条消息会 --resume 一个
     // 不存在的 CLI 会话。pendingPrompt 从持久化的 queuedPrompt 恢复，供激活时发首轮。
-    if (session.queued) {
-      if (hasUnsettledCodexAppDispatch(session.codexAppDispatchLedger)) {
+    if (session.queued || session.executionCapacity?.phase === 'waiting_for_capacity'
+      || session.executionCapacity?.phase === 'reconciliation_required') {
+      if (session.queued && hasUnsettledCodexAppDispatch(session.codexAppDispatchLedger)) {
         throw new Error(`queued session ${session.sessionId} carries an unsettled Codex App dispatch`);
       }
       const larkAppId = session.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '';
@@ -4155,7 +4166,8 @@ export async function restoreActiveSessions(
         spawnedAt: sessionCreatedAtMs(session),
         cliVersion: getCurrentCliVersion(),
         lastMessageAt: sessionLastMessageAtMs(session),
-        hasHistory: false,
+        hasHistory: session.queued ? false : session.cliLaunchSnapshot?.state !== 'pending'
+          && (session.cliLaunchSnapshot?.state === 'resolved' || !!session.lastCliInput || !!session.cliSessionId),
         workingDir: session.workingDir,
         ownerOpenId: session.ownerOpenId,
         pendingPrompt: session.queuedPrompt,
@@ -4190,7 +4202,7 @@ export async function restoreActiveSessions(
       // 重启后把待办池卡片重新广播给 dashboard，否则会从看板消失（#277 同款修复，
       // 我这条 queued 分支提前 continue 绕过了下面的 announceSessionRow，要自己补）。
       announceSessionRow(ds);
-      if (restoredPendingRepo) {
+      if (restoredPendingRepo && !session.executionCapacity) {
         try {
           await resumeRestoredPendingRepoSetup(ds, activeSessions, options.prepareTurn);
         } catch (err) {
@@ -4801,6 +4813,7 @@ export async function restoreActiveSessions(
   const hasPersistentBackend = [...activeSessions.values()].some(ds => !!getSessionPersistentBackendType(ds));
   logger.info(`Restored ${active.length} session(s)${hasPersistentBackend ? '' : ', waiting for messages to resume'}`);
   const startupNotices = [...principalLaneStartupNotices, ...xpiQuarantineNotices];
+  resumeExecutionCapacityQueue();
   return startupNotices.length > 0 ? startupNotices : undefined;
 }
 
@@ -5833,6 +5846,9 @@ export async function executeScheduledTask(
   const scheduledTurnId = runtime?.turnId ?? `schedule:${task.id}:${randomUUID()}`;
   // 成员/路由查询之后、任何可见通知之前的轻量暂停/撤销 fence；完整身份检查仍在实际投递前执行。
   await runtime?.assertExecutionCurrent?.(task, scheduledTurnId);
+  // 接收端服务出生事件：每个 fire 用稳定 turn id 记录 scheduler 服务身份，
+  // 供容量出生授权与 creatorBirth 归因；runtime 提供确定性 turnId 时跨重试保持同一身份。
+  recordReceiverServiceBirthEvent({ receiverBot: larkAppId, chatId: task.chatId, eventId: scheduledTurnId, serviceId: 'botmux:scheduler' });
 
   // Prefer the explicit three-state position, with scope/deliver fallbacks for
   // schedules persisted by older versions.
@@ -6480,7 +6496,7 @@ export async function executeScheduledTask(
     if (assistantSpawn.kind === 'unclaimed') {
       throw new Error(`assistant mode: chat ${task.chatId} has no assistant owner; scheduled run refused`);
     }
-    const session = sessionStore.createSession(task.chatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule' });
+    const session = sessionStore.createSession(task.chatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
     session.larkAppId = larkAppId;
@@ -6957,7 +6973,9 @@ export async function deliverOwnerBatchTurn(
     const runtimeScope: 'thread' | 'chat' = anchor === chatId ? 'chat' : 'thread';
     // 确定要新建会话了（chat/shared/p2p 路径的横幅拖到这里才发）。
     const sharedTopicRootId = sharedRootFor(await postBanner());
-    const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, chatType, undefined, { source: 'ordinary-feishu' });
+    const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, chatType, undefined, {
+      source: 'ordinary-feishu', creatorFacts: creatorFactsFromTrustedCaller(larkAppId, trustedCaller, turnId),
+    });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
@@ -7540,13 +7558,15 @@ export async function spawnDashboardSession(
     }
 
     const resolvedTitle = args.title || deriveSessionTitleFromContent(content);
-    const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group');
+    const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group', undefined, { freezeCreator: true });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = 'chat';
     session.ownerOpenId = args.ownerOpenId === null
       ? undefined
       : (args.ownerOpenId ?? getOwnerOpenId(larkAppId));
+    // creatorOpenId 是遗留的展示/配额字段；容量归属由独立认证的 creatorBirth 负责，
+    // 分配到的 owner 永远不作为出生证明。
     session.creatorOpenId = args.creatorOpenId ?? session.ownerOpenId;
     if (session.ownerOpenId && args.ownerUnionId) session.ownerUnionId = args.ownerUnionId;
     session.lastMessageAt = new Date(now).toISOString();
@@ -7709,7 +7729,7 @@ export async function createHeadlessSession(
   const key = sessionKey(chatId, larkAppId);
   const registered = await withActiveSessionKeyLock(activeSessions, key, () => {
     if (activeSessions.has(key)) return undefined;
-    const session = sessionStore.createSession(chatId, chatId, title, 'group');
+    const session = sessionStore.createSession(chatId, chatId, title, 'group', undefined, { freezeCreator: true });
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     session.larkAppId = larkAppId;

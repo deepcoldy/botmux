@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
 } from 'node:fs';
+import { freezeOwnedRunBirthReference } from './botmux-run-birth.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 
@@ -468,6 +469,7 @@ export interface CommitSavedWorkflowRunInPlaceInput {
   metadata: SavedWorkflowMetadata;
   revision: LoadedSavedWorkflowRevision;
   rawParams: Record<string, RawParamInput>;
+  creatorBirthRef?: import('./runtime-host-contract.js').ExecutionCreatorBirthReference;
   chatBinding: RunChatBinding;
   initiator: V3RunInitiator;
   /** The dag.json / spec.json digests pinned when the run was prepared. */
@@ -637,6 +639,8 @@ export function commitSavedWorkflowRunInPlace(input: CommitSavedWorkflowRunInPla
     createdAt: now.toISOString(),
     authorizedAt: now.toISOString(),
     chatBinding: input.chatBinding,
+    ...(input.creatorBirthRef ?? freezeOwnedRunBirthReference(runId, input.chatBinding)
+      ? { creatorBirthRef: input.creatorBirthRef ?? freezeOwnedRunBirthReference(runId, input.chatBinding) } : {}),
     nodeExecutor: 'bot',
     ...(input.nodeProjectDir !== undefined ? { nodeProjectDir: input.nodeProjectDir } : {}),
     initiator: input.initiator,
@@ -653,6 +657,7 @@ export function commitSavedWorkflowRunInPlace(input: CommitSavedWorkflowRunInPla
 }
 
 export interface SavedWorkflowMaterializeContext {
+  creatorBirthRef?: import('./runtime-host-contract.js').ExecutionCreatorBirthReference;
   chatBinding?: RunChatBinding;
   initiatorOpenId?: string;
 }
@@ -686,7 +691,7 @@ export interface MaterializedSavedWorkflowRun {
   envelope: V3SavedDefinitionRunEnvelope;
 }
 
-function resolveContext(
+export function resolveContext(
   refs: readonly SavedWorkflowBuiltinContextRef[],
   context: SavedWorkflowMaterializeContext | undefined,
 ): Partial<Record<SavedWorkflowBuiltinContextRef, string>> {
@@ -828,6 +833,8 @@ export function materializeSavedWorkflowRun(
         createdAt: now.toISOString(),
         authorizedAt: now.toISOString(),
         ...(input.context?.chatBinding ? { chatBinding: input.context.chatBinding } : {}),
+        ...(input.context?.creatorBirthRef ?? freezeOwnedRunBirthReference(runId, input.context?.chatBinding)
+          ? { creatorBirthRef: input.context?.creatorBirthRef ?? freezeOwnedRunBirthReference(runId, input.context?.chatBinding) } : {}),
         ...(input.nodeExecutor ? { nodeExecutor: input.nodeExecutor } : {}),
         ...(input.nodeExecutor && input.handoffIdentity ? { handoffIdentity: input.handoffIdentity } : {}),
         // The run's initiator (design 2026-11-03 workflow-dashboard-orchestration

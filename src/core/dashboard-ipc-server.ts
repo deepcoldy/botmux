@@ -2707,6 +2707,13 @@ ipcRoute('POST', '/api/asks/answer', async (req, res) => {
   return jsonRes(res, 200, { ok: true, outcome });
 });
 
+ipcRoute('GET', '/api/execution-capacity', async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const { queryExecutionCapacity } = await import('../services/execution-capacity.js');
+  try { return jsonRes(res, 200, { receiverBot: cachedLarkAppId, subjects: queryExecutionCapacity(cachedLarkAppId) }); }
+  catch { return jsonRes(res, 503, { ok: false, error: 'capacity_store_unavailable' }); }
+});
+
 ipcRoute('GET', '/api/sessions', async (_req, res) => {
   // Runtime active first, then persisted active rows that restore deliberately
   // left detached, then closed history. Persisted-active must never be projected
@@ -3589,6 +3596,19 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
   const ds = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (body.executionCapacityRecovery !== undefined) {
+    if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, {ok:false, error:'host_control_required'});
+    const recovery = body.executionCapacityRecovery as {token?: unknown} | null;
+    if (!recovery || typeof recovery !== 'object' || typeof recovery.token !== 'string' || !recovery.token.trim()) {
+      return jsonRes(res, 400, {ok:false, error:'capacity_token_required'});
+    }
+    if (coordinationModeIsPrimary()) return jsonRes(res, 409, {ok:false, error:'capacity_recovery_primary_unsupported'});
+    const token = recovery.token;
+    const appId = ds?.larkAppId ?? sessionStore.getOwnedSession(params.sessionId)?.larkAppId ?? cachedLarkAppId;
+    const stop = () => closeSession(params.sessionId, {executionCapacityRecovery:{token}, userClosed:true});
+    const result = appId ? await withBotTurnMutation(appId, stop) : await stop();
+    return jsonRes(res, result.ok ? 200 : 409, result);
+  }
   if (coordinationModeIsPrimary()) {
     // 副本本地 close 可能已经返回成功，但 PostgreSQL primary 行仍是 active。
     // 只有通过鉴权的宿主/Dashboard 请求可以进入持久 lifecycle lane；
@@ -12350,6 +12370,18 @@ ipcRoute('POST', '/api/message-listeners/:chatId/preview', requireBoundBot(async
   }
 }, NOT_BOUND_BODY.okFalse));
 
+/** Receiver preview action options; history sender metadata is not this action's creator proof. */
+export function messageListenerRunPreviewTriggerOptions(triggerId: string, _receiverBot: string, match: {
+  messageId: string; senderOpenId?: string; senderType?: 'user' | 'bot'; replyMode?: string; autoCloseAfterCompletion?: boolean;
+}): NonNullable<Parameters<typeof triggerSessionTurn>[2]> {
+  return {
+    stableTurnId: triggerId,
+    creatorBirthAlarm: 'run_preview_history_is_not_birth_event',
+    ...(match.replyMode === 'none' ? { messageListenerRun: { sourceMessageId: match.messageId, replyMode: 'none' as const } } : {}),
+    messageListenerAutoClose: match.autoCloseAfterCompletion,
+  };
+}
+
 ipcRoute('POST', '/api/message-listeners/:chatId/preflight-preview', requireBoundBot(async (req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
   const parsed = await readMessageListenerPreviewRequest(req);
@@ -12383,7 +12415,6 @@ ipcRoute('POST', '/api/message-listeners/:chatId/preflight-preview', requireBoun
     jsonRes(res, 200, { ok: true, requestedLimit: 1, matches: [], preflight: { decision, elapsedMs: Date.now() - start } });
   }
 }, NOT_BOUND_BODY.okFalse));
-
 ipcRoute('POST', '/api/message-listeners/:chatId/run-preview', requireBoundBot(async (req, res, p) => {
   if (!isValidRoleChatId(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
   const activeSessions = getActiveSessionsRegistry();
@@ -12422,11 +12453,7 @@ ipcRoute('POST', '/api/message-listeners/:chatId/run-preview', requireBoundBot(a
           },
           instruction: renderMessageListenerInstruction(match),
           presentation: { topicMessage: null },
-        }, { larkAppId: cachedLarkAppId, activeSessions }, {
-          stableTurnId: triggerId,
-          ...(match.replyMode === 'none' ? { messageListenerRun: { sourceMessageId: match.messageId, replyMode: 'none' as const } } : {}),
-          messageListenerAutoClose: match.autoCloseAfterCompletion,
-        });
+        }, { larkAppId: cachedLarkAppId, activeSessions }, messageListenerRunPreviewTriggerOptions(triggerId, cachedLarkAppId, match));
         const tracked = result.ok
           ? markMessageListenerRunPreviewTriggered(run.runId, match.messageId, {
               action: result.action,
@@ -13506,6 +13533,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     oncallSelfImprovement: (() => { try { return getBot(cachedLarkAppId).config.oncallSelfImprovement ?? null; } catch { return null; } })(),
     ownerGroupFollow: (() => { try { return getBot(cachedLarkAppId).config.ownerGroupFollow ?? null; } catch { return null; } })(),
     noProgressNotify: (() => { try { return getBot(cachedLarkAppId).config.noProgressNotify ?? null; } catch { return null; } })(),
+    executionConcurrency: (() => { try { return getBot(cachedLarkAppId).config.executionConcurrency ?? null; } catch { return null; } })(),
     promptCache: (() => { try { return getBot(cachedLarkAppId).config.promptCache ?? null; } catch { return null; } })(),
     providerRecovery: (() => { try { return getBot(cachedLarkAppId).config.providerRecovery ?? null; } catch { return null; } })(),
     docSubscribeDefaultMode: cardPrefs.docSubscribeDefaultMode,
@@ -15742,6 +15770,19 @@ botConfigPutRoute<{ providerRecovery?: unknown }>('/api/bot-provider-recovery', 
   respond: value => ({ ok: true, providerRecovery: value ?? null }),
 });
 
+// Per-bot execution admission overrides. null/缺省/空对象 → 删除本 bot 层并继承
+// config.json；共享 normalizer 拒绝非法阈值，写盘后由容量 tick/准入实时读取。
+botConfigPutRoute<{ executionConcurrency?: unknown }>('/api/bot-execution-concurrency', 'executionConcurrency', {
+  notBound: NOT_BOUND_BODY.okFalse,
+  normalize: (body, spec) => {
+    if (body.executionConcurrency === null || body.executionConcurrency === undefined) return fieldOk(null);
+    const parsed = coerceConfigValue(spec, JSON.stringify(body.executionConcurrency));
+    if (!parsed.ok && parsed.reason === 'empty') return fieldOk(null);
+    return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
+  },
+  respond: value => ({ ok: true, executionConcurrency: value ?? null }),
+});
+
 botConfigPutRoute<{ feedback?: unknown }>('/api/bot-feedback', 'feedback', {
   normalize: (body, spec) => optionalTextField(spec, body.feedback),
   respond: value => ({ ok: true, feedback: value }),
@@ -17112,13 +17153,16 @@ export function startIpcServer(opts: {
    * port — riff's task-runner is told a fixed port and must not have the service
    * silently drift to another one. */
   maxProbe?: number;
+  /** Core-only: the execution-capacity receiver IPC adapter, installed by the
+   *  owning daemon. Absent on daemons that do not host the capacity authority. */
+  executionCapacity?: { bootInstanceId: string; baseDir: string; leaseProvider?: import('../workflows/v3/runtime-host-contract.js').AttemptLeaseProvider };
   /** Core-only: this is a core-only service. The tight riff-facing route
-   * allowlist (routeIsCoreOnlyPublic) answers 503 while restoring and is public
-   * (no HMAC) — unless this process holds its native gateway's credential
-   * (core/native-gateway-credential.ts), which requires a signature there too.
-   * Every OTHER route still requires the trusted-host HMAC — this does NOT
-   * disable auth wholesale (codex P1). Also what EXPECTED_CORE_BOOT_HEADER is
-   * matched against. */
+   *  allowlist (routeIsCoreOnlyPublic) answers 503 while restoring and is public
+   *  (no HMAC) — unless this process holds its native gateway's credential
+   *  (core/native-gateway-credential.ts), which requires a signature there too.
+   *  Every OTHER route still requires the trusted-host HMAC — this does NOT
+   *  disable auth wholesale (codex P1). Also what EXPECTED_CORE_BOOT_HEADER is
+   *  matched against. */
   coreOnlyPublicRoutes?: boolean;
 }): Promise<IpcServerHandle> {
   setProjectWorkstreamPool({ findActiveBySessionId });
@@ -17132,6 +17176,16 @@ export function startIpcServer(opts: {
     },
   });
   let boundPort = opts.port;
+  // Installed by the owning daemon before policy-bearing runtime requests.
+  // This handler reuses the full request/response boot capability, not the
+  // legacy outer header or a self-reported provider-close body.
+  const capacityHandler = opts.executionCapacity
+    ? Promise.all([import('../workflows/v3/execution-capacity-ipc.js'), import('../workflows/v3/receiver-run-birth.js')]).then(([{ createExecutionCapacityIpcHandler }, { createReceiverRunBirthAuthorizer }]) => createExecutionCapacityIpcHandler({
+      receiverBot: cachedLarkAppId, ...opts.executionCapacity!, authorizeBirth: createReceiverRunBirthAuthorizer({ receiverBot: cachedLarkAppId, baseDir: opts.executionCapacity!.baseDir, findSession: findActiveBySessionId }), secret: () => {
+        const secret = ipcAuthSecret(); if (!secret) throw new Error('capacity IPC auth unavailable'); return secret;
+      },
+    }))
+    : undefined;
   const bytedcliBroker = opts.bytedcliBroker ?? createProductionBytedcliBroker({
     daemonBootId: getDaemonBootId(), dataDir: config.session.dataDir, findSession: findActiveBySessionId,
     policy: ds => getBot(ds.larkAppId).config.triggerUserAuth,
@@ -17145,6 +17199,11 @@ export function startIpcServer(opts: {
     try {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
       const method = req.method ?? 'GET';
+      if (method === 'POST' && url.pathname.startsWith('/__capacity-ipc/v1/')) {
+        if (!capacityHandler) return jsonRes(res, 503, { ok: false, error: 'capacity receiver adapter not installed' });
+        if (opts.ready) await opts.ready;
+        return (await capacityHandler)(req, res);
+      }
       const coreOnlyRoute = opts.coreOnlyPublicRoutes === true && routeIsCoreOnlyPublic(method, url.pathname);
       // Unsigned on a core-only service, except on a native gateway core that
       // holds its gateway's credential: there they authenticate like any route.

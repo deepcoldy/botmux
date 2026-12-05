@@ -83,6 +83,10 @@ import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listShared
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
 import { acceptedDispatchBotAppIds } from './core/dispatch.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { recordReceiverNativeBirthEvent, recordReceiverServiceBirthEvent, receiverBirthEventForTurn, receiverBirthEventFacts, runBirthDigest, type ReceiverBirthEvent } from './services/run-birth-authorization.js';
+import { receiverNativeRunBirthIssuer } from './workflows/v3/receiver-run-birth.js';
+import { v3ExecutionCapacityEnabled } from './workflows/v3/botmux-execution-capacity.js';
+import { creatorFactsFromTrustedCaller } from './services/creator-birth.js';
 import { readFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, realpathSync } from 'node:fs';
 import { installDaemonRejectionGuard } from './utils/daemon-rejection-guard.js';
 import { getLarkConnectionHealth, type LarkConnectionHealth } from './im/lark/transport/connection-health.js';
@@ -133,6 +137,7 @@ import {
   isWorkflowFeatureEnabled,
   SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN,
 } from './global-config.js';
+import { observeExecutionCapacityStartup } from './core/execution-capacity-startup-observer.js';
 import { buildDashboardUrls, reportDashboardUrls } from './core/dashboard-url.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
 import {
@@ -242,7 +247,7 @@ import { migrateSandboxConfigAtStartup } from './services/sandbox-migration.js';
 import * as sessionStore from './services/session-store.js';
 import { resubmitPendingSessionTagsAfterRestore } from './services/session-tag.js';
 import { coordinationModeIsPrimary, initializeDurableCoordinationRuntime, type DurableCoordinationMode } from './services/durable-coordination-runtime.js';
-import { effortTaskFingerprint } from './services/codex-effort-task-state.js';
+import { effortTaskFingerprint, effortTaskSenderFingerprint, findEffortTaskConfirmation } from './services/codex-effort-task-state.js';
 import { closeLinkRefRuntime, initializeLinkRefRuntime } from './services/link-ref-runtime.js';
 import { startDurableInboxShadowConsumer } from './services/durable-inbox-shadow-consumer.js';
 import {
@@ -790,7 +795,7 @@ import {
   type ResolveSubtopicHandoffDeps,
 } from './services/subtopic-mentionless-handoff.js';
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
-import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
+import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
@@ -7297,6 +7302,8 @@ interface V3SavedWorkflowImInvocation {
   memberUnionId?: string;
   /** 发起方是飞书盖章的 bot → talk 复查走 evaluateBotTalk（与 dispatcher 外层同源）。 */
   botSender?: boolean;
+  /** Exact authenticated native event handle, not a deserialized creator object. */
+  birthEvent?: ReceiverBirthEvent;
 }
 
 const v3DistillationGenerationInFlight = new Map<string, Promise<void>>();
@@ -7659,7 +7666,11 @@ async function handleV3SavedWorkflowCommandIfAny(
     return true;
   }
   const result = await executeV3SavedWorkflowCommand(
-    { command, dataDir, baseDir, context, operatorCanOperate, ...(workflowGateOrigin ? { workflowGateOrigin } : {}) },
+    { command, dataDir, baseDir, context, operatorCanOperate,
+      ...(invocation.birthEvent && v3ExecutionCapacityEnabled(larkAppId)
+        ? { authorizeCreatorBirth: receiverNativeRunBirthIssuer(invocation.birthEvent) } : {}),
+      ...(workflowGateOrigin ? { workflowGateOrigin } : {}),
+    },
     {
       ...defaultV3SavedWorkflowExecutionServices,
       loadBots: loadBotConfigs,
@@ -8239,6 +8250,46 @@ function commandDepsForInvocation(input: {
         opts?.replyTarget ? opts : { ...opts, replyTarget },
       ),
   };
+}
+
+/** The exact primary-Inbox checkpoint policy is shared by ordinary command
+ * handling and pre-birth retirement; no alternate submit/admission receipt. */
+function effortTaskReplayFor(ctx: RoutingContext, inputHash: string): NonNullable<CommandHandlerDeps['effortTaskReplay']> {
+  return {
+    inputHash,
+    checkpoint: async (session, isCurrent) => {
+      if (ctx.durablePrimaryDispatch?.signal.aborted) throw new Error('Effort task Inbox claim was aborted');
+      if (!ctx.checkpointPreAdmissionSession) throw new Error('Effort task canonical checkpoint is unavailable');
+      await ctx.checkpointPreAdmissionSession(session, isCurrent);
+      if (ctx.durablePrimaryDispatch?.signal.aborted) throw new Error('Effort task Inbox claim was aborted');
+    },
+    retry: reason => { retryDurablePrimaryIngress(ctx, reason); },
+    complete: () => markIngressAdmitted(ctx),
+  };
+}
+/** Retirement is a disposition of an already-confirmed input, not birth or
+ * command admission. Preserve its durable ignored/receipt path before an
+ * immutable native-event conflict can abort it. New inputs still hit birth. */
+async function reconcileRetiredInputBeforeBirth(ctx: RoutingContext, message: LarkMessage, resources: MessageResource[], currentFacts?: ReturnType<typeof creatorFactsFromTrustedCaller>): Promise<boolean> {
+  if (!ctx.durablePrimaryDispatch || ctx.completionProposalContinuation || ctx.cascadeBodyReentry) return false;
+  const root = ctx.runtimeRoutingAnchor ?? ctx.anchor;
+  const ds = activeSessions.get(sessionKey(root, ctx.larkAppId));
+  const confirmation = ds && findEffortTaskConfirmation(ds.session, message.messageId);
+  if (!ds || !confirmation) return false;
+  const event = receiverBirthEventForTurn(ctx.larkAppId, ctx.chatId, message.messageId);
+  const facts = event && receiverBirthEventFacts(event);
+  const nativeAudit = facts?.source === 'im' ? { original: runBirthDigest(facts), observed: runBirthDigest(currentFacts ?? null) } : undefined;
+  const senderChanged = confirmation.senderIdentityHash
+    ? confirmation.senderIdentityHash !== effortTaskSenderFingerprint(message)
+    : nativeAudit !== undefined && nativeAudit.original !== nativeAudit.observed;
+  if (confirmation.terminal !== 'ignored' && !senderChanged) return false;
+  // 该 deps 只用于 effort 退休对账（sessionReply/checkpoint），不投递 passthrough 命令；
+  // senderIsBot 按消息发送者类型给出标准分类即可。
+  const senderIsBot = message.senderType === 'app' || message.senderType === 'bot';
+  const deps = commandDepsForInvocation({ scope: ctx.scope, chatId: ctx.chatId, anchor: ctx.anchor,
+    messageId: message.messageId, replyRootId: ctx.replyRootId, senderIsBot });
+  deps.effortTaskReplay = effortTaskReplayFor(ctx, effortTaskFingerprint(message, resources));
+  return reconcileRetiredEffortTaskInput(ds, root, message, deps, ctx.larkAppId, nativeAudit);
 }
 
 /**
@@ -27995,7 +28046,9 @@ async function prepareIndependentCrossPrincipalSession(
     };
     let child: Session;
     if (isolatedWorktree) {
-      child = sessionStore.createSession(sourceDs.chatId, rootMessageId, title, sourceDs.chatType, 'thread');
+      child = sessionStore.createSession(sourceDs.chatId, rootMessageId, title, sourceDs.chatType, 'thread', {
+        freezeCreator: true, creatorFacts: creatorFactsFromTrustedCaller(sourceDs.larkAppId, record.proposer, record.id),
+      });
       initializeChild(child);
       sessionStore.updateSession(child, { modelPinWrite: true });
     } else {
@@ -29340,7 +29393,11 @@ async function startInitialPassthroughSession(args: {
     await notifyAssistantUnclaimed(larkAppId, chatId);
     return;
   }
-  const session = sessionStore.createSession(chatId, rootIdForStore, commandContent.substring(0, 50), chatType, undefined, { source: 'ordinary-feishu', cliLaunchSnapshot: args.cliLaunchSnapshot });
+  const session = sessionStore.createSession(chatId, rootIdForStore, commandContent.substring(0, 50), chatType, undefined, {
+    source: 'ordinary-feishu', cliLaunchSnapshot: args.cliLaunchSnapshot,
+    creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
+      trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, resolvedSenderIsBotTriState), messageId),
+  });
   if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
   const now = Date.now();
   setDirectChatDisplayNameFromSender(session, chatType, directChatSender);
@@ -30676,6 +30733,12 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     senderIsBotTriState(parsed.senderType, isForeignBotSender),
     parsed.messageId,
   );
+  if (await reconcileRetiredInputBeforeBirth(ctx, parsed, resources, creatorFactsFromTrustedCaller(larkAppId,
+    trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId))) return;
+  const nativeBirthEvent = ctx.messageListener
+    ? recordReceiverServiceBirthEvent({ receiverBot: larkAppId, chatId, eventId: parsed.messageId, serviceId: 'botmux:listener' })
+    : recordReceiverNativeBirthEvent({ receiverBot: larkAppId, chatId, eventId: parsed.messageId,
+      caller: trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)) });
   // union_id 信任腿（canOperate/evaluateTalk 的 teamBot）只对**飞书盖章的 bot 发送方**
   // 生效：平台 roster 是成员机器自报的，若不锁 sender_type，恶意成员把某个真人的
   // union_id 报成"自家 bot"，那个真人就会在全团队机器上被当队友 bot 放行（talk +
@@ -30745,6 +30808,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     teamTrustAppId,
     memberUnionId: senderUnionId,
     botSender: isBotSenderType,
+    birthEvent: nativeBirthEvent,
   })) {
     return;
   }
@@ -31103,6 +31167,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const initialTurnTitle = (messageListener?.replyCardTitle ?? (ctx.forwardSeedData ? followupContent : content)).substring(0, 50);
   const session = sessionStore.createSession(chatId, rootIdForStore, initialTurnTitle, chatType, undefined, {
     source: 'ordinary-feishu', cliLaunchSnapshot, entryAgentModel: topicSpec?.model,
+    creatorFacts: creatorFactsFromTrustedCaller(larkAppId, trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId,
+      senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId, messageListener ? 'listener_history' : 'im'),
     ...(messageListener?.replyMode === 'none'
       ? { messageListenerRun: { sourceMessageId: messageId, replyMode: 'none' as const } } : {}),
   });
@@ -31838,7 +31904,12 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         await notifyAssistantUnclaimed(larkAppId, chatId);
         return false;
       }
-      const session = sessionStore.createSession(chatId, cmdRootIdForStore, cmdContent.substring(0, 50), chatType, undefined, cmd === '/adopt' ? { source: 'external' } : { source: 'ordinary-feishu', cliLaunchSnapshot });
+      const session = sessionStore.createSession(chatId, cmdRootIdForStore, cmdContent.substring(0, 50), chatType, undefined, {
+        source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
+        ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
+        creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
+          trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId),
+      });
       if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
       const now = Date.now();
       if (chatType === 'p2p') {
@@ -32336,7 +32407,7 @@ async function handleBotAdded(
     const autoWt = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
     refreshCliVersion(botCfg);
 
-    const session = sessionStore.createSession(chatId, anchor, title, chatType);
+    const session = sessionStore.createSession(chatId, anchor, title, chatType, undefined, { freezeCreator: true });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
     session.larkAppId = larkAppId;
@@ -33302,6 +33373,13 @@ async function handleThreadReplyAdmittedInner(
     senderOpenIdForPrefix !== selfBotOpenId &&
     (isBotSenderType ||
       isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenIdForPrefix));
+  if (await reconcileRetiredInputBeforeBirth(ctx, parsed, resources, creatorFactsFromTrustedCaller(larkAppId,
+    trustedCallerForTurn(larkAppId, senderOpenIdForPrefix, parsed.senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId))) return;
+  const nativeBirthEvent = ctx.completionProposalContinuation || ctx.cascadeBodyReentry ? undefined
+    : ctx.messageListener
+      ? recordReceiverServiceBirthEvent({ receiverBot: larkAppId, chatId: ctxChatId, eventId: parsed.messageId, serviceId: 'botmux:listener' })
+      : recordReceiverNativeBirthEvent({ receiverBot: larkAppId, chatId: ctxChatId, eventId: parsed.messageId,
+        caller: trustedCallerForTurn(larkAppId, senderOpenIdForPrefix, parsed.senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBot)) });
   // Cross-chat follow-ups are literal conversational text even when a bot sent
   // them: their transport directives must not steer or replace the origin session.
   const priorBotSteerRequested = prepared?.botSteerRequested === true || replay?.botSteerRequested === true;
@@ -33694,6 +33772,7 @@ async function handleThreadReplyAdmittedInner(
     teamTrustAppId: threadTeamTrustAppId,
     memberUnionId: threadSenderUnionId,
     botSender: isBotSenderType || isForeignBot,
+    birthEvent: nativeBirthEvent,
   })) {
     return;
   }
@@ -34746,7 +34825,11 @@ async function handleThreadReplyAdmittedInner(
     }
     const threadTurnTitleText = ctx.forwardSeedData && followupTitleSource ? followupTitleSource : parsed.content;
     const autoCreateTitle = threadTurnTitleText.substring(0, 50);
-    const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, autoCreateTitle, autoCreateChatType, undefined, { source: 'ordinary-feishu', cliLaunchSnapshot });
+    const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, autoCreateTitle, autoCreateChatType, undefined, {
+      source: 'ordinary-feishu', cliLaunchSnapshot,
+      creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
+        trustedCallerForTurn(larkAppId, senderOId, senderUId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId),
+    });
     if (pendingTopicContinuity) {
       session.continuity = { ...pendingTopicContinuity, at: new Date().toISOString() };
       sessionStore.updateSession(session);
@@ -36291,17 +36374,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       return taskCtx.ingressAdmission?.admitted === true || !!taskCtx.ingressAdmission?.retryReason;
     };
     if (ctx.durablePrimaryDispatch) {
-      invocationDeps.effortTaskReplay = {
-        inputHash: effortTaskFingerprint({ ...parsed, content: commandContent }, resources),
-        checkpoint: async (session, isCurrent) => {
-          if (ctx.durablePrimaryDispatch?.signal.aborted) throw new Error('Effort task Inbox claim was aborted');
-          if (!ctx.checkpointPreAdmissionSession) throw new Error('Effort task canonical checkpoint is unavailable');
-          await ctx.checkpointPreAdmissionSession(session, isCurrent);
-          if (ctx.durablePrimaryDispatch?.signal.aborted) throw new Error('Effort task Inbox claim was aborted');
-        },
-        retry: reason => { retryDurablePrimaryIngress(ctx, reason); },
-        complete: () => markIngressAdmitted(ctx),
-      };
+      invocationDeps.effortTaskReplay = effortTaskReplayFor(ctx, effortTaskFingerprint({ ...parsed, content: commandContent }, resources));
     }
     const effectiveThreadChatId = existingDs?.chatId ?? chatId;
     const restrictedText = grantRestrictedSlashCommandText(larkAppId, effectiveThreadChatId, senderOpenId, cmd);
@@ -36522,7 +36595,12 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           await notifyAssistantUnclaimed(larkAppId, chatId);
           return false;
         }
-        const session = sessionStore.createSession(chatId, anchor, cmdContent.substring(0, 50), chatType, undefined, cmd === '/adopt' ? { source: 'external' } : { source: 'ordinary-feishu', cliLaunchSnapshot });
+        const session = sessionStore.createSession(chatId, anchor, cmdContent.substring(0, 50), chatType, undefined, {
+          source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
+          ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
+          creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
+            trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),
+        });
         if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
         const now = Date.now();
         if (chatType === 'p2p') {
@@ -36673,7 +36751,7 @@ async function autoCreateDocSession(
 
   const now = Date.now();
 
-  const session = sessionStore.createSession(virtualChatId, virtualAnchor, title, 'group');
+  const session = sessionStore.createSession(virtualChatId, virtualAnchor, title, 'group', undefined, { freezeCreator: true });
   session.larkAppId = larkAppId;
   session.scope = 'chat';
   session.lastMessageAt = new Date(now).toISOString();
@@ -37667,6 +37745,9 @@ async function waitForManagedActivationCommit(index: number, appId: string): Pro
 }
 
 export async function startDaemon(botIndex?: number): Promise<void> {
+  // Fresh and strict even if an earlier module read warmed a valid TTL cache.
+  readGlobalConfig({ strict: true });
+  observeExecutionCapacityStartup(botIndex);
   setProjectWorkstreamPool({ findActiveBySessionId });
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     logger.warn('[feedback] Persisted maintenance is active. Inspect `botmux feedback storage status`; resume or cancel the original migration. New turns remain blocked until explicit recovery.');
@@ -39706,6 +39787,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     authRequired: true,
     ready: ipcReady,
     coreOnlyPublicRoutes: coreOnly,
+    executionCapacity: { bootInstanceId: desc.bootInstanceId!, baseDir: v3DefaultBaseDir() },
     // Fleet: probe upward so a port race can't crash boot. Core-only: BIND-OR-FAIL
     // on the exact BOTMUX_API_PORT — riff was handed that port and the service must
     // never silently drift to another (client would dial a dead port).
@@ -39717,6 +39799,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // the requested one. Republish the ACTUAL port into the descriptor before it
   // is written below — the dashboard reaches us via desc.ipcPort verbatim.
   desc.ipcPort = ipcHandle.port;
+  (desc as typeof desc & { executionCapacityIpcProtocol?: 'v1' }).executionCapacityIpcProtocol = 'v1';
   process.env.BOTMUX_DAEMON_IPC_PORT = String(ipcHandle.port);
   logger.info(`[dashboard-ipc] listening on 127.0.0.1:${ipcHandle.port} (bot ${idx})`);
   // NOTE: the core-only ready line + readiness release (setCoreOnlyReady) are

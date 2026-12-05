@@ -355,7 +355,9 @@ export function redactSettingsForPublic(settings: unknown): unknown {
   const {
     codexNotifier: _privateNotifier, hostOverloadAlert: _privateOverload, httpProxy: _privateProxy,
     larkOpenApiBaseUrls: _privateOpenApiBaseUrls,
-    scheduleBotGrants: _privateScheduleGrants, taskRouting: _privateTaskRouting, ...publicSettings
+    scheduleBotGrants: _privateScheduleGrants, taskRouting: _privateTaskRouting,
+    // Per-initiator execution limits contain app-scoped user/bot identities.
+    executionConcurrency: _privateExecutionConcurrency, ...publicSettings
   } = source;
   return publicSettings;
 }

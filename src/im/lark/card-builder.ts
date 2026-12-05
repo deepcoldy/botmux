@@ -26,7 +26,7 @@ import {
 import { t, type Locale } from '../../i18n/index.js';
 import { formatClockTime } from '../../utils/clock-time.js';
 import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
-import { readGlobalConfig } from '../../global-config.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
 import type { ConfigCardData } from '../../services/bot-config-store.js';
 import { isLocalCliOpenEnabled } from '../../services/local-cli-opener.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
@@ -167,7 +167,7 @@ export function buildTurnTerminalFooterPatch(
 /** 上下文占用百分比阈值：读 global-config 的 dashboard.contextCompactThreshold，
  *  校验 finite 且 1..100，否则回退默认 80（与 readDashboard 的 lenient 读法一致）。 */
 export function contextCompactThreshold(): number {
-  const v = readGlobalConfig().dashboard?.contextCompactThreshold;
+  const v = readGlobalConfigBestEffort().dashboard?.contextCompactThreshold;
   if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 100) return Math.round(v);
   return DEFAULT_CONTEXT_COMPACT_THRESHOLD;
 }
@@ -510,7 +510,7 @@ function directMultiUrl(url: string): Record<string, string> {
 
 /** Shared terminal multi-url behavior for streaming and dashboard cards. */
 export function terminalMultiUrl(url: string): Record<string, string> {
-  return readGlobalConfig().dashboard?.openTerminalInFeishu === true
+  return readGlobalConfigBestEffort().dashboard?.openTerminalInFeishu === true
     ? sidebarMultiUrl(url)
     : directMultiUrl(url);
 }

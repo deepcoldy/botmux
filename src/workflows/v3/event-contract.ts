@@ -408,6 +408,14 @@ export type V3Event =
       revisitTo?: string;
     }
   | {
+      /** Scheduling audit only, not executor-stop or quota-release proof. The
+       * immutable prepared attempt remains consumed after admission detaches. */
+      type: 'nodeCapacityAdmissionWithdrawn';
+      nodeId: string;
+      instanceId?: string;
+      attemptId: string;
+    }
+  | {
       type: 'nodeRetryRequested';
       nodeId: string;
       instanceId?: string;
