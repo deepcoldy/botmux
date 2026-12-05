@@ -736,6 +736,7 @@ import { getBotBrand, getBot, getBotClient, getBotOpenId, getOwnerOpenId, getLoa
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, type UserAuthorizationPollResult } from '../utils/user-token.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
+import { listTriggerUserAuthUsers } from '../services/trigger-user-auth-users.js';
 import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation-presets.js';
 import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
@@ -16145,6 +16146,32 @@ ipcRoute('GET', '/api/bot-trigger-user-auth-status', requireBoundBot(async (req,
     });
   } catch (e: any) {
     jsonRes(res, 500, { ok: false, error: e?.message ?? String(e) });
+  }
+}));
+
+// Host-admin roster: kept separate from the existing aggregate/single-person status.
+ipcRoute('GET', '/api/bot-trigger-user-auth/users', requireBoundBot(async (req, res) => {
+  const controller = new AbortController(), abort = () => controller.abort();
+  const closed = () => { if (!res.writableEnded) abort(); };
+  req.once('aborted', abort); res.once('close', closed);
+  if (req.aborted || res.destroyed) abort();
+  try {
+    const bot = getBot(cachedLarkAppId), cfg = bot.config;
+    const roster = await listTriggerUserAuthUsers({
+      appId: cfg.larkAppId, brand: normalizeBrand(cfg.brand), knownOpenIds: bot.resolvedAllowedUsers, signal: controller.signal,
+    });
+    const platformUrl = platformCredentialsUrl();
+    jsonRes(res, 200, { ok: true, ...roster,
+      ...(platformUrl ? { platformCredentialsUrl: platformUrl } : {}),
+      credentialSources: {
+        'lark-user': credentialSourceOf(cfg.triggerUserAuth, 'lark-user'),
+        bytecloud: credentialSourceOf(cfg.triggerUserAuth, 'bytecloud'),
+      },
+    });
+  } catch {
+    if (!controller.signal.aborted) jsonRes(res, 503, { ok: false, error: 'authorization_inventory_unavailable' });
+  } finally {
+    req.off('aborted', abort); res.off('close', closed);
   }
 }));
 

@@ -97,6 +97,7 @@ export const dashboardRoutes: DashboardRoute[] = [
   pageRoute('federation', '#/federation', () => import('./federation-page.js'), 'renderFederationPage'),
   pageRoute('settings', '#/settings', () => import('./settings-page.js'), 'renderSettingsPage'),
   pageRoute('bot-defaults', '#/bot-defaults', () => import('./bot-defaults-page.js'), 'renderBotDefaultsPage'),
+  pageRoute('authorizations', '#/authorizations', () => import('./trigger-user-auth-page.js'), 'renderTriggerUserAuthPage'),
   // `#/agents`（复数）：`#/agent` 会被 startsWith 匹配吞掉 `#/agent-workbench`。
   pageRoute('agents', '#/agents', () => import('./agents-page.js'), 'renderAgentsPage'),
   pageRoute('skills', '#/skills', () => import('./skills-page.js'), 'renderSkillsPage'),

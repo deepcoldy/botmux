@@ -109,12 +109,15 @@ export async function queryTriggerUserAuthStatus(input: {
   appId: string;
   brand: Brand;
   openId: string;
+  signal?: AbortSignal;
 }): Promise<TriggerUserAuthUserStatus> {
+  input.signal?.throwIfAborted();
   const [bytedcli, larkHome, userToken] = await Promise.all([
-    describeBytedcliAuth(input.openId),
+    describeBytedcliAuth(input.openId, input.signal),
     Promise.resolve(describeLarkCliAuth(input.openId)),
     Promise.resolve(userTokenAuthState(input.appId, input.brand, input.openId)),
   ]);
+  input.signal?.throwIfAborted();
   return {
     openId: input.openId,
     coverage: 'local-stores',
