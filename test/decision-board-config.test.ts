@@ -15,19 +15,24 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import * as registry from '../src/bot-registry.js';
+import * as store from '../src/services/bot-config-store.js';
+import * as sessionManager from '../src/core/session-manager.js';
+
 let dir: string;
 let configPath: string;
 
 beforeEach(() => {
+  registry.__testOnly_resetBotRegistry();
   dir = mkdtempSync(join(tmpdir(), 'decision-board-config-'));
   configPath = join(dir, 'bots.json');
-  process.env.BOTS_CONFIG = configPath;
-  process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dir, 'config.json');
+  vi.stubEnv('BOTS_CONFIG', configPath);
+  vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(dir, 'config.json'));
 });
 
 afterEach(() => {
-  delete process.env.BOTS_CONFIG;
-  delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  registry.__testOnly_resetBotRegistry();
+  vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -38,11 +43,8 @@ function writeBots(entries: Array<Record<string, unknown>>) {
 }
 
 async function loaded(entries: Array<Record<string, unknown>>) {
+  registry.__testOnly_resetBotRegistry();
   writeBots(entries);
-  vi.resetModules();
-  const registry = await import('../src/bot-registry.js');
-  const store = await import('../src/services/bot-config-store.js');
-  const sessionManager = await import('../src/core/session-manager.js');
   registry.loadBotConfigs().forEach((c: any) => registry.registerBot(c));
   return { registry, store, sessionManager };
 }
@@ -78,6 +80,22 @@ describe('bots.json steward', () => {
     expect('steward' in JSON.parse(readFileSync(configPath, 'utf8'))[0]).toBe(false);
   });
 
+  it('/config steward persists variables and the opt-in, and rejects invalid changes without altering the file', async () => {
+    const { store } = await loaded([{ larkAppId: 'app_a' }]);
+    const spec = store.findConfigField('steward')!;
+    const set = async (raw: unknown) => {
+      const coerced = store.coerceConfigValue(spec, JSON.stringify(raw));
+      return coerced.ok ? store.applyConfigField('app_a', spec, coerced.value) : coerced;
+    };
+    const expected = { enabled: true, taskBoardCard: true, vars: { 群: 'oc_1', owner: 'owner' } };
+    expect(await set(expected)).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual(expected);
+    expect(await set({ ...expected, vars: { 'bad-key': 'x' } })).toMatchObject({ ok: false });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual(expected);
+    expect(await set({ enabled: true, taskBoardCard: false, vars: {} })).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual({ enabled: true });
+  });
+
   it('/config steward：拉新群时带上管家默认开不写盘，关掉写 false 并立即生效', async () => {
     const { registry, store } = await loaded([{ larkAppId: 'app_a' }]);
     const spec = store.findConfigField('steward')!;
@@ -99,6 +117,22 @@ describe('bots.json steward', () => {
 });
 
 describe('管家群常驻提示', () => {
+  it('Codex follow-up reads current steward configuration even for an existing session', async () => {
+    const { sessionManager, store } = await loaded([{ larkAppId: 'app_s' }]);
+    const follow = () => sessionManager.buildFollowUpCliInput('继续', 'existing-session', {
+      cliId: 'codex', larkAppId: 'app_s', chatId: 'oc_dm', promptInjection: 'default',
+    }).content;
+    expect(follow()).not.toContain('<botmux_steward');
+    const spec = store.findConfigField('steward')!;
+    const value = store.coerceConfigValue(spec, JSON.stringify({ enabled: true, chatId: 'oc_dm' }));
+    expect(value.ok).toBe(true);
+    if (!value.ok) throw new Error(value.error);
+    expect(await store.applyConfigField('app_s', spec, value.value)).toMatchObject({ ok: true });
+    expect(follow()).toContain('<botmux_steward chat_id="oc_dm">');
+    expect(await store.applyConfigField('app_s', spec, null)).toMatchObject({ ok: true });
+    expect(follow()).not.toContain('<botmux_steward');
+  });
+
   it('只在开了管家的 bot 的管家群里出现', async () => {
     const { sessionManager } = await loaded([
       { larkAppId: 'app_s', steward: { enabled: true, chatId: 'oc_steward' } },

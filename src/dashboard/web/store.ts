@@ -5,7 +5,12 @@ type Session = Record<string, any> & { sessionId: string; status: string };
 type Schedule = Record<string, any> & { id: string };
 
 export interface ContentSearchMatch { snippet: string; time: number | null; rank: number }
-export interface ContentSearchSnapshot { query: string; matches: ReadonlyMap<string, ContentSearchMatch> }
+type ContentSearchStatus = 'loading' | 'ok' | 'not_allowed' | 'too_short' | 'unavailable';
+export interface ContentSearchSnapshot {
+  query: string;
+  status: ContentSearchStatus;
+  matches: ReadonlyMap<string, ContentSearchMatch>;
+}
 interface SessionPageResponse {
   sessions: Session[];
   closedCursor?: string | null;
@@ -62,9 +67,15 @@ const NO_CONTENT_MATCHES: ReadonlyMap<string, ContentSearchMatch> = new Map();
 export function contentMatchesForQuery(
   snapshots: ReadonlyMap<string, ContentSearchSnapshot>, query: string, owner = 'default',
 ): ReadonlyMap<string, ContentSearchMatch> {
+  return contentSearchForQuery(snapshots, query, owner)?.matches ?? NO_CONTENT_MATCHES;
+}
+
+export function contentSearchForQuery(
+  snapshots: ReadonlyMap<string, ContentSearchSnapshot>, query: string, owner: string,
+): ContentSearchSnapshot | undefined {
   const normalized = normalizeSessionSearchQuery(query);
   const snapshot = snapshots.get(owner);
-  return normalized && snapshot && normalized === snapshot.query ? snapshot.matches : NO_CONTENT_MATCHES;
+  return normalized && snapshot?.query === normalized ? snapshot : undefined;
 }
 
 export class Store {
@@ -224,21 +235,38 @@ export class Store {
     const q = normalizeSessionSearchQuery(query);
     const request = ++this.contentRequest;
     this.contentRequests.set(owner,request);
-    this.contentSearch.set(owner,{ query: q,matches: NO_CONTENT_MATCHES });
+    this.setContentSearch(owner, { query: q, status: 'loading', matches: NO_CONTENT_MATCHES });
     this.emit();
     if (!q) return Promise.resolve();
+    const noteUnavailable = () => {
+      if (this.contentRequests.get(owner) !== request) return;
+      this.setContentSearch(owner, { query: q, status: 'unavailable', matches: NO_CONTENT_MATCHES });
+      this.emit();
+    };
     return this.readCurrent(() => this.contentRequests.get(owner) === request
       ? `/api/sessions?view=content&q=${encodeURIComponent(q)}` : null, false, page => {
       if (this.contentRequests.get(owner) !== request) return false;
       const matches = new Map<string, ContentSearchMatch>();
-      if (page.contentSearch === 'ok') {
-        for (const [rank, match] of (page.contentMatches ?? []).entries()) {
+      let status: ContentSearchStatus = 'unavailable';
+      if (page.contentSearch === 'ok' && Array.isArray(page.contentMatches)) {
+        status = 'ok';
+        for (const [rank, match] of page.contentMatches.entries()) {
+          if (!match || typeof match.sessionId !== 'string' || typeof match.snippet !== 'string') continue;
           matches.set(match.sessionId, { snippet: match.snippet, time: match.time, rank });
         }
+      } else if (page.contentSearch === 'not_allowed' || page.contentSearch === 'too_short') {
+        status = page.contentSearch;
       }
-      this.contentSearch.set(owner,{ query: q,matches });
+      this.setContentSearch(owner, { query: q, status, matches });
       return true;
-    }, owner).then(() => undefined).catch(() => undefined);
+    }, `${owner}:${request}`).then(result => {
+      if (result === null) noteUnavailable();
+    }).catch(noteUnavailable);
+  }
+
+  private setContentSearch(owner: string, result: ContentSearchSnapshot): void {
+    // Search surfaces memoize matches by this map's identity.
+    this.contentSearch = new Map(this.contentSearch).set(owner, result);
   }
 
   /** Read one page; when a snapshot replacement made it stale, retry once against
@@ -457,6 +485,8 @@ export interface DashboardBootstrapOptions {
    * 附加字段（`wecomConnectionCount`）。
    */
   onSessionSnapshot?: (body: Record<string, unknown>) => void;
+  /** Board-only discovery; a WeCom session response says nothing about DingTalk. */
+  onBoardSnapshot?: (body: Record<string, unknown>) => void;
 }
 
 /**
@@ -556,6 +586,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = await response.json();
           store.replaceSessionsSnapshot(s.sessions ?? [], s);
+          options.onBoardSnapshot?.(s);
           options.onSessionSnapshot?.(s);
           sessionsReady = true;
           // Session events must remain live even while an optional schedule

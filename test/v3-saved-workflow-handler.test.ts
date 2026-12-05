@@ -4,6 +4,7 @@ import {
   deliverV3SavedWorkflowNotification,
   executeV3SavedWorkflowCommand,
   resolveV3SavedWorkflowMessageTargets,
+  v3DirectImWorkflowGateOrigin,
   type V3SavedWorkflowExecutionDeps,
 } from '../src/im/lark/v3-saved-workflow-handler.js';
 
@@ -78,6 +79,28 @@ describe('Saved Workflow IM policy', () => {
       { kind: 'run', ref: 'Weekly Report', rawParams: {} },
       { canPublishGlobal: () => true, consumeMessageQuotaOnce: async () => false },
     )).resolves.toEqual({ ok: false, reason: 'quota_denied' });
+  });
+});
+
+describe('native IM workflow gate origin', () => {
+  const input = {
+    initiatorOpenId: 'ou_owner', larkAppId: 'cli_bot', chatId: 'oc_chat',
+    messageId: 'om_direct_run', botSender: false as boolean | undefined, operatorCanOperate: true,
+  };
+
+  it('derives a trusted chat origin without inventing a live session id', () => {
+    expect(v3DirectImWorkflowGateOrigin(input)).toEqual({
+      kind: 'chat', turnId: 'om_direct_run', ownerOpenId: 'ou_owner', larkAppId: 'cli_bot', chatId: 'oc_chat',
+    });
+  });
+
+  it.each([
+    ['talk-only operator', { operatorCanOperate: false }],
+    ['bot sender', { botSender: true }],
+    ['unknown sender type', { botSender: undefined }],
+    ['synthetic turn', { messageId: 'trg_direct_run' }],
+  ])('rejects %s', (_label, override) => {
+    expect(v3DirectImWorkflowGateOrigin({ ...input, ...override })).toBeUndefined();
   });
 });
 
@@ -224,6 +247,35 @@ describe('Saved Workflow execution seam', () => {
     expect(result.effect).toBe('run_started');
     expect(deps.persistStartIntent).toHaveBeenCalledTimes(1);
     expect(deps.driveDetached).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists a native IM approval against the exact session-less run binding', async () => {
+    const workflowGateOrigin = v3DirectImWorkflowGateOrigin({
+      initiatorOpenId: 'ou_owner', larkAppId: 'cli_bot', chatId: 'oc_chat',
+      messageId: 'om_direct_run', botSender: false, operatorCanOperate: true,
+    });
+    const deps = executionDeps({
+      loadBots: vi.fn(() => [{
+        larkAppId: 'cli_bot', larkAppSecret: 's', cliId: 'claude-code', workflowAutoApproveHumanGates: true,
+      }]),
+      instantiate: vi.fn().mockResolvedValue({
+        runId: 'direct-im-run', runDir: '/tmp/direct-im-run',
+        envelope: {
+          source: { kind: 'saved_definition', workflowId: 'wf_abc', humanVersion: 2 },
+          chatBinding: { larkAppId: 'cli_bot', chatId: 'oc_chat', rootMessageId: 'om_root', ownerOpenId: 'ou_owner' },
+        },
+      }),
+    });
+    const result = await executeV3SavedWorkflowCommand({
+      ...EXECUTION_BASE,
+      command: { kind: 'run', ref: 'Weekly Report', rawParams: {} },
+      operatorCanOperate: true,
+      workflowGateOrigin,
+    }, deps);
+    expect(result.effect).toBe('run_started');
+    expect(deps.persistStartIntent).toHaveBeenCalledWith('direct-im-run', '/tmp/direct-im-run', {
+      ...workflowGateOrigin, policy: 'workflowAutoApproveHumanGates',
+    });
   });
 
   it('durably requests v3 cancellation for the exact owner/chat/app binding, then wakes the runner', async () => {

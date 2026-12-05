@@ -43,7 +43,7 @@ export interface RiffHostContext {
 const SPECS: Record<string, { sub?: string[]; values?: string; bools?: string; files?: string }> = {
   send: {
     values: '--chat-id --into --response-kind --mention --layout --expected-link --quote --as --plugin-card-action --card-json --image-mode',
-    bools: '--top-level --mention-back --no-mention --no-quote --anyway --attention --urgent --schedule-remove-self --voice --text --card --follow-thread-at --no-follow-thread',
+    bools: '--top-level --mention-back --no-mention --no-auto-mention --no-quote --anyway --attention --urgent --schedule-remove-self --voice --text --card --follow-thread-at --no-follow-thread',
     files: '--content-file --card-file --images --image --files --file --videos --video-covers --completion-proposal-file',
   },
   ask: { sub: ['buttons'], values: '--options --timeout', bools: '--json --multi', files: '--questions-file' },
@@ -65,7 +65,7 @@ const SPECS: Record<string, { sub?: string[]; values?: string; bools?: string; f
   board: {
     sub: ['guide', 'list', 'show', 'add', 'set', 'history', 'attach', 'pending'],
     values: '--view --key --state --stage --kind --repo --summary --progress --ask --option --recommend --reason --link --unlink --note --title --primary-chat --no-chat --close-when --depends-on --next-check --parent --waiting-on',
-    bools: '--json --handled --clear-ask --allow-unverified-chat --dismiss-hint',
+    bools: '--json --handled --receipt --clear-ask --allow-unverified-chat --dismiss-hint',
   },
   workflow: { sub: ['list', 'show', 'run', 'start', 'retry', 'cancel', 'grant'], values: '--param --reason --node', bools: '--json' },
   card: { sub: ['patch'], values: '--message-id --card-json --plugin-card-action', files: '--card-file' },

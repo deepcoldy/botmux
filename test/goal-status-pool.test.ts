@@ -1,3 +1,4 @@
+import { isDutyTurn, isDutyOwnerTurn } from '../src/utils/duty-turn.js';
 import { describe, expect, it } from 'vitest';
 import { MessageWithdrawnError, MessageUpdateExpiredError } from '../src/im/lark/client.js';
 import { TopicSendError } from '../src/cli/topic-send-guard.js';
@@ -22,7 +23,7 @@ function fixture(silent = false) {
     GoalStatusCardController, goalStatusCard: undefined, MessageWithdrawnError, MessageUpdateExpiredError, TopicSendError,
     sessionStore: { updateSession(s: any) { if (diskFails && s.nativeGoalStatusCard) throw new Error('disk write failed'); } },
     fallbackTurnId: (_ds: any, turn: any) => turn, larkTransportEnabled: () => true, isSilentMessageListenerSession: () => false,
-    isSilentScheduledTurn, rememberCoreOnlyGoal, isMeetingDrivenTurn: () => false, isSubstituteTurn: () => false, isTriggerFinalSuppressed: () => false,
+    isDutyTurn, isDutyOwnerTurn, isSilentScheduledTurn, rememberCoreOnlyGoal, isMeetingDrivenTurn: () => false, isSubstituteTurn: () => false, isTriggerFinalSuppressed: () => false,
     getMessageChatId: async () => ds.chatId, resolveCardKitId: async () => 'card_id',
     updateCardJson: async (_app: any, _id: any, id: string, card: string, sequence: number, _uuid: any, opts: any) => {
       opts.beforeWrite(); if (patchError) throw patchError(); patches.push({ id, card: JSON.parse(card), sequence });

@@ -24,6 +24,17 @@ describe('appRunnerSilenceDisposition', () => {
     }
   });
 
+  it('flags a bare sentinel final for transcript-capable app runners (atomcode) outside native gateway core', () => {
+    expect(appRunnerSilenceDisposition({ ...base, nativeGatewayCore: false, cliId: 'atomcode' })).toBe('nothing_to_send');
+    expect(appRunnerSilenceDisposition({ ...base, finalContent: `\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}\n`, nativeGatewayCore: false, cliId: 'atomcode' })).toBe('nothing_to_send');
+    expect(appRunnerSilenceDisposition({ ...base, status: 'failed', nativeGatewayCore: false, cliId: 'atomcode' })).toBeUndefined();
+    expect(appRunnerSilenceDisposition({ ...base, status: 'cancelled', nativeGatewayCore: false, cliId: 'atomcode' })).toBeUndefined();
+    expect(appRunnerSilenceDisposition({ ...base, finalContent: `answer\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`, nativeGatewayCore: false, cliId: 'atomcode' })).toBeUndefined();
+    // Non-transcript app runners keep returning undefined outside native gateway core.
+    expect(appRunnerSilenceDisposition({ ...base, nativeGatewayCore: false, cliId: 'codex-app' })).toBeUndefined();
+    expect(appRunnerSilenceDisposition({ ...base, nativeGatewayCore: false, cliId: 'minimax' })).toBeUndefined();
+  });
+
   it('a final with an answer, an empty final or an unfinished turn is not silence', () => {
     const native = { ...base, nativeGatewayCore: true };
     expect(appRunnerSilenceDisposition({ ...native, finalContent: `answer\n\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}` })).toBeUndefined();

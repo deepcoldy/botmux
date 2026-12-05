@@ -426,7 +426,8 @@ function RoleCopyNote(props: { result: CopyChatRolesResult; bots: GroupBot[]; tr
       {tr('groups.cloneRolesFailed', { n: result.failed.length, ok: result.copied.length })}
       {result.failed.map(item => (
         <span key={item.larkAppId}>
-          <br /><code>{botNameById(item.larkAppId, props.bots)}</code>: {item.error}
+          <br /><code>{botNameById(item.larkAppId, props.bots)}</code>: {item.error === 'source_role_unconfirmed' ? tr('groups.cloneRoleSourceUnconfirmed')
+            : item.error === 'role_copy_unconfirmed' ? tr('groups.cloneRoleWriteUnconfirmed') : item.error}
         </span>
       ))}
     </p>
@@ -1578,6 +1579,7 @@ function BotSettingsPane(props: {
         <GroupDefaultModelsRow
           chatId={chat.chatId} appId={member.larkAppId} botName={botName}
           cliId={member.agentCliId} botModel={member.agentModel} botEffort={member.agentReasoningEffort}
+          botServiceTier={member.agentServiceTier}
           models={member.defaultModels} disabled={props.disabled}
           onSaved={props.onSaved}
         />
@@ -1636,6 +1638,8 @@ export function ManageDialog(props: {
   const [selectedBotId, setSelectedBotId] = useState(props.initialBotId ?? inChat[0]?.larkAppId ?? '');
   const [chatIdCopied, setChatIdCopied] = useState(false);
   const [leaveSelection, setLeaveSelection] = useState<Set<string>>(() => new Set());
+  const [leaving, setLeaving] = useState(false);
+  const leavePending = useRef(false);
   const inChatIdsRef = useRef(new Set(inChat.map(member => member.larkAppId)));
   inChatIdsRef.current = new Set(inChat.map(member => member.larkAppId));
   const availableRef = useRef(available);
@@ -1678,14 +1682,16 @@ export function ManageDialog(props: {
   }
 
   async function leaveSelected(): Promise<void> {
-    if (!isAlive()) return;
+    if (!isAlive() || leavePending.current) return;
     const selected = [...leaveSelection];
     if (selected.length === 0) { toast('至少选一个机器人', { kind: 'warning' }); return; }
-    const confirmed = await confirm({ title: '退出群聊', message: `确定让 ${selected.length} 个机器人退出群聊？该 bot 在此群的会话会一并关闭。`, danger: true });
-    if (!isAlive() || !confirmed) return;
-    const checked = selected.filter(appId => inChatIdsRef.current.has(appId));
-    if (checked.length === 0) return;
+    leavePending.current = true;
+    setLeaving(true);
     try {
+      const accepted = await confirm({ title: '退出群聊', message: `确定让 ${selected.length} 个机器人退出群聊？该 bot 在此群的会话会一并关闭。`, danger: true });
+      if (!accepted || !isAlive()) return;
+      const checked = selected.filter(appId => inChatIdsRef.current.has(appId));
+      if (checked.length === 0) return;
       const r = await fetch(`/api/groups/${encodeURIComponent(chat.chatId)}/leave`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1694,8 +1700,23 @@ export function ManageDialog(props: {
       if (!isMounted()) return;
       const respBody = await r.json();
       if (!isMounted()) return;
-      const lines = (respBody.result ?? []).map((x: any) => {
-        if (!x.ok) return `${x.larkAppId}: 失败 (${x.error ?? 'unknown'})`;
+      if (!r.ok || !Array.isArray(respBody?.result)) {
+        toast(`退出群聊未获确认：${respBody?.error ?? `HTTP ${r.status}`}`, { kind: 'error' });
+        return;
+      }
+      const confirmed = new Set<string>();
+      let cleanupWarning = false;
+      const lines = checked.map(appId => {
+        const matches = respBody.result.filter((row: any) => row?.larkAppId === appId);
+        const x = matches.length === 1 ? matches[0] : undefined;
+        if (!x || typeof x.ok !== 'boolean') return `${appId}: 未获确认`;
+        if (!x.ok) return `${appId}: 失败 (${x.error ?? 'unknown'})`;
+        confirmed.add(appId);
+        if (x.closedSessions != null && (!Array.isArray(x.closedSessions)
+          || x.closedSessions.some((row: any) => typeof row?.ok !== 'boolean'))) {
+          cleanupWarning = true;
+          return `${appId}: OK（关联会话的关闭结果未获确认）`;
+        }
         const closed = (x.closedSessions ?? []) as any[];
         const failed = closed.filter(c => !c.ok).length;
         const ok = closed.length - failed;
@@ -1703,20 +1724,33 @@ export function ManageDialog(props: {
         // must not disappear into the plain "closed N" tally.
         const residuals = closed.filter(c => c.ok && c.residual)
           .map(c => describeCloseResidual(c.residual));
+        if (failed || residuals.length) cleanupWarning = true;
         const note = closed.length === 0
           ? ''
           : `（关闭 ${ok} 个会话${failed ? `，${failed} 个失败` : ''}`
             + `${residuals.length ? `，${residuals.length} 个有残留需人工清理：${residuals.join(', ')}` : ''}）`;
         return `${x.larkAppId}: OK${note}`;
       }).join('\n');
-      toast(lines || `Unexpected: ${JSON.stringify(respBody)}`, { kind: 'success' });
-      await props.onReloadGroups({ force: true });
-      if (!isMounted()) return;
+      const complete = confirmed.size === checked.length;
+      toast(lines, { kind: complete && !cleanupWarning ? 'success' : confirmed.size ? 'warning' : 'error' });
+      if (confirmed.size) {
+        setLeaveSelection(current => new Set([...current].filter(id => !confirmed.has(id))));
+      }
+      // 只要拿到了逐机器人的有效回执就强制刷新群名册：全部失败（典型是后端
+      // membership 探测返回 not_in_chat，说明界面成员缓存已陈旧）时也要让列表
+      // 与真实成员状态收敛；陈旧勾选由 [chat.memberBots] 的裁剪 effect 清除。
+      // 窗口仍只在全部勾选都确认时关闭。
+      try {
+        await props.onReloadGroups({ force: true });
+      } catch {
+        if (isMounted()) toast('群列表刷新失败，请手动刷新。', { kind: 'warning' });
+      }
+      if (isMounted() && complete) props.onClose();
     } catch (err) {
-      if (!isMounted()) return;
-      toast('Network error: ' + err, { kind: 'error' });
+      if (isMounted()) toast('退出群聊未获确认：' + err, { kind: 'error' });
     } finally {
-      if (isMounted()) props.onClose();
+      leavePending.current = false;
+      if (isMounted()) setLeaving(false);
     }
   }
 
@@ -1902,7 +1936,7 @@ export function ManageDialog(props: {
                       name="leave-bot"
                       value={member.larkAppId}
                       checked={leaveSelection.has(member.larkAppId)}
-                      disabled={!available}
+                      disabled={!available || leaving}
                       onChange={ev => toggleLeave(member.larkAppId, ev.currentTarget.checked)}
                     />
                     <span className="checkbox-row-main">
@@ -1914,7 +1948,7 @@ export function ManageDialog(props: {
               </div>
             )}
             <div className="actions">
-              <button id="g-leave-btn" type="button" disabled={!available || inChat.length === 0} onClick={() => void leaveSelected()}>{tr('groups.leaveSelected')}</button>
+              <button id="g-leave-btn" type="button" disabled={!available || leaving || inChat.length === 0} onClick={() => void leaveSelected()}>{tr('groups.leaveSelected')}</button>
             </div>
           </fieldset>
           <fieldset className="g-disband-field">
@@ -2276,6 +2310,7 @@ function GroupsPage() {
     setPage(nextPage);
   }
 
+  const unreadBots = snapshot.bots.filter(bot => snapshot.unavailableBotIds?.includes(bot.larkAppId));
   const renderRow = (chat: GroupChat) => (view === 'session' ? (
     <SessionGroupRow chat={chat} now={now} tr={tr} key={chat.chatId} onManage={openManageDialog} />
   ) : (
@@ -2364,13 +2399,22 @@ function GroupsPage() {
         <RefreshIconButton id="g-refresh" label={tr('groups.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void refresh()} />
       </form>
       {loadError ? <p className="hint-warn">加载群组失败：{loadError}</p> : null}
+      {unreadBots.length > 0 ? <p role="status" className="hint-warn">
+        {tr('groups.partialRoster', { names: unreadBots.map(bot => bot.botName || bot.larkAppId).join('、') })}
+      </p> : null}
       <section className="overview-block groups-matrix-section">
         {loading ? (
           <div id="g-loading"><LoadingState label={tr('common.loading')} /></div>
         ) : (
           <div className="groups-list-wrap" id="g-table-wrap">
             {rows.length === 0 ? (
-              <div className="empty groups-list-empty" id="g-body">{tr(view === 'session' ? 'groups.sessionEmpty' : 'groups.empty')}</div>
+              <div
+                className="empty groups-list-empty"
+                id="g-body"
+                data-empty-state={unreadBots.length ? 'partial' : view === 'session' ? 'session' : 'default'}
+              >
+                {tr(unreadBots.length ? 'groups.emptyPartial' : view === 'session' ? 'groups.sessionEmpty' : 'groups.empty')}
+              </div>
             ) : (
               <OverviewList id="g-body" className="groups-list">
                 {pageWindow.rows.map(renderRow)}

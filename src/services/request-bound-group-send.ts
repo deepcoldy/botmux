@@ -142,12 +142,12 @@ export type GroupSendRecord = SendDestination & {
 };
 type StoreFile = { schemaVersion: 1; records: Record<string, GroupSendRecord> };
 
-/** Plain-text hook body. `content` is the POST string, not the Lark wire JSON. */
+/** Text is the original POST string. Interactive content is normalized card JSON. */
 export type GroupSendCommitted = {
   larkAppId: string;
   chatId: string;
   messageId: string;
-  msgType: 'text';
+  msgType: 'text' | 'interactive';
   uuid: string;
   content: string;
   requestId: string;
@@ -166,7 +166,7 @@ export type GroupSendDeps = {
    */
   onCommitted?: (payload: GroupSendCommitted) => void;
 };
-export type GroupSendInput = { chatId: string; requestId: string; content: string };
+export type GroupSendInput = { chatId: string; requestId: string; content: string; msgType?: 'interactive' };
 type BoundSendResult =
   | { ok: true; status: 200; messageId: string; requestId: string; replayed: boolean }
   | { ok: false; status: 400 | 409 | 502 | 503; error: 'invalid_request' | 'request_conflict' | 'outcome_unknown' | 'send_failed' | 'store_full'; retryable?: boolean; providerCode?: number };
@@ -194,7 +194,12 @@ export function groupSendUuid(larkAppId: string, chatId: string, requestId: stri
   return 'bmxgs-' + createHash('sha256').update(`${larkAppId}\u0000${chatId}\u0000${requestId}`).digest('hex').slice(0, 40);
 }
 const key = (chatId: string, requestId: string) => `${chatId}\u0000${requestId}`;
-const digest = (content: string) => 'sha256:' + createHash('sha256').update(content, 'utf8').digest('hex');
+function digest(content: string, msgType?: 'interactive'): string {
+  const hash = createHash('sha256');
+  // 0xff cannot start UTF-8 text. Keep existing text digests and store records compatible.
+  if (msgType === 'interactive') hash.update(Buffer.from([0xff]));
+  return 'sha256:' + hash.update(content, 'utf8').digest('hex');
+}
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
@@ -314,9 +319,9 @@ export async function sendRequestBoundGroupMessage(deps: GroupSendDeps, input: G
     ...deps,
     send: (uuid, beforeWrite) => deps.send(chatId, content, uuid, beforeWrite),
     onCommitted: (messageId, uuid) => deps.onCommitted?.({
-      larkAppId: deps.larkAppId, chatId, requestId, content, messageId, uuid, msgType: 'text',
+      larkAppId: deps.larkAppId, chatId, requestId, content, messageId, uuid, msgType: input.msgType ?? 'text',
     }),
-  }, { chatId }, requestId, content);
+  }, { chatId }, requestId, content, input.msgType);
   if (result.ok) return { ...result, chatId };
   // Keep the original group API error contract.
   const { providerCode: _code, ...failure } = result;
@@ -328,7 +333,7 @@ export async function sendRequestBoundMessage(
     send: (uuid: string, beforeWrite: () => void, onAttemptStart: () => void) => Promise<string>;
     onCommitted?: (messageId: string, uuid: string) => void;
   },
-  target: SendDestination, requestId: string, content: string,
+  target: SendDestination, requestId: string, content: string, msgType?: 'interactive',
 ): Promise<BoundSendResult> {
   const destination = destinationKey(target);
   if (!destination || !GROUP_SEND_REQUEST_ID.test(requestId)) {
@@ -341,7 +346,7 @@ export async function sendRequestBoundMessage(
     // Missing archive is an empty store. A corrupt archive throws here (fail
     // closed) before any provider call or write.
     const archive = load(archivePath, deps.larkAppId);
-    const k = key(destination, requestId), contentDigest = digest(content);
+    const k = key(destination, requestId), contentDigest = digest(content, msgType);
     let record = forwardRecord(active, archive, k);
     if (record && record.contentDigest !== contentDigest) return { ok: false, status: 409, error: 'request_conflict' };
     if (record?.state === 'sent' && record.messageId) {

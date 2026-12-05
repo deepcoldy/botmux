@@ -13,7 +13,7 @@
  * on these helpers. A format-only sister path can otherwise reintroduce the
  * same lockout while every existing onboarding regression test remains green.
  */
-import { type Brand, sdkDomain } from '../im/lark/lark-hosts.js';
+import { type Brand, sdkDomain } from '../im/lark/lark-runtime-hosts.js';
 import {
   LARK_CODE_CONTACT_INVALID_PARAM,
   LARK_CODE_CONTACT_NO_SUCH_USER,
@@ -56,10 +56,11 @@ export async function resolveScannerAllowedUser(
   appSecret: string,
   openId: string,
   brand: Brand = 'feishu',
+  openApiBaseUrl?: string,
 ): Promise<string | undefined> {
   try {
     const { Client } = await import('@larksuiteoapi/node-sdk');
-    const client = new Client({ appId, appSecret, domain: sdkDomain(brand), disableTokenCache: false });
+    const client = new Client({ appId, appSecret, domain: sdkDomain(brand, openApiBaseUrl), disableTokenCache: false });
     const res = await larkGet(client, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
       user_id_type: 'open_id',
     });
@@ -78,10 +79,11 @@ export async function resolveSessionEmailAllowedUser(
   appSecret: string,
   email: string,
   brand: Brand = 'feishu',
+  openApiBaseUrl?: string,
 ): Promise<string | undefined> {
   try {
     const { Client } = await import('@larksuiteoapi/node-sdk');
-    const client = new Client({ appId, appSecret, domain: sdkDomain(brand), disableTokenCache: false });
+    const client = new Client({ appId, appSecret, domain: sdkDomain(brand, openApiBaseUrl), disableTokenCache: false });
     const res = await (client as any).contact.v3.user.batchGetId({
       params: { user_id_type: 'union_id' },
       data: { emails: [email], include_resigned: false },
@@ -104,12 +106,13 @@ export async function detectUnusableOwnerEntries(
   appSecret: string,
   brand: Brand,
   entries: string[],
+  openApiBaseUrl?: string,
 ): Promise<string[]> {
   if (!appSecret) return [];
   let client: any;
   try {
     const { Client } = await import('@larksuiteoapi/node-sdk');
-    client = new Client({ appId, appSecret, domain: sdkDomain(brand), disableTokenCache: false });
+    client = new Client({ appId, appSecret, domain: sdkDomain(brand, openApiBaseUrl), disableTokenCache: false });
   } catch {
     return [];
   }

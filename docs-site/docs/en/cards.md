@@ -57,6 +57,7 @@ Frequently used buttons sit on the card's main row. The low-frequency buttons ma
 | 🗜️ Compact | Send `/compact` to the CLI to compress context (shown only when the CLI supports it) |
 | ⏲️ Idle auto-compact: on/off | More Actions. Compact automatically after the session sits idle, same as [`/idlecompact`](/en/slash-commands) |
 | ⏹ Stop | Interrupt the current turn (same as ^C); the session stays. Only shown while the turn is still running |
+| 🔄 Restart | Restart the CLI process while preserving session context, same as `/restart`. Hidden for adopted and remote sessions |
 | ❌ Close Session | Close the session; adopted sessions show "⏏ Disconnect" here. Admins can close any session; talk-only users can close the **topics they opened themselves** (per-topic direct messages included) |
 | 🔁 Retry Last Task | Appears when the quota recovers and the status becomes "Ready to retry" |
 | Reasoning effort dropdown | Codex sessions (tmux backend, no sandbox, not using RPC input) can change reasoning effort while running; it applies from the next turn. For managed local Claude Code sessions, saves made while idle or suspended apply after the next restart or cold resume. `CLAUDE_CODE_EFFORT_LEVEL` and startup commands that set `/effort` take precedence |
@@ -68,13 +69,12 @@ You can hide buttons you don't need in the Dashboard (see "Hiding card buttons" 
 **You don't have to wait for it to finish.** With output shown, tap "⌨️ Terminal Keys ▾" and a set of terminal keys appears at the bottom of the card: × (Esc), ^C, ⇥ (Tab), ␣ (Space), ↵ (Enter), arrow keys, ▲ half page up, ▼ half page down. Tapping × presses Esc in the terminal; after interrupting, just send a new instruction.
 
 - The terminal keys are only available when **output is shown**, and remote backends (Riff / Mojo) don't have them. They start hidden; once you show them, later cards of the same session keep them shown until you hide them again.
-- By default, messages you send while a turn is running are queued and fed in after it ends. To correct course immediately, tap × (Esc) or ⏹ Stop first.
+- A message you send while a turn is running: CLIs that accept input while busy (such as Claude Code and Codex) may fold it into that turn, ZCode switches to the new message, and other CLIs feed it in after the turn ends; messages from other bots always wait for the turn to end. To correct course immediately, tap × (Esc) or ⏹ Stop first.
 
 ### Card lifecycle
 
 - **A new card each turn**: the previous card freezes as an archive, so history stays easy to follow. After a session is moved to another chat with [`/relay`](/en/relay), the original card also freezes and loses its buttons.
 - **Resumable after close**: the close card has a "▶️ Resume Session" button. When the CLI supports native resume, it also shows the native command (e.g. `claude --resume <id>`) for manual recovery.
-- Management buttons such as "🔄 Restart" live on the session card, not on each turn's status card.
 
 ## Cards that need a click from you
 
@@ -196,6 +196,38 @@ Toggle each one under "Live card buttons" in the Dashboard, or:
 ```
 
 Values: `output` (show output, export text, refresh), `terminal`, `writeLink`, `compact` (including idle auto-compact), `stop`, `close`. `/botconfig unset hiddenStreamingCardButtons` shows them all again.
+
+### Command buttons
+
+The live card of a Claude Code session can carry up to 4 extra buttons. Clicking one is the same as typing a fixed slash command into the session. Configure them in `bots.json`, or with `/botconfig set streamingCardCommandButtons <JSON>`:
+
+```json
+"streamingCardCommandButtons": [
+  { "label": "📊 Context", "command": "/context" }
+]
+```
+
+- The buttons sit before **Close session**. The card only carries each button's position and fingerprint; the command is read from the current configuration when clicked, so after a configuration change an old card asks you to use the latest one.
+- A click while the session is idle is sent at once. A click while a turn is running, or right after a slash command that has not finished yet, is queued and sent once the session is free. One click per session is queued; a newer click replaces an older one, and a double click runs the command twice, the second only after the first has finished. The queue lives in memory and is lost when the daemon restarts.
+- A command counts as finished once the CLI has reported starting it and is back at its prompt, or once it has ended in failure. In two cases a queued click can go out before the command before it has finished: a slash command typed while a turn is still running, which the CLI takes and runs only after that turn; and a command the CLI holds back for more than a few seconds before starting it, for example behind an earlier local command still running. The CLI still runs them in order, but the earlier command's output goes into the click's reply.
+- If, while queued, the session switches to another conversation, the buttons change, the clicker loses operate permission, or the CLI does not accept the command, it is not sent and the session gets a short note. A reload that keeps the conversation (such as `/restart`) does not drop it.
+- The command is typed into the CLI as is: botmux's own commands (such as `/close` or `/restart`) are not run, and a command that opens a picker (such as `/model` without arguments) stops at the picker, so give it its arguments.
+- Shown only on local Claude Code sessions that botmux launched itself, not on adopted terminals, remote backends or headless sessions. Like **Close session**, the buttons need operate permission.
+- Without configuration there are no buttons and the card is unchanged.
+- The advisor has its own switch and needs no entry here; see **Advisor button** below.
+
+### Advisor button
+
+With `claudeAdvisorButton` on (**Advisor button** under the Dashboard's live card buttons, or `/botconfig set claudeAdvisorButton on`), the live card of a Claude Code session gets a **🧠 Advisor** button that types `/advisor <model>` into the session. Set the model with `claudeAdvisorButtonModel`, for example `/botconfig set claudeAdvisorButtonModel fable`; the default is `opus`. Off by default, and without it there is no such button.
+
+- Sending, queueing and permission work as for the command buttons above; it does not count toward their 4.
+- Once Claude Code reports `Advisor set to <model>`, a line under the buttons says **🧠 Advisor on: <model>**. When Claude Code saves the pick but will not use it yet (for example the main model does not support an advisor, or the advisor is less capable than the main model), the line shows Claude Code's own message instead. A refused command (a mistyped model name, say) shows Claude Code's message too, until the next `/advisor`; the advisor setting itself is unchanged. After `/advisor off` the line goes away. An `/advisor` sent by hand from IM updates the line too; one run straight in the terminal, including the picker, shows at the card's next refresh.
+- The line only reflects an `/advisor` recorded in this session. Claude Code saves the `/advisor` pick as its default, so later sessions start with the advisor on but without the line until the button is clicked there; after `/clear` the line goes away while the advisor stays on. When the card reads the session record afresh, after a daemon restart for example, it looks for the latest `/advisor` at most 64 MB back from the end; in a long conversation with more written since, the line goes away until the button is clicked again.
+- Because `/advisor` changes Claude Code's default, the card has no "turn off" button; type `/advisor off` in the session when needed.
+
+### Apply effort changes now
+
+By default a Claude Code effort pick on the live card is saved for this session and applies at the next restart or cold resume. With `claudeEffortApplyNow` on (**Apply effort change now** under the Dashboard's live card buttons, or `/botconfig set claudeEffortApplyNow on`), an idle session reloads in place right after the pick (`--resume`, conversation kept) and the new effort applies at once. A session with background tasks, a suspended one, one still running a command typed a moment ago, or one already at that effort is only saved, not reloaded. While a turn is running the pick is refused as before; choose again after the turn ends.
 
 ### Other card-related switches
 

@@ -1,7 +1,7 @@
 import { loadBotConfigs } from '../bot-registry.js';
 import { readBotAdminUnions } from './bot-admin-unions-store.js';
 import { getDeploymentIdentity } from './deployment-identity.js';
-import { FEDERATION_STALE_MS } from './federation-roster.js';
+import { FEDERATION_STALE_MS, FEDERATION_TRUST_ROSTER_GRACE_MS } from './federation-roster.js';
 import { listAllFederatedDeployments } from './federation-store.js';
 import { cachedFederationHubRosters } from './federation-hub-roster.js';
 
@@ -21,7 +21,7 @@ export function trustsFederatedSameOwnerBot(dataDir: string, appId: string,
       adminUnionIds: bot.adminUnionIds, larkTransportEnabled: bot.larkTransportEnabled,
       stale: Date.now() - deployment.lastSeenAt > FEDERATION_STALE_MS,
     })));
-    for (const hub of cachedFederationHubRosters(dataDir, { maxAgeMs: 90_000 })) {
+    for (const hub of cachedFederationHubRosters(dataDir, { maxAgeMs: FEDERATION_TRUST_ROSTER_GRACE_MS })) {
       if (hub.membership.deploymentId === selfId) bots.push(...hub.bots.map(bot => ({
         appId: bot.appId, machineId: bot.machineId, unionId: bot.unionId,
         adminUnionIds: bot.adminUnionIds, larkTransportEnabled: bot.larkTransportEnabled,
