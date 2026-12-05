@@ -2,14 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
-import { HOST_POST_MAX_RECALL_AFTER_SEC, HOST_POST_MAX_TEXT_BYTES, HOST_POST_PATH, hostPostRequest } from '../core/host-post-request.js';
+import { HOST_POST_MAX_RECALL_AFTER_SEC, HOST_POST_MAX_TEXT_BYTES, HOST_POST_PATH, hostPostContent, hostPostRequest } from '../core/host-post-request.js';
 import { findOnlineDaemon, parseDaemonIpcPort } from '../utils/daemon-discovery.js';
 
-const USAGE = `botmux post — 从宿主 shell 以指定 Bot 的身份发送飞书文本
+const USAGE = `botmux post — 从宿主 shell 以指定 Bot 的身份发送飞书文本或卡片
 
 用法
   botmux post --bot <cli_...> --chat-id <oc_...> [--into <om_...>] --text <正文> [--urgent app|sms|phone --urgent-user <ou_...>]
   botmux post --bot <cli_...> --user-open-id <ou_...> --text <正文> [--urgent app|sms|phone] [--recall-after <秒>]
+
+  botmux post --bot <cli_...> --chat-id <oc_...> --card-file ./card.json
+  botmux post --bot <cli_...> --user-open-id <ou_...> --card-json '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}'
 
 --into 是目标群中话题的根消息 ID。私聊 open_id 必须属于发送 Bot 的应用。
 --bot 只接受 cli_ 开头的飞书 App ID。
@@ -20,6 +23,7 @@ const USAGE = `botmux post — 从宿主 shell 以指定 Bot 的身份发送飞�
 超时或连接中断返回 outcome_unknown。retryable 为 true 时，用原 ID、目的地和正文在首次尝试后 50 分钟内重试。
 retryable 为 false 时请检查错误并核对投递结果。
 用 --text-file <路径> 从 UTF-8 文件读正文，--text-file - 从 stdin 读。
+--card-file <路径> 或 --card-json <JSON> 发送自定义卡片，四种正文来源只能选一种。
 正文不能全为空白，最多 ${HOST_POST_MAX_TEXT_BYTES} 字节。成功后在 stdout 输出 JSON 回执。`;
 
 function fail(code: 1 | 2, error: string, extra?: Record<string, unknown>): number {
@@ -42,6 +46,8 @@ export async function cmdPost(args: string[]): Promise<number> {
         'user-open-id': { type: 'string' },
         text: { type: 'string' },
         'text-file': { type: 'string' },
+        'card-file': { type: 'string' },
+        'card-json': { type: 'string' },
         urgent: { type: 'string' },
         'urgent-user': { type: 'string' },
         'recall-after': { type: 'string' },
@@ -58,8 +64,10 @@ export async function cmdPost(args: string[]): Promise<number> {
       return 0;
     }
     const textFile = values['text-file'];
-    if ((values.text === undefined) === (textFile === undefined)) {
-      throw new Error('请指定 --text 或 --text-file');
+    const cardFile = values['card-file'];
+    const cardJson = values['card-json'];
+    if ([values.text, textFile, cardFile, cardJson].filter(value => value !== undefined).length !== 1) {
+      throw new Error('请指定一个正文来源：--text、--text-file、--card-file 或 --card-json');
     }
     const urgentUsersRaw = values['urgent-user'];
     const urgentUserOpenIds = urgentUsersRaw === undefined
@@ -71,18 +79,23 @@ export async function cmdPost(args: string[]): Promise<number> {
       if (!/^\d+$/.test(recallRaw.trim())) throw new Error('--recall-after 必须为正整数秒数');
       recallAfterSec = Number(recallRaw.trim());
     }
+    const file = cardFile ?? textFile;
+    const text = file === undefined ? cardJson ?? values.text : readFileSync(textFile === '-' ? 0 : file, 'utf8');
     const parsed = hostPostRequest.safeParse({
       larkAppId: values.bot,
       requestId: values['request-id'] ?? randomUUID(),
       chatId: values['chat-id'],
       rootMessageId: values.into,
       userOpenId: values['user-open-id'],
-      text: textFile === undefined ? values.text : readFileSync(textFile === '-' ? 0 : textFile, 'utf8'),
+      text,
+      ...(cardJson !== undefined || cardFile !== undefined ? { msgType: 'interactive' } : {}),
       ...(values.urgent !== undefined ? { urgent: values.urgent } : {}),
       ...(urgentUserOpenIds !== undefined ? { urgentUserOpenIds } : {}),
       ...(recallAfterSec !== undefined ? { recallAfterSec } : {}),
     });
     if (!parsed.success) throw new Error('Bot App ID、目的地、正文或加急参数无效，请查看 botmux post --help');
+    const content = hostPostContent(parsed.data.text, parsed.data.msgType);
+    if (!content.ok) throw new Error(content.error);
     request = parsed.data;
   } catch (error) {
     return fail(2, 'invalid_arguments', { detail: error instanceof Error ? error.message : String(error) });

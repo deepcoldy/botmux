@@ -1433,8 +1433,16 @@ export interface Session {
   suspendedColdResume?: boolean;
   /** CLI used to spawn this session, frozen at creation so bot-level CLI edits only affect new sessions. */
   cliId?: import('./adapters/cli/types.js').CliId;
-  /** Frozen at creation; absent on historical/adopted sessions means default. */
+  /** Set at creation or by an explicit bulk update; historical absence means default. */
   promptInjection?: 'default' | 'none';
+  /** Explicit bulk update; the current mode stays in force until a cold boundary. */
+  promptInjectionUpdate?: {
+    id: string;
+    mode: 'default' | 'none';
+    state: 'pending' | 'retiring' | 'restarting' | 'applied' | 'failed';
+    resume: boolean;
+    error?: string;
+  };
   /** Migration-only fallback for a persistent pane launched before
    * BOTMUX_REPLY_DELIVERY existed. The first post-upgrade fork resolves and
    * persists this value once; later forks MUST NOT recompute it from live bot
@@ -3097,6 +3105,8 @@ export type WorkerToDaemonBase =
    * CLI input queue. The daemon persists a root-bound receipt only after this
    * acknowledgement; IPC arrival alone is not acceptance. */
   | { type: 'turn_input_committed'; turnId: string; dispatchAttempt?: number; durablePrimaryInbox?: true; activeTurnSteer?: true; recoveredTurn?: true; startedAtMs?: number }
+  /** Whether this worker has at least one authorized web-terminal viewer. */
+  | { type: 'terminal_viewer_presence'; connected: boolean }
   /** Snapshot of input this worker holds that its CLI has not taken yet.
    * `pending`: anything still queued, being written, or submitted with its
    * receipt unresolved — destroying the CLI now would lose it. `writingTurnId`:

@@ -10,7 +10,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   larkGet: (...args: any[]) => getMock(...args),
 }));
 
-import { botProvablyOwnsChat, disbandChat, probeChatGone } from '../src/services/groups-store.js';
+import { botProvablyOwnsChat, disbandChat, probeChatGone, probeChatRetained } from '../src/services/groups-store.js';
 
 beforeEach(() => {
   removeMock.mockReset();
@@ -65,6 +65,31 @@ describe('probeChatGone', () => {
   ])('never reports gone for %s', async (_label, chat, member) => {
     answer(chat, member);
     expect(await probeChatGone('cli_test', 'oc_test')).toBeUndefined();
+  });
+});
+
+describe('probeChatRetained', () => {
+  function answer(chat: unknown, member?: unknown) {
+    getMock.mockImplementation(async (_client: unknown, path: string) => {
+      const value = path.endsWith('/members/is_in_chat') ? member : chat;
+      if (value instanceof Error) throw value;
+      return value;
+    });
+  }
+
+  it('proves retention only for a normal chat with the bot still present', async () => {
+    answer(info('normal'), inChat(true));
+    expect(await probeChatRetained('cli_test', 'oc_test')).toBe(true);
+  });
+
+  it.each([
+    ['dissolved_save membership remains true', info('dissolved_save'), inChat(true)],
+    ['normal chat without the bot', info('normal'), inChat(false)],
+    ['chat info error', { code: 99992356, msg: 'invalid chat' }, inChat(true)],
+    ['thrown request', new Error('network'), inChat(true)],
+  ])('returns unknown rather than positive retention for %s', async (_label, chat, member) => {
+    answer(chat, member);
+    expect(await probeChatRetained('cli_test', 'oc_test')).toBeUndefined();
   });
 });
 
