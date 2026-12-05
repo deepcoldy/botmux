@@ -271,3 +271,83 @@ export function startupIdleReportScreenAdmits(screen: string, readyPattern: RegE
 export function programStatusBlockHoldsTypeAhead(block: ProgramStatusBlock | null): boolean {
   return block !== null && block.kind !== 'question';
 }
+
+export interface FirstPromptTimeoutProgramStatusInput {
+  /** OSC 7501 authority is currently engaged on IdleDetector. */
+  programStatusActive: boolean;
+  /** Latest blocked record from OSC 7501 (null when not blocked). */
+  programStatusBlock: ProgramStatusBlock | null;
+  /** OSC 7501 holds a non-blocked `working` record. */
+  programStatusHeldWorking: boolean;
+  /** Milliseconds elapsed since this CLI spawn armed the first-prompt timeout. */
+  elapsedMs: number;
+  /** Absolute hard cap for keeping startup queued (default 90s). */
+  hardTimeoutMs: number;
+  /** Re-check cadence while waiting below the hard cap (default 5s). */
+  recheckMs: number;
+  /** Milliseconds since the last accepted OSC 7501 report. */
+  programStatusQuietMs: number;
+  /** Milliseconds since the last PTY output byte. */
+  ptyQuietMs: number;
+  /** Minimum OSC 7501 silence required before a hard-cap fallback may override
+   *  a suspected lost startup `idle` report. */
+  staleQuietMs: number;
+  /** Minimum PTY silence required for the hard-cap fallback. */
+  ptyQuietThresholdMs: number;
+  /** Positive verification that the live screen shows a clean, empty, unblocked
+   *  composer ready for input (`undefined` or `false` when unverified). */
+  composerVerifiedReady?: boolean;
+}
+
+export type FirstPromptTimeoutProgramStatusDecision =
+  | { action: 'proceed' }
+  | { action: 'defer'; state: 'blocked' | 'working'; waitMs: number }
+  | { action: 'hold-hard-timeout'; state: 'blocked' | 'working'; reason: 'human-block' | 'still-active' | 'composer-unverified' }
+  | { action: 'fallback-ready'; state: 'blocked' | 'working' };
+
+/**
+ * Decide how `releaseFirstPromptTimeout` must treat an active OSC 7501
+ * `blocked` / `working` report during CLI startup.
+ *
+ * A large `--resume` session (e.g. a 7+ MB Claude Code JSONL) commonly takes
+ * >15s to finish loading while emitting OSC 7501 `state=blocked` and then
+ * `state=idle` once the composer actually accepts input. Letting the 15s soft
+ * first-prompt timeout overrule that authoritative `blocked` signal writes
+ * startup commands (e.g. `/effort xhigh`) into a CLI that is not yet accepting
+ * submissions, stranding them in the composer.
+ *
+ * - Below `hardTimeoutMs`: always defer and re-check; a real OSC `idle` edge
+ *   immediately wakes `markPromptReady` without waiting for the next tick.
+ * - At/past `hardTimeoutMs`: never auto-override an explicit human-gate block
+ *   (`permission` / `auth`), an actively changing session, or a screen whose
+ *   composer is not positively verified clean and empty. Only when every
+ *   independent signal agrees (OSC + PTY silent past thresholds AND live
+ *   composer positively verified ready) may the hard cap fall back to ready so
+ *   a permanently lost `idle` report does not deadlock the session forever.
+ */
+export function decideFirstPromptTimeoutProgramStatus(
+  input: FirstPromptTimeoutProgramStatusInput,
+): FirstPromptTimeoutProgramStatusDecision {
+  if (!input.programStatusActive || (!input.programStatusBlock && !input.programStatusHeldWorking)) {
+    return { action: 'proceed' };
+  }
+  const state: 'blocked' | 'working' = input.programStatusBlock ? 'blocked' : 'working';
+  const remainingMs = Math.max(0, input.hardTimeoutMs - input.elapsedMs);
+  if (remainingMs > 0) {
+    return {
+      action: 'defer',
+      state,
+      waitMs: Math.min(Math.max(1, input.recheckMs), remainingMs),
+    };
+  }
+  if (input.programStatusBlock?.kind === 'permission' || input.programStatusBlock?.kind === 'auth') {
+    return { action: 'hold-hard-timeout', state: 'blocked', reason: 'human-block' };
+  }
+  if (input.programStatusQuietMs < input.staleQuietMs || input.ptyQuietMs < input.ptyQuietThresholdMs) {
+    return { action: 'hold-hard-timeout', state, reason: 'still-active' };
+  }
+  if (input.composerVerifiedReady !== true) {
+    return { action: 'hold-hard-timeout', state, reason: 'composer-unverified' };
+  }
+  return { action: 'fallback-ready', state };
+}

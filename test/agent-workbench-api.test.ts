@@ -153,6 +153,16 @@ describe('Agent Workbench API integration contract', () => {
     });
   });
 
+  it.each([
+    [503, 'terminal_suspended', { suspended: true, url: null, expiresAt: null }],
+    [503, 'daemon_offline', null],
+    [409, 'terminal_unavailable', null],
+    [401, 'unauthorized', null],
+  ] as const)('preserves only the confirmed suspension response (%s %s)', async (status, error, expected) => {
+    const api = createWorkbenchApi(async () => new Response(JSON.stringify({ ok: false, error }), { status }));
+    expect(await api.getTerminalViewLink('session-0')).toEqual(expected);
+  });
+
   it('把服务端给的同源相对路径拼成本页地址，pathname 与 viewToken 原样保留', async () => {
     // P1-5 起服务端只回同源相对路径。它同时解决两件事：手机所在办公网只放行 dashboard
     // 端口（对反代 8801 完全不可达，绝对地址 iframe 一片空白），以及只读凭证绝不能被

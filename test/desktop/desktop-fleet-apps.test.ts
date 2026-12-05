@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { listFleetApps } from '../../src/desktop/main/fleet-apps.js';
+import { listFleetApps } from '../../src/desktop/host/fleet-apps.js';
 
 const homes: string[] = [];
 

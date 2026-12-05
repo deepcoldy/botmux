@@ -96,5 +96,5 @@ For a published release, use an exact version such as:
 }
 ```
 
-Desktop should bundle this package into its Electron main-process output rather
-than adding it to the unpacked runtime dependency closure.
+Desktop integrations should bundle this package into their own native host process
+rather than adding it to an unpacked runtime dependency closure.

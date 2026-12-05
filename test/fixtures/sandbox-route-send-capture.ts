@@ -25,5 +25,9 @@ import { defaultHttpInstance } from '@larksuiteoapi/node-sdk';
   }
   return { data, status: 200, statusText: 'OK', headers: {}, config };
 };
+if (process.argv.slice(2, 4).join(' ') === 'chat create' && process.env.TEST_SESSION_CHAT_SHORT_DEADLINE === '1') {
+  const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+  AbortSignal.timeout = delay => nativeTimeout(delay === 60_000 ? 1_500 : delay);
+}
 process.argv = [process.execPath, './src/cli.ts', ...process.argv.slice(2)];
 await import('../../src/cli.js');

@@ -66,14 +66,15 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync,
-  readdirSync, renameSync, rmSync, statSync, chmodSync,
+  copyFileSync, createReadStream, createWriteStream, existsSync, linkSync, lstatSync,
+  mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, chmodSync, utimesSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { GITHUB_REPO } from './restart-report.js';
+import { redactChildEnv } from '../utils/child-env.js';
 import { getReleaseStream, resolveHttpProxy } from './release-download.js';
 import {
   fetchConfiguredPackageArtifact,
@@ -183,6 +184,81 @@ async function sha512FileBase64(path: string): Promise<string> {
   return hash.digest('base64');
 }
 
+export interface BinaryFileIdentity {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+}
+
+export function binaryBackupPath(target: string): string {
+  return `${target}.prev`;
+}
+
+export function readBinaryFileIdentity(path: string): BinaryFileIdentity | null {
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function sameBinaryIdentity(a: BinaryFileIdentity | null, b: BinaryFileIdentity | null): boolean {
+  if (!a || !b) return false;
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
+export interface BinaryRollbackResult {
+  rolledBack: boolean;
+  reason?: 'missing-backup' | 'target-changed';
+  backupPath: string;
+}
+
+/**
+ * Atomically restore `<target>.prev` over `<target>`. When `expectedCurrentIdentity`
+ * is supplied, refuses to clobber a concurrent out-of-band update that already
+ * replaced `<target>` with a different inode/build.
+ */
+export function rollbackStandaloneBinary(
+  target: string,
+  options: {
+    backupPath?: string;
+    expectedCurrentIdentity?: BinaryFileIdentity | null;
+    probeBackup?: BinarySelfUpdateDeps['probeBinary'];
+  } = {},
+): BinaryRollbackResult {
+  const backupPath = options.backupPath ?? binaryBackupPath(target);
+  let backupStat;
+  try {
+    backupStat = lstatSync(backupPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { rolledBack: false, reason: 'missing-backup', backupPath };
+    }
+    throw error;
+  }
+  if (!backupStat.isFile() || backupStat.isSymbolicLink()) {
+    return { rolledBack: false, reason: 'missing-backup', backupPath };
+  }
+  if (options.expectedCurrentIdentity) {
+    const current = readBinaryFileIdentity(target);
+    if (!sameBinaryIdentity(current, options.expectedCurrentIdentity)) {
+      return { rolledBack: false, reason: 'target-changed', backupPath };
+    }
+  }
+  if (options.probeBackup) {
+    const probe = options.probeBackup(backupPath);
+    if (probe.error || probe.status !== 0) {
+      const raw = probe.error?.message || probe.stderr || `exit ${probe.status ?? probe.signal ?? 'unknown'}`;
+      throw new Error(`回滚备份探针失败（${String(raw).trim()}）`);
+    }
+  }
+  renameSync(backupPath, target);
+  return { rolledBack: true, backupPath };
+}
+
 export interface BinarySelfUpdateResult {
   /** The asset that was installed. */
   asset: string;
@@ -193,6 +269,10 @@ export interface BinarySelfUpdateResult {
   /** Transport used for the candidate. Registry packages are compressed and
    *  usually faster on configured mirrors; GitHub remains the fail-safe. */
   source: 'registry-package' | 'github-release';
+  /** Backup of the previous executable (`<target>.prev`) when one existed. */
+  backupPath?: string;
+  /** File identity of the newly installed executable for race-safe rollback. */
+  installedIdentity?: BinaryFileIdentity;
 }
 
 export type BinaryUpdatePhase = 'download' | 'checksum' | 'probe' | 'swap';
@@ -224,6 +304,12 @@ export interface BinarySelfUpdateDeps {
   extractRegistryBinary?: (archive: string, destinationDir: string) => string;
   /** Execute the downloaded candidate before activation (injected for tests). */
   probeBinary?: (path: string) => { status: number | null; signal?: NodeJS.Signals | null; error?: Error; stdout?: string | Buffer | null; stderr?: string | Buffer | null };
+  /** Probe the newly swapped `target` after rename; defaults to `probeBinary`. */
+  postSwapProbeBinary?: (path: string) => { status: number | null; signal?: NodeJS.Signals | null; error?: Error; stdout?: string | Buffer | null; stderr?: string | Buffer | null };
+  /** Extra post-swap activation check (throwing triggers automatic rollback to `.prev`). */
+  verifyInstalled?: (installedPath: string) => void | Promise<void>;
+  /** Override backup creation for tests. */
+  createBackup?: (source: string, backupDest: string) => void;
   /** Observe download byte counts and stage transitions (dashboard progress). */
   onProgress?: (progress: BinaryUpdateProgress) => void;
 }
@@ -239,6 +325,7 @@ function extractRegistryBinaryWithTar(archive: string, destinationDir: string): 
     encoding: 'utf-8',
     timeout: 30_000,
     windowsHide: true,
+    env: redactChildEnv(process.env),
   });
   if (result.error || result.status !== 0) {
     const detail = String(result.error?.message || result.stderr || `exit ${result.status}`).trim();
@@ -296,9 +383,15 @@ export async function applyStandaloneUpdate(
  *
  * Checksum verification happens BEFORE the rename, so a truncated or tampered
  * download is discarded while the working binary is still in place. Registry
- * packages require their manifest's SHA-512 integrity; the GitHub fallback keeps
- * its existing `.sha256` verification (missing checksum remains a warning,
- * matching install.sh, with size + runtime probes still required).
+ * packages require their manifest's SHA-512 integrity; the GitHub fallback
+ * requires a valid published `.sha256` (fail-closed: a missing or malformed
+ * checksum aborts the update rather than installing unverified bytes).
+ *
+ * Before renaming the new executable over an existing `target`, the previous
+ * executable is preserved atomically at `<target>.prev` (via intra-fs hardlink
+ * + rename, falling back to copy + rename). After the swap, the installed path
+ * is probed again (plus any caller-supplied `verifyInstalled` hook); if that
+ * check fails, `<target>.prev` is atomically renamed back over `target`.
  *
  * ── WHY NO `realpathSync(target)` ─────────────────────────────────────────────
  * Renaming over a SYMLINK replaces the link itself and orphans its target
@@ -309,6 +402,52 @@ export async function applyStandaloneUpdate(
  * and resolving again would only add a failure mode of its own (an unreadable
  * parent dir). install.sh's plain `mv` has the same semantics.
  */
+function runCandidateProbe(
+  probeFn: NonNullable<BinarySelfUpdateDeps['probeBinary']>,
+  candidatePath: string,
+  asset: string,
+  expectedVersion: string,
+): void {
+  const probe = probeFn(candidatePath);
+  if (probe.error || probe.status !== 0) {
+    const raw = probe.error?.message || probe.stderr || `exit ${probe.status ?? probe.signal ?? 'unknown'}`;
+    const detail = String(raw).trim().split('\n').slice(0, 8).join(' | ');
+    throw new Error(`${asset} 与当前主机不兼容，保留现有版本：${detail || 'candidate probe failed'}`);
+  }
+  const candidateVersion = String(probe.stdout ?? '').trim();
+  if (candidateVersion !== expectedVersion) {
+    throw new Error(`${asset} 版本校验失败（期望 ${expectedVersion}，实际 ${candidateVersion || 'unknown'}），保留现有版本`);
+  }
+}
+
+function backupExistingBinary(target: string, backupPath: string, token: string): boolean {
+  let st;
+  try {
+    st = lstatSync(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!st.isFile() || st.isSymbolicLink()) return false;
+
+  const prevTmp = join(dirname(target), `.botmux-prev.${token}.tmp`);
+  try {
+    try {
+      // Hardlink + atomic rename: zero extra disk space, preserves exact inode and mtime.
+      linkSync(target, prevTmp);
+    } catch {
+      copyFileSync(target, prevTmp);
+      chmodSync(prevTmp, st.mode & 0o777);
+      try { utimesSync(prevTmp, st.atime, st.mtime); } catch { /* best-effort mtime preservation */ }
+    }
+    renameSync(prevTmp, backupPath);
+    return true;
+  } catch (error) {
+    rmSync(prevTmp, { force: true });
+    throw error;
+  }
+}
+
 export async function replaceStandaloneBinary(
   version: string,
   target: string = process.execPath,
@@ -339,13 +478,13 @@ export async function replaceStandaloneBinary(
       const first = Buffer.concat(chunks).toString('utf-8').trim().split(/\s+/)[0] ?? '';
       return /^[0-9a-f]{64}$/i.test(first) ? first.toLowerCase() : null;
     } catch {
-      return null; // no checksum published (or unreachable) → warn, don't fail
+      return null; // caller enforces fail-closed checksum requirement
     }
   });
   const probeBinary = deps.probeBinary ?? ((path: string) => spawnSync(path, ['--version'], {
     encoding: 'utf-8',
     timeout: 30_000,
-    env: { ...process.env, BOTMUX_INSTALL_PROBE: '1' },
+    env: { ...redactChildEnv(process.env), BOTMUX_INSTALL_PROBE: '1' },
   }));
 
   // Same directory as the target: keeps the rename intra-filesystem (EXDEV).
@@ -412,18 +551,19 @@ export async function replaceStandaloneBinary(
       const res = await fetchStream(`${base}/${asset}`);
       await downloadTo(res, tmp);
       emit('checksum');
-      const expected = await fetchChecksum(`${base}/${asset}.sha256`);
-      if (expected) {
-        const actual = await sha256File(tmp);
-        if (actual !== expected) {
-          throw new Error(`${asset} SHA-256 校验不通过（期望 ${expected}，实际 ${actual}）`);
-        }
+      const expectedRaw = await fetchChecksum(`${base}/${asset}.sha256`);
+      const expected = typeof expectedRaw === 'string' ? expectedRaw.trim().toLowerCase() : '';
+      if (!/^[0-9a-f]{64}$/.test(expected)) {
+        throw new Error(`${asset} 缺少或无法获取有效的 SHA-256 校验文件，已拒绝更新并保留现有版本`);
+      }
+      const actual = await sha256File(tmp);
+      if (actual !== expected) {
+        throw new Error(`${asset} SHA-256 校验不通过（期望 ${expected}，实际 ${actual}）`);
       }
     }
     const bytes = statSync(tmp).size;
-    // A truncated download that still passed (no checksum published) would leave
-    // an unrunnable binary in place of a working one. The real assets are ~100MB+;
-    // anything under a megabyte is a GitHub error page, not an executable.
+    // The real assets are ~100MB+; anything under a megabyte is an error page
+    // or truncated artifact, not a usable executable.
     if (bytes < 1_000_000) {
       throw new Error(`${asset} 下载内容异常（仅 ${bytes} 字节，疑似错误页而非二进制）`);
     }
@@ -434,20 +574,70 @@ export async function replaceStandaloneBinary(
     // Probe the complete module graph before the atomic rename so self-update has
     // the same fail-safe contract as npm postinstall and install.sh.
     emit('probe');
-    const probe = probeBinary(tmp);
-    if (probe.error || probe.status !== 0) {
-      const raw = probe.error?.message || probe.stderr || `exit ${probe.status ?? probe.signal ?? 'unknown'}`;
-      const detail = String(raw).trim().split('\n').slice(0, 8).join(' | ');
-      throw new Error(`${asset} 与当前主机不兼容，保留现有版本：${detail || 'candidate probe failed'}`);
-    }
-    const candidateVersion = String(probe.stdout ?? '').trim();
-    if (candidateVersion !== version) {
-      throw new Error(`${asset} 版本校验失败（期望 ${version}，实际 ${candidateVersion || 'unknown'}），保留现有版本`);
-    }
-    // Atomic swap. NOT a write to `target` — that is ETXTBSY (see header).
+    runCandidateProbe(probeBinary, tmp, asset, version);
+
+    // Atomic swap with `.prev` backup + post-swap probe/activation rollback.
+    // NOT a write to `target` — that is ETXTBSY (see header).
     emit('swap');
-    renameSync(tmp, target);
-    return { asset, target, bytes, source };
+    const backupPath = binaryBackupPath(target);
+    let createdBackup = false;
+    if (deps.createBackup) {
+      let hasRegularTarget = false;
+      try {
+        const st = lstatSync(target);
+        hasRegularTarget = st.isFile() && !st.isSymbolicLink();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      if (hasRegularTarget) {
+        deps.createBackup(target, backupPath);
+        createdBackup = true;
+      }
+    } else {
+      createdBackup = backupExistingBinary(target, backupPath, token);
+    }
+
+    let swapped = false;
+    try {
+      renameSync(tmp, target);
+      swapped = true;
+      const postProbe = deps.postSwapProbeBinary ?? probeBinary;
+      runCandidateProbe(postProbe, target, asset, version);
+      if (deps.verifyInstalled) {
+        await deps.verifyInstalled(target);
+      }
+    } catch (activationError) {
+      if (swapped) {
+        try {
+          if (createdBackup) {
+            renameSync(backupPath, target);
+          } else {
+            rmSync(target, { force: true });
+          }
+        } catch (rollbackError) {
+          const actMsg = activationError instanceof Error ? activationError.message : String(activationError);
+          const rbMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          throw new Error(`${asset} 替换后验证失败（${actMsg}），且自动回滚失败（${rbMsg}）`);
+        }
+        const actMsg = activationError instanceof Error ? activationError.message : String(activationError);
+        throw new Error(
+          createdBackup
+            ? `${asset} 替换后验证失败，已自动回滚到上一版本（${actMsg}）`
+            : `${asset} 替换后验证失败，已移除异常文件（${actMsg}）`,
+        );
+      }
+      throw activationError;
+    }
+
+    const installedIdentity = readBinaryFileIdentity(target) ?? undefined;
+    return {
+      asset,
+      target,
+      bytes,
+      source,
+      ...(createdBackup ? { backupPath } : {}),
+      ...(installedIdentity ? { installedIdentity } : {}),
+    };
   } catch (error) {
     rmSync(tmp, { force: true });
     throw error;

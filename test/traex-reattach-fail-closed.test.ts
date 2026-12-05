@@ -128,7 +128,7 @@ describe.skipIf(!['darwin', 'linux'].includes(process.platform))('reattach fail-
         if (failure === 'rejected') throw Error('injected identity read failure');
         return proof;
       },
-      startTraexSpawnLeaseHeartbeat: vi.fn(), traexContentKeyInFlight: new Set<number>(),
+      startTraexSpawnLeaseHeartbeat: vi.fn(), traexContentKeyInFlight: new Map(),
       traexRuntimeLeaseContext: undefined, pendingTraexSpawnAbandon: undefined, log: vi.fn(),
     };
     scope.createTraexSpawnLeaseContext = loadWorkerFunction('createTraexSpawnLeaseContext', scope);

@@ -320,6 +320,7 @@ function TerminalPage(): React.JSX.Element {
   }, []);
 
   const closeView = useCallback(async (view: HostTerminalView) => {
+    if (workspace.isClosing(view)) return;
     // 关 shell = 结束里面的进程；tmux/herdr 只是断开 attach 客户端，会话本身不受影响。
     if (view.target.kind === 'shell' && (view.status === 'open' || view.status === 'reconnecting')) {
       const ok = await confirm({
@@ -330,7 +331,11 @@ function TerminalPage(): React.JSX.Element {
       });
       if (!ok) return;
     }
-    await workspace.close(view);
+    try {
+      await workspace.close(view);
+    } catch {
+      toast(t('terminal.closeUnconfirmed'), { kind: 'error' });
+    }
   }, []);
 
   const toggleFullscreen = useCallback(async () => {
@@ -396,6 +401,7 @@ function TerminalPage(): React.JSX.Element {
                   type="button"
                   className="terminal-tab-close"
                   aria-label={t('terminal.close')}
+                  disabled={workspace.isClosing(view)}
                   onClick={ev => { ev.stopPropagation(); void closeView(view); }}
                 >
                   ×
@@ -439,7 +445,15 @@ function TerminalPage(): React.JSX.Element {
       </div>
       <div className="terminal-stage">
         <div className="terminal-host" ref={hostRef} />
-        {views.length === 0 ? (
+        {views.length === 0 && workspace.inventoryState !== 'ready' ? (
+          <div className="terminal-empty" role={workspace.inventoryState === 'failed' ? 'alert' : 'status'}>
+            {workspace.inventoryState === 'failed' ? <>
+              <p>{t('terminal.inventoryFailed')}</p>
+              <button type="button" onClick={() => void workspace.syncFromServer()}>{t('terminal.retryInventory')}</button>
+            </> : <p>{t('common.loading')}</p>}
+          </div>
+        ) : null}
+        {views.length === 0 && workspace.inventoryState === 'ready' ? (
           <div className="terminal-empty">
             <h2>{t('terminal.emptyTitle')}</h2>
             <p>{t('terminal.emptyHint')}</p>
@@ -463,7 +477,7 @@ function TerminalPage(): React.JSX.Element {
             <button type="button" className="page-primary-action" onClick={() => void workspace.reopen(active)}>
               {t('terminal.reopen')}
             </button>
-            <button type="button" onClick={() => void workspace.close(active)}>{t('terminal.close')}</button>
+            <button type="button" onClick={() => void closeView(active)}>{t('terminal.close')}</button>
           </div>
         ) : null}
       </div>

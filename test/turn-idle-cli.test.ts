@@ -87,6 +87,9 @@ function baseEnv(dataDir: string, relayDir: string, port: number): NodeJS.Proces
   };
   delete env.BOTMUX_TURN_ID;
   delete env.BOTMUX_DISPATCH_ATTEMPT;
+  // This protocol fixture predates runtime bindings; keep the assertion focused
+  // on frozen turn identity rather than an ambient session binding.
+  delete env.BOTMUX_RUNTIME_BINDING_ID;
   return env;
 }
 

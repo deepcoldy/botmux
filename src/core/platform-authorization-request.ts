@@ -43,6 +43,8 @@ export interface PlatformAuthorizationRequestArgs {
   unionId?: string;
   /** Extra lark-cli scopes the refused command needs. */
   scopes?: readonly string[];
+  /** Request only the tools this caller needs. */
+  tools?: readonly TriggerUserAuthTool[];
   /** Check this caller before reusing an answer and again after resolving the
    * person, before sending a card. */
   stillAllowed?: () => boolean;
@@ -103,7 +105,7 @@ export async function askPlatformToAuthorize(
   while (true) {
     // A cached/shared answer is never a substitute for this caller's own fence.
     if (!callerAllowed(args)) return { kind: 'unavailable' };
-    const tools = platformTools(args.botConfig);
+    const tools = platformTools(args.botConfig).filter(tool => !args.tools || args.tools.includes(tool));
     if (!tools.length) return { kind: 'unavailable' };
     const scopes = tools.includes('lark-cli') ? [...new Set(args.scopes ?? [])].sort() : [];
     const key = JSON.stringify([args.botConfig.larkAppId, who, tools, scopes]);
@@ -146,7 +148,7 @@ async function ask(
   if (!callerAllowed(args)) return { kind: 'unavailable', guardRefused: true };
   // A hot edit can change another tool's route without cancelling the Lark
   // request. Do not send a card with a tool set that belongs to the old policy.
-  const liveTools = platformTools(args.botConfig);
+  const liveTools = platformTools(args.botConfig).filter(tool => !args.tools || args.tools.includes(tool));
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }

@@ -63,6 +63,8 @@ export const WEBHOOK_IDEMPOTENCY_MAX_WAITERS = 64;
 interface Entry {
   /** sha256 of the raw request body — binds the key to the event it named. */
   bodyHash: string;
+  /** Only retries under the same identity may receive the first turn ID. */
+  userEmail?: string;
   /** Identity of the CURRENT reservation occupying this slot. A `settle` must
    *  present the same token or it is ignored. Without this, an ABA is possible:
    *  reservation A hangs past the TTL → the slot is reclaimed → a retry creates
@@ -95,11 +97,15 @@ interface Entry {
  *                  must RE-INSPECT and may take over as the new owner.
  *   - `aborted`  → OUR client hung up. Stop; do not re-inspect and do not dispatch
  *                  (re-inspecting could make a disconnected request become `first`
- *                  and dispatch, defeating the cancellation). Never touches owner state. */
+ *                  and dispatch, defeating the cancellation). Never touches owner state.
+ *   - `overloaded` → the per-process waiter cap was already full when `join`
+ *                  started. Answer a retryable 503 instead of adding another
+ *                  polling waiter or dispatching an unconfirmed duplicate. */
 export type JoinOutcome =
-  | { kind: 'ran'; triggerId: string }
+  | { kind: 'ran'; triggerId?: string }
   | { kind: 'released' }
-  | { kind: 'aborted' };
+  | { kind: 'aborted' }
+  | { kind: 'overloaded' };
 
 /** Monotonic source for reservation tokens. Process-local and never reused, so a
  *  token can only ever identify one reservation. */
@@ -116,7 +122,7 @@ export type WebhookIdempotencyDecision =
   | { kind: 'first'; key: string; token: number }
   /** Same key, same body, and the first delivery has ALREADY COMPLETED
    *  successfully. Safe to answer 2xx immediately: the event provably ran. */
-  | { kind: 'duplicate'; key: string; firstTriggerId: string }
+  | { kind: 'duplicate'; key: string; firstTriggerId?: string }
   /** Same key, same body, but the first delivery is STILL IN FLIGHT — its outcome
    *  is unknown. Must NOT be ACKed as handled: if that first delivery then fails,
    *  a sender that stopped retrying because of our 2xx has lost the event.
@@ -212,6 +218,7 @@ export function inspectWebhookIdempotency(
   key: string | undefined,
   rawBody: Buffer,
   now: number = Date.now(),
+  userEmail?: string,
 ): WebhookIdempotencyDecision {
   const trimmed = key?.trim();
   if (!trimmed || trimmed.length > WEBHOOK_IDEMPOTENCY_MAX_KEY_LENGTH) return { kind: 'disabled' };
@@ -247,7 +254,7 @@ export function inspectWebhookIdempotency(
             const i = list.indexOf(finish);
             if (i >= 0) list.splice(i, 1);   // drop our own resolver, never the owner's slot
           }
-          resolve(outcome);
+          resolve(outcome.kind === 'ran' && owner.userEmail !== userEmail ? { kind: 'ran' } : outcome);
         };
         const onAbort = () => finish({ kind: 'aborted' });
         // Past the owner's deadline the slot is reclaimable, so stop waiting and
@@ -261,7 +268,8 @@ export function inspectWebhookIdempotency(
       });
       return { kind: 'in_flight', key: trimmed, join };
     }
-    return { kind: 'duplicate', key: trimmed, firstTriggerId: current.triggerId! };
+    return { kind: 'duplicate', key: trimmed,
+      ...(current.userEmail === userEmail ? { firstTriggerId: current.triggerId } : {}) };
   }
   // Capacity is a REAL bound. `evict` cannot make room when every entry is still
   // in flight (it refuses to preempt those), so rather than growing without limit
@@ -269,7 +277,7 @@ export function inspectWebhookIdempotency(
   // as it would be with no key at all — degraded dedup, never a lost event.
   if (win.size >= WEBHOOK_IDEMPOTENCY_MAX_ENTRIES) return { kind: 'disabled' };
   const token = nextToken++;
-  win.set(trimmed, { bodyHash, token, inFlight: true, expiresAt: now + WEBHOOK_IDEMPOTENCY_TTL_MS });
+  win.set(trimmed, { bodyHash, userEmail, token, inFlight: true, expiresAt: now + WEBHOOK_IDEMPOTENCY_TTL_MS });
   return { kind: 'first', key: trimmed, token };
 }
 

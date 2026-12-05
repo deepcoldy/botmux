@@ -33,7 +33,7 @@ export function resolveFileBridgePath(
     if (bySid) return bySid;
   }
   if (pid != null && Number.isInteger(pid) && pid > 0) {
-    return spec.locate.byPid?.(pid);
+    return spec.locate.byPid?.(pid, opts.nativeSessionDir);
   }
   return undefined;
 }
