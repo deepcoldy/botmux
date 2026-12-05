@@ -13757,7 +13757,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
 // 本机 IPC 只接受结构化 argv；daemon 用签名绑定复核落点，并从同一 canonical
 // 载荷和权威 origin 重建 prompt/turnId，拒绝任意指令文本和自报的独立幂等键。
 ipcRoute('POST', '/api/sessions/:sessionId/dispatch-handoff', async (req, res, params) => {
-  const body = await readJsonBody<Record<string, unknown>>(req).catch((): Record<string, unknown> => ({}));
+  let body: Record<string, unknown>;
+  try {
+    body = await readJsonBody<Record<string, unknown>>(req, 256 * 1024);
+  } catch (error) {
+    return jsonRes(res, error instanceof JsonBodyTooLargeError ? 413 : 400, {
+      ok: false, error: error instanceof JsonBodyTooLargeError ? 'body_too_large' : 'bad_json',
+    });
+  }
   const caller = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, caller, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });

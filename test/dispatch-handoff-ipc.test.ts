@@ -183,6 +183,12 @@ describe('dispatch handoff production IPC route', () => {
     });
   });
 
+  it('rejects an oversized unauthenticated JSON body before dispatching', async () => {
+    const response = await post({ body: { ...requestFor(), padding: 'x'.repeat(300 * 1024) } });
+    expect(response).toMatchObject({ status: 413, body: { error: 'body_too_large' } });
+    expect(mocks.deliver).not.toHaveBeenCalled();
+  });
+
   it('delivers a legacy thread binding to the real owner root with canonical serial parameters', async () => {
     writeBinding();
     const request = requestFor();
@@ -195,7 +201,7 @@ describe('dispatch handoff production IPC route', () => {
       expectedSessionId: OWNER, threadRootId: ROOT, silent: true, queueAfterActiveTurn: true,
       announcement: { texts: [], images: [] }, attachments: [],
     });
-    expect(input.prompt).toContain('不可变批次正文');
+    expect(input.prompt).not.toContain('./task.md');
     expect(input.prompt).not.toContain('--session-id');
     expect(input.prompt).not.toContain('--brief-file');
   });

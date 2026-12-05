@@ -199,7 +199,7 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { expandHomePath, invalidWorkingDirs } from './utils/working-dir.js';
 import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
-import { dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
@@ -19410,6 +19410,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   const suppressScheduleCreate = dispatchArgs.noDelegates?.includes('schedule:create') === true;
 
   let brief = dispatchArgs.brief ?? '';
+  if (dispatchArgs.briefBase64 !== undefined) {
+    const decoded = decodeDispatchBriefBase64(dispatchArgs.briefBase64);
+    if (decoded === undefined) { console.error('--brief-base64 内容不是有效的严格 Base64。'); process.exit(1); }
+    brief = decoded;
+  }
   if (briefFile === '-') {
     brief = readFileSync(0, 'utf-8');
   } else if (briefFile) {

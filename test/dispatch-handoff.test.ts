@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
@@ -36,6 +37,15 @@ function build(overrides: {
   });
 }
 
+function briefFromCanonicalArgv(argv: string[]): string | undefined {
+  const parsed = parseDispatchArgs(argv.slice(1));
+  if (!parsed.ok) return undefined;
+  if ((parsed.value as any).briefBase64 !== undefined) {
+    return Buffer.from((parsed.value as any).briefBase64, 'base64').toString('utf8');
+  }
+  return parsed.value.brief;
+}
+
 describe('dispatch handoff canonical request', () => {
   it.each([
     { name: 'separate values', argv: BASE_ARGV },
@@ -52,12 +62,10 @@ describe('dispatch handoff canonical request', () => {
     expect(result.value.argv.some(arg => arg === '--brief-file' || arg.startsWith('--brief-file='))).toBe(false);
     const parsed = parseDispatchArgs(result.value.argv.slice(1));
     expect(parsed.ok).toBe(true);
-    if (parsed.ok) expect(parsed.value).toMatchObject({
-      into: ROOT, brief: '批次正文\n第二行', resultDelivery: 'publish-and-relay',
-    });
+    if (parsed.ok) expect(parsed.value).toMatchObject({ into: ROOT, resultDelivery: 'publish-and-relay' });
     expect(parsed.ok && parsed.value.sessionId).toBeUndefined();
     expect(parsed.ok && parsed.value.briefFile).toBeUndefined();
-    expect(result.value.prompt).toContain('批次正文\n第二行');
+    expect(briefFromCanonicalArgv(result.value.argv)).toBe('批次正文\n第二行');
     expect(result.value.prompt).not.toContain('./task.md');
     expect(result.value.turnId).toMatch(/^handoff:[0-9a-f]{16}$/);
     expect(result.value.prompt.length).toBeLessThanOrEqual(20_000);
@@ -76,10 +84,76 @@ describe('dispatch handoff canonical request', () => {
     expect(parsed.ok && parsed.value.sessionId).toBeUndefined();
   });
 
+  it.each(['--help', '-h', '~/notes', 'nul\0and\x1b[31m'])('round-trips a snapshot without raw shell bytes: %j', briefSnapshot => {
+    const result = build({ briefSnapshot });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.command).not.toContain(briefSnapshot);
+    expect(result.value.command).not.toContain('\0');
+    expect(result.value.command).not.toContain('\x1b');
+    const parsed = parseDispatchArgs(result.value.argv.slice(1));
+    expect(parsed.ok).toBe(true);
+    const encoded = parsed.ok ? (parsed.value as any).briefBase64 : undefined;
+    expect(typeof encoded).toBe('string');
+    expect(Buffer.from(encoded, 'base64').toString('utf8')).toBe(briefSnapshot);
+  });
+
+  it('preserves a tilde-prefixed inline brief through the real shell', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'dispatch-handoff-shell-'));
+    const bin = join(directory, 'bin');
+    const home = join(directory, 'home');
+    try {
+      mkdirSync(bin); mkdirSync(home);
+      const executable = join(bin, 'botmux');
+      writeFileSync(executable, '#!/bin/sh\nprintf \'%s\\n\' "$@"\n');
+      chmodSync(executable, 0o755);
+      const result = build({ argv: [
+        'dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', '~/notes', '--result-delivery', 'publish',
+      ] });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const run = spawnSync('/bin/sh', ['-c', result.value.command], {
+        encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
+      });
+      expect(run.status).toBe(0);
+      const args = run.stdout.trimEnd().split('\n');
+      expect(args[0]).toBe('dispatch');
+      const parsed = parseDispatchArgs(args.slice(1));
+      expect(parsed.ok && parsed.value.brief).toBe('~/notes');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts high-fan-out dispatches when the canonical command still fits', () => {
+    const argv = ['dispatch', '--into', ROOT, '--brief', 'fanout', '--result-delivery', 'publish'];
+    for (let index = 0; index < 70; index += 1) argv.push('--bot-app', `cli_worker_${index}`);
+    const result = build({ argv });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      const parsed = parseDispatchArgs(result.value.argv.slice(1));
+      expect(parsed.ok && parsed.value.botApps).toHaveLength(70);
+    }
+  });
+
+  it.each([
+    ['missing target', ['dispatch', '--into', ROOT, '--brief', 'x', '--result-delivery', 'publish']],
+    ['reply into an existing root', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'reply']],
+    ['launch override', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--model', 'opus']],
+    ['repo replay', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--repo', '/repo']],
+    ['invalid session mode', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--session-mode', 'invalid']],
+    ['invalid kind', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--kind', 'invalid']],
+    ['invalid requirement URL', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--task-url', 'file:///tmp/task']],
+    ['invalid delegate removal', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--no-delegate', 'unknown']],
+    ['invalid base64', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief-base64', '***', '--result-delivery', 'publish']],
+  ] as const)('rejects a semantically invalid replay: %s', (_name, argv) => {
+    expect(build({ argv: [...argv] })).toEqual({ ok: false, error: 'invalid_argv' });
+  });
+
   it('freezes stdin and rejects a file reference without its already-read snapshot', () => {
     const stdin = build({ argv: BASE_ARGV.map(arg => arg === './task.md' ? '-' : arg), briefSnapshot: 'stdin 正文' });
     expect(stdin.ok).toBe(true);
-    if (stdin.ok) expect(stdin.value.prompt).toContain('stdin 正文');
+    if (stdin.ok) expect(briefFromCanonicalArgv(stdin.value.argv)).toBe('stdin 正文');
 
     expect(build({ briefSnapshot: undefined })).toEqual({ ok: false, error: 'brief_snapshot_required' });
   });
@@ -94,7 +168,7 @@ describe('dispatch handoff canonical request', () => {
       const result = build({ argv: BASE_ARGV.map(arg => arg === './task.md' ? path : arg), briefSnapshot });
       expect(result.ok).toBe(true);
       if (result.ok) {
-        expect(result.value.prompt).toContain('临时文件里的完整批次');
+        expect(briefFromCanonicalArgv(result.value.argv)).toBe('临时文件里的完整批次');
         expect(result.value.prompt).not.toContain(path);
       }
     } finally {

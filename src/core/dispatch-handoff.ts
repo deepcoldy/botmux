@@ -1,5 +1,12 @@
 import { createHash } from 'node:crypto';
-import { dispatchArgTakesValue, parseDispatchArgs } from '../cli/dispatch-args.js';
+import {
+  decodeDispatchBriefBase64,
+  dispatchArgTakesValue,
+  encodeDispatchBriefBase64,
+  parseDispatchArgs,
+  topicDispatchDirectory,
+} from '../cli/dispatch-args.js';
+import { safeRequirementUrl } from './dispatch-task-tree.js';
 
 export interface DispatchHandoffOrigin {
   sessionId: string;
@@ -20,7 +27,9 @@ export type DispatchHandoffRequestResult =
   | { ok: false; error: DispatchHandoffRequestError };
 
 function quoteArg(value: string): string {
-  return /^[A-Za-z0-9_./~:=@%+-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+  // Always quote, including ~-prefixed values: the prompt is executed by a real
+  // shell on the owner, whose expansions must not change the audited argv.
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function withoutOption(argv: readonly string[], option: string): string[] {
@@ -70,8 +79,7 @@ export function buildDispatchHandoffRequest(input: {
       && (!Number.isSafeInteger(input.origin.dispatchAttempt) || input.origin.dispatchAttempt <= 0))) {
     return { ok: false, error: 'invalid_origin' };
   }
-  if (input.argv.length < 2 || input.argv.length > 128
-    || input.argv.some(arg => typeof arg !== 'string') || input.argv[0] !== 'dispatch') {
+  if (input.argv.length < 2 || input.argv.some(arg => typeof arg !== 'string') || input.argv[0] !== 'dispatch') {
     return { ok: false, error: 'invalid_argv' };
   }
   const parsed = parseDispatchArgs(input.argv.slice(1));
@@ -81,21 +89,37 @@ export function buildDispatchHandoffRequest(input: {
   }
   if (parsed.value.help || parsed.value.continueBinding !== undefined
     || parsed.value.into !== dispatchRoot || parsed.value.standby
-    || !['publish', 'publish-and-relay', 'reply'].includes(parsed.value.resultDelivery ?? '')) {
+    // cmdDispatch's non-relay gate requires managed --bot-app targets. `reply`
+    // is new-topic-only and can never be replayed into an existing root.
+    || !['publish', 'publish-and-relay'].includes(parsed.value.resultDelivery ?? '')
+    || parsed.value.bots.length > 0 || parsed.value.botApps.length === 0
+    || parsed.value.model !== undefined || parsed.value.reasoningEffort !== undefined
+    || topicDispatchDirectory(parsed.value) !== undefined
+    || (parsed.value.sessionMode !== undefined && !['resume', 'fresh'].includes(parsed.value.sessionMode))
+    || (parsed.value.kind !== undefined && !['task', 'review'].includes(parsed.value.kind))
+    || (parsed.value.taskUrl !== undefined && !safeRequirementUrl(parsed.value.taskUrl))
+    || parsed.value.delegates?.some(value => value !== 'schedule:create')
+    || parsed.value.noDelegates?.some(value => value !== 'schedule:create')
+    || (parsed.value.briefBase64 !== undefined && decodeDispatchBriefBase64(parsed.value.briefBase64) === undefined)) {
     return { ok: false, error: 'invalid_argv' };
   }
 
   let argv = withoutOption(input.argv, '--session-id');
   if (parsed.value.briefFile !== undefined) {
-    // The file wins over --brief in cmdDispatch. Remove every spelling of both
-    // before appending its frozen bytes, so replay cannot re-read or double-apply
-    // an earlier inline brief. --steer/session-mode still apply once on replay.
-    argv = withoutOption(withoutOption(argv, '--brief'), '--brief-file');
-    argv.push('--brief', input.briefSnapshot!);
+    // The file wins over inline brief forms in cmdDispatch. Replace every one
+    // with strict base64 so help tokens, tilde, NUL and terminal controls are
+    // data, never shell/PTY syntax. --steer/session-mode still apply once.
+    argv = withoutOption(withoutOption(withoutOption(argv, '--brief'), '--brief-file'), '--brief-base64');
+    argv.push(`--brief-base64=${encodeDispatchBriefBase64(input.briefSnapshot!)}`);
   }
   const canonical = parseDispatchArgs(argv.slice(1));
+  const canonicalBrief = canonical.ok
+    ? canonical.value.briefBase64 !== undefined
+      ? decodeDispatchBriefBase64(canonical.value.briefBase64)
+      : canonical.value.brief
+    : undefined;
   if (!canonical.ok || canonical.value.sessionId !== undefined || canonical.value.briefFile !== undefined
-    || canonical.value.into !== dispatchRoot || !(canonical.value.brief ?? '').trim()) {
+    || canonical.value.into !== dispatchRoot || !canonicalBrief?.trim()) {
     return { ok: false, error: 'invalid_argv' };
   }
 

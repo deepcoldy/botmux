@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
-import { parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
 import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
 import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
@@ -70,6 +70,7 @@ function harness(mode: Mode, options: {
   dispatchRegistry?: Record<string, unknown>;
   bindingSecret?: string;
   briefFile?: { path: string; content: string };
+  briefBase64?: string;
   resolveBotApps?: (receiver: string, chatId: string, appIds: string[]) => Promise<unknown>;
 } = {}) {
   const root = mode === 'into' ? 'om_existing' : 'om_seed';
@@ -133,7 +134,7 @@ function harness(mode: Mode, options: {
     return controller.signal;
   });
   const state = {
-    randomUUID, createHash, buildDispatchHandoffRequest,
+    randomUUID, createHash, buildDispatchHandoffRequest, decodeDispatchBriefBase64,
     parseDispatchArgs, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
     isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
@@ -227,7 +228,8 @@ function harness(mode: Mode, options: {
     ...(options.acceptance || options.resolveBotApps ? ['--bot-app', 'cli_target'] : ['--bot', 'ou_target'])];
   if (mode === 'into') {
     args.push('--into', root);
-    if (options.briefFile) args.push('--brief-file', options.briefFile.path);
+    if (options.briefBase64 !== undefined) args.push('--brief-base64', options.briefBase64);
+    else if (options.briefFile) args.push('--brief-file', options.briefFile.path);
     else args.push('--brief', '完成任务');
   } else if (mode === 'standby') args.push('--title', '任务', '--repo', '/repo', '--standby');
   else args.push('--title', '任务', '--brief', '完成任务');
@@ -493,7 +495,21 @@ describe('dispatch --into completion protocol gating', () => {
     });
     expect(body.prompt).toBeUndefined();
     expect(body.argv).not.toContain('./task.md');
-    expect(body.argv).toContain('批次正文\n第二行');
+    const replay = parseDispatchArgs(body.argv.slice(1));
+    const replayBrief = replay.ok
+      ? replay.value.brief ?? ((replay.value as any).briefBase64
+        ? Buffer.from((replay.value as any).briefBase64, 'base64').toString('utf8') : undefined)
+      : undefined;
+    expect(replayBrief).toBe('批次正文\n第二行');
+  });
+
+  it('decodes the base64 brief when the owner replays the command', async () => {
+    const brief = 'nul\0and\x1b[31m\n批次正文';
+    const h = harness('into', {
+      sourceRootMessageId: 'om_existing', briefBase64: Buffer.from(brief, 'utf8').toString('base64'),
+    });
+    await h.run();
+    expect(kickoffText(h)).toContain(brief);
   });
 
   it('keeps botmux report --dispatch-root when --into targets a verified dispatch bound to this caller', async () => {
