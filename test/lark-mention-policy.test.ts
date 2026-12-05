@@ -85,6 +85,15 @@ describe('Lark mention suppression at the provider write boundary', () => {
     expect(writes[1].data.reply_in_thread).toBe(true);
   });
 
+  it('keeps a complete labeled at tag as its plain visible label without inert tag markup', async () => {
+    const { app, writes } = capture();
+    await sendMessage(app, 'oc_test', '<at user_id="ou_owner">Owner Name</at> task done');
+    const wireText = JSON.parse(writes[0].data.content).text as string;
+    expect(wireText).toBe('Owner Name task done');
+    expect(wireText).not.toContain('<at');
+    expect(wireText).not.toContain('＜at');
+  });
+
   it('suppresses the owner mention on an automatically rendered failure card', async () => {
     const { app, writes } = capture();
     const failed = buildTurnFailedCard({ rootId: 'om_root', sessionId: 'fixture', cliId: 'codex',
