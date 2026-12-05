@@ -146,6 +146,7 @@ describe('dispatch handoff canonical request', () => {
     ['invalid requirement URL', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--task-url', 'file:///tmp/task']],
     ['invalid delegate removal', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--no-delegate', 'unknown']],
     ['invalid base64', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief-base64', '***', '--result-delivery', 'publish']],
+    ['apply without continue-binding', ['dispatch', '--into', ROOT, '--bot-app', 'cli_worker', '--brief', 'x', '--result-delivery', 'publish', '--apply']],
   ] as const)('rejects a semantically invalid replay: %s', (_name, argv) => {
     expect(build({ argv: [...argv] })).toEqual({ ok: false, error: 'invalid_argv' });
   });

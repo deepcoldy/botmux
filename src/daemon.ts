@@ -13809,10 +13809,18 @@ ipcRoute('POST', '/api/sessions/:sessionId/dispatch-handoff', async (req, res, p
   // is not authoritative. Trusted-host CLI calls instead carry the already
   // process-tree-proven ancestor identity frozen into the canonical request.
   const trustedHost = isTrustedHostIpcRequest(req);
+  const callerOrigin = trustedHost || !caller.managedTurnOrigin ? undefined : {
+    capability: caller.managedTurnOrigin.capability,
+    turnId: caller.managedTurnOrigin.turnId,
+    ...(caller.managedTurnOrigin.dispatchAttempt !== undefined
+      ? { dispatchAttempt: caller.managedTurnOrigin.dispatchAttempt } : {}),
+  };
+  const callerAppId = caller.larkAppId;
+  const targetAppId = ds.larkAppId;
   const originTurnId = trustedHost
     ? (typeof body.originTurnId === 'string' ? body.originTurnId : '')
-    : caller.managedTurnOrigin?.turnId ?? '';
-  const originDispatchAttempt = trustedHost ? body.originDispatchAttempt : caller.managedTurnOrigin?.dispatchAttempt;
+    : callerOrigin?.turnId ?? '';
+  const originDispatchAttempt = trustedHost ? body.originDispatchAttempt : callerOrigin?.dispatchAttempt;
   const handoff = buildDispatchHandoffRequest({
     dispatchRoot: root,
     argv,
@@ -13852,6 +13860,43 @@ ipcRoute('POST', '/api/sessions/:sessionId/dispatch-handoff', async (req, res, p
       queueAfterActiveTurn: true,
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
+      assertTurnAdmission: session => {
+        if (session !== ds) throw new Error('dispatch_handoff_binding_changed');
+        if (!trustedHost) {
+          const currentCaller = findActiveBySessionId(params.sessionId);
+          const live = currentCaller?.managedTurnOrigin;
+          if (currentCaller !== caller || caller.larkAppId !== callerAppId
+            || live?.capability !== callerOrigin?.capability
+            || live?.turnId !== callerOrigin?.turnId
+            || (live?.dispatchAttempt ?? null) !== (callerOrigin?.dispatchAttempt ?? null)) {
+            throw new Error('dispatch_handoff_caller_changed');
+          }
+        }
+        const currentTarget = findActiveBySessionId(ds.session.sessionId);
+        if (currentTarget !== ds || ds.session.status !== 'active' || ds.larkAppId !== targetAppId) {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+        let current: ReturnType<typeof resolveVerifiedDispatchReportTarget>;
+        try {
+          const currentSecret = readDispatchReportBindingSecret(config.session.dataDir) ?? '';
+          const currentRegistry = JSON.parse(readFileSync(join(config.session.dataDir, 'orchestrate-dispatch.json'), 'utf-8')) as unknown;
+          if (!currentSecret || !currentRegistry || typeof currentRegistry !== 'object' || Array.isArray(currentRegistry)) {
+            throw new Error('binding_unavailable');
+          }
+          current = resolveVerifiedDispatchReportTarget({
+            registry: currentRegistry as Record<string, unknown>, dispatchRoot: root, secret: currentSecret,
+          });
+        } catch {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+        if (!current.ok
+          || current.binding.targetSessionId !== ds.session.sessionId
+          || current.binding.targetLarkAppId !== targetAppId
+          || current.binding.targetScope !== resolved.binding.targetScope
+          || current.binding.targetChatId !== resolved.binding.targetChatId) {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+      },
     }));
     logger.info(`[dispatch-handoff] ${root} -> ${delivered.sessionId} ${handoff.value.turnId}`);
     return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, turnId: handoff.value.turnId, created: delivered.created });

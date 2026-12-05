@@ -87,7 +87,7 @@ export function buildDispatchHandoffRequest(input: {
   if (parsed.value.briefFile !== undefined && input.briefSnapshot === undefined) {
     return { ok: false, error: 'brief_snapshot_required' };
   }
-  if (parsed.value.help || parsed.value.continueBinding !== undefined
+  if (parsed.value.help || parsed.value.apply || parsed.value.continueBinding !== undefined
     || parsed.value.into !== dispatchRoot || parsed.value.standby
     // cmdDispatch's non-relay gate requires managed --bot-app targets. `reply`
     // is new-topic-only and can never be replayed into an existing root.

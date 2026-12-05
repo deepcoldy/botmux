@@ -188,6 +188,20 @@ describe('self-continue owner-batch delivery', () => {
     expect(vi.mocked(forkWorker)).not.toHaveBeenCalled();
   });
 
+  it('revalidates final admission immediately before a cold worker fork', async () => {
+    const map = new Map<string, DaemonSession>();
+    const ds = liveSession(map, null);
+    let checks = 0;
+    await expect(deliverOwnerBatchTurn(inputFor(ds), map, () => false, {
+      assertTurnAdmission: () => {
+        checks += 1;
+        if (checks === 3) throw new Error('dispatch_handoff_binding_changed');
+      },
+    })).rejects.toThrow('dispatch_handoff_binding_changed');
+    expect(checks).toBe(3);
+    expect(vi.mocked(forkWorker)).not.toHaveBeenCalled();
+  });
+
   it('does not await the synchronous final assertion or admit a terminal microtask before send', async () => {
     const map = new Map<string, DaemonSession>();
     const ds = liveSession(map);

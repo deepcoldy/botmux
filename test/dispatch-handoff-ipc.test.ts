@@ -244,6 +244,24 @@ describe('dispatch handoff production IPC route', () => {
     expect(mocks.deliver).toHaveBeenCalledTimes(1);
   });
 
+  it('rejects a caller whose live origin rotates before final admission', async () => {
+    mocks.deliver.mockImplementation(async (...args: any[]) => {
+      caller.managedTurnOrigin = { capability: 'n'.repeat(64), turnId: 'om_rotated_turn', dispatchAttempt: ATTEMPT + 1 };
+      await args[3]?.assertTurnAdmission?.(owner);
+      return { sessionId: OWNER, created: false };
+    });
+    expect(await post()).toMatchObject({ status: 409, body: { error: 'dispatch_handoff_caller_changed' } });
+  });
+
+  it('rejects a signed binding that moves before final admission', async () => {
+    mocks.deliver.mockImplementation(async (...args: any[]) => {
+      writeBinding({ targetSessionId: 'session-new-owner', targetScope: 'thread', targetChatId: CHAT });
+      await args[3]?.assertTurnAdmission?.(owner);
+      return { sessionId: OWNER, created: false };
+    });
+    expect(await post()).toMatchObject({ status: 409, body: { error: 'dispatch_handoff_binding_changed' } });
+  });
+
   it('fails closed for cross-app callers, caller-owned bindings, inactive targets and bad signatures', async () => {
     replaceCaller(OTHER_APP);
     expect((await post()).status).toBe(403);
