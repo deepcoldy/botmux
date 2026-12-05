@@ -24,6 +24,7 @@ import {
   type GithubReleaseClientOptions,
 } from '../core/plugins/github-release.js';
 import { readPackageManifestFromTgz } from '../core/plugins/tar-archive.js';
+import { redactChildEnv } from '../utils/child-env.js';
 
 const CATALOG_URL = 'https://raw.githubusercontent.com/botmux-ai/plugin-market/main/index.json';
 const REGISTRY = '--registry=https://registry.npmjs.org/';
@@ -294,7 +295,7 @@ const exec = promisify(execFile);
 async function run(command: string, args: string[], timeout = 120_000) {
   return exec(command, args, {
     timeout, maxBuffer: 2 * 1024 * 1024, shell: false,
-    env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false', npm_config_registry: 'https://registry.npmjs.org/' },
+    env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false', npm_config_registry: 'https://registry.npmjs.org/' },
   });
 }
 async function runCli(args: string[]) {

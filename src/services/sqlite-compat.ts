@@ -45,6 +45,13 @@ export interface DatabaseSyncLike {
   exec(sql: string): void;
   prepare(sql: string): StatementLike;
   close(): void;
+  /** node:sqlite exposes isTransaction; bun:sqlite calls it inTransaction. */
+  readonly isTransaction?: boolean;
+  readonly inTransaction?: boolean;
+}
+
+export function sqliteTransactionIsOpen(db: DatabaseSyncLike): boolean {
+  return db.isTransaction === true || db.inTransaction === true;
 }
 
 export interface OpenOptions {
@@ -68,8 +75,10 @@ function wrapBunDatabase(db: {
   exec(sql: string): void;
   prepare(sql: string): { get(...p: unknown[]): unknown; run(...p: unknown[]): RunResult; all(...p: unknown[]): unknown[] };
   close(throwOnError?: boolean): void;
+  readonly inTransaction: boolean;
 }): DatabaseSyncLike {
   return {
+    get inTransaction() { return db.inTransaction; },
     exec: (sql) => db.exec(sql),
     prepare: (sql) => {
       const stmt = db.prepare(sql);

@@ -118,6 +118,43 @@ it('posts from a bare shell through signed daemon discovery to a group, topic, a
   expect(transport.isInChat).not.toHaveBeenCalled();
 }, 30_000);
 
+it('posts file and inline cards through the same host routes and keeps text receipts distinct', async () => {
+  const dir = publishDaemonDescriptor();
+  const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: '**Done**' }] } };
+  const cardJson = JSON.stringify(card);
+  const cardFile = join(dir, 'host-post-card.json');
+  writeFileSync(cardFile, JSON.stringify({ msg_type: 'interactive', card }, null, 2));
+  const common = ['--bot', APP, '--request-id', 'card_delivery'];
+  for (const [target, send] of [
+    [['--chat-id', CHAT], transport.send],
+    [['--chat-id', CHAT, '--into', ROOT], transport.reply],
+    [['--user-open-id', USER], transport.dm],
+  ] as const) {
+    const args = [...common, ...target];
+    expect(await cmdPost([...args, '--card-file', cardFile])).toBe(0);
+    expect(await cmdPost([...args, '--card-json', cardJson])).toBe(0);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0].slice(2, 4)).toEqual([cardJson, 'interactive']);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await cmdPost([...args, '--text', cardJson])).toBe(1);
+    expect(JSON.parse(String(errors.mock.lastCall![0]))).toMatchObject({ error: 'request_conflict' });
+    errors.mockRestore();
+    expect(send).toHaveBeenCalledTimes(1);
+  }
+});
+
+it('rejects ambiguous input, malformed JSON and callbacks before dispatch', async () => {
+  const args = ['--bot', APP, '--chat-id', CHAT];
+  expect(await cmdPost([...args, '--text', 'hi', '--card-json', '{}'])).toBe(2);
+  expect(await cmdPost([...args, '--card-file', 'missing', '--card-json', '{}'])).toBe(2);
+  expect(await cmdPost([...args, '--card-json', '{'])).toBe(2);
+  const callback = JSON.stringify({ elements: [{ tag: 'button', value: { action: 'restart' } }] });
+  expect(await cmdPost([...args, '--card-json', callback])).toBe(2);
+  expect((await post({ ...groupRequest, text: callback, msgType: 'interactive' })).status).toBe(400);
+  expect(transport.isInChat).not.toHaveBeenCalled();
+  expect(transport.send).not.toHaveBeenCalled();
+});
+
 it('refuses unauthenticated requests, a mismatched bot, or an ambiguous or oversized destination payload', async () => {
   const unauthenticated = await fetch(`http://127.0.0.1:${server.port}${HOST_POST_PATH}`, {
     method: 'POST', body: JSON.stringify(groupRequest),

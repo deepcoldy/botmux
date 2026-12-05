@@ -200,6 +200,34 @@ describe('registerBot', () => {
     expect(state.nativeSubagentRuntimeState).toEqual({ status: 'absent' });
   });
 
+  it('hot-replaces SDK clients and switches WS only when the effective origin changes', () => {
+    const state = mod.registerBot(makeCfg({ openApiBaseUrl: 'https://open-api.example.com' }));
+    const switchDomain = vi.fn(() => true);
+    mod.registerLarkDomainConnection('app_test_001', { switchDomain });
+    switchDomain.mockClear();
+    const originalClient = state.client;
+    const originalUploadClient = state.uploadClient;
+
+    expect(mod.reloadBotOpenApiBaseUrl('app_test_001', 'https://open-api.example.com/')).toBe(false);
+    expect(state.client).toBe(originalClient);
+    expect(state.uploadClient).toBe(originalUploadClient);
+    expect(switchDomain).not.toHaveBeenCalled();
+
+    expect(mod.reloadBotOpenApiBaseUrl('app_test_001', 'https://open-api.example.com:8443/')).toBe(true);
+    expect(state.client).not.toBe(originalClient);
+    expect(state.uploadClient).not.toBe(originalUploadClient);
+    expect((state.client as any).opts.domain).toBe('https://open-api.example.com:8443');
+    expect((state.uploadClient as any).opts.domain).toBe('https://open-api.example.com:8443');
+    expect(switchDomain).toHaveBeenCalledExactlyOnceWith('https://open-api.example.com:8443');
+  });
+
+  it('preserves openApiBaseUrl through bots.json parsing', async () => {
+    const [config] = mod.parseBotConfigsFromText(JSON.stringify([
+      makeCfg({ openApiBaseUrl: 'https://open-api.example.com/' }),
+    ]));
+    expect(config.openApiBaseUrl).toBe('https://open-api.example.com/');
+  });
+
   it('should create a Lark Client with appId and appSecret', () => {
     const cfg = makeCfg();
     const state = mod.registerBot(cfg);
@@ -300,6 +328,29 @@ describe('registerBot', () => {
     expect(mod.getBotClient('app_test_001')).toBe(originalClient);
     expect(mod.getBot('app_test_001').config.clientAssertion?.command).toBe('printf');
     expect(mod.getBot('app_test_001').config.displayName).toBeUndefined();
+  });
+
+  it('rejects hot refresh to an effective custom origin for an assertion bot before replacing clients', () => {
+    // 先在干净 env 下注册官方域 assertion Bot（register 守卫按有效官方域放行）。
+    const state = mod.registerBot(makeCfg({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-one'] },
+    }));
+    const originalClient = state.client;
+    const originalDomain = (originalClient as unknown as { opts: { domain: string } }).opts.domain;
+    expect(originalDomain).toBe('https://open.feishu.cn');
+
+    // 仅品牌 env 注入私有网关域（无 bot 级 base）：IPC reload 必须在改动 config/
+    // 替换 Client 之前按有效域拒绝，旧 client/domain/config 保持不变（R14 闭合要求 #2）。
+    vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-custom.example.com');
+    expect(() => mod.reloadBotOpenApiBaseUrl('app_test_001', undefined))
+      .toThrow(/clientAssertion.*自定义 OpenAPI 基址/);
+
+    const after = mod.getBot('app_test_001');
+    expect(after.client).toBe(originalClient);
+    expect((after.client as unknown as { opts: { domain: string } }).opts.domain).toBe(originalDomain);
+    expect(after.config.openApiBaseUrl).toBeUndefined();
+    vi.unstubAllEnvs();
   });
 
   it('should set resolvedAllowedUsers from config.allowedUsers', () => {

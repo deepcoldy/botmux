@@ -312,6 +312,28 @@ export function stripDashboardH5Env(env: NodeJS.ProcessEnv): void {
 }
 
 /**
+ * Dashboard-only cross-replica peer forwarding env family (`BOTMUX_PEER_FORWARD_*`).
+ * Holding `BOTMUX_PEER_FORWARD_SECRET` allows signing internal `POST /__peer/trigger`
+ * requests (including `allowOwnerActor: true`), so it MUST remain strictly
+ * Dashboard-only — loaded via `dashboard-env.ts` and stripped from every child
+ * process, daemon, supervisor, detached restart, and tmux pane wrapper.
+ */
+export const PEER_FORWARD_ENV_PREFIX = 'BOTMUX_PEER_FORWARD_';
+
+export const PEER_FORWARD_ENV_KEYS = [
+  'BOTMUX_PEER_FORWARD_SECRET',
+  'BOTMUX_PEER_FORWARD_HOST',
+  'BOTMUX_PEER_FORWARD_PORT',
+] as const;
+
+export function stripPeerForwardEnv(env: NodeJS.ProcessEnv): void {
+  for (const key of PEER_FORWARD_ENV_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (key.startsWith(PEER_FORWARD_ENV_PREFIX)) delete env[key];
+  }
+}
+
+/**
  * Terminal/interactivity fingerprints of whichever process invoked a pm2
  * mutation. pm2 persists the caller's env into every managed app (and into
  * dump.pm2 for resurrect), so a `botmux restart` issued from an agent's
@@ -426,6 +448,7 @@ export const REDACTED_CHILD_ENV_KEYS = [
   // the pane inherits the tmux SERVER's global env, which the client env cannot
   // override.
   ...DASHBOARD_H5_ENV_KEYS,
+  ...PEER_FORWARD_ENV_KEYS,
   ...CLAUDE_SESSION_MARKER_ENV_KEYS,
   // Parent-tmux client vars: when the daemon itself was started inside a tmux
   // session, process.env carries TMUX (server socket path) + TMUX_PANE. Leaking
@@ -1425,6 +1448,7 @@ export function redactChildEnv(
   // cannot break a supported configuration channel. Same implementation as the
   // daemon-boot / detached-restart strip so the two layers cannot drift.
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   return env;
 }
 
@@ -1473,6 +1497,7 @@ export function scrubExternalMemberEnv(env: NodeJS.ProcessEnv): void {
   scrubClaudeSessionMarkerEnv(env);
   scrubWorkflowWorkerEnv(env);
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   scrubInvokerTerminalEnv(env);
   scrubSessionTurnMarkerEnv(env);
   // String literal, not an import: this module is deliberately dependency-free

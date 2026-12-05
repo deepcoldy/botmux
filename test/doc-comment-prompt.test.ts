@@ -9,6 +9,7 @@ import {
   buildDocWatchWarmupVisibleText,
 } from '../src/core/doc-comment-prompt.js';
 import { buildFollowUpCliInput, buildReforkCliInput } from '../src/core/session-manager.js';
+import { t } from '../src/i18n/index.js';
 
 function joinedContext(
   context: Record<string, { kind: 'application' | 'untrusted'; value: string }> | undefined,
@@ -131,6 +132,19 @@ describe('clean Codex App document-comment input', () => {
     expect(cliInput.trustedCaller).toBeUndefined();
   });
 
+  it.each(['live', 'refork'] as const)('suppresses stale attention guidance on %s input before the target is persisted', mode => {
+    const ds = frozenCodexSession();
+    // Explicit binding may reuse an ordinary group session whose opening prompt
+    // contained the positive hand instruction. The first document turn must
+    // carry its own negative reminder even before docCommentTargets is written.
+    ds.session.chatId = 'oc_shared_group';
+    delete ds.session.docCommentTargets;
+    const { cliInput } = buildDocCommentTurnInput({ ds, promptInput,
+      botCliId: 'codex', sender, mode, turnId: 'comment_first' });
+    expect(cliInput.content).toContain(`<botmux_reminder>${t('ai.followup.attention_unsupported', undefined, 'zh')}</botmux_reminder>`);
+    expect(cliInput.content).not.toContain(t('ai.routing.human_blocker', undefined, 'zh'));
+  });
+
   it('separates trusted rules from untrusted document/thread references without repeating the current comment', () => {
     const application = buildDocCommentApplicationContext(promptInput);
     const message = buildDocCommentMessageContext(promptInput);
@@ -168,6 +182,7 @@ describe('clean Codex App document-comment input', () => {
       whiteboardId: ds.session.whiteboardId,
       codexAppText: promptInput.question,
       codexAppMessageContext: promptContent,
+      attentionSendSupported: false,
     });
 
     expect(promptContent).toBe(buildDocCommentPrompt(promptInput));
@@ -208,6 +223,7 @@ describe('clean Codex App document-comment input', () => {
       sender,
       codexAppText: promptInput.question,
       codexAppMessageContext: promptContent,
+      attentionSendSupported: false,
     });
 
     expect(cliInput.content).toBe(oldPath.content);

@@ -205,7 +205,7 @@ import { assistantAttachmentsBucket, assistantUserHome, assistantWorkDir, isVali
 import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.js';
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
-import { larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
+import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
 import { drainTranscript, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
@@ -1038,6 +1038,7 @@ import {
 } from './utils/cli-usage-limit.js';
 import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-tracker.js';
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
+import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
 import { applySessionOwnerEnv, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
@@ -1081,6 +1082,7 @@ import { config, resolveChatBotDiscoveryConfig } from './config.js';
 import { isMessageListenerTaskAnchor } from './core/message-listener-silence.js';
 import { forbiddenReadWriteMessage, defaultProtectedRoots, readOnlyLauncherMountMessage, resolveStoredSandboxPaths } from './services/sandbox-path-guard.js';
 import * as sessionStore from './services/session-store.js';
+import { attentionSendSupported } from './core/attention-send-capability.js';
 import * as pty from './utils/pty.js';
 import {
   hasInstalledSessionReadyHook,
@@ -2293,6 +2295,10 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     applySessionTagPathEnv(engineEnv, cfg.sessionTag);
     if (cfg.promptInjection === 'none') clearBotmuxPromptEnv(engineEnv);
     applyCodexInstanceEnv(engineEnv, cfg.cliInstanceBinding);
+    if (cfg.cliId === 'codex') {
+      const home = prepareIsolatedCodexRpcHome(cfg);
+      if (home) engineEnv.CODEX_HOME = home;
+    }
     // Session identity is host-owned. Pin it after the config-controlled merge,
     // matching every other backend and preventing stale owner resurrection.
     applySessionOwnerEnv(engineEnv, cfg.ownerOpenId);
@@ -3595,6 +3601,11 @@ function refreshCliPluginGeneration(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   adapter: CliAdapter,
   preserveUnchangedCatalog = false,
+  /** Sandbox read-isolation data home already derived for this spawn (AtomCode
+   *  #4323). When set, the zero-injection skills preflight must inspect
+   *  `<home>/skills` — the same effective dir buildArgs guards and pins —
+   *  instead of the cfg-env-resolved host dir. */
+  isolatedDataHome?: string,
 ): void {
   if (cfg.promptInjection === 'none' && (!supportsZeroPromptInjection(cfg.cliId, cfg)
     || process.env[GOAL_ENV.V3_MARKER] === '1')) {
@@ -3607,6 +3618,15 @@ function refreshCliPluginGeneration(
     && !!cfg.cliSessionId && cfg.cliSessionId === lastInitConfig?.cliSessionId
     && traexAutoModelRuntimeEligible();
 
+  const effectiveSkillsDir = isolatedDataHome
+    ? join(isolatedDataHome, 'skills')
+    : adapter.resolveSkillsDir
+      ? adapter.resolveSkillsDir({
+          baseEnv: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
+          env: botInjectedEnv(cfg.env, cfg.envPolicy, cfg.protectedMcpPolicy),
+          envUnset: cfg.envUnset,
+        })
+      : adapter.skillsDir;
   const generation = prepareCliPluginGeneration({
     sessionId: cfg.sessionId,
     bot,
@@ -3614,6 +3634,7 @@ function refreshCliPluginGeneration(
     dataDir: config.session.dataDir,
     cliId: cfg.cliId as CliId,
     adapter,
+    skillsDir: effectiveSkillsDir,
     workingDir: cfg.workingDir,
     prompt: cfg.prompt,
     turnId: cfg.turnId,
@@ -3694,6 +3715,25 @@ function pluginCardActionCapabilitiesEnv(
   }
 }
 
+/** RPC owns the native thread before spawnCli provisions its viewer. Resolve
+ * the same legacy per-bot home up front, without copying shared credentials.
+ * Revalidate it at engine launch rather than relying on an ambient CODEX_HOME. */
+function prepareIsolatedCodexRpcHome(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>,
+): string | undefined {
+  if (cfg.cliId !== 'codex' || cfg.codexAuthSync !== 'isolated'
+    || (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy')) return undefined;
+  const dataDir = process.env.SESSION_DATA_DIR;
+  if (!dataDir) throw new Error('[codex-auth] isolated RPC requires SESSION_DATA_DIR');
+  const botHome = botHomePath(dirname(dataDir), cfg.larkAppId);
+  const home = seedIsolatedCodexHome({ botHome, mode: 'isolated', log });
+  if (cfg.cliInstanceBinding && realpathSync(cfg.cliInstanceBinding.codexHome) !== home) {
+    throw new Error('[codex-auth] isolated RPC home does not match the saved binding');
+  }
+  process.env.CODEX_HOME = home;
+  return home;
+}
+
 /** Refresh the process-scoped Skill/MCP snapshot and bring up the trusted MCP
  * host before the process that owns model execution starts. Native paste mode
  * calls this from spawnCli; RPC mode calls it before starting the app-server so
@@ -3703,7 +3743,18 @@ async function prepareCliPluginGenerationAndGateway(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   adapter: CliAdapter,
   preserveUnchangedCatalog = false,
+  forRpc = false,
+  isolatedDataHome?: string,
 ): Promise<SessionMcpRuntimeManifest | null> {
+  const isolatedRpcHome = forRpc && cfg.cliId === 'codex' ? prepareIsolatedCodexRpcHome(cfg) : undefined;
+  if (isolatedRpcHome && adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {
+    const gateway = adapter.mcpGateway;
+    const configPath = join(isolatedRpcHome, 'config.toml');
+    const report = withFileLockSync(configPath, () => ensureGatewayEntry({
+      id: adapter.id, mcpGateway: { ...gateway, configPath },
+    }));
+    if (report.warning) throw new Error('Isolated Codex RPC MCP configuration could not be initialized safely');
+  }
   if (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy') {
     // RPC calls this before spawnCli. Fence the surviving pane before changing
     // its gateway/catalog, and install the config before either CLI process
@@ -3721,7 +3772,7 @@ async function prepareCliPluginGenerationAndGateway(
       if (report.warning) throw new Error('Codex instance MCP configuration could not be initialized safely');
     }
   }
-  refreshCliPluginGeneration(cfg, adapter, preserveUnchangedCatalog);
+  refreshCliPluginGeneration(cfg, adapter, preserveUnchangedCatalog, isolatedDataHome);
   const manifest = readSessionMcpRuntimeManifest(cfg.sessionId, config.session.dataDir);
   if (cfg.bytedcliContainment && manifest?.entries.length) assertHostRestrictedMcpRuntime(manifest, cfg.bytedcliContainment.hostReadOnlyMcpTools, cfg.protectedMcpPolicy);
   stopSessionMcpGatewayHost();
@@ -5087,6 +5138,7 @@ const deferredTerminalTurnStarts = new WeakSet<object>();
  *  If `foldBackgroundUpdates` toggles OFF→ON mid-turn, `emitReadyTurns` fails
  *  open for these turns so their persisted `turnReplyContexts` are never orphaned. */
 const sentTerminalTurnStarts = new WeakSet<object>();
+const directSubmitBindingTracker = new DirectSubmitBindingTracker();
 
 function sendTerminalTurnStarted(turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }): void {
   if (!zeroPromptTerminalSync()) return;
@@ -5099,9 +5151,14 @@ function notifyTerminalTurnStarted(
   turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }
     & Partial<Pick<
       BridgePendingTurn,
-      'wakeNonTerminalMonitor' | 'isLocal' | 'userUuid' | 'isScheduled' | 'isBackgroundWake' | 'backgroundWakeUnrouted' | 'terminalOutcome'
+      'wakeNonTerminalMonitor' | 'isLocal' | 'userUuid' | 'isScheduled' | 'isBackgroundWake' | 'backgroundWakeUnrouted' | 'terminalOutcome' | 'directSubmitLive'
     >>,
 ): void {
+  if (turn.isLocal && !turn.isScheduled && !turn.isBackgroundWake && !turn.backgroundWakeUnrouted
+    && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-')
+    && typeof directSubmitBindingTracker !== 'undefined') {
+    directSubmitBindingTracker.bindLocalTurn(turn.turnId, turn.markTimeMs ?? Number.NaN, turn.directSubmitLive === true);
+  }
   if ((turn.isScheduled || (turn.isLocal && turn.userUuid && !turn.isBackgroundWake
     && !turn.backgroundWakeUnrouted && !turn.wakeNonTerminalMonitor))
     && typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
@@ -5369,7 +5426,7 @@ async function autoUpgradeCodex(target: CodexExecutable, running: CodexProcess[]
     adoptPendingLaunchConvergence();
     let pluginGenerationPrepared = false;
     if (codexRpcEligible(restartCfg, { sandboxForced: sandboxEnabled() })) {
-      await prepareCliPluginGenerationAndGateway(restartCfg, createCliAdapterSync(restartCfg.cliId as CliId, upgradeContext.executable));
+      await prepareCliPluginGenerationAndGateway(restartCfg, createCliAdapterSync(restartCfg.cliId as CliId, upgradeContext.executable), false, true);
       pluginGenerationPrepared = true;
       const outcome = await engageCodexRpc(restartCfg);
       if (outcome !== 'resumed' || remoteThreadId !== upgradeContext.threadId) {
@@ -6261,11 +6318,20 @@ function noteWebTerminalInput(data: string, submits = terminalInputSubmits(data)
     activeTransientRateLimit = undefined;
     lastUsageLimitCaptureTurn = undefined;
     usageLimitTracker.beginTurn(currentUsageLimitSnapshot());
+    // Claude's UserPromptSubmit hook owns the single physical-submission ID.
+    // Minting another here would make the normal Web+hook pair look ambiguous.
+    const promptHookOwnsDirectSubmit = (typeof lastInitConfig !== 'undefined'
+      && lastInitConfig?.cliId === 'claude-code')
+      || (typeof cliAdapter !== 'undefined' && !!cliAdapter?.claudeDataDir);
+    const directSubmitId = !promptHookOwnsDirectSubmit && typeof directSubmitBindingTracker !== 'undefined'
+      ? directSubmitBindingTracker.startSubmission(lastWebTerminalInputAtMs)
+      : undefined;
     // Attribution only, never the input bytes: daemon-side idle maintenance
     // must distinguish a person's direct submit from local-command repaints.
     // Attribution is best-effort only: an IPC failure must never block the
     // user's actual PTY write or change direct-terminal behavior.
-    try { send({ type: 'terminal_input', submitted: true, at: lastWebTerminalInputAtMs }); } catch { /* ignore */ }
+    try { send({ type: 'terminal_input', submitted: true, at: lastWebTerminalInputAtMs,
+      ...(directSubmitId ? { directSubmitId } : {}) }); } catch { /* ignore */ }
   }
 }
 /** After the SessionStart signal fires, Ink's startup rendering or sibling
@@ -6747,6 +6813,12 @@ function settleThenFlush(startedAtMs: number, promptReadyAfterSettle: boolean): 
   const quietForMs = now - lastPtyOutputAtMs;
   if (quietForMs >= READY_FLUSH_SETTLE_MS || now - startedAtMs >= READY_FLUSH_SETTLE_CAP_MS) {
     isSettlingFirstFlush = false;
+    // Real screen-prompt evidence was observed while the gate/settle was open
+    // (an idle edge during settle, or a readyPattern while the gate held).
+    // Signal that the settle-completion ready is evidence-confirmed so the
+    // started-carry retirement may run; a bare promptReadyAfterSettle (signal
+    // only, no observed prompt) stays unconfirmed for the carry queue.
+    const settleSawPromptEvidence = promptReadyDetectedDuringSettle || readyPatternSeenDuringHold;
     const shouldMarkPromptReady = decideSettleMarkReady({
       promptReadyAfterSettle,
       promptReadyDetectedDuringSettle,
@@ -6756,9 +6828,10 @@ function settleThenFlush(startedAtMs: number, promptReadyAfterSettle: boolean): 
     readyPatternSeenDuringHold = false;
     log(`Ready-gate settle done (quiet ${quietForMs}ms); ${shouldMarkPromptReady ? 'marking prompt ready' : 'delivering held first prompt'}`);
     if (shouldMarkPromptReady) {
-      markPromptReady();
+      markPromptReady(undefined, { promptEvidenceConfirmed: settleSawPromptEvidence });
       return;
     }
+    settleTimeoutRestartBeforeFlush();
     void flushPending();
     return;
   }
@@ -11402,7 +11475,7 @@ async function authorizeProtectedSessionToolRead(origin: {
     if (!bot || !current()) return undefined;
     const credential = await resolveBoundLarkUserCredential({ bot, openId: actor.requestUserOpenId!,
       unionId: actor.requestUserUnionId!, sessionId, turnId: origin.turnId, delegated: false,
-      botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+      botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl) });
     if (!credential.ok || !current()) return undefined;
     return { callerOpenId: actor.requestUserOpenId!, userUnionId: actor.requestUserUnionId!,
       credential: credential.credential, channelId, capability: origin.capability };
@@ -14306,6 +14379,7 @@ const bridgeQueue = new BridgeTurnQueue(
     syncCronTaskAnchorsToDaemon();
   },
   (turn, evidence) => {
+    directSubmitBindingTracker.noteManagedTurn();
     notifyNativeTranscriptConsumedLarkTurn(turn, evidence);
     observeAuthoritativeClaudeTurnStart(turn, evidence);
   },
@@ -14914,6 +14988,17 @@ let restartInterruptionScanEligible = false;
 /** What the previous process left unfinished, held until the resumed CLI
  *  first reaches its prompt (deliverRestartInterruptionNote). */
 let pendingRestartInterruption: InterruptedWork | undefined;
+// A timeout can hand readiness to a busy-screen probe; only that same
+// resumed process may settle the prior CLI's interruption when it is released.
+let firstPromptTimeoutRestartGeneration: number | undefined;
+// Generation whose resumed CLI still owes the started carry-over retirement at
+// a REAL prompt evidence edge. Armed for restart-scan-eligible resume spawns;
+// the retirement is one-shot and generation-safe. A ready-gate settle / hard-cap
+// release may publish prompt-ready early (latching isPromptReady) before the
+// genuine screen-prompt edge; the dedup re-entry still retires the queue. If
+// the CLI dies before that edge, the flag is not consumed and the fresh-spawn
+// path re-queues the carry.
+let restartCarryRetireGeneration: number | undefined;
 /** The last input written to the CLI: the turn a standalone restart note
  *  continues when nothing else is queued. */
 let lastWrittenCliInput: PendingCliInput | undefined;
@@ -15420,13 +15505,48 @@ function discardDeploymentContinuation(): void {
   restartInterruptionScanBeforeMs = undefined;
 }
 
+function settleTimeoutRestartBeforeFlush(): void {
+  // A soft timeout can precede SessionStart. Keep the note for this
+  // generation until its selector guard and ensuing redraw settle have ended.
+  if (firstPromptTimeoutRestartGeneration === undefined || firstPromptTimeoutRestartGeneration !== cliSpawnGeneration) return;
+  if (readyGate.shouldHold() || isSettlingFirstFlush || busyReadyDeferral.active) return;
+  settleRestartAtFirstPrompt(false);
+}
+
+function settleRestartAtFirstPrompt(promptConfirmed = true): void {
+  firstPromptTimeoutRestartGeneration = undefined;
+  // This settles only the interruption NOTICE / note delivery. The started
+  // carry-over queue is retired separately by
+  // retireStartedCarryForConfirmedPrompt() at a REAL prompt confirmation, so an
+  // unconfirmed timeout / ready-gate / hard-cap release never consumes it: if
+  // that resumed CLI dies before the real prompt, the tier-2 fresh spawn must
+  // still re-queue the started inputs.
+  deliverRestartInterruptionNote(promptConfirmed);
+}
+
+/**
+ * Retire the predecessor's started carry-over once THIS resume generation's
+ * real prompt is confirmed. The tracker drain is idempotent and the generation
+ * gate makes the action one-shot. `confirmed` must reflect real prompt evidence
+ * (an evidence-bearing idle/PTY edge or settle-observed prompt); a hard-cap /
+ * evidence-less gate forced ready passes false and preserves the queue for a
+ * possible later fresh-spawn requeue.
+ */
+function retireStartedCarryForConfirmedPrompt(confirmed: boolean): void {
+  if (!confirmed) return;
+  if (restartCarryRetireGeneration !== cliSpawnGeneration) return;
+  restartCarryRetireGeneration = undefined;
+  const resumedStarted = inflightInputs.takeStartedCarryOver().length;
+  if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
+}
+
 /** First prompt of a resumed CLI: hand it the note and post the one notice.
  *  The note rides in front of the input about to be written (an in-flight
- *  carry-over or a new message); with nothing queued it goes in alone,
- *  continuing the last turn written to the old process. Durable / meeting /
+ *  carry-over or a new message). With nothing queued, only a confirmed prompt
+ *  can continue the last turn written to the old process. Durable / meeting /
  *  Codex App inputs, an argv-baked first prompt, or a worker that never wrote
  *  a turn get the notice only. */
-function deliverRestartInterruptionNote(): void {
+function deliverRestartInterruptionNote(promptConfirmed = true): void {
   // A baseline after this CLI's first prompt has nothing of the previous
   // process left to read.
   restartInterruptionScanBeforeMs = undefined;
@@ -15457,7 +15577,8 @@ function deliverRestartInterruptionNote(): void {
     }
   } else if (!spawnArgvNeedsWorkingSeed && !spawnArgvInitialPromptBusy && lastWrittenCliInput) {
     noticeTurnId = lastWrittenCliInput.turnId;
-    const input = restartNoteInput(lastWrittenCliInput, note);
+    // A type-ahead timeout permits existing input, but cannot initiate a new turn.
+    const input = promptConfirmed ? restartNoteInput(lastWrittenCliInput, note) : undefined;
     if (input) {
       pendingMessages.push(input);
       delivered = true;
@@ -18043,6 +18164,9 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
       postDrainOffset = drained.offset;
     } catch (err: any) {
       log(`Bridge final-drain on fingerprint switch failed (${err.message}); continuing`);
+      // The offset already covers these held records. Attribute them before
+      // checking whether the old path still has a turn to follow.
+      bridgeQueue.flushManagedHttpAppendWindow();
     }
     retainSecondaryPathIfStillReferenced(previousJsonlPath, postDrainOffset);
   }
@@ -18380,6 +18504,7 @@ function performRotationSwitch(newPath: string, cutoffMs: number, reason: string
       postDrainOffset = drained.offset;
     } catch (err: any) {
       log(`Bridge final-drain on rotation (${reason}) failed (${err.message}); continuing`);
+      bridgeQueue.flushManagedHttpAppendWindow();
     }
     retainSecondaryPathIfStillReferenced(previousJsonlPath, postDrainOffset);
   }
@@ -18810,7 +18935,7 @@ function ingestClaudeSwitchLiveAndSettleUnreadTurn(live: TranscriptEvent[], path
       try { observeBridgeAttribution(record, turn); } catch { /* observer channel */ }
     }, (record, turn) => {
       attributed.push({ record, turnId: turn.turnId, isLocal: turn.isLocal === true });
-    }, observePendingMonitorWakeCot);
+    }, observePendingMonitorWakeCot, undefined, { directSubmitLive: true });
   }
   settleUnreadClaudeTurnLookOnSwitch(attributed);
 }
@@ -19990,7 +20115,12 @@ function bridgeIngest(): void {
     return;
   }
   const batchOffset = bridgeOffset;
-  const result = drainTranscript(bridgeJsonlPath, bridgeOffset);
+  const managedHttpNativeId = lastInitConfig?.cliId === 'claude-code'
+    && lastInitConfig.apiOnly === true && !lastInitConfig.adoptMode
+    && isHttpVirtualSession(lastInitConfig.chatId)
+    ? claudeNativeSessionIdFromJsonlPath(bridgeJsonlPath)
+    : undefined;
+  const result = drainTranscript(bridgeJsonlPath, bridgeOffset, managedHttpNativeId !== undefined);
   bridgeOffset = result.newOffset;
   noteFoldReadOffsets(result.events, bridgeJsonlPath, batchOffset);
   if (result.events.length > 0) {
@@ -20007,13 +20137,19 @@ function bridgeIngest(): void {
     // exists", which this makes true in every mode.
     cliTranscriptEverExisted = true;
   }
-  bridgeQueue.ingest(result.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot);
+  const { appendStream } = result;
+  const attributedEvents = bridgeQueue.ingest(result.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot,
+    managedHttpNativeId && appendStream ? {
+      ...appendStream, nativeSessionId: managedHttpNativeId, generation: bridgeTranscriptGeneration, end: bridgeOffset,
+    } : undefined,
+    { directSubmitLive: true },
+  );
   // Arm (or keep) the no-idle-edge watchdog for a fresh head now waiting on
   // its closing records. No-op while an idle settle owns the wait.
   updateProvisionalExitWatch();
-  // Fold background task launches / stops and the main turn's start / end, so
-  // the idle edge (markPromptReady) and the card know what is still running.
-  observeClaudeBackgroundTasks(result.events);
+  // Keep authority changes behind the same turn boundary as attribution.
+  // Raw-only observers below still see every appended record once.
+  observeClaudeBackgroundTasks(result.events, { feedAuthorityHold: attributedEvents });
   // Only the followed transcript: a retired path's tail is an older
   // conversation, whose requests do not warm this one's cache.
   for (const ev of result.events) modelRequestClock.observe(ev);
@@ -20026,7 +20162,7 @@ function bridgeIngest(): void {
   observeModelFallbackEvents(bridgeJsonlPath, result.events);
   const cliRecap = observeCurrentCliRecap(result.events);
   if (cliRecap) send({ type: 'cli_recap', ...cliRecap });
-  claudeTranscriptTurnEnd.observe(result.events);
+  claudeTranscriptTurnEnd.observe(attributedEvents);
   if (claudeTranscriptTurnEnd.endedForMs() !== undefined) scheduleStaleProgramStatusCheck();
   // Transcript terminal markers are authoritative and may settle a durable
   // turn immediately. Do not wait for the screen prompt: permission/AskUser
@@ -20066,8 +20202,10 @@ function maybeEmitStructuredRateLimit(events: readonly TranscriptEvent[]): void 
     if (!isTranscriptRateLimitEvent(ev)) continue;
     emittedRateLimitUuids.add(ev.uuid);
     // Prefer a clock parsed from the record's own text ("... resets 10:40pm");
-    // fall back to the shared bucketed cooldown when it carries none.
-    const usageLimit = structuredRateLimitState(apiErrorMessageText(ev));
+    // fall back to the shared bucketed cooldown when it carries none. Relative
+    // hints are anchored to the record timestamp so a late drain does not push
+    // the stated reset later than the provider meant.
+    const usageLimit = structuredRateLimitState(apiErrorMessageText(ev), new Date(), eventTimeMs(ev));
     usageLimitTracker.noteStructuredLimit(usageLimit);
     send({
       type: 'screen_update',
@@ -20290,6 +20428,15 @@ function stopBridgeWatcher(): void {
     // wait. Synchronously choose its no-loss fallback before clearPending();
     // the release-held pass below still covers a final awaiting its marker.
     for (const host of [...deferredAbsorbedReplyFinals.keys()]) timeOutDeferredAbsorbedReplyFinal(host);
+    // A live managed-HTTP append window may still hold records suppressed from
+    // the attribution loop (its bytes are already past the cursor). Release
+    // them under this generation's transcript path before the held-terminal
+    // emit and the clearPending() slate below, so the final is not lost.
+    try {
+      bridgeQueue.flushManagedHttpAppendWindow();
+    } catch (err: any) {
+      log(`Managed-HTTP append window flush on watcher stop failed: ${err.message}`);
+    }
     try { emitReadyTurns({ explicitTerminalOnly: true, releaseHeldTerminals: true }); } catch (err: any) {
       log(`Bridge held-terminal release failed: ${err.message}`);
     }
@@ -24870,7 +25017,14 @@ function maybeEmitCodexStructuredRateLimit(events: readonly CodexBridgeEvent[]):
   for (const ev of events) {
     if (!isCodexRateLimitEvent(ev) || emittedRateLimitUuids.has(ev.uuid)) continue;
     emittedRateLimitUuids.add(ev.uuid);
-    const usageLimit = structuredCodexLimitState(ev.terminalErrorSummary ?? '429 Too Many Requests', ev.terminalLimitKind);
+    // Anchor relative hints to the rollout record time (timestampMs falls back
+    // to parse time when the record lacks a timestamp).
+    const usageLimit = structuredCodexLimitState(
+      ev.terminalErrorSummary ?? '429 Too Many Requests',
+      ev.terminalLimitKind,
+      new Date(),
+      ev.timestampMs,
+    );
     usageLimitTracker.noteStructuredLimit(usageLimit);
     send({
       type: 'screen_update',
@@ -28669,6 +28823,7 @@ let screenshotDisplayGeneration = 0;
 let larkAppIdForUpload = '';
 let larkAppSecretForUpload = '';
 let larkBrandForUpload: 'feishu' | 'lark' = 'feishu';
+let larkOpenApiBaseUrlForUpload: string | undefined;
 let apiOnlyForUpload = false;
 
 function startScreenshotLoop(): void {
@@ -28857,7 +29012,7 @@ async function captureAndUpload(): Promise<void> {
 
     let imageKey: string;
     try {
-      imageKey = await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload);
+      imageKey = await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload);
     } catch (err: any) {
       // Restore only our own key so the next regular tick retries this
       // unchanged frame; a newer reset/identity stands.
@@ -32504,7 +32659,7 @@ async function handleTrustedCodexAppMarker(
     // A native gateway's core settles a silent runner final through this flag
     // (appRunnerSilenceDisposition); every other process passes undefined, as before.
     emitTurnTerminal(turnId, outcome.status, outcome.errorCode, dispatchAttempt, appRunnerSilenceDisposition({
-      finalContent, status: outcome.status, nativeGatewayCore: isNativeGatewayCoreProcess(),
+      finalContent, status: outcome.status, nativeGatewayCore: isNativeGatewayCoreProcess(), cliId: lastInitConfig?.cliId,
     }), undefined, completedAtMs);
     return true;
   }
@@ -34100,7 +34255,13 @@ function holdForNativeSessionFork(): boolean {
   return true;
 }
 
-function markPromptReady(source?: IdleEvidenceSource): void {
+function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceConfirmed?: boolean }): void {
+  // Entry-time first-prompt state. The normal authoritative first-ready edge
+  // (including source-less transcript-final / Herdr / external idle calls)
+  // arrives while awaitingFirstPrompt is still true. Timeout/gate forced paths
+  // clear it (releaseFirstPromptTimeout) before their markPromptReady call, so
+  // this also separates a genuine first prompt from an unconfirmed forced ready.
+  const wasAwaitingFirstPrompt = awaitingFirstPrompt;
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) {
     warnPromptReadySkipped('turn-authority-missing');
     return;
@@ -34181,6 +34342,10 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       && typeof notifyStartupCommandHoldIdle === 'function') {
       notifyStartupCommandHoldIdle(source);
     }
+    // A later evidence-bearing re-entry after an earlier source-less forced
+    // ready latched is the first real prompt confirmation for this generation;
+    // retire the carry then (the generation gate makes it one-shot).
+    if (source !== undefined) retireStartedCarryForConfirmedPrompt(true);
     return;  // guard against duplicate calls
   }
   stopStructuredStartGraceRecheck();
@@ -34259,6 +34424,15 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   if (isSettlingFirstFlush) {
     promptReadyDetectedDuringSettle = true;
     log('Idle detected during ready-gate settle; deferring prompt-ready until settle completes');
+    // This idle edge is real prompt evidence accepted after the gate release
+    // (the earlier readyGate / post-hook guards passed). Retire the generation's
+    // started carry now: the settle completion later calls a source-less
+    // markPromptReady() through the marker branch, and no second idle report
+    // may follow, so the dedup-block seam cannot be relied on here. The carry
+    // is NOT retired at this deferral edge: the edge is deferred and the
+    // settle-completion markReady may still be rejected by lifecycle/admission
+    // guards. Retirement happens at the single accepted-ready commit after
+    // those guards pass.
     return;
   }
   // Authenticated runners advance their explicit control queue on signed
@@ -34435,7 +34609,10 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       activeSnapForReady?.dispatchAttempt,
       promptReadyNow,
     );
-  const wasAwaitingFirstPrompt = awaitingFirstPrompt;
+  // wasAwaitingFirstPrompt is captured once at the top of markPromptReady so
+  // the carry-retirement gate and the authority-release attribution share the
+  // entry-time first-prompt state (resolves a duplicate declaration introduced
+  // by merging master's identical mid-function capture).
   let settledPromptTurn: { turnId: string; dispatchAttempt?: number } | undefined;
   let displacedPromptTurns: Array<{ turnId: string; dispatchAttempt?: number }> = [];
   // Single source of truth for whether THIS worker generation emits explicit
@@ -34484,6 +34661,21 @@ function markPromptReady(source?: IdleEvidenceSource): void {
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
+  // Reaching the accepted commit means lifecycle/admission guards passed, but
+  // not that a real prompt was seen: a hard-cap / evidence-less gate forced
+  // ready also lands here with a source-less call. Gate the carry retirement on
+  // actual prompt evidence — an evidence-bearing idle/PTY edge (source set) or
+  // settle-observed evidence passed via opts — so an unconfirmed forced ready
+  // preserves the queue for a later fresh-spawn requeue. The generation gate
+  // makes the retirement one-shot. The entry-time awaitingFirstPrompt covers the
+  // normal authoritative first-ready even when the call is source-less
+  // (transcript-final external / Herdr idle); timeout/gate forced paths cleared
+  // it before calling, so they stay unconfirmed unless evidence/opts says so.
+  retireStartedCarryForConfirmedPrompt(
+    wasAwaitingFirstPrompt
+      || source !== undefined
+      || opts?.promptEvidenceConfirmed === true,
+  );
   traexNativeContinuation.notePromptReady();
   // A published ready edge ends any busy-marker deferral episode it outlived.
   busyReadyDeferral.clear('prompt-ready');
@@ -34545,12 +34737,7 @@ function markPromptReady(source?: IdleEvidenceSource): void {
     awaitingPostSessionStartPromptEvidence = false;
     clearPostHookEvidenceFallback();
     renderer?.markNewTurn();  // exclude history replay from streaming card
-    // This CLI is up on the resumed conversation, which holds the inputs the
-    // previous one had started: they are not re-delivered.
-    const resumedStarted = inflightInputs.takeStartedCarryOver().length;
-    if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
-    // Before the flush below, so the note lands as this CLI's first input.
-    deliverRestartInterruptionNote();
+    settleRestartAtFirstPrompt();
     if (requeuedInflightAtSpawn > 0) {
       // Informational: the daemon shows it only on a backend-outage card (the
       // outcome of the turn the outage cut); ordinary restarts stay silent.
@@ -34561,6 +34748,16 @@ function markPromptReady(source?: IdleEvidenceSource): void {
       });
       requeuedInflightAtSpawn = 0;
     }
+  } else if (firstPromptTimeoutRestartGeneration !== undefined && firstPromptTimeoutRestartGeneration === cliSpawnGeneration) {
+    // The hard-cap fallback can call markPromptReady without a visible composer.
+    settleRestartAtFirstPrompt(false);
+  } else {
+    // The first-prompt timeout released the type-ahead flush without publishing
+    // prompt-ready (the branch above only covers the timeout's own forced
+    // markReady fallback). This edge is accepted by the central ready commit
+    // above, which retires the started carry; if this edge never arrives because
+    // the CLI crashes first, the queue is not consumed and the fresh-spawn path
+    // re-queues it.
   }
   sandboxWrapperAwaitingFirstPrompt = undefined;
   // Kimi: publish the finished turn's last activity before its idle edge.
@@ -43217,6 +43414,18 @@ async function spawnCliBody(
   // scoped to it so an ordinary transport-enabled chat is never subjected to the
   // tombstone requirement (no false kills).
   const noTransportSession = !sessionLarkTransportEnabled({ chatId: cfg.chatId, apiOnly: cfg.apiOnly });
+  const attentionSendSupportedForLaunch = attentionSendSupported({
+    noTransport: noTransportSession,
+    coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
+    cliId: cfg.cliId,
+    sessionBackendType: cfg.backendType,
+    // Re-read on every launch so a receiver stamped after an earlier spawn is
+    // gated on cold-resume too. The helper also covers the exact VC/doc turn.
+    session: sessionStore.getSessionFresh(cfg.sessionId),
+    turnId: cfg.turnId ?? cfg.replyTurnId,
+    vcMeetingImTurnOrigin: cfg.vcMeetingImTurnOrigin,
+    chatId: cfg.chatId,
+  });
   const isolationCapableBackend = effectiveBackendType === 'tmux' || effectiveBackendType === 'hc';
   // Existence via no-follow probes so a planted/tampered leaf still counts as
   // present (→ triggers cleanup / conservative kill) and can never be used to
@@ -44158,7 +44367,7 @@ async function spawnCliBody(
   if (!willReattachPersistent) {
     mcpRuntimeManifest = opts.pluginGenerationPrepared
       ? readSessionMcpRuntimeManifest(cfg.sessionId, config.session.dataDir)
-      : await prepareCliPluginGenerationAndGateway(cfg, cliAdapter, !!opts.exactResumeSessionId);
+      : await prepareCliPluginGenerationAndGateway(cfg, cliAdapter, !!opts.exactResumeSessionId, false, isolatedAtomcodeHome);
     // A fresh/resumed process re-reads the CLI's trust store at startup; a warm
     // reattach is already past its trust question.
     await preTrustCliWorkspace(cfg, cliAdapter);
@@ -44929,6 +45138,7 @@ async function spawnCliBody(
     workingDir: buildArgsWorkingDir,
     resumeSessionId: effectiveCliSessionId,
     quietResume: codexAutoUpgrade?.stage === 'restoring',
+    baseEnv: buildSessionChildEnv(process.env, cfg.envPolicy, cfg.envUnset, cfg.protectedMcpPolicy),
     env: isolatedAtomcodeHome
       ? { ...perBotInjectEnv, ATOMCODE_HOME: isolatedAtomcodeHome }
       : perBotInjectEnv,
@@ -44954,6 +45164,7 @@ async function spawnCliBody(
     // adapters (claude-code/genius/grok build it via buildBotmuxSystemPromptText).
     // Reuses the same predicate computed above for the persistent-pane guard.
     noTransport: noTransportSession,
+    attentionSendSupported: attentionSendSupportedForLaunch,
     // Trigger-user auth on → the system prompt gains the credential-boundary
     // block. It is a behavioral rule, not a control: nothing in the OS stops the
     // agent from reading another person's token file today, and the likeliest
@@ -48021,6 +48232,7 @@ async function spawnCliBody(
     && !plannedAutoModelResume;
   if (restartInterruptionScanEligible) {
     restartInterruptionScanBeforeMs = spawnStartedAtMs;
+    restartCarryRetireGeneration = cliSpawnGeneration;
   }
   // A late same-named pane was reused, so the relay never ran to consume its plan.
   if (actuallyReattachedPersistent) programStatusRelayPlanCleanup?.();
@@ -50464,6 +50676,7 @@ async function spawnCliBody(
       return;
     }
     const wasAwaitingPostHookPrompt = awaitingPostSessionStartPromptEvidence;
+    if (restartInterruptionScanEligible) firstPromptTimeoutRestartGeneration = cliSpawnGeneration;
     awaitingFirstPrompt = false;
     if (typeof traexFirstPromptReadinessPoller !== 'undefined') traexFirstPromptReadinessPoller.stop();
     awaitingPostSessionStartPromptEvidence = false;
@@ -50530,6 +50743,7 @@ async function spawnCliBody(
       && !isCodexAppCliId(lastInitConfig?.cliId)
       && !activeTurnBlocks(pendingMessages[0] ?? {});
     if (!hardCapQuietReattachRelease && decideHardTimeoutAction(runtimePtyInputPolicy().supportsTypeAhead) === 'flush') {
+      settleTimeoutRestartBeforeFlush();
       const armPromptSeed = shouldArmFirstPromptTimeoutPromptSeed({
         wasAwaitingPostHookPrompt,
         hasPendingInput: hasPendingInputForFlush(),
@@ -51114,7 +51328,7 @@ async function restartCliProcess(
             let rpcPluginGenerationPrepared = false;
             if (codexRpcEligible(restartCfg, { sandboxForced: sandboxEnabled() })) {
               const adapter = createCliAdapterSync(restartCfg.cliId as CliId, restartCfg.cliPathOverride);
-              await prepareCliPluginGenerationAndGateway(restartCfg, adapter);
+              await prepareCliPluginGenerationAndGateway(restartCfg, adapter, false, true);
               if (restartEpoch !== cliRestartEpoch) { settleRespawn('superseded'); return; }
               rpcPluginGenerationPrepared = true;
               await engageCodexRpc(restartCfg);
@@ -51589,6 +51803,12 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
       }
       wsClients.add(ws);
       heartbeat.watch(ws);
+      if (wsClients.size === 1) send({ type: 'terminal_viewer_presence', connected: true });
+      ws.once('close', () => {
+        if (wsClients.delete(ws) && wsClients.size === 0) {
+          send({ type: 'terminal_viewer_presence', connected: false });
+        }
+      });
       // A person is looking at the terminal now.
       awaySummaryFocus.restore('web terminal opened');
       const allowReadOnlyRemoteScroll = canHandleReadOnlyRemoteScroll();
@@ -51771,7 +51991,6 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
 
         ws.on('close', () => {
           clearTimeout(spawnTimer);
-          wsClients.delete(ws);
           const existing = clientPtys.get(ws);
           if (existing) {
             try { existing.kill(); } catch { /* already dead */ }
@@ -51848,7 +52067,6 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
 
         ws.on('close', () => {
           clearTimeout(spawnTimer);
-          wsClients.delete(ws);
           if (attachStarted) { observeBe?.setLiveAttach(false); attachStarted = false; }
           const existing = clientPtys.get(ws);
           if (existing) {
@@ -51966,7 +52184,6 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         }));
 
         ws.on('close', () => {
-          wsClients.delete(ws);
           authedClients.delete(ws);
           herdrWebBindings.delete(ws);
           const promoted = herdrWebBinding.release() as WebSocket | null;
@@ -54893,12 +55110,16 @@ function emitTurnTerminal(
       ? (backgroundTaskTracker.pending?.() ?? 0)
       : 0;
   if (backgroundTasks > 0) daemonCotHoldMayBeActive = true;
+  const directSubmitId = typeof directSubmitBindingTracker !== 'undefined'
+    ? directSubmitBindingTracker.takeForTerminal(turnId)
+    : undefined;
   const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = {
     type: 'turn_terminal',
     sessionId,
     turnId,
     status,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    ...(directSubmitId ? { directSubmitId } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(continuationFailure ? { continuationFailure } : {}),
     ...(outputDisposition ? { outputDisposition } : {}),
@@ -54928,6 +55149,18 @@ function emitTurnTerminal(
     ...(remoteMeta?.recoveredRemoteTurn ? { recoveredRemoteTurn: true as const } : {}),
     ...(remoteMeta?.failureAfterFinalDelivered ? { failureAfterFinalDelivered: true as const } : {}),
   };
+  // A completed current turn (silent closes included) proves the CLI is not
+  // blocked by the structured limit it was re-emitting (#4501). Only the
+  // current turn: a type-ahead predecessor's late terminal must not drop a
+  // limit the successor just hit.
+  if (status === 'completed' && turnId === currentBotmuxTurnId
+    && (currentBotmuxDispatchAttempt == null
+      ? dispatchAttempt == null
+      : currentBotmuxDispatchAttempt === dispatchAttempt)
+    && typeof usageLimitTracker !== 'undefined'
+    && typeof usageLimitTracker.noteTurnSettled === 'function') {
+    usageLimitTracker.noteTurnSettled();
+  }
   const scope = workerSessionEventScope;
   if (continuationFailure && scope) {
     scope.reportContinuationFailure(continuationFailure, () => {
@@ -56668,6 +56901,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       apiOnlyForUpload = !sessionLarkTransportEnabled({ chatId: msg.chatId, apiOnly: msg.apiOnly });
       // brand 决定截图上传打哪个域（feishu / larksuite）。缺省 feishu。
       larkBrandForUpload = msg.brand === 'lark' ? 'lark' : 'feishu';
+      larkOpenApiBaseUrlForUpload = msg.openApiBaseUrl;
       // Resolve render dimensions BEFORE startScreenUpdates() — the
       // headless xterm and PNG canvas need to know the source pane size
       // up-front. Setting them later (after the renderer was built at
@@ -56765,7 +56999,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           paneIsRemote: (name) => paneRunsRemoteTui(name, rpcPaneProbes(), msg.cliRuntime?.executable),
           prepare: async () => {
             const adapter = createCliAdapterSync(msg.cliId as CliId, msg.cliPathOverride);
-            await prepareCliPluginGenerationAndGateway(msg, adapter);
+            await prepareCliPluginGenerationAndGateway(msg, adapter, false, true);
             rpcPluginGenerationPrepared = true;
           },
           engage: () => engageCodexRpc(msg),
@@ -58920,7 +59154,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // real direct-submits so a direct-submit after a terminal whose
       // prompt_ready never fired still opens the daemon's live-work episode.
       // This signal carries no status and never repaints a card.
-      if (!fromKeepalive) send({ type: 'direct_submit_started' });
+      let directSubmitId: string | undefined;
+      if (!fromKeepalive) {
+        if (nativeWake) directSubmitId = `native-wake:${nativeWake.requestId}`;
+        else if (typeof directSubmitBindingTracker !== 'undefined') {
+          directSubmitId = directSubmitBindingTracker.startSubmission(now);
+        }
+      }
+      if (!fromKeepalive) send({ type: 'direct_submit_started', ...(directSubmitId ? { directSubmitId } : {}) });
       if (wasPromptReady) {
         idleDetector?.reset();
         log('User prompt submitted via hook — publishing working state');

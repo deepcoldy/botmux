@@ -81,6 +81,7 @@ import { attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThrea
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
 import { compatibleAuthorityPrincipal } from '../../src/core/active-turn-authority.js';
 import { bytecloudBrokerEnabled } from '../../src/core/identity-policy.js';
+import { buildSessionChildEnv } from '../../src/core/env-policy.js';
 import { TurnSendLedger } from '../../src/services/turn-send-ledger.js';
 import { isStructuredNoticeProtocolMessage } from '../../src/services/structured-notice-protocol.js';
 import { rewindableErrorCode, transcriptTurnFailedWithoutOutput } from '../../src/core/failed-turn-rewind.js';
@@ -479,7 +480,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key in scope) return scope[key as string];
     if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
     if (key === 'ClaudePermissionNoticeTracker') return ClaudePermissionNoticeTracker;
-    if (key === 'captureClaudePermissionNoticeScreen') {
+    if (key === 'captureClaudePermissionNoticeScreen' || key === 'settleTimeoutRestartBeforeFlush' || key === 'settleRestartAtFirstPrompt' || key === 'retireStartedCarryForConfirmedPrompt') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
@@ -536,6 +537,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'readGrokRuntimeObservation') return readGrokRuntimeObservation;
     if (typeof key === 'string' && Object.hasOwn(runtimeReservation, key)) return (runtimeReservation as Record<string, unknown>)[key];
     if (key === 'isRemoteBackendType') return isRemoteBackendType;
+    // PR #4241 passes a policy-filtered baseEnv into cliAdapter.buildArgs at
+    // the spawnCliBody call site; the extracted function's free variable must
+    // resolve to the real env builder instead of an undefined global (Bun shard
+    // worker-traex-snapshot-initial-prompt exercises this arguments eval).
+    if (key === 'buildSessionChildEnv') return buildSessionChildEnv;
   if (key === 'inputForcesSerialTurn') return inputForcesSerialTurn;
     if (key === 'promptReadinessRevision') return scope.promptReadinessRevision ??= 0;
     if (key === 'traexCatalogEmptyNoticeTurns') return scope.traexCatalogEmptyNoticeTurns ??= new WeakMap();

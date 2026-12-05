@@ -74,6 +74,7 @@ import { spawnSync } from 'node:child_process';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { GITHUB_REPO } from './restart-report.js';
+import { redactChildEnv } from '../utils/child-env.js';
 import { getReleaseStream, resolveHttpProxy } from './release-download.js';
 import {
   fetchConfiguredPackageArtifact,
@@ -324,6 +325,7 @@ function extractRegistryBinaryWithTar(archive: string, destinationDir: string): 
     encoding: 'utf-8',
     timeout: 30_000,
     windowsHide: true,
+    env: redactChildEnv(process.env),
   });
   if (result.error || result.status !== 0) {
     const detail = String(result.error?.message || result.stderr || `exit ${result.status}`).trim();
@@ -482,7 +484,7 @@ export async function replaceStandaloneBinary(
   const probeBinary = deps.probeBinary ?? ((path: string) => spawnSync(path, ['--version'], {
     encoding: 'utf-8',
     timeout: 30_000,
-    env: { ...process.env, BOTMUX_INSTALL_PROBE: '1' },
+    env: { ...redactChildEnv(process.env), BOTMUX_INSTALL_PROBE: '1' },
   }));
 
   // Same directory as the target: keeps the rename intra-filesystem (EXDEV).

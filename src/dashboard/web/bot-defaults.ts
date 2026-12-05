@@ -247,7 +247,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming',
-      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
+      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterModel',
@@ -321,6 +321,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tile: 'quota-fallback',
     fieldKeys: [
       'botDefaults.quotaFallbackChainEnabled', 'botDefaults.quotaFallbackChainSteps',
+      'botDefaults.quotaFallbackChainNotice',
     ],
   },
   {
@@ -660,6 +661,7 @@ export type BotDefaultsRow = {
   defaultBackendType?: string | null;
   usageDisplay?: 'streaming' | 'footer' | 'off';
   showUsageQuota?: boolean;
+  usageQuotaSupported?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
   replyFooterModel?: boolean;
@@ -678,6 +680,8 @@ export type BotDefaultsRow = {
   streamingCardAutoTitle?: boolean;
   pinStreamingCard?: boolean;
   silentTurnReactions?: boolean;
+  receivedReactionEmoji?: string | null;
+  doneReactionEmoji?: string | null;
   suppressResumeSuccessNotice?: boolean;
   codexAppCleanInput?: boolean;
   codexBrowser?: boolean;
@@ -719,6 +723,7 @@ export type BotDefaultsRow = {
     enabled: true;
     kinds: Array<'usage' | 'rate'>;
     steps: Array<{ cliId: string; model?: string }>;
+    notice?: 'owner-dm' | 'off';
   } | null;
   online?: boolean;
   startupBlocked?: {
@@ -922,7 +927,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.suppressResumeSuccessNotice || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
       || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false

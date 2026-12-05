@@ -23,6 +23,18 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ commandTriggersConfigured: false, blockedUsersConfigured: false });
   });
 
+  it('keeps absent reaction settings distinct from explicit defaults and preserves offline values', () => {
+    const bot = { larkAppId: 'app' };
+    const wire = (row: ReturnType<typeof botDefaultsPayload>) => JSON.parse(JSON.stringify(row));
+    const legacy = wire(botDefaultsPayload(bot, { disableStreamingCard: true }));
+    expect(legacy).not.toHaveProperty('receivedReactionEmoji');
+    expect(legacy).not.toHaveProperty('doneReactionEmoji');
+    expect(wire(botDefaultsPayload(bot, { receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' })))
+      .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
+    expect(wire(botDefaultsPayload(bot, sparseOverridesFromRawBotConfig({ doneReactionEmoji: 'THANKS' }))))
+      .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
+  });
+
   it('preserves valid owner reminders for offline bots and degrades missing or malformed values to null', () => {
     const saved = { ...DEFAULT_SESSION_OWNER_REMINDER, enabled: true };
     expect(sparseOverridesFromRawBotConfig({ sessionOwnerReminder: saved }).sessionOwnerReminder).toEqual(saved);
@@ -527,6 +539,11 @@ describe('dashboard bot payload helpers', () => {
     // showUsageQuota defaults to true; only explicit false disables.
     expect(botDefaultsPayload(daemon, {})).toMatchObject({ showUsageQuota: true });
     expect(botDefaultsPayload(daemon, { showUsageQuota: false })).toMatchObject({ showUsageQuota: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: true, usageQuotaSupported: false }))
+      .toMatchObject({ usageSupported: true, usageQuotaSupported: false });
+    expect(botDefaultsPayload(daemon, { usageSupported: false, usageQuotaSupported: true }))
+      .toMatchObject({ usageSupported: false, usageQuotaSupported: true });
+    expect(botDefaultsPayload(daemon, { usageSupported: true }).usageQuotaSupported).toBeUndefined();
   });
 
   it('projects sandboxPaths three tiers, defaulting to null when absent or malformed', () => {

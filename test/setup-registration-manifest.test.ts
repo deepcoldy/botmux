@@ -297,4 +297,17 @@ describe('readRegistrationScopes clientAssertion paths', () => {
     // 15s 自身超时，本断言随之变红。
     expect(Date.now() - started).toBeLessThan(12_000);
   }, 20_000);
+
+  it('detached client factory rejects clientAssertion + custom base before SDK construction', async () => {
+    // R13：oauthBaseUrl/aud 链路仅适配官方域名；组合在工厂边界 fail-closed，
+    // 守卫先于 larkSdk()/new Client，因此无网络与 SDK 副作用。
+    const { createDetachedLarkClient } = await import('../src/bot-registry.js');
+    expect(() => createDetachedLarkClient({
+      larkAppId: 'cli_combo',
+      larkAppSecret: 'secret',
+      brand: 'feishu',
+      clientAssertion: { command: 'printf', args: ['x'] },
+      openApiBaseUrl: 'https://open-api.example.com',
+    })).toThrow(/clientAssertion.*自定义 OpenAPI 基址/);
+  });
 });

@@ -128,3 +128,26 @@ Dashboard 监控页（`#/monitoring`）的「多副本资源池」面板与本�
   （`canManageHost`）与 CSRF 校验，非 primary 模式写请求返回 409。
 - 操作失败在面板内以 `role="alert"` 显示服务端错误；成功后立即刷新快照，
   10 秒常规轮询继续。
+
+## 跨副本 Trigger 转发（可选）
+
+在 `BOTMUX_COORDINATION_MODE=primary` 下，如果为各副本配置共享密钥
+`BOTMUX_PEER_FORWARD_SECRET`（16–512 个非空白字符）并广告字面量 IP 端点
+（`BOTMUX_PEER_FORWARD_HOST` / `BOTMUX_PEER_FORWARD_PORT`，未设时复用
+`BOTMUX_TERMINAL_ROUTE_HOST` 与 `BOTMUX_TERMINAL_ROUTE_PORT` / `BOTMUX_DASHBOARD_PORT`），
+Dashboard 会自动启用单跳签名跨副本转发（`POST /__peer/trigger`，设计见
+[`docs/design/2026-12-05-durable-peer-trigger-forwarding.md`](design/2026-12-05-durable-peer-trigger-forwarding.md)）：
+
+- 已有会话的后续 `POST /api/trigger`（携带 `target.sessionId`）若本地无活跃 worker，
+  会按 `durable-terminal-route` 解析会话所属副本并直接转发。`GET trigger-result`
+  异步轮询复用同一签名 peer 通道；结果 owner 在成功查询后以 owner+revision 栅栏续期，
+  旧响应不能覆盖较新的 owner，索引过期只表示需要重新核验，不会被当成结果不存在。已知 owner 不可达时返回可重试的 503。
+- peer 响应同样带域分离 HMAC。缺失签名、签名不匹配或响应状态/body/nonce 被篡改时，
+  一律按模糊故障处理，绝不会进入「可安全换候选」分支。
+- 处于 `draining` / `shutting_down`、缺少目标 Bot、达到 `capacity_full` 或触发 `load_skew`
+  的副本会自动按 `selectTargetReplica` 将新请求单跳签名转发至最闲健康副本。
+- 处于 `draining` / `shutting_down` 且无可达健康副本时，新请求 fail-closed 返回
+  `503 replica_draining_no_peer`；已发出的模糊超时/断连错误返回
+  `504 peer_forward_timeout` / `502 peer_forward_failed`，不自动重试以避免重复执行。
+- 未配置 `BOTMUX_PEER_FORWARD_SECRET` 时，`POST /__peer/trigger` 默认关闭（返回 `404`），
+  `POST /api/trigger` 保持原有本地行为不变。

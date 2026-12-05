@@ -103,7 +103,7 @@ describe('streaming-card folded layout', () => {
     const card = build({ folded: false });
     expect(card.elements.some((element: any) => element.tag === 'collapsible_panel')).toBe(false);
     expect(actions(card)).toEqual([
-      'toggle_display', 'terminal', 'get_write_link', 'compact_session', 'stop_turn', 'close',
+      'toggle_display', 'terminal', 'get_write_link', 'compact_session', 'stop_turn', 'restart', 'close',
     ]);
     expect(card.elements.find((element: any) => element.tag === 'action').layout).toBeUndefined();
   });
@@ -125,7 +125,7 @@ describe('streaming-card folded layout', () => {
 
   it.each(['hidden', 'screenshot'] as const)('does not resurrect disabled controls in classic %s mode', mode => {
     const card = build({ folded: false, mode, hidden: ['output', 'terminal', 'writeLink', 'compact', 'stop', 'close', 'substitute'] });
-    expect(buttons(card).filter(button => button.value?.action !== 'term_action')).toEqual([]);
+    expect(buttons(card).filter(button => button.value?.action !== 'term_action').map(button => button.value?.action)).toEqual(['restart']);
   });
 
   it('restores both original terminal-key rows independently of saved folded-panel state', () => {
@@ -193,7 +193,7 @@ describe('streaming-card folded layout', () => {
     });
     const panel = moreActionsPanel(card);
 
-    expect(buttons(card)).toEqual([]);
+    expect(buttons(card).map(button => button.value?.action)).toEqual(['restart']);
     expect(panel).toBeDefined();
     expect(panel.elements.map((element: any) => element.tag)).toEqual(['select_static', 'markdown']);
     expect(reasoningSelect(panel).value).toMatchObject({ action: 'set_reasoning_effort', expected_effort: 'high' });

@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import type { WorkerConfig } from '../global-config.js';
+import { redactChildEnv } from '../utils/child-env.js';
 
 export interface SessionScopeCapabilities {
   cleanupSupported: boolean;
@@ -173,7 +174,7 @@ function defaultRun(
     encoding: 'utf8',
     timeout: 5_000,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, ...userSystemdBusEnv() },
+    env: { ...redactChildEnv(process.env), ...userSystemdBusEnv() },
   });
 }
 

@@ -408,11 +408,11 @@ describe('antigravity writeInput — single-Enter submit', () => {
     }
 
     /** Fresh launch: agy is writing its --log-file but has streamed no conversation yet. */
-    function freshLaunch(sessionId: string, convId: string) {
+    function freshLaunch(sessionId: string, convId: string, initialLog: 'started' | 'empty' | 'missing' = 'started') {
       const selected = createAntigravityAdapter('/usr/local/bin/agy');
       selected.buildArgs({ sessionId, resume: false, reattach: false, cliVersion: '1.5.4' });
       const log = nativeLogOf(sessionId);
-      writeFileSync(log, 'agy starting\n');
+      if (initialLog !== 'missing') writeFileSync(log, initialLog === 'empty' ? '' : 'agy starting\n');
       const fake = makePty();
       fake.pty.submitBracketedPaste = text => {
         appendHistory(text);
@@ -433,6 +433,135 @@ describe('antigravity writeInput — single-Enter submit', () => {
       // agy creates the transcript and finishes the whole turn before the worker probes again.
       writeFileSync(transcriptOf(convId), finishedTurn);
       expect(selected.isSessionBusy!({ cliSessionId: convId, getCurrentScreen: () => idleScreen })).toBe(false);
+    });
+
+    it.each(['missing', 'empty'] as const)('releases the completed first turn when the native log was %s before submit', async initialLog => {
+      resetHistory();
+      const cid = initialLog === 'missing' ? 'aaaaaaaa-0000-4000-8000-000000000021' : 'aaaaaaaa-0000-4000-8000-000000000022';
+      const { selected, fake } = freshLaunch(`lagged-${initialLog}`, cid, initialLog);
+      const busy = () => selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleScreen });
+      await selected.writeInput(fake.pty, 'finish first turn');
+      expect(busy()).toBe(true);
+      writeFileSync(transcriptOf(cid), finishedTurn);
+      expect(busy()).toBe(false);
+
+      // Previous-turn USER_INPUT and final still occupy the same file.
+      await selected.writeInput(fake.pty, 'unconsumed follow-up');
+      expect(busy()).toBe(true);
+    });
+
+    it('waits for the process to identify its conversation when transcript data arrives before its native log', async () => {
+      resetHistory();
+      const own = 'aaaaaaaa-0000-4000-8000-000000000023';
+      const other = 'aaaaaaaa-0000-4000-8000-000000000024';
+      const sessionId = 'lagged-native-binding';
+      const { selected, fake } = freshLaunch(sessionId, own, 'missing');
+      fake.pty.submitBracketedPaste = text => { appendHistory(text); return true; };
+      await selected.writeInput(fake.pty, 'cold');
+      writeFileSync(transcriptOf(own), finishedTurn);
+      const check = (cliSessionId: string) => selected.isSessionBusy!({ cliSessionId, getCurrentScreen: () => idleScreen });
+      expect(check(own)).toBe(true);
+      writeFileSync(transcriptOf(other), finishedTurn);
+      appendFileSync(nativeLogOf(sessionId), `Streaming conversation ${own}\n`);
+      expect(check(other)).toBe(true);
+      expect(check(own)).toBe(false);
+    });
+
+    it.each(['repeated', 'different', 'deferred recheck'] as const)('keeps the second cold submission busy before either gets native evidence: %s', async mode => {
+      resetHistory();
+      const ids = { repeated: '031', different: '032', 'deferred recheck': '033' };
+      const cid = 'aaaaaaaa-0000-4000-8000-000000000' + ids[mode];
+      const sessionId = `lagged-twice-${ids[mode]}`;
+      const { selected, fake } = freshLaunch(sessionId, cid, 'missing');
+      fake.pty.submitBracketedPaste = text => {
+        if (mode !== 'deferred recheck' || text !== 'first') appendHistory(text);
+        return true;
+      };
+      const first = await selected.writeInput(fake.pty, 'first');
+      const second = await selected.writeInput(fake.pty, mode === 'repeated' ? 'first' : 'second');
+      expect(second).toMatchObject({ submitted: true });
+      if (mode === 'deferred recheck') {
+        expect(first).toMatchObject({ submitted: false });
+        appendHistory('first');
+        expect((first as { recheck: () => unknown }).recheck()).toBeTruthy();
+      }
+      appendFileSync(nativeLogOf(sessionId), `Streaming conversation ${cid}\n`);
+      writeFileSync(transcriptOf(cid), finishedTurn);
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleScreen })).toBe(true);
+    });
+
+    it('keeps grace when the first native log reports two different conversations together', async () => {
+      resetHistory();
+      const first = 'aaaaaaaa-0000-4000-8000-000000000027';
+      const next = 'aaaaaaaa-0000-4000-8000-000000000028';
+      const sessionId = 'lagged-switched';
+      const { selected, fake } = freshLaunch(sessionId, first, 'empty');
+      fake.pty.submitBracketedPaste = text => {
+        appendHistory(text);
+        appendFileSync(nativeLogOf(sessionId), `Streaming conversation ${first}\nStreaming conversation ${next}\n`);
+        return true;
+      };
+      await selected.writeInput(fake.pty, 'still queued in the original conversation');
+      writeFileSync(transcriptOf(next), finishedTurn);
+      expect(selected.isSessionBusy!({ cliSessionId: next, getCurrentScreen: () => idleScreen })).toBe(true);
+    });
+
+    it('does not borrow cold-start evidence for a reattached pane', async () => {
+      resetHistory();
+      const cid = 'aaaaaaaa-0000-4000-8000-000000000029';
+      const selected = createAntigravityAdapter('/usr/local/bin/agy');
+      selected.buildArgs({ sessionId: 'lagged-reattach', resume: false, reattach: true });
+      const fake = makePty({ onEnter: () => {
+        appendHistory('queued');
+        appendFileSync(nativeLogOf('lagged-reattach'), `Streaming conversation ${cid}\n`);
+      } });
+      await selected.writeInput(fake.pty, 'queued');
+      writeFileSync(transcriptOf(cid), finishedTurn);
+      expect(selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleScreen })).toBe(true);
+    });
+
+    it('covers a preexisting conversation and keeps active work busy when the native log started late', async () => {
+      resetHistory();
+      const old = 'aaaaaaaa-0000-4000-8000-000000000025';
+      writeFileSync(transcriptOf(old), finishedTurn);
+      const first = freshLaunch('lagged-old', old, 'empty');
+      await first.selected.writeInput(first.fake.pty, 'queued');
+      expect(first.selected.isSessionBusy!({ cliSessionId: old, getCurrentScreen: () => idleScreen })).toBe(true);
+
+      const own = 'aaaaaaaa-0000-4000-8000-000000000026';
+      const second = freshLaunch('lagged-active', own, 'missing');
+      await second.selected.writeInput(second.fake.pty, 'run a tool');
+      const transcript = transcriptOf(own);
+      writeFileSync(transcript, '{"type":"USER_INPUT","status":"DONE"}\n{"type":"RUN_COMMAND","status":"RUNNING"}\n');
+      expect(second.selected.isSessionBusy!({ cliSessionId: own, getCurrentScreen: () => idleScreen })).toBe(true);
+      appendFileSync(transcript, '{"type":"PLANNER_RESPONSE","status":"DONE","content":"finished"}\n');
+      expect(second.selected.isSessionBusy!({ cliSessionId: own, getCurrentScreen: () => idleScreen })).toBe(false);
+    });
+
+    it('releases the finished first turn through pending promotion when history and the native stream both arrive late', async () => {
+      resetHistory();
+      const cid = 'aaaaaaaa-0000-4000-8000-000000000030';
+      const sessionId = 'lagged-pending-promote';
+      const { selected, fake } = freshLaunch(sessionId, cid, 'missing');
+      // Neither history.jsonl nor the native stream is written during the
+      // paste: the in-band confirmation budget expires and the write arms
+      // the pending-unconfirmed grace instead of the fast confirmed path.
+      fake.pty.submitBracketedPaste = () => true;
+      const result = await selected.writeInput(fake.pty, 'cold late everything');
+      expect(result?.submitted).toBe(false);
+      expect(typeof result?.recheck).toBe('function');
+
+      const busy = () => selected.isSessionBusy!({ cliSessionId: cid, getCurrentScreen: () => idleScreen });
+      // Nothing has landed yet: the pending grace must hold the turn busy.
+      expect(busy()).toBe(true);
+
+      // Late history promotion carries this cold write's sole-stream baseline;
+      // the native log now identifies exactly this conversation and the
+      // transcript already holds a terminal turn, so the same probe releases.
+      appendHistory('cold late everything');
+      appendFileSync(nativeLogOf(sessionId), `Streaming conversation ${cid}\n`);
+      writeFileSync(transcriptOf(cid), finishedTurn);
+      expect(busy()).toBe(false);
     });
 
     it('releases a conversation started by /new in a resumed session whose first turn already finished before the first probe', async () => {

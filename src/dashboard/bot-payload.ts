@@ -7,6 +7,7 @@ function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | nu
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
+import { readReactionEmoji } from '../core/reaction-emoji.js';
 import { normalizeUsageDisplay, normalizeCotEnabled, type BotConfig } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
@@ -278,6 +279,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     usageDisplay: normalizeUsageDisplay(j ?? {}),
     showUsageQuota: j?.showUsageQuota !== false,
     usageSupported: j?.usageSupported === true,
+    usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
@@ -287,6 +289,9 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
+    // An older daemon omits these fields. Only explicit null means the default.
+    receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
+    doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
     suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
     codexAppCleanInput: j?.codexAppCleanInput === true,
     codexBrowser: j?.codexBrowser === true
@@ -455,6 +460,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   streamingCardAutoTitle: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
+  receivedReactionEmoji: string | null;
+  doneReactionEmoji: string | null;
   askOptionLayout: any;
   trustSameOwnerBots: boolean | undefined;
   grantDelegateBots: string[] | undefined;
@@ -487,6 +494,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 在 Dashboard 离线行/读回里被显示成关闭（复审 R2 阻断）。
     suppressResumeSuccessNotice: typeof rawEntry?.suppressResumeSuccessNotice === 'boolean'
       ? rawEntry.suppressResumeSuccessNotice : undefined,
+    receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
+    doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
     askOptionLayout: rawEntry?.askOptionLayout,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的同机信任显示成开启。
     trustSameOwnerBots: typeof rawEntry?.trustSameOwnerBots === 'boolean' ? rawEntry.trustSameOwnerBots : undefined,

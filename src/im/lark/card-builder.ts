@@ -1514,6 +1514,9 @@ export function buildStreamingCard(
       }));
     });
   }
+  if (!adoptMode && !isRemoteCliId(effectiveCliId)) {
+    primaryActions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
+  }
   if (adoptMode) {
     if (showTakeover) {
       primaryActions.push(callbackButton(t('card.btn.takeover', undefined, locale), 'default', { action: 'takeover', ...actionBase }));
@@ -1639,7 +1642,7 @@ export function buildStreamingCard(
       'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
-      'stop_turn', 'takeover', 'disconnect', 'close',
+      'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
     ];
     const rank = (button: any): number => {
       const index = order.indexOf(button.value?.action ?? 'terminal');

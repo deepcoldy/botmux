@@ -265,7 +265,7 @@ describe('agent authorization', () => {
     const request = await (await post()).json();
     expect(request).toMatchObject({ ok: true, authUrl: AUTH_URL });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
     expect(identities.resolveVerifiedUserIdentity).not.toHaveBeenCalled();
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
@@ -370,7 +370,7 @@ describe('agent authorization', () => {
       ok: true, authUrl: AUTH_URL, requestId: expect.any(String), scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, autoCallback: true,
     });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_sender', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_sender', expect.any(Function), undefined,
     );
   });
 
@@ -393,7 +393,7 @@ describe('agent authorization', () => {
     const scopes = ['im:chat', 'im:chat:readonly', 'im:chat:read'];
     expect((await post('auth-request', { scopes })).status).toBe(200);
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', scopes, 'ou_sender', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', scopes, 'ou_sender', expect.any(Function), undefined,
     );
   });
 
@@ -751,7 +751,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ ok: true, authUrl: AUTH_URL, autoCallback: true });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_host', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_host', expect.any(Function), undefined,
     );
   });
 
@@ -764,7 +764,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     const request = await (await hostPost('auth-request')).json();
     expect(request).toMatchObject({ ok: true, authUrl: AUTH_URL });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function),
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
     expect(await (await hostPost('auth-status', { requestId: request.requestId })).json()).toEqual({ ok: true, status: 'ready' });

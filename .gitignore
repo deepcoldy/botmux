@@ -38,9 +38,7 @@ docs-site/.magic-token
 .playwright-mcp/
 dashboard-substitute*.png
 
-# Desktop packaging staging/generated raster assets
-build/desktop-node/
-build/desktop-runtime/
+# Desktop packaging generated raster assets
 build/icon.png
 src/desktop/assets/*.png
 

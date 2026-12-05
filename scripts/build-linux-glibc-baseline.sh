@@ -60,7 +60,6 @@ docker run --rm \
   -e EXPECTED_UNAME="$expected_uname" \
   -e HOST_UID="$(id -u)" \
   -e HOST_GID="$(id -g)" \
-  -e ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
   "$image" /bin/bash -euo pipefail -c '
     [ "$(uname -m)" = "$EXPECTED_UNAME" ] || {
       echo "runner/image architecture mismatch: expected $EXPECTED_UNAME, got $(uname -m)" >&2

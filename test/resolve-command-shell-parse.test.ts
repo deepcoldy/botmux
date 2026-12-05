@@ -8,7 +8,7 @@ import {
   resolveCommand,
   resolveCommandAsync,
 } from '../src/adapters/cli/registry.js';
-import { shellPathProbes } from '../src/desktop/shared/shell-path-probes.js';
+import { shellPathProbes } from '../src/desktop/host/shell-path-probes.js';
 
 describe('shellPathProbes ladder', () => {
   it('defaults to zsh, interactive flavor first', () => {

@@ -43,6 +43,12 @@ const finalAnswer = (uuid: string): TranscriptEvent => ({
   type: 'assistant', uuid, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] },
 } as any);
 const turnDuration = (uuid: string): TranscriptEvent => ({ type: 'system', subtype: 'turn_duration', uuid } as any);
+const proxyToolResponse = (row: TranscriptEvent, responseId = 'msg_proxy'): TranscriptEvent => ({
+  ...row, message: { ...row.message, id: responseId, stop_reason: 'prohibited_content' },
+});
+const toolResult = (uuid: string): TranscriptEvent => ({
+  type: 'user', uuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }] },
+});
 
 describe('IdleDetector.releaseStaleProgramStatus', () => {
   beforeEach(() => { vi.useFakeTimers(); });
@@ -223,6 +229,25 @@ describe('ClaudeTranscriptTurnEnd', () => {
     end.reset();
     expect(end.endedForMs(5_000)).toBeUndefined();
   });
+
+  it('keeps same-response text open across separate ingests, then closes on the next response', () => {
+    const end = new ClaudeTranscriptTurnEnd();
+    end.observe([userLine('u1'), proxyToolResponse(toolUse('tool'))], 1_000);
+    end.observe([toolResult('result'), { ...finalAnswer('other'), isSidechain: true }], 2_000);
+    end.observe([proxyToolResponse(finalAnswer('suffix'))], 3_000);
+    expect(end.endedForMs(5_000)).toBeUndefined();
+
+    end.observe([proxyToolResponse(finalAnswer('final'), 'msg_final')], 5_000);
+    expect(end.endedForMs(7_000)).toBe(2_000);
+  });
+
+  it('discards a tool response on reset before tracking a later terminal with the same ID', () => {
+    const end = new ClaudeTranscriptTurnEnd();
+    end.observe([proxyToolResponse(toolUse('tool'))], 1_000);
+    end.reset();
+    end.observe([proxyToolResponse(finalAnswer('final'))], 3_000);
+    expect(end.endedForMs(5_000)).toBe(2_000);
+  });
 });
 
 describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?)', () => {
@@ -239,6 +264,116 @@ describe('claudeTranscriptLatestTurnState (re-attach: is the turn still running?
     const path = write('t.jsonl', [userLine('u1'), toolUse('a1')]);
     expect(claudeTranscriptLatestTurnState(path)).toBe('open');
     appendFileSync(path, [finalAnswer('a2'), turnDuration('d1')].map(r => `${JSON.stringify(r)}\n`).join(''));
+    expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+  });
+
+  it('recognizes a tool call behind same-response text, ignoring sidechain records and tool results', () => {
+    const call = proxyToolResponse(toolUse('tool'));
+    const suffix = proxyToolResponse(finalAnswer('suffix'));
+    const path = write('proxy.jsonl', [
+      userLine('u1'), call, toolResult('result'), { ...finalAnswer('side'), isSidechain: true }, suffix,
+    ]);
+    expect(claudeTranscriptLatestTurnState(path)).toBe('open');
+
+    appendFileSync(path, `${JSON.stringify(turnDuration('duration'))}\n`);
+    expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+  });
+
+  it('closes a tool response on a structured rate limit even without the API-error flag', () => {
+    const rows = [
+      proxyToolResponse(toolUse('tool')),
+      { ...proxyToolResponse(finalAnswer('limit')), apiErrorStatus: 429 },
+    ];
+    expect(claudeTranscriptLatestTurnState(write('rate-limit.jsonl', rows))).toBe('closed');
+    const end = new ClaudeTranscriptTurnEnd();
+    end.observe(rows, 1_000);
+    expect(end.endedForMs(3_000)).toBe(2_000);
+  });
+
+  it.each([
+    ['another assistant response', proxyToolResponse(finalAnswer('other'), 'msg_other')],
+    ['a new main-thread API request', { type: 'api-request', id: 'req2', querySource: 'repl_main_thread' }],
+    ['another user prompt', userLine('u2')],
+    ['a duration marker', turnDuration('duration')],
+    ['an API error in the response', {
+      ...proxyToolResponse(finalAnswer('err')), isApiErrorMessage: true, apiErrorStatus: 500,
+    }],
+  ] satisfies [string, TranscriptEvent][])('does not carry a tool response across %s', (_label, boundary) => {
+    const call = proxyToolResponse(toolUse('tool'));
+    const final = proxyToolResponse(finalAnswer('final'));
+    const path = write('boundary.jsonl', [userLine('u1'), call, boundary, final]);
+    expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+
+    const end = new ClaudeTranscriptTurnEnd();
+    end.observe([call, boundary, final], 1_000);
+    expect(end.endedForMs(3_000)).toBe(2_000);
+  });
+
+  it('keeps a split tool response open across intra-turn peer/task-notification queued attachments', () => {
+    // An intra-turn queued_command attachment (a peer progress report or an
+    // absorbed task-notification) is machinery inside the running response,
+    // not a new turn boundary. It must not displace the tool response identity
+    // in either the backward file scan or the forward fold.
+    const peer = (uuid: string): TranscriptEvent => ({
+      type: 'attachment', uuid,
+      attachment: {
+        type: 'queued_command', commandMode: 'prompt',
+        prompt: '<agent-message from="worker">Partial result</agent-message>',
+        origin: { kind: 'peer', from: 'worker', senderTaskId: 'agent-1' }, isMeta: true,
+      },
+    } as unknown as TranscriptEvent);
+    const notice = (uuid: string, taskId: string): TranscriptEvent => ({
+      type: 'attachment', uuid,
+      attachment: {
+        type: 'queued_command', commandMode: 'task-notification',
+        prompt: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n</task-notification>`,
+      },
+    } as unknown as TranscriptEvent);
+
+    for (const attachment of [peer('peer-1'), notice('notice-1', 'agent-1')]) {
+      const call = proxyToolResponse(toolUse('tool'));
+      const suffix = proxyToolResponse(finalAnswer('suffix'));
+      const path = write(`intra-attachment-${attachment.uuid}.jsonl`, [userLine('u1'), call, attachment, suffix]);
+      expect(claudeTranscriptLatestTurnState(path)).toBe('open');
+      appendFileSync(path, `${JSON.stringify(turnDuration('duration'))}\n`);
+      expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
+
+      const end = new ClaudeTranscriptTurnEnd();
+      end.observe([userLine('u1'), call, attachment, suffix], 1_000);
+      expect(end.endedForMs(5_000)).toBeUndefined();
+      end.observe([turnDuration('duration')], 6_000);
+      expect(end.endedForMs(7_000)).toBe(1_000);
+    }
+  });
+
+  it('returns unknown when the backward scan budget is exhausted before the sibling tool block', () => {
+    // A multi-MiB tool result between the tool_use block and the same-response
+    // terminal-looking suffix pushes the tool block outside the 4 MiB tail
+    // window. The unresolved correlation must be reported as unknown
+    // (undefined), not as a confident closed turn; the small-record control
+    // still finds the sibling tool block and reports open.
+    const hugeToolResult: TranscriptEvent = {
+      type: 'user', uuid: 'huge-result',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'x'.repeat(5 * 1024 * 1024) }] },
+    } as unknown as TranscriptEvent;
+    const call = proxyToolResponse(toolUse('tool'));
+    const suffix = proxyToolResponse(finalAnswer('suffix'));
+
+    const bigPath = write('budget-exhausted.jsonl', [userLine('u1'), call, hugeToolResult, suffix]);
+    expect(claudeTranscriptLatestTurnState(bigPath)).toBeUndefined();
+
+    const smallPath = write('budget-small.jsonl', [userLine('u1'), call, toolResult('result'), suffix]);
+    expect(claudeTranscriptLatestTurnState(smallPath)).toBe('open');
+  });
+
+  it('keeps the closed verdict for a whole-file scan that exhausts without resolving a sibling', () => {
+    // The unknown fallback for an unresolved correlation only applies when the
+    // 4 MiB tail budget clipped the scan (floor > 0). A small file scanned in
+    // full (floor === 0) preserves the historical closed API semantics.
+    const path = write('whole-file-unresolved.jsonl', [
+      { type: 'file-history-snapshot', uuid: 's1' } as TranscriptEvent,
+      proxyToolResponse(finalAnswer('only'), 'msg_only'),
+    ]);
     expect(claudeTranscriptLatestTurnState(path)).toBe('closed');
   });
 

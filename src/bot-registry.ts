@@ -74,8 +74,8 @@ import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './
 import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
-import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-hosts.js';
-import { assertLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
+import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -1568,6 +1568,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 具体 app/租户，不在运行时切换（要换平台 = 重新配/加一个 bot）。
    */
   brand?: Brand;
+  /** Optional per-Bot OpenAPI origin. It affects only this Bot and never the
+   *  official web-console, accounts, or applink hosts. */
+  openApiBaseUrl?: string;
   /**
    * `botmux setup add|configure --extra-scopes-file` 记下的追加权限清单绝对路径，之后不带参的
    * `setup configure` 沿用它。daemon 用清单的 user 桶校验显式请求的 scope 名称。
@@ -2918,11 +2921,15 @@ export type NativeSubagentRuntimeConfigState =
   | { status: 'invalid' };
 
 const bots = new Map<string, BotState>();
+const activeOpenApiBaseUrls = new Map<string, string>();
+const larkDomainConnections = new Map<string, { switchDomain(nextDomain: string): boolean }>();
 let parsedNativeSubagentRuntimeStatus = new WeakMap<BotConfig, NativeSubagentRuntimeConfigState['status']>();
 
 export function __testOnly_resetBotRegistry(): void {
   clearCodexInstanceBots();
   bots.clear();
+  activeOpenApiBaseUrls.clear();
+  larkDomainConnections.clear();
   parsedNativeSubagentRuntimeStatus = new WeakMap();
   loadedConfigPath = undefined;
   loadedConfigProvenance = undefined;
@@ -3085,41 +3092,40 @@ export function vcMeetingAgentConfigActive(
   return cfg.vcMeetingAgent ?? {};
 }
 
+function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: LarkClient | null; uploadClient: LarkClient | null } {
+  // apiOnly bots have no Feishu credential or transport; constructing an SDK
+  // client would reject on an empty secret and violate the zero-network contract.
+  if (cfg.apiOnly === true) return { client: null, uploadClient: null };
+  const { Client } = larkSdk();
+  const clientParams = {
+    appId: cfg.larkAppId,
+    ...larkCredentialParams(cfg),
+    domain,
+    logger: larkLogger,
+  };
+  const client = new Client(clientParams);
+  configureLarkClientHttpTimeout(client);
+  const uploadHttpInstance = larkUploadHttpInstance();
+  const uploadClient = uploadHttpInstance
+    ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
+    : client;
+  return { client, uploadClient };
+}
+
 export function registerBot(cfg: BotConfig): BotState {
   if (cfg.turnResults?.enabled !== true || cfg.apiOnly || cfg.readIsolation) {
     getTurnResultRuntime()?.clearBot(cfg.larkAppId);
   }
   registerCodexInstanceBot(cfg);
   const nativeSubagentRuntimeState = settleNativeSubagentRuntimeState(cfg);
-  // apiOnly (core-only) bots have NO Feishu credential (empty appSecret). The Lark
-  // SDK Client ctor throws "appSecret or clientAssertionProvider is required" on an
-  // empty secret, so constructing it would fatal the whole daemon at boot — the
-  // exact failure riff hit in a clean sandbox. An apiOnly bot never uses the client
-  // (getBotClient throws LarkTransportDisabledError first; getAllBotClients filters
-  // apiOnly), so leave both client and uploadClient null. Zero Feishu transport is
-  // the whole contract.
-  let client: LarkClient | null = null;
-  let uploadClient: LarkClient | null = null;
-  if (cfg.apiOnly !== true) {
-    const { Client } = larkSdk();
-    const clientParams = {
-      appId: cfg.larkAppId,
-      ...larkCredentialParams(cfg),
-      // brand → SDK domain。缺省走 feishu，国际版租户走 larksuite.com。
-      // 这一行同时修好了所有经由 SDK 的调用（发消息 / 文件 / contact 等）。
-      domain: sdkDomain(normalizeBrand(cfg.brand)),
-      logger: larkLogger,
-    };
-    client = new Client(clientParams);
-    configureLarkClientHttpTimeout(client);
-    // Media uploads reuse the same credentials/domain but ride a dedicated http
-    // instance with the looser upload timeout. When the SDK no longer exposes a
-    // separable instance, fall back to the interactive client (uploads keep 15s).
-    const uploadHttpInstance = larkUploadHttpInstance();
-    uploadClient = uploadHttpInstance
-      ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
-      : client;
-  }
+  // 按五层有效域拒绝 clientAssertion + 私有网关组合（env/user/platform 也算），
+  // 守卫先于 SDK Client/WS 构造；返回的有效域直接用于 transport。
+  const openApiBaseUrl = assertEffectiveClientAssertionCombo(
+    normalizeBrand(cfg.brand),
+    cfg.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+  );
+  const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -3136,6 +3142,9 @@ export function registerBot(cfg: BotConfig): BotState {
     logger.warn(`[bot:${cfg.larkAppId}] p2pOpen 已开启但未配 allowedUsers：任何人都能私聊，但没有人能执行管理操作（/restart、/cd、卡片按钮）。请补上 allowedUsers。`);
   }
   bots.set(cfg.larkAppId, state);
+  activeOpenApiBaseUrls.set(cfg.larkAppId, openApiBaseUrl);
+  try { larkDomainConnections.get(cfg.larkAppId)?.switchDomain(openApiBaseUrl); }
+  catch (error) { logger.warn(`[bot:${cfg.larkAppId}] OpenAPI 长连接热切失败: ${error instanceof Error ? error.message : String(error)}`); }
   return state;
 }
 
@@ -3233,6 +3242,75 @@ function clientAssertionIdentity(config: Pick<BotConfig, 'clientAssertion'>): st
   return JSON.stringify(config.clientAssertion ?? null);
 }
 
+/** Bind the event dispatcher's live WS handle to its registered Bot. */
+export function registerLarkDomainConnection(
+  larkAppId: string,
+  connection: { switchDomain(nextDomain: string): boolean },
+): () => void {
+  larkDomainConnections.set(larkAppId, connection);
+  const active = activeOpenApiBaseUrls.get(larkAppId);
+  if (active) connection.switchDomain(active);
+  return () => {
+    if (larkDomainConnections.get(larkAppId) === connection) larkDomainConnections.delete(larkAppId);
+  };
+}
+
+/**
+ * Reconcile SDK and WS transports with the CURRENT five-layer effective origin.
+ * A same-domain reconciliation is a true no-op. A changed domain replaces both
+ * SDK clients in place and rebuilds only the WS connection; workers, tmux and
+ * session processes are deliberately untouched.
+ */
+export function refreshBotOpenApiTransport(larkAppId: string): boolean {
+  const state = bots.get(larkAppId);
+  if (!state) return false;
+  // 热切目标按五层有效域做组合守卫：不支持的组合在替换 Client/WS 之前抛出，
+  // 旧 transport/active 域保持不变，错误经 IPC 回到调用方。
+  const nextDomain = assertEffectiveClientAssertionCombo(
+    normalizeBrand(state.config.brand),
+    state.config.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+  );
+  const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
+  if (previousDomain === nextDomain) {
+    activeOpenApiBaseUrls.set(larkAppId, nextDomain);
+    return false;
+  }
+
+  // Build first: a constructor/switch failure must leave the previous domain
+  // marked active so the next IPC/heartbeat retries instead of false convergence.
+  const next = state.config.apiOnly === true
+    ? { client: null, uploadClient: null }
+    : createRegisteredLarkClients(state.config, nextDomain);
+  state.client = next.client;
+  state.uploadClient = next.uploadClient;
+  activeOpenApiBaseUrls.set(larkAppId, nextDomain);
+  let switchFailed = false;
+  try {
+    larkDomainConnections.get(larkAppId)?.switchDomain(nextDomain);
+  } catch (error) {
+    activeOpenApiBaseUrls.set(larkAppId, previousDomain);
+    switchFailed = true;
+    logger.warn(`[bot:${larkAppId}] OpenAPI 长连接热切失败: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!switchFailed) logger.info(`[bot:${larkAppId}] OpenAPI 基址已热切换（SDK Client / WSClient），运行中的会话进程不受影响`);
+  return true;
+}
+
+/** IPC entry for a per-Bot edit plus global/platform change broadcasts. Even
+ *  when the raw Bot value is unchanged, reconciliation picks up lower layers. */
+export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: string | undefined): boolean {
+  const state = getBot(larkAppId);
+  // 先按候选值（含 env/user/platform 层）校验；拒绝时不改动 config、不替换 transport。
+  assertEffectiveClientAssertionCombo(
+    normalizeBrand(state.config.brand),
+    openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+  );
+  state.config.openApiBaseUrl = openApiBaseUrl;
+  return refreshBotOpenApiTransport(larkAppId);
+}
+
 function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
   return current.larkAppId === next.larkAppId
     && current.larkAppSecret === next.larkAppSecret
@@ -3289,6 +3367,7 @@ export function hotReloadBotConfigSnapshot(
     ? { status: 'valid', policy: current.nativeSubagentRuntime! }
     : { status: nextRuntimeStatus };
   registerCodexInstanceBot(current);
+  refreshBotOpenApiTransport(larkAppId);
   if (current.turnResults?.enabled !== true || current.apiOnly || current.readIsolation) {
     getTurnResultRuntime()?.clearBot(current.larkAppId);
   }
@@ -3331,12 +3410,17 @@ const detachedLarkLogger = {
   trace: (..._msg: any[]) => { /* dropped */ },
 };
 
-export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion'>): LarkClient {
+export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl'>): LarkClient {
+  const domain = assertEffectiveClientAssertionCombo(
+    normalizeBrand(cfg.brand),
+    cfg.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+  );
   const { Client } = larkSdk();
   const client = new Client({
     appId: cfg.larkAppId,
     ...larkCredentialParams(cfg),
-    domain: sdkDomain(normalizeBrand(cfg.brand)),
+    domain,
     logger: detachedLarkLogger,
   });
   configureLarkClientHttpTimeout(client);
@@ -4930,6 +5014,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         `[bot-registry:${entry.larkAppId}] quotaFallbackChain ignored: ${normalizedQuotaFallbackChain.error}`,
       );
     }
+    if (normalizedQuotaFallbackChain.warning) {
+      logger.warn(`[bot-registry:${entry.larkAppId}] ${normalizedQuotaFallbackChain.warning}`);
+    }
 
     // Shared effort applies only where a model has no independent entry.
     const sharedEffortModels = traexAutoModel
@@ -5058,6 +5145,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // brand：只认精确的 'lark'，其余 → undefined（下游 normalizeBrand 当
       // feishu）。feishu 故意存成 undefined，保持旧 bots.json 干净、不写死字段。
       brand: entry.brand === 'lark' ? 'lark' : undefined,
+      // Keep the raw optional string for lossless bots.json editing. The
+      // forgiving resolver validates it with one warning and falls through.
+      openApiBaseUrl: typeof entry.openApiBaseUrl === 'string' ? entry.openApiBaseUrl : undefined,
       extraScopesFile: typeof entry.extraScopesFile === 'string' ? entry.extraScopesFile.trim() || undefined : undefined,
       approvalDeferredScopes: normalizeApprovalDeferredScopes(entry.approvalDeferredScopes),
       cardActionAckTimeoutMs: normalizeCardActionAckTimeoutMs(entry.cardActionAckTimeoutMs),

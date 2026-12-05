@@ -81,6 +81,22 @@ describe('per-bot environment policy', () => {
     const child = buildSessionChildEnv(worker, { mode: 'strict' });
     for (const key of Object.keys(base)) expect(key in child, key).toBe(false);
   });
+  it('retains brand OpenAPI base overrides in the strict worker control env but not the CLI child', () => {
+    // R2 #4：strict worker 的保留清单漏了两个品牌基址变量，只配品牌 env 时
+    // worker 截图上传等路径回退官方域。它们是 worker 控制面配置，不进入
+    // CLI 子进程业务环境（不在 BOTMUX_INJECTED_ENV_KEYS）。
+    const base = {
+      ...host,
+      BOTMUX_FEISHU_OPEN_API_BASE_URL: 'https://worker-a.example.com',
+      BOTMUX_LARK_OPEN_API_BASE_URL: 'https://worker-lark.example.com',
+    };
+    const worker = buildBotWorkerEnv(base, { mode: 'strict' });
+    expect(worker.BOTMUX_FEISHU_OPEN_API_BASE_URL).toBe('https://worker-a.example.com');
+    expect(worker.BOTMUX_LARK_OPEN_API_BASE_URL).toBe('https://worker-lark.example.com');
+    const child = buildSessionChildEnv(worker, { mode: 'strict' });
+    expect(child.BOTMUX_FEISHU_OPEN_API_BASE_URL).toBeUndefined();
+    expect(child.BOTMUX_LARK_OPEN_API_BASE_URL).toBeUndefined();
+  });
   it('keeps the whole core-only configuration in a strict worker, so it re-synthesizes its daemon bot', () => {
     // The worker reloads bot configs itself; under BOTMUX_CORE_ONLY=1 that is
     // the synthetic bot built from these keys, which must match the daemon's.

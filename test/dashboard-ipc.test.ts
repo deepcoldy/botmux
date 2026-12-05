@@ -408,11 +408,26 @@ describe('dashboard IPC server', () => {
       expect(getBot(source).config.quotaFallbackChain).toEqual(chain);
       expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).quotaFallbackChain).toEqual(chain);
 
+      const quiet = { ...chain, notice: 'owner-dm' };
+      const savedQuiet = await put(quiet);
+      expect(await savedQuiet.json()).toEqual({ ok: true, quotaFallbackChain: quiet });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].quotaFallbackChain).toEqual(quiet);
+      expect(getBot(source).config.quotaFallbackChain).toEqual(quiet);
+
       const before = readFileSync(configPath, 'utf8');
       const rejected = await put({ enabled: true, steps: [{ cliId: 'traex' }, { cliId: 'claude-code' }] });
       expect(rejected.status).toBe(400);
       expect(await rejected.json()).toMatchObject({ ok: false, error: 'invalid_quota_fallback_chain' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      const typo = await put({ ...chain, notice: 'owner_dm' });
+      expect(typo.status).toBe(400);
+      const typoBody = await typo.json();
+      expect(typoBody).toMatchObject({ ok: false, error: 'invalid_quota_fallback_chain', reason: expect.stringMatching(/notice/) });
+      // The rejected write keeps the stored config; the reason must not claim a thread fallback.
+      expect(String(typoBody.reason)).not.toMatch(/using thread/);
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(getBot(source).config.quotaFallbackChain).toEqual(quiet);
 
       const disabled = await put({ enabled: false });
       expect(await disabled.json()).toEqual({ ok: true, quotaFallbackChain: null });
@@ -4759,6 +4774,51 @@ describe('PUT /api/bot-card-prefs — reply-card usage display mode', () => {
 
       const initial = await (await fetch(`${base}/api/bot-default-oncall`)).json();
       expect(initial.usageDisplay).toBe('streaming');
+      expect(initial).toMatchObject({ usageSupported: true, usageQuotaSupported: false });
+      const priorRegistry = workerPool.getActiveSessionsRegistry();
+      const row = (id: string, larkAppId: string, backendType: string, status: string, cliId?: string) => ({
+        larkAppId, session: { sessionId: id, status, cliId, backendType },
+      });
+      const disallowed = new Map<string, any>([
+        ['other-app', row('other-app', 'cli_other', 'pty', 'active', 'claude-code')],
+        ['remote', row('remote', appId, 'remote-runner', 'active', 'claude-code')],
+        ['closed', row('closed', appId, 'pty', 'closed', 'claude-code')],
+      ]);
+      try {
+        workerPool.setActiveSessionsRegistry(disallowed);
+        expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+          .toMatchObject({ usageQuotaSupported: false });
+        workerPool.setActiveSessionsRegistry(new Map([...disallowed, ['local', row('local', appId, 'pty', 'active', 'claude-code')]]));
+        expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+          .toMatchObject({ usageSupported: true, usageQuotaSupported: true });
+
+        // /cli stores a pre-launch selection here while session.cliId is still unset.
+        const pendingSelection = row('pending-selection', appId, 'pty', 'active');
+        workerPool.setActiveSessionsRegistry(new Map([['pending-selection', {
+          ...pendingSelection,
+          session: {
+            ...pendingSelection.session,
+            cliLaunchSnapshot: { state: 'pending', cliId: 'claude-code' },
+          },
+        }]]));
+        expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+          .toMatchObject({ usageSupported: true, usageQuotaSupported: true });
+
+        const bot = getBot(appId);
+        const priorConfig = bot.config;
+        try {
+          workerPool.setActiveSessionsRegistry(new Map());
+          for (const cliId of ['claude-code', 'antigravity'] as const) {
+            bot.config = { ...priorConfig, cliId };
+            expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+              .toMatchObject({ usageSupported: true, usageQuotaSupported: true });
+          }
+        } finally {
+          bot.config = priorConfig;
+        }
+      } finally {
+        workerPool.setActiveSessionsRegistry(priorRegistry);
+      }
 
       const footer = await fetch(`${base}/api/bot-card-prefs`, {
         method: 'PUT',
@@ -7089,6 +7149,7 @@ describe('POST /api/sessions/:sessionId/suspend', () => {
 
   it('is idempotent when the worker is already gone (idle-suspended earlier)', async () => {
     const suspendSpy = vi.spyOn(workerPool, 'suspendWorkerAsync').mockResolvedValue(true);
+    const clearResumeSpy = vi.spyOn(workerPool, 'clearPromptInjectionResumeForExternalSuspend').mockReturnValue(true);
     const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
       session: { sessionId: 's-gone', cliId: 'codex' },
       worker: null,
@@ -7101,8 +7162,10 @@ describe('POST /api/sessions/:sessionId/suspend', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, suspended: false, reason: 'no_live_worker' });
     expect(suspendSpy).not.toHaveBeenCalled();
+    expect(clearResumeSpy).toHaveBeenCalledWith('s-gone');
     findSpy.mockRestore();
     suspendSpy.mockRestore();
+    clearResumeSpy.mockRestore();
   });
 
   it('409s when the backend is not suspendable (suspendWorker returns false)', async () => {
@@ -8101,6 +8164,20 @@ describe('GET /api/sessions/:sessionId/view-link', () => {
     // 只读入口，绝不带写 token（这条 URL 会被中央改写后送进浏览器）。
     expect(body.url).not.toContain('secret-tok');
     spy.mockRestore();
+  });
+
+  it('reports deliberate suspension even if the retired worker left a token and port', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const spy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId: 's3', webPort: 4321, suspendedColdResume: true },
+      worker: { killed: true }, workerPort: 4321, workerViewToken: 'old-view',
+    } as any);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s3/view-link`, { headers: tokenAuthHeaders() });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ ok: false, error: 'terminal_suspended' });
+    } finally { spy.mockRestore(); }
   });
 
   it('P1-5: refuses when only a STALE persisted port survives the dead worker', async () => {

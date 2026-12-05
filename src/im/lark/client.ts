@@ -21,7 +21,7 @@ import { getGroupContextSettings } from '../../services/group-context-settings-s
 import { botsInfoObjectEntries, isBotsInfoRouteEntry } from '../../services/bots-info-shape.js';
 import type { GroupContextDeliveryBinding } from '../../services/group-context-delivery-store.js';
 import { resolveTeamRoleFile } from '../../core/role-resolver.js';
-import { type Brand, larkHosts, normalizeBrand, sdkDomain } from './lark-hosts.js';
+import { type Brand, larkHosts, normalizeBrand, sdkDomain } from './lark-runtime-hosts.js';
 import { larkCredentialParams, type LarkClientAssertionConfig } from './client-assertion.js';
 import { canonicalMobileKey, isMobileEntry, normalizeMobileEntry } from '../../setup/bot-config-editor.js';
 import { stampBotmuxCallbackMarkers } from './callback-button-marker.js';
@@ -94,7 +94,7 @@ const probeLarkLogger = {
 let allBotClients: Array<{ appId: string; cliId: string; client: InstanceType<typeof Client> }> | null = null;
 let allBotClientsFingerprint: string | null = null;
 
-function loadAllBotClientConfigs(): Array<{ larkAppId: string; larkAppSecret: string; cliId: string; brand?: string; clientAssertion?: LarkClientAssertionConfig }> {
+function loadAllBotClientConfigs(): Array<{ larkAppId: string; larkAppSecret: string; cliId: string; brand?: string; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig }> {
   // Exclude apiOnly (core-only) bots from every Lark-client consumer: they have
   // a synthetic appId + (possibly empty) secret and never connect to Feishu, so
   // instantiating a Client for them is useless AND actively harmful — a NORMAL
@@ -125,13 +125,14 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
       cfg.cliId,
       cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret,
       normalizeBrand(cfg.brand as any),
+      sdkDomain(normalizeBrand(cfg.brand as any), cfg.openApiBaseUrl),
     ]));
     if (!allBotClients || allBotClientsFingerprint !== fingerprint) {
       const { Client } = larkSdk();
       allBotClients = cfgs.map((cfg) => ({
         appId: cfg.larkAppId,
         cliId: cfg.cliId,
-        client: new Client({ appId: cfg.larkAppId, ...larkCredentialParams(cfg), domain: sdkDomain(normalizeBrand(cfg.brand as any)), logger: probeLarkLogger }),
+        client: new Client({ appId: cfg.larkAppId, ...larkCredentialParams(cfg), domain: sdkDomain(normalizeBrand(cfg.brand as any), cfg.openApiBaseUrl), logger: probeLarkLogger }),
       }));
       allBotClientsFingerprint = fingerprint;
     }
@@ -2256,7 +2257,7 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   // openId is only ever a lookup key here; with the policy off it simply picks
   // the same person's token it always meant to.
   const resolved = await resolveUserTokenWithScopes(
-    bot.config.larkAppId, bot.config.larkAppSecret, brand, senderOpenId,
+    bot.config.larkAppId, bot.config.larkAppSecret, brand, senderOpenId, undefined, bot.config.openApiBaseUrl,
   );
   const resourceLogin = `/login --scope ${RESOURCE_DOWNLOAD_OAUTH_SCOPES.join(' ')}`;
   if (!resolved) {
@@ -2270,7 +2271,7 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   const { accessToken: userToken, scopes: granted } = resolved;
 
   try {
-    await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard, options?.maxBytes);
+    await downloadWithUserToken(userToken, resourceMessageId, fileKey, apiType, savePath, brand, guard, options?.maxBytes, bot.config.openApiBaseUrl);
   } catch (err) {
     // 只认飞书明确返回的「用户身份缺 scope」（99991679）：HTTP 400/403 还可能是资源
     // 撤回、跨租户或 file-not-in-msg，不能因为 token 没记 im:resource 就推人去授权。
@@ -2356,8 +2357,8 @@ function resourceDownloadHttpError(message: string, status: number, body: string
   return Object.assign(new Error(message), { status, code, missingScopes });
 }
 
-async function downloadWithUserToken(userToken: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, brand: Brand = 'feishu', guard?: DownloadDirGuard, maxBytes?: number): Promise<void> {
-  const url = `${larkHosts(brand).openApi}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=${type}`;
+async function downloadWithUserToken(userToken: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, brand: Brand = 'feishu', guard?: DownloadDirGuard, maxBytes?: number, openApiBaseUrl?: string): Promise<void> {
+  const url = `${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/im/v1/messages/${messageId}/resources/${fileKey}?type=${type}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${userToken}` },
   });
