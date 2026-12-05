@@ -3405,6 +3405,40 @@ function failCloseSessionAfterAsyncPersistFailure(
       );
     });
 }
+
+/** Silent terminals and parked steer members have no further final_output to
+ * retry. Publish their result and release the per-turn stamp only after the
+ * strict write proves a terminal outcome. */
+function persistDerivedAsyncCompletion(
+  ds: DaemonSession, turnId: string, content: string, completedAt: number,
+): void {
+  const live = ds.asyncTriggerResults?.get(turnId);
+  if (live && live.status !== 'pending') {
+    // A parked member may have settled independently (e.g. Ctrl+C). Never
+    // replace that result with the group's answer, even when its write failed.
+    const stored = asyncTriggerStore.lookupStrict(ds.session.sessionId, turnId);
+    if (!stored || stored.ownerLarkAppId !== ds.larkAppId || stored.result.status === 'pending') {
+      throw new Error(`no durable terminal for already-${live.status} async trigger`);
+    }
+    // Durable evidence wins over a stale live completion. Keep process-only
+    // provider diagnostics when they belong to that exact persisted failure.
+    if (live.status !== 'failed' || stored.result.status !== 'failed'
+      || stored.result.reason !== 'turn_terminal' || live.failedAt !== stored.result.failedAt
+      || live.terminalErrorCode !== stored.result.terminalErrorCode) {
+      ds.asyncTriggerResults?.delete(turnId);
+    }
+  } else {
+    const outcome = asyncTriggerStore.recordCompletedStrict(ds.session.sessionId, turnId, content, completedAt, ds.larkAppId);
+    if (outcome === 'terminal') {
+      ds.asyncTriggerResults?.delete(turnId);
+    } else if (live) {
+      live.status = 'completed';
+      live.content = content;
+      live.completedAt = completedAt;
+    }
+  }
+  ds.idempotentAsyncTurns?.delete(turnId);
+}
 /** Posted-receipt memory. Bounded for the same reason as the origin FIFO, and
  *  larger than any plausible replay window within one session's lifetime. */
 const SILENT_RECEIPT_DEDUPE_MAX = 64;
@@ -30135,10 +30169,10 @@ function setupWorkerHandlers(
         if (isFreshSpawn && ds.nativeReasoningObservation) {
           if (ds.nativeReasoningObservation.cliSpawnGeneration !== msg.cliSpawnGeneration) {
             ds.nativeReasoningObservation = undefined;
-            if (effectiveCliId === 'grok' || effectiveCliId === 'atomcode') ds.activeReasoningEffort = undefined;
+            if (effectiveCliId === 'grok' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') ds.activeReasoningEffort = undefined;
           }
           retiredReasoning = true;
-        } else if (isFreshSpawn && effectiveCliId === 'atomcode' && ds.activeReasoningEffort !== undefined) {
+        } else if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && ds.activeReasoningEffort !== undefined) {
           ds.activeReasoningEffort = undefined;
           retiredReasoning = true;
         }
@@ -30149,7 +30183,7 @@ function setupWorkerHandlers(
         // generation's live activeModel would remain on the card indefinitely.
         // Until the new ACP reading arrives the card falls back to the frozen
         // launch model (withCardRuntimeIdentity's ds.session.model fallback).
-        if (isFreshSpawn && effectiveCliId === 'atomcode' && ds.activeModel !== undefined) {
+        if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && ds.activeModel !== undefined) {
           ds.activeModel = undefined;
           retiredReasoning = true;
         }
@@ -34542,8 +34576,8 @@ function setupWorkerHandlers(
           // already told are noise, not attention events) — the same reports
           // master's worker never sent at all.
           logger.warn(`[${t}] Worker user_notify: ${msg.message}`);
-          if (ownsLifecycleMutation() && sessionCliId(ds, bot.config) === 'atomcode' && ds.session.cliSessionId) {
-            // AtomCode creates its replacement ACP session lazily on the first turn;
+          if (ownsLifecycleMutation() && (sessionCliId(ds, bot.config) === 'atomcode' || sessionCliId(ds, bot.config) === 'qodercli') && ds.session.cliSessionId) {
+            // AtomCode and Qoder CLI create their replacement ACP session lazily on the first turn;
             // drop the stale native ID synchronously BEFORE awaiting Lark delivery so
             // a fast replacement `cli_session_id` IPC cannot be overwritten later.
             ds.session.cliSessionId = undefined;
@@ -35894,20 +35928,11 @@ function setupWorkerHandlers(
           }
           const pendingAsync = ds.asyncTriggerResults?.get(msg.turnId);
           if (pendingAsync && pendingAsync.status === 'pending') {
-            const completedAt = Date.now();
-            pendingAsync.status = 'completed';
-            pendingAsync.content = '';
-            pendingAsync.completedAt = completedAt;
             try {
-              asyncTriggerStore.recordCompleted(ds.session.sessionId, msg.turnId, '', completedAt, ds.larkAppId);
-            } catch (err: any) {
-              logger.error(`[${t}] Failed to persist async terminal-settle for ${msg.turnId.substring(0, 8)}: ${err.message}`);
+              persistDerivedAsyncCompletion(ds, msg.turnId, '', Date.now());
+            } catch (err) {
+              failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, `nothing-to-send completion: ${String(err)}`);
             }
-            // Cleared like the final_output path so worker-exit convergence does
-            // not retro-fail this now-completed turn. Per-triggerId delete so a
-            // concurrent sibling keyed turn's convergence entry is untouched.
-            ds.idempotentAsyncTurns?.delete(msg.turnId);
-            logger.info(`[${t}] Settled async HTTP turn ${msg.turnId.substring(0, 8)} completed (empty output; nothing-to-send)`);
           } else if (!pendingAsync
             && !msg.turnId.startsWith('local-') && !msg.turnId.startsWith('scheduled-')
             && virtualDeliverySinkForChatId(ds.chatId) === 'http_async') {
@@ -38529,6 +38554,7 @@ function fanOutSteerGroupFinal(
     return;
   }
   steerFanoutBySession.delete(sessionId);
+  let failedMember: string | undefined;
   for (const member of parked.members) {
     if (outcome?.turnFailed) {
       const failureCode = outcome.turnFailureCode ?? 'codex_app_turn_failed';
@@ -38566,25 +38592,15 @@ function fanOutSteerGroupFinal(
       }
       continue;
     }
-    const asyncResult = ds.asyncTriggerResults?.get(member.turnId);
-    if (asyncResult && asyncResult.status === 'pending') {
-      asyncResult.status = 'completed';
-      asyncResult.content = content;
-      asyncResult.completedAt = completedAt;
-      // Drop the convergence entry, mirroring the real-final path: a later
-      // graceful worker exit must not retro-fail this now-merged turn.
-      ds.idempotentAsyncTurns?.delete(member.turnId);
-    }
     try {
-      asyncTriggerStore.recordCompleted(
-        sessionId, member.turnId, content, completedAt, ds.larkAppId,
-      );
+      persistDerivedAsyncCompletion(ds, member.turnId, content, completedAt);
     } catch (err) {
-      logger.error(
-        `[${tag(ds)}] Steer fan-out failed for ${member.turnId.substring(0, 8)}: `
-        + `${err instanceof Error ? err.message : String(err)}`,
-      );
+      failedMember ??= member.turnId;
+      logger.error(`[${tag(ds)}] Failed to persist steer member ${member.turnId}: ${String(err)}`);
     }
+  }
+  if (failedMember) {
+    failCloseSessionAfterAsyncPersistFailure(ds, failedMember, 'steer fan-out completion persist failure');
   }
   persistRestartOutcome();
 }
@@ -39689,7 +39705,7 @@ function deliverFinalOutput(
         : msg.userText;
       // Ordinary MiniMax IM finals may be up to 8 MB. Avoid parsing a whole
       // Markdown document into a card that can never fit the provider budget.
-      const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode') && !managedReceiver && !imOrigin
+      const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && !managedReceiver && !imOrigin
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
       const renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
@@ -39902,7 +39918,7 @@ function deliverFinalOutput(
           && !hasProtectedSessionMutationOwnership(ds) && !hasQueuedActivationAdmissionGate(ds) && !isSharedAdoptSession(ds)
           && !isRemoteBackendSession(ds) && !ds.adoptedFrom && !ds.initConfig?.adoptMode,
       });
-      if ((effectiveCliId === 'minimax' || effectiveCliId === 'atomcode') && msg.turnFailed
+      if ((effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && msg.turnFailed
           && ['turn_budget_exhausted', 'execution_failed'].includes(msg.turnFailureCode ?? '')) {
         // MiniMax/AtomCode use the legacy reply-card path. Keep the machine-readable
         // reason visible on that actual carrier, even when the native message

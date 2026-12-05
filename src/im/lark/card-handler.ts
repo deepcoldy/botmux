@@ -141,7 +141,7 @@ import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, s
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
-import { markInitialUserTurnPending } from '../../core/initial-user-turn.js';
+import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
 import { publishAttentionPatch, publishClosedSessionPatch, announcePendingRepoSession } from '../../core/session-activity.js';
 import { fallbackTurnId, rehomeReplyTargetState, inheritTurnReplyRouting } from '../../core/reply-target.js';
 import { sendWorkerIpc } from '../../core/worker-ipc.js';
@@ -861,6 +861,8 @@ export async function commitRepoSelection(
 
   if (ds.pendingRepo) {
     const targetSessionId = ds.session.sessionId;
+    let claimedInitialUserTurn = false;
+    let initialUserTurnAccepted = false;
     ds.pendingRepoCommitInFlight = true;
     try {
       const started = await withBotTurnMutation(ds.larkAppId, async () => {
@@ -919,6 +921,9 @@ export async function commitRepoSelection(
       // `/repo` path in command-handler's forkPendingCli.
       const emptyStart = !pendingRawInput && !hasBufferedInput;
       if (!pendingRawInput || hasBufferedInput) ensureSessionWhiteboard(ds);
+      // Claim exactly when this commit will construct an opening. Raw cold start
+      // may carry that opening as pendingFollowUpInput on the same accepted fork.
+      if (hasBufferedInput) claimedInitialUserTurn = claimInitialUserTurn(ds);
       const wrappedInput = hasBufferedInput
         ? buildNewTopicCliInput(
             pendingPrompt,
@@ -998,14 +1003,16 @@ export async function commitRepoSelection(
           selfBot.botOpenId,
         ));
       }
-      forkWorker(
+      const forkAccepted = forkWorker(
         ds,
         prompt,
         !emptyStart && !pendingRawInput && pendingTurnId ? {
           turnId: pendingTurnId,
           ...(ds.pendingTrustedCaller ? { trustedCaller: ds.pendingTrustedCaller } : {}),
         } : false,
-      );
+      ) !== false;
+      if (!forkAccepted) return false;
+      initialUserTurnAccepted = true;
       ds.pendingRepo = false;
       // A queued activation owns the route through its adapter-level ACK. Every
       // buffer below was synchronously folded into prompt N and is safe to clear;
@@ -1077,6 +1084,7 @@ export async function commitRepoSelection(
       logger.info(`[${tag(ds)}] Repo selected: ${dirPath}, spawning CLI`);
       return true;
     } finally {
+      if (claimedInitialUserTurn && !initialUserTurnAccepted) releaseInitialUserTurn(ds);
       ds.pendingRepoCommitInFlight = false;
     }
   } else {
@@ -6017,7 +6025,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
       const compactCliId = sessionCliId(ds);
-      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode';
+      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli';
       if (!cliSupportsCompactAction(compactCliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
       }
