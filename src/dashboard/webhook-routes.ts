@@ -807,60 +807,66 @@ async function handleWebhookRouteImpl(
     // the event), so we join it and re-inspect. The loop is bounded because each
     // pass either returns, becomes `first`, or the owner reservation's deadline
     // has passed and the slot is reclaimed.
-    for (;;) {
-      let usedDurable = false;
-      if (deps.durableIdempotency) {
-        try {
-          idempotency = await deps.durableIdempotency.inspect(connector.id, idempotencyKey, rawBody, webhookUser?.email);
-          usedDurable = true;
-        } catch (err) {
-          logger.warn(
-            `[webhook] durable idempotency inspect failed for ${connector.id}; falling back to local memory: ${err instanceof Error ? err.message : String(err)}`,
-          );
+    const waitAbort = new AbortController();
+    const onClose = () => waitAbort.abort();
+    res.once('close', onClose);
+    try {
+      for (;;) {
+        if (waitAbort.signal.aborted) return true;
+        let usedDurable = false;
+        if (deps.durableIdempotency) {
+          try {
+            idempotency = await deps.durableIdempotency.inspect(connector.id, idempotencyKey, rawBody, webhookUser?.email);
+            usedDurable = true;
+          } catch (err) {
+            if (waitAbort.signal.aborted) return true;
+            logger.warn(
+              `[webhook] durable idempotency inspect failed for ${connector.id}; falling back to local memory: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
+          }
+        } else {
           idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
         }
-      } else {
-        idempotency = inspectWebhookIdempotency(connector.id, idempotencyKey, rawBody, Date.now(), webhookUser?.email);
-      }
-      if (idempotency.kind !== 'in_flight') {
-        if (idempotency.kind === 'first') {
-          if (usedDurable && 'reservationToken' in idempotency) {
-            const durableCoord = deps.durableIdempotency!;
-            const reservedKey = idempotency.key;
-            const reservedToken = idempotency.reservationToken;
-            settleIdempotency = (tid) => durableCoord.settle(connector.id, reservedKey, reservedToken, tid);
-          } else if ('token' in idempotency) {
-            const reservedKey = idempotency.key;
-            const reservedToken = idempotency.token;
-            settleIdempotency = async (tid) => {
-              settleWebhookIdempotency(connector.id, reservedKey, reservedToken, tid);
-            };
+        // A close can arrive while an uncancellable store inspect is in flight.
+        // Keep the same signal across the whole loop, not just each join call.
+        if (waitAbort.signal.aborted) return true;
+        if (idempotency.kind !== 'in_flight') {
+          if (idempotency.kind === 'first') {
+            if (usedDurable && 'reservationToken' in idempotency) {
+              const durableCoord = deps.durableIdempotency!;
+              const reservedKey = idempotency.key;
+              const reservedToken = idempotency.reservationToken;
+              settleIdempotency = (tid) => durableCoord.settle(connector.id, reservedKey, reservedToken, tid);
+            } else if ('token' in idempotency) {
+              const reservedKey = idempotency.key;
+              const reservedToken = idempotency.token;
+              settleIdempotency = async (tid) => {
+                settleWebhookIdempotency(connector.id, reservedKey, reservedToken, tid);
+              };
+            }
           }
+          break;
         }
-        break;
+        // This cancels only our own waiter — the owner reservation is untouched.
+        const outcome = await idempotency.join(waitAbort.signal);
+        if (outcome.kind === 'ran') return suppressDuplicate(idempotency.key, outcome.triggerId);
+        if (outcome.kind === 'overloaded') {
+          fail(503, 'trigger_failed', 'too many concurrent duplicate deliveries for this idempotency key; retry shortly');
+          return true;
+        }
+        if (outcome.kind === 'aborted') {
+          // Our client is gone. Stop here: re-inspecting could make a disconnected
+          // request become the new owner and dispatch, which is the opposite of
+          // cancelling. Nothing was reserved by us, so there is nothing to release.
+          return true;
+        }
+        // 'released' — the first delivery failed or its slot was reclaimed, so the
+        // event did NOT run. Re-inspect rather than dispatching straight away:
+        // several waiters can wake together and only one may take over as `first`.
       }
-      // Tie the wait to THIS request's lifetime: if our client hangs up we stop
-      // holding a resolver on the owner's entry. This cancels only our own waiter —
-      // the owner reservation is untouched.
-      const waitAbort = new AbortController();
-      const onClose = () => waitAbort.abort();
-      res.once('close', onClose);
-      let outcome;
-      try {
-        outcome = await idempotency.join(waitAbort.signal);
-      } finally {
-        res.removeListener('close', onClose);
-      }
-      if (outcome.kind === 'ran') return suppressDuplicate(idempotency.key, outcome.triggerId);
-      if (outcome.kind === 'aborted') {
-        // Our client is gone. Stop here: re-inspecting could make a disconnected
-        // request become the new owner and dispatch, which is the opposite of
-        // cancelling. Nothing was reserved by us, so there is nothing to release.
-        return true;
-      }
-      // 'released' — the first delivery failed or its slot was reclaimed, so the
-      // event did NOT run. Re-inspect rather than dispatching straight away:
-      // several waiters can wake together and only one may take over as `first`.
+    } finally {
+      res.removeListener('close', onClose);
     }
     if (idempotency.kind === 'overloaded') {
       // Too many duplicates of this same event are already parked. Answer a

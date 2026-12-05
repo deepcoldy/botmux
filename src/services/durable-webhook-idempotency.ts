@@ -10,9 +10,10 @@ import {
 
 export const DURABLE_WEBHOOK_IDEMPOTENCY_VERSION = 1 as const;
 export const DURABLE_WEBHOOK_IDEMPOTENCY_PREFIX = 'auxiliary::webhook-idempotency::' as const;
-export const DURABLE_WEBHOOK_IDEMPOTENCY_IN_FLIGHT_TTL_DEFAULT_MS = 120_000;
+export const DURABLE_WEBHOOK_IDEMPOTENCY_IN_FLIGHT_TTL_DEFAULT_MS = WEBHOOK_IDEMPOTENCY_TTL_MS;
 export const DURABLE_WEBHOOK_IDEMPOTENCY_POLL_DEFAULT_MS = 150;
 export const DURABLE_WEBHOOK_IDEMPOTENCY_LEASE_DEFAULT_MS = 5_000;
+const DURABLE_WEBHOOK_IDEMPOTENCY_INSPECT_MAX_ATTEMPTS_DEFAULT = 3;
 
 const DIGEST_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
@@ -179,6 +180,8 @@ export function createDurableWebhookIdempotency(input: {
   pollIntervalMs?: number;
   leaseDurationMs?: number;
   maxWaitersPerKey?: number;
+  inspectMaxAttempts?: number;
+  settleMaxAttempts?: number;
   now?: () => number;
   onWarn?: (message: string) => void;
 }): DurableWebhookIdempotencyCoordinator {
@@ -189,8 +192,26 @@ export function createDurableWebhookIdempotency(input: {
   const pollIntervalMs = Math.max(10, input.pollIntervalMs ?? DURABLE_WEBHOOK_IDEMPOTENCY_POLL_DEFAULT_MS);
   const leaseDurationMs = input.leaseDurationMs ?? DURABLE_WEBHOOK_IDEMPOTENCY_LEASE_DEFAULT_MS;
   const maxWaitersPerKey = input.maxWaitersPerKey ?? WEBHOOK_IDEMPOTENCY_MAX_WAITERS;
+  const inspectMaxAttempts = Math.max(1, input.inspectMaxAttempts ?? DURABLE_WEBHOOK_IDEMPOTENCY_INSPECT_MAX_ATTEMPTS_DEFAULT);
+  // Cover one full ordinary contender lease plus two polling intervals. A short
+  // fixed retry burst can otherwise expire before a crashed contender's lease,
+  // leaving a successful dispatch durable only in the caller's memory.
+  const settleMaxAttempts = Math.max(1, input.settleMaxAttempts ?? Math.ceil(leaseDurationMs / pollIntervalMs) + 2);
 
   const activeWaitersByKey = new Map<string, number>();
+
+  /** Persisted timestamps and reclaim decisions must use the coordination store's
+   * authoritative clock, never a worker's wall clock or an inferred lease time.
+   * Providers without this capability cannot safely run durable idempotency;
+   * throwing here reaches the route's process-local fail-open path. */
+  const readStoreNow = async (): Promise<number> => {
+    if (!input.store.readStoreTime) {
+      throw new Error('durable webhook idempotency requires the readStoreTime provider capability');
+    }
+    const ts = await input.store.readStoreTime();
+    if (!Number.isSafeInteger(ts) || ts < 0) throw new Error('coordination store returned an invalid authoritative time');
+    return ts;
+  };
 
   const readParsed = async (stateKey: string, keyHash: string): Promise<DurableWebhookIdempotencyRecord | undefined> => {
     const raw = await input.store.readAuxiliaryState(stateKey);
@@ -208,20 +229,27 @@ export function createDurableWebhookIdempotency(input: {
     keyHash: string;
     bodyHash: string;
     expectedToken?: string;
-    deadlineAt: number;
+    waitDurationMs: number;
     callerUserEmailHash?: string;
   }): ((signal?: AbortSignal) => Promise<JoinOutcome>) => {
+    // Only a RELATIVE duration crosses this boundary. Comparing a persisted store
+    // deadline with this worker's absolute Date.now would reintroduce clock skew.
+    const createdAt = now();
     return async (signal?: AbortSignal): Promise<JoinOutcome> => {
       if (signal?.aborted) return { kind: 'aborted' };
       const currentCount = activeWaitersByKey.get(params.stateKey) ?? 0;
+      // An async inspect cannot reserve a waiter by itself: many requests may all
+      // receive in_flight before any continuation calls join. This synchronous
+      // check-and-increment closes that window; the route maps overloaded to 503.
+      if (currentCount >= maxWaitersPerKey) return { kind: 'overloaded' };
       activeWaitersByKey.set(params.stateKey, currentCount + 1);
       try {
         for (;;) {
           if (signal?.aborted) return { kind: 'aborted' };
-          const ts = now();
-          if (ts >= params.deadlineAt) return { kind: 'released' };
+          const elapsed = Math.max(0, now() - createdAt);
+          if (elapsed >= params.waitDurationMs) return { kind: 'released' };
 
-          const waitMs = Math.min(pollIntervalMs, Math.max(1, params.deadlineAt - ts));
+          const waitMs = Math.min(pollIntervalMs, Math.max(1, params.waitDurationMs - elapsed));
           const slept = await sleepAbortable(waitMs, signal);
           if (slept === 'aborted') return { kind: 'aborted' };
 
@@ -229,11 +257,18 @@ export function createDurableWebhookIdempotency(input: {
           try {
             record = await readParsed(params.stateKey, params.keyHash);
           } catch (error) {
+            if (signal?.aborted) return { kind: 'aborted' };
             input.onWarn?.(`durable webhook idempotency poll failed: ${error instanceof Error ? error.message : String(error)}`);
             return { kind: 'released' };
           }
-          const checkNow = now();
-          if (!record || record.expiresAt <= checkNow || record.status === 'released') {
+          // The store read is not cancellable. An abort arriving while it was in
+          // flight still owns the outcome; never turn it into released and let the
+          // route re-inspect a disconnected request into a new dispatch.
+          if (signal?.aborted) return { kind: 'aborted' };
+          // Expiry is deliberately NOT compared with the worker clock here. Once
+          // the relative wait budget is exhausted the route re-inspects, and that
+          // inspection makes the reclaim decision with the store clock.
+          if (!record || record.status === 'released') {
             return { kind: 'released' };
           }
           if (params.expectedToken && record.reservationToken !== params.expectedToken) {
@@ -275,110 +310,127 @@ export function createDurableWebhookIdempotency(input: {
       const bodyHash = hashWebhookBody(rawBody);
       const callerUserEmailHash = userEmail ? hashWebhookUserEmail(userEmail) : undefined;
 
-      const acquired = await input.store.acquireSessionLease({
-        sessionKey: stateKey,
-        ownerId,
-        leaseDurationMs,
-      });
-      if (acquired.kind !== 'acquired') {
-        if ((activeWaitersByKey.get(stateKey) ?? 0) >= maxWaitersPerKey) {
-          return { kind: 'overloaded', key };
-        }
-        return {
-          kind: 'in_flight',
-          key,
-          join: makeJoin({
-            stateKey,
-            keyHash,
-            bodyHash,
-            deadlineAt: now() + leaseDurationMs,
-            ...(callerUserEmailHash ? { callerUserEmailHash } : {}),
-          }),
-        };
-      }
-
-      try {
-        const ts = now();
-        const existingRaw = await input.store.readAuxiliaryState(stateKey);
-        let existing: DurableWebhookIdempotencyRecord | undefined;
-        if (existingRaw) {
-          try {
-            existing = parseDurableWebhookIdempotencyRecord(existingRaw.value, keyHash);
-          } catch {
-            existing = undefined;
-          }
-        }
-
-        if (existing && existing.expiresAt > ts && existing.status !== 'released') {
-          if (existing.bodyHash !== bodyHash) {
-            return { kind: 'conflict', key };
-          }
-          if (existing.status === 'settled') {
-            const sameUser = existing.userEmailHash === callerUserEmailHash;
+      let lastError: unknown;
+      for (let attempt = 1; attempt <= inspectMaxAttempts; attempt += 1) {
+        try {
+          const acquired = await input.store.acquireSessionLease({
+            sessionKey: stateKey,
+            ownerId,
+            leaseDurationMs,
+          });
+          if (acquired.kind !== 'acquired') {
+            if ((activeWaitersByKey.get(stateKey) ?? 0) >= maxWaitersPerKey) {
+              return { kind: 'overloaded', key };
+            }
             return {
-              kind: 'duplicate',
+              kind: 'in_flight',
               key,
-              ...(sameUser && existing.triggerId ? { firstTriggerId: existing.triggerId } : {}),
+              join: makeJoin({
+                stateKey,
+                keyHash,
+                bodyHash,
+                waitDurationMs: leaseDurationMs,
+                ...(callerUserEmailHash ? { callerUserEmailHash } : {}),
+              }),
             };
           }
-          // status === 'in_flight'
-          if ((activeWaitersByKey.get(stateKey) ?? 0) >= maxWaitersPerKey) {
-            return { kind: 'overloaded', key };
-          }
-          return {
-            kind: 'in_flight',
-            key,
-            join: makeJoin({
-              stateKey,
+
+          try {
+            const ts = await readStoreNow();
+            const existingRaw = await input.store.readAuxiliaryState(stateKey);
+            let existing: DurableWebhookIdempotencyRecord | undefined;
+            if (existingRaw) {
+              try {
+                existing = parseDurableWebhookIdempotencyRecord(existingRaw.value, keyHash);
+              } catch {
+                existing = undefined;
+              }
+            }
+
+            if (existing && existing.expiresAt > ts && existing.status !== 'released') {
+              if (existing.bodyHash !== bodyHash) {
+                return { kind: 'conflict', key };
+              }
+              if (existing.status === 'settled') {
+                const sameUser = existing.userEmailHash === callerUserEmailHash;
+                return {
+                  kind: 'duplicate',
+                  key,
+                  ...(sameUser && existing.triggerId ? { firstTriggerId: existing.triggerId } : {}),
+                };
+              }
+              // status === 'in_flight'
+              if ((activeWaitersByKey.get(stateKey) ?? 0) >= maxWaitersPerKey) {
+                return { kind: 'overloaded', key };
+              }
+              return {
+                kind: 'in_flight',
+                key,
+                join: makeJoin({
+                  stateKey,
+                  keyHash,
+                  bodyHash,
+                  expectedToken: existing.reservationToken,
+                  waitDurationMs: Math.max(0, existing.expiresAt - ts),
+                  ...(callerUserEmailHash ? { callerUserEmailHash } : {}),
+                }),
+              };
+            }
+
+            const reservationToken = randomBytes(16).toString('base64url');
+            const nextRecord = parseDurableWebhookIdempotencyRecord({
+              version: DURABLE_WEBHOOK_IDEMPOTENCY_VERSION,
+              type: 'botmux.webhook-idempotency',
               keyHash,
               bodyHash,
-              expectedToken: existing.reservationToken,
-              deadlineAt: existing.expiresAt,
-              ...(callerUserEmailHash ? { callerUserEmailHash } : {}),
-            }),
-          };
-        }
+              ...(callerUserEmailHash ? { userEmailHash: callerUserEmailHash } : {}),
+              reservationToken,
+              status: 'in_flight',
+              createdAt: ts,
+              updatedAt: ts,
+              expiresAt: ts + inFlightTtlMs,
+            }, keyHash);
 
-        const reservationToken = randomBytes(16).toString('base64url');
-        const nextRecord = parseDurableWebhookIdempotencyRecord({
-          version: DURABLE_WEBHOOK_IDEMPOTENCY_VERSION,
-          type: 'botmux.webhook-idempotency',
-          keyHash,
-          bodyHash,
-          ...(callerUserEmailHash ? { userEmailHash: callerUserEmailHash } : {}),
-          reservationToken,
-          status: 'in_flight',
-          createdAt: ts,
-          updatedAt: ts,
-          expiresAt: ts + inFlightTtlMs,
-        }, keyHash);
-
-        const written = await input.store.writeAuxiliaryState({
-          lease: acquired.lease,
-          expectedRevision: existingRaw?.revision ?? null,
-          value: nextRecord as unknown as DurableJson,
-        });
-        if (written.kind === 'written') {
-          return { kind: 'first', key, reservationToken };
+            const written = await input.store.writeAuxiliaryState({
+              lease: acquired.lease,
+              expectedRevision: existingRaw?.revision ?? null,
+              value: nextRecord as unknown as DurableJson,
+            });
+            if (written.kind === 'written') {
+              return { kind: 'first', key, reservationToken };
+            }
+            if (written.kind === 'conflict') {
+              // Only a real CAS conflict proves a peer won the reservation race.
+              // stale_lease/fenced prove no such thing: retry, then throw so the
+              // route can fail open instead of looping inspect → join forever.
+              if ((activeWaitersByKey.get(stateKey) ?? 0) >= maxWaitersPerKey) {
+                return { kind: 'overloaded', key };
+              }
+              return {
+                kind: 'in_flight',
+                key,
+                join: makeJoin({
+                  stateKey,
+                  keyHash,
+                  bodyHash,
+                  waitDurationMs: inFlightTtlMs,
+                  ...(callerUserEmailHash ? { callerUserEmailHash } : {}),
+                }),
+              };
+            }
+            lastError = new Error(`reservation inspection write returned ${written.kind}`);
+          } finally {
+            await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+          }
+        } catch (error) {
+          lastError = error;
         }
-        // Lost CAS race to a peer replica: fold as in_flight waiter.
-        if ((activeWaitersByKey.get(stateKey) ?? 0) >= maxWaitersPerKey) {
-          return { kind: 'overloaded', key };
-        }
-        return {
-          kind: 'in_flight',
-          key,
-          join: makeJoin({
-            stateKey,
-            keyHash,
-            bodyHash,
-            deadlineAt: ts + inFlightTtlMs,
-            ...(callerUserEmailHash ? { callerUserEmailHash } : {}),
-          }),
-        };
-      } finally {
-        await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+        if (attempt < inspectMaxAttempts) await sleepAbortable(pollIntervalMs);
       }
+      throw new Error(
+        `durable webhook idempotency inspect failed after ${inspectMaxAttempts} attempts: `
+        + `${lastError instanceof Error ? lastError.message : String(lastError)}`,
+      );
     },
 
     async settle(
@@ -391,53 +443,67 @@ export function createDurableWebhookIdempotency(input: {
       if (!key || !reservationToken) return;
       const keyHash = hashWebhookIdempotencyKey(connectorId, key);
       const stateKey = `${DURABLE_WEBHOOK_IDEMPOTENCY_PREFIX}${keyHash}`;
+      let lastError: unknown;
 
-      const acquired = await input.store.acquireSessionLease({
-        sessionKey: stateKey,
-        ownerId,
-        leaseDurationMs,
-      });
-      if (acquired.kind !== 'acquired') return;
-
-      try {
-        const existingRaw = await input.store.readAuxiliaryState(stateKey);
-        if (!existingRaw) return;
-        let existing: DurableWebhookIdempotencyRecord;
+      for (let attempt = 1; attempt <= settleMaxAttempts; attempt += 1) {
         try {
-          existing = parseDurableWebhookIdempotencyRecord(existingRaw.value, keyHash);
-        } catch {
-          return;
-        }
-        // Strict ABA guard: only the reservation holder may settle or release its slot.
-        if (existing.reservationToken !== reservationToken) return;
-        if (existing.status === 'settled' && triggerId === undefined) return;
+          const acquired = await input.store.acquireSessionLease({
+            sessionKey: stateKey,
+            ownerId,
+            leaseDurationMs,
+          });
+          if (acquired.kind !== 'acquired') {
+            lastError = new Error('reservation lease is occupied by another replica');
+          } else {
+            try {
+              const existingRaw = await input.store.readAuxiliaryState(stateKey);
+              if (!existingRaw) throw new Error('reservation record is missing');
+              const existing = parseDurableWebhookIdempotencyRecord(existingRaw.value, keyHash);
+              // A stale owner is an intentional ABA-safe no-op, not a retryable
+              // error: retrying can never make its old token current again.
+              if (existing.reservationToken !== reservationToken) return;
+              // Idempotent confirmation: the same reservation has already reached
+              // the only terminal state that a successful dispatch needs.
+              if (existing.status === 'settled') return;
 
-        const ts = now();
-        const updated = parseDurableWebhookIdempotencyRecord(
-          triggerId !== undefined
-            ? {
-                ...existing,
-                status: 'settled',
-                triggerId,
-                updatedAt: ts,
-                expiresAt: ts + ttlMs,
-              }
-            : {
-                ...existing,
-                status: 'released',
-                updatedAt: ts,
-                expiresAt: ts,
-              },
-          keyHash,
-        );
-        await input.store.writeAuxiliaryState({
-          lease: acquired.lease,
-          expectedRevision: existingRaw.revision,
-          value: updated as unknown as DurableJson,
-        });
-      } finally {
-        await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+              const ts = await readStoreNow();
+              const updated = parseDurableWebhookIdempotencyRecord(
+                triggerId !== undefined
+                  ? {
+                      ...existing,
+                      status: 'settled',
+                      triggerId,
+                      updatedAt: ts,
+                      expiresAt: ts + ttlMs,
+                    }
+                  : {
+                      ...existing,
+                      status: 'released',
+                      updatedAt: ts,
+                      expiresAt: ts,
+                    },
+                keyHash,
+              );
+              const written = await input.store.writeAuxiliaryState({
+                lease: acquired.lease,
+                expectedRevision: existingRaw.revision,
+                value: updated as unknown as DurableJson,
+              });
+              if (written.kind === 'written') return;
+              lastError = new Error(`reservation settlement write returned ${written.kind}`);
+            } finally {
+              await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
+            }
+          }
+        } catch (error) {
+          lastError = error;
+        }
+        if (attempt < settleMaxAttempts) await sleepAbortable(pollIntervalMs);
       }
+      throw new Error(
+        `durable webhook idempotency settle failed after ${settleMaxAttempts} attempts: `
+        + `${lastError instanceof Error ? lastError.message : String(lastError)}`,
+      );
     },
   };
 }

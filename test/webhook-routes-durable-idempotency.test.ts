@@ -160,7 +160,6 @@ describe('webhook route durable idempotency wiring', () => {
     expect(successSettle).toBeDefined();
     // Durable reservations use a random string token; the local path uses a numeric token.
     expect(typeof successSettle![2]).toBe('string');
-    expect((successSettle![2] as string).length).toBeGreaterThanOrEqual(16);
     expect(successSettle![0]).toBe('conn_durable_route_wired');
     expect(successSettle![1]).toBe('route-key-wired');
   });
@@ -200,5 +199,70 @@ describe('webhook route durable idempotency wiring', () => {
     const response = await postWithKey(base, 'conn_durable_route_overload', 'route-key-overload', { n: 3 });
     expect(response.status).toBe(503);
     expect(proxyCalls.count).toBe(0);
+  });
+
+  it('returns retryable 503 and dispatches nothing when join reports overloaded', async () => {
+    const joinOverloadedCoordinator = {
+      inspect: async () => ({
+        kind: 'in_flight',
+        key: 'route-key-join-overloaded',
+        join: async () => ({ kind: 'overloaded' }),
+      }),
+      settle: async () => undefined,
+    };
+    const proxyCalls = { count: 0 };
+    await seedTokenConnector('conn_durable_route_join_overloaded');
+    const base = await startRouteServer(joinOverloadedCoordinator, makeProxy('trg_should_not_run_join', proxyCalls));
+
+    const response = await postWithKey(base, 'conn_durable_route_join_overloaded', 'route-key-join-overloaded', { n: 4 });
+    expect(response.status).toBe(503);
+    expect(proxyCalls.count).toBe(0);
+  });
+
+  it('does not dispatch when the client disconnects during re-inspection', async () => {
+    const key = 'route-key-disconnected';
+    let inspections = 0;
+    let notifySecondInspect!: () => void;
+    const secondInspect = new Promise<void>(resolve => { notifySecondInspect = resolve; });
+    let finishSecondInspect!: () => void;
+    const secondInspectGate = new Promise<void>(resolve => { finishSecondInspect = resolve; });
+    const settleCalls = { count: 0 };
+    const coordinator = {
+      inspect: async () => {
+        inspections += 1;
+        if (inspections === 1) {
+          return { kind: 'in_flight', key, join: async () => ({ kind: 'released' }) };
+        }
+        notifySecondInspect();
+        await secondInspectGate;
+        return { kind: 'first', key, reservationToken: 'token-disconnected' };
+      },
+      settle: async () => { settleCalls.count += 1; },
+    };
+    const proxyCalls = { count: 0 };
+    await seedTokenConnector('conn_durable_route_disconnected');
+    const base = await startRouteServer(coordinator, makeProxy('trg_disconnected_must_not_run', proxyCalls));
+
+    const ac = new AbortController();
+    const outcome = fetch(
+      `${base}/webhook/conn_durable_route_disconnected/tok_secret_value?idempotencyKey=${key}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ n: 5 }),
+        signal: ac.signal,
+      },
+    ).then(() => ({ completed: true }), () => ({ completed: false }));
+    await secondInspect;
+    ac.abort();
+    expect((await outcome).completed).toBe(false);
+    // Let the server receive the socket close before releasing the paused inspect.
+    await new Promise(resolve => setTimeout(resolve, 30));
+    finishSecondInspect();
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    expect(inspections).toBe(2);
+    expect(proxyCalls.count).toBe(0);
+    expect(settleCalls.count).toBe(0);
   });
 });

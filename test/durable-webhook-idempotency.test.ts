@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   createDurableWebhookIdempotency,
   DURABLE_WEBHOOK_IDEMPOTENCY_PREFIX,
+  durableWebhookIdempotencyStateKey,
   hashWebhookIdempotencyKey,
   parseDurableWebhookIdempotencyRecord,
 } from '../src/services/durable-webhook-idempotency.js';
@@ -233,5 +234,344 @@ describe('cross-replica durable webhook idempotency', () => {
       key: 'evt-join-user',
       firstTriggerId: 'trg_alice_only',
     });
+  });
+
+  it('completes settlement after another replica releases a contended key lease', async () => {
+    const nowMs = 5_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      pollIntervalMs: 10,
+      settleMaxAttempts: 10,
+      now: () => nowMs,
+    });
+    const replicaB = createDurableWebhookIdempotency({ store, ownerId: 'replica-b', now: () => nowMs });
+    const body = Buffer.from('{"event":"settle-contention"}');
+    const first = await replicaA.inspect('conn-1', 'evt-settle-contention', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+
+    const occupied = await store.acquireSessionLease({
+      sessionKey: durableWebhookIdempotencyStateKey('conn-1', 'evt-settle-contention'),
+      ownerId: 'replica-b-inspect',
+      leaseDurationMs: 60_000,
+    });
+    if (occupied.kind !== 'acquired') throw new Error('failed to hold contender lease');
+    const settling = replicaA.settle('conn-1', 'evt-settle-contention', first.reservationToken, 'trg_after_contention');
+    // Keep the contender present for several retries. A settle that returns after
+    // the first occupied result leaves the reservation in_flight below.
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await store.releaseSessionLease(occupied.lease);
+    await settling;
+
+    const retry = await replicaB.inspect('conn-1', 'evt-settle-contention', body);
+    expect(retry).toEqual({
+      kind: 'duplicate',
+      key: 'evt-settle-contention',
+      firstTriggerId: 'trg_after_contention',
+    });
+  });
+
+  it('covers a full competing lease with the default settlement retry budget', async () => {
+    let nowMs = 12_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      leaseDurationMs: 80,
+      pollIntervalMs: 10,
+      now: () => nowMs,
+    });
+    const replicaB = createDurableWebhookIdempotency({ store, ownerId: 'replica-b', now: () => nowMs });
+    const body = Buffer.from('{"event":"settle-lease-budget"}');
+    const first = await replicaA.inspect('conn-1', 'evt-settle-lease-budget', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+    const occupied = await store.acquireSessionLease({
+      sessionKey: durableWebhookIdempotencyStateKey('conn-1', 'evt-settle-lease-budget'),
+      ownerId: 'replica-b-inspect',
+      leaseDurationMs: 80,
+    });
+    if (occupied.kind !== 'acquired') throw new Error('failed to hold contender lease');
+
+    const observed = replicaA.settle(
+      'conn-1',
+      'evt-settle-lease-budget',
+      first.reservationToken,
+      'trg_after_full_lease',
+    ).then(() => ({ ok: true as const }), error => ({ ok: false as const, error }));
+    await new Promise(resolve => setTimeout(resolve, 85));
+    // The contender crashed rather than releasing. Its lease is reclaimed only
+    // when the authoritative store clock passes the full lease duration.
+    nowMs += 81;
+    expect((await observed).ok).toBe(true);
+
+    const retry = await replicaB.inspect('conn-1', 'evt-settle-lease-budget', body);
+    expect(retry).toEqual({
+      kind: 'duplicate',
+      key: 'evt-settle-lease-budget',
+      firstTriggerId: 'trg_after_full_lease',
+    });
+  });
+
+  it('retries a stale-lease settlement write and persists the successful outcome', async () => {
+    const nowMs = 6_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      pollIntervalMs: 10,
+      now: () => nowMs,
+    });
+    const replicaB = createDurableWebhookIdempotency({ store, ownerId: 'replica-b', now: () => nowMs });
+    const body = Buffer.from('{"event":"stale-write"}');
+    const first = await replicaA.inspect('conn-1', 'evt-stale-write', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+
+    const originalWrite = store.writeAuxiliaryState.bind(store);
+    let injectedStaleLease = false;
+    store.writeAuxiliaryState = async input => {
+      if (!injectedStaleLease && (input.value as { status?: string }).status === 'settled') {
+        injectedStaleLease = true;
+        return { kind: 'stale_lease' };
+      }
+      return originalWrite(input);
+    };
+    await replicaA.settle('conn-1', 'evt-stale-write', first.reservationToken, 'trg_after_stale_lease');
+
+    expect(injectedStaleLease).toBe(true);
+    const retry = await replicaB.inspect('conn-1', 'evt-stale-write', body);
+    expect(retry).toEqual({
+      kind: 'duplicate',
+      key: 'evt-stale-write',
+      firstTriggerId: 'trg_after_stale_lease',
+    });
+  });
+
+  it('throws when bounded settlement retries are exhausted', async () => {
+    const nowMs = 7_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      pollIntervalMs: 10,
+      settleMaxAttempts: 2,
+      now: () => nowMs,
+    });
+    const body = Buffer.from('{"event":"settle-exhausted"}');
+    const first = await replicaA.inspect('conn-1', 'evt-settle-exhausted', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+    const occupied = await store.acquireSessionLease({
+      sessionKey: durableWebhookIdempotencyStateKey('conn-1', 'evt-settle-exhausted'),
+      ownerId: 'replica-b-inspect',
+      leaseDurationMs: 60_000,
+    });
+    if (occupied.kind !== 'acquired') throw new Error('failed to hold contender lease');
+
+    let error: unknown;
+    try {
+      await replicaA.settle('conn-1', 'evt-settle-exhausted', first.reservationToken, 'trg_not_written');
+    } catch (caught) {
+      error = caught;
+    } finally {
+      await store.releaseSessionLease(occupied.lease);
+    }
+    expect(error).toBeInstanceOf(Error);
+  });
+
+  it('throws after bounded inspection retries for stale-lease writes', async () => {
+    const nowMs = 13_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      inspectMaxAttempts: 2,
+      pollIntervalMs: 10,
+      now: () => nowMs,
+    });
+    let writes = 0;
+    store.writeAuxiliaryState = async () => {
+      writes += 1;
+      return { kind: 'stale_lease' };
+    };
+
+    let error: unknown;
+    try {
+      await replicaA.inspect('conn-1', 'evt-inspect-stale-write', Buffer.from('{"event":"inspect-stale"}'));
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect(writes).toBe(2);
+  });
+
+  it('keeps the default in-flight reservation throughout a 300-second slow webhook window', async () => {
+    let nowMs = 8_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({ store, ownerId: 'replica-a', now: () => nowMs });
+    const replicaB = createDurableWebhookIdempotency({ store, ownerId: 'replica-b', now: () => nowMs });
+    const body = Buffer.from('{"event":"slow-webhook"}');
+    const first = await replicaA.inspect('conn-1', 'evt-slow-webhook', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+
+    nowMs += 300_000;
+    const retry = await replicaB.inspect('conn-1', 'evt-slow-webhook', body);
+    expect(retry.kind).toBe('in_flight');
+  });
+
+  it('honors an abort that arrives while the join poll read is blocked', async () => {
+    const nowMs = 14_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+    const replicaB = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-b',
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+    const body = Buffer.from('{"event":"abort-poll-read"}');
+    const first = await replicaA.inspect('conn-1', 'evt-abort-poll-read', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+    const waiter = await replicaB.inspect('conn-1', 'evt-abort-poll-read', body);
+    if (waiter.kind !== 'in_flight') throw new Error('failed to create waiter');
+
+    const originalRead = store.readAuxiliaryState.bind(store);
+    let deferPoll = false;
+    let notifyPollStarted!: () => void;
+    const pollStarted = new Promise<void>(resolve => { notifyPollStarted = resolve; });
+    let releasePoll!: () => void;
+    const pollGate = new Promise<void>(resolve => { releasePoll = resolve; });
+    store.readAuxiliaryState = async stateKey => {
+      if (deferPoll) {
+        deferPoll = false;
+        notifyPollStarted();
+        await pollGate;
+      }
+      return originalRead(stateKey);
+    };
+
+    deferPoll = true;
+    const ac = new AbortController();
+    const joined = waiter.join(ac.signal);
+    await pollStarted;
+    await replicaA.settle('conn-1', 'evt-abort-poll-read', first.reservationToken, undefined);
+    ac.abort();
+    releasePoll();
+
+    expect(await joined).toEqual({ kind: 'aborted' });
+    const afterRelease = await replicaB.inspect('conn-1', 'evt-abort-poll-read', body);
+    expect(afterRelease.kind).toBe('first');
+  });
+
+  it('admits exactly one join and overloads the other when the waiter cap is one', async () => {
+    const nowMs = 9_000_000;
+    const store = createTestStore(() => nowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      inFlightTtlMs: 200,
+      pollIntervalMs: 5,
+      now: () => nowMs,
+    });
+    const replicaB = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-b',
+      inFlightTtlMs: 200,
+      pollIntervalMs: 5,
+      maxWaitersPerKey: 1,
+      now: () => nowMs,
+    });
+    const body = Buffer.from('{"event":"join-cap"}');
+    const first = await replicaA.inspect('conn-1', 'evt-join-cap', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+
+    const [one, two] = await Promise.all([
+      replicaB.inspect('conn-1', 'evt-join-cap', body),
+      replicaB.inspect('conn-1', 'evt-join-cap', body),
+    ]);
+    if (one.kind !== 'in_flight' || two.kind !== 'in_flight') {
+      throw new Error(`expected two join candidates, got ${one.kind} and ${two.kind}`);
+    }
+    const joinedOne = one.join();
+    const joinedTwo = two.join();
+    expect(await joinedTwo).toEqual({ kind: 'overloaded' });
+
+    await replicaA.settle('conn-1', 'evt-join-cap', first.reservationToken, 'trg_single_waiter');
+    expect(await joinedOne).toEqual({ kind: 'ran', triggerId: 'trg_single_waiter' });
+  });
+
+  it('uses the store clock rather than a clock-ahead worker for reclaim and joining', async () => {
+    const storeNowMs = 10_000_000;
+    const workerAheadMs = storeNowMs + 600_001;
+    const store = createTestStore(() => storeNowMs);
+    const replicaA = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-a',
+      inFlightTtlMs: 5_000,
+      pollIntervalMs: 5,
+      now: () => storeNowMs,
+    });
+    const replicaB = createDurableWebhookIdempotency({
+      store,
+      ownerId: 'replica-b',
+      inFlightTtlMs: 5_000,
+      pollIntervalMs: 5,
+      now: () => workerAheadMs,
+    });
+    const body = Buffer.from('{"event":"authoritative-clock"}');
+    const first = await replicaA.inspect('conn-1', 'evt-authoritative-clock', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+
+    const retry = await replicaB.inspect('conn-1', 'evt-authoritative-clock', body);
+    if (retry.kind !== 'in_flight') throw new Error(`clock-ahead worker reclaimed the live slot: ${retry.kind}`);
+    const joined = retry.join();
+    setTimeout(() => {
+      void replicaA.settle('conn-1', 'evt-authoritative-clock', first.reservationToken, 'trg_store_clock');
+    }, 20);
+    expect(await joined).toEqual({ kind: 'ran', triggerId: 'trg_store_clock' });
+  });
+
+  it('rejects providers without readStoreTime instead of inferring time from an extended lease', async () => {
+    let storeNowMs = 11_000_000;
+    const store = createTestStore(() => storeNowMs);
+    const replicaA = createDurableWebhookIdempotency({ store, ownerId: 'replica-a', now: () => storeNowMs });
+    const replicaB = createDurableWebhookIdempotency({ store, ownerId: 'replica-b', now: () => storeNowMs });
+    const body = Buffer.from('{"event":"mixed-provider-clock"}');
+    const first = await replicaA.inspect('conn-1', 'evt-mixed-provider-clock', body);
+    if (first.kind !== 'first') throw new Error('failed to reserve');
+
+    storeNowMs += 545_001;
+    const originalReadStoreTime = store.readStoreTime.bind(store);
+    const originalAcquire = store.acquireSessionLease.bind(store);
+    store.readStoreTime = undefined;
+    store.acquireSessionLease = async leaseInput => {
+      const acquired = await originalAcquire(leaseInput);
+      // Simulate a legacy provider enforcing a 60-second minimum lease while the
+      // coordinator requested 5 seconds. Lease subtraction would run 55s ahead.
+      if (acquired.kind === 'acquired') {
+        return {
+          ...acquired,
+          lease: { ...acquired.lease, leaseUntil: acquired.lease.leaseUntil + 55_000 },
+        };
+      }
+      return acquired;
+    };
+
+    let error: unknown;
+    try {
+      await replicaB.inspect('conn-1', 'evt-mixed-provider-clock', body);
+    } catch (caught) {
+      error = caught;
+    } finally {
+      store.readStoreTime = originalReadStoreTime;
+      store.acquireSessionLease = originalAcquire;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const retry = await replicaB.inspect('conn-1', 'evt-mixed-provider-clock', body);
+    expect(retry.kind).toBe('in_flight');
   });
 });
