@@ -408,11 +408,26 @@ describe('dashboard IPC server', () => {
       expect(getBot(source).config.quotaFallbackChain).toEqual(chain);
       expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).quotaFallbackChain).toEqual(chain);
 
+      const quiet = { ...chain, notice: 'owner-dm' };
+      const savedQuiet = await put(quiet);
+      expect(await savedQuiet.json()).toEqual({ ok: true, quotaFallbackChain: quiet });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].quotaFallbackChain).toEqual(quiet);
+      expect(getBot(source).config.quotaFallbackChain).toEqual(quiet);
+
       const before = readFileSync(configPath, 'utf8');
       const rejected = await put({ enabled: true, steps: [{ cliId: 'traex' }, { cliId: 'claude-code' }] });
       expect(rejected.status).toBe(400);
       expect(await rejected.json()).toMatchObject({ ok: false, error: 'invalid_quota_fallback_chain' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      const typo = await put({ ...chain, notice: 'owner_dm' });
+      expect(typo.status).toBe(400);
+      const typoBody = await typo.json();
+      expect(typoBody).toMatchObject({ ok: false, error: 'invalid_quota_fallback_chain', reason: expect.stringMatching(/notice/) });
+      // The rejected write keeps the stored config; the reason must not claim a thread fallback.
+      expect(String(typoBody.reason)).not.toMatch(/using thread/);
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(getBot(source).config.quotaFallbackChain).toEqual(quiet);
 
       const disabled = await put({ enabled: false });
       expect(await disabled.json()).toEqual({ ok: true, quotaFallbackChain: null });
@@ -8104,6 +8119,20 @@ describe('GET /api/sessions/:sessionId/view-link', () => {
     // 只读入口，绝不带写 token（这条 URL 会被中央改写后送进浏览器）。
     expect(body.url).not.toContain('secret-tok');
     spy.mockRestore();
+  });
+
+  it('reports deliberate suspension even if the retired worker left a token and port', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const spy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId: 's3', webPort: 4321, suspendedColdResume: true },
+      worker: { killed: true }, workerPort: 4321, workerViewToken: 'old-view',
+    } as any);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s3/view-link`, { headers: tokenAuthHeaders() });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ ok: false, error: 'terminal_suspended' });
+    } finally { spy.mockRestore(); }
   });
 
   it('P1-5: refuses when only a STALE persisted port survives the dead worker', async () => {

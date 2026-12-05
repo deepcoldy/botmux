@@ -552,6 +552,33 @@ export function computeUsageLimitTurnScope(
   return JSON.stringify([turnId ?? null, dispatchAttempt ?? null, directInputEpoch ?? 0]);
 }
 
+/** Fields of a {@link computeUsageLimitTurnScope} scope, or `undefined` when unparsable. */
+export function parseUsageLimitTurnScope(scope: string | undefined):
+  { turnId: string | null; dispatchAttempt: number | null; directInputEpoch: number } | undefined {
+  if (!scope) return undefined;
+  try {
+    const parsed = JSON.parse(scope);
+    if (!Array.isArray(parsed) || parsed.length !== 3) return undefined;
+    const [turnId, dispatchAttempt, directInputEpoch] = parsed;
+    if (turnId !== null && typeof turnId !== 'string') return undefined;
+    if (dispatchAttempt !== null && typeof dispatchAttempt !== 'number') return undefined;
+    if (typeof directInputEpoch !== 'number') return undefined;
+    return { turnId, dispatchAttempt, directInputEpoch };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Exact attempt identity for limit-recovery evidence. Missing attempts match
+ *  only other missing attempts: a compatibility terminal must never wildcard
+ *  an explicitly attempt-scoped refusal (or vice versa). */
+export function sameUsageLimitDispatchAttempt(
+  left: number | null | undefined,
+  right: number | null | undefined,
+): boolean {
+  return left == null ? right == null : left === right;
+}
+
 export interface ReconcileUsageLimitOptions {
   nowMs?: number;
   /** Explicitly opt into pinning synthetic `5-10 min` hard-429 cooldowns across
@@ -686,6 +713,12 @@ export function classifyUsageLimitTriggerEdge(input: {
     && prevTurnScope !== undefined
     && nextTurnScope !== undefined
     && prevTurnScope !== nextTurnScope
+    // The same retry-ready episode carried into a later turn is a replay of
+    // the old refusal, not a new one: a fresh hard 429 always gets a future
+    // deadline, so it can never share an already-elapsed `retryAtMs` (#4501).
+    // Both facts come from the record the daemon already holds, not from
+    // comparing the incoming deadline with the daemon clock.
+    && !(prevLimit.retryReady && isSameUsageLimitEpisode(prevLimit, nextLimit))
   ) {
     return { kind: 'replaced_transient_turn', notificationKey: `${nextKey}@${nextTurnScope}` };
   }

@@ -475,6 +475,14 @@ describe('BridgeTurnQueue', () => {
     expect(ready[2].isLocal).toBeFalsy();
   });
 
+  it('direct-submit live evidence is stamped only by an explicitly live ingest batch', () => {
+    const observed: BridgePendingTurn[] = [];
+    const q = new BridgeTurnQueue(turn => observed.push(turn));
+    q.ingest([user('history-local')]);
+    q.ingest([user('live-local')], undefined, undefined, undefined, undefined, undefined, { directSubmitLive: true });
+    expect(observed.map(turn => turn.directSubmitLive)).toEqual([undefined, true]);
+  });
+
   it('idempotent ingest: replaying same events does not double-attribute', () => {
     const q = new BridgeTurnQueue();
     q.mark('t1');

@@ -321,6 +321,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tile: 'quota-fallback',
     fieldKeys: [
       'botDefaults.quotaFallbackChainEnabled', 'botDefaults.quotaFallbackChainSteps',
+      'botDefaults.quotaFallbackChainNotice',
     ],
   },
   {
@@ -719,6 +720,7 @@ export type BotDefaultsRow = {
     enabled: true;
     kinds: Array<'usage' | 'rate'>;
     steps: Array<{ cliId: string; model?: string }>;
+    notice?: 'owner-dm' | 'off';
   } | null;
   online?: boolean;
   startupBlocked?: {

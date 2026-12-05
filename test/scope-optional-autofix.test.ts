@@ -1,7 +1,8 @@
+import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const h = vi.hoisted(() => ({
   bot: undefined as any,
@@ -11,7 +12,30 @@ const h = vi.hoisted(() => ({
   hints: vi.fn(),
   dm: vi.fn(),
   persistDeferred: vi.fn(),
+  denyReceiptRemoval: false,
+  denyReceiptWrite: false,
 }));
+
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, rmSync: (...args: Parameters<typeof actual.rmSync>) => {
+    if (h.denyReceiptRemoval && String(args[0]).includes('required-scope-notified-')) {
+      h.denyReceiptRemoval = false;
+      throw Object.assign(new Error('cannot remove receipt'), { code: 'EACCES' });
+    }
+    return actual.rmSync(...args);
+  } };
+});
+vi.mock('../src/utils/atomic-write.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/utils/atomic-write.js')>();
+  return { ...actual, atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+    if (h.denyReceiptWrite && args[0].includes('required-scope-notified-')) {
+      h.denyReceiptWrite = false;
+      throw Object.assign(new Error('cannot replace receipt'), { code: 'EROFS' });
+    }
+    return actual.atomicWriteFileSync(...args);
+  } };
+});
 
 vi.mock('../src/bot-registry.js', async (importOriginal) => ({
   ...(await importOriginal() as object),
@@ -101,6 +125,128 @@ beforeEach(() => {
   });
 });
 afterEach(() => { vi.unstubAllGlobals(); });
+
+describe('required-scope manual warning', () => {
+  const all = [...critical, ...optional];
+  const otherMissing = critical.find(name => name !== missingCriticalScope)!;
+  let dataDir: string;
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-scope-warning-'));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    // Neither the web session nor the official link service can offer repair.
+    h.register.mockResolvedValue({ ok: false, reason: 'network_error' });
+    h.denyReceiptRemoval = false;
+    h.denyReceiptWrite = false;
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dataDir, { force: true, recursive: true });
+  });
+
+  it('records the delivered manual warning once and sends again when scopes, recipient, or confirmed health change', async () => {
+    stubLark({ granted: all.filter(scope => scope !== missingCriticalScope) });
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(1);
+    expect(h.dm.mock.lastCall?.[2]).toContain(missingCriticalScope);
+    expect(h.automate).toHaveBeenCalledTimes(2);
+    expect(h.register).toHaveBeenCalledTimes(2);
+
+    stubLark({ granted: all.filter(scope => scope !== otherMissing) });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    expect(h.dm.mock.lastCall?.[2]).toContain(otherMissing);
+
+    h.bot.resolvedAllowedUsers = ['ou_other_admin'];
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(3);
+    expect(h.dm.mock.lastCall?.[1]).toBe('ou_other_admin');
+
+    stubLark({ granted: all });
+    await checkRequiredScopes(APP);
+    stubLark({ granted: all.filter(scope => scope !== otherMissing) });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(4);
+  });
+
+  it('allows another manual warning after transport failure and an inconclusive check still preserves the later receipt', async () => {
+    stubLark({ granted: all.filter(scope => scope !== missingCriticalScope) });
+    h.dm.mockRejectedValueOnce(new Error('temporary delivery failure'));
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+
+    stubLark({ granted: [] });
+    await checkRequiredScopes(APP);
+    stubLark({ granted: all.filter(scope => scope !== missingCriticalScope) });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+  });
+
+  it('checks the recipient again before a queued write and preserves the new admin receipt', async () => {
+    stubLark({ granted: all.filter(scope => scope !== missingCriticalScope) });
+    const deliveredTo: string[] = [];
+    let releaseOldWrite!: () => void;
+    const oldWrite = new Promise<void>(resolve => { releaseOldWrite = resolve; });
+    const recordWrite = async (...args: any[]) => {
+      args[6]?.beforeWrite?.();
+      deliveredTo.push(args[1]);
+    };
+    h.dm.mockImplementationOnce(async (...args: any[]) => {
+      await oldWrite;
+      return recordWrite(...args);
+    }).mockImplementation(recordWrite);
+
+    const inFlight = checkRequiredScopes(APP);
+    try {
+      await vi.waitFor(() => expect(h.dm).toHaveBeenCalledTimes(1));
+      h.bot.resolvedAllowedUsers = ['ou_new_admin'];
+      await checkRequiredScopes(APP);
+      expect(deliveredTo).toEqual(['ou_new_admin']);
+    } finally {
+      releaseOldWrite();
+      await inFlight;
+    }
+    await checkRequiredScopes(APP);
+    expect(deliveredTo).toEqual(['ou_new_admin']);
+  });
+
+  it('allows a recurrence after a healthy check even if the old receipt cannot be removed', async () => {
+    const missing = all.filter(scope => scope !== missingCriticalScope);
+    stubLark({ granted: missing });
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(1);
+
+    h.denyReceiptRemoval = true;
+    stubLark({ granted: all });
+    await checkRequiredScopes(APP);
+    expect(h.denyReceiptRemoval).toBe(false);
+
+    stubLark({ granted: missing });
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the latest delivered warning when replacing the previous disk receipt fails', async () => {
+    const missing = all.filter(scope => scope !== missingCriticalScope);
+    stubLark({ granted: missing });
+    await checkRequiredScopes(APP);
+    h.denyReceiptWrite = true;
+    stubLark({ granted: all.filter(scope => scope !== otherMissing) });
+    await checkRequiredScopes(APP);
+    expect(h.denyReceiptWrite).toBe(false);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(2);
+
+    stubLark({ granted: missing });
+    await checkRequiredScopes(APP);
+    await checkRequiredScopes(APP);
+    expect(h.dm).toHaveBeenCalledTimes(3);
+  });
+});
 
 describe('checkRequiredScopes — VC permission notification deduplication', () => {
   const voiceScope = 'vc:meeting.bot.realtime:write';

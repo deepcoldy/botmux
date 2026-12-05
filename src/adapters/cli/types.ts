@@ -329,6 +329,11 @@ export interface CliAdapter {
      *  session-manager's buildBotmuxShellHints. Adapters without a routing block
      *  ignore it. */
     noTransport?: boolean;
+    /** Whether `botmux send --attention` is valid for this launch's delivery
+     *  context (core/attention-send-capability.ts). System-prompt adapters
+     *  forward it so unsupported primary / managed-VC / remote-runner /
+     *  document-comment sessions do not learn a pre-delivery-rejected command. */
+    attentionSendSupported?: boolean;
     /** Trigger-user CLI auth is enabled for this bot. injectsSessionContext
      *  adapters forward it so the credential-boundary block is added to the
      *  system prompt: the governed tools act with ONE person's credentials
