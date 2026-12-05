@@ -939,11 +939,18 @@ export async function withFileLock<T>(
   }
 }
 
-export function withFileLockSync<T>(
+export interface FileLockSyncLease {
+  /** Idempotent. Releases the pathname only when it still belongs to this lease. */
+  release(): void;
+}
+
+/** Acquire the synchronous lock without tying its lifetime to one callback.
+ * Callers that hold it across a larger synchronous transaction MUST release in
+ * a finally block. Like withFileLockSync, this API is deliberately non-reentrant. */
+export function acquireFileLockSync(
   targetPath: string,
-  fn: () => T,
   opts: FileLockOptions = {},
-): T {
+): FileLockSyncLease {
   const maxWaitMs = opts.maxWaitMs ?? MAX_WAIT_MS;
   const minStaleAgeMs = opts.minStaleAgeMs ?? MIN_STALE_AGE_MS;
   const lockPath = targetPath + '.lock';
@@ -957,23 +964,27 @@ export function withFileLockSync<T>(
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     if (fd !== null) {
+      const ownedFd = fd;
       let owned: import('node:fs').Stats | undefined;
       try {
-        writeFileSync(fd, holderPayload);
-        owned = fstatSync(fd);
+        writeFileSync(ownedFd, holderPayload);
+        owned = fstatSync(ownedFd);
       } catch (writeError) {
-        try { closeSync(fd); } catch { /* tolerate */ }
+        try { closeSync(ownedFd); } catch { /* tolerate */ }
         if (owned) {
           try { releaseOwnedLockSync(lockPath, owned); } catch { /* tolerate */ }
         }
         throw writeError;
       }
-      try {
-        return fn();
-      } finally {
-        try { if (owned) releaseOwnedLockSync(lockPath, owned); } catch { /* tolerate */ }
-        try { closeSync(fd); } catch { /* tolerate */ }
-      }
+      let released = false;
+      return {
+        release: () => {
+          if (released) return;
+          released = true;
+          try { if (owned) releaseOwnedLockSync(lockPath, owned); } catch { /* tolerate */ }
+          try { closeSync(ownedFd); } catch { /* tolerate */ }
+        },
+      };
     }
 
     let holder: LockHolder | undefined;
@@ -1028,5 +1039,18 @@ export function withFileLockSync<T>(
       throw new FileLockTimeoutError(lockPath, holder?.pid, lockAgeMs);
     }
     sleepSync(RETRY_BASE_MS + Math.random() * RETRY_BASE_MS);
+  }
+}
+
+export function withFileLockSync<T>(
+  targetPath: string,
+  fn: () => T,
+  opts: FileLockOptions = {},
+): T {
+  const lease = acquireFileLockSync(targetPath, opts);
+  try {
+    return fn();
+  } finally {
+    lease.release();
   }
 }

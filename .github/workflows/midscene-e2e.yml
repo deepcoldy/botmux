@@ -43,12 +43,6 @@ concurrency:
 # Feishu delivers each app's events to only one of its WebSocket connections,
 # so per-runner daemons for the same bots would receive each other's messages.
 
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-
 jobs:
   # Probes the vision model once before anything else. When its quota is used
   # up (HTTP 429, #2670) every case would fail the same way, so the suites are

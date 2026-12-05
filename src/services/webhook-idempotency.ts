@@ -97,11 +97,15 @@ interface Entry {
  *                  must RE-INSPECT and may take over as the new owner.
  *   - `aborted`  → OUR client hung up. Stop; do not re-inspect and do not dispatch
  *                  (re-inspecting could make a disconnected request become `first`
- *                  and dispatch, defeating the cancellation). Never touches owner state. */
+ *                  and dispatch, defeating the cancellation). Never touches owner state.
+ *   - `overloaded` → the per-process waiter cap was already full when `join`
+ *                  started. Answer a retryable 503 instead of adding another
+ *                  polling waiter or dispatching an unconfirmed duplicate. */
 export type JoinOutcome =
   | { kind: 'ran'; triggerId?: string }
   | { kind: 'released' }
-  | { kind: 'aborted' };
+  | { kind: 'aborted' }
+  | { kind: 'overloaded' };
 
 /** Monotonic source for reservation tokens. Process-local and never reused, so a
  *  token can only ever identify one reservation. */

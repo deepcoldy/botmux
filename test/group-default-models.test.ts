@@ -56,3 +56,14 @@ it('loads Antigravity group snapshots without applying another CLI’s model or 
   expect(resolveSessionLaunchModel({ session: { ...session, scope: 'chat' } }, { cliId: 'antigravity', model: 'global' })).toBe('global');
   expect(resolveSessionLaunchModel({ session: { ...session, cliId: 'codex' } }, { cliId: 'codex', model: 'codex-global' })).toBe('codex-global');
 });
+
+it('parses Codex serviceTier overrides and rejects invalid or non-Codex tiers', () => {
+  expect(parseGroupDefaultModels({ codex: { model: 'gpt-6.2-astra', reasoningEffort: 'low', serviceTier: 'default' } }))
+    .toEqual({ codex: { model: 'gpt-6.2-astra', reasoningEffort: 'low', serviceTier: 'default' } });
+  expect(parseGroupDefaultModels({ codex: { serviceTier: 'priority' } }))
+    .toEqual({ codex: { serviceTier: 'priority' } });
+  expect(parseGroupDefaultModels({ codex: { serviceTier: '' } })).toEqual({});
+  expect(() => parseGroupDefaultModels({ codex: { serviceTier: 'turbo' } })).toThrow('invalid_service_tier');
+  expect(() => parseGroupDefaultModels({ 'claude-code': { model: 'opus', serviceTier: 'default' } })).toThrow('unsupported_service_tier');
+  expect(() => parseGroupDefaultModels({ antigravity: { model: 'gemini-4-argon-high', serviceTier: 'priority' } })).toThrow('unsupported_service_tier');
+});

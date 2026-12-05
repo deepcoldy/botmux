@@ -169,6 +169,10 @@ let providerFileUploadSequence = 0;
     const threadId = process.env.BOTMUX_TEST_THREAD_ID;
     data = { code: 0, data: { items: [{ message_id: 'om_turn', body: { content: '{"text":"hello"}' },
       ...(threadId ? { thread_id: threadId } : {}) }] } };
+  } else if (url.pathname.includes('/members/bots')) {
+    // The synthetic chat has no live bot-membership rows; bot identity in the
+    // send tests is seeded through bots-info / the app-scoped cross-ref file.
+    data = { code: 0, data: { items: [] } };
   } else if (url.pathname.includes('/im/v1/chats/')) {
     data = { code: 0, data: { chat_mode: 'group', chat_type: 'private' } };
   } else {

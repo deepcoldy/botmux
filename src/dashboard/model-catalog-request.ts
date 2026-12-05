@@ -1,4 +1,4 @@
-import type { BotConfig } from '../bot-registry.js';
+import { getBot, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { botOneShotProbeEnv } from '../core/session-env-resolve.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { credentialSourceForcesBotHome } from '../services/cli-credential-source.js';
@@ -115,10 +115,68 @@ export function modelCatalogProbeContext(
     // 读侧 catalogRoots 回退 homedir()/.claude 而写侧 helper 默认
     // process.env，显式 CLAUDE_CONFIG_DIR 下读写两个根、replace 被当成
     // append（Kimi R26 review 6163696342 阻断 1）。
+    // #4242：Dashboard 路由在无 ?bot= 时传入的 baseEnv 已由
+    // dashboardHostProbeBaseEnv 叠入全局 sessionEnv 层；本纯函数仍按 R27
+    // 契约把收到的 baseEnv 引用原样作为 probeEnv 返回。
     // With a Bot, only an exactly matching launch shape may be probed: an
     // unknown wrapper must not borrow the host's native catalogue. A native
     // Claude data root redirected by the worker is not visible to this probe.
     canProbe: (botConfig === undefined || runtimeApplies)
       && !(botConfig && runtimeApplies && redirectsClaudeDataAwayFromProbe(botConfig, baseEnv)),
   };
+}
+
+export interface DashboardBotConfigLookupDeps {
+  getRegisteredBot?: (appId: string) => { config: BotConfig };
+  loadConfigs?: () => readonly BotConfig[];
+}
+
+/**
+ * Resolve a BotConfig for Dashboard read-only CLI probes (`/api/cli-options/*`).
+ *
+ * Standalone `__dashboard` processes do not register bots in the in-memory
+ * daemon registry (`getBot` throws `Bot not registered`), and even when a
+ * helper lazily registers a client (e.g. `federation-api`), that snapshot can
+ * lag behind later `bots.json` saves from another daemon. Prefer fresh disk
+ * config from `loadBotConfigs()` while keeping in-memory `apiOnly` (core-only)
+ * configs authoritative (updated via `replaceCoreOnlyBotConfig` without disk)
+ * and falling back to the live registry when disk lookup does not find it.
+ */
+export function resolveDashboardProbeBotConfig(
+  appId: string | undefined,
+  deps: DashboardBotConfigLookupDeps = {},
+): BotConfig | undefined {
+  const trimmed = appId?.trim();
+  if (!trimmed) return undefined;
+  let live: BotConfig | undefined;
+  try {
+    live = (deps.getRegisteredBot ?? getBot)(trimmed).config;
+    if (live.apiOnly === true) return live;
+  } catch {
+    // Standalone dashboard processes do not populate the daemon bot registry.
+  }
+  try {
+    const persisted = (deps.loadConfigs ?? loadBotConfigs)().find(bot => bot.larkAppId === trimmed);
+    if (persisted) return persisted;
+  } catch {
+    // Fail-soft when bots.json is absent or unreadable.
+  }
+  return live;
+}
+
+/**
+ * Build the base env for the Dashboard's host-default probe (no `?bot=`).
+ *
+ * #4242: the standalone Dashboard process must still apply the operator
+ * configured global sessionEnv (`~/.botmux/config.json` set/unset layers), the
+ * same overlay worker sessions compose. The composition lives at the HTTP
+ * boundary rather than inside `modelCatalogProbeContext`, whose no-Bot R27
+ * contract returns the caller's baseEnv by reference so the Claude settings
+ * read/write catalogue roots share one environment (explicit CLAUDE_CONFIG_DIR,
+ * replace-vs-append; pinned by test/model-catalog-settings-boundary.test.ts).
+ * `botOneShotProbeEnv(...).env` already merges the composed overlay values into
+ * the spawn env and applies the global unset/policy filtering.
+ */
+export function dashboardHostProbeBaseEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return botOneShotProbeEnv(baseEnv, {}).env;
 }

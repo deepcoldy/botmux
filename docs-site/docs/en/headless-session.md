@@ -70,6 +70,8 @@ Every command supports `--json`, which prints JSON that is easy to parse with `j
 
 `send` / `wait` / `result` / `list` / `bind` (and `create` / `run`) are passed straight through to the matching `botmux headless` subcommand with the same arguments.
 
+If the local headless directory cannot be read, listing exits with code 1 and `--json` reports `headless_inventory_unavailable`. An unreadable session record gives `headless_inventory_partial` and keeps the readable sessions in the response. With `--bot`, only damaged records attributable to that bot affect the result. A new installation with no headless directory returns an empty list successfully.
+
 ## Common options
 
 | Option | Used by | Notes |
@@ -96,7 +98,7 @@ Result states (`state`):
 | `interrupted` | Interrupted |
 | `not_found` | No such session or turn |
 
-Exit codes: non-zero when the state is `failed` or `not_found`; 2 for invalid arguments.
+An interrupted (`interrupted`), failed (`failed`) or missing (`not_found`) turn, a failed result lookup, or a wait timeout all exit with code 1; invalid arguments exit with code 2. A single `result` read of `running` exits 0, and automation should check whether `state` is the terminal state it needs. A result receipt must echo the requested trigger id; a missing or mismatched id is treated as a lookup failure (exit 1, and no content that cannot be attributed to this turn is printed).
 
 > When `session start` ends because the turn failed or the wait timed out (non-zero exit and the output carries `result`), it still prints the compact format above with the same exit code; its `sessionId` is the underlying `created.headlessId`, and the full raw response is in `raw`. Only non-zero exits without a wait result (a rejected submission, invalid arguments, and similar) pass through the underlying `headless run` JSON unchanged.
 

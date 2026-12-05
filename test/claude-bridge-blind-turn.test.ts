@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { WebTerminalInputWireState, type WebTerminalInputController } from '../src/core/web-terminal-input-controller.js';
 import { terminalInputSubmits } from '../src/adapters/cli/tui-input.js';
-import { splitTranscriptEventsByCutoff, type TranscriptEvent, ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
-import { BridgeTurnQueue } from '../src/services/bridge-turn-queue.js';
+import { drainTranscript, splitTranscriptEventsByCutoff, trailingAssistantText, type TranscriptEvent, ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
+import { BridgeTurnQueue, makeFingerprint, normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
 import {
   BLIND_TURN_MIN_BUSY_MS,
   BridgeBlindTurnWatch,
@@ -110,6 +113,12 @@ function compactionWorker(relocate: () => Located = () => 'none', movedLive?: ()
     scope[name] = loadWorkerFunction(name, scope);
   }
   const judgeNow = loadWorkerFunction<() => void>('judgeClaudeBridgeTurn', scope);
+  // The real Web terminal controller calls noteWebTerminalInput on every route
+  // (including countHuman=false attach, which now advances the rename-activity
+  // generation). The extracted controller resolves worker free variables through
+  // this harness scope, so the real function must be injected for the attach suites.
+  const noteWebTerminalInput = loadWorkerFunction<(data: string) => void>('noteWebTerminalInput', scope);
+  scope.noteWebTerminalInput = noteWebTerminalInput;
   return {
     scope,
     watch,
@@ -117,7 +126,7 @@ function compactionWorker(relocate: () => Located = () => 'none', movedLive?: ()
     relocateUnreadClaudeTranscript,
     bridgeDrainAndMaybeEmit,
     compactionSignal: loadWorkerFunction<(hookStartedAtMs: number) => void>('handleClaudeCompactionSignal', scope),
-    webInput: loadWorkerFunction<(data: string) => void>('noteWebTerminalInput', scope),
+    webInput: noteWebTerminalInput,
     /** The prompt-ready judgement alone. */
     judgeNow,
     teardown: loadWorkerFunction<() => void>('settleUnreadClaudeTurnLookOnTeardown', scope),
@@ -544,6 +553,102 @@ describe.each(['performRotationSwitch', 'bridgeApplyFingerprintSwitch'])('worker
     vi.setSystemTime(100_000);
   });
   afterEach(() => vi.useRealTimers());
+
+  it('旧转写末次读取失败时保留已缓冲的回复并继续切换', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-bridge-rotation-'));
+    try {
+      const oldPath = join(dir, basename(OLD));
+      const newPath = join(dir, basename(NEW));
+      const oldSessionId = basename(oldPath, '.jsonl');
+      const answer = 'The previous assistant reply stays on the original transcript.';
+      const final: TranscriptEvent = {
+        type: 'assistant', uuid: 'held-final', parentUuid: 'missing-attachment', sessionId: oldSessionId,
+        timestamp: new Date(Date.now()).toISOString(),
+        message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: answer }] },
+      };
+      writeFileSync(oldPath, JSON.stringify(final) + '\n');
+      writeFileSync(newPath, '');
+
+      const rawReads: string[] = [];
+      const queue = new BridgeTurnQueue(undefined, undefined, undefined, (events, path) => {
+        if (events.some(event => event.uuid === final.uuid)) rawReads.push(path);
+      });
+      const prompt = 'The managed input has not appeared on this transcript.';
+      queue.mark('trg_rotation', makeFingerprint(prompt), Date.now() - 100, normaliseForFingerprint(prompt));
+      const first = drainTranscript(oldPath, 0, true);
+      const generation = 4;
+      expect(queue.ingest(first.events, oldPath, undefined, undefined, undefined, {
+        nativeSessionId: oldSessionId, generation, fileIdentity: first.appendStream!.fileIdentity,
+        start: first.appendStream!.start, end: first.newOffset,
+      })).toEqual([]);
+      expect(queue.peek().map(turn => turn.turnId)).toEqual(['trg_rotation']);
+
+      const logs: string[] = [];
+      const secondaryPaths = new Map<string, number>();
+      const modelRequestClock = new ClaudeModelRequestClock();
+      const provisionalExit = vi.fn();
+      let failOldRead = true;
+      const read = vi.fn((path: string, offset: number) => {
+        if (path === oldPath && failOldRead) {
+          failOldRead = false;
+          throw Object.assign(new Error('injected old transcript read failure'), { code: 'EIO' });
+        }
+        return drainTranscript(path, offset);
+      });
+      const scope: Record<string, unknown> = {
+        lastInitConfig: { cliId: 'claude-code', adoptMode: false },
+        bridgeJsonlPath: oldPath, bridgeBaselineDone: true, bridgeWatcher: null, bridgeOffset: first.newOffset,
+        bridgeTranscriptGeneration: generation, bridgeSecondaryPaths: secondaryPaths, bridgeQueue: queue,
+        drainTranscript: read, splitTranscriptEventsByCutoff,
+        log: (message: string) => logs.push(message),
+        provisionalExitTimer: setTimeout(provisionalExit, 2000), provisionalExitBoundTurn: { turnId: 'trg_rotation' },
+        modelRequestClock, seedModelFallbackFromTranscript: () => {}, observeModelFallbackEvents: () => {},
+        bridgeMarkStalePidStateForAcceptedSid: () => {}, bridgeRememberSessionIdForPath: () => {},
+        recordBackgroundTranscriptRotation: () => {},
+        sessionIdFromJsonlPath: (path: string) => basename(path, '.jsonl'),
+        fsWatch: () => ({ close: () => {} }),
+      };
+      for (const name of [
+        'drainPathInto', 'retainSecondaryPathIfStillReferenced', 'bindModelRequestClockToTranscript',
+        'beginNewBridgeTranscriptGeneration', 'disarmProvisionalExitWatch',
+        'ingestClaudeSwitchLiveAndSettleUnreadTurn', 'settleUnreadClaudeTurnLookOnSwitch',
+      ]) {
+        scope[name] = loadWorkerFunction(name, scope);
+      }
+      if (switchFn === 'performRotationSwitch') {
+        loadWorkerFunction<(path: string, cutoffMs: number, reason: string) => void>(switchFn, scope)(newPath, 0, 'test');
+      } else {
+        loadWorkerFunction<(path: string, reason: string, cutoffMs: number) => void>(switchFn, scope)(newPath, 'test', 0);
+      }
+
+      expect(read.mock.calls).toEqual([[oldPath, first.newOffset], [newPath, 0]]);
+      expect(logs).toContainEqual(expect.stringContaining('injected old transcript read failure'));
+      expect(scope.bridgeJsonlPath).toBe(newPath);
+      expect(scope.bridgeTranscriptGeneration).toBe(generation + 1);
+      expect(modelRequestClock.boundClaudeSessionId).toBe(basename(newPath, '.jsonl'));
+      expect(secondaryPaths.get(oldPath)).toBe(first.newOffset);
+      expect(queue.peek().find(turn => turn.turnId === 'trg_rotation')?.assistantUuids).toEqual([]);
+      expect(queue.peek().filter(turn => turn.isLocal)).toEqual([expect.objectContaining({
+        turnId: 'local-headless-held-final', sourceJsonlPath: oldPath, assistantUuids: [final.uuid],
+      })]);
+      vi.advanceTimersByTime(2000);
+      expect(provisionalExit).not.toHaveBeenCalled();
+
+      const marker = { ...duration(Date.now()), parentUuid: final.uuid, sessionId: oldSessionId };
+      appendFileSync(oldPath, JSON.stringify(marker) + '\n');
+      const readOldTail = scope.drainPathInto as (path: string, offset: number) => { offset: number };
+      readOldTail(oldPath, first.newOffset);
+      const ready = queue.drainEmittable({ explicitTerminalOnly: true });
+      const released = ready.filter(turn => turn.turnId === 'local-headless-held-final');
+      expect(released).toHaveLength(1);
+      const [local] = released;
+      expect(local.closedByDurationMarker).toBe(true);
+      expect(trailingAssistantText(drainTranscript(local.sourceJsonlPath!, 0).events, local.assistantUuids)).toBe(answer);
+      expect(rawReads).toEqual([oldPath]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   /** The real switch and queue while a look for a run judged at 90s (begun at
    *  80s) is pending; NEW holds `records`, all replayed as live. */

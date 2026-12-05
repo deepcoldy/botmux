@@ -401,6 +401,8 @@ export type LocalHomeLinkMode = 'filesystem' | 'lexical' | 'disabled';
  * Missing facts are omitted independently and must never be estimated. */
 export interface CardUsageSnapshot {
   modelPin?: ReturnType<typeof import('../../core/model-pin.js').modelPinView>;
+  /** 旁路提取的话题内任务步骤与关联子话题 / 原生 Subagent 进度（受开关与 >=N 步门控控制）。 */
+  taskProgress?: import('../../services/session-task-progress.js').SessionTaskProgressSnapshot;
   context: {
     usedTokens: number;
     windowTokens?: number;
@@ -1548,6 +1550,15 @@ export function buildCardBodyElements(
   diagnostics?: CardRenderDiagnostic[],
 ): any[] {
   if (!input) return [];
+  // JSON is data, including its quotes and URL delimiters. Feishu's Markdown
+  // autolinker can absorb following JSON fields into a URL; plain text keeps
+  // the complete serialized package intact in both display and API readback.
+  if (/^\s*[\[{]/.test(input)) {
+    try {
+      JSON.parse(input);
+      return [{ tag: 'div', text: { tag: 'plain_text', content: input } }];
+    } catch { /* A JSON fragment inside prose continues through Markdown. */ }
+  }
   input = stripCodexCitationMarkers(input);
   // Recover model-escaped fences first so markdown-it can classify their
   // contents as code before local-link normalization inspects link tokens.

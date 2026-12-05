@@ -1,3 +1,4 @@
+import { executableLinks } from '../../utils/executable-links.js';
 /**
  * Linux file sandbox: bwrap DIRECT mode (fs-policy three-tier whitelist).
  *
@@ -1267,6 +1268,8 @@ export function prepareDirectSandbox(opts: {
   home: string;
   cliBin: string;
   cliArgs: string[];
+  /** Named second-stage entries; link topology only, no additional grants. */
+  extraExecEntries?: readonly string[];
   /** Host-backed, per-session scratch directory already admitted by policy. */
   tempDir?: string;
   /** Final per-bot PATH; the session identity wrapper must precede real tools. */
@@ -1402,6 +1405,9 @@ export function prepareDirectSandbox(opts: {
   }
   const usrmergePaths = new Set(symlinks.map(link => link.path));
   for (const link of relocated.symlinks) if (!usrmergePaths.has(link.path)) symlinks.push(link);
+  for (const link of executableLinks([...(opts.extraExecEntries ?? []), ...(opts.trustedBotmuxCommandPaths ?? [])])) {
+    if (!symlinks.some(existing => existing.path === link.path)) symlinks.push(link);
+  }
   const policy: FsPolicy = { ...opts.policy, rules: relocated.rules };
   if (opts.bytedcliBroker) {
     policy.rules = policy.rules.filter(rule => {
@@ -1566,15 +1572,33 @@ export function prepareDirectSandbox(opts: {
   for (const rawTarget of [...new Set(opts.trustedBotmuxCommandPaths ?? [])]) {
     if (typeof rawTarget !== 'string' || !isAbsolute(rawTarget)) continue;
     const target = resolve(rawTarget);
+    let resolvedTarget: string;
     try {
-      const resolvedTarget = realpathSync(target);
+      resolvedTarget = realpathSync(target);
       if (!statSync(resolvedTarget).isFile()) continue;
-      // Compare resolved paths: either side may be reached through a symlink.
-      if (selfExec !== undefined && resolvedTarget === selfExec) continue;
-      if (boundTargets.has(resolvedTarget)) continue;
-      boundTargets.add(resolvedTarget);
-      args.push('--ro-bind', shim, resolvedTarget);
-    } catch { /* missing/stale config target — PATH shim remains available */ }
+    } catch { continue; /* missing/stale config target — PATH shim remains available */ }
+    // Compare resolved paths: either side may be reached through a symlink.
+    if (selfExec !== undefined && resolvedTarget === selfExec) continue;
+    // A bind onto a symlink follows its target, so the canonical overlay above
+    // does NOT pin the lexical entry. If any link in that entry has a writable
+    // parent, the confined process can replace it and the next launch executes
+    // an untrusted file instead of this shim. `none` is writable here too:
+    // executableLinks materializes such links in the fresh tmpfs namespace.
+    // Keep this OUTSIDE the realpath catch: a failed guard/rollback must never
+    // be mistaken for a stale target and fall through to an untrusted launch.
+    const replaceableLink = executableLinks([target]).find(link => {
+      const access = accessForPath(opts.policy.rules, dirname(link.path)).access;
+      return access !== 'readOnly' && access !== 'deny';
+    });
+    if (replaceableLink) {
+      rollbackSandboxSetup(sessionRoot, createdMasks);
+      console.error(`[sandbox] trusted Botmux command ${target} contains replaceable symlink ${replaceableLink.path}; `
+        + 'use a non-symlink absolute path or keep every link parent read-only — aborting spawn');
+      return null;
+    }
+    if (boundTargets.has(resolvedTarget)) continue;
+    boundTargets.add(resolvedTarget);
+    args.push('--ro-bind', shim, resolvedTarget);
   }
 
   let sandboxMcpGatewaySocketPath: string | undefined;
@@ -1881,6 +1905,7 @@ export interface RelayRequest {
 const RELAY_FLAGS_NOVAL = new Set([
   '--mention-back',
   '--no-mention',
+  '--no-auto-mention',
   '--no-quote',
   '--voice',
   '--slash',
@@ -2044,7 +2069,7 @@ export function validateRelayRequest(
   // chat and refuses it unless it equals the validated target chat
   // (dispatch_chat_mismatch), then applies that chat's dispatch policy. At most
   // one root, so the request cannot mean different things on either side.
-  const dispatchValueFlags = new Set(['--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery', '--start-in']);
+  const dispatchValueFlags = new Set(['--shared-thread', '--repo', '--title', '--bot-app', '--chat-id', '--into', '--delegate', '--no-delegate', '--kind', '--task-id', '--task-url', '--session-mode', '--result-delivery', '--start-in']);
   let dispatchIntoSeen = false;
   let dispatchDirectorySeen = false;
   const sendRoutingSeen = new Set<string>();
@@ -2058,7 +2083,7 @@ export function validateRelayRequest(
       if (typeof v !== 'string' || !v || v.startsWith('--') || v.length > 512) {
         return { ok: false, error: `dispatch flag ${f} needs a bounded string value` };
       }
-      if (f === '--start-in') {
+      if (f === '--start-in' || f === '--repo') {
         if (dispatchDirectorySeen || !isAbsolute(v) || /[\x00-\x1f]/.test(v)) {
           return { ok: false, error: 'dispatch topic directory must be a single absolute path' };
         }
@@ -2142,7 +2167,8 @@ export function validateRelayRequest(
     }
     return { ok: false, error: `flag not allowed: ${f}` };
   }
-  if (dispatchDirectorySeen && (!dispatchIntoSeen || !flags.includes('--bot-app'))) {
+  if (flags.includes('--repo') && !flags.includes('--shared-thread')) return { ok: false, error: 'dispatch --repo requires --shared-thread' };
+  if (dispatchDirectorySeen && ((!dispatchIntoSeen && !flags.includes('--shared-thread')) || !flags.includes('--bot-app'))) {
     return { ok: false, error: 'dispatch topic directory requires --into and --bot-app' };
   }
   if (flags.includes('--plugin-card-action') && cardName === undefined) {

@@ -3,6 +3,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { join } from 'node:path';
 import { readOncallDeploymentEnv } from './oncall-deployment-config.js';
+import { resolveEffectiveOncallPolicy, type OncallGroupPolicy } from './oncall-group-policy.js';
 
 export interface OncallGroupBusinessTarget {
   tenantId: number;
@@ -109,11 +110,44 @@ export function loadOncallGroupTarget(dataDir: string, appId: string, env: NodeJ
   return normalizeOncallGroupTarget({ ...stored, ...connection(stored, env) });
 }
 
+export function resolveOncallGroupTarget(
+  dataDir: string,
+  appId: string,
+  policy: OncallGroupPolicy | undefined,
+  groupChatId?: string,
+  env: NodeJS.ProcessEnv = readOncallDeploymentEnv(),
+): OncallGroupTarget {
+  if (policy?.routes?.length) {
+    const resolved = resolveEffectiveOncallPolicy(policy, groupChatId);
+    if (!resolved?.routeTarget) throw new Error('Oncall 业务目标尚未配置，请联系机器人管理员');
+    const stored = readTargets(dataDir)[appId];
+    return normalizeOncallGroupTarget({ ...resolved.routeTarget, ...connection(stored, env) });
+  }
+  return loadOncallGroupTarget(dataDir, appId, env);
+}
+
 export function normalizeOncallGroupTarget(input: unknown): OncallGroupTarget {
-  const target = input as OncallGroupTarget;
-  businessTarget(target);
-  normalizeOncallConnection(target);
-  return target;
+  const business = businessTarget(input as StoredTarget);
+  const conn = normalizeOncallConnection(input as Partial<OncallGroupTarget>);
+  return { ...business, ...conn };
+}
+
+export function oncallGroupTargetFingerprint(target: OncallGroupTarget): string {
+  return JSON.stringify(normalizeOncallGroupTarget(target));
+}
+
+export function sameOncallGroupTarget(
+  left: OncallGroupTarget | string | undefined,
+  right: OncallGroupTarget | string | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return false;
+  try {
+    const a = oncallGroupTargetFingerprint(typeof left === 'string' ? JSON.parse(left) : left);
+    const b = oncallGroupTargetFingerprint(typeof right === 'string' ? JSON.parse(right) : right);
+    return a === b;
+  } catch {
+    return false;
+  }
 }
 
 
@@ -143,10 +177,11 @@ export function oncallUsername(email: string | undefined, target: OncallGroupTar
 
 export class OncallGroupApiError extends Error {
   constructor(readonly uncertain: boolean, readonly status?: number,
-    readonly reason: 'http' | 'timeout' | 'transport' | 'invalid_response' = 'http', cause?: unknown) {
-    super(status === 401 ? 'Oncall 服务账号凭据无效或已失效，请联系管理员更新 ONCALL_SERVICE_SECRET'
-      : status === 403 ? 'Oncall 服务账号缺少接口或租户权限，请联系管理员授权'
-        : uncertain ? '建群结果待确认，请联系管理员核对，勿重复创建' : '建群失败，请稍后重试或联系管理员', { cause });
+    readonly reason: 'http' | 'api' | 'timeout' | 'transport' | 'invalid_response' = 'http',
+    cause?: unknown, readonly apiCode?: number) {
+    super(status === 401 || apiCode === 401 ? 'Oncall 服务账号凭据无效或已失效，请联系管理员更新 ONCALL_SERVICE_SECRET'
+      : status === 403 || apiCode === 403 ? 'Oncall 服务账号缺少接口或租户权限，请联系管理员授权'
+        : uncertain ? '建群结果待确认，请联系管理员核对，勿重复创建' : '建群失败，请检查表单内容后重试或联系管理员', { cause });
   }
 }
 
@@ -169,6 +204,11 @@ export async function createOncallGroup(target: OncallGroupTarget, secret: strin
   if (!response.ok) throw new OncallGroupApiError(![400, 401, 403, 404, 422, 429].includes(response.status), response.status);
   let body: any;
   try { body = await response.json(); } catch (error) { throw new OncallGroupApiError(true, undefined, 'invalid_response', error); }
+  if (typeof body?.code === 'number' && Number.isFinite(body.code) && body.code !== 0) {
+    const ambiguous = Boolean(body?.data?.open_chat_id) || Boolean(body?.data?.oncall_flow_id)
+      || (body.code >= 500 && body.code < 600);
+    throw new OncallGroupApiError(ambiguous, undefined, ambiguous ? 'invalid_response' : 'api', undefined, body.code);
+  }
   if (body?.code !== 0 || !/^oc_[a-zA-Z0-9]+$/.test(body?.data?.open_chat_id ?? '')
     || !body?.data?.oncall_flow_id) throw new OncallGroupApiError(true, undefined, 'invalid_response');
   return { flowId: String(body.data.oncall_flow_id), openChatId: body.data.open_chat_id };

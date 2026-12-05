@@ -66,7 +66,7 @@ afterEach(async () => {
 });
 
 describe('Antigravity worker background task turn authority (default send mode)', () => {
-  it('keeps active turn authority across post-submit idle probe while a background run_command is running and releases it after completion', async () => {
+  it.each(['none', 'default'] as const)('keeps authority during background work and releases it after completion (prompt injection: %s)', async promptInjection => {
     const sessionId = `agy-bg-auth-${randomUUID()}`;
     const root = mkdtempSync(join(tmpdir(), 'botmux-agy-bg-auth-'));
     roots.add(root);
@@ -98,8 +98,14 @@ if (logIdx >= 0) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   fs.appendFileSync(logFile, 'I1124 03:14:51.000001 100 server.go:1] Streaming conversation ${nativeId}\\n');
 }
-const historyPath = ${JSON.stringify(historyPath)};
-const transcriptPath = ${JSON.stringify(transcriptPath)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const resolvedHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const historyPath = path.join(resolvedHome, 'history.jsonl');
+const transcriptDir = path.join(resolvedHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+fs.mkdirSync(transcriptDir, { recursive: true });
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const finishGate = ${JSON.stringify(finishGate)};
 const mixedFinishGate = ${JSON.stringify(mixedFinishGate)};
 const preemptedTimerFinishGate = ${JSON.stringify(preemptedTimerFinishGate)};
@@ -292,8 +298,7 @@ setInterval(() => {}, 1_000);
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
-    // Default replyDelivery=send with ordinary prompt injection. The terminal
-    // transcript supplies the answer if the model did not send it explicitly.
+    // 覆盖 zero-prompt 与默认 send 模式的原生 transcript 回退路径。
     child.send({
       type: 'init',
       sessionId,
@@ -304,6 +309,7 @@ setInterval(() => {}, 1_000);
       cliPathOverride: fakeCli,
       backendType: 'pty',
       sandbox: false,
+      promptInjection,
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -350,6 +356,12 @@ setInterval(() => {}, 1_000);
       .filter(m => m.type === 'screen_update' && m.status === 'idle');
     expect(idleUpdatesAfterTurnStarted, `Unexpected idle screen_updates after turn started:\n${JSON.stringify(postTurnMessages, null, 2)}\nLogs:\n${logTextWhileRunning}`).toEqual([]);
 
+    // 正文先送达，但仍在等待的任务不能被当作成功终态。
+    await waitFor(() => messages.some(m => m.type === 'absorbed_reply' && m.turnId === turnId), logs);
+    expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toMatchObject([
+      { answer: '等待 BOE 与 PPE 升级工单下发返回结果。', progress: true, backgroundProgress: true },
+    ]);
+    expect(messages.some(m => m.type === 'final_output' && m.turnId === turnId)).toBe(false);
     // Now complete the background task and emit the final planner response.
     writeFileSync(finishGate, 'done');
 
@@ -514,8 +526,14 @@ if (logIdx >= 0) {
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   fs.appendFileSync(logFile, 'I1126 18:40:28.000001 100 server.go:1] Streaming conversation ${nativeId}\\n');
 }
-const historyPath = ${JSON.stringify(historyPath)};
-const transcriptPath = ${JSON.stringify(transcriptPath)};
+const appDataIdx = args.indexOf('--app_data_dir');
+const resolvedHome = appDataIdx >= 0
+  ? path.join(${JSON.stringify(root)}, '.gemini', args[appDataIdx + 1])
+  : ${JSON.stringify(cliHome)};
+const historyPath = path.join(resolvedHome, 'history.jsonl');
+const transcriptDir = path.join(resolvedHome, 'brain', ${JSON.stringify(nativeId)}, '.system_generated', 'logs');
+fs.mkdirSync(transcriptDir, { recursive: true });
+const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
 const subagentDoneGate = ${JSON.stringify(subagentDoneGate)};
 process.stdin.setRawMode?.(true);
 const drawIdle = (body) => process.stdout.write(

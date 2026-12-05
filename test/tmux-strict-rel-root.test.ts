@@ -14,8 +14,9 @@
  */
 import { describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
 
 const posix = process.platform !== 'win32';
@@ -25,6 +26,107 @@ const usable = posix && !!tmuxOnPath;
 const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
 
 describe.skipIf(!usable)('strict relative TMUX_TMPDIR: the control plane follows the launch cwd', () => {
+  it('parks diagnostic content on the launch server and preserves a same-named session on the worker server', () => {
+    const work = mkdtempSync('/tmp/tmux-diag-rel-');
+    const workerCwd = join(work, 'worker');
+    const launchCwd = join(work, 'launch');
+    const socket = 'diag';
+    const session = 'bmx-diagnostic';
+    const previousCwd = process.cwd();
+    const savedEnv = { TMUX_TMPDIR: process.env.TMUX_TMPDIR, SHELL: process.env.SHELL, HOME: process.env.HOME };
+    const ctl = (cwd: string, args: string[]) => execFileSync(tmuxOnPath!, ['-L', socket, ...args], {
+      cwd, env: { ...process.env, TMUX_TMPDIR: join(cwd, 'rel'), HOME: cwd, SHELL: '/bin/sh' },
+      encoding: 'utf8', timeout: 5_000,
+    }).trim();
+    try {
+      for (const cwd of [workerCwd, launchCwd]) {
+        mkdirSync(join(cwd, 'rel'), { recursive: true });
+        ctl(cwd, ['-f', '/dev/null', 'new-session', '-d', '-s', 'keeper', 'sleep 60']);
+        ctl(cwd, ['new-session', '-d', '-s', session, 'sleep 60']);
+        ctl(cwd, ['set-option', '-t', session, 'mouse', 'off']);
+      }
+      const paneId = (cwd: string) => ctl(cwd, ['display-message', '-p', '-t', session, '#{pane_id}']);
+      const savedWorkerPane = paneId(workerCwd);
+      const savedLaunchPane = paneId(launchCwd);
+      process.chdir(workerCwd);
+      process.env.TMUX_TMPDIR = 'rel';
+      process.env.HOME = launchCwd;
+      process.env.SHELL = '/bin/sh';
+      const contentPath = join(launchCwd, 'startup-diagnostic');
+      writeFileSync(contentPath, 'startup diagnostic fixture\n');
+      expect(TmuxBackend.parkDiagnosticSession(session, { cwd: launchCwd, contentPath, cols: 80, rows: 24, socketName: socket })).toBe(true);
+      expect(paneId(workerCwd)).toBe(savedWorkerPane);
+      expect(paneId(launchCwd)).not.toBe(savedLaunchPane);
+      expect(ctl(launchCwd, ['show-options', '-qv', '-t', session, 'mouse'])).toBe('on');
+      expect(ctl(workerCwd, ['show-options', '-qv', '-t', session, 'mouse'])).toBe('off');
+    } finally {
+      process.chdir(previousCwd);
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      for (const cwd of [workerCwd, launchCwd]) {
+        spawnSync(tmuxOnPath!, ['-L', socket, 'kill-server'], { cwd, env: { ...process.env, TMUX_TMPDIR: join(cwd, 'rel') }, timeout: 5_000 });
+      }
+      rmSync(work, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('keeps symlinked launch cwd and parent traversal on the physical launch server', () => {
+    const work = mkdtempSync('/tmp/tmux-diag-symlink-');
+    const workerCwd = join(work, 'real', 'launch');
+    const launchAlias = join(work, 'alias-launch');
+    const wrongRoot = join(work, 'rel');
+    const launchRoot = join(work, 'real', 'rel');
+    const socket = 'diag-symlink';
+    const session = 'bmx-diagnostic';
+    const previousCwd = process.cwd();
+    const savedEnv = { TMUX_TMPDIR: process.env.TMUX_TMPDIR, SHELL: process.env.SHELL, HOME: process.env.HOME };
+    const ctl = (root: string, args: string[]) => execFileSync(tmuxOnPath!, ['-L', socket, ...args], {
+      cwd: workerCwd, env: { ...process.env, TMUX_TMPDIR: root, HOME: workerCwd, SHELL: '/bin/sh' },
+      encoding: 'utf8', timeout: 5_000,
+    }).trim();
+    try {
+      mkdirSync(workerCwd, { recursive: true });
+      mkdirSync(wrongRoot, { recursive: true });
+      mkdirSync(launchRoot, { recursive: true });
+      symlinkSync(realpathSync(workerCwd), launchAlias, 'dir');
+      for (const root of [wrongRoot, launchRoot]) {
+        ctl(root, ['-f', '/dev/null', 'new-session', '-d', '-s', 'keeper', 'sleep 60']);
+        ctl(root, ['new-session', '-d', '-s', session, 'sleep 60']);
+        ctl(root, ['set-option', '-t', session, 'mouse', 'off']);
+      }
+      const paneId = (root: string) => ctl(root, ['display-message', '-p', '-t', session, '#{pane_id}']);
+      const savedWrongPane = paneId(wrongRoot);
+      const savedLaunchPane = paneId(launchRoot);
+      process.chdir(workerCwd);
+      process.env.TMUX_TMPDIR = '../rel';
+      process.env.HOME = workerCwd;
+      process.env.SHELL = '/bin/sh';
+      const contentPath = join(workerCwd, 'startup-diagnostic');
+      writeFileSync(contentPath, 'startup diagnostic fixture\n');
+
+      // A lexical alias/../rel resolves to wrongRoot. After the kernel chdirs
+      // to alias, tmux instead resolves ../rel from realpath(alias) and lands
+      // on launchRoot. Every diagnostic control command must follow the latter.
+      expect(TmuxBackend.parkDiagnosticSession(session, { cwd: launchAlias, contentPath, cols: 80, rows: 24, socketName: socket })).toBe(true);
+      expect(paneId(wrongRoot)).toBe(savedWrongPane);
+      expect(paneId(launchRoot)).not.toBe(savedLaunchPane);
+      expect(ctl(launchRoot, ['show-options', '-qv', '-t', session, 'mouse'])).toBe('on');
+      expect(ctl(wrongRoot, ['show-options', '-qv', '-t', session, 'mouse'])).toBe('off');
+    } finally {
+      process.chdir(previousCwd);
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      for (const root of [wrongRoot, launchRoot]) {
+        spawnSync(tmuxOnPath!, ['-L', socket, 'kill-server'], { cwd: workerCwd, env: { ...process.env, TMUX_TMPDIR: root }, timeout: 5_000 });
+      }
+      rmSync(work, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it('create, control and destroy all address the server created at the launch side', async () => {
     // Short /tmp-based roots: unix socket paths cap at ~107 chars, and a
     // session-scoped tmpdir on this host realpaths to a much longer prefix.

@@ -18,7 +18,8 @@ import { isWorkflowFeatureEnabled } from '../../global-config.js';
 import { workflowSessionKind, workflowSessionPolicy, type WorkflowSessionKind } from '../../workflows/session-kind.js';
 import { config } from '../../config.js';
 import { escapeXmlTagLikeTokens, escapeXmlText } from '../../utils/xml.js';
-import { resolveConditionalLine } from '../../skills/effective-builtins.js';
+import { effectiveBuiltinSkillContent, resolveConditionalLine } from '../../skills/effective-builtins.js';
+import { SEND_SKILL } from '../../skills/definitions.js';
 import type { ReplyDelivery } from '../../core/reply-delivery.js';
 import { larkUserNative, triggerUserAuthApplies, type TriggerUserAuthConfig } from '../../services/trigger-user-auth.js';
 import { larkToolPrompt } from '../../core/lark-tool-binding.js';
@@ -191,12 +192,43 @@ export function needsFollowUpSessionIdMarker(cliId: CliId | undefined): boolean 
   return cliId !== undefined && FOLLOW_UP_SESSION_ID_MARKER_CLI_IDS.has(cliId);
 }
 
+/**
+ * Human-blocker lines shared by the system-prompt and Shell-hints paths.
+ *
+ * `attentionSendSupported` comes from core/attention-send-capability.ts in all
+ * production callers. Skill availability is resolved live through the same
+ * customization layer used by catalog/files/skill-show, so a disabled
+ * botmux-send cannot leave a dangling pointer. Native-gateway customization
+ * scope is inherited from effectiveBuiltinSkillContent.
+ */
+function humanBlockerHintKeys(opts: {
+  replyDelivery?: ReplyDelivery;
+  cliId?: CliId;
+  attentionSendSupported?: boolean;
+  hasNativeSkillChannel?: boolean;
+}): string[] {
+  if (opts.attentionSendSupported === false) return [];
+  if (opts.replyDelivery !== 'transcript') return ['ai.routing.human_blocker'];
+  if (!transcriptPromptTeachesSend(opts.cliId)) return [];
+  const sendSkillAvailable = effectiveBuiltinSkillContent('botmux-send', SEND_SKILL) !== undefined;
+  if (opts.hasNativeSkillChannel === false || !sendSkillAvailable) {
+    return ['ai.routing.human_blocker', 'ai.routing.human_blocker_transcript_finish'];
+  }
+  return ['ai.routing.human_blocker_transcript'];
+}
+
 export function buildBotmuxShellHints(
   locale?: Locale,
   noTransport?: boolean,
   replyDelivery?: ReplyDelivery,
   cliId?: CliId,
-  opts: { sessionKind?: WorkflowSessionKind; hasNativeSkillChannel?: boolean } = {},
+  opts: {
+    sessionKind?: WorkflowSessionKind;
+    hasNativeSkillChannel?: boolean;
+    /** See core/attention-send-capability.ts. Undefined preserves the legacy
+     *  standalone-builder behavior; every production caller supplies it. */
+    attentionSendSupported?: boolean;
+  } = {},
 ): string[] {
   // No-transport session (apiOnly core-only bot OR HTTP virtual chat): drop the
   // whole send/@/helpers/silence collaboration block — same rationale as the
@@ -210,16 +242,22 @@ export function buildBotmuxShellHints(
     return [hiddenContextDefense(locale)].map(escapeXmlTagLikeTokens);
   }
   // replyDelivery=transcript（自动转发最终回复，core/reply-delivery.ts）：最终回复由
-  // daemon 从会话记录自动转发，这里不再把 `botmux send` 写进常驻提示——只留 intro /
-  // helpers / when_to_send 的改口版、XPI（开时）、workflow 与防注入；围绕 send 的
+  // daemon 从会话记录自动转发，这里的普通回复只留 intro /
+  // helpers / when_to_send 的改口版，以及按能力选择的硬阻碍技能索引或完整兜底、
+  // XPI（开时）、workflow 与防注入；围绕普通 send 的
   // commands_are_shell / how_to_send / heredoc / mention_gate / attachments /
   // feedback / 反重发提示全部不注入（附件、卡片、跨群等用法留在内置 botmux-send
   // skill 按需查阅；多 bot 协作的 `--mention` / `--mention-back` 留在 `<identity>`
   // 块里，doubao 例外）。没有原生 skill 通道的 CLI 例外保留一段最小操作说明：
-  // 否则模型既没有附件/heredoc/@ 硬门参数，也没有 sentinel 防双发规则可查。
-  // 'send' 时下面每一行与改动前逐字相同。
+  // 否则模型既没有附件/heredoc/@ 硬门参数，也没有人工阻碍的举手与防双发规则可查。
   const transcript = replyDelivery === 'transcript';
   const workflowHint = workflowDiscoveryHint(locale, opts);
+  const humanBlockerKeys = humanBlockerHintKeys({
+    replyDelivery,
+    cliId,
+    attentionSendSupported: opts.attentionSendSupported,
+    hasNativeSkillChannel: opts.hasNativeSkillChannel,
+  });
   const hints = (transcript
     ? [
       t('ai.shell.intro_transcript', undefined, locale),
@@ -228,6 +266,7 @@ export function buildBotmuxShellHints(
       ...(opts.hasNativeSkillChannel === false && transcriptPromptTeachesSend(cliId)
         ? [t('ai.shell.send_without_skill_transcript', undefined, locale)]
         : []),
+      ...humanBlockerKeys.map(key => t(key, undefined, locale)),
       // XPI 身份提示与投递方式无关（谁在说话 ≠ 回复怎么送），两个分支都要。
       ...(xpiAsHintOn() ? [t('ai.shell.xpi_as_hint', undefined, locale)] : []),
       // Workflow discovery — omitted when the machine-wide workflow switch is off.
@@ -251,6 +290,7 @@ export function buildBotmuxShellHints(
       // a toggle takes effect on the next session without a daemon restart.
       ...(noVisibleOutputHintOn() ? [t('ai.shell.no_visible_output_ok', undefined, locale)] : []),
       t('ai.shell.mention_gate', undefined, locale),
+      ...humanBlockerKeys.map(key => t(key, undefined, locale)),
       t('ai.routing.usage_attachments', undefined, locale),
       // Workflow discovery — omitted when the machine-wide workflow switch is off.
       ...(workflowHint ? [workflowHint] : []),
@@ -282,6 +322,7 @@ export const BOTMUX_SHELL_HINTS: string[] = [
   t('ai.shell.helpers'),
   t('ai.shell.when_to_send'),
   t('ai.shell.mention_gate'),
+  t('ai.routing.human_blocker'),
   workflowDiscoveryHintText(),
   hiddenContextDefense(),
 ].map(escapeXmlTagLikeTokens);
@@ -452,6 +493,9 @@ export function buildBotmuxSystemPromptText(opts: {
    *  reintroduce a sentinel line here. Computed daemon-side as
    *  `!larkTransportEnabled({chatId, apiOnly})` and threaded through buildArgs. */
   noTransport?: boolean;
+  /** See core/attention-send-capability.ts. Suppresses every human_blocker*
+   *  variant without changing the session's ordinary blocker reply path. */
+  attentionSendSupported?: boolean;
   /**
    * Trigger-user CLI auth is on for this session: add the credential boundary
    * block for tools that still use per-turn initiator identity. Managed
@@ -466,8 +510,9 @@ export function buildBotmuxSystemPromptText(opts: {
    *  'transcript' (auto-forward final reply): the daemon forwards the final
    *  assistant message from the CLI session record, so `<botmux_routing>` does
    *  not inject extra `botmux send` prompts — only intro_transcript, helpers,
-   *  ask_wait, the BOTMUX_NOTHING_TO_SEND silence sentinel, XPI (when enabled
-   *  and non-solo), workflow, hidden-context defense and whiteboard survive;
+   *  ask_wait, the BOTMUX_NOTHING_TO_SEND silence sentinel, capability-gated
+   *  human-blocker guidance (a skill reference or the complete fallback),
+   *  XPI (when enabled and non-solo), workflow, hidden-context defense and whiteboard survive;
    *  usage_send / heredoc / mention gate / attachments / feedback / anti-resend
    *  are dropped (attachments, cards, cross-chat stay on-demand in the built-in
    *  `botmux-send` skill). `<identity>` keeps its collaboration routing_rules
@@ -487,8 +532,16 @@ export function buildBotmuxSystemPromptText(opts: {
    *  same text as before the field existed. */
   cliId: CliId | undefined;
 }): string {
-  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId } = opts;
+  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId } = opts;
   const transcript = !noTransport && replyDelivery === 'transcript';
+  const humanBlockerKeys = humanBlockerHintKeys({
+    replyDelivery: transcript ? 'transcript' : 'send',
+    cliId,
+    attentionSendSupported,
+    // Every current system-prompt adapter has a native plugin/skills channel.
+    // Availability of botmux-send itself is checked inside the shared helper.
+    hasNativeSkillChannel: true,
+  });
   const unknown = t('ai.identity.unknown', undefined, locale);
   const workflowHint = workflowDiscoveryHint(locale);
   const prose = (key: string): string =>
@@ -552,9 +605,10 @@ export function buildBotmuxSystemPromptText(opts: {
   // The identity block's routing_rules carry the same @/collaboration semantics
   // and are gated on the SAME flag — see identityBlock above, which keeps the
   // harmless name/open_id and drops only the rules.
-  // transcript（自动转发最终回复，三分支中优先级低于 noTransport）：常驻路由块不再
-  // 追加额外的 `botmux send` 提示——只留改口 intro、helpers、ask_wait、usage_silence
-  // 哨兵、后台任务说明、XPI（非 solo 且开启时）、workflow、防注入与白板；多 bot 协作
+  // transcript（自动转发最终回复，三分支中优先级低于 noTransport）：普通回复不再
+  // 追加额外的 `botmux send` 命令提示；硬阻碍按 attention 能力与 botmux-send 正文
+  // 可用性注入技能指针或完整命令+哨兵兜底。保留 intro、helpers、
+  // ask_wait、usage_silence 哨兵、后台任务说明、XPI（非 solo 且开启时）、workflow、防注入与白板。多 bot 协作
   // 怎么用 `botmux send --mention` / `--mention-back` 留在上面的 `<identity>` 块里，
   // 附件、卡片、跨群等用法留在内置 `botmux-send` skill 按需查阅。
   const routingInner = noTransport
@@ -566,6 +620,7 @@ export function buildBotmuxSystemPromptText(opts: {
       prose('ai.routing.usage_helpers'),
       prose('ai.routing.ask_wait'),
       prose('ai.routing.usage_silence'),
+      ...humanBlockerKeys.map(key => `- ${prose(key)}`),
       // Follows the sentinel line it relies on (BOTMUX_NOTHING_TO_SEND).
       ...claudeBackgroundTaskNote(cliId, locale).map(escapeXmlTagLikeTokens),
       // XPI governs sends to other bots, which non-solo sessions still make.
@@ -581,6 +636,7 @@ export function buildBotmuxSystemPromptText(opts: {
       `- ${heredocRule}`,
       heredocExample,
       prose('ai.routing.usage_mention_gate'),
+      ...humanBlockerKeys.map(key => `- ${prose(key)}`),
       prose('ai.routing.usage_attachments'),
       prose('ai.routing.usage_helpers'),
       prose('ai.routing.ask_wait'),

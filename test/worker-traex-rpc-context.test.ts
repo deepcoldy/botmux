@@ -1,12 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as context from '../src/core/traex-native-context.js';
 import { CodexRpcDeliveryError, CodexRpcEngine } from '../src/codex-rpc-engine.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
+import { seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
+import { botHomePath } from '../src/adapters/cli/read-isolation.js';
 import { pendingInputMayFlush } from '../src/utils/pending-input-queue.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -499,6 +501,7 @@ function engageHarness(opts: {
   base.prepareFreshTraexFirstTurn = loadWorkerFunction('prepareFreshTraexFirstTurn', scope);
   base.publishTraexNativeContextReceipt = loadWorkerFunction('publishTraexNativeContextReceipt', scope);
   base.invalidateTraexNativeContextReceipt = loadWorkerFunction('invalidateTraexNativeContextReceipt', scope);
+  base.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
   const engage = loadWorkerFunction<(cfg: any) => Promise<string>>('engageCodexRpc', scope);
   const cfg: any = {
     type: 'init', cliId: 'traex', sessionId: 'sid', larkAppId: 'app', chatId: 'oc', rootMessageId: 'om_root',
@@ -517,6 +520,65 @@ function engageHarness(opts: {
     },
   };
 }
+
+describe('actual worker Codex RPC isolated home', () => {
+  it('prepares the isolated config and gateway before plugin generation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-rpc-prepare-'));
+    try {
+      const home = join(root, 'bots', 'cli_fixture', 'codex');
+      const host = join(root, 'host');
+      mkdirSync(join(host, '.codex'), { recursive: true });
+      writeFileSync(join(host, '.codex', 'config.toml'), 'model = "fixture-model"\n');
+      const env: NodeJS.ProcessEnv = { SESSION_DATA_DIR: join(root, 'data') };
+      const cfg = { cliId: 'codex', codexAuthSync: 'isolated', larkAppId: 'cli_fixture', sessionId: 'fixture' };
+      const scope: Record<string, any> = {
+        process: { env }, dirname, join, botHomePath, realpathSync,
+        seedIsolatedCodexHome: (opts: Parameters<typeof seedIsolatedCodexHome>[0]) =>
+          seedIsolatedCodexHome({ ...opts, hostHome: host }),
+        log: vi.fn(),
+        withFileLockSync: (_path: string, fn: () => unknown) => fn(),
+        ensureGatewayEntry: vi.fn(() => ({})),
+        refreshCliPluginGeneration: vi.fn(() => {
+          expect(env.CODEX_HOME).toBe(realpathSync(home));
+          expect(readFileSync(join(home, 'config.toml'), 'utf8')).toBe('model = "fixture-model"\n');
+          expect(scope.ensureGatewayEntry).toHaveBeenCalledWith({
+            id: 'codex', mcpGateway: { format: 'codex-toml', configPath: join(realpathSync(home), 'config.toml') },
+          });
+        }),
+        config: { session: { dataDir: env.SESSION_DATA_DIR } },
+        readSessionMcpRuntimeManifest: () => null,
+        stopSessionMcpGatewayHost: vi.fn(), clearMcpGatewayLaunchRecord: vi.fn(),
+      };
+      scope.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
+      const prepare = loadWorkerFunction('prepareCliPluginGenerationAndGateway', scope);
+      await prepare(cfg, { id: 'codex', mcpGateway: { format: 'codex-toml', configPath: join(host, '.codex', 'config.toml') } }, false, true);
+      expect(scope.refreshCliPluginGeneration).toHaveBeenCalledOnce();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])('uses the isolated Codex home for app-server and worker (resume: %s)', async resume => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-rpc-home-'));
+    try {
+      const home = join(root, 'bots', 'cli_fixture', 'codex');
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, 'config.toml'), 'model = "fixture-model"\n');
+      const h = engageHarness({ resume });
+      Object.assign(h.cfg, { cliId: 'codex', larkAppId: 'cli_fixture', codexAuthSync: 'isolated' });
+      const env = { SESSION_DATA_DIR: join(root, 'data'), CODEX_HOME: join(root, 'host-codex') };
+      h.base.process = { env, pid: process.pid };
+      h.base.buildSessionChildEnv = (baseEnv: NodeJS.ProcessEnv) => ({ ...baseEnv });
+      Object.assign(h.base, { dirname, botHomePath, realpathSync, seedIsolatedCodexHome });
+      expect(await h.engage()).toBe(resume ? 'resumed' : 'accepted');
+      expect(h.engines[0].opts.env.CODEX_HOME).toBe(realpathSync(home));
+      expect(env.CODEX_HOME).toBe(realpathSync(home));
+      expect(readFileSync(join(home, 'config.toml'), 'utf8')).toBe('model = "fixture-model"\n');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('actual worker TraeX RPC engagement', () => {
   const acceptedOld = context.settleTraexNativeContextReceipt(

@@ -3,10 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { t } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
 import type { InboxClaim } from '../src/services/durable-coordination.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
 import { createDurableSessionControlDispatch } from '../src/services/durable-session-control-dispatch.js';
 import {
@@ -30,6 +32,7 @@ import {
 } from '../src/services/durable-session-primary.js';
 import { durableSessionShadowProjection } from '../src/services/durable-session-shadow.js';
 import { parseDurableLarkOutboxRecord } from '../src/services/durable-lark-outbox.js';
+import { startDurableOutboxPump } from '../src/services/durable-outbox-pump.js';
 
 const tempDirs: string[] = [];
 
@@ -117,14 +120,17 @@ function displayControl(target: 'hidden' | 'screenshot' = 'screenshot') {
   return { data, claim, control: parseDurableLarkSessionControlClaim(claim) };
 }
 
-function directControl(source: 'lark-command' | 'trusted-host', action: 'close' | 'resume' = 'close') {
+function directControl(
+  source: 'lark-command' | 'trusted-host', action: 'close' | 'resume' = 'close', rootId = 'om_root',
+  operationId?: string,
+) {
   const event = durableDirectSessionControlEvent({
     source,
     larkAppId: 'cli_test',
-    operationId: `${source}.session-control:cli_test:session-1:1:${action}`,
+    operationId: operationId ?? `${source}.session-control:cli_test:session-1:1:${action}`,
     action,
     sessionId: 'session-1',
-    rootId: 'om_root',
+    rootId,
     ...(source === 'lark-command' ? { operatorOpenId: 'ou_operator' } : {}),
     cardMessageId: 'om_card',
     now: 2,
@@ -298,6 +304,206 @@ describe('durable Lark session control runtime', () => {
       signal: new AbortController().signal,
     })).rejects.toThrow(/could not be taken over/);
     await facade.stop();
+  });
+
+  it.each([
+    { kind: 'public topic', confirm: true },
+    { kind: 'legacy public topic', confirm: true },
+    { kind: 'already closed topic', confirm: true },
+    { kind: 'missing old card', confirm: true },
+    { kind: 'ambiguous old card', confirm: true },
+    { kind: 'deferred routing anchor', confirm: false },
+    { kind: 'interrupted after notice enqueue', confirm: true },
+    { kind: 'legacy card-only interruption', confirm: true },
+    { kind: 'private card', confirm: false },
+    { kind: 'continuous chat', confirm: false },
+    { kind: 'direct message', confirm: false },
+    { kind: 'card button', confirm: false },
+    { kind: 'manual close after ambiguous card button', confirm: true },
+    { kind: 'close refusal migration before actual close', confirm: true },
+    { kind: 'trusted host', confirm: false },
+    { kind: 'residual', confirm: false },
+  ])('routes a durable close from a $kind', async ({ kind, confirm }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-command-close-feedback-'));
+    tempDirs.push(dir);
+    const openStore = () => new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    let store = openStore();
+    let facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    let persisted = session({
+      status: kind === 'already closed topic' ? 'closed' : 'active',
+      chatType: kind === 'direct message' ? 'p2p' : kind === 'legacy public topic' ? undefined : 'group',
+      scope: kind === 'continuous chat' ? 'chat' : 'thread',
+      streamCardId: kind === 'missing old card' ? undefined : 'om_card',
+      ...(kind === 'deferred routing anchor' ? {
+        deferredScheduleRun: { taskId: 'task', turnId: 'turn', routingAnchor: 'om_deferred', createdAt: '2026-10-09T00:00:00Z' },
+      } : {}),
+    });
+    let live: DaemonSession | undefined = persisted.status === 'closed' ? undefined : {
+      session: persisted, larkAppId: 'cli_test', chatId: persisted.chatId, streamCardId: persisted.streamCardId,
+    } as DaemonSession;
+    await admitDurableLarkSession({ facade, message: message(), session: persisted });
+    let refuseFirstClose = kind === 'close refusal migration before actual close';
+    const closeSession = vi.fn(async () => {
+      if (refuseFirstClose) {
+        refuseFirstClose = false;
+        return { ok: false, error: 'busy' };
+      }
+      persisted = { ...persisted, status: 'closed' };
+      live = undefined;
+      return kind === 'residual' ? { ok: true, outcome: 'closed_with_residual' as const, residual: { reason: 'remaining' } }
+        : { ok: true, outcome: 'closed' as const };
+    });
+    const createRuntime = () => createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: kind === 'private card', store, facade: () => facade,
+      listActiveSessions: () => live ? [live] : [], findActiveSession: () => live,
+      listPersistedSessions: () => [persisted], getPersistedSession: () => persisted,
+      materializeClosedSession: value => value, canOperate: () => true, closeSession,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => 'closed card', buildActiveCard: () => 'active card',
+      closeResidualText: () => 'residual warning', closeRefusedText: () => 'refused', resumeRefusedText: () => 'refused',
+      now: () => 10,
+    });
+    let input = kind === 'card button' || kind === 'manual close after ambiguous card button' ? control()
+      : directControl(kind === 'trusted host' ? 'trusted-host' : 'lark-command', 'close',
+        persisted.deferredScheduleRun?.routingAnchor ?? (persisted.scope === 'chat' ? persisted.chatId : persisted.rootMessageId));
+    const createDispatch = () => createDurableSessionControlDispatch({
+      store, sessionOwnerId: facade.ownerId, resolve: createRuntime().resolve,
+    });
+    let dispatch = createDispatch();
+    let digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    try {
+      const deliver = () => dispatch(input.control, { claim: input.claim, signal: new AbortController().signal });
+      const runPumpWithAmbiguousPatch = async () => {
+        const attempted: string[] = [];
+        const patchId = 'control_update_' + digest;
+        const pump = startDurableOutboxPump({
+          store, workerId: 'ambiguous-old-card', concurrency: 1, intervalMs: 60_000,
+          deliver: async record => {
+            attempted.push(record.messageId);
+            return record.messageId === patchId
+              ? { kind: 'ambiguous' as const, error: 'old-card PATCH timed out' }
+              : { kind: 'delivered' as const, receipt: { providerMessageId: record.messageId } };
+          },
+        });
+        try {
+          await pump.ready;
+        } finally {
+          await pump.stop();
+        }
+        return attempted;
+      };
+      if (kind === 'interrupted after notice enqueue' || kind === 'legacy card-only interruption') {
+        const legacyCardOnly = kind === 'legacy card-only interruption';
+        const enqueue = store.enqueueOutbox.bind(store);
+        const interrupted = vi.spyOn(store, 'enqueueOutbox').mockImplementation(async input => {
+          if (legacyCardOnly && input.message.messageId === 'control_notice_' + digest) {
+            return { kind: 'inserted' as const };
+          }
+          if (input.message.messageId === 'control_update_' + digest) {
+            if (legacyCardOnly) await enqueue(input);
+            throw new Error('control interrupted');
+          }
+          return enqueue(input);
+        });
+        await expect(deliver()).rejects.toThrow('control interrupted');
+        if (legacyCardOnly) {
+          expect(await store.readOutbox('control_notice_' + digest)).toBeUndefined();
+          expect(await store.readOutbox('control_update_' + digest)).toBeDefined();
+        } else {
+          expect(await store.readOutbox('control_notice_' + digest)).toBeDefined();
+          expect(await store.readOutbox('control_update_' + digest)).toBeUndefined();
+        }
+        interrupted.mockRestore();
+        await facade.stop();
+        await store.close();
+        store = openStore();
+        facade = createDurableSessionFacade({ store, ownerId: 'replacement-owner' });
+        dispatch = createDispatch();
+      }
+      if (kind === 'manual close after ambiguous card button') {
+        const buttonDigest = digest;
+        await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+        await runPumpWithAmbiguousPatch();
+        expect((await store.readOutbox('control_update_' + buttonDigest))?.state).toBe('ambiguous');
+        expect(await store.readOutbox('control_notice_' + buttonDigest)).toBeUndefined();
+        input = directControl('lark-command');
+        digest = createHash('sha256').update(input.control.operationId).digest('hex');
+      }
+      if (kind === 'close refusal migration before actual close') {
+        const refusedDigest = digest;
+        await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+        const pump = startDurableOutboxPump({
+          store, workerId: 'refused-close', concurrency: 1, intervalMs: 60_000,
+          deliver: async record => record.messageId === 'control_notice_' + refusedDigest
+            ? { kind: 'ambiguous' as const, error: 'refusal notice outcome unknown' }
+            : { kind: 'delivered' as const, receipt: { providerMessageId: record.messageId } },
+        });
+        try {
+          await pump.ready;
+        } finally {
+          await pump.stop();
+        }
+        expect((await store.readOutbox('control_update_' + refusedDigest))?.state).toBe('delivered');
+        expect((await store.readOutbox('control_notice_' + refusedDigest))?.state).toBe('ambiguous');
+        await facade.stop();
+        await store.close();
+        const legacy = openDatabaseSyncOrThrow(join(dir, 'coordination.db'));
+        legacy.exec('ALTER TABLE durable_outbox DROP COLUMN fifo_lane;');
+        legacy.prepare('UPDATE durable_coordination_meta SET schema_version = 4 WHERE singleton = 1').run();
+        legacy.close();
+        store = openStore();
+        facade = createDurableSessionFacade({ store, ownerId: 'replacement-owner' });
+        dispatch = createDispatch();
+        input = directControl(
+          'lark-command', 'close', 'om_root', 'lark-command.session-control:cli_test:session-1:2:close',
+        );
+        digest = createHash('sha256').update(input.control.operationId).digest('hex');
+      }
+      await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+      await expect(deliver()).resolves.toEqual({ kind: 'settled' });
+      expect(closeSession).toHaveBeenCalledTimes(
+        kind === 'already closed topic' ? 0 : kind === 'close refusal migration before actual close' ? 2 : 1,
+      );
+      if (kind === 'ambiguous old card' || kind === 'legacy card-only interruption'
+          || kind === 'manual close after ambiguous card button'
+          || kind === 'close refusal migration before actual close') {
+        const attempted = await runPumpWithAmbiguousPatch();
+        expect(attempted).toContain('control_notice_' + digest);
+      }
+      const notice = await store.readOutbox('control_notice_' + digest);
+      if (confirm || kind === 'residual') {
+        expect(notice).toBeDefined();
+        expect(parseDurableLarkOutboxRecord(notice!)).toMatchObject({
+          msgType: 'text', target: { kind: 'reply', messageId: 'om_root', replyInThread: true },
+          content: kind === 'residual' ? 'residual warning' : t('card.status.session_closed', undefined, 'zh'),
+        });
+      } else {
+        expect(notice).toBeUndefined();
+      }
+      const patch = await store.readOutbox('control_update_' + digest);
+      if (kind === 'ambiguous old card' || kind === 'legacy card-only interruption'
+          || kind === 'manual close after ambiguous card button'
+          || kind === 'close refusal migration before actual close') {
+        expect(notice?.state).toBe('delivered');
+      }
+      if (kind === 'ambiguous old card' || kind === 'legacy card-only interruption') {
+        expect(patch?.state).toBe('ambiguous');
+      }
+      if (kind === 'manual close after ambiguous card button'
+          || kind === 'close refusal migration before actual close') {
+        expect(patch?.state).toBe('pending');
+      }
+      if (kind === 'missing old card' || kind === 'private card' || kind === 'residual') {
+        expect(patch).toBeUndefined();
+      } else {
+        expect(parseDurableLarkOutboxRecord(patch!)).toMatchObject({
+          target: { kind: 'update', messageId: 'om_card' }, content: 'closed card',
+        });
+      }
+    } finally {
+      await facade.stop();
+      await store.close();
+    }
   });
 
   it('closes one owned Session, commits canonical state, and enqueues an idempotent card update', async () => {

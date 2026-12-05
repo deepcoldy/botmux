@@ -7,8 +7,9 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
-import { buildMarkdownCard, buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
+import { parseBotSteerDirective } from '../src/core/bot-steer-directive.js';
+import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
 
@@ -1019,6 +1020,221 @@ describe('Interactive card parsing: botmux footer is stripped from prompt', () =
   });
 });
 
+describe('Interactive card routing: footer-only bot mentions', () => {
+  const receiverMention = { key: '@_user_1', name: 'Receiver', id: { open_id: 'ou_receiver_scoped' } };
+  const footerOnlyFormatA = {
+    elements: [
+      [{ tag: 'text', text: 'Task complete' }],
+      [
+        { tag: 'text', text: `botmux ·${REPLY_CARD_FOOTER_MARKER} Sent to: ` },
+        { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+      ],
+    ],
+  };
+  const footerOnlyFormatB = {
+    schema: '2.0',
+    body: { elements: [
+      { tag: 'markdown', content: 'Task complete' },
+      { tag: 'hr' },
+      buildReplyCardFooter({ brand: 'botmux', recipientOpenIds: ['ou_sender_scoped'], locale: 'en' })!.element,
+    ] },
+  };
+  const message = (card: unknown) => ({
+    message_type: 'interactive', content: JSON.stringify(card), mentions: [receiverMention],
+  });
+
+  it.each([
+    ['Format A simplified API', footerOnlyFormatA],
+    ['Format B schema 2.0', footerOnlyFormatB],
+  ])('recognizes a signed footer-only mention without comparing cross-app open_ids (%s)', (_name, card) => {
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
+  });
+
+  it.each([
+    ['Format A simplified API', {
+      ...footerOnlyFormatA,
+      elements: [[
+        { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Receiver' },
+        { tag: 'text', text: ' please review' },
+      ], ...footerOnlyFormatA.elements],
+    }],
+    ['Format B schema 2.0', {
+      ...footerOnlyFormatB,
+      body: { elements: [
+        { tag: 'markdown', content: '<at id="ou_sender_scoped"></at> please review' },
+        ...footerOnlyFormatB.body.elements.slice(1),
+      ] },
+    }],
+  ])('fails open when the body also has an explicit mention (%s)', (_name, card) => {
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(false);
+  });
+
+  it('recognizes a body placeholder only when it corresponds to an event mention', () => {
+    const withBodyPlaceholder = {
+      ...footerOnlyFormatB,
+      body: { elements: [
+        { tag: 'markdown', content: '@_user_1 please review' },
+        ...footerOnlyFormatB.body.elements.slice(1),
+      ] },
+    };
+    expect(isFooterOnlyBotCardMention(message(withBodyPlaceholder))).toBe(false);
+    expect(isFooterOnlyBotCardMention({
+      ...message(withBodyPlaceholder),
+      content: JSON.stringify({ ...withBodyPlaceholder, body: { elements: [
+        { tag: 'markdown', content: '@_user_9 is not a delivered mention' },
+        ...footerOnlyFormatB.body.elements.slice(1),
+      ] } }),
+    })).toBe(true);
+  });
+
+  it('keeps legacy footer-shaped mentions in the middle of a card fail-open', () => {
+    const legacyLine = "<font color='grey'>[botmux](https://github.com/deepcoldy/botmux) · Sent to: <at id=ou_sender_scoped></at></font>";
+    const formatA = {
+      elements: [
+        [
+          { tag: 'a', text: 'botmux', href: 'https://github.com/deepcoldy/botmux' },
+          { tag: 'text', text: ' · Sent to: ' },
+          { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+        ],
+        [{ tag: 'text', text: 'Real content follows' }],
+      ],
+    };
+    const formatB = {
+      body: { elements: [
+        { tag: 'markdown', content: legacyLine },
+        { tag: 'markdown', content: 'Real content follows' },
+      ] },
+    };
+    expect(isFooterOnlyBotCardMention(message(formatA))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message(formatB))).toBe(false);
+  });
+
+  it('fails open for unsigned, malformed, and non-interactive content', () => {
+    const unsigned = {
+      body: { elements: [{ tag: 'markdown', content: '<at id="ou_sender_scoped"></at> ordinary card' }] },
+    };
+    expect(isFooterOnlyBotCardMention(message(unsigned))).toBe(false);
+    expect(isFooterOnlyBotCardMention({ ...message({}), content: '{broken' })).toBe(false);
+    expect(isFooterOnlyBotCardMention({ ...message(footerOnlyFormatB), message_type: 'text' })).toBe(false);
+  });
+
+  it('treats a body <at user_id=...> tag as an explicit mention (review R1 #4)', () => {
+    const card = {
+      schema: '2.0',
+      body: { elements: [
+        { tag: 'markdown', content: '<at user_id="ou_receiver_scoped"></at> 请接手' },
+        { tag: 'hr' },
+        buildReplyCardFooter({ brand: 'botmux', recipientOpenIds: ['ou_sender_scoped'], locale: 'en' })!.element,
+      ] },
+    };
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(false);
+    // The same user_id lexical form inside the signed footer is still footer-only.
+    const footerUserid = {
+      schema: '2.0',
+      body: { elements: [
+        { tag: 'markdown', content: 'Task complete' },
+        { tag: 'markdown', element_id: 'botmux_reply_footer', text_size: 'notation',
+          content: "<font color='grey'>botmux ·⁣⁣⁣⁣ Sent to: <at user_id=\"ou_sender_scoped\"></at></font>" },
+      ] },
+    };
+    expect(isFooterOnlyBotCardMention(message(footerUserid))).toBe(true);
+  });
+
+  it('matches arbitrary delivered mention keys verbatim in the body (review R1 #4)', () => {
+    const customKeyMessage = (bodyContent: string, key: string) => ({
+      message_type: 'interactive',
+      content: JSON.stringify({
+        schema: '2.0',
+        body: { elements: [
+          { tag: 'markdown', content: bodyContent },
+          { tag: 'hr' },
+          buildReplyCardFooter({ brand: 'botmux', recipientOpenIds: ['ou_sender_scoped'], locale: 'en' })!.element,
+        ] },
+      }),
+      mentions: [{ key, name: 'Reviewer', id: { open_id: 'ou_receiver_scoped' } }],
+    });
+    // Custom structured keys may contain regex punctuation and must match literally.
+    expect(isFooterOnlyBotCardMention(customKeyMessage('@reviewer.+ please review', '@reviewer.+'))).toBe(false);
+    // Numeric key token boundaries stay exact: @_user_1 must not match inside @_user_10.
+    const prefixKey = customKeyMessage('@_user_10 done', '@_user_1');
+    expect(isFooterOnlyBotCardMention(prefixKey)).toBe(true);
+  });
+
+  it('recognizes the recipient-only signed footer when the marker trails the @ (brand empty, review R2 #4)', () => {
+    // brandLabel='' yields a recipient-only footer: `Sent to: <at …>` followed
+    // by the invisible marker (marker AFTER the recipient mention).
+    const emptyBrandCard = buildCanonicalFinalReplyCard({
+      markdown: '任务已完成', recipientOpenId: 'ou_footer_bot', brand: '', locale: 'zh',
+    });
+    const parsed = JSON.parse(emptyBrandCard);
+    const footer = parsed.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    expect(footer?.content).toContain(`<at id=ou_footer_bot></at>`);
+    expect(footer?.content.indexOf(REPLY_CARD_FOOTER_MARKER)).toBeGreaterThan(footer?.content.indexOf('ou_footer_bot'));
+    // buildCanonicalFinalReplyCard returns a JSON string; the event's content
+    // carries that string directly (the `message()` helper stringifies objects).
+    const eventMessage = (cardJson: string) => ({
+      message_type: 'interactive' as const, content: cardJson, mentions: [receiverMention],
+    });
+    expect(isFooterOnlyBotCardMention(eventMessage(emptyBrandCard))).toBe(true);
+    // The default-brand (marker before recipients) shape stays recognized too.
+    const defaultBrandCard = buildCanonicalFinalReplyCard({
+      markdown: '任务已完成', recipientOpenId: 'ou_footer_bot', brand: 'botmux', locale: 'zh',
+    });
+    expect(isFooterOnlyBotCardMention(eventMessage(defaultBrandCard))).toBe(true);
+  });
+
+  it('recognizes Format A trailing-marker recipient footers without hiding body at nodes (review R3 #5)', () => {
+    const trailingFooter = [
+      { tag: 'text', text: 'Sent to: ' },
+      { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' },
+      { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+    ];
+    const footerOnly = { elements: [
+      [{ tag: 'text', text: 'Task complete' }],
+      trailingFooter,
+    ] };
+    expect(isFooterOnlyBotCardMention(message(footerOnly))).toBe(true);
+
+    const withBodyAt = { elements: [
+      [
+        { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Receiver' },
+        { tag: 'text', text: ' please review' },
+      ],
+      trailingFooter,
+    ] };
+    expect(isFooterOnlyBotCardMention(message(withBodyAt))).toBe(false);
+
+    const proseWithMarker = { elements: [[
+      { tag: 'text', text: 'Please review ' },
+      { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Receiver' },
+      { tag: 'text', text: ` ${REPLY_CARD_FOOTER_MARKER}` },
+    ]] };
+    expect(isFooterOnlyBotCardMention(message(proseWithMarker))).toBe(false);
+  });
+
+  it('fails open on multiple Format A markers regardless of their position around at (review R3 #5)', () => {
+    const at = { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' };
+    const paragraphs = [
+      [
+        { tag: 'text', text: `Sent to: ${REPLY_CARD_FOOTER_MARKER}` },
+        at,
+        { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+      ],
+      [
+        { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+        { tag: 'text', text: 'Sent to: ' },
+        at,
+        { tag: 'text', text: REPLY_CARD_FOOTER_MARKER },
+      ],
+    ];
+    for (const paragraph of paragraphs) {
+      expect(isFooterOnlyBotCardMention(message({
+        elements: [[{ tag: 'text', text: 'Task complete' }], paragraph],
+      }))).toBe(false);
+    }
+  });
+});
+
 // ─── Structural footer strip (brand-agnostic, for per-bot custom brands) ──
 
 describe('Interactive card parsing: footer stripped structurally (custom brand)', () => {
@@ -1686,6 +1902,123 @@ describe('Post message parsing', () => {
 
     expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
     expect(parsePostEvent(post)).toBe(expected);
+  });
+
+  function parseMentionShape(msgType: string, payload: unknown, mentions?: unknown[]) {
+    const message = {
+      message_id: 'om_steer_shape', message_type: msgType, content: JSON.stringify(payload),
+      chat_id: 'oc_chat', chat_type: 'group', create_time: '1000',
+      ...(mentions ? { mentions } : {}),
+    };
+    const parsed = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_peer' }, sender_type: 'app' }, message,
+    } as any).parsed;
+    return { parsed, names: steerDirectiveMentionNames(parsed) };
+  }
+
+  it('records only mention names actually rendered into the selected message content', () => {
+    const post = parseMentionShape('post', {
+      zh_cn: { content: [[
+        { tag: 'at', user_id: 'ou_a', user_name: 'Claude Code' },
+        { tag: 'at', user_id: 'ou_b', user_name: 'Code Review Bot' },
+        { tag: 'at', user_id: 'ou_a', user_name: 'Claude Code' },
+      ]] },
+    }, [{ key: '@_user_1', name: 'Not rendered in this post', id: { open_id: 'ou_unselected' } }]);
+    expect(post.names).toEqual(['Claude Code', 'Code Review Bot']);
+
+    // Text placeholders are resolved by the real renderer and recorded there.
+    const text = parseMentionShape('text', { text: '@_user_1 hi' },
+      [{ key: '@_user_1', name: 'Owner', id: { open_id: 'ou_owner' } }]);
+    expect(text.parsed.content).toBe('@Owner hi');
+    expect(text.names).toEqual(['Owner']);
+    expect(steerDirectiveMentionNames(undefined)).toEqual([]);
+    expect(steerDirectiveMentionNames({ renderedMentionNames: [' ', 'Claude Code', 'Claude Code'] }))
+      .toEqual(['Claude Code']);
+  });
+
+  it('uses the selected post view and resolves paired and self-closing at tags', () => {
+    const selectedText = '@Claude Code @steer discuss the syntax';
+    const mixedPayload = {
+      zh_cn: { title: '', content: [[{ tag: 'text', text: selectedText }]] },
+      ja_jp: { title: '', content: [[
+        { tag: 'at', user_id: 'ou_x', user_name: 'Claude Code' },
+        { tag: 'text', text: ' unrelated translation' },
+      ]] },
+    };
+    for (const mentions of [undefined, [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_x' } }]]) {
+      const mixed = parseMentionShape('post', mixedPayload, mentions);
+      expect(mixed.parsed.content).toBe(selectedText);
+      expect(mixed.names).toEqual([]);
+      expect(parseBotSteerDirective(mixed.parsed.content, mixed.names).requested).toBe(false);
+    }
+
+    const jaOnly = parseMentionShape('post', { ja_jp: { title: '', content: [[
+      { tag: 'at', user_name: 'Claude Code' }, { tag: 'text', text: ' @steer fix it' },
+    ]] } });
+    expect(jaOnly.names).toEqual(['Claude Code']);
+    expect(parseBotSteerDirective(jaOnly.parsed.content, jaOnly.names).requested).toBe(true);
+
+    for (const tag of ['<at name="Claude Code"></at>', '<at name="Claude Code" />']) {
+      const shape = parseMentionShape('text', { text: `${tag} @steer fix it` });
+      expect(shape.parsed.content).toBe('@Claude Code @steer fix it');
+      expect(shape.names).toEqual(['Claude Code']);
+      expect(parseBotSteerDirective(shape.parsed.content, shape.names)).toEqual({
+        requested: true, content: '@Claude Code fix it',
+      });
+    }
+  });
+
+  it('records selected post/card names and preserves A-only names through merged-card resolution', async () => {
+    const atNode = { tag: 'at', user_id: 'ou_target', user_name: 'Claude Code' };
+    const steerNode = { tag: 'text', text: ' @steer fix it' };
+    for (const [msgType, payload] of [
+      ['post', { ja_jp: { title: '', content: [[atNode, steerNode]] } }],
+      ['post', { ko_kr: { title: '', content: [[atNode, steerNode]] } }],
+      ['interactive', { title: '', elements: [[atNode, steerNode]] }],
+      ['interactive', { schema: '2.0', body: { elements: [[atNode, steerNode]] } }],
+      ['interactive', { schema: '2.0', body: { elements: [
+        { tag: 'column_set', columns: [{ elements: [{ tag: 'markdown', content: '<at name="Claude Code"></at> @steer fix it' }] }] },
+      ] } }],
+    ] as const) {
+      const shape = parseMentionShape(msgType, payload);
+      expect(shape.names).toContain('Claude Code');
+      expect(parseBotSteerDirective(shape.parsed.content, shape.names).requested).toBe(true);
+    }
+
+    // Real A/B resolution with the transport mocked: B is unavailable, so the
+    // A-only at-node survives in the merged text. Its name must survive beside
+    // __botmux_card_text__ and be consumed by parseEventMessage.
+    const data = {
+      sender: { sender_id: { open_id: 'ou_peer' }, sender_type: 'app' },
+      message: { message_id: 'om_merged_steer', message_type: 'interactive',
+        content: JSON.stringify({ elements: [] }), chat_id: 'oc_chat', chat_type: 'group', create_time: '1000' },
+    };
+    const readDetail = async (_app: string, _id: string, opts: { userCardContent: boolean }) => (
+      opts.userCardContent ? null : { items: [{ body: { content: JSON.stringify({ elements: [[atNode, steerNode]] }) } }] }
+    );
+    await resolveEventCard(data as any, 'app_test', readDetail as any);
+    const merged = parseEventMessage(data as any).parsed;
+    expect(merged.content).toBe('@Claude Code @steer fix it');
+    expect(steerDirectiveMentionNames(merged)).toEqual(['Claude Code']);
+    expect(parseBotSteerDirective(merged.content, steerDirectiveMentionNames(merged)).requested).toBe(true);
+
+    // If B's literal text wins the merge, an at-node discarded with A must not
+    // authenticate that text as a steer directive.
+    const divergentData = {
+      sender: { sender_id: { open_id: 'ou_peer' }, sender_type: 'app' },
+      message: { message_id: 'om_merged_divergent', message_type: 'interactive',
+        content: JSON.stringify({ elements: [] }), chat_id: 'oc_chat', chat_type: 'group', create_time: '1000' },
+    };
+    const readDivergent = async (_app: string, _id: string, opts: { userCardContent: boolean }) => ({
+      items: [{ body: { content: JSON.stringify(opts.userCardContent
+        ? { elements: [{ tag: 'markdown', content: '@Claude Code @steer keep this literal' }] }
+        : { elements: [[atNode]] }) } }],
+    });
+    await resolveEventCard(divergentData as any, 'app_test', readDivergent as any);
+    const divergent = parseEventMessage(divergentData as any).parsed;
+    expect(divergent.content).toBe('@Claude Code @steer keep this literal');
+    expect(steerDirectiveMentionNames(divergent)).toEqual([]);
+    expect(parseBotSteerDirective(divergent.content, steerDirectiveMentionNames(divergent)).requested).toBe(false);
   });
 
   it.each([

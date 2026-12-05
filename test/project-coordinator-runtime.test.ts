@@ -5,9 +5,11 @@ import { createServer, type Server } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import { resolveSourceBotDisplayName } from '../src/services/project-workstream-runtime.js';
 import { loadOrCreateDashboardSecret } from '../src/dashboard/auth.js';
 import { buildProjectGroupCard } from '../src/im/lark/project-group-card.js';
-import { resolveProjectGroupCardRuntime } from '../src/services/project-coordinator-runtime.js';
+import { resolveBotDisplayNameForProjectCard, resolveProjectGroupCardRuntime } from '../src/services/project-coordinator-runtime.js';
 import type { ProjectGroupState, ProjectWorkstream } from '../src/services/project-group-store.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -63,6 +65,21 @@ function descriptor(dataDir: string, larkAppId: string, ipcPort: number, botName
 }
 
 describe('resolveProjectGroupCardRuntime', () => {
+  it('uses the configured name for both project surfaces while preserving descriptor fallback', () => {
+    const dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'project-names-'));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }), __testOnly_resetBotRegistry);
+    const appId = 'cli_display_fixture';
+    const state = registerBot({ larkAppId: appId, larkAppSecret: 'fixture', apiOnly: true, displayName: 'Configured' });
+    state.botName = 'Discovered';
+    descriptor(dataDir, appId, 1, 'Peer', Date.now());
+    const names = () => [resolveBotDisplayNameForProjectCard(appId, dataDir), resolveSourceBotDisplayName(appId, dataDir)];
+    expect(names()).toEqual(['Configured', 'Configured']);
+    delete state.config.displayName;
+    expect(names()).toEqual(['Discovered', 'Discovered']);
+    delete state.botName;
+    expect(names()).toEqual(['Peer', 'Peer']);
+  });
+
   it('只探测仍在推进的已连接迁入会话；404 记为已探测无事实，读失败不记；负责人按在线描述符→旧描述符→原值解析', async () => {
     loadOrCreateDashboardSecret(join(homedir(), '.botmux', '.dashboard-secret'));
     const dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'card-runtime-'));

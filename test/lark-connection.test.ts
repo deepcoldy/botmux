@@ -258,6 +258,33 @@ describe('startLarkConnection — WebSocket proxy', () => {
     });
   });
 
+  it('hot-switches the WS domain, recomputes NO_PROXY, and no-ops for the same origin', () => {
+    withWsProxyEnv({
+      HTTPS_PROXY: 'http://proxy.example:8118',
+      NO_PROXY: 'open-api.example.com',
+    }, () => {
+      const onRestarting = vi.fn();
+      const handle = startLarkConnection('app-test', 'secret', eventDispatcher, 'feishu', { onRestarting });
+      expect(handle.getActiveDomain()).toBe('https://open.feishu.cn');
+      expect(clients[0].options.domain).toBe('https://open.feishu.cn');
+      expect(clients[0].options.agent).toBeDefined();
+      expect(handle.switchDomain('https://open.feishu.cn/')).toBe(false);
+      expect(clients).toHaveLength(1);
+
+      expect(handle.switchDomain('https://open-api.example.com/')).toBe(true);
+      expect(handle.getActiveDomain()).toBe('https://open-api.example.com');
+      expect(clients[0].close).toHaveBeenCalledExactlyOnceWith({ force: true });
+      expect(clients).toHaveLength(2);
+      expect(clients[1].options.domain).toBe('https://open-api.example.com');
+      expect(clients[1].options.agent).toBeUndefined();
+      expect(clients[1].start).toHaveBeenCalledExactlyOnceWith({ eventDispatcher });
+      expect(onRestarting).toHaveBeenCalledOnce();
+      expect(handle.switchDomain('https://open-api.example.com')).toBe(false);
+      expect(clients).toHaveLength(2);
+      handle.close();
+    });
+  });
+
   it('keeps the SDK default agent when no proxy is configured', () => {
     withWsProxyEnv({}, () => {
       startLarkConnection('app-test', 'secret', eventDispatcher);

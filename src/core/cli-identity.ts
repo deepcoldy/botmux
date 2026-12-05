@@ -2972,10 +2972,10 @@ export function findRealToolBinary(
   pathValue: string | undefined,
   excludeDirs: readonly string[] = [],
 ): string | null {
-  const excluded = new Set(excludeDirs.filter(Boolean));
+  const excluded = new Set(excludeDirs.filter(Boolean).map(dir => resolve(dir)));
   for (const dir of (pathValue ?? '').split(delimiter)) {
-    if (!dir || excluded.has(dir) || isCliIdentityPath(dir)) continue;
-    const candidate = join(dir, tool);
+    if (!dir || excluded.has(resolve(dir)) || isCliIdentityPath(dir)) continue;
+    const candidate = resolve(dir, tool);
     try {
       accessSync(candidate, constants.X_OK);
       return candidate;

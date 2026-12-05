@@ -642,7 +642,7 @@ describe('postinstall-bin — writes the launcher ONLY for a real global install
     // (`dependencies` OR `optionalDependencies`) makes npm run node-gyp — measured:
     // `npm i` then compiles pty.node from source on every machine with a compiler.
     // Nobody needs it installed: the single-file binary embeds pty.node at compile
-    // time, and the desktop runtime gets it by copy (prepare-desktop-runtime.mjs).
+    // time, and the native desktop bundle embeds the resulting standalone binary.
     expect(manifest.dependencies?.['node-pty'], 'node-pty must not be a hard dependency').toBeUndefined();
     expect(manifest.optionalDependencies?.['node-pty'], 'node-pty must not be optional either — npm still runs its install script').toBeUndefined();
     expect(manifest.devDependencies?.['node-pty'], 'node-pty must stay a devDependency (build-bun-binary.mjs resolves it)').toBeTruthy();

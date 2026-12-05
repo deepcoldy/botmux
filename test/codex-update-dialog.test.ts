@@ -90,5 +90,11 @@ describe('Aiden resumed composer redraw', () => {
     expect(aidenCodexResumeNeedsRedraw(screen.replace('Ask Codex to do anything', 'unsent draft'))).toBe(false);
     expect(aidenCodexResumeNeedsRedraw(screen + 'Press enter to continue')).toBe(false);
     expect(aidenCodexResumeNeedsRedraw('› Ask Codex to do anything\n  ? for shortcuts')).toBe(false);
+
+    const rule = '─'.repeat(60);
+    const bordered = `Previous answer\n\n${rule}\n› Ask Codex to do anything\n${rule}\n  gpt-6.2-sol xhigh · /tmp/project · Task title\n`;
+    expect(aidenCodexResumeNeedsRedraw(bordered)).toBe(true);
+    const doubleBordered = `Previous answer\n\n${rule}\n› Ask Codex to do anything\n${rule}\n${rule}\n  gpt-6.2-sol xhigh · /tmp/project · Task title\n`;
+    expect(aidenCodexResumeNeedsRedraw(doubleBordered)).toBe(false);
   });
 });

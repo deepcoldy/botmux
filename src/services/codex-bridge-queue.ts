@@ -172,6 +172,7 @@ export interface CodexPendingTurn {
    * a later checkpoint must not replace this with an attach/post-ingest cursor. */
   recoveryJsonlPathAtMark?: string;
   recoveryOffsetAtMark?: number;
+  recoveryAmbiguousTailOffset?: number;
   /** Timestamp of the transcript user record that actually started this
    *  turn. Kept separate from markTimeMs, whose max(worker mark, transcript)
    *  semantics intentionally serve the outbound-send suppression window. */
@@ -421,9 +422,14 @@ export class CodexBridgeQueue {
   constructor(
     private readonly now: () => number = Date.now,
     private readonly onLocalTurnStarted?: (turn: CodexPendingTurn) => void,
+    private readonly onUnstartedTurnDropped?: (turn: CodexPendingTurn, hashes: readonly string[]) => void,
   ) {}
 
   private matchesUserInput(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
+    if (event.verifiedCursorHcInput) {
+      const text = normaliseForFingerprint(event.text);
+      return text === turn.nativeInputText || text === turn.submittedInputText;
+    }
     if (event.cursorInputMarker || cursorInputMarkerForFingerprint(turn.contentFingerprint)) {
       return this.matchesCursorInputMarker(turn, event);
     }
@@ -446,6 +452,7 @@ export class CodexBridgeQueue {
    *  link both pass. Driver-proved aliases are already exact. A restored mark
    *  has only its digest (older journals: nothing, and it never matches). */
   private exactlyMatchesUserInput(turn: CodexPendingTurn, event: CodexBridgeEvent): boolean {
+    if (event.verifiedCursorHcInput) return this.matchesUserInput(turn, event);
     if (event.cursorInputMarker || cursorInputMarkerForFingerprint(turn.contentFingerprint)) {
       return this.matchesCursorInputMarker(turn, event)
         && this.matchesWholeInput(turn, normaliseForFingerprint(event.text));
@@ -862,7 +869,7 @@ export class CodexBridgeQueue {
     message: string,
     markTimeMs: number = this.now(),
     dispatchAttempt?: number,
-    recoveryCursorAtMark?: { jsonlPath: string; offsetAtMark: number },
+    recoveryCursorAtMark?: { jsonlPath: string; offsetAtMark: number; ambiguousTailOffset?: number },
     linkRefMode?: 'observe' | 'enabled',
     requireExactInput = false,
     submittedMessage?: string,
@@ -896,6 +903,7 @@ export class CodexBridgeQueue {
       markTimeMs,
       recoveryJsonlPathAtMark: recoveryCursorAtMark?.jsonlPath,
       recoveryOffsetAtMark: recoveryCursorAtMark?.offsetAtMark,
+      recoveryAmbiguousTailOffset: recoveryCursorAtMark?.ambiguousTailOffset,
       unconfirmedAttributionStartedAtMs: markTimeMs,
     });
     this.replayBufferedUnmatched(markTimeMs);
@@ -992,6 +1000,7 @@ export class CodexBridgeQueue {
       // its whole-input digests as short-lived conflict evidence only.
       const hashes = dropped.wholeInputHash === undefined ? [] : [dropped.wholeInputHash];
       if (dropped.submittedInputText) hashes.push(wholeInputHash(dropped.submittedInputText));
+      this.onUnstartedTurnDropped?.(dropped, hashes);
       if (hashes.length > 0) {
         this.recentlyDroppedInputs.push({ hashes, droppedAtMs: this.now() });
         if (this.recentlyDroppedInputs.length > MAX_BUFFERED_UNMATCHED_EVENTS) this.recentlyDroppedInputs.shift();

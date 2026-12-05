@@ -1,3 +1,4 @@
+import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { getOncallImprovementRuntime } from '../../services/oncall-improvement/runtime.js';
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
@@ -10,7 +11,7 @@ import { forkManualTurn } from '../../core/manual-turn-dispatch.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelChoices, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, readSessionStrictModels } from './session-model-picker.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels } from './session-model-picker.js';
 import { canSaveClaudeSessionSettings, sessionUsesClaudeCode, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
 /**
  * Lark card action handler — processes button clicks and dropdown selections
@@ -157,7 +158,7 @@ import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDelet
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
 import { answerRestartWithoutWorkingDir, missingStartDir, reclaimUnstartedOpening, recoveryCardForm, workingDirRecoveryPending } from '../../core/working-dir-recovery.js';
 import { withCodexAppContext } from '../../utils/codex-app-context.js';
-import { configWriteFailureText, createSlashGroup, handleCommand, slashGroupReceiptText } from '../../core/command-handler.js';
+import { configWriteFailureText, createSlashGroup, handleCommand, resolveBotDisabledPassthroughCommands, slashGroupReceiptText } from '../../core/command-handler.js';
 import {
   GROUP_CREATE_DIR_ACTION,
   GROUP_CREATE_SUBMIT_ACTION,
@@ -194,6 +195,7 @@ import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal
 import { runDetachedBotTurnAdmission, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { isSharedAdoptSession } from '../../core/shared-adopt.js';
+import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -927,7 +929,7 @@ export async function commitRepoSelection(
             pendingPrompt,
             ds.session.sessionId,
             effectiveCliId,
-            botCfg.cliPathOverride,
+            sessionCliPathOverride(ds.session, botCfg),
             ds.pendingAttachments,
             ds.pendingMentions,
             availableBots,
@@ -2968,6 +2970,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // 数据代际与当前配置目录不一致（加载返回后目录又被切换）时不重渲染卡片，
         // 避免旧目录选项盖上新目录的 cli_config_dir。
         if (dataCliConfigDir !== (current.config.cliConfigDir ?? '')) return {};
+        // 完整代际（启动器身份/当前默认模型/自定义列表/环境指纹等）在数据返回后
+        // 又变化时同样不重渲染，避免把跨代候选盖到新卡片上（Kimi R2 P1/P2）。
+        if (pickerData.generation !== defaultPickerGeneration(larkAppId, current.config)) return {};
         return { card: { type: 'raw' as const, data: JSON.parse(buildDefaultModelPickerCard(larkAppId, models, current.config.model, loc,
           refreshKey, { cliId: current.config.cliId, effort: current.config.reasoningEffort }, load, customModelsOnly,
           current.config.cliConfigDir ?? '', replaceBuiltIn)) } };
@@ -4129,9 +4134,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const changingModel = actionType === 'session_model_pick' || actionType === 'reply_model_pick';
       if (changingModel && actionType !== pickerAction) return warning('card.session_settings.stale');
       const selected = typeof action?.option === 'string' ? action.option : '';
-      const pickerConfig = getBot(ds.larkAppId).config;
-      const configured = JSON.stringify([pickerConfig.customModelsOnly, pickerConfig.customModels]);
-      const models = await sessionModelChoices(ds);
+      const selection = await sessionModelPickerData(ds, { includeLoad: false });
+      const { models } = selection;
       const mutation = await tryWithBotTurnMutation(ds.larkAppId, 1000, () => {
         const current = getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType);
         const currentConfig = getBot(ds.larkAppId).config;
@@ -4141,7 +4145,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           || !canOperate(ds.larkAppId, ds.chatId, operatorOpenId, data?.operator?.union_id)
           || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)
           || (pickerAction === 'reply_model_pick' && currentConfig.replyCardActions !== true)
-          || (changingModel && configured !== JSON.stringify([currentConfig.customModelsOnly, currentConfig.customModels]))
+          || (changingModel && !selection.canApply())
           || value.claude_settings_version !== claudeSettingsPickerVersion(ds)) return 'card.session_settings.stale';
         if (!supportsClaudeSessionSettings(ds)) return 'card.session_settings.unsupported';
         if (!canSaveClaudeSessionSettings(ds)) return 'card.session_settings.busy';
@@ -4183,6 +4187,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const feedback = mutation.value ? warning(mutation.value) : pinView?.shadowedBy ? warning('card.session_settings.shadowed') : {
         toast: { type: 'success', content: t('card.session_settings.saved', undefined, loc) },
       };
+      if (!selection.isCurrent()) return feedback;
       const card = buildSessionModelPickerCard(ds, rootId, models, ds.activeModel ?? ds.session.model, loc, pickerAction,
         undefined, privateRecipient);
       if (!privateRecipient) return { ...feedback, card: { type: 'raw' as const, data: JSON.parse(card) } };
@@ -4190,7 +4195,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { ...feedback, afterAck: async () => {
         if (!canOperate(ds.larkAppId, ds.chatId, operatorOpenId, data?.operator?.union_id)
           || getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType) !== ds
-          || claudeSettingsPickerVersion(ds) !== refreshVersion) return;
+          || claudeSettingsPickerVersion(ds) !== refreshVersion || !selection.isCurrent()) return;
         // The ephemeral delivery API only supports send and delete. Keep
         // the old picker visible if the replacement could not be delivered.
         await sendEphemeralCard(ds.larkAppId, ds.chatId, operatorOpenId, card);
@@ -5922,6 +5927,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           },
         };
       }
+      const compactStopTurnId = replyKey?.turnId ?? ds.currentTurnId;
+      if (ds.currentTurnTitle === '/compact' && compactStopTurnId && compactStopTurnId === ds.currentTurnId) {
+        // A wake can still hold /compact before its first PTY write. Ctrl+C
+        // alone does not cancel that queue: retire this exact turn first.
+        const stopWorker = ds.worker;
+        const cancelled = await cancelQueuedWorkerTurn(ds, compactStopTurnId, 1_000);
+        if (ds.worker !== stopWorker || ds.currentTurnId !== compactStopTurnId
+          || ds.session.status === 'closed' || isSessionTransferring(ds)) return staleTurn();
+        if (cancelled === 'timeout' || cancelled === 'delivery_failed' || cancelled === 'no_worker') {
+          return { toast: { type: 'warning', content: t('card.action.compact_stop_cancel_failed', undefined, locDs) } };
+        }
+      }
       if (replyKey) {
         const key = replyKey;
         if (ds.replyCardRunningTurnId !== key.turnId) return staleTurn();
@@ -5994,7 +6011,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (isSessionTransferring(ds)) {
         return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, locDs) } };
       }
-      if (!ds.worker || ds.worker.killed) {
+      const needsCompactWake = !ds.worker || ds.worker.killed;
+      if (needsCompactWake && (!ds.session.suspendedColdResume || !ds.hasHistory
+        || !ds.session.cliSessionId || ds.adoptedFrom || ds.session.adoptedFrom
+        || ds.initConfig?.adoptMode || isRemoteBackendSession(ds))) {
         return { toast: { type: 'warning', content: t('card.action.compact_no_worker', undefined, locDs) } };
       }
       // Defense-in-depth: the router already refuses raw passthrough for CLIs with
@@ -6016,6 +6036,38 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
+      }
+      if (needsCompactWake) {
+        // A deliberately parked local CLI retains its native history. Wake it
+        // without a model prompt; raw_input waits for native startup readiness.
+        // ACP runtimes need their own ready-turn contract and cannot use this path.
+        if (isAcpCompact || isSessionRestartInFlight(ds) || hasProtectedSessionMutationOwnership(ds)) {
+          return { toast: { type: 'warning', content: t('card.action.compact_busy', undefined, locDs) } };
+        }
+        const parkedSession = ds.session;
+        const parkedHistoryId = parkedSession.cliSessionId;
+        const restoreParkedAfterFailedWake = () => {
+          // forkWorker clears the parked marker before spawning. A synchronous
+          // failure must leave this same idle history eligible for another click.
+          // Never resurrect a closed/replaced session or undo accepted work.
+          if (ds.session !== parkedSession || parkedSession.status !== 'active'
+            || parkedSession.cliSessionId !== parkedHistoryId || (ds.worker && !ds.worker.killed)
+            || isSessionTransferring(ds) || hasProtectedSessionMutationOwnership(ds)
+            || parkedSession.suspendedColdResume === true) return;
+          parkedSession.suspendedColdResume = true;
+          try { sessionStore.updateSession(parkedSession); }
+          catch (err) { logger.warn(`[${tag(ds)}] compact wake rollback persistence failed: ${String(err)}`); }
+        };
+        try {
+          if (!forkWorker(ds, '', true)) {
+            restoreParkedAfterFailedWake();
+            return { toast: { type: 'warning', content: t('card.action.compact_failed', undefined, locDs) } };
+          }
+        } catch (err) {
+          restoreParkedAfterFailedWake();
+          logger.warn(`[${tag(ds)}] compact wake failed: ${String(err)}`);
+          return { toast: { type: 'warning', content: t('card.action.compact_failed', undefined, locDs) } };
+        }
       }
       let delivered = false;
       const onDelivered = () => {
@@ -6160,23 +6212,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return {
           toast: { type: 'info', content: t('card.reply_actions.model_loading', undefined, loc) },
           afterAck: async () => {
-            const { models, load } = await sessionModelPickerData(pickerDs);
+            const picker = await sessionModelPickerData(pickerDs);
             if (!canOperate(pickerDs.larkAppId, pickerDs.chatId, operatorOpenId, data?.operator?.union_id)
               || pickerDs.worker !== pickerWorker || pickerDs.workerGeneration !== pickerGeneration
               || (pickerDs.worker?.killed && !(claude && pickerDs.session.suspendedColdResume))
               || (claude && !supportsClaudeSessionSettings(pickerDs)) || isSessionTransferring(pickerDs)) return;
-            const render = (recipient?: string) => buildSessionModelPickerCard(
-              pickerDs,
-              rootId,
-              models,
-              pickerDs.activeModel?.trim() || pickerDs.session.model?.trim() || undefined,
-              loc,
-              'reply_model_pick',
-              load,
-              recipient,
-            );
-            await deliverSessionModelPicker(pickerDs, operatorOpenId, render,
-              card => sessionReply(rootId, card, 'interactive'));
+            await deliverSessionModelPicker(pickerDs, rootId, operatorOpenId, 'reply_model_pick', loc, picker, sessionReply);
           },
         };
       }
@@ -6225,8 +6266,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const workerGeneration = ds.workerGeneration;
       const sessionWorkerGeneration = ds.session.workerGeneration;
       const cliId = sessionCliId(ds);
-      const allowed = new Set<string>(await sessionModelChoices(ds));
-      if (!allowed.has(slug)) {
+      const selection = await sessionModelPickerData(ds, { includeLoad: false });
+      if (!selection.models.includes(slug) || !selection.canApply()) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
       // Model discovery can yield to a business turn, permission revocation or
@@ -6250,6 +6291,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (sessionCliId(ds) !== cliId
         || cliHasNoRawPassthroughSurface(cliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
+      }
+      // A bot-level `disabledPassthroughCommands: ['/model']` is authoritative
+      // for the whole model-change family. The reply-card picker otherwise
+      // writes the model pin and restarts the session to apply the model via
+      // launch config even when the `/model <slug>` delivery is blocked, which
+      // would bypass the blacklist and show contradictory feedback. Refuse
+      // before any pin/delivery/restart side effect.
+      if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has('/model')) {
+        return { toast: { type: 'warning', content: t('card.reply_actions.model_disabled_passthrough', undefined, loc) } };
       }
       const pinError = validateModelPin({ model: slug }, { cliId, backendType: ds.session.backendType });
       if (pinError || ds.adoptedFrom || isRemoteBackendSession(ds) || isSessionRestartInFlight(ds)) {

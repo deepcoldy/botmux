@@ -4,8 +4,11 @@ export interface DispatchArgs {
   help: boolean;
   sessionId?: string;
   title?: string;
+  sharedThread?: string;
   brief?: string;
   briefFile?: string;
+  /** Internal replay form: UTF-8 brief bytes encoded as strict base64. */
+  briefBase64?: string;
   chatId?: string;
   repo?: string;
   startIn?: string;
@@ -15,6 +18,10 @@ export interface DispatchArgs {
   /** `--into` only: continue the topic's (possibly closed) session or start fresh. */
   sessionMode?: string;
   resultDelivery?: string;
+  /** Standalone: ask the host to move a thread-scoped report binding to this live session. */
+  continueBinding?: string;
+  /** With --continue-binding: perform the transfer instead of only prechecking it. */
+  apply?: boolean;
   /** Requirement shown in the task-tree card header. */
   taskId?: string;
   taskUrl?: string;
@@ -36,7 +43,7 @@ export function topicDispatchDirectory(args: DispatchArgs): string | undefined {
 
 export function dispatchRelayTimeoutMs(args: DispatchArgs): number {
   const targets = new Set(args.botApps.map(spec => spec.split(':', 1)[0]?.trim()));
-  const count = topicDispatchDirectory(args) === undefined ? 1 : Math.max(1, targets.size);
+  const count = topicDispatchDirectory(args) === undefined && !args.sharedThread ? 1 : Math.max(1, targets.size);
   return count * 120_000;
 }
 
@@ -52,19 +59,22 @@ export type DispatchArgsResult =
   | { ok: false; errorCode: DispatchArgsErrorCode; error: string; option?: string };
 
 const VALUE_FLAGS = new Map<string, keyof Pick<DispatchArgs,
-  'sessionId' | 'title' | 'brief' | 'briefFile' | 'chatId' | 'repo' | 'startIn' | 'into' | 'sessionMode' | 'resultDelivery' | 'model' | 'reasoningEffort'
-  | 'taskId' | 'taskUrl' | 'kind'
+  'sessionId' | 'title' | 'brief' | 'briefFile' | 'briefBase64' | 'chatId' | 'repo' | 'startIn' | 'into' | 'sessionMode' | 'resultDelivery' | 'model' | 'reasoningEffort'
+  | 'sharedThread' | 'taskId' | 'taskUrl' | 'kind' | 'continueBinding'
 >>([
   ['--session-id', 'sessionId'],
   ['--title', 'title'],
+  ['--shared-thread', 'sharedThread'],
   ['--brief', 'brief'],
   ['--brief-file', 'briefFile'],
+  ['--brief-base64', 'briefBase64'],
   ['--chat-id', 'chatId'],
   ['--repo', 'repo'],
   ['--start-in', 'startIn'],
   ['--into', 'into'],
   ['--session-mode', 'sessionMode'],
   ['--result-delivery', 'resultDelivery'],
+  ['--continue-binding', 'continueBinding'],
   ['--model', 'model'],
   ['--reasoning-effort', 'reasoningEffort'],
   ['--task-id', 'taskId'],
@@ -80,12 +90,32 @@ const REPEATABLE_VALUE_FLAGS = new Map<string, 'bots' | 'botApps'>([
 const DELEGATE_FLAG = '--delegate';
 const NO_DELEGATE_FLAG = '--no-delegate';
 
-const BOOLEAN_FLAGS = new Map<string, 'standby' | 'steer' | 'help'>([
+const BOOLEAN_FLAGS = new Map<string, 'standby' | 'steer' | 'help' | 'apply'>([
   ['--standby', 'standby'],
   ['--steer', 'steer'],
   ['--help', 'help'],
   ['-h', 'help'],
+  ['--apply', 'apply'],
 ]);
+
+/** Whether a flag consumes a following token when it has no `=value` suffix.
+ * Shared with canonical argv rewriters so flag-shaped option values stay data. */
+export function dispatchArgTakesValue(flag: string): boolean {
+  return VALUE_FLAGS.has(flag) || REPEATABLE_VALUE_FLAGS.has(flag) || flag === DELEGATE_FLAG || flag === NO_DELEGATE_FLAG;
+}
+
+export function encodeDispatchBriefBase64(text: string): string {
+  return Buffer.from(text, 'utf8').toString('base64');
+}
+
+/** Strictly decode the internal replay representation. Buffer.from alone is
+ * deliberately permissive about malformed base64, so round-trip the input too. */
+export function decodeDispatchBriefBase64(value: string): string | undefined {
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return undefined;
+  const decoded = Buffer.from(value, 'base64');
+  if (decoded.toString('base64') !== value) return undefined;
+  return decoded.toString('utf8');
+}
 
 function fail(
   errorCode: DispatchArgsErrorCode,
@@ -145,7 +175,7 @@ export function parseDispatchArgs(args: readonly string[]): DispatchArgsResult {
       }
       if (equals < 0) index += 1;
       if (singletonKey) {
-        if ((singletonKey === 'repo' || singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
+        if ((singletonKey === 'sharedThread' || singletonKey === 'repo' || singletonKey === 'startIn' || singletonKey === 'model' || singletonKey === 'reasoningEffort')
             && value[singletonKey] !== undefined) {
           return fail('DUPLICATE_OPTION', `${flag} may only be specified once`, flag);
         }
