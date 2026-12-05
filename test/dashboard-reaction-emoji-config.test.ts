@@ -1,4 +1,4 @@
-import { promises as fsp, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { promises as fsp, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -91,6 +91,48 @@ describe('Dashboard reaction emoji persistence', () => {
     reload();
     await updateBotCardPrefs(APP, { receivedReactionEmoji: null, doneReactionEmoji: null });
     expect(getBotCardPrefs(APP)).toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: null });
+  });
+
+  it('publishes the committed emoji before a post-rename retention release failure', async () => {
+    const managedRoot = join(dir, 'managed');
+    const workingDir = join(managedRoot, 'a'.repeat(40));
+    mkdirSync(workingDir, { recursive: true });
+    const bots = read();
+    bots[0].defaultWorkingDir = workingDir;
+    writeFileSync(path, JSON.stringify(bots));
+    const statePath = join(dir, 'retention.json');
+    writeFileSync(join(dir, '.managed-directories.json'), JSON.stringify({
+      schemaVersion: 1,
+      statePath,
+      roots: [{ path: managedRoot, hashLength: 40 }],
+    }), { mode: 0o600 });
+    reload();
+    setLarkAppId(APP);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+
+    const stateBackup = join(dir, 'retention-backup.json');
+    const realRename = fsp.rename;
+    let renamed = false;
+    vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) !== path) return realRename(from, to);
+      const reservation = JSON.parse(readFileSync(statePath, 'utf8'));
+      expect(Object.keys(reservation.pending)).toHaveLength(1);
+      renameSync(statePath, stateBackup);
+      mkdirSync(statePath);
+      await realRename(from, to);
+      renamed = true;
+    });
+
+    await expect(updateBotCardPrefs(APP, { doneReactionEmoji: 'THANKS' }))
+      .rejects.toThrow('invalid_retention_state');
+    expect(renamed).toBe(true);
+    expect(read()[0].doneReactionEmoji).toBe('THANKS');
+    // No registry reload: both the direct store and the live IPC projection must
+    // observe the generation that rename already committed.
+    expect(getBotCardPrefs(APP).doneReactionEmoji).toBe('THANKS');
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ doneReactionEmoji: 'THANKS' });
   });
 
   it('preserves both fields when independent writers update them concurrently', async () => {

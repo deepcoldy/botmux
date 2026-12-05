@@ -276,6 +276,17 @@ describe('two-phase turn reactions', () => {
     expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_sub']);
   });
 
+  it('uses a configured received emoji for both substitute and ordinary turns', async () => {
+    registerWith(true, { receivedReactionEmoji: 'THUMBSUP' });
+    const ds = makeDs();
+
+    await noteTurnReceived(ds, 'om_sub_custom', undefined, undefined, undefined, 'Get');
+    await noteTurnReceived(ds, 'om_normal_custom');
+
+    expect(mocks.addReaction).toHaveBeenNthCalledWith(1, APP, 'om_sub_custom', 'THUMBSUP');
+    expect(mocks.addReaction).toHaveBeenNthCalledWith(2, APP, 'om_normal_custom', 'THUMBSUP');
+  });
+
   it('substitute turn is card-off even when streaming card is globally enabled', async () => {
     registerWith(false);
     const ds = makeDs({
