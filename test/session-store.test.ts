@@ -3370,7 +3370,9 @@ describe('closeSession()', () => {
     expect(persisted.previewTarget).toBeUndefined();
     const raw = JSON.stringify(persisted);
     expect(raw).not.toContain('previewTarget');
-    expect(raw).not.toContain('4173');
+    // Random UUIDs in the row (sessionId, followThreadEpoch) can contain '4173' (#4468).
+    const withoutUuids = raw.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '');
+    expect(withoutUuids).not.toContain('4173');
   });
 
   it('keeps the preview target in memory when the atomic close save fails', () => {
