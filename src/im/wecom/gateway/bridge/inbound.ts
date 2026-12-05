@@ -98,7 +98,42 @@ function messageKey(bridge: WecomBridge, message: WecomInboundMessage): string {
   return createHash('sha256').update(JSON.stringify([bridge.options.botId, message.messageId])).digest('hex');
 }
 
-export function receive(this: WecomBridge, message: WecomInboundMessage): Promise<void> {
+/** Leading `@name ` tokens of a group message. WeCom delivers a group message
+ *  to the bot with the mention in its text: `@bot /stop`. */
+const LEADING_MENTIONS = /^(?:@\S+\s+)+/;
+/** A slash-command head: `/name` then whitespace or the end. Path-like text
+ *  (`/tmp/x …`) is not a command head. */
+const SLASH_COMMAND_HEAD = /^\/[A-Za-z][\w-]*(?:\s|$)/;
+
+/**
+ * The message as the command layer reads it. A group message that, once its
+ * leading @mentions are dropped (`@bot /stop`), starts with a command this
+ * gateway handles is that command, as it would be in a private chat. Every
+ * other message keeps its text, mentions included: ordinary turns, and slash
+ * text the gateway does not own (`@bot /my-prompt`), reach the CLI unchanged.
+ */
+export function wecomCommandMessage(
+  message: WecomInboundMessage,
+  handlesCommand: (name: string) => boolean,
+): WecomInboundMessage {
+  if (message.chatType !== 'group') return message;
+  const text = message.text.trim();
+  const rest = text.replace(LEADING_MENTIONS, '');
+  if (rest === text || !SLASH_COMMAND_HEAD.test(rest)) return message;
+  return handlesCommand(rest.split(/\s/, 1)[0].toLowerCase()) ? { ...message, text: rest } : message;
+}
+
+/** Whether `name` is a command this gateway answers or routes for `policy`:
+ *  its own and the shared ones, configured passthrough, command triggers. */
+function gatewayHandlesCommand(policy: WecomBridgePolicy, name: string): boolean {
+  return !!nativeWecomCommand(name)
+    || (policy.customPassthroughCommands ?? []).includes(name)
+    || !!(policy.commandTriggers?.enabled && policy.commandTriggers.commands.some(entry => entry.cmd === name));
+}
+
+export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promise<void> {
+  const policy = this.policy();
+  const message = wecomCommandMessage(inbound, name => gatewayHandlesCommand(policy, name));
   stopBesideTheLane.call(this, message);
   return this.enqueue(async () => {
     if (this.halted) {

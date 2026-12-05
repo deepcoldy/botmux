@@ -28,7 +28,7 @@ When run inside a session, botmux works out which session it is on its own. No s
 | List bots in the group and their open_id (for `--mention`) | `botmux bots list` |
 | Ask people to choose via a button card | `botmux ask buttons --options "a,b" "<question>"` |
 | Create / edit / delete scheduled tasks | `botmux schedule ...`, see [Scheduled Tasks](/en/schedule) |
-| List this session's Skills, read one in full | `botmux skill list` / `botmux skill show <name>` |
+| List this session's Skills (optionally as JSON), read one in full | `botmux skill list [--json]` / `botmux skill show <name>` |
 
 For the full list see [CLI Commands](/en/cli-commands), or run `botmux --help` in a session. Most subcommands support `botmux <subcommand> --help`.
 

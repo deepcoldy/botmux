@@ -13,6 +13,11 @@ import type { LinkRefMode } from '../services/link-ref-types.js';
 export interface PendingCliInput {
   scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
+  /** Set by the daemon only when the bot→bot Queue rule alone made this input
+   *  `queueAfterActiveTurn` (a foreign bot's message without `@steer`; never a
+   *  group serial input or workflow handoff): it waits for the visible turn
+   *  boundary rather than for the CLI to go idle (isHeldBotInput). */
+  foreignBotInput?: true;
   content: string;
   /** Refreshed catalog parked for the TraeX RPC write edge; folded into
    *  `content` if the item is written through a plain-text transport instead. */
@@ -42,6 +47,10 @@ export interface PendingCliInput {
   /** Explicit positive steer authorization copied from the daemon ledger entry
    * (plain-human-interactive turns only). Missing/false ⇒ forced serial. */
   codexAppSteerable?: true;
+  /** Explicit Remote Runner in-turn steer authorization. */
+  activeTurnSteer?: true;
+  /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
+  steerSenderOpenId?: string;
   queuedActivationToken?: string;
   vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin;
   trustedCaller?: TrustedCaller;
@@ -452,9 +461,13 @@ export function shouldStopPendingBatch(
 }
 
 /** A durable attempt is a hard head-of-line barrier even if screen detection
- * says the CLI looks idle. Only its exact terminal may release the queue. */
-export function pendingInputMayFlush(durableTurnInFlight: boolean): boolean {
-  return !durableTurnInFlight;
+ * says the CLI looks idle. Only its exact terminal may release the queue,
+ * unless the head item is an explicitly authorized active-turn steer. */
+export function pendingInputMayFlush(
+  durableTurnInFlight: boolean,
+  nextItem?: Pick<PendingCliInput, 'activeTurnSteer'>,
+): boolean {
+  return !durableTurnInFlight || nextItem?.activeTurnSteer === true;
 }
 
 export function terminalReleasesDurableTurn(
@@ -493,16 +506,75 @@ function promoteInteractiveInputPastPrefix(
   return true;
 }
 
+function isPromotableScheduleItem(item: PendingCliInput): boolean {
+  return item.trustedCaller?.source === 'schedule_creator'
+    || (item.trustedCaller === undefined && !!item.turnId && parseScheduledTurnId(item.turnId) !== null);
+}
+
+/** A foreign bot's message the daemon held behind the running turn under the
+ *  bot→bot Queue rule (`foreignBotInput`). Group serial inputs and workflow
+ *  handoffs carry no marker and keep their own rules; inputs with their own
+ *  delivery owner (schedule, durable delivery, continuation, activation,
+ *  meeting, Codex App) never qualify. */
+export function isHeldBotInput(item: PendingCliInput): boolean {
+  return item.foreignBotInput === true
+    && item.queueAfterActiveTurn === true
+    && item.trustedCaller?.senderType === 'bot'
+    && item.trustedCaller.source === undefined
+    && !item.trustedCaller.taskContinuation
+    && !item.taskContinuation
+    && item.dispatchAttempt === undefined
+    && !item.durablePrimaryInbox
+    && !item.queuedActivationToken
+    && !item.vcMeetingImTurnOrigin
+    && !item.codexAppDispatchId
+    && !(item.turnId && parseScheduledTurnId(item.turnId) !== null);
+}
+
+/** A held bot input waits for the CLI's VISIBLE turn, not for the CLI to go
+ *  fully idle: once the main turn has closed and only background work keeps
+ *  the CLI busy (Claude Code reports OSC 7501 `working` while a background
+ *  Bash / Agent / Monitor runs), a write starts a turn of its own — exactly
+ *  what an ordinary message gets. The other type-ahead gates still apply. */
+export function heldBotInputAllowsTypeAhead(
+  adapterSupportsTypeAhead: boolean,
+  durableTurnInFlight: boolean,
+  next: PendingCliInput | undefined,
+  directRpcTurnInFlight: boolean,
+  visibleTurnClosed: boolean,
+): boolean {
+  return visibleTurnClosed
+    && adapterSupportsTypeAhead
+    && !durableTurnInFlight
+    && !directRpcTurnInFlight
+    && !!next && isHeldBotInput(next);
+}
+
 /** A serial schedule prefix may wait indefinitely behind an active task.
  * Let its authenticated human controller steer without changing the order of
- * other user messages or crossing a durable/group/continuation boundary. */
+ * other user messages or crossing a durable/group/continuation boundary.
+ *
+ * With `mayJoinPastHeldBots`, held bot inputs ({@link isHeldBotInput}) may be
+ * part of that prefix too, interleaved with schedules in any order: a bot input
+ * the daemon holds must not keep back a human's live follow-up. A prefix that
+ * holds any schedule keeps the schedule's principal gate (`mayControlActiveTurn`);
+ * a prefix of only bot inputs uses `mayJoinPastHeldBots`, the gate the human
+ * would have met without them. The prefix keeps its own order. */
 export function promoteInteractiveInputPastSchedules(
   pending: PendingCliInput[],
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
+  mayJoinPastHeldBots?: (input: PendingCliInput) => boolean,
 ): boolean {
-  return promoteInteractiveInputPastPrefix(pending, mayControlActiveTurn,
-    item => item.trustedCaller?.source === 'schedule_creator'
-      || (item.trustedCaller === undefined && !!item.turnId && parseScheduledTurnId(item.turnId) !== null));
+  let prefixHasSchedule = false;
+  return promoteInteractiveInputPastPrefix(pending,
+    input => (prefixHasSchedule || !mayJoinPastHeldBots ? mayControlActiveTurn : mayJoinPastHeldBots)(input),
+    item => {
+      if (isPromotableScheduleItem(item)) {
+        prefixHasSchedule = true;
+        return true;
+      }
+      return !!mayJoinPastHeldBots && isHeldBotInput(item);
+    });
 }
 
 /** A quota hold applies only to automatic ticks, not to an owner's urgent input.

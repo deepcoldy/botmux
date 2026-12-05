@@ -1,0 +1,659 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { __resetTodoStateCacheForTest, parseOpenTodos } from "../src/services/todo-state.js";
+import { __resetTranscriptResolverCacheForTest } from "../src/services/transcript-resolver.js";
+import { seedPersistedSessionRows } from "./helpers/session-store-disk.js";
+import {
+  __resetTaskProgressCacheForTest,
+  DEFAULT_TASK_PROGRESS_MIN_STEPS,
+  parseNativeSubagents,
+  readSessionTaskProgress,
+  resolveTaskProgressConfig,
+  shouldRenderTaskProgress,
+} from "../src/services/session-task-progress.js";
+
+describe("todo-state Antigravity & Cursor dialects", () => {
+  it("parses Antigravity update_steps from both compact JSON-encoded and full array args", () => {
+    const compactEntry = {
+      type: "PLANNER_RESPONSE",
+      step_index: 3,
+      tool_calls: [
+        {
+          name: "update_steps",
+          args: {
+            steps: JSON.stringify([
+              { status: "done", title: "查看话题前情" },
+              { status: "skipped", title: "跳过无关分支" },
+              { status: "in_progress", title: "在 Devbox 完成实现" },
+              { status: "pending", title: "提交 PR" },
+            ]),
+          },
+        },
+      ],
+    };
+    const parsedCompact = parseOpenTodos([compactEntry], "antigravity");
+    expect(parsedCompact).toEqual({
+      total: 4,
+      done: 2,
+      remaining: 2,
+      hasInProgress: true,
+      items: [
+        { status: "completed", text: "查看话题前情" },
+        { status: "completed", text: "跳过无关分支" },
+        { status: "in_progress", text: "在 Devbox 完成实现" },
+        { status: "pending", text: "提交 PR" },
+      ],
+    });
+
+    const fullEntry = {
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        {
+          name: "update_steps",
+          args: {
+            steps: [
+              { status: "done", title: "第一步" },
+              { status: "failed", title: "第二步失败" },
+              { status: "pending", title: "第三步" },
+            ],
+          },
+        },
+      ],
+    };
+    const parsedFull = parseOpenTodos([compactEntry, fullEntry], "antigravity");
+    expect(parsedFull).toEqual({
+      total: 3,
+      done: 1,
+      remaining: 2,
+      hasInProgress: false,
+      items: [
+        { status: "completed", text: "第一步" },
+        { status: "pending", failed: true, text: "第二步失败" },
+        { status: "pending", text: "第三步" },
+      ],
+    });
+  });
+
+  it("parses CoCo todo_write records behind the real double envelope (entry.message.message.content)", () => {
+    // CoCo's events.jsonl wraps the Claude-shaped message one level deeper
+    // than Claude/Cursor (see src/services/coco-transcript.ts
+    // parseCocoBridgeEvent and test/coco-transcript.test.ts fixtures).
+    const cocoEntry = {
+      id: "coco-evt-1",
+      created_at: "2026-04-30T02:33:13.000+08:00",
+      message: {
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "coco_todo_1",
+              name: "todo_write",
+              input: {
+                todos: [
+                  { content: "CoCo 第一步", status: "completed" },
+                  { content: "CoCo 第二步", status: "in_progress" },
+                  { content: "CoCo 第三步", status: "pending" },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    };
+    const parsed = parseOpenTodos([cocoEntry], "claude");
+    expect(parsed).toMatchObject({ total: 3, done: 1, remaining: 2, hasInProgress: true });
+    expect(parsed?.items.map(i => i.text)).toEqual(["CoCo 第一步", "CoCo 第二步", "CoCo 第三步"]);
+  });
+});
+
+describe("resolveTaskProgressConfig & shouldRenderTaskProgress", () => {
+  it("defaults to off and minSteps=3, lets global turn on unconfigured bots, and preserves explicit per-bot overrides", () => {
+    expect(DEFAULT_TASK_PROGRESS_MIN_STEPS).toBe(3);
+    expect(resolveTaskProgressConfig(undefined, undefined)).toEqual({ enabled: false, minSteps: 3 });
+    expect(resolveTaskProgressConfig({}, { taskProgressInCard: true, taskProgressMinSteps: 4 })).toEqual({
+      enabled: true,
+      minSteps: 4,
+    });
+    expect(resolveTaskProgressConfig({ taskProgressInCard: false }, { taskProgressInCard: true })).toEqual({
+      enabled: false,
+      minSteps: 3,
+    });
+    expect(resolveTaskProgressConfig({ taskProgressInCard: true, taskProgressMinSteps: 2 }, { taskProgressInCard: false, taskProgressMinSteps: 6 })).toEqual({
+      enabled: true,
+      minSteps: 2,
+    });
+    expect(resolveTaskProgressConfig({ taskProgressMinSteps: 99 }, { taskProgressMinSteps: 1 })).toEqual({
+      enabled: false,
+      minSteps: 3,
+    });
+  });
+
+  it("gates display on steps >= N OR presence of at least one child topic/subagent", () => {
+    expect(shouldRenderTaskProgress(null, 3)).toBe(false);
+    expect(shouldRenderTaskProgress({
+      todos: { total: 2, done: 1, remaining: 1, hasInProgress: true, items: [] },
+      children: [],
+    }, 3)).toBe(false);
+    expect(shouldRenderTaskProgress({
+      todos: { total: 3, done: 1, remaining: 2, hasInProgress: true, items: [] },
+      children: [],
+    }, 3)).toBe(true);
+    expect(shouldRenderTaskProgress({
+      todos: null,
+      children: [{ kind: "subtopic", id: "om_child", title: "子话题", state: "running" }],
+    }, 5)).toBe(true);
+    expect(shouldRenderTaskProgress({
+      todos: { total: 1, done: 0, remaining: 1, hasInProgress: true, items: [] },
+      children: [{ kind: "subagent", id: "sub_1", title: "日志排查", state: "done" }],
+    }, 4)).toBe(true);
+  });
+});
+
+describe("native subagent & dispatched subtopic progress extraction", () => {
+  let root = "";
+  const prevSessionDataDir = process.env.SESSION_DATA_DIR;
+  const prevCodexHome = process.env.CODEX_HOME;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "task-progress-test-"));
+    __resetTodoStateCacheForTest();
+    __resetTaskProgressCacheForTest();
+    __resetTranscriptResolverCacheForTest();
+  });
+
+  afterEach(() => {
+    if (prevSessionDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+    else process.env.SESSION_DATA_DIR = prevSessionDataDir;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (root) rmSync(root, { recursive: true, force: true });
+  });
+
+  it("extracts Claude Task/Agent subagents with completion status", () => {
+    const entries = [
+      {
+        message: {
+          content: [
+            { type: "tool_use", id: "tu_1", name: "Task", input: { description: "扫描历史异常日志", subagent_type: "Explore" } },
+            { type: "tool_use", id: "tu_2", name: "Agent", input: { description: "编写鉴权回归单测" } },
+          ],
+        },
+      },
+      {
+        message: {
+          content: [
+            { type: "tool_result", tool_use_id: "tu_1", content: "Found 3 anomalies" },
+          ],
+        },
+      },
+    ];
+    expect(parseNativeSubagents(entries, "claude")).toEqual([
+      { kind: "subagent", id: "tu_1", title: "扫描历史异常日志", assignee: "Explore", state: "done" },
+      { kind: "subagent", id: "tu_2", title: "编写鉴权回归单测", state: "running" },
+    ]);
+  });
+
+  it("extracts Codex spawn_agent / wait / close_agent subagents", () => {
+    const entries = [
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call_1",
+          name: "spawn_agent",
+          arguments: JSON.stringify({ agent_type: "explorer", message: "Inspect card-builder call sites" }),
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call_1",
+          output: JSON.stringify({ agent_id: "agent_abc" }),
+        },
+      },
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call_2",
+          name: "close_agent",
+          arguments: JSON.stringify({ id: "agent_abc" }),
+        },
+      },
+    ];
+    expect(parseNativeSubagents(entries, "codex")).toEqual([
+      { kind: "subagent", id: "agent_abc", title: "Inspect card-builder call sites", assignee: "explorer", state: "done" },
+    ]);
+  });
+
+  it("extracts Antigravity invoke_subagent lifecycle including message completion and kill", () => {
+    const conv1 = "11111111-2222-3333-4444-555555555555";
+    const conv2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const entries = [
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        tool_calls: [
+          { name: "invoke_subagent", args: { Role: "\"Codebase Researcher\"", TypeName: "\"research\"", Prompt: "\"Check modules\"" } },
+          { name: "invoke_subagent", args: { Role: "\"Test Runner\"", TypeName: "\"self\"", Prompt: "\"Run suite\"" } },
+        ],
+      },
+      {
+        type: "GENERIC",
+        step_index: 2,
+        status: "DONE",
+        content: `Launched subagent with conversationId: ${conv1}`,
+      },
+      {
+        type: "GENERIC",
+        step_index: 3,
+        status: "DONE",
+        content: JSON.stringify({ conversationId: conv2 }),
+      },
+      {
+        type: "USER_INPUT",
+        source: "SYSTEM",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T10:00:00Z sender=${conv1} priority=HIGH content=Done!\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 6,
+        tool_calls: [
+          { name: "manage_subagents", args: { Action: "\"kill\"", ConversationIds: JSON.stringify([conv2]) } },
+        ],
+      },
+    ];
+    expect(parseNativeSubagents(entries, "antigravity")).toEqual([
+      { kind: "subagent", id: conv1, title: "Codebase Researcher", assignee: "research", state: "done" },
+      { kind: "subagent", id: conv2, title: "Test Runner", assignee: "self", state: "closed" },
+    ]);
+  });
+
+  it("keeps an async-launched Claude Agent running until its task-notification settles it (real fixture time points)", () => {
+    // Real transcript fixture: test/fixtures/claude-background-tasks/before-clear.jsonl
+    // record 4 is the Agent tool_result with toolUseResult
+    // { isAsync: true, status: 'async_launched', agentId } — dispatch ack only;
+    // records 16/18 carry the <task-notification> with <tool-use-id> and
+    // <status>completed</status> when the agent actually finishes.
+    const raw = readFileSync(
+      new URL("./fixtures/claude-background-tasks/before-clear.jsonl", import.meta.url),
+      "utf8",
+    );
+    const entries = raw.split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as any);
+    const agentToolUseId = "toolu_012vZJZUqHW5g3d9WTuC8gNf";
+
+    // Time point 1: fold only through the async_launched tool_result (records 1-4).
+    const atLaunch = parseNativeSubagents(entries.slice(0, 4), "claude");
+    const launched = atLaunch.find(child => child.id === agentToolUseId);
+    expect(launched).toBeDefined();
+    expect(launched?.state).toBe("running");
+
+    // Time point 2: fold the whole fixture, including the enqueue queue-operation
+    // and the turnOrigin=task_notification user record with the completion XML.
+    const settled = parseNativeSubagents(entries, "claude");
+    const finished = settled.find(child => child.id === agentToolUseId);
+    expect(finished).toBeDefined();
+    expect(finished?.state).toBe("done");
+  });
+
+  it("marks a synchronously-returned Claude Task tool_result done (no async marker)", () => {
+    // Guard against over-correction: the existing sync lifecycle must keep working.
+    const entries = [
+      {
+        message: {
+          content: [
+            { type: "tool_use", id: "tu_sync", name: "Task", input: { description: "同步子任务" } },
+          ],
+        },
+      },
+      {
+        message: {
+          content: [
+            { type: "tool_result", tool_use_id: "tu_sync", content: "final result" },
+          ],
+        },
+      },
+    ];
+    expect(parseNativeSubagents(entries, "claude")).toEqual([
+      { kind: "subagent", id: "tu_sync", title: "同步子任务", state: "done" },
+    ]);
+  });
+
+  const claudeLaunch = (id = "tu-agent", name = "Agent", timestamp = "2026-12-04T00:00:00.000Z") => ({
+    type: "assistant", timestamp,
+    message: { role: "assistant", content: [{ type: "tool_use", id, name, input: { description: `任务 ${id}` } }] },
+  });
+  const claudeAsyncAck = (id = "tu-agent", agentId = "ag-1", timestamp = "2026-12-04T00:00:01.000Z") => ({
+    type: "user", timestamp,
+    toolUseResult: { isAsync: true, status: "async_launched", agentId },
+    message: { role: "user", content: [{
+      type: "tool_result", tool_use_id: id,
+      content: `Async agent launched successfully.\nagentId: ${agentId}`,
+    }] },
+  });
+  const claudeNotice = (opts: {
+    status?: string; id?: string; agentId?: string; timestamp?: string | null; withToolUseId?: boolean; result?: string;
+  } = {}) => ({
+    type: "queue-operation", operation: "enqueue",
+    ...(opts.timestamp === null ? {} : { timestamp: opts.timestamp ?? "2026-12-04T01:00:00.000Z" }),
+    content: `<task-notification>\n<task-id>${opts.agentId ?? "ag-1"}</task-id>\n`
+      + (opts.withToolUseId === false ? "" : `<tool-use-id>${opts.id ?? "tu-agent"}</tool-use-id>\n`)
+      + `<status>${opts.status ?? "completed"}</status>\n`
+      + (opts.result === undefined ? "" : `<result>${opts.result}</result>\n`)
+      + `</task-notification>`,
+  });
+  const claudeResume = (timestamp?: string) => ({
+    type: "user", ...(timestamp ? { timestamp } : {}),
+    toolUseResult: { success: true, resumedAgentId: "ag-1", revivedAgentId: "ag-1" },
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-resume", content: "resumed" }] },
+  });
+  const claudeState = (entries: any[], id = "tu-agent") =>
+    parseNativeSubagents(entries, "claude").find(child => child.id === id)?.state;
+
+  it("ignores api-request-blob copies in both the notification and async-ack directions", () => {
+    const copiedLaunch = { ...claudeLaunch(), type: "api-request-blob" };
+    expect(parseNativeSubagents([copiedLaunch], "claude")).toEqual([]);
+
+    const copiedAck = { ...claudeAsyncAck(), type: "api-request-blob" };
+    // No real completion exists at this point, so a wrong done cannot hide
+    // behind an already-settled row (a single-layer guard regression must bite).
+    expect(claudeState([claudeLaunch(), copiedAck])).toBe("running");
+
+    const copiedNotice = {
+      type: "api-request-blob",
+      message: { role: "user", content: claudeNotice().content },
+    };
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), copiedNotice])).toBe("running");
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), claudeNotice(), copiedAck])).toBe("done");
+  });
+
+  it("reopens a resumed Agent and rejects the previous generation's notification", () => {
+    const resumed = claudeResume("2026-12-04T02:00:00.000Z");
+    const prefix = [claudeLaunch(), claudeAsyncAck(), claudeNotice(), resumed];
+    expect(claudeState(prefix)).toBe("running");
+
+    const oldNotice = claudeNotice({ timestamp: "2026-12-04T01:00:00.000Z" });
+    expect(claudeState([...prefix, oldNotice])).toBe("running");
+    const newNotice = claudeNotice({ timestamp: "2026-12-04T03:00:00.000Z", result: "new-generation-result" });
+    expect(claudeState([...prefix, oldNotice, newNotice])).toBe("done");
+  });
+
+  it("rejects a first-seen notification timestamped before the resume generation", () => {
+    const firstQueue = claudeNotice({ result: "first-generation-result" });
+    const prefix = [claudeLaunch(), claudeAsyncAck(), firstQueue, claudeResume("2026-12-04T02:00:00.000Z")];
+    const staleButFirstSeen = claudeNotice({
+      timestamp: "2026-12-04T01:30:00.000Z", result: "not-previously-observed",
+    });
+    expect(claudeState([...prefix, staleButFirstSeen])).toBe("running");
+  });
+
+  it("does not let old delivered/attachment copies settle a resumed generation", () => {
+    const oldQueue = claudeNotice({ timestamp: "2026-12-04T01:00:00.000Z" });
+    const prefix = [claudeLaunch(), claudeAsyncAck(), oldQueue, claudeResume("2026-12-04T02:00:00.000Z")];
+    const deliveredCopy = {
+      type: "user", turnOrigin: "task_notification", promptSource: "system",
+      timestamp: "2026-12-04T02:30:00.000Z",
+      message: { role: "user", content: oldQueue.content },
+    };
+    expect(claudeState([...prefix, deliveredCopy])).toBe("running");
+
+    const attachmentCopy = {
+      type: "attachment",
+      attachment: { type: "queued_command", commandMode: "task-notification", prompt: oldQueue.content },
+    };
+    expect(claudeState([...prefix, attachmentCopy])).toBe("running");
+
+    // A new payload proves a new notification even with identical task/status;
+    // it must not be suppressed by the old payload's generation.
+    const newQueue = claudeNotice({ timestamp: "2026-12-04T03:00:00.000Z", result: "second-generation-result" });
+    expect(claudeState([...prefix, deliveredCopy, newQueue])).toBe("done");
+
+    const untimestampedQueue = claudeNotice({ timestamp: null });
+    const untimestampedPrefix = [claudeLaunch(), claudeAsyncAck(), untimestampedQueue, claudeResume()];
+    const untimestampedCopy = {
+      type: "user", turnOrigin: "task_notification", promptSource: "system",
+      message: { role: "user", content: untimestampedQueue.content },
+    };
+    expect(claudeState([...untimestampedPrefix, untimestampedCopy])).toBe("running");
+  });
+
+  it("accepts fresh delivered/attachment-only notifications with the same status but a new result", () => {
+    const oldQueue = claudeNotice({ result: "first-generation-result" });
+    const prefix = [claudeLaunch(), claudeAsyncAck(), oldQueue, claudeResume("2026-12-04T02:00:00.000Z")];
+    const fresh = claudeNotice({ timestamp: "2026-12-04T03:00:00.000Z", result: "second-generation-result" });
+    const delivered = {
+      type: "user", turnOrigin: "task_notification", promptSource: "system", timestamp: fresh.timestamp,
+      message: { role: "user", content: fresh.content },
+    };
+    expect(claudeState([...prefix, delivered])).toBe("done");
+
+    const attachment = {
+      type: "attachment",
+      attachment: { type: "queued_command", commandMode: "task-notification", prompt: fresh.content },
+    };
+    expect(claudeState([...prefix, attachment])).toBe("done");
+  });
+
+  it("does not let an already-observed queue payload replay into a resumed generation", () => {
+    const oldQueue = claudeNotice({ timestamp: null });
+    const timestampedResume = claudeResume("2026-12-04T02:00:00.000Z");
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), oldQueue, timestampedResume, oldQueue])).toBe("running");
+
+    const sameTimeQueue = claudeNotice({ timestamp: "2026-12-04T01:00:00.000Z" });
+    expect(claudeState([
+      claudeLaunch(), claudeAsyncAck(), sameTimeQueue, claudeResume(), sameTimeQueue,
+    ])).toBe("running");
+  });
+
+  it("accepts a legitimate completion recorded in the same millisecond as launch", () => {
+    const at = "2026-12-04T01:00:00.000Z";
+    expect(claudeState([
+      claudeLaunch("tu-agent", "Agent", at), claudeAsyncAck("tu-agent", "ag-1", at),
+      claudeNotice({ timestamp: at }),
+    ])).toBe("done");
+  });
+
+  it("preserves the progress reader's legacy terminal-status aliases", () => {
+    for (const [status, expected] of [
+      ["success", "done"], ["done", "done"], ["errored", "failed"],
+      ["aborted", "closed"], ["closed", "closed"],
+    ] as const) {
+      expect(claudeState([claudeLaunch(), claudeAsyncAck(), claudeNotice({ status })])).toBe(expected);
+    }
+  });
+
+  it("settles a task-id-only notification through the async ack's agentId mapping", () => {
+    expect(claudeState([
+      claudeLaunch(), claudeAsyncAck(), claudeNotice({ withToolUseId: false }),
+    ])).toBe("done");
+  });
+
+  it("settles a task-notification delivered only as a queued_command attachment", () => {
+    const attachment = {
+      type: "attachment",
+      attachment: {
+        type: "queued_command", commandMode: "task-notification",
+        prompt: claudeNotice({ status: "failed" }).content,
+      },
+    };
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), attachment])).toBe("failed");
+  });
+
+  it("maps the existing cancelled terminal status to closed", () => {
+    expect(claudeState([claudeLaunch(), claudeAsyncAck(), claudeNotice({ status: "cancelled" })])).toBe("closed");
+  });
+
+  it("does not treat a synchronous Task answer merely quoting async launch text as an ack", () => {
+    const result = {
+      type: "user", message: { role: "user", content: [{
+        type: "tool_result", tool_use_id: "tu-agent",
+        content: "The worker reported: Async agent launched successfully. Its own final answer is complete.",
+      }] },
+    };
+    expect(claudeState([claudeLaunch(), result])).toBe("done");
+  });
+
+  it("keeps entry-level async metadata from contaminating a sibling synchronous tool_result", () => {
+    const combined = claudeAsyncAck();
+    combined.message.content.push({ type: "tool_result", tool_use_id: "tu-sync", content: "final answer" });
+    const states = parseNativeSubagents([
+      claudeLaunch(), claudeLaunch("tu-sync", "Task"), combined,
+    ], "claude");
+    expect(states.find(child => child.id === "tu-agent")?.state).toBe("running");
+    expect(states.find(child => child.id === "tu-sync")?.state).toBe("done");
+  });
+
+  it("combines parent steps with dispatched child topics (including child openTodos & threadAppLink)", () => {
+    const dataDir = join(root, "data");
+    mkdirSync(dataDir, { recursive: true });
+    process.env.SESSION_DATA_DIR = dataDir;
+
+    const codexSessionsDir = join(root, "codex-home", "sessions", "2026", "11", "30");
+    mkdirSync(codexSessionsDir, { recursive: true });
+    const childRollout = join(codexSessionsDir, "rollout-2026-11-30T18-00-00-child-sid.jsonl");
+    writeFileSync(
+      childRollout,
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "child-sid", cwd: "/repo" } }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "update_plan",
+            arguments: JSON.stringify({
+              plan: [
+                { step: "修改鉴权逻辑", status: "completed" },
+                { step: "补充单测", status: "completed" },
+                { step: "跑全量回归", status: "in_progress" },
+              ],
+            }),
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    process.env.CODEX_HOME = join(root, "codex-home");
+    // Persist child session in SQLite bot store
+    seedPersistedSessionRows(dataDir, "cli_worker_codex", {
+      "sess-child-1": {
+        sessionId: "sess-child-1",
+        larkAppId: "cli_worker_codex",
+        chatId: "oc_group_1",
+        rootMessageId: "om_seed_child_1",
+        cliId: "codex",
+        cliSessionId: "child-sid",
+        workingDir: "/repo",
+        status: "active",
+      },
+    });
+
+    // Persist dispatch registry & threadIds cache
+    writeFileSync(
+      join(dataDir, "orchestrate-dispatch.json"),
+      JSON.stringify({
+        om_seed_child_1: {
+          orchSessionId: "sess-orch",
+          title: "鉴权模块修复与单测",
+          kind: "task",
+          status: "accepted",
+          targetChatId: "oc_group_1",
+          targetAppIds: ["cli_worker_codex"],
+          createdAt: "2026-11-30T10:00:00.000Z",
+        },
+      }),
+    );
+    writeFileSync(
+      join(dataDir, "dispatch-task-tree-cards.json"),
+      JSON.stringify({
+        "sess-orch": {
+          threadIds: { om_seed_child_1: "omt_thread_child_1" },
+        },
+      }),
+    );
+
+    const progress = readSessionTaskProgress({
+      sessionId: "sess-orch",
+      cliId: "claude-code",
+      larkAppId: "cli_orch",
+      dataDir,
+      localAppIds: new Set(["cli_orch", "cli_worker_codex"]),
+      botDisplayName: (appId) => (appId === "cli_worker_codex" ? "Operator-Codex" : undefined),
+      brand: "feishu",
+    });
+
+    expect(progress).toEqual({
+      todos: null,
+      children: [
+        {
+          kind: "subtopic",
+          id: "om_seed_child_1",
+          title: "鉴权模块修复与单测",
+          assignee: "Operator-Codex",
+          state: "running",
+          todos: { done: 2, total: 3 },
+          url: "https://applink.feishu.cn/client/thread/open?open_chat_id=oc_group_1&open_thread_id=omt_thread_child_1&openchatid=oc_group_1&openthreadid=omt_thread_child_1&thread_position=-1",
+        },
+      ],
+    });
+  });
+
+  it("falls back to session.larkThreadId with lark brand domain when dispatch-task-tree-cards.json is absent, handles closed children, and ignores malformed JSON", () => {
+    const dataDir = join(root, "data-adv");
+    mkdirSync(dataDir, { recursive: true });
+    process.env.SESSION_DATA_DIR = dataDir;
+
+    seedPersistedSessionRows(dataDir, "cli_worker_lark", {
+      "sess-closed-child": {
+        sessionId: "sess-closed-child",
+        larkAppId: "cli_worker_lark",
+        chatId: "oc_lark_group",
+        rootMessageId: "om_seed_closed",
+        larkThreadId: "omt_native_lark_thread",
+        cliId: "codex",
+        status: "closed",
+      },
+    });
+
+    writeFileSync(
+      join(dataDir, "orchestrate-dispatch.json"),
+      JSON.stringify({
+        om_seed_closed: {
+          orchSessionId: "sess-orch-lark",
+          title: "海外租户子话题排查",
+          kind: "task",
+          status: "accepted",
+          targetChatId: "oc_lark_group",
+          targetAppIds: ["cli_worker_lark"],
+          createdAt: "2026-11-30T10:00:00.000Z",
+        },
+      }),
+    );
+    // Malformed dispatch-task-tree-cards.json must degrade safely instead of throwing
+    writeFileSync(join(dataDir, "dispatch-task-tree-cards.json"), "{corrupted-json");
+
+    const progress = readSessionTaskProgress({
+      sessionId: "sess-orch-lark",
+      cliId: "claude-code",
+      larkAppId: "cli_orch_lark",
+      dataDir,
+      localAppIds: new Set(["cli_orch_lark", "cli_worker_lark"]),
+      botDisplayName: () => "Lark Worker",
+      brand: "lark",
+    });
+
+    expect(progress.children).toEqual([
+      {
+        kind: "subtopic",
+        id: "om_seed_closed",
+        title: "海外租户子话题排查",
+        assignee: "Lark Worker",
+        state: "closed",
+        url: "https://applink.larksuite.com/client/thread/open?open_chat_id=oc_lark_group&open_thread_id=omt_native_lark_thread&openchatid=oc_lark_group&openthreadid=omt_native_lark_thread&thread_position=-1",
+      },
+    ]);
+  });
+});

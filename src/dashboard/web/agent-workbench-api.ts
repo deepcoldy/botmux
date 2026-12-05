@@ -91,7 +91,7 @@ export interface WorkbenchApi {
   getTerminalViewLink(
     sessionId: string,
     signal?: AbortSignal,
-  ): Promise<{ url: string; expiresAt: number | null } | null>;
+  ): Promise<{ url: string; expiresAt: number | null } | { url: null; suspended: true; expiresAt: null } | null>;
   /** 让 bot 在会话原话题里发一条 @ 拥有者的定位标记。服务端对每个会话有 30s
    *  限流，超了返回 429 + `retry-after`（见 WorkbenchApiError.retryAfterSeconds）。 */
   locateSession(sessionId: string, signal?: AbortSignal): Promise<void>;
@@ -305,11 +305,12 @@ export function createWorkbenchApi(fetchImpl: typeof fetch = fetch): WorkbenchAp
       await jsonRequest(fetchImpl, previewPath(sessionId, 'lock'), { method: 'POST', signal }),
     ),
     async locateSession(sessionId, signal) {
-      await jsonRequest(
+      const receipt = await jsonRequest<{ ok?: unknown }>(
         fetchImpl,
         `/api/sessions/${encodeURIComponent(sessionId)}/locate`,
         { method: 'POST', signal },
       );
+      if (receipt.ok !== true) throw new WorkbenchApiError(502, '定位消息的送达未确认');
     },
     async getTerminalViewLink(sessionId, signal) {
       try {
@@ -335,7 +336,10 @@ export function createWorkbenchApi(fetchImpl: typeof fetch = fetch): WorkbenchAp
           ? body.expiresAt
           : null;
         return { url: sameOriginViewLink(body.url), expiresAt };
-      } catch {
+      } catch (error) {
+        if (error instanceof WorkbenchApiError && error.status === 503 && error.code === 'terminal_suspended') {
+          return { url: null, suspended: true, expiresAt: null };
+        }
         return null;
       }
     },

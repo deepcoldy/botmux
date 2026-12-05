@@ -65,7 +65,7 @@ function pipeline() {
     resolveDocCommentTarget: () => target, chunkCommentText: (content: string) => [content], replyToDocComment,
     sanitizeLocalAddressText, prepareLocalAddressContent, LocalAddressOutboundError, localAddressContextForBot,
     consumeDocCommentTurn: vi.fn(), finalOutputDedupeKey: () => 'doc-dedupe',
-    logger: { info: vi.fn(), debug: vi.fn(), error: vi.fn() }, FINAL_OUTPUT_RETRY_BACKOFF_MS: [0, 800, 2000],
+    logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }, FINAL_OUTPUT_RETRY_BACKOFF_MS: [0, 800, 2000],
   });
   const coordinator = new OutputDeliveryCoordinator(journal);
   let allowed = true;

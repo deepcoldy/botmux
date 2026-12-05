@@ -700,6 +700,49 @@ describe('codexTaskFailureCode (shared Codex-family failure classifier)', () => 
     expect(codexTaskFailureCode(exact)).toBe(CODEX_TASK_FAILED_ERROR_CODE);
   });
 
+  it.each([
+    ['400 Bad Request: invalid input[413].content malformed', CODEX_INVALID_REQUEST_ERROR_CODE],
+    ['400 validation failed at messages.413.role', CODEX_INVALID_REQUEST_ERROR_CODE],
+    ['400 Bad Request: validation at messages.429.role', CODEX_INVALID_REQUEST_ERROR_CODE],
+    ['request timed out after 413 seconds', CODEX_CONNECTION_ERROR_CODE],
+    ['connection timed out writing document 401', CODEX_CONNECTION_ERROR_CODE],
+    ['socket reset at item 503', CODEX_CONNECTION_ERROR_CODE],
+    ['invalid request at input[403]', CODEX_INVALID_REQUEST_ERROR_CODE],
+    [{ status: '400', message: 'adapter quoted a rate limit from input[429]' }, CODEX_INVALID_REQUEST_ERROR_CODE],
+    [{ error: { status_code: 413, message: 'field index 401' } }, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE],
+    [{ codex_error_info: { http_connection_failed: { http_status_code: 401 } }, message: 'field 429' }, CODEX_AUTH_ERROR_CODE],
+    [{ codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } }, CODEX_RATE_LIMIT_ERROR_CODE],
+    [{ response: { status: 429 } }, CODEX_RATE_LIMIT_ERROR_CODE],
+    [{ response: { status_code: 413 } }, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE],
+    [{ response: { statusCode: 503 } }, CODEX_UPSTREAM_ERROR_CODE],
+    [{ error: { response: { status: 401 } } }, CODEX_AUTH_ERROR_CODE],
+    [{ request: { status: 429 }, message: 'socket reset' }, CODEX_CONNECTION_ERROR_CODE],
+    [{ error: { type: 'request_too_large' } }, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE],
+    [{ status: 401, message: 'HTTP 429 Too Many Requests from inner diagnostic' }, CODEX_AUTH_ERROR_CODE],
+    [{ error: { error: { status_code: 400, error: { message: 'adapter reports rate limit at items[429]' } } } }, CODEX_INVALID_REQUEST_ERROR_CODE],
+    [{ message: JSON.stringify({ error: { statusCode: 403, message: 'index 429' } }) }, CODEX_AUTH_ERROR_CODE],
+    [{ metadata: { status_code: 429 }, message: 'socket reset at record 403' }, CODEX_CONNECTION_ERROR_CODE],
+    [{ status: 422, error: { message: 'unexpected status 429' } }, CODEX_RATE_LIMIT_ERROR_CODE],
+    [{ metadata: { type: 'request_too_large' }, message: 'network disconnected' }, CODEX_CONNECTION_ERROR_CODE],
+    ['401: access denied', CODEX_AUTH_ERROR_CODE],
+    ['HTTP/2 403: refused', CODEX_AUTH_ERROR_CODE],
+    ['unexpected status 429', CODEX_RATE_LIMIT_ERROR_CODE],
+    ['HTTP status code: 502', CODEX_UPSTREAM_ERROR_CODE],
+    [{ message: 'status: 429' }, CODEX_RATE_LIMIT_ERROR_CODE],
+    ['status: 503', CODEX_UPSTREAM_ERROR_CODE],
+    ['response status: 503', CODEX_UPSTREAM_ERROR_CODE],
+    ['status 429', CODEX_RATE_LIMIT_ERROR_CODE],
+    ['500 Server Error', CODEX_UPSTREAM_ERROR_CODE],
+    ['403 Access Denied', CODEX_AUTH_ERROR_CODE],
+    ['401 Access Denied', CODEX_AUTH_ERROR_CODE],
+    ['messages.status.429', CODEX_TASK_FAILED_ERROR_CODE],
+    ['messages[429].role', CODEX_TASK_FAILED_ERROR_CODE],
+    ['413 seconds', CODEX_TASK_FAILED_ERROR_CODE],
+    ['dump of tool output, item 429', CODEX_TASK_FAILED_ERROR_CODE],
+  ])('classifies HTTP status only from the response or an explicit diagnostic: %j', (error, expected) => {
+    expect(codexTaskFailureCode(error)).toBe(expected);
+  });
+
   it('classifies model gateway / upstream failures as codex_upstream_error', () => {
     // Live incident shape: the model gateway cancelled the stream mid-turn.
     expect(codexTaskFailureCode(
@@ -1353,6 +1396,67 @@ describe('drainCodexRollout', () => {
     });
     expect(failed.terminalErrorSummary).toContain('-4003 invalid_request_error');
     expect(failed.terminalErrorSummary).toContain('input[0].tools[0].description');
+  });
+
+  it.each(['model_not_found', 'model_not_available', 'model_unavailable'])(
+    'distinguishes a structured %s rejection from a generic bad request',
+    (code) => {
+      writeFileSync(path, ev({
+        type: 'event_msg',
+        payload: {
+          type: 'task_complete',
+          turn_id: 'model-rejection',
+          error: { message: JSON.stringify({
+            error: { code, type: 'invalid_request_error', message: 'Selected model is not available' },
+          }) },
+        },
+      }));
+      const terminal = drainCodexRollout(path, 0).events.find(e => e.kind === 'assistant_final');
+      expect(terminal).toMatchObject({
+        sourceTurnId: 'model-rejection',
+        terminalStatus: 'failed',
+        terminalErrorCode: 'codex_model_unavailable',
+      });
+      expect(terminal?.terminalLimitKind).toBeUndefined();
+    },
+  );
+
+  it.each([
+    [{ code: 'invalid_request_error', message: 'tool returned model_not_found' }, 'codex_invalid_request'],
+    [{ code: 'rate_limit_exceeded', message: '429' }, 'codex_rate_limited'],
+    [{ code: 'service_unavailable', message: '503 Service Unavailable' }, 'codex_upstream_error'],
+  ])('does not turn unrelated errors into a model rejection', (error, expected) => {
+    writeFileSync(path, ev({
+      type: 'event_msg',
+      payload: { type: 'task_complete', turn_id: 'other-failure', error },
+    }));
+    expect(drainCodexRollout(path, 0).events.find(e => e.kind === 'assistant_final'))
+      .toMatchObject({ terminalStatus: 'failed', terminalErrorCode: expected });
+  });
+
+  it('keeps a model rejection on its own turn without consuming a later reply', () => {
+    const start = Date.parse('2026-04-29T07:00:00Z');
+    const q = new CodexBridgeQueue(() => start);
+    q.mark('old-lark-turn', 'original task', start);
+    q.mark('next-lark-turn', 'new request', start + 1000);
+    writeFileSync(path, ev(userResponseItem('original task')) + ev({
+      timestamp: '2026-04-29T07:00:01Z', type: 'event_msg',
+      payload: { type: 'task_complete', turn_id: 'old-native-turn', error: {
+        code: 'model_not_found', type: 'invalid_request_error',
+      } },
+    }) + ev(userResponseItem('new request', '2026-04-29T07:00:02Z'))
+      + ev(assistantFinalResponseItem('new result', '2026-04-29T07:00:03Z')));
+    q.ingest(drainCodexRollout(path, 0).events);
+    const [oldTurn, nextTurn] = q.drainEmittable();
+    expect(oldTurn).toMatchObject({ turnId: 'old-lark-turn',
+      terminalStatus: 'failed', terminalErrorCode: 'codex_model_unavailable' });
+    const progress: BridgeSendMarker = { turnId: 'old-lark-turn',
+      responseKind: 'progress', messageId: 'om_progress', sentAtMs: start + 500 };
+    const kind = structuredFallbackKind(oldTurn, nextTurn.markTimeMs, [progress], false, true);
+    expect(kind).toBe('failed');
+    expect(shouldSuppressStructuredFallback(kind, oldTurn, nextTurn.markTimeMs,
+      [progress], false, 'send', true)).toBe(false);
+    expect(nextTurn).toMatchObject({ turnId: 'next-lark-turn', finalText: 'new result' });
   });
 
   it('redacts credentials and active syntax from bounded auth summaries', () => {

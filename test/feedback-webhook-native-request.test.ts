@@ -4,8 +4,8 @@ import { dispatchWebhookAttempt } from '../src/services/feedback-webhook-dispatc
 
 // Exercise the native transport's lookup callback, not the higher-level
 // `request` test hook: that hook used to conceal the all:true contract bug.
-const transport = vi.hoisted(() => ({ request: vi.fn() }));
-vi.mock('node:https', () => ({ request: transport.request }));
+const transport = { request: vi.fn() };
+vi.mock('node:https', () => ({ request: (...a: any[]) => transport.request(...a) }));
 
 const event = { eventId: 'evt-native', type: 'turn.completed' as const, version: 1 as const,
   time: '2026-08-11T00:00:00.000Z', data: { status: 'completed' } };

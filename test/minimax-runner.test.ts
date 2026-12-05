@@ -79,8 +79,12 @@ describe('MiniMax Code adapter', () => {
     const args = adapter.buildArgs({ sessionId: 'npm', resume: false,
       env: { MINIMAX_DATA_DIR: f.dataDir, PATH: dirname(f.node) } });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([f.packageRoot]);
-    expect(adapter.sandboxExtraExecPaths?.()).toEqual([f.executable, realpathSync(f.node)]);
-    expect(args[args.indexOf('--node-bin') + 1]).toBe(realpathSync(f.node));
+    // Entry-retaining contract: sandboxExtraExecPaths carries the named symlink
+    // entries (spawn argv + executableLinks topology); the worker canonicalizes
+    // them for the fs-policy grants.
+    expect(adapter.sandboxExtraExecPaths?.()).toEqual([bin, f.node]);
+    expect(realpathSync(bin)).toBe(f.executable);
+    expect(args[args.indexOf('--node-bin') + 1]).toBe(f.node);
     expect(adapter.authPaths).toEqual([f.dataDir]);
     expect(existsSync(join(f.root, '.mcode-active'))).toBe(false);
   });

@@ -176,6 +176,7 @@ export async function renewExpiringBytedcliIdentities(
         turnId: entry.identity.turnId,
         ...(entry.identity.openId ? { openId: entry.identity.openId } : {}),
         ...(entry.identity.meegoHome ? { meegoHome: entry.identity.meegoHome } : {}),
+        ...(entry.identity.meegoConsentRequired ? { meegoConsentRequired: true as const } : {}),
       };
       writeSessionIdentity(entry.sessionDataDir, entry.sessionId, identity, 'proven');
       entries.set(key, { ...entry, identity });

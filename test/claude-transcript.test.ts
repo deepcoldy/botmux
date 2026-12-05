@@ -7,7 +7,7 @@
  *   - extractAssistantText / joinAssistantText concatenate multi-block text.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, ftruncateSync, utimesSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, ftruncateSync, utimesSync, mkdirSync, renameSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { hasTrailingBridgeSentinelLine, shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
@@ -36,6 +36,7 @@ import {
   isTranscriptRateLimitEvent,
   transcriptFilesSignature,
   classifyClaudeTerminalEvent,
+  isClaudeTurnTerminalEvent,
   isSyntheticNoModelReplyEvent,
   apiErrorMessageText,
   claudeGoalAbortNotice,
@@ -161,6 +162,25 @@ describe('drainTranscript', () => {
     const r2 = drainTranscript(path, r1.newOffset);
     expect(r2.events.length).toBe(1);
     expect(r2.events[0].uuid).toBe('u2');
+  });
+
+  it('tracks the file and the actual complete-byte origin across idle reads and replacement', () => {
+    appendLine({ type: 'other', uuid: 'old-file-record-with-a-long-id' });
+    expect(drainTranscript(path, 0).appendStream).toBeUndefined();
+    const first = drainTranscript(path, 0, true);
+    expect(first.appendStream?.start).toBe(0);
+    expect(first.appendStream?.fileIdentity).toBeTruthy();
+    const idle = drainTranscript(path, first.newOffset, true);
+    expect(idle.events).toEqual([]);
+    expect(idle.appendStream).toEqual({ start: first.newOffset, fileIdentity: first.appendStream?.fileIdentity });
+
+    // Keep the old inode alive so a replacement cannot reuse it.
+    renameSync(path, `${path}.old`);
+    appendLine({ type: 'other', uuid: 'replacement' });
+    const replaced = drainTranscript(path, first.newOffset, true);
+    expect(replaced.events.map(event => event.uuid)).toEqual(['replacement']);
+    expect(replaced.appendStream?.start).toBe(0);
+    expect(replaced.appendStream?.fileIdentity).not.toBe(first.appendStream?.fileIdentity);
   });
 
   it('skips malformed JSON lines silently', () => {
@@ -351,6 +371,30 @@ describe('synthetic no-model-reply records', () => {
 });
 
 describe('classifyClaudeTerminalEvent', () => {
+  it.each(['prohibited_content', 'end_turn', 'stop_sequence'])('keeps client tool calls open with stop_reason=%s', stopReason => {
+    const call: TranscriptEvent = {
+      type: 'assistant',
+      message: {
+        role: 'assistant', model: 'proxy-model', stop_reason: stopReason,
+        content: [{ type: 'text', text: 'Checking.' }, { type: 'tool_use', id: 'call_1', name: 'Bash' }],
+      },
+    };
+    expect(classifyClaudeTerminalEvent(call)).toBeUndefined();
+  });
+
+  it('honors structured errors and terminal responses containing server-side tool blocks', () => {
+    const call: TranscriptEvent = {
+      type: 'assistant',
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'tool_use', id: 'call_1', name: 'Bash' }] },
+    };
+    expect(isClaudeTurnTerminalEvent({ ...call, isApiErrorMessage: true })).toBe(true);
+    expect(isClaudeTurnTerminalEvent({ ...call, apiErrorStatus: 429 })).toBe(true);
+    expect(classifyClaudeTerminalEvent({
+      type: 'assistant',
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'server_tool_use', id: 'srv_1', name: 'web_search' }] },
+    })).toEqual({ status: 'completed' });
+  });
+
   it('classifies the observed unknown + unexpected EOF fixture as retryable failure', () => {
     const ev: TranscriptEvent = {
       type: 'assistant',

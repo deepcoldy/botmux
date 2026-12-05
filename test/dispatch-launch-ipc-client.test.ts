@@ -43,13 +43,14 @@ describe('dispatch launch IPC client', () => {
     const path = dispatchLaunchIpcPath(dispatchId, 'start');
     const body = { dispatchId, value: 'x' };
     const fetchImpl = vi.fn().mockResolvedValue(response('{"ok":true}', 202, path));
+    const sourceCredential = { larkAppId: 'cli_source', secret: 'source-app-secret' };
     await expect(requestDispatchLaunchIpc({
       daemon, dispatchId, action: 'start', body, secret: SECRET, nonce: NONCE,
-      timestamp: TIMESTAMP, fetchImpl,
+      timestamp: TIMESTAMP, fetchImpl, sourceCredential,
     })).resolves.toEqual({ ok: true, status: 202, bodyRaw: '{"ok":true}' });
     const expectedHeaders = dispatchLaunchIpcHeaders({
       secret: SECRET, method: 'POST', pathWithQuery: path, bodyRaw: JSON.stringify(body),
-      target: daemon, nonce: NONCE, timestamp: TIMESTAMP,
+      target: daemon, nonce: NONCE, timestamp: TIMESTAMP, sourceCredential,
     });
     expect(fetchImpl).toHaveBeenCalledOnce();
     expect(fetchImpl).toHaveBeenCalledWith(`http://127.0.0.1:${daemon.ipcPort}${path}`, {
