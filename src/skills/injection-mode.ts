@@ -27,6 +27,8 @@ import { join } from 'node:path';
 import { readGlobalConfig } from '../global-config.js';
 import { loadBotConfigs } from '../bot-registry.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
+import { botInjectedEnv, buildSessionChildEnv } from '../core/env-policy.js';
+import { resolveSessionEnv } from '../core/session-env-resolve.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { t, type Locale } from '../i18n/index.js';
 import { escapeXmlText } from '../utils/xml.js';
@@ -207,7 +209,25 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
       if (b.promptInjection === 'none') continue;
       if (resolveSkillInjectionMode(b.skillInjection) !== 'global') continue;
       let sd: string | undefined;
-      try { sd = createCliAdapterSync(b.cliId, b.cliPathOverride).skillsDir; } catch { continue; }
+      try {
+        const adapter = createCliAdapterSync(b.cliId, b.cliPathOverride);
+        // Compose the same global `sessionEnv` → bot env/envUnset overlay the
+        // launch path resolves through resolveSessionEnv (the worker receives
+        // the composed result as cfg.env/cfg.envUnset). Using the raw bot
+        // fields here would miss the machine-wide layer and resolve a different
+        // ATOMCODE_HOME than the CLI child actually uses, so the install gate
+        // could write botmux skills into another bot's (e.g. zero-injection)
+        // real skills dir and fail that bot's preflight.
+        const resolvedEnv = resolveSessionEnv({
+          bot: b,
+          backendType: b.backendType ?? 'pty',
+        });
+        sd = adapter.resolveSkillsDir?.({
+          baseEnv: buildSessionChildEnv(process.env, b.envPolicy, resolvedEnv.envUnset),
+          env: botInjectedEnv(resolvedEnv.env, b.envPolicy),
+          envUnset: resolvedEnv.envUnset,
+        }) ?? adapter.skillsDir;
+      } catch { continue; }
       if (sd && expandHome(sd) === target) return true;
     }
   } catch { /* fall through */ }
