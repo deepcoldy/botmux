@@ -1,7 +1,7 @@
 /** Execute the real CLI command and message.get wrappers without booting the CLI
  * entry point. Only transport, session storage and daemon IPC are substituted. */
 import { readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { SHARED_ROUTE, sharedKey, sharedSpec } from '../src/core/shared-dispatch.js';
@@ -9,16 +9,18 @@ import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
-import { parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, parseDispatchArgs, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
 import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
 import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
   buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget } from '../src/core/dispatch.js';
 import { createDispatchReportBinding, hasVerifiedDispatchReportBindingForCaller,
+  resolveDispatchHandoffTarget,
   resolveVerifiedDispatchReportTarget } from '../src/core/dispatch-report-binding.js';
 import { isTrustedVcMeetingHostRelayParent } from '../src/services/vc-meeting-send-policy.js';
 import { resolveReportRelayFallbackTarget } from '../src/core/report-session-relay.js';
 import { isDutyTurn } from '../src/utils/duty-turn.js';
+import { buildDispatchHandoffRequest } from '../src/core/dispatch-handoff.js';
 
 function extract(path: string, names: string[]): string {
   const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
@@ -33,9 +35,12 @@ function extract(path: string, names: string[]): string {
 }
 
 const cliCode = extract('src/cli.ts', ['resolveDispatchThreadId', 'freezeDispatchOriginClaim', 'cmdDispatch',
+  // The handoff branch calls this module-local helper; extract it together with
+  // its ancestor-context proof so the rejection path stays executable in the sandbox.
+  'handOffDispatchToBoundSession', 'findAncestorSessionContext',
   // Real (not stubbed) task-tree sync so the default-off gate and its IPC
   // behaviour are exercised; only the HTTP layer (postCurrentSessionDaemonRoute) is a mock.
-  'syncDispatchTaskTreeAfterDispatch', 'trySyncDispatchTaskTree']);
+  'syncDispatchTaskTreeAfterDispatch', 'trySyncDispatchTaskTree', 'shellQuoteArg']);
 // larkGet / larkRequestDeadline live in lark-get.ts (re-exported by client.ts).
 const clientCode = extract('src/im/lark/lark-get.ts', ['larkRequestDeadline', 'larkGet'])
   + '\n' + extract('src/im/lark/client.ts', ['getMessageDetail', 'getMessageThreadId']);
@@ -66,6 +71,8 @@ function harness(mode: Mode, options: {
   resultDelivery?: 'relay' | 'publish' | 'publish-and-relay';
   dispatchRegistry?: Record<string, unknown>;
   bindingSecret?: string;
+  briefFile?: { path: string; content: string };
+  briefBase64?: string;
   resolveBotApps?: (receiver: string, chatId: string, appIds: string[]) => Promise<unknown>;
 } = {}) {
   const root = mode === 'into' ? 'om_existing' : 'om_seed';
@@ -113,19 +120,24 @@ function harness(mode: Mode, options: {
     steps.push('seed');
     return { ok: true, json: async () => ({ ok: true, dispatchRoot: root }) };
   });
+  const postSessionCliIpc = vi.fn(async (_port: number, _sessionId: string, _route: string, body: any) => ({
+    ok: true,
+    json: async () => ({ ok: true, sessionId: 'owner', turnId: body.turnId }),
+  }));
   const persistDispatchLifecycle = vi.fn(async (input: Record<string, unknown>) => ({
     transportState: input.transportState, acceptanceState: input.acceptanceState, errorCode: input.errorCode,
   }));
   const timeoutSignals: AbortController[] = [];
   const timeout = vi.fn((ms: number) => {
-    expect(ms).toBe(2_000);
+    expect([2_000, 15_000]).toContain(ms);
     const controller = new AbortController();
     timeoutSignals.push(controller);
     if (options.failure === 'timeout') queueMicrotask(() => controller.abort(new Error('deadline exceeded')));
     return controller.signal;
   });
   const state = {
-    randomUUID, SHARED_ROUTE, sharedKey, sharedSpec, computeInputHash,
+    randomUUID, createHash, buildDispatchHandoffRequest, decodeDispatchBriefBase64,
+    SHARED_ROUTE, sharedKey, sharedSpec, computeInputHash,
     findDaemon: () => ({ sharedDispatchProtocol: 'v1' }),
     parseDispatchArgs, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
@@ -180,14 +192,18 @@ function harness(mode: Mode, options: {
     assertProjectDispatchPolicy: vi.fn(async () => {}),
     ensureLocalBotCollaboration: vi.fn(async () => {}),
     resolveDataDir: () => '/isolated/data', join: (...parts: string[]) => parts.join('/'),
+    existsSync: (path: string) => path === options.briefFile?.path,
     // Host-shaped caller: no isolation channel/relay, so no origin claim to freeze.
     readManagedOriginCapability: () => null,
     readDispatchReportBindingSecret: () => options.bindingSecret,
+    findOnlineDaemon: () => ({ ipcPort: 12345 }),
+    postSessionCliIpc,
     hasVerifiedDispatchReportBindingForCaller,
+    resolveDispatchHandoffTarget,
     resolveVerifiedDispatchReportTarget,
     readFileSync: (path: string) => path.endsWith('orchestrate-dispatch.json')
       ? JSON.stringify(options.dispatchRegistry ?? {})
-      : '[]',
+      : path === options.briefFile?.path ? options.briefFile.content : '[]',
     waitForExactDispatchAcceptance: vi.fn(async () => ({
       acceptedBotAppIds: options.acceptance === 'accepted' ? ['cli_target'] : [],
       missingBotAppIds: options.acceptance === 'accepted' ? [] : ['cli_target'],
@@ -215,12 +231,16 @@ function harness(mode: Mode, options: {
   const command = new Function('state', 'with (state) { ' + cliCode + '; return cmdDispatch; }')(state);
   const args = ['--session-id', 'source',
     ...(options.acceptance || options.resolveBotApps ? ['--bot-app', 'cli_target'] : ['--bot', 'ou_target'])];
-  if (mode === 'into') args.push('--into', root, '--brief', '完成任务');
-  else if (mode === 'standby') args.push('--title', '任务', '--repo', '/repo', '--standby');
+  if (mode === 'into') {
+    args.push('--into', root);
+    if (options.briefBase64 !== undefined) args.push('--brief-base64', options.briefBase64);
+    else if (options.briefFile) args.push('--brief-file', options.briefFile.path);
+    else args.push('--brief', '完成任务');
+  } else if (mode === 'standby') args.push('--title', '任务', '--repo', '/repo', '--standby');
   else args.push('--title', '任务', '--brief', '完成任务');
   if (options.resultDelivery) args.push('--result-delivery', options.resultDelivery);
   return { run: () => command(args), command, root, stdout, stderr, state, steps, request,
-    replyMessage, postCurrentSessionDaemonRoute, persistDispatchLifecycle, timeout, timeoutSignals };
+    replyMessage, postCurrentSessionDaemonRoute, postSessionCliIpc, persistDispatchLifecycle, timeout, timeoutSignals };
 }
 
 function oldReceipt(mode: Mode) {
@@ -447,6 +467,54 @@ describe('dispatch --into completion protocol gating', () => {
     });
     await h.run();
     expect(kickoffText(h)).not.toContain('botmux report --dispatch-root');
+  });
+
+  it('hands off canonical argv with a frozen brief and without the caller session id', async () => {
+    const handoffBinding = createDispatchReportBinding(SECRET, {
+      dispatchRoot: 'om_existing', targetLarkAppId: 'cli_source', targetSessionId: 'owner',
+      targetChatId: 'oc_chat', targetScope: 'thread', sourceName: '原话题编排',
+      issuedAt: '2026-11-24T00:00:00.000Z',
+    });
+    const h = harness('into', {
+      acceptance: 'accepted', resultDelivery: 'publish-and-relay', freshTurnId: 'om_caller_turn',
+      bindingSecret: SECRET, dispatchRegistry: { om_existing: { reportBinding: handoffBinding } },
+      briefFile: { path: './task.md', content: '批次正文\n第二行' },
+    });
+    await expect(h.run()).rejects.toThrow('exit:0');
+    expect(h.postSessionCliIpc).toHaveBeenCalledTimes(1);
+    const [, sessionId, route, body] = h.postSessionCliIpc.mock.calls[0]!;
+    expect(sessionId).toBe('source');
+    expect(route).toBe('dispatch-handoff');
+    const expected = buildDispatchHandoffRequest({
+      dispatchRoot: 'om_existing',
+      argv: ['dispatch', '--session-id', 'source', '--bot-app', 'cli_target', '--into', 'om_existing',
+        '--brief-file', './task.md', '--result-delivery', 'publish-and-relay'],
+      briefSnapshot: '批次正文\n第二行',
+      origin: { sessionId: 'source', larkAppId: 'cli_source', turnId: 'om_caller_turn' },
+    });
+    expect(expected.ok).toBe(true);
+    if (!expected.ok) return;
+    expect(body).toEqual({
+      rootMessageId: 'om_existing', argv: expected.value.argv, turnId: expected.value.turnId,
+      originTurnId: 'om_caller_turn',
+    });
+    expect(body.prompt).toBeUndefined();
+    expect(body.argv).not.toContain('./task.md');
+    const replay = parseDispatchArgs(body.argv.slice(1));
+    const replayBrief = replay.ok
+      ? replay.value.brief ?? ((replay.value as any).briefBase64
+        ? Buffer.from((replay.value as any).briefBase64, 'base64').toString('utf8') : undefined)
+      : undefined;
+    expect(replayBrief).toBe('批次正文\n第二行');
+  });
+
+  it('decodes the base64 brief when the owner replays the command', async () => {
+    const brief = 'nul\0and\x1b[31m\n批次正文';
+    const h = harness('into', {
+      sourceRootMessageId: 'om_existing', briefBase64: Buffer.from(brief, 'utf8').toString('base64'),
+    });
+    await h.run();
+    expect(kickoffText(h)).toContain(brief);
   });
 
   it('keeps botmux report --dispatch-root when --into targets a verified dispatch bound to this caller', async () => {

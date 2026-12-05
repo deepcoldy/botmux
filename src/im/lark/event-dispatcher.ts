@@ -50,6 +50,7 @@ import { trustsFederatedSameOwnerBot } from '../../services/federated-bot-trust.
 import { isStewardSilentJoin } from '../../services/steward-auto-join.js';
 import { docWatchAnchor, getDocSubscription, putDocSubscription, removeDocSubscription, listAllDocSubscriptions, recordDocWatchActivity, setDocTitle, settleDocCommentWsDelivery, type DocSubscription, type DocWatchOutcome } from '../../services/doc-subs-store.js';
 import { wasPendingReviewNotified, markPendingReviewNotified } from '../../services/under-review-notify-store.js';
+import { clearRequiredScopeNotice, recordRequiredScopeNoticeDelivered, requiredScopeNoticeKey, wasRequiredScopeNoticeDelivered } from '../../services/required-scope-notice-store.js';
 import { beginVcScopeObservation, notifyVcMissingScopesOnce } from '../../services/vc-scope-notify-store.js';
 import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
 import {
@@ -1024,6 +1025,9 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
     const rawMissingCritical = BOTMUX_REQUIRED_SCOPES.filter(scope =>
       scope.critical && (!grantedScopes.has(scope.name) || missingBuckets.tenant.includes(scope.name)),
     );
+    if (rawMissingCritical.length === 0) {
+      clearRequiredScopeNotice(config.session.dataDir, larkAppId);
+    }
     const criticalNames = new Set(rawMissingCritical.map(scope => scope.name));
     const rawMissingOptional = BOTMUX_REQUIRED_SCOPES.filter(scope => !criticalNames.has(scope.name)
       && (missingNames.has(scope.name) || (!scope.critical && !grantedScopes.has(scope.name))),
@@ -1146,6 +1150,10 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       logger.warn(`[${larkAppId}] no resolved admin open_id in allowedUsers; missing-scope warning visible only in daemon log`);
       return;
     }
+    const dataDir = config.session.dataDir;
+    const missingCriticalNames = missingCritical.map(scope => scope.name);
+    const noticeKey = requiredScopeNoticeKey(adminOpenId, missingCriticalNames);
+    if (wasRequiredScopeNoticeDelivered(dataDir, larkAppId, noticeKey)) return;
     const criticalLines = missingCritical.map((s, i) =>
       `${i + 1}. **${s.desc}** (\`${s.name}\`)\n   ${buildScopeDeepLink(bot.config.larkAppId, s.name, brand)}`,
     ).join('\n\n');
@@ -1157,7 +1165,11 @@ async function checkRequiredScopesOnce(larkAppId: string, isCurrent: () => boole
       `**操作步骤（点链接 → 申请开通 → 重启 daemon）**：\n\n` +
       `${criticalLines}\n\n` +
       `开通完成后执行 \`botmux restart\`，botmux 会再次自检。${optionalBlock}`;
-    await dmAdmin(larkAppId, adminOpenId, dm, `missing scopes: ${missingCritical.map(s => s.name).join(',')}`);
+    const ownsNotice = () => isCurrent() && getAdminOpenId(getBot(larkAppId)) === adminOpenId;
+    const delivered = await dmAdmin(larkAppId, adminOpenId, dm, `missing scopes: ${missingCriticalNames.join(',')}`, () => {
+      if (!ownsNotice()) throw new Error('scope_repair_owner_changed');
+    });
+    if (delivered && ownsNotice()) recordRequiredScopeNoticeDelivered(dataDir, larkAppId, noticeKey);
   } catch (err: any) {
     logger.debug(`[${larkAppId}] scope check errored: ${err?.message ?? err}`);
   }
