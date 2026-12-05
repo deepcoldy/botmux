@@ -4,6 +4,7 @@ import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
 import { recoveryOutcomeView } from './recovery-outcome.js';
+import { terminalSessionSuspended } from './terminal-wake-policy.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
 import { MachineLarkCredentialError, resolveMachineLarkUserCredential } from '../services/lark-machine-user-credential.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
@@ -9694,6 +9695,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/view-link', (req, res, params) => {
   if (!ipcHmacAuthorized(req)) return jsonRes(res, 401, { ok: false, error: 'unauthorized' });
   const ds = findActiveBySessionId(params.sessionId);
   if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  if (terminalSessionSuspended(ds)) return jsonRes(res, 503, { ok: false, error: 'terminal_suspended' });
   const port = ds.workerPort ?? ds.session.webPort;
   if (!port || !ds.workerViewToken) return jsonRes(res, 409, { ok: false, error: 'terminal_unavailable' });
   jsonRes(res, 200, { ok: true, url: buildTerminalUrl(ds, { viewScope: 'worker' }) });

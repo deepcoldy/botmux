@@ -8106,6 +8106,20 @@ describe('GET /api/sessions/:sessionId/view-link', () => {
     spy.mockRestore();
   });
 
+  it('reports deliberate suspension even if the retired worker left a token and port', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const spy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId: 's3', webPort: 4321, suspendedColdResume: true },
+      worker: { killed: true }, workerPort: 4321, workerViewToken: 'old-view',
+    } as any);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s3/view-link`, { headers: tokenAuthHeaders() });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ ok: false, error: 'terminal_suspended' });
+    } finally { spy.mockRestore(); }
+  });
+
   it('P1-5: refuses when only a STALE persisted port survives the dead worker', async () => {
     // session.webPort 是落盘的，worker 死掉后还在；workerViewToken 只在 ready 时写入。
     // 这种「端口还在、boot token 没了」的状态下不能给链接：中央拿不到当前这一代的
