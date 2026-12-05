@@ -24,6 +24,16 @@ function isCallbackBehavior(node: unknown): node is Record<string, unknown> {
     && (node as Record<string, unknown>).type === 'callback');
 }
 
+/** A select/overflow option: its `value` is the machine identity returned as
+ * `action.option` and matched exactly by card handlers, so it stays verbatim;
+ * only the rendered `text` subtree is mention-cleaned. */
+function mentionlessOption<T>(option: T): T {
+  if (!option || typeof option !== 'object' || Array.isArray(option)) return mentionlessNode(option);
+  const opt = option as Record<string, unknown>;
+  return Object.fromEntries(Object.entries(opt).map(([key, child]) =>
+    [key, key === 'value' ? child : mentionlessNode(child)])) as T;
+}
+
 function mentionlessNode<T>(node: T): T {
   if (typeof node === 'string') return mentionlessText(node) as T;
   if (Array.isArray(node)) return node.map(child => mentionlessNode(child)) as T;
@@ -47,6 +57,15 @@ function mentionlessNode<T>(node: T): T {
     if (key === 'behaviors' && Array.isArray(child)) {
       return [key, child.map(behavior => (isCallbackBehavior(behavior) ? behavior : mentionlessNode(behavior)))];
     }
+    // Selection controls (select_static / multi_select_static / overflow):
+    // `options[].value` is the option identity and `initial_option` /
+    // `selected_values` point at those identities. Rewriting them makes a
+    // legitimate at-shaped identity fail the handler's exact match ("option
+    // expired"); only the option's visible `text` should be cleaned.
+    if (key === 'options' && Array.isArray(child)) {
+      return [key, child.map(option => mentionlessOption(option))];
+    }
+    if (key === 'initial_option' || key === 'selected_values') return [key, child];
     return [key, mentionlessNode(child)];
   })) as T;
 }

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
 
 import { getBot, registerBot } from '../src/bot-registry.js';
-import { buildRelayPickerCard, buildTurnFailedCard } from '../src/im/lark/card-builder.js';
+import { buildRelayPickerCard, buildSessionTagCard, buildTurnFailedCard } from '../src/im/lark/card-builder.js';
 import {
   insertCardElements, patchCardStreamElement, replaceCardElement, replyMessage,
   sendEphemeralCard, sendMessage, sendUserMessage, updateCardJson,
@@ -127,6 +127,47 @@ describe('Lark mention suppression at the provider write boundary', () => {
     await sendMessage(app, 'oc_test', JSON.stringify(arrayCard), 'interactive');
     const arrayWire = JSON.parse(writes[2].data.content);
     expect(arrayWire.body.elements[0].behaviors[0].value).toEqual(['<at id=ou_owner>Owner</at>']);
+  });
+
+  it('preserves select option identities and selection pointers while cleaning option text', async () => {
+    const { app, writes } = capture();
+    const identity = '<at id=ou_owner>Owner</at>';
+    // Real session-tag card: an at-shaped option value is a legal tag identity
+    // (cleanValue only bounds length/charset), and the current selection makes
+    // initial_option point at that identity.
+    const sessionCard = buildSessionTagCard({
+      sessionId: 'sess_fixture',
+      nonce: 'nonce_fixture',
+      options: { options: [{ text: identity, value: identity }], toggles: [] },
+      selection: { path: [identity], toggles: {} },
+    });
+    await sendMessage(app, 'oc_test', sessionCard, 'interactive');
+    const wire = JSON.parse(writes[0].data.content);
+    const select = wire.body.elements.find((el: any) => el.tag === 'select_static');
+    expect(select).toBeTruthy();
+    // The crafted option is options[0] (the clear option is appended last).
+    expect(select.options[0].value).toBe(identity);
+    expect(select.initial_option).toBe(identity);
+    // The rendered option label is still mention-neutralized.
+    expect(select.options[0].text.content).toBe('Owner');
+    // Callback routing state is untouched as well.
+    expect(select.behaviors[0].value.session_id).toBe('sess_fixture');
+    // The exact-match the real session-tag handler performs on action.option
+    // still succeeds against the card's original option identity.
+    expect([{ value: identity }].some(o => o.value === select.options[0].value)).toBe(true);
+
+    // Multi-select (Ask dropdown shape): per-option value and selected_values
+    // pointers stay opaque; only the visible label is cleaned.
+    const multi = { schema: '2.0', body: { elements: [{
+      tag: 'multi_select_static', name: 'pick_0',
+      options: [{ text: { tag: 'plain_text', content: identity }, value: identity }],
+      selected_values: [identity],
+    }] } };
+    await sendMessage(app, 'oc_test', JSON.stringify(multi), 'interactive');
+    const mw = JSON.parse(writes[1].data.content).body.elements[0];
+    expect(mw.options[0].value).toBe(identity);
+    expect(mw.selected_values).toEqual([identity]);
+    expect(mw.options[0].text.content).toBe('Owner');
   });
 
   it('suppresses the owner mention on an automatically rendered failure card', async () => {
