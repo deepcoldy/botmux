@@ -28,18 +28,26 @@ const ALLOWED_TRANSITIONS: Readonly<Record<DispatchLaunchOperationState, readonl
   delivery_unknown: [],
 };
 
-function ownerDirectory(dataDir: string, ownerLarkAppId: string): string {
+function ownerDirectory(dataDir: string, ownerLarkAppId: string, topicStart: boolean): string {
   return join(
     dataDir,
     'dispatch-launch',
-    'operations',
+    // A pre-extension daemon scans only `operations`. Keep new payload and
+    // proof-bearing records out of that directory so rollback cannot make one
+    // unknown record abort recovery of every ordinary launch. New daemons scan both.
+    topicStart ? 'operations-v2' : 'operations',
     createHash('sha256').update(ownerLarkAppId).digest('hex'),
   );
 }
 
-function operationPath(dataDir: string, ownerLarkAppId: string, dispatchId: string): string {
+function operationPath(
+  dataDir: string,
+  ownerLarkAppId: string,
+  dispatchId: string,
+  topicStart: boolean,
+): string {
   if (!DISPATCH_LAUNCH_ID_RE.test(dispatchId)) throw new Error('invalid dispatch launch id');
-  return join(ownerDirectory(dataDir, ownerLarkAppId), `${dispatchId}.json`);
+  return join(ownerDirectory(dataDir, ownerLarkAppId, topicStart), `${dispatchId}.json`);
 }
 
 function readOperation(path: string): DispatchLaunchOperationV1 | undefined {
@@ -92,18 +100,41 @@ export interface DispatchLaunchOperationStore {
     dispatchId: string;
     expectedState: DispatchLaunchOperationState | readonly DispatchLaunchOperationState[];
     next: DispatchLaunchOperationV1;
+    /** Source-only adoption of a target snapshot that already advanced durably. */
+    allowPostPreparedReconcile?: boolean;
   }): DispatchLaunchOperationV1;
   listRecoverable(): DispatchLaunchOperationV1[];
   listAwaitingProof(): Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;
+  listRecoveryConflicts(): Array<{ dispatchId: string; error: DispatchLaunchOperationConflictError }>;
 }
+
+type StoredOperation = { path: string; operation: DispatchLaunchOperationV1 };
 
 /** Durable, per-owner CAS store. A daemon must construct this only for its own app id. */
 export function createDispatchLaunchOperationStore(input: {
   dataDir: string;
   ownerLarkAppId: string;
 }): DispatchLaunchOperationStore {
-  const directory = ownerDirectory(input.dataDir, input.ownerLarkAppId);
-  const pathFor = (dispatchId: string): string => operationPath(input.dataDir, input.ownerLarkAppId, dispatchId);
+  const legacyDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, false);
+  const pathsFor = (dispatchId: string) => ({
+    legacy: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, false),
+    shared: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'shared-runs', `${dispatchId}.json`),
+    defaults: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'target-defaults', `${dispatchId}.json`),
+    topicStart: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, true),
+  });
+  const readStored = (dispatchId: string): StoredOperation | undefined => {
+    const paths = pathsFor(dispatchId);
+    const found: StoredOperation[] = [];
+    for (const path of Object.values(paths)) {
+      const operation = readOperation(path);
+      if (operation) found.push({ path, operation });
+    }
+    if (found.length > 1) throw new DispatchLaunchOperationConflictError(
+      'dispatch id exists in both ordinary and topic-start operation stores', found[0]!.operation,
+    );
+    if (found.length) return found[0];
+    return undefined;
+  };
   const assertOwner = (operation: DispatchLaunchOperationV1): void => {
     if (operation.owner !== 'source' && operation.owner !== 'target') {
       throw new DispatchLaunchOperationConflictError('operation owner is invalid');
@@ -117,59 +148,97 @@ export function createDispatchLaunchOperationStore(input: {
   };
   const listMatching = (
     predicate: (operation: DispatchLaunchOperationV1) => boolean,
+    conflicts?: Array<{ dispatchId: string; error: DispatchLaunchOperationConflictError }>,
   ): DispatchLaunchOperationV1[] => {
-    if (!existsSync(directory)) return [];
     const operations: DispatchLaunchOperationV1[] = [];
-    for (const name of readdirSync(directory).sort()) {
-      if (!name.endsWith('.json')) continue;
-      const operation = readOperation(join(directory, name));
-      if (!operation) continue;
-      assertOwner(operation);
-      if (predicate(operation)) operations.push(operation);
+    const seen = new Set<string>();
+    const conflictIds = new Set<string>();
+    const topicDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, true);
+    for (const directory of [legacyDirectory, topicDirectory, join(topicDirectory, 'target-defaults'), join(topicDirectory, 'shared-runs')]) {
+      if (!existsSync(directory)) continue;
+      for (const name of readdirSync(directory).sort()) {
+        if (!name.endsWith('.json')) continue;
+        const operation = readOperation(join(directory, name));
+        if (!operation) continue;
+        assertOwner(operation);
+        if (seen.has(operation.dispatchId)) {
+          if (!conflictIds.has(operation.dispatchId)) {
+            conflictIds.add(operation.dispatchId);
+            // The conflicting id is unusable, but it must not hold every other
+            // durable operation hostage during startup recovery.
+            for (let index = operations.length - 1; index >= 0; index -= 1) {
+              if (operations[index]!.dispatchId === operation.dispatchId) operations.splice(index, 1);
+            }
+            conflicts?.push({
+              dispatchId: operation.dispatchId,
+              error: new DispatchLaunchOperationConflictError(
+                'dispatch id exists in both ordinary and topic-start operation stores', operation,
+              ),
+            });
+          }
+          continue;
+        }
+        if (conflictIds.has(operation.dispatchId)) continue;
+        seen.add(operation.dispatchId);
+        if (predicate(operation)) operations.push(operation);
+      }
     }
-    return operations;
+    return operations.sort((left, right) => left.dispatchId.localeCompare(right.dispatchId));
   };
 
   return {
     get(dispatchId) {
-      const operation = readOperation(pathFor(dispatchId));
-      if (operation) assertOwner(operation);
-      return operation;
+      const stored = readStored(dispatchId);
+      if (stored) assertOwner(stored.operation);
+      return stored?.operation;
     },
     create(rawOperation) {
       const operation = parseDispatchLaunchOperation(rawOperation);
       assertOwner(operation);
-      const path = pathFor(operation.dispatchId);
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
-      return withFileLockSync(path, () => {
-        const existing = readOperation(path);
+      const paths = pathsFor(operation.dispatchId);
+      // Every mutation for one dispatch id uses the legacy lock, including a
+      // topic-start record. This preserves cross-directory create/CAS exclusion
+      // and coordinates with older daemons for ordinary records.
+      mkdirSync(legacyDirectory, { recursive: true, mode: 0o700 });
+      return withFileLockSync(paths.legacy, () => {
+        const existing = readStored(operation.dispatchId);
         if (existing) {
-          assertOwner(existing);
-          if (!sameIdentity(existing, operation)) {
+          assertOwner(existing.operation);
+          if (!sameIdentity(existing.operation, operation)) {
             throw new DispatchLaunchOperationConflictError(
-              'dispatch id already belongs to a different operation', existing,
+              'dispatch id already belongs to a different operation', existing.operation,
             );
           }
-          return { created: false, operation: existing };
+          return { created: false, operation: existing.operation };
         }
+        const extended = operation.kickoff.payload.topicStart || operation.sourceProofVerified === true;
+        const path = operation.kickoff.payload.topicStart?.shared ? paths.shared : operation.requestedOverride === null ? paths.defaults : extended ? paths.topicStart : paths.legacy;
         writeOperation(path, operation);
         return { created: true, operation };
       });
     },
-    transition({ dispatchId, expectedState, next: rawNext }) {
+    transition({ dispatchId, expectedState, next: rawNext, allowPostPreparedReconcile = false }) {
       const next = parseDispatchLaunchOperation(rawNext);
       assertOwner(next);
       if (next.dispatchId !== dispatchId) {
         throw new DispatchLaunchOperationConflictError('transition changed dispatch id');
       }
       const expectedStates = Array.isArray(expectedState) ? expectedState : [expectedState];
-      const path = pathFor(dispatchId);
-      return withFileLockSync(path, () => {
-        const current = readOperation(path);
-        if (!current) throw new DispatchLaunchOperationConflictError('operation does not exist');
+      const paths = pathsFor(dispatchId);
+      mkdirSync(legacyDirectory, { recursive: true, mode: 0o700 });
+      return withFileLockSync(paths.legacy, () => {
+        const stored = readStored(dispatchId);
+        if (!stored) throw new DispatchLaunchOperationConflictError('operation does not exist');
+        const current = stored.operation;
         assertOwner(current);
         if (!sameIdentity(current, next)) {
           throw new DispatchLaunchOperationConflictError('transition changed immutable operation identity', current);
+        }
+        if (stored.path === paths.legacy && next.sourceProofVerified === true) {
+          throw new DispatchLaunchOperationConflictError('cannot add source proof to a legacy operation record', current);
+        }
+        if (current.sourceProofVerified === true && next.sourceProofVerified !== true) {
+          throw new DispatchLaunchOperationConflictError('transition removed verified source proof', current);
         }
         if (!samePreparedIdentity(current, next)) {
           throw new DispatchLaunchOperationConflictError('transition changed prepared launch identity', current);
@@ -177,13 +246,16 @@ export function createDispatchLaunchOperationStore(input: {
         if (!expectedStates.includes(current.state)) {
           throw new DispatchLaunchOperationConflictError(`expected state ${expectedStates.join('|')}, got ${current.state}`, current);
         }
-        if (!ALLOWED_TRANSITIONS[current.state].includes(next.state)) {
+        const postPreparedReconcile = allowPostPreparedReconcile
+          && current.state === 'preparing'
+          && next.state !== 'created' && next.state !== 'preparing';
+        if (!postPreparedReconcile && !ALLOWED_TRANSITIONS[current.state].includes(next.state)) {
           throw new DispatchLaunchOperationConflictError(`illegal transition ${current.state} -> ${next.state}`, current);
         }
         if (Date.parse(next.updatedAt) < Date.parse(current.updatedAt)) {
           throw new DispatchLaunchOperationConflictError('updatedAt moved backwards', current);
         }
-        writeOperation(path, next);
+        writeOperation(stored.path, next);
         return next;
       });
     },
@@ -192,6 +264,11 @@ export function createDispatchLaunchOperationStore(input: {
     },
     listAwaitingProof() {
       return listMatching(operation => operation.state === 'awaiting_proof') as Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;
+    },
+    listRecoveryConflicts() {
+      const conflicts: Array<{ dispatchId: string; error: DispatchLaunchOperationConflictError }> = [];
+      listMatching(() => false, conflicts);
+      return conflicts;
     },
   };
 }

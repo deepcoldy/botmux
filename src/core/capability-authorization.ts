@@ -13,8 +13,10 @@ import { t, type Locale } from '../i18n/index.js';
 import type { BotConfig } from '../bot-registry.js';
 import { beginBytedcliLogin, describeBytedcliAuth } from '../services/bytedcli-auth.js';
 import { beginLarkCliLogin, describeLarkCliAuth } from '../services/lark-cli-auth.js';
-import { onMeegoChallengeGone, onMeegoLoginCompleted, requestMeegoLogin } from '../services/meego-auth.js';
-import type { MeegoTenant } from '../services/bytedcli-home.js';
+import { confirmMeegoLoginLinkDelivery, onMeegoChallengeGone, onMeegoLoginCompleted, requestMeegoLogin } from '../services/meego-auth.js';
+import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
+import { SHARED_LOGIN_CONSENT_ACTION, sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
+import { hasMeegoLogin, type MeegoTenant } from '../services/bytedcli-home.js';
 import { capabilityOn, credentialSourceOf, TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import type { ToolIdentityOutcome } from './turn-cli-identity.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
@@ -32,6 +34,19 @@ import { hasReason, NOT_AUTHORIZED_REASONS } from './refusal-reasons.js';
 type SendDirect = (openId: string, text: string) => Promise<unknown>;
 
 /** The sender of a task's authorization notices: a direct message, else a card only that person sees in the task's chat (none in a one-to-one chat). */
+/** Like {@link privateNoticeSender}, for an interactive card. */
+export function privateCardSender(appId: string, chat: { chatId?: string; chatType?: string }): SendDirect {
+  const { chatId } = chat;
+  return async (to, card) => {
+    try {
+      return await sendUserMessage(appId, to, card, 'interactive');
+    } catch (error) {
+      if (!chatId || chat.chatType === 'p2p') throw error;
+      return sendEphemeralCard(appId, chatId, to, card);
+    }
+  };
+}
+
 export function privateNoticeSender(appId: string, chat: { chatId?: string; chatType?: string }, isCurrent?: () => boolean): SendDirect {
   const { chatId } = chat;
   function requireCurrent() {
@@ -244,6 +259,33 @@ const CREATION_OFFER_COOLDOWN_MS: Readonly<Partial<Record<UnattendedProvider, nu
 const CREATION_OFFER_RETENTION_MS = 60 * 60_000;
 
 /**
+ * A person already logged in to Meego through another bot, creating a task on a
+ * bot they have not allowed to use that login, is asked once now rather than at
+ * the task's first run. Nothing is asked of anyone without such a login: no
+ * Meego login is started here.
+ */
+async function offerMeegoConsentAtCreation(args: {
+  botConfig: BotConfig; openId: string; locale: Locale | undefined; sendCard: SendDirect;
+}): Promise<void> {
+  const { botConfig, openId } = args;
+  if (!capabilityOn(botConfig.triggerUserAuth, 'meego') || sharedLoginConsented(botConfig.larkAppId, openId)
+    || sharedLoginDeclined(botConfig.larkAppId, openId) || !hasMeegoLogin(openId)) return;
+  const key = JSON.stringify([botConfig.larkAppId, openId, SHARED_LOGIN_CONSENT_ACTION]);
+  const now = Date.now();
+  const last = offeredAt.get(key);
+  if (last && now - last.at < CREATION_OFFER_RETENTION_MS) return;
+  const record: OfferRecord = { at: now, openId, provider: 'meego', tenant: '' };
+  offeredAt.set(key, record);
+  try {
+    await args.sendCard(openId, sharedLoginConsentCard({ openId, provider: 'Meego', locale: args.locale }));
+    logger.info(`[unattended-auth] creation offer for ${openId} on ${botConfig.larkAppId}: Meego consent`);
+  } catch (error) {
+    if (offeredAt.get(key) === record) offeredAt.delete(key);
+    logger.warn(`[unattended-auth] Meego consent card not delivered at creation: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
  * Sends `openId` ONE private message with an authorization entry for every
  * enabled Lark/ByteCloud capability they definitely have no credentials for
  * (platform-backed ones arrive as the platform's own card). Meego waits for
@@ -256,8 +298,11 @@ export async function offerAuthorizationAtCreation(args: {
   botConfig: BotConfig; openId: string; locale: Locale | undefined; sendDirect: SendDirect;
   /** Set when the person is the sender of the turn that creates the task: what that turn published for them. */
   published?: (tool: TriggerUserAuthTool) => string | undefined;
+  /** Sends an interactive card privately: the shared-login consent card. */
+  sendCard?: SendDirect;
 }): Promise<void> {
   const { botConfig, openId, locale } = args;
+  if (args.sendCard) await offerMeegoConsentAtCreation({ botConfig, openId, locale, sendCard: args.sendCard });
   const generation = snapshotNoticeGeneration(openId);
   const keyFor = (provider: UnattendedProvider) => JSON.stringify([botConfig.larkAppId, openId, provider, noticeTenantKey(provider)]);
   const keyOf = (e: AuthorizationEntry) => keyFor(e.provider);
@@ -329,6 +374,8 @@ export async function offerAuthorizationAtCreation(args: {
         t('unattended.lapse_entry', { capability: capabilityOfProvider(provider), where: url! }, locale));
       try {
         await args.sendDirect(openId, [t('creation.auth_entry', undefined, locale), ...lines].join('\n'));
+        logger.info(`[unattended-auth] creation offer for ${openId} on ${botConfig.larkAppId}: ${directEntries.map(e => e.provider).join(', ')}`
+          + ` judged missing from ${args.published ? 'the creating turn\'s identity' : 'local login state'}`);
       } catch (e) {
         for (const entry of directEntries) rollback(keyOf(entry));
         throw e;
@@ -444,6 +491,8 @@ export async function deliverUnattendedLapse(args: {
   isCurrent?: () => boolean;
   /** Captured by noticeUnattendedLapse before its asynchronous entry assembly. */
   noticeGeneration?: NoticeGenerationSnapshot;
+  /** Called only when the private notice actually carried the Meego URL. */
+  onMeegoLinkDelivered?: () => void;
 }): Promise<UnattendedNoticeOutcome> {
   if (args.isCurrent?.() === false) return 'undelivered';
   const { appId, taskId, openId, locale, entries } = args;
@@ -506,8 +555,11 @@ export async function deliverUnattendedLapse(args: {
     lines.push(t('unattended.meego_completion_hint', { command: meegoLoginCommand(args.tenant) }, locale));
   }
   const text = [t('unattended.lapse_notice', { task: args.taskName, capabilities: currentRest.map(e => capabilityOfProvider(e.provider)).join(', ') }, locale), ...lines].join('\n');
-  try { await args.sendDirect(openId, text); return outcome; }
-  catch (error) {
+  try {
+    await args.sendDirect(openId, text);
+    if (currentRest.some(e => e.provider === 'meego' && !!e.url)) args.onMeegoLinkDelivered?.();
+    return outcome;
+  } catch (error) {
     for (const e of currentRest) rollback(e);
     logger.warn(`[unattended-auth] lapse notice not delivered: ${error instanceof Error ? error.message : String(error)}`);
     return 'undelivered';
@@ -541,14 +593,19 @@ export function clearRestoredLapses(args: {
 export async function requestUnattendedAuthorization(args: {
   appId: string; taskId: string; taskName: string; openId: string; locale: Locale | undefined; botConfig: BotConfig;
   provider: UnattendedProvider; tenant?: MeegoTenant; sendDirect: SendDirect;
+  /** Sends an interactive card privately: the shared-login consent card. */
+  sendCard?: SendDirect;
 }): Promise<'ready' | 'unavailable' | UnattendedNoticeOutcome> {
   const { provider, botConfig, openId } = args;
   let url: string | undefined;
+  let meegoDeliveryId: string | undefined;
   if (provider === 'meego') {
-    const login = await requestMeegoLogin(openId, args.tenant);
+    const login = await requestMeegoLogin(openId, args.tenant, args.appId);
     if (login.state === 'unavailable') return 'unavailable';
+    if (login.state === 'ready' && !sharedLoginConsented(args.appId, openId)) return await offerUnattendedConsent(args);
     if (login.state === 'ready') { clearUnattendedLapse(args.appId, args.taskId, openId, provider, args.tenant); return 'ready'; }
     url = login.authUrl;
+    meegoDeliveryId = login.deliveryId;
   } else if (credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(provider)) !== 'platform'
     && !platformBacked(botConfig, provider)
     && await localLoginState(provider, botConfig, openId) === 'authorized') {
@@ -556,7 +613,33 @@ export async function requestUnattendedAuthorization(args: {
     clearUnattendedLapse(args.appId, args.taskId, openId, provider);
     return 'ready';
   }
-  return await noticeUnattendedLapse({ ...args, url });
+  return await noticeUnattendedLapse({
+    ...args, url,
+    ...(meegoDeliveryId ? { onMeegoLinkDelivered: () => confirmMeegoLoginLinkDelivery(meegoDeliveryId) } : {}),
+  });
+}
+
+/** The person is logged in to Meego through another bot but has not let this one use it: ask them, at most hourly per task. */
+async function offerUnattendedConsent(args: {
+  appId: string; taskId: string; openId: string; locale: Locale | undefined; tenant?: MeegoTenant; sendCard?: SendDirect;
+}): Promise<UnattendedNoticeOutcome> {
+  if (sharedLoginDeclined(args.appId, args.openId)) return 'delivered';
+  if (!args.sendCard) return 'undelivered';
+  const tenant = noticeTenantKey('meego', args.tenant);
+  const key = lapseKey(args.appId, args.taskId, args.openId, 'meego', tenant);
+  const now = Date.now();
+  const last = lastSent.get(key);
+  if (last?.marker === SHARED_LOGIN_CONSENT_ACTION && now - last.at < LINK_NOTICE_INTERVAL_MS) return 'delivered';
+  const record: LastSentRecord = { marker: SHARED_LOGIN_CONSENT_ACTION, at: now, openId: args.openId, provider: 'meego', tenant };
+  lastSent.set(key, record);
+  try {
+    await args.sendCard(args.openId, sharedLoginConsentCard({ openId: args.openId, provider: 'Meego', locale: args.locale }));
+    return 'delivered';
+  } catch (error) {
+    if (lastSent.get(key) === record) lastSent.delete(key);
+    logger.warn(`[unattended-auth] shared-login consent card not delivered: ${error instanceof Error ? error.message : String(error)}`);
+    return 'undelivered';
+  }
 }
 
 /**
@@ -570,6 +653,7 @@ export async function noticeUnattendedLapse(args: {
   appId: string; taskId: string; taskName: string; openId: string; locale: Locale | undefined; botConfig: BotConfig;
   provider: UnattendedProvider; url?: string | null; tenant?: MeegoTenant; scopes?: readonly string[]; sendDirect: SendDirect;
   isCurrent?: () => boolean;
+  onMeegoLinkDelivered?: () => void;
 }): Promise<UnattendedNoticeOutcome> {
   const noticeGeneration = snapshotNoticeGeneration(args.openId);
   const entries = await missingAuthorizationEntries(args.botConfig, args.openId, {

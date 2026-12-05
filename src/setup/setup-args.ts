@@ -43,6 +43,8 @@ export interface SetupBotFlags {
   showInTeam?: string;
   /** AI 在后台盯长任务时将等待期间的中间进展收进折叠区（默认 false）。 */
   foldBackgroundUpdates?: string;
+  /** 实时卡片标题优先展示手动重命名或 CLI 自动总结的会话标题（默认 false）。 */
+  streamingCardAutoTitle?: string;
   /** 仅 add：feishu | lark。 */
   brand?: string;
   /** UI 语言：zh | en。 */
@@ -92,6 +94,7 @@ const BOT_FIELD_FLAGS: Record<string, keyof SetupBotFlags> = {
   '--allowed-chat-groups': 'allowedChatGroups',
   '--show-in-team': 'showInTeam',
   '--fold-background-updates': 'foldBackgroundUpdates',
+  '--streaming-card-auto-title': 'streamingCardAutoTitle',
   '--brand': 'brand',
   '--lang': 'lang',
   '--welcome-message': 'welcomeMessage',
@@ -166,6 +169,8 @@ export const SETUP_CLI_USAGE = `botmux setup — 脚本化（非 TUI）用法
   --show-in-team <bool>      平台团队页是否展示（默认 true）
   --fold-background-updates <bool>
                              AI 在后台盯长任务时等待进展收进折叠区，不刷屏发新消息（默认 false）
+  --streaming-card-auto-title <bool>
+                             实时卡片标题优先展示手动重命名或 CLI 自动总结标题，并跟随更新（默认 false）
   --brand <feishu|lark>      租户类型（仅 add）
   --lang <zh|en>             Bot 语言（zh | en；edit 传 - 清空以继承全局语言）
   --welcome-message <text>   机器人首次成功上线后私聊 owner 的欢迎语，只发一次；
@@ -441,6 +446,7 @@ export function buildBotFromAddFlags(flags: SetupBotFlags): Record<string, any> 
     allowedChatGroups: flags.allowedChatGroups,
     showInTeam: flags.showInTeam,
     foldBackgroundUpdates: flags.foldBackgroundUpdates,
+    streamingCardAutoTitle: flags.streamingCardAutoTitle,
     // 显式 --wrapper-cli 覆盖 --cli 推导出的前缀（undefined 时不动 base 里的值）。
     wrapperCli: flags.wrapperCli,
     lang: flags.lang,
@@ -498,6 +504,7 @@ export function editInputFromFlags(flags: SetupBotFlags): BotConfigEditInput {
   if (flags.allowedChatGroups !== undefined) input.allowedChatGroups = flags.allowedChatGroups;
   if (flags.showInTeam !== undefined) input.showInTeam = flags.showInTeam;
   if (flags.foldBackgroundUpdates !== undefined) input.foldBackgroundUpdates = flags.foldBackgroundUpdates;
+  if (flags.streamingCardAutoTitle !== undefined) input.streamingCardAutoTitle = flags.streamingCardAutoTitle;
   if (flags.lang !== undefined) input.lang = flags.lang;
   if (flags.welcomeMessage !== undefined) input.welcomeMessage = flags.welcomeMessage;
   return input;

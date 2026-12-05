@@ -1,0 +1,153 @@
+# `botmux replicas`：多副本资源池运维命令
+
+`botmux replicas` 是多副本协调资源池（见
+[`docs/design/2026-12-01-durable-replica-pool.md`](design/2026-12-01-durable-replica-pool.md)）
+的宿主 shell 运维入口，与 Dashboard「监控 → 多副本资源池」面板操作同一份持久化控制态。
+后端存储与聚合由 `src/services/durable-replica-pool.ts` 提供，HTTP 接口由
+`src/dashboard/replica-pool-api.ts` 提供。
+
+## 生效前提
+
+命令直接复用 durable coordination 运行时，必须在**主协调副本所在主机的可信宿主 shell** 中运行：
+
+- `BOTMUX_COORDINATION_MODE=primary`；
+- `BOTMUX_COORDINATION_PROVIDER_BIN` 指向绝对路径、可执行的协调 provider
+  （可选 `BOTMUX_COORDINATION_PROVIDER_ARGS_JSON` 传 JSON 字符串数组），
+  环境契约见 [`docs/design/2026-10-05-durable-coordination-provider-runtime.md`](design/2026-10-05-durable-coordination-provider-runtime.md)。
+
+在 botmux 会话内派生的 CLI 进程（环境含 `BOTMUX_SESSION_ID` 或
+`BOTMUX_ORIGIN_CHANNEL_ID`，或处于隔离/沙盒 CLI 进程）执行本命令会被直接拒绝，
+退出码 2：`replicas command is available only from a trusted host shell`。
+
+单机默认模式（`BOTMUX_COORDINATION_MODE` 未设置或为 `disabled`）下没有资源池数据，
+Dashboard 面板也不渲染；本命令会报 `BOTMUX_COORDINATION_MODE=primary is required`。
+
+## 子命令
+
+```bash
+botmux replicas list [--bot <cli_AppId>] [--json]
+botmux replicas drain <replicaId> [--reason <text>] [--actor <id>]
+  [--wait] [--timeout <sec>] [--poll-ms <ms>] [--json]
+botmux replicas resume <replicaId> [--reason <text>] [--actor <id>] [--json]
+```
+
+- `<replicaId>` 必须通过 `normalizeReplicaId` 的安全标识校验（非空、≤128 字符、
+  不含 `::` 等）。
+- `--reason` 最长 512 字符、`--actor` 最长 256 字符，均为单行文本（不允许换行/NUL）；
+  不传 `--actor` 时默认 `cli:$USER`。
+- `--timeout` 范围 1–86400 秒，默认 300；`--poll-ms` 范围 50–60000 毫秒，默认 1000。
+- 所有子命令支持 `--json`，输出机器可读结果；不带 `--json` 时 `list` 输出对齐表格，
+  变更命令输出一行结果。
+
+### `list` 与 `--bot` 的语义
+
+`list` 始终展示**全集群**副本的状态表与汇总（在线/接单中/排空中/已排空/离线、
+会话数/上限、在途轮次、CPU、控制代次、Bot appId 列表）。
+
+`--bot <cli_AppId>`（格式 `cli_` 加字母数字）**只影响「推荐落点」的选点范围**：
+推荐目标只在该 app 对应、在线且接单中的 bot 所在副本中按最闲规则选择；
+它不过滤表格行，也不改变汇总计数。不传 `--bot` 时按全集群容量选点。
+
+### `drain` / `resume`
+
+`drain` 向控制键写入 `mode=draining` 的持久控制态（`generation` 单调递增），
+各副本心跳对账后暂停认领新会话、结算在途工作；`resume` 写入 `mode=serving` 恢复接单。
+
+不带 `--wait` 时，命令只确认控制记录已落盘（`ok:true`，返回新的 `control` 代次），
+不等待副本实际排空。
+
+带 `--wait` 时，命令按 `--poll-ms` 轮询集群快照，直到目标副本满足以下任一终态：
+
+- 该副本**曾上报过 node 记录**（有 bot/host 节点证据）且聚合为 `drainConfirmed && drained`
+  （所有在线 bot 已上报 draining 且 `appliedControlGeneration >= controlGeneration`，
+  活跃会话与在途轮次均为 0）；
+- 该副本曾注册、随后离线（节点过期或离线墓碑）。
+
+退出码：
+
+| 退出码 | JSON `error` | 含义 |
+| --- | --- | --- |
+| 0 | — | 控制写入成功；`--wait` 时表示已确认排空或曾注册副本已离线 |
+| 1 | `replica_control_<kind>` | 控制写入未应用（如租约占用 `occupied`、版本冲突 `conflict`） |
+| 1 | `drain_superseded` | 等待期间出现更高代次且目标模式不是 draining（被 resume/serving 覆盖），立即失败 |
+| 1 | `drain_timeout` | 总预算耗尽仍未确认排空：快照中仍有会话/轮次，或控制写入/某轮快照 I/O 超过剩余预算（含慢 provider）；尚未成功拉回任何快照时的超时也归此类。控制写阶段超时带 `phase:"control_write"`、`outcome:"unknown"`，须先 `list` 核查（见下） |
+| 1 | `drain_target_not_registered` | 已成功拉回集群快照、但等待全程未观察到该 replicaId 的任何 node 记录：control-only 幻影（ID 拼错、副本从未注册或 node 记录缺失）不被当作排空成功 |
+| 2 | — | 参数错误、会话内调用、缺少 primary/provider 环境或存储/协议异常（错误信息打到 stderr） |
+
+`drain_target_not_registered` 是 fail-closed 保护：聚合层会把只有控制记录的 ID
+投影成 `offline/drained`，但 `--wait` 不接受这种没有节点证据的终态，避免 CI/CD
+滚动门禁因 ID 错误或节点未注册而误放行。
+
+**超时不等于变更未发生。** `raceWithBudget` 只让命令停止等待，不取消底层
+`setControlMode` 写入或 provider I/O：控制写阶段超时（JSON 带
+`phase:"control_write"`、`outcome:"unknown"`）时，控制记录可能在命令返回后才
+落盘（外部 provider 还存在「远端已提交、本地未收到响应」的窗口）。自动化遇到
+`drain_timeout` 后应先执行 `botmux replicas list --json` 核查目标副本的
+`control` 代次与 `desiredMode`，再决定重试 drain 还是 resume，不要把超时当作
+「没有下发过排空」。超时类结果返回时，CLI 入口会直接 `terminate()` 协调
+provider 子进程（不等 graceful close 的 provider 请求超时）。`--timeout`
+约束的是命令的等待阶段：超时清理不再额外等待 graceful provider close；但
+CLI 自身启动、provider 启动与握手发生在 deadline 之外，真实进程总耗时会比
+`--timeout` 多一个固定启动开销（`--timeout 1` 的慢 provider 探针实测约
+1.7–1.8 秒退出）。非超时路径仍走 graceful close。
+
+## CI/CD 滚动发布示例
+
+```bash
+# 1. 查看集群，拿到要排空的副本 ID
+botmux replicas list --json
+
+# 2. 下发排空并等待真正排空；被人工/其他流程 resume 覆盖时非零退出
+botmux replicas drain "$REPLICA_ID" \
+  --reason "rolling deploy $CI_COMMIT_SHA" \
+  --actor "ci:$CI_JOB_ID" \
+  --wait --timeout 600 --poll-ms 2000 --json
+
+# 3. 发布完成后恢复接单
+botmux replicas resume "$REPLICA_ID" \
+  --reason "deploy finished" --actor "ci:$CI_JOB_ID" --json
+```
+
+`--wait` 的 `--timeout` 是覆盖整个等待过程的总墙钟预算：deadline 在
+`setControlMode` 控制写入之前建立，控制写入与每轮 `listClusterSnapshot()`
+都通过 `raceWithBudget` 施加剩余预算上限——慢的在途 I/O 不会把命令的等待
+拖到 `--timeout` 之外（实测 2.5s 慢快照配合 `--timeout 1` 约 1s 返回）。
+预算竞速不通过 AbortSignal 取消底层 I/O；超时返回后 CLI 硬终止 coordination
+provider（见上「超时不等于变更未发生」），清理不再额外等待 graceful close；
+进程总耗时另含 CLI 启动与 provider 握手开销，不计入 `--timeout` 预算。
+轮询间隔仍由 `--poll-ms` 控制，每轮结束按剩余预算 sleep。
+
+## Dashboard 面板
+
+Dashboard 监控页（`#/monitoring`）的「多副本资源池」面板与本命令操作同一 API：
+
+- 仅当 `/api/replicas` 返回 `coordinationMode === 'primary'` 时渲染；
+  单机默认模式下面板不出现，监控页只多一个只读轮询请求。
+- 排空/恢复按钮调用 `POST /api/replicas/:replicaId/drain|resume`，
+  携带页面注入的 CSRF 票据（`x-botmux-csrf`）；服务端要求管理员身份
+  （`canManageHost`）与 CSRF 校验，非 primary 模式写请求返回 409。
+- 操作失败在面板内以 `role="alert"` 显示服务端错误；成功后立即刷新快照，
+  10 秒常规轮询继续。
+
+## 跨副本 Trigger 转发（可选）
+
+在 `BOTMUX_COORDINATION_MODE=primary` 下，如果为各副本配置共享密钥
+`BOTMUX_PEER_FORWARD_SECRET`（16–512 个非空白字符）并广告字面量 IP 端点
+（`BOTMUX_PEER_FORWARD_HOST` / `BOTMUX_PEER_FORWARD_PORT`，未设时复用
+`BOTMUX_TERMINAL_ROUTE_HOST` 与 `BOTMUX_TERMINAL_ROUTE_PORT` / `BOTMUX_DASHBOARD_PORT`），
+Dashboard 会自动启用单跳签名跨副本转发（`POST /__peer/trigger`，设计见
+[`docs/design/2026-12-05-durable-peer-trigger-forwarding.md`](design/2026-12-05-durable-peer-trigger-forwarding.md)）：
+
+- 已有会话的后续 `POST /api/trigger`（携带 `target.sessionId`）若本地无活跃 worker，
+  会按 `durable-terminal-route` 解析会话所属副本并直接转发。`GET trigger-result`
+  异步轮询复用同一签名 peer 通道；结果 owner 在成功查询后以 owner+revision 栅栏续期，
+  旧响应不能覆盖较新的 owner，索引过期只表示需要重新核验，不会被当成结果不存在。已知 owner 不可达时返回可重试的 503。
+- peer 响应同样带域分离 HMAC。缺失签名、签名不匹配或响应状态/body/nonce 被篡改时，
+  一律按模糊故障处理，绝不会进入「可安全换候选」分支。
+- 处于 `draining` / `shutting_down`、缺少目标 Bot、达到 `capacity_full` 或触发 `load_skew`
+  的副本会自动按 `selectTargetReplica` 将新请求单跳签名转发至最闲健康副本。
+- 处于 `draining` / `shutting_down` 且无可达健康副本时，新请求 fail-closed 返回
+  `503 replica_draining_no_peer`；已发出的模糊超时/断连错误返回
+  `504 peer_forward_timeout` / `502 peer_forward_failed`，不自动重试以避免重复执行。
+- 未配置 `BOTMUX_PEER_FORWARD_SECRET` 时，`POST /__peer/trigger` 默认关闭（返回 `404`），
+  `POST /api/trigger` 保持原有本地行为不变。

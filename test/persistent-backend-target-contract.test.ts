@@ -21,12 +21,10 @@ import type { DaemonSession } from '../src/core/types.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
-const fixtureConfig = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return fixtureConfig.dataDir; } } } }));
-
 const directories: string[] = [];
 const handles: Array<{ close(): void }> = [];
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const handle of handles.splice(0)) try { handle.close(); } catch { /* already closed */ }
   for (const data of directories.splice(0)) rmSync(data, { recursive: true, force: true });
 });
@@ -37,7 +35,7 @@ const target = { backendType: 'herdr', sessionName: 'default', agentName: 'botmu
  *  stubbed launch does what the real one does around the spawn: publish the
  *  selected target, then (after the process exists) its runtime identity. */
 async function firstStart(withFirstPrompt: boolean) {
-  const data = mkdtempSync(join(tmpdir(), 'persistent-target-')); directories.push(data); fixtureConfig.dataDir = data;
+  const data = mkdtempSync(join(tmpdir(), 'persistent-target-')); directories.push(data); vi.stubEnv('SESSION_DATA_DIR', data);
   const store = new SessionContractStore(data, 'cli_target_test'); handles.push(store);
   const ref = { appId: 'cli_target_test', sessionId: 'session-1' };
   const ds = { larkAppId: ref.appId, chatId: 'oc_test', session: { sessionId: ref.sessionId, larkAppId: ref.appId, status: 'active' }, cliReadyGeneration: 0 } as DaemonSession;

@@ -94,6 +94,17 @@ it('Claude card saves while suspended and refuses busy or environment-shadowed s
   expect(__testOnly_sessionAgentConfig({ ...ds, session: row }, bot).reasoningEffort).toBe('xhigh');
 });
 
+it('Claude card offers the in-place apply only when the bot turned it on', () => {
+  const { ds } = fixture('claude-code');
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBeUndefined();
+  bot.claudeEffortApplyNow = false;
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBeUndefined();
+  bot.claudeEffortApplyNow = true;
+  expect(sessionReasoningControl(ds)?.claude?.applyNow).toBe(true);
+  const codex = fixture('codex');
+  expect(sessionReasoningControl(codex.ds)?.claude).toBeUndefined();
+});
+
 it('Claude effort preserves concurrent metadata and refuses to overwrite a newer preference', () => {
   const { ds } = fixture('claude-code');
   delete ds.session.modelPin;

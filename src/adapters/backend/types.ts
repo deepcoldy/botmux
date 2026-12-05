@@ -301,6 +301,13 @@ export interface SpawnOpts {
   strictEnv?: boolean;
   /** Worker verified the surviving generation's policy stamp. */
   strictEnvReattach?: boolean;
+  /**
+   * Credential-source launches prepare credentials for exactly this outcome.
+   * A backend whose final probe disagrees must throw before creating a process,
+   * allowing the next launch to redo cold/warm preparation, never downgrade a
+   * predicted reattach into an unprovisioned fresh CLI (or attach after purge).
+   */
+  expectedReattach?: boolean;
   /** Why a Remote Runner state is being resumed. Explicit reactivation may
    * require the provider to replace a resource that was previously cancelled. */
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
@@ -451,6 +458,18 @@ export interface SessionBackend {
   /** Fresh, bounded viewport read without blocking the Worker event loop.
    * Returns plain text; rejects or returns empty when the viewport is unknown. */
   captureViewportAsync?(): Promise<string>;
+  /**
+   * Fresh, bounded read of the pane's RECENT text (the last `lines` rows of
+   * scrollback plus the visible viewport) for diagnostic surfaces. One native
+   * async read constrained by timeout + maxBuffer — never a full-history
+   * dump and never blocking the Worker event loop. The returned row array is
+   * already sanitized (control sequences stripped, secrets/env values
+   * masked) by `sanitizeObserveTerminalTail`; sanitizing happens before the
+   * line window is applied. `undefined` means no readable tail right now
+   * (backend exited, native read failed, or empty output) — the method never
+   * throws. Only backends with an authoritative multiplexer read implement it.
+   */
+  captureRecentText?(lines: number, env?: NodeJS.ProcessEnv): Promise<string[] | undefined>;
   /**
    * Plain current viewport plus the real terminal cursor. Adopt-mode input
    * guards use this to detect an unsubmitted local composer draft before a

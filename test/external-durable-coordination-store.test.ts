@@ -40,6 +40,9 @@ describe('external durable coordination provider', () => {
   it('handshakes and forwards coordination calls without a shell', async () => {
     const store = await ExternalDurableCoordinationStore.connect(providerCommand());
     expect(store.provider).toBe('fixture');
+    // Old providers do not advertise readStoreTime. Durable consumers must treat
+    // that as unsupported rather than inferring time from lease arithmetic.
+    expect(store.readStoreTime).toBeUndefined();
     const acquisition = await store.acquireSessionLease({
       sessionKey: 'session-a',
       ownerId: 'worker-a',
@@ -131,6 +134,7 @@ describe('external durable coordination provider', () => {
   });
 
   it.each([
+    ['readStoreTime', -1],
     ['enqueueControlOperation', { kind: 'applied' }],
     ['beginControlOperationAttempt', {
       kind: 'applied',
@@ -254,6 +258,13 @@ describe('external durable coordination provider', () => {
     await expect(store.readSession('after-late')).resolves.toBeUndefined();
     await store.close();
     expect(warnings.some(msg => msg.includes('timed out'))).toBe(true);
+  });
+
+  it('exposes readStoreTime only when advertised by provider hello capabilities', async () => {
+    const store = await ExternalDurableCoordinationStore.connect(providerCommand(['--store-time-capability']));
+    expect(typeof store.readStoreTime).toBe('function');
+    await expect(store.readStoreTime!()).resolves.toBe(234);
+    await store.close();
   });
 
   it('exposes readSessionLease only when advertised by provider hello capabilities and redacts stderr', async () => {
