@@ -340,7 +340,8 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         + (presentation.showToolResults && tool.result ? `\n${publicText(tool.result)}` : '') });
     }
   }
-  if (process.length) {
+  // settledReplyCardProcess=strip/recall 处理过的卡：到点后整块「执行过程」去掉，之后重绘也保持去掉。
+  if (process.length && !record.processStripped) {
     for (const entry of process) entry.content = closeProcessCodeFence(entry.content);
     const footerIndex = card.body.elements.findIndex(element =>
       element.element_id === 'botmux_feedback' || element.element_id === 'botmux_reply_footer'
