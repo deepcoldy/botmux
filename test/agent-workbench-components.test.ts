@@ -2096,6 +2096,68 @@ describe('会话坞：终端链接的触屏契约（P1-17）', () => {
     expect(actionLinks(renderer)[0].props.href).toBe('https://riff.example/terminal/abc');
     act(() => renderer.unmount());
   });
+
+  // P2 回归（复审 6200604604）：真实挂起路径 suspendWorker 会清空 session.webPort
+  // 并下发 status=dormant + webPort:null。workbenchTerminalHref 把 webPort 非空当作
+  // 终端入口存在的信号，于是 Dock 旧门控 Boolean(cookieTerminalLink) 为假、hook 不启用，
+  // 新增的「会话已挂起」文案对真实挂起行不可达，坞里反而显示「无终端」。
+  it('真实 dormant 行（webPort 被挂起清空）触屏下仍取链并显示挂起态，而不是「无终端」', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'dormant', webPort: null, proxyPort: 7682 },
+      viewLink: async () => ({ url: null, suspended: true, expiresAt: null }),
+    });
+
+    expect(viewLinkCalls).toEqual(['session-0']);
+    const json = JSON.stringify(renderer.toJSON());
+    expect(json).toContain('会话已挂起');
+    expect(json).not.toContain('无终端');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('Dock 挂起态每 8 秒重试，唤醒后用新签发的只读链接恢复「终端链接」', async () => {
+    vi.useFakeTimers();
+    try {
+      setTouchEnvironment(true);
+      const sequence = [
+        { url: null as string | null, suspended: true as const, expiresAt: null },
+        { url: VIEW_LINK, expiresAt: Date.now() + 35_000 },
+      ];
+      let issued = 0;
+      const { renderer, viewLinkCalls } = await renderDock({
+        session: { status: 'dormant', webPort: null, proxyPort: 7682 },
+        viewLink: async () => sequence[Math.min(issued++, sequence.length - 1)],
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      expect(viewLinkCalls).toEqual(['session-0']);
+      expect(JSON.stringify(renderer.toJSON())).toContain('会话已挂起');
+      expect(actionLinks(renderer)).toHaveLength(0);
+
+      // hook 在挂起响应后安排 8s 退避重试；唤醒后服务端回新链，坞里恢复终端链接入口。
+      await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+      expect(viewLinkCalls).toEqual(['session-0', 'session-0']);
+      const anchors = actionLinks(renderer);
+      expect(anchors).toHaveLength(1);
+      expect(anchors[0].props.href).toBe(VIEW_LINK);
+      act(() => renderer.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('已关闭会话在触屏下维持「无终端」语义，不发起 view-link 请求', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'closed', webPort: null, proxyPort: null, closedAt: 1_900_000_000_000 },
+    });
+
+    expect(viewLinkCalls).toEqual([]);
+    expect(JSON.stringify(renderer.toJSON())).toContain('无终端');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
 });
 
 describe('折叠会话栏：任何视口都有回来的路（P1-18）', () => {

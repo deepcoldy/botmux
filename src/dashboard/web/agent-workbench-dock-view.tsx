@@ -100,7 +100,18 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
   const cookieTerminalLink = selected ? workbenchTerminalHref(selected, location) : null;
   // 外部 Riff 终端本来就是别的 origin，能力凭证对它无效，保持原样直接跳。
   const externalTerminalLink = selected ? workbenchExternalTerminalHref(selected) : null;
-  const wantsViewToken = Boolean(cookieTerminalLink) && !externalTerminalLink && (touch || !props.authenticated);
+  // 取链通道只由鉴权方式决定（触屏 / 未登录走 viewToken），不能以 cookieTerminalLink
+  // 非空为前提：会话被空闲挂起时 suspendWorker 会清空 session.webPort 并下发
+  // status=dormant + webPort:null，workbenchTerminalHref 据此返回 null，但同源
+  // /s/<id> 代理入口与 view-link 路由仍在——路由会明确回 503 terminal_suspended，
+  // hook 据此显示挂起态并每 8 秒重试、唤醒后换新链。若沿用 webPort 门控，坞里的
+  // 「会话已挂起」对真实挂起行永远不可达（复审 6200604604 P2）。
+  // Riff 外部终端走自己的地址；已关闭会话没有可恢复的终端，维持原来的「无终端」；
+  // 未选会话时不发取链请求。
+  const wantsViewToken = !!selected
+    && !externalTerminalLink
+    && (touch || !props.authenticated)
+    && selected.status !== 'closed';
   const viewLink = useTerminalViewLink({
     api,
     sessionId: selected?.sessionId ?? '',
