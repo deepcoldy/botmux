@@ -375,6 +375,7 @@ import {
   DISPATCH_REPORT_REGISTER_ROUTE,
   hasVerifiedDispatchReportBindingForCaller,
   readDispatchReportBindingSecret,
+  resolveDispatchHandoffTarget,
   resolveVerifiedDispatchReportTarget,
 } from './core/dispatch-report-binding.js';
 import { isRetryableAskHttpStatus, type CliPermissionOutcome } from './core/ask-types.js';
@@ -7571,7 +7572,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -18967,6 +18968,73 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
   console.log(result.messageId ? `\n卡片: ${result.messageId}` : '\n还没有派发记录，没有发卡片。');
 }
 
+/**
+ * 绑定属于同 app 的另一会话时，把这条派发交回持有绑定的会话执行。
+ * 只交回「可原样重放的命令行」：stdin Brief 之类无法在另一会话重现的输入不交回。
+ */
+async function handOffDispatchToBoundSession(input: {
+  appId: string;
+  callerSessionId: string;
+  dispatchRoot: string;
+  argv: string[];
+}): Promise<{ ok: true; sessionId: string; turnId: string } | { ok: false; reason: string }> {
+  for (let index = 0; index < input.argv.length; index += 1) {
+    const arg = input.argv[index]!;
+    if ((arg === '--brief-file' && input.argv[index + 1] === '-') || arg === '--brief-file=-') {
+      return { ok: false, reason: 'stdin_brief_not_replayable' };
+    }
+  }
+  let owner: { sessionId: string; larkAppId: string };
+  try {
+    const secret = readDispatchReportBindingSecret(resolveDataDir()) ?? '';
+    if (!secret) return { ok: false, reason: 'binding_secret_missing' };
+    const parsed: unknown = JSON.parse(readFileSync(join(resolveDataDir(), 'orchestrate-dispatch.json'), 'utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, reason: 'binding_registry_unavailable' };
+    }
+    const resolved = resolveDispatchHandoffTarget({
+      registry: parsed as Record<string, unknown>,
+      secret,
+      dispatchRoot: input.dispatchRoot,
+      callerAppId: input.appId,
+      callerSessionId: input.callerSessionId,
+    });
+    if (!resolved.ok) return { ok: false, reason: resolved.error };
+    owner = { sessionId: resolved.target.sessionId, larkAppId: resolved.target.larkAppId };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.name : 'binding_lookup_failed' };
+  }
+  const ctx = findAncestorSessionContext();
+  if (!ctx?.sessionId || ctx.sessionId !== input.callerSessionId) return { ok: false, reason: 'caller_session_unproven' };
+  const daemon = findOnlineDaemon(owner.larkAppId, resolveDataDir());
+  if (!daemon) return { ok: false, reason: 'daemon_offline' };
+  const command = ['botmux', ...input.argv].map(shellQuoteArg).join(' ');
+  if (command.length > 18000) return { ok: false, reason: 'handoff_command_too_long' };
+  const prompt = [
+    '【派发交回】本话题的派单回报绑定属于你所在会话；调用方不能代派，已将本次派发交回。',
+    '请在原绑定内执行下面这条命令，并按其 --result-delivery 约定回报；不要改投管家会话，不要重发历史报告。',
+    command,
+  ].join('\n');
+  const turnId = `handoff:${createHash('sha256').update(`${input.dispatchRoot}\n${command}`).digest('hex').slice(0, 16)}`;
+  try {
+    const response = await postSessionCliIpc(daemon.ipcPort, ctx.sessionId, 'dispatch-handoff', {
+      rootMessageId: input.dispatchRoot,
+      prompt,
+      turnId,
+      ...(ctx.turnId ? { originTurnId: ctx.turnId } : {}),
+      ...(ctx.dispatchAttempt !== undefined ? { originDispatchAttempt: ctx.dispatchAttempt } : {}),
+    }, AbortSignal.timeout(15_000));
+    const body = await response.json().catch(() => undefined) as
+      { ok?: boolean; sessionId?: string; turnId?: string; error?: string } | undefined;
+    if (!response.ok || !body?.ok || typeof body.sessionId !== 'string' || typeof body.turnId !== 'string') {
+      return { ok: false, reason: body?.error ?? `handoff_http_${response.status}` };
+    }
+    return { ok: true, sessionId: body.sessionId, turnId: body.turnId };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.name : 'handoff_failed' };
+  }
+}
+
 async function cmdDispatch(rest: string[]): Promise<void> {
   if (rest[0] === 'tree') return cmdDispatchTree(rest.slice(1));
   const parsedArgs = parseDispatchArgs(rest);
@@ -19441,7 +19509,19 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
   })();
   if (intoRoot && !standby && resultDelivery !== 'relay' && !hasVerifiedIntoBinding) {
-    console.error(`--result-delivery ${resultDelivery} 仅适用于当前会话已注册的派单话题；${intoRoot} 没有指向本会话的有效派单绑定。`);
+    // 绑定属于同 app 的另一会话：不代派、不手动点名，交回该会话在原绑定内执行。
+    const handoff = await handOffDispatchToBoundSession({
+      appId,
+      callerSessionId: sid,
+      dispatchRoot: intoRoot,
+      argv: ['dispatch', ...rest],
+    });
+    if (handoff.ok) {
+      console.log(`handed_off session=${handoff.sessionId} turn=${handoff.turnId}`);
+      console.log('本会话未直接派发：已交回绑定所属会话，由它在原绑定内派发并回报。');
+      process.exit(0);
+    }
+    console.error(`--result-delivery ${resultDelivery} 仅适用于当前会话已注册的派单话题；${intoRoot} 没有指向本会话的有效派单绑定。（交回失败：${handoff.reason}）`);
     process.exit(1);
   }
 
