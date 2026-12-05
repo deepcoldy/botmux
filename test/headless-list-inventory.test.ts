@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -70,4 +70,56 @@ it('only reports incomplete rows attributable to a selected bot', async () => {
   expect(second.code).toBe(1);
   expect(JSON.parse(second.stdout)).toEqual({ ok: false, error: 'headless_inventory_partial', sessions: [] });
   expect(first.stdout + second.stdout).not.toMatch(/hl_badshape123|hl_noowner123/);
+}, 30_000);
+
+it('reports a dangling symlink at the inventory directory as unavailable', async () => {
+  // The inventory path itself is a symlink to a missing target: the directory
+  // entry exists but cannot be traversed, unlike a first install where the
+  // path is genuinely absent.
+  symlinkSync(join(home, 'missing-inventory-target'), inventory);
+  const json = await list(['--json']);
+  expect(json.code).toBe(1);
+  expect(JSON.parse(json.stdout)).toEqual({
+    ok: false,
+    error: 'headless_inventory_unavailable',
+    sessions: [],
+  });
+  const text = await list([]);
+  expect(text.code).toBe(1);
+  expect(text.stdout).not.toContain('No headless sessions.');
+  expect(text.stderr).toContain('Could not read the headless session directory.');
+}, 30_000);
+
+it('reports a dangling symlink record as partial and keeps healthy rows', async () => {
+  mkdirSync(inventory);
+  const good = 'hl_healthy123';
+  const dangling = 'hl_dangling123';
+  writeFileSync(join(inventory, good + '.json'), JSON.stringify({
+    schemaVersion: 1, id: good, sessionId: 'session-healthy', larkAppId: 'cli_a',
+    title: 'working', createdAt: '2026-01-01', updatedAt: '2026-01-01',
+  }));
+  // A symlink whose target does not exist: readFileSync fails ENOENT while the
+  // directory entry itself remains visible to lstat/readdir.
+  symlinkSync(join(home, 'missing-record-target'), join(inventory, dangling + '.json'));
+
+  const partial = await list(['--json']);
+  expect(partial.code).toBe(1);
+  expect(JSON.parse(partial.stdout)).toMatchObject({
+    ok: false,
+    error: 'headless_inventory_partial',
+    sessions: [{ id: good }],
+  });
+  expect(partial.stdout).not.toContain(dangling);
+
+  const text = await list([]);
+  expect(text.code).toBe(1);
+  expect(text.stdout).toContain(good);
+  expect(text.stderr).toContain('incomplete');
+  expect(text.stdout + text.stderr).not.toContain(dangling);
+
+  // The dangling link has no readable owner, so bot-scoped listings keep the
+  // existing attribution rule and do not count it against cli_a.
+  const scoped = await list(['--bot', 'cli_a', '--json']);
+  expect(scoped.code).toBe(0);
+  expect(JSON.parse(scoped.stdout)).toMatchObject({ ok: true, sessions: [{ id: good }] });
 }, 30_000);

@@ -1,4 +1,4 @@
-import { mkdirSync, existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, existsSync, readFileSync, readdirSync, rmSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
@@ -167,8 +167,19 @@ export function readHeadlessInventory(bot?: string): {
   try {
     names = readdirSync(d);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT'
-      ? { sessions: [] } : { sessions: [], error: 'headless_inventory_unavailable' };
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return { sessions: [], error: 'headless_inventory_unavailable' };
+    }
+    // readdir ENOENT means the path cannot be traversed. The path may be truly
+    // absent (first install → empty success) or a dangling symlink whose target
+    // is missing: lstat does not follow symlinks, so it succeeds for the link
+    // itself and fails ENOENT only when the path is really gone.
+    try {
+      lstatSync(d);
+    } catch (lstatError) {
+      if ((lstatError as NodeJS.ErrnoException).code === 'ENOENT') return { sessions: [] };
+    }
+    return { sessions: [], error: 'headless_inventory_unavailable' };
   }
   const sessions: HeadlessSessionRecord[] = [];
   let partial = false;
@@ -178,8 +189,18 @@ export function readHeadlessInventory(bot?: string): {
     try {
       raw = JSON.parse(readFileSync(join(d, name), 'utf-8'));
     } catch (error) {
-      // A concurrent deletion is already absent from the current inventory.
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        // readFile ENOENT has two causes: the entry was removed concurrently
+        // (lstat also fails ENOENT → skip it), or it is a dangling symlink
+        // (the directory entry itself still exists, so lstat succeeds). For a
+        // dangling entry, fall through with raw undefined and let the record
+        // name gate report it as an unreadable row (partial).
+        try {
+          lstatSync(join(d, name));
+        } catch (lstatError) {
+          if ((lstatError as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        }
+      }
     }
     const parsed = parseRecord(raw);
     if (parsed) {
