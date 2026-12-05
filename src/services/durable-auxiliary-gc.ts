@@ -5,6 +5,11 @@ import type {
   DurableJson,
   SessionLease,
 } from './durable-coordination.js';
+import { normalizeReplicaId } from './durable-replica-pool.js';
+import {
+  durableTerminalRouteSessionKey,
+  parseDurableTerminalRoute,
+} from './durable-terminal-route.js';
 
 export const DURABLE_AUXILIARY_GC_LEASE_KEY = 'auxiliary::cluster-gc::lease' as const;
 /**
@@ -84,157 +89,190 @@ function corruptExpired(record: DurableAuxiliaryStateRecord, now: number, corrup
 }
 
 /**
- * Full envelope validation for each producer contract. A record that the
- * canonical parser would reject (missing/invalid required fields, bad enum or
- * time ordering) is treated as corrupt and retained for `corruptRetentionMs`
- * from the store row's `updatedAt`, instead of being classified by an
- * attacker- or bug-controlled `expiresAt`.
+ * Every policy validates BOTH the payload against the canonical producer
+ * contract and the record key against the canonical key derived from the
+ * payload identity. Any value/key mismatch is treated as corrupt and retained
+ * for `corruptRetentionMs` from the store row's `updatedAt`, instead of being
+ * classified by an attacker- or bug-controlled `expiresAt`.
  */
-function isValidTerminalRoute(raw: Record<string, unknown>): boolean {
-  const expiresAt = safeNonNegativeInt(raw.expiresAt);
-  return raw.version === 1
-    && raw.type === 'botmux.terminal-route'
-    && boundedText(raw.larkAppId)
-    && boundedText(raw.sessionId)
-    && boundedText(raw.ownerInstanceId)
-    && boundedText(raw.host, 128)
-    && validLiteralIp(raw.host)
-    && validPort(raw.port)
-    && expiresAt !== undefined;
-}
 
-function isTerminalRouteExpired(
-  record: DurableAuxiliaryStateRecord,
-  now: number,
-  policy: { retentionGraceMs: number; corruptRetentionMs: number },
-): boolean {
+function terminalExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
   const raw = asObject(record.value);
-  if (!raw || !isValidTerminalRoute(raw)) {
-    return corruptExpired(record, now, policy.corruptRetentionMs);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      // Reuse the shipped parser so the GC cannot drift from the producer.
+      const parsed = parseDurableTerminalRoute(raw);
+      if (record.stateKey === durableTerminalRouteSessionKey(parsed.sessionId)) {
+        expiresAt = parsed.expiresAt;
+      }
+    } catch {
+      expiresAt = undefined;
+    }
   }
-  return (raw.expiresAt as number) + policy.retentionGraceMs <= now;
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  return expiresAt + graceMs <= now;
 }
 
-function isValidPeerEndpoint(raw: Record<string, unknown>): boolean {
-  const heartbeatAt = safeNonNegativeInt(raw.heartbeatAt);
-  const expiresAt = safeNonNegativeInt(raw.expiresAt);
-  return raw.version === 1
-    && raw.type === 'botmux.replica-pool.peer'
-    && boundedText(raw.replicaId, 128)
-    && boundedText(raw.host, 128)
-    && validLiteralIp(raw.host)
-    && validPort(raw.port)
-    && (raw.status === 'online' || raw.status === 'offline')
-    && heartbeatAt !== undefined
-    && expiresAt !== undefined
-    && expiresAt >= heartbeatAt;
-}
-
-function isPeerEndpointExpired(
-  record: DurableAuxiliaryStateRecord,
-  now: number,
-  policy: { retentionGraceMs: number; corruptRetentionMs: number },
-): boolean {
+function peerExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
   const raw = asObject(record.value);
-  if (!raw || !isValidPeerEndpoint(raw)) {
-    return corruptExpired(record, now, policy.corruptRetentionMs);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      if (raw.version === 1 && raw.type === 'botmux.replica-pool.peer') {
+        const replicaId = normalizeReplicaId(raw.replicaId);
+        const heartbeatAt = safeNonNegativeInt(raw.heartbeatAt);
+        const candidateExpiresAt = safeNonNegativeInt(raw.expiresAt);
+        if (
+          boundedText(raw.host, 128) && validLiteralIp(raw.host)
+          && validPort(raw.port)
+          && (raw.status === 'online' || raw.status === 'offline')
+          && heartbeatAt !== undefined && candidateExpiresAt !== undefined
+          && candidateExpiresAt >= heartbeatAt
+          && record.stateKey === PEER_ENDPOINT_GC_PREFIX + replicaId
+        ) {
+          expiresAt = candidateExpiresAt;
+        }
+      }
+    } catch {
+      expiresAt = undefined;
+    }
   }
-  // Valid peer records satisfy expiresAt >= heartbeatAt; an online endpoint
-  // with a future expiresAt therefore stays live through this same test.
-  return (raw.expiresAt as number) + policy.retentionGraceMs <= now;
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  return expiresAt + graceMs <= now;
+}
+
+function triggerSessionExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  const raw = asObject(record.value);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      if (
+        raw.version === 1 && raw.type === 'botmux.replica-pool.trigger-session'
+        && boundedText(raw.sessionId) && !String(raw.sessionId).includes('::')
+        && boundedText(raw.larkAppId) && !String(raw.larkAppId).includes('::')
+      ) {
+        const sessionId = String(raw.sessionId).trim();
+        // Validate the owner replica id with the producer's safe-ID rule
+        // (the trigger record key is session-based, so the value is not used
+        // for the key identity check below).
+        normalizeReplicaId(raw.ownerReplicaId);
+        const updatedAt = safeNonNegativeInt(raw.updatedAt);
+        const candidateExpiresAt = safeNonNegativeInt(raw.expiresAt);
+        if (
+          updatedAt !== undefined && candidateExpiresAt !== undefined
+          && candidateExpiresAt >= updatedAt
+          && record.stateKey === TRIGGER_SESSION_GC_PREFIX + sessionId
+        ) {
+          expiresAt = candidateExpiresAt;
+        }
+      }
+    } catch {
+      expiresAt = undefined;
+    }
+  }
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  return expiresAt + graceMs <= now;
 }
 
 const DASHBOARD_TOKEN_HASH_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const DASHBOARD_AUTH_SESSION_ID_RE = /^[A-Za-z0-9_.:-]{8,256}$/;
+const DASHBOARD_UNION_ID_RE = /^on_[A-Za-z0-9_-]{6,128}$/;
+const DASHBOARD_MAX_SESSION_LIFETIME_MS = 24 * 60 * 60_000;
 
-function validAuthSessionId(value: unknown): value is string {
+function validDashboardAuthSessionId(value: unknown): value is string {
   return typeof value === 'string'
     && DASHBOARD_AUTH_SESSION_ID_RE.test(value)
     && !value.includes('::');
 }
 
-function isValidDashboardSessionRecord(raw: Record<string, unknown>): boolean {
-  const expiresAt = safeNonNegativeInt(raw.expiresAt);
-  return raw.version === 1
-    && raw.type === 'botmux.dashboard-session'
-    && typeof raw.tokenHash === 'string'
-    && DASHBOARD_TOKEN_HASH_RE.test(raw.tokenHash)
-    && validAuthSessionId(raw.authSessionId)
-    && boundedText(raw.userId)
-    && safeNonNegativeInt(raw.issuedAt) !== undefined
-    && expiresAt !== undefined
-    && (raw.status === 'active' || raw.status === 'revoked');
+function validDashboardOpenId(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 3 && value.length <= 256 && !/[\s\0]/.test(value);
 }
 
-function isValidDashboardSessionIndex(raw: Record<string, unknown>): boolean {
-  const expiresAt = safeNonNegativeInt(raw.expiresAt);
-  return raw.version === 1
-    && raw.type === 'botmux.dashboard-session.sid'
-    && validAuthSessionId(raw.authSessionId)
-    && (raw.status === 'active' || raw.status === 'revoked')
-    && expiresAt !== undefined;
-}
-
-function isDashboardSessionRecordExpired(
-  expectedType: 'botmux.dashboard-session' | 'botmux.dashboard-session.sid',
-  record: DurableAuxiliaryStateRecord,
-  now: number,
-  policy: { retentionGraceMs: number; corruptRetentionMs: number },
-): boolean {
+/** Mirrors parseDurableDashboardSessionRecord in the durable dashboard session store. */
+function dashboardTokExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
   const raw = asObject(record.value);
-  const valid = expectedType === 'botmux.dashboard-session'
-    ? (!!raw && isValidDashboardSessionRecord(raw))
-    : (!!raw && isValidDashboardSessionIndex(raw));
-  if (!valid || !raw) {
-    return corruptExpired(record, now, policy.corruptRetentionMs);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      const issuedAt = safeNonNegativeInt(raw.issuedAt);
+      const candidateExpiresAt = safeNonNegativeInt(raw.expiresAt);
+      const revokedAtValid = raw.revokedAt === undefined || safeNonNegativeInt(raw.revokedAt) !== undefined;
+      const reasonValid = raw.revokedReason === undefined
+        || raw.revokedReason === 'logout' || raw.revokedReason === 'expired';
+      const sourceValid = raw.sourceReplicaId === undefined
+        || (boundedText(raw.sourceReplicaId, 128) && !String(raw.sourceReplicaId).includes('::'));
+      const optionalFlagsValid = (raw.resultOnly === undefined || raw.resultOnly === true)
+        && (raw.workflowViewOnly === undefined || raw.workflowViewOnly === true)
+        && !(raw.resultOnly === true && raw.workflowViewOnly === true);
+      const unionValid = raw.unionId === undefined
+        || (typeof raw.unionId === 'string' && DASHBOARD_UNION_ID_RE.test(raw.unionId));
+      if (
+        raw.version === 1 && raw.type === 'botmux.dashboard-session'
+        && typeof raw.tokenHash === 'string' && DASHBOARD_TOKEN_HASH_RE.test(raw.tokenHash)
+        && validDashboardAuthSessionId(raw.authSessionId)
+        && validDashboardOpenId(raw.userId)
+        && unionValid && optionalFlagsValid
+        && issuedAt !== undefined && candidateExpiresAt !== undefined
+        && candidateExpiresAt > issuedAt
+        && candidateExpiresAt - issuedAt <= DASHBOARD_MAX_SESSION_LIFETIME_MS
+        && (raw.status === 'active' || raw.status === 'revoked')
+        && revokedAtValid && reasonValid && sourceValid
+        && record.stateKey === DASHBOARD_SESSION_TOK_GC_PREFIX + raw.tokenHash
+      ) {
+        expiresAt = candidateExpiresAt;
+      }
+    } catch {
+      expiresAt = undefined;
+    }
   }
-  // Retain BOTH active sessions and revocation tombstones until expiresAt + grace
-  // so peer replica freshness caches observe revocations reliably.
-  return (raw.expiresAt as number) + policy.retentionGraceMs <= now;
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  // Retain active sessions and revocation tombstones until expiresAt + grace so
+  // peer replica freshness caches observe revocations reliably.
+  return expiresAt + graceMs <= now;
 }
 
-function isValidWebhookIdempotency(raw: Record<string, unknown>): boolean {
-  return raw.version === 1
-    && raw.type === 'botmux.webhook-idempotency'
-    && safeNonNegativeInt(raw.expiresAt) !== undefined;
-}
-
-function isWebhookIdempotencyExpired(
-  record: DurableAuxiliaryStateRecord,
-  now: number,
-  policy: { retentionGraceMs: number; corruptRetentionMs: number },
-): boolean {
+/** Mirrors parseDurableDashboardSessionIndex in the durable dashboard session store. */
+function dashboardSidExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
   const raw = asObject(record.value);
-  if (!raw || !isValidWebhookIdempotency(raw)) {
-    return corruptExpired(record, now, policy.corruptRetentionMs);
+  let expiresAt: number | undefined;
+  if (raw) {
+    try {
+      const candidateExpiresAt = safeNonNegativeInt(raw.expiresAt);
+      const tokenHashValid = raw.tokenHash === undefined
+        || (typeof raw.tokenHash === 'string' && DASHBOARD_TOKEN_HASH_RE.test(raw.tokenHash));
+      const revokedAtValid = raw.revokedAt === undefined || safeNonNegativeInt(raw.revokedAt) !== undefined;
+      const reasonValid = raw.revokedReason === undefined
+        || raw.revokedReason === 'logout' || raw.revokedReason === 'expired';
+      const sourceValid = raw.sourceReplicaId === undefined
+        || (boundedText(raw.sourceReplicaId, 128) && !String(raw.sourceReplicaId).includes('::'));
+      if (
+        raw.version === 1 && raw.type === 'botmux.dashboard-session.sid'
+        && validDashboardAuthSessionId(raw.authSessionId)
+        && tokenHashValid
+        && (raw.status === 'active' || raw.status === 'revoked')
+        && candidateExpiresAt !== undefined
+        && revokedAtValid && reasonValid && sourceValid
+        && record.stateKey === DASHBOARD_SESSION_SID_GC_PREFIX + raw.authSessionId
+      ) {
+        expiresAt = candidateExpiresAt;
+      }
+    } catch {
+      expiresAt = undefined;
+    }
   }
-  return (raw.expiresAt as number) + policy.retentionGraceMs <= now;
+  if (expiresAt === undefined) return corruptExpired(record, now, corruptMs);
+  return expiresAt + graceMs <= now;
 }
 
-function isValidTriggerSessionOwner(raw: Record<string, unknown>): boolean {
-  const updatedAt = safeNonNegativeInt(raw.updatedAt);
-  const expiresAt = safeNonNegativeInt(raw.expiresAt);
-  return raw.version === 1
-    && raw.type === 'botmux.replica-pool.trigger-session'
-    && boundedText(raw.sessionId)
-    && !String(raw.sessionId).includes('::')
-    && boundedText(raw.ownerReplicaId, 128)
-    && boundedText(raw.larkAppId)
-    && updatedAt !== undefined
-    && expiresAt !== undefined
-    && expiresAt >= updatedAt;
-}
-
-function isTriggerSessionExpired(
-  record: DurableAuxiliaryStateRecord,
-  now: number,
-  policy: { retentionGraceMs: number; corruptRetentionMs: number },
-): boolean {
+function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
   const raw = asObject(record.value);
-  if (!raw || !isValidTriggerSessionOwner(raw)) {
-    return corruptExpired(record, now, policy.corruptRetentionMs);
+  const expiresAt = raw ? safeNonNegativeInt(raw.expiresAt) : undefined;
+  if (!raw || raw.version !== 1 || raw.type !== 'botmux.webhook-idempotency' || expiresAt === undefined) {
+    return corruptExpired(record, now, corruptMs);
   }
-  return (raw.expiresAt as number) + policy.retentionGraceMs <= now;
+  return expiresAt + graceMs <= now;
 }
 
 export function createDefaultAuxiliaryGcNamespaces(options?: {
@@ -247,42 +285,42 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       prefix: TERMINAL_ROUTE_GC_PREFIX,
       retentionGraceMs: TERMINAL_ROUTE_RETENTION_GRACE_MS,
       corruptRetentionMs,
-      isExpired: isTerminalRouteExpired,
+      isExpired: (rec, now, policy) => terminalExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
     },
     {
       name: 'peer-endpoint',
       prefix: PEER_ENDPOINT_GC_PREFIX,
       retentionGraceMs: PEER_ENDPOINT_RETENTION_GRACE_MS,
       corruptRetentionMs,
-      isExpired: isPeerEndpointExpired,
+      isExpired: (rec, now, policy) => peerExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
     },
     {
       name: 'trigger-session',
       prefix: TRIGGER_SESSION_GC_PREFIX,
       retentionGraceMs: TRIGGER_SESSION_RETENTION_GRACE_MS,
       corruptRetentionMs,
-      isExpired: isTriggerSessionExpired,
+      isExpired: (rec, now, policy) => triggerSessionExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
     },
     {
       name: 'dashboard-session-tok',
       prefix: DASHBOARD_SESSION_TOK_GC_PREFIX,
       retentionGraceMs: DASHBOARD_SESSION_RETENTION_GRACE_MS,
       corruptRetentionMs,
-      isExpired: (rec, now, policy) => isDashboardSessionRecordExpired('botmux.dashboard-session', rec, now, policy),
+      isExpired: (rec, now, policy) => dashboardTokExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
     },
     {
       name: 'dashboard-session-sid',
       prefix: DASHBOARD_SESSION_SID_GC_PREFIX,
       retentionGraceMs: DASHBOARD_SESSION_RETENTION_GRACE_MS,
       corruptRetentionMs,
-      isExpired: (rec, now, policy) => isDashboardSessionRecordExpired('botmux.dashboard-session.sid', rec, now, policy),
+      isExpired: (rec, now, policy) => dashboardSidExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
     },
     {
       name: 'webhook-idempotency',
       prefix: WEBHOOK_IDEMPOTENCY_GC_PREFIX,
       retentionGraceMs: WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS,
       corruptRetentionMs,
-      isExpired: isWebhookIdempotencyExpired,
+      isExpired: (rec, now, policy) => webhookIdempotencyExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
     },
   ];
 }
@@ -351,13 +389,19 @@ function emptySweepResult(): DurableAuxiliaryGcSweepResult {
   };
 }
 
+interface CursorCheckpoint {
+  afterStateKey?: string;
+  /** Row revision the resume cursor was read at; checkpoint CAS must use it. */
+  revision: number | null;
+}
+
 /**
  * Unified cluster-wide auxiliary retention GC.
  * Acquires a single coordination lease (`auxiliary::cluster-gc::lease`),
  * pages each namespace from a persisted resume cursor, allocates a fair
- * deletion budget across namespaces, renews the cluster lease for long
- * passes, and re-verifies expiry + revision under a per-key lease immediately
- * before deleting each row.
+ * deletion budget across namespaces, renews/fences the cluster lease around
+ * every blocking boundary, and re-verifies expiry + revision under a per-key
+ * lease immediately before deleting each row.
  */
 export function createDurableAuxiliaryGc(input: {
   store: DurableCoordinationStore;
@@ -383,24 +427,31 @@ export function createDurableAuxiliaryGc(input: {
     return `${DURABLE_AUXILIARY_GC_CURSOR_PREFIX}${namespaceName}`;
   }
 
-  /** Read the persisted page-boundary resume cursor; absent/invalid => start. */
-  async function readCursor(namespaceName: string): Promise<string | undefined> {
+  /** Read the persisted resume cursor and its row revision (CAS base). */
+  async function readCursor(namespaceName: string): Promise<CursorCheckpoint> {
     const record = await input.store.readAuxiliaryState(cursorKey(namespaceName));
     const raw = asObject(record?.value);
-    if (raw && raw.type === DURABLE_AUXILIARY_GC_CURSOR_TYPE && typeof raw.afterStateKey === 'string' && raw.afterStateKey) {
-      return raw.afterStateKey;
-    }
-    return undefined;
+    const afterStateKey = raw
+      && raw.type === DURABLE_AUXILIARY_GC_CURSOR_TYPE
+      && typeof raw.afterStateKey === 'string'
+      && raw.afterStateKey
+      ? raw.afterStateKey
+      : undefined;
+    return { afterStateKey, revision: record?.revision ?? null };
   }
 
   /**
-   * Persist the resume position for a namespace. `afterStateKey === null`
-   * means the prefix was fully scanned and the next pass wraps to its start.
-   * Cursor checkpoints are best-effort with respect to lease contention; a
-   * store failure propagates and aborts the pass (the runtime warns and the
-   * next tick retries from the last checkpoint).
+   * Persist the resume high-water mark with CAS against the revision the pass
+   * resumed from. A concurrent owner that advanced the cursor first makes this
+   * write return `conflict`; the stale pass never endorses the newer revision.
+   * `afterStateKey === null` means the prefix was fully scanned and the next
+   * pass wraps to its start.
    */
-  async function writeCursor(namespaceName: string, afterStateKey: string | null): Promise<void> {
+  async function writeCursor(
+    namespaceName: string,
+    afterStateKey: string | null,
+    expectedRevision: number | null,
+  ): Promise<void> {
     const key = cursorKey(namespaceName);
     const acquired = await input.store.acquireSessionLease({
       sessionKey: key,
@@ -409,10 +460,9 @@ export function createDurableAuxiliaryGc(input: {
     });
     if (acquired.kind !== 'acquired') return;
     try {
-      const current = await input.store.readAuxiliaryState(key);
       const written = await input.store.writeAuxiliaryState({
         lease: acquired.lease,
-        expectedRevision: current?.revision ?? null,
+        expectedRevision,
         value: {
           version: 1,
           type: DURABLE_AUXILIARY_GC_CURSOR_TYPE,
@@ -420,7 +470,7 @@ export function createDurableAuxiliaryGc(input: {
         } as DurableJson,
       });
       if (written.kind !== 'written') {
-        // CAS/lease contention: leave the previous cursor in place.
+        // CAS/lease contention: a newer checkpoint wins; keep it.
       }
     } finally {
       await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
@@ -449,6 +499,24 @@ export function createDurableAuxiliaryGc(input: {
     }
     let activeGcLease: SessionLease = gcLeaseAcquisition.lease;
     let gcLeaseLost = false;
+
+    /**
+     * Renew the cluster lease (also a liveness/fencing check at blocking
+     * boundaries). A stale result means another owner took over; the caller
+     * must stop processing and must not checkpoint cursors.
+     */
+    async function ensureGcLease(): Promise<boolean> {
+      const renewal = await input.store.renewSessionLease({
+        lease: activeGcLease,
+        leaseDurationMs: gcLeaseDurationMs,
+      });
+      if (renewal.kind !== 'applied') {
+        gcLeaseLost = true;
+        return false;
+      }
+      activeGcLease = renewal.lease;
+      return true;
+    }
 
     const maxDeletesPerPass = Math.max(1, options?.maxDeletesPerPass ?? defaultMaxDeletes);
     const pageLimit = Math.max(1, options?.pageLimit ?? defaultPageLimit);
@@ -479,10 +547,12 @@ export function createDurableAuxiliaryGc(input: {
         byNamespace[ns.name] = stats;
 
         let nsAttempted = 0;
-        // Page-boundary cursor from the previous pass (persisted in the store so
-        // the resume survives process restarts and lease moving to another replica).
-        let pageAfter: string | undefined = await readCursor(ns.name);
-        let lastPageStartCursor: string | undefined;
+        // Resume cursor plus the row revision its checkpoint was written at
+        // (CAS fencing so a stale pass cannot overwrite a newer checkpoint).
+        const cursor = await readCursor(ns.name);
+        let pageAfter: string | undefined = cursor.afterStateKey;
+        const cursorRevision = cursor.revision;
+        let lastHandledKey: string | undefined;
         let budgetInterrupted = false;
         let reachedEnd = false;
 
@@ -491,27 +561,18 @@ export function createDurableAuxiliaryGc(input: {
           page < maxPagesPerNamespace && nsAttempted < nsBudget && remainingBudget > 0 && !gcLeaseLost;
           page += 1
         ) {
-          // Renew the cluster lease around its half-TTL mark. A stale result
-          // means another owner took over; stop starting new pages/work.
-          const renewAt = activeGcLease.leaseUntil - Math.floor(gcLeaseDurationMs / 2);
-          if (now() >= renewAt) {
-            const renewal = await input.store.renewSessionLease({
-              lease: activeGcLease,
-              leaseDurationMs: gcLeaseDurationMs,
-            });
-            if (renewal.kind !== 'applied') {
-              gcLeaseLost = true;
-              break;
-            }
-            activeGcLease = renewal.lease;
-          }
+          // Heartbeat/fence before the (potentially slow) page RPC.
+          if (!(await ensureGcLease())) break;
 
-          lastPageStartCursor = pageAfter;
           const res = await input.store.listAuxiliaryStates({
             prefix: ns.prefix,
             ...(pageAfter !== undefined ? { afterStateKey: pageAfter } : {}),
             limit: pageLimit,
           });
+          // The list RPC may have blocked past the lease TTL; re-check before
+          // touching the returned page so a stale owner never processes work.
+          if (!(await ensureGcLease())) break;
+
           const checkNow = now();
 
           for (const rec of res.records) {
@@ -523,9 +584,12 @@ export function createDurableAuxiliaryGc(input: {
             if (!ns.isExpired(rec, checkNow, ns)) {
               stats.skippedLive += 1;
               totalSkippedLive += 1;
+              lastHandledKey = rec.stateKey;
               continue;
             }
             if (nsAttempted >= nsBudget || remainingBudget <= 0) {
+              // This record is NOT handled; the high-water cursor stays at the
+              // last handled key so the next pass resumes before this record.
               budgetInterrupted = true;
               break;
             }
@@ -541,14 +605,19 @@ export function createDurableAuxiliaryGc(input: {
             if (keyLease.kind !== 'acquired') {
               stats.skippedOccupied += 1;
               totalSkippedOccupied += 1;
+              lastHandledKey = rec.stateKey;
               continue;
             }
             try {
               const latest = await input.store.readAuxiliaryState(rec.stateKey);
-              if (!latest) continue;
+              if (!latest) {
+                lastHandledKey = rec.stateKey;
+                continue;
+              }
               if (latest.revision !== rec.revision || !ns.isExpired(latest, now(), ns)) {
                 stats.skippedConflict += 1;
                 totalSkippedConflict += 1;
+                lastHandledKey = rec.stateKey;
                 continue;
               }
               const delRes = await deleteAuxiliaryState.call(input.store, {
@@ -562,6 +631,7 @@ export function createDurableAuxiliaryGc(input: {
                 stats.skippedConflict += 1;
                 totalSkippedConflict += 1;
               }
+              lastHandledKey = rec.stateKey;
             } finally {
               await input.store.releaseSessionLease(keyLease.lease).catch(() => undefined);
             }
@@ -569,27 +639,23 @@ export function createDurableAuxiliaryGc(input: {
 
           if (gcLeaseLost || budgetInterrupted) break;
 
-          if (!res.nextStateKey || (lastPageStartCursor !== undefined && res.nextStateKey <= lastPageStartCursor)) {
+          if (!res.nextStateKey || (pageAfter !== undefined && res.nextStateKey <= pageAfter)) {
             reachedEnd = true;
             break;
           }
           pageAfter = res.nextStateKey;
         }
 
-        // Checkpoint the resume position once per namespace. An interrupted
-        // page is restarted from its own start cursor next pass: deleted rows
-        // are gone, while transient occupied/conflict skips get retried.
-        let exitCursor: string | null;
-        if (gcLeaseLost) {
-          exitCursor = pageAfter ?? null;
-        } else if (reachedEnd) {
-          exitCursor = null;
-        } else if (budgetInterrupted) {
-          exitCursor = lastPageStartCursor ?? null;
-        } else {
-          exitCursor = pageAfter ?? null;
+        // Never checkpoint after losing the cluster lease: the new owner owns
+        // cursor progress. Otherwise advance the high-water mark to the last
+        // fully handled record (or wrap to null at prefix end), CAS-bound to
+        // the cursor revision this pass resumed from.
+        if (!gcLeaseLost) {
+          if (await ensureGcLease()) {
+            const exitCursor = reachedEnd ? null : (lastHandledKey ?? pageAfter ?? null);
+            await writeCursor(ns.name, exitCursor, cursorRevision);
+          }
         }
-        await writeCursor(ns.name, exitCursor);
       }
 
       return {
