@@ -17448,6 +17448,9 @@ function bridgeApplyFingerprintSwitch(matched: string, reason: string, cutoffMs:
       postDrainOffset = drained.offset;
     } catch (err: any) {
       log(`Bridge final-drain on fingerprint switch failed (${err.message}); continuing`);
+      // The offset already covers these held records. Attribute them before
+      // checking whether the old path still has a turn to follow.
+      bridgeQueue.flushManagedHttpAppendWindow();
     }
     retainSecondaryPathIfStillReferenced(previousJsonlPath, postDrainOffset);
   }
@@ -17785,6 +17788,7 @@ function performRotationSwitch(newPath: string, cutoffMs: number, reason: string
       postDrainOffset = drained.offset;
     } catch (err: any) {
       log(`Bridge final-drain on rotation (${reason}) failed (${err.message}); continuing`);
+      bridgeQueue.flushManagedHttpAppendWindow();
     }
     retainSecondaryPathIfStillReferenced(previousJsonlPath, postDrainOffset);
   }
@@ -19690,13 +19694,10 @@ function stopBridgeWatcher(): void {
     // the attribution loop (its bytes are already past the cursor). Release
     // them under this generation's transcript path before the held-terminal
     // emit and the clearPending() slate below, so the final is not lost.
-    const heldManagedHttpEvents = bridgeQueue.drainManagedHttpAppendWindow();
-    if (heldManagedHttpEvents.length > 0) {
-      try {
-        bridgeQueue.ingest(heldManagedHttpEvents, bridgeJsonlPath);
-      } catch (err: any) {
-        log(`Managed-HTTP append window flush on watcher stop failed: ${err.message}`);
-      }
+    try {
+      bridgeQueue.flushManagedHttpAppendWindow();
+    } catch (err: any) {
+      log(`Managed-HTTP append window flush on watcher stop failed: ${err.message}`);
     }
     try { emitReadyTurns({ explicitTerminalOnly: true, releaseHeldTerminals: true }); } catch (err: any) {
       log(`Bridge held-terminal release failed: ${err.message}`);

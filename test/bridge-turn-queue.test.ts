@@ -4621,26 +4621,36 @@ describe('BridgeTurnQueue open-turn evidence, interrupts, and Scenario 3 unobser
       expect(ready.some(turn => turn.turnId === turnId)).toBe(true);
     });
 
-    it('drains the buffered window for teardown and releases its final through ingest', () => {
-      const q = new BridgeTurnQueue();
+    it('flushes the buffered window once under its original path at teardown', () => {
+      const observedPaths: string[] = [];
+      const q = new BridgeTurnQueue(undefined, undefined, undefined, (events, path) => {
+        if (events.some(ev => ev.uuid === 'r2-final')) observedPaths.push(path);
+      });
       const turnId = 'trg_r2_b3';
       q.mark(turnId, makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
-      const owners: string[] = [];
       q.ingest([finalEvent('r2-final', 'r2-att')], pathA,
-        (ev, turn) => { if (ev.uuid === 'r2-final') owners.push(turn.turnId); },
-        undefined, undefined, scopeOf(0, 128));
-      const held = q.drainManagedHttpAppendWindow();
-      expect(held.map(ev => ev.uuid)).toEqual(['r2-final']);
-      expect(q.drainManagedHttpAppendWindow()).toEqual([]);
-      q.ingest(held, pathA,
-        (ev, turn) => { if (ev.uuid === 'r2-final') owners.push(turn.turnId); },
-        undefined);
+        undefined, undefined, undefined, scopeOf(0, 128));
+      expect(q.peek()).toHaveLength(1);
+      q.flushManagedHttpAppendWindow();
+      q.flushManagedHttpAppendWindow();
       q.ingest([durationEvent('r2-dur', 'r2-final')], pathA);
-      const ready = q.drainEmittable({ explicitTerminalOnly: true });
-      const headless = ready.find(turn => turn.turnId === 'local-headless-r2-final');
-      expect(owners).toEqual(['local-headless-r2-final']);
-      expect(headless?.assistantUuids).toEqual(['r2-final']);
-      expect(headless?.closedByDurationMarker).toBe(true);
+      const ready = q.drainEmittable({ explicitTerminalOnly: true }).filter(turn => turn.isLocal);
+      expect(ready).toEqual([expect.objectContaining({
+        turnId: 'local-headless-r2-final', sourceJsonlPath: pathA, assistantUuids: ['r2-final'], closedByDurationMarker: true,
+      })]);
+      expect(observedPaths).toEqual([pathA]);
+    });
+
+    it('attributes held records before resetting generation-specific evidence', () => {
+      const q = new BridgeTurnQueue();
+      q.mark('trg_r2_reset', makeFingerprint(prompt), startedAt, normaliseForFingerprint(prompt));
+      q.ingest([finalEvent('r2-reset-final', 'r2-reset-att')], pathA,
+        undefined, undefined, undefined, scopeOf(0, 128));
+      expect(q.peek()).toHaveLength(1);
+      q.resetDurationMarkerVerdicts();
+      expect(q.peek().find(turn => turn.isLocal)).toMatchObject({
+        turnId: 'local-headless-r2-reset-final', sourceJsonlPath: pathA, assistantUuids: ['r2-reset-final'],
+      });
     });
   });
 

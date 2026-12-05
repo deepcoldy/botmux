@@ -1146,7 +1146,7 @@ export class BridgeTurnQueue {
    *  next session's first-turn protection. The baseline probe then re-proves
    *  `seen` from the new file. */
   resetDurationMarkerVerdicts(): void {
-    this.managedHttpAppendWindow = undefined;
+    this.flushManagedHttpAppendWindow();
     this.durationMarkerSeen = false;
     this.durationMarkerWaitExpired = false;
     this.recentUnobservedTurn = null;
@@ -2297,15 +2297,11 @@ export class BridgeTurnQueue {
     return Array.isArray(managedHttpAttachmentChain(ev, orphanFinal, nativeSessionId, byUuid));
   }
 
-  /** Take and clear any buffered managed-HTTP append window for teardown.
-   *  The caller feeds the returned events back through {@link ingest} under
-   *  the generation's transcript path before clearing the queue, so held
-   *  records are released through ordinary attribution instead of lost. */
-  drainManagedHttpAppendWindow(): TranscriptEvent[] {
+  /** Release already-read records under the original path without another
+   *  file read or a second raw observer notification. */
+  flushManagedHttpAppendWindow(): void {
     const window = this.managedHttpAppendWindow;
-    if (!window) return [];
-    this.managedHttpAppendWindow = undefined;
-    return window.events;
+    if (window) this.ingest([], window.path);
   }
 
   /** Pair CronCreate tool_result acks with their earlier tool_use calls and
