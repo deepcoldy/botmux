@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createCocoAdapter } from '../src/adapters/cli/coco.js';
@@ -734,7 +734,7 @@ describe('plugin MCP Gateway installer', () => {
       expect(ensureAtomcodeGatewayForAcpSession(adapter, enabledEnv)?.state).toBe('installed');
     }
 
-    // Blank BOTMUX_BIN_PATH falls back to canonicalized ~/.botmux/bin/botmux; symlinked BOTMUX_BIN_PATH canonicalizes.
+    // Blank BOTMUX_BIN_PATH falls back to canonicalized ~/.botmux/bin/botmux; explicit BOTMUX_BIN_PATH retains its named entry.
     const realBin = join(home, 'real-botmux');
     const linkBin = join(home, 'link-botmux');
     writeFileSync(realBin, '#!/bin/sh\n', { mode: 0o755 });
@@ -742,7 +742,9 @@ describe('plugin MCP Gateway installer', () => {
     vi.stubEnv('BOTMUX_BIN_PATH', '   ');
     expect(defaultGatewayEntry().command).toBe(join(realpathSync(home), '.botmux', 'bin', 'botmux'));
     vi.stubEnv('BOTMUX_BIN_PATH', linkBin);
-    expect(defaultGatewayEntry().command).toBe(realpathSync(realBin));
+    expect(defaultGatewayEntry().command).toBe(linkBin);
+    vi.stubEnv('BOTMUX_BIN_PATH', relative(process.cwd(), linkBin));
+    expect(defaultGatewayEntry().command).toBe(linkBin);
     vi.stubEnv('BOTMUX_BIN_PATH', join(home, '.botmux', 'bin', 'botmux'));
 
     // Repair if disabled externally between idle ACP spawns.

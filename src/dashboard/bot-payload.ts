@@ -119,6 +119,36 @@ export function botSummaryPayload(bot: DashboardBotDescriptor) {
   };
 }
 
+/**
+ * Positive allow-list for the scoped `status:read` `/api/bots` projection.
+ * Applied to the ALREADY-AGGREGATED online + offline rows so neither path can
+ * leak Bot Defaults. Keep this to identity/roster and runtime counts: working
+ * directories, prompts, startup commands, sandbox/network rules and env key
+ * names all remain in the legacy management payload below.
+ */
+export function botStatusPayload(bot: DashboardBotDescriptor & {
+  botIndex?: number;
+  online?: boolean;
+  logicalSessionCount?: number;
+  residentSessionCount?: number;
+  dormantSessionCount?: number;
+}) {
+  const count = (value: number | undefined): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const logicalSessionCount = count(bot.logicalSessionCount);
+  const residentSessionCount = count(bot.residentSessionCount);
+  const dormantSessionCount = count(bot.dormantSessionCount);
+  return {
+    ...botSummaryPayload(bot),
+    apiOnly: bot.apiOnly === true,
+    online: bot.online === true,
+    ...(typeof bot.botIndex === 'number' && Number.isFinite(bot.botIndex) ? { botIndex: bot.botIndex } : {}),
+    ...(logicalSessionCount !== undefined ? { logicalSessionCount } : {}),
+    ...(residentSessionCount !== undefined ? { residentSessionCount } : {}),
+    ...(dormantSessionCount !== undefined ? { dormantSessionCount } : {}),
+  };
+}
+
 export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?: string) {
   const rpcOverride = typeof j?.codexRpcInput === 'boolean' ? j.codexRpcInput
     : j && Object.prototype.hasOwnProperty.call(j, 'codexRpcInput') ? undefined : bot.codexRpcInput;
@@ -270,6 +300,14 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     replyCardActions: j?.replyCardActions === true,
     replyCardNextStep: j?.replyCardNextStep === true,
     replyCardRecap: j?.replyCardRecap === true,
+    taskProgressInCard: typeof j?.taskProgressInCard === 'boolean' ? j.taskProgressInCard : null,
+    taskProgressInCardDefault: readGlobalConfig().dashboard?.taskProgressInCard === true,
+    taskProgressMinSteps: typeof j?.taskProgressMinSteps === 'number'
+      && Number.isFinite(j.taskProgressMinSteps)
+      && j.taskProgressMinSteps >= 2 && j.taskProgressMinSteps <= 10
+      ? Math.round(j.taskProgressMinSteps)
+      : null,
+    taskProgressMinStepsDefault: readGlobalConfig().dashboard?.taskProgressMinSteps ?? 3,
     cotEnabled: normalizeCotEnabled(j),
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
@@ -323,6 +361,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
+    allowArbitraryMention: j?.allowArbitraryMention === true,
     scheduleCreateByTalkers: j?.scheduleCreateByTalkers === true,
     workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
     autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
@@ -373,6 +412,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     sessionTag: normalizeSessionTagConfig(j?.sessionTag) ?? null,
     startupCommands: typeof j?.startupCommands === 'string' ? j.startupCommands : '',
     customPassthroughCommands: typeof j?.customPassthroughCommands === 'string' ? j.customPassthroughCommands : '',
+    disabledPassthroughCommands: typeof j?.disabledPassthroughCommands === 'string' ? j.disabledPassthroughCommands : '',
     defaultPassthroughCommands: Array.isArray(j?.defaultPassthroughCommands)
       ? j.defaultPassthroughCommands.filter((command: unknown): command is string => typeof command === 'string' && command.startsWith('/'))
       : undefined,
@@ -409,6 +449,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   larkToolBinding: boolean | undefined;
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
+  allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
@@ -418,6 +459,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   trustSameOwnerBots: boolean | undefined;
   grantDelegateBots: string[] | undefined;
   archiveCodex: boolean | undefined;
+  taskProgressInCard: boolean | undefined;
+  taskProgressMinSteps: number | undefined;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
@@ -431,6 +474,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
+    allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
     autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
       ? rawEntry.autoApprovePermissionRequests : undefined,
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
@@ -452,6 +496,12 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       : undefined,
     // 显式开/关原样带回（否则 daemon 离线时会显示成「跟随全局」）；缺省或非法值不带，按跟随全局显示。
     archiveCodex: typeof rawEntry?.archiveCodex === 'boolean' ? rawEntry.archiveCodex : undefined,
+    taskProgressInCard: typeof rawEntry?.taskProgressInCard === 'boolean' ? rawEntry.taskProgressInCard : undefined,
+    taskProgressMinSteps: typeof rawEntry?.taskProgressMinSteps === 'number'
+      && Number.isFinite(rawEntry.taskProgressMinSteps)
+      && rawEntry.taskProgressMinSteps >= 2 && rawEntry.taskProgressMinSteps <= 10
+      ? Math.round(rawEntry.taskProgressMinSteps)
+      : undefined,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),

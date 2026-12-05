@@ -1,8 +1,11 @@
 import { isDutyTurn } from '../utils/duty-turn.js';
+import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
+import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
+import { resolveSessionGroupSettings } from './session-model.js';
 import { isLeadOnlySession } from './lead-only.js';
 import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymentContinuationClaimCurrent, setDeploymentContinuation } from '../services/deployment-continuation.js';
 import { canTalk } from '../im/lark/event-dispatcher.js';
@@ -103,7 +106,7 @@ import {
   type SpawnRole,
   type Coworker,
 } from './session-create.js';
-import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
+import { resolveZellijAdoptTargetForRestore } from './zellij-adopt-discovery.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import { backendSupportsWebTerminal } from '../adapters/backend/capabilities.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
@@ -304,7 +307,7 @@ async function resumeRestoredPendingRepoSetup(
       setup.prompt,
       ds.session.sessionId,
       cliId,
-      ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride,
+      sessionCliPathOverride(ds.session, bot.config),
       ds.pendingAttachments,
       ds.pendingMentions,
       availableBots,
@@ -422,7 +425,7 @@ function sessionBotCliMismatch(ds: DaemonSession): { sessionCli: string; botCli:
   // Includes legacy: migration pins the original runtime/home, not just pool IDs.
   // Removing the pool changes new-session defaults; it does not unbind old rows.
   if (ds.session.cliInstanceBinding) return null;
-  if (ds.session.cliLaunchSnapshot?.state === 'resolved') return null;
+  if (ds.session.cliLaunchSnapshot?.entryAgent || ds.session.cliLaunchSnapshot?.state === 'resolved') return null;
   const sessionCliId = ds.session.cliId;
   if (!sessionCliId) return null;
   let botCfg: { cliId?: CliId; cliRuntime?: CliRuntimeConfig; cliPathOverride?: string; wrapperCli?: string; cliLaunchMode?: CliLaunchMode };
@@ -2494,8 +2497,8 @@ function plannedLaunchFromSession(
     : session?.agentFrozen
       ? session.wrapperCli
       : session?.wrapperCli ?? botConfig.wrapperCli;
-  const cliConfigDir = session?.adoptedFrom || session?.cliLaunchSnapshot
-    ? undefined
+  const cliConfigDir = session?.cliLaunchSnapshot
+    ? session.cliLaunchSnapshot.cliConfigDir ?? undefined
     : session?.agentFrozen
       ? (cliSupportsConfigDir(cfg.cliId) ? session.cliConfigDir : undefined)
       : (cliSupportsConfigDir(cfg.cliId) ? (session?.cliConfigDir ?? cfg.cliConfigDir ?? botConfig.cliConfigDir) : undefined);
@@ -3144,7 +3147,7 @@ export function prepareFollowUpReforkInput(ds: DaemonSession, input: CliTurnPayl
   const effectiveCliId = cliId === 'dsh'
     ? (() => { try { return resolveEffectiveCliId(cliId, bot.config.dshRuntime); } catch { return cliId; } })()
     : cliId;
-  const adapter = createCliAdapterSync(effectiveCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride);
+  const adapter = createCliAdapterSync(effectiveCliId, sessionCliPathOverride(ds.session, bot.config));
   if (adapter.injectsSessionContext || adapter.inputEnvelope === 'service-user') return input;
 
   const noTransport = sessionIsNoTransport(ds.larkAppId, ds.chatId);
@@ -3853,15 +3856,45 @@ export async function restoreActiveSessions(
         const frozenRuntimeExecutable = session.cliRuntime?.source === 'configured'
           ? session.cliRuntime.executable
           : undefined;
-        const validation = adopted.zellijPaneId
-          ? (typeof adopted.originalCliPid === 'number' && validateZellijAdoptTarget(
-            adopted.zellijSession ?? '',
-            adopted.zellijPaneId,
-            adopted.originalCliPid,
-            adopted.cliId,
-            frozenRuntimeExecutable,
-          ) ? 'alive' : 'missing')
-          : validateAdoptTargetState(adopted, frozenRuntimeExecutable);
+        let validation: 'alive' | 'missing' | 'unknown';
+        if (adopted.zellijPaneId) {
+          if (typeof adopted.originalCliPid !== 'number') {
+            validation = 'missing';
+          } else {
+            const previousPid = adopted.originalCliPid;
+            const resolved = resolveZellijAdoptTargetForRestore(
+              adopted.zellijSession ?? '',
+              adopted.zellijPaneId,
+              previousPid,
+              adopted.cliId,
+              frozenRuntimeExecutable,
+            );
+            if (resolved.status === 'migrated') {
+              const target = resolved.target;
+              adopted.originalCliPid = target.cliPid;
+              adopted.cliId = target.cliId;
+              adopted.sessionId = target.sessionId;
+              if (target.cwd) {
+                adopted.cwd = target.cwd;
+                session.workingDir = target.cwd;
+              }
+              adopted.paneCols = target.paneCols;
+              adopted.paneRows = target.paneRows;
+              session.adoptedFrom = adopted;
+              try {
+                sessionStore.updateSession(session);
+              } catch (err) {
+                // The live worker can still use the migrated in-memory target;
+                // a later restart safely repeats the same resolution if needed.
+                logger.warn(`[${session.sessionId.substring(0, 8)}] Could not persist migrated Zellij adopt target: ${err instanceof Error ? err.message : String(err)}`);
+              }
+              logger.info(`Migrated Zellij adopt session ${session.sessionId} from live legacy pid ${previousPid} to current root ${target.cliPid}`);
+            }
+            validation = resolved.status === 'migrated' ? 'alive' : resolved.status;
+          }
+        } else {
+          validation = validateAdoptTargetState(adopted, frozenRuntimeExecutable);
+        }
         if (validation === 'missing') {
           logger.info(`Closing adopt session ${session.sessionId} (adopted target exited: ${adoptTargetLabel(adopted)})`);
           sessionStore.closeSession(session.sessionId);
@@ -4217,6 +4250,15 @@ export async function restoreActiveSessions(
         session.scope = 'thread';
         ds.scope = 'thread';
         session.deferredScheduleRun = undefined;
+        // The first fork of a deferred task-position run happened under the
+        // transient chat scope, so the scope-gated group tier was not frozen.
+        // Re-arm it now that the session is a real thread; the next launch
+        // resolves and persists the group tier (adversarial review P2-1).
+        const promotedTier = resolveSessionGroupSettings({ session }, session.cliId ?? 'codex').serviceTier;
+        if (promotedTier) {
+          session.serviceTier = promotedTier;
+          if (ds.session !== session) ds.session.serviceTier = promotedTier;
+        }
       }
       sessionStore.updateSession(session);
     }
@@ -4727,35 +4769,51 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
   // live we are just waiting for its port, which is the re-attach budget no
   // matter what the pane probe said.
   let forkedCold = false;
-  if (!ds.worker) {
-    logger.info(
-      `[${ds.session.sessionId.substring(0, 8)}] terminal accessed with no live worker — `
-      + (coldWake ? 'backing pane is gone, waking cold' : 'waking to re-attach'),
-    );
-    // Lazy-wake is a fork boundary too. The central guard inside forkWorker
-    // refuses (returns false) for a quarantined tail-only owner whose promotion
-    // still fails — waking a blank worker beside an unpromoted tail would wedge
-    // the FIFO gate. Report unavailable (the terminal retries / 502s) instead of
-    // blocking for a port that will never arrive.
-    if (!forkWorker(ds, '', true)) {
-      logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
-      return undefined;
+  const terminalWakeHold = coldWake && !ds.worker
+    ? {
+      holdMs: TERMINAL_COLD_WAKE_TIMEOUT_MS + TERMINAL_REATTACH_TIMEOUT_MS,
+      token: Symbol('terminal cold wake'),
+      active: true,
     }
-    forkedCold = coldWake;
-  }
+    : undefined;
+  try {
+    if (!ds.worker) {
+      logger.info(
+        `[${ds.session.sessionId.substring(0, 8)}] terminal accessed with no live worker — `
+        + (coldWake ? 'backing pane is gone, waking cold' : 'waking to re-attach'),
+      );
+      // Lazy-wake is a fork boundary too. The central guard inside forkWorker
+      // refuses (returns false) for a quarantined tail-only owner whose promotion
+      // still fails — waking a blank worker beside an unpromoted tail would wedge
+      // the FIFO gate. Report unavailable (the terminal retries / 502s) instead of
+      // blocking for a port that will never arrive.
+      // Carry the hold through deferred admission retries. The worker-pool arms it
+      // at the actual attach, which may happen after the original fork returned.
+      const forkOptions = terminalWakeHold ? { terminalWakeHold } : {};
+      if (!forkWorker(ds, '', true, forkOptions)) {
+        logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
+        return undefined;
+      }
+      forkedCold = coldWake;
+    }
 
-  // Wait (bounded) for the re-forked worker to report its HTTP port via `ready`.
-  // Re-attach is fast (~1-2s in practice); 10s covers a slow CLI restart.
-  // A cold wake is a different, slower operation — it has to create the pane and
-  // boot the CLI before `ready` can be sent — so it gets its own bound instead
-  // of widening the re-attach one.
-  const deadlineMs = Date.now()
-    + (forkedCold ? TERMINAL_COLD_WAKE_TIMEOUT_MS : TERMINAL_REATTACH_TIMEOUT_MS);
-  while (Date.now() < deadlineMs) {
-    if (ds.workerPort) return ds.workerPort;
-    await new Promise((r) => setTimeout(r, 100));
+    // Wait (bounded) for the re-forked worker to report its HTTP port via `ready`.
+    // Re-attach is fast (~1-2s in practice); 10s covers a slow CLI restart.
+    // A cold wake is a different, slower operation — it has to create the pane and
+    // boot the CLI before `ready` can be sent — so it gets its own bound instead
+    // of widening the re-attach one.
+    const deadlineMs = Date.now()
+      + (forkedCold ? TERMINAL_COLD_WAKE_TIMEOUT_MS : TERMINAL_REATTACH_TIMEOUT_MS);
+    while (Date.now() < deadlineMs) {
+      if (ds.workerPort) return ds.workerPort;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return ds.workerPort ?? undefined;
+  } finally {
+    // Rejection, exception and timeout must not protect a later ordinary fork.
+    // A successful attach has already consumed the request, so this is a no-op.
+    if (terminalWakeHold) cancelTerminalWakeHoldForFork(ds, terminalWakeHold);
   }
-  return ds.workerPort ?? undefined;
 }
 
 export interface DurableActiveSessionTakeoverOptions {
@@ -5790,9 +5848,7 @@ export async function executeScheduledTask(
               fire,
               staged.session.sessionId,
               staged.session.cliLaunchSnapshot?.cliId ?? staged.session.cliId ?? bot.config.cliId,
-              staged.session.cliLaunchSnapshot?.cliPathOverride
-                ?? staged.session.cliPathOverride
-                ?? bot.config.cliPathOverride,
+              sessionCliPathOverride(staged.session, bot.config),
               undefined, undefined, undefined, undefined,
               { name: bot.botName, openId: bot.botOpenId },
               localeForBot(larkAppId),
@@ -6236,7 +6292,7 @@ export async function executeScheduledTask(
         const input = buildFollowUpCliInput(firePrompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
-          cliPathOverride: existing.session.cliLaunchSnapshot?.cliPathOverride ?? existing.session.cliPathOverride ?? bot.config.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(existing.session, bot.config),
           locale: localeForBot(larkAppId),
           larkAppId,
           chatId: task.chatId,
@@ -6415,7 +6471,7 @@ export async function executeScheduledTask(
     // cannot drift between hook-mode preflight and forkWorker.
     const liveScheduledBot = getBot(larkAppId);
     const scheduledCliId = ds.session.cliLaunchSnapshot?.cliId ?? session.cliId ?? liveScheduledBot.config.cliId;
-    const prompt = buildNewTopicCliInput(firePrompt, session.sessionId, scheduledCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? session.cliPathOverride ?? liveScheduledBot.config.cliPathOverride, undefined, undefined, undefined, undefined, { name: liveScheduledBot.botName, openId: liveScheduledBot.botOpenId }, localeForBot(larkAppId), undefined, {
+    const prompt = buildNewTopicCliInput(firePrompt, session.sessionId, scheduledCliId, sessionCliPathOverride(ds.session, liveScheduledBot.config), undefined, undefined, undefined, undefined, { name: liveScheduledBot.botName, openId: liveScheduledBot.botOpenId }, localeForBot(larkAppId), undefined, {
       larkAppId,
       chatId: task.chatId,
       whiteboardId: ds.session.whiteboardId,
@@ -6736,7 +6792,7 @@ export async function deliverOwnerBatchTurn(
         const payload = buildFollowUpCliInput(input.prompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
-          cliPathOverride: existing.session.cliLaunchSnapshot?.cliPathOverride ?? existing.session.cliPathOverride ?? bot.config.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(existing.session, bot.config),
           locale: localeForBot(larkAppId),
           larkAppId,
           chatId,
@@ -6852,7 +6908,7 @@ export async function deliverOwnerBatchTurn(
     const boardCliId = ds.session.cliLaunchSnapshot?.cliId ?? session.cliId ?? liveBoardBot.config.cliId;
     const prompt = buildNewTopicCliInput(input.prompt, session.sessionId,
       boardCliId,
-      ds.session.cliLaunchSnapshot?.cliPathOverride ?? session.cliPathOverride ?? liveBoardBot.config.cliPathOverride,
+      sessionCliPathOverride(ds.session, liveBoardBot.config),
       input.attachments, undefined, undefined, undefined, { name: liveBoardBot.botName, openId: liveBoardBot.botOpenId },
       localeForBot(larkAppId), sender, {
         larkAppId,
@@ -6942,7 +6998,7 @@ export async function deliverWorkflowNodeTurn(
         const payload = buildFollowUpCliInput(input.prompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
-          cliPathOverride: existing.session.cliLaunchSnapshot?.cliPathOverride ?? existing.session.cliPathOverride ?? bot.config.cliPathOverride,
+          cliPathOverride: sessionCliPathOverride(existing.session, bot.config),
           locale: localeForBot(larkAppId),
           larkAppId,
           chatId,
@@ -7013,7 +7069,7 @@ export async function deliverWorkflowNodeTurn(
     const workflowCliId = ds.session.cliLaunchSnapshot?.cliId ?? session.cliId ?? liveWorkflowBot.config.cliId;
     const prompt = buildNewTopicCliInput(input.prompt, session.sessionId,
       workflowCliId,
-      ds.session.cliLaunchSnapshot?.cliPathOverride ?? session.cliPathOverride ?? liveWorkflowBot.config.cliPathOverride,
+      sessionCliPathOverride(ds.session, liveWorkflowBot.config),
       input.attachments, undefined, undefined, undefined, { name: liveWorkflowBot.botName, openId: liveWorkflowBot.botOpenId },
       localeForBot(larkAppId), undefined, {
         larkAppId,
@@ -7150,7 +7206,7 @@ async function forkOrShowRepoCard(
 
   const openingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
   const buildPrompt = (openingTurnId: string) => buildNewTopicCliInput(
-    userContent, ds.session.sessionId, openingCliId, ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? bot.config.cliPathOverride,
+    userContent, ds.session.sessionId, openingCliId, sessionCliPathOverride(ds.session, bot.config),
     ds.pendingAttachments, ds.pendingMentions, undefined, ds.pendingFollowUps,
     { name: bot.botName, openId: bot.botOpenId }, locale, ds.pendingSender,
     {

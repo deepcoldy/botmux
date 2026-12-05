@@ -75,7 +75,7 @@ import { handleGroupSessionsCommand } from './group-sessions-command.js';
 import { ALL_CLI_IDS, cliAliasesSelecting, createCliAdapterSync, resolveCliName } from '../adapters/cli/registry.js';
 import type { CliId, ResumableSession } from '../adapters/cli/types.js';
 import { resolveCliRuntime, runtimeInstallationKey } from '../adapters/cli/runtime.js';
-import { cliSelectionSnapshot } from './cli-selection-snapshot.js';
+import { cliSelectionSnapshot, sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
@@ -189,7 +189,7 @@ import { updateSessionTitle } from './session-title.js';
 import { markProjectImportPending, noteProjectAssociationChanged } from './project-session-association-events.js';
 import { requestAgentSessionRename, resolveAgentSessionAutoRename } from './session-rename.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
-import { withBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
+import { withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints, waitForTranscriptQuiet, withOpenTranscript, type RewindCheckpoint, type RewindResult } from './context-rewind.js';
 import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './rewind-backup-retention.js';
 import { trackProcessExited, waitAllWithin } from './producer-quiescence.js';
@@ -198,6 +198,7 @@ import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js
 import { atomcodeResumeTargetExists } from '../services/atomcode-sessions.js';
 import { isolatedAtomcodeHomeForSession } from '../services/atomcode-launch-home.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
+import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import {
@@ -227,8 +228,20 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 // normalization without a circular import; imported for internal use and
 // re-exported to keep callers (daemon.ts, tests) importing from command-handler
 // unchanged.
-import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface } from './passthrough-commands.js';
+import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
+import { antigravityTransport } from '../services/antigravity-transport.js';
+
+/** Resolve the Antigravity transport for adapter-capability display/routing;
+ *  an invalid env value fails safe to the terminal TUI rules (the wedge
+ *  protection stays on). Non-Antigravity CLIs never pass the result through. */
+function guardTransportFromEnv(env?: Readonly<Record<string, string>>): 'terminal' | 'acp' {
+  try {
+    return antigravityTransport(env);
+  } catch {
+    return 'terminal';
+  }
+}
 
 /**
  * Daemon commands that act on the chat itself rather than opening a
@@ -282,26 +295,107 @@ function cliSelectionUsage(loc: Locale): string {
  * the bot's current CLI we intentionally drop `cliPathOverride` (it belongs to
  * the other CLI) and let the adapter resolve with no path hint.
  */
-export function resolveAdapterDefaultPassthroughCommands(larkAppId?: string, cliIdOverride?: string): string[] {
-  if (!larkAppId) return [];
+type PassthroughCapabilityField = 'defaultPassthroughCommands' | 'excludedPassthroughCommands' | 'passthroughCommandsRequiringArgs';
+
+interface AdapterPassthroughCapabilities {
+  defaults: string[];
+  excluded: string[];
+  requiresArgs: string[];
+}
+
+/**
+ * The passthrough capability declarations are compile-time static arrays on
+ * each adapter and do not depend on binary resolution. Adapter construction
+ * for Pi / oh-my-pi runs synchronous `resolveCommand` shell probes (several
+ * login/interactive shells via spawnSync with per-probe timeouts), and the
+ * routing + classification path reads these lists multiple times per inbound
+ * message. Memoize the resolved capabilities per cliId + transport so the hot
+ * path never reconstructs a probing adapter. The key intentionally omits
+ * cliPathOverride: the three lists are path-independent.
+ */
+const passthroughCapabilityCache = new Map<string, AdapterPassthroughCapabilities>();
+
+/** Test-only: clear the capability memo (used by the probe-count regression). */
+export function __testOnly_resetPassthroughCapabilityCache(): void {
+  passthroughCapabilityCache.clear();
+}
+
+function normalizeCapabilityList(list: readonly string[] | undefined): string[] {
+  return [...new Set((list ?? []).map(normalizePassthroughCommand).filter((c): c is string => !!c))];
+}
+
+function getAdapterPassthroughCapabilities(cliId: CliId, transport?: 'terminal' | 'acp'): AdapterPassthroughCapabilities {
+  const key = `${cliId}:${transport ?? 'terminal'}`;
+  const cached = passthroughCapabilityCache.get(key);
+  if (cached) return cached;
+  const adapter = createCliAdapterSync(
+    cliId,
+    undefined,
+    // Antigravity's ACP adapter is runner-framed and declares no TUI modal
+    // lists; the transport selects the terminal vs ACP capability set.
+    cliId === 'antigravity' && transport ? { antigravityTransport: transport } : undefined,
+  );
+  const caps: AdapterPassthroughCapabilities = {
+    defaults: normalizeCapabilityList(adapter.defaultPassthroughCommands),
+    excluded: normalizeCapabilityList(adapter.excludedPassthroughCommands),
+    requiresArgs: normalizeCapabilityList(adapter.passthroughCommandsRequiringArgs),
+  };
+  passthroughCapabilityCache.set(key, caps);
+  return caps;
+}
+
+function resolveAdapterPassthroughList(
+  field: PassthroughCapabilityField,
+  larkAppId?: string,
+  cliIdOverride?: string,
+  transport?: 'terminal' | 'acp',
+): string[] {
+  if (!larkAppId && !cliIdOverride) return [];
   try {
-    const bot = getBot(larkAppId);
-    const cliId = (cliIdOverride ?? bot.config.cliId) as CliId;
-    const cliPathOverride = cliId === bot.config.cliId ? bot.config.cliPathOverride : undefined;
-    const adapter = createCliAdapterSync(cliId, cliPathOverride);
-    const normalized = (adapter.defaultPassthroughCommands ?? [])
-      .map(normalizePassthroughCommand)
-      .filter((c): c is string => !!c);
-    return [...new Set(normalized)];
+    const bot = larkAppId ? getBot(larkAppId) : undefined;
+    const cliId = (cliIdOverride ?? bot?.config.cliId) as CliId | undefined;
+    if (!cliId) return [];
+    const caps = getAdapterPassthroughCapabilities(cliId, transport);
+    if (field === 'defaultPassthroughCommands') return [...caps.defaults];
+    if (field === 'excludedPassthroughCommands') return [...caps.excluded];
+    return [...caps.requiresArgs];
   } catch {
     return [];
   }
 }
 
+export function resolveAdapterDefaultPassthroughCommands(larkAppId?: string, cliIdOverride?: string, transport?: 'terminal' | 'acp'): string[] {
+  return resolveAdapterPassthroughList('defaultPassthroughCommands', larkAppId, cliIdOverride, transport);
+}
+
+export function resolveAdapterExcludedPassthroughCommands(larkAppId?: string, cliIdOverride?: string, transport?: 'terminal' | 'acp'): string[] {
+  return resolveAdapterPassthroughList('excludedPassthroughCommands', larkAppId, cliIdOverride, transport);
+}
+
+export function resolveAdapterArgRequiredPassthroughCommands(larkAppId?: string, cliIdOverride?: string, transport?: 'terminal' | 'acp'): string[] {
+  return resolveAdapterPassthroughList('passthroughCommandsRequiringArgs', larkAppId, cliIdOverride, transport);
+}
+
+export function resolveBotDisabledPassthroughCommands(larkAppId?: string): Set<string> {
+  const disabled = new Set<string>();
+  if (!larkAppId) return disabled;
+  try {
+    for (const c of getBot(larkAppId).config.disabledPassthroughCommands ?? []) {
+      const normalized = normalizePassthroughCommand(c);
+      if (normalized) disabled.add(normalized);
+    }
+  } catch {
+    /* unknown bot — none disabled */
+  }
+  return disabled;
+}
+
 /**
  * Effective passthrough set for a bot: the fixed {@link PASSTHROUGH_COMMANDS}
- * plus adapter-scoped defaults and the bot's `customPassthroughCommands`
- * (bots.json). Entries that would shadow a botmux daemon command are dropped —
+ * plus adapter-scoped defaults minus adapter-scoped exclusions, then (when
+ * `includeCustom` is true) plus the bot's `customPassthroughCommands` and minus
+ * `disabledPassthroughCommands` (deny-wins over defaults AND custom).
+ * Entries that would shadow a botmux daemon command are dropped —
  * daemon commands must keep their daemon semantics, and passthrough is checked
  * BEFORE DAEMON_COMMANDS in the router, so an un-filtered custom `/status`
  * would hijack the daemon's own.
@@ -318,18 +412,18 @@ export function resolveAdapterDefaultPassthroughCommands(larkAppId?: string, cli
  * cycle). Re-exported here so existing callers are unaffected. */
 export { cliHasNoRawPassthroughSurface } from './passthrough-commands.js';
 
-export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: string, includeCustom = true): Set<string> {
+export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: string, includeCustom = true, transport?: 'terminal' | 'acp'): Set<string> {
   const effective = new Set(PASSTHROUGH_COMMANDS);
-  if (!larkAppId) return effective;
+  if (!larkAppId && !cliIdOverride) return effective;
   // Resolve the EFFECTIVE CLI once and thread it through every layer below
-  // (early return, adapter defaults). An existing session freezes its CLI, so
-  // the override must reach the adapter-scoped defaults too — otherwise a bot
+  // (early return, adapter defaults/exclusions). An existing session freezes its
+  // CLI, so the override must reach the adapter layer too — otherwise a bot
   // switched to Codex App would still read the current config there and drop a
   // frozen interactive Codex session's `/goal` (or vice versa). undefined when
   // the bot is unknown → builtin set only.
   let effectiveCliId: string | undefined;
   try {
-    effectiveCliId = cliIdOverride ?? getBot(larkAppId).config.cliId;
+    effectiveCliId = cliIdOverride ?? (larkAppId ? getBot(larkAppId).config.cliId : undefined);
   } catch {
     /* unknown bot — builtin set only */
   }
@@ -348,18 +442,184 @@ export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: s
   // typed command never reaches a slash parser. Keep all of these on the
   // normal structured turn path.
   if (cliHasNoRawPassthroughSurface(effectiveCliId)) return new Set();
-  for (const c of resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId)) {
+  for (const c of resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId, transport)) {
     effective.add(c);
   }
-  try {
-    for (const c of includeCustom ? getBot(larkAppId).config.customPassthroughCommands ?? [] : []) {
-      const normalized = normalizePassthroughCommand(c);
-      if (normalized) effective.add(normalized);
+  for (const c of resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, transport)) {
+    effective.delete(c);
+  }
+  if (includeCustom && larkAppId) {
+    try {
+      const botCfg = getBot(larkAppId).config;
+      for (const c of botCfg.customPassthroughCommands ?? []) {
+        const normalized = normalizePassthroughCommand(c);
+        if (normalized) effective.add(normalized);
+      }
+      // Deny-wins: disabledPassthroughCommands overrides builtin, adapter
+      // defaults, and customPassthroughCommands deterministically.
+      for (const c of botCfg.disabledPassthroughCommands ?? []) {
+        const normalized = normalizePassthroughCommand(c);
+        if (normalized) effective.delete(normalized);
+      }
+    } catch {
+      /* unknown bot — builtin + adapter layer only */
     }
-  } catch {
-    /* unknown bot — builtin set only */
   }
   return effective;
+}
+
+export type PassthroughBlockDecision =
+  | { kind: 'disabled_by_bot'; cmd: string; cliId?: string }
+  | { kind: 'excluded_by_adapter'; cmd: string; cliId: string }
+  | { kind: 'requires_args'; cmd: string; cliId: string };
+
+function resolveEffectiveCliId(larkAppId?: string, cliIdOverride?: string): string | undefined {
+  if (cliIdOverride) return cliIdOverride;
+  if (!larkAppId) return undefined;
+  try {
+    return getBot(larkAppId).config.cliId;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Command-family identity for guard matching. Callers pass either the bare
+ * token the router extracted (`/model`) or a FULL invocation — the reply-card
+ * model picker calls the delivery seam with `/model <slug>` as `cmd`.
+ * Classification must match the command family: take the first whitespace
+ * token and normalize that, so arguments are never folded into the name
+ * (`/model gpt-test` must stay `/model`, not become `/model-gpt-test` and slip
+ * past a `disabledPassthroughCommands: ['/model']` entry).
+ */
+function normalizeCommandToken(cmd: string): string | null {
+  const token = cmd.trim().split(/\s+/)[0] ?? '';
+  return normalizePassthroughCommand(token);
+}
+
+/**
+ * Determine why a slash command not in the effective passthrough set should be
+ * intercepted with a friendly notice instead of forwarded to the CLI as plain
+ * conversation text:
+ *  - explicitly disabled by the bot (`disabledPassthroughCommands`); or
+ *  - excluded by the CLI adapter (`excludedPassthroughCommands`, e.g.
+ *    Antigravity's blocking interactive TUI modals `/usage`, `/context`,
+ *    `/mcp`, `/diff`) and not re-enabled via `customPassthroughCommands`.
+ *
+ * `transport` selects the adapter capability set for the session's actual
+ * transport (Antigravity ACP is runner-framed and declares no TUI lists).
+ *
+ * CLIs with no raw passthrough surface (`codex-app`, `riff`, …) always return
+ * undefined so their structured-turn forwarding semantics stay untouched.
+ */
+export function classifyBlockedPassthroughCommand(
+  cmd: string,
+  larkAppId?: string,
+  cliIdOverride?: string,
+  transport?: 'terminal' | 'acp',
+): Extract<PassthroughBlockDecision, { kind: 'disabled_by_bot' | 'excluded_by_adapter' }> | undefined {
+  const effectiveCliId = resolveEffectiveCliId(larkAppId, cliIdOverride);
+  const normalized = normalizeCommandToken(cmd);
+  if (!normalized) return undefined;
+  // Explicit bot blacklist is deny-wins on EVERY CLI that can reach the
+  // delivery seam — including MiniMax/AtomCode, which are in the no-raw set
+  // but support the narrow /compact card action through this seam
+  // (cliSupportsCompactAction). The no-raw early return below only suppresses
+  // the adapter-specific modal exclusions / bare-args rules, which are
+  // meaningless for framed/structured runners; it must not exempt an explicit
+  // bot disable.
+  if (resolveBotDisabledPassthroughCommands(larkAppId).has(normalized)) {
+    return { kind: 'disabled_by_bot', cmd: normalized, cliId: effectiveCliId };
+  }
+  if (cliHasNoRawPassthroughSurface(effectiveCliId)) return undefined;
+  if (
+    effectiveCliId
+    && resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, transport).includes(normalized)
+    && !resolvePassthroughCommands(larkAppId, effectiveCliId, true, transport).has(normalized)
+  ) {
+    return { kind: 'excluded_by_adapter', cmd: normalized, cliId: effectiveCliId };
+  }
+  return undefined;
+}
+
+/**
+ * Determine whether a passthrough command must be blocked because it was sent
+ * without arguments on an adapter where the bare form opens a blocking TUI
+ * modal (Antigravity's bare `/model`, `/effort`, `/plugin` on agy 1.5.22 in
+ * the authenticated fleet state — see the adapter declaration for the PTY
+ * evidence and the degraded-probe caveat).
+ */
+export function classifyPassthroughRequiresArgs(
+  cmd: string,
+  content: string,
+  larkAppId?: string,
+  cliIdOverride?: string,
+  transport?: 'terminal' | 'acp',
+): Extract<PassthroughBlockDecision, { kind: 'requires_args' }> | undefined {
+  const effectiveCliId = resolveEffectiveCliId(larkAppId, cliIdOverride);
+  if (!effectiveCliId || cliHasNoRawPassthroughSurface(effectiveCliId)) return undefined;
+  const normalized = normalizeCommandToken(cmd);
+  if (!normalized) return undefined;
+  if (slashInvocationHasArgs(content)) return undefined;
+  if (resolveAdapterArgRequiredPassthroughCommands(larkAppId, effectiveCliId, transport).includes(normalized)) {
+    return { kind: 'requires_args', cmd: normalized, cliId: effectiveCliId };
+  }
+  return undefined;
+}
+
+function passthroughArgExample(cmd: string, loc: Locale): string {
+  switch (cmd) {
+    case '/model': return loc === 'en' ? '/model <model-name>' : '/model <模型名>';
+    case '/effort': return '/effort high';
+    case '/plugin': return '/plugin list';
+    default: return loc === 'en' ? `${cmd} <args>` : `${cmd} <参数>`;
+  }
+}
+
+/**
+ * Guard for multi-line / discussion-shaped input that the router does not
+ * classify as a command decision (`forward/discussion` — e.g. a blocked
+ * command on the first line followed by body text or another command line).
+ * Such a message still reaches the CLI as an ordinary turn otherwise, and for
+ * the Antigravity modal commands the FIRST line alone opens the blocking
+ * modal: verified in a real PTY through the production adapter writer with
+ * `/usage\nplease explain my quota` and `/usage\n/compact` (both open
+ * `Models & Quota` with `esc Close`, reproducing #4416).
+ *
+ * Only the first line is classified, with the same command-family/token and
+ * transport rules as single-line invocations; arguments present on the first
+ * line keep parameterized forms allowed (the bare-selector guard only fires
+ * when the first line carries no arguments).
+ */
+export function classifyBlockedLeadingInvocation(
+  text: string,
+  larkAppId?: string,
+  cliIdOverride?: string,
+  transport?: 'terminal' | 'acp',
+): PassthroughBlockDecision | undefined {
+  const firstLine = (text.trim().split(/\r?\n/, 1)[0] ?? '').trim();
+  if (!firstLine.startsWith('/')) return undefined;
+  return classifyBlockedPassthroughCommand(firstLine, larkAppId, cliIdOverride, transport)
+    ?? classifyPassthroughRequiresArgs(firstLine, firstLine, larkAppId, cliIdOverride, transport);
+}
+
+/** Format a user-facing IM notice for a blocked/excluded/bare-modal passthrough command. */
+export function formatBlockedPassthroughReply(
+  decision: PassthroughBlockDecision,
+  loc: Locale,
+): string {
+  if (decision.kind === 'disabled_by_bot') {
+    return t('daemon.passthrough_disabled_by_bot', { cmd: decision.cmd }, loc);
+  }
+  const cliName = getCliDisplayName(decision.cliId as CliId);
+  if (decision.kind === 'excluded_by_adapter') {
+    return t('daemon.passthrough_excluded_interactive', { cmd: decision.cmd, cliName }, loc);
+  }
+  return t('daemon.passthrough_requires_args', {
+    cmd: decision.cmd,
+    cliName,
+    example: passthroughArgExample(decision.cmd, loc),
+  }, loc);
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -2122,6 +2382,93 @@ function enqueueFork(ds: DaemonSession, request: QueuedFork): boolean {
   if (queue.requests.has(id)) return false;
   queue.requests.set(id, request);
   return true;
+}
+
+/** Only covers in-flight admissions finishing session registration and fast routing.
+ * A stuck turn must not hold this best-effort cleanup — and every newer admission
+ * for the same bot — hostage; acquisition failure preserves the group instead. */
+const FORK_GROUP_CLEANUP_ACQUIRE_TIMEOUT_MS = 5_000;
+
+async function cleanupFailedForkGroup(
+  appId: string, chatId: string, pinned: boolean, activeSessions: Map<string, DaemonSession>,
+): Promise<'disbanded' | 'empty' | 'unverified'> {
+  // As in /dismiss, drain admissions before checking both the local runtime
+  // and the durable inventory. A fork may throw after minting its child row.
+  const outcome = await tryWithBotTurnMutation(appId, FORK_GROUP_CLEANUP_ACQUIRE_TIMEOUT_MS, async () => {
+    if (coordinationModeIsPrimary()) {
+      logger.warn(`[fork] Durable-primary inventory is outside the local deletion fence for ${chatId}`);
+      return 'unverified';
+    }
+    const { disbandChat, probeChatGone, probeChatRetained } = await import('../services/groups-store.js');
+    let guard: ReturnType<typeof acquireChatDeletionGuardSync>;
+    try {
+      guard = acquireChatDeletionGuardSync(config.session.dataDir, chatId, () => {
+        if ([...activeSessions.values()].some(ds => ds.chatId === chatId)) return false;
+        return sessionStore.findActiveSessionsByChatStrict(chatId).length === 0;
+      });
+    } catch (error) {
+      logger.warn(`[fork] Cannot verify sessions in new group ${chatId}: ${String(error)}`);
+      return 'unverified';
+    }
+    if (!guard) return 'unverified';
+
+    let disbanded = false;
+    try {
+      const result = await disbandChat(appId, chatId);
+      disbanded = result.ok;
+      if (!result.ok) logger.warn(`[fork] Cannot disband group ${chatId}: ${result.error}`);
+    } catch (error) {
+      logger.warn(`[fork] Cannot disband group ${chatId}: ${String(error)}`);
+    }
+    let retained = false;
+    if (!disbanded) {
+      // A missing ACK is not proof of failure: the delete may have committed.
+      // Reopen creation only on positive proof that the chat still exists.
+      try {
+        const gone = await probeChatGone(appId, chatId);
+        if (gone === 'disbanded') {
+          disbanded = true;
+          logger.info(`[fork] Group ${chatId} deletion confirmed by read-back after an uncertain reply`);
+        } else {
+          retained = gone === 'bot_removed' || await probeChatRetained(appId, chatId) === true;
+        }
+      } catch (error) {
+        logger.warn(`[fork] Cannot verify retained group ${chatId}: ${String(error)}`);
+      }
+      if (!disbanded && !retained) return 'unverified';
+    }
+    if (disbanded) {
+      // Keep a tombstone so a creator queued behind the fence cannot recreate a
+      // row after Lark confirms deletion. Completion is bookkeeping only: the
+      // pending marker already fails closed if this write fails.
+      try { guard.complete(); }
+      catch (error) { logger.warn(`[fork] Cannot finalize deletion marker for ${chatId}: ${String(error)}`); }
+    } else {
+      // Reopen creation only after read-back proves the group was retained. If
+      // marker ownership cannot be proven, keep the fence and report unverified.
+      try { guard.abort(); }
+      catch (error) {
+        logger.warn(`[fork] Cannot release deletion marker for ${chatId}: ${String(error)}`);
+        return 'unverified';
+      }
+    }
+    // A retained group keeps its reply policy: even an expected-mode value
+    // cannot distinguish our pin from an administrator's later ABA rewrite.
+    if (disbanded && pinned) {
+      try {
+        const result = await clearChatReplyMode(appId, chatId, 'chat-topic');
+        if (!result.ok) logger.warn(`[fork] Cannot unpin group ${chatId}: ${result.reason}`);
+      } catch (error) {
+        logger.warn(`[fork] Cannot unpin group ${chatId}: ${String(error)}`);
+      }
+    }
+    return disbanded ? 'disbanded' : 'empty';
+  });
+  if (!outcome.acquired) {
+    logger.warn(`[fork] Cannot quiesce admissions for new group ${chatId}: ${outcome.reason}`);
+    return 'unverified';
+  }
+  return outcome.value;
 }
 
 async function checkForkSourceMessage(appId: string, messageId: string): Promise<'source_withdrawn' | 'source_check_failed' | undefined> {
@@ -4124,7 +4471,7 @@ export async function handleCommand(
                 pendingPrompt,
                 current.session.sessionId,
                 effectiveCliId,
-                current.session.cliPathOverride ?? botCfg.cliPathOverride,
+                sessionCliPathOverride(current.session, botCfg),
                 current.pendingAttachments,
                 current.pendingMentions,
                 availableBots,
@@ -8024,7 +8371,7 @@ export async function handleCommand(
         }
 
         // Create the new chat (single bot + the invoking user).
-        let forkChatId: string;
+        let forkChatId: string | undefined;
         let forkInviteLink: string;
         try {
           const { createGroupWithBots } = await import('../services/group-creator.js');
@@ -8034,12 +8381,22 @@ export async function handleCommand(
             name: forkGroupName,
             userOpenIds: [forkSenderOpenId],
             transferOwnerTo: forkSenderOpenId,
+            onChatCreated: chatId => { forkChatId = chatId; },
           });
           forkChatId = result.chatId;
           const applink = chatAppLink(result.chatId, normalizeBrand(getBot(forkAppId).config.brand));
           forkInviteLink = result.shareLink ?? applink;
         } catch (err: any) {
           logger.error(`[${logTag}] /fork --create: createGroup failed: ${err?.message ?? err}`);
+          if (forkChatId) {
+            const link = chatAppLink(forkChatId, normalizeBrand(getBot(forkAppId).config.brand));
+            const cleanup = await cleanupFailedForkGroup(forkAppId, forkChatId, false, activeSessions);
+            if (cleanup !== 'disbanded') {
+              const key = cleanup === 'empty' ? 'cmd.fork.orphan_group_left' : 'cmd.fork.new_group_unverified';
+              await sessionReply(rootId, t(key, { name: forkGroupName, link }, loc));
+              break;
+            }
+          }
           await sessionReply(rootId, t('cmd.fork.failed', { error: err?.message ?? String(err) }, loc));
           break;
         }
@@ -8070,38 +8427,25 @@ export async function handleCommand(
           childOwnerOpenId: forkChildOwnerOpenId,
           expectedSourceCliSessionId,
           ...(queuedFork ? { checkSourceMessage: () => checkForkSourceMessage(forkAppId, message.messageId) } : {}),
+        }).catch((error: unknown) => {
+          logger.warn(`[${logTag}] /fork --create: fork into ${forkChatId} threw: ${String(error)}`);
+          return { ok: false as const, error: 'fork_unconfirmed' };
         });
         if (!forkResult.ok) {
-          // Residual-orphan cleanup: the front guards already ran before
-          // createGroupWithBots, so this only fires on a narrow TOCTOU race
-          // (source went busy / closed in the sub-second between guard and
-          // fork). Best-effort disband the just-created empty group so a failed
-          // fork never leaves an orphan chat. May fail if ownership already
-          // transferred to the user (transferOwnerTo) — then we just tell them.
-          let orphanCleaned = false;
-          try {
-            const { disbandChat } = await import('../services/groups-store.js');
-            const dis = await disbandChat(forkAppId, forkChatId);
-            orphanCleaned = dis.ok;
-            if (!dis.ok) logger.warn(`[${logTag}] /fork --create: orphan group ${forkChatId} disband failed: ${dis.error}`);
-          } catch (e: any) {
-            logger.warn(`[${logTag}] /fork --create: orphan group ${forkChatId} disband threw: ${e?.message ?? e}`);
+          const cleanup = await cleanupFailedForkGroup(forkAppId, forkChatId, forkReplyModePinned, activeSessions);
+          if (cleanup === 'unverified') {
+            await sessionReply(rootId, t('cmd.fork.new_group_unverified', { name: forkGroupName, link: forkInviteLink }, loc));
+            break;
           }
-          if (forkReplyModePinned) {
-            try {
-              const unpin = await clearChatReplyMode(forkAppId, forkChatId);
-              if (!unpin.ok) logger.warn(`[${logTag}] /fork --create: unpin reply mode on ${forkChatId} failed: ${unpin.reason}`);
-            } catch (e: any) {
-              logger.warn(`[${logTag}] /fork --create: unpin reply mode on ${forkChatId} threw: ${e?.message ?? e}`);
-            }
-          }
+          const orphanCleaned = cleanup === 'disbanded';
           if (forkResult.error === 'worker_busy' && orphanCleaned) {
             await queueForIdle((queuedFork?.attempt ?? 0) + 1);
             if (!queuedFork && !isForkSourceBusy(ds)) deps.resumeQueuedForks?.(ds);
             break;
           }
           if (forkResult.error === 'source_withdrawn' && orphanCleaned) break;
-          const errKey = forkResult.error === 'worker_busy' ? 'cmd.fork.mid_turn'
+          const errKey = forkResult.error === 'fork_unconfirmed' ? 'cmd.fork.create_interrupted'
+            : forkResult.error === 'worker_busy' ? 'cmd.fork.mid_turn'
             : forkResult.error === 'adopt_not_forkable' ? 'cmd.fork.adopt_not_forkable'
             : forkResult.error === 'fork_unsupported_backend' ? 'cmd.fork.unsupported_backend'
             : forkResult.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
@@ -8119,7 +8463,7 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.fork.failed', { error: forkResult.error }, loc));
           }
           if (!orphanCleaned) {
-            await sessionReply(rootId, t('cmd.fork.orphan_group_left', { name: forkGroupName }, loc));
+            await sessionReply(rootId, t('cmd.fork.orphan_group_left', { name: forkGroupName, link: forkInviteLink }, loc));
           }
           logger.warn(`[${logTag}] /fork --create: forkSession failed (${forkResult.error}); new chat ${forkChatId} ${orphanCleaned ? 'disbanded' : 'LEFT (disband failed)'}`);
           break;
@@ -8320,24 +8664,41 @@ export async function handleCommand(
         // early empty return here and skip filesystem discovery (the runner
         // protocols reject raw input; ebsd requires its service-user envelope).
         const noPassthrough = cliHasNoRawPassthroughSurface(effectiveCliId);
-        const builtin = noPassthrough ? [] : [...PASSTHROUGH_COMMANDS];
-        const adapterDefaults = noPassthrough ? [] : resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId);
+        // Transport must match the live session's frozen spawn env (then the bot
+        // config): an Antigravity ACP session has no TUI modal lists to show.
+        const listTransport = effectiveCliId === 'antigravity'
+          ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+          : undefined;
+        const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, listTransport));
+        const botDisabled = noPassthrough ? new Set<string>() : resolveBotDisabledPassthroughCommands(larkAppId);
+        const builtin = noPassthrough
+          ? []
+          : [...PASSTHROUGH_COMMANDS].filter(c => !adapterExcluded.has(c) && !botDisabled.has(c));
+        const adapterDefaults = noPassthrough
+          ? []
+          : resolveAdapterDefaultPassthroughCommands(larkAppId, effectiveCliId, listTransport).filter(c => !adapterExcluded.has(c) && !botDisabled.has(c));
         // 只展示「实际生效」的 custom 命令：用与 resolvePassthroughCommands 同一套
-        // normalize 过滤掉手写 bots.json 里遮蔽 daemon 命令 / 非法的项（parser 出于
-        // 兼容会保留它们，但路由会丢弃），避免 `/status` 之类被展示成可用却走 daemon。
+        // normalize 过滤掉手写 bots.json 里遮蔽 daemon 命令 / 非法 / 被 disabled 覆盖的项
+        // （parser 出于兼容会保留它们，但路由会丢弃），避免 `/status` 之类被展示成可用却走 daemon。
         // Codex App 无透传面，custom 也不生效 → 与路由一致清空。
         const custom = noPassthrough ? [] : [...new Set(
           (botCfg?.customPassthroughCommands ?? [])
             .map(normalizePassthroughCommand)
-            .filter((c): c is string => !!c),
+            .filter((c): c is string => !!c && !botDisabled.has(c)),
         )];
+        const disabled = noPassthrough ? [] : [...botDisabled];
+        const excluded = noPassthrough ? [] : [...adapterExcluded].filter(c => !custom.includes(c) && !botDisabled.has(c));
         // 文件发现按有效会话 CLI 解析；跨 CLI（冻结 ≠ 当前配置）时不套用当前配置的
         // cliPathOverride（它属于另一个 CLI）。Codex App 直接跳过发现。
         const adapterPathOverride = effectiveCliId === botCfg?.cliId ? botCfg?.cliPathOverride : undefined;
         let cliAdapter;
         if (!noPassthrough) {
           try {
-            cliAdapter = createCliAdapterSync(effectiveCliId, adapterPathOverride);
+            cliAdapter = createCliAdapterSync(
+              effectiveCliId,
+              adapterPathOverride,
+              effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : undefined,
+            );
           } catch (err) {
             logger.warn(`[${logTag}] /list-slash-command could not create adapter for ${effectiveCliId}: ${err instanceof Error ? err.message : String(err)}`);
           }
@@ -8350,7 +8711,7 @@ export async function handleCommand(
 
         const delegatedCommands = [...sessionDelegatedSlashCommands(botCfg, ds, config.daemon.backendType)];
         const card = buildSlashListCard(
-          { delegatedCommands, cliName, builtin, adapterDefaults, custom, discovered, workingDir, mcpServers, discoverySupported },
+          { delegatedCommands, cliName, builtin, adapterDefaults, custom, disabled, excluded, discovered, workingDir, mcpServers, discoverySupported },
           loc,
         );
         await sessionReply(rootId, card, 'interactive');
@@ -8365,7 +8726,11 @@ export async function handleCommand(
           ? sessionCliDisplayName(ds)
           : configuredRuntimeDisplayName(botCfg?.cliRuntime)
             ?? getCliDisplayName(botCfg?.cliId ?? 'claude-code');
-        const passthroughCommands = [...resolvePassthroughCommands(helpAppId, ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId)];
+        const helpCliIdForPassthrough = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
+        const helpTransport = helpCliIdForPassthrough === 'antigravity'
+          ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+          : undefined;
+        const passthroughCommands = [...resolvePassthroughCommands(helpAppId, helpCliIdForPassthrough, true, helpTransport)];
         const delegatedCommands = sessionDelegatedSlashCommands(botCfg, ds, config.daemon.backendType);
         const helpCliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg?.cliId ?? '';
         const help = [
@@ -8955,6 +9320,14 @@ export async function startResumeImportSession(
     current.session.title = target.title || `Import: ${project}`;
     current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
     current.session.projectImportSource = 'resume_import';
+    current.session.pendingSharedResumeImport = target.cliSessionId;
+    // A new import supersedes any earlier intent. Until forkWorker reserves the
+    // replacement generation, no existing worker may acknowledge this target.
+    current.session.pendingSharedResumeImportGeneration = undefined;
+    // Importing an external conversation supersedes a native fork that has not
+    // completed. Persist that choice before forkWorker can build the next init.
+    current.session.pendingForkSession = undefined;
+    if (current.initConfig) current.initConfig.forkSession = false;
     markProjectImportPending(current.session);
     // Resume sandbox decision is left to forkWorker (resume=true → not
     // sandboxed, matching restore semantics). Mark history so this is a resume.
@@ -9262,7 +9635,7 @@ export async function startForkSubtopicSession(
           `${childIntro}\n\n${taskText}`,
           childSessionId,
           childCliId,
-          parentSession.cliLaunchSnapshot?.cliPathOverride ?? parentSession.cliPathOverride ?? botCfg.cliPathOverride,
+          sessionCliPathOverride(parentSession, botCfg),
           presentation.attachments,
           undefined,
           availableBots,

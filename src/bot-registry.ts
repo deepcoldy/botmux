@@ -47,6 +47,7 @@ import {
   type CliLaunchMode,
 } from './core/cli-launch-mode.js';
 import { logger } from './utils/logger.js';
+import { parseEntryAgent, type EntryAgent } from './core/entry-agent.js';
 import { LARK_UNION_ID_PATTERN } from './services/trigger-types.js';
 import { isLocalBotId } from './setup/local-bot.js';
 import {
@@ -77,7 +78,7 @@ import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-hosts.js';
 import { assertLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
-import { DAEMON_COMMANDS } from './core/passthrough-commands.js';
+import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { droppedReservedPerBotEnvKeys, sanitizePerBotEnv } from './core/per-bot-env.js';
 import { shouldWarnDroppedReservedEnv } from './core/dropped-env-warn-latch.js';
 import { botEnvLayer } from './core/session-env.js';
@@ -153,6 +154,7 @@ import {
   type TraexAutoModelConfig,
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
+import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
@@ -1522,6 +1524,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * re-read through this target App before a human credential is selected.
    */
   botActorOwnerBindings?: BotActorOwnerBinding[];
+  /** Agent for new Feishu topics started by a human mentioning this bot. */
+  feishuMentionAgent?: EntryAgent;
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
   /**
@@ -2305,6 +2309,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   customPassthroughCommands?: string[];
   /**
+   * 按 Bot 禁用透传给 CLI 的 slash 命令黑名单（如 `["/usage", "/diff"]`）。
+   * 归一化规则与 `customPassthroughCommands` 相同（转小写、名字内空白按 `-` 连接、
+   * 自动补前导 `/`、按 `SLASH_COMMAND_SHAPE` 过滤、去重；与 daemon 命令冲突的项在
+   * 运行时忽略）。与 `customPassthroughCommands` 同名时**禁用优先（deny-wins）**。
+   * 未配置（undefined）→ 不禁用任何透传命令（向后兼容）。
+   */
+  disabledPassthroughCommands?: string[];
+  /**
    * Daemon 命令的权限例外名单：列出的命令把权限闸从 canOperate（仅 allowedUsers）降到
    * canTalk（oncall 群成员 / allowedChatGroups / chatGrant / globalGrant / p2pOpen 私聊
    * 等对话放行腿）。与 passthrough 无关——命令仍由 daemon 自己处理，只是准入门槛不同。
@@ -2472,6 +2484,18 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   thinkingCardToolResult?: boolean;
   /** Show tool-call nodes in unified reply cards. Default on; false keeps thinking text. */
   replyCardShowTools?: boolean;
+  /**
+   * Unified reply cards: what to do with a normally finished turn's「执行过程」
+   * panel after {@link settledReplyCardProcessDelayMs}. keep (default/absent) leaves
+   * it; strip PATCHes the card without the panel; recall withdraws the whole card
+   * when the answer already went out as its own message (or the turn deliberately
+   * sent nothing), otherwise falls back to strip. Failed / waiting / Ask cards are untouched.
+   */
+  settledReplyCardProcess?: import('./services/settled-reply-card-process.js').SettledReplyCardProcessMode;
+  /** Delay after the turn ends before {@link settledReplyCardProcess} applies. Default 600000 (10 min). */
+  settledReplyCardProcessDelayMs?: number;
+  /** Delay for cards that recall withdraws (no answer stays on the card). Default 10000 (10 s). */
+  settledReplyCardRecallDelayMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
@@ -2592,6 +2616,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * reply cards unchanged.
    */
   replyCardRecap?: boolean;
+  /** Tri-state override for in-card task & sub-session progress display:
+   *  undefined = inherit dashboard.taskProgressInCard (default false),
+   *  true = force on, false = force off. */
+  taskProgressInCard?: boolean;
+  /** Optional per-bot step threshold override (2..10); undefined inherits dashboard.taskProgressMinSteps (default 3). */
+  taskProgressMinSteps?: number;
   /**
    * bot@bot 同目录拉起 (cross-bot working-dir inheritance). When a bot is @-ed
    * into a chat/thread where a sibling bot already has an active session, it
@@ -3485,8 +3515,8 @@ export function getAllBots(): BotState[] {
  * 仅用于展示面（dashboard descriptor / SessionRow）；@ 路由与 bots-info
  * 名册仍用飞书真名。
  */
-export function effectiveBotDisplayName(state: BotState): string {
-  return state.config.displayName || state.botName || state.config.larkAppId;
+export function effectiveBotDisplayName(state: BotState, fallback = state.config.larkAppId): string {
+  return state.config.displayName || state.botName || fallback;
 }
 
 // Exact-bot oncall bindings can be written by another process. The main case is
@@ -4703,9 +4733,23 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         .filter((x: any): x is string => typeof x === 'string')
         .map((x: string) => x.trim().toLowerCase().replace(/\s+/g, '-'))
         .map((x: string) => (x.startsWith('/') ? x : `/${x}`))
-        .filter((x: string) => /^\/[a-z0-9][a-z0-9:_-]*$/.test(x));
+        .filter((x: string) => SLASH_COMMAND_SHAPE.test(x));
       const uniq = [...new Set<string>(normalized)];
       if (uniq.length > 0) customPassthroughCommands = uniq;
+    }
+
+    // disabledPassthroughCommands：按 bot 禁用默认/自定义透传的 slash 命令。
+    // 归一化与 customPassthroughCommands 共用同一套 SLASH_COMMAND_SHAPE 规则；
+    // daemon 冲突过滤与 deny-wins 合并放在 resolvePassthroughCommands 运行时做。
+    let disabledPassthroughCommands: string[] | undefined;
+    if (Array.isArray(entry.disabledPassthroughCommands)) {
+      const normalized = entry.disabledPassthroughCommands
+        .filter((x: any): x is string => typeof x === 'string')
+        .map((x: string) => x.trim().toLowerCase().replace(/\s+/g, '-'))
+        .map((x: string) => (x.startsWith('/') ? x : `/${x}`))
+        .filter((x: string) => SLASH_COMMAND_SHAPE.test(x));
+      const uniq = [...new Set<string>(normalized)];
+      if (uniq.length > 0) disabledPassthroughCommands = uniq;
     }
 
     // canTalkDaemonCommands：daemon 命令的权限例外名单（canOperate → canTalk）。
@@ -4886,6 +4930,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         `[bot-registry:${entry.larkAppId}] quotaFallbackChain ignored: ${normalizedQuotaFallbackChain.error}`,
       );
     }
+    if (normalizedQuotaFallbackChain.warning) {
+      logger.warn(`[bot-registry:${entry.larkAppId}] ${normalizedQuotaFallbackChain.warning}`);
+    }
 
     // Shared effort applies only where a model has no independent entry.
     const sharedEffortModels = traexAutoModel
@@ -4954,6 +5001,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkAppSecret: entry.larkAppSecret ?? '',
       clientAssertion,
       botActorOwnerBindings,
+      feishuMentionAgent: parseEntryAgent(entry.feishuMentionAgent),
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,
       localIdentity: entry.localIdentity === true || undefined,
@@ -5214,6 +5262,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Default is ON (accept bot-sent slash), so only explicit false persists.
       acceptSlashFromBots: entry.acceptSlashFromBots === false ? false : undefined,
       customPassthroughCommands,
+      disabledPassthroughCommands,
       canTalkDaemonCommands,
       // 默认关，只落显式 true。
       bareRenamePassthrough: entry.bareRenamePassthrough === true || undefined,
@@ -5252,6 +5301,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
+      settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
+      settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
+      settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
@@ -5340,6 +5392,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       replyCardActions: entry.replyCardActions === true || undefined,
       replyCardNextStep: entry.replyCardNextStep === true || undefined,
       replyCardRecap: entry.replyCardRecap === true || undefined,
+      taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : undefined,
+      taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
+        && Number.isFinite(entry.taskProgressMinSteps)
+        && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
+        ? Math.round(entry.taskProgressMinSteps)
+        : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,
       // 平台团队展示默认 ON：只有显式 false 有意义/落盘（undefined = 展示）。

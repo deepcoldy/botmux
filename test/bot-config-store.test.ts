@@ -731,6 +731,29 @@ describe('bot-config store', () => {
     expect(effectiveReplyDelivery('app_default', cliId)).toBe('transcript');
   });
 
+  it('saves an unrelated field while preserving an unrecognized model/effort pair on disk', async () => {
+    const model = 'grok-uncatalogued';
+    const { registry, store } = await loaded({ cliId: 'grok', model, reasoningEffort: 'xhigh' });
+    const registered = registry.getBot('app_default').config;
+    expect(registered.reasoningEffort).toBeUndefined();
+
+    const field = store.findConfigField('promptInjection')!;
+    expect(await store.applyConfigField('app_default', field, 'none')).toMatchObject({ ok: true });
+    expect(readConfig()).toMatchObject({ cliId: 'grok', model, reasoningEffort: 'xhigh', promptInjection: 'none' });
+    expect(registered.promptInjection).toBe('none');
+    expect(registered.reasoningEffort).toBeUndefined();
+    expect(registry.loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+
+    const persisted = readFileSync(configPath, 'utf8');
+    expect(await store.applyConfigField('app_default', store.findConfigField('reasoningEffort')!, 'xhigh'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(await store.applyConfigField('app_default', store.findConfigField('model')!, 'another-uncatalogued-model'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(readFileSync(configPath, 'utf8')).toBe(persisted);
+    expect(registered.model).toBe(model);
+    expect(registered.reasoningEffort).toBeUndefined();
+  });
+
   it.each(['grok-4.7', 'grok-4.7-build-fast'])('toggles zero injection without dropping %s xhigh', async model => {
     const { registry, store } = await loaded({ cliId: 'grok', model, reasoningEffort: 'xhigh', replyDelivery: 'send', backendType: 'tmux' });
     const zero = store.findConfigField('promptInjection')!;
@@ -2706,6 +2729,31 @@ describe('bot-config store', () => {
     expect(r2.ok).toBe(true);
     expect(readConfig().customPassthroughCommands).toBeUndefined();
     expect(registry.getBot('app_default').config.customPassthroughCommands).toBeUndefined();
+  });
+
+  it('stringList (disabledPassthroughCommands) coerces, persists immediately, and clears on empty', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('disabledPassthroughCommands')!;
+    expect(spec.kind).toBe('stringList');
+    expect(spec.effect).toBe('immediate');
+    expect(store.coerceConfigValue(spec, 'Usage, /DIFF /usage /status /b@d /foo:bar'))
+      .toEqual({ ok: true, value: ['/usage', '/diff', '/foo:bar'] });
+    expect(store.coerceConfigValue(spec, '/status /!bad')).toEqual({ ok: false, reason: 'empty' });
+
+    const r1 = await store.applyConfigField('app_default', spec, ['/usage', '/diff']);
+    expect(r1.ok).toBe(true);
+    if (r1.ok) {
+      expect(r1.oldText).toBe('∅');
+      expect(r1.newText).toBe('/usage, /diff');
+      expect(r1.effect).toBe('immediate');
+    }
+    expect(readConfig().disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+
+    const r2 = await store.applyConfigField('app_default', spec, []);
+    expect(r2.ok).toBe(true);
+    expect(readConfig().disabledPassthroughCommands).toBeUndefined();
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toBeUndefined();
   });
 
   it('getConfigCardData surfaces customPassthroughCommands as a space-joined string', async () => {

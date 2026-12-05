@@ -122,6 +122,7 @@
 | `providerRecovery` | 仅 Claude Code：模型服务暂时出错时自动续跑，例如 `{"enabled":true,"maxWaitMinutes":30}`。没写的字段沿用全局设置，默认关闭。说明见[全局设置：暂态故障自动续跑](/global-settings#provider-recovery) |
 | `skillInjection` | botmux 自带 skill 怎么交给 CLI：`prompt`（按会话注入）、`global`（装进 CLI 全局 skill 目录）、`off`。不填时跟随全局设置，全局默认是 `prompt`。见 [Skill](/skill-cli) |
 | `customPassthroughCommands` | 额外允许透传给 CLI 的斜杠命令，例如 `["/export"]`。会和 botmux 自己命令重名的项会被丢掉。用 `/list-slash-command` 看完整放行清单。见[斜杠命令](/slash-commands) |
+| `disabledPassthroughCommands` | 按 bot 禁用透传给 CLI 的斜杠命令，例如 `["/usage", "/diff"]`。命中后会在飞书直接拦截并提示，不再发给 CLI；与 `customPassthroughCommands` 同名时禁用优先（deny-wins），daemon 命令不可禁用。见[斜杠命令](/slash-commands) |
 | `bareRenamePassthrough` | 默认关闭。设 `true` 后，不带标题的 `/rename` 会原样交给 CLI，由 CLI 根据对话给会话起名（目前只有 Claude Code 支持，接管的会话也算）。见[斜杠命令](/slash-commands#rename-cli) |
 | `startupCommands` | 会话启动后、第一条消息之前自动发给 CLI 的命令，例如 `["/effort ultracode"]`。每次新启动或恢复都会重发 |
 | `quotaFallbackChain` | CLI 额度用完后，同一个 bot 换到下一个 CLI / 模型继续当前会话。默认关闭。见下方[额度用完切换 CLI / 模型](#quota-fallback-chain) |
@@ -187,12 +188,13 @@
 | `enabled` | 只有 `true` 才开启 |
 | `kinds` | `usage`（用量上限）、`rate`（速率限制），不填两种都处理。Claude Code 的额度耗尽只会识别为 `rate`，只填 `usage` 时 Claude 不会切换 |
 | `steps` | 按顺序的切换步骤，每步一个 `cliId`；`model` 不填表示该 CLI 的默认模型。留在同一个 CLI 的一步必须写明模型 |
+| `notice` | 只管两条进度提示发到哪里：没有恢复时间的限流先在原 CLI 重试时的「重试中」，和「切换成功」。`thread`（默认；不写或写 `null` 等同）发在当前话题；`owner-dm` 只私聊 Bot 主人（见 `ownerOpenId`），话题里不发，私聊开头带会话标题（没有标题时带会话 ID 前 8 位）；仅当能凭会话不可变的首发送者记录证明该单聊对端就是 Bot 主人（主人本人与 Bot 的普通单聊）时，`owner-dm` 才复用原话题、不另发私聊；定时任务投递到其他人单聊等无法证明对端的情形一律改为私聊主人（fail closed），避免提示发给无关的人；`off` 只写日志。找不到 Bot 主人时不发，只记日志。写错取值时记一条警告并按 `thread` 处理，切换链照常生效；Dashboard 保存时写错会被拒绝。切换失败要重发的提示、额度提示和备用 Bot 交接不受影响，照旧发在话题里。注意：设成 `owner-dm` / `off` 后，原 CLI 重试的几分钟里群里看不到任何反馈 |
 
 几点要知道：
 
 - 没带恢复时间的临时限流（比如单纯的 429）先在原 CLI 上自动重试 5 次，间隔从 30 秒起逐次翻倍，都失败再切；带恢复时间或额度错误码的直接切。
 - 同一个 CLI 只换模型时，续接原来的原生会话；换 CLI 时重开原生会话，第一条消息是交接说明：先读上一个 CLI 的会话记录，再用 `botmux history` 看话题历史、检查工作目录，然后从它停下的地方继续被打断的原请求。
-- 续跑的请求按原发起人身份执行，回复落在原话题；切换完成后话题里会发一条通知。切换没能开始（例如切换前又来了新消息、找不到原发起人）时，照旧提示负责人并交接备用 Bot。
+- 续跑的请求按原发起人身份执行，回复落在原话题；切换完成后按 `notice` 发一条通知（默认发在话题里）。切换没能开始（例如切换前又来了新消息、找不到原发起人）时，照旧提示负责人并交接备用 Bot。
 - 切到其他 CLI 时按该 CLI 本机原生登录启动，不带本 Bot 的 `env`。一个 CLI 离开后不能再回到它。
 - 会话只往后走，不会自动切回；daemon 重启后仍停在当前这一步。新会话从本 Bot 自己的配置开始。
 
@@ -562,6 +564,9 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 |------|------|
 | `replyCardMode` | `legacy`（默认）：进度和答复分开发；`unified`：同一轮的进度、工具调用和最终答复都更新在一张卡里。支持未开沙盒的 Claude Code / Codex / Grok / TraeX / Pi / Kimi 普通会话，从下一轮生效 |
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
+| `settledReplyCardProcess` | 仅 `unified`：一轮正常结束后，卡里的「📋 执行过程」区过一段时间自动怎么处理。`keep`（默认）原样保留；`strip` 到点把卡改成不带执行过程区，只留答复和页脚；`recall` 到点撤回整张卡（飞书会留一条「撤回了一条消息」的灰条），**仅当**这一轮的答复已经作为独立消息发出（如 `botmux send --response-kind final`）、或 AI 判断无需回复（`BOTMUX_NOTHING_TO_SEND`，卡上本来就没有答复）时才撤，否则退化为 `strip`。失败、已停止、等待输入、还有待回答的提问、oncall 群里的卡一律不动；进行中的卡不受影响。也可用 `/botconfig set settledReplyCardProcess strip` |
+| `settledReplyCardProcessDelayMs` | 上一项生效前等多久（要整张撤回的卡改用下面的 `settledReplyCardRecallDelayMs`），从轮次结束算起，单位毫秒，默认 `600000`（10 分钟），范围 0 到 7 天。延迟设得很短（几秒以内）时，晚到的下一步提示或答复可能赶上已撤回的卡，建议保持分钟级。守护进程重启后，还没到期的卡按剩余时间补上，已到期不超过 24 小时的立刻处理；到期更久的卡保持原样 |
+| `settledReplyCardRecallDelayMs` | `recall` 要整张撤回的卡（AI 判断无需回复、或答复已作为独立消息发出）单独的延迟，单位毫秒，默认 `10000`（10 秒），范围同上。这类卡留在话题里最容易让人困惑，所以默认比上一项短得多；到点时如果卡里已经有了答复（答复晚到），不会提前收起，改按上一项的延迟处理。撤回走飞书公开的撤回消息接口，会话里会留一行「撤回了一条消息」 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
@@ -738,6 +743,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 
 1. Dashboard：「Bot 配置 → 高级」里开启「零注入」。
 2. `bots.json`：在对应 bot 上写 `"promptInjection": "none"`；改回 `"default"` 或删掉字段就恢复。
+
+存量会话可在 Dashboard「Bot 配置」页的「批量更新存量会话的提示词模式」中统一切换。默认覆盖所有 Bot，也可选择多个 Bot。运行中的会话在任务和回复完成后冷更新并续接原生会话；休眠和关闭的会话保存新模式，人工暂停保持暂停。结果按会话显示，启动失败自动重试，daemon 重启后继续处理。切换影响后续输入，原生会话历史仍保留；新会话使用 Bot 默认配置。
 
 开启后：
 

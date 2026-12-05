@@ -95,28 +95,30 @@ function prepare(port: number) {
   return { root, env };
 }
 
-function runSend(args: string[], env: NodeJS.ProcessEnv, cwd: string) {
+function runHostCli(args: string[], env: NodeJS.ProcessEnv, cwd: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawnTsScript(join(repoRoot, 'test/fixtures/sandbox-route-send-capture.ts'), ['send', ...args], {
+    const child = spawnTsScript(join(repoRoot, 'test/fixtures/sandbox-route-send-capture.ts'), args, {
       cwd: repoRoot, env: { ...env, PWD: cwd }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
     child.stdout!.on('data', chunk => { stdout += String(chunk); });
     child.stderr!.on('data', chunk => { stderr += String(chunk); });
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`send timed out: ${stderr}`)); }, 25_000);
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`host CLI timed out: ${stderr}`)); }, 25_000);
     child.on('error', reject);
     child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
   });
 }
+
+const runSend = (args: string[], env: NodeJS.ProcessEnv, cwd: string) => runHostCli(['send', ...args], env, cwd);
 
 const captured = (stdout: string, prefix: string) => stdout.split('\n')
   .filter(line => line.startsWith(prefix))
   .map(line => JSON.parse(line.slice(prefix.length)));
 
 describe('host re-exec of a sandboxed routed send', () => {
-  it('creates a chat once, resolves QA in the same app, then sends directly from the original Riff task', async () => {
-    let creations = 0;
+  it('recovers a committed chat after receipt loss and sends from the original Riff task', async () => {
+    const providerChats = new Map<string, string>();
     const daemon = await fakeDaemon({ ok: true, chatId: 'oc_created', reason: 'authorized' }, body => handleSessionChatTool(body, {
       sessionId: 'route-session', larkAppId: APP, chatId: 'oc_self', turnId: 'turn-live',
       callerOpenId: 'ou_caller', humanCaller: true, enabled: true, isCurrent: () => true,
@@ -130,9 +132,11 @@ describe('host re-exec of a sandboxed routed send', () => {
       resolveMembers: async () => new Map([['qa@example.com', 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2']]),
       listMembers: async () => [{ openId: 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2', name: 'QA' }],
       create: async input => {
-        creations++;
         expect(input.userIds).toEqual(['ou_caller', 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2']);
-        return { chatId: 'oc_created', invalidUserIds: [] };
+        const existing = providerChats.get(input.uuid);
+        if (existing) return { chatId: existing, invalidUserIds: [] };
+        providerChats.set(input.uuid, 'oc_created');
+        throw Object.assign(new Error('provider committed, socket closed'), { code: 'ECONNRESET' });
       },
     }));
     const { root, env } = prepare(daemon.port);
@@ -147,11 +151,16 @@ describe('host re-exec of a sandboxed routed send', () => {
       cliPath: join(repoRoot, 'test/fixtures/sandbox-route-send-capture.ts'), isCurrent: () => true,
     });
     const create = { operationId: 'riff-create-0001', argv: ['chat', 'create', '--name', 'Verification', '--member', 'qa@example.com'] };
-    const created = await callRiffHostTool(binding, create);
+    const unknown = await callRiffHostTool(binding, create);
+    expect(unknown.exitCode, unknown.stderr).toBe(1);
+    expect(JSON.parse(unknown.stdout)).toEqual({ ok: false, error: 'chat_creation_outcome_unknown' });
+    expect(await callRiffHostTool(binding, create)).toEqual(unknown);
+    const retry = { ...create, operationId: 'riff-create-0002' };
+    const created = await callRiffHostTool(binding, retry);
     expect(created.exitCode, created.stderr).toBe(0);
     expect(JSON.parse(created.stdout)).toMatchObject({ ok: true, larkAppId: APP, chatId: 'oc_created', complete: true });
-    expect(await callRiffHostTool(binding, create)).toEqual(created);
-    expect(creations).toBe(1);
+    expect(await callRiffHostTool(binding, retry)).toEqual(created);
+    expect(providerChats.size).toBe(1);
     const members = await callRiffHostTool(binding, { operationId: 'riff-members-0001', argv: ['chat', 'members', '--chat-id', 'oc_created'] });
     expect(members.exitCode, members.stderr).toBe(0);
     expect(JSON.parse(members.stdout)).toMatchObject({ larkAppId: APP, members: [{ openId: 'ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2' }] });
@@ -162,8 +171,40 @@ describe('host re-exec of a sandboxed routed send', () => {
     expect(captured(sent.stdout, 'CAPTURE_CONTENT=').join()).toContain('<at id=ou_3e5618afe13ac9ee18f0fcc2c3ae0ef2>');
     expect(daemon.requests.filter(q => q.path === SESSION_CHAT_TOOLS_ROUTE).map(q => q.body)).toEqual([
       { sessionId: 'route-session', action: 'create', name: 'Verification', members: ['qa@example.com'], chatMode: 'group', turnId: 'turn-live' },
+      { sessionId: 'route-session', action: 'create', name: 'Verification', members: ['qa@example.com'], chatMode: 'group', turnId: 'turn-live' },
       { sessionId: 'route-session', action: 'members', chatId: 'oc_created', turnId: 'turn-live' },
     ]);
+  }, 30_000);
+
+  it.each([
+    { label: 'truncated IPC response', status: 200, raw: '{"ok":' },
+    { label: 'missing group receipt', status: 200, raw: '{"ok":true}' },
+    { label: 'unusable group ID', status: 200, raw: '{"ok":true,"chatId":"not-a-chat"}' },
+    { label: 'socket reset before IPC response', status: 'reset', raw: '' },
+    { label: 'CLI response deadline', status: 'timeout', raw: '' },
+    { label: 'explicit rejection', status: 403, raw: '{"ok":false,"error":"chat_create_not_authorized"}' },
+  ] as const)('reports the create outcome for $label', async ({ status, raw }) => {
+    let posted = 0;
+    const server = createServer((req, res) => {
+      if (req.url !== SESSION_CHAT_TOOLS_ROUTE) { res.writeHead(404).end(); return; }
+      req.resume();
+      req.on('end', () => {
+        posted++;
+        if (status === 'timeout') return;
+        if (status === 'reset') { req.socket.destroy(); return; }
+        res.writeHead(status, { 'content-type': 'application/json' }).end(raw);
+      });
+    });
+    servers.push(server);
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { root, env } = prepare((server.address() as AddressInfo).port);
+    if (status === 'timeout') env.TEST_SESSION_CHAT_SHORT_DEADLINE = '1';
+    const result = await runHostCli(['chat', 'create', '--name', 'Verification'], env, root);
+    expect(posted).toBe(1);
+    expect(result.code, result.stderr).toBe(1);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: false, error: status === 403 ? 'chat_create_not_authorized' : 'chat_creation_outcome_unknown',
+    });
   }, 30_000);
 
   it.each([true, false])('authorizes a Riff routed send through the real host CLI: allowed=%s', async allowed => {

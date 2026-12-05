@@ -1,5 +1,6 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
+import { DropdownField } from '../src/dashboard/web/field-controls.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -92,6 +93,47 @@ describe('dashboard connector payload logging controls', () => {
     });
     expect(metadata()).not.toMatch(/参数留存|请求体/);
     expect(action('日志停存请求体')).toBeDefined();
+  });
+
+  it('edits a webhook CLI or template and can clear a stale reference back to inherit', async () => {
+    let agent: unknown = { kind: 'template', agentId: 'ag_deleted' };
+    const writes: unknown[] = [];
+    const connector = () => ({ id: 'hook', name: 'Reports', enabled: true, verify: { type: 'token' },
+      target: { mode: 'dynamic', kind: 'turn', botId: 'cli_test', agent },
+      promptEnvelope: { sourceName: 'Reports' } });
+    vi.stubGlobal('location', { origin: 'https://dashboard.example' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/connectors/hook' && init?.method === 'PUT') {
+        agent = JSON.parse(String(init.body)).target.agent;
+        writes.push(agent);
+        return jsonResponse({ ok: true, connector: connector() });
+      }
+      if (url === '/api/bots') return jsonResponse({ bots: [{ larkAppId: 'cli_test', botName: 'Tester' }] });
+      if (url === '/api/groups') return jsonResponse({ chats: [] });
+      if (url === '/api/connectors') return jsonResponse({ connectors: [connector()] });
+      if (url === '/api/agents') return jsonResponse({ agents: [
+        { id: 'ag_ciagent', name: 'CI', exec: { cliId: 'codex' } },
+        { id: 'ag_noexec', name: 'Workspace only' },
+      ] });
+      return jsonResponse({ options: [{ id: 'forge-x-traex', label: 'Forge x TraeX' }] });
+    }));
+    await act(async () => { renderer = TestRenderer.create(React.createElement(ConnectorsPage, { tab: 'webhooks' })); });
+    const click = async (label: string) => {
+      const button = renderer!.root.findAllByType('button').find(candidate => text(candidate) === label);
+      await act(async () => { await button!.props.onClick(); });
+    };
+    const field = () => renderer!.root.findByType(DropdownField);
+    await click('编辑');
+    expect(field().props.options).toContainEqual(expect.objectContaining({ value: 'template:ag_deleted', disabled: true }));
+    expect(field().props.options.map((option: { value: string }) => option.value))
+      .toEqual(['', 'weighted', 'cli:forge-x-traex', 'template:ag_ciagent', 'template:ag_deleted']);
+    for (const value of ['cli:forge-x-traex', 'template:ag_ciagent', '']) {
+      await act(async () => field().props.onChange(value));
+      await click('保存');
+      await click('编辑');
+      expect(field().props.value).toBe(value);
+    }
+    expect(writes).toEqual([{ kind: 'cli', selectionKey: 'forge-x-traex' }, { kind: 'template', agentId: 'ag_ciagent' }, null]);
   });
 
   it('saves the thinking bubble setting independently from final output and restores it when reopened', async () => {

@@ -70,7 +70,9 @@ export interface TraexSnapshotManifest {
    *  prove whether the mutable install entry still names the content this
    *  snapshot was built from without re-hashing the large binaries. */
   sourceSignature?: string;
-  traex: { sha256: string; size: number; devIno: string };
+  /** Older v1 manifests may lack the published copy's mtime. Such snapshots
+   *  remain usable, but cannot prove a reattached install-change reclaim. */
+  traex: { sha256: string; size: number; devIno: string; mtimeNs?: string };
   helper?: { sha256: string; size: number; devIno: string };
   installation?: { sha256: string; size: number; devIno: string };
   createdAt: string;
@@ -265,20 +267,126 @@ function statSignature(files: Array<string | undefined>): string | undefined {
 }
 
 /**
- * Stat-only signature of the three files in a release directory. Missing
- * optional siblings are represented as `-`, so the value can be recomputed
- * after an upgrade and compared with a snapshot's recorded source signature.
+ * Stat signature of the three files in a release directory. The main
+ * executable is required; the two optional siblings may be absent
+ * (ENOENT/ENOTDIR → `-`). Any other stat failure (EACCES/ELOOP/EIO/…) makes
+ * the signature unprovable and returns `undefined`: callers must fail closed
+ * instead of treating an unreadable sibling as missing content. The value can
+ * be recomputed after an upgrade and compared with a snapshot's recorded
+ * source signature.
  */
-export function traexReleaseSignature(releaseDir: string): string | undefined {
-  const traex = join(releaseDir, 'traex');
-  if (!existsSync(traex)) return undefined;
+export function traexReleaseSignature(releaseDir: string, executablePath?: string): string | undefined {
+  const traex = executablePath ?? join(releaseDir, 'traex');
   const helperCandidate = join(releaseDir, 'traex-code-mode-host');
   const installationCandidate = join(releaseDir, 'trae-installation.json');
-  return statSignature([
-    traex,
-    existsSync(helperCandidate) ? helperCandidate : undefined,
-    existsSync(installationCandidate) ? installationCandidate : undefined,
-  ]);
+  const parts: string[] = [];
+  for (const [file, optional] of [
+    [traex, false],
+    [helperCandidate, true],
+    [installationCandidate, true],
+  ] as const) {
+    try {
+      const st = statSync(file, { bigint: true });
+      parts.push(`${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (optional && (code === 'ENOENT' || code === 'ENOTDIR')) {
+        parts.push('-');
+        continue;
+      }
+      return undefined;
+    }
+  }
+  return parts.join('|');
+}
+
+/**
+ * Resolve an optional release sibling path. Returns the path when it stats
+ * successfully, and `undefined` only when the path is genuinely absent
+ * (ENOENT/ENOTDIR). Other filesystem errors (permission, symlink loops, I/O)
+ * propagate: `existsSync` would collapse them into "absent" and let identity
+ * capture hash a helper-less combination, which can read as a content change.
+ */
+function resolveOptionalReleaseFile(file: string): string | undefined {
+  try {
+    statSync(file);
+    return file;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw error;
+  }
+}
+
+/** SHA-256 digests are lowercase hex (node createHash). A strict shape check
+ *  prevents malformed manifest entries (empty string, null, wrong type) from
+ *  being silently treated as "sibling absent" by truthiness tests. */
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function isSha256Digest(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX_RE.test(value);
+}
+
+/**
+ * A manifest's `comboKey` must equal the combination derived from the three
+ * SHA-256 values the manifest itself records. The runtime-object stat fields
+ * only bind the running copy's inode; a parseable manifest with a tampered or
+ * malformed combo/optional entry must never authorize a reclaim.
+ *
+ * Presence is structural: if `helper`/`installation` keys exist they must be
+ * well-formed records carrying a valid digest; only an absent property is the
+ * legitimate "this release had no such sibling" layout. Recomputation uses the
+ * validated digests, never truthiness of the hash strings.
+ */
+export function traexManifestComboIsConsistent(manifest: TraexSnapshotManifest): boolean {
+  if (!manifest.traex || !isSha256Digest(manifest.traex.sha256)) return false;
+  if (manifest.helper !== undefined
+    && (!manifest.helper || !isSha256Digest(manifest.helper.sha256))) {
+    return false;
+  }
+  if (manifest.installation !== undefined
+    && (!manifest.installation || !isSha256Digest(manifest.installation.sha256))) {
+    return false;
+  }
+  const expected = comboKeyFromHashes({
+    traex: manifest.traex.sha256,
+    ...(manifest.helper ? { helper: manifest.helper.sha256 } : {}),
+    ...(manifest.installation ? { installation: manifest.installation.sha256 } : {}),
+  });
+  return typeof manifest.comboKey === 'string' && manifest.comboKey === expected;
+}
+
+/**
+ * Stronger change witness for the last-moment content proof: the
+ * `dev:ino:size:mtimeNs` signature can miss a same-size rewrite whose mtime is
+ * restored with utimes. `ctimeNs` changes on every content/metadata write and
+ * cannot be reset to an arbitrary value by userspace, so including it makes a
+ * rewrite inside the fresh-capture window visible. Optional siblings follow
+ * the same strict ENOENT/ENOTDIR classification as `traexReleaseSignature`.
+ */
+export function traexReleaseStabilityStamp(releaseDir: string, executablePath?: string): string | undefined {
+  const traex = executablePath ?? join(releaseDir, 'traex');
+  const helperCandidate = join(releaseDir, 'traex-code-mode-host');
+  const installationCandidate = join(releaseDir, 'trae-installation.json');
+  const parts: string[] = [];
+  for (const [file, optional] of [
+    [traex, false],
+    [helperCandidate, true],
+    [installationCandidate, true],
+  ] as const) {
+    try {
+      const st = statSync(file, { bigint: true });
+      parts.push(`${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (optional && (code === 'ENOENT' || code === 'ENOTDIR')) {
+        parts.push('-');
+        continue;
+      }
+      return undefined;
+    }
+  }
+  return parts.join('|');
 }
 
 /**
@@ -332,8 +440,10 @@ export async function captureTraexReleaseIdentity(
   if (!existsSync(traex)) throw new Error(`TRAE release is missing its main executable: ${traex}`);
   const helperCandidate = join(releaseDir, 'traex-code-mode-host');
   const installationCandidate = join(releaseDir, 'trae-installation.json');
-  const helper = existsSync(helperCandidate) ? helperCandidate : undefined;
-  const installation = existsSync(installationCandidate) ? installationCandidate : undefined;
+  // Strict classification: an unreadable sibling (EACCES/ELOOP/…) throws and
+  // fails the capture instead of being silently treated as absent.
+  const helper = resolveOptionalReleaseFile(helperCandidate);
+  const installation = resolveOptionalReleaseFile(installationCandidate);
 
   const signature = statSignature([traex, helper, installation]);
   // Captured in the SAME pass as the content hashes. The worker must attest
@@ -401,8 +511,8 @@ export async function captureTraexExecutableIdentity(executablePath: string): Pr
   const dir = releaseDirForExecutable(executablePath);
   const helperCandidate = join(dir, 'traex-code-mode-host');
   const installationCandidate = join(dir, 'trae-installation.json');
-  const helper = existsSync(helperCandidate) ? helperCandidate : undefined;
-  const installation = existsSync(installationCandidate) ? installationCandidate : undefined;
+  const helper = resolveOptionalReleaseFile(helperCandidate);
+  const installation = resolveOptionalReleaseFile(installationCandidate);
   const sourceSignature = statSignature([executablePath, helper, installation]);
   const hashes = {
     traex: await sha256File(executablePath),

@@ -7,6 +7,8 @@ import { loadWorkerPoolFunction } from './worker-pool-function-harness.js';
 import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
+import { taskProgressDigest } from '../../src/services/session-task-progress.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<string, unknown>, asynchronous = false) {
@@ -35,6 +37,17 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // paths executable. The real flush is covered by the PR's lifecycle/integration
   // tests against the full handler.
   if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
+  // A completed turn_terminal clears the usage limit it was holding through
+  // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
+  // (#4501). Sliced clauses run outside that closure and these fixtures carry
+  // no usage limit, so an inert no-op keeps the terminal path executable; the
+  // real clear is covered by rate-limit-notify.test.ts against the full handler.
+  if (!('clearUsageLimitOnCompletedTerminal' in scope)) scope.clearUsageLimitOnCompletedTerminal = () => {};
+  // direct_submit_started / terminal_input record opaque submission IDs through
+  // a module-local recovery ledger. Unrelated sliced fixtures use legacy no-ID
+  // messages and carry no directInputSubmissions map; an inert miss preserves
+  // that shape. Full-handler recovery behavior is covered in rate-limit-notify.
+  if (!('noteDirectInputSubmission' in scope)) scope.noteDirectInputSubmission = () => false;
   if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
   if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
   // PR #4050's turn_terminal branch clears Remote Runner timing via this local
@@ -57,6 +70,14 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // The turn_terminal branch ends the card-command raw-input fence through this
   // worker-pool function; wire the real implementation like the bindings above.
   if (!('releaseRawInputFenceOnTerminal' in scope)) scope.releaseRawInputFenceOnTerminal = loadWorkerPoolFunction('releaseRawInputFenceOnTerminal', scope);
+  // PR #4079's thinking_update branch repaints the streaming card when the
+  // task-progress digest changes. Sliced clauses run under a plain
+  // `with(scope)` and cannot see worker-pool's module imports, so wire the
+  // real seams. The feature is default-off; fixtures without task-progress
+  // config take the short-circuit and never call the aggregation.
+  if (!('isBotTaskProgressEnabled' in scope)) scope.isBotTaskProgressEnabled = isBotTaskProgressEnabled;
+  if (!('readRenderableSessionTaskProgress' in scope)) scope.readRenderableSessionTaskProgress = readRenderableSessionTaskProgress;
+  if (!('taskProgressDigest' in scope)) scope.taskProgressDigest = taskProgressDigest;
   const pool = ts.createSourceFile('worker-pool.ts', readFileSync(new URL('../../src/core/worker-pool.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
   const clauses: string[] = [];
   function visit(node: ts.Node) {

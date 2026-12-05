@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CLAUDE_NATIVE_WAKE_MARKER } from '../src/services/claude-native-wake.js';
+import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../src/services/claude-native-wake.js';
 import { ensureClaudeWakeMod } from '../src/skills/claude-wake-mod.js';
 
 const text = '<task-notification>\nA fixture finished.\n</task-notification>';
@@ -107,5 +107,28 @@ describe('Claude native wake Mod', () => {
       .mockResolvedValueOnce({ promptId: ordinaryPromptId });
     await submit({ env, session: { info } }, wake, () => { expect(readMarker()).toBeUndefined(); });
     expect(env.set).not.toHaveBeenCalled();
+  });
+});
+
+describe('supportsClaudeNativeWakeMod', () => {
+  it.each([
+    '2.1.332',
+    '2.1.333',
+    '2.1.336',
+    '2.1.336 (Claude Code)',
+  ])('enables the wake Mod on verified release %s', (version) => {
+    expect(supportsClaudeNativeWakeMod(version)).toBe(true);
+  });
+
+  it.each([
+    undefined,
+    '',
+    '2.1.331',
+    '2.1.337',
+    '2.2.336',
+    '3.1.336',
+    'not-a-version',
+  ])('rejects unverified or malformed version %s', (version) => {
+    expect(supportsClaudeNativeWakeMod(version)).toBe(false);
   });
 });

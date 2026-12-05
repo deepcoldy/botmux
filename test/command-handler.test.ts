@@ -257,6 +257,7 @@ vi.mock('../src/services/session-store.js', () => ({
   updateSession: vi.fn(),
   getSession: vi.fn(() => undefined),
   findActiveChatScopeSessionsByChat: vi.fn(() => []),
+  findActiveSessionsByChatStrict: vi.fn(() => []),
   findActiveSessionsByWorkingDir: vi.fn(() => []),
   findActiveSessionsByWorkingDirStrict: vi.fn(() => []),
   getOwnedSession: vi.fn(() => undefined),
@@ -813,7 +814,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 
 // ─── Imports (after mocks) ──────────────────────────────────────────────────
 
-import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot } from '../src/core/command-handler.js';
+import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
 import { setChatStreamingCardPin } from '../src/services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../src/services/cot-mode-store.js';
@@ -855,6 +856,7 @@ import { registerGroupAutoTitle, scheduleGroupAutoTitle } from '../src/services/
 import { recordCreatedGroup } from '../src/services/created-groups-store.js';
 import { getAllBots, getBot, loadBotConfigs, findOncallChat, effectiveDefaultWorkingDir, type ChatReplyMode } from '../src/bot-registry.js';
 import { getChatReplyModeState, resolveRegularGroupMode } from '../src/services/chat-reply-mode-store.js';
+import { config } from '../src/config.js';
 import { t } from '../src/i18n/index.js';
 import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { hasBytedcliHome, startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge } from '../src/services/bytedcli-auth.js';
@@ -2395,6 +2397,202 @@ describe('PASSTHROUGH_COMMANDS set', () => {
     expect(DAEMON_COMMANDS.has('/title')).toBe(false);
     expect(resolvePassthroughCommands('app-2').has('/title')).toBe(false);
   });
+
+  it('excludes Antigravity unconditional modal commands while keeping other CLIs unchanged', () => {
+    const excluded = resolveAdapterExcludedPassthroughCommands('app-1', 'antigravity');
+    expect(excluded).toEqual(expect.arrayContaining(['/usage', '/context', '/mcp', '/diff']));
+
+    const agyEffective = resolvePassthroughCommands('app-1', 'antigravity');
+    const agyDefaults = resolvePassthroughCommands('app-1', 'antigravity', false);
+    for (const cmd of ['/usage', '/context', '/mcp', '/diff']) {
+      expect(agyEffective.has(cmd)).toBe(false);
+      expect(agyDefaults.has(cmd)).toBe(false);
+      expect(classifyBlockedPassthroughCommand(cmd, 'app-1', 'antigravity')).toEqual({
+        kind: 'excluded_by_adapter',
+        cmd,
+        cliId: 'antigravity',
+      });
+    }
+    // Safe/parameterizable Antigravity commands remain in the effective set.
+    for (const cmd of ['/clear', '/new', '/btw', '/model', '/effort', '/plugin']) {
+      expect(agyEffective.has(cmd)).toBe(true);
+    }
+
+    // Bare selector-modal commands are blocked; parameterized calls stay allowed.
+    // Authenticated real-PTY matrix on agy 1.5.22 confirms all three bare forms
+    // open esc-close modals in the production fleet state.
+    expect(resolveAdapterArgRequiredPassthroughCommands('app-1', 'antigravity')).toEqual(['/model', '/effort', '/plugin']);
+    for (const cmd of ['/model', '/effort', '/plugin']) {
+      expect(classifyPassthroughRequiresArgs(cmd, cmd, 'app-1', 'antigravity')).toEqual({
+        kind: 'requires_args',
+        cmd,
+        cliId: 'antigravity',
+      });
+      expect(classifyPassthroughRequiresArgs(cmd, `${cmd}   `, 'app-1', 'antigravity')).toEqual({
+        kind: 'requires_args',
+        cmd,
+        cliId: 'antigravity',
+      });
+    }
+    expect(classifyPassthroughRequiresArgs('/model', '/model gemini-3.1-pro', 'app-1', 'antigravity')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/effort', '/effort high', 'app-1', 'antigravity')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/plugin', '/plugin list', 'app-1', 'antigravity')).toBeUndefined();
+
+    // Transport-aware adapter capabilities: the ACP adapter is runner-framed and
+    // declares no TUI modal lists, so ACP sessions keep /usage and bare /model.
+    expect(resolveAdapterExcludedPassthroughCommands('app-1', 'antigravity', 'acp')).toEqual([]);
+    expect(resolveAdapterArgRequiredPassthroughCommands('app-1', 'antigravity', 'acp')).toEqual([]);
+    const agyAcp = resolvePassthroughCommands('app-1', 'antigravity', true, 'acp');
+    expect(agyAcp.has('/usage')).toBe(true);
+    expect(agyAcp.has('/model')).toBe(true);
+    expect(classifyBlockedPassthroughCommand('/usage', 'app-1', 'antigravity', 'acp')).toBeUndefined();
+    expect(classifyPassthroughRequiresArgs('/model', '/model', 'app-1', 'antigravity', 'acp')).toBeUndefined();
+    expect(classifyBlockedPassthroughCommand('/usage', 'app-1', 'antigravity', 'terminal')).toEqual({
+      kind: 'excluded_by_adapter',
+      cmd: '/usage',
+      cliId: 'antigravity',
+    });
+
+    // Zero breaking change for other interactive CLIs.
+    for (const otherCli of ['claude-code', 'codex', 'seed', 'relay', 'pi', 'traex', 'zcode']) {
+      const resolved = resolvePassthroughCommands('app-1', otherCli);
+      for (const cmd of ['/usage', '/context', '/mcp', '/diff', '/model', '/effort', '/plugin']) {
+        expect(resolved.has(cmd), `${otherCli} should keep ${cmd}`).toBe(true);
+      }
+      expect(classifyBlockedPassthroughCommand('/usage', 'app-1', otherCli)).toBeUndefined();
+      expect(classifyPassthroughRequiresArgs('/model', '/model', 'app-1', otherCli)).toBeUndefined();
+    }
+  });
+
+  it('applies bot-level disabledPassthroughCommands with deny-wins precedence over defaults and custom', () => {
+    const previous = vi.mocked(getBot).getMockImplementation()!;
+    const bot = defaultGetBot('app-1');
+    try {
+      bot.config.customPassthroughCommands = ['/export', '/usage', '/status'];
+      bot.config.disabledPassthroughCommands = ['/usage', '/goal', '/export', '/status'];
+      vi.mocked(getBot).mockReturnValue(bot);
+
+      const effective = resolvePassthroughCommands('app-1');
+      // Disabled overrides builtin (/usage), adapter default (/goal), and custom (/export).
+      expect(effective.has('/usage')).toBe(false);
+      expect(effective.has('/goal')).toBe(false);
+      expect(effective.has('/export')).toBe(false);
+      // Unmentioned defaults remain intact.
+      expect(effective.has('/compact')).toBe(true);
+      expect(effective.has('/clear')).toBe(true);
+      // includeCustom=false still reports CLI defaults for Dashboard display.
+      const defaultsOnly = resolvePassthroughCommands('app-1', undefined, false);
+      expect(defaultsOnly.has('/usage')).toBe(true);
+      expect(defaultsOnly.has('/goal')).toBe(true);
+      expect(defaultsOnly.has('/export')).toBe(false);
+
+      expect(classifyBlockedPassthroughCommand('/usage', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/usage',
+        cliId: 'claude-code',
+      });
+      // Daemon commands cannot be disabled via disabledPassthroughCommands.
+      expect(classifyBlockedPassthroughCommand('/status', 'app-1')).toBeUndefined();
+      expect(formatBlockedPassthroughReply({ kind: 'disabled_by_bot', cmd: '/usage', cliId: 'claude-code' }, 'zh'))
+        .toContain('/usage');
+      expect(formatBlockedPassthroughReply({ kind: 'excluded_by_adapter', cmd: '/usage', cliId: 'antigravity' }, 'en'))
+        .toContain('/term');
+      expect(formatBlockedPassthroughReply({ kind: 'requires_args', cmd: '/model', cliId: 'antigravity' }, 'zh'))
+        .toContain('/model <模型名>');
+    } finally {
+      vi.mocked(getBot).mockImplementation(previous);
+    }
+  });
+
+  it('matches a disabled command family by first token for card-style full invocations', () => {
+    // Reply-card model picker passes the full `/model <slug>` string as `cmd`;
+    // normalizing the whole string would turn it into `/model-gpt-test` and miss
+    // a `disabledPassthroughCommands: ['/model']` entry (R1 blocker 1).
+    const previous = vi.mocked(getBot).getMockImplementation()!;
+    const bot = defaultGetBot('app-1');
+    try {
+      bot.config.disabledPassthroughCommands = ['/model'];
+      vi.mocked(getBot).mockReturnValue(bot);
+
+      expect(classifyBlockedPassthroughCommand('/model gpt-test', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/model',
+        cliId: 'claude-code',
+      });
+      expect(classifyBlockedPassthroughCommand('/model gemini-3.1-pro --reasoning=high', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/model',
+        cliId: 'claude-code',
+      });
+      expect(classifyBlockedPassthroughCommand('/model', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/model',
+        cliId: 'claude-code',
+      });
+      // Unrelated command families are unaffected.
+      expect(classifyBlockedPassthroughCommand('/modelx', 'app-1')).toBeUndefined();
+    } finally {
+      vi.mocked(getBot).mockImplementation(previous);
+    }
+  });
+
+  it('lets customPassthroughCommands re-allow an adapter-excluded command unless also disabled', () => {
+    const previous = vi.mocked(getBot).getMockImplementation()!;
+    const bot = defaultGetBot('app-1');
+    try {
+      bot.config.cliId = 'antigravity';
+      bot.config.customPassthroughCommands = ['/usage'];
+      bot.config.disabledPassthroughCommands = undefined;
+      vi.mocked(getBot).mockReturnValue(bot);
+
+      expect(resolvePassthroughCommands('app-1').has('/usage')).toBe(true);
+      expect(classifyBlockedPassthroughCommand('/usage', 'app-1')).toBeUndefined();
+
+      // Adding the same command to disabledPassthroughCommands wins (deny-wins).
+      bot.config.disabledPassthroughCommands = ['/usage'];
+      expect(resolvePassthroughCommands('app-1').has('/usage')).toBe(false);
+      expect(classifyBlockedPassthroughCommand('/usage', 'app-1')).toEqual({
+        kind: 'disabled_by_bot',
+        cmd: '/usage',
+        cliId: 'antigravity',
+      });
+    } finally {
+      vi.mocked(getBot).mockImplementation(previous);
+    }
+  });
+
+  it('keeps /list-slash-command aligned with adapter exclusions and bot disabled commands', async () => {
+    const previous = vi.mocked(getBot).getMockImplementation()!;
+    const bot = defaultGetBot('app-1');
+    try {
+      bot.config.cliId = 'antigravity';
+      bot.config.customPassthroughCommands = ['/export', '/diff'];
+      bot.config.disabledPassthroughCommands = ['/compact', '/diff'];
+      vi.mocked(getBot).mockReturnValue(bot);
+
+      const ds = makeDaemonSession({ session: makeSession({ cliId: 'antigravity' }) });
+      const deps = makeDeps(ds);
+      await handleCommand('/list-slash-command', ROOT_ID, makeLarkMessage('/list-slash-command'), deps, LARK_APP_ID);
+
+      const cardJson = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      const params = JSON.parse(cardJson) as {
+        builtin: string[];
+        custom: string[];
+        excluded: string[];
+        disabled: string[];
+      };
+      expect(params.builtin).not.toContain('/usage');
+      expect(params.builtin).not.toContain('/compact');
+      expect(params.builtin).toContain('/clear');
+      expect(params.custom).toContain('/export');
+      expect(params.custom).not.toContain('/diff');
+      expect(params.excluded).toEqual(expect.arrayContaining(['/usage', '/context', '/mcp']));
+      expect(params.excluded).not.toContain('/diff');
+      expect(params.disabled).toEqual(['/compact', '/diff']);
+    } finally {
+      vi.mocked(getBot).mockImplementation(previous);
+    }
+  });
 });
 
 describe('parseSlashCommandInvocation', () => {
@@ -2675,6 +2873,31 @@ describe('handleCommand', () => {
       vi.mocked(getMessageDetail).mockImplementation(async (_app, id) => ({ items: [{ message_id: id, deleted: forked && id === 'msg_001' }] }) as any);
       const result = await startForkSubtopicSession('task', parent(), makeLarkMessage('/fork task', { threadId: 'omt_parent' }), LARK_APP_ID);
       expect(result.ok).toBe(true); expect(writes).toEqual(['send']); expect(deleteMessage).not.toHaveBeenCalled();
+    });
+    it('gives the entry launch snapshot path authority when building the fork opening input', async () => {
+      // R2 P3: an entry snapshot with an explicit null path means the selected
+      // CLI uses its standard binary; the parent row's stale path and the bot
+      // default path must not leak into the fork opening input construction.
+      const ds = parent();
+      ds.session.cliPathOverride = '/fixture/parent-default';
+      ds.session.cliLaunchSnapshot = {
+        version: 1, state: 'pending', entryId: 'codex', cliId: 'codex',
+        cliRuntime: null, cliPathOverride: null, wrapperCli: null, cliLaunchMode: null,
+        model: null, reasoningEffort: null, modelBackendVariant: null, launchShell: null,
+        startupCommands: [], entryAgent: { kind: 'cli', selectionKey: 'codex' },
+      } as any;
+      let forked = false;
+      vi.mocked(forkSession).mockImplementationOnce(async (_parentId, _chatId, _anchor, _chatType, _scope, opts: any) => {
+        forked = true;
+        await opts.buildInitialPrompt('child-sess-1');
+        return { ok: true, childSessionId: 'child-sess-1' };
+      });
+      vi.mocked(sessionStore.getSession).mockReturnValue(makeSession({ sessionId: 'child-sess-1' }));
+      vi.mocked(getMessageDetail).mockImplementation(async (_app, id) => ({ items: [{ message_id: id, deleted: forked && id === 'msg_001' }] }) as any);
+      const result = await startForkSubtopicSession('task', ds, makeLarkMessage('/fork task', { threadId: 'omt_parent' }), LARK_APP_ID);
+      expect(result.ok).toBe(true);
+      const { buildNewTopicCliInput } = await import('../src/core/session-manager.js');
+      expect(vi.mocked(buildNewTopicCliInput).mock.calls.at(-1)?.[3]).toBeUndefined();
     });
   });
 
@@ -3766,9 +3989,11 @@ describe('handleCommand', () => {
     const NEW_CHAT = 'oc_new_group';
     let dir: string | undefined;
     let configPath: string;
+    let previousDataDir: string;
 
     function useBotDefault(mode: ChatReplyMode): void {
       dir = mkdtempSync(join(tmpdir(), 'botmux-fork-create-reply-mode-'));
+      config.session.dataDir = dir;
       configPath = join(dir, 'bots.json');
       process.env.BOTS_CONFIG = configPath;
       writeFileSync(configPath, JSON.stringify([{
@@ -3785,6 +4010,12 @@ describe('handleCommand', () => {
       return JSON.parse(readFileSync(configPath, 'utf-8'))[0].chatReplyModes;
     }
 
+    function proveGroupRetained(groups: typeof import('../src/services/groups-store.js')): () => void {
+      const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue(undefined);
+      const retainedProbe = vi.spyOn(groups, 'probeChatRetained').mockResolvedValue(true);
+      return () => { gone.mockRestore(); retainedProbe.mockRestore(); };
+    }
+
     async function forkCreate(): Promise<DaemonSession> {
       const ds = makeDaemonSession({
         scope: 'chat',
@@ -3796,14 +4027,21 @@ describe('handleCommand', () => {
     }
 
     beforeEach(async () => {
+      previousDataDir = config.session.dataDir;
       // 外层 beforeEach 把 existsSync 钉成恒 true；临时配置目录里的旁路文件必须按真实存在判断，
-      // 否则配置写入会去 lstat 一个不存在的文件。
+      // 否则配置写入会去 lstat 一个不存在的文件。删除 fence 也在这个真实临时目录里创建。
       const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
       vi.mocked(existsSync).mockImplementation((p: any) =>
         dir && typeof p === 'string' && p.startsWith(dir + '/') ? realFs.existsSync(p) : true);
+      vi.mocked(mkdirSync).mockImplementation(((p: any, options: any) =>
+        dir && typeof p === 'string' && p.startsWith(dir + '/')
+          ? realFs.mkdirSync(p, options)
+          : undefined) as any);
     });
 
     afterEach(() => {
+      config.session.dataDir = previousDataDir;
+      vi.mocked(mkdirSync).mockImplementation(() => undefined);
       delete process.env.BOTS_CONFIG;
       if (dir) rmSync(dir, { recursive: true, force: true });
       dir = undefined;
@@ -3832,6 +4070,9 @@ describe('handleCommand', () => {
 
     it('renders the localized fork-source notice when the shared source read fails in the --create path', async () => {
       useBotDefault('chat');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: false, error: 'new owner' });
+      const restoreRetention = proveGroupRetained(groups);
       vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_unavailable' } as any);
       const ds = makeDaemonSession({
         scope: 'chat',
@@ -3839,14 +4080,19 @@ describe('handleCommand', () => {
         session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
       });
       const deps = makeDeps(ds);
-      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
-      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
-      expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
-      expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+        const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+        expect(texts).toContain(t('cmd.fork.fork_source_unavailable', undefined, 'zh'));
+        expect(texts.some(text => text.includes('fork_source_unavailable'))).toBe(false);
+      } finally { restoreRetention(); disband.mockRestore(); }
     });
 
     it('renders retry guidance for a server-only inProgress fork in the --create path without queueing', async () => {
       useBotDefault('chat');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: false, error: 'new owner' });
+      const restoreRetention = proveGroupRetained(groups);
       vi.mocked(forkSession).mockResolvedValueOnce({ ok: false, error: 'fork_source_turn_in_progress' } as any);
       const ds = makeDaemonSession({
         scope: 'chat',
@@ -3854,11 +4100,13 @@ describe('handleCommand', () => {
         session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }),
       });
       const deps = makeDeps(ds);
-      await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 服务器忙'), deps, LARK_APP_ID);
-      const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
-      expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
-      expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
-      expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 服务器忙'), deps, LARK_APP_ID);
+        const texts = vi.mocked(deps.sessionReply).mock.calls.map(call => String(call[1] ?? ''));
+        expect(texts).toContain(t('cmd.fork.server_turn_in_progress', undefined, 'zh'));
+        expect(texts.some(text => text.includes('fork_source_turn_in_progress'))).toBe(false);
+        expect(isPendingForkTopic(ds, ROOT_ID)).toBe(false);
+      } finally { restoreRetention(); disband.mockRestore(); }
     });
 
     it.each(['chat', 'chat-topic', 'shared'] as const)('Bot 默认 %s：顶层本来就落在 chatId，不写群级覆盖', async (mode) => {
@@ -3873,22 +4121,324 @@ describe('handleCommand', () => {
       expect(storedOverrides()).toBeUndefined();
     });
 
-    it('Bot 默认 new-topic 但分身失败：撤掉刚写的群级覆盖，新群恢复继承', async () => {
+    it('Bot 默认 new-topic 但分身失败：确认解散成功才撤掉刚写的群级覆盖', async () => {
       useBotDefault('new-topic');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
       let modeAtFork: ChatReplyMode | undefined;
       vi.mocked(forkSession).mockImplementationOnce(async (_sessionId: string, chatId: string) => {
         modeAtFork = resolveRegularGroupMode(LARK_APP_ID, chatId);
         return { ok: false, error: 'worker_busy' };
       });
 
-      const ds = await forkCreate();
+      try {
+        const ds = await forkCreate();
 
-      expect(modeAtFork).toBe('chat-topic');
-      expect(getChatReplyModeState(LARK_APP_ID, NEW_CHAT)).toEqual({
-        override: null, default: 'new-topic', effective: 'new-topic', inherited: true,
+        expect(disband).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, NEW_CHAT);
+        expect(modeAtFork).toBe('chat-topic');
+        expect(getChatReplyModeState(LARK_APP_ID, NEW_CHAT)).toEqual({
+          override: null, default: 'new-topic', effective: 'new-topic', inherited: true,
+        });
+        expect(storedOverrides()).toBeUndefined();
+        expect(ds.session.forkChildSessionIds).toBeUndefined();
+      } finally { disband.mockRestore(); }
+    });
+
+    it.each(['empty', 'persisted', 'live', 'unreadable'] as const)(
+      'handles a rejected group fork with %s destination inventory', async inventory => {
+        useBotDefault('new-topic');
+        const groups = await import('../src/services/groups-store.js');
+        const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+        const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+          session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+        const deps = makeDeps(ds);
+        if (inventory === 'unreadable') {
+          vi.mocked(sessionStore.findActiveSessionsByChatStrict).mockImplementationOnce(() => { throw new Error('unreadable'); });
+        }
+        vi.mocked(forkSession).mockImplementationOnce(async () => {
+          if (inventory === 'persisted') {
+            vi.mocked(sessionStore.findActiveSessionsByChatStrict).mockReturnValueOnce([makeSession({ chatId: NEW_CHAT })]);
+          }
+          if (inventory === 'live') {
+            deps.activeSessions.set('other-thread', makeDaemonSession({ chatId: NEW_CHAT }));
+          }
+          throw new Error('fork interrupted');
+        });
+        try {
+          await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+          if (inventory === 'empty') {
+            expect(disband).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, NEW_CHAT);
+            expect(storedOverrides()).toBeUndefined();
+            expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('重试');
+          } else {
+            expect(disband).not.toHaveBeenCalled();
+            expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+            expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+          }
+          expect(ds.session.forkChildSessionIds).toBeUndefined();
+        } finally { disband.mockRestore(); }
       });
-      expect(storedOverrides()).toBeUndefined();
-      expect(ds.session.forkChildSessionIds).toBeUndefined();
+
+    it.each([true, false])('handles partial group creation with a known chat ID: %s', async knownId => {
+      useBotDefault('new-topic');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      vi.mocked(createGroupWithBots).mockImplementationOnce(async opts => {
+        if (knownId) await opts.onChatCreated?.(NEW_CHAT);
+        throw new Error('create failed');
+      });
+      try {
+        await forkCreate();
+        if (knownId) expect(disband).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, NEW_CHAT);
+        else expect(disband).not.toHaveBeenCalled();
+        expect(forkSession).not.toHaveBeenCalled();
+        expect(storedOverrides()).toBeUndefined();
+      } finally { disband.mockRestore(); }
+    });
+
+    it('waits for a concurrent admission before checking the destination', async () => {
+      useBotDefault('new-topic');
+      const { withBotTurnAdmission } = await import('../src/core/bot-turn-mutation-gate.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      const started = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const admission = withBotTurnAdmission(LARK_APP_ID, async () => {
+        await resume.promise;
+        vi.mocked(sessionStore.findActiveSessionsByChatStrict).mockReturnValueOnce([makeSession({ chatId: NEW_CHAT })]);
+      });
+      vi.mocked(forkSession).mockImplementationOnce(async () => {
+        started.resolve();
+        throw new Error('fork interrupted');
+      });
+      try {
+        const command = forkCreate();
+        await started.promise;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(sessionStore.findActiveSessionsByChatStrict).not.toHaveBeenCalled();
+        resume.resolve();
+        await Promise.all([admission, command]);
+        expect(disband).not.toHaveBeenCalled();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+      } finally {
+        resume.resolve();
+        disband.mockRestore();
+      }
+    });
+
+    it('times out a stuck admission without deleting the group or its override', async () => {
+      useBotDefault('new-topic');
+      const { withBotTurnAdmission } = await import('../src/core/bot-turn-mutation-gate.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      const stuck = Promise.withResolvers<void>();
+      const admission = withBotTurnAdmission(LARK_APP_ID, () => stuck.promise);
+      const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+      const deps = makeDeps(ds);
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      vi.useFakeTimers();
+      const command = handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+      try {
+        await vi.waitFor(() => expect(forkSession).toHaveBeenCalledOnce());
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersToNextTimerAsync();
+        await command;
+        expect(disband).not.toHaveBeenCalled();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+      } finally {
+        vi.useRealTimers();
+        stuck.resolve();
+        await Promise.all([admission, command]);
+        disband.mockRestore();
+      }
+    });
+
+    it('returns unverified when a competing mutation owns the admission gate', async () => {
+      useBotDefault('new-topic');
+      const { withBotTurnAdmission, withBotTurnMutation } = await import('../src/core/bot-turn-mutation-gate.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      const forkStarted = Promise.withResolvers<void>();
+      const releaseFork = Promise.withResolvers<void>();
+      const releaseMutation = Promise.withResolvers<void>();
+      const mutationEntered = Promise.withResolvers<void>();
+      const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+      const deps = makeDeps(ds);
+      vi.mocked(forkSession).mockImplementationOnce(async () => {
+        forkStarted.resolve();
+        await releaseFork.promise;
+        throw new Error('fork interrupted');
+      });
+      const command = withBotTurnAdmission(LARK_APP_ID, () =>
+        handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID));
+      let competing: Promise<void> | undefined;
+      try {
+        await forkStarted.promise;
+        competing = withBotTurnMutation(LARK_APP_ID, async () => {
+          mutationEntered.resolve();
+          await releaseMutation.promise;
+        });
+        releaseFork.resolve();
+        await command;
+        expect(disband).not.toHaveBeenCalled();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+        await mutationEntered.promise;
+      } finally {
+        releaseFork.resolve();
+        releaseMutation.resolve();
+        await Promise.all([command, competing]);
+        disband.mockRestore();
+      }
+    });
+
+    it('preserves a concurrently changed group override after disband fails', async () => {
+      useBotDefault('new-topic');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockImplementationOnce(async () => {
+        const { setChatReplyMode } = await import('../src/services/chat-reply-mode-store.js');
+        await setChatReplyMode(LARK_APP_ID, NEW_CHAT, 'shared');
+        return { ok: false, error: 'new owner' };
+      });
+      const restoreRetention = proveGroupRetained(groups);
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'shared' });
+      } finally { restoreRetention(); disband.mockRestore(); }
+    });
+
+    it('fences peer creation during disband and leaves a tombstone after success', async () => {
+      useBotDefault('new-topic');
+      const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
+        await import('../src/services/chat-deletion-guard.js');
+      const groups = await import('../src/services/groups-store.js');
+      let peerCreated = false;
+      const disband = vi.spyOn(groups, 'disbandChat').mockImplementationOnce(async () => {
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => {
+          peerCreated = true;
+        })).toThrow(ChatDeletionInProgressError);
+        return { ok: true };
+      });
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(disband).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, NEW_CHAT);
+        expect(peerCreated).toBe(false);
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => {
+          peerCreated = true;
+        })).toThrow(ChatDeletionInProgressError);
+        expect(peerCreated).toBe(false);
+      } finally { disband.mockRestore(); }
+    });
+
+    it('reopens peer creation only after a definite disband failure', async () => {
+      useBotDefault('new-topic');
+      const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
+        await import('../src/services/chat-deletion-guard.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockImplementationOnce(async () => {
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
+          .toThrow(ChatDeletionInProgressError);
+        return { ok: false, error: 'new owner' };
+      });
+      const restoreRetention = proveGroupRetained(groups);
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(disband).toHaveBeenCalledOnce();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
+          .not.toThrow();
+      } finally { restoreRetention(); disband.mockRestore(); }
+    });
+
+    it('finishes the tombstone when read-back proves deletion after a lost ACK', async () => {
+      useBotDefault('new-topic');
+      const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
+        await import('../src/services/chat-deletion-guard.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockRejectedValueOnce(new Error('timeout after server commit'));
+      const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue('disbanded');
+      const retainedProbe = vi.spyOn(groups, 'probeChatRetained').mockResolvedValue(undefined);
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(disband).toHaveBeenCalledOnce();
+        expect(gone).toHaveBeenCalledOnce();
+        expect(retainedProbe).not.toHaveBeenCalled();
+        expect(storedOverrides()).toBeUndefined();
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
+          .toThrow(ChatDeletionInProgressError);
+      } finally { gone.mockRestore(); retainedProbe.mockRestore(); disband.mockRestore(); }
+    });
+
+    it('does not treat membership alone as retention proof when read-back is inconclusive', async () => {
+      useBotDefault('new-topic');
+      const { withChatSessionCreationFenceSync, ChatDeletionInProgressError } =
+        await import('../src/services/chat-deletion-guard.js');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockRejectedValueOnce(new Error('network timeout'));
+      const gone = vi.spyOn(groups, 'probeChatGone').mockResolvedValue(undefined);
+      const retainedProbe = vi.spyOn(groups, 'probeChatRetained').mockResolvedValue(undefined);
+      const inChat = vi.spyOn(groups, 'botInChat').mockResolvedValue(true);
+      const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+      const deps = makeDeps(ds);
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+        expect(disband).toHaveBeenCalledOnce();
+        expect(retainedProbe).toHaveBeenCalledOnce();
+        expect(inChat).not.toHaveBeenCalled();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+        expect(() => withChatSessionCreationFenceSync(config.session.dataDir, NEW_CHAT, false, () => undefined))
+          .toThrow(ChatDeletionInProgressError);
+      } finally { gone.mockRestore(); retainedProbe.mockRestore(); inChat.mockRestore(); disband.mockRestore(); }
+    });
+
+    it('refuses automatic disband when durable primary is outside the local fence', async () => {
+      useBotDefault('new-topic');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockResolvedValue({ ok: true });
+      vi.mocked(forkSession).mockImplementationOnce(async () => {
+        process.env.BOTMUX_COORDINATION_MODE = 'primary';
+        throw new Error('fork interrupted');
+      });
+      const ds = makeDaemonSession({ scope: 'chat', lastScreenStatus: 'idle',
+        session: makeSession({ ownerOpenId: 'ou_sender', scope: 'chat' }) });
+      const deps = makeDeps(ds);
+      try {
+        await handleCommand('/fork', ROOT_ID, makeLarkMessage('/fork --create 分身群'), deps, LARK_APP_ID);
+        expect(disband).not.toHaveBeenCalled();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[1]).toContain('/sessions');
+      } finally {
+        delete process.env.BOTMUX_COORDINATION_MODE;
+        disband.mockRestore();
+      }
+    });
+
+    it('preserves an administrator ABA rewrite when disband fails', async () => {
+      useBotDefault('new-topic');
+      const groups = await import('../src/services/groups-store.js');
+      const disband = vi.spyOn(groups, 'disbandChat').mockImplementationOnce(async () => {
+        const { setChatReplyMode } = await import('../src/services/chat-reply-mode-store.js');
+        await setChatReplyMode(LARK_APP_ID, NEW_CHAT, 'shared');
+        await setChatReplyMode(LARK_APP_ID, NEW_CHAT, 'chat-topic');
+        return { ok: false, error: 'new owner' };
+      });
+      const restoreRetention = proveGroupRetained(groups);
+      vi.mocked(forkSession).mockRejectedValueOnce(new Error('fork interrupted'));
+      try {
+        await forkCreate();
+        expect(storedOverrides()).toEqual({ [NEW_CHAT]: 'chat-topic' });
+        expect(resolveRegularGroupMode(LARK_APP_ID, NEW_CHAT)).toBe('chat-topic');
+      } finally { restoreRetention(); disband.mockRestore(); }
     });
 
     it('写群级覆盖抛错时仍照常完成分身', async () => {
@@ -9721,6 +10271,30 @@ describe('handleCommand', () => {
       expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
       const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[1] as string;
       expect(reply).toContain('Vendor Codex');
+    });
+
+    it('resets a previous A binding when a continuous A→B import is admitted', async () => {
+      const ds = makeDaemonSession({
+        initConfig: { forkSession: true } as DaemonSession['initConfig'],
+        session: makeSession({
+          cliSessionId: 'native-a',
+          pendingSharedResumeImport: 'native-a',
+          pendingSharedResumeImportGeneration: 4,
+          pendingForkSession: true,
+        }),
+      });
+      const deps = makeDeps(ds);
+
+      await startResumeImportSession({
+        cliSessionId: 'native-b', cwd: '/repo', title: 'Imported B', lastActivityAt: 1,
+      }, ds, deps, LARK_APP_ID);
+
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(ds.session.cliSessionId).toBe('native-b');
+      expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+      expect(ds.session.pendingSharedResumeImportGeneration).toBeUndefined();
+      expect(ds.session.pendingForkSession).toBeUndefined();
+      expect(ds.initConfig?.forkSession).toBe(false);
     });
 
     it('does not announce a successful association or retain an import notification after adopt admission is rejected', async () => {

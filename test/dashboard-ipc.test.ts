@@ -408,11 +408,26 @@ describe('dashboard IPC server', () => {
       expect(getBot(source).config.quotaFallbackChain).toEqual(chain);
       expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).quotaFallbackChain).toEqual(chain);
 
+      const quiet = { ...chain, notice: 'owner-dm' };
+      const savedQuiet = await put(quiet);
+      expect(await savedQuiet.json()).toEqual({ ok: true, quotaFallbackChain: quiet });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].quotaFallbackChain).toEqual(quiet);
+      expect(getBot(source).config.quotaFallbackChain).toEqual(quiet);
+
       const before = readFileSync(configPath, 'utf8');
       const rejected = await put({ enabled: true, steps: [{ cliId: 'traex' }, { cliId: 'claude-code' }] });
       expect(rejected.status).toBe(400);
       expect(await rejected.json()).toMatchObject({ ok: false, error: 'invalid_quota_fallback_chain' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      const typo = await put({ ...chain, notice: 'owner_dm' });
+      expect(typo.status).toBe(400);
+      const typoBody = await typo.json();
+      expect(typoBody).toMatchObject({ ok: false, error: 'invalid_quota_fallback_chain', reason: expect.stringMatching(/notice/) });
+      // The rejected write keeps the stored config; the reason must not claim a thread fallback.
+      expect(String(typoBody.reason)).not.toMatch(/using thread/);
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(getBot(source).config.quotaFallbackChain).toEqual(quiet);
 
       const disabled = await put({ enabled: false });
       expect(await disabled.json()).toEqual({ ok: true, quotaFallbackChain: null });
@@ -7089,6 +7104,7 @@ describe('POST /api/sessions/:sessionId/suspend', () => {
 
   it('is idempotent when the worker is already gone (idle-suspended earlier)', async () => {
     const suspendSpy = vi.spyOn(workerPool, 'suspendWorkerAsync').mockResolvedValue(true);
+    const clearResumeSpy = vi.spyOn(workerPool, 'clearPromptInjectionResumeForExternalSuspend').mockReturnValue(true);
     const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
       session: { sessionId: 's-gone', cliId: 'codex' },
       worker: null,
@@ -7101,8 +7117,10 @@ describe('POST /api/sessions/:sessionId/suspend', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, suspended: false, reason: 'no_live_worker' });
     expect(suspendSpy).not.toHaveBeenCalled();
+    expect(clearResumeSpy).toHaveBeenCalledWith('s-gone');
     findSpy.mockRestore();
     suspendSpy.mockRestore();
+    clearResumeSpy.mockRestore();
   });
 
   it('409s when the backend is not suspendable (suspendWorker returns false)', async () => {
@@ -8101,6 +8119,20 @@ describe('GET /api/sessions/:sessionId/view-link', () => {
     // 只读入口，绝不带写 token（这条 URL 会被中央改写后送进浏览器）。
     expect(body.url).not.toContain('secret-tok');
     spy.mockRestore();
+  });
+
+  it('reports deliberate suspension even if the retired worker left a token and port', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const spy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId: 's3', webPort: 4321, suspendedColdResume: true },
+      worker: { killed: true }, workerPort: 4321, workerViewToken: 'old-view',
+    } as any);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s3/view-link`, { headers: tokenAuthHeaders() });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ ok: false, error: 'terminal_suspended' });
+    } finally { spy.mockRestore(); }
   });
 
   it('P1-5: refuses when only a STALE persisted port survives the dead worker', async () => {
@@ -15125,7 +15157,7 @@ describe('group default model configuration', () => {
     const previous = process.env.BOTS_CONFIG;
     try {
       process.env.BOTS_CONFIG = configPath;
-      writeFileSync(configPath, JSON.stringify([{ larkAppId: 'app-models', larkAppSecret: 'test', cliId: 'codex' }]));
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: 'app-models', larkAppSecret: 'test', cliId: 'codex', serviceTier: 'priority' }]));
       loadBotConfigs().forEach(c => registerBot(c));
       setLarkAppId('app-models');
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
@@ -15142,6 +15174,7 @@ describe('group default model configuration', () => {
       const chats = await (await fetch(`http://127.0.0.1:${handle.port}/api/groups`)).json();
       expect(chats.chats[0].defaultModels).toEqual(models);
       expect(chats.chats[0].agentCliId).toBe('codex');
+      expect(chats.chats[0].agentServiceTier).toBe('priority');
       list.mockRestore();
       const before = readFileSync(configPath, 'utf8');
       expect((await put({ opencode: 'flash' })).status).toBe(400);
@@ -15151,6 +15184,40 @@ describe('group default model configuration', () => {
       expect((await put({})).status).toBe(200);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].groupDefaultModels).toBeUndefined();
     } finally {
+      if (previous === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('maps a group Codex serviceTier catalog rejection to 400 and leaves config untouched', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'group-tier-ipc-'));
+    const configPath = join(dir, 'bots.json');
+    const previous = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: 'app-group-tier', larkAppSecret: 'test', cliId: 'codex' }]));
+      loadBotConfigs().forEach(c => registerBot(c));
+      setLarkAppId('app-group-tier');
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const putTier = (body: unknown) => fetch(`http://127.0.0.1:${handle!.port}/api/group-default-models/oc_tier`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+
+      vi.mocked(validateCodexServiceTier).mockResolvedValueOnce({ ok: false, error: 'not_supported_by_model' });
+      const rejected = await putTier({ codex: { model: 'gpt-6.2-astra', serviceTier: 'ultrafast' } });
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ ok: false, reason: 'service_tier_not_supported_by_model' });
+      expect(readFileSync(configPath, 'utf8')).not.toContain('oc_tier');
+
+      // Explicit default skips the non-default catalog gate and persists.
+      const acceptedDefault = await putTier({ codex: { serviceTier: 'default' } });
+      expect(acceptedDefault.status).toBe(200);
+      expect(await acceptedDefault.json()).toMatchObject({ ok: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].groupDefaultModels.oc_tier.codex)
+        .toEqual({ serviceTier: 'default' });
+    } finally {
+      vi.mocked(validateCodexServiceTier).mockImplementation(async () => ({ ok: true }));
       if (previous === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = previous;
       rmSync(dir, { recursive: true, force: true });
@@ -15538,14 +15605,51 @@ describe('POST /api/sessions/:sessionId/reply-card-ready', () => {
 describe('Dashboard default CLI passthrough configuration', () => {
   it('reads native defaults separately from custom command names', async () => {
     const appId = 'app_passthrough_defaults';
-    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'traex', customPassthroughCommands: ['/export'] });
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'traex', customPassthroughCommands: ['/export'], disabledPassthroughCommands: ['/diff'] });
     setLarkAppId(appId);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
     const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
     expect(response.status).toBe(200);
     const body = await response.json() as any;
     expect(body.defaultPassthroughCommands).toContain('/goal');
+    expect(body.defaultPassthroughCommands).toContain('/diff');
     expect(body.defaultPassthroughCommands).not.toContain('/export');
     expect(body.customPassthroughCommands).toBe('/export');
+    expect(body.disabledPassthroughCommands).toBe('/diff');
+  });
+
+  it('omits Antigravity interactive modal commands from defaultPassthroughCommands', async () => {
+    const appId = 'app_agy_passthrough_defaults';
+    registerBot({ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'antigravity' });
+    setLarkAppId(appId);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.defaultPassthroughCommands).toContain('/clear');
+    expect(body.defaultPassthroughCommands).toContain('/model');
+    for (const modalCmd of ['/usage', '/context', '/mcp', '/diff']) {
+      expect(body.defaultPassthroughCommands).not.toContain(modalCmd);
+    }
+    expect(body.disabledPassthroughCommands).toBe('');
+  });
+
+  it('keeps Antigravity modal commands in defaultPassthroughCommands for ACP transport', async () => {
+    const appId = 'app_agy_acp_defaults';
+    registerBot({
+      larkAppId: appId,
+      larkAppSecret: 'fixture',
+      cliId: 'antigravity',
+      env: { AGY_BOTMUX_TRANSPORT: 'acp' },
+    });
+    setLarkAppId(appId);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+    const response = await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`);
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    // The ACP adapter is runner-framed and declares no TUI modal exclusions.
+    for (const modalCmd of ['/usage', '/context', '/mcp', '/diff', '/model']) {
+      expect(body.defaultPassthroughCommands).toContain(modalCmd);
+    }
   });
 });
