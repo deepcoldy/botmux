@@ -25,6 +25,7 @@ export const messages: Record<string, string> = {
   "dingtalk.field.cli": "CLI",
   "dingtalk.field.backend": "后端",
   "dingtalk.field.groupSessionMode": "群会话模式",
+  "dingtalk.field.hideLocalAddresses": "回复里隐藏开发机地址（默认开启，无需重启）",
   "dingtalk.field.allowedUsers": "允许名单（每行一个 ID，必须保留所有管理员）",
   "dingtalk.admins": "管理员（只读）",
   "dingtalk.mode.per_user": "按用户隔离",

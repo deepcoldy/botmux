@@ -47,6 +47,7 @@ export interface DingtalkConfigViewDto {
   model: string;
   workingDirectory: string;
   groupSessionMode: 'per_user' | 'shared';
+  hideLocalAddresses: boolean;
   allowedUsers: string[];
   admins: string[];
   clientIdHint: string;
@@ -67,6 +68,7 @@ export interface DingtalkConfigPatchDto {
   model?: string;
   workingDirectory?: string;
   groupSessionMode?: 'per_user' | 'shared';
+  hideLocalAddresses?: boolean;
   allowedUsers?: string[];
 }
 export type DingtalkConfigPatchResultDto = DingtalkConfigViewDto & {
