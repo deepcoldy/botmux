@@ -246,7 +246,7 @@ import { isBytedcliIdentityRegion, isBytedcliOverseasRegion } from '../platform/
 import { GRANT_WAIT_CAP_MS, PROVIDER_AUTH_REQUEST_ROUTE_BUDGET_MS } from '../platform/credential-grant-budget.js';
 import { resolveDaemonCurrentExecution } from './current-execution.js';
 import { configuredCliExecutionMode, sessionCliExecutionInfo } from './cli-execution-mode.js';
-import { getDashboardAdminOpenIds } from '../bot-registry.js';
+import { getDashboardAdminOpenIds, effectiveBotDisplayName } from '../bot-registry.js';
 import {
   attestCurrentExecutionLoopbackPeer,
   attestPreDispatchGitPeer,
@@ -394,6 +394,7 @@ import { isSessionStopped } from './session-liveness.js';
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
 import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
 import { AUTH_PROVIDERS, PROVIDER_LABEL, deliverProviderLink, meegoLoginCommand, platformAuthLink, requestProviderAuth, type AuthProvider, type ProviderAuthResult } from './provider-auth-request.js';
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
@@ -6406,6 +6407,7 @@ export function authLinkDeliverer(
       sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to,directCard ? authLinkCard(content) : content,
         directCard ? 'interactive' : 'text',undefined,undefined,{beforeWrite}),
       ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card,{beforeWrite}) }),
+      outOfRange: () => outOfRangeEscalation(ds.larkAppId, openId, isCurrent),
       isCurrent,
     }).catch(err => {
       logger.warn(`[session-auth] session=${ds.session.sessionId} provider=${provider} link not delivered: ${err instanceof Error ? err.message : String(err)}`);
@@ -6811,7 +6813,8 @@ for (const action of ['auth-request', 'auth-status']) {
     const loc = localeForBot(ds.larkAppId);
     const agentDeliveryKey = (delivery: string | undefined) => actingAsOwner
       ? (delivery === 'ephemeral' ? 'auth_link.owner_fallback_ephemeral_agent' : 'auth_link.owner_fallback_dm_agent')
-      : (delivery === 'ephemeral' ? 'auth_link.request_ephemeral_agent' : 'auth_link.request_dm_agent');
+      : (delivery === 'ephemeral' ? 'auth_link.request_ephemeral_agent'
+        : delivery === 'platform_dm' ? 'auth_link.request_platform_agent' : 'auth_link.request_dm_agent');
     for (const [requestId, request] of sessionAuthRequests.entries()) {
       if (request.sessionId === params.sessionId && request.appId === cfg.larkAppId
         && request.callerOpenId === callerOpenId && request.status === 'pending' && request.isValid()
@@ -6879,6 +6882,7 @@ for (const action of ['auth-request', 'auth-status']) {
           if (!isAuthorizationValid()) throw new Error('auth_request_expired');
           return sendEphemeralCard(cfg.larkAppId, ds.chatId, to, card);
         },
+        ...(actingAsOwner ? {} : { outOfRange: () => outOfRangeEscalation(cfg.larkAppId, callerOpenId, isAuthorizationValid) }),
       });
       const tracked = sessionAuthRequests.get(requestId);
       if (!isAuthorizationValid()) {
@@ -6886,11 +6890,13 @@ for (const action of ['auth-request', 'auth-status']) {
         sessionAuthRequests.delete(requestId);
         return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
       }
-      if (delivery !== 'dm' && delivery !== 'ephemeral') {
+      if (delivery !== 'dm' && delivery !== 'ephemeral' && delivery !== 'platform_dm') {
         tracked?.dispose();
         sessionAuthRequests.delete(requestId);
         return jsonRes(res, 409, { ok: false, error: 'auth_link_private_delivery_failed',
-          message: t(actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent' : 'auth_link.request_dm_failed_agent', undefined, loc) });
+          message: t(actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
+            : delivery === 'out_of_range' ? 'auth_link.request_out_of_range_agent' : 'auth_link.request_dm_failed_agent',
+            { bot: effectiveBotDisplayName(getBot(ds.larkAppId)) }, loc) });
       }
       if (tracked) tracked.delivery = delivery;
       return jsonRes(res, 200, {
