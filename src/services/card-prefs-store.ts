@@ -127,6 +127,10 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   /** Collapsed「本轮回顾」panel on the last reply card of a turn.
    *  Default false; only an explicit true enables it. */
   replyCardRecap: boolean;
+  /** Per-bot override for in-card task & sub-session progress: null = inherit global, true = on, false = off. */
+  taskProgressInCard: boolean | null;
+  /** Per-bot step threshold override (2..10): null = inherit global. */
+  taskProgressMinSteps: number | null;
   /** In-card activity in unified replies, native CoT in legacy replies.
    *  Default TRUE (absent = on; only explicit false persists). Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
@@ -222,6 +226,12 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardActions: c.replyCardActions === true,
       replyCardNextStep: c.replyCardNextStep === true,
       replyCardRecap: c.replyCardRecap === true,
+      taskProgressInCard: typeof c.taskProgressInCard === 'boolean' ? c.taskProgressInCard : null,
+      taskProgressMinSteps: typeof c.taskProgressMinSteps === 'number'
+        && Number.isFinite(c.taskProgressMinSteps)
+        && c.taskProgressMinSteps >= 2 && c.taskProgressMinSteps <= 10
+        ? Math.round(c.taskProgressMinSteps)
+        : null,
       cotEnabled: c.cotEnabled !== false,
       senderTag: c.senderTag !== false,
       senderTagHideEmail: c.senderTagHideEmail === true,
@@ -275,6 +285,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardActions: false,
       replyCardNextStep: false,
       replyCardRecap: false,
+      taskProgressInCard: null,
+      taskProgressMinSteps: null,
       cotEnabled: true,
       senderTag: true,
       senderTagHideEmail: false,
@@ -425,6 +437,19 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'replyCardActions', patch.replyCardActions);
     apply(entry, 'replyCardNextStep', patch.replyCardNextStep);
     apply(entry, 'replyCardRecap', patch.replyCardRecap);
+    if (patch.taskProgressInCard !== undefined) {
+      if (typeof patch.taskProgressInCard === 'boolean') entry.taskProgressInCard = patch.taskProgressInCard;
+      else delete entry.taskProgressInCard;
+    }
+    if (patch.taskProgressMinSteps !== undefined) {
+      if (typeof patch.taskProgressMinSteps === 'number'
+        && Number.isFinite(patch.taskProgressMinSteps)
+        && patch.taskProgressMinSteps >= 2 && patch.taskProgressMinSteps <= 10) {
+        entry.taskProgressMinSteps = Math.round(patch.taskProgressMinSteps);
+      } else {
+        delete entry.taskProgressMinSteps;
+      }
+    }
     // [legacy-thinkingCard] 显式拨开关时清旧名（懒迁移）；随 normalizeCotEnabled 一并移除（不早于 v3.33.0）。
     if (patch.cotEnabled !== undefined) delete entry.thinkingCard;
     applyDefaultTrue(entry, 'cotEnabled', patch.cotEnabled);
@@ -483,6 +508,12 @@ async function updateBotCardPrefsInternal(
         replyCardActions: entry.replyCardActions === true,
         replyCardNextStep: entry.replyCardNextStep === true,
         replyCardRecap: entry.replyCardRecap === true,
+        taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : null,
+        taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
+          && Number.isFinite(entry.taskProgressMinSteps)
+          && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
+          ? Math.round(entry.taskProgressMinSteps)
+          : null,
         cotEnabled: normalizeCotEnabled(entry),
         senderTag: entry.senderTag !== false,
         senderTagHideEmail: entry.senderTagHideEmail === true,
@@ -590,6 +621,16 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.replyCardRecap !== undefined) {
     bot.config.replyCardRecap = patch.replyCardRecap || undefined;
+  }
+  if (patch.taskProgressInCard !== undefined) {
+    bot.config.taskProgressInCard = typeof patch.taskProgressInCard === 'boolean' ? patch.taskProgressInCard : undefined;
+  }
+  if (patch.taskProgressMinSteps !== undefined) {
+    bot.config.taskProgressMinSteps = typeof patch.taskProgressMinSteps === 'number'
+      && Number.isFinite(patch.taskProgressMinSteps)
+      && patch.taskProgressMinSteps >= 2 && patch.taskProgressMinSteps <= 10
+      ? Math.round(patch.taskProgressMinSteps)
+      : undefined;
   }
   if (patch.thinkingCardToolResult !== undefined) {
     bot.config.thinkingCardToolResult = patch.thinkingCardToolResult === false ? false : undefined;
