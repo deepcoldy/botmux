@@ -1,0 +1,770 @@
+// 会话任务进度旁路聚合（主步骤 + 跨话题派发子话题 + CLI 原生子会话 Subagent）。
+//
+// 设计边界：
+//   1. 100% 旁路只读采集（增量 JSONL 游标 + 既有 dispatch 注册表索引读），不向 CLI 注入
+//      任何额外提示词，不消耗额外模型 Token。
+//   2. 默认关闭（false），支持「全局设置 → 飞书卡片」开关 +「单 Bot 配置」显式覆盖。
+//   3. 仅当「本会话步骤数 >= N（默认 3）」或「存在 >= 1 个关联子话题 / 原生子会话」时才在
+//      流式卡与统一回复卡内渲染，简单短问答零打扰。
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import type { CliId } from '../adapters/cli/types.js';
+import { buildDispatchTaskTree, type TaskTreeNodeState, type TaskTreeSessionRow } from '../core/dispatch-task-tree.js';
+import { isNativeTopicId } from '../core/native-topic-id.js';
+import type { DispatchRegistry } from '../core/dispatch-registry.js';
+import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
+import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
+import { scanJsonlFromOffset } from './jsonl-cursor.js';
+import { readSessionsByRoots } from './session-store.js';
+import {
+  readOpenTodosFromPath,
+  readSessionOpenTodos,
+  todoKindForCli,
+  type OpenTodos,
+  type TodoDialect,
+} from './todo-state.js';
+import { resolveSessionTranscriptPath } from './transcript-resolver.js';
+import {
+  backgroundTaskDispatchAcks,
+  backgroundTaskLaunches,
+  eventTimeMs,
+  isClaudeApiRequestBlob,
+  parseAnyTaskNotification,
+} from './claude-transcript.js';
+
+export const DEFAULT_TASK_PROGRESS_MIN_STEPS = 3;
+export const MIN_TASK_PROGRESS_STEPS = 2;
+export const MAX_TASK_PROGRESS_STEPS = 10;
+
+export interface TaskProgressConfigLike {
+  taskProgressInCard?: boolean;
+  taskProgressMinSteps?: number;
+}
+
+export interface ResolvedTaskProgressConfig {
+  enabled: boolean;
+  minSteps: number;
+}
+
+export function normalizeTaskProgressMinSteps(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return undefined;
+  if (value < MIN_TASK_PROGRESS_STEPS || value > MAX_TASK_PROGRESS_STEPS) return undefined;
+  return value;
+}
+
+/** 单 Bot 显式配置（true/false）优先；未设置时继承全局设置（默认 false，最少 3 步）。 */
+export function resolveTaskProgressConfig(
+  bot?: TaskProgressConfigLike | null,
+  globalDashboard?: TaskProgressConfigLike | null,
+): ResolvedTaskProgressConfig {
+  const enabled = typeof bot?.taskProgressInCard === 'boolean'
+    ? bot.taskProgressInCard
+    : globalDashboard?.taskProgressInCard === true;
+  const minSteps = normalizeTaskProgressMinSteps(bot?.taskProgressMinSteps)
+    ?? normalizeTaskProgressMinSteps(globalDashboard?.taskProgressMinSteps)
+    ?? DEFAULT_TASK_PROGRESS_MIN_STEPS;
+  return { enabled, minSteps };
+}
+
+export interface TaskProgressChildItem {
+  kind: 'subtopic' | 'subagent';
+  id: string;
+  title: string;
+  assignee?: string;
+  state: TaskTreeNodeState;
+  todos?: { done: number; total: number };
+  url?: string;
+}
+
+export interface SessionTaskProgressSnapshot {
+  todos: OpenTodos | null;
+  children: TaskProgressChildItem[];
+}
+
+export function shouldRenderTaskProgress(
+  snapshot: SessionTaskProgressSnapshot | null | undefined,
+  minSteps = DEFAULT_TASK_PROGRESS_MIN_STEPS,
+): snapshot is SessionTaskProgressSnapshot {
+  if (!snapshot) return false;
+  const threshold = normalizeTaskProgressMinSteps(minSteps) ?? DEFAULT_TASK_PROGRESS_MIN_STEPS;
+  const stepCount = snapshot.todos?.total ?? 0;
+  return stepCount >= threshold || snapshot.children.length > 0;
+}
+
+export function isTaskProgressSettled(snapshot: SessionTaskProgressSnapshot): boolean {
+  const todosSettled = !snapshot.todos
+    || (snapshot.todos.remaining === 0 && !snapshot.todos.items.some(i => i.failed));
+  const childrenSettled = snapshot.children.every(
+    c => c.state === 'done' || c.state === 'closed',
+  );
+  return todosSettled && childrenSettled;
+}
+
+export function taskProgressDigest(snapshot: SessionTaskProgressSnapshot | null | undefined): string {
+  if (!snapshot) return '';
+  return JSON.stringify(snapshot);
+}
+
+// ── 原生 CLI 子会话（Subagent）增量折叠器 ────────────────────────────────────
+
+const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+const SUBAGENT_CACHE_MAX = 4096;
+const MAX_DISPLAY_SUBAGENTS = 12;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+function cleanLabel(raw: unknown, maxLen = 72): string {
+  const s = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+  const firstLine = s.split(/\r?\n/).map(p => p.trim()).find(Boolean) ?? '';
+  const compact = firstLine.replace(/\s+/g, ' ').trim();
+  return compact.length > maxLen ? `${compact.slice(0, maxLen - 1)}…` : compact;
+}
+
+function decodeMaybeJson(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseArgsObject(raw: unknown): Record<string, unknown> | null {
+  const decoded = decodeMaybeJson(raw);
+  return decoded && typeof decoded === 'object' && !Array.isArray(decoded)
+    ? decoded as Record<string, unknown>
+    : null;
+}
+
+interface SubagentRecord {
+  id: string;
+  title: string;
+  assignee?: string;
+  state: TaskTreeNodeState;
+  /** Durable id emitted by the async launch ack and later <task-id>. */
+  agentId?: string;
+  /** Timestamp lower bound for the current launch/resume generation. */
+  generationStartedAtMs?: number;
+  /** Lets an untimestamped resume still reject the previous generation's notice. */
+  lastSettledAtMs?: number;
+  /** One-based launch/resume generation; internal to Claude folding. */
+  generation?: number;
+  /** Full notification payload fingerprint → last observed generation. All
+   *  queue/delivered/attachment shapes share the same replay guard. */
+  notificationGenerations?: Map<string, number>;
+}
+
+interface NativeSubagentFoldState {
+  kind: TodoDialect;
+  items: Map<string, SubagentRecord>;
+  byAgentId: Map<string, SubagentRecord>;
+  codexPendingCalls: Map<string, { title: string; assignee?: string }>;
+  agyPendingLaunches: Array<{ title: string; assignee?: string; stepIndex?: number }>;
+}
+
+function newSubagentFoldState(kind: TodoDialect): NativeSubagentFoldState {
+  return {
+    kind,
+    items: new Map(),
+    byAgentId: new Map(),
+    codexPendingCalls: new Map(),
+    agyPendingLaunches: [],
+  };
+}
+
+function rememberClaudeAgentId(
+  state: NativeSubagentFoldState,
+  item: SubagentRecord,
+  agentId: string,
+): void {
+  if (item.agentId && item.agentId !== agentId && state.byAgentId.get(item.agentId) === item) {
+    state.byAgentId.delete(item.agentId);
+  }
+  item.agentId = agentId;
+  state.byAgentId.set(agentId, item);
+}
+
+const LEGACY_NOTIFICATION_STATUS: Partial<Record<string, 'completed' | 'failed' | 'closed'>> = {
+  success: 'completed',
+  done: 'completed',
+  errored: 'failed',
+  aborted: 'closed',
+  closed: 'closed',
+};
+
+/** Settle only the currently-running generation. A copied request blob is
+ *  rejected by parseAnyTaskNotification itself. Notification identity is tracked
+ *  across generations because a delayed delivered copy can carry a NEWER record
+ *  timestamp than the resume which precedes it in the logical task lifecycle. */
+function settleClaudeTaskNotification(state: NativeSubagentFoldState, entry: any): void {
+  const notice = parseAnyTaskNotification(entry);
+  if (!notice) return;
+  const rawStatus = notice.status?.toLowerCase();
+  if (!rawStatus || (!notice.hasTerminalStatus && !LEGACY_NOTIFICATION_STATUS[rawStatus])) return;
+  let item: SubagentRecord | undefined;
+  if (notice.toolUseId) {
+    item = state.items.get(notice.toolUseId);
+    if (!item || (item.agentId && item.agentId !== notice.taskId)) return;
+  } else {
+    item = state.byAgentId.get(notice.taskId);
+  }
+  if (!item) return;
+  const status = LEGACY_NOTIFICATION_STATUS[rawStatus] ?? rawStatus;
+  const outcome = status === 'completed' ? 'done'
+    : status === 'failed' || status === 'error' ? 'failed' : 'closed';
+  const generation = item.generation ?? 1;
+  const observations = item.notificationGenerations ??= new Map<string, number>();
+  const observedGeneration = observations.get(notice.fingerprint);
+  // All three on-disk shapes share the same full-payload replay guard. A new
+  // result/runId changes the fingerprint and may settle the current generation;
+  // an exact byte-identical new notice without a runId is intrinsically
+  // indistinguishable from a delayed old copy, so fail toward running.
+  if (observedGeneration !== undefined && observedGeneration !== generation) return;
+  if (item.state !== 'running') return;
+  const notifiedAtMs = eventTimeMs(entry);
+  if (notifiedAtMs !== undefined && item.generationStartedAtMs !== undefined
+    && notifiedAtMs < item.generationStartedAtMs) return;
+  item.state = outcome;
+  observations.set(notice.fingerprint, generation);
+  if (notifiedAtMs !== undefined) item.lastSettledAtMs = notifiedAtMs;
+}
+
+/** SendMessage can revive a stopped Agent under its durable agentId. Reopen the
+ *  existing display row instead of adding a duplicate, and advance its time
+ *  boundary so a replayed old completion cannot settle the new run. */
+function resumeClaudeAgents(state: NativeSubagentFoldState, entry: any): void {
+  for (const launch of backgroundTaskLaunches(entry)) {
+    if (launch.kind !== 'agent' || !launch.resumed) continue;
+    const item = state.byAgentId.get(launch.taskId);
+    if (!item) continue;
+    item.state = 'running';
+    item.generation = (item.generation ?? 1) + 1;
+    item.generationStartedAtMs = eventTimeMs(entry) ?? item.lastSettledAtMs;
+  }
+}
+
+function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
+  if (!entry || typeof entry !== 'object') return;
+
+  if (state.kind === 'claude') {
+    // Wire request copies are not conversation events and may contain old
+    // launches, results or notifications with otherwise-valid-looking ids.
+    if (isClaudeApiRequestBlob(entry)) return;
+    settleClaudeTaskNotification(state, entry);
+    resumeClaudeAgents(state, entry);
+
+    const content = entry?.message?.content;
+    if (!Array.isArray(content)) return;
+    // Text acks are block-scoped by the existing parser and require BOTH launch
+    // wording and agentId. Structured toolUseResult is entry-level, so it is a
+    // fallback only when the record contains exactly one tool_result block.
+    const ackAgentIds = new Map(
+      backgroundTaskDispatchAcks(entry).map(ack => [ack.toolUseId, ack.agentId]),
+    );
+    const resultBlockCount = content.filter(block => block?.type === 'tool_result').length;
+    const structuredAgentId = resultBlockCount === 1
+      ? backgroundTaskLaunches(entry).find(launch => launch.kind === 'agent' && !launch.resumed)?.taskId
+      : undefined;
+    for (const block of content) {
+      if (block?.type === 'tool_use') {
+        const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
+        if (name !== 'task' && name !== 'agent') continue;
+        const id = typeof block.id === 'string' && block.id.trim() ? block.id.trim() : '';
+        if (!id) continue;
+        const input = block.input && typeof block.input === 'object' ? block.input : {};
+        const title = cleanLabel(input.description ?? input.prompt ?? '子会话任务');
+        const assignee = cleanLabel(input.subagent_type ?? input.name ?? '', 32) || undefined;
+        const startedAtMs = eventTimeMs(entry);
+        state.items.set(id, {
+          id, title: title || '子会话任务', ...(assignee ? { assignee } : {}), state: 'running',
+          generation: 1,
+          ...(startedAtMs !== undefined ? { generationStartedAtMs: startedAtMs } : {}),
+        });
+      } else if (block?.type === 'tool_result') {
+        const id = typeof block.tool_use_id === 'string' ? block.tool_use_id.trim() : '';
+        const existing = id ? state.items.get(id) : undefined;
+        if (!existing) continue;
+        if (block.is_error === true) {
+          existing.state = 'failed';
+          continue;
+        }
+        const agentId = ackAgentIds.get(id) ?? structuredAgentId;
+        if (agentId) {
+          rememberClaudeAgentId(state, existing, agentId);
+          existing.generationStartedAtMs ??= eventTimeMs(entry);
+          // Async launch is only an acknowledgement. Keep the initial running
+          // state, and never let a duplicated/old ack reopen a settled row.
+          continue;
+        }
+        existing.state = 'done';
+      }
+    }
+    return;
+  }
+
+  if (state.kind === 'codex') {
+    if (entry?.type !== 'response_item') return;
+    const payload = entry.payload ?? {};
+    if (payload.type === 'function_call') {
+      const name = typeof payload.name === 'string' ? payload.name.trim().toLowerCase() : '';
+      const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
+      const args = parseArgsObject(payload.arguments ?? payload.input);
+      if (name === 'spawn_agent' && callId) {
+        const title = cleanLabel(args?.task ?? args?.title ?? args?.message ?? args?.prompt ?? '子代理任务');
+        const assignee = cleanLabel(args?.agent_type ?? args?.role ?? '', 32) || undefined;
+        const tempId = `call:${callId}`;
+        state.codexPendingCalls.set(callId, { title: title || '子代理任务', ...(assignee ? { assignee } : {}) });
+        state.items.set(tempId, { id: tempId, title: title || '子代理任务', ...(assignee ? { assignee } : {}), state: 'running' });
+      } else if (name === 'close_agent') {
+        const targetId = typeof args?.id === 'string' ? args.id.trim()
+          : typeof args?.agent_id === 'string' ? args.agent_id.trim() : '';
+        const target = targetId ? state.items.get(targetId) : undefined;
+        if (target && target.state === 'running') target.state = 'done';
+      }
+    } else if (payload.type === 'function_call_output') {
+      const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
+      const pending = callId ? state.codexPendingCalls.get(callId) : undefined;
+      const outObj = parseArgsObject(payload.output);
+      if (pending) {
+        state.codexPendingCalls.delete(callId);
+        state.items.delete(`call:${callId}`);
+        const agentId = typeof outObj?.agent_id === 'string' ? outObj.agent_id.trim()
+          : typeof outObj?.thread_id === 'string' ? outObj.thread_id.trim()
+            : typeof outObj?.id === 'string' ? outObj.id.trim()
+              : callId;
+        state.items.set(agentId, {
+          id: agentId,
+          title: pending.title,
+          ...(pending.assignee ? { assignee: pending.assignee } : {}),
+          state: 'running',
+        });
+      } else if (outObj?.status && typeof outObj.status === 'object' && !Array.isArray(outObj.status)) {
+        for (const [agentId, rawSt] of Object.entries(outObj.status as Record<string, unknown>)) {
+          const item = state.items.get(agentId);
+          if (!item) continue;
+          if (rawSt === 'completed' || (rawSt && typeof rawSt === 'object' && ('completed' in rawSt || 'shutdown' in rawSt))) {
+            item.state = 'done';
+          } else if (rawSt === 'errored' || rawSt === 'failed' || (rawSt && typeof rawSt === 'object' && 'errored' in rawSt)) {
+            item.state = 'failed';
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Antigravity
+  const type = entry?.type;
+  if (type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
+    for (let idx = 0; idx < entry.tool_calls.length; idx++) {
+      const call = entry.tool_calls[idx];
+      const rawName = call?.name ?? call?.function?.name;
+      const name = typeof rawName === 'string' ? rawName.trim() : '';
+      const args = parseArgsObject(call?.args ?? call?.function?.arguments);
+      if (name === 'invoke_subagent') {
+        const role = cleanLabel(decodeMaybeJson(args?.Role) ?? decodeMaybeJson(args?.Prompt) ?? '子代理');
+        const typeName = cleanLabel(decodeMaybeJson(args?.TypeName) ?? '', 32) || undefined;
+        const stepIndex = typeof entry.step_index === 'number' ? entry.step_index + idx + 1 : undefined;
+        state.agyPendingLaunches.push({
+          title: role || '子代理',
+          ...(typeName ? { assignee: typeName } : {}),
+          ...(stepIndex !== undefined ? { stepIndex } : {}),
+        });
+      } else if (name === 'manage_subagents') {
+        const action = decodeMaybeJson(args?.Action);
+        const ids = decodeMaybeJson(args?.ConversationIds);
+        if (action === 'kill_all') {
+          for (const item of state.items.values()) {
+            if (item.state === 'running') item.state = 'closed';
+          }
+        } else if (action === 'kill' && Array.isArray(ids)) {
+          for (const id of ids) {
+            if (typeof id === 'string' && state.items.has(id.toLowerCase())) {
+              const item = state.items.get(id.toLowerCase())!;
+              if (item.state === 'running') item.state = 'closed';
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if ((type === 'GENERIC' || type === 'TOOL_EXECUTION_RESULT') && state.agyPendingLaunches.length > 0) {
+    const rawText = typeof entry.content === 'string' ? entry.content
+      : typeof entry.output === 'string' ? entry.output
+        : JSON.stringify(entry.result ?? entry.content ?? '');
+    if (/conversationId/i.test(rawText)) {
+      const m = UUID_RE.exec(rawText);
+      if (m) {
+        const convId = m[0].toLowerCase();
+        const matchIdx = typeof entry.step_index === 'number'
+          ? state.agyPendingLaunches.findIndex(p => p.stepIndex === entry.step_index)
+          : 0;
+        const picked = state.agyPendingLaunches.splice(matchIdx >= 0 ? matchIdx : 0, 1)[0]!;
+        state.items.set(convId, {
+          id: convId,
+          title: picked.title,
+          ...(picked.assignee ? { assignee: picked.assignee } : {}),
+          state: 'running',
+        });
+      }
+    }
+    return;
+  }
+
+  if (type === 'USER_INPUT' && typeof entry.content === 'string' && entry.content.includes('<SYSTEM_MESSAGE>')) {
+    const payload = entry.content.match(/(?:^|\n)<SYSTEM_MESSAGE>\r?\n([\s\S]*?)(?:\r?\n<\/SYSTEM_MESSAGE>|$)/)?.[1] ?? '';
+    const header = payload.match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+    const sender = header.match(/(?:^|\s)sender=([^\s]+)/)?.[1]?.toLowerCase();
+    if (sender && state.items.has(sender)) {
+      const item = state.items.get(sender)!;
+      if (item.state === 'running') item.state = 'done';
+    }
+  }
+}
+
+function finalizeSubagentFold(state: NativeSubagentFoldState): TaskProgressChildItem[] {
+  const list = [...state.items.values()];
+  return list.slice(-MAX_DISPLAY_SUBAGENTS).map(item => ({
+    kind: 'subagent' as const,
+    id: item.id,
+    title: item.title,
+    ...(item.assignee ? { assignee: item.assignee } : {}),
+    state: item.state,
+  }));
+}
+
+export function parseNativeSubagents(entries: any[], kind: TodoDialect): TaskProgressChildItem[] {
+  const fold = newSubagentFoldState(kind);
+  for (const entry of entries) foldSubagentEntry(fold, entry);
+  return finalizeSubagentFold(fold);
+}
+
+interface SubagentCacheEntry {
+  dev: number;
+  ino: number;
+  offset: number;
+  fold: NativeSubagentFoldState;
+  children: TaskProgressChildItem[];
+}
+const subagentFileCache = new Map<string, SubagentCacheEntry>();
+
+export function __resetTaskProgressCacheForTest(): void {
+  subagentFileCache.clear();
+}
+
+function enrichNativeSubagentTodos(
+  mainTranscriptPath: string,
+  kind: TodoDialect,
+  children: TaskProgressChildItem[],
+): TaskProgressChildItem[] {
+  if (children.length === 0) return children;
+  if (kind === 'antigravity') {
+    const logsDir = dirname(mainTranscriptPath);
+    const sysDir = dirname(logsDir);
+    const convDir = dirname(sysDir);
+    const brainRoot = dirname(convDir);
+    return children.map(child => {
+      if (!UUID_RE.test(child.id)) return child;
+      const childLogs = join(brainRoot, child.id, '.system_generated', 'logs');
+      const fullPath = join(childLogs, 'transcript_full.jsonl');
+      const compactPath = join(childLogs, 'transcript.jsonl');
+      const target = isRegularFileNoFollow(fullPath) ? fullPath : isRegularFileNoFollow(compactPath) ? compactPath : null;
+      if (!target) return child;
+      const todos = readOpenTodosFromPath(target, 'antigravity');
+      return todos ? { ...child, todos: { done: todos.done, total: todos.total } } : child;
+    });
+  }
+  if (kind === 'claude') {
+    const subDir = join(dirname(mainTranscriptPath), basename(mainTranscriptPath, '.jsonl'), 'subagents');
+    if (!isDirectoryNoFollow(subDir)) return children;
+    let files: string[] = [];
+    try {
+      files = readdirSync(subDir).filter(f => f.endsWith('.meta.json')).slice(0, 16);
+    } catch {
+      return children;
+    }
+    const byToolUseId = new Map<string, string>();
+    for (const metaFile of files) {
+      const metaPath = join(subDir, metaFile);
+      if (!isRegularFileNoFollow(metaPath)) continue;
+      try {
+        const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as { toolUseId?: string };
+        if (typeof meta?.toolUseId === 'string') {
+          byToolUseId.set(meta.toolUseId, join(subDir, metaFile.replace(/\.meta\.json$/, '.jsonl')));
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (byToolUseId.size === 0) return children;
+    return children.map(child => {
+      const jsonl = byToolUseId.get(child.id);
+      if (!jsonl || !isRegularFileNoFollow(jsonl)) return child;
+      const todos = readOpenTodosFromPath(jsonl, 'claude');
+      return todos ? { ...child, todos: { done: todos.done, total: todos.total } } : child;
+    });
+  }
+  return children;
+}
+
+function isRegularFileNoFollow(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isDirectoryNoFollow(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function readSessionNativeSubagents(q: {
+  cliId: CliId | 'unknown' | undefined;
+  sessionId: string;
+  cliSessionId?: string;
+  cwd?: string;
+  larkAppId?: string;
+  fresh?: boolean;
+}): TaskProgressChildItem[] {
+  const kind = todoKindForCli(q.cliId);
+  if (!kind) return [];
+  const resolved = resolveSessionTranscriptPath({
+    cliId: q.cliId as CliId,
+    sessionId: q.sessionId,
+    cliSessionId: q.cliSessionId,
+    cwd: q.cwd,
+    larkAppId: q.larkAppId,
+    fresh: q.fresh,
+  });
+  if (!resolved) return [];
+
+  const path = resolved.path;
+  let st: Stats | null = null;
+  try {
+    st = statSync(path);
+  } catch {
+    st = null;
+  }
+  if (!st || !st.isFile() || st.size > MAX_TRANSCRIPT_BYTES) {
+    subagentFileCache.delete(path);
+    return [];
+  }
+
+  const cached = subagentFileCache.get(path);
+  if (cached && cached.dev === st.dev && cached.ino === st.ino && cached.fold.kind === kind && st.size >= cached.offset) {
+    if (st.size > cached.offset) {
+      let scanError = false;
+      const cursor = scanJsonlFromOffset(path, cached.offset, {
+        endOffset: st.size,
+        onLine: line => foldSubagentJsonLine(cached.fold, line),
+        onError: () => { scanError = true; },
+      });
+      if (!cursor || scanError) {
+        subagentFileCache.delete(path);
+        return readColdSubagents(path, st, kind);
+      }
+      cached.offset = cursor.newOffset;
+      cached.children = finalizeSubagentFold(cached.fold);
+    }
+    return enrichNativeSubagentTodos(path, kind, cached.children);
+  }
+
+  return enrichNativeSubagentTodos(path, kind, readColdSubagents(path, st, kind));
+}
+
+function readColdSubagents(path: string, st: Stats, kind: TodoDialect): TaskProgressChildItem[] {
+  const fold = newSubagentFoldState(kind);
+  let scanError = false;
+  const cursor = scanJsonlFromOffset(path, 0, {
+    endOffset: st.size,
+    onLine: line => foldSubagentJsonLine(fold, line),
+    onError: () => { scanError = true; },
+  });
+  if (!cursor || scanError) {
+    subagentFileCache.delete(path);
+    return [];
+  }
+  const children = finalizeSubagentFold(fold);
+  if (subagentFileCache.size >= SUBAGENT_CACHE_MAX && !subagentFileCache.has(path)) {
+    const oldest = subagentFileCache.keys().next().value;
+    if (oldest !== undefined) subagentFileCache.delete(oldest);
+  }
+  subagentFileCache.set(path, { dev: st.dev, ino: st.ino, offset: cursor.newOffset, fold, children });
+  return children;
+}
+
+function foldSubagentJsonLine(fold: NativeSubagentFoldState, line: string): void {
+  if (!line.trim()) return;
+  try {
+    const parsed = JSON.parse(line);
+    if (parsed && typeof parsed === 'object') foldSubagentEntry(fold, parsed);
+  } catch {
+    // 跳过半写或损坏行。
+  }
+}
+
+// ── 跨话题派发子话题（botmux dispatch）进度读取 ──────────────────────────────
+
+function readJsonRecordSafe(path: string): Record<string, unknown> {
+  if (!existsSync(path)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf-8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function collectDispatchedSubtopicProgress(opts: {
+  orchSessionId: string;
+  dataDir: string;
+  localAppIds: ReadonlySet<string>;
+  botDisplayName?: (larkAppId: string) => string | undefined;
+  brand?: Brand;
+  fresh?: boolean;
+}): TaskProgressChildItem[] {
+  const registry = readJsonRecordSafe(join(opts.dataDir, 'orchestrate-dispatch.json')) as DispatchRegistry;
+  const orchRoots = new Set<string>();
+  for (const [root, raw] of Object.entries(registry)) {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)
+      && (raw as Record<string, unknown>).orchSessionId === opts.orchSessionId) {
+      orchRoots.add(root);
+    }
+  }
+  if (orchRoots.size === 0) return [];
+
+  const cardsStore = readJsonRecordSafe(join(opts.dataDir, DISPATCH_TASK_TREE_CARDS_FILE));
+  const cardRec = cardsStore[opts.orchSessionId];
+  const threadIds = cardRec && typeof cardRec === 'object' && !Array.isArray(cardRec)
+    && (cardRec as Record<string, unknown>).threadIds
+    && typeof (cardRec as Record<string, unknown>).threadIds === 'object'
+    ? (cardRec as { threadIds: Record<string, string> }).threadIds
+    : undefined;
+
+  const childSessions = readSessionsByRoots(orchRoots, { dataDir: opts.dataDir });
+  const mergedThreadIds: Record<string, string> = { ...(threadIds ?? {}) };
+  for (const s of childSessions) {
+    if (s.rootMessageId && !mergedThreadIds[s.rootMessageId] && isNativeTopicId(s.larkThreadId)) {
+      mergedThreadIds[s.rootMessageId] = s.larkThreadId;
+    }
+  }
+  const rows: TaskTreeSessionRow[] = childSessions.map(s => ({
+    sessionId: s.sessionId,
+    larkAppId: s.larkAppId,
+    rootMessageId: s.rootMessageId,
+    status: s.status,
+  }));
+
+  const tree = buildDispatchTaskTree({
+    registry,
+    orchSessionId: opts.orchSessionId,
+    title: '',
+    sessions: rows,
+    localAppIds: opts.localAppIds,
+    ...(Object.keys(mergedThreadIds).length > 0 ? { threadIds: mergedThreadIds } : {}),
+  });
+
+  const byRoot = new Map<string, typeof childSessions>();
+  for (const s of childSessions) {
+    if (!s.rootMessageId) continue;
+    const list = byRoot.get(s.rootMessageId) ?? [];
+    list.push(s);
+    byRoot.set(s.rootMessageId, list);
+  }
+
+  const brand = opts.brand ?? 'feishu';
+  return tree.nodes.slice(0, MAX_DISPLAY_SUBAGENTS).map(node => {
+    const rawEntry = registry[node.dispatchRoot] as Record<string, unknown> | undefined;
+    const targetAppIds = Array.isArray(rawEntry?.targetAppIds)
+      ? (rawEntry!.targetAppIds as unknown[]).filter((x): x is string => typeof x === 'string')
+      : [];
+    const candidates = byRoot.get(node.dispatchRoot) ?? [];
+    const childSession = node.otherMachine ? undefined
+      : candidates.find(s => s.status === 'active' && (!targetAppIds.length || targetAppIds.includes(s.larkAppId ?? '')))
+        ?? candidates.find(s => !targetAppIds.length || targetAppIds.includes(s.larkAppId ?? ''));
+
+    let childTodos: { done: number; total: number } | undefined;
+    if (childSession) {
+      const todos = readSessionOpenTodos({
+        cliId: childSession.cliLaunchSnapshot?.cliId ?? childSession.cliId,
+        sessionId: childSession.sessionId,
+        cliSessionId: childSession.cliSessionId,
+        cwd: childSession.workingDir,
+        larkAppId: childSession.larkAppId,
+        fresh: opts.fresh,
+      });
+      if (todos && todos.total > 0) childTodos = { done: todos.done, total: todos.total };
+    }
+
+    const primaryAppId = childSession?.larkAppId ?? targetAppIds[0];
+    const assignee = primaryAppId ? opts.botDisplayName?.(primaryAppId) : undefined;
+    const url = node.targetChatId && node.threadId
+      ? threadAppLink(node.targetChatId, node.threadId, brand)
+      : undefined;
+
+    return {
+      kind: 'subtopic' as const,
+      id: node.dispatchRoot,
+      title: node.title,
+      ...(assignee ? { assignee } : {}),
+      state: node.state,
+      ...(childTodos ? { todos: childTodos } : {}),
+      ...(url ? { url } : {}),
+    };
+  });
+}
+
+export function readSessionTaskProgress(opts: {
+  sessionId: string;
+  cliId: CliId | 'unknown' | undefined;
+  cliSessionId?: string;
+  cwd?: string;
+  larkAppId?: string;
+  dataDir?: string;
+  localAppIds?: ReadonlySet<string>;
+  botDisplayName?: (larkAppId: string) => string | undefined;
+  brand?: Brand;
+  fresh?: boolean;
+}): SessionTaskProgressSnapshot {
+  const todos = readSessionOpenTodos({
+    cliId: opts.cliId,
+    sessionId: opts.sessionId,
+    cliSessionId: opts.cliSessionId,
+    cwd: opts.cwd,
+    larkAppId: opts.larkAppId,
+    fresh: opts.fresh,
+  });
+
+  const subtopics = opts.dataDir && opts.localAppIds
+    ? collectDispatchedSubtopicProgress({
+        orchSessionId: opts.sessionId,
+        dataDir: opts.dataDir,
+        localAppIds: opts.localAppIds,
+        botDisplayName: opts.botDisplayName,
+        brand: opts.brand,
+        fresh: opts.fresh,
+      })
+    : [];
+
+  const subagents = readSessionNativeSubagents({
+    cliId: opts.cliId,
+    sessionId: opts.sessionId,
+    cliSessionId: opts.cliSessionId,
+    cwd: opts.cwd,
+    larkAppId: opts.larkAppId,
+    fresh: opts.fresh,
+  });
+
+  return {
+    todos,
+    children: [...subtopics, ...subagents].slice(0, MAX_DISPLAY_SUBAGENTS),
+  };
+}

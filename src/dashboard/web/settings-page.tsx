@@ -17,6 +17,7 @@ import {
 } from './update-action.js';
 import { ui } from './ui.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
+import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
@@ -28,6 +29,8 @@ import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { TASK_ROUTING_LIMITS, type TaskRoutingMatcherMode } from '../../core/task-routing/model.js';
 import { dispatchTaskRoutingChanged } from './task-routing-model.js';
+import { normalizeOpenApiBaseUrl } from '../../im/lark/open-api-base-url.js';
+import { larkHosts } from '../../im/lark/lark-hosts.js';
 import {
   AUTO_CLEANUP_HOUR_OPTIONS as IDLE_CLEANUP_HOUR_OPTIONS,
   idleCleanupHoursLabel,
@@ -37,14 +40,17 @@ import {
 const GLOBAL_SESSION_ENV_SCOPE: SessionEnvScope = { kind: 'global' };
 
 interface MaintenanceTaskCfg { enabled?: boolean; time?: string }
-interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean }
+interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean; builtinCodexUpdateSource?: 'internal' | 'none' }
 
 interface DashboardSettings {
   groupNamePrefix: string;
   groupOwnerNotice: boolean;
   worktreeRoot: string;
+  larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
+  taskProgressInCard?: boolean;
+  taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
   chatBotDiscovery: boolean;
@@ -237,8 +243,18 @@ export function parseSettings(s: any): DashboardSettings {
     // default ON — only an explicit persisted false disables (server snapshot)
     groupOwnerNotice: s?.groupOwnerNotice !== false,
     worktreeRoot: typeof s?.worktreeRoot === 'string' ? s.worktreeRoot : '',
+    larkOpenApiBaseUrls: {
+      feishu: typeof s?.larkOpenApiBaseUrls?.feishu === 'string' ? s.larkOpenApiBaseUrls.feishu : '',
+      lark: typeof s?.larkOpenApiBaseUrls?.lark === 'string' ? s.larkOpenApiBaseUrls.lark : '',
+    },
     publicReadOnly: s?.publicReadOnly === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
+    taskProgressInCard: s?.taskProgressInCard === true,
+    taskProgressMinSteps: typeof s?.taskProgressMinSteps === 'number'
+      && Number.isFinite(s.taskProgressMinSteps)
+      && s.taskProgressMinSteps >= 2 && s.taskProgressMinSteps <= 10
+      ? Math.round(s.taskProgressMinSteps)
+      : 3,
     enableLocalCliOpen: s?.enableLocalCliOpen === true,
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
     chatBotDiscovery: s?.chatBotDiscovery !== false,
@@ -436,8 +452,11 @@ export function SettingsPage() {
       const body = await r.json().catch(() => ({}));
       if (!mountedRef.current) return;
       if (!r.ok) {
+        const message = [body?.error, body?.detail].find(
+          (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0,
+        );
         setUpStatus(null);
-        setUpStatusError(body?.error ?? `HTTP ${r.status}`);
+        setUpStatusError(message ?? `HTTP ${r.status}`);
         return;
       }
       setUpStatus(body as UpdateStatus);
@@ -960,7 +979,7 @@ export function SettingsBody(props: {
   const autoUpdateDisabled = !canWrite || settings.localDevInstall || !settings.autoUpdateSupported;
   const autoRestartDisabled = !canWrite || settings.maintenance.autoUpdate?.enabled !== true;
 
-  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
+  const saveBoolean = (key: 'groupOwnerNotice' | 'publicReadOnly' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
   };
   const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
@@ -991,6 +1010,11 @@ export function SettingsBody(props: {
       s => ({ ...s, scheduleBotGrants: { ...s.scheduleBotGrants, ...patch } }),
     );
   };
+  const builtinSource = settings.maintenance.builtinCodexUpdateSource ?? 'internal';
+  const builtinSources = [
+    { value: 'internal' as const, label: tr('settings.builtinCodexOfficial') },
+    { value: 'none' as const, label: tr('botDefaults.runtimeProviderNone') },
+  ];
   const repoModeOptions = useMemo(() => [
     { value: 'all' as const, label: tr('settings.repoPickerModeAll') },
     { value: 'repos' as const, label: tr('settings.repoPickerModeRepos') },
@@ -1040,6 +1064,29 @@ export function SettingsBody(props: {
             )}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-lark-openapi" title={tr('settings.sectionLarkOpenApi')}>
+          <p className="muted">{tr('settings.openApiBaseUrlHelp')}</p>
+          <OpenApiBaseUrlRow
+            brand="feishu"
+            value={settings.larkOpenApiBaseUrls.feishu}
+            disabled={dis || savingKey === 'larkOpenApiBaseUrls'}
+            onSave={value => props.onSave(
+              'larkOpenApiBaseUrls',
+              { larkOpenApiBaseUrls: { feishu: value } },
+              s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, feishu: value } }),
+            )}
+          />
+          <OpenApiBaseUrlRow
+            brand="lark"
+            value={settings.larkOpenApiBaseUrls.lark}
+            disabled={dis || savingKey === 'larkOpenApiBaseUrls'}
+            onSave={value => props.onSave(
+              'larkOpenApiBaseUrls',
+              { larkOpenApiBaseUrls: { lark: value } },
+              s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, lark: value } }),
+            )}
+          />
+        </SettingsBlock>
         <SettingsBlock id="settings-cards" title={tr('settings.sectionCards')}>
           <ToggleRow
             title={tr('settings.modelQueueNotify')}
@@ -1063,6 +1110,38 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'openTerminalInFeishu'}
             onChange={value => saveBoolean('openTerminalInFeishu', value)}
           />
+          <ToggleRow
+            title={tr('settings.taskProgressInCard')}
+            help={tr('settings.taskProgressInCardHelp')}
+            checked={settings.taskProgressInCard === true}
+            disabled={dis || savingKey === 'taskProgressInCard'}
+            dataAction="toggle-task-progress-in-card"
+            onChange={value => saveBoolean('taskProgressInCard', value)}
+          />
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.taskProgressMinStepsHelp')}>{tr('settings.taskProgressMinSteps')}</FieldTitle>
+            <DropdownMenu
+              id="settings-menu-taskProgressMinSteps"
+              className="settings-field-menu"
+              ariaLabel={tr('settings.taskProgressMinSteps')}
+              disabled={dis || savingKey === 'taskProgressMinSteps'}
+              value={String(settings.taskProgressMinSteps ?? 3)}
+              label={tr('settings.taskProgressMinStepsOption', { steps: settings.taskProgressMinSteps ?? 3 })}
+              options={[2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => ({
+                value: String(n),
+                label: tr('settings.taskProgressMinStepsOption', { steps: n }),
+              }))}
+              onChange={value => {
+                const nextSteps = Number(value);
+                if (!Number.isInteger(nextSteps) || nextSteps < 2 || nextSteps > 10) return;
+                void props.onSave(
+                  'taskProgressMinSteps',
+                  { taskProgressMinSteps: nextSteps },
+                  cur => ({ ...cur, taskProgressMinSteps: nextSteps }),
+                );
+              }}
+            />
+          </div>
           <ToggleRow
             title={tr('settings.stuckCardInitiatorKeys')}
             help={tr('settings.stuckCardInitiatorKeysHelp')}
@@ -1401,6 +1480,9 @@ export function SettingsBody(props: {
         <SettingsBlock id="settings-session-env" title={tr('sessionEnv.sectionTitle')}>
           <SessionEnvEditor scope={GLOBAL_SESSION_ENV_SCOPE} />
         </SettingsBlock>
+        <SettingsBlock id="settings-api-tokens" title={tr('apiTokens.sectionTitle')}>
+          <ApiTokensSection />
+        </SettingsBlock>
       </SettingsGroup>
       </SettingsModule>
       <SettingsModule
@@ -1522,6 +1604,23 @@ export function SettingsBody(props: {
               }));
             }}
           />
+          <div className="settings-field-row">
+            <FieldTitle help={tr('settings.builtinCodexUpdateSourceHelp')}>{tr('settings.builtinCodexUpdateSource')}</FieldTitle>
+            <DropdownMenu
+              className="settings-field-menu"
+              ariaLabel={tr('settings.builtinCodexUpdateSource')}
+              disabled={!canWrite || savingKey === 'builtinCodexUpdateSource'}
+              value={builtinSource}
+              label={dropdownLabel(builtinSources, builtinSource)}
+              options={builtinSources}
+              onChange={value => {
+                void props.onSave('builtinCodexUpdateSource', { maintenance: { builtinCodexUpdateSource: value } }, s => ({
+                  ...s,
+                  maintenance: { ...s.maintenance, builtinCodexUpdateSource: value },
+                }));
+              }}
+            />
+          </div>
           <HttpProxyRow
             value={settings.httpProxy}
             disabled={!canWrite || savingKey === 'httpProxy'}
@@ -2388,6 +2487,61 @@ export function isValidHttpProxy(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Brand-scoped OpenAPI origin. Blank clears the user layer; a valid origin is
+ *  canonicalized before saving so the returned snapshot and draft converge. */
+export function OpenApiBaseUrlRow(props: {
+  brand: 'feishu' | 'lark';
+  value: string;
+  disabled: boolean;
+  onSave(value: string): Promise<void> | void;
+}) {
+  const tr = useT();
+  const [draft, setDraft] = useState(props.value);
+  useEffect(() => setDraft(props.value), [props.value]);
+  let normalized = '';
+  let valid = draft === '';
+  if (!valid) {
+    try { normalized = normalizeOpenApiBaseUrl(draft); valid = true; }
+    catch { valid = false; }
+  }
+  const dirty = valid ? normalized !== props.value : true;
+  const submit = () => {
+    if (props.disabled || !dirty || !valid) return;
+    void props.onSave(normalized);
+  };
+  const defaultUrl = larkHosts(props.brand).openApi;
+  return (
+    <div className="settings-subfield" data-open-api-base-url={props.brand}>
+      <div className="settings-field-row">
+        <FieldTitle>{tr(props.brand === 'lark' ? 'settings.larkOpenApiBaseUrl' : 'settings.feishuOpenApiBaseUrl')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          type="text"
+          data-input={`${props.brand}OpenApiBaseUrl`}
+          value={draft}
+          placeholder={tr('settings.openApiBaseUrlPlaceholder')}
+          disabled={props.disabled}
+          autoComplete="off"
+          spellCheck={false}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <p className="settings-subfield-hint">
+        {draft === ''
+          ? tr('settings.openApiBaseUrlDefault', { url: defaultUrl })
+          : valid ? normalized : tr('settings.openApiBaseUrlInvalid')}
+      </p>
+      <div className="actions">
+        <button type="button" className="page-primary-action" data-action={`${props.brand}-open-api-save`}
+          disabled={props.disabled || !dirty || !valid} onClick={submit}>
+          {tr('settings.openApiBaseUrlSave')}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 /** Proxy for downloading new botmux binaries from GitHub Releases. */

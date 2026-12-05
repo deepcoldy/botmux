@@ -10,13 +10,15 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 vi.mock('@larksuiteoapi/node-sdk', () => {
   const scopeListMock = vi.fn();
   const scopeApplyMock = vi.fn();
+  const clientCtor = vi.fn();
   // bun's vi.mock replaces the module but does not surface extra named
   // exports like `__scopeListMock` (measured: scopeListMock is undefined and
   // every `beforeEach` throws). Stash the spies on globalThis so the test
   // body can reset them under both runners.
-  (globalThis as { __botmuxSetupVerifySdkMocks?: { scopeListMock: ReturnType<typeof vi.fn>; scopeApplyMock: ReturnType<typeof vi.fn> } }).__botmuxSetupVerifySdkMocks = {
+  (globalThis as { __botmuxSetupVerifySdkMocks?: { scopeListMock: ReturnType<typeof vi.fn>; scopeApplyMock: ReturnType<typeof vi.fn>; clientCtor: ReturnType<typeof vi.fn> } }).__botmuxSetupVerifySdkMocks = {
     scopeListMock,
     scopeApplyMock,
+    clientCtor,
   };
   class FakeClient {
     application = { scope: { list: scopeListMock, apply: scopeApplyMock } };
@@ -24,7 +26,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
     // 411 guard) instead of the generated scope.list; delegate to the same
     // scopeListMock so existing mockResolved/mockRejected setups still apply.
     request = (...args: unknown[]) => scopeListMock(...args);
-    constructor(_: unknown) {}
+    constructor(options: unknown) { clientCtor(options); }
   }
   return {
     Client: FakeClient,
@@ -51,10 +53,11 @@ import {
 } from '../src/setup/verify-permissions.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../src/utils/user-token.js';
 
-const { scopeListMock, scopeApplyMock } = (globalThis as {
+const { scopeListMock, scopeApplyMock, clientCtor } = (globalThis as {
   __botmuxSetupVerifySdkMocks: {
     scopeListMock: ReturnType<typeof vi.fn>;
     scopeApplyMock: ReturnType<typeof vi.fn>;
+    clientCtor: ReturnType<typeof vi.fn>;
   };
 }).__botmuxSetupVerifySdkMocks;
 
@@ -63,6 +66,7 @@ const fetchMock = vi.fn();
 beforeEach(() => {
   scopeListMock.mockReset();
   scopeApplyMock.mockReset();
+  clientCtor.mockClear();
   fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -152,6 +156,16 @@ describe('validateCredentials', () => {
     fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ code: 0, tenant_access_token: 'x' }) });
     await validateCredentials('cli_x', 'sec', 'lark');
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('open.larksuite.com');
+  });
+
+  it('uses a custom OpenAPI origin without changing console deep links', async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ code: 0, tenant_access_token: 'x' }) });
+    await validateCredentials('cli_x', 'sec', 'feishu', { openApiBaseUrl: 'https://open-api.example.com/' });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://open-api.example.com/open-apis/auth/v3/tenant_access_token/internal');
+    expect(buildScopeDeepLink('cli_x', 'im:message', 'feishu')).toBe(
+      'https://open.feishu.cn/app/cli_x/auth?q=im%3Amessage&op_from=openapi&token_type=tenant',
+    );
+    expect(buildEventSubDeepLink('cli_x', 'lark')).toBe('https://open.larksuite.com/app/cli_x/dev-config/event-sub');
   });
 });
 
@@ -244,6 +258,12 @@ describe('checkRequiredScopes (helper, not in main path)', () => {
     const r = await checkRequiredScopes('cli_x', 'sec', 'feishu');
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).toBe('need_self_manage');
+  });
+
+  it('passes a custom origin to the SDK domain', async () => {
+    scopeListMock.mockResolvedValue({ code: 0, data: { scopes: [] } });
+    await checkRequiredScopes('cli_x', 'sec', 'lark', 'https://open-api.example.com/');
+    expect(clientCtor).toHaveBeenCalledWith(expect.objectContaining({ domain: 'https://open-api.example.com' }));
   });
 
   it('classifies SDK throw as network', async () => {

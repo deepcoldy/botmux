@@ -151,6 +151,14 @@ const CORE_SESSION_FORMS = [
 ] as const;
 
 describe('fleet env after a restart typed in a WeCom core session', () => {
+  it('a deployment candidate writes its private PID without claiming the fleet breadcrumb', () => {
+    const h = host();
+    const before = readFileSync(breadcrumbPath(h.home), 'utf8');
+    bootFeishuDaemonPidFile(h, { ...feishuDaemonEnv(wecomCorePtySessionEnv(h)),
+      SESSION_DATA_DIR: h.coreStateDir, BOTMUX_DEPLOYMENT_TEST: '1' });
+    expect(readFileSync(breadcrumbPath(h.home), 'utf8')).toBe(before);
+    expect(readFileSync(join(h.coreStateDir,'daemon-0.pid'),'utf8')).toBe(String(process.pid));
+  });
   it('a tmux pane of the core carries the core store but none of its identity', () => {
     const h = host();
     const pane = tmuxPaneEnv(h, wecomCorePtySessionEnv(h));

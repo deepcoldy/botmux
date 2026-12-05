@@ -69,6 +69,8 @@ const { FakeWebSocket, createWebSocketStream, netConnect } = vi.hoisted(() => {
   };
 });
 vi.mock('ws', () => ({ WebSocket: FakeWebSocket, createWebSocketStream }));
+const applyClientDefaults = vi.hoisted(() => vi.fn());
+vi.mock('../src/platform/client-defaults.js', () => ({ applyPlatformClientDefaults: applyClientDefaults }));
 vi.mock('node:net', () => ({ default: { connect: netConnect } }));
 
 vi.mock('../src/platform/binding.js', () => ({
@@ -96,10 +98,26 @@ describe('tunnel-client 不强制协议族', () => {
     FakeWebSocket.instances.length = 0;
     createWebSocketStream.mockClear();
     netConnect.mockClear();
+    applyClientDefaults.mockClear();
   });
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('registered 控制帧转发可选 clientDefaults，缺省字段不触发清除', () => {
+    const handle = startPlatformTunnelClient(makeOpts());
+    const socket = FakeWebSocket.instances[0]!;
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.emit('open');
+    socket.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1' }));
+    expect(applyClientDefaults).not.toHaveBeenCalled();
+    const clientDefaults = { larkOpenApiBaseUrls: { feishu: 'https://open-api.example.com' } };
+    socket.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1', clientDefaults }));
+    expect(applyClientDefaults).toHaveBeenCalledExactlyOnceWith(clientDefaults, {
+      platformUrl: 'https://platform.test', machineId: 'm-1',
+    });
+    handle.stop();
   });
 
   it('控制连接不传 family，让 happy-eyeballs 自动选路', () => {

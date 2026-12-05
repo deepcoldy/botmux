@@ -2,6 +2,7 @@
 import { describe, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
+import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
 function stripTypeScriptTypes(source: string, _options?: unknown) {
   return ts.transpileModule(source, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
 }
@@ -131,7 +132,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
   };
   const target = options.fallback ? '/test/base' : '/test/worktree';
   const deps: Record<string, any> = {
-    activeSessions, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
+    activeSessions, sessionCliPathOverride, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
     sessionReply: async () => '', prepareTurnCliIdentity,
     freezeSessionSandboxDecision: noop, getBot: () => ({ config: {}, botName: 'test', botOpenId: 'bot' }),
     announcePendingRepoSession: noop,

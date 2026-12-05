@@ -3,6 +3,8 @@ import { isLoopbackPeer } from '../utils/loopback-peers.js';
 import { BYTEDCLI_EXEC_ROUTE, BYTEDCLI_EXEC_LIMITS } from '../cli/bytedcli-exec-protocol.js';
 import { CURRENT_EXECUTION_ROUTE, CURRENT_EXECUTION_IDENTITY_ROUTE } from '../cli/current-execution.js';
 import { CURRENT_ACTOR_ROUTE } from '../cli/current-actor.js';
+import { MANAGED_ORIGIN_ATTEST_ROUTE } from './managed-origin-attestation.js';
+import { SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE } from './dispatch-user-delegation.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 import { resolveLoopbackPeerProcesses, type LoopbackPeerResolution } from './current-actor-attestation.js';
 import { PROTECTED_LOOPBACK_ATTESTATION_HEADER, verifyProtectedLoopbackProxyAttestation } from './protected-loopback-attestation.js';
@@ -21,6 +23,19 @@ export function bytedcliLoopbackServices(port: number): ProtectedLoopbackService
     method: 'POST', listenPort: port, upstreamPort: port,
     forwardHeaders: ['content-type'], attestProcessPeer: true,
     ...(id === 'bytedcli-exec' ? { responseLimitBytes: 4 * Math.ceil(BYTEDCLI_EXEC_LIMITS.outputBytes / 3) + 4096 } : {}),
+  }));
+}
+
+/** Fixed capability-authenticated routes; the relay never supplies host authority. */
+export function managedSessionLoopbackServices(port: number): ProtectedLoopbackService[] {
+  const routes: Array<[string, string, number]> = [
+    ['managed-origin-attest', MANAGED_ORIGIN_ATTEST_ROUTE, 30_000],
+    ['schedule-delegated-add', SCHEDULE_DELEGATED_ADD_ROUTE, 180_000],
+    ['schedule-managed-mutate', SCHEDULE_MANAGED_MUTATE_ROUTE, 180_000],
+  ];
+  return routes.map(([id, path, upstreamTimeoutMs]) => ({
+    id, path, upstreamTimeoutMs,
+    method: 'POST', listenPort: port, upstreamPort: port, forwardHeaders: ['content-type'],
   }));
 }
 

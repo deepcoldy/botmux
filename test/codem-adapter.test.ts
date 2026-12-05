@@ -88,6 +88,12 @@ describe('CodeM session ownership and launch arguments', () => {
     expect(adapter.buildResumeCommand?.({ sessionId: 'topic-A', cliSessionId: "native' id" }))
       .toBe("codem --resume 'native'\\'' id'");
   });
+
+  it('enables read-only remote wheel scrolling for its alternate-screen TUI', () => {
+    expect(adapter.altScreen).toBe(true);
+    expect(adapter.readOnlyRemoteScroll).toBe(true);
+    expect(createCliAdapterSync('codem', '/opt/codem').readOnlyRemoteScroll).toBe(true);
+  });
 });
 
 describe('CodeM TUI input', () => {

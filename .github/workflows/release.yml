@@ -11,18 +11,19 @@ on:
         required: true
         type: string
 
-env:
-  # No job runs the Electron binary that electron's postinstall downloads (the
-  # desktop release lets electron-builder fetch its own copy), and that download
-  # has no retry: one 504 fails the whole bun install (#3193).
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-
 jobs:
   desktop:
+    needs: [sign-darwin-binaries]
     if: >-
-      github.actor == 'deepcoldy' &&
-      github.triggering_actor == 'deepcoldy' &&
-      (github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-'))
+      ${{
+        !cancelled() &&
+        github.actor == 'deepcoldy' &&
+        github.triggering_actor == 'deepcoldy' &&
+        (
+          github.event_name == 'workflow_dispatch' ||
+          (!contains(github.ref_name, '-') && needs.sign-darwin-binaries.result == 'success')
+        )
+      }}
     runs-on: macos-15
     environment: macos-signing
     permissions:
@@ -83,57 +84,69 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
 
-      # macos-15 runners have 7 GB RAM, so Node's default old-space cap is
-      # smaller than on the 16 GB linux runners, and the whole-repo `tsc` in
-      # `bun run build` (~2.4 GB used locally, `tsc --extendedDiagnostics`)
-      # now sits right at it: a PR adding ~30 MB of types aborted with
-      # "Reached heap limit … JavaScript heap out of memory" (exit 134) while
-      # its base passed. Give it explicit headroom instead of riding the edge.
-      - run: bun run build
-        env:
-          NODE_OPTIONS: --max-old-space-size=6144
-      - run: bun run desktop:bundle
-      - run: bun run desktop:runtime
+      - name: Download signed darwin CLI binaries
+        # Reuse the Developer ID signed arm64/x64 CLI executables produced by
+        # `sign-darwin-binaries` so macos-15 never compiles them a second time.
+        if: github.event_name == 'push'
+        uses: actions/download-artifact@v4
+        with:
+          name: bun-binaries-darwin
+          path: dist-bin
 
-      - name: Decode App Store Connect API key
-        env:
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+      - name: Build darwin CLI binaries from the pinned tag (manual refresh)
+        # workflow_dispatch checks out the exact release tag (see the checkout
+        # ref above); the job already installed dependencies and synced
+        # package.json to the tag version. Build the CLI from that source so the
+        # Developer ID signing input is authenticated by the tag, never by
+        # mutable Release attachments. Tags older than the native Swift pipeline
+        # lack the native scripts in their tree — fail closed with an
+        # actionable message instead of a 127 from the missing script.
+        if: github.event_name == 'workflow_dispatch'
         run: |
-          printf '%s' "$APPLE_API_KEY_P8" | /usr/bin/base64 -D > "$RUNNER_TEMP/AuthKey.p8"
-          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+          if [ ! -f scripts/release-native-macos-desktop.sh ]; then
+            echo "::error::Tag ${RELEASE_TAG} predates the native Swift desktop pipeline (scripts/release-native-macos-desktop.sh is absent from its tree). Refresh its historical desktop assets with that tag's own Release workflow, or choose a tag that contains the native pipeline."
+            exit 1
+          fi
+          scripts/prepare-macos-desktop-binaries.sh dist-bin
 
-      - name: Build, sign, and notarize macOS app
+      - name: Build, sign, and notarize native macOS app (arm64 + x64)
         env:
-          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-          APPLE_API_KEY: ${{ runner.temp }}/AuthKey.p8
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
-          ./node_modules/.bin/electron-builder --mac dmg zip --universal --publish never \
-            --config electron-builder.yml \
-            -c.forceCodeSigning=true \
-            -c.mac.notarize=true \
-            -c.mac.entitlements=build/entitlements.mac.release.plist \
-            -c.mac.entitlementsInherit=build/entitlements.mac.release.plist
+          BOTMUX_DESKTOP_VERSION="${RELEASE_TAG#v}" \
+            scripts/release-native-macos-desktop.sh dist-bin dist/native-desktop
 
       - name: Verify macOS signature and notarization
         run: |
-          APP_PATH="$(find dist -maxdepth 2 -type d -name 'Botmux.app' -print -quit)"
-          test -n "$APP_PATH"
-          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          spctl --assess --verbose --type exec "$APP_PATH"
-          xcrun stapler validate "$APP_PATH"
-          test -n "$(find dist -maxdepth 1 -type f -name '*.dmg' -print -quit)"
-          test -n "$(find dist -maxdepth 1 -type f -name '*.zip' -print -quit)"
+          VERSION="${RELEASE_TAG#v}"
+          for arch in arm64 x64; do
+            APP_PATH="dist/native-desktop/${arch}/Botmux.app"
+            DMG_PATH="dist/native-desktop/Botmux-${VERSION}-mac-${arch}.dmg"
+            ZIP_PATH="dist/native-desktop/Botmux-${VERSION}-mac-${arch}.zip"
+            test -d "$APP_PATH"
+            test -s "$DMG_PATH"
+            test -s "$ZIP_PATH"
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+            spctl --assess --verbose --type exec "$APP_PATH"
+            xcrun stapler validate "$APP_PATH"
+            CLI_ID="$(codesign -dv --verbose=4 "$APP_PATH/Contents/Resources/bin/botmux" 2>&1 | awk -F= '/^Identifier=/{print $2; exit}')"
+            test "$CLI_ID" = "com.botmux.cli"
+            codesign --verify --strict --verbose=2 "$DMG_PATH"
+            spctl --assess --verbose --type open --context context:primary-signature "$DMG_PATH"
+            xcrun stapler validate "$DMG_PATH"
+          done
 
       - name: Upload macOS release assets
         uses: actions/upload-artifact@v4
         with:
           name: botmux-macos
           path: |
-            dist/*.dmg
-            dist/*.zip
+            dist/native-desktop/Botmux-*.dmg
+            dist/native-desktop/Botmux-*.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -973,7 +986,6 @@ jobs:
             -e RELEASE_TAG \
             -e MATRIX_TARGETS="${{ matrix.targets }}" \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-            -e ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
             node:22-alpine sh -euc '
               apk add --no-cache python3 make g++ libstdc++ binutils >/dev/null
 
@@ -1447,25 +1459,35 @@ jobs:
       - name: Attach macOS assets to the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          for arch in arm64 x64; do
+            test -s "release-assets/Botmux-${VERSION}-mac-${arch}.dmg"
+            test -s "release-assets/Botmux-${VERSION}-mac-${arch}.zip"
+          done
+          gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Verify uploaded release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          VERSION="${RELEASE_TAG#v}"
           mkdir downloaded-assets
           gh release download "$RELEASE_TAG" \
             --pattern 'Botmux-*.dmg' \
             --pattern 'Botmux-*.zip' \
             --dir downloaded-assets \
             --repo "$GITHUB_REPOSITORY"
-          for file in release-assets/*; do
-            cmp "$file" "downloaded-assets/$(basename "$file")"
+          for arch in arm64 x64; do
+            for ext in dmg zip; do
+              name="Botmux-${VERSION}-mac-${arch}.${ext}"
+              cmp "release-assets/${name}" "downloaded-assets/${name}"
+            done
           done
 
   refresh-desktop-assets:
-    if: github.event_name == 'workflow_dispatch'
-    needs: desktop
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.desktop.result == 'success' }}
+    needs: [desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1481,18 +1503,28 @@ jobs:
       - name: Replace macOS assets on existing GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          for arch in arm64 x64; do
+            test -s "release-assets/Botmux-${VERSION}-mac-${arch}.dmg"
+            test -s "release-assets/Botmux-${VERSION}-mac-${arch}.zip"
+          done
+          gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Verify uploaded release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          VERSION="${RELEASE_TAG#v}"
           mkdir downloaded-assets
           gh release download "$RELEASE_TAG" \
             --pattern 'Botmux-*.dmg' \
             --pattern 'Botmux-*.zip' \
             --dir downloaded-assets \
             --repo "$GITHUB_REPOSITORY"
-          for file in release-assets/*; do
-            cmp "$file" "downloaded-assets/$(basename "$file")"
+          for arch in arm64 x64; do
+            for ext in dmg zip; do
+              name="Botmux-${VERSION}-mac-${arch}.${ext}"
+              cmp "release-assets/${name}" "downloaded-assets/${name}"
+            done
           done

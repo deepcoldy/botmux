@@ -10,7 +10,7 @@
  * simply re-reads it and respawns the procs that were not cleanly stopped.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { assertProjectionIdentity, type FleetState, type FleetProcState } from './fleet-supervisor-policy.js';
@@ -55,14 +55,21 @@ export function parseFleetState(raw: unknown): FleetState | null {
   };
 }
 
+export type FleetStateRead = { kind: 'ready'; state: FleetState }
+  | { kind: 'missing' | 'unreadable'; state: null };
+
+export function readFleetStateSnapshot(statePath: string): FleetStateRead {
+  try {
+    const state = parseFleetState(JSON.parse(readFileSync(statePath, 'utf-8')));
+    return state ? { kind: 'ready', state } : { kind: 'unreadable', state: null };
+  } catch (error) {
+    return { kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable', state: null };
+  }
+}
+
 /** Read the fleet state file, or null if it's absent/unparseable/empty. */
 export function readFleetState(statePath: string): FleetState | null {
-  if (!existsSync(statePath)) return null;
-  try {
-    return parseFleetState(JSON.parse(readFileSync(statePath, 'utf-8')));
-  } catch {
-    return null;
-  }
+  return readFleetStateSnapshot(statePath).state;
 }
 
 /**

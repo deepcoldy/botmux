@@ -100,6 +100,34 @@ describe('事项', () => {
     expect(store.listItems(APP, 'all')[0].unseen).toBe(true);
   });
 
+  it('上报回执留在历史里，保持原先的未读、进展时间和待查提示', () => {
+    const item = store.addItem(APP, { title: '等客户端确认', state: 'waiting', nextCheckAt: 3_000 }, 'steward', 1_000).item;
+    store.sweepHints(APP, { now: 4_000, locale: 'zh', prState: () => undefined });
+    const before = store.detail(APP, item.seq)!;
+    expect(before.item.hint).toBeDefined();
+
+    store.appendHistory(APP, item.seq, '已报 owner', { receipt: true, actorRef: 'steward' }, 5_000);
+    expect(store.listItems(APP, 'all')[0].unseen).toBe(true);
+    store.markSeen(APP, item.seq, 6_000);
+    store.appendHistory(APP, item.seq, '巡检已汇报', { receipt: true, actorRef: 'steward' }, 7_000);
+
+    store.close();
+    store = DecisionBoardStore.open(dir);
+    const after = store.detail(APP, item.seq)!;
+    expect(after.events.slice(0, 2)).toMatchObject([
+      { kind: 'receipt', actor: 'steward', actorRef: 'steward', text: '巡检已汇报', at: 7_000 },
+      { kind: 'receipt', text: '已报 owner', at: 5_000 },
+    ]);
+    expect(after.item).toMatchObject({ hint: before.item.hint, rev: before.item.rev, updatedAt: 1_000, stewardEventAt: 1_000 });
+    expect(after.lastActivityAt).toBe(before.lastActivityAt);
+    expect(store.listItems(APP, 'all')[0].unseen).toBe(false);
+
+    expect(() => store.appendHistory(APP, item.seq, '误标', { receipt: true, handled: true }, 8_000)).toThrow(BoardError);
+    store.appendHistory(APP, item.seq, '客户端已确认', {}, 9_000);
+    expect(store.detail(APP, item.seq)!.lastActivityAt).toBe(9_000);
+    expect(store.listItems(APP, 'all')[0].unseen).toBe(true);
+  });
+
   it('选项键重复、选项过多、标题过长都拒绝', () => {
     expect(() => store.addItem(APP, { title: 't', options: [{ key: 'A', label: 'x' }, { key: 'A', label: 'y' }] })).toThrow(/重复/);
     expect(() => store.addItem(APP, { title: 't', options: Array.from({ length: 9 }, (_, i) => ({ key: `K${i}`, label: 'x' })) })).toThrow(/最多/);

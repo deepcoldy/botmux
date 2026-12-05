@@ -228,7 +228,12 @@ setInterval(() => { void subFd1; void subFd2; }, 1000);
     previousDataDir = config.session.dataDir;
     config.session.dataDir = dataDir;
 
-    const bindingSecret = loadOrCreateDispatchReportBindingSecret(config.session.dataDir, { coreOnly: true });
+    // Resolve the binding secret with the SAME (default, non-core-only) path the
+    // runtime's topicReportsToDispatcher uses in deliverFinalOutput; a coreOnly
+    // secret here would live under dataDir while the runtime reads
+    // dirname(dataDir), so signature verification would miss and the zero-prompt
+    // report relay would be suppressed by the body-wake dedup.
+    const bindingSecret = loadOrCreateDispatchReportBindingSecret(config.session.dataDir);
     const reportBinding = createDispatchReportBinding(bindingSecret, {
       dispatchRoot: DISPATCH_ROOT,
       targetLarkAppId: COORDINATOR_APP,

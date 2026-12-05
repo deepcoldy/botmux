@@ -21,7 +21,7 @@
 // this, and every child it forks may see it unless a boundary strips it".
 import { config as dotenvConfig } from 'dotenv';
 import { DAEMON_ENV_KEYS } from '../cli/daemon-lifecycle-env.js';
-import { DASHBOARD_H5_ENV_PREFIX } from './child-env.js';
+import { DASHBOARD_H5_ENV_PREFIX, PEER_FORWARD_ENV_PREFIX } from './child-env.js';
 
 /**
  * Keys the dashboard process reads from ~/.botmux/.env, beyond
@@ -77,7 +77,9 @@ const ALLOWED: ReadonlySet<string> = new Set<string>(DASHBOARD_ENV_ALLOWLIST);
  * drift into "loaded here, not stripped there".
  */
 export function isDashboardEnvKey(key: string): boolean {
-  return key.startsWith(DASHBOARD_H5_ENV_PREFIX) || ALLOWED.has(key);
+  return key.startsWith(DASHBOARD_H5_ENV_PREFIX)
+    || key.startsWith(PEER_FORWARD_ENV_PREFIX)
+    || ALLOWED.has(key);
 }
 
 /**

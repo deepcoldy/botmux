@@ -512,6 +512,17 @@
   white-space: pre;
 }
 
+/* Markdown fences with the per-block copy header reuse the .fh-code-block
+   shell. The legacy .fh-markdown pre frame (border/background/margin) must not
+   render a second box inside that shell; keep the same padding/scroll as
+   .fh-code-pre so both code-block shapes look identical. */
+.fh-markdown .fh-code-block > pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
 /* ── Markdown inside cards & post md ──────────────────────────────────────── */
 .fh-markdown {
   font-size: 13px;
@@ -888,6 +899,16 @@
   color: var(--fh-link);
 }
 
+.fh-agenda {
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.fh-agenda strong {
+  white-space: pre-wrap;
+}
+
 .fh-share-chip {
   display: inline-flex;
   align-items: center;
@@ -1165,6 +1186,12 @@
   font-size: 12px;
 }
 
+.fh-card-input-box.has-value {
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .fh-card-note {
   display: flex;
   flex-wrap: wrap;
@@ -1425,6 +1452,15 @@
   object-fit: contain;
 }
 
+.fh-vote {
+  display: grid;
+  gap: 6px;
+}
+.fh-vote ul {
+  margin: 0;
+  padding-inline-start: 1.4em;
+}
+
 /* ── Mobile Responsive ────────────────────────────────────────────────────── */
 @media (max-width: 640px) {
   .history-modal {
@@ -1462,4 +1498,11 @@
     min-width: 0;
     width: 100%;
   }
+}
+
+
+.history-page-error {
+  padding: 8px 16px;
+  color: var(--fh-hdr-orange-fg);
+  background: var(--fh-hdr-orange-bg);
 }
