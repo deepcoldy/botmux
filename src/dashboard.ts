@@ -476,6 +476,7 @@ import {
   type DurableDashboardSessionSync,
 } from './services/durable-dashboard-session.js';
 import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
+import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -1101,6 +1102,13 @@ const auxiliaryGcRuntime = dashboardCoordinationRuntime?.mode === 'primary'
       store: dashboardCoordinationRuntime.store,
       ownerId: `auxiliary-gc-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
       onWarn: message => logger.warn(`[auxiliary-gc] ${message}`),
+    })
+  : undefined;
+const durableWebhookIdempotency = dashboardCoordinationRuntime?.mode === 'primary'
+  ? createDurableWebhookIdempotency({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `webhook-idempotency:${replicaPoolConfig.replicaId}:${process.pid}`,
+      onWarn: message => logger.warn(`[webhook-idempotency] ${message}`),
     })
   : undefined;
 durableDashboardSessionSync = dashboardCoordinationRuntime?.mode === 'primary'
@@ -4756,6 +4764,7 @@ const server = createServer(async (req, res) => {
     if (await handleWebhookRoute(req, res, url, {
       proxyToDaemon,
       createLifecycleGroup: createLifecycleGroupForWebhook,
+      ...(durableWebhookIdempotency ? { durableIdempotency: durableWebhookIdempotency } : {}),
     })) {
       return;
     }
