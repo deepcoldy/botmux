@@ -573,6 +573,24 @@ export async function getChatShareLink(
 }
 
 /**
+ * Positive proof that a chat still exists in `normal` state and the bot remains
+ * a member. Unlike botInChat, this never treats a dissolved_save membership as
+ * evidence that deletion failed or that session creation may safely resume.
+ */
+export async function probeChatRetained(larkAppId: string, chatId: string): Promise<true | undefined> {
+  const client = getBotClient(larkAppId);
+  const path = `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`;
+  try {
+    const info: any = await larkGet(client, path);
+    if (info.code !== 0 || info.data?.chat_status !== 'normal') return undefined;
+    const member: any = await larkGet(client, `${path}/members/is_in_chat`);
+    return member.code === 0 && member.data?.is_in_chat === true ? true : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Disband (delete) a chat. The Lark API only succeeds when the calling bot is
  * the chat's current owner, OR is the creator AND the app holds
  * `im:chat:operate_as_owner`. Routes that fan-out to multiple bots can use

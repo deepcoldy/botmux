@@ -14,7 +14,7 @@ const providerResult = (...items: ReturnType<typeof apiMessage>[]) => ({ code: 0
 it('limits Dashboard source and reply lookup to an audit row belonging to the requested bot and host owner', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'substitute-routes-api-'));
   try {
-    const first = { larkAppId: 'cli_first', larkAppSecret: 'dummy' };
+    const first = { larkAppId: 'cli_first', larkAppSecret: '', clientAssertion: { command: 'printf', args: ['assertion-token'] } };
     const second = { larkAppId: 'cli_second', larkAppSecret: 'dummy' };
     recordSubstituteRoute(dataDir, first.larkAppId, { chatId: 'oc_group', messageId: 'om_question', reason: 'classifier_handle', ignored: false });
     admitSubstituteRoute(dataDir, first.larkAppId, 'oc_group', 'om_question', 'session-a', 'turn-a');
@@ -45,6 +45,7 @@ it('limits Dashboard source and reply lookup to an audit row belonging to the re
     expect(detail.source).toBeNull();
     expect(detail.reply).toMatchObject({ text: 'Answer' });
     expect(createMessageReader).toHaveBeenCalledExactlyOnceWith(first);
+    expect(createMessageReader.mock.calls[0]?.[0]).toMatchObject({ clientAssertion: { command: 'printf', args: ['assertion-token'] } });
     expect(readMessage.mock.calls).toEqual([['om_question'], ['om_reply']]);
 
     const protectedResults = new ProtectedResultStore(dataDir);

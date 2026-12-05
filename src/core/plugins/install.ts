@@ -14,6 +14,7 @@ import {
 import type { InstalledPluginRecord, PluginPackageManifest, PluginSettingsFile } from './types.js';
 import { isPluginRegistryCompleteForCleanup, readPluginRegistry, upsertInstalledPlugin } from '../../services/plugin-registry-store.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
+import { redactChildEnv } from '../../utils/child-env.js';
 import { assertPluginServiceStopped, withPluginServiceLockSync } from './service-manager.js';
 import {
   capturePluginMcpPrivateSnapshot,
@@ -318,7 +319,7 @@ export function installNpmPlugin(spec: string, opts: InstallPluginOptions = {}):
     }
     execFileSync('npm', ['install', '--omit=dev', '--omit=peer', ...(opts.guard ? ['--ignore-scripts'] : []), '--prefix', tmpRoot, spec], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, npm_config_audit: 'false', npm_config_fund: 'false' },
+      env: { ...redactChildEnv(process.env), npm_config_audit: 'false', npm_config_fund: 'false' },
       timeout: 120_000,
     });
     const tmpPackageDir = findBotmuxPackageUnderNodeModules(tmpRoot);

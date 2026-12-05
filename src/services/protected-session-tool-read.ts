@@ -1,5 +1,5 @@
 import { getBot, getBotClient } from '../bot-registry.js';
-import { larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { readManagedOriginScopedCapability } from '../core/managed-origin-capability.js';
 import {
   hasExplicitProtectedResultReadIntent,
@@ -106,7 +106,7 @@ export async function runProtectedHostSessionToolRead<T>(input: {
   const canonicalReadTypes = new Map<string, 'docx' | 'bitable'>();
   const api = async (path: string): Promise<any> => {
     if (!current()) throw new Error('protected_result_stale_read_authority');
-    const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/${path}`, {
+    const response = await fetch(`${larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi}/open-apis/${path}`, {
       headers: { authorization: `Bearer ${credential}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
     });
     return boundedJson(response, current);

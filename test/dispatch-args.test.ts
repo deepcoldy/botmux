@@ -53,6 +53,13 @@ describe('parseDispatchArgs', () => {
       .toMatchObject({ ok: true, value: { resultDelivery: 'publish' } });
   });
 
+  it('parses the standalone binding continuation flags in both value spellings', () => {
+    expect(parseDispatchArgs(['--continue-binding', 'om_root', '--apply']))
+      .toEqual({ ok: true, value: { help: false, standby: false, steer: false, bots: [], botApps: [],
+        continueBinding: 'om_root', apply: true } });
+    expect(parseDispatchArgs(['--continue-binding=om_root']).value).not.toHaveProperty('apply');
+  });
+
   it('preserves explicit empty values for downstream legacy validation and fallback', () => {
     expect(parseDispatchArgs(['--title', '', '--brief=', '--repo=']))
       .toMatchObject({ ok: true, value: { title: '', brief: '', repo: '' } });

@@ -69,6 +69,34 @@ it('creates, edits and deletes undeclared commands with failure recovery on desk
       try {
         await page.goto('http://command-rule.test/');
         const control = (action: string) => page.locator(`[data-action="${action}"]`);
+        const commandRows = page.locator('tbody tr:has(select[data-action^="bytedcli-policy-"])');
+        await expect.poll(() => commandRows.count()).toBe(20);
+        await control('bytedcli-policy-show-more').focus();
+        await control('bytedcli-policy-show-more').press('Enter');
+        await expect.poll(() => commandRows.count()).toBe(40);
+        await control('bytedcli-policy-search').fill('  BYTEDCLI CODEBASE MR LIST  ');
+        await expect.poll(() => commandRows.count()).toBe(1);
+        expect(await control('bytedcli-policy-codebase.mr.list').inputValue()).toBe('actor');
+        expect(await control('bytedcli-policy-show-more').count()).toBe(0);
+        await control('bytedcli-policy-filter-machine').click();
+        expect(await control('bytedcli-policy-empty').isVisible()).toBe(true);
+        await control('bytedcli-policy-filter-all').click();
+        await control('bytedcli-policy-search').fill('');
+        await expect.poll(() => commandRows.count()).toBe(20);
+        const searchGeometry = await control('bytedcli-policy-search').evaluate(input => {
+          const box = input.getBoundingClientRect();
+          return { left: box.left, right: box.right, viewport: window.innerWidth };
+        });
+        expect(searchGeometry.left).toBeGreaterThanOrEqual(0);
+        expect(searchGeometry.right).toBeLessThanOrEqual(searchGeometry.viewport);
+        expect(requests).toEqual([]);
+        if (process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) {
+          mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, {recursive:true});
+          const height = await page.locator('#root').evaluate(root => root.scrollHeight);
+          await page.setViewportSize({width, height:Math.ceil(height) + 100});
+          await control('bytedcli-policy-table').screenshot({path:join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `command-search-${width}.png`)});
+          await page.setViewportSize({width, height:950});
+        }
         await control('bytedcli-rule-add').click();
         await expect.poll(() => control('bytedcli-rule-command').evaluate(node => node === document.activeElement)).toBe(true);
         await control('bytedcli-rule-command').fill('codebase mr list');

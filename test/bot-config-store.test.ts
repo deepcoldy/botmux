@@ -154,6 +154,53 @@ describe('bot-config store', () => {
     return { registry, store, pinStreamingCardChange, sessionGroups, awaySummaryFocusRevocation };
   }
 
+  it('validates and hot-switches a per-Bot OpenAPI origin on save and unset', async () => {
+    const { registry, store } = await loaded();
+    const switchDomain = vi.fn(() => true);
+    registry.registerLarkDomainConnection('app_default', { switchDomain });
+    switchDomain.mockClear();
+    const spec = store.findConfigField('openApiBaseUrl')!;
+
+    expect(await store.applyConfigField('app_default', spec, 'https://open-api.example.com/path'))
+      .toMatchObject({ ok: false, reason: 'invalid_open_api_base_url' });
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    expect(switchDomain).not.toHaveBeenCalled();
+
+    expect(await store.applyConfigField('app_default', spec, 'https://open-api.example.com/')).toMatchObject({ ok: true });
+    expect(readConfig().openApiBaseUrl).toBe('https://open-api.example.com');
+    expect(switchDomain).toHaveBeenLastCalledWith('https://open-api.example.com');
+
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    expect(switchDomain).toHaveBeenLastCalledWith('https://open.feishu.cn');
+  });
+
+  it('rejects persisting clientAssertion + custom OpenAPI base before disk, memory or client change', async () => {
+    // R15（Kimi R14 review 6195803998）：/botconfig 写入必须在 rmwBotEntry
+    // 落盘前按候选 effective origin 拒绝组合；走真实 store，断言失败且
+    // 磁盘 bots.json / 内存 config / 已注册 Client 三者均不变。
+    const { registry, store } = await loaded({
+      larkAppSecret: '',
+      clientAssertion: { command: 'printf', args: ['assertion-token'] },
+    });
+    const appId = 'app_default';
+    const clientBefore = registry.getBot(appId).client;
+    const spec = store.findConfigField('openApiBaseUrl')!;
+
+    const result = await store.applyConfigField(appId, spec, 'https://open-api.example.com');
+
+    expect(result).toMatchObject({ ok: false });
+    const reason = String((result as { reason?: string }).reason ?? '');
+    expect(reason).toContain('client_assertion_custom_base_unsupported');
+    expect(reason).toContain('clientAssertion');
+    // 磁盘未写入自定义基址。
+    expect(readConfig().openApiBaseUrl).toBeUndefined();
+    // 内存 config 未同步。
+    expect(registry.getBot(appId).config.openApiBaseUrl).toBeUndefined();
+    // 落盘前拒绝 → 不触发 refresh，Client 实例保持不变。
+    expect(registry.getBot(appId).client).toBe(clientBefore);
+  });
+
   it('rechecks a card model pick against the persisted custom-only list', async () => {
     const { registry, store } = await loaded({ model: 'opus' });
     const model = store.findConfigField('model')!;
@@ -729,6 +776,29 @@ describe('bot-config store', () => {
     expect(readConfig()).toMatchObject({ promptInjection: 'none', replyDelivery: 'send' });
     const { effectiveReplyDelivery } = await import('../src/core/reply-delivery.js');
     expect(effectiveReplyDelivery('app_default', cliId)).toBe('transcript');
+  });
+
+  it('saves an unrelated field while preserving an unrecognized model/effort pair on disk', async () => {
+    const model = 'grok-uncatalogued';
+    const { registry, store } = await loaded({ cliId: 'grok', model, reasoningEffort: 'xhigh' });
+    const registered = registry.getBot('app_default').config;
+    expect(registered.reasoningEffort).toBeUndefined();
+
+    const field = store.findConfigField('promptInjection')!;
+    expect(await store.applyConfigField('app_default', field, 'none')).toMatchObject({ ok: true });
+    expect(readConfig()).toMatchObject({ cliId: 'grok', model, reasoningEffort: 'xhigh', promptInjection: 'none' });
+    expect(registered.promptInjection).toBe('none');
+    expect(registered.reasoningEffort).toBeUndefined();
+    expect(registry.loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+
+    const persisted = readFileSync(configPath, 'utf8');
+    expect(await store.applyConfigField('app_default', store.findConfigField('reasoningEffort')!, 'xhigh'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(await store.applyConfigField('app_default', store.findConfigField('model')!, 'another-uncatalogued-model'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(readFileSync(configPath, 'utf8')).toBe(persisted);
+    expect(registered.model).toBe(model);
+    expect(registered.reasoningEffort).toBeUndefined();
   });
 
   it.each(['grok-4.7', 'grok-4.7-build-fast'])('toggles zero injection without dropping %s xhigh', async model => {
@@ -2726,6 +2796,31 @@ describe('bot-config store', () => {
     expect(r2.ok).toBe(true);
     expect(readConfig().customPassthroughCommands).toBeUndefined();
     expect(registry.getBot('app_default').config.customPassthroughCommands).toBeUndefined();
+  });
+
+  it('stringList (disabledPassthroughCommands) coerces, persists immediately, and clears on empty', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('disabledPassthroughCommands')!;
+    expect(spec.kind).toBe('stringList');
+    expect(spec.effect).toBe('immediate');
+    expect(store.coerceConfigValue(spec, 'Usage, /DIFF /usage /status /b@d /foo:bar'))
+      .toEqual({ ok: true, value: ['/usage', '/diff', '/foo:bar'] });
+    expect(store.coerceConfigValue(spec, '/status /!bad')).toEqual({ ok: false, reason: 'empty' });
+
+    const r1 = await store.applyConfigField('app_default', spec, ['/usage', '/diff']);
+    expect(r1.ok).toBe(true);
+    if (r1.ok) {
+      expect(r1.oldText).toBe('∅');
+      expect(r1.newText).toBe('/usage, /diff');
+      expect(r1.effect).toBe('immediate');
+    }
+    expect(readConfig().disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toEqual(['/usage', '/diff']);
+
+    const r2 = await store.applyConfigField('app_default', spec, []);
+    expect(r2.ok).toBe(true);
+    expect(readConfig().disabledPassthroughCommands).toBeUndefined();
+    expect(registry.getBot('app_default').config.disabledPassthroughCommands).toBeUndefined();
   });
 
   it('getConfigCardData surfaces customPassthroughCommands as a space-joined string', async () => {

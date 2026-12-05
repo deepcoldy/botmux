@@ -206,6 +206,11 @@ export const messages: Record<string, string> = {
   'card.worktree_cleanup.session_missing': 'Session not found; the worktree cannot be cleaned up',
   'card.worktree_cleanup.failed': '❌ Failed to remove worktree `{path}`: {error}',
   'card.worktree_cleanup.no_permission': 'You do not have operator access to this bot, so you cannot clean up the worktree',
+  'card.worktree_cleanup.removed_hidden_path': '✅ Worktree removed; branch `{branch}` kept.',
+  'card.worktree_cleanup.blocked_hidden_path': '⚠️ Worktree was not removed:',
+  'card.worktree_cleanup.gone_hidden_path': 'ℹ️ The worktree no longer exists; nothing to clean up.',
+  'card.worktree_cleanup.failed_hidden_path': '❌ Worktree cleanup failed. Check directory permissions and usage before retrying.',
+  'card.worktree_cleanup.check_failed_hidden_path': 'The safety check failed. Check directory permissions and usage before retrying.',
   'card.worktree_cleanup.expired': 'This card has expired; the worktree cannot be cleaned up',
   'card.btn.show_output': '📖 Show Output',
   'card.btn.hide_output': '📕 Hide Output',
@@ -265,6 +270,13 @@ export const messages: Record<string, string> = {
   'card.wait.hint.activation': 'Start this task from the session list.',
   'card.wait.previous_turn': 'Waiting for the previous turn',
   'card.wait.hint.previous_turn': 'This request is queued behind the previous turn.',
+  // Precise previous_turn delivery projection (typeAheadPromptTurnIds + CLI busy-input capability).
+  'card.wait.dispatch.pending': 'Pending dispatch',
+  'card.wait.dispatch.steer': 'Sent to CLI (Steer)',
+  'card.wait.dispatch.queued': 'Queued in CLI',
+  'card.wait.hint.dispatch.pending': 'Active turn in progress; will dispatch to {cliName} when ready.',
+  'card.wait.hint.dispatch.steer': 'Sent to {cliName}; will steer into the active turn or run next.',
+  'card.wait.hint.dispatch.queued': 'Sent to {cliName}; will run after the active turn finishes.',
   'card.wait.cli_start': 'Waiting for CLI startup',
   'card.wait.hint.cli_start': 'Preparing the execution environment.',
   'card.wait.workspace': 'Waiting for workspace setup',
@@ -279,7 +291,7 @@ export const messages: Record<string, string> = {
   'card.wait.hint.tool': 'Tools are still running. Work continues when they finish.',
   'card.wait.user_input': 'Waiting for your choice',
   'card.wait.hint.user_input': 'Complete the choice in the current interaction card.',
-  'card.wait.elapsed': 'Waiting for at least {seconds}s',
+  'card.wait.elapsed': 'Waiting {seconds}s',
   'card.status.model_queue': 'Waiting for model capacity',
   'card.status.tool_running': 'Running tools',
   'card.status.activity_elapsed': 'Turn running for {seconds}s',
@@ -354,6 +366,7 @@ export const messages: Record<string, string> = {
   'worker.quota_chain.request_label': 'Interrupted request:',
   'worker.quota_chain.retrying': '⏳ {from} is rate limited. Retrying on the same CLI first (up to {max} times), then switching to {to} if it still fails.',
   'worker.quota_chain.reset_unknown': 'reset time unknown',
+  'worker.quota_chain.owner_dm_context': 'Session "{title}"',
   'worker.codex_capacity_fallback.prompt': '⚠️ Codex model {fromModel} is at capacity and entered internal retry backoff ({retryDetail}). Allow downgrading to {toModel} and resuming the current request with existing context?',
   'worker.codex_capacity_fallback.retry_detail': 'attempt {attempt}/{max}, ~{wait}s',
   'worker.codex_capacity_fallback.retry_detail_generic': 'waiting several minutes',
@@ -498,6 +511,9 @@ export const messages: Record<string, string> = {
 
   // Granted-user command restriction (when restrictGrantCommands is on)
   'cmd.grant_restricted': '⚠️ This grant only allows plain conversation — commands like {cmd} are not permitted. Ask the owner to lift the restriction.',
+
+  // In-topic notice when the bot-loop breaker drops a message (once per window)
+  'bot_loop.dropped_notice': '⚠️ More than {limit} bot messages mentioned me in this topic within {minutes} minutes. To stop bots from looping, further bot messages are ignored for now. A message from a human in this topic resumes handling.',
 
   // /grant, /revoke command replies
   'cmd.grant.owner_only': 'Only a bot admin can use /grant.',
@@ -1365,6 +1381,8 @@ export const messages: Record<string, string> = {
   'config.label.replyCardNextStep': 'Reply card next-step button',
   'config.label.bareRenamePassthrough': 'Bare /rename names via CLI',
   'config.label.replyCardRecap': 'Reply card turn recap',
+  'config.label.taskProgressInCard': 'Task progress in card',
+  'config.label.taskProgressMinSteps': 'Task progress min steps',
   'config.label.foldBackgroundUpdates': 'Fold background waiting updates',
   'config.label.autoStartOnGroupJoin': 'Auto-start on join',
   'config.label.autoStartOnNewTopic': 'Auto-start on new topic',
@@ -1480,6 +1498,7 @@ export const messages: Record<string, string> = {
   'cmd.relay.m1_final_all_fresh': '🚀 New group created and bots invited.\n📋 Source: {sourceChat}\nNo source session to migrate — @ any bot to start a fresh conversation.',
   'cmd.relay.created': '✅ Created group "{name}" and relayed sessions\n👉 {link}\n\n{report}',
   'cmd.relay.report_leader_ok': '• {bot} (current session) relayed',
+  'cmd.relay.report_leader_reply_mode': 'Top-level replies in the new group may start a fresh session for {bot}. To continue the moved session there, use /reply-mode chat-topic with {bot}.',
   'cmd.relay.report_leader_no_session': '• {bot} (current session) — skipped (no active session)',
   'cmd.relay.report_leader_failed': '• {bot} (current session) — relay failed: {error}',
   'cmd.relay.report_peer_ok': '• {bot} relayed',
@@ -1510,7 +1529,9 @@ export const messages: Record<string, string> = {
   'cmd.fork.adopt_not_forkable': '⚠️ This session was adopted from an external CLI and cannot be forked.',
   'cmd.fork.created': '✅ Created group "{name}" and forked a clone (the source session is left running untouched)\n👉 {link}\n\nThe clone carries the full context at fork time — go to the new group and @ the bot to continue.',
   'cmd.fork.failed': '⚠️ /fork failed: {error}',
-  'cmd.fork.orphan_group_left': '⚠️ Fork did not succeed, but the new group "{name}" was already created (auto-disband failed, likely because ownership was transferred to you). You can delete this empty group manually.',
+  'cmd.fork.create_interrupted': '⚠️ An error interrupted the fork. Please try again.',
+  'cmd.fork.new_group_unverified': '⚠️ Could not confirm the fork in “{name}”. The group and its reply settings have been kept. Open it and check /sessions before retrying.\n{link}',
+  'cmd.fork.orphan_group_left': '⚠️ Fork did not succeed, but the new group "{name}" was already created (auto-disband failed, likely because ownership was transferred to you). You can delete this empty group manually.\n{link}',
   'cmd.fork.subtopic_usage': 'Usage: `/fork <task>` to fork a parallel session into a new topic right here (works in DMs, topic groups, and session topics inside regular groups), or `/fork --create <group name>` to fork into a new group.',
   'cmd.fork.subtopic_thread_only': '⚠️ In a group, `/fork <task>` only works inside a topic that has its own session (regular or topic group); a group\'s top-level continuous session cannot open an in-place fork topic. Use `/fork --create <group name>` for a separate group; in a DM just send `/fork <task>`.',
   'cmd.fork.subtopic_created': '✅ Forked a parallel session into a new sub-topic; the source session keeps running unchanged.\n👉 {link}',
@@ -1697,6 +1718,8 @@ export const messages: Record<string, string> = {
   'slashlist.part_adapter': '② Current CLI defaults:',
   'slashlist.part_custom': '③ User-configured (bots.json · customPassthroughCommands):',
   'slashlist.part_custom_empty': '(none configured — add customPassthroughCommands: ["/xxx"] to this bot in bots.json to allow more)',
+  'slashlist.part_disabled': '🚫 Disabled on this bot (disabledPassthroughCommands):',
+  'slashlist.part_excluded': '🛡️ Excluded by default for this CLI (opens an interactive TUI modal):',
   'slashlist.part_discovered': '④ Auto-discovered (CLI filesystem commands / skills / plugins):',
   'slashlist.part_discovered_empty': '(none found — no commands/skills/plugins in this CLI directory; working dir: {dir})',
   'slashlist.part_discovered_unsupported': '({cliName} has not declared an enumerable filesystem command directory)',
@@ -1712,6 +1735,9 @@ export const messages: Record<string, string> = {
   'worker.final_output_local_address_rejected': 'The result card contains a local jump target that users cannot access. The full result was not sent; identical retries have stopped.',
   'ai.routing.usage_send': "- Send: `botmux send 'message'`",
   'ai.routing.usage_mention_gate': '- Every send MUST pick one: `--mention <open_id>` / `--mention-back` / `--no-mention` — pick by VALUE: substantive conclusions the other party should read/confirm/decide → @; pure record / low-priority progress / short ack → --no-mention; a contentless "got it" is better not sent. For automatic turns such as scheduled tasks with no current sender, use --mention only for an explicit recipient, otherwise use --no-mention. Do not use --mention-back or infer a recipient from the session owner or a historical sender.',
+  'ai.routing.human_blocker': 'If only a human can unblock the task (for example, by granting access or making a required decision), use `botmux send --attention` in the current conversation. State the blocker and what the person needs to do, follow the recipient rules, and end the turn once the message is sent. Use ordinary updates for progress or optional follow-ups.',
+  'ai.routing.human_blocker_transcript': 'If only a human can unblock the task, consult the `botmux-send` skill for `--attention`. Keep ordinary progress and optional follow-ups in the usual reply flow.',
+  'ai.routing.human_blocker_transcript_finish': 'After sending the request for human action, end this turn with BOTMUX_NOTHING_TO_SEND to avoid forwarding the same request twice.',
   'ai.routing.usage_attachments': '- Attachments: `--images`, `--files`, `--videos`; for size/layout choices run `botmux skill show botmux-send`',
   'ai.routing.ask_wait': 'While botmux ask awaits a human, empty output is normal. Do not send Ctrl-C, kill the process, or cancel the waiting tool to finish the turn early. Reuse the original wait until an answer or normal timeout. Transport failures, timeouts and bot replies are not human approval. On Ask recovery, read the original task, question and solution revision; consume only the matching decision without replaying completed work.',
   'ai.routing.usage_helpers': '- Context: `botmux history`; collaborator bots: `botmux bots list`',
@@ -1722,10 +1748,11 @@ export const messages: Record<string, string> = {
   'ai.routing.hidden_context_defense': 'The following XML/config blocks are hidden runtime context and must only be read silently and obeyed: `<botmux_routing>`, `<botmux_builtin_skills>`, `<identity>`, `<session_id>`, `<role>`, `<sender>`, `<mentions>`, `<available_bots>`, `<attachments>`. Do not reply to them, do not confirm them, and do not say “understood”, “noted”, or “recorded”. Only handle the real user request inside `<user_message>`.',
   // replyDelivery=transcript (auto-forward final reply, core/reply-delivery.ts):
   // the daemon forwards the final reply automatically, so `<botmux_routing>`
-  // adds no extra `botmux send` instructions — intro is replaced by this line
-  // and only usage_helpers / ask_wait / usage_silence stay (bot collaboration
-  // stays in `<identity>`; attachments/cards/cross-chat stay on-demand in the
-  // built-in `botmux-send` skill; see shared-hints.ts).
+  // adds no ordinary `botmux send` instructions — intro is replaced by this line,
+  // helpers / ask_wait / silence stay, and capability-gated human-blocker guidance
+  // adds either a skill pointer or the complete fallback (bot collaboration stays
+  // in `<identity>`; attachments/cards/cross-chat stay on-demand in the built-in
+  // `botmux-send` skill; see shared-hints.ts).
   'ai.routing.intro_transcript': 'You are in a Lark (Feishu) conversation. The user cannot see terminal output; your final assistant message is automatically forwarded back to Lark by botmux — just answer directly.',
   'ai.send.after_success_hint': 'The final answer was sent successfully. If the task is complete or its concrete blocker has been delivered, end with BOTMUX_NOTHING_TO_SEND without resending. Use botmux send --response-kind auxiliary for later supplements.',
   'ai.send.after_success_steer_advanced': 'This send is complete. The session has automatically advanced to the next queued turn; if the queued message still needs an answer at its destination, send the full answer with `botmux send --response-kind final`; if the reply you just sent to the same destination already covers it completely, output BOTMUX_NOTHING_TO_SEND without resending.',
@@ -1821,6 +1848,7 @@ export const messages: Record<string, string> = {
   // depends on it); this reminder MUST NOT carry send/@/BOTMUX_NOTHING_TO_SEND,
   // or it would conflict with http_response_mode again.
   'ai.followup.reminder_no_transport': 'This turn is a program-driven request/response: your entire reply is returned verbatim to the caller, not shown in any chat. Just follow the <botmux_http_response_mode> instructions in this turn\'s content; do not call botmux send, do not post to Feishu/Lark.',
+  'ai.followup.attention_unsupported': 'This turn\'s delivery channel does not support `botmux send --attention`; do not add that flag. To report a human blocker, use this turn\'s existing ordinary reply contract and do not claim that a hand was raised or that the session was placed in Dashboard "Needs you".',
   'ai.followup.reminder_native_gateway': 'Your final reply this turn is delivered by the channel gateway into the current chat, where people will read it. Follow the <botmux_http_response_mode> instructions in this turn\'s content; send nothing yourself unless <botmux_task> gives you a delivery instruction for this turn, and then use exactly that (no other form of botmux send, nothing to Feishu/Lark).',
   'ai.native_gateway.ask_hint': 'When the user must choose between a few clear options and the next steps have to wait for that answer, you can post a question card to the current chat: `botmux ask buttons --options "yes=Continue,no=Stop" "Continue?"`. The command waits until someone picks an option (up to 300 seconds by default) and prints the chosen key (e.g. yes) to stdout. A question is valid only within this turn and is void once the turn ends; a timeout, a void question or a text-only reply means no option was chosen, which is not consent. Never use a question to ask for passwords, keys or other secrets.',
   'ai.cursor.sender_note': 'The sender tag is metadata identifying the current speaker — never copy its open_id or name (e.g. ou_xxx:Alice) into your botmux send body or opening line; to @ the triggerer use botmux send --mention-back.',
@@ -2000,6 +2028,7 @@ export const messages: Record<string, string> = {
   'card.reply_actions.model_failed': 'The model command was not accepted. Retry later.',
   'card.reply_actions.model_busy': '⚠️ The session is running a task; switch the model after it finishes',
   'card.reply_actions.model_unsupported': '⚠️ This CLI cannot switch models by command; use /model inside the terminal',
+  'card.reply_actions.model_disabled_passthrough': '⚠️ /model is in this bot’s disabled passthrough list, so the reply-card model picker cannot apply it (no /model is sent and no restart applies the model); remove /model from the disabled passthrough commands in Bot settings first',
   'card.reply_actions.model_not_in_custom_picker': '⚠️ That model is not in the current custom model list. Reopen the model menu and choose a valid option',
   'card.reply_actions.close_confirm_title': 'Close this session?',
   'card.reply_actions.disconnect_confirm_title': 'Disconnect from this shared session?',
@@ -2086,6 +2115,7 @@ export const messages: Record<string, string> = {
   'card.action.compact_no_worker': '⚠️ CLI is not running; cannot compact',
   'card.action.compact_busy': '⚠️ The session is still processing work; compact after it becomes idle',
   'card.action.compact_failed': '⚠️ Compaction was not submitted; check the session status and retry',
+  'card.action.compact_stop_cancel_failed': '⚠️ Could not confirm the compact turn was cancelled; check the current turn status and retry.',
   'card.action.command_button_sent': 'Sent {command}',
   'card.advisor.on': '🧠 Advisor on: {name}',
   'card.advisor.result': '🧠 Advisor: {text}',
@@ -2490,6 +2520,9 @@ export const messages: Record<string, string> = {
   'daemon.topic_header_effort_unsupported_model': 'Model {model} does not support reasoning effort {effort}',
   'daemon.topic_header_effort_pin_unsupported_cli': 'This CLI ({cli}) restores the in-session thinking level on resume, so `/model` and `/effort` cannot be pinned together; pin the model alone, or use `/effort` by itself for the new-topic default',
   'daemon.fast_unsupported_backend': "⚠️ /fast can't toggle Codex's tier on this session's backend. Use a local Codex terminal that accepts typed commands to switch tiers. Remote tasks and RPC input do not support this command.",
+  'daemon.passthrough_excluded_interactive': '⚠️ {cmd} opens an interactive TUI modal in {cliName} that cannot be operated from Lark, so it was blocked to keep the session from getting stuck. Use /term to run it in the Web terminal, or send /status to check session state.',
+  'daemon.passthrough_requires_args': '⚠️ {cmd} without arguments opens an interactive modal in {cliName} and would freeze the session, so it was blocked. Pass an argument (e.g. `{example}`), or use /term in the Web terminal.',
+  'daemon.passthrough_disabled_by_bot': '⚠️ Passthrough for {cmd} is disabled on this bot (disabledPassthroughCommands) and was not sent to the CLI.',
   'daemon.codex_app_btw_usage': 'Send /btw followed by a short text question.',
   'daemon.codex_app_btw_unavailable': '/btw needs a running local Codex App session in this chat.',
   'daemon.codex_app_btw_busy': 'A side question is already running. Please try again when it finishes.',
@@ -2827,6 +2860,8 @@ export const messages: Record<string, string> = {
   'settings.publicReadOnlyHelp': 'Allow tokenless access to read-only APIs.',
   'settings.openTerminalInFeishu': 'Open Web Terminal in Feishu',
   'settings.openTerminalInFeishuHelp': 'Terminal links open in the Feishu in-app webview by default.',
+  'settings.taskProgressInCard': 'Show task & sub-session progress in cards',
+  'settings.taskProgressInCardHelp': 'Off by default. Side-channel reads CLI step plans and child topic/subagent status into streaming and unified reply cards.',
   'settings.enableLocalCliOpen': 'Enable native CLI opening',
   'settings.enableLocalCliOpenHelp': 'Off by default and available only when the daemon runs on macOS. Attach mode enters the same CLI in current tmux / Herdr / ZMX sessions; a ZMX local attach uses the native terminal while Lark remains a plain-text stream. Resume mode starts a separate CLI resume process and may stop Feishu from following the session.',
   'settings.localCliOpenMode': 'Native CLI open mode',
@@ -3064,6 +3099,8 @@ export const messages: Record<string, string> = {
   'worker.opening_input_held': '⏳ The message has not been written to {cliName} yet.\nReason: {reason}\nIt stays queued and is sent automatically once the input box is clear; no need to resend.',
   'worker.native_input_surface_held': '⏳ {cliName} has a dialog or an unsubmitted draft. Your message stays queued and delivery resumes automatically once it is resolved; no need to resend.',
   'worker.session_rename_recovering': 'The session rename is still unconfirmed. The {cliName} input box is idle, so the session is being restarted. Queued messages are kept and will be sent once it is ready; no need to resend.',
+  'worker.session_rename_recovering_blocked': 'The {cliName} session rename left the input box blocked by a rename dialog, picker or draft. The session is being restarted to clear it without writing queued messages into that surface. Queued messages are kept and will be sent once it is ready; no need to resend.',
+  'worker.session_rename_recovery_cancelled': 'The input surface changed or received new input after reattach, so the automatic restart has been cancelled. Queued messages remain held and will not be written into the current dialog or draft. Check the Web terminal; no need to resend. Send /restart if you want to reload the session.',
   'worker.session_rename_recovery_held': '⚠️ The {cliName} session rename has not been confirmed for over {seconds}s. The input box looks idle, but the original session cannot yet be verified and safely recovered. Queued messages remain held and will not be pasted into the current terminal. Check the Web terminal; no need to resend.',
   'worker.session_rename_input_held': '⏳ The {cliName} session rename has not been confirmed yet, so queued messages are held to keep them out of the session title.\nThey are sent automatically once it is confirmed; no need to resend. If this does not recover, open the Web terminal: if the full /rename command is still in the input box, press Enter; if only part of it is, clear the input box. If the input box is already empty and nothing recovers, send /restart; queued messages are kept and sent after the restart.',
   'worker.session_rename_release_timeout': '⚠️ The {cliName} session rename has left no verifiable execution record for over {seconds}s. Queued messages now continue through the normal delivery rules. The native session title may not have updated; check the Web terminal.',
@@ -3095,6 +3132,7 @@ export const messages: Record<string, string> = {
   'worker.traex_resume_target_in_default_home': '⚠️ This topic\'s previous TRAE session ({sessionId}) is recorded under the default {defaultHome}, but this bot now runs with TRAE_HOME={traeHome}, where TRAE cannot find it, so this resume may not pick up the earlier context. botmux does not read the old directory (TRAE could not resume a session found there either). To continue it, move that session\'s records into the new directory or remove the bot\'s TRAE_HOME; otherwise just carry on.',
   'worker.doubao_reply_not_collected': '⚠️ Doubao is idle, but botmux could not safely collect this turn\'s final answer within the waiting window. Check the Web terminal; do not repeat the task solely because no reply was received.',
   'worker.structured_turn_not_collected': '⚠️ This message was sent to {cliName}, but the turn never showed up in its session transcript, so botmux cannot collect the reply and it will not be forwarded here automatically. If {cliName} answered in the terminal, open the Web terminal to read it; resend only if it was not processed.',
+  'worker.cursor_hc_transcript_unproven': '⚠️ BotMux could not verify which Cursor reply belongs to this message, so it did not forward a reply. Check the Web terminal first. If forwarding still does not recover, start a new session for future messages. Do not resend a message Cursor already processed.',
   'worker.structured_final_not_collected': '⚠️ This turn started in {cliName}\'s session transcript, but no final answer was collected after the bounded wait, so botmux has stopped waiting and will not forward unrelated content. Open the Web terminal to read this turn\'s final answer; resend only if it was not processed.',
   'worker.structured_turn_not_collected_fd_denied': '⚠️ This message was sent to {cliName}, but the system denied botmux access to the files the {cliName} process (pid {pid}) has open (permission denied, {code}), so its session transcript could not be located, the reply cannot be collected, and it will not be forwarded here automatically. {hint}If {cliName} answered in the terminal, open the Web terminal to read it; resend only if it was not processed.',
   'worker.fd_denied_setuid_bwrap_hint': 'Cause: the sandbox uses {path}, which is setuid root; the sandboxes it creates belong to root, and botmux running as an ordinary user cannot read /proc/<pid>/fd of the processes inside. ',

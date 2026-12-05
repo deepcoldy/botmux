@@ -204,7 +204,7 @@ Gets a writable Web terminal for a session. The link isn't printed in the termin
 
 ## Post a message from a host shell
 
-CI jobs, alerting systems, and external agents can use `botmux post` to deliver text they already have. Select a running bot by App ID and provide a destination. The command needs no session ID and starts no AI session.
+CI jobs, alerting systems, and external agents can use `botmux post` to deliver plain text or a custom Lark card. Select a running bot by App ID and provide a destination. The command needs no session ID and starts no AI session.
 
 ```bash
 botmux post --bot cli_xxx --chat-id oc_xxx --request-id build_12345 --text "Build complete"
@@ -212,11 +212,60 @@ botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --text-file ./result.tx
 printf '%s\n' "Manual action required" | botmux post --bot cli_xxx --user-open-id ou_xxx --text-file -
 ```
 
-Run the command in a trusted host shell with access to the local Botmux daemon. The bot must already be in the group. For a topic, supply its group ID and root message ID (`om_…`). For a direct message, use the recipient's `open_id` in the sending bot's app scope. Lark must allow that bot to reach the recipient. Use `--text` or `--text-file` for up to 8192 UTF-8 bytes.
+### Option reference
+
+Run in a trusted host shell with access to the local daemon. Supply each option once. Run `botmux post --help` (or `-h`) to check the installed version.
+
+| Option | Usage |
+| --- | --- |
+| `--bot cli_…` | Required. Select a running bot with Lark messaging enabled. |
+| `--chat-id oc_…` | Post to a group the bot has joined. |
+| `--into om_…` | With `--chat-id`, reply in a topic in that group. Supply its root message ID. |
+| `--user-open-id ou_…` | Send a DM. Choose either a DM or a group destination. Use the recipient’s open_id in the sending app’s scope. Lark must allow the bot to reach them. |
+| `--text` / `--text-file` | Choose one to send literal text. Files use UTF-8, and path `-` reads stdin. Newlines are preserved. The body must contain a non-whitespace character. |
+| `--card-file` / `--card-json` | Send card JSON from a file or an inline argument. Choose one card or text input per post. |
+| `--request-id` | Optional stable event ID for deduplication. Each invocation generates a new ID if omitted. |
+| `--urgent` / `--urgent-user` | Request an urgent notification after delivery. See channels and recipients below. |
+| `--recall-after` | Optional delay before recall, in whole seconds from 1 to 600. |
+
+### Send a card
+
+Choose one input per post: `--text`, `--text-file`, `--card-file`, or `--card-json`. Groups, topics, and DMs all support cards. The examples below show inline JSON and file input.
+
+```bash
+botmux post --bot cli_xxx --user-open-id ou_xxx --card-json '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}'
+
+printf '%s\n' '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"**Build complete**"}]}}' > card.json
+botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --card-file ./card.json
+```
+
+Both text and card inputs accept up to 8192 UTF-8 bytes. Cards use the same JSON format as `send`, including display elements and URL buttons. Callback buttons are rejected. Passing JSON via `--text` sends it as literal text. After a timeout, check `retryable` and retry with the same destination, request ID, card content, and message type. Changing the card or switching between text and a card with the same ID returns `request_conflict`.
+
+### Urgent notifications and timed recall
+
+```bash
+botmux post --bot cli_xxx --chat-id oc_xxx --into om_xxx --text "Please acknowledge" --urgent app --urgent-user ou_one,ou_two
+botmux post --bot cli_xxx --user-open-id ou_xxx --text "Check the build" --urgent phone
+botmux post --bot cli_xxx --chat-id oc_xxx --text "Temporary notice" --recall-after 60
+```
+
+Choose in-app (`app`), text message (`sms`), or telephone (`phone`). SMS and phone consume tenant quota. Group and topic posts require `--urgent-user`. DMs default to the DM recipient. To specify recipients explicitly, pass 1–20 comma-separated open_ids together with `--urgent`.
+
+Urgent notifications and recall follow the primary delivery. Check `urgent.sent` to confirm the notification. If it fails, the message has already been delivered and `urgent.error` gives the reason. Replays skip the notification and set `urgent.skippedReplay: true`. The optional `recallScheduledSec` confirms that recall was scheduled. The timer is held in daemon memory, is lost on restart, and is scheduled only once.
+
+### Receipts and retries
 
 `--bot` accepts a Feishu App ID starting with `cli_`. CI and alerting systems should pass a stable event ID with `--request-id` (8–64 letters, digits, underscores or hyphens). The CLI generates an ID when omitted. A successful JSON receipt on stdout includes `requestId`, `messageId`, `replayed`, the bot and the destination. Group posts share deduplication records with the request-bound group API.
 
 Invalid arguments exit with status 2. Delivery errors exit with status 1 and a JSON error on stderr. A timeout, interrupted connection or unverifiable receipt returns `outcome_unknown`; the message may already be visible. When `retryable` is true, retry within 50 minutes of the first attempt using the same bot, destination, text and request ID. An unresolved attempt past that window returns `retryable: false` and needs manual verification. Reusing the ID with different text returns `request_conflict`. While a definite first rejection is retained, retrying the original text replays that `send_failed`. Use a new request ID for corrected text. Completed requests replay the original message ID for as long as their record is retained in the bounded archive.
+
+Success exits with status 0. Example DM receipt with an in-app urgent notification and scheduled recall:
+
+```json
+{"ok":true,"larkAppId":"cli_xxx","userOpenId":"ou_xxx","messageId":"om_sent","requestId":"build_12345","replayed":false,"urgent":{"mode":"app","sent":true},"recallScheduledSec":60}
+```
+
+For `daemon_offline`, check that the selected bot is running. For `daemon_post_unsupported`, upgrade the daemon to a version with the post endpoint. For `bot_not_in_chat`, `topic_not_visible`, or `topic_chat_mismatch`, verify membership, the topic root, and its group. The CLI writes error JSON to stderr and may include a Lark business error code in `providerCode`.
 
 ## Dashboard login link
 

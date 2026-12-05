@@ -80,6 +80,40 @@ describe('resolveTmuxSocketRoot', () => {
     expect(resolveTmuxSocketRoot({ TMUX_TMPDIR: 'rel' }, cwdB)).toBe(TMUX_DEFAULT_SOCKET_ROOT);
   });
 
+  it('preserves physical parent traversal when the invoking cwd is a symlink', () => {
+    const work = tempDir('tmux-root-cwd-symlink-');
+    const physicalCwd = join(work, 'real', 'launch');
+    const physicalRoot = join(work, 'real', 'rel');
+    const lexicalRoot = join(work, 'rel');
+    mkdirSync(physicalCwd, { recursive: true });
+    mkdirSync(physicalRoot, { recursive: true });
+    mkdirSync(lexicalRoot);
+    const alias = join(work, 'alias-launch');
+    symlinkSync(physicalCwd, alias, 'dir');
+
+    // path.resolve(alias, '../rel') lexically selects lexicalRoot. A tmux
+    // child instead chdirs to alias and starts from the kernel's physical cwd.
+    expect(resolveTmuxSocketRoot({ TMUX_TMPDIR: '../rel' }, alias)).toBe(realpathSync(physicalRoot));
+  });
+
+  it('preserves physical parent traversal after a symlink in the raw relative path', () => {
+    const work = tempDir('tmux-root-raw-symlink-');
+    const cwd = join(work, 'cwd');
+    const linkedDirectory = join(work, 'elsewhere', 'child');
+    const physicalRoot = join(work, 'elsewhere', 'rel');
+    const lexicalRoot = join(cwd, 'rel');
+    mkdirSync(cwd);
+    mkdirSync(linkedDirectory, { recursive: true });
+    mkdirSync(physicalRoot);
+    mkdirSync(lexicalRoot);
+    symlinkSync(linkedDirectory, join(cwd, 'link'), 'dir');
+
+    // Realpath must see link BEFORE applying ..: link/../rel is elsewhere/rel,
+    // not cwd/rel. Realpathing only cwd and then calling path.resolve is not
+    // sufficient for this shape.
+    expect(resolveTmuxSocketRoot({ TMUX_TMPDIR: 'link/../rel' }, cwd)).toBe(realpathSync(physicalRoot));
+  });
+
   it('does not treat TMUX_TMPDIR as a colon separated list', () => {
     // tmux uses the value as ONE path: a colon makes the whole string a path
     // that does not resolve, so tmux falls back to /tmp.

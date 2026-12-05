@@ -80,6 +80,22 @@ describe('bots.json steward', () => {
     expect('steward' in JSON.parse(readFileSync(configPath, 'utf8'))[0]).toBe(false);
   });
 
+  it('/config steward persists variables and the opt-in, and rejects invalid changes without altering the file', async () => {
+    const { store } = await loaded([{ larkAppId: 'app_a' }]);
+    const spec = store.findConfigField('steward')!;
+    const set = async (raw: unknown) => {
+      const coerced = store.coerceConfigValue(spec, JSON.stringify(raw));
+      return coerced.ok ? store.applyConfigField('app_a', spec, coerced.value) : coerced;
+    };
+    const expected = { enabled: true, taskBoardCard: true, vars: { 群: 'oc_1', owner: 'owner' } };
+    expect(await set(expected)).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual(expected);
+    expect(await set({ ...expected, vars: { 'bad-key': 'x' } })).toMatchObject({ ok: false });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual(expected);
+    expect(await set({ enabled: true, taskBoardCard: false, vars: {} })).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].steward).toEqual({ enabled: true });
+  });
+
   it('/config steward：拉新群时带上管家默认开不写盘，关掉写 false 并立即生效', async () => {
     const { registry, store } = await loaded([{ larkAppId: 'app_a' }]);
     const spec = store.findConfigField('steward')!;
@@ -101,6 +117,22 @@ describe('bots.json steward', () => {
 });
 
 describe('管家群常驻提示', () => {
+  it('Codex follow-up reads current steward configuration even for an existing session', async () => {
+    const { sessionManager, store } = await loaded([{ larkAppId: 'app_s' }]);
+    const follow = () => sessionManager.buildFollowUpCliInput('继续', 'existing-session', {
+      cliId: 'codex', larkAppId: 'app_s', chatId: 'oc_dm', promptInjection: 'default',
+    }).content;
+    expect(follow()).not.toContain('<botmux_steward');
+    const spec = store.findConfigField('steward')!;
+    const value = store.coerceConfigValue(spec, JSON.stringify({ enabled: true, chatId: 'oc_dm' }));
+    expect(value.ok).toBe(true);
+    if (!value.ok) throw new Error(value.error);
+    expect(await store.applyConfigField('app_s', spec, value.value)).toMatchObject({ ok: true });
+    expect(follow()).toContain('<botmux_steward chat_id="oc_dm">');
+    expect(await store.applyConfigField('app_s', spec, null)).toMatchObject({ ok: true });
+    expect(follow()).not.toContain('<botmux_steward');
+  });
+
   it('只在开了管家的 bot 的管家群里出现', async () => {
     const { sessionManager } = await loaded([
       { larkAppId: 'app_s', steward: { enabled: true, chatId: 'oc_steward' } },

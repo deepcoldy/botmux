@@ -36,7 +36,7 @@
  */
 
 import { realpathSync } from 'node:fs';
-import { join, resolve as resolvePath } from 'node:path';
+import { isAbsolute, join, sep } from 'node:path';
 import type { SessionProbe } from './types.js';
 
 /** Socket root tmux uses when $TMUX_TMPDIR does not resolve. */
@@ -54,7 +54,18 @@ export function resolveTmuxSocketRoot(env: NodeJS.ProcessEnv = process.env, cwd:
   const raw = env.TMUX_TMPDIR;
   if (!raw) return TMUX_DEFAULT_SOCKET_ROOT;
   try {
-    return realpathSync(resolvePath(cwd, raw));
+    // Do not path.resolve/path.join before realpath: both collapse `..`
+    // lexically, before symlinks are followed. After tmux chdirs to a symlinked
+    // cwd, the kernel starts from that link's PHYSICAL target; a `..` following
+    // a symlink in raw likewise applies to the link target, not its spelling.
+    // Hand the native realpath the unnormalised composition so both shapes
+    // agree with the client. The JS realpathSync wrapper normalises its input
+    // first and would reintroduce the same lexical collapse; native realpath
+    // follows each symlink before applying a following `..`. An unresolved
+    // candidate keeps tmux's silent /tmp fallback below.
+    const base = cwd || process.cwd();
+    const candidate = isAbsolute(raw) ? raw : `${base}${base.endsWith(sep) ? '' : sep}${raw}`;
+    return realpathSync.native(candidate);
   } catch {
     return TMUX_DEFAULT_SOCKET_ROOT;
   }

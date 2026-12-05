@@ -38,7 +38,7 @@ import { join, dirname } from 'node:path';
 import { getBot, getBotClient, effectiveBotDisplayName, type BotState } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveOwnerUserToken, resolveUserToken, generateAuthUrl, FEED_GROUP_OAUTH_SCOPES } from '../utils/user-token.js';
-import { larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage } from '../im/lark/client.js';
 import { t, localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
@@ -308,22 +308,23 @@ async function tenantApi(
 }
 
 /** Console one-click enable link for a missing tenant scope (the same URL
- *  Feishu embeds in its 99991672 error message). */
-function scopeEnableLink(host: string, appId: string, scope: string): string {
-  const consoleHost = host.replace('open-apis', '').replace(/\/$/, '');
-  return `${consoleHost}/app/${appId}/auth?q=${encodeURIComponent(scope)}&op_from=openapi&token_type=tenant`;
+ *  Feishu embeds in its 99991672 error message). `consoleHost` must be the
+ * 恒官方控制台域（LarkHosts.console），不能用可被自定义网关覆盖的 .openApi：
+ * 自定义 OpenAPI 基址是 API/WS 网关，通常不提供 /app/<id>/auth 控制台页面。 */
+function scopeEnableLink(consoleHost: string, appId: string, scope: string): string {
+  return `${consoleHost.replace(/\/$/, '')}/app/${appId}/auth?q=${encodeURIComponent(scope)}&op_from=openapi&token_type=tenant`;
 }
 
-async function maybeNudgeScope(larkAppId: string, ownerOpenId: string, scope: string): Promise<void> {
+export async function maybeNudgeScope(larkAppId: string, ownerOpenId: string, scope: string): Promise<void> {
   if (nudgeThrottled(larkAppId)) return;
   try {
     const cfg = getBot(larkAppId).config;
-    const host = larkHosts(normalizeBrand(cfg.brand)).openApi;
+    const hosts = larkHosts(normalizeBrand(cfg.brand), cfg.openApiBaseUrl);
     const loc = localeForBot(larkAppId);
     await sendUserMessage(
       larkAppId,
       ownerOpenId,
-      t('sg.tag_scope_nudge', { scope, url: scopeEnableLink(host, cfg.larkAppId, scope) }, loc),
+      t('sg.tag_scope_nudge', { scope, url: scopeEnableLink(hosts.console, cfg.larkAppId, scope) }, loc),
       'text',
     );
     logger.info(`[session-tag] sent scope nudge (${scope}) to owner ${ownerOpenId.substring(0, 12)}`);
@@ -490,6 +491,7 @@ async function maybeNudgeOwnerForAuth(larkAppId: string, ownerOpenId: string, re
       // 飞书「消息分组」是 owner 自己的收件箱侧边栏，所以这个授权本就只能是他本人
       // 的；归属写明 owner，别让它落到 per-app 文件里跟别人的 token 混在一起。
       ownerOpenId,
+      cfg.openApiBaseUrl,
     );
     const loc = localeForBot(larkAppId);
     await sendUserMessage(
@@ -704,11 +706,11 @@ async function ensureFeedGroup(ctx: FeedGroupCtx): Promise<ResolvedFeedGroup | n
 async function tagViaFeedGroup(larkAppId: string, chatId: string, ownerOpenId: string, name: string): Promise<void> {
   const cfg = getBot(larkAppId).config;
   const brand = normalizeBrand(cfg.brand);
-  const host = larkHosts(brand).openApi;
+  const host = larkHosts(brand, cfg.openApiBaseUrl).openApi;
 
   // Owner 个人功能：飞书「消息分组」是 owner 自己的收件箱侧边栏，bot 没有收件箱，
   // 所以这里始终用 owner 本人的 token，跟本轮消息是谁发的无关。
-  const userToken = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, ownerOpenId);
+  const userToken = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, ownerOpenId, cfg.openApiBaseUrl);
   if (!userToken) {
     logger.info(`[session-tag] no user token for ${larkAppId}; skip feed-group tagging ${chatId.substring(0, 12)}`);
     void maybeNudgeOwnerForAuth(larkAppId, ownerOpenId, 'no_token');
@@ -759,9 +761,9 @@ export async function addCreatedChatToFeedGroup(larkAppId: string, chatId: strin
   if (!openId || !name.trim() || [...name.trim()].length > 60) throw new Error('Invalid tag user or name');
   const cfg = getBot(larkAppId).config;
   const brand = normalizeBrand(cfg.brand);
-  const host = larkHosts(brand).openApi;
+  const host = larkHosts(brand, cfg.openApiBaseUrl).openApi;
   const signal = AbortSignal.timeout(10_000);
-  const token = await resolveUserToken(larkAppId, cfg.larkAppSecret, brand, openId, signal);
+  const token = await resolveUserToken(larkAppId, cfg.larkAppSecret, brand, openId, signal, cfg.openApiBaseUrl);
   signal.throwIfAborted();
   if (!token) throw new Error('User authorization required: /login --scope im:feed_group_v1:read im:feed_group_v1:write offline_access');
   let groupId = await findFeedGroupByName(host, token, name, signal, true);
@@ -870,8 +872,8 @@ export async function tagClosedSessionGroup(larkAppId: string, chatId: string, s
     await pendingTags.get(JSON.stringify([larkAppId, chatId, owner]));
     const cfg = state.config;
     const brand = normalizeBrand(cfg.brand);
-    const host = larkHosts(brand).openApi;
-    const token = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, owner);
+    const host = larkHosts(brand, cfg.openApiBaseUrl).openApi;
+    const token = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, owner, cfg.openApiBaseUrl);
     if (!token) {
       void maybeNudgeOwnerForAuth(larkAppId, owner, 'no_token');
       return { status: 'failed' };

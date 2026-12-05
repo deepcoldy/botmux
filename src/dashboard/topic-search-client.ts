@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { resolveEntrySpawn } from '../core/self-spawn.js';
 import { fleetDistDir } from '../core/fleet-runtime.js';
 import type { searchTopics, SearchRequest, TopicSearchOptions } from '../services/topic-search/query.js';
+import { redactChildEnv } from '../utils/child-env.js';
 
 const QUERY_TIMEOUT_MS = 5_000;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -34,7 +35,7 @@ export async function queryTopicSearchOffMainThread(
     chmodSync(scratch,0o700);
     const resultPath = join(scratch,'result.json');
     return await new Promise<SearchResult>((resolve,reject) => {
-      const child = spawn(command,[...args,resultPath],{ env: process.env,stdio: ['pipe','ignore','ignore'] });
+      const child = spawn(command,[...args,resultPath],{ env: redactChildEnv(process.env),stdio: ['pipe','ignore','ignore'] });
       let settled = false;
       const timer = setTimeout(() => finish(new Error('topic_search_query_timeout')),QUERY_TIMEOUT_MS);
       const finish = (error?: Error,result?: SearchResult): void => {

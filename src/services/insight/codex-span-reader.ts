@@ -168,10 +168,10 @@ function spanFromCompletedItem(item: any, turnIndex: number, ms: number | undefi
     // Shell commands stay in run, even when parsed_cmd describes a read/search.
     const command = commandFromExecution(item);
     const out = outputText(item.stdout || item.aggregated_output);
-    const code = errored && typeof item.exit_code === 'number' && item.exit_code !== 0 ? item.exit_code : undefined;
+    const code = Number.isSafeInteger(item.exit_code) ? item.exit_code as number : undefined;
     span.intent = intentForCodexArguments(tool, { cmd: command });
     span.result = resultForToolOutput(span, out, errored, code);
-    span.outputSummary = code !== undefined ? `exit ${code}` : safeOutputSummary(out, errored);
+    span.outputSummary = code !== undefined && code !== 0 ? `exit ${code}` : safeOutputSummary(out, errored);
     span.evidence = { command: safeCommandPreview(command), output: safeOutputPreview(out) };
     if (item.duration && typeof item.duration === 'object') {
       span.durationMs = Math.max(0, num(item.duration.secs) * 1000 + Math.round(num(item.duration.nanos) / 1e6));

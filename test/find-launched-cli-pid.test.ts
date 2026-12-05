@@ -45,7 +45,12 @@ const workerWiring = transpileModule(workerSource.slice(wiringStart, wiringEnd),
   compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.None },
 }).outputText;
 const directIdentityCaptureStart = workerSource.indexOf('if (credentialOnlyBwrap && !sandboxRequested && !!cfg.wrapperCli?.trim() && !!claudeDataDir) {');
-const directIdentityCaptureEnd = workerSource.indexOf('backend.spawn(spawnBin, spawnArgs, {', directIdentityCaptureStart);
+// The credential-source publication stage was inserted between this identity
+// capture and `backend.spawn`; it is covered by its own behavioural tests and
+// references spawnCliBody locals (credentialSourceFiles, the stamp writer) that
+// are absent from this VM sandbox. End the capture slice at its marker so the
+// extracted code stays the identity-capture block this suite exercises.
+const directIdentityCaptureEnd = workerSource.indexOf('// Publish credentials at the last host-side point before backend.spawn.', directIdentityCaptureStart);
 if (directIdentityCaptureStart < 0 || directIdentityCaptureEnd < directIdentityCaptureStart) {
   throw new Error('Worker pre-spawn direct identity capture not found');
 }
