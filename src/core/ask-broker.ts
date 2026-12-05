@@ -32,7 +32,7 @@ import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types
 import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
-import { isHookPermissionAsk } from './ask-hook/types.js';
+import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
 import { allowsTaskOwnerAnswer, type AskOwnerBinding } from './ask-owner-answer.js';
 
 /** Origins for which restart-resume + durable handoff are enabled. Only a
@@ -260,6 +260,13 @@ export function answerNativeGatewayAsk(input: {
   if (!isNativeGatewayResponder(input.by)) return 'unauthorized';
   const authority: AnswerAuthority = { kind: 'native_gateway' };
   const { askId, nonce, by } = input;
+  const target = pending.get(askId);
+  // Native gateways do not carry Lark bot-admin identity and do not persist
+  // bots.json autoApprovePermissionRequests; never let them toggle/submit allow_always.
+  if (target && isHookPermissionAsk(target)) {
+    if (input.action === 'toggle' && input.key === PERMISSION_ALLOW_ALWAYS_KEY) return 'unauthorized';
+    if (input.action === 'submit' && target.selections.get(0)?.has(PERMISSION_ALLOW_ALWAYS_KEY)) return 'unauthorized';
+  }
   if (input.action === 'toggle') {
     return toggleAskWith({ askId, nonce, by, questionIndex: input.questionIndex ?? -1, key: input.key ?? '' }, authority);
   }
@@ -364,6 +371,9 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
   }
 
   const originKind = input.originKind ?? 'hook';
+  if (input.literalPrompt && (hostManaged || originKind !== 'explicit' || input.requestId !== undefined)) {
+    throw new Error('ask-broker: exact-intent confirmation cannot be resumed');
+  }
   if (input.timeoutMs === 0 && !(hostManaged && originKind === 'host_explicit' && input.requestId?.trim())) {
     throw new Error('ask-broker: no deadline requires a managed explicit Ask with a stable requestId');
   }
@@ -463,6 +473,7 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       answererOpenId: input.answererOpenId,
       mentionedOpenId: input.mentionedOpenId,
       deliveryTarget: input.deliveryTarget ? { ...input.deliveryTarget } : undefined,
+      literalPrompt: input.literalPrompt,
       questions: input.questions,
       replyCardTarget: input.replyCardTarget,
       ...(input.nativeGatewayOrigin ? { nativeGatewayOrigin: input.nativeGatewayOrigin } : {}),
@@ -540,6 +551,7 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     ask.rootMessageId === input.rootMessageId &&
     ask.originKind === (input.originKind ?? 'hook') &&
     (ask.timeoutMs === 0) === (input.timeoutMs === 0) &&
+    ask.literalPrompt === input.literalPrompt &&
     ask.answererOpenId === input.answererOpenId &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&

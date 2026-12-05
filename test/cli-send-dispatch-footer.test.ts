@@ -23,8 +23,9 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const APP = 'cli_test';
 const SESSION = 'sid_dispatched';
 const ROOT = 'om_dispatch_root';
-const DISPATCHER = 'ou_dispatcher_bot';
-const HUMAN = 'ou_human_reviewer';
+const DISPATCHER = 'ou_2bf4681b4515b53e63cbf7b3f805d7b4';
+// Well-formed synthetic human open_id (send-policy validates ou_ + 32 chars).
+const HUMAN = 'ou_0123456789abcdef0123456789abcdef';
 
 interface FooterRun { card: any; raw: string; stderr: string }
 
@@ -319,15 +320,19 @@ describe('explicit-only addressing keeps prose literal', () => {
     expect(raw.match(new RegExp(`<at id=${HUMAN}>`, 'g'))).toHaveLength(1);
   });
 
-  it('keeps the existing mention-back recipient, with the address in the footer', () => {
+  it('keeps the mention-back bot as one body @ while prose mentions stay literal', () => {
     const { card, raw } = runSend({
       args: ['--mention-back', '--no-auto-mention', '同步 @Dispatcher 的变更。示例：`@Dispatcher`'],
       binding: 'absent', resolveVia: 'crossRef',
     });
     expect(raw).toContain('@Dispatcher 的变更');
     expect(raw).toContain('`@Dispatcher`');
-    expect(footerText(card)).toContain(`<at id=${DISPATCHER}>`);
+    // Current master renders an explicit bot target as a body @ prefix (the
+    // executable-dispatch placement from the footer-mention hardening), so the
+    // mention-back recipient is notified exactly once and is not duplicated in
+    // the footer line.
     expect(raw.match(new RegExp(`<at id=${DISPATCHER}>`, 'g'))).toHaveLength(1);
+    expect(footerText(card)).not.toContain(`<at id=${DISPATCHER}>`);
   });
 
   it.each(['stdin', 'file'] as const)('keeps literal Markdown mentions read from %s', source => {

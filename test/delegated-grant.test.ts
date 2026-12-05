@@ -282,6 +282,26 @@ describe('configured external delegate bots (grantDelegateBots)', () => {
     expect(replyMock).toHaveBeenCalledTimes(1);
   });
 
+  it('a mentioned bot this bot already trusts as same-owner needs no grant: nothing written, no card', async () => {
+    getBot(RECV).config.grantDelegateBots = ['ou_ext_bot'];
+    const msg = kickoffCard([]);
+    msg.mentions.push({ key: '@_user_2', id: { open_id: SIB_OPEN, union_id: SIB_UNION }, name: 'Sibling' } as never);
+
+    const granted = await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...EXT });
+
+    expect(granted).toEqual([]);
+    expect(canTalk(RECV, 'oc_room', SIB_OPEN)).toBe(false);
+    expect(replyMock).not.toHaveBeenCalled();
+  });
+
+  it('a mentioned bot of another owner still gets the delegated grant', async () => {
+    getBot(RECV).config.grantDelegateBots = ['ou_ext_bot'];
+    const msg = kickoffCard([]);
+    msg.mentions.push({ key: '@_user_2', id: { open_id: OTHER_OPEN, union_id: OTHER_UNION }, name: 'Other' } as never);
+
+    expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...EXT })).toEqual([OTHER_OPEN]);
+  });
+
   it('without the list the same external bot grants nothing (zero behavior change by default)', async () => {
     const granted = await applyDelegatedGrants(RECV, kickoffCard(), { chatType: 'group', ...EXT });
     expect(granted).toEqual([]);

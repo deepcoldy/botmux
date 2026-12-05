@@ -69,6 +69,9 @@ export const LOCAL_CLI_COMMANDS: ReadonlySet<string> = new Set([
   '/plugin', '/plugins', '/diff', '/clear', '/new', '/config', '/help', '/memory',
   '/permissions', '/approvals', '/doctor', '/agents', '/hooks', '/resume',
   '/export', '/theme', '/vim', '/statusline', '/output-style',
+  // Claude Code: `/advisor <model|off>` only switches the advisor model locally
+  // ("Advisor set to …", composer back to empty; checked on 2.1.334).
+  '/advisor',
 ]);
 
 export function isLocalCliCommand(cmd: string): boolean {
@@ -230,6 +233,18 @@ export function parseCustomPassthroughInput(raw: string): string[] {
     }
   }
   return [...new Set(out)];
+}
+
+/**
+ * True when a slash-command invocation carries non-whitespace arguments after
+ * its leading `/command` token (e.g. `/model gemini-3.1-pro` → true, `/model`
+ * or `/model   ` → false). Used for adapter-declared commands whose bare form
+ * opens an interactive modal while their parameterized form executes inline.
+ */
+export function slashInvocationHasArgs(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith('/')) return false;
+  return /^\/\S+\s+\S/.test(trimmed);
 }
 
 /**

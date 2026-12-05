@@ -5,12 +5,7 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-
-const state = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({
-  config: { session: { get dataDir() { return state.dataDir; } } },
-}));
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import { handleFederationApi } from '../src/dashboard/federation-api.js';
 import { buildFederatedRoster } from '../src/services/federation-roster.js';
@@ -22,7 +17,11 @@ import { getDeploymentIdentity, setDeploymentOwner } from '../src/services/deplo
 import { setBotOwner } from '../src/services/bot-owner-store.js';
 
 let dataDir: string;
-beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'botmux-fedapi-')); state.dataDir = dataDir; });
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'botmux-fedapi-'));
+  vi.stubEnv('SESSION_DATA_DIR', dataDir);
+});
+afterEach(() => { vi.unstubAllEnvs(); });
 
 function writeBots(entries: any[]) { writeFileSync(join(dataDir, 'bots-info.json'), JSON.stringify(entries)); }
 function makeReq(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): any {

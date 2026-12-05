@@ -100,6 +100,15 @@ export interface RecordTurnTerminalInput {
   usage?: Record<string, unknown>;
 }
 
+export type ResolveTurnTerminalStatus = () => RecordTurnTerminalInput['status'] | undefined;
+
+/** A local callback; never serialize a resolver to a remote feedback backend. */
+export function resolveTurnTerminalWrite(input: RecordTurnTerminalInput, resolve?: ResolveTurnTerminalStatus): RecordTurnTerminalInput | undefined {
+  if (!resolve) return input;
+  const status = resolve();
+  return status ? { ...input, status } : undefined;
+}
+
 export interface TurnCompletionEventPayload {
   type: 'turn.completed'; version: 1; eventId: string; time: string;
   /** True when `time` is the store's write time rather than a measured
@@ -653,7 +662,7 @@ export class SkillFeedbackStore {
    * the borrowed 0 timeout. The daemon retries busy turns on a timer (which
    * yields the loop between attempts) instead of blocking inline.
    */
-  tryRecordTurnTerminal(input: RecordTurnTerminalInput): { done: true; payload: TurnCompletionEventPayload | undefined } | { done: false; busy: true } {
+  tryRecordTurnTerminal(input: RecordTurnTerminalInput, resolveStatus?: ResolveTurnTerminalStatus): { done: true; payload: TurnCompletionEventPayload | undefined } | { done: false; busy: true } {
     this.db.exec('PRAGMA busy_timeout=0;');
     try {
       try {
@@ -663,7 +672,8 @@ export class SkillFeedbackStore {
         throw error;
       }
       try {
-        const payload = this.applyTurnTerminal(input);
+        const write = resolveTurnTerminalWrite(input, resolveStatus);
+        const payload = write ? this.applyTurnTerminal(write) : undefined;
         this.db.exec('COMMIT');
         return { done: true, payload };
       } catch (error) {

@@ -6,9 +6,18 @@ import { ui } from '../src/dashboard/web/ui.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
+import { createDaemonGlobalConfigSnapshotController } from '../src/core/daemon-config-fence.js';
+import {
+  globalConfigPath,
+  installGlobalConfigReadSnapshot,
+  readBuiltinCodexUpdateSource,
+  readGlobalConfigDocument,
+} from '../src/global-config.js';
 import {
   CLI_RUNTIME_UPDATE_CHECK_INTERVAL_MS,
+  CLI_RUNTIME_UPDATE_INITIAL_DELAY_MS,
+  CLI_RUNTIME_UPDATE_TICK_MS,
   buildCliRuntimeUpdateCard,
   filterCliRuntimeUpdateEntriesForTargets,
   cliRuntimeUpdateStorePathIn,
@@ -17,6 +26,8 @@ import {
   resolveNpmPackageForExecutable,
   runCliRuntimeUpdateAudit,
   selectCodexRuntimeUpdateTargets,
+  startCliRuntimeUpdateMonitor,
+  stopCliRuntimeUpdateMonitor,
   writeCliRuntimeUpdateStoreTo,
   type CliRuntimeUpdateEntry,
   type CliRuntimeUpdateStore,
@@ -797,6 +808,167 @@ describe('probeCodexRuntimeUpdate', () => {
 });
 
 describe('runCliRuntimeUpdateAudit', () => {
+  it('prunes disabled built-in results, checks independent providers, and resumes after opt-in', async () => {
+    let source: 'internal' | 'none' = 'internal';
+    const builtin = runtimeTarget({ binPath: '/test/builtin/codex' });
+    const custom = runtimeTarget({ binPath: '/test/vendor/codex', runtimeId: 'vendor', provider: 'self' });
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    const probe = vi.fn(async (_target: CliRuntimeUpdateTarget) => ({
+      current: '1.0.0', latest: '2.0.0', managed: true, updateCommand: null,
+    }));
+    const notify = vi.fn();
+    const deps = {
+      now: () => 1000, targets: () => [builtin, custom],
+      readStore: () => store, writeStore: vi.fn(), probe, notify,
+      builtinCodexUpdateSource: () => source,
+    };
+    await runCliRuntimeUpdateAudit({ ...deps, targets: () => [builtin] });
+    expect(Object.values(store.entries)).toHaveLength(1);
+    probe.mockClear();
+    notify.mockClear();
+    source = 'none';
+    await runCliRuntimeUpdateAudit(deps);
+    expect(probe.mock.calls.map(([target]) => target.runtimeId)).toEqual(['vendor']);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0].provider).toBe('self');
+    expect(Object.values(store.entries).map(entry => entry.provider)).toEqual(['self']);
+    source = 'internal';
+    await runCliRuntimeUpdateAudit(deps);
+    expect(probe.mock.calls.map(([target]) => target.provider)).toEqual(['self', 'internal']);
+  });
+
+  it.each(['builtin-first', 'builtin-last'] as const)(
+    'removes a still-fresh built-in cache when disabled during another runtime check (%s)',
+    async order => {
+      let source: 'internal' | 'none' = 'internal';
+      const builtin = runtimeTarget({ binPath: '/test/builtin/codex' });
+      const custom = runtimeTarget({ binPath: '/test/vendor/codex', runtimeId: 'vendor', provider: 'self' });
+      const store: CliRuntimeUpdateStore = { entries: {} };
+      const result = { current: '1.0.0', latest: null, managed: true, updateCommand: null };
+      const deps = {
+        now: () => 1000, targets: () => [builtin], readStore: () => store, writeStore: vi.fn(),
+        builtinCodexUpdateSource: () => source, probe: async () => result,
+      };
+      await runCliRuntimeUpdateAudit(deps);
+      expect(Object.values(store.entries)).toHaveLength(1);
+      const probe = vi.fn(async (target: CliRuntimeUpdateTarget) => {
+        await Promise.resolve();
+        source = 'none';
+        return result;
+      });
+      const targets = order === 'builtin-first' ? [builtin, custom] : [custom, builtin];
+      await runCliRuntimeUpdateAudit({ ...deps, targets: () => targets, probe });
+      expect(probe.mock.calls.map(([target]) => target.runtimeId)).toEqual(['vendor']);
+      expect(Object.values(store.entries).map(entry => entry.runtimeId)).toEqual(['vendor']);
+    },
+  );
+
+  it('cleans up a built-in entry when opt-out changes while its owner notification is pending', async () => {
+    let source: 'internal' | 'none' = 'internal';
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    let entered!: () => void;
+    const notificationEntered = new Promise<void>(resolve => { entered = resolve; });
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const notify = vi.fn(async () => {
+      entered();
+      await gate;
+    });
+    const audit = runCliRuntimeUpdateAudit({
+      now: () => 1,
+      targets: () => [runtimeTarget({ binPath: '/test/builtin/codex' })],
+      readStore: () => store,
+      writeStore: vi.fn(),
+      builtinCodexUpdateSource: () => source,
+      probe: async () => ({ managed: true, current: '1.0.0', latest: '2.0.0', updateCommand: null }),
+      notify,
+    });
+    await notificationEntered;
+    expect(notify).toHaveBeenCalledOnce();
+    source = 'none';
+    finish();
+    await audit;
+    expect(store.entries).toEqual({});
+  });
+
+  it.each(['success', 'failure'])('drops a pending built-in probe after opt-out (%s)', async outcome => {
+    let source: 'internal' | 'none' = 'internal';
+    const store: CliRuntimeUpdateStore = { entries: {} };
+    const notify = vi.fn();
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const audit = runCliRuntimeUpdateAudit({
+      now: () => 1, targets: () => [runtimeTarget({ binPath: '/test/builtin/codex' })],
+      readStore: () => store, writeStore: vi.fn(), builtinCodexUpdateSource: () => source, notify,
+      probe: async () => {
+        await gate;
+        if (outcome === 'failure') throw new Error('probe failed');
+        return { managed: true, current: '1.0.0', latest: '2.0.0', updateCommand: null };
+      },
+    });
+    source = 'none';
+    finish();
+    await audit;
+    expect(notify).not.toHaveBeenCalled();
+    expect(store.entries).toEqual({});
+  });
+
+  it('honors an external opt-out before a stale durable config snapshot reloads', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-cli-runtime-durable-source-'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(home, '.botmux', 'config.json'));
+    let disposeSnapshot: (() => void) | undefined;
+    try {
+      mkdirSync(dirname(globalConfigPath()), { recursive: true });
+      writeFileSync(globalConfigPath(), JSON.stringify({
+        maintenance: { builtinCodexUpdateSource: 'internal' },
+      }));
+      const controller = createDaemonGlobalConfigSnapshotController({
+        readDocument: readGlobalConfigDocument,
+      });
+      expect(await controller.primeAtStartup(globalConfigPath())).toBe('ready');
+      disposeSnapshot = installGlobalConfigReadSnapshot(controller.snapshotHooks);
+
+      const store: CliRuntimeUpdateStore = { entries: {} };
+      const notify = vi.fn();
+      let markProbeEntered!: () => void;
+      const probeEntered = new Promise<void>(resolve => { markProbeEntered = resolve; });
+      let releaseProbe!: () => void;
+      const gate = new Promise<void>(resolve => { releaseProbe = resolve; });
+      const audit = runCliRuntimeUpdateAudit({
+        now: () => 1,
+        targets: () => [runtimeTarget({ binPath: '/test/builtin/codex' })],
+        readStore: () => store,
+        writeStore: vi.fn(),
+        builtinCodexUpdateSource: readBuiltinCodexUpdateSource,
+        probe: async () => {
+          markProbeEntered();
+          await gate;
+          return { managed: true, current: '1.0.0', latest: '2.0.0', updateCommand: null };
+        },
+        notify,
+      });
+      await probeEntered;
+
+      // The separate Dashboard's committed file is already visible, while this
+      // daemon's watcher has deliberately not applied it to the snapshot yet.
+      writeFileSync(globalConfigPath(), JSON.stringify({
+        maintenance: { builtinCodexUpdateSource: 'none' },
+      }));
+      expect(controller.snapshotHooks.read().maintenance?.builtinCodexUpdateSource).toBe('internal');
+      releaseProbe();
+      await audit;
+
+      expect(await readBuiltinCodexUpdateSource()).toBe('none');
+      expect(controller.snapshotHooks.read().maintenance?.builtinCodexUpdateSource).toBe('internal');
+      expect(notify).not.toHaveBeenCalled();
+      expect(store.entries).toEqual({});
+    } finally {
+      disposeSnapshot?.();
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('deduplicates runtime targets, honors TTL, and notifies once per latest', async () => {
     let now = 1_000_000;
     let store: CliRuntimeUpdateStore = { entries: {} };
@@ -1944,5 +2116,73 @@ describe('runCliRuntimeUpdateAudit with FNM rotating launcher symlinks', () => {
     // Watermark survived and TTL held: no re-probe, no extra notification.
     expect(probe).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
+  });
+});
+
+describe('startCliRuntimeUpdateMonitor', () => {
+  it('times out a hanging source read and lets the next hourly tick retry', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-cli-update-monitor-timeout-'));
+    const originalTimers = {
+      setTimeout: globalThis.setTimeout,
+      setInterval: globalThis.setInterval,
+      clearTimeout: globalThis.clearTimeout,
+      clearInterval: globalThis.clearInterval,
+    };
+    let initialTick: (() => void) | undefined;
+    let hourlyTick: (() => void) | undefined;
+    const readTimeouts: (() => void)[] = [];
+    const timerHandle = { unref() { return this; }, ref() { return this; } };
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      if (ms === CLI_RUNTIME_UPDATE_INITIAL_DELAY_MS) initialTick = fn;
+      else readTimeouts.push(fn);
+      return timerHandle;
+    }) as typeof setTimeout;
+    globalThis.setInterval = ((fn: () => void, _ms?: number) => {
+      hourlyTick = fn;
+      return timerHandle;
+    }) as typeof setInterval;
+    globalThis.clearTimeout = (() => undefined) as typeof clearTimeout;
+    globalThis.clearInterval = (() => undefined) as typeof clearInterval;
+    const drain = async () => {
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    };
+    let targetCalls = 0;
+    let sourceReads = 0;
+    try {
+      startCliRuntimeUpdateMonitor({
+        dataDir,
+        primaryLarkAppId: 'cli_test',
+        ownerOpenId: () => undefined,
+        targets: () => {
+          targetCalls += 1;
+          return [runtimeTarget({ binPath: '/test/builtin/codex' })];
+        },
+        builtinCodexUpdateSource: () => {
+          sourceReads += 1;
+          return readBuiltinCodexUpdateSource(() => new Promise(() => undefined));
+        },
+        sendCard: vi.fn(),
+        log: () => undefined,
+      });
+      expect(typeof initialTick).toBe('function');
+      expect(typeof hourlyTick).toBe('function');
+
+      initialTick!();
+      await drain();
+      expect({ targetCalls, sourceReads }).toEqual({ targetCalls: 1, sourceReads: 1 });
+      expect(readTimeouts).toHaveLength(1);
+      readTimeouts.shift()!(); // bounded read rejects and releases the guard
+      await drain();
+      hourlyTick!();
+      await drain();
+      expect({ targetCalls, sourceReads }).toEqual({ targetCalls: 2, sourceReads: 2 });
+      expect(readTimeouts).toHaveLength(1);
+      readTimeouts.shift()!(); // settle the second bounded read
+      await drain();
+    } finally {
+      stopCliRuntimeUpdateMonitor();
+      Object.assign(globalThis, originalTimers);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

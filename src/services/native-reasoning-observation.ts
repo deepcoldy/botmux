@@ -1,6 +1,6 @@
 import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
 
-export type ObservedReasoningCli = 'codex' | 'traex' | 'grok' | 'antigravity';
+export type ObservedReasoningCli = 'codex' | 'traex' | 'grok' | 'antigravity' | 'atomcode';
 export type NativeReasoningSource = 'native-settings' | 'native-footer' | 'native-summary' | 'acp-config';
 export interface NativeReasoningObservation {
   cliId: ObservedReasoningCli;

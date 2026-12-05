@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
+import type { NativeStatusRelayWitness } from '../../types.js';
 
 import { HcBackend } from './hc-backend.js';
 import { hcTerminalName, probeHcTerminal, type HcTarget } from './hc/cli-ops.js';
@@ -544,6 +545,8 @@ export function selectSessionBackend(opts: {
   tmuxSocketName?: string;
   /** Absolute root selected by a strict worker; persisted for daemon -S control. */
   tmuxSocketRoot?: string;
+  /** Already verified by the worker for this exact managed reattachment. */
+  nativeStatusRelayWitness?: NativeStatusRelayWitness;
   /** Host-persistent journal for fail-closed ZMX composer recovery. */
   zmxRecoveryStateDir?: string;
 }): SelectedSessionBackend {
@@ -835,6 +838,23 @@ export function selectSessionBackend(opts: {
 
   const sessionName = TmuxBackend.sessionName(opts.sessionId);
   const socketName = opts.tmuxSocketName;
+  const witness = opts.nativeStatusRelayWitness;
+  if (witness) {
+    const target = opts.persistentBackendTarget;
+    if (opts.hasExistingSession !== true || target?.backendType !== 'tmux' || target.sessionName !== sessionName
+      || !target.socketRoot || witness.sessionId !== opts.sessionId || witness.route.sessionName !== sessionName) {
+      throw new Error('Refusing unscoped native tmux relay reattachment');
+    }
+    return {
+      backend: new TmuxPipeBackend(sessionName, { ownsSession: true, isReattach: true, socketName, nativeStatusRelayWitness: witness }),
+      isTmuxMode: true,
+      isPipeMode: true,
+      isZellijMode: false,
+      persistentSessionName: sessionName,
+      persistentBackendTarget: target,
+      isReattach: true,
+    };
+  }
   // Default-server targets keep the historical shape (no socketName key).
   const persistentBackendTarget: PersistentBackendTarget = socketName === undefined
     ? { backendType: 'tmux', sessionName, ...(opts.tmuxSocketRoot !== undefined ? { socketRoot: opts.tmuxSocketRoot } : {}) }
