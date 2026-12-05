@@ -26552,10 +26552,10 @@ function currentTurnProcessIdentities(
  *  before the card is registered. */
 const PERMISSION_CARD_GRACE_MS = 3_000;
 
-/** The hook's allow/deny card for a Claude permission dialog, still unanswered. */
-function permissionCardPending(ds: DaemonSession): boolean {
+/** An unanswered hook card suppresses the text fallback only after delivery is confirmed. */
+function hasDeliveredPermissionCard(ds: DaemonSession): boolean {
   return listPendingAsks().some(a => a.larkAppId === ds.larkAppId && a.sessionId === ds.session.sessionId
-    && isHookPermissionAsk(a));
+    && !!a.cardMessageId && isHookPermissionAsk(a));
 }
 
 function setupWorkerHandlers(
@@ -34195,7 +34195,7 @@ function setupWorkerHandlers(
         if (msg.kind === 'claude_permission_prompt') {
           const turn = ds.currentTurnId;
           // New workers wait on fresh captures. Retain the grace for old workers.
-          if (!msg.permissionPromptStable && !permissionCardPending(ds)) {
+          if (!msg.permissionPromptStable && !hasDeliveredPermissionCard(ds)) {
             await new Promise(resolve => setTimeout(resolve, PERMISSION_CARD_GRACE_MS));
           }
           if (!ownsLifecycleMutation()) break;
@@ -34205,7 +34205,7 @@ function setupWorkerHandlers(
               || (msg.dispatchAttempt !== undefined && attempt?.turnId === msg.turnId
                 && attempt.dispatchAttempt > msg.dispatchAttempt)) break;
           }
-          if (permissionCardPending(ds)) {
+          if (hasDeliveredPermissionCard(ds)) {
             logger.info(`[${t}] Claude permission dialog notice skipped: PermissionRequest card pending`);
             break;
           }
