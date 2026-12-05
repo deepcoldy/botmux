@@ -148,6 +148,10 @@ export interface IdleAgeSweepOptions {
   shouldAbort?: () => boolean;
   /** Policy-specific live proof checked after the last yield and immediately before suspension. */
   recheckBeforeSuspend?: (ds: DaemonSession) => boolean;
+  /** Collect newly scheduled primary suspensions. A timeout waits outside the bot gate. */
+  primaryConfirmation?: {
+    timeoutMs?: number;
+  };
 }
 
 export interface IdleAgeSweepFailure {
@@ -515,6 +519,7 @@ export async function suspendSelectedIdleCandidatesAsync(
   selectIds: ReadonlySet<string> | undefined,
   opts: IdleAgeSweepOptions,
   yieldBetweenCandidates: () => Promise<void> = () => new Promise<void>(resolve => setImmediate(resolve)),
+  observePrimary?: (candidate: IdleSuspendCandidate, confirmation: Promise<boolean>) => void,
 ): Promise<IdleAgeSweepResult> {
   const reason = opts.reason ?? 'idle_timeout';
   const maxCandidates = opts.maxCandidates !== undefined && Number.isFinite(opts.maxCandidates)
@@ -560,14 +565,19 @@ export async function suspendSelectedIdleCandidatesAsync(
       return recheck(ds);
     });
     try {
-      if (suspendWorker(ds, reason, ownsAtEffect)) {
+      let observing = false;
+      const onPrimary = (observePrimary || opts.primaryConfirmation) && ((confirmation: Promise<boolean>) => {
+        observing = true;
+        observePrimary?.(candidate, confirmation);
+      });
+      if (suspendWorker(ds, reason, ownsAtEffect, undefined, onPrimary)) {
         suspended.push({
           ...candidate,
           backingReleased: true,
           workerRetirementRequested: true,
         });
       }
-      else failures.push({ candidate, error: 'suspend_refused' });
+      else if (!observing) failures.push({ candidate, error: 'suspend_refused' });
     } catch (error) {
       failures.push({ candidate, error: 'suspend_failed' });
       logger.error(
@@ -592,19 +602,49 @@ export function sweepIdleWorkersByAgeAfterTurnDrain(
 }
 
 /** Mutation-gated variant for CPU / host-pressure policies that act on a
- *  subset of the strict candidates. Returns null when the bot gate stayed busy;
- *  the caller retries on the next sampling tick. */
-export function suspendSelectedIdleCandidatesAfterTurnDrain(
+ *  subset of the strict candidates. Returns null when the bot gate or deferred
+ *  confirmation is unavailable, so the caller can retry on the next sample. */
+export async function suspendSelectedIdleCandidatesAfterTurnDrain(
   larkAppId: string,
   activeSessions: Map<string, DaemonSession>,
   selectIds: ReadonlySet<string> | undefined,
   opts: IdleAgeSweepOptions,
 ): Promise<IdleAgeSweepResult | null> {
-  return tryWithBotTurnMutation(
-    larkAppId,
-    opts.mutationAcquireTimeoutMs ?? IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS,
-    () => suspendSelectedIdleCandidatesAsync(activeSessions, selectIds, opts),
-  ).then(result => result.acquired ? result.value : null);
+  const acquireTimeoutMs = opts.mutationAcquireTimeoutMs ?? IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS;
+  const confirmationTimeoutMs = opts.primaryConfirmation?.timeoutMs;
+  if (confirmationTimeoutMs === undefined) {
+    const result = await tryWithBotTurnMutation(larkAppId, acquireTimeoutMs,
+      () => suspendSelectedIdleCandidatesAsync(activeSessions, selectIds, opts));
+    return result.acquired ? result.value : null;
+  }
+
+  const pending: Array<{ candidate: IdleSuspendCandidate; confirmed?: boolean }> = [];
+  const confirmations: Promise<void>[] = [];
+  const initial = await tryWithBotTurnMutation(larkAppId, acquireTimeoutMs,
+    () => suspendSelectedIdleCandidatesAsync(activeSessions, selectIds, opts, undefined, (candidate, confirmation) => {
+      const entry: typeof pending[number] = { candidate };
+      pending.push(entry);
+      confirmations.push(confirmation.then(confirmed => { entry.confirmed = confirmed; }, () => {}));
+    }));
+  if (!initial.acquired) return null;
+  if (pending.length === 0) return initial.value;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([Promise.all(confirmations),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, confirmationTimeoutMs); timer.unref?.(); })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  const { suspended, failures } = initial.value;
+  for (const { confirmed, candidate } of pending) {
+    if (confirmed === true) suspended.push({ ...candidate, backingReleased: true, workerRetirementRequested: true });
+    else if (confirmed === false) failures.push({ candidate, error: 'suspend_refused' });
+  }
+  // An unconfirmed pass may still have freed memory. Retry on the next sample
+  // instead of treating uncertainty as a zero-result pass and starting cooldown.
+  return suspended.length === 0 && pending.some(entry => entry.confirmed === undefined) ? null : initial.value;
 }
 
 interface UnsettledTurnHold {
