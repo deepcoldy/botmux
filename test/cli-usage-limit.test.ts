@@ -484,6 +484,43 @@ describe('detectCliUsageLimit', () => {
       expect(state.retryAtMs).toBe(now.getTime() + (2 * 24 + 4) * 3_600_000);
       expect(isTransientRateLimit(state)).toBe(false);
     });
+
+    it('closes comma-clause, bare-again and bare-parenthesis context bypasses', () => {
+      const now = new Date('2026-12-05T12:00:00Z');
+      // A comma separates the generic "try again later" clause from the
+      // unrelated "session expires after …" timestamp.
+      const commaExpiry = structuredRateLimitState(
+        'try again later, session expires after 2026-12-10T00:00:00Z', now);
+      expect(commaExpiry.retryLabel).toBe('5-10 min');
+      expect(isTransientRateLimit(commaExpiry)).toBe(true);
+      // "reset later" in the earlier comma clause must not launder
+      // "token valid until …" in the governing clause.
+      const commaToken = structuredRateLimitState(
+        'reset later, token valid until 2026-12-10T00:00:00Z', now);
+      expect(commaToken.retryLabel).toBe('5-10 min');
+      expect(isTransientRateLimit(commaToken)).toBe(true);
+      // Bare "again" in "request rejected again at …" is not a reset phrase.
+      const rejectedAgain = structuredRateLimitState(
+        'request rejected again at 2026-12-10T00:00:00Z; rate limit', now);
+      expect(rejectedAgain.retryLabel).toBe('5-10 min');
+      expect(isTransientRateLimit(rejectedAgain)).toBe(true);
+      // A bare "(in …)" next to token-expiry wording is a validity duration.
+      const parenTokenExpiry = structuredRateLimitState(
+        'rate limit exceeded; token expires (in 2d4h)', now);
+      expect(parenTokenExpiry.retryLabel).toBe('5-10 min');
+      expect(isTransientRateLimit(parenTokenExpiry)).toBe(true);
+      // Positive controls: bare parentheticals in genuine limit clauses count.
+      const quotaParen = structuredRateLimitState(
+        'quota usage limit has been reached (in 2d4h)', now);
+      expect(quotaParen.retryLabel).toBe('2d4h');
+      expect(isTransientRateLimit(quotaParen)).toBe(false);
+      const rateParenLong = structuredRateLimitState('rate limit exceeded (in 5h)', now);
+      expect(rateParenLong.retryLabel).toBe('5h');
+      expect(isTransientRateLimit(rateParenLong)).toBe(false);
+      const tryAgainParen = structuredRateLimitState('try again (in 5h)', now);
+      expect(tryAgainParen.retryLabel).toBe('5h');
+      expect(isTransientRateLimit(tryAgainParen)).toBe(false);
+    });
   });
 
   it('marks a detected limit as retry-ready once the retry time has passed', () => {

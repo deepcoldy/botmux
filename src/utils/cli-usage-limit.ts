@@ -181,21 +181,28 @@ const STATED_RELATIVE_RESET_PATTERNS = [
 
 interface StatedReset { retryAtMs: number; retryLabel: string }
 
-/** Whether the clause immediately governing a dated match states a rate-limit
- *  reset rather than an unrelated timestamp (token validity, expiry, request/log
- *  time). Only the ≤60 chars before the preposition are inspected, cut at the
- *  last sentence/clause boundary, so an earlier "rate limit exceeded;" clause
- *  cannot launder a later "token valid until …" stamp. Failing closed keeps the
- *  transient cooldown: the chain still retries same-CLI and then switches. */
-function datedResetHasResetContext(text: string, matchIndex: number): boolean {
+/** Whether the clause immediately governing a time expression states a
+ *  rate-limit reset rather than an unrelated timestamp/duration (token
+ *  validity, expiry, request/log time). Used for dated matches (whose only
+ *  anchor is the at/until/after preposition) and for bare "(in …)"
+ *  parentheticals (which carry no reset verb of their own). Worded relative
+ *  forms ("resets in …", "try again in …") are self-contextual and do not
+ *  call this. Only the ≤60 chars before the match are inspected, cut at the
+ *  last clause boundary including commas, so an earlier clause such as
+ *  "try again later," cannot launder a later "session expires after …"
+ *  stamp; a bare "again" in "request rejected again at …" does not qualify —
+ *  only full phrases ("try again", "available again") do. Failing closed
+ *  keeps the transient cooldown: the chain still retries same-CLI and then
+ *  switches. */
+function clauseHasResetContext(text: string, matchIndex: number): boolean {
   const windowStart = Math.max(0, matchIndex - 60);
   let clause = text.slice(windowStart, matchIndex);
   const boundary = Math.max(
-    clause.lastIndexOf(';'), clause.lastIndexOf('\n'), clause.lastIndexOf('.'),
-    clause.lastIndexOf('!'), clause.lastIndexOf('?'),
+    clause.lastIndexOf(';'), clause.lastIndexOf(','), clause.lastIndexOf('\n'),
+    clause.lastIndexOf('.'), clause.lastIndexOf('!'), clause.lastIndexOf('?'),
   );
   if (boundary >= 0) clause = clause.slice(boundary + 1);
-  if (/\b(?:resets?|resetting|retry(?:ing)?|try\s+again|available(?:\s+again)?|again|recovers?|recovery|unblocks?|cooldown|cooling\s+down|restored?|returns?|backoff|back-off)\b/i.test(clause)) {
+  if (/\b(?:resets?|resetting|retry(?:ing)?|try\s+again|available(?:\s+again)?|usable\s+again|ready\s+again|recovers?|recovery|unblocks?|cooldown|cooling\s+down|restored?|returns?|backoff|back-off)\b/i.test(clause)) {
     return true;
   }
   return /\b(?:quota|usage|rate|limit)\b[^,;.\n]{0,40}?\b(?:reached|exceeded|exhausted|hit|used\s+up|depleted)\b/i.test(clause);
@@ -241,7 +248,7 @@ function statedResetCandidates(text: string, nowMs: number, anchorMs: number): S
     // Register the endpoint only for a usable reset in reset context: an
     // invalid date or an unrelated validity/request stamp must not suppress
     // an adjacent "(in …)" that states its own well-formed wait.
-    if (!reset || !datedResetHasResetContext(text, match.index)) continue;
+    if (!reset || !clauseHasResetContext(text, match.index)) continue;
     datedEnds.push(match.index + match[0].length);
     candidates.push(reset);
   }
@@ -249,6 +256,10 @@ function statedResetCandidates(text: string, nowMs: number, anchorMs: number): S
     for (const match of text.matchAll(pattern)) {
       if (match[0].startsWith('(')
         && datedEnds.some(end => end <= match.index && text.slice(end, match.index).trim() === '')) continue;
+      // A bare "(in …)" carries no reset verb; its governing clause must
+      // state a reset/exhaustion context, or a token-expiry duration in the
+      // same error body would be read as the rate-limit reset wait.
+      if (match[0].startsWith('(') && !clauseHasResetContext(text, match.index)) continue;
       const label = match[1]!.replace(/\s+/g, '');
       const duration = parseCompoundDuration(label);
       if (duration === null) continue;
