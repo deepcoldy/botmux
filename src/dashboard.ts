@@ -433,6 +433,7 @@ import { mergeSafeInsightOverviews } from './services/insight/report.js';
 import type { SafeInsightOverview } from './services/insight/types.js';
 import { readPlatformBinding } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformBotInfo, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
 import { dashboardScheduleWriteHeaders } from './core/dashboard-schedule-creator.js';
 import { handleWorkflowInitiatorApi, workflowInitiatorPreGateDenial } from './dashboard/workflow-initiator-api.js';
 import { handleWorkflowDraftsApi, handleWorkflowOrchestratorBotsApi, handleWorkflowProjectsApi, workflowOrchestratorBotOptions } from './dashboard/workflow-drafts-api.js';
@@ -458,7 +459,7 @@ import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAE
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
-import { larkHosts, normalizeBrand } from './im/lark/lark-hosts.js';
+import { larkHosts, normalizeBrand } from './im/lark/lark-runtime-hosts.js';
 import { raceDeadline } from './im/lark/client-assertion.js';
 import { buildResourceMonitorDaemonSeeds, createResourceMonitorService, handleResourceMonitorApi, toResourceMonitorSessionSeed } from './dashboard/resource-monitor-service.js';
 import { handleReplicaPoolApi } from './dashboard/replica-pool-api.js';
@@ -1515,6 +1516,7 @@ interface ResolvedDashboardSettings {
   groupOwnerNotice: boolean;
   /** Machine-wide directory for new botmux-created worktrees; '' = next to the repo. */
   worktreeRoot: string;
+  larkOpenApiBaseUrls: { feishu: string; lark: string };
   publicReadOnly: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
@@ -1978,12 +1980,23 @@ async function reloadVcMeetingBotConfigOnDaemons(appIds: string[]): Promise<void
   }));
 }
 
+/** Best-effort live OpenAPI reconciliation for every online Bot daemon. The
+ *  30-second daemon heartbeat remains the fallback for an unreachable peer. */
+async function broadcastOpenApiTransportReload(): Promise<void> {
+  await Promise.all(registry.list().map(async daemon => {
+    await fetchDaemonIpc(daemon.ipcPort, '/api/bot-config/reload', {
+      method: 'POST',
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => undefined);
+  }));
+}
+
 /**
  * Fetch the set of actually granted scopes for a bot app via Feishu Open API.
  * Used after automateOpenPlatformSetup to verify that VC meeting scopes were
  * actually applied (not just "requested").
  */
-async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
+async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'apiOnly' | 'clientAssertion' | 'openApiBaseUrl'>): Promise<{ ok: true; granted: Set<string> } | { ok: false; error: string }> {
   // Core-only (apiOnly) bots have no real Feishu credentials — refuse the raw
   // token/application fetch outright rather than dialing the open platform with
   // a synthetic/empty secret. (Belt-and-suspenders: apiOnly is already excluded
@@ -1992,7 +2005,7 @@ async function fetchGrantedScopesForBot(bot: Pick<BotConfig, 'larkAppId' | 'lark
     return { ok: false, error: 'api_only_bot_has_no_feishu_credentials' };
   }
   const brand = bot.brand === 'lark' ? 'lark' : 'feishu';
-  const openApi = larkHosts(brand).openApi;
+  const openApi = larkHosts(brand, bot.openApiBaseUrl).openApi;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 10_000);
   try {
@@ -2294,6 +2307,10 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   return {
     ...resolveGroupCreationSettings(global),
     worktreeRoot: global.worktreeRoot ?? '',
+    larkOpenApiBaseUrls: {
+      feishu: global.larkOpenApiBaseUrls?.feishu ?? '',
+      lark: global.larkOpenApiBaseUrls?.lark ?? '',
+    },
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
     taskProgressInCard: dashboard.taskProgressInCard === true,
@@ -5012,6 +5029,7 @@ const server = createServer(async (req, res) => {
       // 长连接不会自己断，三个角色作用域在这里一起收口。
       syncPlatformBindingRevocation();
       startPlatformTunnelIfBound();
+      await broadcastOpenApiTransportReload();
       return jsonRes(res, 200, { ok: true });
     }
 
@@ -5904,6 +5922,10 @@ const server = createServer(async (req, res) => {
         const body: Record<string, unknown> = { ok: false, error: result.error };
         if ('feishuLoginQr' in result && result.feishuLoginQr) body.feishuLoginQr = result.feishuLoginQr;
         return jsonRes(res, 400, body);
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          && Object.hasOwn(parsed, 'larkOpenApiBaseUrls')) {
+        await broadcastOpenApiTransportReload();
       }
       // Opt-in TraeX herdr plugin: when this write enabled it (with a spec),
       // install right away instead of waiting for the next daemon restart, and
@@ -9207,6 +9229,7 @@ const server = createServer(async (req, res) => {
         [...FEED_GROUP_SCOPES],
         // 标签属于 owner 个人的收件箱，授权归属写明本人。
         bot.ownerOpenId,
+        bot.openApiBaseUrl,
       );
       return jsonRes(res, 200, { ok: true, larkAppId: bot.larkAppId, authUrl });
     }
@@ -9857,6 +9880,9 @@ void (async () => {
 
 // 中心化平台隧道（已绑定才启动；每台机器一个，跑在 dashboard 进程里）
 let platformTunnel: { stop(): void } | null = null;
+onPlatformClientDefaultsChange(() => {
+  void broadcastOpenApiTransportReload();
+});
 function readBotmuxVersion(): string {
   // 与本地 dashboard「版本与更新」卡同源：源码 checkout 的 package.json 是占位的 0.0.0，
   // resolveCurrentVersion() 会用 git describe 推出真实版本（如 2.91.1），npm 安装则用 package.json。

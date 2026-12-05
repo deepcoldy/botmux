@@ -29,6 +29,39 @@
 | 模型服务临时出错时让 Claude 自动接着做 | 通用设置 → 暂态故障自动续跑 | `providerRecovery` | 关 |
 | 下载新版走代理 | 系统与维护 → 自动维护 → GitHub 下载代理 | `httpProxy` | 不设 |
 | `/login` 授权后不用手动粘贴链接 | 通用设置 → 访问权限 → OAuth 回调基址 | `oauthRedirectBase` | 不设 |
+| 自定义飞书 / Lark OpenAPI 网关 | 通用设置 → OpenAPI 基址 | `larkOpenApiBaseUrls` | 官方公网地址 |
+
+## 自定义 OpenAPI 基址
+
+企业内网网关、私有化部署或自定义反向代理可以按品牌分别配置 OpenAPI 基址。Feishu 与 Lark **严格隔离**：设置其中一个品牌不会改变另一个品牌的 Bot。
+
+- Dashboard：「通用设置 → OpenAPI 基址」分别编辑 Feishu / Lark，留空表示不设置用户全局覆盖。
+- CLI：
+
+```bash
+botmux lark-openapi set feishu https://open-api.example.com
+botmux lark-openapi show
+botmux lark-openapi clear feishu
+```
+
+- 配置文件（保留其它已有字段）：
+
+```json
+{
+  "larkOpenApiBaseUrls": {
+    "feishu": "https://open-api.example.com",
+    "lark": "https://open-api.example.com"
+  }
+}
+```
+
+完整优先级从高到低为：单 Bot `bots.json` 的 `openApiBaseUrl` → 品牌环境变量 `BOTMUX_FEISHU_OPEN_API_BASE_URL` / `BOTMUX_LARK_OPEN_API_BASE_URL` → 用户 `config.json` 的 `larkOpenApiBaseUrls[brand]` → 绑定平台下发的默认值 → 官方默认 `https://open.feishu.cn` / `https://open.larksuite.com`。
+
+基址只接受 origin：通常必须使用 HTTPS；仅 `127.0.0.1`、`localhost`、`[::1]` 允许 HTTP。自动去掉末尾 `/`，拒绝用户信息、路径、query、fragment、空白和控制字符。Dashboard 与 CLI 写入会拒绝非法值；手改文件或环境变量中的非法值只告警一次并回退，不会阻止 daemon 启动。
+
+保存后，在线 daemon 会立即替换 SDK Client / uploadClient 并重建 WSClient 长连接，**无需重启，也不会中断 worker、tmux 或正在运行的会话**。CLI 写入和平台下发会 best-effort 广播；手改配置或通知失败由 daemon 的 30 秒周期核对兜底。`NO_PROXY` / `HTTPS_PROXY` 会按新域名重新计算。
+
+平台默认值独立缓存于 `~/.botmux/data/platform-client-defaults.json`，绝不覆写用户 `config.json`。平台下发空值、收到 `unbound` 或执行 `botmux unbind` 时会清理缓存并热切回用户配置或官方默认。开放平台网页控制台、`accounts.*` 与 `applink.*` 始终使用官方域名，不随 OpenAPI 基址改变。
 
 ## 自动更新与自动重启
 

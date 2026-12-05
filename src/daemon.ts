@@ -191,6 +191,7 @@ import {
   loadBotConfigAtIndex,
   loadBotConfigs,
   loadBotConfigsCached,
+  reloadBotOpenApiBaseUrl,
   isManagedActivationStartingAtIndex,
   registerBot,
   getBot,
@@ -1323,7 +1324,7 @@ import { ListenerCircuitBreaker } from './services/listener-circuit-breaker.js';
 import { pruneBotAttachments } from './core/attachment-prune.js';
 import { learnFromMentions, getIdentity, resolveSender, resolveVerifiedUserIdentity, flushIdentityCacheSync, type ResolvedSender } from './im/lark/identity-cache.js';
 import { normalizeActorEmail } from './cli/current-actor.js';
-import { normalizeBrand, larkHosts } from './im/lark/lark-hosts.js';
+import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
@@ -12163,7 +12164,7 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
     const result = body.action === 'objects.begin' || body.action === 'objects.ack' || body.action === 'objects.abort'
       ? await handleProtectedToolObjects(objectRequest, { caller, isCurrent, chatId: ds.chatId,
         rootMessageId: ds.session.scope === 'thread' ? ds.session.rootMessageId ?? undefined : undefined,
-        origin: new URL(larkHosts(normalizeBrand(getBot(ds.larkAppId).config.brand)).openApi).origin,
+        origin: new URL(larkHosts(normalizeBrand(getBot(ds.larkAppId).config.brand), getBot(ds.larkAppId).config.openApiBaseUrl).openApi).origin,
         store: new ProtectedResultStore(config.session.dataDir),
         deliverLink: async object => deliverProtectedObjectLink({ object, isCurrent,
           context: { appId: caller.appId, sessionId: caller.sessionId, turnId: caller.turnId, ownerUnionId: caller.unionId,
@@ -12181,7 +12182,7 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
               const bot = getBot(ds.larkAppId).config;
               const credential = await resolveBoundLarkUserCredential({ bot, openId: caller.openId, unionId: caller.unionId,
                 sessionId: caller.sessionId, turnId: caller.turnId, delegated: false,
-                botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+                botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl) });
               if (!credential.ok || !isCurrent()) return undefined;
               const { withUserAccessToken } = await import('@larksuiteoapi/node-sdk');
               if (!isCurrent()) return undefined;
@@ -12203,10 +12204,10 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
             const bot = getBot(ds.larkAppId).config;
             const credential = await resolveBoundLarkUserCredential({ bot, openId: caller.openId, unionId: caller.unionId,
               sessionId: caller.sessionId, turnId: caller.turnId, delegated: false,
-              botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+              botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl) });
             if (!credential.ok || !isCurrent()) return false;
             const type = object.kind === 'base' ? 'bitable' : 'docx';
-            const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/drive/v1/permissions/${encodeURIComponent(object.id)}/members/auth?type=${type}&action=view`, {
+            const response = await fetch(`${larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi}/open-apis/drive/v1/permissions/${encodeURIComponent(object.id)}/members/auth?type=${type}&action=view`, {
               headers: { authorization: `Bearer ${credential.credential}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
             });
             if (!response.ok || !isCurrent() || Number(response.headers.get('content-length') ?? '0') > 16 * 1024) return false;
@@ -12228,10 +12229,10 @@ ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
           if (!isCurrent()) return false;
           const credential = await resolveBoundLarkUserCredential({ bot, openId: caller.openId, unionId: caller.unionId,
             sessionId: caller.sessionId, turnId: caller.turnId, delegated: false,
-            botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId) });
+            botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl) });
           if (!credential.ok || !isCurrent()) return false;
           const type = object.kind === 'base' ? 'bitable' : 'docx';
-          const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/drive/v1/permissions/${encodeURIComponent(object.id)}/members/auth?type=${type}&action=edit`, {
+          const response = await fetch(`${larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi}/open-apis/drive/v1/permissions/${encodeURIComponent(object.id)}/members/auth?type=${type}&action=edit`, {
             headers: { authorization: `Bearer ${credential.credential}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
           });
           if (!response.ok || !isCurrent()) return false;
@@ -30178,10 +30179,10 @@ export async function runProtectedHumanInboundRead<T>(data: any, ctx: RoutingCon
     if (!current()) throw new Error('protected_result_stale_read_authority');
     credential ??= await resolveBoundLarkUserCredential({ bot, openId: original.senderOpenId,
       unionId: userUnionId, sessionId, turnId: original.messageId, delegated: false,
-      botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId),
+      botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl),
     });
     if (!credential.ok || !current()) throw new Error('protected_result_user_permission_unavailable');
-    const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/${path}`, {
+    const response = await fetch(`${larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi}/open-apis/${path}`, {
       headers: { authorization: `Bearer ${credential.credential}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok || !current() || Number(response.headers.get('content-length') ?? '0') > 1024 * 1024) {
@@ -39750,10 +39751,27 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     occupancyState = next;
   };
   claimOccupancy();
+  let lastOpenApiReconcileError = '';
+  const reconcileOpenApiTransport = (): void => {
+    try {
+      const latest = loadBotConfigs().find(bot => bot.larkAppId === cfg.larkAppId);
+      if (latest) reloadBotOpenApiBaseUrl(cfg.larkAppId, latest.openApiBaseUrl);
+      lastOpenApiReconcileError = '';
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== lastOpenApiReconcileError) {
+        logger.warn(`[bot:${cfg.larkAppId}] OpenAPI 基址周期核对失败，保留当前传输: ${message}`);
+        lastOpenApiReconcileError = message;
+      }
+    }
+  };
   const descriptorHeartbeat = setInterval(() => {
     desc.lastHeartbeat = Date.now();
     try { writeDaemonDescriptor(desc); } catch { /* best effort */ }
     claimOccupancy();
+    // Covers manual config edits and platform-default updates even when their
+    // event-driven IPC notification was unavailable. No worker/tmux is touched.
+    reconcileOpenApiTransport();
     for (const publisher of adminUnionsPublishers.values()) void publisher.publish();
   }, 30_000);
   if (typeof descriptorHeartbeat.unref === 'function') descriptorHeartbeat.unref();

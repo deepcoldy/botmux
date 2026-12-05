@@ -44,6 +44,8 @@ import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './services/cl
  *   botmux delete all     — close all active sessions
  *   botmux autostart enable|disable|status — manage boot-time autostart (launchd / user systemd / Windows Task Scheduler)
  *   botmux whiteboard status|enable|disable|current|list|read|update|write — local project whiteboard
+ *   botmux lark-openapi show|set|clear — brand-scoped OpenAPI origins with live transport reload
+ *   botmux bind|unbind — manage platform binding and platform-provided client defaults
  */
 import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
   requireScheduleCreatorUnionId, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
@@ -958,7 +960,7 @@ function safeCollectBotmuxRedirectUrls(collect: () => string[]): string[] {
 function printRemainingSteps(appId: string, brand: 'feishu' | 'lark', redirectUrls: string[]): void {
   // 同时覆盖 Web 企业自建应用与 SDK PersonalAgent fallback：后者的 bot / 事件
   // 步骤通常已完成，但重复核对无害；前者在自动化中途失败时必须补齐这些步骤。
-  const home = `${larkHosts(brand).openApi}/app/${appId}`;
+  const home = `${larkHosts(brand).console}/app/${appId}`;
   let scopesJsonPath = '';
   try {
     scopesJsonPath = writeScopesJsonToConfigDir();
@@ -1023,6 +1025,8 @@ async function finishOpenPlatformSetup(
     initialApprovalDisabledRefreshToken?: boolean;
     /** 上一步（1.0.0 创建应用）最初命中的真人审批人名单。 */
     initialApprovalApprovers?: string[];
+    /** 当前配置 Bot 的单 Bot OpenAPI 基址；权限回读/注册完成走同一网关。 */
+    openApiBaseUrl?: string;
   } = {},
 ): Promise<SetupOpenPlatformOutcome> {
   const say = (...args: unknown[]) => { if (!options.quiet) console.log(...args); };
@@ -1207,10 +1211,14 @@ async function finishRegisteredAppSetup(
     scopeManifest?: import('./setup/open-platform-automation.js').ScopeManifest;
     excludeScopes?: import('./setup/approval-scope-resolver.js').ApprovalDeferredScopeBuckets;
     autoAvoidApproval?: boolean;
+    /** 存量自定义网关 Bot 的基址；新建官方平台应用时不传（走官方默认）。 */
+    openApiBaseUrl?: string;
   },
 ) {
   const { completeRegisteredApp, createRegistrationOptions } = await import('./setup/registration-manifest.js');
-  return completeRegisteredApp({ appId, appSecret, brand }, createRegistrationOptions(undefined, options.scopeManifest).addons!, web, {
+  return completeRegisteredApp(
+    { appId, appSecret, brand, ...(options.openApiBaseUrl ? { openApiBaseUrl: options.openApiBaseUrl } : {}) },
+    createRegistrationOptions(undefined, options.scopeManifest).addons!, web, {
     disableQrLogin: options.quiet,
     ...(options.excludeScopes ? { excludeScopes: options.excludeScopes } : {}),
     autoAvoidApproval: options.autoAvoidApproval ?? true,
@@ -1629,7 +1637,7 @@ export async function obtainCredentials(
     if (brandIdx === null && interactive) continue; // Esc → 回「飞书应用来源」
     const brand: Brand = brandIdx === 1 ? 'lark' : 'feishu';
 
-    console.log(`\n${t('setup.credentials.manual_url_hint', { url: larkHosts(brand).openApi })}\n`);
+    console.log(`\n${t('setup.credentials.manual_url_hint', { url: larkHosts(brand).console })}\n`);
     const appId = (await ask(rl, t('setup.credentials.appid_prompt'))).trim();
     const appSecret = (await ask(rl, t('setup.credentials.appsecret_prompt'))).trim();
 
@@ -1900,6 +1908,7 @@ function finishInteractiveOpenPlatformSetup(bot: Record<string | symbol, any>): 
     initialApprovalDeferredScopes: initialCompat?.deferredScopes,
     initialApprovalDisabledRefreshToken: initialCompat?.disabledRefreshToken,
     initialApprovalApprovers: initialCompat?.initialApprovers,
+    openApiBaseUrl: bot.openApiBaseUrl,
   });
 }
 
@@ -2384,6 +2393,7 @@ export async function cmdSetupScripted(
       quiet: cmd.json,
       scopeManifest: extraScopes.manifest,
       autoAvoidApproval: bot.autoAvoidApproval !== false,
+      openApiBaseUrl: bot.openApiBaseUrl,
     });
     if (openPlatform.status === 'ready' || openPlatform.status === 'ready_with_warnings') {
       const onDisk = loadBotsJson().find(b => b?.larkAppId === bot.larkAppId);
@@ -2614,6 +2624,7 @@ export async function cmdSetupScripted(
             sourceBot.larkAppSecret,
             sourceOwnerOpenId,
             botBrand(sourceBot),
+            sourceBot.openApiBaseUrl,
           );
         },
       );
@@ -2829,7 +2840,7 @@ export async function cmdSetupScripted(
 
     // 凭证校验与 TUI 同口径：换不到 tenant_access_token 一律不写盘。
     const { validateCredentials } = await import('./setup/verify-permissions.js');
-    const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot));
+    const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), { openApiBaseUrl: bot.openApiBaseUrl });
     if (!v.ok) {
       const continueCommand = createdAppId
         ? setupAddContinuationCommand(createdAppId, botBrand(bot), undefined, extraScopesFile)
@@ -2852,6 +2863,7 @@ export async function cmdSetupScripted(
       bot.larkAppSecret,
       botBrand(bot),
       bot.allowedUsers ?? [],
+      bot.openApiBaseUrl,
     );
     if (unusableOwners.length > 0) {
       const continueCommand = createdAppId
@@ -2925,6 +2937,7 @@ export async function cmdSetupScripted(
         scopeManifest: extraScopes.manifest,
         excludeScopes: bot.approvalDeferredScopes,
         autoAvoidApproval: bot.autoAvoidApproval !== false,
+        openApiBaseUrl: bot.openApiBaseUrl,
         initialApprovalDeferredScopes: createdApprovalDeferredScopes,
         initialApprovalDisabledRefreshToken: createdApprovalDisabledRefreshToken,
         initialApprovalApprovers: createdApprovalInitialApprovers,
@@ -3092,7 +3105,7 @@ export async function cmdSetupScripted(
     }
     if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret) && edited.apiOnly !== true) {
       const { validateCredentials } = await import('./setup/verify-permissions.js');
-      const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited));
+      const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), { openApiBaseUrl: edited.openApiBaseUrl });
       if (!v.ok) {
         failSetupScripted(cmd.json, `凭证校验失败 (${v.error}): ${v.message}。配置未修改。`);
         return;
@@ -3366,7 +3379,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         if ((appIdChanged || appSecretChanged) && edited.apiOnly !== true) {
           console.log(`\n${t('setup.credentials.validating')}`);
           const { validateCredentials } = await import('./setup/verify-permissions.js');
-          const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited));
+          const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), { openApiBaseUrl: edited.openApiBaseUrl });
           if (!v.ok) {
             rl.close();
             console.log(`\n${t('setup.credentials.invalid', { error: v.error, message: v.message })}`);
@@ -3388,6 +3401,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         if (appIdChanged) {
           await finishOpenPlatformSetup(edited.larkAppId, botBrand(edited), {
             autoAvoidApproval: edited.autoAvoidApproval !== false,
+            openApiBaseUrl: edited.openApiBaseUrl,
           });
         }
         console.log(`${t('setup.common.next_restart')}\n`);
@@ -3689,7 +3703,8 @@ async function preflightConfiguredBotCredentials() {
     const { validateCredentials } = await import('./setup/verify-permissions.js');
     const invalid = await findInvalidFleetCredentials(botsForCheck, {
       blockedBotIds,
-      validate: (appId, secret, brand) => validateCredentials(appId, secret, brand),
+      validate: (appId, secret, brand, openApiBaseUrl) =>
+        validateCredentials(appId, secret, brand, { openApiBaseUrl }),
       brandOf: botBrand,
       warn: line => console.warn(line),
     });
@@ -23611,6 +23626,23 @@ async function notifyDaemonsReloadLocale(): Promise<{ notified: number; failed: 
   return { notified, failed };
 }
 
+async function notifyDaemonsReloadOpenApiTransport(): Promise<{ notified: number; failed: number }> {
+  const daemons = listOnlineDaemons();
+  let notified = 0;
+  let failed = 0;
+  await Promise.all(daemons.map(async daemon => {
+    try {
+      const response = await fetchDaemonIpc(daemon.ipcPort, '/api/bot-config/reload', {
+        method: 'POST',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.ok) notified++;
+      else failed++;
+    } catch { failed++; }
+  }));
+  return { notified, failed };
+}
+
 /** Fan the locale change out to live daemons and tell the user whether it took
  *  effect immediately or will apply on next daemon start. */
 async function reportLocaleApplied(): Promise<void> {
@@ -25418,6 +25450,13 @@ switch (command) {
     break;
   }
   case 'dashboard': await cmdDashboard(process.argv.slice(3)); break;
+  case 'lark-openapi': {
+    const { runLarkOpenApiCommand } = await import('./cli/lark-openapi.js');
+    process.exitCode = await runLarkOpenApiCommand(process.argv.slice(3), {
+      notifyDaemons: notifyDaemonsReloadOpenApiTransport,
+    });
+    break;
+  }
   case 'token': {
     if (isolatedCliProcess() || isSessionScopedCliProcess()) {
       throw new Error('沙箱/会话内禁止管理宿主 API Token');
@@ -25430,6 +25469,11 @@ switch (command) {
     // `botmux bind <code>` — 把本机绑定到中心化平台
     const { cmdBind } = await import('./platform/bind.js');
     await cmdBind(process.argv.slice(3));
+    break;
+  }
+  case 'unbind': {
+    const { cmdUnbind } = await import('./platform/bind.js');
+    await cmdUnbind();
     break;
   }
   case 'device': {
