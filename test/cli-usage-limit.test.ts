@@ -9,6 +9,7 @@ import {
   isTransientRateLimit,
   structuredCodexLimitState,
   isStructuredRateLimitAuthoritative,
+  STATED_RESET_EXHAUSTED_MIN_WAIT_MS,
 } from '../src/utils/cli-usage-limit.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createGeniusAdapter } from '../src/adapters/cli/genius.js';
@@ -329,6 +330,98 @@ describe('detectCliUsageLimit', () => {
       expect(state.limited).toBe(true);
       expect(state.retryReady).toBe(true);
     });
+
+    // A gateway 429 for an exhausted account states a dated reset days away
+    // (#4483). Without a parsed time it fell back to the transient 5-10 min
+    // cooldown and the fallback chain retried the same CLI for ~16 minutes.
+    const gatewayQuotaText = 'quota usage limit has been reached; an account becomes available again at 2026-12-05 17:03 UTC (in 2d4h)';
+
+    it('parses a dated UTC reset timestamp from the record text', () => {
+      const now = new Date(Date.UTC(2026, 11, 3, 12, 51, 0));
+      const state = structuredRateLimitState(gatewayQuotaText, now);
+      expect(state.kind).toBe('rate');
+      expect(state.retryAtMs).toBe(Date.UTC(2026, 11, 5, 17, 3, 0));
+      expect(state.retryLabel).toBe('2026-12-05 17:03 UTC');
+      expect(state.retryReady).toBe(false);
+    });
+
+    it('parses an ISO 8601 reset timestamp with an explicit zone', () => {
+      const now = new Date(Date.UTC(2026, 11, 3, 12, 0, 0));
+      const z = structuredRateLimitState('Rate limit exceeded, resets at 2026-12-05T17:03:00Z', now);
+      expect(z.retryAtMs).toBe(Date.UTC(2026, 11, 5, 17, 3, 0));
+      const offset = structuredRateLimitState('usage limit reached until 2026-12-05T17:03:00+08:00', now);
+      expect(offset.retryAtMs).toBe(Date.UTC(2026, 11, 5, 9, 3, 0));
+    });
+
+    it('parses a relative reset duration when no timestamp is given', () => {
+      const now = new Date(Date.UTC(2026, 11, 3, 12, 0, 0));
+      const paren = structuredRateLimitState('quota usage limit has been reached (in 2d4h)', now);
+      expect(paren.retryAtMs).toBe(now.getTime() + (2 * 24 + 4) * 3_600_000);
+      expect(paren.retryLabel).toBe('2d4h');
+      const resets = structuredRateLimitState('Weekly limit reached · resets in 3h20m', now);
+      expect(resets.retryAtMs).toBe(now.getTime() + (3 * 60 + 20) * 60_000);
+    });
+
+    it('ignores a timestamp that has no zone or is not a reset time', () => {
+      const now = new Date(Date.UTC(2026, 11, 3, 12, 0, 0));
+      expect(structuredRateLimitState('rate limited at 2026-12-05 17:03', now).retryLabel).toBe('5-10 min');
+      expect(structuredRateLimitState('request 2026-12-05T17:03:00Z was rate limited', now).retryLabel).toBe('5-10 min');
+    });
+
+    it('ignores a dated reset that has already passed', () => {
+      // The issue's own wording, read after its date: the trailing "(in 2d4h)"
+      // restates that passed timestamp and must not count as a fresh reset.
+      const state = structuredRateLimitState(gatewayQuotaText, new Date(Date.UTC(2026, 11, 5, 17, 4, 0)));
+      expect(state.retryLabel).toBe('5-10 min');
+    });
+
+    it('applies a negative zone offset', () => {
+      const now = new Date(Date.UTC(2026, 11, 3, 12, 0, 0));
+      const state = structuredRateLimitState('quota reached, available again at 2026-12-05T17:03:00-05:00', now);
+      expect(state.retryAtMs).toBe(Date.UTC(2026, 11, 5, 22, 3, 0));
+    });
+
+    it('rejects an impossible date or zone offset', () => {
+      const now = new Date(Date.UTC(2026, 0, 3, 12, 0, 0));
+      expect(structuredRateLimitState('quota reached until 2026-02-31 17:03 UTC', now).retryLabel).toBe('5-10 min');
+      expect(structuredRateLimitState('quota reached until 2026-02-05T17:03:00+99:99', now).retryLabel).toBe('5-10 min');
+      expect(structuredRateLimitState('quota reached until 2026-02-05 17:03 UTC+8', now).retryLabel).toBe('5-10 min');
+      expect(structuredRateLimitState('quota reached until 2026-02-05 17:03 GMT-05:00', now).retryLabel).toBe('5-10 min');
+      expect(structuredRateLimitState('quota reached until 2026-02-05 17:03 zone 4', now).retryLabel).toBe('5-10 min');
+      expect(structuredRateLimitState('quota reached until 2026-02-05 17:03 Zurich time', now).retryLabel).toBe('5-10 min');
+      expect(structuredRateLimitState('quota reached until 2026-02-05 17:03 UTC:00', now).retryLabel).toBe('5-10 min');
+    });
+
+    it('skips an earlier timestamp that is not the reset', () => {
+      const now = new Date(Date.UTC(2026, 11, 3, 12, 0, 0));
+      // A colon right after the zone still ends the timestamp.
+      const colon = structuredRateLimitState('quota reached until 2026-12-05 17:03 UTC: retry later', now);
+      expect(colon.retryAtMs).toBe(Date.UTC(2026, 11, 5, 17, 3, 0));
+      const twoStamps = structuredRateLimitState(
+        'request rejected at 2026-12-03 10:00 UTC; quota reached, available again at 2026-12-05 17:03 UTC (in 2d4h)', now);
+      expect(twoStamps.retryAtMs).toBe(Date.UTC(2026, 11, 5, 17, 3, 0));
+      // A worded relative reset counts even right after a timestamp.
+      const wordedAfterStamp = structuredRateLimitState('rejected at 2026-12-03 10:00 UTC\nresets in 3h', now);
+      expect(wordedAfterStamp.retryAtMs).toBe(now.getTime() + 3 * 3_600_000);
+      expect(isTransientRateLimit(wordedAfterStamp)).toBe(false);
+      // A relative duration not attached to a timestamp is its own candidate.
+      const stampThenRelative = structuredRateLimitState('failed at 2026-12-03 10:00 UTC, quota reached (in 2d4h)', now);
+      expect(stampThenRelative.retryAtMs).toBe(now.getTime() + (2 * 24 + 4) * 3_600_000);
+    });
+
+    it('takes the earliest upcoming reset, not a later unrelated timestamp', () => {
+      const now = new Date(Date.UTC(2026, 11, 3, 12, 0, 0));
+      const state = structuredRateLimitState('rate limited (in 30s); token valid until 2027-01-01T00:00:00Z', now);
+      expect(isTransientRateLimit(state)).toBe(true);
+    });
+
+    it('reads "try again in" and "available again in" durations', () => {
+      const now = new Date(Date.UTC(2026, 11, 3, 12, 0, 0));
+      const tryAgain = structuredRateLimitState('quota reached, try again in 2d4h', now);
+      expect(tryAgain.retryAtMs).toBe(now.getTime() + (2 * 24 + 4) * 3_600_000);
+      const availableAgain = structuredRateLimitState('quota reached; available again in 2d4h.', now);
+      expect(availableAgain.retryAtMs).toBe(now.getTime() + (2 * 24 + 4) * 3_600_000);
+    });
   });
 
   it('marks a detected limit as retry-ready once the retry time has passed', () => {
@@ -528,5 +621,32 @@ describe('isTransientRateLimit', () => {
   it('treats a stated reset time or a usage quota as exhausted', () => {
     expect(isTransientRateLimit(structuredRateLimitState("You've hit your session limit · resets 10:40pm", now))).toBe(false);
     expect(isTransientRateLimit(structuredCodexLimitState('', 'usage', now))).toBe(false);
+  });
+  it('keeps a short stated reset transient so the chain retries before switching', () => {
+    // AsterGate's per-minute pool limit, verbatim.
+    const perMinute = 'the account pool serving this request is at its requests-per-minute limit; it resets at 18:48 UTC (in 30s)';
+    expect(isTransientRateLimit(structuredRateLimitState(perMinute, now))).toBe(true);
+    expect(isTransientRateLimit(structuredRateLimitState('rate limit reached (in 2m)', now))).toBe(true);
+    expect(isTransientRateLimit(structuredRateLimitState('rate limit reached, resets in 45s', now))).toBe(true);
+    expect(isTransientRateLimit(structuredCodexLimitState(perMinute, 'rate', now))).toBe(true);
+  });
+  it('treats a stated reset longer than the same-CLI retries as exhausted', () => {
+    const later = (ms: number) => `rate limit reached, resets in ${Math.round(ms / 60_000)}m`;
+    expect(isTransientRateLimit(structuredRateLimitState(later(STATED_RESET_EXHAUSTED_MIN_WAIT_MS + 60_000), now))).toBe(false);
+    expect(isTransientRateLimit(structuredRateLimitState(later(STATED_RESET_EXHAUSTED_MIN_WAIT_MS - 60_000), now))).toBe(true);
+    expect(isTransientRateLimit(structuredRateLimitState('rate limit reached, try again in 2m', now))).toBe(true);
+  });
+  it('switches only for a stated reset at least 30 minutes away', () => {
+    expect(isTransientRateLimit(structuredRateLimitState('rate limit reached (in 20m)', now))).toBe(true);
+    expect(isTransientRateLimit(structuredRateLimitState('rate limit reached (in 30m)', now))).toBe(false);
+    expect(isTransientRateLimit(structuredRateLimitState('rate limit reached (in 31m)', now))).toBe(false);
+    // AsterGate's daily pool limit: hours away, so the chain switches at once.
+    const daily = 'the account pool serving this request has used up its daily request allowance; it resets at 00:00 UTC (in 5h13m)';
+    expect(isTransientRateLimit(structuredRateLimitState(daily, now))).toBe(false);
+  });
+  it('treats a gateway quota 429 that resets days later as exhausted (#4483)', () => {
+    const text = 'quota usage limit has been reached; an account becomes available again at 2026-12-05 17:03 UTC (in 2d4h)';
+    expect(isTransientRateLimit(structuredRateLimitState(text, now))).toBe(false);
+    expect(isTransientRateLimit(structuredCodexLimitState(text, 'rate', now))).toBe(false);
   });
 });

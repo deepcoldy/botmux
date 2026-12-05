@@ -147,12 +147,8 @@ function parseMeridiemTime(text: string, now: Date): { retryAtMs: number; retryL
   return null;
 }
 
-function parseRelativeReset(text: string, now: Date): {
-  retryAtMs: number; retryLabel: string; relativeResetKey: string;
-} | null {
-  const match = /\bresets?\s+in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)(?=$|[.,!;)\]\r\n])/i.exec(text);
-  if (!match) return null;
-  const label = match[1]!.replace(/\s+/g, '');
+/** `2d4h` / `3h20m` / `45s` in milliseconds; units must strictly descend. */
+function parseCompoundDuration(label: string): number | null {
   const scales: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
   let duration = 0;
   let previousScale = Infinity;
@@ -162,14 +158,102 @@ function parseRelativeReset(text: string, now: Date): {
     previousScale = scale;
     duration += Number(part[1]) * scale;
   }
+  return Number.isSafeInteger(duration) ? duration : null;
+}
+
+// A dated reset with an explicit zone, as gateways and proxies phrase account
+// quota exhaustion: "available again at 2026-12-05 17:03 UTC",
+// "resets at 2026-12-05T17:03:00Z", "until 2026-12-05T17:03:00+08:00".
+// Anchored to a reset preposition so other timestamps in the body (request
+// times, log stamps) are ignored; zone-less stamps are ambiguous and skipped,
+// and so are a named zone followed by an offset ("UTC+8", which is not UTC) and
+// a zone letter that starts a word ("17:03 zone").
+const DATED_RESET_PATTERN = /\b(?:at|until|after)\s+(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2})(?![A-Za-z\d+-]|:\d)/gi;
+
+// Relative resets in a structured 429: "resets in 3h20m", "try again in 2d4h",
+// "available again in 2d4h", and the "(in 2d4h)" gateways append to a dated one.
+const STATED_RELATIVE_RESET_PATTERNS = [
+  /\b(?:resets?|try\s+again|available\s+again)\s+in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)(?=$|[.,!;)\]\r\n])/gi,
+  /\(\s*in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)\)/gi,
+];
+
+interface StatedReset { retryAtMs: number; retryLabel: string }
+
+function datedResetFromMatch(match: RegExpMatchArray): StatedReset | null {
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(v => (v === undefined ? 0 : Number(v)));
+  if (hour! > 23 || minute! > 59 || second! > 59) return null;
+  const zone = match[7]!.toUpperCase();
+  let offsetMs = 0;
+  if (zone !== 'Z' && zone !== 'UTC' && zone !== 'GMT') {
+    const sign = zone.startsWith('-') ? -1 : 1;
+    const digits = zone.slice(1).replace(':', '');
+    const offsetHours = Number(digits.slice(0, 2));
+    const offsetMinutes = Number(digits.slice(2));
+    if (offsetHours > 14 || offsetMinutes > 59) return null;
+    offsetMs = sign * (offsetHours * 60 + offsetMinutes) * 60_000;
+  }
+  const wallClock = new Date(Date.UTC(year!, month! - 1, day!, hour!, minute!, second!));
+  // Date.UTC rolls 2026-02-31 into March; a stated reset must be a real date.
+  if (wallClock.getUTCFullYear() !== year || wallClock.getUTCMonth() !== month! - 1
+    || wallClock.getUTCDate() !== day) return null;
+  const retryAtMs = wallClock.getTime() - offsetMs;
+  if (!Number.isFinite(retryAtMs)) return null;
+  return { retryAtMs, retryLabel: match[0].replace(/^(?:at|until|after)\s+/i, '').trim() };
+}
+
+/** Every well-formed dated or relative reset in `text`. A parenthesized
+ *  "(in …)" that directly follows a dated one ("at 2026-12-05 17:03 UTC
+ *  (in 2d4h)") restates that timestamp, so it is not a separate candidate:
+ *  once the date has passed, the stale "(in 2d4h)" must not revive it. Worded
+ *  forms ("resets in 3h") are their own statement and always count. */
+function statedResetCandidates(text: string, now: Date): StatedReset[] {
+  const candidates: StatedReset[] = [];
+  const datedEnds: number[] = [];
+  for (const match of text.matchAll(DATED_RESET_PATTERN)) {
+    datedEnds.push(match.index + match[0].length);
+    const reset = datedResetFromMatch(match);
+    if (reset) candidates.push(reset);
+  }
+  for (const pattern of STATED_RELATIVE_RESET_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      if (match[0].startsWith('(')
+        && datedEnds.some(end => end <= match.index && text.slice(end, match.index).trim() === '')) continue;
+      const label = match[1]!.replace(/\s+/g, '');
+      const duration = parseCompoundDuration(label);
+      if (duration === null) continue;
+      const retryAtMs = now.getTime() + duration;
+      if (Number.isFinite(new Date(retryAtMs).getTime())) candidates.push({ retryAtMs, retryLabel: label });
+    }
+  }
+  return candidates;
+}
+
+function parseRelativeReset(text: string, now: Date): {
+  retryAtMs: number; retryLabel: string; relativeResetKey: string;
+} | null {
+  const match = /\bresets?\s+in\s+((?:\d+(?:\.\d+)?[dhms]\s*)+)(?=$|[.,!;)\]\r\n])/i.exec(text);
+  if (!match) return null;
+  const label = match[1]!.replace(/\s+/g, '');
+  const duration = parseCompoundDuration(label);
+  if (duration === null) return null;
   const retryAtMs = now.getTime() + duration;
-  if (!Number.isSafeInteger(duration) || !Number.isFinite(new Date(retryAtMs).getTime())) return null;
+  if (!Number.isFinite(new Date(retryAtMs).getTime())) return null;
   const errorId = /(?:^|\n)[ \t]*Error ID:[ \t]*([a-zA-Z0-9-]+)/.exec(text)?.[1] ?? '';
   return { retryAtMs, retryLabel: label, relativeResetKey: `${duration}:${errorId}` };
 }
 
 /** Stable fixed cooldown pinned to wall-clock buckets for hard 429 fallbacks. */
 const HARD_RATE_LIMIT_FALLBACK_LABEL = '5-10 min';
+
+/** A dated or relative reset in a structured 429 counts as the retry time only
+ *  when it is at least this far away; a shorter one ("resets at 18:48 UTC
+ *  (in 30s)", a per-minute gateway limit) stays transient so the quota fallback
+ *  chain retries the same CLI instead of leaving it. The chain only moves down
+ *  and never returns, and its ~15.5 minutes of same-CLI retries come on top of
+ *  the CLI's own internal 429 retries, so this is about twice the sum of the
+ *  chain's retry delays for headroom. Must stay at or above that sum (asserted
+ *  in the chain's tests). */
+export const STATED_RESET_EXHAUSTED_MIN_WAIT_MS = 30 * 60_000;
 
 /** A rate limit that carried no provider reset time, so botmux applied its own
  * cooldown: usually transient, unlike a quota with a stated reset clock. */
@@ -710,14 +794,26 @@ export function classifyUsageLimitTriggerEdge(input: {
  * The caller has already decided this IS a rate limit via a machine field, so
  * unlike detectCliUsageLimit() there is no pattern gate here — we only need to
  * fix the retry time. Claude's rate-limit records usually carry a human clock
- * in their text ("You've hit your session limit · resets 10:40pm"); when
- * `text` yields a parseable time we honor it (accurate retry_ready flip),
- * otherwise we reuse the same wall-clock-bucketed fallback the screen-text
- * hard-429 path uses so the usageLimitStateKey stays stable across repeated
+ * in their text ("You've hit your session limit · resets 10:40pm"); gateway
+ * quota 429s may instead state a dated or relative reset ("available again at
+ * 2026-12-05 17:03 UTC (in 2d4h)"). When `text` yields a usable time we
+ * honor it (accurate retry_ready flip), otherwise we reuse the same
+ * wall-clock-bucketed fallback the screen-text hard-429 path uses so the usageLimitStateKey stays stable across repeated
  * ticks within a bucket (no persist/timer churn on the daemon side).
  */
 export function structuredRateLimitState(text = '', now = new Date()): CliUsageLimitState {
-  const parsed = parseMeridiemTime(text, now);
+  // A parsed reset marks the limit as not transient, so the quota fallback
+  // chain switches at once instead of retrying the same CLI. A wall clock keeps
+  // that meaning as before. For dated and relative resets, drop the ones that
+  // have passed and take the earliest; it counts only when it is past the
+  // same-CLI retry window, otherwise the transient cooldown applies and the
+  // chain still retries.
+  const nowMs = now.getTime();
+  const earliest = statedResetCandidates(text, now)
+    .filter(reset => reset.retryAtMs > nowMs)
+    .reduce<StatedReset | null>((min, reset) => (!min || reset.retryAtMs < min.retryAtMs ? reset : min), null);
+  const parsed = parseMeridiemTime(text, now)
+    ?? (earliest && earliest.retryAtMs - nowMs >= STATED_RESET_EXHAUSTED_MIN_WAIT_MS ? earliest : null);
   const { retryAtMs, retryLabel } = parsed ?? hardRateLimitFallbackTime(now);
   return {
     limited: true,
