@@ -817,3 +817,35 @@ describe('GroupsPage — bot avatars', () => {
     act(() => renderer.unmount());
   });
 });
+
+// Kimi R2（review 6144145174）第 4 项接线回归：协作面板的刷新/保存跟随重读走
+// strictStaleFailure 选项，使交错中旧代际请求自己的失败也能上抛给 refreshRuntime；
+// 其它面板仍用 reload 的默认代际归一策略（由 dashboard-streaming-card-pin-toggle 套件锁定）。
+describe('ManageDialog — project progress refresh uses strict stale failure', () => {
+  it('passes strictStaleFailure when the collab panel reloads', async () => {
+    const projectChat = chat([member('cli_a'), member('cli_b')], {
+      chatId: 'oc_project', name: 'Project Room', collaborationMode: 'project',
+      projectRuntime: {
+        status: 'active', phase: 'Review', focus: '', progress: 0, remaining: '', cardPinned: false,
+        workstreamCount: 4, completedWorkstreamCount: 0, blockerCount: 2, updatedAt: '2026-12-01T08:00:00Z',
+      },
+    });
+    const onReloadGroups = vi.fn(async () => ({ chats: [projectChat], bots: BOTS }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(ManageDialog, {
+        chat: projectChat, tr, onClose: vi.fn(), onReloadGroups,
+      }));
+    });
+    try {
+      const refresh = renderer.root.findAllByType('button')
+        .find(button => button.children.join('') === '刷新项目进度');
+      expect(refresh).toBeTruthy();
+      await act(async () => { refresh!.props.onClick(); });
+      await flush();
+      expect(onReloadGroups).toHaveBeenCalledWith({ force: true, strictStaleFailure: true });
+    } finally {
+      await act(async () => renderer.unmount());
+    }
+  });
+});
