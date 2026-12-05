@@ -38,6 +38,7 @@ import { InfoTip } from './dashboard-components.js';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
 import {
   updateAndRestartBotmux,
+  hasDashboardVersionData,
   type BotmuxUpdatePhase,
   type BinaryUpdateStatus,
   type UpdateStatusSnapshot,
@@ -107,6 +108,8 @@ type TopbarStatusSummary = {
   attentionNotice: TopbarAttentionNotice | null;
 };
 type BotmuxUpdateStatus = {
+  /** A later status read was unusable. The retained version is display-only. */
+  readFailed?: boolean;
   current: string;
   latest: string | null;
   versionLookupOk: boolean;
@@ -726,7 +729,8 @@ function TopbarVersionControl(props: {
   const [binaryStatus, setBinaryStatus] = useState<BinaryUpdateStatus | null>(null);
   const [observeKind, setObserveKind] = useState<OtherUpdateState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [lastRefreshFailed, setRefreshFailed] = useState(false);
+  const refreshFailed = lastRefreshFailed || status?.readFailed === true;
   const [errorDetail, setErrorDetail] = useState('');
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackLoaded, setRollbackLoaded] = useState(false);
@@ -1982,8 +1986,18 @@ async function checkUpdateBadge(force = false): Promise<boolean> {
   try {
     const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
     if (!r.ok) return false;
-    const j = await r.json();
-    botmuxUpdateStatus = j as BotmuxUpdateStatus;
+    const j = await r.json().catch(() => null);
+    if (!hasDashboardVersionData(j)) {
+      if (botmuxUpdateStatus) {
+        botmuxUpdateStatus = { ...botmuxUpdateStatus, readFailed: true, updateSupported: false, rollbackSupported: false };
+        updateBehind = false;
+        updateBadgeKind = null;
+        latestVersion = null;
+        renderShell();
+      }
+      return false;
+    }
+    botmuxUpdateStatus = { ...j, readFailed: false } as BotmuxUpdateStatus;
     const runtime = Array.isArray(j.cliUpdates)
       ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
       : null;
