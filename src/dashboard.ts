@@ -257,6 +257,7 @@ import {
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
 import { sessionWriteOriginAllowed } from './dashboard/session-write-origin.js';
+import { handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
 import { parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
 import type { WorkspaceMetadata } from './core/workspace-metadata.js';
@@ -476,6 +477,7 @@ import {
 } from './services/durable-peer-endpoint.js';
 import { createPeerTriggerForwardHandler } from './services/durable-peer-forward.js';
 import { createTriggerPeerRouter } from './dashboard/trigger-peer-routing.js';
+import { startDurableAuxiliaryGcRuntime } from './services/durable-auxiliary-gc.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { pluginRuntimeDir, resolvePluginPath } from './core/plugins/paths.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
@@ -1162,6 +1164,13 @@ const peerTriggerForwardHandler = createPeerTriggerForwardHandler({
   },
   onWarn: message => logger.warn(`[peer-forward] ${message}`),
 });
+const auxiliaryGcRuntime = dashboardCoordinationRuntime?.mode === 'primary'
+  ? startDurableAuxiliaryGcRuntime({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: `auxiliary-gc-dashboard:${replicaPoolConfig.replicaId}:${process.pid}`,
+      onWarn: message => logger.warn(`[auxiliary-gc] ${message}`),
+    })
+  : undefined;
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -5586,6 +5595,16 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (await handleSessionPromptInjectionBulkRoute(req, res, url, {
+      allowed: () => legacyAuthed && requestIdentity !== null && (req.method === 'GET' || guardControlRequest({
+        headers: req.headers, authSessionId: requestIdentity.authSessionId, tokens: controlCsrfTokens,
+      }).ok),
+      bots: () => loadBotConfigs().map(bot => bot.larkAppId),
+      readBody: readJsonBody,
+      proxy: proxyToDaemon,
+      respond: jsonRes,
+    })) return;
+
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       if (coordinationModeIsPrimary()) {
         const refreshed = await reconcileAllDaemonSessions(registry.list(), aggregator, 2_500);
@@ -9840,6 +9859,7 @@ async function shutdown(): Promise<void> {
   dashboardShuttingDown = true;
   replicaReadinessProbe.invalidate();
   triggerPeerRouter?.invalidate();
+  await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();

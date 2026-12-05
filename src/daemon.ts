@@ -79,6 +79,9 @@ import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskO
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
+import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, recordSharedReport, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
+import { projectSharedRun } from './services/shared-dispatch-projection.js';
+import { acceptedDispatchBotAppIds } from './core/dispatch.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, realpathSync } from 'node:fs';
 import { installDaemonRejectionGuard } from './utils/daemon-rejection-guard.js';
@@ -757,15 +760,16 @@ import {
 import {
   createDispatchReportBinding,
   resolveVerifiedDispatchReportTarget,
+  readDispatchReportBindingSecret,
   verifyDispatchReportBinding,
   dispatchRootRegistration,
   loadOrCreateDispatchReportBindingSecret,
   DISPATCH_REPORT_REGISTER_MAX_BYTES,
   DISPATCH_REPORT_REGISTER_ROUTE,
   DISPATCH_REPORT_CONTINUE_ROUTE,
-  readDispatchReportBindingSecret,
   resolveDispatchReportContinuation,
 } from './core/dispatch-report-binding.js';
+import { buildDispatchHandoffRequest, resolveDispatchHandoffThreadRoot } from './core/dispatch-handoff.js';
 import { recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
 import { recordDispatchLastReport } from './core/dispatch-task-tree.js';
 import { initialDispatchLifecycle } from './core/dispatch-lifecycle.js';
@@ -4885,10 +4889,12 @@ function silentTurnReactionsFor(ds: DaemonSession): boolean {
   } catch { return false; }
 }
 
-function receivedReactionEmojiFor(ds: DaemonSession): string {
+function receivedReactionEmojiFor(ds: DaemonSession, fallbackEmoji?: string): string {
   try {
-    return getBot(ds.larkAppId).config.receivedReactionEmoji || RECEIVED_REACTION_EMOJI_TYPE;
-  } catch { return RECEIVED_REACTION_EMOJI_TYPE; }
+    // A bot-level choice applies to ordinary and substitute turns alike. The
+    // caller-provided substitute marker is only the fallback when unconfigured.
+    return getBot(ds.larkAppId).config.receivedReactionEmoji || fallbackEmoji || RECEIVED_REACTION_EMOJI_TYPE;
+  } catch { return fallbackEmoji || RECEIVED_REACTION_EMOJI_TYPE; }
 }
 
 function registerOncallTurn(ds: DaemonSession, turnId: string): void {
@@ -4963,7 +4969,7 @@ export async function noteTurnReceived(
     // reactionId. Callers await this before dispatching the message to the worker,
     // so a registered entry is always in place before its own turn can go idle.
     try {
-      reactionId = await addReaction(ds.larkAppId, triggerMessageId, receivedReactionEmoji ?? receivedReactionEmojiFor(ds));
+      reactionId = await addReaction(ds.larkAppId, triggerMessageId, receivedReactionEmojiFor(ds, receivedReactionEmoji));
     } catch (err) {
       logger.debug(`[reaction] received add failed for ${triggerMessageId}: ${err instanceof Error ? err.message : String(err)}`);
       return;
@@ -6950,6 +6956,7 @@ interface DaemonDescriptor {
   dispatchLaunchIpcProtocol?: 'v1';
   /** Existing-topic first-turn launch with target-verified working directory. */
   dispatchLaunchTopicStartProtocol?: 'v1';
+  sharedDispatchProtocol?: 'v1';
   dispatchTopicDefaultsProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to node sessions (§15.4). */
   workflowNodeWorkingDir: 'v1';
@@ -10434,6 +10441,89 @@ async function freezeV3RevisionArtifacts(
 // 不允许 CLI 读取 `.dashboard-secret`。这里验证 source session 当前轮换的
 // capability，并把 dispatch root 与 daemon 自己的 live session 绑定；目标
 // app/session 只从宿主签名的 dispatch binding 派生，再由本 daemon 用 HMAC 转发。
+function sharedDispatchStore() {
+  return { dir: config.session.dataDir, secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir) };
+}
+
+ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
+  let body: any;
+  try { body = await readJsonBody(req, 64 * 1024); } catch { return jsonRes(res, 400, { ok: false, error: 'invalid_request' }); }
+  const ds = authorizeMentionHandoffRequest(req, body);
+  if (!ds || !ds.managedTurnOrigin?.turnId || ds.chatType !== 'group' || ds.session.vcMeetingReceiver
+    || ds.session.principalLane || isSilentMessageListenerSession(ds.session) || !isolatedDispatchOutputSinkAllowed(ds)) {
+    return jsonRes(res, 403, { ok: false, error: 'shared_origin_denied' });
+  }
+  const turn = ds.managedTurnOrigin.turnId;
+  const fence = withIsolatedDispatchSinkFence(ds, sessionTopicWriteOptions(ds, turn), false).beforeWrite;
+  try {
+    await fence();
+    const initial = body.op === 'create' ? createSharedRun(ds.larkAppId, ds.session.sessionId, ds.chatId, sharedSpec.parse(body.spec)) : undefined;
+    if (initial) {
+      if (!isMultiTopicOrchestrationEnabled()) throw new Error('multi_topic_disabled');
+      if (getBot(ds.larkAppId).config.privateCard) throw new Error('shared_publication_unavailable');
+      if (initial.rows.some(r => r.target === ds.larkAppId)) throw new Error('self_dispatch');
+      const policy = evaluateProjectDispatchPolicy({ config: readGroupCollaborationMode(config.session.dataDir, ds.chatId),
+        sourceAppId: ds.larkAppId, sourceChatId: ds.chatId, targetChatId: ds.chatId,
+        targetAppIds: initial.rows.map(r => r.target).filter(t => t.startsWith('cli_')),
+        hasLegacyBots: initial.rows.some(r => r.target.startsWith('ou_')), title: initial.title, existingDispatch: false });
+      if (!policy.ok) return jsonRes(res, 403, policy);
+    }
+    const result = await sharedTransaction(sharedDispatchStore(), initial?.id ?? body.runId, async (run, save) => {
+      await fence();
+      if (body.op === 'report') {
+        if (sessionPromptInjection(ds) === 'none' || getBot(ds.larkAppId).config.privateCard) throw new Error('shared_report_publication_unavailable');
+        const auth = authorizeSessionScopedIpc({ trustedHost: isTrustedHostIpcRequest(req) && body.originTurnId === turn, sessionExists: true, receiverSession: false, allowReceiver: false,
+          sessionId: ds.session.sessionId, liveOrigin: ds.managedTurnOrigin, claimedCapability: body.originCapability,
+          claimedTurnId: body.originTurnId, claimedDispatchAttempt: body.originDispatchAttempt });
+        const receipt = ds.session.dispatchInputReceipts?.[turn];
+        if (!auth.ok || !receipt || receipt.workerGeneration !== ds.workerGeneration ||
+          receipt.dispatchAttempt !== ds.managedTurnOrigin?.dispatchAttempt || !receipt.rootMessageId ||
+          typeof body.content !== 'string' || !body.content.trim() || Buffer.byteLength(body.content) > 8192) throw new Error('invalid_report');
+        const report = recordSharedReport(run, { session: ds.session.sessionId, app: ds.larkAppId, root: receipt.rootMessageId, chat: ds.chatId,
+          turn, launchId: ds.session.dispatchLaunchId }, body.row, sharedKey.parse(body.reportId), sharedStatus.parse(body.status), body.content);
+        save();
+        return { reportId: report.id, status: report.status, publication: report.publish.id ?? (report.publish.unknown ? 'unknown' : 'pending') };
+      }
+      if (run.sourceApp !== ds.larkAppId || run.sourceSession !== ds.session.sessionId || run.chat !== ds.chatId) throw new Error('source_mismatch');
+      if (!run.root.id && initial) {
+        const beforeWrite = async () => { await fence(); assertReplayWindow(run.root); };
+        run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + run.title, 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
+        save();
+      }
+      if (body.op === 'reserve-launch') {
+        if (!run.repo) throw new Error('unexpected_launch');
+        const row = sharedRow(run, body.row);
+        row.launchTurn ??= turn;
+        if (row.launchTurn !== turn && !row.kickoff?.id) throw new Error('launch_origin_changed');
+        row.kickoff ??= { at: Date.now() };
+        save();
+      } else if (body.op === 'observe') {
+        const row = sharedRow(run, body.row);
+        if (run.repo && row.launchTurn) {
+          const op = createDispatchLaunchOperationStore({ dataDir: config.session.dataDir, ownerLarkAppId: run.sourceApp })
+            .get(sharedLaunchId(run.id, row.target));
+          if (op?.state === 'awaiting_proof' && op.rootMessageId === run.root.id && op.sourceTurnId === row.launchTurn && row.kickoff) row.kickoff.id = op.kickoffTurnId;
+        }
+        if (row.kickoff?.id && row.target.startsWith('cli_') && !row.accepted) {
+          row.accepted = acceptedDispatchBotAppIds({ sessions: sessionStore.readSessionsByRoots(new Set([run.root.id!]), { dataDir: config.session.dataDir }), targetAppIds: [row.target],
+            chatId: run.chat, threadRootId: run.root.id!, turnId: row.kickoff.id, notBeforeMs: row.kickoff.at,
+            isWorkerAlive: isWorkflowWorkerAlive }).includes(row.target);
+          row.timedOut = !row.accepted;
+        }
+        if (typeof body.error === 'string') row.error = body.error.slice(0, 200);
+        else if (row.kickoff?.id) delete row.error;
+        save();
+      } else if (!initial && body.op !== 'show') throw new Error('unknown_shared_operation');
+      return { runId: run.id, root: run.root.id, card: isDispatchTaskTreeCardEnabled() ? run.card?.id ?? 'pending' : 'disabled',
+        rows: run.rows.map(row => ({ target: row.target, startedAt: row.kickoff?.at, kickoff: row.kickoff?.id, accepted: row.accepted, timedOut: row.timedOut,
+          status: row.reports.at(-1)?.status, summary: row.reports.at(-1)?.content.slice(0, 200),
+          publications: row.reports.map(r => ({ reportId: r.id, messageId: r.publish.id, unknown: r.publish.unknown, error: r.publish.error, relay: r.relay })), error: row.error })) };
+    }, initial);
+    if (initial) await projectSharedRun(sharedDispatchStore(), initial.id, ds.larkAppId, getBot(ds.larkAppId).config.brand).catch(error => logger.warn(`[shared-dispatch] card: ${error}`));
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (e) { return jsonRes(res, 409, { ok: false, error: e instanceof Error ? e.message : 'shared_dispatch_failed' }); }
+});
+
 ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   let raw: unknown;
   try {
@@ -11211,7 +11301,9 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
         ...(inheritedWorkflow && !scheduleCreateCapabilities(authority).length ? { workflow: inheritedWorkflow } : {}),
       },
     } : undefined;
-    const post = () => replyMessage(ds.larkAppId, rootId, kickoff.content, 'post', true, undefined, undefined,
+    let sharedUuid: string | undefined;
+    let sharedFence: (() => void) | undefined;
+    const ordinaryOptions =
       taskConsent && delivery ? { ...sourceWriteOptions, beforeWrite: async () => {
         await sourceWriteOptions.beforeWrite();
         await assertDispatchTaskApproved(delivery);
@@ -11220,7 +11312,8 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
         await sourceWriteOptions.beforeWrite();
         await assertTaskNotDenied();
         await sourceWriteOptions.beforeWrite();
-      } } : sourceWriteOptions);
+      } } : sourceWriteOptions;
+    const post = () => replyMessage(ds.larkAppId, rootId, kickoff.content, 'post', true, sharedUuid, undefined, { ...ordinaryOptions, beforeWrite: async () => { await ordinaryOptions.beforeWrite(); sharedFence?.(); } });
     const kickoffProtocol = kickoff.protocol;
     const send = kickoffProtocol && protocolSecret
       ? () => deliverWithDispatchTurnProtocol({
@@ -11228,13 +11321,40 @@ ipcRoute('POST', DISPATCH_USER_DELIVERY_ROUTE, async (req, res) => {
           sourceAppId: ds.larkAppId, chatId, rootId, targetAppIds, protocol: kickoffProtocol, send: post,
         })
       : post;
-    const messageId = delivery
+    const publishKickoff = async () => delivery
       ? await (taskConsent
         ? deliverApprovedDispatchTask({ ...delivery, send })
         : assertTaskNotDenied
           ? deliverStickyDispatchWithUser({ ...delivery, send }, assertTaskNotDenied)
           : deliverDispatchWithUser({ ...delivery, send }))
       : await send();
+    const messageId = body.sharedRunId === undefined ? await publishKickoff() : await sharedEffectLock(sharedDispatchStore(), body.sharedRunId, 'kickoff:' + body.sharedRow, async () => {
+      const store = sharedDispatchStore();
+      const intent = await sharedTransaction(store, body.sharedRunId, async (run, save) => {
+        if (run.repo || run.sourceApp !== ds.larkAppId || run.sourceSession !== ds.session.sessionId ||
+          run.root.id !== rootId || run.chat !== chatId || ds.chatId !== chatId ||
+          (body.hasLegacyBots === true ? targetAppIds.length !== 0 : targetAppIds.length !== 1 || body.sharedRow !== targetAppIds[0])) throw new Error('shared_kickoff_mismatch');
+        const row = sharedRow(run, body.sharedRow);
+        if (row.target.startsWith('ou_') !== (body.hasLegacyBots === true)) throw new Error('shared_kickoff_identity_mismatch');
+        const hash = computeInputHash(kickoff.content);
+        if (row.kickoffHash && row.kickoffHash !== hash) throw new Error('kickoff_conflict');
+        row.kickoffHash = hash;
+        if (row.kickoff?.id) return row.kickoff;
+        row.kickoff ??= { at: Date.now() };
+        save();
+        return row.kickoff;
+      });
+      if (intent.id) return intent.id;
+      sharedUuid = effectId(body.sharedRunId, body.sharedRow, 'kickoff');
+      sharedFence = () => assertReplayWindow(intent);
+      sharedFence();
+      const sent = await publishKickoff();
+      await sharedTransaction(store, body.sharedRunId, async (run, save) => {
+        sharedRow(run, body.sharedRow).kickoff = { ...intent, id: sent };
+        save();
+      });
+      return sent;
+    });
     if (scheduleCreateDefaulted || serviceGrant) {
       // With a service grant the signer is the sponsor, not whoever drove the
       // turn; record both so the task can be traced back to its real trigger.
@@ -13747,6 +13867,158 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
     const delivered = admitted.delivered;
     logger.info(`[self-continue] ${ds.session.sessionId} queued ${delivered.turnId} from turn ${activeTurnId}: ${prompt.slice(0, 60)}${admitted.replayed ? ' (replayed)' : ''}`);
     return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, created: delivered.created, turnId: delivered.turnId });
+  } catch (err) {
+    return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// 跨会话派发交回：原话题的回报绑定属于同 app 的另一会话时，调用方不能代派。
+// 本机 IPC 只接受结构化 argv；daemon 用签名绑定复核落点，并从同一 canonical
+// 载荷和权威 origin 重建 prompt/turnId，拒绝任意指令文本和自报的独立幂等键。
+ipcRoute('POST', '/api/sessions/:sessionId/dispatch-handoff', async (req, res, params) => {
+  let body: Record<string, unknown>;
+  try {
+    body = await readJsonBody<Record<string, unknown>>(req, 256 * 1024);
+  } catch (error) {
+    return jsonRes(res, error instanceof JsonBodyTooLargeError ? 413 : 400, {
+      ok: false, error: error instanceof JsonBodyTooLargeError ? 'body_too_large' : 'bad_json',
+    });
+  }
+  const caller = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, caller, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!caller) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  const root = typeof body.rootMessageId === 'string' ? body.rootMessageId.trim() : '';
+  const requestedTurnId = typeof body.turnId === 'string' ? body.turnId.trim() : '';
+  if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(root)) return jsonRes(res, 400, { ok: false, error: 'invalid_root' });
+  if (Object.hasOwn(body, 'prompt')) return jsonRes(res, 400, { ok: false, error: 'invalid_prompt' });
+  if (!/^handoff:[0-9a-f]{12,32}$/.test(requestedTurnId)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_turn_id' });
+  }
+  if (!Array.isArray(body.argv) || body.argv.some(arg => typeof arg !== 'string')) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_argv' });
+  }
+  const argv = body.argv as string[];
+  const secret = readDispatchReportBindingSecret(config.session.dataDir) ?? '';
+  if (!secret) return jsonRes(res, 409, { ok: false, error: 'binding_secret_missing' });
+  let registry: unknown;
+  try {
+    registry = JSON.parse(readFileSync(join(config.session.dataDir, 'orchestrate-dispatch.json'), 'utf-8'));
+  } catch {
+    return jsonRes(res, 409, { ok: false, error: 'binding_registry_unavailable' });
+  }
+  if (!registry || typeof registry !== 'object' || Array.isArray(registry)) {
+    return jsonRes(res, 409, { ok: false, error: 'binding_registry_unavailable' });
+  }
+  const resolved = resolveVerifiedDispatchReportTarget({
+    registry: registry as Record<string, unknown>, dispatchRoot: root, secret,
+  });
+  if (!resolved.ok) return jsonRes(res, 409, { ok: false, error: resolved.error });
+  if (resolved.binding.targetSessionId === params.sessionId) {
+    return jsonRes(res, 409, { ok: false, error: 'binding_owned_by_caller' });
+  }
+  if (caller.larkAppId !== resolved.binding.targetLarkAppId) {
+    return jsonRes(res, 403, { ok: false, error: 'binding_caller_app_mismatch' });
+  }
+  const ds = findActiveBySessionId(resolved.binding.targetSessionId);
+  if (!ds || ds.session.status !== 'active') return jsonRes(res, 409, { ok: false, error: 'binding_session_inactive' });
+  if (ds.larkAppId !== resolved.binding.targetLarkAppId) return jsonRes(res, 403, { ok: false, error: 'binding_other_app' });
+
+  // A capability proves the caller's CURRENT live origin; its visible turn claim
+  // is not authoritative. Trusted-host CLI calls instead carry the already
+  // process-tree-proven ancestor identity frozen into the canonical request.
+  const trustedHost = isTrustedHostIpcRequest(req);
+  const callerOrigin = trustedHost || !caller.managedTurnOrigin ? undefined : {
+    capability: caller.managedTurnOrigin.capability,
+    turnId: caller.managedTurnOrigin.turnId,
+    ...(caller.managedTurnOrigin.dispatchAttempt !== undefined
+      ? { dispatchAttempt: caller.managedTurnOrigin.dispatchAttempt } : {}),
+  };
+  const callerAppId = caller.larkAppId;
+  const targetAppId = ds.larkAppId;
+  const originTurnId = trustedHost
+    ? (typeof body.originTurnId === 'string' ? body.originTurnId : '')
+    : callerOrigin?.turnId ?? '';
+  const originDispatchAttempt = trustedHost ? body.originDispatchAttempt : callerOrigin?.dispatchAttempt;
+  const handoff = buildDispatchHandoffRequest({
+    dispatchRoot: root,
+    argv,
+    origin: {
+      sessionId: params.sessionId,
+      larkAppId: caller.larkAppId,
+      turnId: originTurnId,
+      ...(originDispatchAttempt !== undefined ? { dispatchAttempt: originDispatchAttempt as number } : {}),
+    },
+  });
+  if (!handoff.ok) return jsonRes(res, 400, { ok: false, error: handoff.error });
+  if (handoff.value.turnId !== requestedTurnId) {
+    return jsonRes(res, 409, { ok: false, error: 'handoff_turn_id_mismatch' });
+  }
+
+  const location = resolveDispatchHandoffThreadRoot({
+    dispatchRoot: root,
+    ...(resolved.binding.targetScope ? { bindingScope: resolved.binding.targetScope } : {}),
+    ...(ds.scope ?? ds.session.scope ? { targetScope: ds.scope ?? ds.session.scope } : {}),
+    targetRootMessageId: ds.session.rootMessageId,
+  });
+  if (!location.ok) return jsonRes(res, 409, { ok: false, error: location.error });
+  const chatId = resolved.binding.targetChatId ?? ds.session.chatId;
+  if (!chatId) return jsonRes(res, 409, { ok: false, error: 'binding_chat_missing' });
+  try {
+    const delivered = await withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
+      larkAppId: ds.larkAppId,
+      chatId,
+      turnId: handoff.value.turnId,
+      prompt: handoff.value.prompt,
+      announcement: { texts: [], images: [] },
+      attachments: [],
+      sessionTitle: 'dispatch-handoff',
+      expectedSessionId: ds.session.sessionId,
+      ...(location.threadRootId ? { threadRootId: location.threadRootId } : {}),
+      silent: true,
+      queueAfterActiveTurn: true,
+    }, activeSessions, refreshCliVersion, {
+      prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
+      assertTurnAdmission: session => {
+        if (session !== ds) throw new Error('dispatch_handoff_binding_changed');
+        if (!trustedHost) {
+          const currentCaller = findActiveBySessionId(params.sessionId);
+          const live = currentCaller?.managedTurnOrigin;
+          if (currentCaller !== caller || caller.larkAppId !== callerAppId
+            || live?.capability !== callerOrigin?.capability
+            || live?.turnId !== callerOrigin?.turnId
+            || (live?.dispatchAttempt ?? null) !== (callerOrigin?.dispatchAttempt ?? null)) {
+            throw new Error('dispatch_handoff_caller_changed');
+          }
+        }
+        const currentTarget = findActiveBySessionId(ds.session.sessionId);
+        if (currentTarget !== ds || ds.session.status !== 'active' || ds.larkAppId !== targetAppId) {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+        let current: ReturnType<typeof resolveVerifiedDispatchReportTarget>;
+        try {
+          const currentSecret = readDispatchReportBindingSecret(config.session.dataDir) ?? '';
+          const currentRegistry = JSON.parse(readFileSync(join(config.session.dataDir, 'orchestrate-dispatch.json'), 'utf-8')) as unknown;
+          if (!currentSecret || !currentRegistry || typeof currentRegistry !== 'object' || Array.isArray(currentRegistry)) {
+            throw new Error('binding_unavailable');
+          }
+          current = resolveVerifiedDispatchReportTarget({
+            registry: currentRegistry as Record<string, unknown>, dispatchRoot: root, secret: currentSecret,
+          });
+        } catch {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+        if (!current.ok
+          || current.binding.targetSessionId !== ds.session.sessionId
+          || current.binding.targetLarkAppId !== targetAppId
+          || current.binding.targetScope !== resolved.binding.targetScope
+          || current.binding.targetChatId !== resolved.binding.targetChatId) {
+          throw new Error('dispatch_handoff_binding_changed');
+        }
+      },
+    }));
+    logger.info(`[dispatch-handoff] ${root} -> ${delivered.sessionId} ${handoff.value.turnId}`);
+    return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, turnId: handoff.value.turnId, created: delivered.created });
   } catch (err) {
     return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
   }
@@ -37622,6 +37894,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   }
   registerBot(cfg);
   selfDaemonLarkAppId = cfg.larkAppId;
+  // Recover committed reports and card projections independently of the driving CLI.
+  let projectingSharedRuns = false;
+  setInterval(async () => {
+    if (projectingSharedRuns) return;
+    projectingSharedRuns = true;
+    try {
+      for (const id of listSharedRuns(config.session.dataDir, cfg.larkAppId)) {
+        try { if (!cfg.privateCard) await projectSharedRun(sharedDispatchStore(), id, cfg.larkAppId, cfg.brand); }
+        catch (error) { logger.warn(`[shared-dispatch:${id}] projection: ${error}`); }
+      }
+    } catch (error) { logger.warn(`[shared-dispatch] recovery: ${error}`); } finally { projectingSharedRuns = false; }
+  }, 15_000).unref();
+
   if (durableConfigCoordinator) {
     const scopePaths: Record<DurableConfigScope, string> = {
       bots: getLoadedConfigPath() ?? '',
@@ -37937,6 +38222,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     groupDefaultModels: chatId => getBot(cfg.larkAppId).config.groupDefaultModels?.[chatId],
     occupancy: { bootId: getDaemonBootId(), pid: process.pid },
   });
+  const { resumeSessionPromptInjectionUpdates } = await import('./core/worker-pool.js');
+  resumeSessionPromptInjectionUpdates(cfg.larkAppId);
   chatFirstSeenStore.init(cfg.larkAppId);
   initSessionGroups(cfg.larkAppId);
   subscribeSessionGroupTitles();
@@ -38116,7 +38403,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       dispatchLaunchIpcProtocol: 'v1' as const,
       dispatchLaunchTopicStartProtocol: 'v1' as const,
     } : {}),
-    ...(!cfg.apiOnly ? { dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
+    ...(!cfg.apiOnly ? { sharedDispatchProtocol: 'v1' as const, dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
     workflowNodeWorkingDir: 'v1',
     workflowNodeProjectDir: 'v1',
     workflowMainPlacement: 'v1',
@@ -38537,15 +38824,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onOwnerDiagnostic: (ds, diagnostic) =>
       workerOwnerDiagnostics.report(ds.larkAppId, ds.session.sessionId, diagnostic),
     larkAppId: cfg.larkAppId,
-    // Backend-outage summary: one DM per outage, to the bot's current owner
-    // (same resolution as the host-memory alert; apiOnly bots have no DM).
+    // Owner DMs (backend-outage summary, quota-chain notices) go to the bot's
+    // current owner (same resolution as the host-memory alert; apiOnly bots
+    // have no DM). Resolves false without an owner; each caller logs that.
     notifyOwner: async (appId, content) => {
       const owner = resolveWorkerAdmissionOwner(appId, { getBot, getOwnerOpenId });
-      if (!owner) {
-        logger.warn(`[backend-outage] no owner to send the outage summary to for ${appId}`);
-        return;
-      }
+      if (!owner) return false;
       await sendUserMessage(appId, owner, content, 'text', undefined, { timeoutMs: 10_000 });
+      return true;
     },
     onMemoryAdmissionBlocked: (ds, decision) =>
       memoryAdmissionOwnerAlerts.report(ds.larkAppId, ds.session.sessionId, decision),

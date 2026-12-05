@@ -221,10 +221,11 @@ describe('Riff host boundary', () => {
     expect(stdin.stdin).toBe('heredoc');
   });
 
-  it.each(['--voice', '--text', '--card'])('keeps the body after the boolean send flag %s', async flag => {
+  it.each(['--voice', '--text', '--card', '--no-auto-mention'])('keeps the body after the boolean send flag %s', async flag => {
     const read = vi.fn(async () => { throw new Error('unexpected stdin'); });
     const prepared = await prepareRiffHostRequest(['send', flag, 'answer', '--no-mention'], read);
     expect(prepared.argv).toEqual(['send', flag, 'answer', '--no-mention']);
+    expect(parseRiffHostRequest(prepared).argv).toContain(flag);
     expect(read).not.toHaveBeenCalled();
   });
 
