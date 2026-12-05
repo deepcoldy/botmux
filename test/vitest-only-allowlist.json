@@ -108,7 +108,6 @@
   "test/decision-board-delivery.test.ts",
   "test/deferred-suspend.test.ts",
   "test/delegated-grant.test.ts",
-  "test/desktop/desktop-main-lifecycle.test.ts",
   "test/dismiss-card.test.ts",
   "test/dismiss-command.test.ts",
   "test/dispatch-handoff-ipc.test.ts",

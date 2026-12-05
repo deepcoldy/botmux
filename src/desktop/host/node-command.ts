@@ -1,13 +1,5 @@
 import { delimiter, dirname, join } from 'node:path';
 
-export interface BuildBotmuxCommandInput {
-  electronExecPath: string;
-  cliPath: string;
-  botmuxHome: string;
-  args: string[];
-  baseEnv: NodeJS.ProcessEnv;
-}
-
 export interface BotmuxCommand {
   command: string;
   args: string[];
@@ -37,19 +29,6 @@ export interface BuildBundledBotmuxCommandInput {
   extraEnv?: NodeJS.ProcessEnv;
 }
 
-export function buildBotmuxCommand(input: BuildBotmuxCommandInput): BotmuxCommand {
-  return {
-    command: input.electronExecPath,
-    args: [input.cliPath, ...input.args],
-    env: {
-      ...input.baseEnv,
-      // Reuse Electron's embedded Node runtime to execute the packaged CLI.
-      ELECTRON_RUN_AS_NODE: '1',
-      SESSION_DATA_DIR: join(input.botmuxHome, 'data'),
-    },
-  };
-}
-
 export function buildBundledBotmuxCommand(input: BuildBundledBotmuxCommandInput): BotmuxCommand {
   const env: NodeJS.ProcessEnv = {
     ...input.baseEnv,
@@ -63,7 +42,6 @@ export function buildBundledBotmuxCommand(input: BuildBundledBotmuxCommandInput)
     PATH: buildBundledPath(input.baseEnv.PATH, input.nodePath, input.pathEnv),
     SESSION_DATA_DIR: join(input.botmuxHome, 'data'),
   };
-  delete env.ELECTRON_RUN_AS_NODE;
   // Desktop is a host-level controller, never a managed bot session; strip any
   // inherited session marker so CLI start/restart does not silently switch to
   // managed-session env refresh semantics.
@@ -85,7 +63,6 @@ export function buildExternalBotmuxCommand(input: BuildExternalBotmuxCommandInpu
     PATH: buildExternalPath(input.baseEnv.PATH, input.binPath, input.pathEnv),
     SESSION_DATA_DIR: join(input.botmuxHome, 'data'),
   };
-  delete env.ELECTRON_RUN_AS_NODE;
   delete env.BOTMUX_SESSION_ID;
 
   return input.interpreterPath

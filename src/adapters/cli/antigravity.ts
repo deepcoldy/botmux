@@ -951,6 +951,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   let sessionLog: AntigravitySessionLog | undefined;
   let stateDir: string | undefined;
   let awaitNativeStreamLog = false;
+  let writesSinceLaunch = 0;
   let bracketedPasteSupported = false;
   let knownCliSessionId: string | undefined;
   let submitSeq = 0;
@@ -970,6 +971,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // The submitted conversation had no transcript yet, so everything agy later
   // writes there is post-submit (see transcriptCreatedAfterSubmit in writeInput).
   let submitTranscriptCreatedAfter = false;
+  let lateLogGrace: { log: AntigravitySessionLog; existing: ReadonlySet<string> } | undefined;
   let pendingUnconfirmedSubmit: {
     seq: number;
     writtenAtMs: number;
@@ -981,6 +983,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     pty: Pick<PtyHandle, 'cliPid' | 'cliCwd'>;
     /** This submit's ledger entry, used to attribute post-baseline USER_INPUT. */
     ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
+    /** Cold-launch sole-stream evidence captured for this write (PR #4107). */
+    lateLogBaseline?: typeof lateLogGrace;
   } | undefined;
   // Only a newly launched --conversation process can inherit unfinished work
   // from a dead predecessor. A reattached process can still be doing that work.
@@ -1025,12 +1029,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     transcriptCreatedAfter: boolean,
     provenCliSessionId?: string,
     prePath?: string | null,
+    lateLogBaseline?: typeof lateLogGrace,
   ): string | undefined => {
     const cliSessionId = provenCliSessionId ?? activeSessionId(pty);
     lastConfirmedSubmitAtMs = Date.now();
     preSubmitTranscriptSize = preSize;
     preSubmitTranscriptPath = prePath ?? null;
     submitTranscriptCreatedAfter = transcriptCreatedAfter;
+    lateLogGrace = lateLogBaseline;
     if (cliSessionId) knownCliSessionId = cliSessionId;
     return cliSessionId;
   };
@@ -1066,6 +1072,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
       bracketedPasteSupported = supportsAntigravityBracketedPaste(effectivePasteVersion);
       awaitNativeStreamLog = !reattach && !(resume && resumeSessionId);
+      writesSinceLaunch = 0;
+      lateLogGrace = undefined;
       stateDir = antigravityStateDir;
       submitLedger = new AntigravitySubmitLedger(stateBrainDir());
       const args = disableCliBypass ? [] : ['--dangerously-skip-permissions'];
@@ -1233,15 +1241,23 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const transcriptCreatedAfterSubmit = !initialTranscriptPath
         && !(initialCid && antigravityTranscriptExistenceUnknown(initialCid, brainDir))
         && (!!initialCid || (awaitNativeStreamLog && !!sessionLog?.hasLogFile()));
-      const preexistingConversations = transcriptCreatedAfterSubmit && !initialCid
+      const firstWrite = ++writesSinceLaunch === 1;
+      const coldFirstWrite = firstWrite && awaitNativeStreamLog && !!sessionLog;
+      const preexistingConversations = (transcriptCreatedAfterSubmit || coldFirstWrite) && !initialCid
         ? snapshotAntigravityConversations(brainDir ?? join(homedir(), '.gemini', 'antigravity-cli', 'brain'))
+        : undefined;
+      // On a cold launch the process log can first appear *after* this write.
+      // Keep this observation for busy grace only; input ownership retains
+      // its existing, stricter write-time baseline.
+      const lateLogBaseline = coldFirstWrite && !transcriptCreatedAfterSubmit && sessionLog && preexistingConversations
+        ? { log: sessionLog, existing: new Set(Array.from(preexistingConversations, id => id.toLowerCase())) }
         : undefined;
       const submitBaseline: AntigravitySubmitBaseline = {
         ...(initialCid ? { conversationId: initialCid } : {}),
         transcriptPath: initialTranscriptPath,
         transcriptSize: initialTranscriptPath ? baselineSize : 0,
         transcriptCreatedAfter: transcriptCreatedAfterSubmit,
-        ...(preexistingConversations ? { preexistingConversations } : {}),
+        ...(transcriptCreatedAfterSubmit && preexistingConversations ? { preexistingConversations } : {}),
       };
       const submittedSha = hashAntigravitySubmittedText(content);
       let ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
@@ -1342,7 +1358,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       // recheck, not by a second Enter (same pattern as the grok adapter).
       if (await waitForHistoryAppend(historyPath, baseByte, marker, 3_200)) {
         const cliSessionId = mySeq === submitSeq
-          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, undefined, initialBusyTranscriptPath))
+          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, preSize, transcriptCreatedAfterSubmit, undefined, initialBusyTranscriptPath, lateLogBaseline))
           : activeSessionId(pty);
         if (cliSessionId) knownCliSessionId = cliSessionId;
         // The Enter landed; ownership is a separate, stricter question, checked
@@ -1366,6 +1382,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           transcriptCreatedAfter: transcriptCreatedAfterSubmit,
           pty,
           ledgerEntry,
+          lateLogBaseline,
         };
       }
 
@@ -1389,7 +1406,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           if (pendingUnconfirmedSubmit?.seq === mySeq) pendingUnconfirmedSubmit = undefined;
           if (mySeq === submitSeq && confirmedSubmitSeq !== mySeq) {
             confirmedSubmitSeq = mySeq;
-            recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, proof.cliSessionId, livePrePath);
+            recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, proof.cliSessionId, livePrePath, lateLogBaseline);
           }
           return confirmedResult(proof.cliSessionId, true)!;
         }
@@ -1408,7 +1425,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         // promoted this exact submit (the turn may have already finished) or if
         // a newer submit/respawn superseded it.
         const cliSessionId = mySeq === submitSeq && confirmedSubmitSeq !== mySeq
-          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, undefined, livePrePath))
+          ? (confirmedSubmitSeq = mySeq, recordConfirmedSubmit(pty, livePreSize, transcriptCreatedAfterSubmit, undefined, livePrePath, lateLogBaseline))
           : activeSessionId(pty);
         if (cliSessionId) knownCliSessionId = cliSessionId;
         const proofCid = cliSessionId ?? knownCliSessionId;
@@ -1466,7 +1483,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           pendingUnconfirmedSubmit = undefined;
           if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
             confirmedSubmitSeq = pending.seq;
-            recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath);
+            recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath, pending.lateLogBaseline);
             effectiveCid = cliSessionId ?? knownCliSessionId;
           }
         } else {
@@ -1494,7 +1511,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
             pendingUnconfirmedSubmit = undefined;
             if (pending.seq === submitSeq && confirmedSubmitSeq !== pending.seq) {
               confirmedSubmitSeq = pending.seq;
-              recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath);
+              recordConfirmedSubmit(pending.pty, pending.preSize, pending.transcriptCreatedAfter, undefined, pending.prePath, pending.lateLogBaseline);
               effectiveCid = cliSessionId ?? knownCliSessionId;
             }
           } else if (Date.now() - pending.writtenAtMs >= scaleMs(ANTIGRAVITY_UNCONFIRMED_SUBMIT_GRACE_MS)) {
@@ -1519,6 +1536,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       if (lastConfirmedSubmitAtMs > 0) {
         const elapsed = Date.now() - lastConfirmedSubmitAtMs;
         const graceTranscriptPath = effectiveCid ? resolveAntigravityBusyTranscriptPath(effectiveCid, brainDir) : null;
+        const cid = effectiveCid?.toLowerCase();
+        const newlyStreamed = writesSinceLaunch === 1 && cid && lateLogGrace && lateLogGrace.log === sessionLog
+          && !lateLogGrace.existing.has(cid) && lateLogGrace.log.readSoleStreamId() === cid;
+        if (newlyStreamed) preSubmitTranscriptSize = null;
         // Compare growth against the exact file the baseline was measured on;
         // the compact-preferred resolver can switch files once compact appears.
         const baselinePath = preSubmitTranscriptPath ?? graceTranscriptPath;
@@ -1528,9 +1549,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           // before this first probe — proves agy took the input, so it must
           // not become the "pre-submit" baseline and hold a finished turn busy.
           if (isAntigravityTranscriptBusy(graceTranscriptPath)
-            || (submitTranscriptCreatedAfter && antigravityTranscriptHasUserInput(graceTranscriptPath))) {
+            || ((submitTranscriptCreatedAfter || newlyStreamed) && antigravityTranscriptHasUserInput(graceTranscriptPath))) {
             lastConfirmedSubmitAtMs = 0;
-          } else if (!submitTranscriptCreatedAfter) {
+          } else if (!submitTranscriptCreatedAfter && !newlyStreamed) {
             preSubmitTranscriptSize = currentFileSize(graceTranscriptPath);
             preSubmitTranscriptPath = graceTranscriptPath;
           }
@@ -1551,11 +1572,13 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           if (lastConfirmedSubmitAtMs > 0) {
             if (graceScreenCancelled()) {
               lastConfirmedSubmitAtMs = 0;
+              lateLogGrace = undefined;
               return false;
             }
             return true;
           }
         }
+        lateLogGrace = undefined;
       }
       if (!effectiveCid) return false;
       const observation = antigravityConversationBusyStep(effectiveCid, brainDir);

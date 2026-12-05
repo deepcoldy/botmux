@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { callDashboard, type DashboardResult } from '../../cli/dashboard-endpoint.js';
 import { validateBotConfigEntries } from '../../setup/bots-config-validation.js';
-import type { DesktopPaths, DesktopRuntimeState, RuntimeSource } from '../shared/types.js';
-import { isPathInsideBoundary } from '../shared/path-boundary.js';
+import type { DesktopPaths, DesktopRuntimeState, RuntimeSource } from './types.js';
+import { isPathInsideBoundary } from './path-boundary.js';
 import { buildBundledBotmuxCommand, buildExternalBotmuxCommand, type BotmuxCommand } from './node-command.js';
 import { classifyRuntimeSource, countActiveBotmuxDaemonApps, type FleetAppSummary } from './runtime-source.js';
 import { sanitizeDeviceStatusCommandResult } from './device-status.js';
@@ -618,7 +618,7 @@ export function createRuntimeService(deps: RuntimeServiceDeps) {
     async getDeviceStatus() {
       const runtime = activeRuntime();
       if (!runtime) return { ok: false as const, reason: 'cli_unavailable' as const };
-      // Device credentials stay inside the host CLI. Electron receives only the
+      // Device credentials stay inside the host CLI. The native shell receives only the
       // command's public status JSON, then reconstructs an allow-listed DTO
       // before anything can cross the renderer IPC boundary.
       const result = await run(command(runtime, ['device', 'status', '--json']), {

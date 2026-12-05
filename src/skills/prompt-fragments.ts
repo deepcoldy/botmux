@@ -174,6 +174,16 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
   },
   { key: 'ai.routing.usage_send', block: 'routing_system', stage: 'new', label: '发送用法', kind: 'editable' },
   { key: 'ai.routing.usage_mention_gate', block: 'routing_system', stage: 'new', label: '@ 决策规则', kind: 'editable' },
+  {
+    key: 'ai.routing.human_blocker', block: 'routing_system', stage: 'new', kind: 'editable',
+    label: '硬阻碍举手（--attention 完整指令）',
+    gateLabel: '仅当前会话支持 attention-send 时注入；transcript 下无原生技能通道或 botmux-send 正文不可用时作为完整兜底。同一 key 也作用于 Shell 路径',
+  },
+  {
+    key: 'ai.routing.human_blocker_transcript', block: 'routing_system', stage: 'new', kind: 'editable',
+    label: '硬阻碍举手（transcript 技能指针）',
+    gateLabel: '仅 replyDelivery=transcript、支持 attention-send 且 botmux-send 正文可用时注入；Doubao 不教 send',
+  },
   { key: 'ai.routing.usage_attachments', block: 'routing_system', stage: 'new', label: '附件用法', kind: 'editable' },
   { key: 'ai.routing.usage_helpers', block: 'routing_system', stage: 'new', label: '上下文 / 协作命令', kind: 'editable' },
   { key: 'ai.routing.usage_silence', block: 'routing_system', stage: 'new', label: '沉默规则（BOTMUX_NOTHING_TO_SEND）', kind: 'editable' },
@@ -217,7 +227,12 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
   {
     key: 'ai.shell.send_without_skill_transcript', block: 'routing_shell', stage: 'new', kind: 'editable',
     label: 'Shell：无原生 skill 通道时的最小发送操作说明',
-    gateLabel: '仅 replyDelivery=transcript 且适配器没有 skillsDir/pluginDir（当前为 Hermes）时注入；doubao 不教 send',
+    gateLabel: '仅 replyDelivery=transcript 且适配器没有 skillsDir/pluginDir（当前为 Hermes/NCA）时注入；doubao 不教 send',
+  },
+  {
+    key: 'ai.routing.human_blocker_transcript_finish', block: 'routing_shell', stage: 'new', kind: 'editable',
+    label: 'Shell：transcript 举手后的防双发收尾',
+    gateLabel: '仅 replyDelivery=transcript、支持 attention-send，且使用完整举手指引（无原生技能通道或 botmux-send 正文不可用）时注入；同一 key 也作用于系统提示的技能禁用兜底',
   },
   {
     key: 'ai.shell.no_visible_output_ok', block: 'routing_shell', stage: 'new', kind: 'editable',
@@ -432,6 +447,11 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
     key: 'ai.followup.reminder_no_transport', block: 'followup', stage: 'followup', kind: 'editable',
     label: '续轮提醒（no-transport 程序会话）',
     gateLabel: '仅无传输会话（HTTP 虚拟会话 / apiOnly bot）',
+  },
+  {
+    key: 'ai.followup.attention_unsupported', block: 'followup', stage: 'followup', kind: 'editable',
+    label: '续轮提醒（当前通道禁止 attention）',
+    gateLabel: '仅当前 turn 不支持 attention-send 时注入，覆盖更早的常驻举手指引；no-transport 使用上面的专用 reminder',
   },
   {
     key: 'ai.followup.reminder_native_gateway', block: 'followup', stage: 'followup', kind: 'editable',

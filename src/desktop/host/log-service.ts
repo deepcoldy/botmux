@@ -1,5 +1,5 @@
 import { basename, join } from 'node:path';
-import type { LogTarget, LogTail } from '../shared/types.js';
+import type { LogTarget, LogTail } from './types.js';
 
 export function listLogTargets(logsDir: string, filenames: string[]): LogTarget[] {
   // Only accept known botmux log basenames before joining with logsDir.

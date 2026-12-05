@@ -1,4 +1,4 @@
-import type { DashboardLocateResult } from '../shared/types.js';
+import type { DashboardLocateResult } from './types.js';
 
 const supportedDashboardProtocolVersion = 2;
 const defaultCompatTimeoutMs = 3000;

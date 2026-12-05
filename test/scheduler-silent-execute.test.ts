@@ -91,6 +91,7 @@ vi.mock('../src/core/assistant-spawn.js', async (importOriginal) => {
 vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: (...a: any[]) => sendMessageMock(...a),
   replyMessage: (...a: any[]) => replyMessageMock(...a),
+  updateMessage: vi.fn(async () => {}),
   getChatMode: (...a: any[]) => getChatModeMock(...a),
   getMessageThreadId: (...a: any[]) => getMessageThreadIdMock(...a),
   getChatRoutingFacts: (...a: any[]) => getChatRoutingFactsMock(...a),
