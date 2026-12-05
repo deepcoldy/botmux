@@ -10524,10 +10524,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   const [autoJoin, setAutoJoin] = useState(savedForm.autoJoinNewGroups);
   const [autoJoinSolo, setAutoJoinSolo] = useState(savedForm.autoJoinSoloGroups);
   const [decisionCards, setDecisionCards] = useState(savedForm.decisionCards);
+  const [taskBoardCard, setTaskBoardCard] = useState(savedForm.taskBoardCard === true);
   const [closeHints, setCloseHints] = useState(savedForm.closeHints);
   const [taskHints, setTaskHints] = useState(savedForm.taskHints);
   const [guideMode, setGuideMode] = useState<StewardGuideMode>(savedForm.guideMode);
   const [guideText, setGuideText] = useState(savedForm.guideText);
+  const [varRows, setVarRows] = useState(() => Object.entries(savedForm.vars ?? {}));
+  const savedVarsKey = JSON.stringify(savedForm.vars ?? {});
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [guideStatus, setGuideStatus] = useState<StatusMessage>(null);
@@ -10545,12 +10548,14 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   useEffect(() => { setAutoJoin(savedForm.autoJoinNewGroups); }, [appId, savedForm.autoJoinNewGroups]);
   useEffect(() => { setAutoJoinSolo(savedForm.autoJoinSoloGroups); }, [appId, savedForm.autoJoinSoloGroups]);
   useEffect(() => { setDecisionCards(savedForm.decisionCards); }, [appId, savedForm.decisionCards]);
+  useEffect(() => { setTaskBoardCard(savedForm.taskBoardCard === true); }, [appId, savedForm.taskBoardCard]);
   useEffect(() => { setCloseHints(savedForm.closeHints); }, [appId, savedForm.closeHints]);
   useEffect(() => { setTaskHints(savedForm.taskHints); }, [appId, savedForm.taskHints]);
   useEffect(() => {
     setGuideMode(savedForm.guideMode);
     setGuideText(savedForm.guideText);
   }, [appId, savedForm.guideMode, savedForm.guideText]);
+  useEffect(() => { setVarRows(Object.entries(JSON.parse(savedVarsKey) as Record<string, string>)); }, [appId, savedVarsKey]);
   useEffect(() => { setStatus(null); setGuideStatus(null); }, [appId]);
 
   useEffect(() => {
@@ -10622,6 +10627,12 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     void save({ ...savedForm, decisionCards: on }, setStatus, () => setDecisionCards(previous));
   }
 
+  function toggleTaskBoardCard(on: boolean): void {
+    const previous = taskBoardCard;
+    setTaskBoardCard(on);
+    void save({ ...savedForm, taskBoardCard: on }, setStatus, () => setTaskBoardCard(previous));
+  }
+
   function toggleCloseHints(on: boolean): void {
     const previous = closeHints;
     setCloseHints(on);
@@ -10641,7 +10652,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   }
 
   function saveGuide(): void {
-    const form: StewardForm = { ...savedForm, guideMode, guideText };
+    if (new Set(varRows.map(([key]) => key)).size !== varRows.length) {
+      setGuideStatus({ text: `✗ ${tr('botDefaults.stewardVarsDuplicate')}` });
+      return;
+    }
+    const form: StewardForm = { ...savedForm, guideMode, guideText, vars: Object.fromEntries(varRows) };
     if (stewardGuideProblem(form) === 'replace_empty') {
       setGuideStatus({ text: `✗ ${tr('botDefaults.stewardGuideReplaceEmpty')}` });
       return;
@@ -10649,7 +10664,8 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     void save(form, setGuideStatus);
   }
 
-  const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim();
+  const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim()
+    || JSON.stringify(varRows) !== JSON.stringify(Object.entries(savedForm.vars ?? {}));
   const chatOptions = chats
     ? [...chats, ...(chatId && !chats.some(chat => chat.chatId === chatId) ? [{ chatId }] : [])]
     : (chatId ? [{ chatId }] : []);
@@ -10679,6 +10695,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
                 label={tr('botDefaults.stewardChat')}
                 groups={chatOptions}
                 value={chatId}
+                selectedContent={chatId && chats !== null && !selectedChat ? tr('botDefaults.stewardChatCurrent', { chatId }) : undefined}
                 disabled={busy || chats === null}
                 placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.stewardChatPlaceholder')}
                 searchPlaceholder={tr('botDefaults.stewardChatSearch')}
@@ -10696,6 +10713,14 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
             title={tr('botDefaults.stewardDecisionCards')}
             help={tr('botDefaults.stewardDecisionCardsHelp')}
             onChange={toggleDecisionCards}
+          />
+          <ToggleRow
+            checked={taskBoardCard}
+            disabled={busy}
+            dataAction="toggle-steward-task-board-card"
+            title={tr('botDefaults.stewardTaskBoardCard')}
+            help={tr('botDefaults.stewardTaskBoardCardHelp')}
+            onChange={toggleTaskBoardCard}
           />
           <ToggleRow
             checked={autoJoin}
@@ -10763,16 +10788,35 @@ export function StewardSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
                 placeholder={tr('botDefaults.stewardGuidePlaceholder')}
                 onChange={event => setGuideText(event.currentTarget.value)}
               />
+              <div className="bd-steward-vars" data-steward-vars>
+                <FieldTitle>{tr('botDefaults.stewardVars')}</FieldTitle>
+                {varRows.map(([key, value], index) => (
+                  <div className="bd-steward-var-row" key={index}>
+                    <input aria-label={tr('botDefaults.stewardVarKey')} value={key} disabled={busy}
+                      placeholder={tr('botDefaults.stewardVarKey')}
+                      onChange={event => { const next = event.currentTarget.value; setVarRows(rows => rows.map((row, i) => i === index ? [next, row[1]] : row)); }} />
+                    <textarea aria-label={tr('botDefaults.stewardVarValue')} value={value} rows={1} disabled={busy}
+                      placeholder={tr('botDefaults.stewardVarValue')}
+                      onChange={event => { const next = event.currentTarget.value; setVarRows(rows => rows.map((row, i) => i === index ? [row[0], next] : row)); }} />
+                    <button type="button" disabled={busy} onClick={() => setVarRows(rows => rows.filter((_, i) => i !== index))}>{tr('botDefaults.stewardVarRemove')}</button>
+                  </div>
+                ))}
+                <button type="button" disabled={busy} onClick={() => setVarRows(rows => [...rows, ['', '']])}>{tr('botDefaults.stewardVarAdd')}</button>
+              </div>
               <div className="actions bd-steward-guide-actions">
                 <button type="button" className="primary" disabled={busy || !guideDirty} onClick={saveGuide}>{tr('botDefaults.stewardGuideSave')}</button>
                 <StatusSpan status={guideStatus} attr={{ 'data-steward-guide-status': '' }} />
               </div>
-              {guide && guide !== 'offline' && savedForm.guideText ? (
-                <details className="bd-steward-preset">
-                  <summary>{tr('botDefaults.stewardEffective')}</summary>
-                  <pre className="bd-steward-guide-text">{guide.effective}</pre>
-                </details>
-              ) : null}
+              <FieldTitle>{tr('botDefaults.stewardEffective')}</FieldTitle>
+              <p className="bd-section-note">{tr('botDefaults.stewardEffectiveHelp')}</p>
+              <textarea
+                className="bd-steward-guide-input"
+                aria-label={tr('botDefaults.stewardEffective')}
+                value={guide && guide !== 'offline' ? guide.effective : ''}
+                rows={10}
+                readOnly
+                placeholder={tr(guide === 'offline' ? 'botDefaults.stewardEffectiveOffline' : 'botDefaults.stewardPresetLoading')}
+              />
             </div>
           </div>
           <a className="bd-steward-open" href={boardSummaryHash({ appId })}>{tr('botDefaults.stewardOpenBoard')} →</a>

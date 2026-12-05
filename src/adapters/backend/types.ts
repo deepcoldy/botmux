@@ -301,6 +301,13 @@ export interface SpawnOpts {
   strictEnv?: boolean;
   /** Worker verified the surviving generation's policy stamp. */
   strictEnvReattach?: boolean;
+  /**
+   * Credential-source launches prepare credentials for exactly this outcome.
+   * A backend whose final probe disagrees must throw before creating a process,
+   * allowing the next launch to redo cold/warm preparation, never downgrade a
+   * predicted reattach into an unprovisioned fresh CLI (or attach after purge).
+   */
+  expectedReattach?: boolean;
   /** Why a Remote Runner state is being resumed. Explicit reactivation may
    * require the provider to replace a resource that was previously cancelled. */
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';

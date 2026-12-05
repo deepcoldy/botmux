@@ -50,6 +50,7 @@ import {
   maskAntigravityEmail,
   rotateAntigravityAccountOnQuotaLimit,
 } from '../../src/services/antigravity-accounts.js';
+import { isAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 
 /** Untracked handler fixtures still have the daemon's empty delivery registry.
  * Resolve settlement through production functions so fixtures exercise its
@@ -105,6 +106,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'inspectAntigravityAccounts') return inspectAntigravityAccounts;
   if (key === 'maskAntigravityEmail') return maskAntigravityEmail;
   if (key === 'rotateAntigravityAccountOnQuotaLimit') return rotateAntigravityAccountOnQuotaLimit;
+  // PR #4203 的 absorbed_reply 分支用该谓词区分 Antigravity 后台进度；
+  // 源切片闭包会抹掉模块导入，Proxy 回退 globalThis 会得到 undefined，
+  // 这里接真实绑定（非 antigravity 夹具自然返回 false，走原历史回复路径）。
+  if (key === 'isAntigravityBackgroundReply') return isAntigravityBackgroundReply;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
@@ -136,6 +141,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // source-sliced closures erase module imports, so resolve the real binding.
   if (key === 'acceptQueuedRecoveryReplyCardHandoff') return acceptQueuedRecoveryReplyCardHandoff;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
+  if (key === 'primarySuspendPendingByBot') return scope.primarySuspendPendingByBot ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   if (key === 'collectSessionTurnGarbage') return () => {};
   // The sliced legacy message handler fans presentation-only waiting updates

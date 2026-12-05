@@ -413,6 +413,8 @@ export interface CodexBridgeEvent {
    *  Never a turn boundary and never part of the thinking timeline; it lets
    *  the worker see what the model said right after a same-turn steer. */
   assistantMessage?: string;
+  /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
+  antigravityBackgroundProgress?: true;
   /** For kind 'cot' (Codex): the model called a tool here, but the call's
    *  thinking-timeline entry is deferred (a wrapped shell call surfaces when
    *  its command completes, or at the turn's end). Marks the moment only. */
