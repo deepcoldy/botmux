@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -70,7 +71,7 @@ describe('Qoder CLI adapter', () => {
     expect(adapter.injectsSessionContext).toBe(true);
   });
 
-  it('probes real qodercli --version and canonicalizes symlinked binary for sandboxExtraExecPaths', () => {
+  it('keeps the named symlink entry as the spawn/version target and sandbox exec path', () => {
     const dir = makeTempDir();
     const realBinDir = join(dir, 'qoder-home', 'bin', 'qodercli');
     const linkDir = join(dir, 'local-bin');
@@ -82,9 +83,12 @@ describe('Qoder CLI adapter', () => {
     symlinkSync(realBin, linkBin);
 
     const adapter = createQodercliAdapter(linkBin);
-    const canonicalBin = realpathSync(realBin);
-    expect(adapter.versionCommand?.()).toEqual({ bin: canonicalBin, args: ['--version'] });
-    expect(adapter.sandboxExtraExecPaths?.()).toEqual([canonicalBin]);
+    // The lexical entry (symlink name / argv[0]) is retained instead of being
+    // collapsed to the canonical target, so name-sensitive launchers work.
+    expect(adapter.versionCommand?.()).toEqual({ bin: linkBin, args: ['--version'] });
+    expect(adapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
+    expect(execFileSync(adapter.versionCommand!().bin, ['--version'], { encoding: 'utf8' }).trim())
+      .toBe('1.1.103');
   });
 
   it('builds runner args with QODER_CONFIG_DIR, model, effort, permission mode, system prompt, plugin dir, and turn budget', () => {
@@ -109,7 +113,7 @@ describe('Qoder CLI adapter', () => {
       env: { QODER_CONFIG_DIR: cfgDir },
     });
 
-    expect(args[args.indexOf('--qoder-bin') + 1]).toBe(realpathSync('/bin/true'));
+    expect(args[args.indexOf('--qoder-bin') + 1]).toBe('/bin/true');
     expect(args[args.indexOf('--config-dir') + 1]).toBe(realpathSync(cfgDir));
     expect(args[args.indexOf('--cwd') + 1]).toBe(dir);
     expect(args[args.indexOf('--native-session-id') + 1]).toBe('550e8400-e29b-41d4-a716-446655440000');

@@ -2,7 +2,7 @@ import { mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
@@ -65,7 +65,11 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride?.trim() || 'qodercli';
   let cachedBin: string | undefined;
   let dataDir = canonicalizePath(qoderConfigDir());
-  const nativeBin = () => (cachedBin ??= resolveCommandReal(rawBin));
+  // Spawn/probe target must keep the lexical entry (symlink chain and argv[0]):
+  // name-sensitive launchers (Volta shims, multi-hop bin/qodercli -> hop ->
+  // dispatcher) key off the entry basename. resolveCommandReal would collapse
+  // it to the canonical dispatcher and make those launchers exit 126.
+  const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
 
   return {
     id: 'qodercli',
@@ -78,11 +82,13 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
     },
     allowExtraArgs: false,
     sandboxExtraExecPaths() {
-      // worker.ts calls dirname(canonical(p)) on each returned executable path,
-      // exposing e.g. ~/.qoder/bin/qodercli read-only inside the bwrap sandbox.
-      // When qodercli is missing on the host, resolveCommandReal falls back to
-      // the bare command name ('qodercli') — omit it so dirname(canonical())
-      // does not inadvertently expose process.cwd().
+      // Return the absolute lexical entry so the worker can grant canonical
+      // identity and rebuild the executable-link topology (executableLinks)
+      // inside the sandbox; granting only the realpath target would drop the
+      // named entry that name-sensitive dispatchers require. A bare command
+      // name that could not be resolved to an absolute path is omitted — the
+      // old behavior here would feed dirname(canonical('qodercli')) and risk
+      // exposing process.cwd() as a sandbox exec path.
       const bin = nativeBin();
       return isAbsolute(bin) ? [bin] : [];
     },

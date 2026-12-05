@@ -9,6 +9,7 @@ import { createMinimaxAdapter } from '../src/adapters/cli/minimax.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createDshAdapter } from '../src/adapters/cli/dsh.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
+import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
 import { prepareLarkToolEnv, larkToolBindingPath } from '../src/core/lark-tool-binding.js';
 import { executableLinks } from '../src/utils/executable-links.js';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
@@ -35,6 +36,7 @@ describe('named executable entries', () => {
     ['mircli', createMirAdapter, '--mircli-bin'],
     ['dsh', createDshAdapter, '--dsh-bin'],
     ['agy', createAntigravityAcpAdapter, '--agy-bin'],
+    ['qodercli', createQodercliAdapter, '--qoder-bin'],
   ] as const)('%s second-stage launch retains name, arguments, cwd and adjacent config', (name, factory, flag) => {
     const f = launcher(name, 'cat "${0%/*}/config"\nprintf "|%s|%s" "$1" "$PWD"');
     writeFileSync(join(f.bin, 'config'), 'entry-config');
