@@ -2062,7 +2062,7 @@ describe('buildStreamingCard', () => {
       expect(allButtons(card).some((a: any) => a.value?.action === 'stop_turn')).toBe(true);
     });
 
-    it('treats output as one control group and omits empty action containers', () => {
+    it('treats output as one control group and leaves only restart when configurable controls are hidden', () => {
       const screenshot = parse(buildStreamingCard(
         SID, ROOT, URL, TITLE, '', 'working', 'claude-code', 'screenshot',
         undefined, undefined, false, false, 'zh', undefined, undefined, false,
@@ -2081,17 +2081,17 @@ describe('buildStreamingCard', () => {
         undefined, undefined, undefined, false, undefined,
         ['output', 'terminal', 'writeLink', 'compact', 'stop', 'close'],
       ));
-      // No primary action rows and no more-actions panel when every control is hidden.
-      expect(allHidden.elements.some((e: any) => e.tag === 'action')).toBe(false);
+      // Per spec, restart is not controlled by hiddenStreamingCardButtons.
+      expect(allActions(allHidden).map((a: any) => a.value?.action ?? 'url')).toEqual(['restart']);
       expect(morePanel(allHidden)).toBeUndefined();
     });
 
     it('splits idle controls into a primary row and a more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      // Primary row: terminal URL, compact, close (idle has no turn to stop).
+      // Primary row: terminal URL, compact, restart, close (idle has no turn to stop).
       // allActions only walks action containers, so panel buttons are excluded.
       expect(allActions(card).map((a: any) => a.value?.action ?? 'url'))
-        .toEqual(['url', 'compact_session', 'close']);
+        .toEqual(['url', 'compact_session', 'restart', 'close']);
       // Low-frequency controls move into the titled collapsible panel.
       expect(panelButtons(card).map((b: any) => b.value.action))
         .toEqual(['toggle_display', 'get_write_link']);
