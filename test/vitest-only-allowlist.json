@@ -255,6 +255,7 @@
   "test/recall-frozen-cards.test.ts",
   "test/registration-manifest-combo-base-url.test.ts",
   "test/relay-attachment-short-write.test.ts",
+  "test/relay-created-group-routing.test.ts",
   "test/remote-runner-explicit-close.test.ts",
   "test/remote-runner-usage-card.test.ts",
   "test/reply-render-snapshot-console.test.ts",
