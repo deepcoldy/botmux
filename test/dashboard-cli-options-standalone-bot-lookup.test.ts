@@ -26,6 +26,15 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
     mkdirSync(binDir, { recursive: true });
     writeFileSync(customClaudeBin, '#!/bin/sh\nexit 0\n');
     chmodSync(customClaudeBin, 0o755);
+    // A fake `claude` on PATH for the no-bot host probe: the route resolves the
+    // default claude executable when building the adapter, and CI bun runners do
+    // not have Claude Code installed. The loopback global gateway endpoint is
+    // authoritative for models, so this shim only needs to exist and exit 0.
+    const fakeClaudeDir = join(home, 'fake-claude-bin');
+    const fakeClaude = join(fakeClaudeDir, 'claude');
+    mkdirSync(fakeClaudeDir, { recursive: true });
+    writeFileSync(fakeClaude, '#!/bin/sh\nexit 0\n');
+    chmodSync(fakeClaude, 0o755);
     writeFileSync(join(claudeCacheDir, 'published-host.json'), JSON.stringify({
       schema_version: 1,
       version: 1,
@@ -53,6 +62,9 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
     }
     childEnv.NO_PROXY = '127.0.0.1,localhost,::1';
     childEnv.no_proxy = '127.0.0.1,localhost,::1';
+    // Prepend the dir holding the fake `claude` so executable resolution never
+    // depends on a host-installed Claude Code (CI bun runners lack it).
+    childEnv.PATH = fakeClaudeDir + ':' + (process.env.PATH ?? '');
     childEnv.HOME = home;
     childEnv.SESSION_DATA_DIR = join(dir, 'data');
     childEnv.BOTMUX_BOTS_CONFIG = join(dir, 'bots.json');
@@ -84,31 +96,6 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
         });
         await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
         const gwPort = gateway.address().port;
-
-        // M5 diagnostic: exercise Bun's global fetch to the loopback fake
-        // gateway with the same request shape as detectModelsViaEndpoint, so a
-        // CI-only bun runner networking/proxy issue is visible in RESULT_JSON.
-        let directProbe;
-        try {
-          const pr = await fetch('http://127.0.0.1:' + gwPort + '/bot/v1/models', {
-            method: 'GET',
-            redirect: 'error',
-            headers: {
-              authorization: 'Bearer fake-bot-token',
-              'x-api-key': 'fake-bot-token',
-              'anthropic-version': '2023-06-01',
-              accept: 'application/json',
-            },
-            signal: AbortSignal.timeout(5000),
-          });
-          directProbe = { ok: pr.ok, status: pr.status, body: await pr.json().catch(() => null) };
-        } catch (e) {
-          directProbe = {
-            ok: false,
-            error: String((e && e.message) ? e.message : e),
-            cause: String((e && e.cause && (e.cause.message || e.cause.code || e.cause)) || ''),
-          };
-        }
         const dir = join(homedir(), '.botmux');
 
         writeFileSync(join(dir, 'config.json'), JSON.stringify({
@@ -124,6 +111,11 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
             larkAppId: 'cli_gateway_bot',
             larkAppSecret: 'fake-secret',
             cliId: 'claude-code',
+            // Self-contained: the live gateway probe uses the endpoint fetch;
+            // the override only satisfies adapter/executable resolution so the
+            // test does not depend on a host-installed claude (absent on CI
+            // bun runners, which made the probe fall back to static).
+            cliPathOverride: ${JSON.stringify(customClaudeBin)},
             env: {
               ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + gwPort + '/bot',
               ANTHROPIC_AUTH_TOKEN: 'fake-bot-token',
@@ -168,7 +160,6 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
 
         gateway.close();
         console.log('RESULT_JSON:' + JSON.stringify({
-          directProbe,
           botModels,
           sandboxModels,
           unknownModels,
@@ -185,12 +176,8 @@ describe('Standalone Dashboard /api/cli-options/* bot lookup', () => {
       expect(marker, stdout).toBeDefined();
       const result = JSON.parse(marker!.slice('RESULT_JSON:'.length));
 
-      // M5 diagnostic gate: the child's own Bun fetch to the loopback gateway
-      // must succeed; if CI bun fails here the message carries the exact error.
-      expect(result.directProbe?.ok, `directProbe=${JSON.stringify(result.directProbe)} childStderr=${stderr.slice(-2000)}`).toBe(true);
-
       expect(result.botModels.status).toBe(200);
-      expect(result.botModels.body.source, `botModels=${JSON.stringify(result.botModels)} childStderr=${stderr.slice(-2000)}`).toBe('live');
+      expect(result.botModels.body.source).toBe('live');
       expect(result.botModels.body.models).toEqual(['gateway-bot/gemini-4-neon']);
 
       expect(result.sandboxModels.status).toBe(200);
