@@ -30,7 +30,7 @@ Notes:
   session to a new or existing Lark chat, then sends and publishes a summary of
   prior context.`;
 
-const SUMMARY_PROMPT = [
+export const SUMMARY_PROMPT = [
   '请总结这个 headless session 到目前为止的上下文。',
   '',
   '请包含:',

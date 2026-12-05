@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { SUMMARY_PROMPT } from '../src/cli/session-command.js';
 
 const id = 'hl_12345678-1234-4234-9234-123456789012';
 let dir: string;
@@ -80,7 +81,10 @@ it('rejects whitespace and still supplies the original default prompt when omitt
   const normal = publish(target, []);
   expect(normal.result.status, normal.result.stderr).toBe(0);
   expect(normal.writes.map(args => args[1])).toEqual(['bind','send','publish']);
-  expect(normal.writes[1].find(value => value.includes('headless session'))).toContain('下一步');
+  // The default prompt is the production constant itself; assert equality with
+  // the forwarded --prompt value instead of pinning its Chinese wording.
+  const sendArgs: string[] = normal.writes[1]!;
+  expect(sendArgs[sendArgs.indexOf('--prompt') + 1]).toBe(SUMMARY_PROMPT);
 }, 35_000);
 
 it('validates the file before the real CLI issues a bind to the daemon', async () => {
