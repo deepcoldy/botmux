@@ -1,3 +1,9 @@
+import {
+  consumeTerminalWakeHoldForAttach,
+  holdTerminalWakeForHandshake,
+  recordTerminalViewerPresence,
+  requestTerminalWakeHoldForFork,
+} from './terminal-viewer-presence.js';
 import { withActiveSessionKeyLock } from './active-session-key-lock.js';
 export { withActiveSessionKeyLock };
 import { preflightRequesterAuth } from './requester-auth-preflight.js';
@@ -23387,6 +23393,10 @@ export interface WorkerAdmissionBlockedNotice {
   turnId?: string;
 }
 export type ForkWorkerOptions = {
+  /** A terminal cold wake protects this duration while the browser loads and
+   * opens its first authorized WebSocket. Carried through deferred fork retries
+   * and consumed only if the actual worker attaches before the request settles. */
+  terminalWakeHold?: import('./terminal-viewer-presence.js').TerminalWakeHoldRequest;
   /** Background recovery must never post host diagnostics into old conversations. */
   memoryNoticeAudience?: 'owner-only';
   deploymentContinuation?: import('../services/deployment-continuation.js').DeploymentContinuation;
@@ -23934,6 +23944,13 @@ export function forkWorker(
   resumeOrTurnId: ForkResumeOrTurnId = false,
   opts: ForkWorkerOptions = {},
 ): boolean {
+  // Record before ANY deferred/coalesced boundary. If an earlier ordinary fork
+  // wins the replay, its options do not contain the terminal hold; this pending
+  // intent is the merge channel. A worker already attached by that winner needs
+  // no pending entry and must not leak one into a later process generation.
+  if (opts.terminalWakeHold && (!ds.worker || ds.worker.killed)) {
+    requestTerminalWakeHoldForFork(ds, opts.terminalWakeHold);
+  }
   if (feedbackMaintenanceActive(config.session.dataDir)) {
     opts.onAdmission?.('rejected');
     return false;
@@ -26195,6 +26212,13 @@ function forkWorkerPrepared(
   // refork, restore, cold resume, queued activation — clears it exactly once.
   ds.cliReady = false;
   ds.worker = worker;
+  // Arm before any attach-side cap trigger. Consuming the request here covers
+  // both a direct retry and an earlier ordinary request that won a coalesced
+  // replay; cancelled/timed-out terminal requests have no intent left to apply.
+  const terminalWakeHoldMs = consumeTerminalWakeHoldForAttach(ds);
+  if (terminalWakeHoldMs !== undefined) {
+    holdTerminalWakeForHandshake(worker, Date.now() + terminalWakeHoldMs);
+  }
   if (reconcileQueuedActivation) {
     ds.pendingRawInput = undefined;
     ds.pendingRawTurnId = undefined;
@@ -28991,6 +29015,9 @@ function setupWorkerHandlers(
         sessionStore.updateSession(ds.session);
         break;
       }
+      case 'terminal_viewer_presence':
+        recordTerminalViewerPresence(worker, msg.connected);
+        break;
       case 'protected_mcp_call_hold': {
         if (!ownsWorkerSession() || ds.session.protectedResults !== true) break;
         if (Number.isFinite(msg.deadlineMs) && msg.deadlineMs! > Date.now()) {

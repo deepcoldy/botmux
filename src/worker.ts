@@ -51589,6 +51589,12 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
       }
       wsClients.add(ws);
       heartbeat.watch(ws);
+      if (wsClients.size === 1) send({ type: 'terminal_viewer_presence', connected: true });
+      ws.once('close', () => {
+        if (wsClients.delete(ws) && wsClients.size === 0) {
+          send({ type: 'terminal_viewer_presence', connected: false });
+        }
+      });
       // A person is looking at the terminal now.
       awaySummaryFocus.restore('web terminal opened');
       const allowReadOnlyRemoteScroll = canHandleReadOnlyRemoteScroll();
@@ -51771,7 +51777,6 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
 
         ws.on('close', () => {
           clearTimeout(spawnTimer);
-          wsClients.delete(ws);
           const existing = clientPtys.get(ws);
           if (existing) {
             try { existing.kill(); } catch { /* already dead */ }
@@ -51848,7 +51853,6 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
 
         ws.on('close', () => {
           clearTimeout(spawnTimer);
-          wsClients.delete(ws);
           if (attachStarted) { observeBe?.setLiveAttach(false); attachStarted = false; }
           const existing = clientPtys.get(ws);
           if (existing) {
@@ -51966,7 +51970,6 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         }));
 
         ws.on('close', () => {
-          wsClients.delete(ws);
           authedClients.delete(ws);
           herdrWebBindings.delete(ws);
           const promoted = herdrWebBinding.release() as WebSocket | null;
