@@ -232,7 +232,10 @@ describe('durable peer endpoint registry and heartbeat', () => {
     const baseStore = createTestStore();
     try {
       let acquireCalls = 0;
+      let releaseCalls = 0;
       let releaseFirstAcquire: (() => void) | undefined;
+      let notifyRetireReleased: (() => void) | undefined;
+      const retireReleased = new Promise<void>(resolve => { notifyRetireReleased = resolve; });
       const delayedStore: DurableCoordinationStore = {
         ...baseStore,
         acquireSessionLease: async input => {
@@ -243,7 +246,12 @@ describe('durable peer endpoint registry and heartbeat', () => {
           return baseStore.acquireSessionLease(input);
         },
         renewSessionLease: input => baseStore.renewSessionLease(input),
-        releaseSessionLease: lease => baseStore.releaseSessionLease(lease),
+        releaseSessionLease: async lease => {
+          const result = await baseStore.releaseSessionLease(lease);
+          releaseCalls += 1;
+          if (releaseCalls === 1) notifyRetireReleased?.();
+          return result;
+        },
         readSession: key => baseStore.readSession(key),
         listSessions: input => baseStore.listSessions(input),
         writeSession: input => baseStore.writeSession(input),
@@ -283,10 +291,15 @@ describe('durable peer endpoint registry and heartbeat', () => {
         ttlMs: 20_000,
       });
 
-      // Stop finishes and writes the offline tombstone while the initial publish is still blocked in acquireSessionLease.
-      await heartbeat.stop(100);
+      const initialPublish = heartbeat.refreshNow();
+      const stopped = heartbeat.stop(100);
+      // Deterministically let retire finish BOTH its offline write and lease
+      // release before the delayed first acquire can proceed. This bypasses the
+      // SQLite stale-lease backstop and exercises the generation guard itself.
+      await retireReleased;
       releaseFirstAcquire?.();
-      await new Promise(resolve => setTimeout(resolve, 30));
+      await initialPublish;
+      await stopped;
 
       const raw = await baseStore.readAuxiliaryState(durablePeerEndpointKey('replica-race'));
       expect(raw).toBeDefined();

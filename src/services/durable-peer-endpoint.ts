@@ -14,7 +14,9 @@ import { durableTerminalRoutePort } from './durable-terminal-route.js';
 export const DURABLE_PEER_ENDPOINT_VERSION = 1 as const;
 export const DURABLE_PEER_ENDPOINT_PREFIX = 'auxiliary::replica-pool::peer::' as const;
 export const DURABLE_TRIGGER_SESSION_OWNER_PREFIX = 'auxiliary::replica-pool::trigger-session::' as const;
-export const DURABLE_TRIGGER_SESSION_OWNER_TTL_MS = 30 * 60_000;
+// Successful result queries renew this lease. Expiry marks the ownership
+// evidence stale; it is not proof that the durable result no longer exists.
+export const DURABLE_TRIGGER_SESSION_OWNER_TTL_MS = 30 * 24 * 60 * 60_000;
 export const DURABLE_PEER_ENDPOINT_LIST_PAGE_LIMIT = 256;
 export const DURABLE_PEER_ENDPOINT_LIST_MAX_PAGES = 32;
 export const PEER_FORWARD_SECRET_MIN_LENGTH = 16;
@@ -441,7 +443,9 @@ export function createDurablePeerEndpointRegistry(input: {
       } catch {
         return undefined;
       }
-      if (parsed.expiresAt <= now()) return undefined;
+      // An expired owner record is stale routing evidence, not authoritative
+      // absence of the durable result. The caller may revalidate it with the
+      // owner replica and renew expiresAt after a successful query.
       if (localReplicaId && parsed.ownerReplicaId === localReplicaId) return undefined;
       return parsed;
     },

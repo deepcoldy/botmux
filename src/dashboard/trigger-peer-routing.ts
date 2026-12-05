@@ -216,11 +216,13 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
 
       let ownerPeer: DurablePeerEndpoint | undefined;
       let botId: string | undefined;
+      let ownerKnown = false;
 
       if (deps.terminalRoute) {
         try {
           const route = await deps.terminalRoute.resolveSession(sid, localReplicaId);
           if (route) {
+            ownerKnown = true;
             botId = route.larkAppId;
             ownerPeer = await resolvePeerForTerminalRoute(route);
           }
@@ -233,6 +235,7 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
         try {
           const triggerOwner = await deps.peerEndpoints.resolveTriggerSessionOwner(sid, localReplicaId);
           if (triggerOwner) {
+            ownerKnown = true;
             botId = triggerOwner.larkAppId;
             ownerPeer = await deps.peerEndpoints.resolve(triggerOwner.ownerReplicaId, localReplicaId);
           }
@@ -241,7 +244,17 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
         }
       }
 
-      if (!ownerPeer) return undefined;
+      if (!ownerPeer) {
+        if (!ownerKnown) return undefined;
+        return {
+          status: 503,
+          bodyText: JSON.stringify({
+            ok: false,
+            errorCode: 'peer_forward_failed',
+            error: 'session owner replica is unavailable; retry without treating the result as absent',
+          }),
+        };
+      }
 
       const queried = await forwardTriggerResultQueryToPeer({
         sourceReplicaId: localReplicaId,
@@ -255,6 +268,18 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
         clock,
       });
       if (queried.kind === 'responded') {
+        if (queried.status >= 200 && queried.status < 300 && botId) {
+          try {
+            const renewed = await deps.peerEndpoints.publishTriggerSessionOwner({
+              sessionId: sid,
+              ownerReplicaId: ownerPeer.replicaId,
+              larkAppId: botId,
+            });
+            if (!renewed) deps.onWarn?.(`failed to renew trigger session owner for ${sid}`);
+          } catch (error) {
+            deps.onWarn?.(`failed to renew trigger session owner for ${sid}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
         return {
           status: queried.status,
           bodyText: queried.bodyText,

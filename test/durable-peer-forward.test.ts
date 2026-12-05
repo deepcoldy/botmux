@@ -15,6 +15,7 @@ import {
   PEER_FORWARD_RESPONSE_SIG_HEADER,
   PEER_TRIGGER_PATH,
   signPeerForwardRequest,
+  signPeerForwardResponse,
   type PeerTriggerForwardPayload,
 } from '../src/services/durable-peer-forward.js';
 import type { TriggerRequest, TriggerResponse } from '../src/services/trigger-types.js';
@@ -115,6 +116,50 @@ describe('signed single-hop peer trigger forwarding transport', () => {
     }
     expect(dispatched).toHaveLength(1);
     expect(dispatched[0]?.target.botId).toBe('cli_bot_a');
+  });
+
+  it('rejects signed response headers whose body, status, or request nonce does not match', async () => {
+    let mode: 'body' | 'status' | 'nonce' = 'body';
+    const { port } = await startServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const sourceReplicaId = String(req.headers['x-botmux-peer-source']);
+      const targetReplicaId = String(req.headers['x-botmux-peer-target']);
+      const requestNonce = String(req.headers['x-botmux-peer-nonce']);
+      const signedStatus = 503;
+      const signedBody = JSON.stringify({ ok: false, errorCode: 'replica_draining' });
+      const signature = signPeerForwardResponse({
+        secret: SECRET,
+        method: 'POST',
+        path: PEER_TRIGGER_PATH,
+        sourceReplicaId,
+        targetReplicaId,
+        requestNonce: mode === 'nonce' ? 'different_nonce_123456' : requestNonce,
+        status: signedStatus,
+        bodyRaw: signedBody,
+      }).wire;
+      res.writeHead(mode === 'status' ? 500 : signedStatus, {
+        'content-type': 'application/json',
+        [PEER_FORWARD_RESPONSE_SIG_HEADER]: signature,
+      });
+      res.end(mode === 'body'
+        ? JSON.stringify({ ok: false, errorCode: 'replica_draining', error: 'tampered after signing' })
+        : signedBody);
+    });
+    const call = () => forwardTriggerToPeer({
+      sourceReplicaId: 'replica-a',
+      target: { replicaId: 'replica-b', host: '127.0.0.1', port },
+      secret: SECRET,
+      payload: samplePayload(),
+    });
+
+    // A signature header is present in every case, so these assertions exercise
+    // byte comparison and the body/status/nonce bindings rather than !resSig.
+    expect((await call()).kind).toBe('ambiguous');
+    mode = 'status';
+    expect((await call()).kind).toBe('ambiguous');
+    mode = 'nonce';
+    expect((await call()).kind).toBe('ambiguous');
   });
 
   it('rejects disabled receiver, wrong method, tampered body, target mismatch, replay, expired ts, and bad hop', async () => {
