@@ -15734,6 +15734,13 @@ export function __testOnly_setWorkerSpawner(spawner?: typeof spawnWorker): void 
 
 const primarySuspendInFlight = new WeakMap<DaemonSession, Promise<boolean>>();
 const primarySuspendApplying = new WeakSet<DaemonSession>();
+// All automatic reclaim policies share this per-bot view of newly scheduled
+// primary suspensions. Joining an existing operation must not increment it;
+// every new operation decrements exactly once when its confirmation settles.
+const primarySuspendPendingByBot = new Map<string, number>();
+export function hasPendingPrimarySuspendForBot(larkAppId: string): boolean {
+  return (primarySuspendPendingByBot.get(larkAppId) ?? 0) > 0;
+}
 function managedSuspendAttemptId(ds: DaemonSession, baseOperationId?: string): string | undefined {
   if (!baseOperationId) return undefined;
   const controller = controllerForSession(ds);
@@ -16041,7 +16048,8 @@ function hasInstallChangeSuspendGuard(ds: DaemonSession, reason: string): boolea
     : hasProtectedSessionMutationOwnership(ds);
 }
 
-export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stillOwned?: (operationId?: string) => boolean, expectedOperationId?: string): boolean {
+export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stillOwned?: (operationId?: string) => boolean,
+  expectedOperationId?: string, observeNewPrimarySuspend?: (confirmation: Promise<boolean>) => void): boolean {
   const continuingController = primarySuspendApplying.has(ds) || expectedOperationId ? controllerForSession(ds) : undefined;
   const continuingOperationId = expectedOperationId ?? continuingController?.operation()?.operationId;
   if (stillOwned && !stillOwned(continuingOperationId)) {
@@ -16096,7 +16104,15 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
         finally { primarySuspendApplying.delete(ds); }
       });
       primarySuspendInFlight.set(ds, pending);
-      void pending.finally(() => primarySuspendInFlight.delete(ds)).catch(error => logger.warn(`[${tag(ds)}] Primary suspend not confirmed: ${String(error)}`));
+      const pendingAppId = ds.larkAppId;
+      primarySuspendPendingByBot.set(pendingAppId, (primarySuspendPendingByBot.get(pendingAppId) ?? 0) + 1);
+      void pending.finally(() => {
+        primarySuspendInFlight.delete(ds);
+        const count = primarySuspendPendingByBot.get(pendingAppId) ?? 0;
+        if (count <= 1) primarySuspendPendingByBot.delete(pendingAppId);
+        else primarySuspendPendingByBot.set(pendingAppId, count - 1);
+      }).catch(error => logger.warn(`[${tag(ds)}] Primary suspend not confirmed: ${String(error)}`));
+      observeNewPrimarySuspend?.(pending);
     }
     return false;
   }
