@@ -13,6 +13,7 @@ import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-g
 import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
   buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget } from '../src/core/dispatch.js';
 import { createDispatchReportBinding, hasVerifiedDispatchReportBindingForCaller,
+  resolveDispatchHandoffTarget,
   resolveVerifiedDispatchReportTarget } from '../src/core/dispatch-report-binding.js';
 import { isTrustedVcMeetingHostRelayParent } from '../src/services/vc-meeting-send-policy.js';
 import { resolveReportRelayFallbackTarget } from '../src/core/report-session-relay.js';
@@ -31,6 +32,9 @@ function extract(path: string, names: string[]): string {
 }
 
 const cliCode = extract('src/cli.ts', ['resolveDispatchThreadId', 'freezeDispatchOriginClaim', 'cmdDispatch',
+  // The handoff branch calls this module-local helper; extract it together with
+  // its ancestor-context proof so the rejection path stays executable in the sandbox.
+  'handOffDispatchToBoundSession', 'findAncestorSessionContext',
   // Real (not stubbed) task-tree sync so the default-off gate and its IPC
   // behaviour are exercised; only the HTTP layer (postCurrentSessionDaemonRoute) is a mock.
   'syncDispatchTaskTreeAfterDispatch', 'trySyncDispatchTaskTree']);
@@ -181,6 +185,7 @@ function harness(mode: Mode, options: {
     readManagedOriginCapability: () => null,
     readDispatchReportBindingSecret: () => options.bindingSecret,
     hasVerifiedDispatchReportBindingForCaller,
+    resolveDispatchHandoffTarget,
     resolveVerifiedDispatchReportTarget,
     readFileSync: (path: string) => path.endsWith('orchestrate-dispatch.json')
       ? JSON.stringify(options.dispatchRegistry ?? {})
