@@ -272,9 +272,10 @@ describe('cross-replica H5 login, session hydration, and cluster-wide revocation
     expect(logoutOnB.status).toBe(200);
     expect(replicaB.sessions.liveAuthSession(authSessionId)).toBe(false);
 
-    // 4. Advance past freshness window and poll revocations on Replica A ->
-    //    Replica A tears down active connections and rejects the cookie with 401.
-    nowMs += 6_000;
+    // 4. Poll revocations on Replica A EVEN INSIDE the 5s freshness cache window
+    //    (without advancing clock past freshnessTtlMs) -> force-reads durable sid::
+    //    and tears down active connections immediately, then rejects cookie with 401.
+    nowMs += 1_000;
     const revokedCount = await replicaA.sync.pollRevocationsNow();
     expect(revokedCount).toBe(1);
     expect(replicaA.revokedEvents).toEqual([authSessionId]);

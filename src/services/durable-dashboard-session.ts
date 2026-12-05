@@ -724,6 +724,7 @@ export function createDurableDashboardSessionSync(input: {
   const pollRevocationsNow = async (options?: { force?: boolean }): Promise<number> => {
     if (stopped) return 0;
     if (pollInFlight) return pollInFlight;
+    const force = options?.force ?? true;
     const run = (async (): Promise<number> => {
       const ids = new Set<string>(input.sessions.authSessionIds());
       if (input.listActiveAuthSessionIds) {
@@ -734,7 +735,7 @@ export function createDurableDashboardSessionSync(input: {
       let revokedCount = 0;
       for (const authSessionId of ids) {
         if (stopped) break;
-        const status = await syncAuthSession(authSessionId, options);
+        const status = await syncAuthSession(authSessionId, { force });
         if (status === 'revoked') revokedCount += 1;
       }
       return revokedCount;
