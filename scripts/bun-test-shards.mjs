@@ -180,14 +180,6 @@ export const BUN_ISOLATED_FILES = new Set([
   // case hit the 180s timeout only alongside token-store siblings; every file
   // passed its isolated retry. Keep the process-spawn suite out of shared batches.
   'test/cli-root-help.test.ts',
-  // Heavy real Worker+Daemon+IPC E2E suite (Issue #3636 Class A) spawns many
-  // live processes; in the loaded shared shard 3 batch its
-  // protected-result-handoff upload-intervention cases hit the 180s per-test
-  // timeout and the file is SIGKILLed by the 720s per-file wall (PR #4241 run
-  // 47443764929 attempts 2/3, jobs 145428195533 / 145444061563; parallel
-  // PR run 47437703907; flake tracking #4601/#4602). Keep it one-file-per-
-  // process like the other real-process suites.
-  'test/background-turn-authority-worker-daemon.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
