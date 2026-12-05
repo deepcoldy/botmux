@@ -477,7 +477,7 @@ async function runNodeWithLogs(
     // long node is never cut off by the runner first. Only the minimax (and
     // dsh, not v3-admitted) adapters read this field, so the override stays
     // scoped instead of changing every adapter's spawn.
-    ...(req.botSnapshot.cliId === 'minimax' || req.botSnapshot.cliId === 'atomcode'
+    ...(req.botSnapshot.cliId === 'minimax' || req.botSnapshot.cliId === 'atomcode' || req.botSnapshot.cliId === 'qodercli'
       ? { turnTimeoutMs: req.timeoutMs + WORKFLOW_INNER_TURN_GRACE_MS }
       : {}),
     ...workflowSandboxInitFields(req.botSnapshot),
@@ -493,7 +493,9 @@ async function runNodeWithLogs(
   };
   const contractStore = sessionContractsEnabled() ? new SessionContractStore(workerDataDir, req.botSnapshot.larkAppId) : undefined;
   const contractSession = { larkAppId: req.botSnapshot.larkAppId, session: { sessionId, status: 'active' }, cliReadyGeneration: 0 } as DaemonSession;
-  const controller = contractStore ? new SessionController(contractSession, contractStore) : undefined;
+  const controller = contractStore
+    ? new SessionController(contractSession, contractStore, { admitContinuedPromptReady: true })
+    : undefined;
   const generation = (controller?.store.read(controller.ref)?.worker?.generation ?? 0) + 1;
   const bootstrap = controller?.bindWorker(generation);
   const execution = controller?.admitInput(req.attemptId, undefined, req.attemptId);
@@ -715,7 +717,7 @@ async function runNodeWithLogs(
             worker.send({ type: 'runtime_contract_reserved', bindingId: event.bindingId, runtime: controller.store.binding(controller.ref, event.bindingId)?.ref, mayStart: !['closed', 'closing'].includes(controller.store.read(controller.ref)!.lifecycle) });
           }
           else {
-            const runtime = controller.bindRuntime(event.bindingId, bootstrap.worker, event.identity, event.operationId);
+            const runtime = controller.bindReportedRuntime(event, bootstrap.worker);
             worker.send({ type: 'runtime_contract_assigned', bindingId: event.bindingId, runtime: runtime.ref, mayExecute: runtime.phase !== 'retiring',
               executions: controller.store.executions(controller.ref).filter(execution => execution.runtime?.runtimeId === runtime.ref.runtimeId).map(execution => execution.ref),
               admissionStates: controller.store.executions(controller.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) });

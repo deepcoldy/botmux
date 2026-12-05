@@ -1,19 +1,32 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { isBridgeNothingToSendFinal, bridgePostText } from '../src/services/bridge-fallback-gate.js';
-import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync } from 'node:fs';
+import { closeSync, openSync, mkdtempSync, writeFileSync, appendFileSync, rmSync, statSync, mkdirSync, unlinkSync, readFileSync, truncateSync, existsSync, symlinkSync, utimesSync, renameSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { cursorBridgeSpec } from '../src/adapters/cli/cursor.js';
+import {
+  appendCursorInputMarker,
+  applyCursorOpeningPromptMarker,
+  createCursorInputMarker,
+  createCursorOpeningPromptMarker,
+  cursorBridgeSpec,
+  cursorOpeningBridgeMarkInput,
+  prepareCursorManagedWrite,
+} from '../src/adapters/cli/cursor.js';
 import {
   baselineCursorTranscript,
   drainCursorTranscript,
   cursorChatIdFromStoreDbPath,
+  cursorChatIdFromTranscriptPath,
+  cursorProjectSlug,
+  findCursorChatBySessionMarker,
   findCursorChatIdByPid,
   findCursorTranscriptByChatId,
   findCursorTranscriptByPid,
+  unwrapCursorUserInput,
 } from '../src/services/cursor-transcript.js';
+import { readCursorInputMarker } from '../src/services/codex-transcript.js';
 import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
 import { CodexBridgeQueue, CURSOR_BUSY_REFRESH_MAX_MS, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -48,6 +61,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -74,6 +88,274 @@ describe('cursorChatIdFromStoreDbPath', () => {
     expect(cursorChatIdFromStoreDbPath('/home/u/.cursor/projects/foo/repo.json')).toBeUndefined();
     // Right shape but not under .cursor/chats — reject to avoid false positives.
     expect(cursorChatIdFromStoreDbPath(`/tmp/chats/h/${chatId}/store.db`)).toBeUndefined();
+  });
+});
+
+describe('Cursor opening spawn marker', () => {
+  const base = { cliId: 'cursor', prompt: 'opening', promptInjection: 'all' };
+
+  it('mints distinct nonces only for fresh botmux-owned Cursor opening prompts', () => {
+    const first = createCursorOpeningPromptMarker(base);
+    const second = createCursorOpeningPromptMarker(base);
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    expect(second).not.toBe(first);
+    expect(readCursorInputMarker(`opening\n${first}`)).toBe(first);
+    for (const override of [
+      { cliId: 'codex' }, { prompt: undefined }, { promptInjection: 'none' },
+      { adoptMode: true }, { resume: true }, { reattach: true },
+    ]) expect(createCursorOpeningPromptMarker({ ...base, ...override })).toBeUndefined();
+  });
+
+  it('marks argv and queued transports identically without changing logical content', () => {
+    const marker = createCursorInputMarker();
+    const marked = applyCursorOpeningPromptMarker({
+      argvPrompt: 'argv opening', queuedContent: 'queued opening', logicalContent: 'logical opening',
+    }, marker);
+    expect(readCursorInputMarker(marked.argvPrompt!)).toBe(marker);
+    expect(readCursorInputMarker(marked.queuedContent!)).toBe(marker);
+    expect(marked.logicalContent).toBe('logical opening');
+  });
+
+  it('reuses the opening nonce at the managed write edge without double-appending it', () => {
+    const marker = createCursorInputMarker();
+    const opening = appendCursorInputMarker('opening', marker);
+    const reused = prepareCursorManagedWrite({ content: opening, eligible: true, currentSpawnMarker: marker });
+    expect(reused).toEqual({ content: opening, marker });
+
+    const followUp = prepareCursorManagedWrite({ content: 'follow up', eligible: true, currentSpawnMarker: marker });
+    expect(followUp.marker).toBeDefined();
+    expect(followUp.marker).not.toBe(marker);
+    expect(readCursorInputMarker(followUp.content)).toBe(followUp.marker);
+    expect(prepareCursorManagedWrite({ content: opening, eligible: false, currentSpawnMarker: marker }))
+      .toEqual({ content: opening });
+  });
+});
+
+describe('cursor chat discovery without a readable fd table', () => {
+  const sessionId = '0abd9031-96ef-4cda-8095-1ea4e27df20e';
+  const chatId = 'beee2392-461e-4fc1-b0ae-8a58c4f517fb';
+  const otherChatId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const thirdChatId = 'cccccccc-dddd-4eee-8fff-000000000001';
+  const spawnMarker = '<botmux_routing>botmux_input_id: 00000000000000000000000000000001</botmux_routing>';
+  const previousSpawnMarker = '<botmux_routing>botmux_input_id: 00000000000000000000000000000002</botmux_routing>';
+  const options = { spawnMarker };
+
+  function opening(marker = spawnMarker, sid = sessionId): string {
+    return line(userMsg(`hello\n<session_id>${sid}</session_id>\n${marker}`));
+  }
+
+  function fixture() {
+    const projects = join(dir, 'projects');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd);
+    return { projects, cwd };
+  }
+
+  it('reads the chat id from an agent-transcript path', () => {
+    const transcript = `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/${chatId}.jsonl`;
+    expect(cursorChatIdFromTranscriptPath(transcript)).toBe(chatId);
+    expect(cursorChatIdFromTranscriptPath(`/tmp/${chatId}.jsonl`)).toBeUndefined();
+    expect(cursorChatIdFromTranscriptPath(
+      `/home/u/.cursor/projects/slug/agent-transcripts/${chatId}/other.jsonl`,
+    )).toBeUndefined();
+  });
+
+  it('names the project slug from the real cwd', () => {
+    const root = mkdtempSync(join(dir, 'slug-'));
+    const real = join(root, 'real-cwd');
+    mkdirSync(real);
+    const link = join(root, 'link-cwd');
+    symlinkSync(real, link);
+    expect(cursorProjectSlug(link)).toBe(cursorProjectSlug(real));
+    expect(cursorProjectSlug(real)).toBe(resolve(real).replace(/^\/+/, '').replaceAll('/', '-'));
+  });
+
+  it('applies Cursor full slug normalization to dots, underscores, spaces and non-ASCII', () => {
+    // Independent oracle: the normalization shipped in cursor-agent's
+    // workspace-paths (`s(e)`): every non-[a-zA-Z0-9] char -> '-', collapse
+    // runs, trim leading/trailing '-', case preserved. Expected strings are
+    // written literally, not derived from cursorProjectSlug.
+    expect(cursorProjectSlug('/data00/home/boming.zhang/botmux-cursor'))
+      .toBe('data00-home-boming-zhang-botmux-cursor');
+    expect(cursorProjectSlug('/Users/Name/Application Support/Cursor Workspace'))
+      .toBe('Users-Name-Application-Support-Cursor-Workspace');
+    expect(cursorProjectSlug('/proj/my_project_v2')).toBe('proj-my-project-v2');
+    expect(cursorProjectSlug('/A.B__C  D')).toBe('A-B-C-D');
+    expect(cursorProjectSlug('/tmp/café-项目')).toBe('tmp-caf');
+  });
+
+  it('finds the opening transcript under the Cursor slug of a dot-containing cwd', () => {
+    const projects = join(dir, 'projects');
+    const cwd = '/data00/home/boming.zhang/botmux-cursor';
+    // Directory name hardcoded from Cursor's own rule (the SUT must map cwd here).
+    const slugDir = join(projects, 'data00-home-boming-zhang-botmux-cursor', 'agent-transcripts', chatId);
+    mkdirSync(slugDir, { recursive: true });
+    const transcript = join(slugDir, `${chatId}.jsonl`);
+    writeFileSync(transcript, opening());
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toEqual({ chatId, path: transcript });
+  });
+
+  function writeTranscript(projects: string, cwd: string, id: string, body: string): string {
+    const folder = join(projects, cursorProjectSlug(cwd), 'agent-transcripts', id);
+    mkdirSync(folder, { recursive: true });
+    const transcript = join(folder, `${id}.jsonl`);
+    writeFileSync(transcript, body);
+    return transcript;
+  }
+
+  it('matches the unique opening user record and requires a spawn credential', () => {
+    const { projects, cwd } = fixture();
+    const transcript = writeTranscript(projects, cwd, chatId, opening());
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toEqual({ chatId, path: transcript });
+    expect(findCursorChatBySessionMarker(sessionId.toUpperCase(), cwd, projects, options)?.chatId).toBe(chatId);
+    expect(findCursorChatBySessionMarker('not-a-uuid', cwd, projects, options)).toBeUndefined();
+    expect(findCursorChatBySessionMarker('ffffffff-1111-4222-8333-444455556666', cwd, projects, options)).toBeUndefined();
+    // Runtime callers cannot re-enable the old unfenced fallback by omitting options.
+    expect((findCursorChatBySessionMarker as any)(sessionId, cwd, projects)).toBeUndefined();
+
+    writeTranscript(projects, cwd, chatId, line(userMsg(`<session_id>${sessionId}</session_id>\\\n${spawnMarker}`)));
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)?.chatId).toBe(chatId);
+  });
+
+  it('rejects markers quoted by assistant text or appearing only after the first user record', () => {
+    const { projects, cwd } = fixture();
+    writeTranscript(projects, cwd, chatId, line({ role: 'assistant', message: { content: [{ type: 'text', text: `<session_id>${sessionId}</session_id>\n${spawnMarker}` }] } }));
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toBeUndefined();
+
+    writeTranscript(projects, cwd, chatId, `${line(userMsg('unrelated first input'))}\n${opening()}`);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toBeUndefined();
+  });
+
+  it('refuses two transcripts that carry the same current spawn marker', () => {
+    const { projects, cwd } = fixture();
+    writeTranscript(projects, cwd, chatId, opening());
+    writeTranscript(projects, cwd, otherChatId, opening());
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toBeUndefined();
+  });
+
+  it('ignores an opening marker past the first 256KB', () => {
+    const { projects, cwd } = fixture();
+    const body = line(userMsg(`<session_id>${sessionId}</session_id>\n${'x'.repeat(256 * 1024)}\n${spawnMarker}`));
+    writeTranscript(projects, cwd, chatId, body);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toBeUndefined();
+  });
+
+  it('rejects a previous spawn nonce even inside the former two-second margin', () => {
+    const { projects, cwd } = fixture();
+    const transcript = writeTranscript(projects, cwd, chatId, opening(previousSpawnMarker));
+    const when = new Date(Date.now() - 100);
+    utimesSync(transcript, when, when);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toBeUndefined();
+  });
+
+  it('accepts the current spawn nonce regardless of a late async observer arm', () => {
+    const { projects, cwd } = fixture();
+    const transcript = writeTranscript(projects, cwd, chatId, opening());
+    const when = new Date(Date.now() - 2_500);
+    utimesSync(transcript, when, when);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toEqual({ chatId, path: transcript });
+  });
+
+  it('binds only the current nonce when old and new opening transcripts coexist', () => {
+    const { projects, cwd } = fixture();
+    writeTranscript(projects, cwd, chatId, opening(previousSpawnMarker));
+    const freshPath = writeTranscript(projects, cwd, otherChatId, opening());
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toEqual({ chatId: otherChatId, path: freshPath });
+  });
+
+  it('re-reads inside the coarse-timestamp grace before trusting cached metadata', () => {
+    const { projects, cwd } = fixture();
+    const transcript = writeTranscript(projects, cwd, chatId, opening(previousSpawnMarker));
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const when = new Date(now);
+    utimesSync(transcript, when, when);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, { spawnMarker: previousSpawnMarker })?.chatId).toBe(chatId);
+
+    writeFileSync(transcript, opening());
+    utimesSync(transcript, when, when);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toEqual({ chatId, path: transcript });
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, { spawnMarker: previousSpawnMarker })).toBeUndefined();
+  });
+
+  it('detects a same-inode, same-size, same-mtime rewrite through ctime', async () => {
+    const { projects, cwd } = fixture();
+    const transcript = writeTranscript(projects, cwd, chatId, opening(previousSpawnMarker));
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const initialWhen = new Date(now);
+    utimesSync(transcript, initialWhen, initialWhen);
+    const original = statSync(transcript);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, { spawnMarker: previousSpawnMarker })?.chatId).toBe(chatId);
+
+    clock.mockReturnValue(now + 3_000);
+    // Advance the REAL filesystem clock too; mocking Date.now only expires the
+    // cache grace and cannot manufacture a different ctime for this identity test.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      writeFileSync(transcript, opening());
+      utimesSync(transcript, new Date(original.atimeMs), new Date(original.mtimeMs));
+      if (statSync(transcript).ctimeMs !== original.ctimeMs) break;
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    expect(statSync(transcript).ctimeMs).not.toBe(original.ctimeMs);
+    expect(statSync(transcript).ino).toBe(original.ino);
+    expect(statSync(transcript).size).toBe(original.size);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toEqual({ chatId, path: transcript });
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, { spawnMarker: previousSpawnMarker })).toBeUndefined();
+  });
+
+  it('detects a same-size, same-mtime replacement with a different inode', () => {
+    const { projects, cwd } = fixture();
+    const transcript = writeTranscript(projects, cwd, chatId, opening(previousSpawnMarker));
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const initialWhen = new Date(now);
+    utimesSync(transcript, initialWhen, initialWhen);
+    const original = statSync(transcript);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, { spawnMarker: previousSpawnMarker })?.chatId).toBe(chatId);
+
+    clock.mockReturnValue(now + 3_000);
+    const replacement = `${transcript}.replacement`;
+    writeFileSync(replacement, opening());
+    utimesSync(replacement, new Date(original.atimeMs), new Date(original.mtimeMs));
+    renameSync(replacement, transcript);
+    expect(statSync(transcript).ino).not.toBe(original.ino);
+    expect(statSync(transcript).size).toBe(original.size);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toEqual({ chatId, path: transcript });
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, { spawnMarker: previousSpawnMarker })).toBeUndefined();
+  });
+
+  it('refuses two current-generation marker matches even when a stale third exists', () => {
+    const { projects, cwd } = fixture();
+    writeTranscript(projects, cwd, chatId, opening(previousSpawnMarker));
+    writeTranscript(projects, cwd, otherChatId, opening());
+    writeTranscript(projects, cwd, thirdChatId, opening());
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toBeUndefined();
+  });
+
+  it('recovers from a read error after a same-size, same-mtime path replacement', () => {
+    const { projects, cwd } = fixture();
+    const folder = join(projects, cursorProjectSlug(cwd), 'agent-transcripts', chatId);
+    mkdirSync(folder, { recursive: true });
+    const transcript = join(folder, `${chatId}.jsonl`);
+    mkdirSync(transcript);
+    const body = opening();
+    let padding = 0;
+    while (statSync(transcript).size < Buffer.byteLength(body)) {
+      writeFileSync(join(transcript, `pad-${padding++}`), 'x');
+    }
+    const when = new Date(Date.now());
+    utimesSync(transcript, when, when);
+    const old = statSync(transcript);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toBeUndefined();
+
+    rmSync(transcript, { recursive: true });
+    writeFileSync(transcript, body.padEnd(old.size, ' '));
+    utimesSync(transcript, when, when);
+    expect(statSync(transcript).size).toBe(old.size);
+    expect(statSync(transcript).mtimeMs).toBe(old.mtimeMs);
+    expect(findCursorChatBySessionMarker(sessionId, cwd, projects, options)).toEqual({ chatId, path: transcript });
   });
 });
 
@@ -836,16 +1118,194 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
     return q.drainEmittable().map(t => `${t.turnId}:${t.finalText}`);
   }
 
-  function ingestRawPty(q: CodexBridgeQueue): () => void {
+  function ingestRawPty(q: CodexBridgeQueue, cursorInputMarkers = false): () => void {
     let offset = 0;
     let state: unknown;
     return () => {
-      const result = cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, state });
+      const result = cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, state, cursorInputMarkers });
       offset = result.newOffset;
       state = result.state;
       q.ingest(result.events);
     };
   }
+
+  function markManagedCursor(q: CodexBridgeQueue, turnId: string, prompt: string, offsetAtMark = 0): string {
+    const marker = createCursorInputMarker();
+    q.mark(turnId, prompt, undefined, undefined, { jsonlPath: path, offsetAtMark },
+      undefined, false, appendCursorInputMarker(prompt, marker), marker);
+    return marker;
+  }
+
+  it.each(['pty', 'tmux'] as const)('attributes a marked argv opening with exact-input proof on %s', (backendType) => {
+    const q = new CodexBridgeQueue();
+    const prompt = 'An argv opening prompt long enough to have a stable transcript fingerprint.';
+    const marker = createCursorInputMarker();
+    const physical = appendCursorInputMarker(prompt, marker);
+    const markInput = cursorOpeningBridgeMarkInput({
+      logicalPrompt: prompt, physicalPrompt: physical, spawnMarker: marker, backendType,
+    });
+    expect(markInput.cursorInputMarker).toBe(backendType === 'pty' ? marker : undefined);
+    q.mark('argv-opening', prompt, undefined, undefined, { jsonlPath: path, offsetAtMark: 0 },
+      undefined, false, markInput.submittedMessage, markInput.cursorInputMarker);
+
+    writeFileSync(path, turnBody(physical, 'opening answer'));
+    const result = cursorBridgeSpec.drain(path, 0, {
+      adoptMode: false, state: undefined, backendType, cursorInputMarkers: true,
+    });
+    q.ingest(result.events);
+    expect(q.peek()[0]).toMatchObject({ started: true, exactUserInputMatch: true });
+    expect(emittedFinals(q)).toEqual(['argv-opening:opening answer']);
+  });
+
+  it('correlates rewritten raw-PTY input without claiming exact input consumption', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = '<task>\nRead the example project and summarize the README.';
+    const marker = markManagedCursor(q, 'first', prompt);
+    const recorded = appendCursorInputMarker('<task>\\\nRead the example project and summarize the extracted attachment.', marker);
+
+    writeFileSync(path, line(cursorUser(recorded)));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({ started: true, exactUserInputMatch: false });
+    expect(q.peek()[0]?.nativeUserProof).toBeUndefined();
+
+    appendFileSync(path, line(assistantFinal('response to first')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['first:response to first']);
+
+    const exactMarker = markManagedCursor(q, 'exact', prompt, statSync(path).size);
+    appendFileSync(path, line(cursorUser(appendCursorInputMarker(prompt, exactMarker))));
+    ingest();
+    expect(q.peek()[0]?.exactUserInputMatch).toBe(true);
+    expect(q.peek()[0]?.nativeUserProof).toBeDefined();
+  });
+
+  it('never assigns a matching text prefix to another marked turn', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prefix = 'An identical managed prompt prefix long enough for a weak match.';
+    const first = markManagedCursor(q, 'first', prefix + ' First request.');
+    const second = markManagedCursor(q, 'second', prefix + ' Second request.');
+    expect(second).not.toBe(first);
+
+    writeFileSync(path, turnBody(prefix + ' A bare record with no marker.', 'unmarked reply'));
+    ingest();
+    appendFileSync(path, turnBody(appendCursorInputMarker(prefix + ' Second request.', second), 'real second reply'));
+    ingest();
+    expect(q.peek().map(turn => [turn.turnId, turn.started])).toEqual([['first', false], ['second', false]]);
+    expect(emittedFinals(q)).toEqual([]);
+
+    q.dropPendingTurn('first');
+    expect(emittedFinals(q)).toEqual(['second:real second reply']);
+  });
+
+  it('rejects finals associated with an unknown or copied marker across multiple drains', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = 'A live marked turn.';
+    const marker = markManagedCursor(q, 'live', prompt);
+    writeFileSync(path, line(cursorUser(appendCursorInputMarker(prompt, marker))));
+    ingest();
+    expect(q.peek()[0]?.started).toBe(true);
+
+    for (const unrelated of [createCursorInputMarker(), marker]) {
+      appendFileSync(path, line(cursorUser(appendCursorInputMarker('A different record.', unrelated))));
+      ingest();
+      for (const text of ['unowned first assistant row', 'unowned second assistant row']) {
+        appendFileSync(path, line(assistantFinal(text)));
+        ingest();
+      }
+    }
+    const offset = statSync(path).size;
+    appendFileSync(path, line(assistantFinal('a final without a remembered user')));
+    q.ingest(cursorBridgeSpec.drain(path, offset, { ...rawPtyContext, cursorInputMarkers: true }).events);
+    expect(emittedFinals(q)).toEqual([]);
+    expect(q.peek()[0]).toMatchObject({ turnId: 'live', started: true });
+  });
+
+  it('preserves the full marker on journal restore and rejects its stale physical row', () => {
+    const q = new CodexBridgeQueue();
+    const now = Date.now();
+    const prompt = 'Mark a user bound to the current transcript.';
+    const marker = createCursorInputMarker();
+    const submitted = appendCursorInputMarker(prompt, marker);
+    const oldRow = turnBody(submitted, 'stale answer');
+    writeFileSync(path, oldRow);
+    const offsetAtMark = Buffer.byteLength(oldRow);
+    q.mark('restored', prompt, now, undefined, { jsonlPath: path, offsetAtMark }, undefined, false, submitted, marker);
+    const stored = q.peek()[0]!;
+    const resumed = new CodexBridgeQueue();
+    resumed.restorePendingTurns([{
+      turnId: stored.turnId, fingerprint: stored.contentFingerprint!, wholeInputHash: stored.wholeInputHash,
+      markTimeMs: now, jsonlPath: path, offsetAtMark,
+    }]);
+    const ingest = ingestRawPty(resumed, true);
+    ingest();
+    expect(resumed.peek()[0]?.started).toBe(false);
+
+    appendFileSync(path, turnBody(submitted, 'live answer'));
+    ingest();
+    expect(emittedFinals(resumed)).toEqual(['restored:live answer']);
+  });
+
+  it('leaves marker-shaped user text literal in an untagged raw PTY session', () => {
+    const q = new CodexBridgeQueue();
+    const text = appendCursorInputMarker('A literal example string.', createCursorInputMarker());
+    q.mark('literal', text);
+    writeFileSync(path, turnBody(text, 'literal answer'));
+    ingestRawPty(q)();
+    expect(emittedFinals(q)).toEqual(['literal:literal answer']);
+  });
+
+  it('reads the managed marker and preserves whole-input proof through the real timestamp/user_query envelope', () => {
+    // Real cursor-agent transcripts (2026.08–2026.09 fleet artifacts): every
+    // user record is `<timestamp>…</timestamp>\n<user_query>\n<submitted>\n</user_query>`,
+    // so the marker is an inner line and the envelope must be normalised away
+    // before whole-input proof matching (R2 #4390 P2).
+    const marker = createCursorInputMarker();
+    const inner = appendCursorInputMarker('plain prompt', marker);
+    const enveloped = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${inner}\n</user_query>`;
+    expect(readCursorInputMarker(enveloped)).toBe(marker);
+    expect(unwrapCursorUserInput(enveloped)).toBe(inner);
+
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = 'Read the example project and summarize the README.';
+    const managedMarker = markManagedCursor(q, 'enveloped', prompt);
+    const submitted = appendCursorInputMarker(prompt, managedMarker);
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${submitted}\n</user_query>`;
+    writeFileSync(path, line({ role: 'user', message: { content: [{ type: 'text', text: recorded }] } }));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({
+      turnId: 'enveloped', started: true, exactUserInputMatch: true,
+    });
+    expect(q.peek()[0]?.nativeUserProof).toBeDefined();
+
+    appendFileSync(path, line(assistantFinal('enveloped reply')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['enveloped:enveloped reply']);
+  });
+
+  it('keeps marker routing but not exact proof when the enveloped record has soft-newline rewrite', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = ingestRawPty(q, true);
+    const prompt = '<task>\nRead the example project and summarize the README.';
+    const managedMarker = markManagedCursor(q, 'rewritten', prompt);
+    // Raw PTY soft-newline backslash residue plus altered trailing wording.
+    const rewritten = appendCursorInputMarker(
+      '<task>\\\nRead the example project and summarize the extracted attachment.',
+      managedMarker,
+    );
+    const recorded = `<timestamp>Wednesday, Dec 2, 2026, 4:00 PM (UTC+8)</timestamp>\n<user_query>\n${rewritten}\n</user_query>`;
+    writeFileSync(path, line({ role: 'user', message: { content: [{ type: 'text', text: recorded }] } }));
+    ingest();
+    expect(q.peek()[0]).toMatchObject({ turnId: 'rewritten', started: true, exactUserInputMatch: false });
+    expect(q.peek()[0]?.nativeUserProof).toBeUndefined();
+
+    appendFileSync(path, line(assistantFinal('rewritten reply')));
+    ingest();
+    expect(emittedFinals(q)).toEqual(['rewritten:rewritten reply']);
+  });
 
   it('zero-prompt fresh spawn: every turn starts and closes, not just the first', () => {
     const q = new CodexBridgeQueue();

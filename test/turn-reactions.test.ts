@@ -276,6 +276,17 @@ describe('two-phase turn reactions', () => {
     expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_sub']);
   });
 
+  it('uses a configured received emoji for both substitute and ordinary turns', async () => {
+    registerWith(true, { receivedReactionEmoji: 'THUMBSUP' });
+    const ds = makeDs();
+
+    await noteTurnReceived(ds, 'om_sub_custom', undefined, undefined, undefined, 'Get');
+    await noteTurnReceived(ds, 'om_normal_custom');
+
+    expect(mocks.addReaction).toHaveBeenNthCalledWith(1, APP, 'om_sub_custom', 'THUMBSUP');
+    expect(mocks.addReaction).toHaveBeenNthCalledWith(2, APP, 'om_normal_custom', 'THUMBSUP');
+  });
+
   it('substitute turn is card-off even when streaming card is globally enabled', async () => {
     registerWith(false);
     const ds = makeDs({
@@ -526,6 +537,17 @@ describe('two-phase turn reactions', () => {
     expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_a', 'rid_om_a');
     expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_a', 'GoGoGo');
     expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+  });
+
+  it('uses a changed completion emoji for an in-flight turn without revisiting its received marker', async () => {
+    registerWith(true, { receivedReactionEmoji: 'Get', doneReactionEmoji: 'DONE' });
+    const ds = makeDs();
+    await noteTurnReceived(ds, 'om_settings_change');
+    expect(mocks.addReaction).toHaveBeenLastCalledWith(APP, 'om_settings_change', 'Get');
+    getBot(APP).config.doneReactionEmoji = 'THUMBSUP';
+    expect(mocks.removeReaction).not.toHaveBeenCalled();
+    await finishTurnReactions(ds);
+    expect(mocks.addReaction).toHaveBeenLastCalledWith(APP, 'om_settings_change', 'THUMBSUP');
   });
 });
 

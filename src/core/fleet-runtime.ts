@@ -19,7 +19,7 @@ import {
 import type { FleetBotSpec, FleetGroupResolution } from './fleet-supervisor.js';
 import { pidAlive } from './fleet-supervisor.js';
 import { resolveEntrySpawn } from './self-spawn.js';
-import { readFleetState } from './fleet-state-store.js';
+import { readFleetState, readFleetStateSnapshot } from './fleet-state-store.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
 import {
   enqueueFleetCommand,
@@ -28,6 +28,9 @@ import {
   type FleetMemberCommandOp,
 } from './fleet-command-queue.js';
 import { resolveWecomFleetMembers } from './fleet-wecom-members.js';
+import { resolveDingtalkFleetMembers } from './fleet-dingtalk-members.js';
+import { DINGTALK_GATEWAY_KILL_TIMEOUT_MS } from '../im/dingtalk/config/gateway-budgets.js';
+import { isDingtalkFleetMemberName } from '../im/dingtalk/contract/fleet-member.js';
 import { WECOM_GATEWAY_KILL_TIMEOUT_MS } from '../im/wecom/config/gateway-budgets.js';
 import { isWecomFleetMemberName } from '../im/wecom/config/fleet-member-name.js';
 import { FLEET_DAEMON_EXIT_SLACK_MS, FLEET_SUCCESSOR_SETTLE_MS } from './shutdown-budgets.js';
@@ -37,7 +40,7 @@ import { botProcessName, parseBotConfigsJson } from '../setup/bot-config-editor.
 import { resolveDaemonEnv } from '../cli/daemon-lifecycle-env.js';
 import { scrubDetachedRestartEnvRefresh } from './restart-env-refresh.js';
 import type { RestartEnvFallback } from './restart-env-refresh.js';
-import { scrubCoreOnlyServiceEnv, stripDashboardH5Env, withoutCoreOnlyFrozenLoopback } from '../utils/child-env.js';
+import { scrubCoreOnlyServiceEnv, stripDashboardH5Env, stripPeerForwardEnv, withoutCoreOnlyFrozenLoopback } from '../utils/child-env.js';
 import { scrubSessionTempEnv } from './session-temp.js';
 import { findQuotaFallbackCycles } from '../services/quota-fallback.js';
 import { findRetiredCliBots } from '../adapters/cli/retired-cli.js';
@@ -228,6 +231,7 @@ export function resolveFleetDaemonEnv(
   };
   scrubDetachedRestartEnvRefresh(env);
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   scrubSessionTempEnv(env);
   // A `botmux start/restart` typed inside a session of a dedicated core-only
   // service (the WeCom managed core, `serve --api-only`) inherits what that
@@ -391,7 +395,18 @@ export interface ResolveFleetMembersOptions {
  * keeps the Feishu bots or the dashboard from starting.
  */
 export function resolveFleetMembers(options: ResolveFleetMembersOptions = {}): FleetBotSpec[] {
-  return [...resolveFleetBots(), resolveDashboardSpec(), ...(process.env.BOTMUX_TOPIC_SEARCH === '0' ? [] : [resolveTopicIndexSpec()]), ...resolveWecomMembersOrNone(options)];
+  return [...resolveFleetBots(), resolveDashboardSpec(), ...(process.env.BOTMUX_TOPIC_SEARCH === '0' ? [] : [resolveTopicIndexSpec()]), ...resolveWecomMembersOrNone(options), ...resolveDingtalkMembersOrNone(options)];
+}
+
+function resolveDingtalkMembersOrNone(options: ResolveFleetMembersOptions): FleetBotSpec[] {
+  try {
+    const group = resolveDingtalkGroup(options.baseEnv ?? process.env);
+    for (const note of group.notes) options.log?.(`dingtalk: ${note}`);
+    return [...group.members];
+  } catch { options.log?.('dingtalk: configuration unavailable; connections not started'); return []; }
+}
+export function resolveDingtalkGroup(baseEnv: NodeJS.ProcessEnv): FleetGroupResolution & { notes: string[] } {
+  return resolveDingtalkFleetMembers({ distDir: fleetDistDir(), baseEnv });
 }
 
 function resolveWecomMembersOrNone(options: ResolveFleetMembersOptions): FleetBotSpec[] {
@@ -556,7 +571,10 @@ export const WECOM_FLEET_EXIT_WAIT_MS =
 export function fleetStopWaitMs(requestedMs: number, state: FleetState | null): number {
   const liveGateway = (state?.procs ?? []).some(p =>
     isWecomFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
-  return liveGateway ? Math.max(requestedMs, WECOM_FLEET_EXIT_WAIT_MS) : requestedMs;
+  const dingtalk = (state?.procs ?? []).some(p =>
+    isDingtalkFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
+  return Math.max(requestedMs, liveGateway ? WECOM_FLEET_EXIT_WAIT_MS : 0,
+    dingtalk ? DINGTALK_GATEWAY_KILL_TIMEOUT_MS + FLEET_SUCCESSOR_SETTLE_MS + FLEET_DAEMON_EXIT_SLACK_MS : 0);
 }
 
 export interface StopFleetResult {
@@ -675,12 +693,16 @@ export function projectFleetStatus(
  * on its next tick, but status should never lie about liveness in the meantime.
  */
 export function readFleetStatus(statePath: string = fleetStatePath()): FleetStatus {
-  const state = readFleetState(statePath);
+  return readFleetStatusSnapshot(statePath).status;
+}
+
+export function readFleetStatusSnapshot(statePath: string = fleetStatePath()) {
+  const { kind, state } = readFleetStateSnapshot(statePath);
   const status = projectFleetStatus(state);
-  if (!state || state.supervisorPid <= 1) return status;
-  const inspection = inspectSupervisorState(state);
-  status.supervisorAlive = inspection.status === 'exact';
-  return status;
+  if (state && state.supervisorPid > 1) {
+    status.supervisorAlive = inspectSupervisorState(state).status === 'exact';
+  }
+  return { kind, status };
 }
 
 /** Block for `ms` without a busy-spin (one-shot CLI; stalling its loop is fine). */
@@ -744,7 +766,7 @@ export function waitFleetOnline(
  *  restart or roll back an update. Their state is reported separately
  *  (wecomFleetMemberNames). */
 export function fleetHealthMembers(): FleetBotSpec[] {
-  return resolveFleetMembers().filter((m) => m.entry !== 'topic-indexer' && m.group !== 'wecom');
+  return resolveFleetMembers().filter((m) => m.entry !== 'topic-indexer' && m.group !== 'wecom' && m.group !== 'dingtalk');
 }
 
 /** Names of the WeCom members the supervisor is expected to run (desired

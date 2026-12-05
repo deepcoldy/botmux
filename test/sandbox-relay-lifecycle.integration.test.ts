@@ -1083,7 +1083,7 @@ describeBatched('persistent pane retired for a changed environment policy', 2, i
 
       lab.exitingServerOnPostKillProbes(exitingProbes);
       const second = lab.start('boot-2', { envPolicy: { mode: 'strict' } });
-      await vi.waitFor(() => expect(second.logs()).toContain('environment policy — killing + cold-spawning'), { timeout: 60_000 });
+      await vi.waitFor(() => expect(second.logs()).toContain('environment policy or API-key login — killing + cold-spawning'), { timeout: 60_000 });
       await vi.waitFor(() => expect(lab.starts().length, `${second.logs()}\n${second.errors().join('\n')}`).toBe(2), { timeout: 60_000 });
       expect(second.errors()).toEqual([]);
       expect(lab.exitingServerProbesFired(), second.logs()).toBe(exitingProbes.length);

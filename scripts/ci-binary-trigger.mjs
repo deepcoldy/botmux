@@ -7,16 +7,16 @@
  *   2. `docs_only=true|false`: whether a pull request touches ONLY pure
  *      documentation/static media assets and may use the docs-only fast-path.
  *   3. `bun_mode=full|targeted|skip`: how `bun-test-shards` and `bun-test` run.
- *      - `full`: all 2 Bun shards covering 100% of non-allowlist unit tests +
+ *      - `full`: all 3 Bun shards covering 100% of non-allowlist unit tests +
  *        full timing artifact verification. ALWAYS used on `push` to master,
  *        diff errors, binary/Bun-triggering PRs, and ANY PR where Vitest falls
  *        back to `full` (because Vitest now runs allowlist-only, so Bun must
  *        cover the full non-allowlist suite with zero gap).
  *      - `targeted`: localized PRs eligible for reverse-dependency targeting.
- *        `bun-test (1/2)` runs `test:bun:self-check` plus every non-allowlist
+ *        `bun-test (1/3)` runs `test:bun:self-check` plus every non-allowlist
  *        reverse-dependency affected test, non-allowlist PR-changed unit test,
  *        `VITEST_CORE_CANARY_TESTS`, and `BUN_RUNTIME_CANARY_TESTS` (including
- *        `test/vitest-only-allowlist.test.ts`); `bun-test (2/2)` exits fast.
+ *        `test/vitest-only-allowlist.test.ts`); the remaining shards exit fast.
  *      - `skip`: pure docs PRs (`docs_only=true`), where doc consistency tests
  *        run in `test (1/1)`.
  *   4. `vitest_mode=full|targeted|targeted-empty|skip`: how `test (1/1)` runs.
@@ -132,6 +132,10 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
       'src/index-topic-indexer.ts',
       'src/index-topic-search-query.ts',
       'src/services/statusline-command.ts',
+      // Leaf modules reached directly by the compiled standalone-entry session-ready arm
+      // (PR #4399): changes to either must still exercise the standalone binary jobs.
+      'src/services/session-ready-command.ts',
+      'src/core/session-scoped-signal.ts',
     ]),
     prefixes: Object.freeze([]),
     patterns: Object.freeze([]),

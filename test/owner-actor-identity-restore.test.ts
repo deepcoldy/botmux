@@ -28,6 +28,7 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   runBytedcliInHome: vi.fn(async () => ({ ok: false, stdout: '', stderr: 'not mocked' })),
   bytedcliHomeFor: (openId: string) => join(tmpdir(), 'mock-bytedcli-home', openId),
   bytedcliLoginFingerprint: () => undefined,
+  bytedcliAccountBindingFingerprint: () => undefined,
   serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));
 const resolveLarkCliHomeForTurn = vi.fn(async (_openId: string): Promise<string | null> => null);

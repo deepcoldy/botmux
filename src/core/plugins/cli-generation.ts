@@ -10,6 +10,7 @@ import { removeSessionSkillRuntime } from '../skills/snapshot.js';
 import {
   formatUnavailableSkillDiagnostic,
   formatUnavailableSkillsUserWarning,
+  mergeRedactionCandidates,
   mergeUnavailableSkills,
   type UnavailableSkillEntry,
 } from '../skills/source-health.js';
@@ -55,6 +56,8 @@ export function prepareCliPluginGeneration(opts: {
   dataDir?: string;
   cliId: CliId;
   adapter: CliAdapter;
+  /** Effective global skills directory for this spawn (defaults to `adapter.skillsDir`). */
+  skillsDir?: string;
   workingDir: string;
   prompt: string;
   turnId?: string;
@@ -90,7 +93,7 @@ export function prepareCliPluginGeneration(opts: {
     now: opts.now,
   });
   if (opts.promptInjection === 'none') {
-    assertNoGlobalBotmuxSkills(opts.adapter.skillsDir);
+    assertNoGlobalBotmuxSkills(opts.skillsDir ?? opts.adapter.skillsDir);
     // Keep operational MCP/plugin state, but do not advertise or materialize
     // any skill catalog, including the replacement catalog on resume.
     prepareSessionSkillPrompt({ sessionId: opts.sessionId, cliId: opts.cliId,
@@ -132,6 +135,10 @@ export function prepareCliPluginGeneration(opts: {
         ...effectiveManifest,
         prioritySkills: remainingSkills,
         diagnostics: [...effectiveManifest.diagnostics, ...extraDiagnostics],
+        redactionCandidates: mergeRedactionCandidates(
+          effectiveManifest.redactionCandidates,
+          delivery.skippedSkills.map(entry => entry.sourcePath),
+        ),
       };
       if (remainingSkills.length > 0) {
         writeSessionSkillManifest(effectiveManifest);

@@ -47,7 +47,7 @@ import {
   type GlobalInstallPlan,
 } from '../utils/global-install.js';
 import { withFileLockSync } from '../utils/file-lock.js';
-import { scrubWorkflowWorkerEnv, stripDashboardH5Env } from '../utils/child-env.js';
+import { redactChildEnv, scrubWorkflowWorkerEnv, stripDashboardH5Env, stripPeerForwardEnv } from '../utils/child-env.js';
 import { isStandaloneBinary } from './self-spawn.js';
 import {
   currentUpdateStrategy,
@@ -279,7 +279,7 @@ export function globalInstallUpdateCwd(): string {
 export function installLatestBotmuxSync(plan: GlobalInstallPlan = resolveGlobalInstallPlan()): void {
   const result = spawnSync(plan.command, plan.args, {
     cwd: globalInstallUpdateCwd(),
-    env: { ...process.env, ...plan.env },
+    env: { ...redactChildEnv(process.env), ...plan.env },
     stdio: 'inherit',
     shell: process.platform === 'win32', // resolve npm.cmd / pnpm.cmd / bun.exe
   });
@@ -359,6 +359,7 @@ export function detachedRestartEnv(
   // the family from .env itself. This is credential hygiene, separate from the
   // non-secret lifecycle snapshot retained below.
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   // Resolve the persisted lifecycle snapshot before the cross-version handoff.
   // Old receivers only understand ordinary env keys. New receivers authenticate
   // this same allowlisted snapshot by successfully binding the restart lease.
@@ -434,7 +435,7 @@ export function prepareRestartDriverContext(
 
 function setsidAvailable(): boolean {
   try {
-    execSync('command -v setsid', { stdio: 'ignore' });
+    execSync('command -v setsid', { stdio: 'ignore', env: redactChildEnv(process.env) });
     return true;
   } catch {
     return false;
@@ -542,7 +543,7 @@ export function verifyBinaryRestartTarget(update: { target: string; version: str
   const result = spawnSync(update.target, ['--version'], {
     encoding: 'utf-8',
     timeout: 30_000,
-    env: { ...process.env, BOTMUX_INSTALL_PROBE: '1' },
+    env: { ...redactChildEnv(process.env), BOTMUX_INSTALL_PROBE: '1' },
   });
   const actual = result.error || result.status !== 0 ? '' : result.stdout.trim();
   if (actual && compareVersions(actual, update.version) >= 0) return actual;
@@ -635,7 +636,7 @@ export function spawnDetachedRestart(
 export function runSelfReplaceBlocking(version = 'latest'): string {
   const result = spawnSync(process.execPath, ['__self-update', version], {
     cwd: globalInstallUpdateCwd(),
-    env: process.env,
+    env: redactChildEnv(process.env),
     encoding: 'utf-8',
     // The download is ~100MB+ over a possibly proxied link; the package-manager
     // branch has no timeout either (npm's own) so match that and let the outer

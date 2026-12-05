@@ -36,3 +36,11 @@ export function offersWecomSetupSource(
   return Boolean(context.stdinIsTTY && context.stdoutIsTTY)
     && ADDS_ANOTHER_BOT.has(entry);
 }
+
+/** Same additive-entry and TTY boundary; no scripted Feishu setup behavior changes. */
+export function offersDingtalkSetupSource(
+  entry: SetupSourceEntry,
+  context: { stdinIsTTY: boolean | undefined; stdoutIsTTY: boolean | undefined },
+): boolean {
+  return Boolean(context.stdinIsTTY && context.stdoutIsTTY) && ADDS_ANOTHER_BOT.has(entry);
+}

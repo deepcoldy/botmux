@@ -45,6 +45,7 @@ const BOTMUX_CARD_ACTION_PREFIXES = [
   'repo_',
   'retry_',
   'set_',
+  'session_tag_',
   'skill_',
   'skip_',
   'stop_',

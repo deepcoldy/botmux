@@ -12,13 +12,13 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { projectCoreOnlyProgress, rememberCoreOnlyLimit } from '../src/core/core-only-progress.js';
 import { apiErrorMessageText, isTranscriptRateLimitEvent, type TranscriptEvent } from '../src/services/claude-transcript.js';
 import { drainCodexRollout, isCodexRateLimitEvent, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
-import { structuredCodexLimitState, structuredRateLimitState } from '../src/utils/cli-usage-limit.js';
+import { structuredCodexLimitState, structuredRateLimitState, isTransientRateLimit } from '../src/utils/cli-usage-limit.js';
 
 const TURN = 'turn-1';
 const ATTEMPT = 1;
@@ -104,5 +104,76 @@ describe('a structured limit the worker emits is a limit of the turn on the core
 
     expect(sent).toHaveLength(1);
     expect(progressAfterCoreReceives(sent[0])?.limit).toMatchObject({ kind: 'usage' });
+  });
+});
+
+// The emitters pass the failure record's own timestamp as the relative-hint
+// anchor while the decision clock stays the drain time. Pin this through the
+// real sliced worker functions so dropping the optional event-time argument
+// (or its wiring) turns these red even though the parser unit tests pass.
+describe('event-time anchoring through the real structured-limit emitters', () => {
+  afterEach(() => vi.useRealTimers());
+
+  function claudeEmitter(sent: unknown[]) {
+    return loadWorkerFunction<(events: readonly TranscriptEvent[]) => void>('maybeEmitStructuredRateLimit', {
+      ...emitterScope(sent),
+      isTranscriptRateLimitEvent,
+      apiErrorMessageText,
+      structuredRateLimitState,
+    });
+  }
+
+  function claudeRateEvent(uuid: string, text: string): TranscriptEvent {
+    return {
+      type: 'assistant', uuid, isApiErrorMessage: true, error: 'rate_limit', apiErrorStatus: 429,
+      timestamp: '2026-12-05T12:00:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    };
+  }
+
+  it('Claude emitter: a 30m hint recorded at 12:00 and drained at 12:01 stays transient', () => {
+    vi.useFakeTimers({ now: new Date('2026-12-05T12:01:00Z') });
+    const sent: unknown[] = [];
+    claudeEmitter(sent)([claudeRateEvent('claude-late-30m', 'API Error: 429 rate limit; try again in 30m')]);
+    const limit = (sent[0] as { usageLimit: Parameters<typeof isTransientRateLimit>[0] }).usageLimit;
+    expect(limit.retryLabel).toBe('5-10 min');
+    expect(isTransientRateLimit(limit)).toBe(true);
+  });
+
+  it('Claude emitter: a 31m hint at the same late drain stays exhausted with the event anchor', () => {
+    vi.useFakeTimers({ now: new Date('2026-12-05T12:01:00Z') });
+    const sent: unknown[] = [];
+    claudeEmitter(sent)([claudeRateEvent('claude-late-31m', 'API Error: 429 rate limit; try again in 31m')]);
+    const limit = (sent[0] as { usageLimit: Parameters<typeof isTransientRateLimit>[0] }).usageLimit;
+    expect(limit.retryLabel).toBe('31m');
+    expect(limit.retryAtMs).toBe(Date.parse('2026-12-05T12:31:00.000Z'));
+    expect(isTransientRateLimit(limit)).toBe(false);
+  });
+
+  it('Codex emitter: a 30m hint in a rate terminal is anchored to the rollout timestamp', () => {
+    vi.useFakeTimers({ now: new Date('2026-12-05T12:01:00Z') });
+    const root = mkdtempSync(join(tmpdir(), 'structured-limit-anchor-'));
+    roots.push(root);
+    const rollout = join(root, 'rollout.jsonl');
+    writeFileSync(rollout, `${JSON.stringify({
+      timestamp: '2026-12-05T12:00:00.000Z',
+      type: 'event_msg',
+      payload: {
+        type: 'task_complete', turn_id: 'codex-turn-anchor', last_agent_message: null,
+        error: { message: 'rate limit reached; try again in 30m', code: 'rate_limit_exceeded' },
+      },
+    })}\n`);
+    const events: CodexBridgeEvent[] = drainCodexRollout(rollout, 0).events;
+    expect(events[0]?.terminalLimitKind).toBe('rate');
+    const sent: unknown[] = [];
+    const emit = loadWorkerFunction<(events: readonly CodexBridgeEvent[]) => void>('maybeEmitCodexStructuredRateLimit', {
+      ...emitterScope(sent),
+      isCodexRateLimitEvent,
+      structuredCodexLimitState,
+    });
+    emit(events);
+    const limit = (sent[0] as { usageLimit: Parameters<typeof isTransientRateLimit>[0] }).usageLimit;
+    expect(limit.retryLabel).toBe('5-10 min');
+    expect(isTransientRateLimit(limit)).toBe(true);
   });
 });

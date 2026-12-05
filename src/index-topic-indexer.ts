@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { installStdioEpipeGuard } from './utils/stdio-epipe-guard.js';
 import { scrubClaudeSessionMarkerEnv,scrubInvokerTerminalEnv,scrubSessionCliHomeEnv,
-  scrubSessionTurnMarkerEnv,scrubWorkflowWorkerEnv,stripDashboardH5Env } from './utils/child-env.js';
+  scrubSessionTurnMarkerEnv,scrubWorkflowWorkerEnv,stripDashboardH5Env,stripPeerForwardEnv } from './utils/child-env.js';
 installStdioEpipeGuard();
 stripDashboardH5Env(process.env);
+stripPeerForwardEnv(process.env);
 scrubSessionTurnMarkerEnv(process.env);
 scrubSessionCliHomeEnv(process.env);
 scrubClaudeSessionMarkerEnv(process.env);
@@ -13,7 +14,7 @@ const parentPid = process.ppid;
 
 async function main(): Promise<void> {
   if (process.env.BOTMUX_TOPIC_SEARCH === '0') return;
-  const { watch } = await import('node:fs');
+  const { watch, readdirSync } = await import('node:fs');
   const { join } = await import('node:path');
   const { resolveBotmuxDataDir } = await import('./core/data-dir.js');
   const { createIndexerScheduler } = await import('./services/topic-search/indexer-scheduler.js');
@@ -33,6 +34,12 @@ async function main(): Promise<void> {
         watcher.on('error',error => { logger.warn('[topic-index] watch failed',error.message); failed(); });
         return { close: () => watcher.close() };
       } catch { return undefined; }
+    },
+    listDirectories(path) {
+      try {
+        return readdirSync(join(dataDir,path), { withFileTypes: true })
+          .filter(entry => entry.isDirectory()).map(entry => entry.name);
+      } catch { return []; }
     },
     sync: options => syncTopicIndex(dataDir,options),
     onError: error => logger.error('[topic-index] sync failed; retry on next change or full check',error instanceof Error ? error.message : String(error)),

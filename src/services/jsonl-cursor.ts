@@ -198,20 +198,31 @@ export interface JsonlDrainWindow {
   pendingTail: string;
   /** `start` + UTF-8 byte length of `completeText`: the durable frontier. */
   newOffset: number;
+  /** Device/inode from the descriptor that supplied the bytes, when requested. */
+  fileIdentity?: string;
+}
+
+function jsonlFileIdentity({ dev, ino }: Stats): string {
+  return `${dev}:${ino}`;
 }
 
 /** Read `[start, size)` of `path` and cut it at the last '\n'. When the file
  *  has nothing past `start` the window is empty and `newOffset` stays `start`.
  *  fs errors propagate to the caller. */
-export function readJsonlWindow(path: string, start: number, size: number): JsonlDrainWindow {
+export function readJsonlWindow(path: string, start: number, size: number, identityStat?: Stats): JsonlDrainWindow {
   if (size <= start) {
-    return { start, size, completeText: '', pendingTail: '', newOffset: start };
+    return {
+      start, size, completeText: '', pendingTail: '', newOffset: start,
+      ...(identityStat ? { fileIdentity: jsonlFileIdentity(identityStat) } : {}),
+    };
   }
   const len = size - start;
   const buf = Buffer.alloc(len);
   let read = 0;
+  let fileIdentity: string | undefined;
   const fd = openSync(path, 'r');
   try {
+    if (identityStat) fileIdentity = jsonlFileIdentity(fstatSync(fd));
     read = readSync(fd, buf, 0, len, start);
   } finally {
     closeSync(fd);
@@ -228,10 +239,12 @@ export function readJsonlWindow(path: string, start: number, size: number): Json
     completeText,
     pendingTail,
     newOffset: start + Buffer.byteLength(completeText, 'utf8'),
+    ...(fileIdentity ? { fileIdentity } : {}),
   };
 }
 
 export interface JsonlDrainOptions {
+  trackFileIdentity?: boolean;
   /** What `size < fromOffset` (rotated / rewritten file) means.
    *  - 'reset' (default): re-read from byte 0.
    *  - 'hold': read nothing and keep `fromOffset`, waiting for the file to
@@ -259,12 +272,13 @@ export function beginJsonlDrain(path: string, fromOffset: number, opts: JsonlDra
   if (!existsSync(path)) {
     return { kind: 'skip', reason: 'missing', newOffset: opts.missingOffset === 'keep' ? fromOffset : 0 };
   }
-  let size: number;
+  let stat: Stats;
   try {
-    size = statSync(path).size;
+    stat = statSync(path);
   } catch {
     return { kind: 'skip', reason: 'unreadable', newOffset: fromOffset };
   }
+  const { size } = stat;
   let start = fromOffset;
   let reset = false;
   if (size < start) {
@@ -272,7 +286,7 @@ export function beginJsonlDrain(path: string, fromOffset: number, opts: JsonlDra
     start = 0;
     reset = true;
   }
-  const window = readJsonlWindow(path, start, size);
+  const window = readJsonlWindow(path, start, size, opts.trackFileIdentity ? stat : undefined);
   return size === start
     ? { kind: 'idle', start, reset, window, newOffset: start }
     : { kind: 'read', start, reset, window };

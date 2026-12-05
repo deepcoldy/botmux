@@ -6,16 +6,20 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   DISPATCH_LAUNCH_SCHEMA_VERSION,
+  DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION,
   canonicalizeDispatchLaunchKickoff,
   dispatchLaunchIdentityDigest,
   dispatchLaunchPolicyDigest,
   type DispatchLaunchIdentityV1,
+  type DispatchLaunchPolicyV1,
   type DispatchLaunchPrepareRequestV1,
 } from '../src/core/dispatch-launch-contract.js';
 import { createDispatchLaunchAdmissionStore } from '../src/core/dispatch-launch-admission-store.js';
 import { createDispatchLaunchOperationStore } from '../src/core/dispatch-launch-operation-store.js';
 import { createDispatchLaunchSourceCoordinator } from '../src/core/dispatch-launch-source.js';
 import { createDispatchLaunchTargetCoordinator } from '../src/core/dispatch-launch-target.js';
+import { resolveDispatchLaunchIdentity } from '../src/core/dispatch-launch-identity.js';
+import type { BotConfig } from '../src/bot-registry.js';
 
 const DISPATCH_ID = `dl_${'1'.repeat(32)}`;
 const SHA = `sha256:${'a'.repeat(64)}`;
@@ -41,7 +45,12 @@ function request(expiresAt = '2026-09-03T11:00:00.000Z'): DispatchLaunchPrepareR
   };
 }
 
-function setup(resolveTopicStart?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveTopicStart']) {
+function setup(
+  resolveTopicStart?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveTopicStart'],
+  defaults = false,
+  defaultsPolicy?: Pick<DispatchLaunchPolicyV1, 'enabled' | 'allowedSourceAppIds'>,
+  identityOverride?: import('../src/core/dispatch-launch-target.js').DispatchLaunchTargetDependencies['resolveIdentity'],
+) {
   const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-target-'));
   const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
   const admissionStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
@@ -54,9 +63,20 @@ function setup(resolveTopicStart?: import('../src/core/dispatch-launch-target.js
   };
   const now = vi.fn(() => new Date('2026-09-03T10:00:00.000Z'));
   const isLaunchSessionActive = vi.fn(() => true);
+  const defaultsPolicyConfig: DispatchLaunchPolicyV1 | undefined = defaultsPolicy
+    ? {
+        schemaVersion: DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION,
+        allowedModels: [],
+        allowedReasoningEfforts: [],
+        ...defaultsPolicy,
+      }
+    : undefined;
   const coordinator = createDispatchLaunchTargetCoordinator({
-    target: { larkAppId: 'cli_target', cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high', policy },
-    resolveTopicStart, operationStore, admissionStore, now, resolveIdentity: () => identity,
+    target: defaults
+      ? { larkAppId: 'cli_target', cliId: 'claude-code', ...(defaultsPolicyConfig ? { policy: defaultsPolicyConfig } : {}) }
+      : { larkAppId: 'cli_target', cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high', policy },
+    resolveTopicStart, operationStore, admissionStore, now,
+    resolveIdentity: identityOverride ?? (() => defaults ? { ...identity, cliId: 'claude-code' } : identity),
     resolveWorkingDir: () => '/repo', resolveChatType: async () => 'group', capacityAvailable: () => true,
     resolveSourceOpenId: async () => 'ou_source',
     authorizeTalk: effects.authorizeTalk,
@@ -114,6 +134,99 @@ describe('dispatch launch target coordinator', () => {
     expect(admissionStore.get(DISPATCH_ID)).toBeUndefined();
     expect(effects.root).not.toHaveBeenCalled();
     expect(effects.session).not.toHaveBeenCalled();
+    expect(effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('requires explicit target policy for a shared run even when ordinary directory starts are allowed', async () => {
+    const { req } = topicRequest();
+    req.requestedOverride = null;
+    req.kickoff = canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload,
+      topicStart: { ...req.kickoff.payload.topicStart!, shared: true } });
+    const { coordinator, effects } = setup(async () => ({ ok: true as const, workingDir: '/canonical/b' }), true);
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('starts Claude with target defaults and no launch policy, retaining repo checks and replay protection', async () => {
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, effects } = setup(check, true);
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({
+      ok: true, operation: { effectiveOverride: null, launchIdentity: { cliId: 'claude-code' } },
+    });
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest({ ...identity, cliId: 'claude-code' });
+    const result = await coordinator.start(start);
+    expect(result).toMatchObject({ ok: true, operation: { state: 'awaiting_proof' } });
+    expect(await coordinator.start(start)).toEqual(result);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it('denies target-default launches when a configured policy is off or excludes the source', async () => {
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+
+    const disabled = setup(check, true, { enabled: false, allowedSourceAppIds: ['cli_source'] });
+    const disabledReq = topicRequest().req;
+    disabledReq.requestedOverride = null;
+    expect(await disabled.coordinator.prepare(disabledReq, { sourceProofVerified: true }))
+      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(disabled.effects.worker).not.toHaveBeenCalled();
+
+    const excluded = setup(check, true, { enabled: true, allowedSourceAppIds: ['cli_other'] });
+    const excludedReq = topicRequest().req;
+    excludedReq.requestedOverride = null;
+    expect(await excluded.coordinator.prepare(excludedReq, { sourceProofVerified: true }))
+      .toMatchObject({ ok: false, errorCode: 'POLICY_DENIED' });
+    expect(excluded.effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('allows target-default launches when the configured policy is enabled and lists the source', async () => {
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, effects } = setup(check, true, { enabled: true, allowedSourceAppIds: ['cli_source'] });
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({
+      ok: true, operation: { effectiveOverride: null },
+    });
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest({ ...identity, cliId: 'claude-code' });
+    const result = await coordinator.start(start);
+    expect(result).toMatchObject({ ok: true, operation: { state: 'awaiting_proof' } });
+    expect(effects.worker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      label: 'Claude config profile',
+      before: { cliId: 'claude-code', cliConfigDir: '/profile/a' },
+      after: { cliConfigDir: '/profile/b' },
+    },
+    {
+      label: 'DSH runtime variant',
+      before: { cliId: 'dsh', dshRuntime: 'official' },
+      after: { dshRuntime: 'tui' },
+    },
+  ])('rejects a $label change between prepare and start', async ({ before, after }) => {
+    let liveBot = { larkAppId: 'cli_target', backendType: 'pty', ...before } as BotConfig;
+    const { req, start } = topicRequest();
+    req.requestedOverride = null;
+    const check = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/b' }));
+    const { coordinator, effects } = setup(
+      check, true, undefined,
+      targetDefaults => resolveDispatchLaunchIdentity(liveBot, targetDefaults),
+    );
+    const prepared = await coordinator.prepare(req, { sourceProofVerified: true });
+    if (!prepared.ok || prepared.operation.state !== 'prepared') {
+      throw new Error(`prepare failed: ${JSON.stringify(prepared)}`);
+    }
+    start.policyDigest = prepared.operation.launchIdentity.policyDigest;
+    start.launchIdentityDigest = dispatchLaunchIdentityDigest(prepared.operation.launchIdentity);
+
+    liveBot = { ...liveBot, ...after } as BotConfig;
+    await expect(coordinator.start(start)).resolves.toMatchObject({
+      ok: true,
+      operation: { state: 'failed', errorCode: 'LAUNCH_IDENTITY_CHANGED' },
+    });
     expect(effects.worker).not.toHaveBeenCalled();
   });
 

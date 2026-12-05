@@ -7,9 +7,10 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
-import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import { setLarkAppId, setDecisionBoardService, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import type { DecisionBoardService } from '../src/core/decision-board/service.js';
 import { config } from '../src/config.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
 
@@ -27,6 +28,7 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-skill-injection', LEGACY],
   ['/api/bot-startup-commands', LEGACY],
   ['/api/bot-custom-passthrough', LEGACY],
+  ['/api/bot-disabled-passthrough', LEGACY],
   ['/api/bot-cantalk-daemon-commands', LEGACY],
   ['/api/bot-launch-shell', LEGACY],
   ['/api/bot-oncall-group', LEGACY],
@@ -56,6 +58,9 @@ const followExclude = { field: 'name', op: 'contains', pattern: '[已关单]' };
 const followConfig = { enabled: true, includeRules: [followInclude], excludeRules: [followExclude] };
 const CASES: readonly Case[] = [
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":true,"excludeChatIds":["oc_skip"]}}', 200, { ok: true, ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }, { ownerGroupFollow: { enabled: true, excludeChatIds: ['oc_skip'] } }],
+  ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"maxOncallChatMembers":25}}', 200, { ok: true, ownerGroupFollow: { maxOncallChatMembers: 25 } }, { ownerGroupFollow: { maxOncallChatMembers: 25 } }],
+  ...[0, -1, 3.5, '25', null, 9007199254740992].map((maxOncallChatMembers): Case =>
+    ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { maxOncallChatMembers } }), 400, { ok: false, error: 'invalid_json' }]),
   ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { ...followConfig, includeRules: [followInclude, { ...followInclude, caseSensitive: false }] } }), 200, { ok: true, ownerGroupFollow: followConfig }, { ownerGroupFollow: followConfig }],
   ['/api/bot-owner-group-follow', JSON.stringify({ ownerGroupFollow: { excludeRules: [{ field: 'any', op: 'regex', pattern: '(a|aa)+' }] } }), 400, { ok: false, error: 'invalid_json' }],
   ['/api/bot-owner-group-follow', '{"ownerGroupFollow":{"enabled":false}}', 200, { ok: true, ownerGroupFollow: null }, { ownerGroupFollow: undefined }],
@@ -83,6 +88,9 @@ const CASES: readonly Case[] = [
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":"/Ultra Goal"}', 200, { ok: true, customPassthroughCommands: '/ultra-goal' }, { customPassthroughCommands: ['/ultra-goal'] }],
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":"/goal ; /export"}', 200, { ok: true, customPassthroughCommands: '/goal /export' }, { customPassthroughCommands: ['/goal', '/export'] }],
   ['/api/bot-custom-passthrough', '{"customPassthroughCommands":""}', 200, { ok: true, customPassthroughCommands: '' }, { customPassthroughCommands: undefined }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":"/usage /diff"}', 200, { ok: true, disabledPassthroughCommands: '/usage /diff' }, { disabledPassthroughCommands: ['/usage', '/diff'] }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":"/Status, /Usage /Ultra Goal"}', 200, { ok: true, disabledPassthroughCommands: '/usage /ultra-goal' }, { disabledPassthroughCommands: ['/usage', '/ultra-goal'] }],
+  ['/api/bot-disabled-passthrough', '{"disabledPassthroughCommands":""}', 200, { ok: true, disabledPassthroughCommands: '' }, { disabledPassthroughCommands: undefined }],
   ['/api/bot-cantalk-daemon-commands', '{"canTalkDaemonCommands":"/status /clear"}', 200, { ok: true, canTalkDaemonCommands: '/status' }, { canTalkDaemonCommands: ['/status'] }],
   ['/api/bot-cantalk-daemon-commands', '{"canTalkDaemonCommands":"nonsense"}', 400, { ok: false, error: 'empty' }],
   ['/api/bot-launch-shell', '{"launchShell":"bash"}', 200, { ok: true, launchShell: 'bash' }, { launchShell: 'bash' }],
@@ -235,6 +243,40 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('applies mention permission changes to the running bot and persists them for the next start', async () => {
+    const live = getBot(APP_ID).config;
+    const route = '/api/bot-grant-prefs';
+    expect(live.allowArbitraryMention).toBeUndefined();
+    for (const enabled of [true, false]) {
+      const response = await put(route, JSON.stringify({ allowArbitraryMention: enabled }));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, allowArbitraryMention: enabled });
+      expect(live.allowArbitraryMention === true).toBe(enabled);
+      expect(persistedBot().allowArbitraryMention).toBe(enabled || undefined);
+    }
+    expect((await put(route, '{"allowArbitraryMention":"true"}')).status).toBe(400);
+    expect(live.allowArbitraryMention).toBeUndefined();
+  });
+
+  it('triggers a task board card refresh after a successful steward config PUT', async () => {
+    const refresh = vi.fn();
+    setDecisionBoardService({ taskBoardCard: { refresh } } as unknown as DecisionBoardService);
+    try {
+      const res = await put('/api/bot-steward', JSON.stringify({
+        steward: { enabled: true, chatId: 'oc_dm', taskBoardCard: true },
+      }));
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toMatchObject({
+        ok: true,
+        steward: { enabled: true, chatId: 'oc_dm', taskBoardCard: true },
+      });
+      // 保存成功后立即对账一次卡片（关开关→停用、换会话→迁移），不等下一次账本变化。
+      expect(refresh).toHaveBeenCalledTimes(1);
+    } finally {
+      setDecisionBoardService(null);
+    }
+  });
+
   it.each(ROUTES)('%s answers 503 before the daemon is bound, without touching bots.json', async (path, notBound) => {
     setLarkAppId('');
     const before = readFileSync(configPath, 'utf8');
@@ -268,6 +310,104 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     if (status !== 200) {
       expect(persistedBot()).toEqual({ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' });
     }
+  });
+
+  describe('saving a zero-injection CLI or backend', () => {
+    const setBot = (cliId: string, backendType: string, promptInjection = 'none') => {
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId, backendType, promptInjection }]));
+      __testOnly_resetBotRegistry();
+      loadBotConfigs().forEach(registerBot);
+    };
+
+    let oldPath: string | undefined;
+    let oldDefault: typeof config.daemon.backendType;
+    beforeEach(() => {
+      oldPath = process.env.PATH;
+      oldDefault = config.daemon.backendType;
+      config.daemon.backendType = 'pty';
+      // Exercise the real backend HTTP preflight without requiring ZMX on the host.
+      writeFileSync(join(dir, 'zmx'), '#!/bin/sh\ncase "$1" in version) echo "zmx 0.7.0";; list) exit 0;; *) exit 1;; esac\n', { mode: 0o700 });
+      process.env.PATH = [dir, oldPath].filter(Boolean).join(':');
+    });
+    afterEach(() => {
+      config.daemon.backendType = oldDefault;
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    });
+
+    it.each([
+      ['antigravity', 'pty', '/api/bot-backend-type', { backendType: 'zmx' }],
+      ['claude-code', 'zmx', '/api/bot-agent', { cliId: 'antigravity' }],
+    ] as const)('rejects introducing the unsupported combination from %s/%s', async (cli, backend, route, body) => {
+      setBot(cli, backend);
+      const before = readFileSync(configPath, 'utf8');
+      const response = await put(route, JSON.stringify(body));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ ok: false, error: 'zero_prompt_zmx_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(getBot(APP_ID).config).toMatchObject({ cliId: cli, backendType: backend, promptInjection: 'none' });
+    });
+
+    it('allows editing or repairing an already persisted bad pair', async () => {
+      setBot('antigravity', 'zmx');
+      expect((await put('/api/bot-backend-type', '{"backendType":"zmx"}')).status).toBe(200);
+      expect((await put('/api/bot-agent', '{"cliId":"antigravity","model":"custom-model"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'antigravity', backendType: 'zmx', model: 'custom-model' });
+      expect((await put('/api/bot-backend-type', '{"backendType":null}')).status).toBe(200);
+      expect(persistedBot()).not.toHaveProperty('backendType');
+      expect(getBot(APP_ID).config.backendType).toBeUndefined();
+
+      setBot('antigravity', 'zmx');
+      expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none', backendType: 'zmx' });
+    });
+
+    it('validates the inherited backend when removing a working override', async () => {
+      config.daemon.backendType = 'zmx';
+      setBot('antigravity', 'pty');
+      const before = readFileSync(configPath, 'utf8');
+      const response = await put('/api/bot-backend-type', '{"backendType":null}');
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'zero_prompt_zmx_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(getBot(APP_ID).config.backendType).toBe('pty');
+    });
+
+    it('honors remote CLI pairing when entering or leaving a remote backend', async () => {
+      setBot('claude-code', 'pty');
+      const before = readFileSync(configPath, 'utf8');
+      const response = await put('/api/bot-agent', '{"cliId":"riff"}');
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'zero_prompt_remote_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      setBot('riff', 'riff');
+      expect((await put('/api/bot-agent', '{"cliId":"antigravity"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'antigravity', promptInjection: 'none' });
+      expect(persistedBot()).not.toHaveProperty('backendType');
+      expect(getBot(APP_ID).config.backendType).toBeUndefined();
+    });
+
+    it('clears the stale remote override before validating the next local CLI against the daemon default', async () => {
+      config.daemon.backendType = 'zmx';
+      setBot('riff', 'riff');
+      const before = readFileSync(configPath, 'utf8');
+      const rejected = await put('/api/bot-agent', '{"cliId":"antigravity"}');
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ error: 'zero_prompt_zmx_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none' });
+      expect(persistedBot()).not.toHaveProperty('backendType');
+    });
+
+    it('retains ordinary injection and the automatic remote pairing it supports', async () => {
+      setBot('antigravity', 'pty', 'default');
+      expect((await put('/api/bot-backend-type', '{"backendType":"zmx"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'antigravity', backendType: 'zmx' });
+      expect((await put('/api/bot-agent', '{"cliId":"riff"}')).status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'riff', backendType: 'riff' });
+    });
   });
 
   it('/api/bot-owner-group-follow rejects new apiOnly config and permits clearing it', async () => {
@@ -367,6 +507,31 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(getBot(APP_ID).config.bareRenamePassthrough).toBeUndefined();
     expect(await shown()).toBe(false);
     expect(persistedBot()).not.toHaveProperty('bareRenamePassthrough');
+  });
+
+  it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {
+    // 复审 R2 阻断：写路径与 store 投影都有该字段，但在线 GET /api/bot-default-oncall
+    // 的响应对象漏投影，Dashboard 刷新后开关显示回关闭。这里钉住真实 PUT → 落盘 → GET 读回。
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).suppressResumeSuccessNotice;
+    };
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"suppressResumeSuccessNotice":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, suppressResumeSuccessNotice: true });
+    expect(persistedBot().suppressResumeSuccessNotice).toBe(true);
+    expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBe(true);
+    expect(await shown()).toBe(true);
+
+    const off = await put('/api/bot-card-prefs', '{"suppressResumeSuccessNotice":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, suppressResumeSuccessNotice: false });
+    expect(persistedBot()).not.toHaveProperty('suppressResumeSuccessNotice');
+    expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBeUndefined();
+    expect(await shown()).toBe(false);
   });
 
   it('/api/bot-env merges and removes keys, then clears an empty merge result', async () => {
@@ -507,5 +672,136 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     const defaultsRes = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
     expect(defaultsRes.status).toBe(200);
     expect(await defaultsRes.json()).toMatchObject({ envelopeInjection: 'auto' });
+  });
+});
+
+describe('R30 PUT /api/bot-agent 同请求切换 cliConfigDir 与 model 时按最终目标根授权', () => {
+  const APP = 'pr4370_r30_ipc';
+  const RELAY_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'BOTMUX_SANDBOX'] as const;
+  let dir: string;
+  let rootA: string;
+  let rootB: string;
+  let emptyHome: string;
+  let configPath: string;
+  let handle: IpcServerHandle | null = null;
+  let prevBotsConfig: string | undefined;
+  let prevGlobalConfig: string | undefined;
+  let savedEnv: Record<string, string | undefined> = {};
+
+  const putAgent = (body: Record<string, unknown>) => fetch(`http://127.0.0.1:${handle!.port}/api/bot-agent`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    // /api/bot-agent 要求 body.cliId（Dashboard 始终随完整 Agent 表单提交）。
+    body: JSON.stringify({ cliId: 'claude-code', ...body }),
+  });
+  const diskBot = () => JSON.parse(readFileSync(configPath, 'utf8'))[0] as Record<string, unknown>;
+  const writeSettings = (root: string, settings: unknown) =>
+    writeFileSync(join(root, 'settings.json'), JSON.stringify(settings));
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'pr4370-r30-dir-'));
+    rootA = mkdtempSync(join(tmpdir(), 'pr4370-r30-a-'));
+    rootB = mkdtempSync(join(tmpdir(), 'pr4370-r30-b-'));
+    emptyHome = mkdtempSync(join(tmpdir(), 'pr4370-r30-home-'));
+    configPath = join(dir, 'bots.json');
+    savedEnv = {};
+    for (const key of RELAY_KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    prevBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = configPath;
+    prevGlobalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dir, 'global-config.json');
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', cliConfigDir: rootA },
+    ]), null, 2);
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach((c: any) => registerBot(c));
+    setLarkAppId(APP);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+  });
+
+  afterEach(async () => {
+    if (handle) await handle.close();
+    handle = null;
+    setLarkAppId('');
+    __testOnly_resetBotRegistry();
+    for (const key of RELAY_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+    else process.env.BOTS_CONFIG = prevBotsConfig;
+    if (prevGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    else process.env.BOTMUX_GLOBAL_CONFIG_FILE = prevGlobalConfig;
+    for (const d of [dir, rootA, rootB, emptyHome]) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('场景1：旧根 A 无 replace、新根 B=replace[b-only]，同请求写 opus+cliConfigDir=B 按目标根拒绝且不落盘', async () => {
+    // Kimi R28/R29 review 6164195656 双向复现之一：旧代码在 cliConfigDir
+    // 落盘前按旧根 A 授权 → 200，最终磁盘 B+opus（名单外模型持久化）。
+    writeSettings(rootA, {});
+    writeSettings(rootB, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'b-only' }] },
+    });
+    const res = await putAgent({ model: 'opus', cliConfigDir: rootB });
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: false, error: 'config_selection_changed' });
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootA);
+    expect(disk.model).toBeUndefined();
+  });
+
+  it('场景2：旧根 A=replace[a-only]、新根 B=append，同请求写 opus+cliConfigDir=B 按目标根放行并落盘', async () => {
+    // 双向复现之二：旧代码按旧根 A 误拒合法的 B+opus（400 config_selection_changed）。
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    writeSettings(rootB, {
+      modelPicker: { options: [{ model: 'b-append' }] },
+    });
+    const res = await putAgent({ model: 'opus', cliConfigDir: rootB });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ ok: true });
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootB);
+    expect(disk.model).toBe('opus');
+  });
+
+  it('保留语义：请求不含 cliConfigDir 时沿用当前根并按该根授权（名单外拒、名单内放）', async () => {
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    const denied = await putAgent({ model: 'opus' });
+    expect(denied.status).toBe(400);
+    const deniedBody = await denied.json();
+    expect(deniedBody).toMatchObject({ error: 'config_selection_changed' });
+    expect(diskBot().cliConfigDir).toBe(rootA);
+
+    const allowed = await putAgent({ model: 'a-only' });
+    expect(allowed.status).toBe(200);
+    const disk = diskBot();
+    expect(disk.cliConfigDir).toBe(rootA);
+    expect(disk.model).toBe('a-only');
+  });
+
+  it('清除语义：cliConfigDir=null 时目标根为空，不被旧 replace 根误拒且字段落盘清除', async () => {
+    const savedHome = process.env.HOME;
+    process.env.HOME = emptyHome;
+    writeSettings(rootA, {
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: 'a-only' }] },
+    });
+    try {
+      const res = await putAgent({ model: 'opus', cliConfigDir: null });
+      expect(res.status).toBe(200);
+      const disk = diskBot();
+      expect(disk.cliConfigDir).toBeUndefined();
+      expect(disk.model).toBe('opus');
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
   });
 });

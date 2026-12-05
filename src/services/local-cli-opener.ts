@@ -36,6 +36,7 @@ export const LOCAL_CLI_IDS = [
   'grok',
   'zcode',
   'doubao',
+  'codebuddy',
 ] as const satisfies readonly CliId[];
 
 export type LocalCliId = typeof LOCAL_CLI_IDS[number];
@@ -65,6 +66,7 @@ const RESUME_COMMAND_PREFIXES: Record<Exclude<LocalCliId, 'oh-my-pi'>, string> =
   'grok': 'grok --resume',
   'zcode': 'zcode --resume',
   'doubao': 'doubao --resume',
+  'codebuddy': 'codebuddy --resume',
 };
 
 type AdoptedMetadata = NonNullable<DaemonSession['adoptedFrom']> | NonNullable<DaemonSession['session']['adoptedFrom']>;
