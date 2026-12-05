@@ -5,11 +5,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { DurableAuxiliaryStateRecord, DurableCoordinationStore, DurableJson } from '../src/services/durable-coordination.js';
 import {
   createDurableAuxiliaryGc,
+  createDefaultAuxiliaryGcNamespaces,
   DASHBOARD_SESSION_SID_GC_PREFIX,
   DASHBOARD_SESSION_TOK_GC_PREFIX,
   DASHBOARD_SESSION_RETENTION_GRACE_MS,
-  DURABLE_AUXILIARY_GC_CURSOR_PREFIX,
-  DURABLE_AUXILIARY_GC_CURSOR_TYPE,
+  DURABLE_AUXILIARY_GC_CURSOR_KEY,
   DURABLE_AUXILIARY_GC_LEASE_KEY,
   PEER_ENDPOINT_GC_PREFIX,
   PEER_ENDPOINT_RETENTION_GRACE_MS,
@@ -23,7 +23,7 @@ import {
   type DeleteAuxiliaryStateFn,
 } from '../src/services/durable-auxiliary-gc.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
-import type { SessionLease } from '../src/services/durable-coordination.js';
+import type { SessionLease, WriteAuxiliaryStateInput } from '../src/services/durable-coordination.js';
 
 const tempDirs: string[] = [];
 const activeStores: SqliteDurableCoordinationStore[] = [];
@@ -60,10 +60,28 @@ function createDeletableTestStore(now: () => number): {
       return baseStore.readAuxiliaryState(key);
     },
     listAuxiliaryStates: async input => {
-      const res = await baseStore.listAuxiliaryStates(input);
+      // Emulate physical deletion before pagination, rather than filtering a
+      // fixed SQL page afterwards (which would let deleted rows consume the
+      // requested page size and corrupt the overlay's next cursor).
+      const available: DurableAuxiliaryStateRecord[] = [];
+      let afterStateKey = input.afterStateKey;
+      for (let readPage = 0; readPage < 100; readPage += 1) {
+        const res = await baseStore.listAuxiliaryStates({
+          prefix: input.prefix,
+          ...(afterStateKey !== undefined ? { afterStateKey } : {}),
+          limit: 1_000,
+        });
+        available.push(...res.records.filter(record => !deletedKeys.has(record.stateKey)));
+        if (available.length > input.limit || !res.nextStateKey
+            || (afterStateKey !== undefined && res.nextStateKey <= afterStateKey)) break;
+        afterStateKey = res.nextStateKey;
+      }
+      const records = available.slice(0, input.limit);
       return {
-        records: res.records.filter(r => !deletedKeys.has(r.stateKey)),
-        ...(res.nextStateKey ? { nextStateKey: res.nextStateKey } : {}),
+        records,
+        ...(available.length > input.limit && records.length > 0
+          ? { nextStateKey: records.at(-1)!.stateKey }
+          : {}),
       };
     },
     writeAuxiliaryState: async input => {
@@ -164,6 +182,17 @@ function validDashboardSid(expiresAt: number, status: 'active' | 'revoked' = 're
     version: 1, type: 'botmux.dashboard-session.sid', authSessionId,
     status, expiresAt,
   };
+}
+
+async function readCursorNamespace(
+  store: SqliteDurableCoordinationStore,
+  name = 'terminal-route',
+): Promise<{ afterStateKey: string | null; nonWrapPasses: number } | undefined> {
+  const record = await store.readAuxiliaryState(DURABLE_AUXILIARY_GC_CURSOR_KEY);
+  const value = record?.value as {
+    namespaces?: Record<string, { afterStateKey: string | null; nonWrapPasses: number }>;
+  } | undefined;
+  return value?.namespaces?.[name];
 }
 
 afterEach(() => {
@@ -464,14 +493,14 @@ describe('unified durable auxiliary retention GC', () => {
     const pass1 = await gc.sweepOnce({ pageLimit: 1, maxPagesPerNamespace: 1 });
     expect(pass1.deleted).toBe(0);
     expect(deletedKeys.has(tailKey)).toBe(false);
-    const cursorAfterPass1 = await baseStore.readAuxiliaryState(`${DURABLE_AUXILIARY_GC_CURSOR_PREFIX}terminal-route`);
-    expect((cursorAfterPass1?.value as { afterStateKey?: string } | undefined)?.afterStateKey).toBe(liveKey);
+    const cursorAfterPass1 = await readCursorNamespace(baseStore);
+    expect(cursorAfterPass1?.afterStateKey).toBe(liveKey);
 
     const pass2 = await gc.sweepOnce({ pageLimit: 1, maxPagesPerNamespace: 1 });
     expect(pass2.deleted).toBe(1);
     expect(deletedKeys.has(tailKey)).toBe(true);
-    const cursorAfterPass2 = await baseStore.readAuxiliaryState(`${DURABLE_AUXILIARY_GC_CURSOR_PREFIX}terminal-route`);
-    expect((cursorAfterPass2?.value as { afterStateKey?: string | null } | undefined)?.afterStateKey).toBeNull();
+    const cursorAfterPass2 = await readCursorNamespace(baseStore);
+    expect(cursorAfterPass2?.afterStateKey).toBeNull();
   });
 
   it('advances a multi-page scan across passes through page-boundary cursors', async () => {
@@ -514,11 +543,12 @@ describe('unified durable auxiliary retention GC', () => {
       },
       listAuxiliaryStates: async (input: { prefix: string; afterStateKey?: string; limit: number }) => {
         listCalls += 1;
+        const snapshot = await store.listAuxiliaryStates(input);
         if (listCalls === 1) {
           resolveEntered();
           await gate;
         }
-        return store.listAuxiliaryStates(input);
+        return snapshot;
       },
     };
 
@@ -538,6 +568,8 @@ describe('unified durable auxiliary retention GC', () => {
     const resA = await passA;
     expect(renewCalls).toBeGreaterThanOrEqual(1);
     expect(resA.skippedReason).toBe('lease_lost');
+    expect(resA.scanned).toBe(0);
+    expect(resA.deleted).toBe(0);
   }, 30_000);
 
   it('applies every namespace retention grace as a strict boundary with canonical key identity', async () => {
@@ -732,49 +764,232 @@ describe('unified durable auxiliary retention GC', () => {
     expect(pass3.skippedConflict).toBeGreaterThanOrEqual(1);
   });
 
-  it('cursor checkpoint CAS does not let a stale pass overwrite a newer owner cursor', async () => {
-    const nowMs = 59_000_000;
+  it('fences a stale cursor write that arrives after the new owner checkpoint', async () => {
+    let nowMs = 59_000_000;
     const { baseStore, store } = createDeletableTestStore(() => nowMs);
     const keyA = `${TERMINAL_ROUTE_GC_PREFIX}a-old`;
-    const keyB = `${TERMINAL_ROUTE_GC_PREFIX}b-old`;
+    const keyB = `${TERMINAL_ROUTE_GC_PREFIX}b-live`;
+    const keyC = `${TERMINAL_ROUTE_GC_PREFIX}c-old`;
     await seedAux(store, keyA, validTerminalRoute('a-old', nowMs - 20 * 60_000));
-    await seedAux(store, keyB, validTerminalRoute('b-old', nowMs - 20 * 60_000));
+    await seedAux(store, keyB, validTerminalRoute('b-live', nowMs + 3_600_000));
+    await seedAux(store, keyC, validTerminalRoute('c-old', nowMs - 20 * 60_000));
 
-    let advancedConcurrently = false;
-    const fencingStore = {
+    let releaseOldWrite: () => void = () => undefined;
+    const oldWriteGate = new Promise<void>(resolve => { releaseOldWrite = resolve; });
+    let markOldWriteEntered: () => void = () => undefined;
+    const oldWriteEntered = new Promise<void>(resolve => { markOldWriteEntered = resolve; });
+    let armed = true;
+    const oldStore = {
+      ...store,
+      writeAuxiliaryState: async (input: WriteAuxiliaryStateInput) => {
+        if (armed && input.lease.sessionKey === DURABLE_AUXILIARY_GC_CURSOR_KEY) {
+          armed = false;
+          markOldWriteEntered();
+          await oldWriteGate;
+        }
+        return store.writeAuxiliaryState(input);
+      },
+    };
+    const namespaces = [createDefaultAuxiliaryGcNamespaces()[0]!];
+    const oldGc = createDurableAuxiliaryGc({ store: oldStore, ownerId: 'gc-old', now: () => nowMs, namespaces });
+    const oldPass = oldGc.sweepOnce({ pageLimit: 1, maxPagesPerNamespace: 1 });
+    await oldWriteEntered;
+    nowMs += 31_000;
+
+    const newGc = createDurableAuxiliaryGc({ store, ownerId: 'gc-new', now: () => nowMs, namespaces });
+    await newGc.sweepOnce({ pageLimit: 1, maxPagesPerNamespace: 1 });
+    expect((await readCursorNamespace(baseStore))?.afterStateKey).toBe(keyB);
+
+    // The delayed write still carries old owner+epoch; the provider rejects it
+    // before CAS, so the newer high-water mark remains untouched.
+    releaseOldWrite();
+    const oldResult = await oldPass;
+    expect(oldResult.skippedReason).toBe('lease_lost');
+    expect((await readCursorNamespace(baseStore))?.afterStateKey).toBe(keyB);
+  });
+
+  it('lets the current owner advance after an older owner checkpoint', async () => {
+    let nowMs = 59_100_000;
+    const { baseStore, store } = createDeletableTestStore(() => nowMs);
+    const keyA = `${TERMINAL_ROUTE_GC_PREFIX}a-old`;
+    const keyB = `${TERMINAL_ROUTE_GC_PREFIX}b-live`;
+    const keyC = `${TERMINAL_ROUTE_GC_PREFIX}c-old`;
+    await seedAux(store, keyA, validTerminalRoute('a-old', nowMs - 20 * 60_000));
+    await seedAux(store, keyB, validTerminalRoute('b-live', nowMs + 3_600_000));
+    await seedAux(store, keyC, validTerminalRoute('c-old', nowMs - 20 * 60_000));
+    const namespaces = [createDefaultAuxiliaryGcNamespaces()[0]!];
+
+    const oldGc = createDurableAuxiliaryGc({ store, ownerId: 'gc-old-first', now: () => nowMs, namespaces });
+    await oldGc.sweepOnce({ pageLimit: 1, maxPagesPerNamespace: 1 });
+    expect((await readCursorNamespace(baseStore))?.afterStateKey).toBe(keyA);
+
+    nowMs += 31_000;
+    const newGc = createDurableAuxiliaryGc({ store, ownerId: 'gc-new-second', now: () => nowMs, namespaces });
+    await newGc.sweepOnce({ pageLimit: 1, maxPagesPerNamespace: 1 });
+    expect((await readCursorNamespace(baseStore))?.afterStateKey).toBe(keyB);
+  });
+
+  it('revalidates the cluster lease and retries a cursor CAS conflict with the latest revision', async () => {
+    const nowMs = 59_200_000;
+    const { baseStore, store } = createDeletableTestStore(() => nowMs);
+    const keyA = `${TERMINAL_ROUTE_GC_PREFIX}a-old`;
+    const keyB = `${TERMINAL_ROUTE_GC_PREFIX}b-live`;
+    const keyC = `${TERMINAL_ROUTE_GC_PREFIX}c-old`;
+    await seedAux(store, keyA, validTerminalRoute('a-old', nowMs - 20 * 60_000));
+    await seedAux(store, keyB, validTerminalRoute('b-live', nowMs + 3_600_000));
+    await seedAux(store, keyC, validTerminalRoute('c-old', nowMs - 20 * 60_000));
+
+    let cursorAttempts = 0;
+    const conflictOnceStore = {
+      ...store,
+      writeAuxiliaryState: async (input: WriteAuxiliaryStateInput) => {
+        if (input.lease.sessionKey === DURABLE_AUXILIARY_GC_CURSOR_KEY) {
+          cursorAttempts += 1;
+          if (cursorAttempts === 1) return { kind: 'conflict' as const };
+        }
+        return store.writeAuxiliaryState(input);
+      },
+    };
+    const namespaces = [createDefaultAuxiliaryGcNamespaces()[0]!];
+    const gc = createDurableAuxiliaryGc({ store: conflictOnceStore, ownerId: 'gc-cas-retry', now: () => nowMs, namespaces });
+    const result = await gc.sweepOnce({ pageLimit: 1, maxPagesPerNamespace: 1 });
+    expect(result.skippedReason).toBeUndefined();
+    expect(cursorAttempts).toBe(2);
+    expect((await readCursorNamespace(baseStore))?.afterStateKey).toBe(keyA);
+  });
+
+  it('guarantees a periodic wrap so a recovered head is retried under continual tail appends', async () => {
+    const nowMs = 59_300_000;
+    const { baseStore, store } = createDeletableTestStore(() => nowMs);
+    const headKey = `${TERMINAL_ROUTE_GC_PREFIX}a-recovered`;
+    await seedAux(store, headKey, validTerminalRoute('a-recovered', nowMs - 20 * 60_000));
+    for (const id of ['b-old', 'c-old']) {
+      await seedAux(store, `${TERMINAL_ROUTE_GC_PREFIX}${id}`, validTerminalRoute(id, nowMs - 20 * 60_000));
+    }
+    const held = await baseStore.acquireSessionLease({
+      sessionKey: headKey, ownerId: 'temporary-writer', leaseDurationMs: 60_000,
+    });
+    expect(held.kind).toBe('acquired');
+
+    let headAttempts = 0;
+    const countingStore = {
       ...store,
       acquireSessionLease: async (input: { sessionKey: string; ownerId: string; leaseDurationMs: number }) => {
-        // When the stale pass reaches its cursor checkpoint lease, simulate a
-        // new owner that already advanced the cursor during this pass.
-        if (!advancedConcurrently && input.sessionKey.startsWith(DURABLE_AUXILIARY_GC_CURSOR_PREFIX)) {
-          advancedConcurrently = true;
-          const writerLease = await baseStore.acquireSessionLease({
-            sessionKey: input.sessionKey, ownerId: 'new-owner', leaseDurationMs: 10_000,
-          });
-          if (writerLease.kind === 'acquired') {
-            try {
-              await baseStore.writeAuxiliaryState({
-                lease: writerLease.lease,
-                expectedRevision: null,
-                value: { version: 1, type: DURABLE_AUXILIARY_GC_CURSOR_TYPE, afterStateKey: keyB },
-              });
-            } finally {
-              await baseStore.releaseSessionLease(writerLease.lease).catch(() => undefined);
-            }
-          }
-        }
+        if (input.sessionKey === headKey) headAttempts += 1;
         return store.acquireSessionLease(input);
       },
     };
+    const namespaces = [createDefaultAuxiliaryGcNamespaces()[0]!];
+    const gc = createDurableAuxiliaryGc({ store: countingStore, ownerId: 'gc-periodic-wrap', now: () => nowMs, namespaces });
+    const options = { maxDeletesPerPass: 1, pageLimit: 1, maxPagesPerNamespace: 1 };
+    const first = await gc.sweepOnce(options);
+    expect(first.skippedOccupied).toBe(1);
+    expect(headAttempts).toBe(1);
+    if (held.kind === 'acquired') await baseStore.releaseSessionLease(held.lease);
 
-    const gc = createDurableAuxiliaryGc({ store: fencingStore, ownerId: 'gc-stale', now: () => nowMs });
-    await gc.sweepOnce({ pageLimit: 1, maxPagesPerNamespace: 1 });
+    for (let pass = 0; pass < 3; pass += 1) {
+      const id = `z-old-${pass}`;
+      await seedAux(store, `${TERMINAL_ROUTE_GC_PREFIX}${id}`, validTerminalRoute(id, nowMs - 20 * 60_000));
+      const result = await gc.sweepOnce(options);
+      expect(result.deleted).toBe(1);
+      expect(headAttempts).toBe(1);
+      expect(await store.readAuxiliaryState(headKey)).not.toBeUndefined();
+      const cursor = await readCursorNamespace(baseStore);
+      if (pass === 2) expect(cursor?.afterStateKey, `append pass ${pass}`).toBeNull();
+      else expect(cursor?.afterStateKey, `append pass ${pass}`).not.toBeNull();
+    }
 
-    const cursorRec = await baseStore.readAuxiliaryState(`${DURABLE_AUXILIARY_GC_CURSOR_PREFIX}terminal-route`);
-    expect(advancedConcurrently).toBe(true);
-    // The newer checkpoint (keyB) wins; the stale pass's CAS base revision
-    // (null, read before the concurrent advance) must not overwrite it with keyA.
-    expect((cursorRec?.value as { afterStateKey?: string } | undefined)?.afterStateKey).toBe(keyB);
+    // The fourth advancing checkpoint forced a wrap; this fifth pass retries
+    // and removes the recovered head while newly appended tails keep moving.
+    const fifth = await gc.sweepOnce(options);
+    expect(fifth.deleted).toBe(1);
+    expect(headAttempts).toBe(2);
+    expect(await store.readAuxiliaryState(headKey)).toBeUndefined();
+  });
+
+  it('stops before a later key when a slow read loses the cluster lease', async () => {
+    let nowMs = 59_400_000;
+    const { store, deletedKeys } = createDeletableTestStore(() => nowMs);
+    const keyA = `${TERMINAL_ROUTE_GC_PREFIX}a-slow`;
+    const keyB = `${TERMINAL_ROUTE_GC_PREFIX}b-later`;
+    await seedAux(store, keyA, validTerminalRoute('a-slow', nowMs - 20 * 60_000));
+    await seedAux(store, keyB, validTerminalRoute('b-later', nowMs - 20 * 60_000));
+
+    let releaseRead: () => void = () => undefined;
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+    let markReadEntered: () => void = () => undefined;
+    const readEntered = new Promise<void>(resolve => { markReadEntered = resolve; });
+    let readArmed = true;
+    const slowStore = {
+      ...store,
+      readAuxiliaryState: async (stateKey: string) => {
+        if (readArmed && stateKey === keyA) {
+          readArmed = false;
+          markReadEntered();
+          await readGate;
+        }
+        return store.readAuxiliaryState(stateKey);
+      },
+    };
+    const namespaces = [createDefaultAuxiliaryGcNamespaces()[0]!];
+    const oldGc = createDurableAuxiliaryGc({ store: slowStore, ownerId: 'gc-slow-read', now: () => nowMs, namespaces });
+    const oldPass = oldGc.sweepOnce();
+    await readEntered;
+
+    let releaseNewDelete: () => void = () => undefined;
+    const newDeleteGate = new Promise<void>(resolve => { releaseNewDelete = resolve; });
+    let markNewDeleted: () => void = () => undefined;
+    const newDeleted = new Promise<void>(resolve => { markNewDeleted = resolve; });
+    const newStore = {
+      ...store,
+      deleteAuxiliaryState: async (input: { lease: SessionLease; expectedRevision: number }) => {
+        const result = await store.deleteAuxiliaryState(input);
+        if (input.lease.sessionKey === keyA) {
+          markNewDeleted();
+          await newDeleteGate;
+        }
+        return result;
+      },
+    };
+    const newGc = createDurableAuxiliaryGc({ store: newStore, ownerId: 'gc-new-owner', now: () => nowMs, namespaces });
+    nowMs += 31_000;
+    const newPass = newGc.sweepOnce();
+    await newDeleted;
+
+    releaseRead();
+    const oldResult = await oldPass;
+    expect(oldResult.skippedReason).toBe('lease_lost');
+    expect(oldResult.deleted).toBe(0);
+    // B is still inside its first delete response; A must not delete b after
+    // discovering that a disappeared during its lease-losing read.
+    expect(deletedKeys.has(keyB)).toBe(false);
+    releaseNewDelete();
+    await newPass;
+  });
+
+  it('does not issue a cursor write when the checkpoint fence finds a stale lease', async () => {
+    let nowMs = 59_500_000;
+    const { store } = createDeletableTestStore(() => nowMs);
+    const key = `${TERMINAL_ROUTE_GC_PREFIX}checkpoint-lost`;
+    await seedAux(store, key, validTerminalRoute('checkpoint-lost', nowMs - 20 * 60_000));
+    let cursorWrites = 0;
+    const gatedStore = {
+      ...store,
+      releaseSessionLease: async (lease: SessionLease) => {
+        const result = await store.releaseSessionLease(lease);
+        if (lease.sessionKey === key) nowMs += 31_000;
+        return result;
+      },
+      writeAuxiliaryState: async (input: WriteAuxiliaryStateInput) => {
+        if (input.lease.sessionKey === DURABLE_AUXILIARY_GC_CURSOR_KEY) cursorWrites += 1;
+        return store.writeAuxiliaryState(input);
+      },
+    };
+    const namespaces = [createDefaultAuxiliaryGcNamespaces()[0]!];
+    const gc = createDurableAuxiliaryGc({ store: gatedStore, ownerId: 'gc-checkpoint-stale', now: () => nowMs, namespaces });
+    const result = await gc.sweepOnce();
+    expect(result.skippedReason).toBe('lease_lost');
+    expect(cursorWrites).toBe(0);
   });
 
   it('stop() bounded-waits for an in-flight gated sweep', async () => {

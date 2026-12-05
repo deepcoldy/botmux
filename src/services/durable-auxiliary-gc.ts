@@ -13,11 +13,15 @@ import {
 
 export const DURABLE_AUXILIARY_GC_LEASE_KEY = 'auxiliary::cluster-gc::lease' as const;
 /**
- * Per-namespace resume cursors live under their own prefix. They are never
- * matched by any data-namespace prefix scan and are not themselves GC targets.
+ * One cursor record shares the cluster lease's state key. Checkpoint writes use
+ * the active cluster lease itself, so the provider atomically rejects a stale
+ * owner+epoch instead of allowing an older pass to overwrite newer progress.
+ * The record lives outside every data-namespace prefix and is not a GC target.
  */
-export const DURABLE_AUXILIARY_GC_CURSOR_PREFIX = 'auxiliary::cluster-gc::cursor::' as const;
+export const DURABLE_AUXILIARY_GC_CURSOR_KEY = DURABLE_AUXILIARY_GC_LEASE_KEY;
 export const DURABLE_AUXILIARY_GC_CURSOR_TYPE = 'botmux.auxiliary-gc-cursor' as const;
+/** After this many advancing checkpoints, force the next scan to wrap. */
+export const DURABLE_AUXILIARY_GC_MAX_ADVANCING_PASSES = 4;
 export const DURABLE_AUXILIARY_GC_INTERVAL_DEFAULT_MS = 15 * 60_000;
 export const DURABLE_AUXILIARY_GC_INITIAL_DELAY_DEFAULT_MS = 60_000;
 export const DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS = 24 * 60 * 60_000;
@@ -389,10 +393,31 @@ function emptySweepResult(): DurableAuxiliaryGcSweepResult {
   };
 }
 
-interface CursorCheckpoint {
-  afterStateKey?: string;
-  /** Row revision the resume cursor was read at; checkpoint CAS must use it. */
-  revision: number | null;
+interface CursorNamespaceState {
+  afterStateKey: string | null;
+  nonWrapPasses: number;
+}
+
+type CursorNamespaces = Record<string, CursorNamespaceState>;
+
+function parseCursorNamespaces(record: DurableAuxiliaryStateRecord | undefined): CursorNamespaces {
+  const root = asObject(record?.value);
+  const rawNamespaces = asObject(root?.namespaces);
+  if (!root || root.version !== 1 || root.type !== DURABLE_AUXILIARY_GC_CURSOR_TYPE || !rawNamespaces) return {};
+  const result: CursorNamespaces = {};
+  for (const [name, value] of Object.entries(rawNamespaces)) {
+    const raw = asObject(value);
+    if (!raw) continue;
+    const afterStateKey = raw.afterStateKey;
+    const nonWrapPasses = safeNonNegativeInt(raw.nonWrapPasses);
+    if (
+      (afterStateKey === null || (typeof afterStateKey === 'string' && afterStateKey.length > 0))
+      && nonWrapPasses !== undefined
+    ) {
+      result[name] = { afterStateKey, nonWrapPasses };
+    }
+  }
+  return result;
 }
 
 /**
@@ -423,60 +448,6 @@ export function createDurableAuxiliaryGc(input: {
   const defaultPageLimit = input.pageLimit ?? DURABLE_AUXILIARY_GC_PAGE_LIMIT_DEFAULT;
   const defaultMaxPages = input.maxPagesPerNamespace ?? DURABLE_AUXILIARY_GC_MAX_PAGES_PER_NS_DEFAULT;
 
-  function cursorKey(namespaceName: string): string {
-    return `${DURABLE_AUXILIARY_GC_CURSOR_PREFIX}${namespaceName}`;
-  }
-
-  /** Read the persisted resume cursor and its row revision (CAS base). */
-  async function readCursor(namespaceName: string): Promise<CursorCheckpoint> {
-    const record = await input.store.readAuxiliaryState(cursorKey(namespaceName));
-    const raw = asObject(record?.value);
-    const afterStateKey = raw
-      && raw.type === DURABLE_AUXILIARY_GC_CURSOR_TYPE
-      && typeof raw.afterStateKey === 'string'
-      && raw.afterStateKey
-      ? raw.afterStateKey
-      : undefined;
-    return { afterStateKey, revision: record?.revision ?? null };
-  }
-
-  /**
-   * Persist the resume high-water mark with CAS against the revision the pass
-   * resumed from. A concurrent owner that advanced the cursor first makes this
-   * write return `conflict`; the stale pass never endorses the newer revision.
-   * `afterStateKey === null` means the prefix was fully scanned and the next
-   * pass wraps to its start.
-   */
-  async function writeCursor(
-    namespaceName: string,
-    afterStateKey: string | null,
-    expectedRevision: number | null,
-  ): Promise<void> {
-    const key = cursorKey(namespaceName);
-    const acquired = await input.store.acquireSessionLease({
-      sessionKey: key,
-      ownerId,
-      leaseDurationMs: keyLeaseDurationMs,
-    });
-    if (acquired.kind !== 'acquired') return;
-    try {
-      const written = await input.store.writeAuxiliaryState({
-        lease: acquired.lease,
-        expectedRevision,
-        value: {
-          version: 1,
-          type: DURABLE_AUXILIARY_GC_CURSOR_TYPE,
-          afterStateKey,
-        } as DurableJson,
-      });
-      if (written.kind !== 'written') {
-        // CAS/lease contention: a newer checkpoint wins; keep it.
-      }
-    } finally {
-      await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
-    }
-  }
-
   async function sweepOnce(options?: {
     maxDeletesPerPass?: number;
     pageLimit?: number;
@@ -506,6 +477,8 @@ export function createDurableAuxiliaryGc(input: {
      * must stop processing and must not checkpoint cursors.
      */
     async function ensureGcLease(): Promise<boolean> {
+      const renewAt = activeGcLease.leaseUntil - Math.max(1, Math.floor(gcLeaseDurationMs / 2));
+      if (now() < renewAt) return true;
       const renewal = await input.store.renewSessionLease({
         lease: activeGcLease,
         leaseDurationMs: gcLeaseDurationMs,
@@ -530,7 +503,52 @@ export function createDurableAuxiliaryGc(input: {
     let totalSkippedOccupied = 0;
     let remainingBudget = maxDeletesPerPass;
 
+    let cursorRevision: number | null = null;
+    let persistedCursorNamespaces: CursorNamespaces = {};
+    const pendingCursorUpdates = new Map<string, CursorNamespaceState>();
+
+    /**
+     * Checkpoint through the active cluster lease itself. Provider-side
+     * owner+epoch validation fences stale owners; a current owner gets a
+     * bounded CAS retry after reading the latest cursor revision.
+     */
+    async function checkpointCursor(namespaceName: string, state: CursorNamespaceState): Promise<void> {
+      pendingCursorUpdates.set(namespaceName, state);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (!(await ensureGcLease())) return;
+        const candidateNamespaces: CursorNamespaces = { ...persistedCursorNamespaces };
+        for (const [name, update] of pendingCursorUpdates) candidateNamespaces[name] = update;
+        const written = await input.store.writeAuxiliaryState({
+          lease: activeGcLease,
+          expectedRevision: cursorRevision,
+          value: {
+            version: 1,
+            type: DURABLE_AUXILIARY_GC_CURSOR_TYPE,
+            namespaces: candidateNamespaces,
+          } as unknown as DurableJson,
+        });
+        if (written.kind === 'written') {
+          cursorRevision = written.record.revision;
+          persistedCursorNamespaces = candidateNamespaces;
+          pendingCursorUpdates.clear();
+          return;
+        }
+        if (written.kind === 'stale_lease' || written.kind === 'fenced') {
+          gcLeaseLost = true;
+          return;
+        }
+        const latest = await input.store.readAuxiliaryState(DURABLE_AUXILIARY_GC_CURSOR_KEY);
+        cursorRevision = latest?.revision ?? null;
+        persistedCursorNamespaces = parseCursorNamespaces(latest);
+      }
+      throw new Error(`auxiliary GC cursor ${namespaceName} conflicted after 3 checkpoint attempts`);
+    }
+
     try {
+      const initialCursor = await input.store.readAuxiliaryState(DURABLE_AUXILIARY_GC_CURSOR_KEY);
+      cursorRevision = initialCursor?.revision ?? null;
+      persistedCursorNamespaces = parseCursorNamespaces(initialCursor);
+
       for (let nsIdx = 0; nsIdx < namespaces.length && remainingBudget > 0 && !gcLeaseLost; nsIdx += 1) {
         const ns = namespaces[nsIdx]!;
         const remainingNamespaces = namespaces.length - nsIdx;
@@ -547,11 +565,11 @@ export function createDurableAuxiliaryGc(input: {
         byNamespace[ns.name] = stats;
 
         let nsAttempted = 0;
-        // Resume cursor plus the row revision its checkpoint was written at
-        // (CAS fencing so a stale pass cannot overwrite a newer checkpoint).
-        const cursor = await readCursor(ns.name);
-        let pageAfter: string | undefined = cursor.afterStateKey;
-        const cursorRevision = cursor.revision;
+        // Resume from this namespace's persisted high-water mark. Checkpoint
+        // CAS uses the single cursor row's revision, fenced by the GC lease.
+        const cursor = persistedCursorNamespaces[ns.name];
+        let pageAfter: string | undefined = cursor?.afterStateKey ?? undefined;
+        const nonWrapPassesAtStart = cursor?.nonWrapPasses ?? 0;
         let lastHandledKey: string | undefined;
         let budgetInterrupted = false;
         let reachedEnd = false;
@@ -609,7 +627,11 @@ export function createDurableAuxiliaryGc(input: {
               continue;
             }
             try {
+              if (!(await ensureGcLease())) break;
               const latest = await input.store.readAuxiliaryState(rec.stateKey);
+              // A slow key read may span a lease handoff. Do not continue to a
+              // later key even when this key has already disappeared.
+              if (!(await ensureGcLease())) break;
               if (!latest) {
                 lastHandledKey = rec.stateKey;
                 continue;
@@ -620,6 +642,7 @@ export function createDurableAuxiliaryGc(input: {
                 lastHandledKey = rec.stateKey;
                 continue;
               }
+              if (!(await ensureGcLease())) break;
               const delRes = await deleteAuxiliaryState.call(input.store, {
                 lease: keyLease.lease,
                 expectedRevision: latest.revision,
@@ -646,15 +669,25 @@ export function createDurableAuxiliaryGc(input: {
           pageAfter = res.nextStateKey;
         }
 
-        // Never checkpoint after losing the cluster lease: the new owner owns
-        // cursor progress. Otherwise advance the high-water mark to the last
-        // fully handled record (or wrap to null at prefix end), CAS-bound to
-        // the cursor revision this pass resumed from.
+        // Never checkpoint after losing the cluster lease. Otherwise persist
+        // the last handled high-water mark, with a guaranteed periodic wrap so
+        // transient failures behind the cursor are retried even under a
+        // continually appended tail. The write itself is cluster-lease fenced.
         if (!gcLeaseLost) {
-          if (await ensureGcLease()) {
-            const exitCursor = reachedEnd ? null : (lastHandledKey ?? pageAfter ?? null);
-            await writeCursor(ns.name, exitCursor, cursorRevision);
+          let exitCursor: string | null;
+          let nonWrapPasses: number;
+          if (reachedEnd) {
+            exitCursor = null;
+            nonWrapPasses = 0;
+          } else {
+            nonWrapPasses = nonWrapPassesAtStart + 1;
+            exitCursor = lastHandledKey ?? pageAfter ?? null;
+            if (nonWrapPasses >= DURABLE_AUXILIARY_GC_MAX_ADVANCING_PASSES) {
+              exitCursor = null;
+              nonWrapPasses = 0;
+            }
           }
+          await checkpointCursor(ns.name, { afterStateKey: exitCursor, nonWrapPasses });
         }
       }
 
