@@ -231,7 +231,11 @@ import {
   buildModelChoicesResponse,
 } from './services/model-catalog.js';
 import { cliAvailabilityResponse } from './dashboard/cli-availability-request.js';
-import { modelCatalogProbeContext } from './dashboard/model-catalog-request.js';
+import {
+  dashboardHostProbeBaseEnv,
+  modelCatalogProbeContext,
+  resolveDashboardProbeBotConfig,
+} from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
@@ -4271,12 +4275,6 @@ function loadBotConfigsSafe(): BotConfig[] {
   try { return loadBotConfigs(); } catch { return []; }
 }
 
-function dashboardProbeBotConfig(appId: string | undefined): BotConfig | undefined {
-  if (!appId) return undefined;
-  try { return getBot(appId).config; }
-  catch { return loadBotConfigsSafe().find(bot => bot.larkAppId === appId); }
-}
-
 function botsReferencingPack(packId: string, bots: BotConfig[]): Array<{ larkAppId: string; botName: string }> {
   const selector = `pack:${packId}`;
   return bots
@@ -6979,11 +6977,17 @@ const server = createServer(async (req, res) => {
       if (!isKnownSelectionKey(key)) {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
-      const appId = url.searchParams.get('bot')?.trim();
-      const botConfig = dashboardProbeBotConfig(appId);
+      const appId = url.searchParams.get('bot')?.trim() || undefined;
+      // #4242：独立 __dashboard 进程内存注册表为空，统一走磁盘 bots.json 优先的
+      // 解析器（apiOnly 内存权威、普通 Bot 磁盘新鲜配置优先、失败 fail-soft）。
+      const botConfig = resolveDashboardProbeBotConfig(appId);
+      // #4518 契约：显式 ?bot= 解析不到时 404，而不是回退宿主探测。
       if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
+      // 无 ?bot= 的宿主探测在路由边界叠入全局 sessionEnv（#4242）；指定 Bot 时
+      // 由 modelCatalogProbeContext 的 Bot 路径自行组合全局+Bot 叠层。
+      const probeBaseEnv = appId ? process.env : dashboardHostProbeBaseEnv(process.env);
       const refresh = url.searchParams.get('refresh') === '1';
-      const response = await cliAvailabilityResponse(key, botConfig, process.env, undefined, undefined, { refresh });
+      const response = await cliAvailabilityResponse(key, botConfig, probeBaseEnv, undefined, undefined, { refresh });
       return jsonRes(res, response.statusCode, response.body);
     }
 
@@ -6997,9 +7001,10 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'unknown_selection_key' });
       }
       const appId = url.searchParams.get('bot')?.trim() || undefined;
-      const botConfig = dashboardProbeBotConfig(appId);
+      const botConfig = resolveDashboardProbeBotConfig(appId);
       if (appId && !botConfig) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
-      const probeContext = modelCatalogProbeContext(key, botConfig, process.env);
+      const probeBaseEnv = appId ? process.env : dashboardHostProbeBaseEnv(process.env);
+      const probeContext = modelCatalogProbeContext(key, botConfig, probeBaseEnv);
       const resolveExecutable = createDashboardExecutableResolver(probeContext.probeEnv ?? process.env);
       const body = await buildModelChoicesResponse(key, {
         requireRuntimeCatalog: probeContext.requireRuntimeCatalog,
