@@ -9734,7 +9734,7 @@ function handlePlatformTeamSync(payload: PlatformTeamSyncMessage): void {
 async function shutdown(): Promise<void> {
   dashboardShuttingDown = true;
   replicaReadinessProbe.invalidate();
-  auxiliaryGcRuntime?.stop();
+  await auxiliaryGcRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();
