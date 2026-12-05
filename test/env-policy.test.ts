@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { buildBotWorkerEnv, buildSessionChildEnv, botInjectedEnv, inheritBotEnv, normalizeEnvPolicy } from '../src/core/env-policy.js';
 import { applySessionOwnerEnv } from '../src/utils/child-env.js';
+import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
 import { wecomManagedCoreEnvironment } from '../src/im/wecom/config/managed-core-env.js';
 import { envPolicyId, envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from '../src/services/env-policy-stamp.js';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
@@ -116,6 +117,28 @@ describe('per-bot environment policy', () => {
     const pane = inheritBotEnv(child, { mode: 'strict' });
     for (const [name, env] of Object.entries({ worker, child, pane })) expect(env.BOTMUX_FENCED_RUN, name).toBe('1');
     expect('BOTMUX_FENCED_RUN' in buildSessionChildEnv(buildBotWorkerEnv(host, strict), strict)).toBe(false);
+  });
+  it('keeps application-scoped mention suppression through strict worker and CLI boundaries', () => {
+    const policy = { BOTMUX_LARK_MENTION_POLICY: 'none', BOTMUX_LARK_MENTION_APP_ID: 'cli_test' };
+    const worker = buildBotWorkerEnv({ ...host, ...policy }, strict);
+    const child = buildSessionChildEnv(worker, strict);
+    const pane = inheritBotEnv(child, { mode: 'strict' });
+    for (const env of [worker, child, pane]) expect(env).toMatchObject(policy);
+    const ordinary = buildSessionChildEnv(buildBotWorkerEnv(host, strict), strict);
+    expect(ordinary.BOTMUX_LARK_MENTION_POLICY).toBeUndefined();
+    expect(ordinary.BOTMUX_LARK_MENTION_APP_ID).toBeUndefined();
+  });
+  it('forwards application-scoped mention suppression keys into tmux/zellij pane assignments', () => {
+    const assignments = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_LARK_MENTION_POLICY: 'none',
+      BOTMUX_LARK_MENTION_APP_ID: 'cli_test_app',
+    });
+    expect(assignments).toContain('BOTMUX_LARK_MENTION_POLICY=none');
+    expect(assignments).toContain('BOTMUX_LARK_MENTION_APP_ID=cli_test_app');
+    const absent = buildBotmuxEnvAssignments({ BOTMUX: '1' });
+    expect(absent.some(a => a.startsWith('BOTMUX_LARK_MENTION_POLICY='))).toBe(false);
+    expect(absent.some(a => a.startsWith('BOTMUX_LARK_MENTION_APP_ID='))).toBe(false);
   });
   it('retains the frozen TraeX snapshot, helper and ownership identity under strict policy', () => {
     const runtime = {
