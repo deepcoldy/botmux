@@ -2158,6 +2158,39 @@ describe('会话坞：终端链接的触屏契约（P1-17）', () => {
     expect(actionLinks(renderer)).toHaveLength(0);
     act(() => renderer.unmount());
   });
+
+  // R3 回归（复审 6200666440 P2）：门控与 webPort 解耦后不能丢掉后端 Web Terminal
+  // 能力判断。ZMX 只有纯文本 history 屏、不支持 xterm Web 终端（backendSupportsWebTerminal
+  // 唯一返回 false 的后端）；非 closed 的 ZMX 行即使 webPort 为空，也必须维持「不发请求、
+  // 显示无终端」，而不是进入 view-link 失败态反复显示「终端重试」并每 8 秒轮询。
+  it('非 closed 的 ZMX 后端在触屏下不发 view-link，显示「无终端」而非「终端重试」', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'working', backendType: 'zmx', webPort: null, proxyPort: null },
+      viewLink: async () => null,
+    });
+
+    expect(viewLinkCalls).toEqual([]);
+    const json = JSON.stringify(renderer.toJSON());
+    expect(json).toContain('无终端');
+    expect(json).not.toContain('终端重试');
+    expect(actionLinks(renderer)).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  // 能力门控不能反向把支持终端的 dormant 行绑回 webPort：tmux 后端挂起后 webPort
+  // 同样被清空，但它支持 Web Terminal，必须照常取链并进入挂起态（R1 P2 的回归保护）。
+  it('支持 Web Terminal 的 tmux dormant 行（webPort 清空）仍取链显示挂起态', async () => {
+    setTouchEnvironment(true);
+    const { renderer, viewLinkCalls } = await renderDock({
+      session: { status: 'dormant', backendType: 'tmux', webPort: null, proxyPort: 7682 },
+      viewLink: async () => ({ url: null, suspended: true, expiresAt: null }),
+    });
+
+    expect(viewLinkCalls).toEqual(['session-0']);
+    expect(JSON.stringify(renderer.toJSON())).toContain('会话已挂起');
+    act(() => renderer.unmount());
+  });
 });
 
 describe('折叠会话栏：任何视口都有回来的路（P1-18）', () => {

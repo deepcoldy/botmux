@@ -26,6 +26,11 @@ import { WorkbenchSessionList } from './agent-workbench-session-list.js';
 import { WorkbenchLinkedSessionNotice, type WorkbenchLinkedSession } from './agent-workbench-linked-session.js';
 // 终端面板用的同一份触屏契约（P1-17）：坞里的终端链接不能自己另发一条裸 Cookie 地址。
 import { useTerminalViewLink, useTouchEnvironment } from './agent-workbench-touch.js';
+// Web Terminal 能力矩阵的唯一来源：ZMX 只暴露纯文本 history 屏、无法重建 ANSI TUI，
+// 不支持 xterm Web 终端（src/adapters/backend/capabilities.ts）。坞的取链通道必须
+// 按后端能力门控，否则 ZMX 行会被当成可恢复终端而永久轮询失败（复审 6200666440 P2）。
+import { backendSupportsWebTerminal } from '../../adapters/backend/capabilities.js';
+import type { BackendType } from '../../adapters/backend/types.js';
 
 export interface AgentWorkbenchDockViewProps {
   sessions: readonly WorkbenchSessionRow[];
@@ -108,7 +113,14 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
   // 「会话已挂起」对真实挂起行永远不可达（复审 6200604604 P2）。
   // Riff 外部终端走自己的地址；已关闭会话没有可恢复的终端，维持原来的「无终端」；
   // 未选会话时不发取链请求。
+  // 后端能力按能力矩阵判断（当前仅 zmx 不支持 Web Terminal）：行上 backendType 来自
+  // 服务端同一 BackendType 投影，缺省按 pty/tmux 系支持处理（与 session-card-model、
+  // worker-pool 的判定一致）。这里刻意不看 webPort——支持终端的会话被空闲挂起时
+  // webPort 会被 suspendWorker 清空（上一轮 P2），那正是要显示挂起态并轮询重连的行。
+  const backendSupportsTerminal = selected?.backendType === undefined
+    || backendSupportsWebTerminal(selected.backendType as BackendType);
   const wantsViewToken = !!selected
+    && backendSupportsTerminal
     && !externalTerminalLink
     && (touch || !props.authenticated)
     && selected.status !== 'closed';
