@@ -170,7 +170,9 @@ review 类子话题会带「［审查］」标记。卡片头部还可以显示�
 
 ### 多个 Bot 在同一工作话题协作
 
-在同一飞书群的主控会话运行以下命令。每个 App 单独接单；群顶层只有一个工作话题根，开启任务树卡片时还会出现一张按目标分行的汇总卡。
+使用 `--bot-app` 核验回报时，主控和目标 daemon 须属于同一套 Botmux 部署（fleet），并能读写同一个 Botmux 数据目录（`SESSION_DATA_DIR`）。目标 daemon 核验回报者的当前轮次并将结果写入该目录；主控 daemon 从中读取结果，发布正文并刷新任务树卡。
+
+在飞书群的主控会话运行以下命令。每个 App 单独接单；群顶层只有一个工作话题根，开启任务树卡片时还会出现一张按目标分行的汇总卡。
 
 ```bash
 botmux dispatch --shared-thread review-42 --title "评审 #42" \
@@ -186,4 +188,10 @@ botmux report --shared-run RUN_ID --shared-row cli_a --report-id final-1 \
   --status completed --content-file ./result.md
 ```
 
-状态支持 `in_progress`、`blocked`、`completed` 和 `failed`。来源 daemon 持久化结果后在工作话题发布正文；回执的 `pending` 表示正文尚待发布。已完成或失败的行保留终态。任务树开关关闭时返回 `card: "disabled"`。默认只公开回报；创建时加 `--result-delivery publish-and-relay` 可同时唤醒原主控会话。回执分别记录正文与主控投递结果。旧版单任务的 `report --dispatch-root` 继续使用原协议。
+状态支持 `in_progress`、`blocked`、`completed` 和 `failed`。目标 daemon 保存结果后，主控 daemon 在工作话题发布正文；回执的 `pending` 表示正文尚待发布。已完成或失败的行保留终态。任务树开关关闭时返回 `card: "disabled"`。默认只公开回报；创建时加 `--result-delivery publish-and-relay` 可同时唤醒原主控会话。回执分别记录正文与主控投递结果。旧版单任务的 `report --dispatch-root` 继续使用原协议。
+
+#### 测试群验收
+
+1. 开启任务树卡片，使用上面的双 App 示例，换一个新的请求键，并加上 `--result-delivery publish-and-relay`。
+2. 让 A 在接单回合报告 `completed`，B 在自己的接单回合报告 `blocked`。检查群里有一个工作话题和一张顶层卡，卡上分两行显示 A、B 各自的状态，两份报告正文都出现在同一个工作话题中。
+3. 打开原主控会话，确认两份报告均作为新输入送达。话题内出现正文可验证公开发布，原主控收到新输入可验证回注。

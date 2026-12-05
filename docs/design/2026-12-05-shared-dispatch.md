@@ -1,6 +1,6 @@
 # 共享工作话题实施计划
 
-关联 #4614。基线 master 672a295ef。
+实现基于 master `672a295ef`。现场背景、备选方案与验收目标见[设计评审 #4614](https://github.com/deepcoldy/botmux/issues/4614)。
 
 1. 新模式使用 `dispatch --shared-thread <请求键>`。来源 App、来源会话、群和请求键决定 run；完整参数摘要阻止键被复用于不同任务。同一 App 只能出现一次。稳定 App 批次与 legacy open_id 批次分别调用。
 2. 由来源 daemon 发送唯一工作根，另在群顶层发布任务树。卡片默认受原有功能开关控制，关闭时回执显示 disabled。每个 run 单独加锁，文件签名、原子替换。旧 registry 不参与共享模式。
