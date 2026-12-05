@@ -13,8 +13,10 @@ const PLUGIN_SERVICE_PROXY_PATH_RE = /^\/api\/plugins\/[^/]+\/service(?:\/|$)/;
  * - Same-origin 401s from `/api/plugins/:id/service/*` carrying
  *   `x-botmux-plugin-proxy: 1` came from the upstream plugin service, not
  *   Dashboard session expiry, so pass them straight to the plugin caller.
- * - Unmarked 401s (excluding expected `x-botmux-auth-scope: workbench` denials)
- *   indicate Dashboard session expiry or read-only mode.
+ * - The Feishu label list can require separate user OAuth while the Dashboard
+ *   session remains valid. The label picker handles that response.
+ * - Workbench denials reach the caller. Remaining 401s indicate Dashboard
+ *   session expiry or read-only mode.
  */
 export function classifyFetchUnauthorized(params: {
   input: RequestInfo | URL;
@@ -49,7 +51,8 @@ export function classifyFetchUnauthorized(params: {
   ) {
     return { kind: 'ignore' };
   }
-  if (response.headers.get('x-botmux-auth-scope') === 'workbench') {
+  const scope = response.headers.get('x-botmux-auth-scope');
+  if (scope === 'workbench' || (scope === 'feishu-user' && pathname === '/api/feed-groups')) {
     return { kind: 'ignore' };
   }
 
