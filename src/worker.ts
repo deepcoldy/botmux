@@ -1038,6 +1038,7 @@ import {
 } from './utils/cli-usage-limit.js';
 import { CodexSubagentLimitTracker } from './services/codex-subagent-limit-tracker.js';
 import { bridgeTurnOutcome, createUsageLimitTracker } from './utils/usage-limit-tracker.js';
+import { DirectSubmitBindingTracker } from './services/direct-submit-binding.js';
 import { uploadImageBuffer } from './utils/lark-upload.js';
 import { applySessionOwnerEnv, redactChildEnv, scrubClaudeSessionMarkerEnv, scrubSessionCliHomeEnv } from './utils/child-env.js';
 import {
@@ -5087,6 +5088,7 @@ const deferredTerminalTurnStarts = new WeakSet<object>();
  *  If `foldBackgroundUpdates` toggles OFF→ON mid-turn, `emitReadyTurns` fails
  *  open for these turns so their persisted `turnReplyContexts` are never orphaned. */
 const sentTerminalTurnStarts = new WeakSet<object>();
+const directSubmitBindingTracker = new DirectSubmitBindingTracker();
 
 function sendTerminalTurnStarted(turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }): void {
   if (!zeroPromptTerminalSync()) return;
@@ -5099,9 +5101,14 @@ function notifyTerminalTurnStarted(
   turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }
     & Partial<Pick<
       BridgePendingTurn,
-      'wakeNonTerminalMonitor' | 'isLocal' | 'userUuid' | 'isScheduled' | 'isBackgroundWake' | 'backgroundWakeUnrouted' | 'terminalOutcome'
+      'wakeNonTerminalMonitor' | 'isLocal' | 'userUuid' | 'isScheduled' | 'isBackgroundWake' | 'backgroundWakeUnrouted' | 'terminalOutcome' | 'directSubmitLive'
     >>,
 ): void {
+  if (turn.isLocal && !turn.isScheduled && !turn.isBackgroundWake && !turn.backgroundWakeUnrouted
+    && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-')
+    && typeof directSubmitBindingTracker !== 'undefined') {
+    directSubmitBindingTracker.bindLocalTurn(turn.turnId, turn.markTimeMs ?? Number.NaN, turn.directSubmitLive === true);
+  }
   if ((turn.isScheduled || (turn.isLocal && turn.userUuid && !turn.isBackgroundWake
     && !turn.backgroundWakeUnrouted && !turn.wakeNonTerminalMonitor))
     && typeof revokeDeferredClaudePtyAuthority === 'function') revokeDeferredClaudePtyAuthority();
@@ -6261,11 +6268,20 @@ function noteWebTerminalInput(data: string, submits = terminalInputSubmits(data)
     activeTransientRateLimit = undefined;
     lastUsageLimitCaptureTurn = undefined;
     usageLimitTracker.beginTurn(currentUsageLimitSnapshot());
+    // Claude's UserPromptSubmit hook owns the single physical-submission ID.
+    // Minting another here would make the normal Web+hook pair look ambiguous.
+    const promptHookOwnsDirectSubmit = (typeof lastInitConfig !== 'undefined'
+      && lastInitConfig?.cliId === 'claude-code')
+      || (typeof cliAdapter !== 'undefined' && !!cliAdapter?.claudeDataDir);
+    const directSubmitId = !promptHookOwnsDirectSubmit && typeof directSubmitBindingTracker !== 'undefined'
+      ? directSubmitBindingTracker.startSubmission(lastWebTerminalInputAtMs)
+      : undefined;
     // Attribution only, never the input bytes: daemon-side idle maintenance
     // must distinguish a person's direct submit from local-command repaints.
     // Attribution is best-effort only: an IPC failure must never block the
     // user's actual PTY write or change direct-terminal behavior.
-    try { send({ type: 'terminal_input', submitted: true, at: lastWebTerminalInputAtMs }); } catch { /* ignore */ }
+    try { send({ type: 'terminal_input', submitted: true, at: lastWebTerminalInputAtMs,
+      ...(directSubmitId ? { directSubmitId } : {}) }); } catch { /* ignore */ }
   }
 }
 /** After the SessionStart signal fires, Ink's startup rendering or sibling
@@ -14306,6 +14322,7 @@ const bridgeQueue = new BridgeTurnQueue(
     syncCronTaskAnchorsToDaemon();
   },
   (turn, evidence) => {
+    directSubmitBindingTracker.noteManagedTurn();
     notifyNativeTranscriptConsumedLarkTurn(turn, evidence);
     observeAuthoritativeClaudeTurnStart(turn, evidence);
   },
@@ -18810,7 +18827,7 @@ function ingestClaudeSwitchLiveAndSettleUnreadTurn(live: TranscriptEvent[], path
       try { observeBridgeAttribution(record, turn); } catch { /* observer channel */ }
     }, (record, turn) => {
       attributed.push({ record, turnId: turn.turnId, isLocal: turn.isLocal === true });
-    }, observePendingMonitorWakeCot);
+    }, observePendingMonitorWakeCot, { directSubmitLive: true });
   }
   settleUnreadClaudeTurnLookOnSwitch(attributed);
 }
@@ -20007,7 +20024,7 @@ function bridgeIngest(): void {
     // exists", which this makes true in every mode.
     cliTranscriptEverExisted = true;
   }
-  bridgeQueue.ingest(result.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot);
+  bridgeQueue.ingest(result.events, bridgeJsonlPath, observeBridgeAttribution, undefined, observePendingMonitorWakeCot, { directSubmitLive: true });
   // Arm (or keep) the no-idle-edge watchdog for a fresh head now waiting on
   // its closing records. No-op while an idle settle owns the wait.
   updateProvisionalExitWatch();
@@ -54893,12 +54910,16 @@ function emitTurnTerminal(
       ? (backgroundTaskTracker.pending?.() ?? 0)
       : 0;
   if (backgroundTasks > 0) daemonCotHoldMayBeActive = true;
+  const directSubmitId = typeof directSubmitBindingTracker !== 'undefined'
+    ? directSubmitBindingTracker.takeForTerminal(turnId)
+    : undefined;
   const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = {
     type: 'turn_terminal',
     sessionId,
     turnId,
     status,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    ...(directSubmitId ? { directSubmitId } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(continuationFailure ? { continuationFailure } : {}),
     ...(outputDisposition ? { outputDisposition } : {}),
@@ -54933,6 +54954,9 @@ function emitTurnTerminal(
   // current turn: a type-ahead predecessor's late terminal must not drop a
   // limit the successor just hit.
   if (status === 'completed' && turnId === currentBotmuxTurnId
+    && (currentBotmuxDispatchAttempt == null
+      ? dispatchAttempt == null
+      : currentBotmuxDispatchAttempt === dispatchAttempt)
     && typeof usageLimitTracker !== 'undefined'
     && typeof usageLimitTracker.noteTurnSettled === 'function') {
     usageLimitTracker.noteTurnSettled();
@@ -58929,7 +58953,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // real direct-submits so a direct-submit after a terminal whose
       // prompt_ready never fired still opens the daemon's live-work episode.
       // This signal carries no status and never repaints a card.
-      if (!fromKeepalive) send({ type: 'direct_submit_started' });
+      let directSubmitId: string | undefined;
+      if (!fromKeepalive) {
+        if (nativeWake) directSubmitId = `native-wake:${nativeWake.requestId}`;
+        else if (typeof directSubmitBindingTracker !== 'undefined') {
+          directSubmitId = directSubmitBindingTracker.startSubmission(now);
+        }
+      }
+      if (!fromKeepalive) send({ type: 'direct_submit_started', ...(directSubmitId ? { directSubmitId } : {}) });
       if (wasPromptReady) {
         idleDetector?.reset();
         log('User prompt submitted via hook — publishing working state');

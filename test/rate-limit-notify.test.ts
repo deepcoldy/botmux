@@ -62,6 +62,7 @@ import {
   __testOnly_setupWorkerHandlers,
   clearUsageLimitState,
   resetUsageLimitForNewTurn,
+  restoreUsageLimitRuntimeState,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
 import { structuredRateLimitState, usageLimitStateKey, type CliUsageLimitState } from '../src/utils/cli-usage-limit.js';
@@ -559,21 +560,21 @@ describe('rate-limit proactive notification', () => {
       expect(textReplies(sessionReply)).toHaveLength(2);
     });
 
-    it('限流之后在终端直接输入的 local-* 轮次正常结束，也清掉记录', async () => {
+    it('限流之后在终端直接输入、且终态绑定同一提交的 local-* 轮次正常结束，也清掉记录', async () => {
       const { ds, emit, terminal } = setup();
       await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: rateLimitState(), turnId: 'turn-a' });
       await vi.advanceTimersByTimeAsync(1_000);
-      await emit({ type: 'direct_submit_started' });
-      await terminal('local-1');
+      await emit({ type: 'direct_submit_started', directSubmitId: 'submit-local-1' });
+      await terminal('local-1', { directSubmitId: 'submit-local-1' });
       expect(ds.usageLimit).toBeUndefined();
       expect(ds.lastScreenStatus).not.toBe('limited');
     });
 
     it('限流之前就提交的 local-* 轮次迟到结束，不清记录', async () => {
       const { ds, emit, terminal } = setup();
-      await emit({ type: 'direct_submit_started' });
+      await emit({ type: 'direct_submit_started', directSubmitId: 'submit-local-before' });
       await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: rateLimitState(), turnId: 'turn-a' });
-      await terminal('local-1');
+      await terminal('local-1', { directSubmitId: 'submit-local-before' });
       expect(ds.usageLimit).toBeDefined();
       expect(ds.lastScreenStatus).toBe('limited');
     });
@@ -635,6 +636,191 @@ describe('rate-limit proactive notification', () => {
       await terminal('turn-b');
       expect(ds.usageLimit?.retryReady).toBe(true);
       expect(ds.lastScreenStatus).toBe('limited');
+    });
+
+    it.each([undefined, 1])('旧轮重复 Re-ACK（attempt=%s）不刷新首次接受锚点，其迟到完成也不清新限流', async dispatchAttempt => {
+      const { ds, emit, terminal } = setup();
+      const commitOld = () => emit({ type: 'turn_input_committed', turnId: 'om_old',
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) });
+      await commitOld();
+      const key = `om_old\0${dispatchAttempt ?? ''}`;
+      const first = ds.acceptedInputTurns?.get(key);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const live = rateLimitState();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: live, turnId: 'om_new' });
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      await commitOld();
+      const duplicate = ds.acceptedInputTurns?.get(key);
+      expect(duplicate?.at).toBe(first?.at);
+      expect(duplicate?.order).toBe(first?.order);
+      await terminal('om_old', dispatchAttempt !== undefined ? { dispatchAttempt } : {});
+      expect(ds.usageLimit).toEqual(expect.objectContaining({ retryAtMs: live.retryAtMs }));
+      expect(ds.session.usageLimit).toEqual(expect.objectContaining({ retryAtMs: live.retryAtMs }));
+      expect(ds.usageLimitClearedReplayKey).toBeUndefined();
+    });
+
+    it('旧 open 轮的重复 Re-ACK 不解除清后重放窗口', async () => {
+      const { sessionReply, ds, emit, commit, terminal } = setup();
+      await commit('om_old');
+      const stale = rateLimitState();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: stale, turnId: 'om_limited' });
+      expect(textReplies(sessionReply)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await commit('om_recovered');
+      await terminal('om_recovered');
+      expect(ds.usageLimitClearedReplayKey).toBe(usageLimitStateKey(stale));
+
+      await commit('om_old');
+      expect(ds.usageLimitClearedReplayKey).toBe(usageLimitStateKey(stale));
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: stale, turnId: 'om_limited' });
+      expect(textReplies(sessionReply)).toHaveLength(1);
+      expect(ds.usageLimit).toBeUndefined();
+    });
+
+    it('同轮 attempt 升级保留首次接受锚点，也不解除重放窗口', async () => {
+      const { sessionReply, ds, emit, commit, terminal } = setup();
+      await commit('om_old');
+      const first = ds.acceptedInputTurns?.get('om_old\0');
+      const stale = rateLimitState();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: stale, turnId: 'om_limited' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await commit('om_recovered');
+      await terminal('om_recovered');
+      expect(ds.usageLimitClearedReplayKey).toBe(usageLimitStateKey(stale));
+
+      await emit({ type: 'turn_input_committed', turnId: 'om_old', dispatchAttempt: 2 });
+      const upgraded = ds.acceptedInputTurns?.get(`om_old\0${2}`);
+      expect(upgraded?.at).toBe(first?.at);
+      expect(upgraded?.order).toBe(first?.order);
+      expect(ds.usageLimitClearedReplayKey).toBe(usageLimitStateKey(stale));
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: stale, turnId: 'om_limited' });
+      expect(textReplies(sessionReply)).toHaveLength(1);
+    });
+
+    it('重复 ID 的 direct submit 不解除清后重放窗口', async () => {
+      const { sessionReply, ds, emit, commit, terminal } = setup();
+      await emit({ type: 'direct_submit_started', directSubmitId: 'submit-before-recovery' });
+      const stale = rateLimitState();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: stale, turnId: 'om_limited' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await commit('om_recovered');
+      await terminal('om_recovered');
+      expect(ds.usageLimitClearedReplayKey).toBe(usageLimitStateKey(stale));
+
+      await emit({ type: 'direct_submit_started', directSubmitId: 'submit-before-recovery' });
+      expect(ds.usageLimitClearedReplayKey).toBe(usageLimitStateKey(stale));
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: stale, turnId: 'om_limited' });
+      expect(textReplies(sessionReply)).toHaveLength(1);
+    });
+
+    it.each([
+      { name: 'legacy no-ID hook', event: { type: 'direct_submit_started' } },
+      { name: 'native wake', event: { type: 'direct_submit_started', directSubmitId: 'native-wake:request-1' } },
+    ])('$name 是新工作，解除重放窗口后同键新 refusal 仍提示', async ({ event }) => {
+      const { sessionReply, ds, emit, commit, terminal } = setup();
+      const fresh = rateLimitState();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: fresh, turnId: 'om_limited' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await commit('om_recovered');
+      await terminal('om_recovered');
+      expect(ds.usageLimitClearedReplayKey).toBe(usageLimitStateKey(fresh));
+
+      await emit(event);
+      expect(ds.usageLimitClearedReplayKey).toBeUndefined();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: fresh, turnId: 'om_new_refusal' });
+      expect(textReplies(sessionReply)).toHaveLength(2);
+      expect(ds.usageLimit).toEqual(expect.objectContaining({ retryAtMs: fresh.retryAtMs }));
+    });
+
+    it('Antigravity native 同状态重报不移动来源轮，后续轮完成仍不能清', async () => {
+      registerBot({ larkAppId: APP_CARD_OFF, larkAppSecret: 's', cliId: 'antigravity', allowedUsers: ['ou_o'], disableStreamingCard: true });
+      const { ds, emit, commit, terminal } = setup();
+      const nativeLimit = rateLimitState({
+        kind: 'usage', retryLabel: '1h', source: 'antigravity-native-log', nativeEpisodeKey: 'log:native-origin',
+      });
+      await commit('om_native_a');
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: nativeLimit, turnId: 'om_native_a' });
+      await commit('om_native_b');
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: nativeLimit, turnId: 'om_native_b' });
+      await terminal('om_native_b');
+      expect(ds.usageLimit).toEqual(expect.objectContaining({ nativeEpisodeKey: 'log:native-origin' }));
+      await terminal('om_native_a');
+      expect(ds.usageLimit).toBeUndefined();
+    });
+
+    it('daemon 恢复时不把 last input 猜成 native 来源轮', async () => {
+      const { ds, commit, terminal } = setup();
+      const nativeLimit = rateLimitState({
+        kind: 'usage', retryLabel: '1h', source: 'antigravity-native-log', nativeEpisodeKey: 'log:native-restored',
+      });
+      ds.usageLimit = nativeLimit;
+      ds.session.usageLimit = nativeLimit;
+      ds.lastCliInputTurnId = 'om_native_after_restart';
+      restoreUsageLimitRuntimeState(ds);
+      await commit('om_native_after_restart');
+      await terminal('om_native_after_restart');
+      expect(ds.usageLimit).toEqual(expect.objectContaining({ nativeEpisodeKey: 'log:native-restored' }));
+    });
+
+    it('来源 scope 有显式 attempt 时，无 attempt 的兼容终态不通配清理', async () => {
+      const { ds, emit, terminal } = setup();
+      ds.turnDispatchAttemptHighWater = { turnId: 'om_retry', dispatchAttempt: 2 };
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: rateLimitState(),
+        turnId: 'om_retry', dispatchAttempt: 2 });
+      await terminal('om_retry');
+      expect(ds.usageLimit).toBeDefined();
+      await terminal('om_retry', { dispatchAttempt: 2 });
+      expect(ds.usageLimit).toBeUndefined();
+    });
+
+    it('local 终态只认自己绑定的提交，不能借用后续 local 提交的顺序', async () => {
+      const { ds, emit, terminal } = setup();
+      await emit({ type: 'direct_submit_started', directSubmitId: 'submit-local-1' });
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: rateLimitState(), turnId: 'om_limited' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await emit({ type: 'direct_submit_started', directSubmitId: 'submit-local-2' });
+      await terminal('local-1', { directSubmitId: 'submit-local-1' });
+      expect(ds.usageLimit).toBeDefined();
+      await terminal('local-2', { directSubmitId: 'submit-local-2' });
+      expect(ds.usageLimit).toBeUndefined();
+    });
+
+    it('没有提交绑定的 legacy local 终态不做跨轮恢复猜测', async () => {
+      const { ds, emit, terminal } = setup();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: rateLimitState(), turnId: 'om_limited' });
+      await emit({ type: 'direct_submit_started' });
+      await terminal('local-legacy');
+      expect(ds.usageLimit).toBeDefined();
+    });
+
+    it('同毫秒内按事件顺序识别限流后的恢复轮', async () => {
+      const { ds, emit, commit, terminal } = setup();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: rateLimitState(), turnId: 'om_limited' });
+      await commit('om_same_ms_recovery');
+      await terminal('om_same_ms_recovery');
+      expect(ds.usageLimit).toBeUndefined();
+    });
+
+    it('restore 后从恢复点起算顺序，同毫秒新静默轮仍能清理', async () => {
+      const { ds, commit, terminal } = setup();
+      const restoredLimit = rateLimitState();
+      ds.usageLimit = restoredLimit;
+      ds.session.usageLimit = restoredLimit;
+      ds.lastCliInputTurnId = 'om_before_restore';
+      restoreUsageLimitRuntimeState(ds);
+      await commit('om_after_restore');
+      await terminal('om_after_restore');
+      expect(ds.usageLimit).toBeUndefined();
+    });
+
+    it('同毫秒内先接受的旧轮仍不能被当成限流后的恢复轮', async () => {
+      const { ds, emit, commit, terminal } = setup();
+      await commit('om_same_ms_old');
+      const live = rateLimitState();
+      await emit({ type: 'screen_update', content: '', status: 'limited', usageLimit: live, turnId: 'om_limited' });
+      await terminal('om_same_ms_old');
+      expect(ds.usageLimit).toEqual(expect.objectContaining({ retryAtMs: live.retryAtMs }));
     });
   });
 

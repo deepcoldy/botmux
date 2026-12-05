@@ -3144,7 +3144,7 @@ export type WorkerToDaemonBase =
    *  targets): it opens the daemon's live-work episode without depending on a
    *  ready→working screen edge, so a later working frame is never mistaken for
    *  stale residue. Carries no status and never repaints the card by itself. */
-  | { type: 'direct_submit_started' }
+  | { type: 'direct_submit_started'; directSubmitId?: string }
   /** A live native terminal turn in a zero-injection session. Freeze its
    * reply destination before newer IM inputs can replace the sender. */
   | { type: 'terminal_turn_started'; turnId: string; startedAtMs: number; replyContextTurnId?: string }
@@ -3395,7 +3395,7 @@ export type WorkerToDaemonBase =
   /** A writable Web Terminal submitted input directly to the CLI. Carries no
    *  input bytes: only the attribution idle-compact needs to distinguish a
    *  person's turn from a local command's own repaint. */
-  | { type: 'terminal_input'; submitted: true; at: number }
+  | { type: 'terminal_input'; submitted: true; at: number; directSubmitId?: string }
   | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; structuredNativeGatewayLimit?: true; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number; failureAfterFinalDelivered?: true;
       /** Authoritative Claude viewport observation, never inferred from cropped card text. */
       claudeBillingPromptActive?: boolean;
@@ -3697,6 +3697,9 @@ export type WorkerToDaemonBase =
       /** Receiver dispatch attempt. A replay intentionally keeps turnId but
        *  increments this token so a late terminal cannot settle a newer try. */
       dispatchAttempt?: number;
+      /** Opaque direct-submission identity bound to this synthesized local turn.
+       *  Only a matching daemon-observed submission can prove later recovery. */
+      directSubmitId?: string;
       /** Terminal processing result. `completed` means the CLI transcript has
        *  reached a final assistant turn; it does not imply any Lark fallback
        *  message was posted (silent/suppressed turns also complete). */

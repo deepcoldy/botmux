@@ -154,6 +154,10 @@ export interface BridgePendingTurn {
    *  "🖥️ 终端本地对话" header — otherwise the user would see an orphan
    *  reply with no prompt for context. Lark-driven turns keep this unset. */
   isLocal?: boolean;
+  /** Set only when the worker classified this ingest batch as live (not a
+   *  restore, old-path or secondary-path replay). Authorizes direct-submit
+   *  recovery binding without relying on a same-ms timestamp guess. */
+  directSubmitLive?: boolean;
   /** Set for a turn opened by Claude Code's BUILT-IN scheduler
    *  (CronCreate): the opening user record is `isMeta:true` with
    *  `turnOrigin:"scheduled"`. Such a turn stays `isLocal` (no Lark
@@ -1445,6 +1449,9 @@ export class BridgeTurnQueue {
      *  non-terminal Monitor wake before the first visible text block (and for
      *  text-less Monitor wakes closed by `system/turn_duration`). */
     pendingWakeObserver?: PendingWakeCotObserver,
+    /** Only explicitly live batches may bind a pending direct terminal submit
+     *  to a synthesized local turn. Default false keeps restore/replay fail closed. */
+    opts?: { directSubmitLive?: boolean },
   ): void {
     if (sourceJsonlPath && events.length > 0) this.onEventsRead?.(events, sourceJsonlPath);
     let batchMadeUuidProgress = false;
@@ -1714,7 +1721,7 @@ export class BridgeTurnQueue {
           continue;
         }
         this.clearPendingBackgroundWake(pendingWakeObserver);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, opts?.directSubmitLive === true);
       } else if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
         this.noteAbsorbedBackgroundNotice(ev);
         this.settleBackgroundTasksFromEvent(ev, false);
@@ -1762,7 +1769,7 @@ export class BridgeTurnQueue {
           continue;
         }
         this.clearPendingBackgroundWake(pendingWakeObserver);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, opts?.directSubmitLive === true);
       } else if (isIntraTurnAttachmentEvent(ev)) {
         if (isClaudeStopHookStoppedContinuationEvent(ev)) {
           if (this.collecting && !this.collecting.closedByDurationMarker) {
@@ -2722,7 +2729,12 @@ export class BridgeTurnQueue {
    *       suppression decision flips to the wrong turn (real reply
    *       suppressed, fallback shown — exactly what the type-ahead-disable
    *       in commit b2d9791 was protecting against). */
-  private handleTurnStart(uuid: string, ev: TranscriptEvent, sourceJsonlPath?: string): void {
+  private handleTurnStart(
+    uuid: string,
+    ev: TranscriptEvent,
+    sourceJsonlPath?: string,
+    directSubmitLive = false,
+  ): void {
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
     // A following real user/queued-command event is itself a transcript-order
@@ -2842,6 +2854,7 @@ export class BridgeTurnQueue {
         turnId: `local-${uuid}`,
         started: true,
         isLocal: true,
+        ...(directSubmitLive ? { directSubmitLive: true } : {}),
         precedingLarkTurnId: this.lastLarkTurnId,
         userUuid: uuid,
         assistantUuids: [],

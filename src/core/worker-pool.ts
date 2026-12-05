@@ -453,7 +453,7 @@ import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from '../im/lark
 import { resolveWorkflowEntryLink } from './workflow-entry-link.js';
 import { beginFinalOutputDelivery, onFinalOutputDeliverySettled, waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
-import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry, turnStartedAt } from './turn-outcome.js';
+import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnOutcomeExcluded, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
 import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
@@ -1500,6 +1500,7 @@ import {
   reconcileUsageLimitState,
   sameAntigravityTranscriptWriteBoundary,
   sameUsageLimit,
+  sameUsageLimitDispatchAttempt,
   usageLimitStateKey,
   parseUsageLimitTurnScope,
   type CliUsageLimitState,
@@ -6271,6 +6272,41 @@ function rememberSessionAntigravityQuota(ds: DaemonSession, limit: CliUsageLimit
   ds.antigravityQuotaHistory = rememberAntigravityQuota(history, limit);
 }
 
+/** Total order for recovery evidence within one live DaemonSession. Wall-clock
+ *  timestamps remain diagnostic; this sequence alone decides "after". */
+function nextUsageLimitEventOrder(ds: DaemonSession): number {
+  if (ds.usageLimitEventOrder === undefined) {
+    let current = ds.usageLimitRecordedOrder ?? 0;
+    for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+      current = Math.max(current, entry.order ?? 0);
+    }
+    for (const entry of ds.directInputSubmissions?.values() ?? []) {
+      current = Math.max(current, entry.order);
+    }
+    ds.usageLimitEventOrder = current;
+  }
+  ds.usageLimitEventOrder += 1;
+  return ds.usageLimitEventOrder;
+}
+
+const DIRECT_INPUT_SUBMISSION_MEMORY = 256;
+
+/** Record a worker-issued direct-submission identity exactly once. Existing
+ *  IDs retain their original order and act as replay tombstones until eviction. */
+function noteDirectInputSubmission(ds: DaemonSession, id: string | undefined, at: number): boolean {
+  if (!id || id.length > 128) return false;
+  const existing = ds.directInputSubmissions;
+  if (existing?.has(id)) return false;
+  const submissions = existing ?? (ds.directInputSubmissions = new Map());
+  submissions.set(id, { order: nextUsageLimitEventOrder(ds), at });
+  while (submissions.size > DIRECT_INPUT_SUBMISSION_MEMORY) {
+    const oldest = submissions.keys().next().value;
+    if (oldest === undefined) break;
+    submissions.delete(oldest);
+  }
+  return true;
+}
+
 export function clearUsageLimitState(
   ds: DaemonSession,
   opts?: { clearUnclaimedProvisionalFailedTurn?: boolean },
@@ -6305,6 +6341,7 @@ export function clearUsageLimitState(
   // handoffs are suppressed by the source-bot five-minute event window.
   ds.quotaFallbackAttemptToken = undefined;
   ds.usageLimitTurnScope = undefined;
+  ds.usageLimitNativeOriginScope = undefined;
   if (previous) bumpStreamCardStatusRevision(ds);
 }
 
@@ -6325,6 +6362,8 @@ export function resetUsageLimitForNewTurn(ds: DaemonSession): void {
   ds.quotaFallbackAttemptToken = undefined;
   ds.usageLimitTurnScope = undefined;
   ds.usageLimitRecordedAtMs = undefined;
+  ds.usageLimitRecordedOrder = undefined;
+  ds.usageLimitNativeOriginScope = undefined;
   ds.usageLimitClearedReplayKey = undefined;
 }
 
@@ -6482,16 +6521,27 @@ export function restoreUsageLimitRuntimeState(ds: DaemonSession): void {
   if (!ds.usageLimit) return;
   // 旧会话只存了当前限额，恢复时先保留它的身份，后续清除状态也能识别残留提示
   rememberSessionAntigravityQuota(ds, ds.usageLimit);
-  if (ds.usageLimitTurnScope === undefined) {
+  const hadProvenTurnScope = ds.usageLimitTurnScope !== undefined;
+  if (!hadProvenTurnScope) {
     const restoredTurn = ds.lastCliInputTurnId;
     const restoredAttempt = restoredTurn && ds.turnDispatchAttemptHighWater?.turnId === restoredTurn
       ? ds.turnDispatchAttemptHighWater.dispatchAttempt
       : undefined;
     ds.usageLimitTurnScope = computeUsageLimitTurnScope(restoredTurn, restoredAttempt, ds.directInputEpoch);
   }
-  // The original record time is not persisted: count from the restore, so
-  // only turns accepted after it can prove recovery.
+  // The original record time/order is not persisted: count from the restore,
+  // so only evidence accepted after this point can prove recovery.
   ds.usageLimitRecordedAtMs = Date.now();
+  ds.usageLimitRecordedOrder = nextUsageLimitEventOrder(ds);
+  if (isAntigravityNativeLimit(ds.usageLimit)) {
+    // A restored last-input ID is not proof of the native episode's origin.
+    // Keep terminal cleanup fail-closed; ready-composer/rotation recovery stays.
+    ds.usageLimitNativeOriginScope = hadProvenTurnScope
+      ? ds.usageLimitTurnScope
+      : computeUsageLimitTurnScope(undefined, undefined, ds.directInputEpoch);
+  } else {
+    ds.usageLimitNativeOriginScope = undefined;
+  }
   ds.lastScreenStatus = 'limited';
   armUsageLimitRetryTimer(ds);
 }
@@ -6588,11 +6638,26 @@ function updateUsageLimitState(
     !shouldSyncProvisionalProof &&
     sameUsageLimit(previous, usageLimit)
   ) {
+    if (ds.usageLimitRecordedOrder === undefined) ds.usageLimitRecordedOrder = nextUsageLimitEventOrder(ds);
+    if (isAntigravityNativeLimit(previous) && ds.usageLimitNativeOriginScope === undefined) {
+      ds.usageLimitNativeOriginScope = ds.usageLimitTurnScope;
+    }
     if (opts?.turnScope !== undefined) ds.usageLimitTurnScope = opts.turnScope;
     return;
   }
 
-  if (!previous || !isSameUsageLimitEpisode(previous, usageLimit)) ds.usageLimitRecordedAtMs = Date.now();
+  const newEpisode = !previous || !isSameUsageLimitEpisode(previous, usageLimit);
+  if (newEpisode) {
+    ds.usageLimitRecordedAtMs = Date.now();
+    ds.usageLimitRecordedOrder = nextUsageLimitEventOrder(ds);
+    ds.usageLimitNativeOriginScope = isAntigravityNativeLimit(usageLimit)
+      ? opts?.turnScope
+      : undefined;
+  } else if (isAntigravityNativeLimit(usageLimit) && ds.usageLimitNativeOriginScope === undefined) {
+    // Same episode, richer proof: retain the established origin rather than
+    // adopting whichever later turn happened to re-report it.
+    ds.usageLimitNativeOriginScope = ds.usageLimitTurnScope;
+  }
   ds.usageLimitClearedReplayKey = undefined;
   ds.usageLimit = usageLimit;
   if (opts?.turnScope !== undefined) ds.usageLimitTurnScope = opts.turnScope;
@@ -15216,6 +15281,27 @@ function noteSettledInputTurn(ds: DaemonSession, key: string): void {
   }
 }
 
+function hasLiveAcceptedInputTurnIdentity(
+  ds: DaemonSession,
+  turnId: string,
+  dispatchAttempt: number | undefined,
+  workerGeneration: number,
+): boolean {
+  const turns = ds.acceptedInputTurns;
+  if (!turns) return false;
+  if (dispatchAttempt !== undefined) {
+    const exact = turns.get(acceptedInputTurnKey(turnId, dispatchAttempt));
+    if (exact?.workerGeneration === workerGeneration) return true;
+    // An explicit receipt adopting its earlier attempt-less observation is the
+    // same execution, not a new turn identity.
+    return turns.get(acceptedInputTurnKey(turnId, undefined))?.workerGeneration === workerGeneration;
+  }
+  for (const entry of turns.values()) {
+    if (entry.turnId === turnId && entry.workerGeneration === workerGeneration) return true;
+  }
+  return false;
+}
+
 function noteAcceptedInputTurn(
   ds: DaemonSession,
   turnId: string | undefined,
@@ -15224,15 +15310,18 @@ function noteAcceptedInputTurn(
   phase: 'queue-commit' | 'native-submit',
 ): void {
   if (!turnId) return;
-  // A newly accepted turn may hit the same limit again for real (#4501).
-  if (!ds.settledInputTurns?.has(acceptedInputTurnKey(turnId, dispatchAttempt))) {
+  const key = acceptedInputTurnKey(turnId, dispatchAttempt);
+  // A newly accepted execution may hit the same limit again for real (#4501).
+  // Duplicate Re-ACKs and attempt-proof upgrades retain both the recovery
+  // replay window and the original acceptance order.
+  if (!hasLiveAcceptedInputTurnIdentity(ds, turnId, dispatchAttempt, workerGeneration)
+    && !ds.settledInputTurns?.has(key)) {
     ds.usageLimitClearedReplayKey = undefined;
   }
   // Overflow is a conservative block for the rest of the generation; tracking
   // more individually cannot make the reclaim decision any safer.
   if (ds.acceptedInputOverflow) return;
   const turns = ds.acceptedInputTurns ?? (ds.acceptedInputTurns = new Map());
-  const key = acceptedInputTurnKey(turnId, dispatchAttempt);
   // A duplicate ACK for an execution that already terminated is a transport
   // retry, not new work. Only an EXACT settled key proves that: an older
   // attempt's terminal says nothing about this identity.
@@ -15244,8 +15333,7 @@ function noteAcceptedInputTurn(
   if (dispatchAttempt !== undefined) {
     // A receipt observed earlier without an attempt belongs to this same
     // in-flight execution (a session runs one turn at a time). Adopt it under
-    // the provable identity so the exact terminal settles one obligation
-    // instead of leaving an un-attempted orphan behind.
+    // the provable identity without changing its first-acceptance evidence.
     const unprovenKey = acceptedInputTurnKey(turnId, undefined);
     const unproven = turns.get(unprovenKey);
     if (unproven && unproven.workerGeneration === workerGeneration && !turns.has(key)) {
@@ -15255,7 +15343,8 @@ function noteAcceptedInputTurn(
         turnId,
         dispatchAttempt,
         phase: unproven.phase === 'native-submit' ? 'native-submit' : phase,
-        at: Date.now(),
+        at: unproven.at,
+        ...(unproven.order !== undefined ? { order: unproven.order } : {}),
       });
       if (ds.latestAcceptedInputKey === unprovenKey) ds.latestAcceptedInputKey = key;
       return;
@@ -15263,12 +15352,10 @@ function noteAcceptedInputTurn(
   } else {
     // Without a provable attempt, upgrade an existing live obligation for this
     // turn in the same generation rather than creating a second one that no
-    // exact terminal can settle. When none exists this is a first observation:
-    // register it conservatively even if a DIFFERENT attempt settled earlier.
+    // exact terminal can settle. This is transport evidence, not a new accept.
     for (const [existingKey, entry] of turns) {
       if (entry.turnId !== turnId || entry.workerGeneration !== workerGeneration) continue;
       entry.phase = entry.phase === 'native-submit' ? 'native-submit' : phase;
-      entry.at = Date.now();
       turns.delete(existingKey);
       turns.set(existingKey, entry);
       return;
@@ -15279,13 +15366,15 @@ function noteAcceptedInputTurn(
   if (!previous) ds.latestAcceptedInputKey = key;
   // A later queue-commit observation must never downgrade proven native submit.
   const nextPhase = previous?.phase === 'native-submit' ? 'native-submit' : phase;
+  const order = previous ? previous.order : nextUsageLimitEventOrder(ds);
   turns.delete(key);
   turns.set(key, {
     workerGeneration,
     turnId,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     phase: nextPhase,
-    at: Date.now(),
+    at: previous?.at ?? Date.now(),
+    ...(order !== undefined ? { order } : {}),
   });
   if (turns.size > ACCEPTED_INPUT_UNSETTLED_LIMIT) {
     // Never evict an unresolved obligation: an automatic reclaim cannot prove
@@ -15368,6 +15457,7 @@ function clearAcceptedInputTurns(ds: DaemonSession): void {
   ds.settledInputTurns = undefined;
   ds.acceptedInputOverflow = undefined;
   ds.latestAcceptedInputKey = undefined;
+  ds.directInputSubmissions = undefined;
 }
 
 /** Does the CURRENT generation still own an accepted input with no terminal? */
@@ -27285,7 +27375,7 @@ function setupWorkerHandlers(
    *  `botmux send`) have no final_output and left the limit pinned (#4501).
    *  Called before the accepted-input guard of the turn is settled. */
   const clearUsageLimitOnCompletedTerminal = (msg: {
-    turnId: string; dispatchAttempt?: number; status: string;
+    turnId: string; dispatchAttempt?: number; directSubmitId?: string; status: string;
   }): void => {
     const limit = ds.usageLimit;
     if (msg.status !== 'completed' || !limit || !ownsLifecycleMutation()) return;
@@ -27293,25 +27383,32 @@ function setupWorkerHandlers(
     if (ds.antigravityRotation?.inFlightToken) return;
     const hw = ds.turnDispatchAttemptHighWater;
     if (msg.dispatchAttempt !== undefined && hw?.turnId === msg.turnId && msg.dispatchAttempt < hw.dispatchAttempt) return;
-    const scope = parseUsageLimitTurnScope(ds.usageLimitTurnScope);
-    const recordedAt = ds.usageLimitRecordedAtMs;
-    // 1. The very turn (and attempt) that recorded the limit finished normally.
+    const native = isAntigravityNativeLimit(limit);
+    const scope = parseUsageLimitTurnScope(native
+      ? ds.usageLimitNativeOriginScope
+      : ds.usageLimitTurnScope);
+    const recordedOrder = ds.usageLimitRecordedOrder;
+    // 1. The very turn (and exact attempt, including both attempts absent)
+    //    that recorded the limit finished normally. Native uses its frozen origin.
     const sameTurn = !!scope && scope.turnId === msg.turnId
-      && (scope.dispatchAttempt === null || msg.dispatchAttempt === undefined
-        || scope.dispatchAttempt === msg.dispatchAttempt);
-    // 2. A turn accepted after the limit was recorded finished normally.
-    //    Both instants are daemon clock; a late terminal from an older turn
-    //    (accepted before the limit) never qualifies.
+      && sameUsageLimitDispatchAttempt(scope.dispatchAttempt, msg.dispatchAttempt);
+    // 2. A turn first accepted after the limit was recorded finished normally.
+    //    Session-local order is total even when wall-clock milliseconds tie;
+    //    duplicate Re-ACKs preserve this entry's original order.
     const accepted = ds.acceptedInputTurns?.get(acceptedInputTurnKey(msg.turnId, msg.dispatchAttempt))
       ?? ds.acceptedInputTurns?.get(acceptedInputTurnKey(msg.turnId, undefined));
-    const acceptedAt = accepted?.at ?? turnStartedAt(ds, msg.turnId);
     // Antigravity native quota episodes only settle through their own turn
     // finishing or the ready-composer recovery, never through a later turn.
-    const laterTurnMayClear = !isAntigravityNativeLimit(limit) && recordedAt !== undefined;
-    const startedAfter = laterTurnMayClear && acceptedAt !== undefined && acceptedAt > recordedAt!;
-    // 3. A typed turn (`local-*`) submitted after the limit was recorded.
+    const laterTurnMayClear = !native && recordedOrder !== undefined;
+    const startedAfter = laterTurnMayClear && accepted?.order !== undefined
+      && accepted.order > recordedOrder!;
+    // 3. A typed turn carries the exact direct submission bound by the worker.
+    //    A different/legacy local turn has no recovery authority.
+    const directSubmission = msg.directSubmitId
+      ? ds.directInputSubmissions?.get(msg.directSubmitId)
+      : undefined;
     const typedAfter = laterTurnMayClear && isTerminalTypedTurnId(msg.turnId)
-      && (ds.lastDirectSubmitSeenAtMs ?? 0) > recordedAt!;
+      && directSubmission !== undefined && directSubmission.order > recordedOrder!;
     if (!sameTurn && !startedAfter && !typedAfter) return;
     try {
       settleUsageLimitRecovered(ds, () => publishUsageLimitRecovery('idle', msg.turnId));
@@ -29391,8 +29488,13 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored direct_submit_started from stale worker generation`);
           break;
         }
-        ds.lastDirectSubmitSeenAtMs = Date.now();
-        ds.usageLimitClearedReplayKey = undefined;
+        const now = Date.now();
+        const newSubmission = noteDirectInputSubmission(ds, msg.directSubmitId, now);
+        ds.lastDirectSubmitSeenAtMs = now;
+        // Legacy workers emit one hook event per submission and have no Re-ACK
+        // path, so a bare event retains its original new-turn semantics. New
+        // IDs additionally suppress transport duplicates.
+        if (!msg.directSubmitId || newSubmission) ds.usageLimitClearedReplayKey = undefined;
         // Provenance-only: open the live-work episode even when no prompt_ready
         // / working screen frame follows (stuck-after-terminal). No card write.
         markDirectSubmitEpisode(ds);
@@ -31438,9 +31540,13 @@ function setupWorkerHandlers(
           }
         }
         if (msg.submitted) {
-          ds.lastDirectSubmitSeenAtMs = Date.now();
-          ds.usageLimitClearedReplayKey = undefined;
-          ds.directInputEpoch = (ds.directInputEpoch ?? 0) + 1;
+          const now = Date.now();
+          const newSubmission = noteDirectInputSubmission(ds, msg.directSubmitId, now);
+          ds.lastDirectSubmitSeenAtMs = now;
+          if (!msg.directSubmitId || newSubmission) {
+            ds.usageLimitClearedReplayKey = undefined;
+            ds.directInputEpoch = (ds.directInputEpoch ?? 0) + 1;
+          }
           ds.lastDirectTerminalInputAt = Math.max(ds.lastDirectTerminalInputAt ?? 0, msg.at);
           callbacks?.onTerminalInputSubmitted?.(ds, msg.at);
         }

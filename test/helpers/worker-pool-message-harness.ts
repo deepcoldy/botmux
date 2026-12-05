@@ -43,6 +43,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // no usage limit, so an inert no-op keeps the terminal path executable; the
   // real clear is covered by rate-limit-notify.test.ts against the full handler.
   if (!('clearUsageLimitOnCompletedTerminal' in scope)) scope.clearUsageLimitOnCompletedTerminal = () => {};
+  // direct_submit_started / terminal_input record opaque submission IDs through
+  // a module-local recovery ledger. Unrelated sliced fixtures use legacy no-ID
+  // messages and carry no directInputSubmissions map; an inert miss preserves
+  // that shape. Full-handler recovery behavior is covered in rate-limit-notify.
+  if (!('noteDirectInputSubmission' in scope)) scope.noteDirectInputSubmission = () => false;
   if (!('settleScheduledRunBinding' in scope)) scope.settleScheduledRunBinding = loadWorkerPoolFunction('settleScheduledRunBinding', scope);
   if (!('scheduledRunTriggerForWorker' in scope)) scope.scheduledRunTriggerForWorker = loadWorkerPoolFunction('scheduledRunTriggerForWorker', scope);
   // PR #4050's turn_terminal branch clears Remote Runner timing via this local

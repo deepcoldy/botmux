@@ -569,6 +569,16 @@ export function parseUsageLimitTurnScope(scope: string | undefined):
   }
 }
 
+/** Exact attempt identity for limit-recovery evidence. Missing attempts match
+ *  only other missing attempts: a compatibility terminal must never wildcard
+ *  an explicitly attempt-scoped refusal (or vice versa). */
+export function sameUsageLimitDispatchAttempt(
+  left: number | null | undefined,
+  right: number | null | undefined,
+): boolean {
+  return left == null ? right == null : left === right;
+}
+
 export interface ReconcileUsageLimitOptions {
   nowMs?: number;
   /** Explicitly opt into pinning synthetic `5-10 min` hard-429 cooldowns across
