@@ -47,6 +47,7 @@ import {
   type CliLaunchMode,
 } from './core/cli-launch-mode.js';
 import { logger } from './utils/logger.js';
+import { parseEntryAgent, type EntryAgent } from './core/entry-agent.js';
 import { LARK_UNION_ID_PATTERN } from './services/trigger-types.js';
 import { isLocalBotId } from './setup/local-bot.js';
 import {
@@ -67,15 +68,17 @@ import type { PricingOverrides } from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
 import { normalizePricingOverrides } from './services/model-pricing.js';
 import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
-import { normalizeSessionTagConfig, type SessionTagConfig } from './services/session-tag-config.js';
+import type { SessionTagConfig } from './services/session-tag-config.js';
+import { normalizeSessionTagConfig } from './services/session-tag-config-validation.js';
 import { normalizeCardFooterExtension, type CardFooterExtensionConfig } from './services/card-footer-extension.js';
 import { normalizeModelDisplayNames, type ModelDisplayNames } from './services/model-display-name.js';
 import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
-import { type Brand, sdkDomain, normalizeBrand } from './im/lark/lark-hosts.js';
+import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
+import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
-import { DAEMON_COMMANDS } from './core/passthrough-commands.js';
+import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
 import { droppedReservedPerBotEnvKeys, sanitizePerBotEnv } from './core/per-bot-env.js';
 import { shouldWarnDroppedReservedEnv } from './core/dropped-env-warn-latch.js';
 import { botEnvLayer } from './core/session-env.js';
@@ -151,6 +154,7 @@ import {
   type TraexAutoModelConfig,
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
+import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
@@ -1512,12 +1516,16 @@ export interface SessionGroupConfig {
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   larkAppId: string;
   larkAppSecret: string;
+  /** Keyless Lark credential provider. When configured, it takes precedence over larkAppSecret. */
+  clientAssertion?: LarkClientAssertionConfig;
   /**
    * Receiver-owned, deployment-audited credential bindings for peer Bot turns.
    * Both source Bot ids must match the Lark event and the Owner union/email are
    * re-read through this target App before a human credential is selected.
    */
   botActorOwnerBindings?: BotActorOwnerBinding[];
+  /** Agent for new Feishu topics started by a human mentioning this bot. */
+  feishuMentionAgent?: EntryAgent;
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
   /**
@@ -1560,6 +1568,9 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 具体 app/租户，不在运行时切换（要换平台 = 重新配/加一个 bot）。
    */
   brand?: Brand;
+  /** Optional per-Bot OpenAPI origin. It affects only this Bot and never the
+   *  official web-console, accounts, or applink hosts. */
+  openApiBaseUrl?: string;
   /**
    * `botmux setup add|configure --extra-scopes-file` 记下的追加权限清单绝对路径，之后不带参的
    * `setup configure` 沿用它。daemon 用清单的 user 桶校验显式请求的 scope 名称。
@@ -2301,6 +2312,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   customPassthroughCommands?: string[];
   /**
+   * 按 Bot 禁用透传给 CLI 的 slash 命令黑名单（如 `["/usage", "/diff"]`）。
+   * 归一化规则与 `customPassthroughCommands` 相同（转小写、名字内空白按 `-` 连接、
+   * 自动补前导 `/`、按 `SLASH_COMMAND_SHAPE` 过滤、去重；与 daemon 命令冲突的项在
+   * 运行时忽略）。与 `customPassthroughCommands` 同名时**禁用优先（deny-wins）**。
+   * 未配置（undefined）→ 不禁用任何透传命令（向后兼容）。
+   */
+  disabledPassthroughCommands?: string[];
+  /**
    * Daemon 命令的权限例外名单：列出的命令把权限闸从 canOperate（仅 allowedUsers）降到
    * canTalk（oncall 群成员 / allowedChatGroups / chatGrant / globalGrant / p2pOpen 私聊
    * 等对话放行腿）。与 passthrough 无关——命令仍由 daemon 自己处理，只是准入门槛不同。
@@ -2468,6 +2487,18 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   thinkingCardToolResult?: boolean;
   /** Show tool-call nodes in unified reply cards. Default on; false keeps thinking text. */
   replyCardShowTools?: boolean;
+  /**
+   * Unified reply cards: what to do with a normally finished turn's「执行过程」
+   * panel after {@link settledReplyCardProcessDelayMs}. keep (default/absent) leaves
+   * it; strip PATCHes the card without the panel; recall withdraws the whole card
+   * when the answer already went out as its own message (or the turn deliberately
+   * sent nothing), otherwise falls back to strip. Failed / waiting / Ask cards are untouched.
+   */
+  settledReplyCardProcess?: import('./services/settled-reply-card-process.js').SettledReplyCardProcessMode;
+  /** Delay after the turn ends before {@link settledReplyCardProcess} applies. Default 600000 (10 min). */
+  settledReplyCardProcessDelayMs?: number;
+  /** Delay for cards that recall withdraws (no answer stays on the card). Default 10000 (10 s). */
+  settledReplyCardRecallDelayMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
@@ -2588,6 +2619,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * reply cards unchanged.
    */
   replyCardRecap?: boolean;
+  /** Tri-state override for in-card task & sub-session progress display:
+   *  undefined = inherit dashboard.taskProgressInCard (default false),
+   *  true = force on, false = force off. */
+  taskProgressInCard?: boolean;
+  /** Optional per-bot step threshold override (2..10); undefined inherits dashboard.taskProgressMinSteps (default 3). */
+  taskProgressMinSteps?: number;
   /**
    * bot@bot 同目录拉起 (cross-bot working-dir inheritance). When a bot is @-ed
    * into a chat/thread where a sibling bot already has an active session, it
@@ -2884,11 +2921,15 @@ export type NativeSubagentRuntimeConfigState =
   | { status: 'invalid' };
 
 const bots = new Map<string, BotState>();
+const activeOpenApiBaseUrls = new Map<string, string>();
+const larkDomainConnections = new Map<string, { switchDomain(nextDomain: string): boolean }>();
 let parsedNativeSubagentRuntimeStatus = new WeakMap<BotConfig, NativeSubagentRuntimeConfigState['status']>();
 
 export function __testOnly_resetBotRegistry(): void {
   clearCodexInstanceBots();
   bots.clear();
+  activeOpenApiBaseUrls.clear();
+  larkDomainConnections.clear();
   parsedNativeSubagentRuntimeStatus = new WeakMap();
   loadedConfigPath = undefined;
   loadedConfigProvenance = undefined;
@@ -3051,41 +3092,40 @@ export function vcMeetingAgentConfigActive(
   return cfg.vcMeetingAgent ?? {};
 }
 
+function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: LarkClient | null; uploadClient: LarkClient | null } {
+  // apiOnly bots have no Feishu credential or transport; constructing an SDK
+  // client would reject on an empty secret and violate the zero-network contract.
+  if (cfg.apiOnly === true) return { client: null, uploadClient: null };
+  const { Client } = larkSdk();
+  const clientParams = {
+    appId: cfg.larkAppId,
+    ...larkCredentialParams(cfg),
+    domain,
+    logger: larkLogger,
+  };
+  const client = new Client(clientParams);
+  configureLarkClientHttpTimeout(client);
+  const uploadHttpInstance = larkUploadHttpInstance();
+  const uploadClient = uploadHttpInstance
+    ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
+    : client;
+  return { client, uploadClient };
+}
+
 export function registerBot(cfg: BotConfig): BotState {
   if (cfg.turnResults?.enabled !== true || cfg.apiOnly || cfg.readIsolation) {
     getTurnResultRuntime()?.clearBot(cfg.larkAppId);
   }
   registerCodexInstanceBot(cfg);
   const nativeSubagentRuntimeState = settleNativeSubagentRuntimeState(cfg);
-  // apiOnly (core-only) bots have NO Feishu credential (empty appSecret). The Lark
-  // SDK Client ctor throws "appSecret or clientAssertionProvider is required" on an
-  // empty secret, so constructing it would fatal the whole daemon at boot — the
-  // exact failure riff hit in a clean sandbox. An apiOnly bot never uses the client
-  // (getBotClient throws LarkTransportDisabledError first; getAllBotClients filters
-  // apiOnly), so leave both client and uploadClient null. Zero Feishu transport is
-  // the whole contract.
-  let client: LarkClient | null = null;
-  let uploadClient: LarkClient | null = null;
-  if (cfg.apiOnly !== true) {
-    const { Client } = larkSdk();
-    const clientParams = {
-      appId: cfg.larkAppId,
-      appSecret: cfg.larkAppSecret,
-      // brand → SDK domain。缺省走 feishu，国际版租户走 larksuite.com。
-      // 这一行同时修好了所有经由 SDK 的调用（发消息 / 文件 / contact 等）。
-      domain: sdkDomain(normalizeBrand(cfg.brand)),
-      logger: larkLogger,
-    };
-    client = new Client(clientParams);
-    configureLarkClientHttpTimeout(client);
-    // Media uploads reuse the same credentials/domain but ride a dedicated http
-    // instance with the looser upload timeout. When the SDK no longer exposes a
-    // separable instance, fall back to the interactive client (uploads keep 15s).
-    const uploadHttpInstance = larkUploadHttpInstance();
-    uploadClient = uploadHttpInstance
-      ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
-      : client;
-  }
+  // 按五层有效域拒绝 clientAssertion + 私有网关组合（env/user/platform 也算），
+  // 守卫先于 SDK Client/WS 构造；返回的有效域直接用于 transport。
+  const openApiBaseUrl = assertEffectiveClientAssertionCombo(
+    normalizeBrand(cfg.brand),
+    cfg.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+  );
+  const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -3102,6 +3142,9 @@ export function registerBot(cfg: BotConfig): BotState {
     logger.warn(`[bot:${cfg.larkAppId}] p2pOpen 已开启但未配 allowedUsers：任何人都能私聊，但没有人能执行管理操作（/restart、/cd、卡片按钮）。请补上 allowedUsers。`);
   }
   bots.set(cfg.larkAppId, state);
+  activeOpenApiBaseUrls.set(cfg.larkAppId, openApiBaseUrl);
+  try { larkDomainConnections.get(cfg.larkAppId)?.switchDomain(openApiBaseUrl); }
+  catch (error) { logger.warn(`[bot:${cfg.larkAppId}] OpenAPI 长连接热切失败: ${error instanceof Error ? error.message : String(error)}`); }
   return state;
 }
 
@@ -3195,9 +3238,83 @@ export function getBot(larkAppId: string): BotState {
   return state;
 }
 
+function clientAssertionIdentity(config: Pick<BotConfig, 'clientAssertion'>): string {
+  return JSON.stringify(config.clientAssertion ?? null);
+}
+
+/** Bind the event dispatcher's live WS handle to its registered Bot. */
+export function registerLarkDomainConnection(
+  larkAppId: string,
+  connection: { switchDomain(nextDomain: string): boolean },
+): () => void {
+  larkDomainConnections.set(larkAppId, connection);
+  const active = activeOpenApiBaseUrls.get(larkAppId);
+  if (active) connection.switchDomain(active);
+  return () => {
+    if (larkDomainConnections.get(larkAppId) === connection) larkDomainConnections.delete(larkAppId);
+  };
+}
+
+/**
+ * Reconcile SDK and WS transports with the CURRENT five-layer effective origin.
+ * A same-domain reconciliation is a true no-op. A changed domain replaces both
+ * SDK clients in place and rebuilds only the WS connection; workers, tmux and
+ * session processes are deliberately untouched.
+ */
+export function refreshBotOpenApiTransport(larkAppId: string): boolean {
+  const state = bots.get(larkAppId);
+  if (!state) return false;
+  // 热切目标按五层有效域做组合守卫：不支持的组合在替换 Client/WS 之前抛出，
+  // 旧 transport/active 域保持不变，错误经 IPC 回到调用方。
+  const nextDomain = assertEffectiveClientAssertionCombo(
+    normalizeBrand(state.config.brand),
+    state.config.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+  );
+  const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
+  if (previousDomain === nextDomain) {
+    activeOpenApiBaseUrls.set(larkAppId, nextDomain);
+    return false;
+  }
+
+  // Build first: a constructor/switch failure must leave the previous domain
+  // marked active so the next IPC/heartbeat retries instead of false convergence.
+  const next = state.config.apiOnly === true
+    ? { client: null, uploadClient: null }
+    : createRegisteredLarkClients(state.config, nextDomain);
+  state.client = next.client;
+  state.uploadClient = next.uploadClient;
+  activeOpenApiBaseUrls.set(larkAppId, nextDomain);
+  let switchFailed = false;
+  try {
+    larkDomainConnections.get(larkAppId)?.switchDomain(nextDomain);
+  } catch (error) {
+    activeOpenApiBaseUrls.set(larkAppId, previousDomain);
+    switchFailed = true;
+    logger.warn(`[bot:${larkAppId}] OpenAPI 长连接热切失败: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!switchFailed) logger.info(`[bot:${larkAppId}] OpenAPI 基址已热切换（SDK Client / WSClient），运行中的会话进程不受影响`);
+  return true;
+}
+
+/** IPC entry for a per-Bot edit plus global/platform change broadcasts. Even
+ *  when the raw Bot value is unchanged, reconciliation picks up lower layers. */
+export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: string | undefined): boolean {
+  const state = getBot(larkAppId);
+  // 先按候选值（含 env/user/platform 层）校验；拒绝时不改动 config、不替换 transport。
+  assertEffectiveClientAssertionCombo(
+    normalizeBrand(state.config.brand),
+    openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+  );
+  state.config.openApiBaseUrl = openApiBaseUrl;
+  return refreshBotOpenApiTransport(larkAppId);
+}
+
 function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
   return current.larkAppId === next.larkAppId
     && current.larkAppSecret === next.larkAppSecret
+    && clientAssertionIdentity(current) === clientAssertionIdentity(next)
     && normalizeBrand(current.brand) === normalizeBrand(next.brand)
     && (current.apiOnly === true) === (next.apiOnly === true);
 }
@@ -3250,6 +3367,7 @@ export function hotReloadBotConfigSnapshot(
     ? { status: 'valid', policy: current.nativeSubagentRuntime! }
     : { status: nextRuntimeStatus };
   registerCodexInstanceBot(current);
+  refreshBotOpenApiTransport(larkAppId);
   if (current.turnResults?.enabled !== true || current.apiOnly || current.readIsolation) {
     getTurnResultRuntime()?.clearBot(current.larkAppId);
   }
@@ -3292,12 +3410,17 @@ const detachedLarkLogger = {
   trace: (..._msg: any[]) => { /* dropped */ },
 };
 
-export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand'>): LarkClient {
+export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl'>): LarkClient {
+  const domain = assertEffectiveClientAssertionCombo(
+    normalizeBrand(cfg.brand),
+    cfg.openApiBaseUrl,
+    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+  );
   const { Client } = larkSdk();
   const client = new Client({
     appId: cfg.larkAppId,
-    appSecret: cfg.larkAppSecret,
-    domain: sdkDomain(normalizeBrand(cfg.brand)),
+    ...larkCredentialParams(cfg),
+    domain,
     logger: detachedLarkLogger,
   });
   configureLarkClientHttpTimeout(client);
@@ -3476,8 +3599,8 @@ export function getAllBots(): BotState[] {
  * 仅用于展示面（dashboard descriptor / SessionRow）；@ 路由与 bots-info
  * 名册仍用飞书真名。
  */
-export function effectiveBotDisplayName(state: BotState): string {
-  return state.config.displayName || state.botName || state.config.larkAppId;
+export function effectiveBotDisplayName(state: BotState, fallback = state.config.larkAppId): string {
+  return state.config.displayName || state.botName || fallback;
 }
 
 // Exact-bot oncall bindings can be written by another process. The main case is
@@ -4388,12 +4511,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         throw new Error(`Bot config [${i}]: localIdentity larkAppId must be a local_<slug> identity, not a Feishu app id`);
       }
     }
+    const clientAssertion = assertLarkClientAssertionConfig(entry.clientAssertion, `Bot config [${i}].clientAssertion`);
     if (entry.apiOnly === true) {
       if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
         throw new Error(`Bot config [${i}]: larkAppSecret must be a string when provided (apiOnly bots may omit it)`);
       }
-    } else if (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string') {
-      throw new Error(`Bot config [${i}]: larkAppSecret is required and must be a string`);
+    } else if (!clientAssertion && (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string')) {
+      throw new Error(`Bot config [${i}]: larkAppSecret or clientAssertion is required`);
     }
     // MOSA-managed onboarding persists the exact App/secret/owner binding so
     // the same App can resume permission recovery, but a daemon must not load
@@ -4693,9 +4817,23 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         .filter((x: any): x is string => typeof x === 'string')
         .map((x: string) => x.trim().toLowerCase().replace(/\s+/g, '-'))
         .map((x: string) => (x.startsWith('/') ? x : `/${x}`))
-        .filter((x: string) => /^\/[a-z0-9][a-z0-9:_-]*$/.test(x));
+        .filter((x: string) => SLASH_COMMAND_SHAPE.test(x));
       const uniq = [...new Set<string>(normalized)];
       if (uniq.length > 0) customPassthroughCommands = uniq;
+    }
+
+    // disabledPassthroughCommands：按 bot 禁用默认/自定义透传的 slash 命令。
+    // 归一化与 customPassthroughCommands 共用同一套 SLASH_COMMAND_SHAPE 规则；
+    // daemon 冲突过滤与 deny-wins 合并放在 resolvePassthroughCommands 运行时做。
+    let disabledPassthroughCommands: string[] | undefined;
+    if (Array.isArray(entry.disabledPassthroughCommands)) {
+      const normalized = entry.disabledPassthroughCommands
+        .filter((x: any): x is string => typeof x === 'string')
+        .map((x: string) => x.trim().toLowerCase().replace(/\s+/g, '-'))
+        .map((x: string) => (x.startsWith('/') ? x : `/${x}`))
+        .filter((x: string) => SLASH_COMMAND_SHAPE.test(x));
+      const uniq = [...new Set<string>(normalized)];
+      if (uniq.length > 0) disabledPassthroughCommands = uniq;
     }
 
     // canTalkDaemonCommands：daemon 命令的权限例外名单（canOperate → canTalk）。
@@ -4876,6 +5014,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         `[bot-registry:${entry.larkAppId}] quotaFallbackChain ignored: ${normalizedQuotaFallbackChain.error}`,
       );
     }
+    if (normalizedQuotaFallbackChain.warning) {
+      logger.warn(`[bot-registry:${entry.larkAppId}] ${normalizedQuotaFallbackChain.warning}`);
+    }
 
     // Shared effort applies only where a model has no independent entry.
     const sharedEffortModels = traexAutoModel
@@ -4942,7 +5083,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // fall back to '' so downstream env plumbing stays a string. Feishu image
       // upload etc. already degrade gracefully on an empty secret.
       larkAppSecret: entry.larkAppSecret ?? '',
+      clientAssertion,
       botActorOwnerBindings,
+      feishuMentionAgent: parseEntryAgent(entry.feishuMentionAgent),
       linkRefs: normalizeLinkRefConfig(entry.linkRefs),
       apiOnly: entry.apiOnly === true || undefined,
       localIdentity: entry.localIdentity === true || undefined,
@@ -5002,6 +5145,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // brand：只认精确的 'lark'，其余 → undefined（下游 normalizeBrand 当
       // feishu）。feishu 故意存成 undefined，保持旧 bots.json 干净、不写死字段。
       brand: entry.brand === 'lark' ? 'lark' : undefined,
+      // Keep the raw optional string for lossless bots.json editing. The
+      // forgiving resolver validates it with one warning and falls through.
+      openApiBaseUrl: typeof entry.openApiBaseUrl === 'string' ? entry.openApiBaseUrl : undefined,
       extraScopesFile: typeof entry.extraScopesFile === 'string' ? entry.extraScopesFile.trim() || undefined : undefined,
       approvalDeferredScopes: normalizeApprovalDeferredScopes(entry.approvalDeferredScopes),
       cardActionAckTimeoutMs: normalizeCardActionAckTimeoutMs(entry.cardActionAckTimeoutMs),
@@ -5203,6 +5349,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Default is ON (accept bot-sent slash), so only explicit false persists.
       acceptSlashFromBots: entry.acceptSlashFromBots === false ? false : undefined,
       customPassthroughCommands,
+      disabledPassthroughCommands,
       canTalkDaemonCommands,
       // 默认关，只落显式 true。
       bareRenamePassthrough: entry.bareRenamePassthrough === true || undefined,
@@ -5241,6 +5388,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
+      settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
+      settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
+      settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
@@ -5329,6 +5479,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       replyCardActions: entry.replyCardActions === true || undefined,
       replyCardNextStep: entry.replyCardNextStep === true || undefined,
       replyCardRecap: entry.replyCardRecap === true || undefined,
+      taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : undefined,
+      taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
+        && Number.isFinite(entry.taskProgressMinSteps)
+        && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
+        ? Math.round(entry.taskProgressMinSteps)
+        : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,
       // 平台团队展示默认 ON：只有显式 false 有意义/落盘（undefined = 展示）。

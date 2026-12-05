@@ -92,6 +92,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   deliverEphemeralOrReply: (...args: any[]) => deliverEphemeralOrReplyMock(...(args as [])),
   CARD_POSTING_SENTINEL: '__posting__',
   requestSessionRestart: (...args: any[]) => requestSessionRestartMock(...(args as [])),
+  isSessionTransferring: vi.fn(() => false),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
   withActiveSessionKeyLock: vi.fn(async (_map: any, _key: string, action: () => any) => action()),
   buildStreamingCardJson: vi.fn(() => '{"elements":[]}'),
@@ -142,6 +143,7 @@ vi.mock('../src/global-config.js', () => ({
 // ─── Imports (after mocks) ────────────────────────────────────────────────
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
@@ -198,6 +200,20 @@ function actionData(action: string, clicker: string, unionId?: string): any {
     action: { value: { action, root_id: ROOT, session_id: SID } },
     context: { open_message_id: 'om_clicked' },
   };
+}
+
+function streamingRestartAction(clicker: string): any {
+  const card = JSON.parse(buildStreamingCard(
+    SID, ROOT, 'https://example.com/term', 'Restart task', '', 'working', 'claude-code',
+    'hidden', 'restart-card-nonce', undefined, false, false, 'en',
+  ));
+  const primary = card.elements.find((element: any) => element.tag === 'action' && element.layout === 'flow');
+  const restart = primary?.actions.find((button: any) => button.value?.action === 'restart');
+  expect(restart?.value).toMatchObject({
+    action: 'restart', root_id: ROOT, session_id: SID, cli_id: 'claude-code',
+    stream_card_version: '1', card_nonce: 'restart-card-nonce',
+  });
+  return { operator: { open_id: clicker }, action: { value: restart.value }, context: { open_message_id: 'om_clicked' } };
 }
 
 function depsWith(ds: DaemonSession | undefined) {
@@ -393,6 +409,20 @@ describe('close card action', () => {
     const ds = makeDs();
     const result = await handleCardAction(actionData('restart', OWNER), depsWith(ds), LARK_APP_ID);
 
+    expect(result).toBeUndefined();
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
+  });
+
+  it('restarts when an operator clicks the actual streaming-card restart button', async () => {
+    const ds = makeDs({ streamCardNonce: 'restart-card-nonce', sessionOverrides: { workingDir: '/tmp' } });
+    await handleCardAction(streamingRestartAction(ADMIN), depsWith(ds), LARK_APP_ID);
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), expect.anything());
+  });
+
+  it.each([OWNER, BYSTANDER])('does not restart for talk-only clicker %s, including the topic owner', async clicker => {
+    const ds = makeDs({ streamCardNonce: 'restart-card-nonce', sessionOverrides: { workingDir: '/tmp' } });
+    const result = await handleCardAction(streamingRestartAction(clicker), depsWith(ds), LARK_APP_ID);
     expect(result).toBeUndefined();
     expect(requestSessionRestartMock).not.toHaveBeenCalled();
   });

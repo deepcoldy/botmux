@@ -1,5 +1,6 @@
 import { isCodexRecoverableErrorCode } from './codex-app-failure.js';
 import { isBridgeNothingToSendFinal } from './bridge-fallback-gate.js';
+import { supportsTranscriptReplyDelivery } from './structured-bridge-clis.js';
 
 /** Interpret only the runner-specific structured error field, never prose. */
 export function runnerFinalOutcome(cliId: string | undefined, errorCode: unknown): {
@@ -34,16 +35,18 @@ export function codexAppSettlementOutcome(message: {
 }
 
 /**
- * Positive silence evidence for an app-runner final (codex-app, mir, mira, dsh,
- * minimax) in a native IM gateway's core: the model ended the turn with only
- * the BOTMUX_NOTHING_TO_SEND sentinel.
+ * Positive silence evidence for an app-runner final: the model ended the turn
+ * with only the BOTMUX_NOTHING_TO_SEND sentinel.
  *
- * There the turn is an async HTTP turn the gateway polls, and nothing else
- * settles a silent runner final: its empty final_output is suppressed before
- * the async result is written, and a terminal without this flag never settles
- * one (worker-pool turn_terminal) — so the poll would read `running` for ever.
- * The transcript/structured bridges already stamp this flag for every process;
- * for app runners it is limited to that core, so every other process keeps its
+ * Emitted in two cases:
+ *  - any app runner inside a native IM gateway's core (where async HTTP turns
+ *    would otherwise poll `running` forever);
+ *  - any app runner that supports `replyDelivery: 'transcript'` (e.g. AtomCode),
+ *    whose transcript routing prompt explicitly teaches `BOTMUX_NOTHING_TO_SEND`
+ *    so Feishu silence receipts, card idle status, required-reply checks, and
+ *    async HTTP triggers settle cleanly — matching Claude/structured bridges.
+ *
+ * Legacy non-transcript app runners outside native gateway core keep their
  * terminal byte for byte. A failed or cancelled turn is never silence; a
  * superseded steer member never reaches here with content (the handler rejects
  * one that carries any), so it can never be a sentinel either.
@@ -52,8 +55,9 @@ export function appRunnerSilenceDisposition(input: {
   finalContent: string;
   status: 'completed' | 'failed' | 'cancelled';
   nativeGatewayCore: boolean;
+  cliId?: string;
 }): 'nothing_to_send' | undefined {
-  return input.nativeGatewayCore
+  return (input.nativeGatewayCore || supportsTranscriptReplyDelivery(input.cliId))
     && input.status === 'completed'
     && isBridgeNothingToSendFinal(input.finalContent)
     ? 'nothing_to_send'

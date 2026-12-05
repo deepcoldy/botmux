@@ -70,6 +70,8 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   replyCardMode: ['botDefaults.replyCardMode'],
   disableStreamingCard: ['botDefaults.autoStreaming'],
   silentTurnReactions: ['botDefaults.silentTurnReactions'],
+  receivedReactionEmoji: ['botDefaults.receivedReactionEmoji'],
+  doneReactionEmoji: ['botDefaults.doneReactionEmoji'],
   suppressResumeSuccessNotice: ['botDefaults.suppressResumeSuccessNotice'],
   goalStatusCard: ['botDefaults.goalStatusCard'],
   cotEnabled: ['botDefaults.cotEnabled', 'botDefaults.replyCardTools'],
@@ -87,6 +89,7 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   writableTerminalLinkInCard: ['botDefaults.writableLink'],
   replyCardActions: ['botDefaults.replyCardActions'],
   privateCard: ['botDefaults.privateCard'],
+  taskProgressInCard: ['botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps'],
 };
 
 const STREAMING_BUTTON_KEY_PREFIX = 'botDefaults.streamingButton.';
@@ -156,6 +159,7 @@ export function botProfileSectionProps(caps: BotProfileCapabilities) {
     },
     slashCommands: {
       supportsNative: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.nativeSlashTitle'),
+      supportsDisabledPassthrough: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.disabledPassthrough'),
       supportsTalkOnly: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.canTalkDaemon'),
       supportsBareRename: botProfileFieldSupported(caps, 'slash-commands', 'botDefaults.bareRenamePassthrough'),
     },

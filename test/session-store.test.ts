@@ -79,6 +79,7 @@ vi.mock('../src/core/cost-calculator.js', () => costCalculatorMock);
 // Import the module under test after mocks are set up
 import {
   __testOnly_setBeforeRowPersist,
+  __testOnly_setAfterChatCreationFence,
   __testOnly_setBeforePrincipalLaneCreateTransaction,
   __testOnly_setBeforePrincipalLaneWorktreeCommit,
   __testOnly_setAfterPrincipalLaneWorktreeCommit,
@@ -90,6 +91,7 @@ import {
   getOwnedSession,
   listSessions,
   listSessionsStrict,
+  readEntryAgentStats,
   SessionStoreBusyError,
   SessionStoreUnavailableError,
   beginMojoCloseJournal,
@@ -138,7 +140,7 @@ import { resolveCrossChatFollowedThread } from '../src/services/cross-chat-threa
 import { crossChatFollowThreadPath } from '../src/services/cross-chat-follow-thread-store.js';
 import { seedPersistedSessionRows, readPersistedSessionRows, sessionStorePath } from './helpers/session-store-disk.js';
 import { paneLaunchDir, writePaneLaunchFile } from '../src/adapters/backend/pane-launch.js';
-import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { spawnSyncTsEvalWithRepoImports, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { sessionContractStore } from '../src/services/session-contract-store.js';
 import {
   clearCodexInstanceBots,
@@ -160,6 +162,92 @@ function makeTempDir(): string {
 }
 
 describe('shared new topic persistence', () => {
+  it('shows the originally selected weighted template after config deletion and store reload', async () => {
+    const { selectEntryAgent } = await import('../src/core/entry-agent.js');
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    const { composeRowFromPersistedActive, composeRowFromClosed } = await import('../src/core/dashboard-rows.js');
+    init('weighted-test');
+    const path = join(tempDir, 'agents.json');
+    const template = { kind: 'template', agentId: 'ag_weighted' } as const;
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [
+      { id: template.agentId, name: 'Group Agent', exec: { cliId: 'traex', model: 'model-b' } },
+    ] }));
+    const choice = selectEntryAgent({ kind: 'weighted', candidates: [
+      { agent: { kind: 'cli', selectionKey: 'codex' }, weight: 3 }, { agent: template, weight: 1 },
+    ] }, 'oc_group', () => 0.9)!;
+    const session = createSession('oc_group', 'om_weighted', 'weighted', 'group', 'thread',
+      { source: 'external', cliLaunchSnapshot: resolveEntryAgent(choice, path) });
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [] }));
+    init('weighted-test');
+    const restored = getSession(session.sessionId)!;
+    expect(resolveSessionLaunchModel({ session: restored }, { cliId: 'codex', model: 'model-a' })).toBe('model-b');
+    const expected = { cliId: 'traex', entryAgent: template };
+    expect(composeRowFromPersistedActive(restored, { includeTokenUsage: false })).toMatchObject(expected);
+    expect(composeRowFromClosed({ ...restored, status: 'closed' }, { includeTokenUsage: false })).toMatchObject(expected);
+  });
+
+  it('keeps creation attribution across stale writes, bot config changes and restart, and excludes copied sessions', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('entry-stats-bot');
+    const agent = { kind: 'cli', selectionKey: 'forge-x-traex' } as const;
+    const snapshot = resolveEntryAgent(agent);
+    const hit = { source: 'feishu-mention', groupChatId: 'oc_group', agent, cliId: 'traex', model: 'opening-model' };
+    const session = createSession('oc_group', 'root', 'topic', 'group', 'thread',
+      { source: 'ordinary-feishu', cliLaunchSnapshot: snapshot, entryAgentModel: 'opening-model' });
+    expect(getSessionFresh(session.sessionId)?.entryAgentHit).toEqual(hit);
+    updateSession({ ...session, entryAgentHit: undefined, cliId: 'codex', model: 'changed' });
+    mutateOwnedSessionsAtomically([session.sessionId], fresh => {
+      fresh.get(session.sessionId)!.entryAgentHit!.model = 'overwritten';
+    });
+    init('entry-stats-bot');
+    const restored = getSession(session.sessionId)!;
+    expect(restored.entryAgentHit).toEqual(hit);
+    expect(createSession('oc_group', 'fork', 'child', 'group', 'thread',
+      { source: 'fork', inherit: restored }).entryAgentHit).toBeUndefined();
+    const copy = { ...restored, sessionId: 'copied-projection' };
+    updateSession(copy);
+    expect(getSessionFresh(copy.sessionId)?.entryAgentHit).toBeUndefined();
+    expect(copy.entryAgentHit).toBeUndefined();
+    expect(listSessions().filter(row => row.entryAgentHit)).toHaveLength(1);
+  });
+
+  it('attributes a webhook-created row to its connector and preserves the template opening model', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('webhook-entry-stats');
+    const agent = { kind: 'template', agentId: 'ag_weighted' } as const;
+    const path = join(tempDir, 'agents.json');
+    writeFileSync(path, JSON.stringify({ version: 1, agents: [
+      { id: agent.agentId, name: 'Model B', exec: { cliId: 'traex', model: 'model-b' } },
+    ] }));
+    const cliLaunchSnapshot = resolveEntryAgent(agent, path);
+    const row = createSession('http:virtual', 'root', 'task', 'group', undefined, {
+      source: 'http', cliLaunchSnapshot, webhookEntry: { connectorId: 'hook_2' },
+    });
+    expect(getSessionFresh(row.sessionId)?.entryAgentHit).toEqual({
+      source: 'webhook', connectorId: 'hook_2', agent, cliId: 'traex', model: 'model-b',
+    });
+    const inherited = createSession('oc_group', 'default', 'no selection', 'group', 'thread',
+      { source: 'ordinary-feishu' });
+    expect(getSessionFresh(inherited.sessionId)?.entryAgentHit).toBeUndefined();
+  });
+
+  it('writes the effective entry CLI on the first row and skips the default Codex pool', async () => {
+    const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
+    init('entry-agent-bot');
+    registerCodexInstanceBot({ larkAppId: 'entry-agent-bot', larkAppSecret: 'test', cliId: 'codex', backendType: 'tmux',
+      codexInstancePool: { enabled: true, defaultInstanceId: 'absent', scope: 'ordinary-feishu', strategy: 'random',
+        instances: [{ id: 'absent', codexHome: join(tempDir, 'unavailable-instance') }] },
+      startupCommands: ['echo ready'] });
+    const cliLaunchSnapshot = resolveEntryAgent({ kind: 'cli', selectionKey: 'traex' });
+    const session = createSession('chat', 'root-entry', 'selected', 'group', 'thread',
+      { source: 'ordinary-feishu', cliLaunchSnapshot });
+    const row = getSessionFresh(session.sessionId)!;
+    expect(row).toMatchObject({ cliId: 'traex', cliLaunchSnapshot: { cliId: 'traex', startupCommands: ['echo ready'] } });
+    expect(row.cliInstanceBinding).toBeUndefined();
+    expect(row.sharedThreadOpening).toBeUndefined();
+    expect(row.serviceTier).toBeUndefined();
+  });
+
   it('freezes creation policy only for ordinary Codex topics', () => {
     init('shared-test');
     registerCodexInstanceBot({ larkAppId: 'shared-test', larkAppSecret: 'test', cliId: 'codex',
@@ -303,6 +391,7 @@ beforeEach(() => {
   costCalculatorMock.getSessionTokenUsage.mockReset();
   costCalculatorMock.getSessionTokenUsage.mockReturnValue(null);
   __testOnly_setBeforeRowPersist(undefined);
+  __testOnly_setAfterChatCreationFence(undefined);
   __testOnly_setBeforePrincipalLaneCreateTransaction(undefined);
   __testOnly_setBeforePrincipalLaneWorktreeCommit(undefined);
   __testOnly_setAfterPrincipalLaneWorktreeCommit(undefined);
@@ -1985,6 +2074,50 @@ describe('principal lane durable store', () => {
     } finally { db.close(); }
   });
 
+  it('holds the child fence through the worktree publication COMMIT', () => {
+    const source = sourceSession('root-worktree-fence', 'on_source', 'ou_source');
+    ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' },
+      now,
+    });
+    const materialization = worktreeMaterialization({ sourceSessionId: source.sessionId, suffix: 'fence' });
+    const probeSource = `
+      import { withChatSessionCreationFenceSync } from './src/services/chat-deletion-guard.js';
+      try {
+        withChatSessionCreationFenceSync(${JSON.stringify(tempDir)}, 'chat-root-worktree-fence', false, () => {
+          console.log('WORKTREE_FENCE=entered');
+        }, { maxWaitMs: 50 });
+      } catch (error) {
+        console.log('WORKTREE_FENCE=' + error.name);
+      }
+    `;
+    const runProbe = () => spawnSyncTsEvalWithRepoImports(probeSource, {
+      encoding: 'utf-8',
+      env: { ...process.env, SESSION_DATA_DIR: tempDir },
+      timeout: 10_000,
+    });
+    __testOnly_setAfterChatCreationFence(() => {
+      const probe = runProbe();
+      expect(probe.status, probe.stdout + probe.stderr).toBe(0);
+      expect(probe.stdout).toContain('WORKTREE_FENCE=FileLockTimeoutError');
+      expect(probe.stdout).not.toContain('WORKTREE_FENCE=entered');
+    });
+    try {
+      expect(ensureShadowPrincipalLane({
+        sourceSessionId: source.sessionId,
+        identity: { larkAppId: appId, unionId: 'on_b', openId: 'ou_b' },
+        worktree: materialization,
+        now: '2026-09-19T08:01:00.000Z',
+      }).status).toBe('ready');
+    } finally {
+      __testOnly_setAfterChatCreationFence(undefined);
+    }
+    const afterCommit = runProbe();
+    expect(afterCommit.status, afterCommit.stdout + afterCommit.stderr).toBe(0);
+    expect(afterCommit.stdout).toContain('WORKTREE_FENCE=entered');
+  });
+
   it('quarantines only a corrupt existing shadow lane when the reuse loser validates it', () => {
     const source = sourceSession('root-corrupt-shadow', 'on_source', 'ou_source');
     ensurePrincipalLaneSource({
@@ -2777,6 +2910,38 @@ describe('listSessions()', () => {
     const statuses = afterClose.map(s => s.status);
     expect(statuses).toContain('active');
     expect(statuses).toContain('closed');
+  });
+});
+
+describe('entry Agent hit statistics', () => {
+  it('counts retained active and closed sessions by their original bot, entry, group, choice, CLI and model', () => {
+    const hit = { source: 'webhook', connectorId: 'webhook-1', groupChatId: 'oc_team',
+      agent: { kind: 'template', agentId: 'ag_tasks' }, cliId: 'codex', model: 'model-a' };
+    const dimensions = [
+      { ...hit, connectorId: 'webhook-2' }, { ...hit, groupChatId: 'oc_other' },
+      { ...hit, model: 'model-b' }, { ...hit, cliId: 'traex' },
+      { ...hit, agent: { kind: 'cli', selectionKey: 'codex' } },
+      { ...hit, source: 'feishu-mention', connectorId: undefined },
+    ];
+    const rows = Object.fromEntries(dimensions.map((entryAgentHit, i) =>
+      ['variant-' + i, { sessionId: 'variant-' + i, status: 'closed', entryAgentHit }]));
+    seedPersistedSessionRows(tempDir, 'other-bot', { other: { sessionId: 'other', status: 'active', entryAgentHit: hit } });
+    seedPersistedSessionRows(tempDir, 'test-app', { ...rows,
+      active: { sessionId: 'active', status: 'active', cliId: 'traex', model: 'current-model', entryAgentHit: hit },
+      closed: { sessionId: 'closed', status: 'closed', entryAgentHit: hit },
+      legacy: { sessionId: 'legacy', status: 'active', cliId: 'codex', cliLaunchSnapshot: { entryAgent: hit.agent } },
+    });
+    const stats = readEntryAgentStats('test-app');
+    expect(stats).toHaveLength(1 + dimensions.length);
+    expect(stats).toContainEqual({ ...hit, count: 2 });
+    for (const variant of dimensions) expect(stats).toContainEqual({ ...variant, count: 1 });
+    expect(() => readEntryAgentStats('other-bot')).toThrow();
+    init('test-app');
+    expect(readEntryAgentStats('test-app')).toEqual(stats);
+  });
+  it('signals an unreadable store', () => {
+    writeFileSync(join(tempDir, 'sessions-test-app.json'), '{invalid');
+    expect(() => readEntryAgentStats('test-app')).toThrow(SessionStoreUnavailableError);
   });
 });
 
@@ -4603,6 +4768,21 @@ it('deeply snapshots group model and effort without changing runtime identity', 
   expect(session.groupDefaultModels?.codex).toEqual({model:'gpt-5.6-sol',reasoningEffort:'ultra'});
   init('effort-test');
   expect(getSession(session.sessionId)?.groupDefaultModels?.codex).toEqual({model:'gpt-5.6-sol',reasoningEffort:'ultra'});
+});
+
+it('keeps bot serviceTier snapshot separate from groupDefaultModels at creation so late scope=chat stays isolated', () => {
+  const appId = 'cli_group_tier_snapshot';
+  registerCodexInstanceBot({ larkAppId: appId, cliId: 'codex', serviceTier: 'priority' } as any);
+  init(appId, { groupDefaultModels: chatId => chatId === 'oc_std' ? { codex: { model: 'gpt-6.2-astra', serviceTier: 'default' } } : undefined });
+  const topic = createSession('oc_std', 'root-topic', 'topic', 'group');
+  expect(topic.serviceTier).toBe('priority');
+  expect(topic.groupDefaultModels?.codex).toEqual({ model: 'gpt-6.2-astra', serviceTier: 'default' });
+  const flat = createSession('oc_std', 'root-chat', 'chat', 'group', 'chat');
+  expect(flat.serviceTier).toBe('priority');
+  expect(flat.groupDefaultModels).toBeUndefined();
+  const dm = createSession('oc_std', 'root-dm', 'dm', 'p2p');
+  expect(dm.serviceTier).toBe('priority');
+  expect(dm.groupDefaultModels).toBeUndefined();
 });
 
 

@@ -115,6 +115,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 import {
   initWorkerPool,
   manualSuspendWaits,
+  protectedMcpCallHoldUntil,
   queueManualSuspend as queueManualSuspendBehind,
   __testOnly_resetTurnTerminalReportingClis,
   __testOnly_setupWorkerHandlers,
@@ -130,6 +131,8 @@ import {
   sweepIdleWorkersAsync,
 } from '../src/core/idle-worker-sweeper.js';
 import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
+import { ProtectedMcpTurnLifetime } from '../src/core/plugins/mcp/protected-turn-lifetime.js';
+import { unsettledReplyHoldUntil } from '../src/core/idle-worker-sweeper.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 const TURN = 'om_answered_turn_001';
@@ -225,6 +228,99 @@ describe('automatic reclaim of a session whose last answer may still be on its w
   afterEach(() => {
     __testOnly_setSuspendBackingVerifier();
     vi.restoreAllMocks();
+  });
+
+  it.each(['settled', 'cancelled', 'revoked', 'deadline'] as const)(
+    'holds protected work past terminal grace, then allows reclaim after %s', async end => {
+      vi.useFakeTimers();
+      const { worker, answering, sessions } = overCapWithOneSessionAnswering();
+      answering.session.protectedResults = true;
+      screenIdle(worker);
+      const deadlineMs = Date.now() + 30 * 60_000;
+      const identity = { turnId: TURN, caller: { senderType: 'user' as const,
+        requestUserUnionId: 'on_test', requestLarkAppId: 'app_test' } };
+      const abort = new AbortController();
+      const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => identity,
+        onChange: deadlineMs => worker.emit('message', { type: 'protected_mcp_call_hold', deadlineMs }) });
+      const settle = work.begin({ identity, deadlineMs, signal: abort.signal });
+      try {
+        // The normal terminal grace is already exhausted. A progress turn can
+        // finish without changing the original protected call's deadline.
+        vi.setSystemTime(Date.now() + 20 * 60_000);
+        turnTerminal(worker, answering, NEXT_TURN);
+        expect(unsettledReplyHoldUntil(answering)).toBe(deadlineMs);
+        expect(cap(sessions)).toEqual([]);
+        expect(sweepIdleWorkers(sessions, { idleTtlMs: 1 })).toEqual([]);
+        expect(reclaimIdleWorkersForAdmission(sessions, { maxSuspend: 1 })).toEqual([]);
+        expect(worker.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+        if (end === 'settled') settle();
+        if (end === 'cancelled') abort.abort();
+        if (end === 'revoked') work.clear();
+        // Jump the wall clock without running the timeout callback: the daemon
+        // must independently enforce the original absolute deadline.
+        if (end === 'deadline') vi.setSystemTime(deadlineMs);
+        expect(protectedMcpCallHoldUntil(answering, Date.now())).toBeUndefined();
+        expect(unsettledReplyHoldUntil(answering)).toBeUndefined();
+        expect(sweepIdleWorkers(sessions, { idleTtlMs: 1 })).toEqual([
+          { sessionId: 'answering', reason: 'idle_ttl' },
+        ]);
+      } finally { work.clear(); vi.useRealTimers(); }
+    },
+  );
+
+  it('does not carry a hold into a replacement worker or accept retired worker reports', () => {
+    const { worker, answering, sessions } = overCapWithOneSessionAnswering();
+    answering.session.protectedResults = true;
+    screenIdle(worker);
+    worker.emit('message', { type: 'protected_mcp_call_hold', deadlineMs: Date.now() + 30 * 60_000 });
+    const replacement = makeFakeWorker();
+    answering.worker = replacement;
+    answering.workerGeneration = answering.session.workerGeneration = 2;
+    worker.emit('message', { type: 'protected_mcp_call_hold', deadlineMs: Date.now() + 60 * 60_000 });
+    expect(unsettledReplyHoldUntil(answering, Date.now() + 20 * 60_000)).toBeUndefined();
+    expect(sweepIdleWorkers(sessions, { idleTtlMs: 1, now: Date.now() + 20 * 60_000 }))
+      .toEqual([{ sessionId: 'answering', reason: 'idle_ttl' }]);
+    expect(replacement.send).toHaveBeenCalledWith({ type: 'suspend' });
+  });
+
+  it.each(['process', 'generation'])('does not register a hold after the worker %s changed', changed => {
+    const { worker, answering } = overCapWithOneSessionAnswering();
+    answering.session.protectedResults = true;
+    // A callback may retain the old process view, but a retired producer must
+    // not add a new observation to that process's registry entry.
+    const retiredView = { ...answering };
+    if (changed === 'process') answering.worker = makeFakeWorker();
+    // A generation can advance before the old child is detached. The general
+    // process-pointer gate alone cannot reject that late observation.
+    answering.workerGeneration = answering.session.workerGeneration = 2;
+    worker.emit('message', { type: 'protected_mcp_call_hold', deadlineMs: Date.now() + 30 * 60_000 });
+    expect(protectedMcpCallHoldUntil(retiredView, Date.now())).toBeUndefined();
+    expect(protectedMcpCallHoldUntil(answering, Date.now())).toBeUndefined();
+  });
+
+  it('stops using a previously admitted hold when protected mode is disabled', () => {
+    const { worker, answering, sessions } = overCapWithOneSessionAnswering();
+    answering.session.protectedResults = true;
+    screenIdle(worker);
+    const deadlineMs = Date.now() + 30 * 60_000;
+    worker.emit('message', { type: 'protected_mcp_call_hold', deadlineMs });
+    expect(protectedMcpCallHoldUntil(answering, Date.now())).toBe(deadlineMs);
+    answering.session.protectedResults = false;
+    const afterGrace = Date.now() + 20 * 60_000;
+    expect(protectedMcpCallHoldUntil(answering, afterGrace)).toBeUndefined();
+    expect(sweepIdleWorkers(sessions, { idleTtlMs: 1, now: afterGrace }))
+      .toEqual([{ sessionId: 'answering', reason: 'idle_ttl' }]);
+  });
+
+  it('ignores hold reports for ordinary sessions and other CLIs keep their reclaim behavior', () => {
+    const { worker, answering, sessions } = overCapWithOneSessionAnswering('antigravity');
+    screenIdle(worker);
+    worker.emit('message', { type: 'protected_mcp_call_hold', deadlineMs: Date.now() + 30 * 60_000 });
+    // Enabling protection later must not revive an unprotected report.
+    answering.session.protectedResults = true;
+    expect(unsettledReplyHoldUntil(answering, Date.now() + 20 * 60_000)).toBeUndefined();
+    expect(sweepIdleWorkers(sessions, { idleTtlMs: 1, now: Date.now() + 20 * 60_000 }))
+      .toEqual([{ sessionId: 'answering', reason: 'idle_ttl' }]);
   });
 
   it.each(['claude-code', 'antigravity'])('holds an idle %s turn until its terminal comes', async cliId => {

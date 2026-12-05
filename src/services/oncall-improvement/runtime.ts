@@ -8,7 +8,7 @@ import { boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundL
 import { askPlatformToAuthorize } from '../../core/platform-authorization-request.js';
 import { platformAuthorizeUrl } from '../../core/platform-credential-source.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../../core/refusal-reasons.js';
-import { larkHosts, normalizeBrand } from '../../im/lark/lark-hosts.js';
+import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
 import { localeForBot } from '../../i18n/index.js';
 import { buildOncallImprovementCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
@@ -72,7 +72,7 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
   const source = credential.issuer === 'platform' ? 'platform' : 'local';
   const read: ReadLark = async (resource, params) => {
     const path = resource === 'message' ? `messages/${encodeURIComponent(params.get('message_id') ?? '')}` : `${resource}?${params}`;
-    const response = await deps.fetch(`${larkHosts(brand).openApi}/open-apis/im/v1/${path}`, {
+    const response = await deps.fetch(`${larkHosts(brand, bot.openApiBaseUrl).openApi}/open-apis/im/v1/${path}`, {
       redirect: 'error', headers: { Authorization: `Bearer ${credential.credential}` },
       signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     });
@@ -471,7 +471,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       const scopes = requiredScopes(ctx.config);
       if (auth.readiness.source === 'local') {
         const brand = normalizeBrand(ctx.bot.brand);
-        return { readiness: auth.readiness, authUrl: generateAuthUrl(appId, ctx.bot.larkAppSecret, brand, scopes, ctx.owner).authUrl };
+        return { readiness: auth.readiness, authUrl: generateAuthUrl(appId, ctx.bot.larkAppSecret, brand, scopes, ctx.owner, ctx.bot.openApiBaseUrl).authUrl };
       }
       const result = await askPlatformToAuthorize({ botConfig: ctx.bot, openId: ctx.owner, scopes, tools: ['lark-cli'],
         isCurrent: () => valid(ctx.state.configEpoch, ctx.owner!) });

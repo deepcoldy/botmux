@@ -40,7 +40,7 @@ import { botProcessName, parseBotConfigsJson } from '../setup/bot-config-editor.
 import { resolveDaemonEnv } from '../cli/daemon-lifecycle-env.js';
 import { scrubDetachedRestartEnvRefresh } from './restart-env-refresh.js';
 import type { RestartEnvFallback } from './restart-env-refresh.js';
-import { scrubCoreOnlyServiceEnv, stripDashboardH5Env, withoutCoreOnlyFrozenLoopback } from '../utils/child-env.js';
+import { scrubCoreOnlyServiceEnv, stripDashboardH5Env, stripPeerForwardEnv, withoutCoreOnlyFrozenLoopback } from '../utils/child-env.js';
 import { scrubSessionTempEnv } from './session-temp.js';
 import { findQuotaFallbackCycles } from '../services/quota-fallback.js';
 import { findRetiredCliBots } from '../adapters/cli/retired-cli.js';
@@ -231,6 +231,7 @@ export function resolveFleetDaemonEnv(
   };
   scrubDetachedRestartEnvRefresh(env);
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   scrubSessionTempEnv(env);
   // A `botmux start/restart` typed inside a session of a dedicated core-only
   // service (the WeCom managed core, `serve --api-only`) inherits what that

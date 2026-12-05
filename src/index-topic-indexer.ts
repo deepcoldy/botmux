@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { installStdioEpipeGuard } from './utils/stdio-epipe-guard.js';
 import { scrubClaudeSessionMarkerEnv,scrubInvokerTerminalEnv,scrubSessionCliHomeEnv,
-  scrubSessionTurnMarkerEnv,scrubWorkflowWorkerEnv,stripDashboardH5Env } from './utils/child-env.js';
+  scrubSessionTurnMarkerEnv,scrubWorkflowWorkerEnv,stripDashboardH5Env,stripPeerForwardEnv } from './utils/child-env.js';
 installStdioEpipeGuard();
 stripDashboardH5Env(process.env);
+stripPeerForwardEnv(process.env);
 scrubSessionTurnMarkerEnv(process.env);
 scrubSessionCliHomeEnv(process.env);
 scrubClaudeSessionMarkerEnv(process.env);

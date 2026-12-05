@@ -1555,6 +1555,7 @@ function BotSettingsPane(props: {
         <GroupDefaultModelsRow
           chatId={chat.chatId} appId={member.larkAppId} botName={botName}
           cliId={member.agentCliId} botModel={member.agentModel} botEffort={member.agentReasoningEffort}
+          botServiceTier={member.agentServiceTier}
           models={member.defaultModels} disabled={props.disabled}
           onSaved={props.onSaved}
         />
@@ -2285,6 +2286,7 @@ function GroupsPage() {
     setPage(nextPage);
   }
 
+  const unreadBots = snapshot.bots.filter(bot => snapshot.unavailableBotIds?.includes(bot.larkAppId));
   const renderRow = (chat: GroupChat) => (view === 'session' ? (
     <SessionGroupRow chat={chat} now={now} tr={tr} key={chat.chatId} onManage={openManageDialog} />
   ) : (
@@ -2373,13 +2375,22 @@ function GroupsPage() {
         <RefreshIconButton id="g-refresh" label={tr('groups.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void refresh()} />
       </form>
       {loadError ? <p className="hint-warn">加载群组失败：{loadError}</p> : null}
+      {unreadBots.length > 0 ? <p role="status" className="hint-warn">
+        {tr('groups.partialRoster', { names: unreadBots.map(bot => bot.botName || bot.larkAppId).join('、') })}
+      </p> : null}
       <section className="overview-block groups-matrix-section">
         {loading ? (
           <div id="g-loading"><LoadingState label={tr('common.loading')} /></div>
         ) : (
           <div className="groups-list-wrap" id="g-table-wrap">
             {rows.length === 0 ? (
-              <div className="empty groups-list-empty" id="g-body">{tr(view === 'session' ? 'groups.sessionEmpty' : 'groups.empty')}</div>
+              <div
+                className="empty groups-list-empty"
+                id="g-body"
+                data-empty-state={unreadBots.length ? 'partial' : view === 'session' ? 'session' : 'default'}
+              >
+                {tr(unreadBots.length ? 'groups.emptyPartial' : view === 'session' ? 'groups.sessionEmpty' : 'groups.empty')}
+              </div>
             ) : (
               <OverviewList id="g-body" className="groups-list">
                 {pageWindow.rows.map(renderRow)}

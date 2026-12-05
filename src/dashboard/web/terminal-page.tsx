@@ -445,7 +445,15 @@ function TerminalPage(): React.JSX.Element {
       </div>
       <div className="terminal-stage">
         <div className="terminal-host" ref={hostRef} />
-        {views.length === 0 ? (
+        {views.length === 0 && workspace.inventoryState !== 'ready' ? (
+          <div className="terminal-empty" role={workspace.inventoryState === 'failed' ? 'alert' : 'status'}>
+            {workspace.inventoryState === 'failed' ? <>
+              <p>{t('terminal.inventoryFailed')}</p>
+              <button type="button" onClick={() => void workspace.syncFromServer()}>{t('terminal.retryInventory')}</button>
+            </> : <p>{t('common.loading')}</p>}
+          </div>
+        ) : null}
+        {views.length === 0 && workspace.inventoryState === 'ready' ? (
           <div className="terminal-empty">
             <h2>{t('terminal.emptyTitle')}</h2>
             <p>{t('terminal.emptyHint')}</p>

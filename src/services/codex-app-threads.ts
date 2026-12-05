@@ -1,3 +1,4 @@
+import type { GuidanceMessage } from './private-guidance.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -854,6 +855,32 @@ export async function readCodexAppThreadMetadata(
   try {
     await client.initialize(timeoutMs);
     return await client.readThreadMetadata(opts.threadId, timeoutMs);
+  } finally {
+    client.close();
+  }
+}
+
+export async function readPrivateGuidanceMessages(opts: ReadCodexAppThreadMetadataOptions) {
+  const timeout = opts.timeoutMs ?? 7000;
+  const client = new CodexAppServerProbe(resolveCommand(opts.codexBin ?? 'codex'), opts.cwd ?? process.cwd(), opts.env);
+  try {
+    await client.initialize(timeout);
+    const result = await client.withTimeout(client.request('thread/read', {
+      threadId: opts.threadId, includeTurns: true,
+    }), timeout, 'thread/read');
+    const messages: GuidanceMessage[] = [];
+    for (const turn of result.thread.turns.slice(-20)) {
+      for (const item of turn.items) {
+        if (item.type === 'userMessage') {
+          const text = item.content.filter((part: JsonObject) => part.type === 'text')
+            .map((part: JsonObject) => part.text).join('\n').trim();
+          if (text) messages.push({ role: 'user', text: text.slice(0, 4000) });
+        } else if (item.type === 'agentMessage' && item.text?.trim()) {
+          messages.push({ role: 'assistant', text: item.text.slice(0, 4000) });
+        }
+      }
+    }
+    return messages;
   } finally {
     client.close();
   }

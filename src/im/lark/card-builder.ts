@@ -43,6 +43,8 @@ import type { StreamingCardButtonId } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
+import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
@@ -778,6 +780,8 @@ export function buildSlashListCard(
     adapterDefaults?: string[];
     delegatedCommands?: string[];
     custom: string[];
+    disabled?: string[];
+    excluded?: string[];
     discovered: { name: string; description?: string }[];
     workingDir: string;
     mcpServers: string[];
@@ -785,7 +789,18 @@ export function buildSlashListCard(
   },
   locale?: Locale,
 ): string {
-  const { cliName, builtin, adapterDefaults = [], custom, discovered, workingDir, mcpServers, discoverySupported = true } = params;
+  const {
+    cliName,
+    builtin,
+    adapterDefaults = [],
+    custom,
+    disabled = [],
+    excluded = [],
+    discovered,
+    workingDir,
+    mcpServers,
+    discoverySupported = true,
+  } = params;
   const asCode = (cmds: string[]) => cmds.map((c) => `\`${c}\``).join('  ');
   const elements: any[] = [];
   if (params.delegatedCommands?.length) {
@@ -821,6 +836,22 @@ export function buildSlashListCard(
     }`,
   });
   elements.push({ tag: 'hr' });
+
+  if (excluded.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${t('slashlist.part_excluded', undefined, locale)}**\n${asCode(excluded)}`,
+    });
+    elements.push({ tag: 'hr' });
+  }
+
+  if (disabled.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${t('slashlist.part_disabled', undefined, locale)}**\n${asCode(disabled)}`,
+    });
+    elements.push({ tag: 'hr' });
+  }
 
   // ④ 自动发现（命令 / skill / 插件）
   const markdownCliName = escapeMd(cliName);
@@ -1131,6 +1162,24 @@ function waitingCardLabel(status: StreamStatus, label: boolean | StreamCardLabel
   return waiting;
 }
 
+/** Header i18n key for a waiting fact: the precise previous_turn dispatch
+ *  state (Pending / Steer / Queued) when the daemon projected it, otherwise the
+ *  generic reason label — this keeps older cross-process payloads readable. */
+function waitingHeaderKey(waiting: SessionWaiting): string {
+  return waiting.reason === 'previous_turn' && waiting.dispatch?.state
+    ? `card.wait.dispatch.${waiting.dispatch.state}`
+    : `card.wait.${waiting.reason}`;
+}
+
+/** Body hint key + interpolation for a waiting fact. previous_turn dispatch
+ *  hints name the target CLI; every other reason uses its static hint. */
+function waitingHintRender(waiting: SessionWaiting, cliName: string, locale?: Locale): string {
+  if (waiting.reason === 'previous_turn' && waiting.dispatch?.state) {
+    return t(`card.wait.hint.dispatch.${waiting.dispatch.state}`, { cliName: escapeMd(cliName) }, locale);
+  }
+  return t(`card.wait.hint.${waiting.reason}`, undefined, locale);
+}
+
 /** 续跑等待标签；仅当状态为 idle 时有值。 */
 function recoveryWaitLabel(status: StreamStatus, label: boolean | StreamCardLabel | undefined): RecoveryWaitCardLabel | undefined {
   if (status !== 'idle' || !label || typeof label !== 'object' || !('recoveryAt' in label)) return undefined;
@@ -1169,7 +1218,7 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
   if (waiting && waiting.reason !== 'cli_start'
     && !(idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel
       && (waiting.reason === 'tool' || waiting.reason === 'model_capacity'))) {
-    return t(`card.wait.${waiting.reason}`, undefined, locale);
+    return t(waitingHeaderKey(waiting), undefined, locale);
   }
   const backgroundTasks = backgroundWaitCount(status, idleLabel);
   if (backgroundTasks !== undefined) return t('card.status.background_wait', { count: backgroundTasks }, locale);
@@ -1238,8 +1287,17 @@ function pushStreamBody(
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
   const waiting = waitingCardLabel(status, activity);
-  if (waiting) elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
-      content: `${t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)} · ${t(`card.wait.hint.${waiting.reason}`, undefined, locale)}` });
+  if (waiting) {
+    // The first observation of a wait can land on elapsedSeconds === 0; never
+    // render the translationese "已等待 0 秒 ·" prefix — the hint alone is the
+    // useful content until at least one second has elapsed.
+    const elapsed = waiting.elapsedSeconds > 0
+      ? t('card.wait.elapsed', { seconds: waiting.elapsedSeconds }, locale)
+      : undefined;
+    const hint = waitingHintRender(waiting, cliName, locale);
+    elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
+      content: elapsed ? `${elapsed} · ${hint}` : hint });
+  }
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const progress = activity.progressAgeSeconds === undefined ? ''
@@ -1279,6 +1337,18 @@ function pushStreamBody(
       });
     }
     elements.push({ tag: 'hr' });
+  }
+  if (usage?.taskProgress) {
+    const settledIdle = status === 'idle' && isTaskProgressSettled(usage.taskProgress);
+    const planElements = buildTaskProgressElements(usage.taskProgress, {
+      elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
+      collapsed: settledIdle,
+      locale: locale === 'en' ? 'en' : 'zh',
+      schemaVersion: '1.0',
+    });
+    if (planElements.length > 0) {
+      elements.push(...planElements);
+    }
   }
   // Native Context / Token usage line (grey, small) when this bot displays usage
   // on the streaming card. Missing metrics are omitted independently by
@@ -1444,6 +1514,9 @@ export function buildStreamingCard(
       }));
     });
   }
+  if (!adoptMode && !isRemoteCliId(effectiveCliId)) {
+    primaryActions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
+  }
   if (adoptMode) {
     if (showTakeover) {
       primaryActions.push(callbackButton(t('card.btn.takeover', undefined, locale), 'default', { action: 'takeover', ...actionBase }));
@@ -1569,7 +1642,7 @@ export function buildStreamingCard(
       'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
-      'stop_turn', 'takeover', 'disconnect', 'close',
+      'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
     ];
     const rank = (button: any): number => {
       const index = order.indexOf(button.value?.action ?? 'terminal');

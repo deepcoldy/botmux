@@ -25,13 +25,19 @@ describe('settings-card-model · composeSections', () => {
     const dto = composeSections(makeSettings());
     expect(dto.sections.map(s => s.key)).toEqual(['access', 'cards', 'maintenance']);
     expect(dto.sections[0].toggles.map(t => t.key)).toEqual(['publicReadOnly']);
-    expect(dto.sections[1].toggles.map(t => t.key)).toEqual(['modelQueueNotify', 'openTerminalInFeishu', 'enableLocalCliOpen']);
+    expect(dto.sections[1].toggles.map(t => t.key)).toEqual(['modelQueueNotify', 'openTerminalInFeishu', 'taskProgressInCard', 'enableLocalCliOpen']);
     expect(dto.sections[2].toggles.map(t => t.key)).toEqual(['autoUpdate', 'autoRestart', 'notifyOnNewVersion']);
   });
 
   it.each([undefined, false, true])('projects queue notification with default-off semantics: %s', modelQueueNotify => {
     const row = composeSections(makeSettings({ modelQueueNotify })).sections[1].toggles.find(t => t.key === 'modelQueueNotify');
     expect(row?.enabled).toBe(modelQueueNotify === true);
+    expect(row?.state.enabled).toBe(true);
+  });
+
+  it.each([undefined, false, true])('projects taskProgressInCard with default-off semantics: %s', taskProgressInCard => {
+    const row = composeSections(makeSettings({ taskProgressInCard })).sections[1].toggles.find(t => t.key === 'taskProgressInCard');
+    expect(row?.enabled).toBe(taskProgressInCard === true);
     expect(row?.state.enabled).toBe(true);
   });
 

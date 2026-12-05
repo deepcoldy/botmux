@@ -14,6 +14,7 @@ import { hasBotmuxCallbackMarker } from './callback-button-marker.js';
 import { isWorkflowSidebarEntryUrl } from '../../core/workflow-sidebar-link.js';
 import { NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
+import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-references.js';
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
@@ -203,6 +204,19 @@ export function extractPostAtParticipants(message: { content?: string } | null |
     }
   }
   return out;
+}
+
+/**
+ * Names actually emitted as `@Name` by the renderer for this exact parsed
+ * message. The parser records them while producing `content`; directive parsing
+ * consumes this same view instead of re-walking raw post/card JSON and guessing
+ * which locale, component, or merged representation supplied a name.
+ */
+export function steerDirectiveMentionNames(
+  parsed: { renderedMentionNames?: readonly string[] } | undefined,
+): string[] {
+  return [...new Set((parsed?.renderedMentionNames ?? [])
+    .map(name => name.trim()).filter(Boolean))];
 }
 
 /**
@@ -725,6 +739,14 @@ export function parseEventMessage(
         }))
       : undefined;
 
+  const renderedMentionNames: string[] = [];
+  const content = extractTextContent(
+    message.message_type,
+    message.content,
+    message.mentions ?? [],
+    numberer,
+    name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+  );
   const parsed: LarkMessage = {
     messageId: message.message_id,
     rootId: message.root_id ?? '',
@@ -736,9 +758,12 @@ export function parseEventMessage(
     senderType: sender.sender_type,
     msgType: message.message_type,
     ...(message.message_type === 'post' ? { rawPostContent: message.content } : {}),
-    content: extractTextContent(message.message_type, message.content, message.mentions ?? [], numberer),
+    content,
     createTime: message.create_time,
     mentions,
+    ...(renderedMentionNames.length > 0
+      ? { renderedMentionNames: [...new Set(renderedMentionNames)] }
+      : {}),
   };
   return { parsed, resources, data };
 }
@@ -759,6 +784,14 @@ export function parseApiMessage(msg: any, numberer?: ImgNumberer, options?: { re
   const senderName = typeof msg.sender?.sender_name === 'string' && msg.sender.sender_name.trim()
     ? msg.sender.sender_name.trim()
     : undefined;
+  const renderedMentionNames: string[] = [];
+  const content = extractTextContent(
+    msgType,
+    normalizeApiMessageContent(msgType, rawContent),
+    mentions,
+    numberer,
+    name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+  );
   return {
     messageId: msg.message_id ?? '',
     rootId: msg.root_id ?? msg.thread_id ?? '',
@@ -767,8 +800,11 @@ export function parseApiMessage(msg: any, numberer?: ImgNumberer, options?: { re
     ...(senderName ? { senderName } : {}),
     msgType,
     ...(msgType === 'post' ? { rawPostContent: rawContent } : {}),
-    content: extractTextContent(msgType, normalizeApiMessageContent(msgType, rawContent), mentions, numberer),
+    content,
     createTime: msg.create_time ?? '',
+    ...(renderedMentionNames.length > 0
+      ? { renderedMentionNames: [...new Set(renderedMentionNames)] }
+      : {}),
   };
 }
 
@@ -1074,7 +1110,7 @@ function lookupBotDisplayName(id: string): string | undefined {
   return undefined;
 }
 
-export function resolveMentions(text: string, mentions?: Array<any>): string {
+export function resolveMentions(text: string, mentions?: Array<any>, onMentionName?: (name: string) => void): string {
   if (!text) return '';
 
   const mentionList = (mentions ?? []).filter(
@@ -1102,7 +1138,10 @@ export function resolveMentions(text: string, mentions?: Array<any>): string {
       const member = byKey.get(key);
       spans.push(raw.slice(cursor, match.index));
       cursor = match.index + key.length;
-      if (member) spans.push(`@${member.name.trim()}`);
+      if (member) {
+        spans.push(`@${member.name.trim()}`);
+        onMentionName?.(member.name);
+      }
       else if (raw[match.index - 1] === ' ' && raw[cursor] === ' ') cursor++;
     }
     return spans.join('') + raw.slice(cursor);
@@ -1237,6 +1276,10 @@ export function resolveMentions(text: string, mentions?: Array<any>): string {
     for (const tag of tagMatches) {
       chunks.push(renderText(text.slice(cursor, tag.start)));
       const replacement = tag.resolved ?? (mentions === undefined ? renderKeys(tag.fullMatch) : '');
+      if (tag.resolved?.startsWith('@')) {
+        const renderedName = tag.resolved.slice(1).trim();
+        if (renderedName) onMentionName?.(renderedName);
+      }
       chunks.push(replacement);
       cursor = tag.end;
       if (!replacement && text[tag.start - 1] === ' ' && text[cursor] === ' ') cursor++;
@@ -1270,7 +1313,7 @@ function renderPostCodeBlock(node: any): string {
   return `\n${fence}${lang}\n${code}\n${fence}\n`;
 }
 
-function renderPostNode(node: any, numberer?: ImgNumberer): string {
+function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
   if (node.tag === 'text') return node.text ?? '';
   if (node.tag === 'a') {
     // Titled links keep their destination only in href. Preserve it just as
@@ -1280,7 +1323,10 @@ function renderPostNode(node: any, numberer?: ImgNumberer): string {
       ? `${text}(${node.href})`
       : (text || node.href || '');
   }
-  if (node.tag === 'at') return `@${node.user_name ?? 'unknown'}`;
+  if (node.tag === 'at') {
+    if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
+    return `@${node.user_name ?? 'unknown'}`;
+  }
   if (node.tag === 'code_block') return renderPostCodeBlock(node);
   if (node.tag === 'media') {
     const resource = mediaResource(node);
@@ -1323,14 +1369,14 @@ export function extractAuthoredMessageText(msgType: string, rawContent: string, 
   return title ? `${title}\n${body}` : body;
 }
 
-function extractTextContent(msgType: string, rawContent: string, mentions?: RawEventData['message']['mentions'], numberer?: ImgNumberer): string {
+function extractTextContent(msgType: string, rawContent: string, mentions?: RawEventData['message']['mentions'], numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
   try {
     if (msgType === 'text') {
       const parsed = JSON.parse(rawContent);
       const text = typeof parsed.text === 'string'
         ? unwrapParagraphWrappedText(parsed.text)
         : rawContent;
-      return resolveMentions(text, mentions);
+      return resolveMentions(text, mentions, onMentionName);
     }
     if (msgType === 'post') {
       const parsed = JSON.parse(rawContent);
@@ -1338,7 +1384,7 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       const body = content
         .map((paragraph: any[]) => {
           const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-          return joinPostNodeText(nodes.map((node: any) => renderPostNode(node, numberer)));
+          return joinPostNodeText(nodes.map((node: any) => renderPostNode(node, numberer, onMentionName)));
         })
         .filter(Boolean)
         .join('\n');
@@ -1367,7 +1413,7 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       return AUDIO_PLACEHOLDER;
     }
     if (msgType === 'interactive') {
-      return extractCardContent(rawContent, numberer, mentions);
+      return extractCardContent(rawContent, numberer, mentions, onMentionName);
     }
     if (msgType === 'merge_forward') {
       return '[合并转发消息]';
@@ -1375,9 +1421,9 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
     if (msgType === 'share_chat') {
       return formatShareChatContent(rawContent);
     }
-    return resolveMentions(rawContent, mentions);
+    return resolveMentions(rawContent, mentions, onMentionName);
   } catch {
-    return resolveMentions(rawContent, mentions);
+    return resolveMentions(rawContent, mentions, onMentionName);
   }
 }
 
@@ -1518,6 +1564,27 @@ function isLegacyFormatAFooterParagraph(paragraph: unknown[]): boolean {
   return sawAt && /^\s*·\s*(?:发送给：|Sent to:)\s*$/i.test(label);
 }
 
+/** A brand-empty Format A recipient paragraph can put the reserved marker AFTER
+ * its structured at nodes. Accept only an exact recipient label, at nodes, and
+ * one marker in the last meaningful paragraph; any prose or other node fails open. */
+function isRecipientOnlySignedFormatAFooterParagraph(paragraph: unknown[]): boolean {
+  const nodes = paragraph.filter(isMeaningfulFormatANode) as any[];
+  let label = '';
+  let sawAt = false;
+  let markerCount = 0;
+  for (const node of nodes) {
+    if (node?.tag === 'at') {
+      sawAt = true;
+      continue;
+    }
+    if (node?.tag !== 'text' || typeof node.text !== 'string') return false;
+    const parts = node.text.split(REPLY_CARD_FOOTER_MARKER);
+    markerCount += parts.length - 1;
+    label += parts.join('');
+  }
+  return sawAt && markerCount === 1 && /^\s*(?:发送给：|Sent to:)\s*$/i.test(label);
+}
+
 /** Strict compatibility recognizer for an old original-format footer line.
  * Grey styling plus exact default brand, locale label, and one or more native
  * mentions are all required; styling or the canonical URL alone proves
@@ -1527,6 +1594,175 @@ function isLegacyFormatBFooterLine(line: string): boolean {
   if (inner === null) return false;
   return /^\s*\[botmux\]\(https:\/\/github\.com\/deepcoldy\/botmux\)\s*·\s*(?:发送给：|Sent to:)\s*(?:<at\s+id=(?:"[^"]+"|'[^']+'|[^\s>]+)\s*><\/at>\s*)+$/i
     .test(inner);
+}
+
+function isSignedReplyCardFooterElement(el: any): boolean {
+  const elementText = el?.text?.content ?? el?.content;
+  return el?.element_id === REPLY_CARD_FOOTER_ELEMENT_ID
+    && el?.tag === 'markdown'
+    && (el?.text_size === undefined || el?.text_size === 'notation' || el?.text_size === 'notation_small_v2')
+    && typeof elementText === 'string'
+    && (hasCurrentFooterMarker(elementText) || hasExactMarkerMarkdown(elementText));
+}
+
+const CARD_AT_TAG_RE = /<at\b[^>]*>/i;
+
+function cardStringHasMention(value: string, mentionKeys: ReadonlySet<string>): boolean {
+  // Any native <at> opening tag in card markdown is a mention shape. Match the
+  // same tag grammar as resolveMentions: both `id=` and `user_id=` attributes
+  // (quoted or bare) count, so a body mention in the user_id form fails open
+  // instead of being classified as footer-only.
+  if (CARD_AT_TAG_RE.test(value)) return true;
+  // Structured mention keys arrive verbatim in message.mentions[].key. The
+  // numeric Feishu keys keep their token boundary (@_user_1 must not match
+  // inside @_user_10); every other key is matched literally (custom keys may
+  // contain regex punctuation such as `@reviewer.+`).
+  for (const match of value.matchAll(/@_user_\d+/g)) {
+    if (mentionKeys.has(match[0])) return true;
+  }
+  for (const key of mentionKeys) {
+    if (!/^@_user_\d+$/.test(key) && value.includes(key)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an interactive card's only mentions live in a signed botmux reply
+ * footer. The receiver's open_id is deliberately NOT compared with ids inside
+ * the card: Lark scopes open_id per app, so those namespaces differ.
+ *
+ * This is intentionally conservative. Parse failures, unsigned footer-shaped
+ * content, and any native/placeholder mention outside the footer all fail open
+ * so explicit bot-to-bot dispatch keeps its existing routing.
+ */
+export function isFooterOnlyBotCardMention(message: {
+  message_type?: string;
+  msg_type?: string;
+  content?: string;
+  body?: { content?: string };
+  mentions?: Array<{ key?: string }>;
+} | null | undefined): boolean {
+  if ((message?.message_type ?? message?.msg_type) !== 'interactive') return false;
+  const rawContent = message?.content ?? message?.body?.content;
+  if (typeof rawContent !== 'string') return false;
+  let card: any;
+  try { card = JSON.parse(rawContent); } catch { return false; }
+  const rootElements = Array.isArray(card?.body?.elements)
+    ? card.body.elements
+    : Array.isArray(card?.elements) ? card.elements : undefined;
+  if (!rootElements) return false;
+
+  const mentionKeys = new Set((message?.mentions ?? [])
+    .map(mention => mention?.key)
+    .filter((key): key is string => typeof key === 'string' && key.length > 0));
+  let footerMention = false;
+  let bodyMention = false;
+  const noteString = (value: string, inFooter: boolean) => {
+    if (!cardStringHasMention(value, mentionKeys)) return;
+    if (inFooter) footerMention = true;
+    else bodyMention = true;
+  };
+  const visit = (value: unknown, inFooter = false, legacyFooterAtTail = false): void => {
+    if (typeof value === 'string') {
+      if (inFooter) {
+        noteString(value, true);
+        return;
+      }
+      const lines = value.split(/\r\n?|\n/);
+      let lastLine = lines.length - 1;
+      while (lastLine >= 0 && !lines[lastLine]!.trim()) lastLine--;
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index]!;
+        const signedFooter = isSignedFormatBFooterLine(line)
+          || (legacyFooterAtTail && index === lastLine && isLegacyFormatBFooterLine(line));
+        noteString(line, signedFooter);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index++) {
+        visit(value[index], inFooter, legacyFooterAtTail && index === value.length - 1);
+      }
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    const element = value as any;
+    if (element.tag === 'at') {
+      if (inFooter) footerMention = true;
+      else bodyMention = true;
+      return;
+    }
+    if (isSignedReplyCardFooterElement(element)) {
+      // The signed footer element is wholly botmux footer chrome: the exact
+      // element id plus the reserved marker and notation text size are the same
+      // proof the prompt-strip path uses. The marker position varies with the
+      // footer parts — brand+recipients puts it before the recipients, while a
+      // brand-empty recipient-only footer renders `Sent to: <at…>` followed by
+      // the marker. Splitting at the marker would count that trailing recipient
+      // <at> as a body mention and bypass footer-only suppression (review R2 #4).
+      const footerContent = element.text?.content ?? element.content;
+      noteString(typeof footerContent === 'string' ? footerContent : '', true);
+      for (const [key, child] of Object.entries(element)) {
+        if (key !== 'content' && key !== 'text') visit(child, true);
+      }
+      return;
+    }
+    for (const [key, child] of Object.entries(element)) {
+      visit(child, inFooter, legacyFooterAtTail && (key === 'content' || key === 'text'));
+    }
+  };
+
+  const isApiFormat = rootElements.length > 0 && Array.isArray(rootElements[0]);
+  if (isApiFormat) {
+    let lastMeaningfulParagraphIndex = -1;
+    for (let i = rootElements.length - 1; i >= 0; i--) {
+      const candidate = rootElements[i];
+      if (Array.isArray(candidate) && candidate.some(isMeaningfulFormatANode)) {
+        lastMeaningfulParagraphIndex = i;
+        break;
+      }
+    }
+    for (let paragraphIndex = 0; paragraphIndex < rootElements.length; paragraphIndex++) {
+      const paragraph = rootElements[paragraphIndex];
+      if (!Array.isArray(paragraph)) {
+        visit(paragraph);
+        continue;
+      }
+      // Multiple reserved markers make the paragraph's signed span ambiguous.
+      // Fail open for the WHOLE paragraph; otherwise the legacy scan below can
+      // re-sign a trailing at even after the strict recognizer rejected it.
+      const markerCount = paragraph.reduce((count, node) => count + (
+        typeof node?.text === 'string' ? node.text.split(REPLY_CARD_FOOTER_MARKER).length - 1 : 0
+      ), 0);
+      if (markerCount > 1) {
+        visit(paragraph);
+        continue;
+      }
+      if (paragraphIndex === lastMeaningfulParagraphIndex
+        && (isLegacyFormatAFooterParagraph(paragraph) || isRecipientOnlySignedFormatAFooterParagraph(paragraph))) {
+        visit(paragraph, true);
+        continue;
+      }
+      let inSignedFooter = false;
+      for (const node of paragraph) {
+        if (!inSignedFooter && node?.tag === 'text' && hasCurrentFooterMarker(node.text)) {
+          const markerAt = node.text.indexOf(REPLY_CARD_FOOTER_MARKER);
+          noteString(node.text.slice(0, markerAt), false);
+          noteString(node.text.slice(markerAt + REPLY_CARD_FOOTER_MARKER.length), true);
+          inSignedFooter = true;
+          continue;
+        }
+        if (!inSignedFooter && node?.tag === 'a' && isBotmuxFooterMarkerAnchor(node.href, node.text)) {
+          inSignedFooter = true;
+          continue;
+        }
+        visit(node, inSignedFooter);
+      }
+    }
+  } else {
+    visit(rootElements, false, true);
+  }
+  return footerMention && !bodyMention;
 }
 
 function extractRenderedCardContent(rawContent: string): string | undefined {
@@ -1553,9 +1789,9 @@ function extractRenderedCardContent(rawContent: string): string | undefined {
  * This is similar to post message body.  We also handle the original card JSON
  * (header/config/elements with tag objects) for locally-cached cards.
  */
-export function extractCardContent(rawContent: string, numberer?: ImgNumberer, mentions?: RawEventData['message']['mentions']): string {
+export function extractCardContent(rawContent: string, numberer?: ImgNumberer, mentions?: RawEventData['message']['mentions'], onMentionName?: (name: string) => void): string {
   const rendered = extractRenderedCardContent(rawContent);
-  if (rendered !== undefined) return resolveMentions(rendered, mentions);
+  if (rendered !== undefined) return resolveMentions(rendered, mentions, onMentionName);
 
   try {
     const card = JSON.parse(rawContent);
@@ -1563,7 +1799,19 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
     // Pre-resolved merged text injected by resolveMergedCardContent (the
     // A+B union for complex cards). Return it verbatim so the merge flows
     // through both parseEventMessage (live) and parseApiMessage (history).
-    if (typeof card[RESOLVED_TEXT_KEY] === 'string') return resolveMentions(card[RESOLVED_TEXT_KEY], mentions);
+    if (typeof card[RESOLVED_TEXT_KEY] === 'string') {
+      const mergedText = card[RESOLVED_TEXT_KEY] as string;
+      // A/B merging preserves this renderer-produced name metadata alongside
+      // the text. Only names still visible in the selected merged text count.
+      if (Array.isArray(card[RESOLVED_MENTION_NAMES_KEY])) {
+        for (const value of card[RESOLVED_MENTION_NAMES_KEY]) {
+          if (typeof value !== 'string' || !value.trim()) continue;
+          const name = value.trim();
+          if (mergedText.includes(`@${name}`)) onMentionName?.(name);
+        }
+      }
+      return resolveMentions(mergedText, mentions, onMentionName);
+    }
 
     // Template-based card — no inline content to extract
     if (card.type === 'template') {
@@ -1652,7 +1900,10 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
               if (t && t === node.href) textNodes.push(t);
               else textNodes.push(node.href && t ? `${t}(${node.href})` : (t || node.href || ''));
             }
-            else if (node.tag === 'at') textNodes.push(`@${node.user_name ?? 'unknown'}`);
+            else if (node.tag === 'at') {
+              if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
+              textNodes.push(`@${node.user_name ?? 'unknown'}`);
+            }
             else if (node.tag === 'img' || node.tag === 'image') {
               const k = node.image_key ?? node.img_key;
               if (k) textNodes.push(imgLabel(k));
@@ -1735,7 +1986,7 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
       }
     }
     const cleaned = visibleParts.join('\n');
-    return resolveMentions(cleaned || '[卡片]', mentions);
+    return resolveMentions(cleaned || '[卡片]', mentions, onMentionName);
   } catch {
     return '[卡片]';
   }
@@ -1745,6 +1996,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
 
 /** Sentinel key carrying pre-merged card text through extractCardContent. */
 const RESOLVED_TEXT_KEY = '__botmux_card_text__';
+/** Renderer-produced names surviving beside the merged card text. */
+const RESOLVED_MENTION_NAMES_KEY = '__botmux_card_mention_names__';
 
 /**
  * Marker for sub-cards Lark renders only client-side (collapsible panels,
@@ -1907,10 +2160,11 @@ export function mergeCardText(textA: string, textB: string): string {
  */
 export async function resolveMergedCardContent(
   larkAppId: string, messageId: string, numberer?: ImgNumberer, requestOptions?: LarkRequestOptions,
-): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; updateTime?: number } | null> {
+  readDetail: typeof getMessageDetail = getMessageDetail,
+): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; renderedMentionNames: string[]; updateTime?: number } | null> {
   const [aRes, bRes] = await Promise.all([
-    getMessageDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
-    getMessageDetail(larkAppId, messageId, { userCardContent: true, ...requestOptions }).catch(() => null),
+    readDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
+    readDetail(larkAppId, messageId, { userCardContent: true, ...requestOptions }).catch(() => null),
   ]);
   const aContent = aRes?.items?.[0]?.body?.content;
   const bContent = bRes?.items?.[0]?.body?.content;
@@ -1923,14 +2177,22 @@ export async function resolveMergedCardContent(
   // contract as parseEventMessage / buildForwardedTree). Callers that don't
   // pass a numberer are unaffected (fresh internal one, unnumbered text).
   const resources = extractResources('interactive', structuredContent, numberer);
-  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer) : '';
-  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer) : '';
+  const namesA: string[] = [];
+  const namesB: string[] = [];
+  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer, undefined, name => { namesA.push(name); }) : '';
+  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer, undefined, name => { namesB.push(name); }) : '';
   const merged = mergeCardText(textA, textB);
   if (!merged) return null;
+  // mergeCardText uses B as the base whenever B has meaningful content. A-only
+  // names are retained only when A is the actual selected source; never lend a
+  // discarded A mention to literal text that survived from B (or vice versa).
+  const selectedNames = textB.trim() && !isPureCardUpgradeFallback(textB) ? namesB : namesA;
+  const renderedMentionNames = selectedNames.filter(name => merged.includes(`@${name.trim()}`));
   // Carry the structured card JSON (B preferred) alongside the merged text so
   // resource extraction (image_key/file_key) keeps working — extractResources
   // walks elements/body, extractCardContent short-circuits on the text key.
   return { text: merged, structuredContent, resources,
+    renderedMentionNames: [...new Set(renderedMentionNames.map(name => name.trim()).filter(Boolean))],
     ...(Number.isFinite(updateTime) && updateTime > 0 ? { updateTime } : {}) };
 }
 
@@ -1941,14 +2203,21 @@ export async function resolveMergedCardContent(
  * Falls back to local user_dsl unwrap if the REST merge yields nothing. Shared
  * by the live daemon path so forwarded cards reach the model fully parsed.
  */
-export async function resolveEventCard(data: RawEventData, larkAppId: string): Promise<void> {
+export async function resolveEventCard(
+  data: RawEventData,
+  larkAppId: string,
+  readDetail: typeof getMessageDetail = getMessageDetail,
+): Promise<void> {
   let resolved: Awaited<ReturnType<typeof resolveMergedCardContent>> = null;
   try {
-    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id);
+    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id, undefined, undefined, readDetail);
   } catch { /* fall through to local unwrap */ }
   if (resolved) {
     const structured = (() => { try { return JSON.parse(resolved!.structuredContent); } catch { return {}; } })();
-    data.message.content = JSON.stringify({ ...structured, [RESOLVED_TEXT_KEY]: resolved.text });
+    data.message.content = JSON.stringify({ ...structured,
+      [RESOLVED_TEXT_KEY]: resolved.text,
+      [RESOLVED_MENTION_NAMES_KEY]: resolved.renderedMentionNames,
+    });
     if (resolved.updateTime !== undefined) data.message.update_time = String(resolved.updateTime);
     return;
   }
@@ -2209,20 +2478,8 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // The public element id alone is not ownership proof: third-party cards may
   // collide with it. New botmux footers carry the id plus the reserved text
   // marker; legacy cards carry the exact reserved link marker.
+  if (isSignedReplyCardFooterElement(el)) return;
   const elementText = el.text?.content ?? el.content;
-  if (
-    el.element_id === REPLY_CARD_FOOTER_ELEMENT_ID
-    && tag === 'markdown'
-    && (
-      el.text_size === undefined
-      || el.text_size === 'notation'
-      || el.text_size === 'notation_small_v2'
-    )
-    && typeof elementText === 'string'
-    && (hasCurrentFooterMarker(elementText) || hasExactMarkerMarkdown(elementText))
-  ) {
-    return;
-  }
 
   // The「下一步」row is navigation chrome like the footer: its button is a
   // stamped botmux callback (dropped below) and its label is not reply text.
@@ -2230,6 +2487,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // The「本轮回顾」panel restates the turn for a person who stepped away; a
   // bot reading the card gets the reply itself, not a summary of it.
   if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return;
+  if (isTaskProgressElementId(el.element_id)) return;
 
   // Promoted H1/H2 heading widgets: Lark strips `text_size` when a message is
   // read back, so the ATX prefix is rebuilt from the element id (the only

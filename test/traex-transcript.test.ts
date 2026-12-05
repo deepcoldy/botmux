@@ -17,6 +17,7 @@ import {
   findTraexSessionIdByBotmuxSessionId,
   findTraexThreadByPid,
   readLatestTraexRuntime,
+  readTraexRolloutEvents,
   traexHistoryMatchDelta,
   traexHistorySize,
   traexHistorySidIsOwned,
@@ -2487,6 +2488,23 @@ describe('drainTraexRollout', () => {
     expect(drainTraexRollout(path, 0).events.at(-1)).toMatchObject({
       terminalStatus: 'failed', terminalErrorCode: 'traex_usage_limit_exceeded',
     });
+  });
+
+  it('reconstructs the same final on repeated history reads without consuming the live turn', () => {
+    const nativeTurnId = '00000000-0000-7000-8000-000000000010';
+    writeFileSync(path, line(user('check the deployment', undefined, nativeTurnId))
+      + line(agentMessage('deployment matches', 'final_answer')));
+    const active = drainTraexRollout(path, 0);
+    appendFileSync(path, line(taskComplete()));
+
+    const expected = [
+      { kind: 'user', text: 'check the deployment' },
+      { kind: 'assistant_final', text: 'deployment matches' },
+    ];
+    for (const read of [readTraexRolloutEvents(path, 0), readTraexRolloutEvents(path, 0)]) {
+      expect(read).toMatchObject(expected);
+    }
+    expect(drainTraexRollout(path, active.newOffset).events).toMatchObject([expected[1]]);
   });
 
   it('synthesises the bare sentinel when the last commentary ends with BOTMUX_NO_REPLY (path B: deliberate silence)', () => {

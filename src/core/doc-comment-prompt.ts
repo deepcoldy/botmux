@@ -310,6 +310,7 @@ export function buildDocCommentTurnInput(args: {
         sessionBackendType: ds.session.backendType,
         promptInjection: sessionPromptInjection(ds),
         turnId: args.turnId,
+        attentionSendSupported: false,
         chatId: ds.session.chatId,
         whiteboardId: ds.session.whiteboardId,
         ...cleanContext,
@@ -322,6 +323,7 @@ export function buildDocCommentTurnInput(args: {
     selfMention: args.botIdentity,
     sender: args.sender,
     turnId: args.turnId,
+    attentionSendSupported: false,
     ...cleanContext,
   });
   return { promptContent, cliInput: { ...cliInput, ...(trustedCaller ? { trustedCaller } : {}) } };
