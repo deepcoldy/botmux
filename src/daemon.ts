@@ -766,6 +766,7 @@ import {
   DISPATCH_REPORT_CONTINUE_ROUTE,
   resolveDispatchReportContinuation,
 } from './core/dispatch-report-binding.js';
+import { buildDispatchHandoffRequest, resolveDispatchHandoffThreadRoot } from './core/dispatch-handoff.js';
 import { recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
 import { recordDispatchLastReport } from './core/dispatch-task-tree.js';
 import { initialDispatchLifecycle } from './core/dispatch-lifecycle.js';
@@ -13753,8 +13754,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
 });
 
 // 跨会话派发交回：原话题的回报绑定属于同 app 的另一会话时，调用方不能代派。
-// 本机 IPC 只按已签名绑定复核落点，再把一条「按原命令派发」的回合注入持有绑定的
-// 会话，由它按既有 --result-delivery 约定执行并回报（不沿用调用方身份）。
+// 本机 IPC 只接受结构化 argv；daemon 用签名绑定复核落点，并从同一 canonical
+// 载荷和权威 origin 重建 prompt/turnId，拒绝任意指令文本和自报的独立幂等键。
 ipcRoute('POST', '/api/sessions/:sessionId/dispatch-handoff', async (req, res, params) => {
   const body = await readJsonBody<Record<string, unknown>>(req).catch((): Record<string, unknown> => ({}));
   const caller = findActiveBySessionId(params.sessionId);
@@ -13762,13 +13763,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/dispatch-handoff', async (req, res, p
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
   if (!caller) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
   const root = typeof body.rootMessageId === 'string' ? body.rootMessageId.trim() : '';
-  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
   const requestedTurnId = typeof body.turnId === 'string' ? body.turnId.trim() : '';
   if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(root)) return jsonRes(res, 400, { ok: false, error: 'invalid_root' });
-  if (!prompt || prompt.length > 20000) return jsonRes(res, 400, { ok: false, error: 'invalid_prompt' });
-  if (requestedTurnId && !/^handoff:[0-9a-f]{12,32}$/.test(requestedTurnId)) {
+  if (Object.hasOwn(body, 'prompt')) return jsonRes(res, 400, { ok: false, error: 'invalid_prompt' });
+  if (!/^handoff:[0-9a-f]{12,32}$/.test(requestedTurnId)) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_turn_id' });
   }
+  if (!Array.isArray(body.argv) || body.argv.some(arg => typeof arg !== 'string')) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_argv' });
+  }
+  const argv = body.argv as string[];
   const secret = readDispatchReportBindingSecret(config.session.dataDir) ?? '';
   if (!secret) return jsonRes(res, 409, { ok: false, error: 'binding_secret_missing' });
   let registry: unknown;
@@ -13787,31 +13791,63 @@ ipcRoute('POST', '/api/sessions/:sessionId/dispatch-handoff', async (req, res, p
   if (resolved.binding.targetSessionId === params.sessionId) {
     return jsonRes(res, 409, { ok: false, error: 'binding_owned_by_caller' });
   }
+  if (caller.larkAppId !== resolved.binding.targetLarkAppId) {
+    return jsonRes(res, 403, { ok: false, error: 'binding_caller_app_mismatch' });
+  }
   const ds = findActiveBySessionId(resolved.binding.targetSessionId);
   if (!ds || ds.session.status !== 'active') return jsonRes(res, 409, { ok: false, error: 'binding_session_inactive' });
   if (ds.larkAppId !== resolved.binding.targetLarkAppId) return jsonRes(res, 403, { ok: false, error: 'binding_other_app' });
+
+  // A capability proves the caller's CURRENT live origin; its visible turn claim
+  // is not authoritative. Trusted-host CLI calls instead carry the already
+  // process-tree-proven ancestor identity frozen into the canonical request.
+  const trustedHost = isTrustedHostIpcRequest(req);
+  const originTurnId = trustedHost
+    ? (typeof body.originTurnId === 'string' ? body.originTurnId : '')
+    : caller.managedTurnOrigin?.turnId ?? '';
+  const originDispatchAttempt = trustedHost ? body.originDispatchAttempt : caller.managedTurnOrigin?.dispatchAttempt;
+  const handoff = buildDispatchHandoffRequest({
+    dispatchRoot: root,
+    argv,
+    origin: {
+      sessionId: params.sessionId,
+      larkAppId: caller.larkAppId,
+      turnId: originTurnId,
+      ...(originDispatchAttempt !== undefined ? { dispatchAttempt: originDispatchAttempt as number } : {}),
+    },
+  });
+  if (!handoff.ok) return jsonRes(res, 400, { ok: false, error: handoff.error });
+  if (handoff.value.turnId !== requestedTurnId) {
+    return jsonRes(res, 409, { ok: false, error: 'handoff_turn_id_mismatch' });
+  }
+
+  const location = resolveDispatchHandoffThreadRoot({
+    dispatchRoot: root,
+    ...(resolved.binding.targetScope ? { bindingScope: resolved.binding.targetScope } : {}),
+    ...(ds.scope ?? ds.session.scope ? { targetScope: ds.scope ?? ds.session.scope } : {}),
+    targetRootMessageId: ds.session.rootMessageId,
+  });
+  if (!location.ok) return jsonRes(res, 409, { ok: false, error: location.error });
   const chatId = resolved.binding.targetChatId ?? ds.session.chatId;
   if (!chatId) return jsonRes(res, 409, { ok: false, error: 'binding_chat_missing' });
-  const turnId = requestedTurnId
-    || `handoff:${createHash('sha256').update(`${root}\n${prompt}`).digest('hex').slice(0, 16)}`;
   try {
     const delivered = await withBotTurnAdmission(ds.larkAppId, () => deliverOwnerBatchTurn({
       larkAppId: ds.larkAppId,
       chatId,
-      turnId,
-      prompt,
+      turnId: handoff.value.turnId,
+      prompt: handoff.value.prompt,
       announcement: { texts: [], images: [] },
       attachments: [],
       sessionTitle: 'dispatch-handoff',
       expectedSessionId: ds.session.sessionId,
-      ...(resolved.binding.targetScope === 'thread' ? { threadRootId: root } : {}),
+      ...(location.threadRootId ? { threadRootId: location.threadRootId } : {}),
       silent: true,
       queueAfterActiveTurn: true,
     }, activeSessions, refreshCliVersion, {
       prepareTurnIdentity: (session, id) => prepareTurnCliIdentity(session, id),
     }));
-    logger.info(`[dispatch-handoff] ${root} -> ${delivered.sessionId} ${turnId}`);
-    return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, turnId, created: delivered.created });
+    logger.info(`[dispatch-handoff] ${root} -> ${delivered.sessionId} ${handoff.value.turnId}`);
+    return jsonRes(res, 200, { ok: true, sessionId: delivered.sessionId, turnId: handoff.value.turnId, created: delivered.created });
   } catch (err) {
     return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
   }

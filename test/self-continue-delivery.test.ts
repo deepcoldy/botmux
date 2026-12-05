@@ -67,6 +67,7 @@ import { forkWorker, sendWorkerInput } from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { admitSelfContinueTurn, assertSelfContinueTurnCurrent, SelfContinueAdmissionController } from '../src/core/self-continue-budget.js';
+import { resolveDispatchHandoffThreadRoot } from '../src/core/dispatch-handoff.js';
 import type { TrustedCaller } from '../src/types.js';
 
 const OWNER: TrustedCaller = {
@@ -114,6 +115,26 @@ afterEach(() => {
 });
 
 describe('self-continue owner-batch delivery', () => {
+  it('delivers a legacy dispatch handoff after deriving the real thread root from the owner scope', async () => {
+    const map = new Map<string, DaemonSession>();
+    const ds = liveSession(map);
+    await expect(deliverOwnerBatchTurn(inputFor(ds, {
+      sessionTitle: 'dispatch-handoff', trustedCaller: undefined, threadRootId: undefined,
+    }), map, () => false)).rejects.toThrow('self_continue_session_changed');
+
+    const location = resolveDispatchHandoffThreadRoot({
+      dispatchRoot: 'om_root', targetRootMessageId: ds.session.rootMessageId,
+      targetScope: ds.scope, // legacy signed binding deliberately has no targetScope
+    });
+    expect(location).toEqual({ ok: true, threadRootId: 'om_root' });
+    if (!location.ok) return;
+    await deliverOwnerBatchTurn(inputFor(ds, {
+      sessionTitle: 'dispatch-handoff', trustedCaller: undefined, threadRootId: location.threadRootId,
+    }), map, () => false);
+    expect(vi.mocked(sendWorkerInput)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sendWorkerInput).mock.calls[0]![0]).toBe(ds);
+  });
+
   it('live worker receives the exact caller and mandatory serial option', async () => {
     const map = new Map<string, DaemonSession>();
     const ds = liveSession(map);

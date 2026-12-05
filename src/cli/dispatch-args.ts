@@ -93,6 +93,12 @@ const BOOLEAN_FLAGS = new Map<string, 'standby' | 'steer' | 'help' | 'apply'>([
   ['--apply', 'apply'],
 ]);
 
+/** Whether a flag consumes a following token when it has no `=value` suffix.
+ * Shared with canonical argv rewriters so flag-shaped option values stay data. */
+export function dispatchArgTakesValue(flag: string): boolean {
+  return VALUE_FLAGS.has(flag) || REPEATABLE_VALUE_FLAGS.has(flag) || flag === DELEGATE_FLAG || flag === NO_DELEGATE_FLAG;
+}
+
 function fail(
   errorCode: DispatchArgsErrorCode,
   error: string,

@@ -381,6 +381,7 @@ import {
   resolveDispatchHandoffTarget,
   resolveVerifiedDispatchReportTarget,
 } from './core/dispatch-report-binding.js';
+import { buildDispatchHandoffRequest } from './core/dispatch-handoff.js';
 import { isRetryableAskHttpStatus, type CliPermissionOutcome } from './core/ask-types.js';
 import { permissionAnswerAllows, type PermissionOutcomeWatcher } from './core/ask-hook/types.js';
 import { isBypassPermissionsMode } from './core/ask-hook/claude-code.js';
@@ -19180,20 +19181,15 @@ async function continueDispatchReportBinding(dispatchRoot: string, apply: boolea
 
 /**
  * 绑定属于同 app 的另一会话时，把这条派发交回持有绑定的会话执行。
- * 只交回「可原样重放的命令行」：stdin Brief 之类无法在另一会话重现的输入不交回。
+ * 请求只携带结构化 canonical argv；文件/stdin brief 使用调用方已读出的不可变快照。
  */
 async function handOffDispatchToBoundSession(input: {
   appId: string;
   callerSessionId: string;
   dispatchRoot: string;
   argv: string[];
+  briefSnapshot?: string;
 }): Promise<{ ok: true; sessionId: string; turnId: string } | { ok: false; reason: string }> {
-  for (let index = 0; index < input.argv.length; index += 1) {
-    const arg = input.argv[index]!;
-    if ((arg === '--brief-file' && input.argv[index + 1] === '-') || arg === '--brief-file=-') {
-      return { ok: false, reason: 'stdin_brief_not_replayable' };
-    }
-  }
   let owner: { sessionId: string; larkAppId: string };
   try {
     const secret = readDispatchReportBindingSecret(resolveDataDir()) ?? '';
@@ -19216,22 +19212,26 @@ async function handOffDispatchToBoundSession(input: {
   }
   const ctx = findAncestorSessionContext();
   if (!ctx?.sessionId || ctx.sessionId !== input.callerSessionId) return { ok: false, reason: 'caller_session_unproven' };
+  const handoff = buildDispatchHandoffRequest({
+    dispatchRoot: input.dispatchRoot,
+    argv: input.argv,
+    ...(input.briefSnapshot !== undefined ? { briefSnapshot: input.briefSnapshot } : {}),
+    origin: {
+      sessionId: ctx.sessionId,
+      larkAppId: input.appId,
+      turnId: ctx.turnId ?? '',
+      ...(ctx.dispatchAttempt !== undefined ? { dispatchAttempt: ctx.dispatchAttempt } : {}),
+    },
+  });
+  if (!handoff.ok) return { ok: false, reason: handoff.error };
   const daemon = findOnlineDaemon(owner.larkAppId, resolveDataDir());
   if (!daemon) return { ok: false, reason: 'daemon_offline' };
-  const command = ['botmux', ...input.argv].map(shellQuoteArg).join(' ');
-  if (command.length > 18000) return { ok: false, reason: 'handoff_command_too_long' };
-  const prompt = [
-    '【派发交回】本话题的派单回报绑定属于你所在会话；调用方不能代派，已将本次派发交回。',
-    '请在原绑定内执行下面这条命令，并按其 --result-delivery 约定回报；不要改投管家会话，不要重发历史报告。',
-    command,
-  ].join('\n');
-  const turnId = `handoff:${createHash('sha256').update(`${input.dispatchRoot}\n${command}`).digest('hex').slice(0, 16)}`;
   try {
     const response = await postSessionCliIpc(daemon.ipcPort, ctx.sessionId, 'dispatch-handoff', {
       rootMessageId: input.dispatchRoot,
-      prompt,
-      turnId,
-      ...(ctx.turnId ? { originTurnId: ctx.turnId } : {}),
+      argv: handoff.value.argv,
+      turnId: handoff.value.turnId,
+      originTurnId: ctx.turnId,
       ...(ctx.dispatchAttempt !== undefined ? { originDispatchAttempt: ctx.dispatchAttempt } : {}),
     }, AbortSignal.timeout(15_000));
     const body = await response.json().catch(() => undefined) as
@@ -19416,6 +19416,10 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     if (!existsSync(briefFile)) { console.error(`文件不存在: ${briefFile}`); process.exit(1); }
     brief = readFileSync(briefFile, 'utf-8');
   }
+  // Freeze the bytes before --steer / --session-mode decorate them. A handoff
+  // replays those flags once on the owner; it must never re-read a file or apply
+  // the directives a second time to an already-decorated snapshot.
+  const handoffBriefSnapshot = brief;
 
   const topicDir = topicDispatchDirectory(dispatchArgs);
   const topicStart = topicDir === undefined ? undefined : { workingDir: topicDir, rootMessageId: intoRoot ?? '' };
@@ -19745,6 +19749,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       callerSessionId: sid,
       dispatchRoot: intoRoot,
       argv: ['dispatch', ...rest],
+      briefSnapshot: handoffBriefSnapshot,
     });
     if (handoff.ok) {
       console.log(`handed_off session=${handoff.sessionId} turn=${handoff.turnId}`);
