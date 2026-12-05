@@ -23141,6 +23141,19 @@ dialog select[multiple]:hover:not(:disabled) {
   padding: 0;
 }
 
+.bot-defaults-page .bd-reaction-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+.bot-defaults-page .bd-reaction-field { display: grid; gap: 6px; min-width: 0; }
+.bot-defaults-page .bd-reaction-field-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.bot-defaults-page .bd-reaction-field-actions input { flex: 1 1 130px; width: 0; min-width: 100px; }
+.bot-defaults-page .bd-reaction-field .bd-section-note { margin: 0; }
+.bot-defaults-page .bd-reaction-docs { overflow-wrap: anywhere; }
+.bot-defaults-page .bd-reaction-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.bot-defaults-page .bd-reaction-footer p { flex: 1 1 220px; margin: 0; }
+
 .bot-defaults-page .bd-card-mode-note {
   margin: 0 0 0 48px;
   color: var(--muted);
