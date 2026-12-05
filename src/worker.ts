@@ -22513,6 +22513,13 @@ function codexBridgeStartTimer(): void {
         holdStructuredStartLeasesWhileAntigravityViewportBusy();
         codexBridgeIngest();
         maybeFlushAntigravityTrailingFinalOnQuietTick();
+        // The quiet flush above can close a turn boundary (held candidate
+        // released and the turn finalized) at the end of this tick. Run the
+        // compact→full upgrade immediately so the rebind lands before the next
+        // turn's records can be harvested from the truncated compact bind; the
+        // decision gates make this a no-op once on the full path or while a
+        // boundary is not yet open.
+        maybeUpgradeAntigravityBridgeToFull();
         if (isPromptReady) emitReadyCodexTurns();
         return;
       }
