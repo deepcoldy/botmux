@@ -203,7 +203,7 @@ import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
-import { dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
@@ -382,8 +382,10 @@ import {
   DISPATCH_REPORT_REGISTER_ROUTE,
   hasVerifiedDispatchReportBindingForCaller,
   readDispatchReportBindingSecret,
+  resolveDispatchHandoffTarget,
   resolveVerifiedDispatchReportTarget,
 } from './core/dispatch-report-binding.js';
+import { buildDispatchHandoffRequest } from './core/dispatch-handoff.js';
 import { isRetryableAskHttpStatus, type CliPermissionOutcome } from './core/ask-types.js';
 import { permissionAnswerAllows, type PermissionOutcomeWatcher } from './core/ask-hook/types.js';
 import { isBypassPermissionsMode } from './core/ask-hook/claude-code.js';
@@ -7604,7 +7606,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -19205,6 +19207,72 @@ async function continueDispatchReportBinding(dispatchRoot: string, apply: boolea
   console.log(JSON.stringify(result));
 }
 
+/**
+ * 绑定属于同 app 的另一会话时，把这条派发交回持有绑定的会话执行。
+ * 请求只携带结构化 canonical argv；文件/stdin brief 使用调用方已读出的不可变快照。
+ */
+async function handOffDispatchToBoundSession(input: {
+  appId: string;
+  callerSessionId: string;
+  dispatchRoot: string;
+  argv: string[];
+  briefSnapshot?: string;
+}): Promise<{ ok: true; sessionId: string; turnId: string } | { ok: false; reason: string }> {
+  let owner: { sessionId: string; larkAppId: string };
+  try {
+    const secret = readDispatchReportBindingSecret(resolveDataDir()) ?? '';
+    if (!secret) return { ok: false, reason: 'binding_secret_missing' };
+    const parsed: unknown = JSON.parse(readFileSync(join(resolveDataDir(), 'orchestrate-dispatch.json'), 'utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, reason: 'binding_registry_unavailable' };
+    }
+    const resolved = resolveDispatchHandoffTarget({
+      registry: parsed as Record<string, unknown>,
+      secret,
+      dispatchRoot: input.dispatchRoot,
+      callerAppId: input.appId,
+      callerSessionId: input.callerSessionId,
+    });
+    if (!resolved.ok) return { ok: false, reason: resolved.error };
+    owner = { sessionId: resolved.target.sessionId, larkAppId: resolved.target.larkAppId };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.name : 'binding_lookup_failed' };
+  }
+  const ctx = findAncestorSessionContext();
+  if (!ctx?.sessionId || ctx.sessionId !== input.callerSessionId) return { ok: false, reason: 'caller_session_unproven' };
+  const handoff = buildDispatchHandoffRequest({
+    dispatchRoot: input.dispatchRoot,
+    argv: input.argv,
+    ...(input.briefSnapshot !== undefined ? { briefSnapshot: input.briefSnapshot } : {}),
+    origin: {
+      sessionId: ctx.sessionId,
+      larkAppId: input.appId,
+      turnId: ctx.turnId ?? '',
+      ...(ctx.dispatchAttempt !== undefined ? { dispatchAttempt: ctx.dispatchAttempt } : {}),
+    },
+  });
+  if (!handoff.ok) return { ok: false, reason: handoff.error };
+  const daemon = findOnlineDaemon(owner.larkAppId, resolveDataDir());
+  if (!daemon) return { ok: false, reason: 'daemon_offline' };
+  try {
+    const response = await postSessionCliIpc(daemon.ipcPort, ctx.sessionId, 'dispatch-handoff', {
+      rootMessageId: input.dispatchRoot,
+      argv: handoff.value.argv,
+      turnId: handoff.value.turnId,
+      originTurnId: ctx.turnId,
+      ...(ctx.dispatchAttempt !== undefined ? { originDispatchAttempt: ctx.dispatchAttempt } : {}),
+    }, AbortSignal.timeout(15_000));
+    const body = await response.json().catch(() => undefined) as
+      { ok?: boolean; sessionId?: string; turnId?: string; error?: string } | undefined;
+    if (!response.ok || !body?.ok || typeof body.sessionId !== 'string' || typeof body.turnId !== 'string') {
+      return { ok: false, reason: body?.error ?? `handoff_http_${response.status}` };
+    }
+    return { ok: true, sessionId: body.sessionId, turnId: body.turnId };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.name : 'handoff_failed' };
+  }
+}
+
 async function cmdDispatch(rest: string[]): Promise<void> {
   if (rest[0] === 'tree') return cmdDispatchTree(rest.slice(1));
   const parsedArgs = parseDispatchArgs(rest);
@@ -19378,12 +19446,21 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   const suppressScheduleCreate = dispatchArgs.noDelegates?.includes('schedule:create') === true;
 
   let brief = dispatchArgs.brief ?? '';
+  if (dispatchArgs.briefBase64 !== undefined) {
+    const decoded = decodeDispatchBriefBase64(dispatchArgs.briefBase64);
+    if (decoded === undefined) { console.error('--brief-base64 内容不是有效的严格 Base64。'); process.exit(1); }
+    brief = decoded;
+  }
   if (briefFile === '-') {
     brief = readFileSync(0, 'utf-8');
   } else if (briefFile) {
     if (!existsSync(briefFile)) { console.error(`文件不存在: ${briefFile}`); process.exit(1); }
     brief = readFileSync(briefFile, 'utf-8');
   }
+  // Freeze the bytes before --steer / --session-mode decorate them. A handoff
+  // replays those flags once on the owner; it must never re-read a file or apply
+  // the directives a second time to an already-decorated snapshot.
+  const handoffBriefSnapshot = brief;
 
   const topicDir = topicDispatchDirectory(dispatchArgs);
   const topicStart = topicDir === undefined ? undefined : { workingDir: topicDir, rootMessageId: intoRoot ?? '' };
@@ -19707,7 +19784,20 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
   })();
   if (intoRoot && !standby && resultDelivery !== 'relay' && !hasVerifiedIntoBinding) {
-    console.error(`--result-delivery ${resultDelivery} 仅适用于当前会话已注册的派单话题；${intoRoot} 没有指向本会话的有效派单绑定。`);
+    // 绑定属于同 app 的另一会话：不代派、不手动点名，交回该会话在原绑定内执行。
+    const handoff = await handOffDispatchToBoundSession({
+      appId,
+      callerSessionId: sid,
+      dispatchRoot: intoRoot,
+      argv: ['dispatch', ...rest],
+      briefSnapshot: handoffBriefSnapshot,
+    });
+    if (handoff.ok) {
+      console.log(`handed_off session=${handoff.sessionId} turn=${handoff.turnId}`);
+      console.log('本会话未直接派发：已交回绑定所属会话，由它在原绑定内派发并回报。');
+      process.exit(0);
+    }
+    console.error(`--result-delivery ${resultDelivery} 仅适用于当前会话已注册的派单话题；${intoRoot} 没有指向本会话的有效派单绑定。（交回失败：${handoff.reason}）`);
     process.exit(1);
   }
 

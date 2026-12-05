@@ -6925,6 +6925,10 @@ export async function deliverOwnerBatchTurn(
             logger.warn(`[decision-board] Live injection threw (${err.message}); cold-resuming steward session`);
           }
         }
+        // The live send can fail after the two admission checks above. Reuse the
+        // exact same synchronous fence before a cold fork too, so a caller or
+        // signed binding that changed during recovery cannot acquire a new turn.
+        runtime?.assertTurnAdmission?.(existing);
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
           if (input.silent) disarmSilentScheduledTurn(existing, turnId);
           throw new Error(`steward session ${existing.session.sessionId} is no longer active`);
